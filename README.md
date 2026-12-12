@@ -112,6 +112,33 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 - `cargo run --release --example agentbench -- --check`：量測三條路徑（zsh + snapshot + `cap run`、zsh + snapshot、rush prefix 模式），rush 沒有比較快時狀態為 1。
 - `sh scripts/e2e-claude.sh`：用真正的 `claude -p` 跑三個指令（rush 執行、fallback 到 zsh、被 guard 擋下），三個都符合預期才以狀態 0 結束。需要 `claude` 已登入；每次執行會用掉一點 API 額度。這個 session 只讀 project 與 local 設定（`--setting-sources`），因為使用者設定裡的 PreToolUse hook 會在指令到達 shell 之前就先擋下第三個指令。
 
+## 從 cap 來的部分，與後續清單
+
+cap（`/Users/chrischeng/faberlines/cap`）之後會移除，它用 Rust 寫的指令要併進 rush（使用者決定，2026-12-12）。目前的狀態：
+
+- **測試已搬進來**：`tests/cap_parity.rs` 是 cap 的 `tests/behavior_cap_command_replacement_parity.rs` 的案例與 fixture（867 個案例）。cap 以 `cap <argv>` 或 `cap run '<指令>'` 執行，這裡改成用 rush 執行同樣的指令，並與原程式比對標準輸出、標準錯誤與狀態。867 個案例在 rush 上全部相同。
+- **程式沒有搬**：`grep`、`sed`、`cat -n`、`ls -l`、`head`/`tail`、`wc`、`find`、`sort`、`uniq`、`cut`、`tr` 在收到這個決定之前已經在 rush 內寫好並測過（`src/tools.rs`、`src/text.rs`），所以沒有再把 cap 的 `src/command_planner.rs`（22,638 行）裡對應的部分搬進來取代。兩者的做法也不同：cap 比對整條指令的文字，而且多數指令只在輸入夠大時才自己執行（例如檔案 1 MB 以上、目錄 1,024 個項目以上），其餘交給原程式；rush 是 shell，每個指令在語法樹上各自決定。
+- **沒有新的相依套件**：rush 仍然只依賴 `libc`。cap 的 planner 只用標準函式庫與 `anyhow`；之後搬程式進來時不需要 `anyhow`。
+
+### 後續：cap 有、rush 還沒有在 process 內執行的指令
+
+下列指令在 rush 上結果正確（由外部程式執行，上述測試涵蓋），只是每次要啟動一個程式：
+
+| cap 的指令 | cap 支援的形式 |
+|---|---|
+| `seq` | `seq a b`、`seq a step b` |
+| `id`、`whoami`、`uname`、`hostname` | `id` 與 `-u -un -g -gn -G -Gn`；`uname` 與 `-a -m` 等 |
+| `env`、`printenv`、`which` | 印出環境；`printenv NAME`；`which [-a] NAME` |
+| `nl`、`rev`、`paste`、`expand`、`unexpand`、`fold`、`comm`、`join` | 檔案 1 MB 以上的常用形式 |
+| `awk` | 四種固定形式：計算含某字串的行數、計算行數、印第一欄、印兩欄 |
+| `xargs` | `xargs echo`、`xargs wc -l` |
+| `du` | `du -sk <路徑>` |
+| `yes` | 只有 `yes \| head -n N` |
+
+### 後續：pipeline fusion
+
+cap 把約 200 種固定的 pipeline 合成一次執行，不建立 pipe 也不啟動程式，例如 `cat f | grep x | sort | uniq`、`find … | xargs wc -l`、`ls | grep x | wc -l`、`printf … | sort | uniq`。rush 目前的做法是：pipeline 的每一段各自執行，in-process 的工具在 fork 出來的子 process 裡執行，所以沒有 `exec`，但仍有 fork 與 pipe。把常見的組合合成一次執行是後續項目；`tests/cap_parity.rs` 已經有這些組合的案例可以直接驗證。
+
 ## 支援的語法
 
 - 簡單指令、`;`、`&`、`&&`、`||`、`!`、pipeline `|`
@@ -188,6 +215,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 | `tests/parity.rs` | 與 `/bin/dash`、`/bin/bash` 比對輸出與結束狀態 |
 | `tests/tools.rs`、`tests/text_tools.rs` | 內建工具與系統程式比對 |
 | `tests/agent_prefix.rs`、`tests/agent_guard.rs` | Agent prefix mode 的路由、fallback、guard |
+| `tests/cap_parity.rs` | cap 的指令案例（867 個），以 rush 執行並與原程式比對 |
 | `examples/agentbench.rs`、`scripts/e2e-claude.sh` | Agent 路徑的量測與端到端檢查 |
 | `tests/features.rs` | rush 自己的行為、錯誤訊息、pty 上的互動測試 |
 | `examples/bench.rs` | 量測程式 |

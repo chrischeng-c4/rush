@@ -431,7 +431,12 @@ fn recorded_bash_invocations() {
 #[test]
 fn recorded_prefix_invocations() {
     let env = Env::new("agent-recorded-prefix");
-    for (name, stdout) in [("prefix-echo.inv", "rec-one\n"), ("prefix-quotes.inv", "       9\n")] {
+    for (name, stdout) in [
+        ("prefix-echo.inv", "rec-one\n"),
+        ("prefix-quotes.inv", "       9\n"),
+        ("prefix-heredoc.inv", "       2\n"),
+        ("prefix-cd.inv", "/tmp\n"),
+    ] {
         let text = fixture(name);
         assert!(text.contains("{ \\builtin shopt -u "), "{name}");
         let snap_end = text.find(" 2>/dev/null").unwrap();

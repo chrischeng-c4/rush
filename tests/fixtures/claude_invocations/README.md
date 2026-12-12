@@ -14,6 +14,8 @@ Nothing else is changed.
 | `bash-background.inv` | Bash tool call that runs in the background | the same |
 | `prefix-echo.inv` | Bash tool call through `CLAUDE_CODE_SHELL_PREFIX`: `echo rec-one` | a prefix program that wrote `$1` to a file (Claude Code of 2026-12-12, `claude -p`) |
 | `prefix-quotes.inv` | Bash tool call through the prefix; the command has single quotes and a pipeline | the same |
+| `prefix-heredoc.inv` | Bash tool call through the prefix; a here-document, three lines | the same |
+| `prefix-cd.inv` | Bash tool call through the prefix; `cd /tmp && pwd` | the same |
 | `hook-status.inv` | hook command: a path | a prefix program that wrote `$1` to a file |
 | `hook-args.inv` | hook command: a path and arguments | the same |
 | `hook-compound.inv` | hook command: an `if` statement of `/bin/sh` | the same |
