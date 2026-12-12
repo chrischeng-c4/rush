@@ -113,7 +113,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 在這台機器上，`ls` 適用這條規則；`grep` 不適用，因為 snapshot 另外有 Claude Code 產生的 `function grep`。它有自己的規則，見下一段。
 
-**Claude Code 的 `function grep`。** Claude Code 會在 snapshot 裡寫一個 `function grep`：大多數情況下執行它內建的 ugrep（`ARGV0=ugrep <claude 執行檔> -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git …`），少數情況執行 `command grep`。ugrep 與系統的 `grep` 結果不完全相同，所以 rush 只接手**搜尋單一個一般文字檔**這一種形式，其他照舊交給 zsh。全部條件：
+**Claude Code 的 `function grep`。** Claude Code 會在 snapshot 裡寫一個 `function grep`：大多數情況下執行它內建的 ugrep（`ARGV0=ugrep <claude 執行檔> -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git …`），少數情況執行 `command grep`。ugrep 與系統的 `grep` 結果不完全相同，所以 rush 只接手兩種形式：**搜尋單一個一般文字檔**，與**讀 stdin 的搜尋**（見下面的「讀 stdin 的 `grep`」）。其他照舊交給 zsh。搜尋單一檔案的全部條件：
 
 | 項目 | 必須符合 |
 |---|---|
@@ -127,6 +127,23 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 | 目前目錄 | 不是 home、`~/Library`、home 的上一層、`/`（function 在這些目錄會多加旗標） |
 | 其他 | 上一段的共同條件（輸出不是終端機等）；環境沒有 `GREP_OPTIONS` |
 
+**讀 stdin 的 `grep`。** 沒有檔案參數、從 stdin 讀的形式（`… | grep 樣式`、`grep 樣式 < 檔案`）也由 rush 接手，不限於指令的第一個簡單指令：`cd x && … | grep`、pipeline 中段、`&&` 串接都可以。執行前只能檢查參數，所以分兩步：
+
+1. 路由時：旗標與樣式符合上表（旗標的組合條件同上），不接手 `-c` 與 `-q` 同時出現，`grep` 前面沒有變數指定。
+2. 執行到這個 `grep` 時，rush 先把 stdin 讀進來，再判斷。以下條件都符合才由 rush 搜尋：
+   - 內容是合法的 UTF-8，除了 tab 與換行沒有其他控制字元（binary、CRLF 不接手）；非空的內容結尾必須是換行。
+   - 內容有非 ASCII 字元時，樣式只能是一般字元與 `\.`，而且沒有 `-i`、`-w`、`-x`。
+   - 大小上限 **16 MB**。stdin 是一般檔案（`< 檔案`）時整份讀入；是 pipe 或其他 fd 時，**100 ms 內**必須讀到結尾，否則不接手。
+   - stdin 不是終端機，也沒有關閉。
+
+不符合時，只有這一個 `grep` 交給 zsh：rush 啟動 `zsh`，載入同一份 snapshot，執行原本的 function，並把已讀的內容加上剩下的 stdin 依序接給它。所以不會結束的輸入（`tail -f 檔案 | grep 樣式`）照樣邊讀邊印，只是最前面的輸出最多晚 100 ms。這時 trace（`RUSH_AGENT_TRACE`）會多一行 `grep<TAB>zsh: <原因>`。
+
+**MULTIOS。** 同一個 fd 有兩個 redirection，或 redirection 加上 pipe（例如 `cmd > f | cat`、`cmd | wc < f`、`cmd > a > b`），zsh 會把輸出同時送到兩邊（`MULTIOS`）。rush 不自己實作這個行為，所以這類指令整條交給 zsh。
+
+**提早結束的讀取。** `head`、`sed q` 這類提早結束的指令讀過的 stdin 檔案，位置會還回去，後面的指令可以接著讀（例如 `(head -1; grep -c foo) < 檔案`）。
+
+較慢的上游（例如 `cargo build 2>&1 | grep error`）通常超過 100 ms，會走退回 zsh 的路，速度與原本相近。
+
 這條規則綁在 Claude Code 產生的 function 上：
 
 - 比對的版本是 **Claude Code 2.1.346**。`src/agent.rs` 的 `GREP_FUNCTION_HASH` 是那一版 function 內容的雜湊（不含 home 目錄與 `claude` 執行檔的路徑）。snapshot 裡的 function 雜湊不同時，rush 不接手任何 `grep`，全部照舊走 zsh，所以 Claude Code 改版後結果仍然正確，只是變回原來的速度。
@@ -137,7 +154,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
 
-注意：除了上面兩段的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有單一文字檔的形式由 rush 執行，其他形式（多個檔案、`-r`、讀 stdin）要寫成 `command grep …` 才會用到內建工具。
+注意：除了上面兩段的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有單一文字檔與讀 stdin 的形式由 rush 執行（條件見上）；其他形式（多個檔案、`-r`）要寫成 `command grep …` 才會用到內建工具。
 
 ### Guard
 
