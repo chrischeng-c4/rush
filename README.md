@@ -142,7 +142,11 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 不符合時，只有這一個 `grep` 交給 zsh：rush 啟動 `zsh`，載入同一份 snapshot，執行原本的 function，並把已讀的內容加上剩下的 stdin 依序接給它。所以不會結束的輸入（`tail -f 檔案 | grep 樣式`）照樣邊讀邊印，只是最前面的輸出最多晚 100 ms。這時 trace（`RUSH_AGENT_TRACE`）會多一行 `grep<TAB>zsh: <原因>`。如果 rush 沒辦法把已讀的輸入交給 zsh（建立 pipe 或 process 失敗），`grep` 印出錯誤並回傳狀態 2，不會搜尋缺了一部分的輸入。
 
-**已知差異：上游的副作用。** rush 先讀完輸入才搜尋，所以 `grep` 提早結束（`-q`、`-m`、`-l`）時，上游不會像在 zsh 裡那樣收到 SIGPIPE。例如 `cat f | tee t | grep -q x` 之後，zsh 的 `t` 可能只寫了一部分，rush 的 `t` 是完整的。
+**已知差異：提早停止時讀取的量。** rush 讀多少輸入、上游會不會收到 SIGPIPE，和 zsh 裡的 ugrep 不一定相同。要看得到差異，通常需要三件事同時成立：輸入很大、`grep` 或它的上游提早停止、後面還有指令讀同一個 stdin（`tee` 那種則是上游另外有輸出）。以下是在 30000 行的 `big.txt` 上量到的例子，確切數字會隨 pipe 的時間點變動：
+
+- `(grep foo | head -1; wc -l) < big.txt`：`wc` 在 zsh 是 0，rush 約 25000。ugrep 會讀完整個檔案；rush 的 `grep` 在 `head` 關閉 pipe 時就停了。這個 `grep` 沒有 `-q`、`-m`、`-l`，所以上面的路由規則不適用。
+- `cat big.txt | (cat | grep -q foo; wc -l)`，以及 `(cat | grep -q foo; wc -l) < big.txt`：`wc` 在 zsh 是約 18500，rush 是 0。rush 先讀完輸入，上游的 `cat` 收不到 SIGPIPE。
+- `cat big.txt | tee t | grep -q foo; wc -l < t`：`t` 在 zsh 只有約 11000 行，rush 是完整的 30000 行。原因和上一項相同。
 
 **MULTIOS。** 同一個 fd 有兩個 redirection，或 redirection 加上 pipe（例如 `cmd > f | cat`、`cmd | wc < f`、`cmd > a > b`），zsh 會把輸出同時送到兩邊（`MULTIOS`）。rush 不自己實作這個行為，所以這類指令整條交給 zsh。
 
