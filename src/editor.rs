@@ -107,9 +107,45 @@ fn is_word_break(c: char) -> bool {
     c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=')
 }
 
+/// Where the cursor is after `c` is written at `pos` (row, column), on a terminal `cols` wide.
+/// As in the terminal, a wide character that does not fit in the rest of the row goes to the next row.
+/// A column equal to `cols` means that the row is full and the terminal has not wrapped yet.
+fn put_char(pos: (usize, usize), c: char, cols: usize) -> (usize, usize) {
+    let w = char_width(c);
+    if w == 0 {
+        return pos;
+    }
+    let (mut row, mut col) = pos;
+    if col + w > cols {
+        row += 1;
+        col = 0;
+    }
+    (row, col + w)
+}
+
+/// The same for text that may hold `ESC [ ... m` style sequences.
+fn put_text(mut pos: (usize, usize), text: &str, cols: usize) -> (usize, usize) {
+    let mut it = text.chars();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.next() == Some('[') {
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        pos = put_char(pos, c, cols);
+    }
+    pos
+}
+
 struct State<'a> {
     prompt: &'a str,
-    pwidth: usize,
+    /// The lines of a multi-line prompt before its last line. Ctrl-L prints them again.
+    head: String,
     cols: usize,
     buf: Vec<char>,
     cur: usize,
@@ -119,8 +155,15 @@ struct State<'a> {
 }
 
 impl<'a> State<'a> {
-    fn width_to(&self, k: usize) -> usize {
-        self.pwidth + self.buf[..k].iter().map(|c| char_width(*c)).sum::<usize>()
+    /// Where the end of the line is, counted from the row where the prompt starts.
+    fn end_pos(&self) -> (usize, usize) {
+        self.buf.iter().fold(put_text((0, 0), self.prompt, self.cols), |p, c| put_char(p, *c, self.cols))
+    }
+
+    /// Where the cursor is. The column is always less than `cols`.
+    fn cursor_pos(&self) -> (usize, usize) {
+        let (row, col) = self.buf[..self.cur].iter().fold(put_text((0, 0), self.prompt, self.cols), |p, c| put_char(p, *c, self.cols));
+        if col == self.cols { (row + 1, 0) } else { (row, col) }
     }
 
     fn refresh(&mut self) {
@@ -131,17 +174,13 @@ impl<'a> State<'a> {
         out.push_str("\r\x1b[J");
         out.push_str(self.prompt);
         out.extend(self.buf.iter());
-        let total = self.width_to(self.buf.len());
-        let mut end_row = total / self.cols;
-        if total > 0 && total % self.cols == 0 {
-            // the terminal has not wrapped yet: move to the next row
+        let (mut end_row, end_col) = self.end_pos();
+        if end_col == self.cols {
+            // the row is full and the terminal has not wrapped yet: move to the next row
             out.push_str("\r\n");
+            end_row += 1;
         }
-        let at = self.width_to(self.cur);
-        let (crow, ccol) = (at / self.cols, at % self.cols);
-        if total % self.cols == 0 && total > 0 {
-            end_row = total / self.cols;
-        }
+        let (crow, ccol) = self.cursor_pos();
         if end_row > crow {
             out.push_str(&format!("\x1b[{}A", end_row - crow));
         }
@@ -156,17 +195,20 @@ impl<'a> State<'a> {
 
     fn insert(&mut self, c: char, pending: bool) {
         let at_end = self.cur == self.buf.len();
+        // where the cursor is before the character goes in
+        let before = if at_end { self.end_pos() } else { (0, 0) };
         self.buf.insert(self.cur, c);
         self.cur += 1;
-        let w = char_width(c);
-        let total = self.width_to(self.buf.len());
-        // fast path: the character goes at the end and stays on the same row
-        if at_end && !self.dirty && !pending && w > 0 && (total - w) / self.cols == total / self.cols && total % self.cols != 0 {
-            let mut tmp = [0u8; 4];
-            sys::write_all(1, c.encode_utf8(&mut tmp).as_bytes());
-        } else {
-            self.dirty = true;
+        // fast path: the character goes at the end and stays on the same row, where the cursor is
+        if at_end && !self.dirty && !pending && char_width(c) > 0 {
+            let after = put_char(before, c, self.cols);
+            if after.0 == before.0 && after.1 < self.cols {
+                let mut tmp = [0u8; 4];
+                sys::write_all(1, c.encode_utf8(&mut tmp).as_bytes());
+                return;
+            }
         }
+        self.dirty = true;
     }
 
     fn set(&mut self, text: &str) {
@@ -177,8 +219,12 @@ impl<'a> State<'a> {
 
     fn end_line(&mut self) {
         self.cur = self.buf.len();
+        let (_, end_col) = self.end_pos();
         self.refresh();
-        sys::write_all(1, b"\r\n");
+        // when the row is full, refresh has moved to the next row already
+        if end_col != self.cols {
+            sys::write_all(1, b"\r\n");
+        }
     }
 }
 
@@ -485,13 +531,11 @@ impl Editor {
 
     pub fn read_line(&mut self, prompt: &str, sh: &Shell) -> Line {
         // lines of the prompt before the last one are printed once
-        let prompt = match prompt.rfind('\n') {
-            Some(p) => {
-                sys::write_all(1, prompt[..=p].replace('\n', "\r\n").as_bytes());
-                &prompt[p + 1..]
-            }
-            None => prompt,
+        let (head, prompt) = match prompt.rfind('\n') {
+            Some(p) => (prompt[..=p].replace('\n', "\r\n"), &prompt[p + 1..]),
+            None => (String::new(), prompt),
         };
+        sys::write_all(1, head.as_bytes());
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
         let have_tty = unsafe { libc::tcgetattr(0, &mut orig) } == 0;
         if have_tty {
@@ -504,8 +548,10 @@ impl Editor {
                 libc::tcsetattr(0, libc::TCSANOW, &raw);
             }
         }
-        let mut st = State { prompt, pwidth: visible_width(prompt), cols: term_cols(), buf: Vec::new(), cur: 0, row: 0, dirty: false };
+        let mut st = State { prompt, head, cols: term_cols(), buf: Vec::new(), cur: 0, row: 0, dirty: false };
         sys::write_all(1, prompt.as_bytes());
+        // the cursor is on the row where the prompt ends, which may be below its first row
+        st.row = put_text((0, 0), prompt, st.cols).0;
         let mut hist_pos: Option<usize> = None;
         let mut stash = String::new();
         let result = loop {
@@ -616,6 +662,7 @@ impl Editor {
                 }
                 Key::Clear => {
                     sys::write_all(1, b"\x1b[H\x1b[2J");
+                    sys::write_all(1, st.head.as_bytes());
                     st.row = 0;
                     st.dirty = true;
                 }
@@ -650,9 +697,8 @@ impl Editor {
                 Key::Ignore => {}
                 Key::Resize => {
                     // The terminal has moved the text to fit; draw the line again from its first row.
-                    let at = st.width_to(st.cur);
                     st.cols = term_cols();
-                    st.row = at / st.cols;
+                    st.row = st.cursor_pos().0;
                     st.refresh();
                 }
             }

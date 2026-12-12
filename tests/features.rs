@@ -196,16 +196,24 @@ fn environment_reaches_children() {
 struct Pty {
     master: i32,
     pid: i32,
+    /// The output that `expect` has not consumed yet.
     seen: Vec<u8>,
+    /// All the output so far, for the screen model.
+    all: Vec<u8>,
 }
 
 impl Pty {
     fn spawn(dir: &std::path::Path) -> Pty {
+        Pty::spawn_sized(dir, 80, None)
+    }
+
+    /// Starts rush on a terminal `cols` wide. `ps1` sets the prompt when it is given.
+    fn spawn_sized(dir: &std::path::Path, cols: u16, ps1: Option<&str>) -> Pty {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
         let (mut master, mut slave) = (0, 0);
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        ws.ws_col = 80;
+        ws.ws_col = cols;
         ws.ws_row = 24;
         let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
         assert_eq!(r, 0);
@@ -224,12 +232,16 @@ impl Pty {
                 Ok(())
             });
         }
-        c.current_dir(dir).env("HOME", dir).env("PWD", dir).env("TERM", "xterm").env_remove("PS1");
+        c.current_dir(dir).env("HOME", dir).env("PWD", dir).env("TERM", "xterm");
+        match ps1 {
+            Some(p) => c.env("PS1", p),
+            None => c.env_remove("PS1"),
+        };
         let child = c.spawn().unwrap();
         unsafe {
             libc::close(slave);
         }
-        Pty { master, pid: child.id() as i32, seen: Vec::new() }
+        Pty { master, pid: child.id() as i32, seen: Vec::new(), all: Vec::new() }
     }
 
     fn send(&self, text: &str) {
@@ -256,6 +268,7 @@ impl Pty {
                 let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n > 0 {
                     self.seen.extend_from_slice(&buf[..n as usize]);
+                    self.all.extend_from_slice(&buf[..n as usize]);
                 }
             }
         }
@@ -360,6 +373,23 @@ fn interactive_session_on_a_pty() {
 }
 
 impl Pty {
+    /// Read the output until none has come for a moment, so that `all` holds what the screen shows.
+    fn settle(&mut self) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut fds, 1, 300) } <= 0 {
+                return;
+            }
+            let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                return;
+            }
+            self.seen.extend_from_slice(&buf[..n as usize]);
+            self.all.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+
     fn resize(&self, cols: u16) {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_col = cols;
@@ -475,4 +505,202 @@ fn the_line_is_drawn_again_when_the_terminal_changes_size() {
     p.expect("\r\nhalf-typed-done");
     p.send("exit\r");
     assert_eq!(p.wait(), 0);
+}
+
+// ---------- the line when the prompt is wider than the terminal ----------
+
+/// A small model of a terminal screen. It wraps text as a terminal does and knows the few escape
+/// sequences that the line editor sends. The text of the screen is what the tests check.
+struct Screen {
+    cols: usize,
+    rows: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+}
+
+/// Wide characters take two columns (a rough table, enough for the tests).
+fn is_wide(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xff00..=0xff60 | 0x1f300..=0x1faff)
+}
+
+impl Screen {
+    fn replay(bytes: &[u8], cols: usize) -> Screen {
+        let mut s = Screen { cols, rows: vec![vec![' '; cols]], row: 0, col: 0 };
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let mut it = text.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '\x1b' => {
+                    if it.next() != Some('[') {
+                        continue;
+                    }
+                    let mut params = String::new();
+                    let mut fin = ' ';
+                    for d in it.by_ref() {
+                        if ('@'..='~').contains(&d) {
+                            fin = d;
+                            break;
+                        }
+                        params.push(d);
+                    }
+                    s.csi(&params, fin);
+                }
+                '\r' => s.col = 0,
+                '\n' => {
+                    s.row += 1;
+                    s.ensure(s.row);
+                }
+                c if (c as u32) < 0x20 || c == '\x7f' => {}
+                c => s.put(c),
+            }
+        }
+        s
+    }
+
+    fn ensure(&mut self, row: usize) {
+        while self.rows.len() <= row {
+            self.rows.push(vec![' '; self.cols]);
+        }
+    }
+
+    fn put(&mut self, c: char) {
+        let w = if is_wide(c) { 2 } else { 1 };
+        if self.col + w > self.cols {
+            self.row += 1;
+            self.col = 0;
+        }
+        self.ensure(self.row);
+        self.rows[self.row][self.col] = c;
+        if w == 2 {
+            self.rows[self.row][self.col + 1] = '\0';
+        }
+        self.col += w;
+    }
+
+    fn csi(&mut self, params: &str, fin: char) {
+        let n: usize = params.parse().unwrap_or(0);
+        let col = self.col.min(self.cols - 1);
+        self.ensure(self.row);
+        match fin {
+            'A' => self.row = self.row.saturating_sub(n.max(1)),
+            'B' => {
+                self.row += n.max(1);
+                self.ensure(self.row);
+            }
+            'C' => self.col = (self.col + n.max(1)).min(self.cols - 1),
+            'D' => self.col = self.col.saturating_sub(n.max(1)),
+            'H' => {
+                self.row = 0;
+                self.col = 0;
+            }
+            'J' if n == 2 => {
+                for r in &mut self.rows {
+                    r.iter_mut().for_each(|c| *c = ' ');
+                }
+            }
+            'J' => {
+                self.rows[self.row][col..].iter_mut().for_each(|c| *c = ' ');
+                for r in self.rows.iter_mut().skip(self.row + 1) {
+                    r.iter_mut().for_each(|c| *c = ' ');
+                }
+            }
+            'K' => self.rows[self.row][col..].iter_mut().for_each(|c| *c = ' '),
+            _ => {}
+        }
+    }
+
+    /// The text of each row, without blanks at the end. Empty rows at the bottom are left out.
+    fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.rows.iter().map(|r| r.iter().filter(|c| **c != '\0').collect::<String>().trim_end().to_string()).collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// Row and column of the cursor. A full row, which the terminal has not wrapped yet, shows the cursor on its last column.
+    fn cursor(&self) -> (usize, usize) {
+        (self.row, self.col.min(self.cols - 1))
+    }
+}
+
+/// Starts rush on a terminal `cols` wide with the prompt `ps1`, and waits until the prompt is drawn.
+fn start_with_prompt(name: &str, cols: u16, ps1: &str) -> (Fixture, Pty) {
+    let f = Fixture::new(name);
+    let mut p = Pty::spawn_sized(&f.dir, cols, Some(ps1));
+    p.settle();
+    (f, p)
+}
+
+#[test]
+fn a_prompt_wider_than_the_terminal_is_drawn_once() {
+    // name, columns, prompt, keys, the screen after them, the cursor (row, column)
+    type Case<'a> = (&'a str, u16, &'a str, &'a str, &'a [&'a str], (usize, usize));
+    let cases: &[Case] = &[
+        // the prompt wraps; the redraw must start at the prompt's first row
+        ("wider prompt", 20, "PROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        // the prompt fills the row exactly; the terminal has not wrapped yet
+        ("prompt of the terminal width", 20, "PROMPT_LONG_01234567", "ab\x1b[D", &["PROMPT_LONG_01234567", "ab"], (1, 1)),
+        // the prompt is two full rows, then the text starts a third row
+        ("prompt of two full rows", 10, "0123456789ABCDEFGHIJ", "xy\x1b[D", &["0123456789", "ABCDEFGHIJ", "xy"], (2, 1)),
+        // a wide character does not fit at the end of the row and moves to the next one
+        ("wide character at the row end", 10, "abcdefghi", "字x\x1b[D", &["abcdefghi", "字x"], (1, 2)),
+        // escape codes take no width
+        ("colors", 20, "\x1b[1;32mPROMPT_LONG_0123456789ABCDEF> \x1b[0m", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        // the last line of a two-line prompt wraps; the first line stays above it
+        ("two-line prompt", 20, "line one\nPROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"], (2, 11)),
+        // a prompt that does not wrap works as before
+        ("short prompt", 80, "PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+    ];
+    for (name, cols, ps1, keys, rows, cursor) in cases {
+        let (_f, mut p) = start_with_prompt(&format!("wide-{}", cols), *cols, ps1);
+        p.send(keys);
+        p.settle();
+        let s = Screen::replay(&p.all, *cols as usize);
+        let want: Vec<&str> = rows.to_vec();
+        assert_eq!(s.lines(), want, "{name}");
+        assert_eq!(s.cursor(), *cursor, "{name}");
+    }
+}
+
+#[test]
+fn ctrl_l_draws_every_line_of_the_prompt_again() {
+    let (_f, mut p) = start_with_prompt("ctrl-l", 20, "line one\nPROMPT_LONG_0123456789ABCDEF> ");
+    p.send("ab\x0c");
+    p.settle();
+    let s = Screen::replay(&p.all, 20);
+    assert_eq!(s.lines(), vec!["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"]);
+    assert_eq!(s.cursor(), (2, 12));
+}
+
+#[test]
+fn a_full_line_is_followed_by_one_line_break() {
+    // the command is a comment: it prints nothing, and the next prompt follows the line directly
+    let (_f, mut p) = start_with_prompt("full-line", 10, "0123456789");
+    p.send("#abcdefghi\r");
+    p.settle();
+    let s = Screen::replay(&p.all, 10);
+    assert_eq!(s.lines(), vec!["0123456789", "#abcdefghi", "0123456789"]);
+}
+
+#[test]
+fn completion_list_below_a_wide_prompt() {
+    let (f, mut p) = {
+        let f = Fixture::new("wide-tab");
+        std::fs::write(f.dir.join("alpha1"), "").unwrap();
+        std::fs::write(f.dir.join("alpha2"), "").unwrap();
+        let mut p = Pty::spawn_sized(&f.dir, 20, Some("PROMPT_LONG_0123456789ABCDEF> "));
+        p.settle();
+        (f, p)
+    };
+    // the first Tab completes the common part; the second lists the choices
+    p.send("cat al\t\t");
+    p.settle();
+    let s = Screen::replay(&p.all, 20);
+    assert_eq!(
+        s.lines(),
+        vec!["PROMPT_LONG_01234567", "89ABCDEF> cat alpha", "alpha1  alpha2", "PROMPT_LONG_01234567", "89ABCDEF> cat alpha"]
+    );
+    assert_eq!(s.cursor(), (4, 19));
+    drop(f);
 }
