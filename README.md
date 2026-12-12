@@ -111,11 +111,33 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 共同條件：stdout 與 stderr 都不是終端機；指令文字裡沒有 `/dev/tty`、`/dev/std*`、`/dev/fd`、`COLOR`；snapshot 裡這個名稱沒有第二個定義（function 或另一個 alias）。任何一項不符合就照舊交給 zsh。其他 alias（`ll='ls -lh'`、`egrep='grep -E'` 等）一律走 zsh。
 
-在這台機器上，`ls` 適用這條規則；`grep` 不適用，因為 snapshot 另外有 Claude Code 產生的 `function grep`（執行它內建的 ugrep，結果與 `/usr/bin/grep` 不同），說明見 `BENCHMARKS.md` 的「Agent path」。
+在這台機器上，`ls` 適用這條規則；`grep` 不適用，因為 snapshot 另外有 Claude Code 產生的 `function grep`。它有自己的規則，見下一段。
+
+**Claude Code 的 `function grep`。** Claude Code 會在 snapshot 裡寫一個 `function grep`：大多數情況下執行它內建的 ugrep（`ARGV0=ugrep <claude 執行檔> -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git …`），少數情況執行 `command grep`。ugrep 與系統的 `grep` 結果不完全相同，所以 rush 只接手**搜尋單一個一般文字檔**這一種形式，其他照舊交給 zsh。全部條件：
+
+| 項目 | 必須符合 |
+|---|---|
+| snapshot | `grep` 的定義只有這個 function，最多再加上一個上表的 alias；function 的內容是 rush 認得的那一版（比對雜湊，見下） |
+| 位置 | `grep` 是整個指令的第一個簡單指令（前面沒有 `cd`、沒有寫檔的指令），不在 `( )`、迴圈、`if` 裡；前面沒有變數指定（`LC_ALL=C grep …`） |
+| 參數 | 都是 literal；`grep [旗標] 樣式 檔案`，旗標在樣式之前；沒有長選項、沒有 `--` |
+| 旗標 | 只有 `-n -i -c -l -o -w -x -q -v -h -H -s -E -F`、`-A/-B/-C 數字`、`-m 數字`（不是 0）、一個 `-e 樣式`。不接手的組合：`-c` 與 `-l` 或 `-o`；`-h` 與 `-H`；`-o` 與 `-w`、`-x` 或 `-A/-B/-C`；`-m` 與 `-A/-B/-C` |
+| 檔案 | 剛好一個；存在；是一般檔案（不是目錄、不是 symlink）；16 MB 以內；內容是合法的 UTF-8，除了 tab 與換行沒有其他控制字元（所以 binary 檔、CRLF 檔都不接手）；檔名沒有 glob 字元；沒有 redirection 寫到同一個檔案 |
+| 樣式 | 只有 ASCII；不以 `-` 開頭；不能匹配空字串（ugrep 不把空的匹配算作匹配，所以 `z*`、`.*`、空樣式都不接手）；只用這些寫法：一般字元、`.`、`[a-z0-9_]` 這類簡單的集合、`*`、`+`、`?`、`( )`、`|`、開頭的 `^`、結尾的 `$`、`\.`、`\*`、`\+`、`\|`。`-F` 時只有一般字元與 `.` |
+| 檔案有非 ASCII 字元時 | 樣式只能是一般字元與 `\.`；不能有 `-i`、`-w`、`-x`（兩個程式對「一個字元」「單字邊界」「大小寫」的看法可能不同） |
+| 目前目錄 | 不是 home、`~/Library`、home 的上一層、`/`（function 在這些目錄會多加旗標） |
+| 其他 | 上一段的共同條件（輸出不是終端機等）；環境沒有 `GREP_OPTIONS` |
+
+這條規則綁在 Claude Code 產生的 function 上：
+
+- 比對的版本是 **Claude Code 2.1.346**。`src/agent.rs` 的 `GREP_FUNCTION_HASH` 是那一版 function 內容的雜湊（不含 home 目錄與 `claude` 執行檔的路徑）。snapshot 裡的 function 雜湊不同時，rush 不接手任何 `grep`，全部照舊走 zsh，所以 Claude Code 改版後結果仍然正確，只是變回原來的速度。
+- 檢查目前的 snapshot：`rush --agent-grep-hash ~/.claude/shell-snapshots/<最新的 snapshot>`，會印出雜湊與 `known` 或 `not known`。
+- Claude Code 改版後如果是 `not known`：把新的 function 放進 `tests/fixtures/claude_grep_function.txt`（路徑換成 `@HOME@`、`@BASE@`、`@PARENT@`、`@CLAUDE1@`、`@CLAUDE2@`），把 `GREP_FUNCTION_HASH` 改成新值，然後重跑 `cargo test --test agent_prefix grep_function_of_claude_code`。這個測試把每個接手的形式與 zsh 經 snapshot 的 function（用這台機器的 `~/.local/bin/claude` 當 ugrep）比對 stdout、stderr、結束狀態，在 `C` 與 `en_US.UTF-8` 兩種 locale 下各一次，也確認不符合條件的形式確實退回 zsh。測試通過才提交新的雜湊。
+- 即使雜湊沒變，`claude` 執行檔裡的 ugrep 也可能隨版本改變行為；升級 Claude Code 後重跑同一個測試即可確認。
+- `find` 也是 Claude Code 產生的 function，rush 沒有接手，一律走 zsh。
 
 invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
 
-注意：snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `grep`、`find` 是 snapshot 的 function，`ls` 是 alias，所以直接寫這三個名稱不會用到內建工具；寫成 `command grep …` 才會。
+注意：除了上面兩段的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有單一文字檔的形式由 rush 執行，其他形式（多個檔案、`-r`、讀 stdin）要寫成 `command grep …` 才會用到內建工具。
 
 ### Guard
 

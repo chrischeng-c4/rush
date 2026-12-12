@@ -35,6 +35,8 @@ options:
   --agent-prefix invocation
                run one invocation of a coding agent (see README, Agent prefix mode);
                the name `rush-agent` for the program does the same
+  --agent-grep-hash snapshot
+               print the hash of the `function grep` of a snapshot of Claude Code
   --help       print this text
 
 environment:
@@ -75,6 +77,9 @@ fn real_main() {
         agent::run(&raw[at]);
     }
     let args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.len() == 3 && args[1] == "--agent-grep-hash" {
+        std::process::exit(agent::print_grep_hash(&args[2]));
+    }
     let mut sh = Shell::new();
     let mut command = false;
     let mut interactive = false;

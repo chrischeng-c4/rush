@@ -547,3 +547,266 @@ fn aliases_that_only_add_harmless_flags_run_in_rush() {
     assert_eq!(z.stdout, "sub/r.txt:foo in sub\n");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The `function grep` that Claude Code writes into the snapshot
+/// (tests/fixtures/claude_grep_function.txt, from Claude Code 2.1.346), for a home
+/// directory and the path of the `claude` program.
+fn claude_grep_function(home: &Path, claude: &str) -> String {
+    let home = home.to_str().unwrap();
+    let cut = home.rfind('/').unwrap();
+    fixture("../claude_grep_function.txt")
+        .replace("@CLAUDE1@", "/nonexistent/claude")
+        .replace("@CLAUDE2@", claude)
+        .replace("@HOME@", home)
+        .replace("@BASE@", &home[cut..])
+        .replace("@PARENT@", &home[..cut])
+}
+
+/// Forms of `grep` on one text file that rush runs in place of the function.
+const GREP_FILE_CASES: &[&str] = &[
+    "grep foo a.txt",
+    "grep -n foo a.txt",
+    "grep -i foo a.txt",
+    "grep -c foo a.txt",
+    "grep -l foo a.txt",
+    "grep -o foo a.txt",
+    "grep -w foo a.txt",
+    "grep -x foo a.txt",
+    "grep -q foo a.txt; echo status=$?",
+    "grep -v foo a.txt",
+    "grep -h foo a.txt",
+    "grep -H foo a.txt",
+    "grep -s foo a.txt",
+    "grep -in foo a.txt",
+    "grep -n -i foo a.txt",
+    "grep -vc foo a.txt",
+    "grep -on foo a.txt",
+    "grep -A1 foo a.txt",
+    "grep -B 1 Foo a.txt",
+    "grep -nC1 gamma a.txt",
+    "grep -m1 foo a.txt",
+    "grep -m 2 -n foo a.txt",
+    "grep -e foo a.txt",
+    "grep -n -e 'foo bar' a.txt",
+    "grep nomatch a.txt; echo status=$?",
+    "grep 'foo bar' a.txt",
+    "grep foo.bar a.txt",
+    "grep 'a.*a' a.txt",
+    "grep '^foo' a.txt",
+    "grep 'foo$' a.txt",
+    "grep 'a\\*b' a.txt",
+    "grep 'fo*d' a.txt",
+    "grep '[fF]oo' a.txt",
+    "grep '[a-f]o' a.txt",
+    "grep 'fo\\+' a.txt",
+    "grep 'foo\\|zeta' a.txt",
+    "grep 'foo\\.bar' a.txt",
+    "grep -E 'foo|zeta' a.txt",
+    "grep -E '(foo|zeta) ' a.txt",
+    "grep -E 'fo+d?' a.txt",
+    "grep -Eo 'fo+' a.txt",
+    "grep -F foo.bar a.txt",
+    "grep -Fn 'x=1' a.txt",
+    "grep foo nonl.txt",
+    "grep -c foo nonl.txt",
+    "grep foo empty.txt; echo status=$?",
+    "grep foo ./a.txt",
+    "grep foo sub/x.txt",
+    "grep foo 'sp ace.txt'",
+    "grep foo .hid.txt",
+    "grep foo ign.txt",
+    "grep foo utf.txt",
+    "grep -n 'foo\\.bar' utf.txt 2>&1; echo status=$?",
+    "grep -c foo utf.txt",
+    "grep -o foo utf.txt",
+    "grep foo a.txt | head -2",
+    "grep -n foo a.txt | sed -n 2,3p | wc -l",
+    "grep foo a.txt > out.txt; cat out.txt",
+    "grep foo a.txt 2>/dev/null || echo none",
+    "grep -c foo a.txt && echo found",
+    "grep -n 'line 2999[0-9] ' big.txt",
+];
+
+/// Forms that stay with zsh and the function, and the reason.
+const GREP_ZSH_CASES: &[&str] = &[
+    // not one regular text file
+    "grep foo sub",
+    "grep foo bin.dat; echo status=$?",
+    "grep foo nofile.txt; echo status=$?",
+    // (ugrep prints the files of a search in an order that changes: sort)
+    "grep -l foo a.txt nonl.txt | sort",
+    "grep foo link.txt",
+    "grep foo latin.txt",
+    "grep foo ctl.txt",
+    "grep foo crlf.txt",
+    "grep -l foo *.txt | sort",
+    "grep foo",
+    "echo foo | grep foo",
+    "grep -n foo a.txt | grep -v bar | wc -l",
+    "grep foo < a.txt",
+    // flags
+    "grep -r foo sub",
+    "grep -R foo sub",
+    "grep -d skip foo a.txt",
+    "grep --color=never foo a.txt",
+    "grep --include='*.txt' foo a.txt",
+    "grep -L foo a.txt; echo status=$?",
+    "grep -b foo a.txt",
+    "grep -P foo a.txt",
+    "grep -z foo a.txt",
+    "grep -f a.txt nonl.txt",
+    "grep foo a.txt -n",
+    "grep -- foo a.txt",
+    // the pattern
+    "grep -c '' a.txt",
+    "grep -o '' a.txt",
+    "grep 'fo\\{2\\}' a.txt",
+    "grep '\\(foo\\)' a.txt",
+    "grep '\\bfoo' a.txt",
+    "grep '\\w' a.txt",
+    "grep '[[:upper:]]' a.txt",
+    "grep '[^a]' empty.txt",
+    "grep -E 'a||b' a.txt",
+    "grep -E '(foo' a.txt; echo status=$?",
+    "grep -e foo -e bar a.txt",
+    "grep -e -n a.txt",
+    // other characters than ASCII in the file or in the pattern
+    "grep -i k utf.txt",
+    "grep -w foo utf.txt",
+    "grep 'fo.' utf.txt",
+    "grep 測試 utf.txt",
+    // an argument that is not literal, or a command before `grep`
+    "p=foo; grep $p a.txt",
+    "f=a.txt; grep foo $f",
+    "grep foo \"$(echo a.txt)\"",
+    "cd sub && grep foo x.txt",
+    "echo foo > new.txt; grep foo new.txt",
+    "true && grep foo a.txt",
+    "for f in a.txt; do grep foo a.txt; done",
+    "(grep foo a.txt)",
+    "LC_ALL=C grep foo a.txt",
+    "grep foo a.txt > a.txt.out 2>/dev/stdout",
+    "grep foo a.txt > a.txt; echo status=$?",
+    "command -v grep",
+];
+
+const GREP_A_TXT: &[u8] =
+    b"alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta foo.bar\nfoobar food\n\nlast a*b line\nfoo\n  indented foo_bar x=1\n(foo) a|b fo+ fo? {2} [x] ^c $d\nfoo foo foo\nFOO\tTAB\n";
+
+fn grep_files(dir: &Path) {
+    let w = |p: &str, data: &[u8]| std::fs::write(dir.join(p), data).unwrap();
+    w("a.txt", GREP_A_TXT);
+    w("nonl.txt", b"one foo\ntwo\nthree foo");
+    w("empty.txt", b"");
+    w("crlf.txt", b"one foo\r\ntwo\r\nFOO three\r\n");
+    w("utf.txt", "中文 foo\nKelvin \u{212a} sign\nfoo 結尾\nnaïve food\nfoo.bar 測試 foo\n".as_bytes());
+    w("latin.txt", b"caf\xe9 foo\nbar\n");
+    w("ctl.txt", b"esc \x1b[1m foo\nbar\n");
+    w("bin.dat", b"foo\0bar\n");
+    w(".gitignore", b"ign.txt\n");
+    w("ign.txt", b"ignored foo\n");
+    w(".hid.txt", b"hidden foo\n");
+    w("sp ace.txt", b"space foo\n");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    w("sub/x.txt", b"sub foo\n");
+    let mut big = String::new();
+    for i in 0..30000 {
+        big.push_str(&format!("line {i} of the big file\n"));
+    }
+    w("big.txt", big.as_bytes());
+    std::os::unix::fs::symlink("a.txt", dir.join("link.txt")).unwrap();
+}
+
+/// The `grep` function of Claude Code: rush runs the search of one text file itself, and
+/// the result is the same as with zsh and the function (which runs the ugrep of the
+/// `claude` program). Run this test again after an update of Claude Code; see README,
+/// "The grep function of Claude Code".
+#[test]
+fn grep_function_of_claude_code() {
+    if !have_zsh() {
+        return;
+    }
+    // the `claude` program of this machine has the ugrep; without it the function runs
+    // `command grep`, and the comparison says less
+    let claude = std::env::var("HOME").map(|h| format!("{h}/.local/bin/claude")).unwrap_or_default();
+    let claude = if !claude.contains(' ') && Path::new(&claude).exists() {
+        claude
+    } else {
+        eprintln!("grep_function_of_claude_code: no `claude` program; the function runs `command grep`");
+        "/nonexistent/claude2".to_string()
+    };
+    let env = Env::new("agent-grepfn");
+    let home = env.fx.dir.clone();
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    grep_files(&work);
+    let text = format!(
+        "# Snapshot file\nunalias -a 2>/dev/null || true\n\
+         alias -- grep='grep --color=auto --exclude-dir={{.bzr,CVS,.git,.hg,.svn,.idea,.tox,.venv,venv}}'\n\
+         {}export PATH='/usr/bin:/bin'\n",
+        claude_grep_function(&home, &claude)
+    );
+    std::fs::write(&env.snapshot, &text).unwrap();
+    let cwd_file = env.cwd_file();
+    let trace_file = env.trace_file();
+    let home_s = home.to_str().unwrap().to_string();
+    let run = |shell: &str, cmd: &str, dir: &Path, locale: &str| {
+        let inv = env.inv(cmd, true);
+        let _ = std::fs::remove_file(&cwd_file);
+        let _ = std::fs::remove_file(&trace_file);
+        let vars = [("HOME", home_s.as_str()), ("LC_ALL", locale), ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap())];
+        let o = if shell == ZSH { run_in(dir, ZSH, &["-c", &inv], None, &vars[..2]) } else { run_in(dir, RUSH, &["--agent-prefix", &inv], None, &vars) };
+        let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
+        (o, std::fs::read_to_string(&cwd_file).ok(), route(trace.trim_end()).to_string())
+    };
+    let reset = || {
+        for f in ["out.txt", "new.txt", "a.txt.out"] {
+            let _ = std::fs::remove_file(work.join(f));
+        }
+        grep_files_reset(&work);
+    };
+    let mut failures = Vec::new();
+    for locale in ["C", "en_US.UTF-8"] {
+        for (cases, want) in [(GREP_FILE_CASES, "rush"), (GREP_ZSH_CASES, "zsh")] {
+            for cmd in cases {
+                reset();
+                let (z, zcwd, _) = run(ZSH, cmd, &work, locale);
+                reset();
+                let (r, rcwd, got) = run(RUSH, cmd, &work, locale);
+                if got != want {
+                    failures.push(format!("{locale} {cmd:?}: route is {got:?}, not {want}"));
+                } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
+                    failures.push(format!("{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+                }
+            }
+        }
+    }
+    reset();
+    // in the home directory the function gives more flags to ugrep: zsh
+    std::fs::write(home.join("h.txt"), "foo\n").unwrap();
+    let (_, _, got) = run(RUSH, "grep foo h.txt", &home, "C");
+    if got != "zsh" {
+        failures.push(format!("in the home directory: route is {got:?}, not zsh"));
+    }
+    // a function with another text is not the one that rush knows: zsh
+    std::fs::write(&env.snapshot, text.replace("--hidden -I", "--hidden")).unwrap();
+    let (_, _, got) = run(RUSH, "grep foo a.txt", &work, "C");
+    if got != "zsh" {
+        failures.push(format!("another function: route is {got:?}, not zsh"));
+    }
+    // a second definition of `grep`: zsh
+    std::fs::write(&env.snapshot, format!("{text}alias -- grep='grep -n'\n")).unwrap();
+    let (_, _, got) = run(RUSH, "grep foo a.txt", &work, "C");
+    if got != "zsh" {
+        failures.push(format!("a second alias: route is {got:?}, not zsh"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `grep ... > a.txt` of a case changes a file: write it again.
+fn grep_files_reset(dir: &Path) {
+    if std::fs::read(dir.join("a.txt")).map_or(true, |d| d != GREP_A_TXT) {
+        let _ = std::fs::remove_file(dir.join("link.txt"));
+        grep_files(dir);
+    }
+}
