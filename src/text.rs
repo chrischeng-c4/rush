@@ -97,7 +97,6 @@ impl<'a> Lines<'a> {
 
     /// The next line without its newline, and true if it had a newline.
     fn next(&mut self, io: &mut Io) -> Option<(Vec<u8>, bool)> {
-        let mut chunk = [0u8; 65536];
         loop {
             if let Some(p) = self.buf[self.pos..].iter().position(|c| *c == b'\n') {
                 let line = self.buf[self.pos..self.pos + p].to_vec();
@@ -109,9 +108,12 @@ impl<'a> Lines<'a> {
                     self.buf.drain(..self.pos);
                     self.pos = 0;
                 }
-                let n = sys::read_fd(fd, &mut chunk);
+                // read into the free space at the end of the buffer
+                let len = self.buf.len();
+                self.buf.resize(len + 65536, 0);
+                let n = sys::read_fd(fd, &mut self.buf[len..]);
+                self.buf.truncate(len + n.max(0) as usize);
                 if n > 0 {
-                    self.buf.extend_from_slice(&chunk[..n as usize]);
                     continue;
                 }
                 if n < 0 {

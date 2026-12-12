@@ -8,6 +8,10 @@
 //!
 //!   source <snapshot> 2>/dev/null || true && <preamble> && eval '<command>' [< /dev/null] && pwd -P >| <file>
 //!
+//! The preamble sets shell options and removes two names. With a prefix its first part is
+//! `{ \builtin shopt -u ... || \builtin setopt ...; } >/dev/null 2>&1 || true`; without a
+//! prefix it is `\builtin setopt ... 2>/dev/null || true`. rush knows both.
+//!
 //! If rush knows the invocation and the command means the same in rush and in zsh,
 //! rush runs the command and zsh does not start: the snapshot is not loaded.
 //! In every other case the invocation goes to the shell that ran it before, unchanged:
@@ -81,6 +85,20 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
                 return None;
             }
             rest = &r[end + QUIET_OK.len()..];
+        } else if let Some(r) = rest.strip_prefix("{ \\builtin shopt -u ") {
+            // The form with a prefix: Claude Code does not know which shell the prefix
+            // starts, so it tries the options of bash and then those of zsh.
+            let end = r.find(" || \\builtin setopt ")?;
+            if !r[..end].bytes().all(|c| c.is_ascii_lowercase() || c == b'_' || c == b' ') {
+                return None;
+            }
+            let r = &r[end + " || \\builtin setopt ".len()..];
+            const END: &str = "; } >/dev/null 2>&1 || true && ";
+            let end = r.find(END)?;
+            if !r[..end].bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b' ') {
+                return None;
+            }
+            rest = &r[end + END.len()..];
         } else if let Some(r) = rest.strip_prefix("{ \\builtin unalias -- '") {
             // Claude Code removes a name that the snapshot may define; rush defines none
             let end = r.find('\'')?;

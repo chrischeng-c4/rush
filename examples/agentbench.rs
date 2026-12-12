@@ -110,12 +110,12 @@ fn find_in_path(name: &str) -> Option<String> {
     None
 }
 
-/// The invocation that Claude Code 2.1 builds for one Bash tool call
-/// (see tests/fixtures/claude_invocations).
+/// The invocation that Claude Code 2.1 builds for one Bash tool call when a prefix is set
+/// (see tests/fixtures/claude_invocations/prefix-echo.inv).
 fn invocation(snapshot: &Path, command: &str, cwd_file: &Path) -> String {
     format!(
-        "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL \
-         NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && \
+        "source {} 2>/dev/null || true && {{ \\builtin shopt -u extglob failglob || \\builtin setopt NO_EXTENDED_GLOB \
+         NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS; }} >/dev/null 2>&1 || true && \
          {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && \
          {{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; }} >/dev/null 2>&1 || true && \
          eval '{}' < /dev/null && pwd -P >| {}",

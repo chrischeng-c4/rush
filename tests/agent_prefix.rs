@@ -426,6 +426,27 @@ fn recorded_bash_invocations() {
     assert_eq!(route(&trace), "rush", "{trace}");
 }
 
+/// The invocations that Claude Code gave to a prefix program (`prefix-*.inv`). The first
+/// part of the preamble is not the same as without a prefix.
+#[test]
+fn recorded_prefix_invocations() {
+    let env = Env::new("agent-recorded-prefix");
+    for (name, stdout) in [("prefix-echo.inv", "rec-one\n"), ("prefix-quotes.inv", "       9\n")] {
+        let text = fixture(name);
+        assert!(text.contains("{ \\builtin shopt -u "), "{name}");
+        let snap_end = text.find(" 2>/dev/null").unwrap();
+        let cwd_at = text.rfind(" && pwd -P >| ").unwrap() + " && pwd -P >| ".len();
+        let inv = format!("source {}{}{}", env.snapshot.display(), &text[snap_end..cwd_at], env.cwd_file().display());
+        let (o, cwd, trace) = env.rush_inv(&inv, None);
+        assert_eq!(route(&trace), "rush", "{name}: {trace}");
+        assert_eq!((o.stdout.as_str(), o.code), (stdout, 0), "{name}: {}", o.stderr);
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(&inv, None);
+            assert_eq!((z.stdout, z.code, zcwd), (o.stdout, o.code, cwd), "{name}");
+        }
+    }
+}
+
 #[test]
 fn recorded_hook_and_mcp_invocations_go_to_sh() {
     let env = Env::new("agent-hooks");

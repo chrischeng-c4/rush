@@ -44,6 +44,104 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rush-main cargo build --release --example ben
 
 **使用者設定檔的影響**：`zsh -i -c exit` 在這台機器要 1.6–4.5 秒（時間花在 `~/.zshrc`，不是 zsh 本身；`zsh -f` 只要幾毫秒）。rush 目前沒有 `~/.rushrc`，所以 2.5–7 ms 這個數字只代表「沒有設定檔的 rush」，不是對等比較。
 
+## Agent path：Claude Code 實際執行指令的路徑
+
+前面各節量的是 `<shell> -c '<指令>'`。Claude Code 實際上不是這樣呼叫：每個 Bash tool call 是 `zsh -c '<invocation>'`，invocation 先 `source` 一份 shell snapshot（這台機器約 219 KB），再 `eval` 指令，最後把工作目錄寫到檔案。這台機器另外用 `cap run` 包了一層。這一節量的是這條路徑（2026-12-12，macOS，Apple M1 Max；invocation 是 Claude Code 透過 `CLAUDE_CODE_SHELL_PREFIX` 實際傳給 prefix 的形式，見 `tests/fixtures/claude_invocations/prefix-echo.inv`）。
+
+重現：
+
+```sh
+CARGO_TARGET_DIR=/tmp/cargo-target/rush-main cargo run --release --example agentbench -- --check
+```
+
+三條路徑，每個指令每條路徑各 60 次，輪流執行，取中位數：
+
+1. `zsh` + snapshot + `cap run '<指令>'`（這台機器目前的做法）
+2. `zsh` + snapshot + 指令
+3. `rush --agent-prefix '<invocation>'`（`CLAUDE_CODE_SHELL_PREFIX` 指向 rush 時的路徑）
+
+`--check` 在路徑 3 的整體中位數沒有低於路徑 1 時以狀態 1 結束。這一次的結果是通過（狀態 0）。
+
+#### CPU time for one call (ms, median)
+
+| command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
+|---|---:|---:|---:|
+| `true` | 18.67 | 13.92 | 2.55 |
+| `echo hello` | 18.71 | 13.88 | 2.62 |
+| `cat notes.txt` | 16.74 | 16.49 | 2.65 |
+| `sed -n '100,140p' big.txt` | 18.92 | 16.95 | 2.73 |
+| `grep -n needle big.txt` | 24.72 | 25.22 | 27.76 |
+| `ls` | 18.92 | 16.67 | 19.03 |
+| `git status --short` | 38.96 | 25.70 | 13.29 |
+| **all calls** | **19.26** | **16.72** | **3.07** |
+
+check: path 3 (3.07 ms) is below path 1 (19.26 ms)
+
+#### Wall time for one call (ms, median)
+
+| command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
+|---|---:|---:|---:|
+| `true` | 23.60 | 16.38 | 3.51 |
+| `echo hello` | 22.76 | 16.42 | 3.62 |
+| `cat notes.txt` | 20.44 | 19.62 | 3.61 |
+| `sed -n '100,140p' big.txt` | 24.92 | 19.83 | 3.64 |
+| `grep -n needle big.txt` | 29.86 | 29.49 | 33.43 |
+| `ls` | 23.80 | 19.65 | 23.45 |
+| `git status --short` | 48.77 | 32.67 | 17.87 |
+| **all calls** | **25.31** | **20.30** | **5.60** |
+
+讀法：
+
+- rush 自己執行的指令（`true`、`echo`、`cat`、`sed`）：CPU 約 2.6–2.7 ms，路徑 1 約 17–19 ms。省下的是 zsh 啟動、載入 snapshot、以及 `cap run` 那一層。
+- `git status`：rush 仍要啟動 `git`，所以是 13.3 ms 對 39.0 ms。
+- **`grep` 與 `ls` 沒有變快**：在這台機器的 snapshot 裡 `grep`、`find` 是 function，`ls` 是 alias（`ls -G`）。rush 遇到 snapshot 的 alias 或 function 一律交給 zsh，所以這兩列走的是「rush 啟動 → 判斷 → `zsh -c`」，比路徑 2 多出 rush 自己的 2–3 ms。寫成 `command grep …` 才會由 rush 執行（見下表）。
+
+### 階段 3 加入的內建工具在這條路徑上的數字
+
+同一種 invocation，CPU 時間（ms，60 次的中位數），在一個有 `f.txt`（6 行）與 `big.txt`（30000 行，0.8 MB）的 Git 目錄裡。兩邊的 stdout 與結束狀態都相同；「rush」那幾列另外以 `RUSH_TOOL_STRICT=1` 確認沒有啟動外部程式。
+
+| 指令 | 2: zsh + snapshot | 3: rush prefix 模式 | route |
+|---|---:|---:|---|
+| `sed -n '100,140p' big.txt` | 20.79 | 4.33 | rush |
+| `sed 's/alpha/A/' f.txt` | 18.78 | 3.77 | rush |
+| `cat -n f.txt` | 20.85 | 4.04 | rush |
+| `wc -w f.txt` | 21.06 | 4.04 | rush |
+| `head -n 2 f.txt big.txt` | 19.17 | 4.16 | rush |
+| `sort f.txt \| uniq -c` | 23.22 | 5.32 | rush |
+| `cut -d' ' -f2 f.txt` | 20.34 | 3.80 | rush |
+| `tr a-z A-Z < f.txt` | 19.09 | 3.39 | rush |
+| `command grep -n 'line 2999[0-9] ' big.txt` | 29.55 | 9.28 | rush |
+| `command grep -rn foo .` | 26.71 | 5.53 | rush |
+| `command ls -l` | 21.59 | 5.04 | rush |
+| `command find . -name '*.txt'` | 20.70 | 4.24 | rush |
+| `grep -n 'line 2999[0-9] ' big.txt` | 29.13 | 32.46 | zsh |
+| `ls -l` | 21.60 | 25.47 | zsh |
+| `find . -name '*.txt'` | 32.64 | 35.31 | zsh |
+
+這張表與上面三條路徑的表不是同一次執行，絕對值不能互相比較；同一列內的兩個數字是輪流量的。
+
+### 是否加入 `regex` crate
+
+結論：**不加**。`grep`、`sed` 用自己寫的引擎（`src/regex.rs`，Thompson NFA，POSIX leftmost-longest）。
+
+量測方式：在 `/tmp` 下建一個只做「編譯樣式、逐行比對一個檔案」的小程式，連結 `regex` 1.13（`default-features = false`，features `std`、`perf`、`unicode-perl`），release 設定與 rush 相同（LTO、`panic = "abort"`、strip）。各 200 次，取中位數，`LC_ALL=C`。
+
+| 情況 | rush 內建 `grep -E` | `regex` crate 的小程式（沒有 shell） | `/usr/bin/grep -E`（沒有 shell） | rush 啟動 `/usr/bin/grep` |
+|---|---:|---:|---:|---:|
+| 6 行的檔案，樣式 `fo+\|zeta`：wall | 4.96 | 5.37 | 4.27 | 7.23 |
+| 同上：CPU | 3.00 | 2.86 | 2.26 | 4.49 |
+| 30000 行（0.8 MB），樣式 `line 2999[0-9] \|7777`：wall | 10.61 | 6.17 | 19.20 | 22.71 |
+| 同上：CPU | 8.55 | 4.23 | 17.10 | 19.52 |
+
+（同一次量測中 `rush -c true` 是 wall 4.19 ms、CPU 2.51 ms。）
+
+- **啟動**：小檔案時兩者相當（CPU 3.00 對 2.86 ms，而且那個小程式沒有 shell 的啟動成本）。agent 的指令大多是小輸入，這是主要情況。
+- **大檔案**：`regex` crate 比自己的引擎快一倍（4.2 對 8.6 ms）；自己的引擎仍比系統的 `grep` 快一倍。
+- **大小**：只含 `regex` 的小程式是 998 KB；整個 rush 是 785 KB。加入後 rush 會超過兩倍大。
+- **語意**：`regex` crate 是 leftmost-first，POSIX 的 `grep -o`、`sed s///` 要 leftmost-longest；它也沒有 BRE。兩者都得另外轉換，而且轉換後仍要逐項與系統程式比對。
+
+所以目前的取捨是：啟動沒有差別、大小與語意不利，不加。如果之後大檔案的 `grep` 成為主要成本，再重新量。
+
 ## 沒有量測的部分
 
 - 真實終端機 app 上的畫面更新延遲（這裡只量到 pty 上 shell 回寫 bytes 的時間）。
@@ -51,7 +149,7 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rush-main cargo build --release --example ben
 - 長時間執行的互動 session 的記憶體變化。
 - 有 `~/.rushrc` 時的 rush 啟動時間；有補全與 plugin 的 zsh 在 pty 上的按鍵回應。
 - 大型 script（上千行）的 parse 與執行時間。
-- 透過 Claude Code 或 Codex 實際執行時的端到端差異（它們各自還有 hook 與包裝層）。
+- 透過真正的 Claude Code session 執行時的端到端差異：「Agent path」一節量的是記錄下來的 invocation 形式，不含 Claude Code 本身與 hook 的時間。`scripts/e2e-claude.sh` 用真正的 `claude -p` 檢查行為（2026-12-12 執行，狀態 0），不量時間。Codex 沒有量。
 
 ## 量測環境的限制
 

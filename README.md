@@ -38,7 +38,7 @@ rush -i                               強制互動模式
 1. **不讀設定檔、啟動工作少**：非互動模式沒有 rc 檔；跳過 Rust runtime 的啟動程序；不連結用不到的動態函式庫。
 2. **最後一個指令直接 `exec`**：`rush -c 'git status'` 不會多留一個 shell process 等它。
 3. **外部程式用 `posix_spawn`**，不用 `fork`；環境變數沒改過時直接沿用原本的 `environ`；`PATH` 查找結果有快取。
-4. **常用小工具在 process 內執行**：`cat`、`wc -l/-c`、`head`、`tail`、`grep`（固定字串）、`ls`（非終端機輸出）、`basename`、`dirname`、`mkdir`、`touch`。省掉一次 process 建立（這台機器上約 1–2 ms）。
+4. **常用小工具在 process 內執行**：`cat`、`wc`、`head`、`tail`、`grep`、`sed`、`ls`（非終端機輸出）、`find`、`sort`、`uniq`、`cut`、`tr`、`basename`、`dirname`、`mkdir`、`touch`，各自只接受下表的形式。省掉一次 process 建立（這台機器上約 1–2 ms）。
 5. **`$(...)` 的快速路徑**：`$(< file)`、純 builtin、內建工具都不 fork；單一外部程式直接 spawn，不多 fork 一層 subshell。
 6. **pipeline 的各段**：外部程式直接 spawn；最後一段是內建工具時在 shell 內執行。
 
@@ -49,17 +49,68 @@ rush -i                               強制互動模式
 - 只有當指令名稱經 `PATH` 解析到 `/bin/<name>` 或 `/usr/bin/<name>` 時才使用內建版本。`PATH` 前面有別的同名程式（例如 GNU coreutils）時，執行的是那個程式。
 - 設 `RUSH_EXTERNAL=1` 可完全關閉內建工具。
 - 互動模式一律不用內建工具：每個指令都是獨立的 process，才能用 Ctrl-C 中斷、用 Ctrl-Z 暫停。
-- 測試 `tests/tools.rs` 逐一比對內建工具與系統程式的 stdout、stderr、結束狀態（123 個案例，含錯誤情況）。
+- 內建工具讀的是 process 的 locale。script 裡改過 `LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_NUMERIC`、`LC_TIME`、`LANG`、`TZ` 等變數，或指令前面有暫時的變數指定（`LC_ALL=C sort f`）時，一律執行外部程式。
+- 設 `RUSH_TOOL_STRICT=1` 時，內建工具不處理的形式不會交給外部程式，而是印出 `rush: <name>: not an in-process form` 並回傳 125。這是給測試用的，用來確認某個形式確實在 process 內執行。
+- 測試 `tests/tools.rs`（123 個案例）與 `tests/text_tools.rs`（C locale 182 個、`en_US.UTF-8` 69 個）逐一比對內建工具與系統程式的 stdout、stderr、結束狀態，含錯誤情況；後者另外確認其中 209 個形式確實在 process 內執行。
 
 | 工具 | 內建版本接受的形式 | 其餘情況 |
 |---|---|---|
-| `cat` | 無選項；檔案或 stdin | 交給 `/bin/cat` |
-| `wc` | `-l`、`-c`、`-lc` | `-w`、無選項等交給 `/usr/bin/wc` |
-| `head` | `-n N`、`-nN`、`-N`；最多一個檔案 | 交給外部程式 |
-| `tail` | `-n N`、`-N`、`-n +N`；最多一個檔案，檔案不超過 8 MiB | 交給外部程式 |
-| `grep` | 選項為 `-i -v -c -n -q -F -E` 的組合；樣式不含 regex 特殊字元（或有 `-F`）；stdin 或一個檔案 | regex、多檔、`-r`、binary 檔等交給 `/usr/bin/grep` |
-| `ls` | 輸出不是終端機；選項為 `-1 -a -A`；最多一個目錄 | `-l`、終端機輸出等交給 `/bin/ls` |
+| `cat` | 無選項或 `-n`；檔案或 stdin | 交給 `/bin/cat` |
+| `wc` | `-l -c -w` 的組合。有 `-w` 且 locale 不是 C 時：只處理檔案，而且內容必須全是 ASCII | 無選項、`-m`、非 C locale 的 stdin 等交給 `/usr/bin/wc` |
+| `head` | `-n N`、`-nN`、`-N`；stdin 或任意個檔案 | `-c` 等交給外部程式 |
+| `tail` | `-n N`、`-N`、`-n +N`；stdin 或任意個檔案，每個檔案不超過 8 MiB | `-f`、`-c` 等交給外部程式 |
+| `grep` | 選項為 `-i -v -c -n -q -F -E -l -o -h -H -r -R`、`-e 樣式`（可多個）、`-A/-B/-C N` 的組合；BRE 與 ERE（見下方 regex 的範圍）；stdin、多個檔案、`-r` 加目錄 | `-w -x -m -L -f`、長選項、`\{n\}`（BRE）、back reference、binary 檔、沒有 `-r` 的目錄、`-r` 遇到 symlink 或特殊檔、UTF-8 locale 下內容不是合法 UTF-8 的檔案、設了 `GREP_OPTIONS`、總大小超過 64 MiB：交給 `/usr/bin/grep` |
+| `sed` | 選項 `-n -E -e`；位址 `N`、`N,M`、`N,$`、`$`、`/regex/`；指令 `p d q`、`s/re/替換/[g][p]`（替換字串可用 `&`、`\&`、`\\`），以 `;` 或多個 `-e` 連接 | `-i -f`、`{}`、`!`、`0` 位址、`\1`、替換字串裡的 `\n`、數字旗標、可匹配空字串的 `s` 樣式、其他指令：交給 `/usr/bin/sed` |
+| `ls` | 輸出不是終端機；選項為 `-1 -a -A -l` 的組合；最多一個目錄 | 檔案運算元加 `-l`、其他選項、裝置檔、設了 `BLOCKSIZE`、`LC_TIME` 不是 C 或 `en_*`、終端機輸出：交給 `/bin/ls` |
+| `find` | 一個以上的起點；`-name`、`-iname`、`-type f/d/l`、`-maxdepth N`、`-mindepth N`、結尾的 `-print` | 其他任何運算式（`-exec`、`-delete`、`-o`、`!`、`-newer`、`-size`…）、沒有起點：交給 `/usr/bin/find` |
+| `sort` | 選項 `-r -n -u` 的組合；stdin 或一般檔案。UTF-8 locale 用 `strcoll` 排序 | `-k -t -f` 等、檔案不存在或不是一般檔、`-n` 在非 C locale 遇到 `,` 或讀 stdin：交給 `/usr/bin/sort` |
+| `uniq` | 選項 `-c -d -u`；stdin 或一個檔案 | `-i -f -s`、輸出檔運算元：交給外部程式 |
+| `cut` | `-d X -f LIST [-s]`、`-c LIST`、`-b LIST`；stdin 或檔案 | 多位元組分隔字元、`--` 長選項、UTF-8 locale 下 `-c` 遇到不合法 UTF-8 的檔案：交給外部程式 |
+| `tr` | `tr SET1 SET2`、`tr -d SET`、`tr -s SET`；集合為 ASCII 字元、範圍 `a-z`、`\n \t \r \\`、`[:class:]` | `-c`、`-ds`、`[a*n]`、`[=x=]`、非 ASCII 的集合、UTF-8 locale 下的 class：交給 `/usr/bin/tr` |
 | `basename` `dirname` `mkdir [-p]` `touch` | 無其他選項 | 交給外部程式 |
+
+內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
+
+## Agent prefix mode
+
+Claude Code 的每個 Bash tool call 會以 `zsh -c '<invocation>'` 執行；設了 `CLAUDE_CODE_SHELL_PREFIX=<prefix>` 之後改成 `<prefix> '<invocation>'`，hook 指令與 status line 也走同一條路。rush 可以當這個 prefix：
+
+```sh
+ln -s /path/to/rush /some/dir/rush-agent      # 程式名稱是 rush-agent 時進入 prefix 模式
+CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
+```
+
+也可以寫成 `rush --agent-prefix '<invocation>'`。這只影響設了這個環境變數的那一個 session；rush 不會修改任何設定檔。
+
+### 路由
+
+| 情況 | 由誰執行 | trace 的 route |
+|---|---|---|
+| Bash tool call 的 invocation，而且指令在 rush 與 zsh 意義相同 | rush 自己執行；zsh 不啟動，snapshot 不載入 | `rush` |
+| invocation 的形式 rush 不認得 | 原樣交給 `zsh -c` | `zsh` |
+| 指令 rush 無法解析（zsh 專用語法）、用到 snapshot 裡的 alias 或 function、或 zsh 與 rush 解讀不同 | 原樣交給 `zsh -c` | `zsh` |
+| 不是 Bash tool call（hook、status line、MCP server） | 原樣交給 `/bin/sh -c` | `sh` |
+| guard 不允許 | 不執行，印出 `guard: not run: <原因>`，狀態 126 | `blocked` |
+
+設 `RUSH_AGENT_TRACE=<檔案>` 時，每次呼叫會附加一行 `route<TAB>原因`。
+
+invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
+
+注意：snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `grep`、`find` 是 snapshot 的 function，`ls` 是 alias，所以直接寫這三個名稱不會用到內建工具；寫成 `command grep …` 才會。
+
+### Guard
+
+規則與 cap 的 agent guard 相同：`sudo`、`doas`、`dd`、`diskutil`、`mkfs*`；目標不在目前目錄的 Git root 之下的 `rm`、`rmdir`、`unlink`；`find -delete`；`git reset --hard`、`git clean -f`。
+
+差別在於 rush 有語法樹：執行前先檢查每個指令的字面參數；參數要展開後才知道的（`rm "$file"`），在 rush 啟動該程式之前再檢查一次。guard 會看進 `env`、`command`、`nice`、`nohup`、`time`、`exec`、`timeout`、`xargs`、`find -exec`、`sh -c`、`eval`。
+
+限制：guard 看不進 script 檔，也看不進會再啟動其他程式的程式；指令交給 zsh 執行時，只能在執行前做文字層級的檢查。它用來防止意外，不是 sandbox。
+
+### 驗證
+
+- `tests/agent_prefix.rs`、`tests/agent_guard.rs`：以 `tests/fixtures/claude_invocations/` 裡記錄的真實 invocation 測試路由、fallback 與 guard。
+- `cargo run --release --example agentbench -- --check`：量測三條路徑（zsh + snapshot + `cap run`、zsh + snapshot、rush prefix 模式），rush 沒有比較快時狀態為 1。
+- `sh scripts/e2e-claude.sh`：用真正的 `claude -p` 跑三個指令（rush 執行、fallback 到 zsh、被 guard 擋下），三個都符合預期才以狀態 0 結束。需要 `claude` 已登入；每次執行會用掉一點 API 額度。這個 session 只讀 project 與 local 設定（`--setting-sources`），因為使用者設定裡的 PreToolUse hook 會在指令到達 shell 之前就先擋下第三個指令。
 
 ## 支援的語法
 
@@ -131,9 +182,12 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 | `src/expand.rs`、`src/pattern.rs`、`src/arith.rs` | 展開、glob、算術 |
 | `src/shell.rs` | 執行核心：pipeline、重導向、spawn |
 | `src/builtins.rs` | builtin |
-| `src/tools.rs` | 在 process 內執行的小工具 |
+| `src/tools.rs`、`src/text.rs`、`src/regex.rs` | 在 process 內執行的小工具、文字工具、regex 引擎 |
+| `src/agent.rs`、`src/guard.rs` | Agent prefix mode 的路由與 guard |
 | `src/editor.rs`、`src/interactive.rs` | 互動模式 |
 | `tests/parity.rs` | 與 `/bin/dash`、`/bin/bash` 比對輸出與結束狀態 |
-| `tests/tools.rs` | 內建工具與系統程式比對 |
+| `tests/tools.rs`、`tests/text_tools.rs` | 內建工具與系統程式比對 |
+| `tests/agent_prefix.rs`、`tests/agent_guard.rs` | Agent prefix mode 的路由、fallback、guard |
+| `examples/agentbench.rs`、`scripts/e2e-claude.sh` | Agent 路徑的量測與端到端檢查 |
 | `tests/features.rs` | rush 自己的行為、錯誤訊息、pty 上的互動測試 |
 | `examples/bench.rs` | 量測程式 |
