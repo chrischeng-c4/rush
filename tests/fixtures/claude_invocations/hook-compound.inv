@@ -1,0 +1,1 @@
+if [ -f '/Users/USER/.orca/agent-hooks/claude-hook.sh' ] && [ -r '/Users/USER/.orca/agent-hooks/claude-hook.sh' ] && [ -x '/Users/USER/.orca/agent-hooks/claude-hook.sh' ]; then /bin/sh '/Users/USER/.orca/agent-hooks/claude-hook.sh'; else cat >/dev/null 2>&1 || :; fi

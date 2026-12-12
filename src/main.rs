@@ -2,6 +2,7 @@
 
 #![no_main]
 
+mod agent;
 mod arith;
 mod ast;
 mod builtins;
@@ -27,6 +28,9 @@ options:
   -e -u -x -f  same as `set -e`, `set -u`, `set -x`, `set -f`
   -o name      same as `set -o name` (errexit, nounset, xtrace, noglob, pipefail)
   --version    print the version
+  --agent-prefix invocation
+               run one invocation of a coding agent (see README, Agent prefix mode);
+               the name `rush-agent` for the program does the same
   --help       print this text
 
 environment:
@@ -57,7 +61,16 @@ fn real_main() {
         // Rust starts with SIGPIPE ignored; a shell and its children need the default.
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let by_name = raw.first().map_or(false, |a| a.to_string_lossy().rsplit('/').next() == Some("rush-agent"));
+    if by_name || raw.get(1).map_or(false, |a| a == "--agent-prefix") {
+        let at = if by_name { 1 } else { 2 };
+        if raw.len() != at + 1 {
+            usage_error("agent prefix mode: exactly one argument (the invocation) is required");
+        }
+        agent::run(&raw[at]);
+    }
+    let args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let mut sh = Shell::new();
     let mut command = false;
     let mut interactive = false;

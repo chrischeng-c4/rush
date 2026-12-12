@@ -1,0 +1,6 @@
+source /Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh 2>/dev/null || true && \builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'ps -ww -o args= -p $$ > /tmp/work/heredoc.txt
+cat <<'"'"'EOF'"'"' | wc -l
+line one $HOME
+line '"'"'two'"'"'
+EOF
+cd /tmp && pwd' && pwd -P >| /tmp/claude-cedf-cwd

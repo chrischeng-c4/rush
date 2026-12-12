@@ -27,11 +27,15 @@ struct Fb {
     present: bool,
     /// The last field ended at IFS white space.
     brk: bool,
+    /// zsh rules (see `Opts::zsh`).
+    zsh: bool,
+    /// The text that arrives now is the output of a command substitution.
+    sub: bool,
 }
 
 impl Fb {
     fn new(target: Target) -> Fb {
-        Fb { target, done: Vec::new(), text: String::new(), pat: None, present: false, brk: false }
+        Fb { target, done: Vec::new(), text: String::new(), pat: None, present: false, brk: false, zsh: false, sub: false }
     }
 
     fn quoted(&mut self, s: &str) {
@@ -80,10 +84,24 @@ impl Fb {
         self.present = false;
     }
 
+    /// Text from an expansion. In zsh it is never a pattern.
+    fn piece(&mut self, s: &str) {
+        if !self.zsh {
+            self.lit(s);
+        } else if !s.is_empty() {
+            self.quoted(s);
+        }
+    }
+
     /// The result of an unquoted expansion: split it at IFS characters.
     fn split(&mut self, v: &str, ifs: &str) {
+        if self.zsh && !self.sub {
+            // zsh does not split the value of a parameter
+            self.piece(v);
+            return;
+        }
         if self.target != Target::Fields || ifs.is_empty() || !v.chars().any(|c| ifs.contains(c)) {
-            self.lit(v);
+            self.piece(v);
             return;
         }
         let mut start = 0;
@@ -92,7 +110,7 @@ impl Fb {
                 continue;
             }
             if start < i {
-                self.lit(&v[start..i]);
+                self.piece(&v[start..i]);
             }
             start = i + c.len_utf8();
             if c == ' ' || c == '\t' || c == '\n' {
@@ -108,7 +126,7 @@ impl Fb {
             }
         }
         if start < v.len() {
-            self.lit(&v[start..]);
+            self.piece(&v[start..]);
         }
     }
 }
@@ -161,6 +179,7 @@ impl Shell {
             _ => {}
         }
         let mut fb = Fb::new(Target::Fields);
+        fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
         fb.finish(false);
         for (text, pat) in fb.done {
@@ -168,6 +187,10 @@ impl Shell {
                 Some(p) if !self.opts.noglob => {
                     let m = pattern::glob(&p);
                     if m.is_empty() {
+                        if self.opts.zsh {
+                            sys::err(&format!("no matches found: {text}"));
+                            return Err(Flow::Abort(1));
+                        }
                         out.push(text);
                     } else {
                         out.extend(m);
@@ -187,6 +210,7 @@ impl Shell {
             _ => {}
         }
         let mut fb = Fb::new(Target::Str);
+        fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
         Ok(fb.text)
     }
@@ -194,6 +218,7 @@ impl Shell {
     /// Expand to a pattern string: quoted characters are escaped.
     pub fn expand_pattern(&mut self, w: &Word) -> Result<String, Flow> {
         let mut fb = Fb::new(Target::Pattern);
+        fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
         Ok(fb.text)
     }
@@ -222,7 +247,9 @@ impl Shell {
                 Part::Param(pe) => self.param(pe, quoted, fb)?,
                 Part::CmdSub(prog) => {
                     let v = self.cmdsub(prog)?;
+                    fb.sub = true;
                     self.emit(&v, quoted, fb);
+                    fb.sub = false;
                 }
                 Part::Arith(inner) => {
                     let mut e = Fb::new(Target::Str);
@@ -254,7 +281,7 @@ impl Shell {
             let ifs = self.ifs();
             fb.split(v, &ifs);
         } else {
-            fb.lit(v);
+            fb.piece(v);
         }
     }
 
@@ -370,7 +397,7 @@ impl Shell {
                         let ifs = self.ifs();
                         fb.split(&val, &ifs);
                     } else {
-                        fb.lit(&v.val);
+                        fb.piece(&v.val);
                     }
                     return Ok(());
                 }

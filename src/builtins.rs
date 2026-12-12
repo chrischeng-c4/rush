@@ -59,7 +59,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     match name {
         ":" | "true" => Ok(0),
         "false" => Ok(1),
-        "echo" => echo(args, io),
+        "echo" => echo(args, io, sh.opts.zsh),
         "printf" => printf(args, io),
         "test" => Ok(test(args)),
         "[" => {
@@ -449,9 +449,10 @@ fn unescape(s: &str, out: &mut Vec<u8>, echo_style: bool) -> bool {
     true
 }
 
-fn echo(args: &[String], io: &mut Io) -> R {
+fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
     let mut newline = true;
-    let mut escapes = false;
+    // zsh's echo reads backslash escapes unless -E is given
+    let mut escapes = zsh;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_bytes();

@@ -53,6 +53,10 @@ pub struct Opts {
     pub pipefail: bool,
     /// Run cat, wc, head, tail, grep, ls and similar commands inside the shell.
     pub tools: bool,
+    /// Expand words as zsh does (agent prefix mode): the value of an unquoted parameter
+    /// is one word and not a pattern; a pattern with no match is an error; `echo`
+    /// reads backslash escapes.
+    pub zsh: bool,
 }
 
 pub type Saved = Vec<(i32, i32)>;
