@@ -12,6 +12,7 @@ mod guard;
 mod interactive;
 mod parser;
 mod pattern;
+mod captools;
 mod regex;
 mod shell;
 mod sys;

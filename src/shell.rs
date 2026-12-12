@@ -114,12 +114,12 @@ struct EnvP {
 }
 
 #[cfg(target_os = "macos")]
-fn os_environ() -> *const *const libc::c_char {
+pub fn os_environ() -> *const *const libc::c_char {
     unsafe { *libc::_NSGetEnviron() as *const *const libc::c_char }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn os_environ() -> *const *const libc::c_char {
+pub fn os_environ() -> *const *const libc::c_char {
     extern "C" {
         static environ: *const *const libc::c_char;
     }
@@ -404,6 +404,9 @@ impl Shell {
     /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
     pub fn tool_usable(&mut self, name: &str) -> bool {
         if !self.opts.tools || !tools::is_tool(name) {
+            return false;
+        }
+        if crate::captools::needs_process_env(name) && !self.env_pristine {
             return false;
         }
         // A tool reads the environment of the process. If the shell has another value

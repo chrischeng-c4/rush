@@ -113,6 +113,12 @@ fn compare(name: &str, cap_out: &Output, original_out: &Output, all_stderr: bool
     if exit_code(cap_out) != exit_code(original_out) {
         note(name, format!("exit {:?}, original {:?}; stderr {:?}", exit_code(cap_out), exit_code(original_out), text(&cap_out.stderr)));
     } else if cap_out.stdout != original_out.stdout {
+        // RUSH_PARITY_DUMP=<dir>: keep the two outputs whole, to compare them by hand
+        if let Some(dir) = std::env::var_os("RUSH_PARITY_DUMP") {
+            let base = Path::new(&dir).join(name.replace(['/', ' '], "_"));
+            let _ = std::fs::write(base.with_extension("rush"), &cap_out.stdout);
+            let _ = std::fs::write(base.with_extension("original"), &original_out.stdout);
+        }
         note(name, format!("stdout {:?}, original {:?}", text(&cap_out.stdout), text(&original_out.stdout)));
     } else if all_stderr && cap_out.stderr != original_out.stderr {
         note(name, format!("stderr {:?}, original {:?}", text(&cap_out.stderr), text(&original_out.stderr)));

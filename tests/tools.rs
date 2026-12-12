@@ -5,6 +5,73 @@ mod common;
 use common::{run_in, Fixture, RUSH};
 
 const CASES: &[&str] = &[
+    "seq 5",
+    "seq 0",
+    "seq -3",
+    "seq 2 6",
+    "seq 6 2",
+    "seq 1 2 9",
+    "seq 9 -3 0",
+    "seq -2 2",
+    "seq 3 3",
+    "seq 1 1 1",
+    "seq 3 1 1",
+    "seq 1 -1 3",
+    "seq 1 0 3",
+    "seq 999999",
+    "seq 999998 1000001",
+    "seq 1.5 3",
+    "seq",
+    "seq a",
+    "seq -w 8 10",
+    "seq 1 3 | wc -l",
+    "x=$(seq 3); echo $x",
+    "whoami",
+    "whoami x",
+    "id",
+    "id -u",
+    "id -un",
+    "id -g",
+    "id -gn",
+    "id -G",
+    "id -Gn",
+    "id -p",
+    "id root",
+    "echo $(id -u)",
+    "uname",
+    "uname -s",
+    "uname -n",
+    "uname -r",
+    "uname -v",
+    "uname -m",
+    "uname -p",
+    "uname -a",
+    "uname -sr",
+    "uname -x",
+    "hostname",
+    "hostname -s",
+    "hostname | wc -l",
+    "printenv LC_ALL",
+    "printenv NOT_SET_VARIABLE",
+    "printenv LC_ALL PATH",
+    "printenv A=B",
+    "printenv LC_ALL | wc -l",
+    "which cat",
+    "which cat ls nosuchprogram",
+    "which -a cat",
+    "which nosuchprogram",
+    "which /bin/cat",
+    "which",
+    "which -s cat",
+    "which cd",
+    "X=1 printenv X",
+    "export Y=2; printenv Y",
+    "export Y=2; env | grep -c \"^Y=2$\"",
+    "PATH=/usr/bin which cat",
+    "PATH=/usr/bin; which ls",
+    "cd sub; printenv PWD | wc -c",
+    "UNAME_s=other uname",
+    "export UNAME_s=other; uname",
     "cat f.txt",
     "cat f.txt g.txt",
     "cat < f.txt",
@@ -180,5 +247,60 @@ fn tools_handle_a_utf8_locale() {
         let a = run_in(&fa.dir, RUSH, &["-c", s], None, &env);
         let b = run_in(&fb.dir, "/bin/sh", &["-c", s], None, &env);
         assert_eq!((a.stdout, a.stderr, a.code), (b.stdout, b.stderr, b.code), "script: {s}");
+    }
+}
+
+/// The forms that came from cap run inside rush: with `RUSH_TOOL_STRICT` a form that
+/// rush gives to the real program ends with status 125.
+#[test]
+fn cap_tools_run_in_process() {
+    let cases = [
+        "seq 5",
+        "seq 0",
+        "seq 6 2",
+        "seq 9 -3 0",
+        "whoami",
+        "id",
+        "id -u",
+        "id -un",
+        "id -g",
+        "id -gn",
+        "id -G",
+        "id -Gn",
+        "uname",
+        "uname -a",
+        "uname -p",
+        "hostname",
+        "printenv HOME",
+        "printenv NOT_SET_VARIABLE",
+        "env",
+        "printenv",
+        "which cat",
+        "which -a cat ls",
+        "which nosuchprogram",
+    ];
+    let f = Fixture::new("cap-tools");
+    let strict = |s: &str| {
+        let mut c = std::process::Command::new(RUSH);
+        c.args(["-c", s]).current_dir(&f.dir).env("PWD", &f.dir).env("RUSH_TOOL_STRICT", "1");
+        // cargo sets a `DYLD_` variable; with one of them `env` is the real program
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("DYLD_") {
+                c.env_remove(k);
+            }
+        }
+        let o = c.output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    for s in cases {
+        let (code, stderr) = strict(s);
+        assert!(code != Some(125) && !stderr.contains("not an in-process form"), "{s}: {code:?} {stderr}");
+    }
+    // not in the process: a form that is not known. (With a changed environment in the
+    // shell, `env`, `printenv`, `which` and `uname` are the real programs with no
+    // message; `CASES` has those.)
+    for s in ["seq 1.5 3", "seq 1000000", "id root", "uname -sr", "printenv A B", "which /bin/cat", "env X=1 true"] {
+        let (code, stderr) = strict(s);
+        assert!(code == Some(125) && stderr.contains("not an in-process form"), "{s}: {code:?} {stderr}");
     }
 }

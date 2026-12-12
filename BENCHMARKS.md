@@ -120,6 +120,39 @@ check: path 3 (3.07 ms) is below path 1 (19.26 ms)
 
 這張表與上面三條路徑的表不是同一次執行，絕對值不能互相比較；同一列內的兩個數字是輪流量的。
 
+### 從 cap 搬來的小指令
+
+`rush -c '<指令>'` 的 CPU 時間（ms，60 次的中位數，release build，環境沒有 `DYLD_*`）。「in-process」那一欄另外以 `RUSH_TOOL_STRICT=1` 確認沒有啟動外部程式；「外部程式」是同一個 rush 加上 `RUSH_EXTERNAL=1`。
+
+| 指令 | rush（in-process） | rush（外部程式） | `zsh -c` |
+|---|---:|---:|---:|
+| `seq 1000` | 2.92 | 4.23 | 4.62 |
+| `id` | 3.40 | 5.25 | 6.03 |
+| `id -un` | 3.01 | 4.44 | 4.81 |
+| `whoami` | 3.09 | 4.93 | 5.42 |
+| `uname -a` | 2.55 | 3.69 | 4.21 |
+| `hostname` | 2.51 | 3.87 | 4.25 |
+| `env` | 2.61 | 3.69 | 4.30 |
+| `printenv HOME` | 2.60 | 3.85 | 4.27 |
+| `which git` | 2.63 | 3.82 | 3.12 |
+
+每個指令省下一次 process 建立，約 1.1–1.9 ms。`zsh -c which` 是 zsh 的 builtin，所以那一格沒有啟動程式。
+
+Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與上面的表相同）：
+
+| 指令 | 2: zsh + snapshot | 3: rush prefix 模式 | route |
+|---|---:|---:|---|
+| `seq 1 20` | 16.62 | 2.80 | rush |
+| `id -un` | 16.37 | 3.17 | rush |
+| `whoami` | 16.99 | 3.24 | rush |
+| `hostname` | 16.21 | 2.75 | rush |
+| `uname -a` | 16.20 | 4.04 | rush |
+| `printenv HOME` | 16.18 | 4.30 | rush |
+| `env` | 16.47 | 4.24 | rush |
+| `which git` | 13.55 | 15.93 | zsh |
+
+`uname`、`printenv`、`env` 在這條路徑上是外部程式：prefix 模式套用了 snapshot 的 `PATH`，shell 的環境就不再是 process 的環境。`which` 在 zsh 是 builtin（會回報 alias 與 function），所以走 zsh。`env` 在兩條路徑上的差別只有 zsh 自己加的 `OLDPWD` 與 `_`。
+
 ### 是否加入 `regex` crate
 
 結論：**不加**。`grep`、`sed` 用自己寫的引擎（`src/regex.rs`，Thompson NFA，POSIX leftmost-longest）。

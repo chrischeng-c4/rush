@@ -3,12 +3,13 @@
 //! Each tool accepts only a narrow set of arguments. For anything else `run` returns
 //! `None` before it reads or writes, and the shell starts the real program.
 
+use crate::captools;
 use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "basename", "cat", "cut", "dirname", "find", "grep", "head", "ls", "mkdir", "sed", "sort", "tail", "touch", "tr", "uniq",
-    "wc",
+    "basename", "cat", "cut", "dirname", "env", "find", "grep", "head", "hostname", "id", "ls", "mkdir", "printenv", "sed",
+    "seq", "sort", "tail", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
 ];
 
 /// The variables of the environment that change the result of a tool.
@@ -48,6 +49,14 @@ fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
         "cut" => text::cut(args, io),
         "tr" => text::tr(args, io),
         "find" => text::find(args, io),
+        "seq" => captools::seq(args, io),
+        "id" => captools::id(args, io),
+        "whoami" => captools::whoami(args, io),
+        "uname" => captools::uname(args, io),
+        "hostname" => captools::hostname(args, io),
+        "env" => captools::env(args, io),
+        "printenv" => captools::printenv(args, io),
+        "which" => captools::which(args, io),
         _ => None,
     }
 }

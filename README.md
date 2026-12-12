@@ -38,7 +38,7 @@ rush -i                               強制互動模式
 1. **不讀設定檔、啟動工作少**：非互動模式沒有 rc 檔；跳過 Rust runtime 的啟動程序；不連結用不到的動態函式庫。
 2. **最後一個指令直接 `exec`**：`rush -c 'git status'` 不會多留一個 shell process 等它。
 3. **外部程式用 `posix_spawn`**，不用 `fork`；環境變數沒改過時直接沿用原本的 `environ`；`PATH` 查找結果有快取。
-4. **常用小工具在 process 內執行**：`cat`、`wc`、`head`、`tail`、`grep`、`sed`、`ls`（非終端機輸出）、`find`、`sort`、`uniq`、`cut`、`tr`、`basename`、`dirname`、`mkdir`、`touch`，各自只接受下表的形式。省掉一次 process 建立（這台機器上約 1–2 ms）。
+4. **常用小工具在 process 內執行**：`cat`、`wc`、`head`、`tail`、`grep`、`sed`、`ls`（非終端機輸出）、`find`、`sort`、`uniq`、`cut`、`tr`、`basename`、`dirname`、`mkdir`、`touch`，以及從 cap 搬來的 `seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which`，各自只接受下表的形式。省掉一次 process 建立（這台機器上約 1–2 ms）。
 5. **`$(...)` 的快速路徑**：`$(< file)`、純 builtin、內建工具都不 fork；單一外部程式直接 spawn，不多 fork 一層 subshell。
 6. **pipeline 的各段**：外部程式直接 spawn；最後一段是內建工具時在 shell 內執行。
 
@@ -50,8 +50,9 @@ rush -i                               強制互動模式
 - 設 `RUSH_EXTERNAL=1` 可完全關閉內建工具。
 - 互動模式一律不用內建工具：每個指令都是獨立的 process，才能用 Ctrl-C 中斷、用 Ctrl-Z 暫停。
 - 內建工具讀的是 process 的 locale。script 裡改過 `LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_NUMERIC`、`LC_TIME`、`LANG`、`TZ` 等變數，或指令前面有暫時的變數指定（`LC_ALL=C sort f`）時，一律執行外部程式。
+- `env`、`printenv`、`which`、`uname` 讀的是 process 的環境。shell 的環境與啟動時不完全相同（`export`、`unset`、改過 `PATH`、`cd` 之後的 `PWD`，或啟動時 `PWD` 不是目前目錄）時，一律執行外部程式。Agent prefix 模式會套用 snapshot 的 `PATH`，所以這四個在那條路徑上是外部程式。
 - 設 `RUSH_TOOL_STRICT=1` 時，內建工具不處理的形式不會交給外部程式，而是印出 `rush: <name>: not an in-process form` 並回傳 125。這是給測試用的，用來確認某個形式確實在 process 內執行。
-- 測試 `tests/tools.rs`（123 個案例）與 `tests/text_tools.rs`（C locale 182 個、`en_US.UTF-8` 69 個）逐一比對內建工具與系統程式的 stdout、stderr、結束狀態，含錯誤情況；後者另外確認其中 209 個形式確實在 process 內執行。
+- 測試 `tests/tools.rs`（190 個案例，另有 30 個形式確認在 process 內或不在 process 內）與 `tests/text_tools.rs`（C locale 182 個、`en_US.UTF-8` 69 個）逐一比對內建工具與系統程式的 stdout、stderr、結束狀態，含錯誤情況；後者另外確認其中 209 個形式確實在 process 內執行。
 
 | 工具 | 內建版本接受的形式 | 其餘情況 |
 |---|---|---|
@@ -68,6 +69,13 @@ rush -i                               強制互動模式
 | `cut` | `-d X -f LIST [-s]`、`-c LIST`、`-b LIST`；stdin 或檔案 | 多位元組分隔字元、`--` 長選項、UTF-8 locale 下 `-c` 遇到不合法 UTF-8 的檔案：交給外部程式 |
 | `tr` | `tr SET1 SET2`、`tr -d SET`、`tr -s SET`；集合為 ASCII 字元、範圍 `a-z`、`\n \t \r \\`、`[:class:]` | `-c`、`-ds`、`[a*n]`、`[=x=]`、非 ASCII 的集合、UTF-8 locale 下的 class：交給 `/usr/bin/tr` |
 | `basename` `dirname` `mkdir [-p]` `touch` | 無其他選項 | 交給外部程式 |
+| `seq` | `seq LAST`、`seq FIRST LAST`、`seq FIRST STEP LAST`；整數，每個最多 6 位數 | 小數、7 位數以上（系統程式會印成 `1e+06`）、`-w -s -f`、step 為 0 或方向不對（系統程式報錯）：交給 `/usr/bin/seq` |
+| `id` | 無參數，或 `-u -un -g -gn -G -Gn` 其中一個 | 指定使用者、其他選項、real 與 effective 身分不同：交給 `/usr/bin/id` |
+| `whoami` `hostname` | 無參數 | 交給外部程式 |
+| `uname` | 無參數，或 `-s -n -r -v -m -p -a` 其中一個 | 合併的選項（`-sr`）、環境裡有 `UNAME_*`：交給 `/usr/bin/uname` |
+| `env` | 無參數（印出環境） | 任何參數、環境裡有 `DYLD_*`（macOS 啟動系統程式時會移除它們）：交給 `/usr/bin/env` |
+| `printenv` | 無參數，或一個 `NAME` | 多個名稱、選項、`DYLD_*`：交給 `/usr/bin/printenv` |
+| `which` | `which NAME...`、`which -a NAME...`；名稱不含 `/` | `-s`、含 `/` 的名稱、`PATH` 有空的項目：交給 `/usr/bin/which` |
 
 內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
 
@@ -118,6 +126,7 @@ cap（`/Users/chrischeng/faberlines/cap`）之後會移除，它用 Rust 寫的�
 
 - **測試已搬進來**：`tests/cap_parity.rs` 是 cap 的 `tests/behavior_cap_command_replacement_parity.rs` 的案例與 fixture（867 個案例）。cap 以 `cap <argv>` 或 `cap run '<指令>'` 執行，這裡改成用 rush 執行同樣的指令，並與原程式比對標準輸出、標準錯誤與狀態。867 個案例在 rush 上全部相同。
 - **程式沒有搬**：`grep`、`sed`、`cat -n`、`ls -l`、`head`/`tail`、`wc`、`find`、`sort`、`uniq`、`cut`、`tr` 在收到這個決定之前已經在 rush 內寫好並測過（`src/tools.rs`、`src/text.rs`），所以沒有再把 cap 的 `src/command_planner.rs`（22,638 行）裡對應的部分搬進來取代。兩者的做法也不同：cap 比對整條指令的文字，而且多數指令只在輸入夠大時才自己執行（例如檔案 1 MB 以上、目錄 1,024 個項目以上），其餘交給原程式；rush 是 shell，每個指令在語法樹上各自決定。
+- **已搬的程式**：`src/captools.rs` 的 `seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which` 來自 cap 的 `command_planner.rs`（讀取身分、kernel 名稱、`PATH` 的部分是 cap 的程式；輸出改寫到 rush 的 `Io`，不用 `anyhow`）。與 cap 不同的地方，都是為了與系統程式完全相同：`seq 5 1` 會倒數（cap 印出空的結果）、7 位數以上與錯誤情況交給 `/usr/bin/seq`；`which` 用 `access(2)` 判斷可否執行；`env` 照 `environ` 的原樣印出。
 - **沒有新的相依套件**：rush 仍然只依賴 `libc`。cap 的 planner 只用標準函式庫與 `anyhow`；之後搬程式進來時不需要 `anyhow`。
 
 ### 後續：cap 有、rush 還沒有在 process 內執行的指令
@@ -126,9 +135,6 @@ cap（`/Users/chrischeng/faberlines/cap`）之後會移除，它用 Rust 寫的�
 
 | cap 的指令 | cap 支援的形式 |
 |---|---|
-| `seq` | `seq a b`、`seq a step b` |
-| `id`、`whoami`、`uname`、`hostname` | `id` 與 `-u -un -g -gn -G -Gn`；`uname` 與 `-a -m` 等 |
-| `env`、`printenv`、`which` | 印出環境；`printenv NAME`；`which [-a] NAME` |
 | `nl`、`rev`、`paste`、`expand`、`unexpand`、`fold`、`comm`、`join` | 檔案 1 MB 以上的常用形式 |
 | `awk` | 四種固定形式：計算含某字串的行數、計算行數、印第一欄、印兩欄 |
 | `xargs` | `xargs echo`、`xargs wc -l` |
@@ -210,6 +216,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 | `src/shell.rs` | 執行核心：pipeline、重導向、spawn |
 | `src/builtins.rs` | builtin |
 | `src/tools.rs`、`src/text.rs`、`src/regex.rs` | 在 process 內執行的小工具、文字工具、regex 引擎 |
+| `src/captools.rs` | 從 cap 搬來的小指令：`seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which` |
 | `src/agent.rs`、`src/guard.rs` | Agent prefix mode 的路由與 guard |
 | `src/editor.rs`、`src/interactive.rs` | 互動模式 |
 | `tests/parity.rs` | 與 `/bin/dash`、`/bin/bash` 比對輸出與結束狀態 |
