@@ -457,13 +457,19 @@ fn text_file(path: &str) -> Option<bool> {
     if st.st_mode & libc::S_IFMT != libc::S_IFREG || data.len() as i64 > MAX {
         return None;
     }
+    text_bytes(&data)
+}
+
+/// Text: UTF-8, no control character but tab and newline. The value is true if all of
+/// it is ASCII.
+fn text_bytes(data: &[u8]) -> Option<bool> {
     if data.iter().any(|b| (*b < 0x20 && *b != b'\t' && *b != b'\n') || *b == 0x7f) {
         return None;
     }
     if data.is_ascii() {
         return Some(true);
     }
-    std::str::from_utf8(&data).ok().map(|_| false)
+    std::str::from_utf8(data).ok().map(|_| false)
 }
 
 /// A pattern that the grep of rush (or of the system) and ugrep read the same way.
@@ -572,24 +578,34 @@ fn grep_pattern_ok(p: &str, fixed: bool, plain: bool) -> bool {
     levels.len() == 1 && levels[0].0 && levels[0].1
 }
 
-/// `grep [flags] pattern file`, in the form that rush runs with no `function grep`.
-fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
-    if !sc.assigns.is_empty() {
-        return false;
+/// The arguments of a `grep` that rush can run in place of the function.
+struct GrepForm<'a> {
+    /// The letters of the flags.
+    flags: String,
+    pattern: &'a str,
+    /// No file: the search reads standard input.
+    file: Option<&'a str>,
+}
+
+impl GrepForm<'_> {
+    fn has(&self, c: char) -> bool {
+        self.flags.contains(c)
     }
+}
+
+/// `grep [flags] pattern [file]` with flags from a list, and no group of flags for
+/// which the two programs do not print the same.
+fn grep_form<'a>(args: &[&'a str]) -> Option<GrepForm<'a>> {
     let mut flags = String::new();
     let (mut pattern, mut file): (Option<&str>, Option<&str>) = (None, None);
     let mut i = 0;
     while i < args.len() {
-        let a = match &args[i] {
-            Some(a) => a.as_str(),
-            None => return false,
-        };
+        let a = args[i];
         i += 1;
         if a.len() > 1 && a.starts_with('-') {
             // flags come before the pattern
             if pattern.is_some() || a.starts_with("--") {
-                return false;
+                return None;
             }
             let b = a.as_bytes();
             let mut k = 1;
@@ -603,26 +619,22 @@ fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
                         let value = if k < b.len() {
                             &a[k..]
                         } else {
-                            match args.get(i) {
-                                Some(Some(v)) => {
-                                    i += 1;
-                                    v.as_str()
-                                }
-                                _ => return false,
-                            }
+                            let v = *args.get(i)?;
+                            i += 1;
+                            v
                         };
                         k = b.len();
                         if c == 'e' {
                             if pattern.is_some() {
-                                return false;
+                                return None;
                             }
                             pattern = Some(value);
                         } else if value.is_empty() || value.len() > 4 || !value.bytes().all(|d| d.is_ascii_digit()) || (c == 'm' && value.bytes().all(|d| d == b'0')) {
-                            return false;
+                            return None;
                         }
                         flags.push(c);
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
         } else if pattern.is_none() {
@@ -630,12 +642,34 @@ fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
         } else if file.is_none() {
             file = Some(a);
         } else {
-            return false;
+            return None;
         }
     }
-    let (pattern, file) = match (pattern, file) {
-        (Some(p), Some(f)) => (p, f),
-        _ => return false,
+    let form = GrepForm { flags, pattern: pattern?, file };
+    let has = |c: char| form.has(c);
+    let context = has('A') || has('B') || has('C');
+    if (has('c') && (has('l') || has('o'))) || (has('h') && has('H')) || (has('o') && (has('w') || has('x') || context)) || (has('m') && context) {
+        return None;
+    }
+    Some(form)
+}
+
+fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
+    args.iter().map(|a| a.as_deref()).collect()
+}
+
+/// `grep [flags] pattern file`, in the form that rush runs with no `function grep`.
+fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
+    if !sc.assigns.is_empty() {
+        return false;
+    }
+    let form = match literal_args(args).and_then(|a| grep_form(&a)) {
+        Some(f) => f,
+        None => return false,
+    };
+    let file = match form.file {
+        Some(f) => f,
+        None => return false,
     };
     // the name of the file is one word for zsh too, and no redirection writes the file
     if file.is_empty() || file.starts_with('-') || file.contains(['*', '?', '[', ']', '{', '}', '~', '=', '\n']) {
@@ -654,18 +688,151 @@ fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
         Some(a) => a,
         None => return false,
     };
-    let has = |c: char| flags.contains(c);
-    // groups of flags for which the two programs do not print the same
-    let context = has('A') || has('B') || has('C');
-    if (has('c') && (has('l') || has('o'))) || (has('h') && has('H')) || (has('o') && (has('w') || has('x') || context)) || (has('m') && context) {
-        return false;
-    }
     // other characters than ASCII in the file: the two programs can read a character, a
     // word or a letter in two cases differently
-    if !ascii && (has('i') || has('w') || has('x')) {
+    if !ascii && (form.has('i') || form.has('w') || form.has('x')) {
         return false;
     }
-    grep_pattern_ok(pattern, has('F'), !ascii)
+    grep_pattern_ok(form.pattern, form.has('F'), !ascii)
+}
+
+/// `grep [flags] pattern`: a search of standard input. Only the arguments are known
+/// here; `grep_stdin` looks at the input when the command runs.
+fn grep_stdin_form(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
+    if !sc.assigns.is_empty() {
+        return false;
+    }
+    match literal_args(args).and_then(|a| grep_form(&a)) {
+        // `-c` with `-q`: ugrep prints no number
+        Some(f) => f.file.is_none() && !(f.has('c') && f.has('q')) && grep_pattern_ok(f.pattern, f.has('F'), false),
+        None => false,
+    }
+}
+
+/// What the shell does with a `grep` that has no alias and no function in rush.
+pub enum GrepStdin {
+    /// Not a search of standard input: nothing to do.
+    No,
+    /// rush runs the search. With a number: that file is the input, in place of
+    /// standard input.
+    Rush(Option<i32>),
+    /// zsh runs the function. With bytes: the start of the input, read from standard
+    /// input before, and true if that is all of the input.
+    Zsh(Option<(Vec<u8>, bool)>),
+}
+
+/// The most input that rush keeps, and the longest time that it waits for the end of
+/// the input. After that the function of the snapshot reads the input, as before.
+const GREP_STDIN_MAX: usize = 16 << 20;
+const GREP_STDIN_WAIT_MS: u64 = 100;
+
+/// A file with these bytes, open to read at its start. It has no name.
+fn input_fd(data: &[u8]) -> Option<i32> {
+    if data.len() <= 8192 {
+        // a pipe holds this much with no reader
+        let (r, w) = sys::pipe_cloexec()?;
+        let ok = sys::write_all(w, data);
+        sys::close(w);
+        if ok {
+            return Some(r);
+        }
+        sys::close(r);
+        return None;
+    }
+    let name = CString::new(format!("{}/grep-XXXXXX", cache_dir()?)).ok()?;
+    let mut raw = name.into_bytes_with_nul();
+    let fd = unsafe { libc::mkstemp(raw.as_mut_ptr() as *mut libc::c_char) };
+    if fd < 0 {
+        return None;
+    }
+    unsafe {
+        libc::unlink(raw.as_ptr() as *const libc::c_char);
+    }
+    if sys::write_all(fd, data) && unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } == 0 {
+        return Some(fd);
+    }
+    sys::close(fd);
+    None
+}
+
+/// A `grep` runs, and the snapshot has the function of Claude Code (`Check` let the
+/// command through). If it reads standard input, rush reads the input first: the two
+/// programs print the same only for text. For other input zsh runs the function.
+pub fn grep_stdin(args: &[String]) -> GrepStdin {
+    let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let form = match grep_form(&words) {
+        Some(f) if f.file.is_none() => f,
+        _ => return GrepStdin::No,
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(0, &mut st) } != 0 || sys::isatty(0) {
+        // ugrep with a terminal as input searches the directory
+        trace("grep", "zsh: standard input is a terminal or is closed");
+        return GrepStdin::Zsh(None);
+    }
+    let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    let start = if regular { unsafe { libc::lseek(0, 0, libc::SEEK_CUR) } } else { -1 };
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    let begin = std::time::Instant::now();
+    let end = loop {
+        if buf.len() > GREP_STDIN_MAX {
+            break false;
+        }
+        if !regular {
+            let left = GREP_STDIN_WAIT_MS.saturating_sub(begin.elapsed().as_millis() as u64);
+            let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            let r = if left == 0 { 0 } else { unsafe { libc::poll(&mut pfd, 1, left as i32) } };
+            if r < 0 && sys::errno() == libc::EINTR {
+                continue;
+            }
+            if r <= 0 {
+                break false;
+            }
+        }
+        let n = sys::read_fd(0, &mut chunk);
+        if n == 0 {
+            break true;
+        }
+        if n < 0 {
+            break false;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+    };
+    let why = if !end {
+        Some("the input is long or slow")
+    } else {
+        match text_bytes(&buf) {
+            None => Some("the input is not UTF-8 text"),
+            Some(_) if buf.last().map_or(false, |c| *c != b'\n') => Some("no newline at the end of the input"),
+            Some(false) if form.has('i') || form.has('w') || form.has('x') || !grep_pattern_ok(form.pattern, form.has('F'), true) => {
+                Some("the input has other characters than ASCII")
+            }
+            Some(_) => None,
+        }
+    };
+    if let Some(why) = why {
+        trace("grep", &format!("zsh: {why}"));
+    }
+    if regular && start >= 0 && unsafe { libc::lseek(0, start, libc::SEEK_SET) } == start {
+        // the file is read again from the same place
+        return if why.is_none() { GrepStdin::Rush(None) } else { GrepStdin::Zsh(None) };
+    }
+    if why.is_none() {
+        if let Some(fd) = input_fd(&buf) {
+            return GrepStdin::Rush(Some(fd));
+        }
+        trace("grep", "zsh: no file for the input");
+    }
+    GrepStdin::Zsh(Some((buf, end)))
+}
+
+/// The call of the function of the snapshot, with the alias, as the invocation of
+/// Claude Code does it.
+pub fn grep_zsh_argv(zsh: &str, snapshot: &str, args: &[String]) -> Vec<String> {
+    let mut v = vec![zsh.to_string(), "-c".into(), "source \"$1\" 2>/dev/null; shift; eval 'grep \"$@\"'".into(), "zsh".into(), snapshot.to_string()];
+    v.extend(args.iter().cloned());
+    v
 }
 
 // ---------- does zsh read the command as rush does? ----------
@@ -706,6 +873,33 @@ struct Check<'a> {
 
 type Reason = Result<(), String>;
 
+/// Two redirections of one file descriptor, or one and a pipe: zsh writes to both (or
+/// reads the one and then the other), and rush uses only the last one.
+fn multios(redirs: &[Redirect], pipe_in: bool, pipe_out: bool) -> bool {
+    let mut used: Vec<i32> = Vec::new();
+    if pipe_in {
+        used.push(0);
+    }
+    if pipe_out {
+        used.push(1);
+    }
+    for r in redirs {
+        let fds: &[i32] = match r.op {
+            RedirOp::OutErr | RedirOp::AppendOutErr => &[1, 2],
+            RedirOp::Out | RedirOp::Append | RedirOp::DupOut => &[1],
+            RedirOp::In | RedirOp::DupIn | RedirOp::ReadWrite | RedirOp::HereDoc | RedirOp::HereStr => &[0],
+        };
+        let one = r.fd.map(|fd| [fd]);
+        for fd in one.as_ref().map_or(fds, |f| &f[..]) {
+            if used.contains(fd) {
+                return true;
+            }
+            used.push(*fd);
+        }
+    }
+    false
+}
+
 impl Check<'_> {
     fn program(&self, p: &Program) -> Reason {
         for item in &p.items {
@@ -729,6 +923,16 @@ impl Check<'_> {
             };
             if in_shell {
                 return Err("the last command of a pipeline runs in the shell itself in zsh".into());
+            }
+        }
+        for (i, c) in pl.cmds.iter().enumerate() {
+            let redirs = match c {
+                Command::Simple(sc) => &sc.redirs,
+                Command::Compound(_, redirs) => redirs,
+                Command::FuncDef(..) => continue,
+            };
+            if multios(redirs, i > 0, i + 1 < pl.cmds.len()) {
+                return Err("zsh uses each of two redirections of one file descriptor (MULTIOS)".into());
             }
         }
         for c in &pl.cmds {
@@ -794,12 +998,12 @@ impl Check<'_> {
         let soft = if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
-            // the `grep` function of Claude Code: a search of one text file
+            // the `grep` function of Claude Code: a search of one text file, or of
+            // standard input (`grep_stdin` looks at the input when the command runs)
             name == "grep"
                 && self.index.grep_function()
-                && self.lead.map_or(false, |l| std::ptr::eq(l, sc))
                 && self.soft_ok("grep", &args)
-                && grep_one_file(sc, &args)
+                && (grep_stdin_form(sc, &args) || (self.lead.map_or(false, |l| std::ptr::eq(l, sc)) && grep_one_file(sc, &args)))
         };
         if self.index.has(&name) && !soft {
             return Err(format!("`{name}' is an alias or a function of the snapshot"));
@@ -1083,6 +1287,9 @@ pub fn run(inv: &OsStr) -> ! {
     let mut sh = Shell::new();
     sh.opts.zsh = true;
     sh.opts.guard = true;
+    if index.grep_function() {
+        sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone()));
+    }
     if let Some(path) = index.path {
         // the snapshot sets PATH for every command
         let _ = sh.set_var("PATH", path);

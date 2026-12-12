@@ -160,6 +160,11 @@ const RUSH_CASES: &[&str] = &[
     "mkdir -p newdir/inner && touch newdir/inner/file && echo newdir/inner/*",
     "test -e f.txt; echo $?",
     "cat",
+    // a command that stops early leaves the rest of the file for the next command
+    "seq 1 9 > out.txt; (head -1; echo --; cat) < out.txt",
+    "seq 1 9 > out.txt; (head -n 2; head -n 1; wc -l) < out.txt",
+    "seq 1 9 > out.txt; (sed 2q; echo --; cat) < out.txt",
+    "seq 1 9 > out.txt; (sed -n '3{p;q;}'; cat) < out.txt; seq 1 3 | (sed 1q; cat)",
 ];
 
 /// Commands that must go to zsh, with a part of the reason.
@@ -197,6 +202,14 @@ const ZSH_CASES: &[(&str, &str)] = &[
     ("time true", "command of zsh"),
     ("cat <(echo hi)", ""),
     ("echo hi |& cat", ""),
+    // zsh uses both redirections, or the redirection and the pipe
+    ("echo x | cat < f.txt", "MULTIOS"),
+    ("echo x | cat <<< y", "MULTIOS"),
+    ("echo x > out.txt | cat; cat out.txt", "MULTIOS"),
+    ("echo x > out.txt 2>&1 | cat", "MULTIOS"),
+    ("echo x > out.txt > out2.txt; cat out.txt out2.txt", "MULTIOS"),
+    ("{ echo x; } > out.txt | cat", "MULTIOS"),
+    ("echo x >&2 | cat", "MULTIOS"),
 ];
 
 #[test]
@@ -640,10 +653,15 @@ const GREP_ZSH_CASES: &[&str] = &[
     "grep foo ctl.txt",
     "grep foo crlf.txt",
     "grep -l foo *.txt | sort",
-    "grep foo",
-    "echo foo | grep foo",
-    "grep -n foo a.txt | grep -v bar | wc -l",
-    "grep foo < a.txt",
+    // a search of standard input with arguments that rush does not take
+    "cat a.txt | grep -cq foo; echo status=$?",
+    "cat a.txt | grep 'z*'",
+    "cat a.txt | grep -L foo",
+    "cat a.txt | grep -rc foo sub",
+    "cat a.txt | grep --line-number foo",
+    "echo foo | LC_ALL=C grep foo",
+    "p=foo; echo foo | grep $p",
+    "cat a.txt | grep foo -",
     // flags
     "grep -r foo sub",
     "grep -R foo sub",
@@ -688,6 +706,76 @@ const GREP_ZSH_CASES: &[&str] = &[
     "grep foo a.txt > a.txt.out 2>/dev/stdout",
     "grep foo a.txt > a.txt; echo status=$?",
     "command -v grep",
+];
+
+/// A search of standard input, with the function of Claude Code in the snapshot. rush
+/// takes the command, and reads the input before it knows who runs the search.
+/// The second value: true if zsh runs the function then.
+const GREP_STDIN_CASES: &[(&str, bool)] = &[
+    ("grep foo; echo status=$?", false),
+    ("echo foo | grep foo", false),
+    ("grep foo < a.txt", false),
+    ("grep -n foo a.txt | grep -v bar | wc -l", false),
+    ("cat a.txt | grep -c foo", false),
+    ("cat a.txt | grep -in foo | head -3", false),
+    ("cat a.txt | grep nomatch; echo status=$?", false),
+    ("cat a.txt | grep -E 'foo|zeta' | grep -v bar", false),
+    ("cat a.txt | grep -m1 foo", false),
+    ("cat a.txt | grep -A1 gamma", false),
+    ("cat a.txt | grep -H foo | head -2", false),
+    ("cat a.txt | grep -l foo", false),
+    ("cat a.txt | grep -oE 'fo+'", false),
+    ("cat a.txt | grep -e foo | wc -l", false),
+    ("grep -q foo < a.txt && echo yes", false),
+    ("grep -c foo <<< 'foo bar'", false),
+    ("grep -n b <<EOF\na\nb\nEOF", false),
+    ("printf 'a\\nb\\n' | grep -v a", false),
+    ("cd sub && cat x.txt | grep foo", false),
+    ("for f in a.txt ign.txt; do cat $f | grep -c foo; done", false),
+    ("(cat a.txt | grep -c foo)", false),
+    ("cat a.txt | (x=$(grep -c foo); echo $x)", false),
+    ("x=$(cat a.txt | grep -c foo); echo $x", false),
+    ("x=$(grep -n foo < a.txt); echo \"$x\"", false),
+    ("cat crlf.txt | (x=$(grep -c 'foo$'); echo $x)", true),
+    ("x=$(grep -c 'foo$' < crlf.txt); echo $x", true),
+    ("(grep -m1 foo; echo --; cat) < a.txt", false),
+    ("(head -1; grep -c foo) < a.txt", false),
+    ("while read -r l; do echo \"$l\" | grep foo; done < a.txt", false),
+    ("set -o pipefail; cat nofile | grep foo; echo $?", false),
+    ("grep foo <&-; echo $?", true),
+    ("yes foo | grep -m2 foo", true),
+    ("cat a.txt | grep foo > out.txt; cat out.txt", false),
+    ("ls | grep -c txt", false),
+    // more than a pipe holds: the input is kept in a file
+    ("cat big.txt | grep -c file", false),
+    ("cat big.txt | grep -n 'line 2999[0-9] '", false),
+    ("grep -n 'line 2999[0-9] ' < big.txt | tail -2", false),
+    ("cat big.txt | grep -n 'line 12' | head -2", false),
+    // other characters than ASCII
+    ("cat utf.txt | grep foo", false),
+    ("cat utf.txt | grep -c 'foo\\.bar'", false),
+    ("cat utf.txt | grep -w foo", true),
+    ("cat utf.txt | grep -i k", true),
+    ("cat utf.txt | grep 'fo.'", true),
+    // input that is not text
+    ("cat bin.dat | grep foo; echo status=$?", true),
+    ("grep foo < bin.dat; echo status=$?", true),
+    ("cat crlf.txt | grep 'foo$'", true),
+    ("cat crlf.txt | grep -c foo", true),
+    ("cat latin.txt | grep foo", true),
+    ("cat ctl.txt | grep foo", true),
+    ("cat nonl.txt | grep -c foo", true),
+    ("grep -c foo < nonl.txt", true),
+    ("cat nonl.txt | grep -cv foo; echo status=$?", true),
+    ("cat bin.dat | grep -c foo | cat; cat a.txt | grep -c foo", true),
+    // the end of the input does not come at once: the function reads what rush has
+    // read, and the rest
+    ("(sleep 0.4; echo foo) | grep foo", true),
+    ("(echo foo; sleep 0.4; echo food) | grep -c foo", true),
+    ("(echo foo; sleep 0.4; echo food) | grep -m1 foo | cat", true),
+    // more input than rush keeps
+    ("yes 'foo bar' | head -n 3000000 | grep -c foo", true),
+    ("yes 'foo bar' | head -n 3000000 | grep -n foo | tail -1", true),
 ];
 
 const GREP_A_TXT: &[u8] =
@@ -750,6 +838,7 @@ fn grep_function_of_claude_code() {
     let cwd_file = env.cwd_file();
     let trace_file = env.trace_file();
     let home_s = home.to_str().unwrap().to_string();
+    let last_trace = std::cell::RefCell::new(String::new());
     let run = |shell: &str, cmd: &str, dir: &Path, locale: &str| {
         let inv = env.inv(cmd, true);
         let _ = std::fs::remove_file(&cwd_file);
@@ -757,6 +846,7 @@ fn grep_function_of_claude_code() {
         let vars = [("HOME", home_s.as_str()), ("LC_ALL", locale), ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap())];
         let o = if shell == ZSH { run_in(dir, ZSH, &["-c", &inv], None, &vars[..2]) } else { run_in(dir, RUSH, &["--agent-prefix", &inv], None, &vars) };
         let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
+        *last_trace.borrow_mut() = trace.clone();
         (o, std::fs::read_to_string(&cwd_file).ok(), route(trace.trim_end()).to_string())
     };
     let reset = || {
@@ -780,8 +870,30 @@ fn grep_function_of_claude_code() {
                 }
             }
         }
+        // a search of standard input: rush takes the command; who runs the search is
+        // known when rush has read the input
+        for (cmd, to_zsh) in GREP_STDIN_CASES {
+            reset();
+            let (z, zcwd, _) = run(ZSH, cmd, &work, locale);
+            reset();
+            let (r, rcwd, got) = run(RUSH, cmd, &work, locale);
+            let trace = last_trace.borrow().clone();
+            if got != "rush" {
+                failures.push(format!("{locale} {cmd:?}: route is {got:?}, not rush"));
+            } else if trace.contains("grep\tzsh") != *to_zsh {
+                failures.push(format!("{locale} {cmd:?}: the trace is {trace:?}; the function runs: {to_zsh}"));
+            } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
+                failures.push(format!("{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+            }
+        }
     }
     reset();
+    // a search of standard input in the home directory is the same
+    let (z, _, _) = run(ZSH, "cat work/a.txt | grep -n foo", &home, "C");
+    let (r, _, got) = run(RUSH, "cat work/a.txt | grep -n foo", &home, "C");
+    if got != "rush" || r.stdout != z.stdout || r.code != z.code {
+        failures.push(format!("standard input in the home directory: route {got:?}, zsh {:?}, rush {:?}", z.stdout, r.stdout));
+    }
     // in the home directory the function gives more flags to ugrep: zsh
     std::fs::write(home.join("h.txt"), "foo\n").unwrap();
     let (_, _, got) = run(RUSH, "grep foo h.txt", &home, "C");

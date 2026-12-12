@@ -599,6 +599,10 @@ impl Shell {
         if self.funcs.contains_key(name) || (self.interactive && self.aliases.contains_key(name)) {
             return Ok(None);
         }
+        if name == "grep" && self.opts.grep_fn.is_some() {
+            // `run_simple` looks at the input first (`agent::grep_stdin`)
+            return Ok(None);
+        }
         let plain = sc.assigns.is_empty() && sc.redirs.is_empty();
         if builtins::is_builtin(name) {
             if !plain || !CAPTURE_BUILTINS.contains(&name) {

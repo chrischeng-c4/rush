@@ -845,6 +845,8 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let uses_regex = items.iter().any(|it| matches!(it.addr, Addr::Re(_)) || matches!(it.cmd, SedCmd::Subst { .. }));
 
+    // the place in standard input after the lines that were used; -1: it has none (a pipe)
+    let mut place = if files.is_empty() { unsafe { libc::lseek(0, 0, libc::SEEK_CUR) } } else { -1 };
     let mut rd = Lines::new("sed", files);
     let mut cur = rd.next(io);
     let mut n: u64 = 0;
@@ -854,6 +856,9 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
         // only the last line of the input can be without a newline
         let had_nl = nl || !last;
         n += 1;
+        if place >= 0 {
+            place += line.len() as libc::off_t + nl as libc::off_t;
+        }
         if utf8 && uses_regex && std::str::from_utf8(&line).is_err() {
             msg(io, "sed: RE error: illegal byte sequence");
             return Some(1);
@@ -923,6 +928,10 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
             out(io, &line);
         }
         if quit {
+            if place >= 0 {
+                // the next command that reads this file goes on after the last line
+                unsafe { libc::lseek(0, place, libc::SEEK_SET) };
+            }
             break;
         }
         cur = next;

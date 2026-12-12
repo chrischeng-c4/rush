@@ -452,6 +452,11 @@ fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
             left -= 1;
             if left == 0 {
                 io.write(&chunk[..start]);
+                if fd == 0 && start < chunk.len() {
+                    // the next command that reads this file goes on after the last line
+                    // (a pipe has no position: no effect)
+                    unsafe { libc::lseek(0, -((chunk.len() - start) as libc::off_t), libc::SEEK_CUR) };
+                }
                 break 'outer;
             }
         }

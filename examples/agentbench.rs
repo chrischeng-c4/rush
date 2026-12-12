@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "cat notes.txt",
     "sed -n '100,140p' big.txt",
     "grep -n needle big.txt",
+    "cat big.txt | grep -n needle | head -5",
     "ls",
     "git status --short",
 ];

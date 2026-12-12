@@ -59,6 +59,9 @@ pub struct Opts {
     pub zsh: bool,
     /// Agent prefix mode: ask the guard before a program starts.
     pub guard: bool,
+    /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the
+    /// path of zsh and of the snapshot. See `agent::grep_stdin`.
+    pub grep_fn: Option<(String, String)>,
 }
 
 pub type Saved = Vec<(i32, i32)>;
@@ -1602,20 +1605,89 @@ impl Shell {
             Some(s) => s,
             None => return Ok(Launch::Done(1)),
         };
-        if temp.is_empty() && self.tool_usable(&argv[0]) {
+        let mut tool = temp.is_empty();
+        // standard input of the shell, if this command has another one
+        let mut keep0 = -1;
+        if tool && argv[0] == "grep" {
+            if let Some((zsh, snapshot)) = self.opts.grep_fn.clone() {
+                use crate::agent::GrepStdin;
+                let input = match crate::agent::grep_stdin(&argv[1..]) {
+                    GrepStdin::No | GrepStdin::Rush(None) => -1,
+                    GrepStdin::Rush(Some(fd)) => fd,
+                    GrepStdin::Zsh(feed) => {
+                        argv = crate::agent::grep_zsh_argv(&zsh, &snapshot, &argv[1..]);
+                        tool = false;
+                        match feed {
+                            Some((data, end)) => self.feed(data, end),
+                            None => -1,
+                        }
+                    }
+                };
+                if input >= 0 {
+                    keep0 = sys::dup_cloexec(0);
+                    if keep0 >= 0 {
+                        self.internal_fds.push(keep0);
+                    }
+                    sys::dup2(input, 0);
+                    sys::close(input);
+                }
+            }
+        }
+        if tool && self.tool_usable(&argv[0]) {
             let mut io = Io::fd();
             if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
                 io.flush();
+                self.restore_stdin(keep0);
                 self.restore(saved);
                 return Ok(Launch::Done(st));
             }
         }
         let l = self.spawn_external(&argv, &temp, mode);
+        self.restore_stdin(keep0);
         self.restore(saved);
         match (l, mode) {
             (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
             (l, _) => Ok(l),
         }
+    }
+
+    fn restore_stdin(&mut self, keep0: i32) {
+        if keep0 >= 0 {
+            sys::dup2(keep0, 0);
+            self.close_internal(keep0);
+        }
+    }
+
+    /// A process that writes `data`, and then the rest of standard input if `end` is
+    /// false, to a pipe. The value is the end of the pipe to read from, or -1.
+    fn feed(&mut self, data: Vec<u8>, end: bool) -> i32 {
+        let (r, w) = match sys::pipe_cloexec() {
+            Some(p) => p,
+            None => return -1,
+        };
+        let pid = self.fork();
+        if pid == 0 {
+            // an open output would keep the reader of this command waiting
+            sys::close(r);
+            sys::close(1);
+            sys::close(2);
+            let mut ok = sys::write_all(w, &data);
+            let mut chunk = vec![0u8; 65536];
+            while ok && !end {
+                let n = sys::read_fd(0, &mut chunk);
+                if n <= 0 {
+                    break;
+                }
+                ok = sys::write_all(w, &chunk[..n as usize]);
+            }
+            unsafe { libc::_exit(0) }
+        }
+        sys::close(w);
+        if pid < 0 {
+            sys::close(r);
+            return -1;
+        }
+        r
     }
 
     /// Run a command by argv with no function lookup (the `command` builtin).
