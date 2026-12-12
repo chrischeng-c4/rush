@@ -28,6 +28,7 @@ use crate::guard::{self, literal, Verdict};
 use crate::parser;
 use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
+use std::cell::Cell;
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
@@ -236,7 +237,8 @@ fn build_index(text: &str, home: &str) -> Index {
     let count = |name: &str| idx.names.split('\n').filter(|n| *n == name).count();
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
-    let grep_function = aliases <= 1 && count("grep") == aliases + 1 && known_grep_function(text, home);
+    // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
+    let grep_function = aliases <= 1 && count("grep") == aliases + 1 && known_grep_function(text, home) && !sets_pipefail(text);
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
     if grep_function {
         idx.soft.push_str("grep() ");
@@ -295,7 +297,7 @@ fn load_index(snapshot: &str) -> Index {
         return Index::empty();
     }
     let home = std::env::var("HOME").ok().filter(|h| !h.contains('\n')).unwrap_or_default();
-    let stamp = format!("rush-agent-index 3 {} {} {} {home}", st.st_mtime, st.st_mtime_nsec, st.st_size);
+    let stamp = format!("rush-agent-index 4 {} {} {} {home}", st.st_mtime, st.st_mtime_nsec, st.st_size);
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
     let cache = cache_dir().map(|d| format!("{d}/{base}.idx"));
     if let Some(cache) = &cache {
@@ -863,12 +865,47 @@ const ZSH_PARAMS: &[&str] = &[
     "ARGC", "ERRNO", "signals", "module_path", "manpath", "mailpath", "watch", "psvar", "zsh_eval_context",
 ];
 
+/// The name is `pipefail`, in one of the ways in which zsh reads an option name.
+fn is_pipefail(name: &str) -> bool {
+    name.replace('_', "").eq_ignore_ascii_case("pipefail")
+}
+
+/// A statement of the snapshot, not in a function, turns on `pipefail`.
+fn sets_pipefail(text: &str) -> bool {
+    text.lines()
+        .filter(|l| l.starts_with("setopt ") || l.starts_with("set "))
+        .any(|l| l.split(|c: char| c.is_whitespace() || c == ';').any(is_pipefail))
+}
+
+/// `set` with these arguments can turn on `pipefail`: the name is there, or an argument
+/// that is not literal.
+fn can_set_pipefail(args: &[Option<String>]) -> bool {
+    for a in args {
+        match a.as_deref() {
+            Some("--") => return false,
+            None => return true,
+            Some(a) if is_pipefail(a) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The command has its own standard input: `<`, `<<`, `<<<`.
+fn own_input(redirs: &[Redirect]) -> bool {
+    redirs.iter().any(|r| matches!(r.op, RedirOp::In | RedirOp::HereDoc | RedirOp::HereStr) && r.fd.unwrap_or(0) == 0)
+}
+
 struct Check<'a> {
     index: &'a Index,
     /// The text of the command.
     text: &'a str,
     /// The first command, if it is a simple command: no command ran before it.
     lead: Option<&'a SimpleCmd>,
+    /// A `grep` of standard input is in the command.
+    stdin_grep: Cell<bool>,
+    /// The command can turn on `pipefail`.
+    pipefail: Cell<bool>,
 }
 
 type Reason = Result<(), String>;
@@ -901,6 +938,16 @@ fn multios(redirs: &[Redirect], pipe_in: bool, pipe_out: bool) -> bool {
 }
 
 impl Check<'_> {
+    fn whole(&self, p: &Program) -> Reason {
+        self.program(p)?;
+        // the status of a command before the `grep`, and of the `grep`, is not the same
+        // when rush has read all of the input first
+        if self.stdin_grep.get() && self.pipefail.get() {
+            return Err("`pipefail' and a `grep' of standard input".into());
+        }
+        Ok(())
+    }
+
     fn program(&self, p: &Program) -> Reason {
         for item in &p.items {
             self.pipeline(&item.andor.first)?;
@@ -935,15 +982,19 @@ impl Check<'_> {
                 return Err("zsh uses each of two redirections of one file descriptor (MULTIOS)".into());
             }
         }
-        for c in &pl.cmds {
-            self.command(c)?;
+        for (i, c) in pl.cmds.iter().enumerate() {
+            match c {
+                // the input of this command is the pipe, and no other command reads it
+                Command::Simple(sc) if i > 0 => self.simple(sc, true)?,
+                _ => self.command(c)?,
+            }
         }
         Ok(())
     }
 
     fn command(&self, c: &Command) -> Reason {
         match c {
-            Command::Simple(sc) => self.simple(sc),
+            Command::Simple(sc) => self.simple(sc, false),
             Command::FuncDef(_, body) => self.command(body),
             Command::Compound(comp, redirs) => {
                 self.redirs(redirs)?;
@@ -981,7 +1032,8 @@ impl Check<'_> {
         }
     }
 
-    fn simple(&self, sc: &SimpleCmd) -> Reason {
+    /// `piped`: the command is a part of a pipeline after a `|`.
+    fn simple(&self, sc: &SimpleCmd, piped: bool) -> Reason {
         for (_, w) in &sc.assigns {
             self.word(w, true)?;
         }
@@ -1005,6 +1057,15 @@ impl Check<'_> {
                 && self.soft_ok("grep", &args)
                 && (grep_stdin_form(sc, &args) || (self.lead.map_or(false, |l| std::ptr::eq(l, sc)) && grep_one_file(sc, &args)))
         };
+        if name == "grep" && soft && self.index.grep_function() && grep_stdin_form(sc, &args) {
+            self.stdin_grep.set(true);
+            let stops_early = literal_args(&args).and_then(|a| grep_form(&a)).map_or(true, |f| f.has('q') || f.has('m') || f.has('l'));
+            // how much such a search reads is known to ugrep only
+            if stops_early && !piped && !own_input(&sc.redirs) {
+                return Err("`grep' stops early, and a later command can read the same input".into());
+            }
+        }
+        self.state_of_grep(&name, &args)?;
         if self.index.has(&name) && !soft {
             return Err(format!("`{name}' is an alias or a function of the snapshot"));
         }
@@ -1045,6 +1106,35 @@ impl Check<'_> {
         }
         for w in &sc.words[1..] {
             self.word(w, false)?;
+        }
+        Ok(())
+    }
+
+    /// What `set` and `trap` can do to a `grep` of standard input.
+    fn state_of_grep(&self, name: &str, args: &[Option<String>]) -> Reason {
+        let (mut name, mut args) = (Some(name), args);
+        while name == Some("command") && !args.is_empty() {
+            name = args[0].as_deref();
+            args = &args[1..];
+        }
+        match name {
+            // `command $c`: the command can be `set`
+            None => self.pipefail.set(true),
+            Some("set") if can_set_pipefail(args) => self.pipefail.set(true),
+            // rush does not look at the commands of a trap
+            Some("trap") => match args.first() {
+                Some(None) => self.pipefail.set(true),
+                Some(Some(a)) => {
+                    if self.index.grep_function() && a.contains("grep") {
+                        return Err("`grep' in a trap".into());
+                    }
+                    if a.replace('_', "").to_ascii_lowercase().contains("pipefail") {
+                        self.pipefail.set(true);
+                    }
+                }
+                None => {}
+            },
+            _ => {}
         }
         Ok(())
     }
@@ -1255,7 +1345,8 @@ pub fn run(inv: &OsStr) -> ! {
             Some(Command::Simple(sc)) => Some(sc),
             _ => None,
         };
-        (Check { index: &index, text: &parsed.command, lead }).program(&prog).err()
+        let check = Check { index: &index, text: &parsed.command, lead, stdin_grep: Cell::new(false), pipefail: Cell::new(false) };
+        check.whole(&prog).err()
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
     };

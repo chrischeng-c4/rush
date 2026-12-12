@@ -129,14 +129,20 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 **讀 stdin 的 `grep`。** 沒有檔案參數、從 stdin 讀的形式（`… | grep 樣式`、`grep 樣式 < 檔案`）也由 rush 接手，不限於指令的第一個簡單指令：`cd x && … | grep`、pipeline 中段、`&&` 串接都可以。執行前只能檢查參數，所以分兩步：
 
-1. 路由時：旗標與樣式符合上表（旗標的組合條件同上），不接手 `-c` 與 `-q` 同時出現，`grep` 前面沒有變數指定。
+1. 路由時：旗標與樣式符合上表（旗標的組合條件同上），不接手 `-c` 與 `-q` 同時出現，`grep` 前面沒有變數指定。以下情況整條指令交給 zsh，因為讀 stdin 的量或結束狀態會和 zsh 不同，不能等到執行時才退回：
+   - `grep` 有 `-q`、`-m` 或 `-l`（會提早結束），而且它的 stdin 可能和後面的指令共用：它沒有自己的 `<`、`<<`、`<<<`，也不是 pipeline 中接在 `|` 後面的那一段。例如 `(grep -q x; wc -l) < f`、`cat f | { grep -m1 x; cat; }`、`while grep -q x; do …; done < f`。`cat f | grep -q x` 與 `grep -q x < f` 仍由 rush 執行。
+   - 指令可能開啟 `pipefail`（`set -o pipefail`、`set -eo pipefail`、`set` 或 `command` 的參數不是 literal 而無法判斷，或 `trap` 的內容提到 pipefail 或不是 literal），又有讀 stdin 的 `grep`。
+   - `trap` 的內容裡有 `grep`（rush 不檢查 `trap` 裡的指令）。
+   - snapshot 裡（不在 function 內）有 `setopt pipefail` 這類敘述：這時 rush 完全不接手 `grep`。
 2. 執行到這個 `grep` 時，rush 先把 stdin 讀進來，再判斷。以下條件都符合才由 rush 搜尋：
    - 內容是合法的 UTF-8，除了 tab 與換行沒有其他控制字元（binary、CRLF 不接手）；非空的內容結尾必須是換行。
    - 內容有非 ASCII 字元時，樣式只能是一般字元與 `\.`，而且沒有 `-i`、`-w`、`-x`。
    - 大小上限 **16 MB**。stdin 是一般檔案（`< 檔案`）時整份讀入；是 pipe 或其他 fd 時，**100 ms 內**必須讀到結尾，否則不接手。
    - stdin 不是終端機，也沒有關閉。
 
-不符合時，只有這一個 `grep` 交給 zsh：rush 啟動 `zsh`，載入同一份 snapshot，執行原本的 function，並把已讀的內容加上剩下的 stdin 依序接給它。所以不會結束的輸入（`tail -f 檔案 | grep 樣式`）照樣邊讀邊印，只是最前面的輸出最多晚 100 ms。這時 trace（`RUSH_AGENT_TRACE`）會多一行 `grep<TAB>zsh: <原因>`。
+不符合時，只有這一個 `grep` 交給 zsh：rush 啟動 `zsh`，載入同一份 snapshot，執行原本的 function，並把已讀的內容加上剩下的 stdin 依序接給它。所以不會結束的輸入（`tail -f 檔案 | grep 樣式`）照樣邊讀邊印，只是最前面的輸出最多晚 100 ms。這時 trace（`RUSH_AGENT_TRACE`）會多一行 `grep<TAB>zsh: <原因>`。如果 rush 沒辦法把已讀的輸入交給 zsh（建立 pipe 或 process 失敗），`grep` 印出錯誤並回傳狀態 2，不會搜尋缺了一部分的輸入。
+
+**已知差異：上游的副作用。** rush 先讀完輸入才搜尋，所以 `grep` 提早結束（`-q`、`-m`、`-l`）時，上游不會像在 zsh 裡那樣收到 SIGPIPE。例如 `cat f | tee t | grep -q x` 之後，zsh 的 `t` 可能只寫了一部分，rush 的 `t` 是完整的。
 
 **MULTIOS。** 同一個 fd 有兩個 redirection，或 redirection 加上 pipe（例如 `cmd > f | cat`、`cmd | wc < f`、`cmd > a > b`），zsh 會把輸出同時送到兩邊（`MULTIOS`）。rush 不自己實作這個行為，所以這類指令整條交給 zsh。
 

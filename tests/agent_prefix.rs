@@ -738,10 +738,8 @@ const GREP_STDIN_CASES: &[(&str, bool)] = &[
     ("x=$(grep -n foo < a.txt); echo \"$x\"", false),
     ("cat crlf.txt | (x=$(grep -c 'foo$'); echo $x)", true),
     ("x=$(grep -c 'foo$' < crlf.txt); echo $x", true),
-    ("(grep -m1 foo; echo --; cat) < a.txt", false),
     ("(head -1; grep -c foo) < a.txt", false),
     ("while read -r l; do echo \"$l\" | grep foo; done < a.txt", false),
-    ("set -o pipefail; cat nofile | grep foo; echo $?", false),
     ("grep foo <&-; echo $?", true),
     ("yes foo | grep -m2 foo", true),
     ("cat a.txt | grep foo > out.txt; cat out.txt", false),
@@ -776,6 +774,54 @@ const GREP_STDIN_CASES: &[(&str, bool)] = &[
     // more input than rush keeps
     ("yes 'foo bar' | head -n 3000000 | grep -c foo", true),
     ("yes 'foo bar' | head -n 3000000 | grep -n foo | tail -1", true),
+];
+
+/// A `grep` that stops early (`-q`, `-m`, `-l`) and shares standard input with a later
+/// command: the programs do not read the same amount, so zsh runs the whole command.
+/// The second value: true if the output of zsh is the same in every run.
+const GREP_SHARED_CASES: &[(&str, bool)] = &[
+    ("(grep -q file; wc -l) < big.txt", true),
+    ("(grep -l file; wc -l) < big.txt", true),
+    ("(grep -m1 file; wc -l) < big.txt", true),
+    ("{ grep -q file; wc -l; } < big.txt", true),
+    ("while grep -q file; do wc -l; break; done < big.txt", true),
+    ("if grep -q file; then wc -l; fi < big.txt", true),
+    ("f() { grep -q file; wc -l; }; f < big.txt", true),
+    ("(grep -m1 foo; echo --; cat) < a.txt", true),
+    ("cat big.txt | (grep -q file; wc -l)", false),
+    ("cat big.txt | { grep -l file; wc -l; }", false),
+    ("x=$(cat big.txt | (grep -q file; wc -l)); echo $x", false),
+    ("cat big.txt | (x=$(grep -m1 file); wc -l)", false),
+    ("(cat big.txt; sleep 0.3) | (grep -q file; wc -l)", false),
+    ("grep -q foo; echo $?", true),
+    ("trap 'grep -q foo' EXIT; cat a.txt", true),
+];
+
+/// `pipefail` shows the status of a command before the `grep`, and of a `grep` that is
+/// before a command which stops early.
+const GREP_PIPEFAIL_CASES: &[&str] = &[
+    "set -o pipefail; cat big.txt | grep file | head -1; echo $?",
+    "set -o pipefail; cat big.txt | grep -q file; echo $?",
+    "set -o pipefail; cat big.txt | grep -m1 file; echo $?",
+    "set -o pipefail; cat big.txt | grep -l file; echo $?",
+    "set -o pipefail; grep file < big.txt | head -1; echo $?",
+    "set -eo pipefail; cat big.txt | grep -q file; echo $?",
+    "command set -o pipefail; cat big.txt | grep -q file; echo $?",
+    "o=pipefail; set -o $o; cat big.txt | grep -q file; echo $?",
+    "set -o pipefail; cat nofile | grep foo; echo $?",
+    "f() { cat big.txt | grep -q file; }; set -o pipefail; f; echo $?",
+];
+
+/// The input is not shared: rush keeps the command.
+const GREP_OWN_INPUT_CASES: &[&str] = &[
+    "cat big.txt | grep -q file; echo $?",
+    "grep -q file < big.txt; echo $?",
+    "cat big.txt | grep -m1 file",
+    "grep -m1 file < big.txt",
+    "cat big.txt | grep -l file",
+    "(grep -q foo <<< foo; echo $?; cat) < a.txt",
+    "set -e; cat a.txt | grep -q foo; echo $?",
+    "set -- pipefail; cat a.txt | grep -q foo; echo $?",
 ];
 
 const GREP_A_TXT: &[u8] =
@@ -887,6 +933,38 @@ fn grep_function_of_claude_code() {
             }
         }
     }
+    let shared = GREP_SHARED_CASES.iter().map(|(c, stable)| (*c, *stable));
+    for (cmd, stable) in shared.chain(GREP_PIPEFAIL_CASES.iter().map(|c| (*c, false))) {
+        reset();
+        let (z, _, _) = run(ZSH, cmd, &work, "C");
+        reset();
+        let (r, _, got) = run(RUSH, cmd, &work, "C");
+        if got != "zsh" {
+            failures.push(format!("{cmd:?}: route is {got:?}, not zsh"));
+        } else if stable && (r.stdout != z.stdout || r.code != z.code) {
+            failures.push(format!("{cmd:?}: zsh {:?} {}; rush {:?} {}", z.stdout, z.code, r.stdout, r.code));
+        }
+    }
+    for cmd in GREP_OWN_INPUT_CASES {
+        reset();
+        let (z, _, _) = run(ZSH, cmd, &work, "C");
+        reset();
+        let (r, _, got) = run(RUSH, cmd, &work, "C");
+        if got != "rush" {
+            failures.push(format!("{cmd:?}: route is {got:?}, not rush"));
+        } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code {
+            failures.push(format!("{cmd:?}: zsh {:?} {}; rush {:?} {}", z.stdout, z.code, r.stdout, r.code));
+        }
+    }
+    // the process that gives the input to zsh is not left as a zombie
+    let zombies = "(sleep 0.4; echo foo) | (grep -c foo; sh -c 'ps -ax -o ppid=,stat= | awk -v p=$PPID \"\\$1==p && \\$2 ~ /^Z/\" | wc -l'; true)";
+    reset();
+    let (z, _, _) = run(ZSH, zombies, &work, "C");
+    reset();
+    let (r, _, got) = run(RUSH, zombies, &work, "C");
+    if got != "rush" || !last_trace.borrow().contains("grep\tzsh") || r.stdout != z.stdout {
+        failures.push(format!("zombie: route {got:?}, zsh {:?}, rush {:?}", z.stdout, r.stdout));
+    }
     reset();
     // a search of standard input in the home directory is the same
     let (z, _, _) = run(ZSH, "cat work/a.txt | grep -n foo", &home, "C");
@@ -905,6 +983,14 @@ fn grep_function_of_claude_code() {
     let (_, _, got) = run(RUSH, "grep foo a.txt", &work, "C");
     if got != "zsh" {
         failures.push(format!("another function: route is {got:?}, not zsh"));
+    }
+    // the snapshot turns on `pipefail`: rush does not apply it, so zsh runs `grep`
+    for line in ["setopt pipefail", "setopt PIPE_FAIL", "set -o pipefail"] {
+        std::fs::write(&env.snapshot, format!("{text}{line}\n")).unwrap();
+        let (_, _, got) = run(RUSH, "cat a.txt | grep -q foo", &work, "C");
+        if got != "zsh" {
+            failures.push(format!("{line} in the snapshot: route is {got:?}, not zsh"));
+        }
     }
     // a second definition of `grep`: zsh
     std::fs::write(&env.snapshot, format!("{text}alias -- grep='grep -n'\n")).unwrap();

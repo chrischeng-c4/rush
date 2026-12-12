@@ -66,39 +66,42 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rush-main cargo run --release --example agent
 
 | command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
 |---|---:|---:|---:|
-| `true` | 16.59 | 12.79 | 2.18 |
-| `echo hello` | 16.49 | 12.70 | 2.22 |
-| `cat notes.txt` | 15.08 | 14.74 | 2.23 |
-| `sed -n '100,140p' big.txt` | 16.58 | 14.98 | 2.27 |
-| `grep -n needle big.txt` | 21.78 | 22.58 | 2.43 |
-| `cat big.txt \| grep -n needle \| head -5` | 30.73 | 27.29 | 4.01 |
-| `ls` | 16.67 | 14.83 | 2.23 |
-| `git status --short` | 33.18 | 22.19 | 10.69 |
-| **all calls** | **17.01** | **15.10** | **2.37** |
+| `true` | 16.75 | 12.91 | 2.27 |
+| `echo hello` | 16.60 | 12.86 | 2.32 |
+| `cat notes.txt` | 15.14 | 14.89 | 2.32 |
+| `sed -n '100,140p' big.txt` | 16.64 | 15.02 | 2.44 |
+| `grep -n needle big.txt` | 21.96 | 22.59 | 2.52 |
+| `cat big.txt \| grep -n needle \| head -5` | 30.31 | 27.09 | 4.23 |
+| `ls` | 16.84 | 14.93 | 2.37 |
+| `git status --short` | 33.51 | 22.73 | 11.22 |
+| **all calls** | **17.28** | **15.18** | **2.47** |
 
-check: path 3 (2.37 ms) is below path 1 (17.01 ms)
+check: path 3 (2.47 ms) is below path 1 (17.28 ms)
 
 #### Wall time for one call (ms, median)
 
 | command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
 |---|---:|---:|---:|
-| `true` | 19.40 | 14.28 | 2.95 |
-| `echo hello` | 19.25 | 14.22 | 2.96 |
-| `cat notes.txt` | 17.32 | 16.74 | 2.95 |
-| `sed -n '100,140p' big.txt` | 19.48 | 16.88 | 2.97 |
-| `grep -n needle big.txt` | 24.78 | 25.27 | 3.26 |
-| `cat big.txt \| grep -n needle \| head -5` | 31.45 | 26.57 | 4.69 |
-| `ls` | 19.59 | 16.80 | 2.95 |
-| `git status --short` | 38.92 | 26.22 | 13.60 |
-| **all calls** | **20.07** | **17.31** | **3.13** |
+| `true` | 22.03 | 16.57 | 4.86 |
+| `echo hello` | 21.19 | 16.15 | 5.04 |
+| `cat notes.txt` | 18.12 | 18.21 | 3.77 |
+| `sed -n '100,140p' big.txt` | 23.72 | 18.39 | 4.88 |
+| `grep -n needle big.txt` | 26.75 | 28.99 | 5.03 |
+| `cat big.txt \| grep -n needle \| head -5` | 36.29 | 30.26 | 6.60 |
+| `ls` | 21.54 | 19.34 | 5.03 |
+| `git status --short` | 47.71 | 38.28 | 20.77 |
+| **all calls** | **28.57** | **24.45** | **5.34** |
+
+這一次量測時機器很忙（load average 約 6–13），wall time 比較高；CPU time 在三次量測間穩定（全部呼叫的中位數 2.47–2.63 ms），比較以 CPU time 為準。
 
 讀法：
 
-- rush 自己執行的單一指令（`true`、`echo`、`cat`、`sed`、`ls`、`grep`）：CPU 約 2.2–2.4 ms，路徑 1 約 15–22 ms。省下的是 zsh 啟動、載入 snapshot、以及 `cap run` 那一層。
-- `git status`：rush 仍要啟動 `git`，所以是 10.7 ms 對 33.2 ms。
-- **`cat big.txt | grep -n needle | head -5`**（讀 stdin 的 `grep`）：CPU 4.01 ms，路徑 1 是 30.73 ms；wall 4.69 ms 對 31.45 ms。
-- **`grep -n needle big.txt`** 由 rush 執行：CPU 2.43 ms，路徑 1 是 21.78 ms；wall 3.26 ms 對 24.78 ms。這台機器的 snapshot 裡 `grep` 有兩個定義：`alias -- grep='grep --color=auto --exclude-dir={...}'`，以及 Claude Code 自己產生的 `function grep`。那個 function 在大多數情況下執行 Claude Code 內建的 ugrep（`ARGV0=ugrep <claude 執行檔>`），結果與 `/usr/bin/grep` 不完全相同。所以 rush 只接手兩種形式：**搜尋單一個一般文字檔**，與**讀 stdin 的搜尋**（`… | grep`、`grep … < 檔案`）；旗標與樣式都在比對過結果相同的範圍內；其他形式照舊交給 zsh。條件與 Claude Code 改版時要做的事見 README 的「Claude Code 的 `function grep`」。讀 stdin 的條件包括：內容是合法的 UTF-8、不含 binary 或 CRLF、結尾是換行、大小 16 MB 以內，pipe 的內容要在 100 ms 內讀完；不符合時只有那一個 `grep` 交給 zsh。
-- 接手範圍的依據：每種 locale 44,064 個 `grep` 指令，寫法有 19 種（單一檔案、`cat 檔 | grep`、`grep < 檔`、pipeline 中段、`cd sub && …` 等），旗標組合與樣式各有多個，在 `LC_ALL` 未設（C）與 `en_US.UTF-8` 兩種 locale 下各跑一次。rush 接手其中 34,862 個，其中 12,431 個在讀到輸入之後把那個 `grep` 交回 zsh（binary、CRLF、非 ASCII 等）。接手的指令，stdout、stderr、結束狀態與 zsh 經 snapshot 的 `function grep` 全部相同：兩種 locale 都是 0 個差異。另有 19 條邊界案例（`edge.py`）與 26 條（`edge2.py`，含 `head`/`sed q` 提早結束後接 `cat`/`wc`、MULTIOS、`|&` 等），兩種 locale 都跑。`edge.py` 全部相同；`edge2.py` 有 25 條相同，唯一不同的 `echo x >> o.txt >> o2.txt; cat o.txt` 是比對方法造成的（zsh 先跑，累加到前一次留下的檔案），不是 rush 的差異。比對對象是 Claude Code 2.1.346 產生的 function。
+- rush 自己執行的單一指令（`true`、`echo`、`cat`、`sed`、`ls`、`grep`）：CPU 約 2.3–2.5 ms，路徑 1 約 15–22 ms。省下的是 zsh 啟動、載入 snapshot、以及 `cap run` 那一層。
+- `git status`：rush 仍要啟動 `git`，所以是 11.2 ms 對 33.5 ms。
+- **`cat big.txt | grep -n needle | head -5`**（讀 stdin 的 `grep`）：CPU 4.23 ms，路徑 1 是 30.31 ms；wall 6.60 ms 對 36.29 ms。
+- **`grep -n needle big.txt`** 由 rush 執行：CPU 2.52 ms，路徑 1 是 21.96 ms；wall 5.03 ms 對 26.75 ms。這台機器的 snapshot 裡 `grep` 有兩個定義：`alias -- grep='grep --color=auto --exclude-dir={...}'`，以及 Claude Code 自己產生的 `function grep`。那個 function 在大多數情況下執行 Claude Code 內建的 ugrep（`ARGV0=ugrep <claude 執行檔>`），結果與 `/usr/bin/grep` 不完全相同。所以 rush 只接手兩種形式：**搜尋單一個一般文字檔**，與**讀 stdin 的搜尋**（`… | grep`、`grep … < 檔案`）；旗標與樣式都在比對過結果相同的範圍內；其他形式照舊交給 zsh。條件與 Claude Code 改版時要做的事見 README 的「Claude Code 的 `function grep`」。讀 stdin 的條件包括：內容是合法的 UTF-8、不含 binary 或 CRLF、結尾是換行、大小 16 MB 以內，pipe 的內容要在 100 ms 內讀完；不符合時只有那一個 `grep` 交給 zsh。有些指令在路由時就整條交給 zsh（`-q`、`-m`、`-l` 而且 stdin 可能和後面的指令共用；`pipefail` 加上讀 stdin 的 `grep`；`trap` 裡的 `grep`），見 README。
+- 接手範圍的依據：每種 locale 44,064 個 `grep` 指令，寫法有 19 種（單一檔案、`cat 檔 | grep`、`grep < 檔`、pipeline 中段、`cd sub && …` 等），旗標組合與樣式各有多個，在 `LC_ALL` 未設（C）與 `en_US.UTF-8` 兩種 locale 下各跑一次。rush 接手其中 34,608 個，其中 12,431 個在讀到輸入之後把那個 `grep` 交回 zsh（binary、CRLF、非 ASCII 等）。接手的指令，stdout、stderr、結束狀態與 zsh 經 snapshot 的 `function grep` 全部相同：兩種 locale 都是 0 個差異。另有 19 條邊界案例（`edge.py`）與 26 條（`edge2.py`，含 `head`/`sed q` 提早結束後接 `cat`/`wc`、MULTIOS、`|&` 等），兩種 locale 都跑。`edge.py` 全部相同；`edge2.py` 有 25 條相同，唯一不同的 `echo x >> o.txt >> o2.txt; cat o.txt` 是比對方法造成的（zsh 先跑，累加到前一次留下的檔案），不是 rush 的差異。比對對象是 Claude Code 2.1.346 產生的 function。
+- **矩陣沒有涵蓋「大輸入加上提早結束」**：矩陣有約 900 KB 的輸入，但指令裡沒有在提早結束的 `grep` 後面再讀同一個 stdin，也沒有開 `pipefail`，所以沒有看到這兩類差異。這部分由 `tests/agent_prefix.rs` 的 `GREP_SHARED_CASES`、`GREP_PIPEFAIL_CASES`、`GREP_OWN_INPUT_CASES` 與 zombie 檢查負責（用約 700 KB 的輸入）。已知仍不同的情況見 README 的「已知差異：上游的副作用」。
 - `find` 也是 Claude Code 產生的 function（內建 bfs），這次沒有動，照舊走 zsh。
 
 ### 階段 3 加入的內建工具在這條路徑上的數字

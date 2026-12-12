@@ -1618,7 +1618,15 @@ impl Shell {
                         argv = crate::agent::grep_zsh_argv(&zsh, &snapshot, &argv[1..]);
                         tool = false;
                         match feed {
-                            Some((data, end)) => self.feed(data, end),
+                            Some((data, end)) => match self.feed(data, end) {
+                                Some(fd) => fd,
+                                None => {
+                                    // a part of the input is gone: no search of the rest
+                                    sys::err("grep: cannot give the input to zsh");
+                                    self.restore(saved);
+                                    return Ok(Launch::Done(2));
+                                }
+                            },
                             None => -1,
                         }
                     }
@@ -1659,14 +1667,18 @@ impl Shell {
     }
 
     /// A process that writes `data`, and then the rest of standard input if `end` is
-    /// false, to a pipe. The value is the end of the pipe to read from, or -1.
-    fn feed(&mut self, data: Vec<u8>, end: bool) -> i32 {
-        let (r, w) = match sys::pipe_cloexec() {
-            Some(p) => p,
-            None => return -1,
-        };
+    /// false, to a pipe. The value is the end of the pipe to read from.
+    ///
+    /// The writer is a child of a child that ends at once. The shell waits for that
+    /// child here, so no zombie stays, and the shell does not wait for the writer.
+    fn feed(&mut self, data: Vec<u8>, end: bool) -> Option<i32> {
+        let (r, w) = sys::pipe_cloexec()?;
         let pid = self.fork();
         if pid == 0 {
+            let writer = unsafe { libc::fork() };
+            if writer != 0 {
+                unsafe { libc::_exit((writer < 0) as i32) }
+            }
             // an open output would keep the reader of this command waiting
             sys::close(r);
             sys::close(1);
@@ -1683,11 +1695,11 @@ impl Shell {
             unsafe { libc::_exit(0) }
         }
         sys::close(w);
-        if pid < 0 {
+        if pid < 0 || self.wait_pid(pid) != 0 {
             sys::close(r);
-            return -1;
+            return None;
         }
-        r
+        Some(r)
     }
 
     /// Run a command by argv with no function lookup (the `command` builtin).
