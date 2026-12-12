@@ -193,6 +193,60 @@ fn environment_reaches_children() {
 
 // ---------- interactive mode on a pseudo-terminal ----------
 
+#[test]
+fn escape_sequences_other_than_colors_take_no_width() {
+    // name, columns, prompt, keys, the screen after them, the cursor (row, column)
+    type Case<'a> = (&'a str, u16, &'a str, &'a str, &'a [&'a str], (usize, usize));
+    let cases: &[Case] = &[
+        // a window title ended by BEL
+        ("title ended by BEL", 20, "\x1b]0;a window title that is longer than the terminal\x07PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        // a window title ended by ESC \
+        ("title ended by ESC \\", 20, "\x1b]0;a window title that is longer than the terminal\x1b\\PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        // an OSC 8 hyperlink: the link text shows, the address does not
+        ("hyperlink", 20, "\x1b]8;;https://example.com/a/long/address\x1b\\link\x1b]8;;\x1b\\> ", "ab\x1b[D", &["link> ab"], (0, 7)),
+        // a title in CJK characters: it is not shown, so it takes no room
+        ("CJK title", 20, "\x1b]0;標題標題標題標題標題標題標題\x07PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        // a title and visible text that really is wider than the terminal
+        ("title and wide prompt", 20, "\x1b]0;title\x07PROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        // ESC 7 (save cursor) and ESC ( B (character set) take no width
+        ("two-character and intermediate escapes", 20, "\x1b7\x1b(BPROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        // DCS, APC, PM and SOS strings, each ended by ESC \
+        ("DCS, APC, PM and SOS", 20, "\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        // a lone BEL outside an escape takes no width
+        ("lone BEL", 20, "PROMPT_LONG_0123456789ABCDEF\x07> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+    ];
+    for (name, cols, ps1, keys, rows, cursor) in cases {
+        let (_f, mut p) = start_with_prompt(&format!("esc-{}", cols), *cols, ps1);
+        p.send(keys);
+        p.settle();
+        let s = Screen::replay(&p.all, *cols as usize);
+        let want: Vec<&str> = rows.to_vec();
+        assert_eq!(s.lines(), want, "{name}");
+        assert_eq!(s.cursor(), *cursor, "{name}");
+    }
+}
+
+#[test]
+fn a_long_title_does_not_erase_the_output_above_the_prompt() {
+    let (_f, mut p) = start_with_prompt("title-above", 20, "\x1b]0;a window title that is much longer than the terminal\x07PROMPT> ");
+    p.send("echo above\r");
+    p.settle();
+    // the first key on the new line redraws it; the redraw moves up over the rows of the prompt
+    p.send("ab\x1b[D");
+    p.settle();
+    let s = Screen::replay(&p.all, 20);
+    assert_eq!(s.lines(), vec!["PROMPT> echo above", "above", "PROMPT> ab"]);
+    assert_eq!(s.cursor(), (2, 9));
+}
+
+#[test]
+fn an_unterminated_escape_sequence_in_the_prompt_does_not_stop_the_editor() {
+    // the title never ends, so the rest of the prompt belongs to it; the line must still run a command
+    let (_f, mut p) = start_with_prompt("unterminated", 20, "\x1b]0;no end");
+    p.send("echo done-$((1+2))\r");
+    p.expect("done-3");
+}
+
 struct Pty {
     master: i32,
     pid: i32,
@@ -518,6 +572,19 @@ struct Screen {
     col: usize,
 }
 
+/// Skips the rest of an OSC, DCS, APC, PM or SOS string, after its introducer. It ends with ESC \, and an OSC also ends with BEL.
+fn skip_string(it: &mut std::str::Chars, bel_ends: bool) {
+    while let Some(d) = it.next() {
+        if bel_ends && d == '\x07' {
+            return;
+        }
+        if d == '\x1b' && it.as_str().starts_with('\\') {
+            it.next();
+            return;
+        }
+    }
+}
+
 /// Wide characters take two columns (a rough table, enough for the tests).
 fn is_wide(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xff00..=0xff60 | 0x1f300..=0x1faff)
@@ -530,21 +597,32 @@ impl Screen {
         let mut it = text.chars();
         while let Some(c) = it.next() {
             match c {
-                '\x1b' => {
-                    if it.next() != Some('[') {
-                        continue;
-                    }
-                    let mut params = String::new();
-                    let mut fin = ' ';
-                    for d in it.by_ref() {
-                        if ('@'..='~').contains(&d) {
-                            fin = d;
-                            break;
+                '\x1b' => match it.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        let mut fin = ' ';
+                        for d in it.by_ref() {
+                            if ('@'..='~').contains(&d) {
+                                fin = d;
+                                break;
+                            }
+                            params.push(d);
                         }
-                        params.push(d);
+                        s.csi(&params, fin);
                     }
-                    s.csi(&params, fin);
-                }
+                    // OSC, DCS, APC, PM and SOS strings take no room on the screen
+                    Some(k @ (']' | 'P' | '_' | '^' | 'X')) => skip_string(&mut it, k == ']'),
+                    // an intermediate byte, then the final byte, as in ESC ( B
+                    Some(' '..='/') => {
+                        for d in it.by_ref() {
+                            if ('0'..='~').contains(&d) {
+                                break;
+                            }
+                        }
+                    }
+                    // a two-character escape such as ESC 7
+                    _ => {}
+                },
                 '\r' => s.col = 0,
                 '\n' => {
                     s.row += 1;

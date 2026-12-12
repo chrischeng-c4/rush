@@ -73,23 +73,59 @@ pub fn char_width(c: char) -> usize {
     1
 }
 
-/// Display width of text that may hold `ESC [ ... m` style sequences.
-fn visible_width(s: &str) -> usize {
-    let mut w = 0;
-    let mut it = s.chars();
+/// Calls `shown` for each character of `text` that is drawn. Escape sequences are skipped, and so are
+/// control characters, which `char_width` measures as zero.
+fn for_each_shown(text: &str, mut shown: impl FnMut(char)) {
+    let mut it = text.chars();
     while let Some(c) = it.next() {
         if c == '\x1b' {
-            if it.next() == Some('[') {
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
-                    }
+            skip_escape(&mut it);
+        } else {
+            shown(c);
+        }
+    }
+}
+
+/// Skips the escape sequence that starts with the ESC just taken from `it`.
+fn skip_escape(it: &mut std::str::Chars) {
+    match it.next() {
+        // CSI: parameter bytes, then a final byte from '@' to '~'
+        Some('[') => {
+            for d in it.by_ref() {
+                if ('@'..='~').contains(&d) {
+                    break;
                 }
             }
-            continue;
         }
-        w += char_width(c);
+        // OSC ends with BEL or ESC \; DCS, APC, PM and SOS end with ESC \
+        Some(k @ (']' | 'P' | '_' | '^' | 'X')) => {
+            while let Some(d) = it.next() {
+                if k == ']' && d == '\x07' {
+                    break;
+                }
+                if d == '\x1b' && it.as_str().starts_with('\\') {
+                    it.next();
+                    break;
+                }
+            }
+        }
+        // an intermediate byte from ' ' to '/' (as in ESC ( B), then the final byte
+        Some(' '..='/') => {
+            for d in it.by_ref() {
+                if ('0'..='~').contains(&d) {
+                    break;
+                }
+            }
+        }
+        // a two-character escape such as ESC 7: nothing more to skip
+        _ => {}
     }
+}
+
+/// Display width of text that may hold escape sequences.
+fn visible_width(s: &str) -> usize {
+    let mut w = 0;
+    for_each_shown(s, |c| w += char_width(c));
     w
 }
 
@@ -123,22 +159,9 @@ fn put_char(pos: (usize, usize), c: char, cols: usize) -> (usize, usize) {
     (row, col + w)
 }
 
-/// The same for text that may hold `ESC [ ... m` style sequences.
+/// The same for text that may hold escape sequences.
 fn put_text(mut pos: (usize, usize), text: &str, cols: usize) -> (usize, usize) {
-    let mut it = text.chars();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            if it.next() == Some('[') {
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        pos = put_char(pos, c, cols);
-    }
+    for_each_shown(text, |c| pos = put_char(pos, c, cols));
     pos
 }
 
