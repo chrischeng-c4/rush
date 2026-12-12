@@ -8,6 +8,7 @@ mod ast;
 mod builtins;
 mod editor;
 mod expand;
+mod guard;
 mod interactive;
 mod parser;
 mod pattern;

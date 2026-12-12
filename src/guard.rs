@@ -1,0 +1,585 @@
+//! Guard of agent prefix mode: commands that destroy data outside the work of the agent
+//! are not run.
+//!
+//! The rules are those of `cap`'s agent guard (`cap/src/agent_guard.rs`):
+//!
+//! - `sudo`, `doas`, `dd`, `diskutil`, `mkfs*`
+//! - `rm`, `rmdir`, `unlink` with a target that is not below the Git root of the
+//!   current directory (the root itself is not below it)
+//! - `find -delete`
+//! - `git reset --hard`, `git clean -f`
+//!
+//! cap reads the command as text. If the text has shell syntax, cap cannot read it and
+//! blocks it when a word such as `rm` or `find` is anywhere in it. rush has the syntax
+//! tree, so the guard looks at each command of the tree:
+//!
+//! - before anything runs, with the words that are literal ([`check`]);
+//! - when rush runs the command itself, again with the words after expansion, for each
+//!   program that rush starts ([`deny_argv`]). `rm "$file"` is decided there.
+//!
+//! The guard looks into `env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`,
+//! `xargs`, `find -exec`, `sh -c` and `eval`. It cannot look into a script file or into a
+//! program that starts other programs. It prevents accidents; it is not a sandbox.
+
+use crate::ast::*;
+use crate::parser;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    Allow,
+    /// A command name that is not literal: the guard cannot tell what runs.
+    Opaque,
+    /// Not decided before the run: the words of a guarded command are not literal, or
+    /// the current directory changes first. The string says which command.
+    Runtime(String),
+    Deny(String),
+}
+
+impl Verdict {
+    fn rank(&self) -> u8 {
+        match self {
+            Verdict::Allow => 0,
+            Verdict::Opaque => 1,
+            Verdict::Runtime(_) => 2,
+            Verdict::Deny(_) => 3,
+        }
+    }
+
+    fn join(self, other: Verdict) -> Verdict {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Programs that run the rest of their arguments as a command.
+const WRAPPERS: &[&str] = &[
+    "env", "command", "time", "nice", "nohup", "exec", "builtin", "noglob", "nocorrect", "caffeinate", "stdbuf", "setsid",
+    "timeout", "gtimeout", "arch", "-",
+];
+/// Programs that run a command for each item of their input.
+const RUNNERS: &[&str] = &["xargs", "gxargs", "parallel", "watch"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "rush", "fish"];
+
+fn base(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn always_denied(program: &str) -> Option<String> {
+    match program {
+        "sudo" | "doas" | "dd" | "diskutil" => Some(format!("`{program}' is a privileged or disk-destructive command")),
+        p if p.starts_with("mkfs") => Some(format!("`{p}' creates a file system")),
+        _ => None,
+    }
+}
+
+fn is_remove(program: &str) -> bool {
+    matches!(program, "rm" | "rmdir" | "unlink")
+}
+
+fn is_guarded(program: &str) -> bool {
+    always_denied(program).is_some() || is_remove(program) || program == "git" || SHELLS.contains(&program)
+}
+
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        None => false,
+    }
+}
+
+/// The text of a word that has no expansion in it.
+pub fn literal(w: &Word) -> Option<String> {
+    let mut out = String::new();
+    for p in w {
+        match p {
+            Part::Lit(s) | Part::Quoted(s) => out.push_str(s),
+            Part::DQ(inner) => out.push_str(&literal(inner)?),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+struct Guard {
+    cwd: Option<PathBuf>,
+    /// The words are final (after expansion) and the current directory is the real one.
+    runtime: bool,
+    /// The command list can change the current directory before a command runs.
+    moves: bool,
+    depth: u32,
+}
+
+type Words<'a> = &'a [Option<String>];
+
+impl Guard {
+    fn words(&self, words: Words, indirect: bool) -> Verdict {
+        let mut i = 0;
+        let program = loop {
+            let word = match words.get(i) {
+                None => return Verdict::Allow,
+                Some(None) => return Verdict::Opaque,
+                Some(Some(w)) => w.as_str(),
+            };
+            i += 1;
+            if is_assignment(word) {
+                continue;
+            }
+            let name = base(word);
+            if RUNNERS.contains(&name) {
+                return self.scan(&words[i..]);
+            }
+            if !WRAPPERS.contains(&name) {
+                break name;
+            }
+            // options of the wrapper, and the value of an option that takes one
+            while let Some(Some(opt)) = words.get(i) {
+                if !opt.starts_with('-') || opt == "-" {
+                    break;
+                }
+                i += 1;
+                let takes_value = matches!(
+                    (name, opt.as_str()),
+                    ("env", "-u" | "-C" | "-P" | "-S")
+                        | ("nice", "-n")
+                        | ("exec", "-a")
+                        | ("timeout" | "gtimeout", "-s" | "-k" | "--signal" | "--kill-after")
+                        | ("caffeinate", "-t" | "-w")
+                        | ("stdbuf", "-i" | "-o" | "-e")
+                        | ("arch", "-arch" | "-e" | "-d")
+                );
+                if takes_value {
+                    i += 1;
+                }
+                if opt == "--" {
+                    break;
+                }
+            }
+            if matches!(name, "timeout" | "gtimeout") {
+                i += 1; // the duration
+            }
+        };
+        let args = &words[i..];
+        if let Some(reason) = always_denied(program) {
+            return Verdict::Deny(reason);
+        }
+        match program {
+            "rm" | "rmdir" | "unlink" => {
+                if indirect {
+                    Verdict::Deny(format!("`{program}' gets its targets from another program; the guard cannot check them"))
+                } else {
+                    self.remove(program, args)
+                }
+            }
+            "find" | "gfind" | "bfs" => self.find(args),
+            "git" => self.git(args),
+            "eval" => {
+                let mut text = String::new();
+                for a in args {
+                    match a {
+                        Some(a) => {
+                            text.push_str(a);
+                            text.push(' ');
+                        }
+                        None => return Verdict::Opaque,
+                    }
+                }
+                self.nested(&text)
+            }
+            "rg" | "sort" => {
+                for (k, a) in args.iter().enumerate() {
+                    let a = match a {
+                        Some(a) => a,
+                        None => continue,
+                    };
+                    let helper = ["--pre", "--hostname-bin", "--compress-program"].iter().find_map(|opt| {
+                        let rest = a.strip_prefix(opt)?;
+                        match rest.strip_prefix('=') {
+                            Some(v) => Some(Some(v.to_string())),
+                            None if rest.is_empty() => Some(args.get(k + 1).cloned().flatten()),
+                            None => None,
+                        }
+                    });
+                    if let Some(Some(h)) = helper {
+                        if is_guarded(base(&h)) {
+                            return Verdict::Deny(format!("`{program} {a}' runs `{h}' on files"));
+                        }
+                    }
+                }
+                Verdict::Allow
+            }
+            p if SHELLS.contains(&p) => self.shell(p, args, indirect),
+            _ => Verdict::Allow,
+        }
+    }
+
+    /// Arguments of a program that runs commands: look at each place where a guarded
+    /// program starts.
+    fn scan(&self, args: Words) -> Verdict {
+        let mut v = Verdict::Allow;
+        for (k, a) in args.iter().enumerate() {
+            if let Some(a) = a {
+                if is_guarded(base(a)) {
+                    v = v.join(self.words(&args[k..], true));
+                }
+            }
+        }
+        v
+    }
+
+    fn find(&self, args: Words) -> Verdict {
+        let mut v = Verdict::Allow;
+        for (k, a) in args.iter().enumerate() {
+            match a.as_deref() {
+                Some("-delete") => return Verdict::Deny("`find -delete' removes files; give `rm' the names instead".into()),
+                Some("-exec" | "-execdir" | "-ok" | "-okdir") => {
+                    let rest = &args[k + 1..];
+                    let end = rest.iter().position(|w| matches!(w.as_deref(), Some(";" | "+"))).unwrap_or(rest.len());
+                    v = v.join(match self.words(&rest[..end], true) {
+                        Verdict::Opaque => Verdict::Allow,
+                        other => other,
+                    });
+                }
+                _ => {}
+            }
+        }
+        v
+    }
+
+    fn git(&self, args: Words) -> Verdict {
+        let mut i = 0;
+        let sub = loop {
+            match args.get(i) {
+                None | Some(None) => return Verdict::Allow,
+                Some(Some(a)) => {
+                    if matches!(a.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+                        i += 2;
+                    } else if a.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break a.as_str();
+                    }
+                }
+            }
+        };
+        let rest = &args[i + 1..];
+        let has = |f: &dyn Fn(&str) -> bool| rest.iter().any(|a| a.as_deref().map_or(false, f));
+        match sub {
+            "reset" if has(&|a| a == "--hard") => Verdict::Deny("`git reset --hard' discards changes of the work tree".into()),
+            "clean" if has(&|a| a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => {
+                Verdict::Deny("`git clean -f' removes files that Git does not track".into())
+            }
+            _ => Verdict::Allow,
+        }
+    }
+
+    fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
+        let mut i = 0;
+        while let Some(a) = args.get(i) {
+            let a = match a {
+                Some(a) => a,
+                None => return Verdict::Opaque,
+            };
+            if !a.starts_with('-') || a == "-" || a == "--" {
+                break;
+            }
+            i += 1;
+            if a.starts_with("--") {
+                continue;
+            }
+            if a.contains('c') {
+                return match args.get(i) {
+                    Some(Some(script)) => self.nested(script),
+                    Some(None) => Verdict::Opaque,
+                    None => Verdict::Allow,
+                };
+            }
+            if a.ends_with('o') {
+                i += 1;
+            }
+        }
+        if indirect {
+            return Verdict::Deny(format!("`{program}' gets what it runs from another program; the guard cannot check it"));
+        }
+        Verdict::Allow
+    }
+
+    /// A command string that another shell runs.
+    fn nested(&self, text: &str) -> Verdict {
+        if self.depth >= 4 {
+            return Verdict::Deny("too many levels of commands in commands".into());
+        }
+        let prog = match parser::parse(text) {
+            Ok(p) => p,
+            Err(_) => return deny_text(text).map_or(Verdict::Allow, Verdict::Deny),
+        };
+        let inner = Guard { cwd: self.cwd.clone(), runtime: false, moves: changes_dir(&prog), depth: self.depth + 1 };
+        match inner.program(&prog) {
+            Verdict::Runtime(what) => Verdict::Deny(format!("{what} (in a command string; the guard cannot check it when it runs)")),
+            Verdict::Opaque => deny_text(text).map_or(Verdict::Allow, Verdict::Deny),
+            v => v,
+        }
+    }
+
+    fn remove(&self, program: &str, args: Words) -> Verdict {
+        let mut operands: Vec<&Option<String>> = Vec::new();
+        let mut options = true;
+        for arg in args {
+            match arg {
+                Some(a) if options && a == "--" => options = false,
+                Some(a) if options && a.starts_with('-') => {}
+                _ => operands.push(arg),
+            }
+        }
+        if operands.is_empty() {
+            return Verdict::Allow;
+        }
+        if !self.runtime {
+            for op in &operands {
+                let fixed = match op {
+                    // a word that the shell can still change: a pattern, a brace, `~`, `=name`
+                    Some(t) => !t.contains(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~')) && !t.starts_with('='),
+                    None => false,
+                };
+                if !fixed {
+                    return Verdict::Runtime(format!("the targets of `{program}' are known only when it runs"));
+                }
+                if self.moves && !op.as_ref().map_or(false, |t| t.starts_with('/')) {
+                    return Verdict::Runtime(format!("the directory of `{program}' is known only when it runs"));
+                }
+            }
+        }
+        let cwd = match self.cwd.as_ref().and_then(|c| std::fs::canonicalize(c).ok()) {
+            Some(c) => c,
+            None => return Verdict::Deny(format!("`{program}': the current directory is not known")),
+        };
+        let root = match workspace_root(&cwd) {
+            Some(r) => r,
+            None => return Verdict::Deny(format!("`{program}' outside a Git repository: `{}' has no Git root", cwd.display())),
+        };
+        for op in operands {
+            let op = op.as_deref().unwrap_or("");
+            if op == "~" || op.starts_with("~/") {
+                return Verdict::Deny(format!("`{program} {op}' is in the home directory"));
+            }
+            let target = resolve_target(&cwd, op);
+            if target == root || !target.starts_with(&root) {
+                return Verdict::Deny(format!("`{program}' target `{op}' is not below the Git root `{}'", root.display()));
+            }
+        }
+        Verdict::Allow
+    }
+
+    // ----- the syntax tree -----
+
+    fn program(&self, p: &Program) -> Verdict {
+        let mut v = Verdict::Allow;
+        for item in &p.items {
+            v = v.join(self.pipeline(&item.andor.first));
+            for (_, pl) in &item.andor.rest {
+                v = v.join(self.pipeline(pl));
+            }
+        }
+        v
+    }
+
+    fn pipeline(&self, pl: &Pipeline) -> Verdict {
+        let mut v = Verdict::Allow;
+        for (k, c) in pl.cmds.iter().enumerate() {
+            v = v.join(self.command(c, k > 0));
+        }
+        v
+    }
+
+    fn command(&self, c: &Command, piped: bool) -> Verdict {
+        match c {
+            Command::Simple(sc) => {
+                let mut v = Verdict::Allow;
+                for (_, w) in &sc.assigns {
+                    v = v.join(self.word(w));
+                }
+                for w in &sc.words {
+                    v = v.join(self.word(w));
+                }
+                v = v.join(self.redirs(&sc.redirs));
+                let words: Vec<Option<String>> = sc.words.iter().map(literal).collect();
+                if piped {
+                    // `... | sh`: the shell runs what the pipe gives it
+                    if let Some(Some(name)) = words.first() {
+                        let script = words[1..].iter().any(|a| a.as_ref().map_or(true, |a| !a.starts_with('-') || a.contains('c')));
+                        if SHELLS.contains(&base(name)) && !script {
+                            return Verdict::Deny(format!("`{name}' runs what the pipe gives it; the guard cannot check it"));
+                        }
+                    }
+                }
+                v.join(self.words(&words, false))
+            }
+            Command::FuncDef(_, body) => self.command(body, false),
+            Command::Compound(comp, redirs) => {
+                let v = self.redirs(redirs);
+                v.join(match comp {
+                    Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
+                    Compound::If { conds, els } => {
+                        let mut v = Verdict::Allow;
+                        for (c, b) in conds {
+                            v = v.join(self.program(c)).join(self.program(b));
+                        }
+                        match els {
+                            Some(p) => v.join(self.program(p)),
+                            None => v,
+                        }
+                    }
+                    Compound::While { cond, body, .. } => self.program(cond).join(self.program(body)),
+                    Compound::For { words, body, .. } => {
+                        let mut v = Verdict::Allow;
+                        for w in words.iter().flatten() {
+                            v = v.join(self.word(w));
+                        }
+                        v.join(self.program(body))
+                    }
+                    Compound::Case { word, arms } => {
+                        let mut v = self.word(word);
+                        for (pats, body) in arms {
+                            for p in pats {
+                                v = v.join(self.word(p));
+                            }
+                            v = v.join(self.program(body));
+                        }
+                        v
+                    }
+                })
+            }
+        }
+    }
+
+    fn redirs(&self, redirs: &[Redirect]) -> Verdict {
+        let mut v = Verdict::Allow;
+        for r in redirs {
+            v = v.join(self.word(&r.word));
+            if let Some(h) = &r.here {
+                v = v.join(self.word(&h.borrow()));
+            }
+        }
+        v
+    }
+
+    /// Command substitutions in a word are commands too.
+    fn word(&self, parts: &[Part]) -> Verdict {
+        let mut v = Verdict::Allow;
+        for p in parts {
+            v = v.join(match p {
+                Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => Verdict::Allow,
+                Part::DQ(inner) | Part::Arith(inner) => self.word(inner),
+                Part::CmdSub(prog) => self.program(prog),
+                Part::Param(pe) => match &pe.op {
+                    ParamOp::Plain | ParamOp::Length => Verdict::Allow,
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Assign { word, .. }
+                    | ParamOp::Error { word, .. }
+                    | ParamOp::Alt { word, .. }
+                    | ParamOp::TrimPrefix { word, .. }
+                    | ParamOp::TrimSuffix { word, .. } => self.word(word),
+                    ParamOp::Replace { pat, rep, .. } => self.word(pat).join(self.word(rep)),
+                    ParamOp::Substr { off, len } => {
+                        let v = self.word(off);
+                        match len {
+                            Some(l) => v.join(self.word(l)),
+                            None => v,
+                        }
+                    }
+                },
+            });
+        }
+        v
+    }
+}
+
+/// True if a command of the list can change the current directory.
+fn changes_dir(p: &Program) -> bool {
+    fn cmd(c: &Command) -> bool {
+        match c {
+            Command::Simple(sc) => match sc.words.first().map(literal) {
+                Some(Some(n)) => matches!(n.as_str(), "cd" | "chdir" | "pushd" | "popd" | "eval" | "." | "source"),
+                Some(None) => true,
+                None => false,
+            },
+            Command::FuncDef(_, body) => cmd(body),
+            Command::Compound(comp, _) => match comp {
+                Compound::Brace(p) | Compound::Subshell(p) => changes_dir(p),
+                Compound::If { conds, els } => {
+                    conds.iter().any(|(c, b)| changes_dir(c) || changes_dir(b)) || els.as_ref().map_or(false, changes_dir)
+                }
+                Compound::While { cond, body, .. } => changes_dir(cond) || changes_dir(body),
+                Compound::For { body, .. } => changes_dir(body),
+                Compound::Case { arms, .. } => arms.iter().any(|(_, b)| changes_dir(b)),
+            },
+        }
+    }
+    p.items.iter().any(|i| i.andor.first.cmds.iter().any(cmd) || i.andor.rest.iter().any(|(_, pl)| pl.cmds.iter().any(cmd)))
+}
+
+fn workspace_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors().find(|d| d.join(".git").exists()).and_then(|d| std::fs::canonicalize(d).ok())
+}
+
+fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
+    let raw = Path::new(operand);
+    let candidate = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
+    std::fs::canonicalize(&candidate).unwrap_or_else(|_| lexical_normalize(&candidate))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => result.push(p.as_os_str()),
+            Component::RootDir => result.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            Component::Normal(part) => result.push(part),
+        }
+    }
+    result
+}
+
+/// The rule for a command that rush cannot read: block it if a guarded word is in it.
+/// This is how cap reads every command with shell syntax.
+pub fn deny_text(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|w| !w.is_empty()).collect();
+    let has = |w: &str| words.iter().any(|x| *x == w);
+    let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
+        .iter()
+        .find(|w| has(w))
+        .map(|w| w.to_string())
+        .or_else(|| words.iter().find(|w| w.starts_with("mkfs")).map(|w| w.to_string()))
+        .or_else(|| (has("find") && ["-delete", "-exec", "-execdir", "-ok", "-okdir"].iter().any(|w| has(w))).then(|| "find -delete or -exec".to_string()))
+        .or_else(|| (has("git") && (has("--hard") || has("clean"))).then(|| "git reset --hard or git clean".to_string()))?;
+    Some(format!("the command has `{found}' in it and syntax that rush cannot read, so the guard cannot check it"))
+}
+
+/// The check before anything runs.
+pub fn check(prog: &Program) -> Verdict {
+    let g = Guard { cwd: std::env::current_dir().ok(), runtime: false, moves: changes_dir(prog), depth: 0 };
+    g.program(prog)
+}
+
+/// The check of one program that rush is about to start, with its final arguments.
+pub fn deny_argv(argv: &[String]) -> Option<String> {
+    let first = base(argv.first()?);
+    // most programs: no more work than this
+    if !(is_guarded(first) || WRAPPERS.contains(&first) || RUNNERS.contains(&first) || matches!(first, "find" | "gfind" | "bfs" | "rg" | "sort"))
+    {
+        return None;
+    }
+    let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
+    let g = Guard { cwd: std::env::current_dir().ok(), runtime: true, moves: false, depth: 0 };
+    match g.words(&words, false) {
+        Verdict::Deny(reason) => Some(reason),
+        _ => None,
+    }
+}

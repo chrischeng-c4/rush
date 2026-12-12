@@ -20,6 +20,7 @@
 //! `RUSH_AGENT_TRACE=<file>` appends one line for each call: the route and the reason.
 
 use crate::ast::*;
+use crate::guard::{self, literal, Verdict};
 use crate::parser;
 use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
@@ -299,18 +300,6 @@ struct Check<'a> {
 
 type Reason = Result<(), String>;
 
-fn literal(w: &Word) -> Option<String> {
-    let mut out = String::new();
-    for p in w {
-        match p {
-            Part::Lit(s) | Part::Quoted(s) => out.push_str(s),
-            Part::DQ(inner) => out.push_str(&literal(inner)?),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
 impl Check<'_> {
     fn program(&self, p: &Program) -> Reason {
         for item in &p.items {
@@ -539,6 +528,13 @@ fn trace(route: &str, reason: &str) {
     }
 }
 
+/// The guard does not let the command run. Status 126: the command cannot run.
+pub fn blocked(reason: &str) -> ! {
+    trace("blocked", reason);
+    sys::err(&format!("guard: not run: {reason}"));
+    unsafe { libc::_exit(126) }
+}
+
 /// Give the invocation to another shell, unchanged.
 fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
     trace(shell.rsplit('/').next().unwrap_or(shell), reason);
@@ -597,14 +593,35 @@ pub fn run(inv: &OsStr) -> ! {
         None => hand_over(&zsh, inv, "the form of the invocation is not known"),
     };
     let index = load_index(&parsed.snapshot);
-    if !index.ok {
-        hand_over(&zsh, inv, "the snapshot has a statement that rush cannot apply");
-    }
     let prog = match parser::parse(&parsed.command) {
         Ok(p) => p,
-        Err(e) => hand_over(&zsh, inv, &format!("rush cannot parse the command: {}", e.msg)),
+        Err(e) => {
+            if let Some(reason) = guard::deny_text(&parsed.command) {
+                blocked(&reason);
+            }
+            hand_over(&zsh, inv, &format!("rush cannot parse the command: {}", e.msg))
+        }
     };
-    if let Err(reason) = (Check { index: &index }).program(&prog) {
+    let verdict = guard::check(&prog);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    let to_zsh = if index.ok {
+        (Check { index: &index }).program(&prog).err()
+    } else {
+        Some("the snapshot has a statement that rush cannot apply".to_string())
+    };
+    if let Some(reason) = to_zsh {
+        // zsh runs the command, so this is the last look at it
+        match verdict {
+            Verdict::Runtime(what) => blocked(&format!("{what}, and zsh runs this command ({reason}), so the guard cannot check it then")),
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(&parsed.command) {
+                    blocked(&r);
+                }
+            }
+            _ => {}
+        }
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
@@ -621,6 +638,7 @@ pub fn run(inv: &OsStr) -> ! {
     }
     let mut sh = Shell::new();
     sh.opts.zsh = true;
+    sh.opts.guard = true;
     if let Some(path) = index.path {
         // the snapshot sets PATH for every command
         let _ = sh.set_var("PATH", path);

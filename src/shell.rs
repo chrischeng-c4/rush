@@ -57,6 +57,8 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
+    /// Agent prefix mode: ask the guard before a program starts.
+    pub guard: bool,
 }
 
 pub type Saved = Vec<(i32, i32)>;
@@ -1623,6 +1625,11 @@ impl Shell {
     }
 
     pub fn spawn_external(&mut self, argv: &[String], temp: &[(String, String)], mode: Mode) -> Launch {
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(argv) {
+                crate::agent::blocked(&reason);
+            }
+        }
         let path = match temp.iter().find(|(n, _)| n == "PATH") {
             Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
             _ => self.resolve(&argv[0]),
