@@ -463,3 +463,87 @@ fn recorded_hook_and_mcp_invocations_go_to_sh() {
         assert_eq!((r.stdout, r.stderr, r.code), (s.stdout, s.stderr, s.code), "{name}");
     }
 }
+
+/// An alias of the snapshot that only adds flags about colour, or `--exclude-dir` to a
+/// `grep` that does not search directories: rush runs the command with no alias, and
+/// the result is the result of zsh with the alias.
+#[test]
+fn aliases_that_only_add_harmless_flags_run_in_rush() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("agent-soft");
+    let text = format!(
+        "# Snapshot file\nunalias -a 2>/dev/null || true\n\
+         alias -- grep='grep --color=auto --exclude-dir={{.bzr,CVS,.git,.hg,.svn,.idea,.tox,.venv,venv}}'\n\
+         alias -- ls='ls -G'\nalias -- cat='cat -n'\nalias -- egrep='grep -E'\nalias -- sort='sort -r'\n\
+         alias -- wc='wc -l'\nwc () {{\n\tcommand wc \"$@\"\n}}\n\
+         export PATH='{}:/usr/bin:/bin'\n",
+        env.fx.dir.join("snapbin").display()
+    );
+    std::fs::write(&env.snapshot, text).unwrap();
+    std::fs::create_dir_all(env.fx.dir.join("sub/.git")).unwrap();
+    std::fs::write(env.fx.dir.join("sub/.git/config"), "foo in git\n").unwrap();
+    std::fs::write(env.fx.dir.join("sub/r.txt"), "foo in sub\n").unwrap();
+
+    let in_rush = [
+        "grep foo f.txt",
+        "grep -n foo f.txt",
+        "grep -c foo f.txt g.txt",
+        "grep -i FOO < f.txt",
+        "grep -E 'foo|zeta' f.txt | grep -v bar",
+        "grep nomatch f.txt; echo status=$?",
+        "grep foo nofile.txt 2>/dev/null; echo status=$?",
+        "grep -n 'line 2999[0-9] ' big.txt",
+        "grep foo sub; echo status=$?",
+        "echo \"$(grep -c foo f.txt)\"",
+        "ls sub",
+        "ls -la sub | grep -c rs",
+        "ls -1 sub/deep nodir; echo status=$?",
+    ];
+    let mut failures = Vec::new();
+    for cmd in in_rush {
+        let inv = env.inv(cmd, true);
+        let (z, zcwd) = env.zsh_inv(&inv, None);
+        let (r, rcwd, trace) = env.rush_inv(&inv, None);
+        if route(&trace) != "rush" {
+            failures.push(format!("{cmd:?}: route is {trace:?}, not rush"));
+        } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
+            failures.push(format!("{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+        }
+    }
+    // the flags of the alias can have an effect, or the alias is of another kind
+    let in_zsh = [
+        "grep -r foo sub",
+        "grep -Rn foo sub",
+        "grep -nr foo .",
+        "grep -d recurse foo sub",
+        "grep --recursive foo sub",
+        "grep --include='*.txt' foo f.txt",
+        "opt=-r; grep $opt foo sub",
+        // an argument that is not literal can be a flag
+        "for f in f.txt g.txt; do grep -c o $f; done",
+        "grep foo f.txt > /dev/stdout",
+        "CLICOLOR_FORCE=1 ls sub",
+        "export GREP_COLOR=1; grep foo f.txt",
+        "cat f.txt",
+        "egrep foo f.txt",
+        "sort g.txt",
+        "wc f.txt",
+        "command -v grep",
+    ];
+    for cmd in in_zsh {
+        let inv = env.inv(cmd, true);
+        let (z, zcwd) = env.zsh_inv(&inv, None);
+        let (r, rcwd, trace) = env.rush_inv(&inv, None);
+        if route(&trace) != "zsh" {
+            failures.push(format!("{cmd:?}: route is {trace:?}, not zsh"));
+        } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
+            failures.push(format!("{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+        }
+    }
+    // `--exclude-dir` does have an effect in the search of directories: the reason for the rule
+    let (z, _) = env.zsh_inv(&env.inv("grep -r foo sub", true), None);
+    assert_eq!(z.stdout, "sub/r.txt:foo in sub\n");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

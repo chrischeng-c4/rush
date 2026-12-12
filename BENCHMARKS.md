@@ -66,35 +66,36 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rush-main cargo run --release --example agent
 
 | command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
 |---|---:|---:|---:|
-| `true` | 18.67 | 13.92 | 2.55 |
-| `echo hello` | 18.71 | 13.88 | 2.62 |
-| `cat notes.txt` | 16.74 | 16.49 | 2.65 |
-| `sed -n '100,140p' big.txt` | 18.92 | 16.95 | 2.73 |
-| `grep -n needle big.txt` | 24.72 | 25.22 | 27.76 |
-| `ls` | 18.92 | 16.67 | 19.03 |
-| `git status --short` | 38.96 | 25.70 | 13.29 |
-| **all calls** | **19.26** | **16.72** | **3.07** |
+| `true` | 21.28 | 14.67 | 2.88 |
+| `echo hello` | 21.13 | 14.58 | 2.96 |
+| `cat notes.txt` | 18.98 | 19.41 | 2.99 |
+| `sed -n '100,140p' big.txt` | 21.04 | 19.29 | 3.05 |
+| `grep -n needle big.txt` | 26.59 | 26.79 | 30.10 |
+| `ls` | 21.30 | 18.42 | 2.96 |
+| `git status --short` | 46.59 | 28.36 | 15.31 |
+| **all calls** | **23.91** | **19.95** | **3.50** |
 
-check: path 3 (3.07 ms) is below path 1 (19.26 ms)
+check: path 3 (3.50 ms) is below path 1 (23.91 ms)
 
 #### Wall time for one call (ms, median)
 
 | command | 1: zsh + snapshot + cap run | 2: zsh + snapshot | 3: rush --agent-prefix |
 |---|---:|---:|---:|
-| `true` | 23.60 | 16.38 | 3.51 |
-| `echo hello` | 22.76 | 16.42 | 3.62 |
-| `cat notes.txt` | 20.44 | 19.62 | 3.61 |
-| `sed -n '100,140p' big.txt` | 24.92 | 19.83 | 3.64 |
-| `grep -n needle big.txt` | 29.86 | 29.49 | 33.43 |
-| `ls` | 23.80 | 19.65 | 23.45 |
-| `git status --short` | 48.77 | 32.67 | 17.87 |
-| **all calls** | **25.31** | **20.30** | **5.60** |
+| `true` | 27.70 | 19.19 | 4.11 |
+| `echo hello` | 32.02 | 19.12 | 4.83 |
+| `cat notes.txt` | 26.15 | 25.52 | 4.11 |
+| `sed -n '100,140p' big.txt` | 32.27 | 28.10 | 4.59 |
+| `grep -n needle big.txt` | 45.38 | 34.50 | 38.17 |
+| `ls` | 30.35 | 24.75 | 4.67 |
+| `git status --short` | 66.92 | 42.78 | 25.71 |
+| **all calls** | **33.52** | **27.83** | **6.04** |
 
 讀法：
 
-- rush 自己執行的指令（`true`、`echo`、`cat`、`sed`）：CPU 約 2.6–2.7 ms，路徑 1 約 17–19 ms。省下的是 zsh 啟動、載入 snapshot、以及 `cap run` 那一層。
-- `git status`：rush 仍要啟動 `git`，所以是 13.3 ms 對 39.0 ms。
-- **`grep` 與 `ls` 沒有變快**：在這台機器的 snapshot 裡 `grep`、`find` 是 function，`ls` 是 alias（`ls -G`）。rush 遇到 snapshot 的 alias 或 function 一律交給 zsh，所以這兩列走的是「rush 啟動 → 判斷 → `zsh -c`」，比路徑 2 多出 rush 自己的 2–3 ms。寫成 `command grep …` 才會由 rush 執行（見下表）。
+- rush 自己執行的指令（`true`、`echo`、`cat`、`sed`、`ls`）：CPU 約 2.9–3.1 ms，路徑 1 約 19–21 ms。省下的是 zsh 啟動、載入 snapshot、以及 `cap run` 那一層。
+- `git status`：rush 仍要啟動 `git`，所以是 15.3 ms 對 46.6 ms。
+- **`ls` 現在由 rush 執行**（上一次量是 19.03 ms，走 zsh）。snapshot 裡 `ls` 是 `alias -- ls='ls -G'`。alias 的值是同一個指令加上只影響顏色的旗標、而且輸出不是終端機時，rush 不經 alias 直接執行；規則與條件見 README 的「路由」。
+- **`grep` 仍然走 zsh，而且不應該由 rush 取代**。這台機器的 snapshot 裡 `grep` 有兩個定義：`alias -- grep='grep --color=auto --exclude-dir={...}'`，以及 Claude Code 自己產生的 `function grep`。那個 function 在大多數情況下執行的是 Claude Code 內建的 ugrep（`ARGV0=ugrep <claude 執行檔>`），不是 `/usr/bin/grep`。兩者的結果不同：在 22 個常見形式裡有 7 個不同（多個檔案時的輸出順序、`grep foo <目錄>` 會自動往下搜尋、binary 檔、錯誤訊息、沒有樣式時的訊息）。rush 對 alias 的新規則只在名稱沒有第二個定義時才適用，所以 `grep` 照舊交給 zsh，路徑 3 比路徑 2 多出 rush 自己的約 3 ms。寫成 `command grep …` 時由 rush 執行（見下表），那也是 `/usr/bin/grep` 的行為。`find` 同樣是 Claude Code 產生的 function（執行內建的 bfs）。
 
 ### 階段 3 加入的內建工具在這條路徑上的數字
 
@@ -115,7 +116,7 @@ check: path 3 (3.07 ms) is below path 1 (19.26 ms)
 | `command ls -l` | 21.59 | 5.04 | rush |
 | `command find . -name '*.txt'` | 20.70 | 4.24 | rush |
 | `grep -n 'line 2999[0-9] ' big.txt` | 29.13 | 32.46 | zsh |
-| `ls -l` | 21.60 | 25.47 | zsh |
+| `ls -l` | 21.60 | 25.47 | zsh（量測當時；現在是 rush，見上面 `ls` 的說明） |
 | `find . -name '*.txt'` | 32.64 | 35.31 | zsh |
 
 這張表與上面三條路徑的表不是同一次執行，絕對值不能互相比較；同一列內的兩個數字是輪流量的。

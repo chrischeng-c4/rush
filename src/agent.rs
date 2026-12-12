@@ -134,14 +134,46 @@ fn is_bash_invocation(s: &str) -> bool {
 struct Index {
     /// Names of aliases and functions: "\nname\nname\n".
     names: String,
+    /// Names of the aliases that only add flags with no effect while the output is not
+    /// a terminal (see `soft_alias`): " name name ".
+    soft: String,
     path: Option<String>,
     /// False if the snapshot has a statement that rush cannot apply.
     ok: bool,
 }
 
 impl Index {
+    fn empty() -> Index {
+        Index { names: String::from("\n"), soft: String::from(" "), path: None, ok: true }
+    }
+
     fn has(&self, name: &str) -> bool {
         !name.contains('\n') && self.names.contains(&format!("\n{name}\n"))
+    }
+
+    fn soft(&self, name: &str) -> bool {
+        self.soft.contains(&format!(" {name} "))
+    }
+}
+
+/// An alias of a command to the same command with more flags, where the flags change
+/// nothing while the output is not a terminal:
+/// `grep` with `--color=auto` and `--exclude-dir=...` (that one has an effect only in a
+/// search of directories), `ls` with `-G`. `Check::soft_ok` tests the command itself.
+fn soft_alias(name: &str, value: &str) -> bool {
+    let mut words = value.split(' ');
+    if words.next() != Some(name) {
+        return false;
+    }
+    match name {
+        "grep" => words.all(|w| {
+            w == "--color=auto"
+                || w.strip_prefix("--exclude-dir=").map_or(false, |v| {
+                    !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b',' | b'{' | b'}' | b'-'))
+                })
+        }),
+        "ls" => words.all(|w| w == "-G"),
+        _ => false,
     }
 }
 
@@ -165,12 +197,17 @@ fn unquote_value(v: &str) -> Option<String> {
 }
 
 fn build_index(text: &str) -> Index {
-    let mut idx = Index { names: String::from("\n"), path: None, ok: true };
+    let mut idx = Index::empty();
+    let mut soft = Vec::new();
     for line in text.lines() {
         if let Some(r) = line.strip_prefix("alias -- ") {
             if let Some(eq) = r.find('=') {
-                idx.names.push_str(&r[..eq]);
+                let name = &r[..eq];
+                idx.names.push_str(name);
                 idx.names.push('\n');
+                if unquote_value(&r[eq + 1..]).map_or(false, |v| soft_alias(name, &v)) {
+                    soft.push(name);
+                }
             }
         } else if let Some(name) = line.strip_suffix(" () {") {
             if !name.starts_with(|c: char| c.is_whitespace()) {
@@ -188,6 +225,13 @@ fn build_index(text: &str) -> Index {
                 Some(p) => idx.path = Some(p),
                 None => idx.ok = false,
             }
+        }
+    }
+    for name in soft {
+        // not if the snapshot has the name a second time (a function, another alias)
+        if idx.names.matches(&format!("\n{name}\n")).count() == 1 && !idx.soft(name) {
+            idx.soft.push_str(name);
+            idx.soft.push(' ');
         }
     }
     idx
@@ -234,20 +278,23 @@ fn load_index(snapshot: &str) -> Index {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(c.as_ptr(), &mut st) } != 0 {
         // zsh goes on without the snapshot (`source ... || true`)
-        return Index { names: String::from("\n"), path: None, ok: true };
+        return Index::empty();
     }
-    let stamp = format!("rush-agent-index 1 {} {} {}", st.st_mtime, st.st_mtime_nsec, st.st_size);
+    let stamp = format!("rush-agent-index 2 {} {} {}", st.st_mtime, st.st_mtime_nsec, st.st_size);
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
     let cache = cache_dir().map(|d| format!("{d}/{base}.idx"));
     if let Some(cache) = &cache {
         if let Some((data, cst)) = read_file(cache, true) {
             if cst.st_uid == unsafe { libc::getuid() } {
                 if let Ok(text) = String::from_utf8(data) {
-                    let mut lines = text.splitn(4, '\n');
-                    if let (Some(head), Some(ok), Some(path), Some(names)) = (lines.next(), lines.next(), lines.next(), lines.next()) {
-                        if head == stamp && names.ends_with('\n') {
+                    let mut lines = text.splitn(5, '\n');
+                    if let (Some(head), Some(ok), Some(path), Some(soft), Some(names)) =
+                        (lines.next(), lines.next(), lines.next(), lines.next(), lines.next())
+                    {
+                        if head == stamp && names.ends_with('\n') && soft.starts_with(' ') && soft.ends_with(' ') {
                             return Index {
                                 names: format!("\n{names}"),
+                                soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
                                 ok: ok == "ok",
                             };
@@ -259,7 +306,7 @@ fn load_index(snapshot: &str) -> Index {
     }
     let text = match read_file(snapshot, false) {
         Some((data, _)) => String::from_utf8_lossy(&data).into_owned(),
-        None => return Index { names: String::from("\n"), path: None, ok: true },
+        None => return Index::empty(),
     };
     let idx = build_index(&text);
     if let Some(cache) = &cache {
@@ -267,7 +314,7 @@ fn load_index(snapshot: &str) -> Index {
             Some(p) if !p.contains('\n') => format!("P{p}"),
             _ => "-".to_string(),
         };
-        let body = format!("{stamp}\n{}\n{path_line}\n{}", if idx.ok { "ok" } else { "no" }, &idx.names[1..]);
+        let body = format!("{stamp}\n{}\n{path_line}\n{}\n{}", if idx.ok { "ok" } else { "no" }, idx.soft, &idx.names[1..]);
         let tmp = format!("{cache}.{}", unsafe { libc::getpid() });
         let fd = sys::open(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600);
         if fd >= 0 {
@@ -314,6 +361,8 @@ const ZSH_PARAMS: &[&str] = &[
 
 struct Check<'a> {
     index: &'a Index,
+    /// The text of the command.
+    text: &'a str,
 }
 
 type Reason = Result<(), String>;
@@ -402,13 +451,13 @@ impl Check<'_> {
             Some(n) => n,
             None => return Err("the name of the command is not literal".into()),
         };
-        if self.index.has(&name) {
+        let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
+        if self.index.has(&name) && !(self.index.soft(&name) && self.soft_ok(&name, &args)) {
             return Err(format!("`{name}' is an alias or a function of the snapshot"));
         }
         if ZSH_COMMANDS.contains(&name.as_str()) {
             return Err(format!("`{name}' is a command of zsh"));
         }
-        let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
         let flag = |ok: &dyn Fn(&str) -> bool| args.iter().all(|a| a.as_ref().map_or(true, |a| !a.starts_with('-') || ok(a)));
         let same = match name.as_str() {
             "read" => flag(&|a| a == "-r"),
@@ -445,6 +494,30 @@ impl Check<'_> {
             self.word(w, false)?;
         }
         Ok(())
+    }
+
+    /// The command has a name that is a soft alias (`soft_alias`). True if the flags of
+    /// the alias change nothing for this command, so rush can run it with no alias.
+    fn soft_ok(&self, name: &str, args: &[Option<String>]) -> bool {
+        // the flags are about colour: no terminal on the output, and no terminal or
+        // colour variable in the text of the command
+        if sys::isatty(1) || sys::isatty(2) || ["/dev/tty", "/dev/std", "/dev/fd", "COLOR"].iter().any(|t| self.text.contains(t)) {
+            return false;
+        }
+        match name {
+            // `--exclude-dir` has an effect in a search of directories only. A long
+            // option, or a group of flags with `r`, `R` or `d`, can start one; an
+            // argument that is not literal can be such a flag.
+            "grep" => {
+                std::env::var_os("GREP_OPTIONS").is_none()
+                    && args.iter().all(|a| match a {
+                        Some(a) => !(a.starts_with("--") && a.len() > 2) && !(a.starts_with('-') && a.contains(['r', 'R', 'd'])),
+                        None => false,
+                    })
+            }
+            "ls" => std::env::var_os("CLICOLOR_FORCE").is_none(),
+            _ => false,
+        }
     }
 
     fn redirs(&self, redirs: &[Redirect]) -> Reason {
@@ -625,7 +698,7 @@ pub fn run(inv: &OsStr) -> ! {
         blocked(reason);
     }
     let to_zsh = if index.ok {
-        (Check { index: &index }).program(&prog).err()
+        (Check { index: &index, text: &parsed.command }).program(&prog).err()
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
     };

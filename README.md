@@ -102,6 +102,17 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 設 `RUSH_AGENT_TRACE=<檔案>` 時，每次呼叫會附加一行 `route<TAB>原因`。
 
+**只加上無害旗標的 alias。** snapshot 裡的 alias 通常讓指令走 zsh。例外是 alias 的值為「同一個指令加上對這次呼叫沒有作用的旗標」，這時 rush 不經 alias 直接執行，結果與 zsh 相同：
+
+| alias | 認得的值 | 這次呼叫必須符合 |
+|---|---|---|
+| `ls` | `ls -G` | 環境沒有 `CLICOLOR_FORCE` |
+| `grep` | `grep` 加上 `--color=auto` 與 `--exclude-dir=...` | 每個參數都是 literal；沒有長選項；沒有含 `r`、`R`、`d` 的旗標（`--exclude-dir` 只在搜尋目錄時有作用）；環境沒有 `GREP_OPTIONS` |
+
+共同條件：stdout 與 stderr 都不是終端機；指令文字裡沒有 `/dev/tty`、`/dev/std*`、`/dev/fd`、`COLOR`；snapshot 裡這個名稱沒有第二個定義（function 或另一個 alias）。任何一項不符合就照舊交給 zsh。其他 alias（`ll='ls -lh'`、`egrep='grep -E'` 等）一律走 zsh。
+
+在這台機器上，`ls` 適用這條規則；`grep` 不適用，因為 snapshot 另外有 Claude Code 產生的 `function grep`（執行它內建的 ugrep，結果與 `/usr/bin/grep` 不同），說明見 `BENCHMARKS.md` 的「Agent path」。
+
 invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
 
 注意：snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `grep`、`find` 是 snapshot 的 function，`ls` 是 alias，所以直接寫這三個名稱不會用到內建工具；寫成 `command grep …` 才會。
