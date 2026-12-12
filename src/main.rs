@@ -1,0 +1,161 @@
+//! rush: a small, fast shell for a common subset of POSIX sh.
+
+#![no_main]
+
+mod arith;
+mod ast;
+mod builtins;
+mod editor;
+mod expand;
+mod interactive;
+mod parser;
+mod pattern;
+mod shell;
+mod sys;
+mod tools;
+
+use shell::{flow_status, Shell};
+
+const HELP: &str = "usage: rush [options] [script [args...]]
+       rush [options] -c command [name [args...]]
+
+options:
+  -c command   run the command string
+  -s           read commands from standard input
+  -i           interactive mode
+  -l           accepted and ignored (rush reads no login files)
+  -e -u -x -f  same as `set -e`, `set -u`, `set -x`, `set -f`
+  -o name      same as `set -o name` (errexit, nounset, xtrace, noglob, pipefail)
+  --version    print the version
+  --help       print this text
+
+environment:
+  RUSH_EXTERNAL=1   do not run cat, wc, head, tail, grep, ls and similar commands in-process
+";
+
+fn finish(sh: &mut Shell, st: i32) -> ! {
+    sh.last_status = st;
+    sh.run_exit_trap();
+    unsafe { libc::_exit(st & 0xff) }
+}
+
+fn usage_error(msg: &str) -> ! {
+    sys::err(msg);
+    unsafe { libc::_exit(2) }
+}
+
+/// The C entry point. Rust's own start-up code is skipped: it costs about a third
+/// of a millisecond in every start, and rush needs none of what it sets up.
+#[no_mangle]
+pub extern "C" fn main(_argc: libc::c_int, _argv: *const *const libc::c_char) -> libc::c_int {
+    real_main();
+    0
+}
+
+fn real_main() {
+    unsafe {
+        // Rust starts with SIGPIPE ignored; a shell and its children need the default.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut sh = Shell::new();
+    let mut command = false;
+    let mut interactive = false;
+    let mut stdin = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "--version" {
+            sys::write_all(1, format!("rush {}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+            return;
+        }
+        if a == "--help" {
+            sys::write_all(1, HELP.as_bytes());
+            return;
+        }
+        let on = a.starts_with('-');
+        if !(on || a.starts_with('+')) || a.len() < 2 {
+            break;
+        }
+        i += 1;
+        for c in a[1..].chars() {
+            match c {
+                'c' => command = true,
+                'i' => interactive = true,
+                's' => stdin = true,
+                'l' => {}
+                'o' => {
+                    let name = match args.get(i) {
+                        Some(n) => n,
+                        None => usage_error("-o: option name required"),
+                    };
+                    if !builtins::set_named(&mut sh, name, on) {
+                        usage_error(&format!("-o {name}: option not supported"));
+                    }
+                    i += 1;
+                }
+                c => {
+                    if !builtins::set_flag(&mut sh, c, on) {
+                        usage_error(&format!("-{c}: option not supported (see rush --help)"));
+                    }
+                }
+            }
+        }
+    }
+    if command {
+        let src = match args.get(i) {
+            Some(s) => s,
+            None => usage_error("-c: command string required"),
+        };
+        if let Some(name) = args.get(i + 1) {
+            sh.arg0 = name.clone();
+            sh.positional = args[i + 2..].to_vec();
+        }
+        let prog = match parser::parse(src) {
+            Ok(p) => p,
+            Err(e) => {
+                sys::err(&e.msg);
+                unsafe { libc::_exit(2) }
+            }
+        };
+        let st = if interactive {
+            sh.interactive = true;
+            flow_status(sh.run_program(&prog))
+        } else {
+            flow_status(sh.run_program_tail(&prog))
+        };
+        finish(&mut sh, st);
+    }
+    if !stdin && i < args.len() {
+        let path = &args[i];
+        sh.arg0 = path.clone();
+        sh.positional = args[i + 1..].to_vec();
+        let src = match std::fs::read(path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => {
+                sys::err(&format!("{path}: {}", sys::strerror(e.raw_os_error().unwrap_or(0))));
+                unsafe { libc::_exit(127) }
+            }
+        };
+        let prog = match parser::parse(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                sys::err(&format!("{path}: {}", e.msg));
+                unsafe { libc::_exit(2) }
+            }
+        };
+        let st = flow_status(sh.run_program_tail(&prog));
+        finish(&mut sh, st);
+    }
+    sh.positional = args[i.min(args.len())..].to_vec();
+    let st = if interactive || (sys::isatty(0) && sys::isatty(2)) {
+        interactive::run(&mut sh)
+    } else {
+        interactive::run_stream(&mut sh)
+    };
+    finish(&mut sh, st);
+}

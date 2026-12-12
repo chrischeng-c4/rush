@@ -1,0 +1,1216 @@
+//! Lexer and recursive-descent parser for the supported POSIX sh subset.
+
+use crate::ast::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Debug)]
+pub struct ParseError {
+    pub msg: String,
+    /// The input ended before the construct was complete.
+    pub incomplete: bool,
+}
+
+type PR<T> = Result<T, ParseError>;
+
+#[derive(Debug)]
+enum Tok {
+    Word(Word),
+    Op(&'static str),
+    Io(i32),
+    Newline,
+    Eof,
+}
+
+struct Pending {
+    delim: Vec<u8>,
+    strip: bool,
+    quoted: bool,
+    body: Rc<RefCell<Word>>,
+}
+
+pub struct Parser<'a> {
+    s: &'a [u8],
+    pos: usize,
+    tok: Option<Tok>,
+    pending: Vec<Pending>,
+}
+
+const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
+const RESERVED: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
+    "in", "{", "}", "!",
+];
+
+pub fn parse(src: &str) -> PR<Program> {
+    let mut p = Parser::new(src.as_bytes());
+    let prog = p.parse_list()?;
+    match p.next()? {
+        Tok::Eof => {}
+        t => return Err(p.unexpected(&t)),
+    }
+    if !p.pending.is_empty() {
+        return Err(ParseError { msg: "here-document has no body".into(), incomplete: true });
+    }
+    Ok(prog)
+}
+
+/// Parse text with double-quote rules and no closing quote (used for PS1).
+pub fn parse_dq_text(src: &str) -> PR<Word> {
+    let mut p = Parser::new(src.as_bytes());
+    Ok(vec![Part::DQ(p.read_dq(None)?)])
+}
+
+fn is_name_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn is_name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+pub fn is_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && is_name_start(b[0]) && b.iter().all(|c| is_name_char(*c))
+}
+
+fn is_assign_prefix(lit: &[u8]) -> bool {
+    lit.len() >= 2
+        && lit[lit.len() - 1] == b'='
+        && is_name_start(lit[0])
+        && lit[..lit.len() - 1].iter().all(|c| is_name_char(*c))
+}
+
+fn push_quoted(parts: &mut Word, s: String) {
+    if let Some(Part::Quoted(prev)) = parts.last_mut() {
+        prev.push_str(&s);
+    } else {
+        parts.push(Part::Quoted(s));
+    }
+}
+
+fn flush(parts: &mut Word, lit: &mut Vec<u8>) {
+    if !lit.is_empty() {
+        parts.push(Part::Lit(String::from_utf8_lossy(lit).into_owned()));
+        lit.clear();
+    }
+}
+
+fn tok_text(t: &Tok) -> String {
+    match t {
+        Tok::Word(w) => match w.first() {
+            Some(Part::Lit(s)) => s.clone(),
+            _ => "word".into(),
+        },
+        Tok::Op(o) => (*o).into(),
+        Tok::Io(n) => n.to_string(),
+        Tok::Newline => "newline".into(),
+        Tok::Eof => "end of input".into(),
+    }
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(s: &'a [u8]) -> Parser<'a> {
+        Parser { s, pos: 0, tok: None, pending: Vec::new() }
+    }
+
+    fn cur(&self) -> Option<u8> {
+        self.s.get(self.pos).copied()
+    }
+
+    fn at(&self, n: usize) -> Option<u8> {
+        self.s.get(self.pos + n).copied()
+    }
+
+    fn lex_err<T>(&self, msg: &str) -> PR<T> {
+        Err(ParseError { msg: msg.into(), incomplete: self.pos >= self.s.len() })
+    }
+
+    fn unsupported<T>(&self, msg: &str) -> PR<T> {
+        Err(ParseError { msg: msg.into(), incomplete: false })
+    }
+
+    fn unexpected(&self, t: &Tok) -> ParseError {
+        ParseError {
+            msg: format!("syntax error near unexpected token `{}'", tok_text(t)),
+            incomplete: matches!(t, Tok::Eof),
+        }
+    }
+
+    // ---------- lexer ----------
+
+    fn peek(&mut self) -> PR<&Tok> {
+        if self.tok.is_none() {
+            let t = self.lex()?;
+            self.tok = Some(t);
+        }
+        Ok(self.tok.as_ref().unwrap())
+    }
+
+    fn next(&mut self) -> PR<Tok> {
+        self.peek()?;
+        Ok(self.tok.take().unwrap())
+    }
+
+    fn lex(&mut self) -> PR<Tok> {
+        loop {
+            match self.cur() {
+                Some(b' ') | Some(b'\t') | Some(b'\r') => self.pos += 1,
+                Some(b'\\') if self.at(1) == Some(b'\n') => self.pos += 2,
+                _ => break,
+            }
+        }
+        let c = match self.cur() {
+            None => return Ok(Tok::Eof),
+            Some(c) => c,
+        };
+        let op = |p: &mut Self, s: &'static str| {
+            p.pos += s.len();
+            Ok(Tok::Op(s))
+        };
+        match c {
+            b'#' => {
+                while let Some(c) = self.cur() {
+                    if c == b'\n' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                self.lex()
+            }
+            b'\n' => {
+                self.pos += 1;
+                self.read_heredocs()?;
+                Ok(Tok::Newline)
+            }
+            b';' => {
+                if self.at(1) == Some(b';') {
+                    op(self, ";;")
+                } else {
+                    op(self, ";")
+                }
+            }
+            b'&' => match (self.at(1), self.at(2)) {
+                (Some(b'&'), _) => op(self, "&&"),
+                (Some(b'>'), Some(b'>')) => op(self, "&>>"),
+                (Some(b'>'), _) => op(self, "&>"),
+                _ => op(self, "&"),
+            },
+            b'|' => match self.at(1) {
+                Some(b'|') => op(self, "||"),
+                Some(b'&') => self.unsupported("`|&' is not supported; use `2>&1 |'"),
+                _ => op(self, "|"),
+            },
+            b'(' => op(self, "("),
+            b')' => op(self, ")"),
+            b'<' => match (self.at(1), self.at(2)) {
+                (Some(b'<'), Some(b'<')) => op(self, "<<<"),
+                (Some(b'<'), Some(b'-')) => op(self, "<<-"),
+                (Some(b'<'), _) => op(self, "<<"),
+                (Some(b'&'), _) => op(self, "<&"),
+                (Some(b'>'), _) => op(self, "<>"),
+                (Some(b'('), _) => self.unsupported("process substitution `<(...)' is not supported"),
+                _ => op(self, "<"),
+            },
+            b'>' => match self.at(1) {
+                Some(b'>') => op(self, ">>"),
+                Some(b'&') => op(self, ">&"),
+                Some(b'|') => op(self, ">|"),
+                Some(b'(') => self.unsupported("process substitution `>(...)' is not supported"),
+                _ => op(self, ">"),
+            },
+            b'0'..=b'9' => {
+                let mut j = self.pos;
+                while j < self.s.len() && self.s[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < self.s.len() && (self.s[j] == b'<' || self.s[j] == b'>') && j - self.pos < 6 {
+                    let n = std::str::from_utf8(&self.s[self.pos..j]).unwrap().parse().unwrap_or(0);
+                    self.pos = j;
+                    Ok(Tok::Io(n))
+                } else {
+                    Ok(Tok::Word(self.read_word()?))
+                }
+            }
+            _ => Ok(Tok::Word(self.read_word()?)),
+        }
+    }
+
+    /// Take the bytes of one UTF-8 character at the cursor.
+    fn take_char(&mut self, out: &mut Vec<u8>) {
+        if let Some(c) = self.cur() {
+            out.push(c);
+            self.pos += 1;
+            if c >= 0x80 {
+                while let Some(n) = self.cur() {
+                    if n & 0xC0 != 0x80 {
+                        break;
+                    }
+                    out.push(n);
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn read_single_quote(&mut self) -> PR<String> {
+        // cursor is after the opening quote
+        let start = self.pos;
+        while let Some(c) = self.cur() {
+            if c == b'\'' {
+                let s = String::from_utf8_lossy(&self.s[start..self.pos]).into_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            self.pos += 1;
+        }
+        self.lex_err("unterminated single quote")
+    }
+
+    fn read_word(&mut self) -> PR<Word> {
+        let mut parts: Word = Vec::new();
+        let mut lit: Vec<u8> = Vec::new();
+        loop {
+            let c = match self.cur() {
+                None => break,
+                Some(c) => c,
+            };
+            match c {
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'<' | b'>' | b')' => break,
+                b'(' => {
+                    if parts.is_empty() && is_assign_prefix(&lit) {
+                        return self.unsupported("arrays are not supported");
+                    }
+                    break;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    match self.cur() {
+                        None => lit.push(b'\\'),
+                        Some(b'\n') => self.pos += 1,
+                        Some(_) => {
+                            flush(&mut parts, &mut lit);
+                            let mut ch = Vec::new();
+                            self.take_char(&mut ch);
+                            push_quoted(&mut parts, String::from_utf8_lossy(&ch).into_owned());
+                        }
+                    }
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    let s = self.read_single_quote()?;
+                    flush(&mut parts, &mut lit);
+                    push_quoted(&mut parts, s);
+                }
+                b'"' => {
+                    self.pos += 1;
+                    flush(&mut parts, &mut lit);
+                    let ps = self.read_dq(Some(b'"'))?;
+                    parts.push(Part::DQ(ps));
+                }
+                b'$' => match self.parse_dollar(false)? {
+                    Some(p) => {
+                        flush(&mut parts, &mut lit);
+                        match p {
+                            Part::Quoted(s) => push_quoted(&mut parts, s),
+                            p => parts.push(p),
+                        }
+                    }
+                    None => lit.push(b'$'),
+                },
+                b'`' => {
+                    flush(&mut parts, &mut lit);
+                    let p = self.read_backtick()?;
+                    parts.push(p);
+                }
+                b'~' if parts.is_empty() && (lit.is_empty() || is_assign_prefix(&lit)) => {
+                    let mut j = self.pos + 1;
+                    while j < self.s.len()
+                        && (is_name_char(self.s[j]) || self.s[j] == b'-' || self.s[j] == b'.')
+                    {
+                        j += 1;
+                    }
+                    let end_ok = match self.s.get(j) {
+                        None => true,
+                        Some(c) => b"/ \t\n;&|<>)".contains(c),
+                    };
+                    if end_ok {
+                        flush(&mut parts, &mut lit);
+                        let user = String::from_utf8_lossy(&self.s[self.pos + 1..j]).into_owned();
+                        parts.push(Part::Tilde(user));
+                        self.pos = j;
+                    } else {
+                        lit.push(b'~');
+                        self.pos += 1;
+                    }
+                }
+                _ => {
+                    lit.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        flush(&mut parts, &mut lit);
+        Ok(parts)
+    }
+
+    /// Read double-quoted content. `term` is the closing byte; `None` reads to the end of input.
+    fn read_dq(&mut self, term: Option<u8>) -> PR<Vec<Part>> {
+        let mut parts: Word = Vec::new();
+        let mut lit: Vec<u8> = Vec::new();
+        loop {
+            let c = match self.cur() {
+                None => {
+                    if term.is_some() {
+                        return self.lex_err("unterminated double quote");
+                    }
+                    break;
+                }
+                Some(c) => c,
+            };
+            if Some(c) == term {
+                self.pos += 1;
+                break;
+            }
+            match c {
+                b'\\' => match self.at(1) {
+                    Some(n @ (b'$' | b'`' | b'\\')) => {
+                        lit.push(n);
+                        self.pos += 2;
+                    }
+                    Some(b'"') if term.is_some() => {
+                        lit.push(b'"');
+                        self.pos += 2;
+                    }
+                    Some(b'\n') => self.pos += 2,
+                    _ => {
+                        lit.push(b'\\');
+                        self.pos += 1;
+                    }
+                },
+                b'$' => match self.parse_dollar(true)? {
+                    Some(p) => {
+                        flush(&mut parts, &mut lit);
+                        parts.push(p);
+                    }
+                    None => lit.push(b'$'),
+                },
+                b'`' => {
+                    flush(&mut parts, &mut lit);
+                    let p = self.read_backtick()?;
+                    parts.push(p);
+                }
+                _ => {
+                    lit.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        flush(&mut parts, &mut lit);
+        Ok(parts)
+    }
+
+    fn read_backtick(&mut self) -> PR<Part> {
+        self.pos += 1;
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            match self.cur() {
+                None => return self.lex_err("unterminated backquote"),
+                Some(b'`') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(b'\\') if matches!(self.at(1), Some(b'`') | Some(b'\\') | Some(b'$')) => {
+                    body.push(self.at(1).unwrap());
+                    self.pos += 2;
+                }
+                Some(c) => {
+                    body.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let prog = parse(&text).map_err(|mut e| {
+            e.incomplete = false;
+            e
+        })?;
+        Ok(Part::CmdSub(Rc::new(prog)))
+    }
+
+    fn find_arith_end(&self, start: usize) -> Option<usize> {
+        let mut depth = 0;
+        let mut i = start;
+        while i < self.s.len() {
+            match self.s[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        return if self.s.get(i + 1) == Some(&b')') { Some(i) } else { None };
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The cursor is at `$`. Returns `None` when the `$` is a literal character.
+    fn parse_dollar(&mut self, in_dq: bool) -> PR<Option<Part>> {
+        match self.at(1) {
+            Some(b'(') => {
+                if self.at(2) == Some(b'(') {
+                    if let Some(end) = self.find_arith_end(self.pos + 3) {
+                        let inner = &self.s[self.pos + 3..end];
+                        let mut sub = Parser::new(inner);
+                        let parts = sub.read_dq(None)?;
+                        self.pos = end + 2;
+                        return Ok(Some(Part::Arith(parts)));
+                    }
+                }
+                self.pos += 2;
+                let saved_tok = self.tok.take();
+                let saved_pending = std::mem::take(&mut self.pending);
+                let prog = self.parse_list()?;
+                match self.next()? {
+                    Tok::Op(")") => {}
+                    t => return Err(self.unexpected(&t)),
+                }
+                self.pending = saved_pending;
+                self.tok = saved_tok;
+                Ok(Some(Part::CmdSub(Rc::new(prog))))
+            }
+            Some(b'{') => {
+                self.pos += 2;
+                Ok(Some(self.parse_braced(in_dq)?))
+            }
+            Some(b'\'') if !in_dq => {
+                self.pos += 2;
+                Ok(Some(Part::Quoted(self.read_ansi_c()?)))
+            }
+            Some(c) if is_name_start(c) => {
+                let start = self.pos + 1;
+                let mut j = start;
+                while j < self.s.len() && is_name_char(self.s[j]) {
+                    j += 1;
+                }
+                let name = String::from_utf8_lossy(&self.s[start..j]).into_owned();
+                self.pos = j;
+                Ok(Some(Part::Param(Box::new(ParamExp { name, op: ParamOp::Plain }))))
+            }
+            Some(c) if c.is_ascii_digit() || b"@*#?$!-".contains(&c) => {
+                self.pos += 2;
+                let name = (c as char).to_string();
+                Ok(Some(Part::Param(Box::new(ParamExp { name, op: ParamOp::Plain }))))
+            }
+            _ => {
+                self.pos += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    fn read_ansi_c(&mut self) -> PR<String> {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let c = match self.cur() {
+                None => return self.lex_err("unterminated $'...' quote"),
+                Some(c) => c,
+            };
+            self.pos += 1;
+            match c {
+                b'\'' => break,
+                b'\\' => {
+                    let e = match self.cur() {
+                        None => return self.lex_err("unterminated $'...' quote"),
+                        Some(e) => e,
+                    };
+                    self.pos += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'a' => out.push(7),
+                        b'b' => out.push(8),
+                        b'e' | b'E' => out.push(27),
+                        b'f' => out.push(12),
+                        b'v' => out.push(11),
+                        b'0'..=b'7' => {
+                            let mut v = (e - b'0') as u32;
+                            let mut n = 1;
+                            while n < 3 {
+                                match self.cur() {
+                                    Some(d @ b'0'..=b'7') => {
+                                        v = v * 8 + (d - b'0') as u32;
+                                        self.pos += 1;
+                                        n += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            out.push(v as u8);
+                        }
+                        b'x' => {
+                            let mut v = 0u32;
+                            let mut n = 0;
+                            while n < 2 {
+                                match self.cur().and_then(|d| (d as char).to_digit(16)) {
+                                    Some(d) => {
+                                        v = v * 16 + d;
+                                        self.pos += 1;
+                                        n += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            out.push(v as u8);
+                        }
+                        b'u' | b'U' => {
+                            let max = if e == b'u' { 4 } else { 8 };
+                            let mut v = 0u32;
+                            let mut n = 0;
+                            while n < max {
+                                match self.cur().and_then(|d| (d as char).to_digit(16)) {
+                                    Some(d) => {
+                                        v = v * 16 + d;
+                                        self.pos += 1;
+                                        n += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            let ch = char::from_u32(v).unwrap_or('\u{fffd}');
+                            let mut b = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+                        }
+                        other => out.push(other),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// The cursor is after `${`.
+    fn parse_braced(&mut self, in_dq: bool) -> PR<Part> {
+        let mut length = false;
+        if self.cur() == Some(b'#') {
+            if let Some(n) = self.at(1) {
+                if n != b'}' && (is_name_char(n) || b"@*?!$-#".contains(&n)) {
+                    length = true;
+                    self.pos += 1;
+                }
+            }
+        }
+        let name = match self.cur() {
+            Some(c) if is_name_start(c) => {
+                let start = self.pos;
+                while self.cur().map(is_name_char).unwrap_or(false) {
+                    self.pos += 1;
+                }
+                String::from_utf8_lossy(&self.s[start..self.pos]).into_owned()
+            }
+            Some(c) if c.is_ascii_digit() => {
+                let start = self.pos;
+                while self.cur().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    self.pos += 1;
+                }
+                String::from_utf8_lossy(&self.s[start..self.pos]).into_owned()
+            }
+            Some(c) if b"@*#?$!-".contains(&c) => {
+                self.pos += 1;
+                (c as char).to_string()
+            }
+            None => return self.lex_err("unterminated `${'"),
+            _ => return self.unsupported("bad substitution"),
+        };
+        let op = if length {
+            ParamOp::Length
+        } else {
+            match self.cur() {
+                Some(b'}') => ParamOp::Plain,
+                Some(b':') => match self.at(1) {
+                    Some(o @ (b'-' | b'=' | b'?' | b'+')) => {
+                        self.pos += 2;
+                        let word = self.read_param_word(b"}", in_dq)?;
+                        match o {
+                            b'-' => ParamOp::Default { colon: true, word },
+                            b'=' => ParamOp::Assign { colon: true, word },
+                            b'?' => ParamOp::Error { colon: true, word },
+                            _ => ParamOp::Alt { colon: true, word },
+                        }
+                    }
+                    _ => {
+                        self.pos += 1;
+                        let off = self.read_param_word(b":}", true)?;
+                        let len = if self.cur() == Some(b':') {
+                            self.pos += 1;
+                            Some(self.read_param_word(b"}", true)?)
+                        } else {
+                            None
+                        };
+                        ParamOp::Substr { off, len }
+                    }
+                },
+                Some(o @ (b'-' | b'=' | b'?' | b'+')) => {
+                    self.pos += 1;
+                    let word = self.read_param_word(b"}", in_dq)?;
+                    match o {
+                        b'-' => ParamOp::Default { colon: false, word },
+                        b'=' => ParamOp::Assign { colon: false, word },
+                        b'?' => ParamOp::Error { colon: false, word },
+                        _ => ParamOp::Alt { colon: false, word },
+                    }
+                }
+                Some(o @ (b'#' | b'%')) => {
+                    let long = self.at(1) == Some(o);
+                    self.pos += if long { 2 } else { 1 };
+                    let word = self.read_param_word(b"}", false)?;
+                    if o == b'#' {
+                        ParamOp::TrimPrefix { long, word }
+                    } else {
+                        ParamOp::TrimSuffix { long, word }
+                    }
+                }
+                Some(b'/') => {
+                    let all = self.at(1) == Some(b'/');
+                    self.pos += if all { 2 } else { 1 };
+                    let pat = self.read_param_word(b"/}", false)?;
+                    let rep = if self.cur() == Some(b'/') {
+                        self.pos += 1;
+                        self.read_param_word(b"}", in_dq)?
+                    } else {
+                        Vec::new()
+                    };
+                    ParamOp::Replace { all, pat, rep }
+                }
+                None => return self.lex_err("unterminated `${'"),
+                _ => return self.unsupported("bad substitution (this `${...}' form is not supported)"),
+            }
+        };
+        if self.cur() != Some(b'}') {
+            if self.cur().is_none() {
+                return self.lex_err("unterminated `${'");
+            }
+            return self.unsupported("bad substitution");
+        }
+        self.pos += 1;
+        Ok(Part::Param(Box::new(ParamExp { name, op })))
+    }
+
+    /// Read the word of a `${name<op>word}` form up to an unquoted stop byte (not consumed).
+    fn read_param_word(&mut self, stops: &[u8], in_dq: bool) -> PR<Word> {
+        let mut parts: Word = Vec::new();
+        let mut lit: Vec<u8> = Vec::new();
+        loop {
+            let c = match self.cur() {
+                None => return self.lex_err("unterminated `${'"),
+                Some(c) => c,
+            };
+            if stops.contains(&c) {
+                break;
+            }
+            match c {
+                b'\\' => {
+                    let n = self.at(1);
+                    if in_dq && !matches!(n, Some(b'$' | b'`' | b'"' | b'\\' | b'}')) {
+                        lit.push(b'\\');
+                        self.pos += 1;
+                    } else {
+                        self.pos += 1;
+                        if self.cur() == Some(b'\n') {
+                            self.pos += 1;
+                        } else if self.cur().is_some() {
+                            flush(&mut parts, &mut lit);
+                            let mut ch = Vec::new();
+                            self.take_char(&mut ch);
+                            push_quoted(&mut parts, String::from_utf8_lossy(&ch).into_owned());
+                        }
+                    }
+                }
+                b'\'' if !in_dq => {
+                    self.pos += 1;
+                    let s = self.read_single_quote()?;
+                    flush(&mut parts, &mut lit);
+                    push_quoted(&mut parts, s);
+                }
+                b'"' => {
+                    self.pos += 1;
+                    flush(&mut parts, &mut lit);
+                    let ps = self.read_dq(Some(b'"'))?;
+                    parts.push(Part::DQ(ps));
+                }
+                b'$' => match self.parse_dollar(in_dq)? {
+                    Some(p) => {
+                        flush(&mut parts, &mut lit);
+                        parts.push(p);
+                    }
+                    None => lit.push(b'$'),
+                },
+                b'`' => {
+                    flush(&mut parts, &mut lit);
+                    let p = self.read_backtick()?;
+                    parts.push(p);
+                }
+                _ => {
+                    lit.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        flush(&mut parts, &mut lit);
+        Ok(parts)
+    }
+
+    fn read_heredocs(&mut self) -> PR<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for p in pending {
+            let mut body: Vec<u8> = Vec::new();
+            let mut found = false;
+            while self.pos < self.s.len() {
+                let end = self.s[self.pos..]
+                    .iter()
+                    .position(|c| *c == b'\n')
+                    .map(|i| self.pos + i)
+                    .unwrap_or(self.s.len());
+                let mut line = &self.s[self.pos..end];
+                self.pos = (end + 1).min(self.s.len());
+                if p.strip {
+                    while line.first() == Some(&b'\t') {
+                        line = &line[1..];
+                    }
+                }
+                if line == &p.delim[..] {
+                    found = true;
+                    break;
+                }
+                body.extend_from_slice(line);
+                body.push(b'\n');
+            }
+            if !found {
+                return Err(ParseError {
+                    msg: format!(
+                        "here-document delimiter `{}' not found",
+                        String::from_utf8_lossy(&p.delim)
+                    ),
+                    incomplete: true,
+                });
+            }
+            let word = if p.quoted {
+                vec![Part::Quoted(String::from_utf8_lossy(&body).into_owned())]
+            } else {
+                let mut sub = Parser::new(&body);
+                vec![Part::DQ(sub.read_dq(None)?)]
+            };
+            *p.body.borrow_mut() = word;
+        }
+        Ok(())
+    }
+
+    // ---------- parser ----------
+
+    fn kw(&mut self) -> PR<Option<&'static str>> {
+        if let Tok::Word(w) = self.peek()? {
+            if let [Part::Lit(s)] = w.as_slice() {
+                for k in RESERVED {
+                    if s == k {
+                        return Ok(Some(k));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn expect_kw(&mut self, k: &str) -> PR<()> {
+        if self.kw()?.map(|x| x == k).unwrap_or(false) {
+            self.next()?;
+            return Ok(());
+        }
+        let t = self.next()?;
+        let mut e = self.unexpected(&t);
+        e.msg.push_str(&format!(" (expected `{k}')"));
+        Err(e)
+    }
+
+    fn expect_op(&mut self, o: &str) -> PR<()> {
+        match self.next()? {
+            Tok::Op(x) if x == o => Ok(()),
+            t => {
+                let mut e = self.unexpected(&t);
+                e.msg.push_str(&format!(" (expected `{o}')"));
+                Err(e)
+            }
+        }
+    }
+
+    fn skip_newlines(&mut self) -> PR<()> {
+        while matches!(self.peek()?, Tok::Newline) {
+            self.next()?;
+        }
+        Ok(())
+    }
+
+    pub fn parse_list(&mut self) -> PR<Program> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_newlines()?;
+            match self.peek()? {
+                Tok::Eof | Tok::Op(")") | Tok::Op(";;") => break,
+                _ => {}
+            }
+            if let Some(k) = self.kw()? {
+                if CLOSERS.contains(&k) {
+                    break;
+                }
+            }
+            let andor = self.parse_and_or()?;
+            let mut bg = false;
+            let sep = match self.peek()? {
+                Tok::Op(";") => true,
+                Tok::Op("&") => {
+                    bg = true;
+                    true
+                }
+                Tok::Newline => false,
+                _ => {
+                    items.push(ListItem { andor, bg });
+                    break;
+                }
+            };
+            if sep {
+                self.next()?;
+            }
+            items.push(ListItem { andor, bg });
+        }
+        Ok(Program { items })
+    }
+
+    fn parse_and_or(&mut self) -> PR<AndOr> {
+        let first = self.parse_pipeline()?;
+        let mut rest = Vec::new();
+        loop {
+            let is_and = match self.peek()? {
+                Tok::Op("&&") => true,
+                Tok::Op("||") => false,
+                _ => break,
+            };
+            self.next()?;
+            self.skip_newlines()?;
+            rest.push((is_and, self.parse_pipeline()?));
+        }
+        Ok(AndOr { first, rest })
+    }
+
+    fn parse_pipeline(&mut self) -> PR<Pipeline> {
+        let mut negate = false;
+        while self.kw()? == Some("!") {
+            self.next()?;
+            negate = !negate;
+        }
+        let mut cmds = vec![self.parse_command()?];
+        while matches!(self.peek()?, Tok::Op("|")) {
+            self.next()?;
+            self.skip_newlines()?;
+            cmds.push(self.parse_command()?);
+        }
+        Ok(Pipeline { negate, cmds })
+    }
+
+    fn is_redir_start(t: &Tok) -> bool {
+        match t {
+            Tok::Io(_) => true,
+            Tok::Op(o) => matches!(
+                *o,
+                "<" | ">" | ">>" | "<<" | "<<-" | "<<<" | "<&" | ">&" | "<>" | ">|" | "&>" | "&>>"
+            ),
+            _ => false,
+        }
+    }
+
+    fn parse_redirect(&mut self) -> PR<Redirect> {
+        let fd = match self.peek()? {
+            Tok::Io(n) => {
+                let n = *n;
+                self.next()?;
+                Some(n)
+            }
+            _ => None,
+        };
+        let o = match self.next()? {
+            Tok::Op(o) => o,
+            t => return Err(self.unexpected(&t)),
+        };
+        let op = match o {
+            "<" => RedirOp::In,
+            ">" | ">|" => RedirOp::Out,
+            ">>" => RedirOp::Append,
+            "<&" => RedirOp::DupIn,
+            ">&" => RedirOp::DupOut,
+            "<>" => RedirOp::ReadWrite,
+            "<<" | "<<-" => RedirOp::HereDoc,
+            "<<<" => RedirOp::HereStr,
+            "&>" => RedirOp::OutErr,
+            "&>>" => RedirOp::AppendOutErr,
+            _ => return Err(self.unexpected(&Tok::Op(o))),
+        };
+        let word = match self.next()? {
+            Tok::Word(w) => w,
+            t => return Err(self.unexpected(&t)),
+        };
+        let mut here = None;
+        if op == RedirOp::HereDoc {
+            let mut quoted = false;
+            let mut delim = String::new();
+            for p in &word {
+                match p {
+                    Part::Lit(s) => delim.push_str(s),
+                    Part::Quoted(s) => {
+                        quoted = true;
+                        delim.push_str(s);
+                    }
+                    Part::DQ(ps) => {
+                        quoted = true;
+                        for q in ps {
+                            if let Part::Lit(s) = q {
+                                delim.push_str(s);
+                            }
+                        }
+                    }
+                    _ => return self.unsupported("here-document delimiter must be a literal word"),
+                }
+            }
+            let body = Rc::new(RefCell::new(Vec::new()));
+            self.pending.push(Pending {
+                delim: delim.into_bytes(),
+                strip: o == "<<-",
+                quoted,
+                body: body.clone(),
+            });
+            here = Some(body);
+        }
+        Ok(Redirect { fd, op, word, here })
+    }
+
+    fn parse_redirects(&mut self) -> PR<Vec<Redirect>> {
+        let mut redirs = Vec::new();
+        while Self::is_redir_start(self.peek()?) {
+            redirs.push(self.parse_redirect()?);
+        }
+        Ok(redirs)
+    }
+
+    fn parse_command(&mut self) -> PR<Command> {
+        if matches!(self.peek()?, Tok::Op("(")) {
+            if self.cur() == Some(b'(') {
+                return self.unsupported("`(( ... ))' is not supported; use `$(( ... ))'");
+            }
+            self.next()?;
+            let p = self.parse_list()?;
+            self.expect_op(")")?;
+            let redirs = self.parse_redirects()?;
+            return Ok(Command::Compound(Compound::Subshell(p), redirs));
+        }
+        if let Some(k) = self.kw()? {
+            let c = match k {
+                "{" => {
+                    self.next()?;
+                    let p = self.parse_list()?;
+                    self.expect_kw("}")?;
+                    Compound::Brace(p)
+                }
+                "if" => {
+                    self.next()?;
+                    let mut conds = Vec::new();
+                    let mut els = None;
+                    loop {
+                        let c = self.parse_list()?;
+                        self.expect_kw("then")?;
+                        let b = self.parse_list()?;
+                        conds.push((c, b));
+                        match self.kw()? {
+                            Some("elif") => {
+                                self.next()?;
+                            }
+                            Some("else") => {
+                                self.next()?;
+                                els = Some(self.parse_list()?);
+                                self.expect_kw("fi")?;
+                                break;
+                            }
+                            _ => {
+                                self.expect_kw("fi")?;
+                                break;
+                            }
+                        }
+                    }
+                    Compound::If { conds, els }
+                }
+                "while" | "until" => {
+                    self.next()?;
+                    let cond = self.parse_list()?;
+                    self.expect_kw("do")?;
+                    let body = self.parse_list()?;
+                    self.expect_kw("done")?;
+                    Compound::While { until: k == "until", cond, body }
+                }
+                "for" => {
+                    self.next()?;
+                    let var = match self.next()? {
+                        Tok::Word(w) => match w.as_slice() {
+                            [Part::Lit(s)] if is_name(s) => s.clone(),
+                            _ => return self.unsupported("bad variable name in `for'"),
+                        },
+                        t => return Err(self.unexpected(&t)),
+                    };
+                    self.skip_newlines()?;
+                    let mut words = None;
+                    if self.kw()? == Some("in") {
+                        self.next()?;
+                        let mut ws = Vec::new();
+                        while let Tok::Word(_) = self.peek()? {
+                            if let Tok::Word(w) = self.next()? {
+                                ws.push(w);
+                            }
+                        }
+                        words = Some(ws);
+                    }
+                    if matches!(self.peek()?, Tok::Op(";")) {
+                        self.next()?;
+                    }
+                    self.skip_newlines()?;
+                    self.expect_kw("do")?;
+                    let body = self.parse_list()?;
+                    self.expect_kw("done")?;
+                    Compound::For { var, words, body }
+                }
+                "case" => {
+                    self.next()?;
+                    let word = match self.next()? {
+                        Tok::Word(w) => w,
+                        t => return Err(self.unexpected(&t)),
+                    };
+                    self.skip_newlines()?;
+                    self.expect_kw("in")?;
+                    let mut arms = Vec::new();
+                    loop {
+                        self.skip_newlines()?;
+                        if self.kw()? == Some("esac") {
+                            self.next()?;
+                            break;
+                        }
+                        if matches!(self.peek()?, Tok::Op("(")) {
+                            self.next()?;
+                        }
+                        let mut pats = Vec::new();
+                        loop {
+                            match self.next()? {
+                                Tok::Word(w) => pats.push(w),
+                                t => return Err(self.unexpected(&t)),
+                            }
+                            match self.next()? {
+                                Tok::Op("|") => {}
+                                Tok::Op(")") => break,
+                                t => return Err(self.unexpected(&t)),
+                            }
+                        }
+                        let body = self.parse_list()?;
+                        arms.push((pats, body));
+                        self.skip_newlines()?;
+                        if matches!(self.peek()?, Tok::Op(";;")) {
+                            self.next()?;
+                        } else {
+                            self.skip_newlines()?;
+                            self.expect_kw("esac")?;
+                            break;
+                        }
+                    }
+                    Compound::Case { word, arms }
+                }
+                _ => {
+                    let t = self.next()?;
+                    return Err(self.unexpected(&t));
+                }
+            };
+            let redirs = self.parse_redirects()?;
+            return Ok(Command::Compound(c, redirs));
+        }
+        self.parse_simple()
+    }
+
+    fn parse_simple(&mut self) -> PR<Command> {
+        let mut sc = SimpleCmd::default();
+        loop {
+            if Self::is_redir_start(self.peek()?) {
+                sc.redirs.push(self.parse_redirect()?);
+                continue;
+            }
+            match self.peek()? {
+                Tok::Word(_) => {}
+                Tok::Op("(") if sc.words.len() == 1 && sc.assigns.is_empty() && sc.redirs.is_empty() => {
+                    let name = match sc.words[0].as_slice() {
+                        [Part::Lit(s)] => s.clone(),
+                        _ => return self.unsupported("bad function name"),
+                    };
+                    self.next()?;
+                    self.expect_op(")")?;
+                    self.skip_newlines()?;
+                    let body = self.parse_command()?;
+                    return Ok(Command::FuncDef(name, Rc::new(body)));
+                }
+                _ => break,
+            }
+            let mut w = match self.next()? {
+                Tok::Word(w) => w,
+                _ => unreachable!(),
+            };
+            if sc.words.is_empty() {
+                if let Some(Part::Lit(first)) = w.first() {
+                    if let Some(eq) = first.find('=') {
+                        if is_name(&first[..eq]) {
+                            let name = first[..eq].to_string();
+                            let rest = first[eq + 1..].to_string();
+                            if rest.is_empty() {
+                                w.remove(0);
+                            } else {
+                                w[0] = Part::Lit(rest);
+                            }
+                            sc.assigns.push((name, w));
+                            continue;
+                        }
+                        if first[..eq].ends_with('+') && is_name(&first[..eq - 1]) {
+                            return self.unsupported("`+=' assignment is not supported");
+                        }
+                    }
+                    if w.len() == 1 {
+                        match first.as_str() {
+                            "[[" => return self.unsupported("`[[ ... ]]' is not supported; use `[ ... ]'"),
+                            "function" => {
+                                return self.unsupported(
+                                    "the `function' keyword is not supported; use `name() { ...; }'",
+                                )
+                            }
+                            "select" => return self.unsupported("`select' is not supported"),
+                            _ => {}
+                        }
+                        if first.starts_with("((") {
+                            return self.unsupported("`(( ... ))' is not supported; use `$(( ... ))'");
+                        }
+                    }
+                }
+            }
+            sc.words.push(w);
+        }
+        if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.is_empty() {
+            let t = self.next()?;
+            return Err(self.unexpected(&t));
+        }
+        Ok(Command::Simple(sc))
+    }
+}

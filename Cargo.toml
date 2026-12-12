@@ -1,0 +1,23 @@
+[package]
+name = "rush"
+version = "0.1.0"
+edition = "2021"
+description = "rush — a fast POSIX-subset shell for coding agents and people"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[bin]]
+name = "rush"
+path = "src/main.rs"
+# The binary has its own C entry point, so a test harness cannot wrap it.
+# All tests are in tests/ and run the built binary.
+test = false

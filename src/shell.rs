@@ -1,0 +1,1715 @@
+//! Shell state and command execution.
+
+use crate::ast::*;
+use crate::builtins;
+use crate::parser;
+use crate::pattern;
+use crate::sys::{self, Io};
+use crate::tools;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub enum Flow {
+    Break(u32),
+    Continue(u32),
+    Return(i32),
+    Exit(i32),
+    /// Stop the current command list. A non-interactive shell exits with this status.
+    Abort(i32),
+}
+
+pub type R = Result<i32, Flow>;
+
+#[derive(Clone)]
+pub struct Var {
+    pub val: String,
+    pub exported: bool,
+    pub readonly: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Mode {
+    /// Start the command and wait for it.
+    Wait,
+    /// Start an external command and return its pid.
+    NoWait,
+    /// Replace this process with an external command.
+    Exec,
+}
+
+pub enum Launch {
+    Done(i32),
+    Pid(i32),
+}
+
+#[derive(Default)]
+pub struct Opts {
+    pub errexit: bool,
+    pub nounset: bool,
+    pub xtrace: bool,
+    pub noglob: bool,
+    pub pipefail: bool,
+    /// Run cat, wc, head, tail, grep, ls and similar commands inside the shell.
+    pub tools: bool,
+}
+
+pub type Saved = Vec<(i32, i32)>;
+
+const NSIG: usize = 32;
+#[allow(clippy::declare_interior_mutable_const)]
+const FALSE: AtomicBool = AtomicBool::new(false);
+static PENDING: [AtomicBool; NSIG] = [FALSE; NSIG];
+static ANY_PENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    if (sig as usize) < NSIG {
+        PENDING[sig as usize].store(true, Ordering::Relaxed);
+        ANY_PENDING.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn catch_signal(sig: i32) {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(sig, &sa, std::ptr::null_mut());
+    }
+}
+
+/// True once for each time the signal arrived since the last call.
+pub fn take_signal(sig: i32) -> bool {
+    PENDING[sig as usize].swap(false, Ordering::Relaxed)
+}
+
+/// A job of the interactive shell: one process group.
+pub struct Job {
+    pub id: usize,
+    pub pgid: i32,
+    /// Processes that have not been waited for yet.
+    pub pids: Vec<i32>,
+    pub cmd: String,
+    pub stopped: bool,
+    /// Terminal modes of the job at the time it stopped.
+    tmodes: Option<libc::termios>,
+}
+
+pub fn clear_sigint() {
+    PENDING[libc::SIGINT as usize].store(false, Ordering::Relaxed);
+}
+
+struct EnvP {
+    _own: Vec<CString>,
+    _ptrs: Vec<*const libc::c_char>,
+    raw: *const *const libc::c_char,
+}
+
+#[cfg(target_os = "macos")]
+fn os_environ() -> *const *const libc::c_char {
+    unsafe { *libc::_NSGetEnviron() as *const *const libc::c_char }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_environ() -> *const *const libc::c_char {
+    extern "C" {
+        static environ: *const *const libc::c_char;
+    }
+    unsafe { environ }
+}
+
+pub struct Shell {
+    pub vars: HashMap<String, Var>,
+    pub positional: Vec<String>,
+    pub arg0: String,
+    pub funcs: HashMap<String, Rc<Command>>,
+    pub aliases: HashMap<String, String>,
+    pub last_status: i32,
+    pub last_bg: i32,
+    pub jobs: Vec<i32>,
+    pub opts: Opts,
+    pub interactive: bool,
+    pub noerrexit: u32,
+    pub path_cache: HashMap<String, String>,
+    env_cache: Option<Vec<CString>>,
+    env_pristine: bool,
+    pub internal_fds: Vec<i32>,
+    pub locals: Vec<Vec<(String, Option<Var>)>>,
+    pub traps: HashMap<i32, String>,
+    pub cmdsub_ran: bool,
+    pub pid: i32,
+    pub reset_sigs: bool,
+    pub optoff: usize,
+    heredoc_seq: u32,
+    /// Job control is on: the shell owns a terminal and puts each job in its own process group.
+    pub job_ctl: bool,
+    pub tty_fd: i32,
+    pub shell_pgid: i32,
+    pub shell_tmodes: Option<libc::termios>,
+    /// Above zero inside a command substitution, where processes stay in the shell's group.
+    pub nojob: u32,
+    pub job_table: Vec<Job>,
+    /// The input line that is running, for job messages.
+    pub cur_line: String,
+    // the job that is starting or in the foreground
+    cur_pgid: i32,
+    cur_pids: Vec<i32>,
+    cur_id: usize,
+    cur_cmd: String,
+    cur_bg: bool,
+    tty_given: bool,
+    pending_stop: bool,
+}
+
+pub fn flow_status(r: R) -> i32 {
+    match r {
+        Ok(s) | Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::Abort(s)) => s,
+        Err(_) => 0,
+    }
+}
+
+fn static_name(sc: &SimpleCmd) -> Option<&str> {
+    match sc.words.first()?.as_slice() {
+        [Part::Lit(s)] if !pattern::word_has_glob(s) => Some(s),
+        _ => None,
+    }
+}
+
+#[derive(PartialEq)]
+pub enum Kind {
+    External,
+    Tool,
+    Other,
+}
+
+impl Shell {
+    pub fn new() -> Shell {
+        let mut vars = HashMap::with_capacity(96);
+        for (k, v) in std::env::vars_os() {
+            let k = k.to_string_lossy().into_owned();
+            if !parser::is_name(&k) || k == "IFS" {
+                continue;
+            }
+            vars.insert(k, Var { val: v.to_string_lossy().into_owned(), exported: true, readonly: false });
+        }
+        let mut sh = Shell {
+            vars,
+            positional: Vec::new(),
+            arg0: "rush".into(),
+            funcs: HashMap::new(),
+            aliases: HashMap::new(),
+            last_status: 0,
+            last_bg: 0,
+            jobs: Vec::new(),
+            opts: Opts { tools: true, ..Default::default() },
+            interactive: false,
+            noerrexit: 0,
+            path_cache: HashMap::new(),
+            env_cache: None,
+            env_pristine: true,
+            internal_fds: Vec::new(),
+            locals: Vec::new(),
+            traps: HashMap::new(),
+            cmdsub_ran: false,
+            pid: unsafe { libc::getpid() },
+            reset_sigs: false,
+            optoff: 0,
+            heredoc_seq: 0,
+            job_ctl: false,
+            tty_fd: -1,
+            shell_pgid: 0,
+            shell_tmodes: None,
+            nojob: 0,
+            job_table: Vec::new(),
+            cur_line: String::new(),
+            cur_pgid: 0,
+            cur_pids: Vec::new(),
+            cur_id: 0,
+            cur_cmd: String::new(),
+            cur_bg: false,
+            tty_given: false,
+            pending_stop: false,
+        };
+        if sh.vars.contains_key("RUSH_EXTERNAL") {
+            sh.opts.tools = false;
+        }
+        // PWD from the environment is used only when it names the current directory.
+        let ok = match sh.vars.get("PWD") {
+            Some(v) if v.val.starts_with('/') => {
+                match (std::fs::metadata(&v.val), std::fs::metadata(".")) {
+                    (Ok(a), Ok(b)) => {
+                        use std::os::unix::fs::MetadataExt;
+                        a.dev() == b.dev() && a.ino() == b.ino()
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            if let Ok(d) = std::env::current_dir() {
+                sh.vars.insert(
+                    "PWD".into(),
+                    Var { val: d.to_string_lossy().into_owned(), exported: true, readonly: false },
+                );
+                sh.env_pristine = false;
+            }
+        }
+        sh
+    }
+
+    // ---------- variables ----------
+
+    pub fn get_var(&self, name: &str) -> Option<String> {
+        self.vars.get(name).map(|v| v.val.clone())
+    }
+
+    pub fn var_str(&self, name: &str) -> &str {
+        self.vars.get(name).map(|v| v.val.as_str()).unwrap_or("")
+    }
+
+    pub fn env_changed(&mut self) {
+        self.env_pristine = false;
+        self.env_cache = None;
+    }
+
+    pub fn set_var(&mut self, name: &str, val: String) -> Result<(), Flow> {
+        if name == "PATH" {
+            self.path_cache.clear();
+        }
+        match self.vars.get_mut(name) {
+            Some(v) => {
+                if v.readonly {
+                    sys::err(&format!("{name}: readonly variable"));
+                    return Err(Flow::Abort(1));
+                }
+                v.val = val;
+                if v.exported {
+                    self.env_changed();
+                }
+            }
+            None => {
+                self.vars.insert(name.to_string(), Var { val, exported: false, readonly: false });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn export_var(&mut self, name: &str) {
+        match self.vars.get_mut(name) {
+            Some(v) => v.exported = true,
+            None => {
+                // exported without a value: remembered, but not passed on until it is set
+                self.vars.insert(name.to_string(), Var { val: String::new(), exported: true, readonly: false });
+            }
+        }
+        self.env_changed();
+    }
+
+    pub fn unset_var(&mut self, name: &str) -> bool {
+        if let Some(v) = self.vars.get(name) {
+            if v.readonly {
+                sys::err(&format!("unset: {name}: readonly variable"));
+                return false;
+            }
+            if v.exported {
+                self.env_changed();
+            }
+            self.vars.remove(name);
+            if name == "PATH" {
+                self.path_cache.clear();
+            }
+        }
+        true
+    }
+
+    fn envp(&mut self, temp: &[(String, String)]) -> EnvP {
+        if temp.is_empty() && self.env_pristine {
+            return EnvP { _own: Vec::new(), _ptrs: Vec::new(), raw: os_environ() };
+        }
+        if self.env_cache.is_none() {
+            let mut names: Vec<&String> = self.vars.iter().filter(|(_, v)| v.exported).map(|(k, _)| k).collect();
+            names.sort();
+            let list = names
+                .into_iter()
+                .map(|k| sys::cstr(&format!("{k}={}", self.vars[k].val)))
+                .collect();
+            self.env_cache = Some(list);
+        }
+        let cache = self.env_cache.as_ref().unwrap();
+        let mut own = Vec::with_capacity(temp.len());
+        let mut ptrs: Vec<*const libc::c_char> = Vec::with_capacity(cache.len() + temp.len() + 1);
+        for c in cache {
+            if !temp.is_empty() {
+                let b = c.as_bytes();
+                let name = &b[..b.iter().position(|x| *x == b'=').unwrap_or(b.len())];
+                if temp.iter().any(|(n, _)| n.as_bytes() == name) {
+                    continue;
+                }
+            }
+            ptrs.push(c.as_ptr());
+        }
+        for (n, v) in temp {
+            own.push(sys::cstr(&format!("{n}={v}")));
+        }
+        for c in &own {
+            ptrs.push(c.as_ptr());
+        }
+        ptrs.push(std::ptr::null());
+        let raw = ptrs.as_ptr();
+        EnvP { _own: own, _ptrs: ptrs, raw }
+    }
+
+    // ---------- command lookup ----------
+
+    fn search_path(path: &str, name: &str) -> Option<String> {
+        for dir in path.split(':') {
+            let full = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+            let c = sys::cstr(&full);
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::stat(c.as_ptr(), &mut st) == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && libc::access(c.as_ptr(), libc::X_OK) == 0
+                {
+                    return Some(full);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve(&mut self, name: &str) -> Option<String> {
+        if name.contains('/') {
+            return Some(name.to_string());
+        }
+        if let Some(p) = self.path_cache.get(name) {
+            return Some(p.clone());
+        }
+        let path = self.vars.get("PATH").map(|v| v.val.as_str()).unwrap_or("/usr/bin:/bin");
+        let found = Self::search_path(path, name)?;
+        self.path_cache.insert(name.to_string(), found.clone());
+        Some(found)
+    }
+
+    /// An in-process tool stands in for the system program only when the name
+    /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
+    pub fn tool_usable(&mut self, name: &str) -> bool {
+        if !self.opts.tools || !tools::is_tool(name) {
+            return false;
+        }
+        match self.resolve(name) {
+            Some(p) => p.strip_prefix("/bin/").or_else(|| p.strip_prefix("/usr/bin/")) == Some(name),
+            None => false,
+        }
+    }
+
+    pub fn classify(&mut self, cmd: &Command) -> Kind {
+        if let Command::Simple(sc) = cmd {
+            if let Some(n) = static_name(sc) {
+                if self.funcs.contains_key(n)
+                    || (self.interactive && self.aliases.contains_key(n))
+                    || builtins::is_builtin(n)
+                {
+                    return Kind::Other;
+                }
+                if self.tool_usable(n) {
+                    return Kind::Tool;
+                }
+                return Kind::External;
+            }
+        }
+        Kind::Other
+    }
+
+    pub fn command_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = builtins::NAMES.iter().map(|s| s.to_string()).collect();
+        v.extend(self.funcs.keys().cloned());
+        v.extend(self.aliases.keys().cloned());
+        v
+    }
+
+    // ---------- processes ----------
+
+    /// Fork a process that stays in the group of this shell.
+    pub fn fork(&mut self) -> i32 {
+        self.fork_impl(false)
+    }
+
+    /// Fork a process that belongs to the current job.
+    fn fork_job(&mut self) -> i32 {
+        self.fork_impl(true)
+    }
+
+    fn fork_impl(&mut self, job: bool) -> i32 {
+        let job = job && self.job_on();
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            if job {
+                // Both the parent and the child do this, so the order they run in does not matter.
+                unsafe {
+                    libc::setpgid(0, self.cur_pgid);
+                    if !self.cur_bg {
+                        libc::tcsetpgrp(self.tty_fd, libc::getpgrp());
+                    }
+                }
+            }
+            for fd in std::mem::take(&mut self.internal_fds) {
+                sys::close(fd);
+            }
+            if self.reset_sigs {
+                unsafe {
+                    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTTIN, libc::SIGTTOU, libc::SIGPIPE] {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
+                    if job {
+                        // Only a job can be stopped from the keyboard. A process the shell
+                        // reads from (command substitution) must not stop: the shell would wait for ever.
+                        libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+                    }
+                    for sig in self.traps.keys() {
+                        if *sig > 0 {
+                            libc::signal(*sig, libc::SIG_DFL);
+                        }
+                    }
+                }
+            }
+            self.traps.clear();
+            self.jobs.clear();
+            self.job_table.clear();
+            self.cur_pids.clear();
+            self.interactive = false;
+            self.job_ctl = false;
+            self.pid = unsafe { libc::getpid() };
+        } else if pid < 0 {
+            sys::err(&format!("fork: {}", sys::strerror(sys::errno())));
+        } else if job {
+            self.job_adopt(pid);
+        }
+        pid
+    }
+
+    // ---------- job control ----------
+
+    fn job_on(&self) -> bool {
+        self.job_ctl && self.nojob == 0
+    }
+
+    /// Start a new foreground job: the next process becomes the leader of its group.
+    fn job_begin(&mut self) {
+        if self.job_on() {
+            self.cur_pgid = 0;
+            self.cur_pids.clear();
+            self.cur_id = 0;
+            self.cur_bg = false;
+            self.cur_cmd.clear();
+            self.cur_cmd.push_str(self.cur_line.trim());
+        }
+    }
+
+    /// The foreground job is over or stopped: the shell takes the terminal again.
+    fn job_end(&mut self) {
+        if self.tty_given {
+            unsafe {
+                libc::tcsetpgrp(self.tty_fd, self.shell_pgid);
+            }
+            self.tty_given = false;
+        }
+        self.cur_pgid = 0;
+        self.cur_pids.clear();
+    }
+
+    /// Record a new process of the current job (called in the shell).
+    fn job_adopt(&mut self, pid: i32) {
+        if self.cur_pgid == 0 {
+            self.cur_pgid = pid;
+        }
+        unsafe {
+            libc::setpgid(pid, self.cur_pgid);
+        }
+        self.cur_pids.push(pid);
+        if !self.cur_bg && !self.tty_given {
+            unsafe {
+                libc::tcsetpgrp(self.tty_fd, self.cur_pgid);
+            }
+            self.tty_given = true;
+        }
+    }
+
+    fn restore_tmodes(&self) {
+        if let Some(t) = &self.shell_tmodes {
+            unsafe {
+                libc::tcsetattr(self.tty_fd, libc::TCSANOW, t);
+            }
+        }
+    }
+
+    fn job_message(&self, id: usize, state: &str, cmd: &str) {
+        sys::err_raw(&format!("[{id}]  {state:<9} {cmd}"));
+    }
+
+    /// A process stopped. Its whole job counts as stopped.
+    fn job_stopped(&mut self, pid: i32) {
+        if self.cur_pids.contains(&pid) {
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            let tmodes = if unsafe { libc::tcgetattr(self.tty_fd, &mut t) } == 0 { Some(t) } else { None };
+            let id = if self.cur_id != 0 { self.cur_id } else { self.job_table.iter().map(|j| j.id).max().unwrap_or(0) + 1 };
+            let job = Job {
+                id,
+                pgid: self.cur_pgid,
+                pids: std::mem::take(&mut self.cur_pids),
+                cmd: self.cur_cmd.clone(),
+                stopped: true,
+                tmodes,
+            };
+            self.job_end();
+            self.restore_tmodes();
+            sys::write_all(2, b"\n");
+            self.job_message(id, "Stopped", &job.cmd);
+            self.job_table.push(job);
+            // the rest of the command list does not run
+            self.pending_stop = true;
+            ANY_PENDING.store(true, Ordering::Relaxed);
+        } else if let Some(j) = self.job_table.iter_mut().find(|j| j.pids.contains(&pid)) {
+            if !j.stopped {
+                j.stopped = true;
+                let (id, cmd) = (j.id, j.cmd.clone());
+                self.job_message(id, "Stopped", &cmd);
+            }
+        }
+    }
+
+    /// Look at the jobs that are not in the foreground and report the ones that ended or stopped.
+    pub fn reap_jobs(&mut self) {
+        let mut i = 0;
+        while i < self.job_table.len() {
+            let pids = self.job_table[i].pids.clone();
+            let mut stopped_now = false;
+            for pid in pids {
+                let mut st = 0;
+                let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG | libc::WUNTRACED) };
+                if r == pid && libc::WIFSTOPPED(st) {
+                    stopped_now = true;
+                } else if r != 0 {
+                    self.job_table[i].pids.retain(|p| *p != pid);
+                    self.jobs.retain(|p| *p != pid);
+                }
+            }
+            if self.job_table[i].pids.is_empty() {
+                let j = self.job_table.remove(i);
+                self.job_message(j.id, "Done", &j.cmd);
+                continue;
+            }
+            if stopped_now && !self.job_table[i].stopped {
+                self.job_table[i].stopped = true;
+                self.job_message(self.job_table[i].id, "Stopped", &self.job_table[i].cmd);
+            }
+            i += 1;
+        }
+    }
+
+    fn find_job(&self, spec: Option<&str>) -> Result<usize, String> {
+        match spec {
+            None | Some("%%") | Some("%+") | Some("%") => {
+                if self.job_table.is_empty() {
+                    Err("no current job".into())
+                } else {
+                    Ok(self.job_table.len() - 1)
+                }
+            }
+            Some(s) => {
+                let n: usize = s.strip_prefix('%').unwrap_or(s).parse().map_err(|_| format!("{s}: no such job"))?;
+                self.job_table.iter().position(|j| j.id == n).ok_or_else(|| format!("{s}: no such job"))
+            }
+        }
+    }
+
+    /// Send a signal to a job named like `%1`. A stopped job is continued too, so that it can act on the signal.
+    pub fn signal_job(&mut self, spec: &str, sig: i32) -> Result<(), String> {
+        let i = self.find_job(Some(spec))?;
+        let j = &mut self.job_table[i];
+        unsafe {
+            if libc::kill(-j.pgid, sig) != 0 {
+                return Err(format!("{spec}: {}", sys::strerror(sys::errno())));
+            }
+            if j.stopped && sig != libc::SIGSTOP && sig != libc::SIGTSTP {
+                libc::kill(-j.pgid, libc::SIGCONT);
+                j.stopped = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fg(&mut self, spec: Option<&str>) -> i32 {
+        if !self.job_ctl {
+            sys::err("fg: no job control");
+            return 1;
+        }
+        let i = match self.find_job(spec) {
+            Ok(i) => i,
+            Err(e) => {
+                sys::err(&format!("fg: {e}"));
+                return 1;
+            }
+        };
+        let job = self.job_table.remove(i);
+        sys::err_raw(&job.cmd);
+        self.cur_pgid = job.pgid;
+        self.cur_pids = job.pids;
+        self.cur_id = job.id;
+        self.cur_cmd = job.cmd;
+        self.cur_bg = false;
+        unsafe {
+            if job.stopped {
+                if let Some(t) = &job.tmodes {
+                    libc::tcsetattr(self.tty_fd, libc::TCSANOW, t);
+                }
+            }
+            libc::tcsetpgrp(self.tty_fd, self.cur_pgid);
+            self.tty_given = true;
+            libc::kill(-self.cur_pgid, libc::SIGCONT);
+        }
+        let mut st = 0;
+        for pid in self.cur_pids.clone() {
+            st = self.wait_pid(pid);
+        }
+        self.job_end();
+        st
+    }
+
+    pub fn bg(&mut self, spec: Option<&str>) -> i32 {
+        if !self.job_ctl {
+            sys::err("bg: no job control");
+            return 1;
+        }
+        match self.find_job(spec) {
+            Ok(i) => {
+                let j = &mut self.job_table[i];
+                j.stopped = false;
+                unsafe {
+                    libc::kill(-j.pgid, libc::SIGCONT);
+                }
+                sys::err_raw(&format!("[{}]  {} &", j.id, j.cmd));
+                0
+            }
+            Err(e) => {
+                sys::err(&format!("bg: {e}"));
+                1
+            }
+        }
+    }
+
+    /// The shell is about to exit: stopped jobs would stay stopped for ever.
+    pub fn hangup_jobs(&mut self) {
+        for j in &self.job_table {
+            if j.stopped {
+                unsafe {
+                    libc::kill(-j.pgid, libc::SIGHUP);
+                    libc::kill(-j.pgid, libc::SIGCONT);
+                }
+            }
+        }
+    }
+
+    pub fn child_exit(&mut self, st: i32) -> ! {
+        self.run_exit_trap();
+        unsafe { libc::_exit(st & 0xff) }
+    }
+
+    pub fn run_exit_trap(&mut self) {
+        if let Some(cmd) = self.traps.remove(&0) {
+            let st = self.last_status;
+            let _ = self.eval_str(&cmd);
+            self.last_status = st;
+        }
+    }
+
+    pub fn wait_pid(&mut self, pid: i32) -> i32 {
+        if self.job_table.iter().any(|j| j.stopped && j.pids.contains(&pid)) {
+            return 128 + libc::SIGTSTP;
+        }
+        let mut st: libc::c_int = 0;
+        let mut nudged = 0;
+        loop {
+            let flags = if self.interactive { libc::WUNTRACED } else { 0 };
+            let r = unsafe { libc::waitpid(pid, &mut st, flags) };
+            if r < 0 {
+                if sys::errno() == libc::EINTR {
+                    continue;
+                }
+                return 127;
+            }
+            if libc::WIFSTOPPED(st) {
+                let sig = libc::WSTOPSIG(st);
+                if !self.job_ctl {
+                    sys::err("job control is not available; the stopped process continues");
+                    unsafe {
+                        libc::kill(pid, libc::SIGCONT);
+                    }
+                    continue;
+                }
+                if (sig == libc::SIGTTIN || sig == libc::SIGTTOU) && self.tty_given && self.cur_pids.contains(&pid) && nudged < 3 {
+                    // It used the terminal before the shell had handed the terminal over.
+                    nudged += 1;
+                    unsafe {
+                        libc::kill(-self.cur_pgid, libc::SIGCONT);
+                    }
+                    continue;
+                }
+                self.job_stopped(pid);
+                return 128 + sig;
+            }
+            break;
+        }
+        self.jobs.retain(|p| *p != pid);
+        self.cur_pids.retain(|p| *p != pid);
+        if !self.job_table.is_empty() {
+            for j in self.job_table.iter_mut() {
+                j.pids.retain(|p| *p != pid);
+            }
+            self.job_table.retain(|j| !j.pids.is_empty());
+        }
+        if libc::WIFEXITED(st) {
+            libc::WEXITSTATUS(st)
+        } else if libc::WIFSIGNALED(st) {
+            let sig = libc::WTERMSIG(st);
+            if self.job_ctl {
+                // a program that was killed may have left the terminal in its own modes
+                self.restore_tmodes();
+            }
+            if self.interactive && sig == libc::SIGINT {
+                // the terminal showed `^C` with no line break
+                sys::write_all(2, b"\n");
+                PENDING[libc::SIGINT as usize].store(true, Ordering::Relaxed);
+                ANY_PENDING.store(true, Ordering::Relaxed);
+            }
+            128 + sig
+        } else {
+            1
+        }
+    }
+
+    fn check_traps(&mut self) -> Result<(), Flow> {
+        ANY_PENDING.store(false, Ordering::Relaxed);
+        if std::mem::take(&mut self.pending_stop) {
+            return Err(Flow::Abort(128 + libc::SIGTSTP));
+        }
+        for sig in 1..NSIG {
+            if PENDING[sig].swap(false, Ordering::Relaxed) {
+                if let Some(cmd) = self.traps.get(&(sig as i32)).cloned() {
+                    let st = self.last_status;
+                    self.eval_str(&cmd)?;
+                    self.last_status = st;
+                } else if sig as i32 == libc::SIGINT && self.interactive {
+                    return Err(Flow::Abort(130));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- redirections ----------
+
+    fn close_internal(&mut self, fd: i32) {
+        sys::close(fd);
+        self.internal_fds.retain(|f| *f != fd);
+    }
+
+    pub fn restore(&mut self, saved: Saved) {
+        for (fd, s) in saved.into_iter().rev() {
+            if s >= 0 {
+                sys::dup2(s, fd);
+                self.close_internal(s);
+            } else {
+                sys::close(fd);
+            }
+        }
+    }
+
+    fn save_fd(&mut self, fd: i32, save: bool, saved: &mut Saved) {
+        if save {
+            let s = sys::dup_cloexec(fd);
+            if s >= 0 {
+                self.internal_fds.push(s);
+            }
+            saved.push((fd, s));
+        }
+    }
+
+    fn here_fd(&mut self, text: &str) -> i32 {
+        if text.len() <= 8192 {
+            if let Some((r, w)) = sys::pipe_cloexec() {
+                sys::write_all(w, text.as_bytes());
+                sys::close(w);
+                return r;
+            }
+            return -1;
+        }
+        self.heredoc_seq += 1;
+        let dir = self.get_var("TMPDIR").unwrap_or_else(|| "/tmp".into());
+        let path = format!("{}/rush-here-{}-{}", dir.trim_end_matches('/'), self.pid, self.heredoc_seq);
+        let fd = sys::open(&path, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600);
+        if fd < 0 {
+            return -1;
+        }
+        let c = sys::cstr(&path);
+        unsafe {
+            libc::unlink(c.as_ptr());
+        }
+        sys::write_all(fd, text.as_bytes());
+        unsafe {
+            libc::lseek(fd, 0, libc::SEEK_SET);
+        }
+        fd
+    }
+
+    /// Apply redirections. `Ok(None)` means one failed and the message is already printed.
+    pub fn apply_redirs(&mut self, redirs: &[Redirect], save: bool) -> Result<Option<Saved>, Flow> {
+        let mut saved: Saved = Vec::new();
+        for r in redirs {
+            let ok = match self.apply_one(r, save, &mut saved) {
+                Ok(ok) => ok,
+                Err(f) => {
+                    self.restore(saved);
+                    return Err(f);
+                }
+            };
+            if !ok {
+                self.restore(saved);
+                return Ok(None);
+            }
+        }
+        Ok(Some(saved))
+    }
+
+    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<bool, Flow> {
+        let open_to = |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
+            let src = sys::open(path, flags | libc::O_CLOEXEC, 0o666);
+            if src < 0 {
+                sys::err(&format!("{path}: {}", sys::strerror(sys::errno())));
+                return false;
+            }
+            for fd in fds {
+                sh.save_fd(*fd, save, saved);
+                sys::dup2(src, *fd);
+            }
+            if !fds.contains(&src) {
+                sys::close(src);
+            } else {
+                unsafe {
+                    libc::fcntl(src, libc::F_SETFD, 0);
+                }
+            }
+            true
+        };
+        match r.op {
+            RedirOp::In => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_RDONLY, &[r.fd.unwrap_or(0)], saved))
+            }
+            RedirOp::Out => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[r.fd.unwrap_or(1)], saved))
+            }
+            RedirOp::Append => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, &[r.fd.unwrap_or(1)], saved))
+            }
+            RedirOp::ReadWrite => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_RDWR | libc::O_CREAT, &[r.fd.unwrap_or(0)], saved))
+            }
+            RedirOp::OutErr => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[1, 2], saved))
+            }
+            RedirOp::AppendOutErr => {
+                let p = self.expand_str(&r.word)?;
+                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, &[1, 2], saved))
+            }
+            RedirOp::DupIn | RedirOp::DupOut => {
+                let w = self.expand_str(&r.word)?;
+                let fd = r.fd.unwrap_or(if r.op == RedirOp::DupIn { 0 } else { 1 });
+                if w == "-" {
+                    self.save_fd(fd, save, saved);
+                    sys::close(fd);
+                    return Ok(true);
+                }
+                match w.parse::<i32>() {
+                    Ok(src) => {
+                        if unsafe { libc::fcntl(src, libc::F_GETFD) } < 0 || self.internal_fds.contains(&src) {
+                            sys::err(&format!("{src}: bad file descriptor"));
+                            return Ok(false);
+                        }
+                        if src != fd {
+                            self.save_fd(fd, save, saved);
+                            sys::dup2(src, fd);
+                        }
+                        Ok(true)
+                    }
+                    Err(_) if r.op == RedirOp::DupOut && r.fd.is_none() => {
+                        Ok(open_to(self, &w, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[1, 2], saved))
+                    }
+                    Err(_) => {
+                        sys::err(&format!("{w}: ambiguous redirect"));
+                        Ok(false)
+                    }
+                }
+            }
+            RedirOp::HereDoc | RedirOp::HereStr => {
+                let text = if r.op == RedirOp::HereStr {
+                    let mut t = self.expand_str(&r.word)?;
+                    t.push('\n');
+                    t
+                } else {
+                    let body = r.here.as_ref().map(|b| b.borrow().clone()).unwrap_or_default();
+                    self.expand_str(&body)?
+                };
+                let src = self.here_fd(&text);
+                if src < 0 {
+                    sys::err("cannot create here-document");
+                    return Ok(false);
+                }
+                let fd = r.fd.unwrap_or(0);
+                self.save_fd(fd, save, saved);
+                sys::dup2(src, fd);
+                sys::close(src);
+                Ok(true)
+            }
+        }
+    }
+
+    // ---------- execution ----------
+
+    pub fn eval_str(&mut self, src: &str) -> R {
+        match parser::parse(src) {
+            Ok(p) => self.run_program(&p),
+            Err(e) => {
+                sys::err(&e.msg);
+                Ok(2)
+            }
+        }
+    }
+
+    pub fn run_program(&mut self, prog: &Program) -> R {
+        let mut st = 0;
+        for item in &prog.items {
+            st = self.run_item(item)?;
+            if ANY_PENDING.load(Ordering::Relaxed) {
+                self.check_traps()?;
+            }
+        }
+        Ok(st)
+    }
+
+    /// Like `run_program`, but the last command may replace this process.
+    pub fn run_program_tail(&mut self, prog: &Program) -> R {
+        let n = prog.items.len();
+        let mut st = 0;
+        for (i, item) in prog.items.iter().enumerate() {
+            if i + 1 == n && !item.bg {
+                st = self.run_andor_tail(&item.andor)?;
+            } else {
+                st = self.run_item(item)?;
+            }
+            if ANY_PENDING.load(Ordering::Relaxed) {
+                self.check_traps()?;
+            }
+        }
+        Ok(st)
+    }
+
+    fn run_andor_tail(&mut self, ao: &AndOr) -> R {
+        if ao.rest.is_empty() && !ao.first.negate && ao.first.cmds.len() == 1 && self.traps.is_empty() {
+            if let Command::Simple(sc) = &ao.first.cmds[0] {
+                let st = match self.run_simple(sc, Mode::Exec)? {
+                    Launch::Done(s) => s,
+                    Launch::Pid(p) => self.wait_pid(p),
+                };
+                self.last_status = st;
+                return Ok(st);
+            }
+        }
+        self.run_andor(ao)
+    }
+
+    fn run_item(&mut self, item: &ListItem) -> R {
+        if !item.bg {
+            return self.run_andor(&item.andor);
+        }
+        let was_interactive = self.interactive;
+        let job = self.job_on();
+        if job {
+            self.job_begin();
+            self.cur_bg = true;
+        }
+        let pid = self.fork_job();
+        if job {
+            self.cur_bg = false;
+            if pid > 0 {
+                let id = self.job_table.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+                let cmd = self.cur_cmd.clone();
+                self.job_table.push(Job { id, pgid: pid, pids: vec![pid], cmd, stopped: false, tmodes: None });
+                sys::err_raw(&format!("[{id}] {pid}"));
+            }
+            self.cur_pgid = 0;
+            self.cur_pids.clear();
+        }
+        if pid == 0 {
+            if !was_interactive {
+                let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
+                if fd >= 0 {
+                    sys::dup2(fd, 0);
+                    if fd != 0 {
+                        sys::close(fd);
+                    }
+                }
+            }
+            let st = flow_status(self.run_andor_tail(&item.andor));
+            self.child_exit(st);
+        }
+        if pid > 0 {
+            self.last_bg = pid;
+            self.jobs.push(pid);
+            if was_interactive && !job {
+                sys::err_raw(&format!("[{pid}]"));
+            }
+        }
+        self.last_status = 0;
+        Ok(0)
+    }
+
+    fn errexit_check(&self, st: i32, negated: bool) -> R {
+        if st != 0 && self.opts.errexit && self.noerrexit == 0 && !negated {
+            Err(Flow::Exit(st))
+        } else {
+            Ok(st)
+        }
+    }
+
+    pub fn run_andor(&mut self, ao: &AndOr) -> R {
+        let n = ao.rest.len();
+        if n == 0 {
+            let st = self.run_pipeline(&ao.first)?;
+            return self.errexit_check(st, ao.first.negate);
+        }
+        self.noerrexit += 1;
+        let r = self.run_pipeline(&ao.first);
+        self.noerrexit -= 1;
+        let mut st = r?;
+        let mut last_ran = false;
+        let mut neg = false;
+        for (i, (is_and, p)) in ao.rest.iter().enumerate() {
+            if (st == 0) == *is_and {
+                let is_last = i + 1 == n;
+                if !is_last {
+                    self.noerrexit += 1;
+                }
+                let r = self.run_pipeline(p);
+                if !is_last {
+                    self.noerrexit -= 1;
+                }
+                st = r?;
+                last_ran = is_last;
+                neg = p.negate;
+            } else {
+                last_ran = false;
+            }
+        }
+        if last_ran {
+            self.errexit_check(st, neg)
+        } else {
+            Ok(st)
+        }
+    }
+
+    fn run_pipeline(&mut self, p: &Pipeline) -> R {
+        if p.negate {
+            self.noerrexit += 1;
+        }
+        let job = self.job_on();
+        if job {
+            self.job_begin();
+        }
+        let r = if p.cmds.len() == 1 { self.run_command(&p.cmds[0]) } else { self.run_pipe(&p.cmds) };
+        if job {
+            self.job_end();
+        }
+        if p.negate {
+            self.noerrexit -= 1;
+        }
+        let mut st = r?;
+        if p.negate {
+            st = (st == 0) as i32;
+        }
+        self.last_status = st;
+        Ok(st)
+    }
+
+    fn launch_stage(&mut self, cmd: &Command, last: bool) -> Result<Launch, Flow> {
+        let kind = self.classify(cmd);
+        if let Command::Simple(sc) = cmd {
+            if kind == Kind::External {
+                return self.run_simple(sc, Mode::NoWait);
+            }
+            if kind == Kind::Tool && last {
+                return self.run_simple(sc, Mode::Wait);
+            }
+        }
+        let pid = self.fork_job();
+        if pid == 0 {
+            let st = match cmd {
+                Command::Simple(sc) => match self.run_simple(sc, Mode::Exec) {
+                    Ok(Launch::Done(s)) => s,
+                    Ok(Launch::Pid(p)) => self.wait_pid(p),
+                    Err(f) => flow_status(Err(f)),
+                },
+                _ => flow_status(self.run_command(cmd)),
+            };
+            self.child_exit(st);
+        }
+        if pid < 0 {
+            return Ok(Launch::Done(1));
+        }
+        Ok(Launch::Pid(pid))
+    }
+
+    fn run_pipe(&mut self, cmds: &[Command]) -> R {
+        let n = cmds.len();
+        let saved0 = sys::dup_cloexec(0);
+        let saved1 = sys::dup_cloexec(1);
+        if saved0 >= 0 {
+            self.internal_fds.push(saved0);
+        }
+        if saved1 >= 0 {
+            self.internal_fds.push(saved1);
+        }
+        let mut pids: Vec<(usize, i32)> = Vec::with_capacity(n);
+        let mut statuses: Vec<i32> = vec![0; n];
+        let mut prev_read = -1;
+        let mut flow: Option<Flow> = None;
+        for (i, cmd) in cmds.iter().enumerate() {
+            let last = i + 1 == n;
+            let mut next_read = -1;
+            if prev_read >= 0 {
+                sys::dup2(prev_read, 0);
+                self.close_internal(prev_read);
+                prev_read = -1;
+            }
+            if !last {
+                match sys::pipe_cloexec() {
+                    Some((r, w)) => {
+                        sys::dup2(w, 1);
+                        sys::close(w);
+                        next_read = r;
+                        self.internal_fds.push(r);
+                    }
+                    None => {
+                        sys::err(&format!("pipe: {}", sys::strerror(sys::errno())));
+                        flow = Some(Flow::Abort(1));
+                        break;
+                    }
+                }
+            } else if saved1 >= 0 {
+                sys::dup2(saved1, 1);
+            } else {
+                sys::close(1);
+            }
+            match self.launch_stage(cmd, last) {
+                Ok(Launch::Pid(p)) => pids.push((i, p)),
+                Ok(Launch::Done(s)) => statuses[i] = s,
+                Err(f) => {
+                    flow = Some(f);
+                    prev_read = next_read;
+                    break;
+                }
+            }
+            prev_read = next_read;
+        }
+        if prev_read >= 0 {
+            self.close_internal(prev_read);
+        }
+        if saved0 >= 0 {
+            sys::dup2(saved0, 0);
+            self.close_internal(saved0);
+        } else {
+            sys::close(0);
+        }
+        if saved1 >= 0 {
+            sys::dup2(saved1, 1);
+            self.close_internal(saved1);
+        } else {
+            sys::close(1);
+        }
+        for (i, pid) in pids {
+            statuses[i] = self.wait_pid(pid);
+        }
+        if let Some(f) = flow {
+            return Err(f);
+        }
+        let mut st = statuses[n - 1];
+        if self.opts.pipefail {
+            if let Some(s) = statuses.iter().rev().find(|s| **s != 0) {
+                st = *s;
+            }
+        }
+        Ok(st)
+    }
+
+    pub fn run_command(&mut self, cmd: &Command) -> R {
+        match cmd {
+            Command::Simple(sc) => match self.run_simple(sc, Mode::Wait)? {
+                Launch::Done(s) => Ok(s),
+                Launch::Pid(p) => Ok(self.wait_pid(p)),
+            },
+            Command::Compound(c, redirs) => {
+                if redirs.is_empty() {
+                    return self.run_compound(c);
+                }
+                let saved = match self.apply_redirs(redirs, true)? {
+                    Some(s) => s,
+                    None => return Ok(1),
+                };
+                let r = self.run_compound(c);
+                self.restore(saved);
+                r
+            }
+            Command::FuncDef(name, body) => {
+                self.funcs.insert(name.clone(), body.clone());
+                Ok(0)
+            }
+        }
+    }
+
+    fn run_loop_body(&mut self, body: &Program, st: &mut i32) -> Result<bool, Flow> {
+        match self.run_program(body) {
+            Ok(s) => {
+                *st = s;
+                Ok(true)
+            }
+            Err(Flow::Break(n)) => {
+                if n > 1 {
+                    return Err(Flow::Break(n - 1));
+                }
+                Ok(false)
+            }
+            Err(Flow::Continue(n)) => {
+                if n > 1 {
+                    return Err(Flow::Continue(n - 1));
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn run_compound(&mut self, c: &Compound) -> R {
+        match c {
+            Compound::Brace(p) => self.run_program(p),
+            Compound::Subshell(p) => {
+                let pid = self.fork_job();
+                if pid == 0 {
+                    let st = flow_status(self.run_program_tail(p));
+                    self.child_exit(st);
+                }
+                if pid < 0 {
+                    return Ok(1);
+                }
+                Ok(self.wait_pid(pid))
+            }
+            Compound::If { conds, els } => {
+                for (cond, body) in conds {
+                    self.noerrexit += 1;
+                    let r = self.run_program(cond);
+                    self.noerrexit -= 1;
+                    if r? == 0 {
+                        return self.run_program(body);
+                    }
+                }
+                match els {
+                    Some(e) => self.run_program(e),
+                    None => Ok(0),
+                }
+            }
+            Compound::While { until, cond, body } => {
+                let mut st = 0;
+                loop {
+                    self.noerrexit += 1;
+                    let r = self.run_program(cond);
+                    self.noerrexit -= 1;
+                    if (r? == 0) == *until {
+                        break;
+                    }
+                    if !self.run_loop_body(body, &mut st)? {
+                        break;
+                    }
+                }
+                Ok(st)
+            }
+            Compound::For { var, words, body } => {
+                let list = match words {
+                    Some(ws) => {
+                        let mut out = Vec::new();
+                        for w in ws {
+                            self.expand_word(w, &mut out)?;
+                        }
+                        out
+                    }
+                    None => self.positional.clone(),
+                };
+                let mut st = 0;
+                for v in list {
+                    self.set_var(var, v)?;
+                    if !self.run_loop_body(body, &mut st)? {
+                        break;
+                    }
+                }
+                Ok(st)
+            }
+            Compound::Case { word, arms } => {
+                let w = self.expand_str(word)?;
+                for (pats, body) in arms {
+                    for p in pats {
+                        let pat = self.expand_pattern(p)?;
+                        if pattern::fnmatch(&pat, &w) {
+                            return self.run_program(body);
+                        }
+                    }
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    pub fn call_function(&mut self, body: &Rc<Command>, args: &[String]) -> R {
+        let saved_pos = std::mem::replace(&mut self.positional, args.to_vec());
+        self.locals.push(Vec::new());
+        let r = match self.run_command(body) {
+            Err(Flow::Return(n)) => Ok(n),
+            o => o,
+        };
+        if let Some(scope) = self.locals.pop() {
+            for (name, old) in scope.into_iter().rev() {
+                match old {
+                    Some(v) => {
+                        self.vars.insert(name, v);
+                    }
+                    None => {
+                        self.vars.remove(&name);
+                    }
+                }
+            }
+            self.env_changed();
+        }
+        self.positional = saved_pos;
+        r
+    }
+
+    fn push_temp(&mut self, assigns: &[(String, Word)]) -> Result<Vec<(String, Option<Var>)>, Flow> {
+        let mut saved = Vec::with_capacity(assigns.len());
+        for (n, w) in assigns {
+            let v = match self.expand_str(w) {
+                Ok(v) => v,
+                Err(f) => {
+                    self.pop_temp(saved);
+                    return Err(f);
+                }
+            };
+            let old = self.vars.get(n).cloned();
+            if n == "PATH" {
+                self.path_cache.clear();
+            }
+            self.vars.insert(n.clone(), Var { val: v, exported: true, readonly: false });
+            saved.push((n.clone(), old));
+        }
+        if !saved.is_empty() {
+            self.env_changed();
+        }
+        Ok(saved)
+    }
+
+    fn pop_temp(&mut self, saved: Vec<(String, Option<Var>)>) {
+        if saved.is_empty() {
+            return;
+        }
+        for (n, old) in saved.into_iter().rev() {
+            if n == "PATH" {
+                self.path_cache.clear();
+            }
+            match old {
+                Some(v) => {
+                    self.vars.insert(n, v);
+                }
+                None => {
+                    self.vars.remove(&n);
+                }
+            }
+        }
+        self.env_changed();
+    }
+
+    fn splice_alias(&mut self, sc: &SimpleCmd, argv: &mut Vec<String>) -> Result<bool, Flow> {
+        let first = match sc.words[0].as_slice() {
+            [Part::Lit(s)] => s,
+            _ => return Ok(true),
+        };
+        let val = match self.aliases.get(first) {
+            Some(v) => v.clone(),
+            None => return Ok(true),
+        };
+        let prog = parser::parse(&val).ok();
+        let simple = prog.as_ref().and_then(|p| match p.items.as_slice() {
+            [ListItem { andor: AndOr { first: Pipeline { negate: false, cmds }, rest }, bg: false }]
+                if rest.is_empty() && cmds.len() == 1 =>
+            {
+                match &cmds[0] {
+                    Command::Simple(s) if s.assigns.is_empty() && s.redirs.is_empty() && !s.words.is_empty() => Some(s),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        match simple {
+            Some(s) => {
+                let mut head = Vec::new();
+                for w in &s.words {
+                    self.expand_word(w, &mut head)?;
+                }
+                argv.splice(0..1, head);
+                Ok(true)
+            }
+            None => {
+                sys::err(&format!("{first}: this alias is not a simple command; use a function"));
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn run_simple(&mut self, sc: &SimpleCmd, mode: Mode) -> Result<Launch, Flow> {
+        self.cmdsub_ran = false;
+        let mut argv: Vec<String> = Vec::with_capacity(sc.words.len());
+        for w in &sc.words {
+            self.expand_word(w, &mut argv)?;
+        }
+        if self.interactive && !argv.is_empty() && !self.aliases.is_empty() && !self.splice_alias(sc, &mut argv)? {
+            return Ok(Launch::Done(1));
+        }
+        if argv.is_empty() {
+            for (n, w) in &sc.assigns {
+                let v = self.expand_str(w)?;
+                self.set_var(n, v)?;
+            }
+            let mut st = if self.cmdsub_ran { self.last_status } else { 0 };
+            if !sc.redirs.is_empty() {
+                match self.apply_redirs(&sc.redirs, true)? {
+                    Some(s) => self.restore(s),
+                    None => st = 1,
+                }
+            }
+            return Ok(Launch::Done(st));
+        }
+        if self.opts.xtrace {
+            sys::err_raw(&format!("+ {}", argv.join(" ")));
+        }
+        let save = mode != Mode::Exec;
+        if argv[0] == "exec" {
+            if self.apply_redirs(&sc.redirs, false)?.is_none() {
+                return Ok(Launch::Done(1));
+            }
+            if argv.len() == 1 {
+                return Ok(Launch::Done(0));
+            }
+            let mut temp = Vec::new();
+            for (n, w) in &sc.assigns {
+                temp.push((n.clone(), self.expand_str(w)?));
+            }
+            return match self.spawn_external(&argv[1..], &temp, Mode::Exec) {
+                Launch::Done(s) => Err(Flow::Exit(s)),
+                l => Ok(l),
+            };
+        }
+        if let Some(body) = self.funcs.get(argv[0].as_str()).cloned() {
+            let temp = self.push_temp(&sc.assigns)?;
+            let saved = match self.apply_redirs(&sc.redirs, save) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    self.pop_temp(temp);
+                    return Ok(Launch::Done(1));
+                }
+                Err(f) => {
+                    self.pop_temp(temp);
+                    return Err(f);
+                }
+            };
+            let r = self.call_function(&body, &argv[1..]);
+            self.restore(saved);
+            self.pop_temp(temp);
+            return r.map(Launch::Done);
+        }
+        if builtins::is_builtin(&argv[0]) {
+            let special = builtins::is_special(&argv[0]);
+            let temp = if special {
+                for (n, w) in &sc.assigns {
+                    let v = self.expand_str(w)?;
+                    self.set_var(n, v)?;
+                }
+                Vec::new()
+            } else {
+                self.push_temp(&sc.assigns)?
+            };
+            let saved = match self.apply_redirs(&sc.redirs, save) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    self.pop_temp(temp);
+                    return Ok(Launch::Done(1));
+                }
+                Err(f) => {
+                    self.pop_temp(temp);
+                    return Err(f);
+                }
+            };
+            let mut io = Io::fd();
+            let r = builtins::run(self, &argv[0], &argv[1..], &mut io);
+            io.flush();
+            self.restore(saved);
+            self.pop_temp(temp);
+            return r.map(Launch::Done);
+        }
+        let mut temp = Vec::with_capacity(sc.assigns.len());
+        for (n, w) in &sc.assigns {
+            temp.push((n.clone(), self.expand_str(w)?));
+        }
+        let saved = match self.apply_redirs(&sc.redirs, save)? {
+            Some(s) => s,
+            None => return Ok(Launch::Done(1)),
+        };
+        if !temp.iter().any(|(n, _)| n == "PATH") && self.tool_usable(&argv[0]) {
+            let mut io = Io::fd();
+            if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
+                io.flush();
+                self.restore(saved);
+                return Ok(Launch::Done(st));
+            }
+        }
+        let l = self.spawn_external(&argv, &temp, mode);
+        self.restore(saved);
+        match (l, mode) {
+            (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
+            (l, _) => Ok(l),
+        }
+    }
+
+    /// Run a command by argv with no function lookup (the `command` builtin).
+    pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
+        if builtins::is_builtin(&argv[0]) {
+            return builtins::run(self, &argv[0], &argv[1..], io);
+        }
+        if self.tool_usable(&argv[0]) {
+            if let Some(st) = tools::run(&argv[0], &argv[1..], io) {
+                return Ok(st);
+            }
+        }
+        io.flush();
+        match self.spawn_external(argv, &[], Mode::Wait) {
+            Launch::Done(s) => Ok(s),
+            Launch::Pid(p) => Ok(self.wait_pid(p)),
+        }
+    }
+
+    pub fn spawn_external(&mut self, argv: &[String], temp: &[(String, String)], mode: Mode) -> Launch {
+        let path = match temp.iter().find(|(n, _)| n == "PATH") {
+            Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
+            _ => self.resolve(&argv[0]),
+        };
+        let path = match path {
+            Some(p) => p,
+            None => {
+                sys::err(&format!("{}: command not found", argv[0]));
+                return Launch::Done(127);
+            }
+        };
+        let cpath = sys::cstr(&path);
+        let cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
+        let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        let reset_sigs = self.reset_sigs;
+        let job = self.job_on() && mode != Mode::Exec;
+        let job_pgid = self.cur_pgid;
+        let env = self.envp(temp);
+        let sh_args = |cpath: &CString| -> (CString, Vec<*const libc::c_char>) {
+            let sh = sys::cstr("/bin/sh");
+            let mut v: Vec<*const libc::c_char> = vec![sh.as_ptr(), cpath.as_ptr()];
+            v.extend(ptrs.iter().skip(1));
+            (sh, v)
+        };
+        let fail = |e: i32| -> Launch {
+            sys::err(&format!("{}: {}", argv[0], sys::strerror(e)));
+            Launch::Done(if e == libc::ENOENT { 127 } else { 126 })
+        };
+        if mode == Mode::Exec {
+            unsafe {
+                libc::execve(cpath.as_ptr(), ptrs.as_ptr(), env.raw);
+                let e = sys::errno();
+                if e == libc::ENOEXEC {
+                    let (sh, v) = sh_args(&cpath);
+                    libc::execve(sh.as_ptr(), v.as_ptr(), env.raw);
+                }
+                return fail(e);
+            }
+        }
+        unsafe {
+            let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+            let mut attrp: *const libc::posix_spawnattr_t = std::ptr::null();
+            if reset_sigs {
+                libc::posix_spawnattr_init(&mut attr);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTTIN, libc::SIGTTOU, libc::SIGPIPE] {
+                    libc::sigaddset(&mut set, sig);
+                }
+                let mut flags = libc::POSIX_SPAWN_SETSIGDEF;
+                if job {
+                    // only a job can be stopped from the keyboard (see `fork_impl`)
+                    libc::sigaddset(&mut set, libc::SIGTSTP);
+                    flags |= libc::POSIX_SPAWN_SETPGROUP;
+                    libc::posix_spawnattr_setpgroup(&mut attr, job_pgid);
+                }
+                libc::posix_spawnattr_setsigdefault(&mut attr, &set);
+                libc::posix_spawnattr_setflags(&mut attr, flags as libc::c_short);
+                attrp = &attr;
+            }
+            let mut pid: libc::pid_t = 0;
+            let mut rc = libc::posix_spawn(
+                &mut pid,
+                cpath.as_ptr(),
+                std::ptr::null(),
+                attrp,
+                ptrs.as_ptr() as *const *mut libc::c_char,
+                env.raw as *const *mut libc::c_char,
+            );
+            if rc == libc::ENOEXEC {
+                let (sh, v) = sh_args(&cpath);
+                rc = libc::posix_spawn(
+                    &mut pid,
+                    sh.as_ptr(),
+                    std::ptr::null(),
+                    attrp,
+                    v.as_ptr() as *const *mut libc::c_char,
+                    env.raw as *const *mut libc::c_char,
+                );
+            }
+            if reset_sigs {
+                libc::posix_spawnattr_destroy(&mut attr);
+            }
+            if rc != 0 {
+                return fail(rc);
+            }
+            if job {
+                self.job_adopt(pid);
+            }
+            Launch::Pid(pid)
+        }
+    }
+}

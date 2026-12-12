@@ -1,0 +1,167 @@
+//! Thin wrappers over libc calls.
+
+use std::ffi::{CStr, CString};
+
+pub fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+pub fn strerror(e: i32) -> String {
+    unsafe {
+        let p = libc::strerror(e);
+        if p.is_null() {
+            return format!("error {e}");
+        }
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+pub fn write_all(fd: i32, mut b: &[u8]) -> bool {
+    while !b.is_empty() {
+        let n = unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, b.len()) };
+        if n < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        b = &b[n as usize..];
+    }
+    true
+}
+
+pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        return n;
+    }
+}
+
+/// Write a message with the `rush: ` prefix to standard error.
+pub fn err(msg: &str) {
+    let mut s = String::with_capacity(msg.len() + 8);
+    s.push_str("rush: ");
+    s.push_str(msg);
+    s.push('\n');
+    write_all(2, s.as_bytes());
+}
+
+/// Write a message to standard error with no prefix.
+pub fn err_raw(msg: &str) {
+    let mut s = String::with_capacity(msg.len() + 1);
+    s.push_str(msg);
+    s.push('\n');
+    write_all(2, s.as_bytes());
+}
+
+pub fn cstr(s: &str) -> CString {
+    match CString::new(s) {
+        Ok(c) => c,
+        Err(_) => CString::new(s.replace('\0', "")).unwrap(),
+    }
+}
+
+pub fn set_cloexec(fd: i32) {
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFD);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+pub fn pipe_cloexec() -> Option<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    set_cloexec(fds[0]);
+    set_cloexec(fds[1]);
+    Some((fds[0], fds[1]))
+}
+
+/// Duplicate `fd` to a descriptor >= 10 that closes on exec. Returns -1 if `fd` is not open.
+pub fn dup_cloexec(fd: i32) -> i32 {
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) }
+}
+
+pub fn close(fd: i32) {
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+pub fn dup2(from: i32, to: i32) -> bool {
+    loop {
+        let r = unsafe { libc::dup2(from, to) };
+        if r < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        return r >= 0;
+    }
+}
+
+pub fn open(path: &str, flags: i32, mode: u32) -> i32 {
+    let c = cstr(path);
+    loop {
+        let fd = unsafe { libc::open(c.as_ptr(), flags, mode as libc::c_uint) };
+        if fd < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        return fd;
+    }
+}
+
+pub fn isatty(fd: i32) -> bool {
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+pub fn read_all(fd: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = read_fd(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    out
+}
+
+/// Buffered output for builtins. In capture mode the bytes stay in `buf`.
+pub struct Io {
+    pub buf: Vec<u8>,
+    pub capture: bool,
+    pub failed: bool,
+}
+
+impl Io {
+    pub fn fd() -> Io {
+        Io { buf: Vec::new(), capture: false, failed: false }
+    }
+    pub fn capture() -> Io {
+        Io { buf: Vec::new(), capture: true, failed: false }
+    }
+    pub fn write(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+        if !self.capture && self.buf.len() >= 65536 {
+            self.flush();
+        }
+    }
+    pub fn str(&mut self, s: &str) {
+        self.write(s.as_bytes());
+    }
+    pub fn flush(&mut self) {
+        if self.capture || self.buf.is_empty() {
+            return;
+        }
+        if !self.failed && !write_all(1, &self.buf) {
+            self.failed = true;
+        }
+        self.buf.clear();
+    }
+}

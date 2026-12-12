@@ -1,0 +1,282 @@
+//! Shell pattern matching and pathname expansion.
+
+use std::os::unix::ffi::OsStrExt;
+
+pub fn has_glob(s: &str) -> bool {
+    s.bytes().any(|c| c == b'*' || c == b'?' || c == b'[')
+}
+
+/// The same question for a complete word: a `[` counts only if a `]` can close it.
+/// This keeps the `[` command and a lone bracket away from the file system.
+pub fn word_has_glob(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| c == b'*' || c == b'?' || (c == b'[' && b.len() > i + 2 && b[i + 2..].contains(&b']')))
+}
+
+/// Escape pattern characters so the text matches itself.
+pub fn escape_into(s: &str, out: &mut String) {
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+pub fn escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    escape_into(s, &mut o);
+    o
+}
+
+fn unescape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            if let Some(n) = it.next() {
+                o.push(n);
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+fn class_match(name: &str, c: char) -> bool {
+    match name {
+        "alpha" => c.is_alphabetic(),
+        "digit" => c.is_ascii_digit(),
+        "alnum" => c.is_alphanumeric(),
+        "upper" => c.is_uppercase(),
+        "lower" => c.is_lowercase(),
+        "space" => c.is_whitespace(),
+        "blank" => c == ' ' || c == '\t',
+        "punct" => c.is_ascii_punctuation(),
+        "xdigit" => c.is_ascii_hexdigit(),
+        "cntrl" => c.is_control(),
+        "print" => !c.is_control(),
+        "graph" => !c.is_control() && c != ' ',
+        _ => false,
+    }
+}
+
+/// Match a bracket expression that starts at `p[i] == '['`.
+/// Returns `(matched, index after ']')`, or `None` if there is no closing bracket.
+fn bracket(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
+    let mut j = i + 1;
+    let mut neg = false;
+    if j < p.len() && (p[j] == '!' || p[j] == '^') {
+        neg = true;
+        j += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    loop {
+        if j >= p.len() {
+            return None;
+        }
+        if p[j] == ']' && !first {
+            j += 1;
+            break;
+        }
+        first = false;
+        if p[j] == '[' && j + 1 < p.len() && p[j + 1] == ':' {
+            if let Some(end) = (j + 2..p.len().saturating_sub(1)).find(|k| p[*k] == ':' && p[*k + 1] == ']') {
+                let name: String = p[j + 2..end].iter().collect();
+                if class_match(&name, c) {
+                    matched = true;
+                }
+                j = end + 2;
+                continue;
+            }
+        }
+        let mut lo = p[j];
+        if lo == '\\' && j + 1 < p.len() {
+            j += 1;
+            lo = p[j];
+        }
+        j += 1;
+        if j + 1 < p.len() && p[j] == '-' && p[j + 1] != ']' {
+            let mut hi = p[j + 1];
+            j += 2;
+            if hi == '\\' && j < p.len() {
+                hi = p[j];
+                j += 1;
+            }
+            if lo <= c && c <= hi {
+                matched = true;
+            }
+        } else if lo == c {
+            matched = true;
+        }
+    }
+    Some((matched != neg, j))
+}
+
+fn match_chars(p: &[char], s: &[char]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_p = usize::MAX;
+    let mut star_s = 0usize;
+    while si < s.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star_p = pi;
+                    star_s = si;
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                '[' => match bracket(p, pi, s[si]) {
+                    Some((true, next)) => {
+                        pi = next;
+                        si += 1;
+                        continue;
+                    }
+                    Some((false, _)) => {}
+                    None => {
+                        if s[si] == '[' {
+                            pi += 1;
+                            si += 1;
+                            continue;
+                        }
+                    }
+                },
+                '\\' if pi + 1 < p.len() => {
+                    if p[pi + 1] == s[si] {
+                        pi += 2;
+                        si += 1;
+                        continue;
+                    }
+                }
+                c => {
+                    if c == s[si] {
+                        pi += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if star_p != usize::MAX {
+            pi = star_p + 1;
+            star_s += 1;
+            si = star_s;
+            continue;
+        }
+        return false;
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn fnmatch(pat: &str, s: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = s.chars().collect();
+    match_chars(&p, &t)
+}
+
+pub struct Pat(Vec<char>);
+
+impl Pat {
+    pub fn new(pat: &str) -> Pat {
+        Pat(pat.chars().collect())
+    }
+    pub fn matches(&self, s: &[char]) -> bool {
+        match_chars(&self.0, s)
+    }
+}
+
+fn comp_has_meta(c: &str) -> bool {
+    let b = c.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'*' | b'?' | b'[' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn exists(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
+    let comp = comps[0];
+    let last = comps.len() == 1;
+    if comp.is_empty() {
+        // a trailing slash, or a doubled slash
+        if last {
+            if std::fs::metadata(if prefix.is_empty() { "." } else { prefix }).map(|m| m.is_dir()).unwrap_or(false) {
+                out.push(prefix.to_string());
+            }
+        } else {
+            glob_rec(prefix, &comps[1..], out);
+        }
+        return;
+    }
+    if !comp_has_meta(comp) {
+        let path = format!("{prefix}{}", unescape(comp));
+        if last {
+            if exists(&path) {
+                out.push(path);
+            }
+        } else {
+            glob_rec(&format!("{path}/"), &comps[1..], out);
+        }
+        return;
+    }
+    let dir = if prefix.is_empty() { "." } else { prefix };
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let pat = Pat::new(comp);
+    let dot_ok = comp.starts_with('.');
+    let mut names: Vec<String> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let bytes = name.as_bytes();
+        if bytes.first() == Some(&b'.') && !dot_ok {
+            continue;
+        }
+        let name = String::from_utf8_lossy(bytes).into_owned();
+        let chars: Vec<char> = name.chars().collect();
+        if pat.matches(&chars) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for n in names {
+        let path = format!("{prefix}{n}");
+        if last {
+            out.push(path);
+        } else {
+            glob_rec(&format!("{path}/"), &comps[1..], out);
+        }
+    }
+}
+
+/// Expand a pathname pattern. An empty result means no file matched.
+pub fn glob(pat: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (prefix, rest) = if let Some(r) = pat.strip_prefix('/') { ("/", r) } else { ("", pat) };
+    let comps: Vec<&str> = rest.split('/').collect();
+    if comps.is_empty() {
+        return out;
+    }
+    glob_rec(prefix, &comps, &mut out);
+    out
+}
