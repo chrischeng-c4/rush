@@ -12,8 +12,10 @@ mod guard;
 mod interactive;
 mod parser;
 mod pattern;
+mod regex;
 mod shell;
 mod sys;
+mod text;
 mod tools;
 
 use shell::{flow_status, Shell};

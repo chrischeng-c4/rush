@@ -406,6 +406,14 @@ impl Shell {
         if !self.opts.tools || !tools::is_tool(name) {
             return false;
         }
+        // A tool reads the environment of the process. If the shell has another value
+        // for a variable that changes the result, the real program runs.
+        for n in tools::ENV_NAMES {
+            let here = self.vars.get(*n).filter(|v| v.exported).map(|v| v.val.as_str());
+            if here != std::env::var(n).ok().as_deref() {
+                return false;
+            }
+        }
         match self.resolve(name) {
             Some(p) => p.strip_prefix("/bin/").or_else(|| p.strip_prefix("/usr/bin/")) == Some(name),
             None => false,
@@ -1591,7 +1599,7 @@ impl Shell {
             Some(s) => s,
             None => return Ok(Launch::Done(1)),
         };
-        if !temp.iter().any(|(n, _)| n == "PATH") && self.tool_usable(&argv[0]) {
+        if temp.is_empty() && self.tool_usable(&argv[0]) {
             let mut io = Io::fd();
             if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
                 io.flush();

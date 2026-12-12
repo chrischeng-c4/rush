@@ -1,0 +1,1624 @@
+//! Text tools that run inside the shell process: the full `grep`, `sed`, `sort`, `uniq`,
+//! `cut`, `tr` and `find`.
+//!
+//! The rule is the rule of `tools.rs`: a tool accepts a narrow set of arguments, and for
+//! anything else it returns `None` before it reads or writes, so the shell starts the real
+//! program. The behavior was measured on the macOS programs; `tests/tools.rs` compares
+//! each form with them.
+
+use crate::regex::{self, Regex};
+use crate::sys::{self, Io};
+use crate::tools::{find as find_bytes, find_ci, is_dir, is_reg, msg, open_read, stat};
+use std::collections::VecDeque;
+use std::ffi::CString;
+
+/// The most bytes that a tool loads from files before it writes.
+const LOAD_MAX: u64 = 64 << 20;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Locale {
+    C,
+    Utf8,
+    Other,
+}
+
+pub fn locale_name(category: &str) -> Option<String> {
+    ["LC_ALL", category, "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+pub fn locale(category: &str) -> Locale {
+    match locale_name(category) {
+        None => Locale::C,
+        Some(v) if v == "C" || v == "POSIX" => Locale::C,
+        Some(v) => {
+            let l = v.to_ascii_lowercase();
+            if l.ends_with("utf-8") || l.ends_with("utf8") {
+                Locale::Utf8
+            } else {
+                Locale::Other
+            }
+        }
+    }
+}
+
+fn lstat_bytes(path: &[u8]) -> Result<libc::stat, i32> {
+    let c = CString::new(path).map_err(|_| libc::ENOENT)?;
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::lstat(c.as_ptr(), &mut st) == 0 {
+            Ok(st)
+        } else {
+            Err(sys::errno())
+        }
+    }
+}
+
+/// A file operand is usable if it is a regular file or if it does not exist (the tool
+/// then gives the error of the real program).
+fn plain_operands(files: &[String]) -> bool {
+    files.iter().all(|f| {
+        !f.starts_with('-')
+            && match stat(f) {
+                Some(st) => is_reg(&st),
+                None => true,
+            }
+    })
+}
+
+/// Reads lines from the files in order, or from standard input.
+struct Lines<'a> {
+    prog: &'static str,
+    files: &'a [String],
+    idx: usize,
+    fd: Option<i32>,
+    stdin: bool,
+    started: bool,
+    buf: Vec<u8>,
+    pos: usize,
+    failed: bool,
+    name: String,
+}
+
+impl<'a> Lines<'a> {
+    fn new(prog: &'static str, files: &'a [String]) -> Lines<'a> {
+        Lines {
+            prog,
+            files,
+            idx: 0,
+            fd: None,
+            stdin: files.is_empty(),
+            started: false,
+            buf: Vec::new(),
+            pos: 0,
+            failed: false,
+            name: String::new(),
+        }
+    }
+
+    /// The next line without its newline, and true if it had a newline.
+    fn next(&mut self, io: &mut Io) -> Option<(Vec<u8>, bool)> {
+        let mut chunk = [0u8; 65536];
+        loop {
+            if let Some(p) = self.buf[self.pos..].iter().position(|c| *c == b'\n') {
+                let line = self.buf[self.pos..self.pos + p].to_vec();
+                self.pos += p + 1;
+                return Some((line, true));
+            }
+            if let Some(fd) = self.fd {
+                if self.pos > 0 {
+                    self.buf.drain(..self.pos);
+                    self.pos = 0;
+                }
+                let n = sys::read_fd(fd, &mut chunk);
+                if n > 0 {
+                    self.buf.extend_from_slice(&chunk[..n as usize]);
+                    continue;
+                }
+                if n < 0 {
+                    let e = sys::errno();
+                    msg(io, &format!("{}: {}: {}", self.prog, self.name, sys::strerror(e)));
+                    self.failed = true;
+                }
+                if fd != 0 {
+                    sys::close(fd);
+                }
+                self.fd = None;
+                if !self.buf.is_empty() {
+                    return Some((std::mem::take(&mut self.buf), false));
+                }
+                continue;
+            }
+            if self.stdin {
+                if self.started {
+                    return None;
+                }
+                self.started = true;
+                self.fd = Some(0);
+                self.name = "stdin".to_string();
+                continue;
+            }
+            let f = self.files.get(self.idx)?;
+            self.idx += 1;
+            match open_read(f) {
+                Ok(fd) => {
+                    self.fd = Some(fd);
+                    self.name = f.clone();
+                }
+                Err(e) => {
+                    msg(io, &format!("{}: {f}: {}", self.prog, sys::strerror(e)));
+                    self.failed = true;
+                }
+            }
+        }
+    }
+}
+
+// ---------- grep ----------
+
+enum Pat {
+    Fixed(Vec<u8>, bool),
+    Re(Regex),
+}
+
+impl Pat {
+    fn find(&self, line: &[u8], from: usize) -> Option<(usize, usize)> {
+        match self {
+            Pat::Fixed(n, ci) => {
+                let hay = &line[from..];
+                let r = if *ci { find_ci(hay, n) } else { find_bytes(hay, n) };
+                r.map(|k| (from + k, from + k + n.len()))
+            }
+            Pat::Re(r) => r.find(line, from),
+        }
+    }
+
+    fn is_match(&self, line: &[u8]) -> bool {
+        match self {
+            Pat::Fixed(..) => self.find(line, 0).is_some(),
+            Pat::Re(r) => r.is_match(line),
+        }
+    }
+}
+
+struct Grep {
+    pats: Vec<Pat>,
+    invert: bool,
+    count: bool,
+    number: bool,
+    quiet: bool,
+    list: bool,
+    only: bool,
+    before: usize,
+    after: usize,
+    ctx: bool,
+    show_name: bool,
+    /// A line was written: the next group of context lines starts with `--`.
+    printed: bool,
+    matched_any: bool,
+}
+
+struct GrepFile<'a> {
+    name: &'a str,
+    lineno: u64,
+    matched: u64,
+    last_out: u64,
+    after_left: usize,
+    queue: VecDeque<(u64, Vec<u8>)>,
+    stop: bool,
+    binary: bool,
+}
+
+impl<'a> GrepFile<'a> {
+    fn new(name: &'a str) -> GrepFile<'a> {
+        GrepFile { name, lineno: 0, matched: 0, last_out: 0, after_left: 0, queue: VecDeque::new(), stop: false, binary: false }
+    }
+}
+
+impl Grep {
+    fn emit(&self, name: &str, n: u64, sep: u8, text: &[u8], io: &mut Io) {
+        if self.show_name {
+            io.str(name);
+            io.write(&[sep]);
+        }
+        if self.number {
+            io.str(&format!("{n}{}", sep as char));
+        }
+        io.write(text);
+        io.write(b"\n");
+    }
+
+    fn line(&mut self, st: &mut GrepFile, line: &[u8], io: &mut Io) {
+        st.lineno += 1;
+        let hit = self.pats.iter().any(|p| p.is_match(line)) != self.invert;
+        if hit {
+            st.matched += 1;
+            self.matched_any = true;
+            if self.quiet || self.list || st.binary {
+                st.stop = true;
+                return;
+            }
+            if self.count {
+                return;
+            }
+            if self.ctx {
+                let first = st.queue.front().map(|q| q.0).unwrap_or(st.lineno);
+                if self.printed && (st.last_out == 0 || first > st.last_out + 1) {
+                    io.str("--\n");
+                }
+                while let Some((n, l)) = st.queue.pop_front() {
+                    self.emit(st.name, n, b'-', &l, io);
+                }
+                st.after_left = self.after;
+            }
+            if self.only {
+                let mut pos = 0;
+                while pos < line.len() {
+                    // the leftmost match of all patterns, and the longest of those
+                    let mut best: Option<(usize, usize)> = None;
+                    for p in &self.pats {
+                        if let Some((s, e)) = p.find(line, pos) {
+                            if best.map_or(true, |(bs, be)| s < bs || (s == bs && e > be)) {
+                                best = Some((s, e));
+                            }
+                        }
+                    }
+                    match best {
+                        Some((s, e)) if e > s => {
+                            self.emit(st.name, st.lineno, b':', &line[s..e], io);
+                            pos = e;
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                self.emit(st.name, st.lineno, b':', line, io);
+            }
+            st.last_out = st.lineno;
+            self.printed = true;
+        } else if self.ctx && !self.count && !self.quiet && !self.list && !st.binary {
+            if st.after_left > 0 {
+                st.after_left -= 1;
+                self.emit(st.name, st.lineno, b'-', line, io);
+                st.last_out = st.lineno;
+            } else if self.before > 0 {
+                if st.queue.len() == self.before {
+                    st.queue.pop_front();
+                }
+                st.queue.push_back((st.lineno, line.to_vec()));
+            }
+        }
+    }
+
+    fn finish(&self, st: &GrepFile, io: &mut Io) {
+        if self.quiet {
+            return;
+        }
+        if self.count {
+            if self.show_name {
+                io.str(st.name);
+                io.str(":");
+            }
+            io.str(&format!("{}\n", st.matched));
+        } else if self.list {
+            if st.matched > 0 {
+                io.str(st.name);
+                io.str("\n");
+            }
+        } else if st.binary && st.matched > 0 {
+            io.str(&format!("Binary file {} matches\n", st.name));
+        }
+    }
+
+    fn lines(&mut self, st: &mut GrepFile, data: &[u8], io: &mut Io) {
+        let mut pos = 0;
+        while pos < data.len() && !st.stop {
+            let end = data[pos..].iter().position(|c| *c == b'\n').map(|p| pos + p).unwrap_or(data.len());
+            self.line(st, &data[pos..end], io);
+            pos = end + 1;
+        }
+    }
+}
+
+fn join_path(dir: &str, name: &str) -> String {
+    // `fts` removes one `/` from the end of the directory
+    let d = dir.strip_suffix('/').unwrap_or(dir);
+    format!("{d}/{name}")
+}
+
+fn grep_walk(dir: &str, out: &mut Vec<String>) -> Option<()> {
+    for e in std::fs::read_dir(dir).ok()? {
+        let e = e.ok()?;
+        let name = e.file_name();
+        let path = join_path(dir, name.to_str()?);
+        let ft = e.file_type().ok()?;
+        if ft.is_dir() {
+            grep_walk(&path, out)?;
+        } else if ft.is_file() {
+            if out.len() >= 50_000 {
+                return None;
+            }
+            out.push(path);
+        } else {
+            // a link or a special file: the real grep decides
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// `grep` with regular expressions, more than one file, `-r`, `-l`, `-o` and context lines.
+pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
+    if std::env::var_os("GREP_OPTIONS").is_some() {
+        return None;
+    }
+    let loc = locale("LC_CTYPE");
+    if loc == Locale::Other {
+        return None;
+    }
+    let (mut ci, mut fixed, mut ere, mut recursive, mut no_name, mut with_name) = (false, false, false, false, false, false);
+    let mut g = Grep {
+        pats: Vec::new(),
+        invert: false,
+        count: false,
+        number: false,
+        quiet: false,
+        list: false,
+        only: false,
+        before: 0,
+        after: 0,
+        ctx: false,
+        show_name: false,
+        printed: false,
+        matched_any: false,
+    };
+    let mut sources: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a.len() < 2 || !a.starts_with('-') {
+            break;
+        }
+        if a.starts_with("--") {
+            return None;
+        }
+        let b = a.as_bytes();
+        let mut k = 1;
+        while k < b.len() {
+            match b[k] {
+                b'i' => ci = true,
+                b'v' => g.invert = true,
+                b'c' => g.count = true,
+                b'n' => g.number = true,
+                b'q' => g.quiet = true,
+                b'F' => fixed = true,
+                b'E' => ere = true,
+                b'l' => g.list = true,
+                b'o' => g.only = true,
+                b'r' | b'R' => recursive = true,
+                b'h' => no_name = true,
+                b'H' => with_name = true,
+                opt @ (b'A' | b'B' | b'C' | b'e') => {
+                    let val = if k + 1 < b.len() {
+                        &a[k + 1..]
+                    } else {
+                        i += 1;
+                        args.get(i)?.as_str()
+                    };
+                    if opt == b'e' {
+                        sources.push(val);
+                    } else {
+                        if val.is_empty() || val.len() > 4 || !val.bytes().all(|c| c.is_ascii_digit()) {
+                            return None;
+                        }
+                        let n: usize = val.parse().ok()?;
+                        g.ctx = true;
+                        if opt != b'A' {
+                            g.before = n;
+                        }
+                        if opt != b'B' {
+                            g.after = n;
+                        }
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    if sources.is_empty() {
+        sources.push(args.get(i)?.as_str());
+        i += 1;
+    }
+    let files = &args[i..];
+    if files.iter().any(|f| f.starts_with('-') || f.is_empty()) {
+        return None;
+    }
+    if g.ctx && g.before == 0 && g.after == 0 {
+        return None;
+    }
+    if (g.only && (g.invert || g.ctx)) || (g.list && (g.count || g.only)) || (no_name && with_name) {
+        return None;
+    }
+    for src in &sources {
+        if src.is_empty() || src.contains('\n') || src.contains('\0') {
+            return None;
+        }
+        let special = src.bytes().any(|c| b"\\^$.[]*+?(){}|".contains(&c));
+        if fixed || !special {
+            if ci && !src.is_ascii() {
+                return None;
+            }
+            let needle = if ci { src.to_ascii_lowercase().into_bytes() } else { src.as_bytes().to_vec() };
+            g.pats.push(Pat::Fixed(needle, ci));
+        } else {
+            let re = regex::compile(src, ere, ci, loc == Locale::Utf8)?;
+            if g.only && (re.nullable || src.contains('^')) {
+                return None;
+            }
+            g.pats.push(Pat::Re(re));
+        }
+    }
+
+    if files.is_empty() && !recursive {
+        g.show_name = with_name;
+        return Some(grep_stdin(&mut g, io));
+    }
+
+    // Collect the files and load them before the first output: a directory, a link, a
+    // binary file or text that is not in the character set goes to the real grep.
+    let mut paths: Vec<String> = Vec::new();
+    if recursive {
+        let roots: Vec<String> = if files.is_empty() { vec![".".to_string()] } else { files.to_vec() };
+        for r in &roots {
+            match lstat_bytes(r.as_bytes()) {
+                Ok(st) if is_dir(&st) => grep_walk(r, &mut paths)?,
+                Ok(st) if is_reg(&st) => paths.push(r.clone()),
+                Ok(_) => return None,
+                Err(_) => paths.push(r.clone()),
+            }
+        }
+    } else {
+        for f in files {
+            match stat(f) {
+                Some(st) if is_reg(&st) => {}
+                Some(_) => return None,
+                None => {}
+            }
+            paths.push(f.clone());
+        }
+    }
+    g.show_name = !no_name && (with_name || recursive || files.len() > 1);
+    let mut total: u64 = 0;
+    let mut loaded: Vec<Result<Vec<u8>, i32>> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        match std::fs::read(p) {
+            Ok(data) => {
+                total += data.len() as u64;
+                if total > LOAD_MAX || data.contains(&0) {
+                    return None;
+                }
+                if loc == Locale::Utf8 && std::str::from_utf8(&data).is_err() {
+                    return None;
+                }
+                loaded.push(Ok(data));
+            }
+            Err(e) => loaded.push(Err(e.raw_os_error().unwrap_or(libc::EIO))),
+        }
+    }
+    let mut failed = false;
+    for (p, data) in paths.iter().zip(&loaded) {
+        match data {
+            Err(e) => {
+                msg(io, &format!("grep: {p}: {}", sys::strerror(*e)));
+                failed = true;
+            }
+            Ok(data) => {
+                let mut st = GrepFile::new(p);
+                g.lines(&mut st, data, io);
+                g.finish(&st, io);
+                if g.quiet && g.matched_any {
+                    return Some(0);
+                }
+            }
+        }
+    }
+    Some(if failed {
+        2
+    } else if g.matched_any {
+        0
+    } else {
+        1
+    })
+}
+
+fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
+    let mut st = GrepFile::new("(standard input)");
+    let mut buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut chunk = vec![0u8; 65536];
+    let mut first = true;
+    loop {
+        let n = sys::read_fd(0, &mut chunk);
+        if n < 0 {
+            msg(io, &format!("grep: (standard input): {}", sys::strerror(sys::errno())));
+            return 2;
+        }
+        if n == 0 {
+            break;
+        }
+        let got = &chunk[..n as usize];
+        if first {
+            first = false;
+            st.binary = got.contains(&0) && !g.count && !g.quiet && !g.list;
+        }
+        buf.extend_from_slice(got);
+        if let Some(last) = buf.iter().rposition(|c| *c == b'\n') {
+            g.lines(&mut st, &buf[..=last], io);
+            buf.drain(..=last);
+        }
+        if st.stop {
+            break;
+        }
+    }
+    if !buf.is_empty() && !st.stop {
+        g.lines(&mut st, &buf, io);
+    }
+    g.finish(&st, io);
+    if g.matched_any {
+        0
+    } else {
+        1
+    }
+}
+
+// ---------- sed ----------
+
+enum Addr {
+    Always,
+    Line(u64),
+    Last,
+    /// From a line to a line; `None` is the last line.
+    Range(u64, Option<u64>),
+    Re(Regex),
+}
+
+enum Rep {
+    Lit(Vec<u8>),
+    Whole,
+}
+
+enum SedCmd {
+    Print,
+    Delete,
+    Quit,
+    Subst { re: Regex, rep: Vec<Rep>, global: bool, print: bool },
+}
+
+struct SedItem {
+    addr: Addr,
+    cmd: SedCmd,
+}
+
+/// Copy a regular expression up to the delimiter. Returns the text and the position
+/// after the delimiter.
+fn sed_regex_text(b: &[u8], mut i: usize, delim: u8) -> Option<(String, usize)> {
+    let mut out = Vec::new();
+    loop {
+        let c = *b.get(i)?;
+        if c == b'\n' {
+            return None;
+        }
+        if c == delim {
+            return Some((String::from_utf8(out).ok()?, i + 1));
+        }
+        if c == b'\\' {
+            let n = *b.get(i + 1)?;
+            if n == delim && delim != b'/' {
+                return None;
+            }
+            out.push(c);
+            out.push(n);
+            i += 2;
+            continue;
+        }
+        if c == b'[' {
+            // a bracket expression: the delimiter in it is not the end
+            let start = i;
+            i += 1;
+            if b.get(i) == Some(&b'^') {
+                i += 1;
+            }
+            if b.get(i) == Some(&b']') {
+                i += 1;
+            }
+            loop {
+                let c = *b.get(i)?;
+                if c == b'[' && b.get(i + 1) == Some(&b':') {
+                    let rest = &b[i + 2..];
+                    let end = rest.windows(2).position(|w| w == b":]")?;
+                    i += 2 + end + 2;
+                    continue;
+                }
+                i += 1;
+                if c == b']' {
+                    break;
+                }
+            }
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+}
+
+fn sed_parse(src: &str, ere: bool, utf8: bool, out: &mut Vec<SedItem>) -> Option<()> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let number = |i: &mut usize| -> Option<u64> {
+        let start = *i;
+        while b.get(*i).map_or(false, |c| c.is_ascii_digit()) {
+            *i += 1;
+        }
+        if *i - start > 12 {
+            return None;
+        }
+        let n: u64 = src[start..*i].parse().ok()?;
+        if n == 0 {
+            None
+        } else {
+            Some(n)
+        }
+    };
+    loop {
+        while matches!(b.get(i), Some(b' ' | b';')) {
+            i += 1;
+        }
+        let c = match b.get(i) {
+            None => break,
+            Some(c) => *c,
+        };
+        let addr = if c.is_ascii_digit() {
+            let n = number(&mut i)?;
+            if b.get(i) == Some(&b',') {
+                i += 1;
+                if b.get(i) == Some(&b'$') {
+                    i += 1;
+                    Addr::Range(n, None)
+                } else if b.get(i).map_or(false, |c| c.is_ascii_digit()) {
+                    Addr::Range(n, Some(number(&mut i)?))
+                } else {
+                    return None;
+                }
+            } else {
+                Addr::Line(n)
+            }
+        } else if c == b'$' {
+            i += 1;
+            Addr::Last
+        } else if c == b'/' {
+            let (text, next) = sed_regex_text(b, i + 1, b'/')?;
+            i = next;
+            Addr::Re(regex::compile(&text, ere, false, utf8)?)
+        } else {
+            Addr::Always
+        };
+        if b.get(i) == Some(&b',') {
+            return None;
+        }
+        while b.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        let cmd = match *b.get(i)? {
+            b'p' => {
+                i += 1;
+                SedCmd::Print
+            }
+            b'd' => {
+                i += 1;
+                SedCmd::Delete
+            }
+            b'q' => {
+                if matches!(addr, Addr::Range(..)) {
+                    return None;
+                }
+                i += 1;
+                SedCmd::Quit
+            }
+            b's' => {
+                let delim = *b.get(i + 1)?;
+                if !delim.is_ascii_punctuation() || delim == b'\\' {
+                    return None;
+                }
+                let (text, next) = sed_regex_text(b, i + 2, delim)?;
+                i = next;
+                let re = regex::compile(&text, ere, false, utf8)?;
+                if re.nullable {
+                    return None;
+                }
+                let mut rep: Vec<Rep> = Vec::new();
+                let mut lit: Vec<u8> = Vec::new();
+                loop {
+                    let c = *b.get(i)?;
+                    i += 1;
+                    if c == delim {
+                        break;
+                    }
+                    match c {
+                        b'\n' => return None,
+                        b'\\' => {
+                            let n = *b.get(i)?;
+                            i += 1;
+                            if n == b'&' || n == b'\\' || n == delim {
+                                lit.push(n);
+                            } else {
+                                return None;
+                            }
+                        }
+                        b'&' => {
+                            if !lit.is_empty() {
+                                rep.push(Rep::Lit(std::mem::take(&mut lit)));
+                            }
+                            rep.push(Rep::Whole);
+                        }
+                        c => lit.push(c),
+                    }
+                }
+                if !lit.is_empty() {
+                    rep.push(Rep::Lit(lit));
+                }
+                let (mut global, mut print) = (false, false);
+                loop {
+                    match b.get(i) {
+                        Some(b'g') if !global => global = true,
+                        Some(b'p') if !print => print = true,
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                SedCmd::Subst { re, rep, global, print }
+            }
+            _ => return None,
+        };
+        while b.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        match b.get(i) {
+            None | Some(b';') => {}
+            _ => return None,
+        }
+        out.push(SedItem { addr, cmd });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(())
+}
+
+pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
+    let loc = locale("LC_CTYPE");
+    if loc == Locale::Other {
+        return None;
+    }
+    let (mut quiet, mut ere) = (false, false);
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" => quiet = true,
+            "-E" => ere = true,
+            "-nE" | "-En" => {
+                quiet = true;
+                ere = true;
+            }
+            "-e" | "-ne" => {
+                if args[i] == "-ne" {
+                    quiet = true;
+                }
+                i += 1;
+                scripts.push(args.get(i)?.as_str());
+            }
+            a if a.starts_with('-') => return None,
+            _ => break,
+        }
+        i += 1;
+    }
+    if scripts.is_empty() {
+        scripts.push(args.get(i)?.as_str());
+        i += 1;
+    }
+    let files = &args[i..];
+    if !plain_operands(files) {
+        return None;
+    }
+    let utf8 = loc == Locale::Utf8;
+    let mut items: Vec<SedItem> = Vec::new();
+    for s in &scripts {
+        sed_parse(s, ere, utf8, &mut items)?;
+    }
+    let uses_regex = items.iter().any(|it| matches!(it.addr, Addr::Re(_)) || matches!(it.cmd, SedCmd::Subst { .. }));
+
+    let mut rd = Lines::new("sed", files);
+    let mut cur = rd.next(io);
+    let mut n: u64 = 0;
+    while let Some((mut line, nl)) = cur {
+        let next = rd.next(io);
+        let last = next.is_none();
+        // only the last line of the input can be without a newline
+        let had_nl = nl || !last;
+        n += 1;
+        if utf8 && uses_regex && std::str::from_utf8(&line).is_err() {
+            msg(io, "sed: RE error: illegal byte sequence");
+            return Some(1);
+        }
+        let out = |io: &mut Io, line: &[u8]| {
+            io.write(line);
+            if had_nl {
+                io.write(b"\n");
+            }
+        };
+        let (mut deleted, mut quit) = (false, false);
+        for it in &items {
+            let on = match &it.addr {
+                Addr::Always => true,
+                Addr::Line(a) => n == *a,
+                Addr::Last => last,
+                Addr::Range(a, None) => n >= *a,
+                Addr::Range(a, Some(b)) => n == *a || (n > *a && n <= *b),
+                Addr::Re(re) => re.is_match(&line),
+            };
+            if !on {
+                continue;
+            }
+            match &it.cmd {
+                SedCmd::Print => out(io, &line),
+                SedCmd::Delete => {
+                    deleted = true;
+                    break;
+                }
+                SedCmd::Quit => {
+                    quit = true;
+                    break;
+                }
+                SedCmd::Subst { re, rep, global, print } => {
+                    let mut new: Vec<u8> = Vec::new();
+                    let mut pos = 0;
+                    let mut changed = false;
+                    while pos < line.len() {
+                        let (s, e) = match re.find(&line, pos) {
+                            Some(m) if m.1 > m.0 => m,
+                            _ => break,
+                        };
+                        changed = true;
+                        new.extend_from_slice(&line[pos..s]);
+                        for r in rep {
+                            match r {
+                                Rep::Lit(l) => new.extend_from_slice(l),
+                                Rep::Whole => new.extend_from_slice(&line[s..e]),
+                            }
+                        }
+                        pos = e;
+                        if !*global {
+                            break;
+                        }
+                    }
+                    if changed {
+                        new.extend_from_slice(&line[pos..]);
+                        line = new;
+                        if *print {
+                            out(io, &line);
+                        }
+                    }
+                }
+            }
+        }
+        if !deleted && !quiet {
+            out(io, &line);
+        }
+        if quit {
+            break;
+        }
+        cur = next;
+    }
+    Some(if rd.failed { 1 } else { 0 })
+}
+
+// ---------- sort ----------
+
+struct Num {
+    neg: bool,
+    int: Vec<u8>,
+    frac: Vec<u8>,
+}
+
+fn parse_num(line: &[u8], sep: Option<u8>) -> Num {
+    let mut i = 0;
+    while matches!(line.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    let mut neg = false;
+    if line.get(i) == Some(&b'-') {
+        neg = true;
+        i += 1;
+    }
+    let mut int = Vec::new();
+    loop {
+        match line.get(i) {
+            Some(c) if c.is_ascii_digit() => int.push(*c),
+            Some(c) if Some(*c) == sep && !int.is_empty() && line.get(i + 1).map_or(false, |n| n.is_ascii_digit()) => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    let mut frac = Vec::new();
+    if line.get(i) == Some(&b'.') {
+        i += 1;
+        while let Some(c) = line.get(i).filter(|c| c.is_ascii_digit()) {
+            frac.push(*c);
+            i += 1;
+        }
+    }
+    let zeros = int.iter().take_while(|c| **c == b'0').count();
+    int.drain(..zeros);
+    while frac.last() == Some(&b'0') {
+        frac.pop();
+    }
+    if int.is_empty() && frac.is_empty() {
+        neg = false;
+    }
+    Num { neg, int, frac }
+}
+
+fn cmp_num(a: &Num, b: &Num) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a.neg, b.neg) {
+        (true, false) => return Less,
+        (false, true) => return Greater,
+        _ => {}
+    }
+    let abs = a.int.len().cmp(&b.int.len()).then_with(|| a.int.cmp(&b.int)).then_with(|| a.frac.cmp(&b.frac));
+    if a.neg {
+        abs.reverse()
+    } else {
+        abs
+    }
+}
+
+fn split_lines(data: &[u8]) -> Vec<&[u8]> {
+    let mut lines: Vec<&[u8]> = data.split(|c| *c == b'\n').collect();
+    if lines.last().map_or(false, |l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut reverse, mut numeric, mut unique) = (false, false, false);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_bytes();
+        if a.len() < 2 || a[0] != b'-' {
+            break;
+        }
+        for c in &a[1..] {
+            match c {
+                b'r' => reverse = true,
+                b'n' => numeric = true,
+                b'u' => unique = true,
+                _ => return None,
+            }
+        }
+        i += 1;
+    }
+    let files = &args[i..];
+    let loc = locale("LC_COLLATE");
+    if loc == Locale::Other {
+        return None;
+    }
+    // In a locale with a digit group character the real sort reads `1,000` as a number:
+    // such input goes to the real program.
+    let grouped = numeric && !matches!(locale_name("LC_NUMERIC").as_deref(), None | Some("C") | Some("POSIX"));
+    if grouped && files.is_empty() {
+        return None;
+    }
+    let sep = None;
+    if files.iter().any(|f| f.starts_with('-') || !stat(f).map_or(false, |st| is_reg(&st))) {
+        return None;
+    }
+    let mut data: Vec<u8> = Vec::new();
+    if files.is_empty() {
+        data = sys::read_all(0);
+    } else {
+        for f in files {
+            let part = std::fs::read(f).ok()?;
+            data.extend_from_slice(&part);
+            if !data.is_empty() && data.last() != Some(&b'\n') {
+                data.push(b'\n');
+            }
+            if data.len() as u64 > LOAD_MAX {
+                return None;
+            }
+        }
+    }
+    if grouped && data.contains(&b',') {
+        return None;
+    }
+    let mut collate = loc == Locale::Utf8;
+    if collate && std::str::from_utf8(&data).is_err() {
+        if !files.is_empty() {
+            return None;
+        }
+        msg(io, "sort: Illegal byte sequence");
+        return Some(2);
+    }
+    if collate && data.contains(&0) {
+        if !files.is_empty() {
+            return None;
+        }
+        collate = false;
+    }
+    let lines = split_lines(&data);
+    let nums: Vec<Num> = if numeric { lines.iter().map(|l| parse_num(l, sep)).collect() } else { Vec::new() };
+    let keys: Vec<CString> = if collate {
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
+            libc::setlocale(libc::LC_COLLATE, b"\0".as_ptr() as *const libc::c_char);
+        }
+        lines.iter().map(|l| CString::new(*l).unwrap_or_default()).collect()
+    } else {
+        Vec::new()
+    };
+    let text = |a: usize, b: usize| -> std::cmp::Ordering {
+        if collate {
+            let c = unsafe { libc::strcoll(keys[a].as_ptr(), keys[b].as_ptr()) };
+            c.cmp(&0).then_with(|| lines[a].cmp(lines[b]))
+        } else {
+            lines[a].cmp(lines[b])
+        }
+    };
+    let key = |a: usize, b: usize| -> std::cmp::Ordering {
+        let o = if numeric { cmp_num(&nums[a], &nums[b]) } else { text(a, b) };
+        if reverse {
+            o.reverse()
+        } else {
+            o
+        }
+    };
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    if unique || !numeric {
+        order.sort_by(|a, b| key(*a, *b));
+    } else {
+        order.sort_by(|a, b| {
+            key(*a, *b).then_with(|| {
+                let o = text(*a, *b);
+                if reverse {
+                    o.reverse()
+                } else {
+                    o
+                }
+            })
+        });
+    }
+    if unique {
+        order.dedup_by(|b, a| key(*a, *b) == std::cmp::Ordering::Equal);
+    }
+    for k in order {
+        io.write(lines[k]);
+        io.write(b"\n");
+    }
+    Some(0)
+}
+
+// ---------- uniq ----------
+
+pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut count, mut dups, mut singles) = (false, false, false);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_bytes();
+        if a.len() < 2 || a[0] != b'-' {
+            break;
+        }
+        for c in &a[1..] {
+            match c {
+                b'c' => count = true,
+                b'd' => dups = true,
+                b'u' => singles = true,
+                _ => return None,
+            }
+        }
+        i += 1;
+    }
+    let files = &args[i..];
+    if files.len() > 1 || (dups && singles) || !plain_operands(files) {
+        return None;
+    }
+    let mut rd = Lines::new("uniq", files);
+    let mut group: Option<(Vec<u8>, bool, u64)> = None;
+    let flush = |io: &mut Io, g: &(Vec<u8>, bool, u64)| {
+        let show = if dups {
+            g.2 > 1
+        } else if singles {
+            g.2 == 1
+        } else {
+            true
+        };
+        if show {
+            if count {
+                io.str(&format!("{:>4} ", g.2));
+            }
+            io.write(&g.0);
+            if g.1 {
+                io.write(b"\n");
+            }
+        }
+    };
+    while let Some((line, nl)) = rd.next(io) {
+        match &mut group {
+            Some(g) if g.0 == line => g.2 += 1,
+            _ => {
+                if let Some(g) = &group {
+                    flush(io, g);
+                }
+                group = Some((line, nl, 1));
+            }
+        }
+    }
+    if let Some(g) = &group {
+        flush(io, g);
+    }
+    Some(if rd.failed { 1 } else { 0 })
+}
+
+// ---------- cut ----------
+
+fn cut_list(s: &str) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    for item in s.split(',') {
+        let num = |t: &str| -> Option<usize> {
+            if t.is_empty() || t.len() > 9 || !t.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let n: usize = t.parse().ok()?;
+            if n == 0 {
+                None
+            } else {
+                Some(n)
+            }
+        };
+        let range = match item.split_once('-') {
+            None => {
+                let n = num(item)?;
+                (n, n)
+            }
+            Some(("", b)) => (1, num(b)?),
+            Some((a, "")) => (num(a)?, usize::MAX),
+            Some((a, b)) => (num(a)?, num(b)?),
+        };
+        if range.1 < range.0 {
+            return None;
+        }
+        out.push(range);
+    }
+    Some(out)
+}
+
+pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
+    let mut mode: Option<u8> = None;
+    let mut list: Option<Vec<(usize, usize)>> = None;
+    let mut delim = b'\t';
+    let mut only_delimited = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let b = a.as_bytes();
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        match b[1] {
+            b's' if b.len() == 2 => only_delimited = true,
+            opt @ (b'd' | b'f' | b'c' | b'b') => {
+                let val = if b.len() > 2 {
+                    &a[2..]
+                } else {
+                    i += 1;
+                    args.get(i)?.as_str()
+                };
+                if opt == b'd' {
+                    if val.len() != 1 || !val.is_ascii() || val == "\n" {
+                        return None;
+                    }
+                    delim = val.as_bytes()[0];
+                } else {
+                    if mode.is_some() {
+                        return None;
+                    }
+                    mode = Some(opt);
+                    list = Some(cut_list(val)?);
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    let mode = mode?;
+    let list = list?;
+    let files = &args[i..];
+    if !plain_operands(files) || (only_delimited && mode != b'f') {
+        return None;
+    }
+    let loc = locale("LC_CTYPE");
+    if mode == b'c' && loc == Locale::Other {
+        return None;
+    }
+    let chars = mode == b'c' && loc == Locale::Utf8;
+    if chars {
+        let mut total = 0u64;
+        for f in files {
+            if let Ok(data) = std::fs::read(f) {
+                total += data.len() as u64;
+                if total > LOAD_MAX || std::str::from_utf8(&data).is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+    let sel = |k: usize| list.iter().any(|(a, b)| k >= *a && k <= *b);
+    let mut rd = Lines::new("cut", files);
+    while let Some((line, nl)) = rd.next(io) {
+        if mode == b'f' {
+            if !line.contains(&delim) {
+                if !only_delimited {
+                    io.write(&line);
+                    if nl {
+                        io.write(b"\n");
+                    }
+                }
+                continue;
+            }
+            let mut first = true;
+            for (k, field) in line.split(|c| *c == delim).enumerate() {
+                if sel(k + 1) {
+                    if !first {
+                        io.write(&[delim]);
+                    }
+                    first = false;
+                    io.write(field);
+                }
+            }
+            io.write(b"\n");
+        } else if chars {
+            let (valid, bad) = match std::str::from_utf8(&line) {
+                Ok(s) => (s, false),
+                Err(e) => (std::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or(""), true),
+            };
+            for (k, (at, ch)) in valid.char_indices().enumerate() {
+                if sel(k + 1) {
+                    io.write(&valid.as_bytes()[at..at + ch.len_utf8()]);
+                }
+            }
+            if bad {
+                msg(io, &format!("cut: {}: Illegal byte sequence", rd.name));
+                return Some(1);
+            }
+            io.write(b"\n");
+        } else {
+            for (k, c) in line.iter().enumerate() {
+                if sel(k + 1) {
+                    io.write(&[*c]);
+                }
+            }
+            io.write(b"\n");
+        }
+    }
+    Some(if rd.failed { 1 } else { 0 })
+}
+
+// ---------- tr ----------
+
+#[derive(PartialEq)]
+enum SetKind {
+    Plain,
+    Lower,
+    Upper,
+    Class,
+}
+
+fn tr_set(s: &str) -> Option<(Vec<u8>, SetKind)> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    if s == "[:lower:]" {
+        return Some(((b'a'..=b'z').collect(), SetKind::Lower));
+    }
+    if s == "[:upper:]" {
+        return Some(((b'A'..=b'Z').collect(), SetKind::Upper));
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut kind = SetKind::Plain;
+    let mut i = 0;
+    while i < b.len() {
+        let mut c = b[i];
+        if c == b'[' {
+            if b.get(i + 1) != Some(&b':') {
+                return None;
+            }
+            let rest = &b[i + 2..];
+            let end = rest.windows(2).position(|w| w == b":]")?;
+            let f: fn(u8) -> bool = match &rest[..end] {
+                b"alpha" => |c| c.is_ascii_alphabetic(),
+                b"digit" => |c| c.is_ascii_digit(),
+                b"alnum" => |c| c.is_ascii_alphanumeric(),
+                b"upper" => |c| c.is_ascii_uppercase(),
+                b"lower" => |c| c.is_ascii_lowercase(),
+                b"space" => |c| matches!(c, b' ' | 9..=13),
+                b"blank" => |c| c == b' ' || c == b'\t',
+                b"punct" => |c| c.is_ascii_punctuation(),
+                _ => return None,
+            };
+            out.extend((0..128u8).filter(|c| f(*c)));
+            kind = SetKind::Class;
+            i += 2 + end + 2;
+            continue;
+        }
+        if c == b'\\' {
+            c = match b.get(i + 1)? {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'\\' => b'\\',
+                _ => return None,
+            };
+            i += 1;
+        }
+        i += 1;
+        if b.get(i) == Some(&b'-') && i + 1 < b.len() {
+            let hi = b[i + 1];
+            if hi == b'\\' || hi == b'[' || hi < c {
+                return None;
+            }
+            out.extend(c..=hi);
+            i += 2;
+        } else {
+            out.push(c);
+        }
+    }
+    Some((out, kind))
+}
+
+pub fn tr(args: &[String], io: &mut Io) -> Option<i32> {
+    let loc = locale("LC_CTYPE");
+    if loc == Locale::Other {
+        return None;
+    }
+    #[derive(PartialEq)]
+    enum Mode {
+        Map,
+        Delete,
+        Squeeze,
+    }
+    let (mode, s1, s2) = match args {
+        [a, b] if a == "-d" => (Mode::Delete, b, None),
+        [a, b] if a == "-s" => (Mode::Squeeze, b, None),
+        [a, b] if !(a.starts_with('-') && a.len() > 1) => (Mode::Map, a, Some(b)),
+        _ => return None,
+    };
+    let (set1, kind1) = tr_set(s1)?;
+    // in a UTF-8 locale a class has characters outside ASCII
+    if loc == Locale::Utf8 && kind1 != SetKind::Plain {
+        return None;
+    }
+    let mut map: [u8; 256] = [0; 256];
+    for (k, m) in map.iter_mut().enumerate() {
+        *m = k as u8;
+    }
+    let mut member = [false; 256];
+    for c in &set1 {
+        if member[*c as usize] && mode == Mode::Map {
+            return None;
+        }
+        member[*c as usize] = true;
+    }
+    if let Some(s2) = s2 {
+        let (set2, kind2) = tr_set(s2)?;
+        if loc == Locale::Utf8 && kind2 != SetKind::Plain {
+            return None;
+        }
+        match kind2 {
+            SetKind::Plain => {}
+            SetKind::Lower if kind1 == SetKind::Upper => {}
+            SetKind::Upper if kind1 == SetKind::Lower => {}
+            _ => return None,
+        }
+        if kind1 == SetKind::Class && set2.len() != 1 {
+            return None;
+        }
+        for (k, c) in set1.iter().enumerate() {
+            map[*c as usize] = set2[k.min(set2.len() - 1)];
+        }
+    }
+    let mut chunk = vec![0u8; 65536];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut last: Option<u8> = None;
+    let mut out: Vec<u8> = Vec::with_capacity(65536);
+    loop {
+        let n = sys::read_fd(0, &mut chunk);
+        if n < 0 {
+            msg(io, &format!("tr: stdin: {}", sys::strerror(sys::errno())));
+            return Some(1);
+        }
+        let eof = n == 0;
+        let mut data = std::mem::take(&mut pending);
+        data.extend_from_slice(&chunk[..n.max(0) as usize]);
+        let mut usable = data.len();
+        let mut bad = false;
+        if loc == Locale::Utf8 {
+            if let Err(e) = std::str::from_utf8(&data) {
+                usable = e.valid_up_to();
+                bad = e.error_len().is_some() || eof;
+            }
+        }
+        out.clear();
+        for c in &data[..usable] {
+            match mode {
+                Mode::Map => out.push(map[*c as usize]),
+                Mode::Delete => {
+                    if !member[*c as usize] {
+                        out.push(*c);
+                    }
+                }
+                Mode::Squeeze => {
+                    if !(member[*c as usize] && last == Some(*c)) {
+                        out.push(*c);
+                    }
+                    last = Some(*c);
+                }
+            }
+        }
+        io.write(&out);
+        if bad {
+            msg(io, "tr: Illegal byte sequence");
+            return Some(1);
+        }
+        if eof {
+            return Some(0);
+        }
+        pending = data[usable..].to_vec();
+    }
+}
+
+// ---------- find ----------
+
+const FNM_CASEFOLD: libc::c_int = 0x10;
+
+struct Find {
+    names: Vec<(CString, bool)>,
+    kinds: Vec<u8>,
+    mindepth: usize,
+    maxdepth: usize,
+    status: i32,
+}
+
+fn kind_of(mode: libc::mode_t) -> u8 {
+    match mode & libc::S_IFMT {
+        libc::S_IFDIR => b'd',
+        libc::S_IFREG => b'f',
+        libc::S_IFLNK => b'l',
+        _ => b'?',
+    }
+}
+
+impl Find {
+    fn visit(&mut self, path: &[u8], name: &[u8], kind: u8, depth: usize, io: &mut Io) {
+        if depth >= self.mindepth && self.kinds.iter().all(|k| *k == kind) {
+            let ok = match CString::new(name) {
+                Ok(c) => self.names.iter().all(|(pat, fold)| unsafe {
+                    libc::fnmatch(pat.as_ptr(), c.as_ptr(), if *fold { FNM_CASEFOLD } else { 0 }) == 0
+                }),
+                Err(_) => false,
+            };
+            if ok {
+                io.write(path);
+                io.write(b"\n");
+            }
+        }
+        if kind != b'd' || depth >= self.maxdepth {
+            return;
+        }
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let rd = match std::fs::read_dir(std::ffi::OsStr::from_bytes(path)) {
+            Ok(rd) => rd,
+            Err(e) => {
+                let text = sys::strerror(e.raw_os_error().unwrap_or(libc::EIO));
+                msg(io, &format!("find: {}: {text}", String::from_utf8_lossy(path)));
+                self.status = 1;
+                return;
+            }
+        };
+        let base = path.strip_suffix(b"/").unwrap_or(path);
+        for e in rd.flatten() {
+            let name = e.file_name().into_vec();
+            let mut child = base.to_vec();
+            child.push(b'/');
+            child.extend_from_slice(&name);
+            let kind = match e.file_type() {
+                Ok(ft) if ft.is_dir() => b'd',
+                Ok(ft) if ft.is_file() => b'f',
+                Ok(ft) if ft.is_symlink() => b'l',
+                _ => b'?',
+            };
+            self.visit(&child, &name, kind, depth + 1, io);
+        }
+    }
+}
+
+pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
+    let roots = args.iter().take_while(|a| !a.starts_with('-') && *a != "!" && *a != "(").count();
+    if roots == 0 || args[..roots].iter().any(|r| r.is_empty()) {
+        return None;
+    }
+    let mut f = Find { names: Vec::new(), kinds: Vec::new(), mindepth: 0, maxdepth: usize::MAX, status: 0 };
+    let mut i = roots;
+    while i < args.len() {
+        let depth = |v: &String| -> Option<usize> {
+            if v.is_empty() || v.len() > 6 || !v.bytes().all(|c| c.is_ascii_digit()) {
+                None
+            } else {
+                v.parse().ok()
+            }
+        };
+        match args[i].as_str() {
+            "-print" if i + 1 == args.len() => {
+                i += 1;
+                continue;
+            }
+            opt @ ("-name" | "-iname") => f.names.push((CString::new(args.get(i + 1)?.as_bytes()).ok()?, opt == "-iname")),
+            "-type" => match args.get(i + 1)?.as_str() {
+                "f" => f.kinds.push(b'f'),
+                "d" => f.kinds.push(b'd'),
+                "l" => f.kinds.push(b'l'),
+                _ => return None,
+            },
+            "-maxdepth" => f.maxdepth = depth(args.get(i + 1)?)?,
+            "-mindepth" => f.mindepth = depth(args.get(i + 1)?)?,
+            _ => return None,
+        }
+        i += 2;
+    }
+    if locale("LC_CTYPE") != Locale::C {
+        // `fnmatch` reads the names with the character set of the locale
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
+        }
+    }
+    for root in &args[..roots] {
+        let path = root.as_bytes();
+        match lstat_bytes(path) {
+            Err(e) => {
+                msg(io, &format!("find: {root}: {}", sys::strerror(e)));
+                f.status = 1;
+            }
+            Ok(st) => {
+                let trimmed = {
+                    let mut t = path;
+                    while t.len() > 1 && t.last() == Some(&b'/') {
+                        t = &t[..t.len() - 1];
+                    }
+                    t
+                };
+                let name = match trimmed.iter().rposition(|c| *c == b'/') {
+                    Some(p) if trimmed.len() > 1 => &trimmed[p + 1..],
+                    _ => trimmed,
+                };
+                f.visit(path, name, kind_of(st.st_mode), 0, io);
+            }
+        }
+    }
+    Some(f.status)
+}

@@ -4,8 +4,16 @@
 //! `None` before it reads or writes, and the shell starts the real program.
 
 use crate::sys::{self, Io};
+use crate::text;
 
-const TOOLS: &[&str] = &["basename", "cat", "dirname", "grep", "head", "ls", "mkdir", "tail", "touch", "wc"];
+const TOOLS: &[&str] = &[
+    "basename", "cat", "cut", "dirname", "find", "grep", "head", "ls", "mkdir", "sed", "sort", "tail", "touch", "tr", "uniq",
+    "wc",
+];
+
+/// The variables of the environment that change the result of a tool.
+pub const ENV_NAMES: &[&str] =
+    &["LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LANG", "GREP_OPTIONS", "CLICOLOR_FORCE", "BLOCKSIZE", "TZ"];
 
 pub fn is_tool(name: &str) -> bool {
     let n = name.len();
@@ -13,6 +21,16 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 pub fn run(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
+    let r = run_tool(name, args, io);
+    if r.is_none() && std::env::var_os("RUSH_TOOL_STRICT").is_some() {
+        // for the tests: show that the form is not run in the process
+        msg(io, &format!("rush: {name}: not an in-process form"));
+        return Some(125);
+    }
+    r
+}
+
+fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
     match name {
         "cat" => cat(args, io),
         "wc" => wc(args, io),
@@ -22,18 +40,24 @@ pub fn run(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
         "dirname" => dirname(args, io),
         "mkdir" => mkdir(args, io),
         "touch" => touch(args, io),
-        "grep" => grep(args, io),
+        "grep" => grep(args, io).or_else(|| text::grep(args, io)),
         "ls" => ls(args, io),
+        "sed" => text::sed(args, io),
+        "sort" => text::sort(args, io),
+        "uniq" => text::uniq(args, io),
+        "cut" => text::cut(args, io),
+        "tr" => text::tr(args, io),
+        "find" => text::find(args, io),
         _ => None,
     }
 }
 
-fn msg(io: &mut Io, text: &str) {
+pub fn msg(io: &mut Io, text: &str) {
     io.flush();
     sys::err_raw(text);
 }
 
-fn open_read(path: &str) -> Result<i32, i32> {
+pub fn open_read(path: &str) -> Result<i32, i32> {
     let fd = sys::open(path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
     if fd < 0 {
         Err(sys::errno())
@@ -53,7 +77,7 @@ fn fstat(fd: i32) -> Option<libc::stat> {
     }
 }
 
-fn stat(path: &str) -> Option<libc::stat> {
+pub fn stat(path: &str) -> Option<libc::stat> {
     let c = sys::cstr(path);
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
@@ -65,11 +89,11 @@ fn stat(path: &str) -> Option<libc::stat> {
     }
 }
 
-fn is_dir(st: &libc::stat) -> bool {
+pub fn is_dir(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 }
 
-fn is_reg(st: &libc::stat) -> bool {
+pub fn is_reg(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
@@ -88,10 +112,48 @@ fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     }
 }
 
+/// Copy a descriptor with a line number before each line (`cat -n`).
+fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
+    let mut buf = vec![0u8; 65536];
+    let mut line: u64 = 0;
+    let mut at_start = true;
+    loop {
+        let n = sys::read_fd(fd, &mut buf);
+        if n < 0 {
+            return Err(sys::errno());
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut rest = &buf[..n as usize];
+        while !rest.is_empty() {
+            if at_start {
+                line += 1;
+                io.str(&format!("{line:>6}\t"));
+            }
+            match rest.iter().position(|c| *c == b'\n') {
+                Some(p) => {
+                    io.write(&rest[..=p]);
+                    rest = &rest[p + 1..];
+                    at_start = true;
+                }
+                None => {
+                    io.write(rest);
+                    rest = &[];
+                    at_start = false;
+                }
+            }
+        }
+    }
+}
+
 fn cat(args: &[String], io: &mut Io) -> Option<i32> {
+    let number = args.first().map_or(false, |a| a == "-n");
+    let args = if number { &args[1..] } else { args };
     if args.iter().any(|a| a.starts_with('-') && a != "-") {
         return None;
     }
+    let copy_fd = if number { number_fd } else { copy_fd };
     if args.is_empty() {
         return Some(match copy_fd(0, io) {
             Ok(()) => 0,
@@ -130,6 +192,7 @@ fn count_lines(b: &[u8]) -> u64 {
 fn wc(args: &[String], io: &mut Io) -> Option<i32> {
     let mut lines = false;
     let mut bytes = false;
+    let mut words = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_bytes();
@@ -140,46 +203,73 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
             match c {
                 b'l' => lines = true,
                 b'c' => bytes = true,
+                b'w' => words = true,
                 _ => return None,
             }
         }
         i += 1;
     }
-    if !lines && !bytes {
+    if !lines && !bytes && !words {
         return None;
     }
     let files = &args[i..];
     if files.iter().any(|f| f.starts_with('-')) {
         return None;
     }
-    let count = |fd: i32| -> Result<(u64, u64), i32> {
-        if !lines {
+    // In a locale that is not C a word can end at a space outside ASCII: count only
+    // files that are ASCII, and decide before the first output.
+    let ascii_only = words && text::locale("LC_CTYPE") != text::Locale::C;
+    if ascii_only && files.is_empty() {
+        return None;
+    }
+    let mut not_ascii = false;
+    let mut count = |fd: i32| -> Result<(u64, u64, u64), i32> {
+        if !lines && !words {
             if let Some(st) = fstat(fd) {
                 if is_reg(&st) {
-                    return Ok((0, st.st_size as u64));
+                    return Ok((0, 0, st.st_size as u64));
                 }
             }
         }
         let mut buf = vec![0u8; 65536];
-        let (mut l, mut c) = (0u64, 0u64);
+        let (mut l, mut w, mut c) = (0u64, 0u64, 0u64);
+        let mut in_word = false;
         loop {
             let n = sys::read_fd(fd, &mut buf);
             if n < 0 {
                 return Err(sys::errno());
             }
             if n == 0 {
-                return Ok((l, c));
+                return Ok((l, w, c));
             }
             c += n as u64;
             if lines {
                 l += count_lines(&buf[..n as usize]);
             }
+            if words {
+                for b in &buf[..n as usize] {
+                    if matches!(b, b' ' | 9..=13) {
+                        in_word = false;
+                    } else {
+                        if !in_word {
+                            w += 1;
+                        }
+                        in_word = true;
+                        if *b >= 0x80 {
+                            not_ascii = true;
+                        }
+                    }
+                }
+            }
         }
     };
-    let emit = |io: &mut Io, l: u64, c: u64, name: Option<&str>| {
+    let emit = |io: &mut Io, l: u64, w: u64, c: u64, name: Option<&str>| {
         let mut s = String::new();
         if lines {
             s.push_str(&format!(" {l:>7}"));
+        }
+        if words {
+            s.push_str(&format!(" {w:>7}"));
         }
         if bytes {
             s.push_str(&format!(" {c:>7}"));
@@ -193,8 +283,8 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
     };
     if files.is_empty() {
         return Some(match count(0) {
-            Ok((l, c)) => {
-                emit(io, l, c, None);
+            Ok((l, w, c)) => {
+                emit(io, l, w, c, None);
                 0
             }
             Err(e) => {
@@ -204,21 +294,28 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
         });
     }
     let mut st = 0;
-    let (mut tl, mut tc) = (0u64, 0u64);
+    let (mut tl, mut tw, mut tc) = (0u64, 0u64, 0u64);
+    let mut results = Vec::with_capacity(files.len());
     for f in files {
-        let r = match open_read(f) {
+        results.push(match open_read(f) {
             Ok(fd) => {
                 let r = count(fd).map_err(|e| (e, "read"));
                 sys::close(fd);
                 r
             }
             Err(e) => Err((e, "open")),
-        };
+        });
+    }
+    if ascii_only && not_ascii {
+        return None;
+    }
+    for (f, r) in files.iter().zip(results) {
         match r {
-            Ok((l, c)) => {
+            Ok((l, w, c)) => {
                 tl += l;
+                tw += w;
                 tc += c;
-                emit(io, l, c, Some(f));
+                emit(io, l, w, c, Some(f));
             }
             Err((e, what)) => {
                 msg(io, &format!("wc: {f}: {what}: {}", sys::strerror(e)));
@@ -227,7 +324,7 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
         }
     }
     if files.len() > 1 {
-        emit(io, tl, tc, Some("total"));
+        emit(io, tl, tw, tc, Some("total"));
     }
     Some(st)
 }
@@ -239,8 +336,8 @@ enum Count {
     From(u64),
 }
 
-/// Parse `[-n N | -nN | -N] [file]`.
-fn line_args(args: &[String], plus_ok: bool) -> Option<(Count, Option<&String>)> {
+/// Parse `[-n N | -nN | -N] [file ...]`.
+fn line_args(args: &[String], plus_ok: bool) -> Option<(Count, &[String])> {
     let mut count = Count::N(10);
     let mut i = 0;
     if let Some(a) = args.first() {
@@ -275,18 +372,42 @@ fn line_args(args: &[String], plus_ok: bool) -> Option<(Count, Option<&String>)>
         }
     }
     let rest = &args[i..];
-    if rest.len() > 1 || rest.iter().any(|f| f.starts_with('-')) {
+    if rest.iter().any(|f| f.starts_with('-')) {
         return None;
     }
-    Some((count, rest.first()))
+    Some((count, rest))
+}
+
+/// The line before the content of each file when there is more than one file.
+fn file_header(io: &mut Io, name: &str, first: &mut bool) {
+    io.str(&format!("{}==> {name} <==\n", if *first { "" } else { "\n" }));
+    *first = false;
 }
 
 fn head(args: &[String], io: &mut Io) -> Option<i32> {
-    let (count, file) = line_args(args, false)?;
+    let (count, files) = line_args(args, false)?;
     let n = match count {
         Count::N(n) if n > 0 => n,
         _ => return None,
     };
+    if files.len() > 1 {
+        let mut st = 0;
+        let mut first = true;
+        for f in files {
+            match open_read(f) {
+                Ok(fd) => {
+                    file_header(io, f, &mut first);
+                    st |= head_fd(fd, Some(f), n, io);
+                }
+                Err(e) => {
+                    msg(io, &format!("head: {f}: {}", sys::strerror(e)));
+                    st = 1;
+                }
+            }
+        }
+        return Some(st);
+    }
+    let file = files.first();
     let fd = match file {
         None => 0,
         Some(f) => match open_read(f) {
@@ -297,6 +418,10 @@ fn head(args: &[String], io: &mut Io) -> Option<i32> {
             }
         },
     };
+    Some(head_fd(fd, file, n, io))
+}
+
+fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
     let mut buf = vec![0u8; 32768];
     let mut left = n;
     let mut st = 0;
@@ -326,13 +451,41 @@ fn head(args: &[String], io: &mut Io) -> Option<i32> {
     if fd != 0 {
         sys::close(fd);
     }
-    Some(st)
+    st
 }
 
 const TAIL_MAX: i64 = 8 << 20;
 
 fn tail(args: &[String], io: &mut Io) -> Option<i32> {
-    let (count, file) = line_args(args, true)?;
+    let (count, files) = line_args(args, true)?;
+    if files.len() > 1 {
+        // decide before the first output: a large file goes to the real tail
+        for f in files {
+            match stat(f) {
+                Some(st) if is_reg(&st) && st.st_size <= TAIL_MAX => {}
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        let mut st = 0;
+        let mut first = true;
+        for f in files {
+            match open_read(f) {
+                Ok(fd) => {
+                    file_header(io, f, &mut first);
+                    let data = sys::read_all(fd);
+                    sys::close(fd);
+                    io.write(&data[tail_start(&data, &count)..]);
+                }
+                Err(e) => {
+                    msg(io, &format!("tail: {f}: {}", sys::strerror(e)));
+                    st = 1;
+                }
+            }
+        }
+        return Some(st);
+    }
+    let file = files.first();
     let fd = match file {
         None => 0,
         Some(f) => {
@@ -365,7 +518,13 @@ fn tail(args: &[String], io: &mut Io) -> Option<i32> {
     if fd != 0 {
         sys::close(fd);
     }
-    let start = match count {
+    io.write(&data[tail_start(&data, &count)..]);
+    Some(0)
+}
+
+/// Where the output of `tail` starts in the data.
+fn tail_start(data: &[u8], count: &Count) -> usize {
+    match *count {
         Count::From(n) => {
             let mut skip = n.saturating_sub(1);
             let mut pos = 0;
@@ -401,9 +560,7 @@ fn tail(args: &[String], io: &mut Io) -> Option<i32> {
             }
             pos
         }
-    };
-    io.write(&data[start..]);
-    Some(0)
+    }
 }
 
 fn base_of(s: &str) -> &str {
@@ -565,7 +722,7 @@ fn touch(args: &[String], io: &mut Io) -> Option<i32> {
 
 // ---------- grep ----------
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 {
         return Some(0);
@@ -591,7 +748,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
+pub fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let n = needle_lower.len();
     if n > hay.len() {
         return None;
@@ -734,6 +891,10 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     }
     g.needle = if g.ci { pat.to_ascii_lowercase().into_bytes() } else { pat.clone().into_bytes() };
     let file = rest.first();
+    if file.is_some() && text::locale("LC_CTYPE") != text::Locale::C {
+        // the full form checks that the file is in the character set of the locale
+        return None;
+    }
     let fd = match file {
         None => 0,
         Some(f) => {
@@ -834,6 +995,7 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut all = false;
     let mut almost = false;
+    let mut long = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_bytes();
@@ -845,6 +1007,7 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
                 b'1' => {}
                 b'a' => all = true,
                 b'A' => almost = true,
+                b'l' => long = true,
                 _ => return None,
             }
         }
@@ -877,6 +1040,11 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
         names.push(name);
     }
     sort_names(&mut names);
+    if long {
+        let out = long_listing(dir, &names)?;
+        io.write(&out);
+        return Some(0);
+    }
     let mut out = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
     for n in &names {
         out.extend_from_slice(n);
@@ -884,4 +1052,188 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
     }
     io.write(&out);
     Some(0)
+}
+
+extern "C" {
+    fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_get_entry(acl: *mut libc::c_void, id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+    fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    fn tzset();
+}
+
+const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+/// The mode as `ls -l` shows it, or `None` for a device.
+fn mode_string(mode: libc::mode_t) -> Option<[u8; 10]> {
+    let mut m = *b"----------";
+    m[0] = match mode & libc::S_IFMT {
+        libc::S_IFDIR => b'd',
+        libc::S_IFLNK => b'l',
+        libc::S_IFREG => b'-',
+        libc::S_IFIFO => b'p',
+        libc::S_IFSOCK => b's',
+        _ => return None,
+    };
+    let bit = |b: libc::mode_t| mode & b != 0;
+    let exec = |x: bool, special: bool, lower: u8, upper: u8| match (x, special) {
+        (true, false) => b'x',
+        (false, false) => b'-',
+        (true, true) => lower,
+        (false, true) => upper,
+    };
+    if bit(libc::S_IRUSR) {
+        m[1] = b'r';
+    }
+    if bit(libc::S_IWUSR) {
+        m[2] = b'w';
+    }
+    m[3] = exec(bit(libc::S_IXUSR), bit(libc::S_ISUID), b's', b'S');
+    if bit(libc::S_IRGRP) {
+        m[4] = b'r';
+    }
+    if bit(libc::S_IWGRP) {
+        m[5] = b'w';
+    }
+    m[6] = exec(bit(libc::S_IXGRP), bit(libc::S_ISGID), b's', b'S');
+    if bit(libc::S_IROTH) {
+        m[7] = b'r';
+    }
+    if bit(libc::S_IWOTH) {
+        m[8] = b'w';
+    }
+    m[9] = exec(bit(libc::S_IXOTH), bit(libc::S_ISVTX), b't', b'T');
+    Some(m)
+}
+
+/// `ls -l` of a directory. `None` for anything that needs the real program.
+fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use std::ffi::{CStr, CString};
+    // the date is written with English month names, month before day
+    match text::locale_name("LC_TIME") {
+        None => {}
+        Some(v) if v == "C" || v == "POSIX" || v.starts_with("en_") => {}
+        Some(_) => return None,
+    }
+    if std::env::var_os("BLOCKSIZE").is_some() {
+        return None;
+    }
+    struct Row {
+        mode: [u8; 10],
+        mark: u8,
+        links: String,
+        user: String,
+        group: String,
+        size: String,
+        date: String,
+        name: Vec<u8>,
+    }
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    const SIX_MONTHS: libc::time_t = (365 / 2) * 86400;
+    let mut rows: Vec<Row> = Vec::with_capacity(names.len());
+    let mut blocks: i64 = 0;
+    let mut users: Vec<(libc::uid_t, String)> = Vec::new();
+    let mut groups: Vec<(libc::gid_t, String)> = Vec::new();
+    for n in names {
+        let mut path = dir.as_bytes().to_vec();
+        path.push(b'/');
+        path.extend_from_slice(n);
+        let c = CString::new(path).ok()?;
+        let st = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::lstat(c.as_ptr(), &mut st) != 0 {
+                return None;
+            }
+            st
+        };
+        let mode = mode_string(st.st_mode)?;
+        let mark = unsafe {
+            if libc::listxattr(c.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) > 0 {
+                b'@'
+            } else {
+                let acl = acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED);
+                if acl.is_null() {
+                    b' '
+                } else {
+                    let mut entry: *mut libc::c_void = std::ptr::null_mut();
+                    let has = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) != -1;
+                    acl_free(acl);
+                    if has {
+                        b'+'
+                    } else {
+                        b' '
+                    }
+                }
+            }
+        };
+        let user = match users.iter().find(|u| u.0 == st.st_uid) {
+            Some(u) => u.1.clone(),
+            None => {
+                let name = unsafe {
+                    let pw = libc::getpwuid(st.st_uid);
+                    if pw.is_null() {
+                        st.st_uid.to_string()
+                    } else {
+                        CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
+                    }
+                };
+                users.push((st.st_uid, name.clone()));
+                name
+            }
+        };
+        let group = match groups.iter().find(|g| g.0 == st.st_gid) {
+            Some(g) => g.1.clone(),
+            None => {
+                let name = unsafe {
+                    let gr = libc::getgrgid(st.st_gid);
+                    if gr.is_null() {
+                        st.st_gid.to_string()
+                    } else {
+                        CStr::from_ptr((*gr).gr_name).to_string_lossy().into_owned()
+                    }
+                };
+                groups.push((st.st_gid, name.clone()));
+                name
+            }
+        };
+        let date = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            let t = st.st_mtime;
+            tzset();
+            if libc::localtime_r(&t, &mut tm).is_null() {
+                return None;
+            }
+            let recent = t + SIX_MONTHS > now && t < now + SIX_MONTHS;
+            let fmt: &[u8] = if recent { b"%b %e %H:%M\0" } else { b"%b %e  %Y\0" };
+            let mut buf = [0u8; 64];
+            let len = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), fmt.as_ptr() as *const libc::c_char, &tm);
+            if len == 0 {
+                return None;
+            }
+            String::from_utf8_lossy(&buf[..len]).into_owned()
+        };
+        let mut name = n.clone();
+        if mode[0] == b'l' {
+            let mut buf = vec![0u8; 4096];
+            let len = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+            if len < 0 {
+                return None;
+            }
+            name.extend_from_slice(b" -> ");
+            name.extend_from_slice(&buf[..len as usize]);
+        }
+        blocks += st.st_blocks as i64;
+        rows.push(Row { mode, mark, links: st.st_nlink.to_string(), user, group, size: st.st_size.to_string(), date, name });
+    }
+    let width = |f: fn(&Row) -> usize| rows.iter().map(f).max().unwrap_or(0);
+    let (lw, uw, gw, sw) = (width(|r| r.links.len()), width(|r| r.user.len()), width(|r| r.group.len()), width(|r| r.size.len()));
+    let mut out = format!("total {blocks}\n").into_bytes();
+    for r in &rows {
+        out.extend_from_slice(&r.mode);
+        out.push(r.mark);
+        out.extend_from_slice(format!(" {:>lw$} {:<uw$}  {:<gw$}  {:>sw$} {} ", r.links, r.user, r.group, r.size, r.date).as_bytes());
+        out.extend_from_slice(&r.name);
+        out.push(b'\n');
+    }
+    Some(out)
 }
