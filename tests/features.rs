@@ -200,6 +200,35 @@ fn large_data_does_not_block() {
     assert_eq!(o.stdout.trim(), body.len().to_string());
 }
 
+/// Like `rush`, but rush starts with the descriptors 0, 1 and 2 only. The process that
+/// runs the tests can have more, and a shell passes them on to its commands: a GitHub
+/// runner gives every step four of them.
+fn rush_with_standard_streams_only(dir: &std::path::Path, script: &str) -> common::Out {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new(RUSH);
+    c.args(["-c", script])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("PWD", dir)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null());
+    unsafe {
+        c.pre_exec(|| {
+            // closed at `exec`, not now: `Command` has a descriptor of its own until then
+            for fd in 3..libc::getdtablesize() {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    let o = c.output().unwrap();
+    common::Out {
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        code: o.status.code().unwrap_or(-1),
+    }
+}
+
 #[test]
 fn file_descriptors_do_not_leak() {
     let f = Fixture::new("fds");
@@ -207,7 +236,10 @@ fn file_descriptors_do_not_leak() {
     // (the test harness itself can leak a pipe into a child for a moment, so try a few times)
     let mut fewest = usize::MAX;
     for _ in 0..5 {
-        let o = rush(&f.dir, "x=$(echo a | cat); { echo b; } > o.txt; for i in 1 2; do cat < f.txt > /dev/null; done; ls /dev/fd | tr '\\n' ' '");
+        let o = rush_with_standard_streams_only(
+            &f.dir,
+            "x=$(echo a | cat); { echo b; } > o.txt; for i in 1 2; do cat < f.txt > /dev/null; done; ls /dev/fd | tr '\\n' ' '",
+        );
         fewest = fewest.min(o.stdout.split_whitespace().count());
         if fewest <= 4 {
             break;
