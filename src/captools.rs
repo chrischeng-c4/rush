@@ -180,9 +180,22 @@ pub fn whoami(args: &[String], io: &mut Io) -> Option<i32> {
     )
 }
 
+/// `getgroups` returns no more than `NGROUPS_MAX` groups (16 on macOS), and a user can
+/// be in more. `id` of the system lists all of them, so it runs when the list is full.
+fn groups_may_be_cut() -> bool {
+    unsafe {
+        let max = libc::sysconf(libc::_SC_NGROUPS_MAX);
+        max < 0 || libc::getgroups(0, std::ptr::null_mut()) as libc::c_long >= max
+    }
+}
+
 /// `id` and `id -u | -un | -g | -gn | -G | -Gn`.
 pub fn id(args: &[String], io: &mut Io) -> Option<i32> {
     if !plain_identity() {
+        return None;
+    }
+    let lists_groups = args.is_empty() || matches!(args, [f] if f == "-G" || f == "-Gn");
+    if lists_groups && groups_may_be_cut() {
         return None;
     }
     let value = match args {

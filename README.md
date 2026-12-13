@@ -70,7 +70,7 @@ rush -i                               強制互動模式
 | `tr` | `tr SET1 SET2`、`tr -d SET`、`tr -s SET`；集合為 ASCII 字元、範圍 `a-z`、`\n \t \r \\`、`[:class:]` | `-c`、`-ds`、`[a*n]`、`[=x=]`、非 ASCII 的集合、UTF-8 locale 下的 class：交給 `/usr/bin/tr` |
 | `basename` `dirname` `mkdir [-p]` `touch` | 無其他選項 | 交給外部程式 |
 | `seq` | `seq LAST`、`seq FIRST LAST`、`seq FIRST STEP LAST`；整數，每個最多 6 位數 | 小數、7 位數以上（系統程式會印成 `1e+06`）、`-w -s -f`、step 為 0 或方向不對（系統程式報錯）：交給 `/usr/bin/seq` |
-| `id` | 無參數，或 `-u -un -g -gn -G -Gn` 其中一個 | 指定使用者、其他選項、real 與 effective 身分不同：交給 `/usr/bin/id` |
+| `id` | 無參數，或 `-u -un -g -gn -G -Gn` 其中一個 | 指定使用者、其他選項、real 與 effective 身分不同；要列出群組（無參數、`-G`、`-Gn`）而行程的群組清單已滿（macOS 是 16 個，`getgroups` 可能少列）：交給 `/usr/bin/id` |
 | `whoami` `hostname` | 無參數 | 交給外部程式 |
 | `uname` | 無參數，或 `-s -n -r -v -m -p -a` 其中一個 | 合併的選項（`-sr`）、環境裡有 `UNAME_*`：交給 `/usr/bin/uname` |
 | `env` | 無參數（印出環境） | 任何參數、環境裡有 `DYLD_*`（macOS 啟動系統程式時會移除它們）：交給 `/usr/bin/env` |
