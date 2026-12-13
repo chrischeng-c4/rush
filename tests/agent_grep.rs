@@ -1101,6 +1101,24 @@ fn a_file_that_is_not_searched_is_named() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// For a search that shows no lines (`-q`, or output to `/dev/null`), ugrep stops at
+/// the first match while other threads still open files. Whether it has met the file that
+/// cannot be read by then changes its status from one run to the next: zsh alone, on the
+/// same command, gives `st=2` in most runs and `st=0` in some. rush always counts the
+/// file. So for these commands a difference is run again with zsh, and it is a failure
+/// only if zsh never gives the result of rush.
+fn compare_with_a_racing_zsh(env: &Env, case: &Case) -> Option<String> {
+    let difference = compare(env, case, "C").err()?;
+    let (rush, _) = env.run(RUSH, case, "C");
+    let zsh_can = (0..100).any(|_| {
+        let (zsh, _) = env.run(ZSH, case, "C");
+        zsh.stdout == rush.stdout
+            && sorted(&zsh.stderr) == sorted(&rush.stderr)
+            && zsh.code == rush.code
+    });
+    (!zsh_can).then_some(difference)
+}
+
 /// With no output to show (`/dev/null` or `-q`) ugrep still reads and warns about the
 /// files after a match, except with `-l` or `-L` without `-r`: then the first file that
 /// is selected ends the search.
@@ -1146,7 +1164,15 @@ fn search_with_a_file_that_cannot_be_read() {
             };
             for to in ["", " > /dev/null", " > /dev/null 2>&1"] {
                 let cmd = format!("cd min && grep {flags} needle {f}{to}; echo st=$?");
-                failures.extend(compare(&env, &Case { tree: "main", cmd }, "C").err());
+                let case = Case { tree: "main", cmd };
+                // no lines are shown, and a file cannot be read: see `compare_with_a_racing_zsh`
+                let quiet = flags.contains('q') || !to.is_empty();
+                let unreadable = f.split(' ').any(|w| w == "no" || w == "t/locked");
+                failures.extend(if quiet && unreadable {
+                    compare_with_a_racing_zsh(&env, &case)
+                } else {
+                    compare(&env, &case, "C").err()
+                });
             }
         }
     }
