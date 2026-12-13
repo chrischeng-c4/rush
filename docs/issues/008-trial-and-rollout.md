@@ -1,0 +1,50 @@
+# 008 試行與推出
+
+- 狀態：未開始
+- 優先級：P0
+- 依賴：001、002、003
+
+## 問題
+
+目前沒有 agent 實際使用 rush（D3）。在 rush 內執行的命令，目前只在測試與量測裡驗證過，沒有在真實的 Claude Code session 中長期觀察。要推出，需要三件事：
+
+1. 知道每個 Bash call 走哪條路線（trace）。
+2. 比對結果：agent 的命令在 rush 與 zsh 上是否相同。
+3. 有一個可以立刻關閉的開關。
+
+另一個風險：Claude Code 改版後，snapshot 裡的 `function grep` 會變。rush 的 `GREP_FUNCTION_HASH` 會不符，所有 `grep` 都回到 zsh。這是安全的，但會失去速度，而且不會有任何錯誤訊息。需要有一個檢查，讓它在改版後被發現。
+
+## 範圍
+
+**分三步推出，每一步由使用者決定**：
+
+1. **一個 session**：設定 `CLAUDE_CODE_SHELL_PREFIX` 只在一個 session，持續觀察。
+2. **數個 session**：trace 與結果比對都正常之後，擴大到數個 session。
+3. **全部 session**：D3 的決定。
+
+**每一步都要有的東西**：
+
+- `RUSH_AGENT_TRACE` 的記錄：路線與原因，不含命令文字（或只含原因代碼）。001 的腳本可以用來彙總。
+- 結果比對：對每個 rush 執行的命令，用同一個 invocation 在 zsh 執行一次（只在試行期間，且只比對 stdout、stderr、結束狀態），不一致的記錄下來。
+- 關閉開關：不設 `CLAUDE_CODE_SHELL_PREFIX` 即可回到原來的路徑；`RUSH_EXTERNAL=1` 關閉內建工具。
+- **版本檢查**：`rush --agent-grep-hash <snapshot>` 的 `known` 或 `not known`，寫成一個檢查腳本，在 Claude Code 更新後執行。`not known` 時，rush 的 `grep` 會全部回到 zsh；檢查要明確告訴使用者，並指出 README 的「Claude Code 改版後」步驟。
+
+## 不在範圍
+
+- 新增任何 in-process 的工具（那是 002 至 007）。
+- 改變 `~/.zshrc`、`~/.claude/settings.json` 或 cap 設定。這些由使用者自己改。
+
+## 驗收條件
+
+- [ ] 試行腳本與關閉步驟寫在 `docs/`，並可在一分鐘內執行完成。
+- [ ] 第一步（一個 session）的 trace 摘要：路線比例與原因計數，與 001 的模式輸出一致。
+- [ ] 結果比對：試行期間，rush 與 zsh 的 stdout、stderr、結束狀態不一致的次數為 0；若不為 0，每一筆都有原因與修正記錄。
+- [ ] 版本檢查腳本在目前的 snapshot 上回報 `known`；用一個假的 snapshot 回報 `not known`，並提示改版步驟。
+- [ ] 關閉開關經過實際測試：設與不設 `CLAUDE_CODE_SHELL_PREFIX`，結果與路線都符合預期。
+- [ ] 推出的每一步都有使用者的明確決定，記錄在 issue 內。
+
+## 風險
+
+- 比對每個命令會讓 zsh 的成本再次出現，試行期間速度不代表推出後的速度。
+- 比對時若命令有副作用（寫檔、刪除），不能在試行中重跑。比對只能用在唯讀命令，或在暫存目錄中執行。
+- trace 若包含命令文字，會有敏感資訊風險。只記錄原因代碼。

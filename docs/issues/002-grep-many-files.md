@@ -1,0 +1,40 @@
+# 002 `grep` 多個檔案與資料夾
+
+- 狀態：進行中（分支 `claude/grep-many-files-990d5a`，由另一個 session 處理）
+- 優先級：P0
+- 依賴：D1（多檔與遞迴 `grep` 的輸出順序，見[路線圖第 7 節](../roadmap.md#7-待使用者決定)）
+
+## 問題
+
+Claude Code 的 `grep` 是 snapshot 裡的 function（ugrep）。現在 rush 只在兩種形式接手（見 [README](../../README.md) 的「Claude Code 的 `function grep`」）：搜尋**單一個一般文字檔**，與**讀 stdin**。其他形式，包括多個檔案與 `-r`，全部交給 zsh。
+
+`grep` 出現在 45% 的 Bash call（2026-12-13，rush:console）。這是最大的單一原因：6,000 筆樣本中 2126 筆是 `grep` 的 function。
+
+多檔案的輸出順序有問題（D1）：用 zsh 執行 `grep -rn`、`grep -rln`、`grep -n` 對多個檔案，30 次執行出現 30 種不同的檔案順序（2026-12-13）。所以 rush 不能只是「照系統的 grep 做」，而要先決定順序。
+
+## 範圍
+
+- 多個檔案與 `-r`、`-R` 加目錄的 `grep`，在 rush 內執行。
+- 順序依 D1 的決定。建議（選項 A）：固定順序，例如依路徑排序（使用與 `sort` 相同的 locale 規則）。
+- 與單一檔案的規則一致：同樣的旗標限制、同樣的 UTF-8 與大小上限、同樣的 binary 與 CRLF 不接手規則。
+- 結束狀態：有任何檔案匹配為 0，全部不符為 1，錯誤為 2。
+
+## 不在範圍
+
+- `-w`、`-x`、`-m`、`-L`、`-f`、`--include`、`--exclude`，以及長選項。這些維持交給 zsh 或系統程式。
+- `GREP_OPTIONS` 有值時的行為。維持交給 zsh。
+- symlink 與特殊檔。維持交給 zsh。
+
+## 驗收條件
+
+- [ ] D1 已決定，並寫進 README 或 `docs/`。
+- [ ] `tests/tools.rs` 與 `tests/agent_prefix.rs` 新增的多檔案案例，對 C 與 en_US.UTF-8 各與系統 grep 比對 stdout、stderr、結束狀態，全部相同（排序規則依 D1）。
+- [ ] `RUSH_TOOL_STRICT=1 rush -c 'grep -rn foo dir'` 不印出 `not an in-process form`。
+- [ ] 量測：`grep -rn` 的 CPU 時間，對 zsh + snapshot 的差距以 `examples/agentbench.rs` 的格式重量，結果寫入 BENCHMARKS.md。
+- [ ] 未接手的形式照舊交給 zsh；`tests/agent_prefix.rs` 中既有的 `GREP_SHARED_CASES`、`GREP_PIPEFAIL_CASES`、`GREP_OWN_INPUT_CASES` 全部通過。
+
+## 風險
+
+- 多檔案的內容比對與單一檔案不同：要處理檔名前綴（`-H`、`-h` 的預設值）與 `-c`、`-l` 的計數。
+- ugrep 與系統 grep 的細節不同（例如 `-r` 是否跟隨 symlink）。接手範圍要小，寧可多交給 zsh。
+- 若 Claude Code 改版，`GREP_FUNCTION_HASH` 會失效，所有 grep 都回到 zsh（見 008）。
