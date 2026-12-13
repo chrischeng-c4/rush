@@ -1,0 +1,4 @@
+# Keep the same version as `toolchain:` in .github/workflows/ci.yml.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
