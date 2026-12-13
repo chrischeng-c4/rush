@@ -10,7 +10,7 @@ pipeline 的每一段目前各自執行。in-process 的工具在 fork 出來的
 
 2026-12-13 的數字（rush:console）：51,335 個 call 含 pipeline；45.5% 的 pipeline 每一段 rush 都有，94.9% 除第一段外每一段都有。也就是說大部分 pipeline 都是 in-process 段的串接，可以在一個 process 中完成。
 
-cap 的做法可以參考：cap 把約 200 種固定的 pipeline 合成一次執行（見 BENCHMARKS.md 的「pipeline fusion」）。
+cap 的做法可以參考：cap 把約 200 種固定的 pipeline 合成一次執行（見 README.md 的「後續：pipeline fusion」；那是 cap 的做法，rush 尚未實作）。
 
 ## 範圍
 
@@ -48,6 +48,6 @@ cap 的做法可以參考：cap 把約 200 種固定的 pipeline 合成一次執
 
 ## 風險
 
-- 提早結束的時機與 SIGPIPE 的關係很細。這是 BENCHMARKS.md 與 README 已記錄的「已知差異」類型（提早停止時讀取的量）。合成之後，這些差異可能改變，必須重新比對。
+- 提早結束的時機與 SIGPIPE 的關係很細。這是 README 已記錄的「已知差異」類型（見 README 的「已知差異：提早停止時讀取的量」）（提早停止時讀取的量）。合成之後，這些差異可能改變，必須重新比對。
 - 記憶體上限若設得不當，大型輸入會失敗。
 - 合成會讓 stderr 的順序改變，要測試。
