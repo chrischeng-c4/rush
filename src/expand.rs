@@ -232,7 +232,7 @@ impl Shell {
         for (text, pat) in fields {
             match pat {
                 Some(p) if !self.opts.noglob => {
-                    let m = pattern::glob(&p);
+                    let m = self.matches(&p);
                     if !m.is_empty() {
                         out.extend(m);
                     } else if self.opts.zsh {
@@ -245,6 +245,20 @@ impl Shell {
             }
         }
         Ok(out)
+    }
+
+    /// The files that match a pattern, in the order of the shell.
+    fn matches(&self, pat: &str) -> Vec<String> {
+        let get = |name: &str| self.get_var(name);
+        let read = pattern::Read {
+            as_found: self.opts.zsh,
+            bytes: self.opts.zsh && zsh::c_ctype(&get),
+        };
+        let mut names = pattern::glob(pat, read);
+        if self.opts.zsh {
+            zsh::sort_glob(&mut names, &get);
+        }
+        names
     }
 
     pub fn no_match(&self, word: &str) {
@@ -520,7 +534,12 @@ impl Shell {
                     if val.is_none() {
                         unset_err(self)?;
                     }
-                    val.unwrap_or_default().chars().count()
+                    let v = val.unwrap_or_default();
+                    if self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name)) {
+                        v.len()
+                    } else {
+                        v.chars().count()
+                    }
                 };
                 fb.quoted(&n.to_string());
             }

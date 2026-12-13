@@ -1048,16 +1048,47 @@ fn sort_names(names: &mut Vec<Vec<u8>>) {
         libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
     }
-    let mut keyed: Vec<(std::ffi::CString, Vec<u8>)> = std::mem::take(names)
-        .into_iter()
-        .map(|n| (std::ffi::CString::new(n.clone()).unwrap_or_default(), n))
+    // as `ls` does it: `qsort` of the names in the order of the folder, with no second
+    // key, so that names that are equal in the locale come out in the same order
+    extern "C" fn ascending(a: *const libc::c_void, b: *const libc::c_void) -> libc::c_int {
+        // each element starts with a pointer to a string that ends with NUL
+        unsafe {
+            libc::strcoll(
+                *(a as *const *const libc::c_char),
+                *(b as *const *const libc::c_char),
+            )
+        }
+    }
+    #[repr(C)]
+    struct Key {
+        text: *const libc::c_char,
+        at: usize,
+    }
+    let owned: Vec<std::ffi::CString> = names
+        .iter()
+        .map(|n| std::ffi::CString::new(n.clone()).unwrap_or_default())
         .collect();
-    keyed.sort_by(|a, b| {
-        unsafe { libc::strcoll(a.0.as_ptr(), b.0.as_ptr()) }
-            .cmp(&0)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    *names = keyed.into_iter().map(|k| k.1).collect();
+    let mut keys: Vec<Key> = owned
+        .iter()
+        .enumerate()
+        .map(|(at, n)| Key {
+            text: n.as_ptr(),
+            at,
+        })
+        .collect();
+    unsafe {
+        libc::qsort(
+            keys.as_mut_ptr() as *mut libc::c_void,
+            keys.len(),
+            std::mem::size_of::<Key>(),
+            Some(ascending),
+        );
+    }
+    let mut taken = std::mem::take(names);
+    *names = keys
+        .iter()
+        .map(|k| std::mem::take(&mut taken[k.at]))
+        .collect();
 }
 
 fn ls(args: &[String], io: &mut Io) -> Option<i32> {
@@ -1105,12 +1136,14 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
     for e in rd {
         let e = e.ok()?;
         let name = std::os::unix::ffi::OsStringExt::into_vec(e.file_name());
-        if name.first() == Some(&b'.') && !all && !almost {
-            continue;
-        }
         names.push(name);
     }
+    // the hidden names take part in the sort, as in `ls`: the order of names that are
+    // equal in the locale depends on each name of the folder
     sort_names(&mut names);
+    if !all && !almost {
+        names.retain(|n| n.first() != Some(&b'.'));
+    }
     if long {
         let out = long_listing(dir, &names)?;
         io.write(&out);

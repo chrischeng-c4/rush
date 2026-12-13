@@ -217,7 +217,27 @@ fn exists(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
+/// How the names of a folder are read and ordered.
+#[derive(Clone, Copy)]
+pub struct Read {
+    /// Keep the order of the folder: the caller sorts the complete paths, as zsh does.
+    pub as_found: bool,
+    /// The locale has one character for each byte.
+    pub bytes: bool,
+}
+
+/// One character for each byte. A byte above ASCII becomes a character for private use,
+/// which is in no class such as `[[:alpha:]]`, as in the C locale.
+fn widen(s: &[u8]) -> String {
+    s.iter()
+        .map(|b| match b {
+            0..=0x7f => *b as char,
+            _ => char::from_u32(0xf700 + u32::from(*b)).unwrap_or('?'),
+        })
+        .collect()
+}
+
+fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
     let comp = comps[0];
     let last = comps.len() == 1;
     if comp.is_empty() {
@@ -230,7 +250,7 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
                 out.push(prefix.to_string());
             }
         } else {
-            glob_rec(prefix, &comps[1..], out);
+            glob_rec(prefix, &comps[1..], read, out);
         }
         return;
     }
@@ -241,7 +261,7 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
                 out.push(path);
             }
         } else {
-            glob_rec(&format!("{path}/"), &comps[1..], out);
+            glob_rec(&format!("{path}/"), &comps[1..], read, out);
         }
         return;
     }
@@ -250,7 +270,11 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
         Ok(r) => r,
         Err(_) => return,
     };
-    let pat = Pat::new(comp);
+    let pat = if read.bytes {
+        Pat::new(&widen(comp.as_bytes()))
+    } else {
+        Pat::new(comp)
+    };
     let dot_ok = comp.starts_with('.');
     let mut names: Vec<String> = Vec::new();
     for e in rd.flatten() {
@@ -260,24 +284,30 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
             continue;
         }
         let name = String::from_utf8_lossy(bytes).into_owned();
-        let chars: Vec<char> = name.chars().collect();
+        let chars: Vec<char> = if read.bytes {
+            widen(bytes).chars().collect()
+        } else {
+            name.chars().collect()
+        };
         if pat.matches(&chars) {
             names.push(name);
         }
     }
-    names.sort();
+    if !read.as_found {
+        names.sort();
+    }
     for n in names {
         let path = format!("{prefix}{n}");
         if last {
             out.push(path);
         } else {
-            glob_rec(&format!("{path}/"), &comps[1..], out);
+            glob_rec(&format!("{path}/"), &comps[1..], read, out);
         }
     }
 }
 
 /// Expand a pathname pattern. An empty result means no file matched.
-pub fn glob(pat: &str) -> Vec<String> {
+pub fn glob(pat: &str, read: Read) -> Vec<String> {
     let mut out = Vec::new();
     let (prefix, rest) = if let Some(r) = pat.strip_prefix('/') {
         ("/", r)
@@ -288,6 +318,6 @@ pub fn glob(pat: &str) -> Vec<String> {
     if comps.is_empty() {
         return out;
     }
-    glob_rec(prefix, &comps, &mut out);
+    glob_rec(prefix, &comps, read, &mut out);
     out
 }

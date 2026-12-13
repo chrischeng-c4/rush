@@ -2270,6 +2270,19 @@ impl Check<'_> {
 
     /// The word of an operation such as `${x:-word}`.
     fn param_word(&self, op: &ParamOp, quoted: bool) -> Reason {
+        // where a character is one byte, zsh can cut inside a character of UTF-8
+        let by_character = match op {
+            ParamOp::Substr { .. } => true,
+            ParamOp::TrimPrefix { word, .. }
+            | ParamOp::TrimSuffix { word, .. }
+            | ParamOp::Replace { pat: word, .. } => word
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains(['?', '[']))),
+            _ => false,
+        };
+        if by_character && zsh::c_ctype(&|name| std::env::var(name).ok()) {
+            return Err("characters are bytes in this locale".into());
+        }
         match op {
             ParamOp::Plain | ParamOp::Length => {}
             ParamOp::Default { word, .. }
