@@ -188,7 +188,12 @@ impl Shell {
                     let m = pattern::glob(&p);
                     if m.is_empty() {
                         if self.opts.zsh {
-                            sys::err(&format!("no matches found: {text}"));
+                            let message = format!("no matches found: {text}");
+                            if self.opts.eval_line {
+                                sys::err_raw(&format!("(eval):1: {message}"));
+                            } else {
+                                sys::err(&message);
+                            }
                             return Err(Flow::Abort(1));
                         }
                         out.push(text);

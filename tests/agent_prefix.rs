@@ -3,14 +3,18 @@
 //! sure that it reads the command as zsh does.
 
 mod common;
-use common::{run_in, Fixture, Out, RUSH};
+use common::{run_in, skipped, Fixture, Out, RUSH};
 use std::path::{Path, PathBuf};
 
 const ZSH: &str = "/bin/zsh";
 const FIXTURE_SNAPSHOT: &str = "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh";
 
 fn have_zsh() -> bool {
-    Path::new(ZSH).exists()
+    let there = Path::new(ZSH).exists();
+    if !there {
+        skipped("no /bin/zsh");
+    }
+    there
 }
 
 struct Env {
@@ -95,6 +99,7 @@ fn route(trace: &str) -> &str {
 /// must be the same as with zsh.
 const RUSH_CASES: &[&str] = &[
     "true",
+    "echo *.no-such-file",
     "false",
     "echo hello",
     "echo 'a b'   \"c d\"",
@@ -575,7 +580,7 @@ fn claude_grep_function(home: &Path, claude: &str) -> String {
         .replace("@PARENT@", &home[..cut])
 }
 
-/// Forms of `grep` on one text file that rush runs in place of the function.
+/// Forms of `grep` on files that rush runs in place of the function.
 const GREP_FILE_CASES: &[&str] = &[
     "grep foo a.txt",
     "grep -n foo a.txt",
@@ -638,21 +643,50 @@ const GREP_FILE_CASES: &[&str] = &[
     "grep foo a.txt 2>/dev/null || echo none",
     "grep -c foo a.txt && echo found",
     "grep -n 'line 2999[0-9] ' big.txt",
-];
-
-/// Forms that stay with zsh and the function, and the reason.
-const GREP_ZSH_CASES: &[&str] = &[
-    // not one regular text file
+    "printf '\\357\\273\\277foo\\n' > new.txt; true && grep foo new.txt",
     "grep foo sub",
     "grep foo bin.dat; echo status=$?",
-    "grep foo nofile.txt; echo status=$?",
-    // (ugrep prints the files of a search in an order that changes: sort)
-    "grep -l foo a.txt nonl.txt | sort",
-    "grep foo link.txt",
     "grep foo latin.txt",
     "grep foo ctl.txt",
     "grep foo crlf.txt",
     "grep -l foo *.txt | sort",
+    "grep --include='*.txt' foo a.txt",
+    "grep -w foo utf.txt",
+    "grep 'fo.' utf.txt",
+    // more than one file, and folders. The files of each search here are in the
+    // order that rush uses, or there is only one line of output for each search
+    "grep foo sub/x.txt a.txt | sort",
+    "grep -n foo a.txt nonl.txt 2>&1 | sort",
+    // other forms: the file is looked at when the `grep` runs
+    "grep foo nofile.txt; echo status=$?",
+    "grep -l foo a.txt nonl.txt | sort",
+    "grep foo link.txt",
+    "grep -L foo a.txt; echo status=$?",
+    "f=a.txt; grep foo $f",
+    "grep foo \"$(echo a.txt)\"",
+    "cd sub && grep foo x.txt",
+    "echo foo > new.txt; grep foo new.txt",
+    "true && grep foo a.txt",
+    "for f in a.txt; do grep foo a.txt; done",
+    "(grep foo a.txt)",
+];
+
+/// Searches of folders. With the alias of `grep` in force, which excludes folders, zsh
+/// runs them; without it rush does, as with the snapshot of Claude Code.
+const GREP_FOLDER_CASES: &[&str] = &[
+    "grep -r foo sub",
+    "grep -R foo sub",
+    "grep -rn foo sub",
+    "grep -rn foo . | sort",
+    "grep -rl foo . | sort",
+    "grep -rc foo . | sort",
+    "grep -rvc foo . | sort",
+    "grep -rn zzz .; echo status=$?",
+    "grep -rn --include='a*' 'foo\\|zeta' . | sort",
+];
+
+/// Forms that stay with zsh and the function, and the reason.
+const GREP_ZSH_CASES: &[&str] = &[
     // a search of standard input with arguments that rush does not take
     "cat a.txt | grep -cq foo; echo status=$?",
     "cat a.txt | grep 'z*'",
@@ -667,8 +701,6 @@ const GREP_ZSH_CASES: &[&str] = &[
     "grep -R foo sub",
     "grep -d skip foo a.txt",
     "grep --color=never foo a.txt",
-    "grep --include='*.txt' foo a.txt",
-    "grep -L foo a.txt; echo status=$?",
     "grep -b foo a.txt",
     "grep -P foo a.txt",
     "grep -z foo a.txt",
@@ -688,20 +720,12 @@ const GREP_ZSH_CASES: &[&str] = &[
     "grep -E '(foo' a.txt; echo status=$?",
     "grep -e foo -e bar a.txt",
     "grep -e -n a.txt",
-    // other characters than ASCII in the file or in the pattern
+    // a letter of the file matches an ASCII letter only when the case is not used
     "grep -i k utf.txt",
-    "grep -w foo utf.txt",
-    "grep 'fo.' utf.txt",
+    // other characters than ASCII in the pattern
     "grep 測試 utf.txt",
     // an argument that is not literal, or a command before `grep`
     "p=foo; grep $p a.txt",
-    "f=a.txt; grep foo $f",
-    "grep foo \"$(echo a.txt)\"",
-    "cd sub && grep foo x.txt",
-    "echo foo > new.txt; grep foo new.txt",
-    "true && grep foo a.txt",
-    "for f in a.txt; do grep foo a.txt; done",
-    "(grep foo a.txt)",
     "LC_ALL=C grep foo a.txt",
     "grep foo a.txt > a.txt.out 2>/dev/stdout",
     "grep foo a.txt > a.txt; echo status=$?",
@@ -851,7 +875,7 @@ fn grep_files(dir: &Path) {
     std::os::unix::fs::symlink("a.txt", dir.join("link.txt")).unwrap();
 }
 
-/// The `grep` function of Claude Code: rush runs the search of one text file itself, and
+/// The `grep` function of Claude Code: rush runs searches of files itself, and
 /// the result is the same as with zsh and the function (which runs the ugrep of the
 /// `claude` program). Run this test again after an update of Claude Code; see README,
 /// "The grep function of Claude Code".
@@ -866,7 +890,7 @@ fn grep_function_of_claude_code() {
     let claude = if !claude.contains(' ') && Path::new(&claude).exists() {
         claude
     } else {
-        eprintln!("grep_function_of_claude_code: no `claude` program; the function runs `command grep`");
+        skipped("no `claude` program; the function runs `command grep`, not ugrep");
         "/nonexistent/claude2".to_string()
     };
     let env = Env::new("agent-grepfn");
@@ -908,7 +932,11 @@ fn grep_function_of_claude_code() {
                 reset();
                 let (z, zcwd, _) = run(ZSH, cmd, &work, locale);
                 reset();
-                let (r, rcwd, got) = run(RUSH, cmd, &work, locale);
+                let (r, rcwd, mut got) = run(RUSH, cmd, &work, locale);
+                // rush can take the command and give the `grep` to zsh when it runs
+                if last_trace.borrow().contains("grep\tzsh") {
+                    got = "zsh".to_string();
+                }
                 if got != want {
                     failures.push(format!("{locale} {cmd:?}: route is {got:?}, not {want}"));
                 } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
@@ -933,6 +961,25 @@ fn grep_function_of_claude_code() {
             }
         }
     }
+    for (alias, want) in [(true, "zsh"), (false, "rush")] {
+        let snapshot: String = text.lines().filter(|l| alias || !l.starts_with("alias -- grep=")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&env.snapshot, snapshot).unwrap();
+        for cmd in GREP_FOLDER_CASES {
+            reset();
+            let (z, _, _) = run(ZSH, cmd, &work, "C");
+            reset();
+            let (r, _, mut got) = run(RUSH, cmd, &work, "C");
+            if last_trace.borrow().contains("grep\tzsh") {
+                got = "zsh".to_string();
+            }
+            if got != want {
+                failures.push(format!("alias {alias} {cmd:?}: route is {got:?}, not {want}"));
+            } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code {
+                failures.push(format!("alias {alias} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+            }
+        }
+    }
+    std::fs::write(&env.snapshot, &text).unwrap();
     let shared = GREP_SHARED_CASES.iter().map(|(c, stable)| (*c, *stable));
     for (cmd, stable) in shared.chain(GREP_PIPEFAIL_CASES.iter().map(|c| (*c, false))) {
         reset();
@@ -975,7 +1022,7 @@ fn grep_function_of_claude_code() {
     // in the home directory the function gives more flags to ugrep: zsh
     std::fs::write(home.join("h.txt"), "foo\n").unwrap();
     let (_, _, got) = run(RUSH, "grep foo h.txt", &home, "C");
-    if got != "zsh" {
+    if got != "zsh" && !last_trace.borrow().contains("grep\tzsh") {
         failures.push(format!("in the home directory: route is {got:?}, not zsh"));
     }
     // a function with another text is not the one that rush knows: zsh

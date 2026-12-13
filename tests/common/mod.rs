@@ -11,6 +11,14 @@ pub struct Out {
     pub code: i32,
 }
 
+/// Says that a comparison did not run. A passing test hides what `eprintln!` writes;
+/// this goes to standard error itself.
+pub fn skipped(why: &str) {
+    use std::io::Write;
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    let _ = writeln!(std::io::stderr(), "SKIPPED (nothing was compared): {name}: {why}");
+}
+
 /// A directory with fixture files. It is removed when the value is dropped.
 pub struct Fixture {
     pub dir: PathBuf,

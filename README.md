@@ -77,7 +77,7 @@ rush -i                               強制互動模式
 | `printenv` | 無參數，或一個 `NAME` | 多個名稱、選項、`DYLD_*`：交給 `/usr/bin/printenv` |
 | `which` | `which NAME...`、`which -a NAME...`；名稱不含 `/` | `-s`、含 `/` 的名稱、`PATH` 有空的項目：交給 `/usr/bin/which` |
 
-內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
+內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest，搜尋時間與行長成線性（沒有行長上限）。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
 
 ## Agent prefix mode
 
@@ -113,19 +113,79 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 在這台機器上，`ls` 適用這條規則；`grep` 不適用，因為 snapshot 另外有 Claude Code 產生的 `function grep`。它有自己的規則，見下一段。
 
-**Claude Code 的 `function grep`。** Claude Code 會在 snapshot 裡寫一個 `function grep`：大多數情況下執行它內建的 ugrep（`ARGV0=ugrep <claude 執行檔> -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git …`），少數情況執行 `command grep`。ugrep 與系統的 `grep` 結果不完全相同，所以 rush 只接手兩種形式：**搜尋單一個一般文字檔**，與**讀 stdin 的搜尋**（見下面的「讀 stdin 的 `grep`」）。其他照舊交給 zsh。搜尋單一檔案的全部條件：
+**Claude Code 的 `function grep`。** Claude Code 會在 snapshot 裡寫一個 `function grep`：大多數情況下執行它內建的 ugrep（`ARGV0=ugrep <claude 執行檔> -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git …`），少數情況執行 `command grep`。ugrep 與系統的 `grep` 結果不完全相同，所以 rush 只接手它能得到相同結果的形式：**搜尋單一個一般文字檔**、**讀 stdin 的搜尋**（見「讀 stdin 的 `grep`」），以及**多檔與遞迴搜尋**（見「多個檔案與資料夾的 `grep`」）。其他照舊交給 zsh。搜尋單一檔案的全部條件：
 
 | 項目 | 必須符合 |
 |---|---|
 | snapshot | `grep` 的定義只有這個 function，最多再加上一個上表的 alias；function 的內容是 rush 認得的那一版（比對雜湊，見下） |
-| 位置 | `grep` 是整個指令的第一個簡單指令（前面沒有 `cd`、沒有寫檔的指令），不在 `( )`、迴圈、`if` 裡；前面沒有變數指定（`LC_ALL=C grep …`） |
-| 參數 | 都是 literal；`grep [旗標] 樣式 檔案`，旗標在樣式之前；沒有長選項、沒有 `--` |
+| 位置 | 任何位置都可以（`cd x && grep …`、pipeline、`if`、迴圈）；前面沒有變數指定（`LC_ALL=C grep …`）。檔案在**執行到這個 `grep` 時**才檢查 |
+| 參數 | 旗標與樣式是 literal，檔名可以來自變數或 glob；`grep [旗標] 樣式 檔案`，旗標在樣式之前；沒有 `--` |
 | 旗標 | 只有 `-n -i -c -l -o -w -x -q -v -h -H -s -E -F`、`-A/-B/-C 數字`、`-m 數字`（不是 0）、一個 `-e 樣式`。不接手的組合：`-c` 與 `-l` 或 `-o`；`-h` 與 `-H`；`-o` 與 `-w`、`-x` 或 `-A/-B/-C`；`-m` 與 `-A/-B/-C` |
-| 檔案 | 剛好一個；存在；是一般檔案（不是目錄、不是 symlink）；16 MB 以內；內容是合法的 UTF-8，除了 tab 與換行沒有其他控制字元（所以 binary 檔、CRLF 檔都不接手）；檔名沒有 glob 字元；沒有 redirection 寫到同一個檔案 |
-| 樣式 | 只有 ASCII；不以 `-` 開頭；不能匹配空字串（ugrep 不把空的匹配算作匹配，所以 `z*`、`.*`、空樣式都不接手）；只用這些寫法：一般字元、`.`、`[a-z0-9_]` 這類簡單的集合、`*`、`+`、`?`、`( )`、`|`、開頭的 `^`、結尾的 `$`、`\.`、`\*`、`\+`、`\|`。`-F` 時只有一般字元與 `.` |
+| 檔案 | 剛好一個（沒有同時用 `-v` 和 `-c`）；存在；是一般檔案（不是目錄、不是 symlink）；16 MB 以內；內容是合法的 UTF-8，沒有 BOM，除了 tab 與換行沒有其他控制字元（所以 binary 檔、CRLF 檔不走這條路，改由下一節的規則判斷）；檔名沒有 `$`、`^`、換行；這個檔案不是 `grep` 的 stdout 或 stderr |
+| 樣式 | 只有 ASCII；不以 `-` 開頭；不能匹配空字串（ugrep 不把空的匹配算作匹配，所以 `z*`、`.*`、空樣式都不接手）；沒有 `-E`、`-F` 時樣式不是剛好 `.+`（ugrep 對它另有行為）；`-w` 時樣式沒有 `* + ? | {`（單一檔案改由下一段的搜尋處理，stdin 交給 zsh）；只用這些寫法：一般字元、`.`、`[a-z0-9_]` 這類簡單的集合、`*`、`+`、`?`、`( )`、`|`、開頭的 `^`、結尾的 `$`、`\.`、`\*`、`\+`、`\|`。`-F` 時只有一般字元與 `.` |
 | 檔案有非 ASCII 字元時 | 樣式只能是一般字元與 `\.`；不能有 `-i`、`-w`、`-x`（兩個程式對「一個字元」「單字邊界」「大小寫」的看法可能不同） |
 | 目前目錄 | 不是 home、`~/Library`、home 的上一層、`/`（function 在這些目錄會多加旗標） |
 | 其他 | 上一段的共同條件（輸出不是終端機等）；環境沒有 `GREP_OPTIONS` |
+
+**多個檔案與資料夾的 `grep`。** rush 自己搜尋，包含兩個以上檔案有匹配、`-c`、`-v`、`-r`、`-R`。
+
+**檔案順序：刻意與 zsh 不同。** ugrep 用多個執行緒搜尋，zsh 裡同一個指令每次執行，檔案在輸出裡的順序都可能不同（實測：10 個檔案的 `grep -n` 跑 30 次有 30 種輸出）。rush 用固定順序，每次執行、每個 locale 都相同：
+
+1. 指令上的檔案，依參數順序。
+2. 資料夾裡，深度優先；每個資料夾的名稱依 byte 排序（`B`、`_x`、`a/…`、`a.c`、`b`、中文）。
+3. 找不到的參數與讀不到的資料夾，警告寫在所有輸出之前；讀不到的檔案，警告寫在輪到它的時候。
+
+與 zsh 相同的部分：輸出的行的集合、同一個檔案內的行順序、context 的分隔線 `--`（只在同一個檔案內，兩個檔案之間沒有）、stderr 的訊息、結束狀態。`| head -N` 得到的是上述固定順序的前 N 行，是 zsh 可能得到的結果之一。
+
+支援的旗標：`-n -i -c -l -L -o -w -x -q -v -h -H -s -E -F -r -R -A -B -C -m -e`，以及 `--include=GLOB`、`--exclude=GLOB`、`--exclude-dir=GLOB`（GLOB 只能有英數字、`.`、`_`、`-`、`*`）。樣式的條件同單一檔案。不接手：`-L` 搭配 `-l`、`-o`、`-q`、`-c`；`-c` 搭配 `-l` 或 `-o`；`-h` 搭配 `-H`；`-o` 搭配 `-w`、`-x` 或 context；`-m` 搭配 context；沒有 `-r` 時 `-v` 搭配 `-l` 或 `-q`（function 這時執行系統的 `grep`）。
+
+**`-v` 照 ugrep 的行為**（和系統的 `grep` 不同）：`-l`、`-q` 選的是**沒有任何一行匹配**的檔案（含空檔案），`-L` 選有匹配的檔案；`-c` 在檔案沒有結尾換行時少算 1（最小 0），而且 `-m` 沒有作用。`-m0` 代表不限制。單一檔案的 `-vc` 也走這條路。
+
+**輸出到 `/dev/null`** 時 ugrep 的行為和 `-q` 相同（`-v`、`-L` 的狀態因此不同），但仍印路徑的警告；rush 照做。不顯示內容的搜尋（`-q` 或輸出到 `/dev/null`）在找到符合之後，仍計入後面讀不到的檔案（狀態 2）；例外是沒有 `-r` 的 `-l`、`-L`，停在第一個被選中的檔案。走訪資料夾時，ugrep 在符合之後印哪些警告每次可能不同（多執行緒）；rush 一律全部計入。沒有 `-r` 而有 `-v` 時，function 改用系統的 `grep`，rush 交給 zsh。`-v` 搭配 `-l`、`-q`、`-L` 而沒有 `-r` 也一樣。
+
+**讀檔的規則**（依實測的 ugrep 行為）：
+
+- 前 256 KB 有 NUL 的檔案是 binary，`-I` 讓它完全沒有輸出（`-c` 也沒有那一行）。NUL 在更後面的檔案照常搜尋。
+- UTF-8 的 BOM 不輸出。
+- `\r\n` 結尾的行：`$` 與 `-x` 也會匹配到 `\r` 之前；輸出保留 `\r`。
+- 讀不到的檔案或資料夾：印出 `ugrep: warning: …`，狀態 2（`-s`、`-q` 不印）。資料夾裡的 FIFO、socket 略過。`-r` 不跟隨走訪到的 symlink。
+- 標準輸出那個檔案不搜尋（`grep -r foo . > out`）。
+- 沒有 `-r` 的目錄參數只搜裡面第一層的檔案；`-l`、`-L` 時不搜，印出 `ugrep: X is a directory`。`/dev/null` 當空檔案。
+- UTF-16、UTF-32（有 BOM）先解碼再搜尋。
+- 遞迴搜尋而沒有路徑參數時，ugrep 也搜尋空的 stdin，所以 `-c` 會多一行 `(standard input):0`。rush 照做。
+- `.git .svn .hg .bzr .jj .sl` 資料夾不搜尋。
+
+**少數內容 rush 不自己讀**：超過 64 MB；不是文字的 UTF-16、UTF-32；`-i` 而內容有會匹配 ASCII 字母的字元（`ſ`、Kelvin 符號、兩種 `i`）；樣式不是一般字元而可能匹配的行不是 UTF-8；`-w` 而匹配的旁邊是非 ASCII 字元，或匹配的頭尾不是單字字元；`-o` 加 `$` 而行尾是 `\r`。遇到時如果 rush 還沒有輸出任何東西，**整個搜尋交給 zsh**（啟動一次 zsh，trace 是 `grep<TAB>zsh: <原因>`）；如果已經開始輸出（超過 32 KB，或已寫出警告），只把**這一個檔案**交給 function，輸出放在該檔案的位置（trace 是 `grep<TAB>part: <原因>`）。後者每個這種檔案啟動一次 zsh。
+
+**`.gitignore`**（`--ignore-files`）由 rush 實作（`src/agent_ignore.rs`）。這些是實測的 ugrep 行為，和 git 不完全相同：
+
+| 寫法 | 比對的對象 |
+|---|---|
+| 沒有 `/`（結尾除外），例如 `*.log`、`build/` | 名稱；這個資料夾和以下各層。結尾 `/` 只匹配資料夾 |
+| `/` 開頭，例如 `/a.txt` | 相對於該 `.gitignore` 所在資料夾的路徑 |
+| 中間有 `/`，含 `**/` 開頭，例如 `src/*.o`、`**/gen` | **ugrep 印出的整個路徑**（去掉開頭的 `./`）。所以 `grep -r x .` 與 `grep -r x sub` 的結果可能不同，rush 照做 |
+| `!` 開頭 | 最後一行匹配的決定；下層資料夾的行在上層之後。`!` 加回來的名稱連 `--exclude`、`--exclude-dir` 與 function 排除的 `.git` 等都蓋過，不蓋過 `--include` |
+
+只讀走訪到的資料夾裡的 `.gitignore`；指令上直接列出的檔案永遠會搜尋。支援 `*`、`?`、`[...]`、`**`（整段）。**rush 不讀的寫法，整個搜尋交給 zsh**：`\`（開頭的 `\#`、`\!` 除外）、`{ }`、不是整段的 `**`（`a**`、`**.log`）、`.` 或 `..` 段、`[[...]]`、沒有結束的 `[`；`.gitignore` 是 symlink、超過 1 MB 或不是 UTF-8 時也是。
+
+**整個搜尋交給 zsh 的其他情況**（在輸出任何東西之前決定）：上面的 `.gitignore` 寫法；資料夾深度超過 100 層（ugrep 到此停止並警告）；`-R` 遇到 symlink（要照做 ugrep 跟隨 symlink 與偵測迴圈的行為，還沒有比對）；指令上的參數是 FIFO、其他裝置（`/dev/null` 除外）；參數路徑含 `//` 或換行，或是空字串；版本控制資料夾當參數；home 與其上層目錄（function 在這些地方多給 ugrep 參數）；沒有給檔案而 stdin 不是 `/dev/null`；檔名不是 UTF-8 或含換行；檔名以 `-` 開頭或含 `$`、`^`，而且該檔案需要交給 function；輸出已關閉；`GREP_OPTIONS`；`C` 與 UTF-8 以外的 locale；snapshot 裡 `grep` 的 alias 還有效，而且是 `-r`、`-R`（alias 排除資料夾；Claude Code 產生的 snapshot 會 `unalias grep`）。
+
+**何時交給 zsh。** 判斷在執行到這個 `grep` 時進行，不符合就只有這個 `grep` 交給 zsh（trace 多一行 `grep<TAB>zsh: <原因>`）。迴圈或函式裡的 `grep`，除非是單一、現在就存在的文字檔，整條指令仍交給 zsh：萬一每一圈都退回，啟動很多次 zsh 比整條交給 zsh 更貴。
+
+**量測**在 [BENCHMARKS.md](BENCHMARKS.md) 的「多檔與遞迴的 `grep`」。檔案多時 CPU 時間約是 zsh 的一半；rush 只用一個執行緒，經過時間可能比 ugrep 長。比 zsh 慢的情況：rush 執行到一半才發現要交給 zsh 時，已經讀過的部分是多出來的成本；很大的樹接 `| head` 時，rush 會先列出全部檔案才開始搜尋。
+
+**已知差異：**
+
+- 檔案順序固定（上面的說明）。
+- `.gitignore` 與讀檔規則是依這個版本的 ugrep 實測的；升級 Claude Code 後要重跑 `cargo test --test agent_grep`。
+- 大樹上 rush 只用一個執行緒，ugrep 用多個：CPU 時間比 zsh 少，但經過時間可能比 zsh 長。
+- 很大的樹接 `| head`：rush 先走訪完整棵樹才輸出第一行，檔案越多（數萬個）CPU 時間越可能比 zsh 多。
+- 輸出開始之後才把單一檔案交給 function，而 function 執行失敗時，rush 在 stderr 印 `rush: grep: <檔名>: not searched …, the result is incomplete`，狀態 2（`-s`、`-q` 也印）。
+- 交給 zsh 之前讀過的檔案是白讀的，這種情況會比整條交給 zsh 多花那段時間。
+- 在 rush 讀檔與 ugrep 讀檔之間（交給 zsh 時）檔案若被別的程式改掉，看到的是新內容。
+- 寫入失敗（讀取端已關閉）時，`grep` 回傳 1，和 ugrep 相同；rush 每 32 KB 寫出一次，pipe 中斷的時間點可能不同。
+- 未加引號的 glob 沒有符合時，單行指令的訊息和 zsh 相同（`(eval):1: no matches found: …`）。多行指令裡帶 glob 的 `grep` 交給 zsh，因為行號不同。
+- glob 展開的排序：`en_US.UTF-8` 之類的 locale 下，zsh 依 locale 排序，rush 依 byte 排序（`echo *` 也一樣，是既有的差異，見 `docs/issues/011`）。
 
 **讀 stdin 的 `grep`。** 沒有檔案參數、從 stdin 讀的形式（`… | grep 樣式`、`grep 樣式 < 檔案`）也由 rush 接手，不限於指令的第一個簡單指令：`cd x && … | grep`、pipeline 中段、`&&` 串接都可以。執行前只能檢查參數，所以分兩步：
 
@@ -135,7 +195,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
    - `trap` 的內容裡有 `grep`（rush 不檢查 `trap` 裡的指令）。
    - snapshot 裡（不在 function 內）有 `setopt pipefail` 這類敘述：這時 rush 完全不接手 `grep`。
 2. 執行到這個 `grep` 時，rush 先把 stdin 讀進來，再判斷。以下條件都符合才由 rush 搜尋：
-   - 內容是合法的 UTF-8，除了 tab 與換行沒有其他控制字元（binary、CRLF 不接手）；非空的內容結尾必須是換行。
+   - 內容是合法的 UTF-8，沒有 BOM（ugrep 會去掉 BOM），除了 tab 與換行沒有其他控制字元（binary、CRLF 不接手）；非空的內容結尾必須是換行。
    - 內容有非 ASCII 字元時，樣式只能是一般字元與 `\.`，而且沒有 `-i`、`-w`、`-x`。
    - 大小上限 **16 MB**。stdin 是一般檔案（`< 檔案`）時整份讀入；是 pipe 或其他 fd 時，**100 ms 內**必須讀到結尾，否則不接手。
    - stdin 不是終端機，也沒有關閉。
@@ -164,7 +224,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
 
-注意：除了上面兩段的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有單一文字檔與讀 stdin 的形式由 rush 執行（條件見上）；其他形式（多個檔案、`-r`）要寫成 `command grep …` 才會用到內建工具。
+注意：除了上面的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有上面列出的形式由 rush 執行，其他形式走 zsh。
 
 ### Guard
 
@@ -177,6 +237,8 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 ### 驗證
 
 - `tests/agent_prefix.rs`、`tests/agent_guard.rs`：以 `tests/fixtures/claude_invocations/` 裡記錄的真實 invocation 測試路由、fallback 與 guard。
+- `tests/agent_grep.rs`：多檔與遞迴搜尋和 zsh 裡的 function 比對（需要 `~/.local/bin/claude`）。因為 zsh 的檔案順序不固定，輸出按檔案分組比對。矩陣包含隨機產生的 `.gitignore` 樹。沒有 `claude` 時比對不會執行，測試輸出 `SKIPPED`。
+- `tests/regex_engine.rs`（regex 引擎的兩種算法互相比對）與 `tests/long_line.rs`（長行的結果與時間）。`cargo test --release --test agent_grep -- --ignored --nocapture` 跑產生式的大型矩陣。
 - `cargo run --release --example agentbench -- --check`：量測三條路徑（zsh + snapshot + `cap run`、zsh + snapshot、rush prefix 模式），rush 沒有比較快時狀態為 1。
 - `sh scripts/e2e-claude.sh`：用真正的 `claude -p` 跑三個指令（rush 執行、fallback 到 zsh、被 guard 擋下），三個都符合預期才以狀態 0 結束。需要 `claude` 已登入；每次執行會用掉一點 API 額度。這個 session 只讀 project 與 local 設定（`--setting-sources`），因為使用者設定裡的 PreToolUse hook 會在指令到達 shell 之前就先擋下第三個指令。
 

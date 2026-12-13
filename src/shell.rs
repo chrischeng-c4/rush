@@ -57,11 +57,14 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
+    /// The command is one line: a message of zsh names line 1 of `eval`.
+    pub eval_line: bool,
     /// Agent prefix mode: ask the guard before a program starts.
     pub guard: bool,
     /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the
-    /// path of zsh and of the snapshot. See `agent::grep_stdin`.
-    pub grep_fn: Option<(String, String)>,
+    /// path of zsh and of the snapshot, and true if the alias of `grep` is in force too.
+    /// See `agent::grep_run`.
+    pub grep_fn: Option<(String, String, bool)>,
 }
 
 pub type Saved = Vec<(i32, i32)>;
@@ -1609,12 +1612,23 @@ impl Shell {
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
         if tool && argv[0] == "grep" {
-            if let Some((zsh, snapshot)) = self.opts.grep_fn.clone() {
-                use crate::agent::GrepStdin;
-                let input = match crate::agent::grep_stdin(&argv[1..]) {
-                    GrepStdin::No | GrepStdin::Rush(None) => -1,
-                    GrepStdin::Rush(Some(fd)) => fd,
-                    GrepStdin::Zsh(feed) => {
+            if let Some((zsh, snapshot, alias)) = self.opts.grep_fn.clone() {
+                use crate::agent::GrepRun;
+                // a file that rush cannot read as ugrep does: the function
+                // searches it alone, and its output is read here
+                let mut child = |call: &[String]| {
+                    let call = crate::agent::grep_zsh_argv(&zsh, &snapshot, call);
+                    self.capture(&call, &temp)
+                };
+                let step = crate::agent::grep_run(&argv[1..], alias, &mut child);
+                let input = match step {
+                    GrepRun::No | GrepRun::Rush(None) => -1,
+                    GrepRun::Rush(Some(fd)) => fd,
+                    GrepRun::Ran(status) => {
+                        self.restore(saved);
+                        return Ok(Launch::Done(status));
+                    }
+                    GrepRun::Zsh(feed) => {
                         argv = crate::agent::grep_zsh_argv(&zsh, &snapshot, &argv[1..]);
                         tool = false;
                         match feed {
@@ -1717,6 +1731,32 @@ impl Shell {
             Launch::Done(s) => Ok(s),
             Launch::Pid(p) => Ok(self.wait_pid(p)),
         }
+    }
+
+    /// Runs a program and returns its status and its standard output.
+    fn capture(&mut self, argv: &[String], temp: &[(String, String)]) -> Option<(i32, Vec<u8>)> {
+        use std::io::{Read, Seek};
+        use std::os::fd::FromRawFd;
+        let file = crate::agent::temp_file()?;
+        let keep = sys::dup_cloexec(1);
+        if keep < 0 {
+            sys::close(file);
+            return None;
+        }
+        self.internal_fds.push(keep);
+        sys::dup2(file, 1);
+        let status = match self.spawn_external(argv, temp, Mode::Wait) {
+            Launch::Pid(p) => self.wait_pid(p),
+            Launch::Done(status) => status,
+        };
+        sys::dup2(keep, 1);
+        self.internal_fds.pop();
+        sys::close(keep);
+        let mut file = unsafe { std::fs::File::from_raw_fd(file) };
+        let mut out = Vec::new();
+        file.rewind().ok()?;
+        file.read_to_end(&mut out).ok()?;
+        Some((status, out))
     }
 
     pub fn spawn_external(&mut self, argv: &[String], temp: &[(String, String)], mode: Mode) -> Launch {

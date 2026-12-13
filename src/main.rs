@@ -3,6 +3,8 @@
 #![no_main]
 
 mod agent;
+mod agent_grep;
+mod agent_ignore;
 mod arith;
 mod ast;
 mod builtins;

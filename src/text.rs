@@ -162,7 +162,29 @@ enum Pat {
     Re(Regex),
 }
 
+/// The matches of one pattern in one line, one after another.
+enum PatFinder<'a> {
+    Fixed(&'a Pat, regex::Memo),
+    Re(regex::Finder<'a>),
+}
+
+impl PatFinder<'_> {
+    fn find(&mut self, line: &[u8], from: usize) -> Option<(usize, usize)> {
+        match self {
+            PatFinder::Fixed(pat, memo) => memo.get(from, || pat.find(line, from)),
+            PatFinder::Re(finder) => finder.find(from),
+        }
+    }
+}
+
 impl Pat {
+    fn finder<'a>(&'a self, line: &'a [u8]) -> PatFinder<'a> {
+        match self {
+            Pat::Fixed(..) => PatFinder::Fixed(self, regex::Memo::default()),
+            Pat::Re(r) => PatFinder::Re(r.finder(line)),
+        }
+    }
+
     fn find(&self, line: &[u8], from: usize) -> Option<(usize, usize)> {
         match self {
             Pat::Fixed(n, ci) => {
@@ -254,10 +276,11 @@ impl Grep {
             }
             if self.only {
                 let mut pos = 0;
+                let mut finders: Vec<PatFinder> = self.pats.iter().map(|p| p.finder(line)).collect();
                 while pos < line.len() {
                     // the leftmost match of all patterns, and the longest of those
                     let mut best: Option<(usize, usize)> = None;
-                    for p in &self.pats {
+                    for p in &mut finders {
                         if let Some((s, e)) = p.find(line, pos) {
                             if best.map_or(true, |(bs, be)| s < bs || (s == bs && e > be)) {
                                 best = Some((s, e));
@@ -896,8 +919,9 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
                     let mut new: Vec<u8> = Vec::new();
                     let mut pos = 0;
                     let mut changed = false;
+                    let mut finder = re.finder(&line);
                     while pos < line.len() {
-                        let (s, e) = match re.find(&line, pos) {
+                        let (s, e) = match finder.find(pos) {
                             Some(m) if m.1 > m.0 => m,
                             _ => break,
                         };
@@ -914,6 +938,7 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
                             break;
                         }
                     }
+                    drop(finder);
                     if changed {
                         new.extend_from_slice(&line[pos..]);
                         line = new;

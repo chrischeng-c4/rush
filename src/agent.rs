@@ -23,6 +23,7 @@
 //!
 //! `RUSH_AGENT_TRACE=<file>` appends one line for each call: the route and the reason.
 
+use crate::agent_grep;
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::parser;
@@ -160,6 +161,11 @@ impl Index {
     fn grep_function(&self) -> bool {
         self.soft("grep()")
     }
+
+    /// The alias of `grep` is in force for the calls of the function.
+    fn grep_alias(&self) -> bool {
+        self.soft("grep-alias")
+    }
 }
 
 /// An alias of a command to the same command with more flags, where the flags change
@@ -242,6 +248,10 @@ fn build_index(text: &str, home: &str) -> Index {
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
     if grep_function {
         idx.soft.push_str("grep() ");
+        // Claude Code removes the alias before it defines the function
+        if aliases == 1 && !removes_grep_alias(text) {
+            idx.soft.push_str("grep-alias ");
+        }
     }
     for name in soft {
         // not if the snapshot has the name a second time (a function, another alias)
@@ -251,6 +261,21 @@ fn build_index(text: &str, home: &str) -> Index {
         }
     }
     idx
+}
+
+/// `unalias grep` stands between the alias of `grep` and the function.
+fn removes_grep_alias(text: &str) -> bool {
+    let mut removed = false;
+    for line in text.lines() {
+        if line.starts_with("alias -- grep=") {
+            removed = false;
+        } else if line.trim_start().starts_with("unalias grep ") {
+            removed = true;
+        } else if line == "function grep {" {
+            break;
+        }
+    }
+    removed
 }
 
 fn cache_dir() -> Option<String> {
@@ -297,7 +322,7 @@ fn load_index(snapshot: &str) -> Index {
         return Index::empty();
     }
     let home = std::env::var("HOME").ok().filter(|h| !h.contains('\n')).unwrap_or_default();
-    let stamp = format!("rush-agent-index 4 {} {} {} {home}", st.st_mtime, st.st_mtime_nsec, st.st_size);
+    let stamp = format!("rush-agent-index 5 {} {} {} {home}", st.st_mtime, st.st_mtime_nsec, st.st_size);
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
     let cache = cache_dir().map(|d| format!("{d}/{base}.idx"));
     if let Some(cache) = &cache {
@@ -352,8 +377,9 @@ fn load_index(snapshot: &str) -> Index {
 //
 // Claude Code writes a `function grep` into the snapshot. For most commands it runs the
 // ugrep that is built into the `claude` program; for some it runs `command grep`. rush
-// runs its own grep (or the grep of the system) in its place for one form only: a search
-// of one regular text file, with flags and a pattern from a list for which both programs print the same
+// runs its own grep (or the grep of the system) in its place for the forms for which both
+// programs print the same: a search of one regular text file, of standard input, and, in
+// agent_grep.rs, of several files or folders where the order of the files cannot be seen
 // (tests/agent_prefix.rs compares them: `grep_function_of_claude_code`).
 //
 // The rule holds for the function that rush knows. `known_grep_function` compares a hash
@@ -430,7 +456,7 @@ pub fn print_grep_hash(snapshot: &str) -> i32 {
     }
 }
 
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     let stat = |p: &str| {
         let c = sys::cstr(p);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -459,12 +485,15 @@ fn text_file(path: &str) -> Option<bool> {
     if st.st_mode & libc::S_IFMT != libc::S_IFREG || data.len() as i64 > MAX {
         return None;
     }
+    if data.starts_with(b"\xef\xbb\xbf") {
+        return None;
+    }
     text_bytes(&data)
 }
 
 /// Text: UTF-8, no control character but tab and newline. The value is true if all of
 /// it is ASCII.
-fn text_bytes(data: &[u8]) -> Option<bool> {
+pub(crate) fn text_bytes(data: &[u8]) -> Option<bool> {
     if data.iter().any(|b| (*b < 0x20 && *b != b'\t' && *b != b'\n') || *b == 0x7f) {
         return None;
     }
@@ -478,8 +507,13 @@ fn text_bytes(data: &[u8]) -> Option<bool> {
 /// `fixed`: the pattern of `-F`. `plain`: only characters with no special meaning.
 ///
 /// The pattern must not match the empty string: for ugrep an empty match is no match.
-/// So each branch needs one part that is not optional (`solid`).
-fn grep_pattern_ok(p: &str, fixed: bool, plain: bool) -> bool {
+/// So each branch needs one part that is not optional (`solid`). `ere`: the flag `-E`.
+pub(crate) fn grep_pattern_ok(p: &str, fixed: bool, plain: bool, ere: bool) -> bool {
+    // ugrep reads this basic pattern as the extended one, with its own results for
+    // `-x` and `-v`
+    if p == ".+" && !fixed && !ere {
+        return false;
+    }
     let b = p.as_bytes();
     if b.is_empty() || b[0] == b'-' {
         return false;
@@ -580,7 +614,152 @@ fn grep_pattern_ok(p: &str, fixed: bool, plain: bool) -> bool {
     levels.len() == 1 && levels[0].0 && levels[0].1
 }
 
-/// The arguments of a `grep` that rush can run in place of the function.
+/// `-w` with a pattern that can match in more than one length from one start. ugrep
+/// finds a word among all of them; the grep of the system looks at one.
+fn word_of_many_lengths(word: bool, fixed: bool, pattern: &str) -> bool {
+    word && !fixed && pattern.contains(['*', '+', '?', '|', '{'])
+}
+
+/// The arguments of a `grep`, as far as rush reads them.
+pub struct GrepArgs<'a> {
+    /// The letters of the flags.
+    pub flags: String,
+    /// The arguments of the flags, as they are written.
+    pub flag_args: Vec<&'a str>,
+    /// The arguments of the pattern: `pattern`, `-e pattern` or `-epattern`.
+    pub pattern_args: Vec<&'a str>,
+    pub pattern: &'a str,
+    /// Files and folders.
+    pub operands: Vec<&'a str>,
+    pub include: Vec<&'a str>,
+    pub exclude: Vec<&'a str>,
+    pub exclude_dir: Vec<&'a str>,
+    /// The lines of context of `-A`, `-B` and `-C`, and the number of `-m`.
+    pub before: usize,
+    pub after: usize,
+    pub max: Option<u64>,
+}
+
+impl GrepArgs<'_> {
+    pub fn has(&self, c: char) -> bool {
+        self.flags.contains(c)
+    }
+
+    pub fn recursive(&self) -> bool {
+        self.has('r') || self.has('R')
+    }
+
+    fn filtered(&self) -> bool {
+        !(self.include.is_empty() && self.exclude.is_empty() && self.exclude_dir.is_empty())
+    }
+}
+
+/// `grep [flags] pattern [files]`, with `--include`, `--exclude` and `--exclude-dir` at
+/// any place, and flags from a list: no group of flags for which the two programs do not
+/// print the same.
+fn grep_args<'a>(args: &[&'a str]) -> Option<GrepArgs<'a>> {
+    let mut a_ = GrepArgs {
+        flags: String::new(),
+        flag_args: Vec::new(),
+        pattern_args: Vec::new(),
+        pattern: "",
+        operands: Vec::new(),
+        include: Vec::new(),
+        exclude: Vec::new(),
+        exclude_dir: Vec::new(),
+        before: 0,
+        after: 0,
+        max: None,
+    };
+    let mut pattern: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if let Some(v) = a.strip_prefix("--include=") {
+            a_.include.push(v);
+        } else if let Some(v) = a.strip_prefix("--exclude=") {
+            a_.exclude.push(v);
+        } else if let Some(v) = a.strip_prefix("--exclude-dir=") {
+            a_.exclude_dir.push(v);
+        } else if a.len() > 1 && a.starts_with('-') {
+            // short flags come before the pattern
+            if pattern.is_some() || a.starts_with("--") {
+                return None;
+            }
+            let b = a.as_bytes();
+            let mut k = 1;
+            let mut of_pattern = false;
+            while k < b.len() {
+                let c = b[k] as char;
+                k += 1;
+                match c {
+                    'n' | 'i' | 'c' | 'l' | 'L' | 'o' | 'w' | 'x' | 'q' | 'v' | 'h' | 'H' | 's' | 'E' | 'F' | 'r' | 'R' => a_.flags.push(c),
+                    'A' | 'B' | 'C' | 'm' | 'e' => {
+                        // the value: the rest of this argument, or the next argument
+                        let in_next = k >= b.len();
+                        let value = if in_next {
+                            let v = *args.get(i)?;
+                            i += 1;
+                            v
+                        } else {
+                            &a[k..]
+                        };
+                        k = b.len();
+                        if c == 'e' {
+                            // `-ne pattern` is left alone: the flags and the pattern
+                            // are kept apart
+                            if pattern.is_some() || !a.starts_with("-e") {
+                                return None;
+                            }
+                            pattern = Some(value);
+                            of_pattern = true;
+                            a_.pattern_args.push(a);
+                            if in_next {
+                                a_.pattern_args.push(value);
+                            }
+                        } else if value.is_empty() || value.len() > 4 || !value.bytes().all(|d| d.is_ascii_digit()) || (c == 'm' && value.bytes().all(|d| d == b'0')) {
+                            return None;
+                        } else {
+                            // a later flag wins over an earlier one
+                            let n: usize = value.parse().ok()?;
+                            match c {
+                                'A' => a_.after = n,
+                                'B' => a_.before = n,
+                                'C' => (a_.before, a_.after) = (n, n),
+                                _ => a_.max = Some(n as u64),
+                            }
+                            if in_next {
+                                a_.flag_args.push(a);
+                                a_.flag_args.push(value);
+                                of_pattern = true;
+                            }
+                        }
+                        a_.flags.push(c);
+                    }
+                    _ => return None,
+                }
+            }
+            if !of_pattern {
+                a_.flag_args.push(a);
+            }
+        } else if pattern.is_none() {
+            pattern = Some(a);
+            a_.pattern_args.push(a);
+        } else {
+            a_.operands.push(a);
+        }
+    }
+    a_.pattern = pattern?;
+    let has = |c: char| a_.has(c);
+    let context = has('A') || has('B') || has('C');
+    if (has('c') && (has('l') || has('o'))) || (has('h') && has('H')) || (has('o') && (has('w') || has('x') || context)) || (has('m') && context) {
+        return None;
+    }
+    Some(a_)
+}
+
+/// The arguments of a `grep` of one file, or of standard input.
 struct GrepForm<'a> {
     /// The letters of the flags.
     flags: String,
@@ -595,77 +774,42 @@ impl GrepForm<'_> {
     }
 }
 
-/// `grep [flags] pattern [file]` with flags from a list, and no group of flags for
-/// which the two programs do not print the same.
+/// `grep [flags] pattern [file]`.
 fn grep_form<'a>(args: &[&'a str]) -> Option<GrepForm<'a>> {
-    let mut flags = String::new();
-    let (mut pattern, mut file): (Option<&str>, Option<&str>) = (None, None);
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i];
-        i += 1;
-        if a.len() > 1 && a.starts_with('-') {
-            // flags come before the pattern
-            if pattern.is_some() || a.starts_with("--") {
-                return None;
-            }
-            let b = a.as_bytes();
-            let mut k = 1;
-            while k < b.len() {
-                let c = b[k] as char;
-                k += 1;
-                match c {
-                    'n' | 'i' | 'c' | 'l' | 'o' | 'w' | 'x' | 'q' | 'v' | 'h' | 'H' | 's' | 'E' | 'F' => flags.push(c),
-                    'A' | 'B' | 'C' | 'm' | 'e' => {
-                        // the value: the rest of this argument, or the next argument
-                        let value = if k < b.len() {
-                            &a[k..]
-                        } else {
-                            let v = *args.get(i)?;
-                            i += 1;
-                            v
-                        };
-                        k = b.len();
-                        if c == 'e' {
-                            if pattern.is_some() {
-                                return None;
-                            }
-                            pattern = Some(value);
-                        } else if value.is_empty() || value.len() > 4 || !value.bytes().all(|d| d.is_ascii_digit()) || (c == 'm' && value.bytes().all(|d| d == b'0')) {
-                            return None;
-                        }
-                        flags.push(c);
-                    }
-                    _ => return None,
-                }
-            }
-        } else if pattern.is_none() {
-            pattern = Some(a);
-        } else if file.is_none() {
-            file = Some(a);
-        } else {
-            return None;
-        }
-    }
-    let form = GrepForm { flags, pattern: pattern?, file };
-    let has = |c: char| form.has(c);
-    let context = has('A') || has('B') || has('C');
-    if (has('c') && (has('l') || has('o'))) || (has('h') && has('H')) || (has('o') && (has('w') || has('x') || context)) || (has('m') && context) {
+    let a = grep_args(args)?;
+    if a.operands.len() > 1 || a.filtered() || a.recursive() || a.has('L') {
         return None;
     }
-    Some(form)
+    Some(GrepForm { flags: a.flags, pattern: a.pattern, file: a.operands.first().copied() })
+}
+
+/// A search of several files or folders that rush can try (`agent_grep::run`).
+fn search_ok(a: &GrepArgs) -> bool {
+    let has = |c: char| a.has(c);
+    if (has('L') && (has('l') || has('o') || has('q') || has('c'))) || (has('o') && has('c')) {
+        return false;
+    }
+    // the function runs `command grep`, the grep of the system, for these
+    if has('v') && (has('l') || has('L') || has('q')) && !a.recursive() {
+        return false;
+    }
+    if !a.include.iter().chain(&a.exclude).chain(&a.exclude_dir).all(|g| agent_grep::glob_ok(g)) {
+        return false;
+    }
+    // the function runs `command grep` for some arguments with `$` or `^`
+    if a.operands.iter().any(|f| f.starts_with('-') || f.contains(['$', '^'])) || a.pattern_args.iter().any(|p| p.starts_with("-e^")) {
+        return false;
+    }
+    grep_pattern_ok(a.pattern, has('F'), false, has('E'))
 }
 
 fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
     args.iter().map(|a| a.as_deref()).collect()
 }
 
-/// `grep [flags] pattern file`, in the form that rush runs with no `function grep`.
-fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
-    if !sc.assigns.is_empty() {
-        return false;
-    }
-    let form = match literal_args(args).and_then(|a| grep_form(&a)) {
+/// `grep [flags] pattern file`, with a file for which rush can run the search itself.
+fn grep_one_file(args: &[&str]) -> bool {
+    let form = match grep_form(args) {
         Some(f) => f,
         None => return false,
     };
@@ -673,11 +817,16 @@ fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
         Some(f) => f,
         None => return false,
     };
-    // the name of the file is one word for zsh too, and no redirection writes the file
-    if file.is_empty() || file.starts_with('-') || file.contains(['*', '?', '[', ']', '{', '}', '~', '=', '\n']) {
+    // the function reads some names as flags, and gives others to `command grep`
+    if file.is_empty() || file.starts_with('-') || file.contains(['$', '^', '\n']) {
         return false;
     }
-    if sc.redirs.iter().any(|r| literal(&r.word).map_or(true, |w| w == file)) {
+    // rush's own search (`agent_grep`) looks at all lengths
+    if word_of_many_lengths(form.has('w'), form.has('F'), form.pattern) {
+        return false;
+    }
+    // ugrep counts in its own way with `-v` (`agent_grep`)
+    if form.has('v') && form.has('c') {
         return false;
     }
     // in these directories the function gives more flags to ugrep
@@ -695,26 +844,25 @@ fn grep_one_file(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
     if !ascii && (form.has('i') || form.has('w') || form.has('x')) {
         return false;
     }
-    grep_pattern_ok(form.pattern, form.has('F'), !ascii)
+    grep_pattern_ok(form.pattern, form.has('F'), !ascii, form.has('E'))
 }
 
 /// `grep [flags] pattern`: a search of standard input. Only the arguments are known
 /// here; `grep_stdin` looks at the input when the command runs.
-fn grep_stdin_form(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
-    if !sc.assigns.is_empty() {
-        return false;
-    }
+fn grep_stdin_form(args: &[Option<String>]) -> bool {
     match literal_args(args).and_then(|a| grep_form(&a)) {
         // `-c` with `-q`: ugrep prints no number
-        Some(f) => f.file.is_none() && !(f.has('c') && f.has('q')) && grep_pattern_ok(f.pattern, f.has('F'), false),
+        Some(f) => f.file.is_none() && !(f.has('c') && f.has('q')) && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern) && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E')),
         None => false,
     }
 }
 
 /// What the shell does with a `grep` that has no alias and no function in rush.
-pub enum GrepStdin {
-    /// Not a search of standard input: nothing to do.
+pub enum GrepRun {
+    /// Nothing to do before rush runs the command.
     No,
+    /// The search has run; this is its status.
+    Ran(i32),
     /// rush runs the search. With a number: that file is the input, in place of
     /// standard input.
     Rush(Option<i32>),
@@ -727,6 +875,20 @@ pub enum GrepStdin {
 /// the input. After that the function of the snapshot reads the input, as before.
 const GREP_STDIN_MAX: usize = 16 << 20;
 const GREP_STDIN_WAIT_MS: u64 = 100;
+
+/// A file with no name, for reading and writing.
+pub(crate) fn temp_file() -> Option<i32> {
+    let name = CString::new(format!("{}/grep-XXXXXX", cache_dir()?)).ok()?;
+    let mut raw = name.into_bytes_with_nul();
+    let fd = unsafe { libc::mkstemp(raw.as_mut_ptr() as *mut libc::c_char) };
+    if fd < 0 {
+        return None;
+    }
+    unsafe {
+        libc::unlink(raw.as_ptr() as *const libc::c_char);
+    }
+    Some(fd)
+}
 
 /// A file with these bytes, open to read at its start. It has no name.
 fn input_fd(data: &[u8]) -> Option<i32> {
@@ -741,15 +903,7 @@ fn input_fd(data: &[u8]) -> Option<i32> {
         sys::close(r);
         return None;
     }
-    let name = CString::new(format!("{}/grep-XXXXXX", cache_dir()?)).ok()?;
-    let mut raw = name.into_bytes_with_nul();
-    let fd = unsafe { libc::mkstemp(raw.as_mut_ptr() as *mut libc::c_char) };
-    if fd < 0 {
-        return None;
-    }
-    unsafe {
-        libc::unlink(raw.as_ptr() as *const libc::c_char);
-    }
+    let fd = temp_file()?;
     if sys::write_all(fd, data) && unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } == 0 {
         return Some(fd);
     }
@@ -758,19 +912,75 @@ fn input_fd(data: &[u8]) -> Option<i32> {
 }
 
 /// A `grep` runs, and the snapshot has the function of Claude Code (`Check` let the
-/// command through). If it reads standard input, rush reads the input first: the two
-/// programs print the same only for text. For other input zsh runs the function.
-pub fn grep_stdin(args: &[String]) -> GrepStdin {
+/// command through). `alias`: the alias of `grep` is in force too.
+pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> GrepRun {
     let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-    let form = match grep_form(&words) {
-        Some(f) if f.file.is_none() => f,
-        _ => return GrepStdin::No,
+    let zsh = |why: &str| {
+        trace("grep", &format!("zsh: {why}"));
+        GrepRun::Zsh(None)
+    };
+    let mut a = match grep_args(&words) {
+        Some(a) => a,
+        None => return zsh("the flags"),
+    };
+    let single = !a.recursive() && !a.filtered() && !a.has('L');
+    if single && a.operands.is_empty() {
+        return grep_stdin(&words);
+    }
+    if single && a.operands.len() == 1 && grep_one_file(&words) {
+        // ugrep does not search its own output, and a closed output changes its status
+        return match agent_grep::own_output(a.operands[0]) {
+            Ok(false) => GrepRun::No,
+            Ok(true) => zsh("the searched file is the output"),
+            Err(why) => zsh(why),
+        };
+    }
+    if null_output() {
+        // the function adds `-q` to a `-v`, and then runs `command grep`
+        if a.has('v') && !a.recursive() {
+            return zsh("-v with no output");
+        }
+        // ugrep sees where its output goes, and searches as with `-q`, but it still
+        // warns about paths (`agent_grep`)
+        a.flags.push('Q');
+    }
+    if !search_ok(&a) {
+        return zsh("a form that rush does not take");
+    }
+    if alias && a.recursive() {
+        return zsh("the alias of `grep' excludes folders");
+    }
+    if std::env::var_os("GREP_OPTIONS").is_some() {
+        return zsh("GREP_OPTIONS");
+    }
+    match agent_grep::run(&a, child) {
+        Ok(status) => GrepRun::Ran(status),
+        Err(why) => zsh(why),
+    }
+}
+
+/// True if standard output is `/dev/null`.
+fn null_output() -> bool {
+    let mut out: libc::stat = unsafe { std::mem::zeroed() };
+    let mut null: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(1, &mut out) == 0 && libc::stat(b"/dev/null\0".as_ptr() as *const libc::c_char, &mut null) == 0 && out.st_dev == null.st_dev && out.st_ino == null.st_ino }
+}
+
+/// A search of standard input: rush reads the input first, because the two programs
+/// print the same only for text. For other input zsh runs the function.
+fn grep_stdin(words: &[&str]) -> GrepRun {
+    let form = match grep_form(words) {
+        Some(f) if f.file.is_none() && !(f.has('c') && f.has('q')) && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern) && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E')) => f,
+        _ => {
+            trace("grep", "zsh: a form that rush does not take");
+            return GrepRun::Zsh(None);
+        }
     };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(0, &mut st) } != 0 || sys::isatty(0) {
         // ugrep with a terminal as input searches the directory
         trace("grep", "zsh: standard input is a terminal or is closed");
-        return GrepStdin::Zsh(None);
+        return GrepRun::Zsh(None);
     }
     let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
     let start = if regular { unsafe { libc::lseek(0, 0, libc::SEEK_CUR) } } else { -1 };
@@ -807,7 +1017,9 @@ pub fn grep_stdin(args: &[String]) -> GrepStdin {
         match text_bytes(&buf) {
             None => Some("the input is not UTF-8 text"),
             Some(_) if buf.last().map_or(false, |c| *c != b'\n') => Some("no newline at the end of the input"),
-            Some(false) if form.has('i') || form.has('w') || form.has('x') || !grep_pattern_ok(form.pattern, form.has('F'), true) => {
+            // ugrep removes the mark
+            Some(_) if buf.starts_with(b"\xef\xbb\xbf") => Some("the input starts with a byte order mark"),
+            Some(false) if form.has('i') || form.has('w') || form.has('x') || !grep_pattern_ok(form.pattern, form.has('F'), true, form.has('E')) => {
                 Some("the input has other characters than ASCII")
             }
             Some(_) => None,
@@ -818,15 +1030,15 @@ pub fn grep_stdin(args: &[String]) -> GrepStdin {
     }
     if regular && start >= 0 && unsafe { libc::lseek(0, start, libc::SEEK_SET) } == start {
         // the file is read again from the same place
-        return if why.is_none() { GrepStdin::Rush(None) } else { GrepStdin::Zsh(None) };
+        return if why.is_none() { GrepRun::Rush(None) } else { GrepRun::Zsh(None) };
     }
     if why.is_none() {
         if let Some(fd) = input_fd(&buf) {
-            return GrepStdin::Rush(Some(fd));
+            return GrepRun::Rush(Some(fd));
         }
         trace("grep", "zsh: no file for the input");
     }
-    GrepStdin::Zsh(Some((buf, end)))
+    GrepRun::Zsh(Some((buf, end)))
 }
 
 /// The call of the function of the snapshot, with the alias, as the invocation of
@@ -900,10 +1112,10 @@ struct Check<'a> {
     index: &'a Index,
     /// The text of the command.
     text: &'a str,
-    /// The first command, if it is a simple command: no command ran before it.
-    lead: Option<&'a SimpleCmd>,
-    /// A `grep` of standard input is in the command.
-    stdin_grep: Cell<bool>,
+    /// A `grep` that rush takes is in the command.
+    takes_grep: Cell<bool>,
+    /// The depth of loops and functions.
+    repeated: Cell<u32>,
     /// The command can turn on `pipefail`.
     pipefail: Cell<bool>,
 }
@@ -942,8 +1154,8 @@ impl Check<'_> {
         self.program(p)?;
         // the status of a command before the `grep`, and of the `grep`, is not the same
         // when rush has read all of the input first
-        if self.stdin_grep.get() && self.pipefail.get() {
-            return Err("`pipefail' and a `grep' of standard input".into());
+        if self.takes_grep.get() && self.pipefail.get() {
+            return Err("`pipefail' and a `grep'".into());
         }
         Ok(())
     }
@@ -995,7 +1207,7 @@ impl Check<'_> {
     fn command(&self, c: &Command) -> Reason {
         match c {
             Command::Simple(sc) => self.simple(sc, false),
-            Command::FuncDef(_, body) => self.command(body),
+            Command::FuncDef(_, body) => self.again(|| self.command(body)),
             Command::Compound(comp, redirs) => {
                 self.redirs(redirs)?;
                 match comp {
@@ -1007,15 +1219,15 @@ impl Check<'_> {
                         }
                         els.as_ref().map_or(Ok(()), |p| self.program(p))
                     }
-                    Compound::While { cond, body, .. } => {
+                    Compound::While { cond, body, .. } => self.again(|| {
                         self.program(cond)?;
                         self.program(body)
-                    }
+                    }),
                     Compound::For { words, body, .. } => {
                         for w in words.iter().flatten() {
                             self.word(w, false)?;
                         }
-                        self.program(body)
+                        self.again(|| self.program(body))
                     }
                     Compound::Case { word, arms } => {
                         self.word(word, false)?;
@@ -1050,21 +1262,10 @@ impl Check<'_> {
         let soft = if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
-            // the `grep` function of Claude Code: a search of one text file, or of
-            // standard input (`grep_stdin` looks at the input when the command runs)
-            name == "grep"
-                && self.index.grep_function()
-                && self.soft_ok("grep", &args)
-                && (grep_stdin_form(sc, &args) || (self.lead.map_or(false, |l| std::ptr::eq(l, sc)) && grep_one_file(sc, &args)))
+            // the `grep` function of Claude Code (`grep_run` looks at the files and the
+            // input when the command runs)
+            name == "grep" && self.index.grep_function() && self.grep_ok(sc, &args, piped)?
         };
-        if name == "grep" && soft && self.index.grep_function() && grep_stdin_form(sc, &args) {
-            self.stdin_grep.set(true);
-            let stops_early = literal_args(&args).and_then(|a| grep_form(&a)).map_or(true, |f| f.has('q') || f.has('m') || f.has('l'));
-            // how much such a search reads is known to ugrep only
-            if stops_early && !piped && !own_input(&sc.redirs) {
-                return Err("`grep' stops early, and a later command can read the same input".into());
-            }
-        }
         self.state_of_grep(&name, &args)?;
         if self.index.has(&name) && !soft {
             return Err(format!("`{name}' is an alias or a function of the snapshot"));
@@ -1110,6 +1311,61 @@ impl Check<'_> {
         Ok(())
     }
 
+    fn again<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.repeated.set(self.repeated.get() + 1);
+        let r = f();
+        self.repeated.set(self.repeated.get() - 1);
+        r
+    }
+
+    /// True if rush takes this `grep` in place of the function.
+    fn grep_ok(&self, sc: &SimpleCmd, args: &[Option<String>], piped: bool) -> Result<bool, String> {
+        if !sc.assigns.is_empty() || !self.plain_output() || std::env::var_os("GREP_OPTIONS").is_some() {
+            return Ok(false);
+        }
+        // a byte that no flag and no pattern of rush has
+        const NOT_LITERAL: &str = "\u{1}";
+        let words: Vec<&str> = args.iter().map(|a| a.as_deref().unwrap_or(NOT_LITERAL)).collect();
+        let a = match grep_args(&words) {
+            Some(a) => a,
+            None => return Ok(false),
+        };
+        // no word that is sure to be a file: the search can read standard input
+        let reads_input = !a.recursive() && a.operands.iter().all(|f| *f == NOT_LITERAL);
+        if a.operands.is_empty() && !a.recursive() {
+            if !grep_stdin_form(args) {
+                return Ok(false);
+            }
+        } else {
+            if !grep_pattern_ok(a.pattern, a.has('F'), false, a.has('E')) || (a.recursive() && self.index.grep_alias()) {
+                return Ok(false);
+            }
+            let single = !a.recursive() && !a.filtered() && !a.has('L') && a.operands.len() == 1;
+            if !single && !search_ok(&a) {
+                return Ok(false);
+            }
+            let redirected = |f: &str| sc.redirs.iter().any(|r| literal(&r.word).map_or(true, |w| w == f));
+            // one text file that is there now: rush is sure to run this itself
+            let sure = single && !reads_input && grep_one_file(&words) && !redirected(a.operands[0]);
+            // zsh can get this `grep` when it runs. In a loop that can be many starts of
+            // zsh, which cost more than zsh for the whole command
+            if !sure && self.repeated.get() > 0 {
+                return Ok(false);
+            }
+        }
+        // the line of zsh in the message for a pattern with no file: known for one line
+        let glob = |w: &Word| w.iter().any(|p| matches!(p, Part::Lit(s) if s.contains(['*', '?', '['])));
+        if self.text.contains('\n') && sc.words[1..].iter().any(glob) {
+            return Ok(false);
+        }
+        self.takes_grep.set(true);
+        // how much such a search reads is known to ugrep only
+        if reads_input && (a.has('q') || a.has('m') || a.has('l')) && !piped && !own_input(&sc.redirs) {
+            return Err("`grep' stops early, and a later command can read the same input".into());
+        }
+        Ok(true)
+    }
+
     /// What `set` and `trap` can do to a `grep` of standard input.
     fn state_of_grep(&self, name: &str, args: &[Option<String>]) -> Reason {
         let (mut name, mut args) = (Some(name), args);
@@ -1142,9 +1398,8 @@ impl Check<'_> {
     /// The command has a name that is a soft alias (`soft_alias`). True if the flags of
     /// the alias change nothing for this command, so rush can run it with no alias.
     fn soft_ok(&self, name: &str, args: &[Option<String>]) -> bool {
-        // the flags are about colour: no terminal on the output, and no terminal or
-        // colour variable in the text of the command
-        if sys::isatty(1) || sys::isatty(2) || ["/dev/tty", "/dev/std", "/dev/fd", "COLOR"].iter().any(|t| self.text.contains(t)) {
+        // the flags are about colour
+        if !self.plain_output() {
             return false;
         }
         match name {
@@ -1161,6 +1416,12 @@ impl Check<'_> {
             "ls" => std::env::var_os("CLICOLOR_FORCE").is_none(),
             _ => false,
         }
+    }
+
+    /// No terminal on the output, and no terminal or colour variable in the text of the
+    /// command.
+    fn plain_output(&self) -> bool {
+        !(sys::isatty(1) || sys::isatty(2) || ["/dev/tty", "/dev/std", "/dev/fd", "COLOR"].iter().any(|t| self.text.contains(t)))
     }
 
     fn redirs(&self, redirs: &[Redirect]) -> Reason {
@@ -1252,7 +1513,7 @@ impl Check<'_> {
 
 // ---------- running ----------
 
-fn trace(route: &str, reason: &str) {
+pub(crate) fn trace(route: &str, reason: &str) {
     if let Ok(file) = std::env::var("RUSH_AGENT_TRACE") {
         let fd = sys::open(&file, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o600);
         if fd >= 0 {
@@ -1341,11 +1602,13 @@ pub fn run(inv: &OsStr) -> ! {
         blocked(reason);
     }
     let to_zsh = if index.ok {
-        let lead = match prog.items.first().and_then(|it| it.andor.first.cmds.first()) {
-            Some(Command::Simple(sc)) => Some(sc),
-            _ => None,
+        let check = Check {
+            index: &index,
+            text: &parsed.command,
+            takes_grep: Cell::new(false),
+            repeated: Cell::new(0),
+            pipefail: Cell::new(false),
         };
-        let check = Check { index: &index, text: &parsed.command, lead, stdin_grep: Cell::new(false), pipefail: Cell::new(false) };
         check.whole(&prog).err()
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
@@ -1378,8 +1641,9 @@ pub fn run(inv: &OsStr) -> ! {
     let mut sh = Shell::new();
     sh.opts.zsh = true;
     sh.opts.guard = true;
+    sh.opts.eval_line = !parsed.command.trim_end().contains('\n');
     if index.grep_function() {
-        sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone()));
+        sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone(), index.grep_alias()));
     }
     if let Some(path) = index.path {
         // the snapshot sets PATH for every command

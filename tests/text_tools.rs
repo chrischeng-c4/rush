@@ -483,12 +483,15 @@ const UTF8_IN_PROCESS: &[&str] = &[
     r#"cat n.txt | sort -u"#,
 ];
 
-struct Dir(PathBuf);
+/// The second path is a parent of its own for the directory: `ls -al` prints `..`, and
+/// the temporary directory changes while other tests run.
+struct Dir(PathBuf, PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("rush-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let parent = std::env::temp_dir().join(format!("rush-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let dir = parent.join("d");
         std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
         let w = |p: &str, data: &[u8]| std::fs::write(dir.join(p), data).unwrap();
         w("f.txt", b"alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta\n");
@@ -504,13 +507,13 @@ impl Dir {
         w("c.txt", b"a:b:c\nnodelim\nx:y\n");
         w("u.txt", "h\u{e9}llo w\u{f6}rld\n\u{4e2d}\u{6587} foo\nZz \u{e9}\u{c9}\n_x\nB\nb\na\n".as_bytes());
         std::os::unix::fs::symlink("f.txt", dir.join("link")).unwrap();
-        Dir(dir)
+        Dir(dir, parent)
     }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.1);
     }
 }
 
