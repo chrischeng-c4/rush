@@ -1157,16 +1157,17 @@ fn grep_function_of_claude_code() {
     if !have_zsh() {
         return;
     }
-    // the `claude` program of this machine has the ugrep; without it the function runs
-    // `command grep`, and the comparison says less
+    // the `claude` program of this machine has the ugrep. Without it the function runs
+    // `command grep`, and rush leaves every `grep` to zsh: that is compared by
+    // `grep_function_needs_one_of_its_programs`, and nothing is compared here
     let claude = std::env::var("HOME")
         .map(|h| format!("{h}/.local/bin/claude"))
         .unwrap_or_default();
     let claude = if !claude.contains(' ') && Path::new(&claude).exists() {
         claude
     } else {
-        skipped("no `claude` program; the function runs `command grep`, not ugrep");
-        "/nonexistent/claude2".to_string()
+        skipped("no `claude` program, so no ugrep");
+        return;
     };
     let env = Env::new("agent-grepfn");
     let home = env.fx.dir.clone();

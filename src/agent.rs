@@ -162,6 +162,8 @@ struct Index {
     /// is the function of Claude Code that rush knows (see `known_grep_function`).
     soft: String,
     path: Option<String>,
+    /// The programs that the function of Claude Code runs as ugrep, as `-x` gets them.
+    ugrep: [String; 2],
     /// False if the snapshot has a statement that rush cannot apply.
     ok: bool,
 }
@@ -172,6 +174,7 @@ impl Index {
             names: String::from("\n"),
             soft: String::from(" "),
             path: None,
+            ugrep: Default::default(),
             ok: true,
         }
     }
@@ -186,6 +189,16 @@ impl Index {
 
     fn grep_function(&self) -> bool {
         self.soft("grep()")
+    }
+
+    /// True if the function has a ugrep to run: `-x` is true for one of its programs.
+    /// Without one it runs `command grep`, which prints other results than the grep of
+    /// rush. The files can change while the snapshot does not, so this is not cached.
+    fn ugrep_there(&self) -> bool {
+        self.ugrep.iter().any(|p| {
+            // a path from the root: the command can change the directory
+            p.starts_with('/') && unsafe { libc::access(sys::cstr(p).as_ptr(), libc::X_OK) } == 0
+        })
     }
 
     /// The alias of `grep` is in force for the calls of the function.
@@ -283,12 +296,11 @@ fn build_index(text: &str, home: &str) -> Index {
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let grep_function = aliases <= 1
-        && count("grep") == aliases + 1
-        && known_grep_function(text, home)
-        && !sets_pipefail(text);
+    let programs = known_grep_function(text, home)
+        .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
-    if grep_function {
+    if let Some(programs) = programs {
+        idx.ugrep = programs;
         idx.soft.push_str("grep() ");
         // Claude Code removes the alias before it defines the function
         if aliases == 1 && !removes_grep_alias(text) {
@@ -377,7 +389,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 5 {} {} {} {home}",
+        "rush-agent-index 6 {} {} {} {home}",
         st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -386,8 +398,18 @@ fn load_index(snapshot: &str) -> Index {
         if let Some((data, cst)) = read_file(cache, true) {
             if cst.st_uid == unsafe { libc::getuid() } {
                 if let Ok(text) = String::from_utf8(data) {
-                    let mut lines = text.splitn(5, '\n');
-                    if let (Some(head), Some(ok), Some(path), Some(soft), Some(names)) = (
+                    let mut lines = text.splitn(7, '\n');
+                    if let (
+                        Some(head),
+                        Some(ok),
+                        Some(path),
+                        Some(soft),
+                        Some(first),
+                        Some(second),
+                        Some(names),
+                    ) = (
+                        lines.next(),
+                        lines.next(),
                         lines.next(),
                         lines.next(),
                         lines.next(),
@@ -403,6 +425,7 @@ fn load_index(snapshot: &str) -> Index {
                                 names: format!("\n{names}"),
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
+                                ugrep: [first.to_string(), second.to_string()],
                                 ok: ok == "ok",
                             };
                         }
@@ -422,9 +445,11 @@ fn load_index(snapshot: &str) -> Index {
             _ => "-".to_string(),
         };
         let body = format!(
-            "{stamp}\n{}\n{path_line}\n{}\n{}",
+            "{stamp}\n{}\n{path_line}\n{}\n{}\n{}\n{}",
             if idx.ok { "ok" } else { "no" },
             idx.soft,
+            idx.ugrep[0],
+            idx.ugrep[1],
             &idx.names[1..]
         );
         let tmp = format!("{cache}.{}", unsafe { libc::getpid() });
@@ -496,8 +521,19 @@ fn grep_function_hash(body: &[&str], home: &str) -> Option<u64> {
     Some(h)
 }
 
-/// True if the snapshot has one `function grep`, and it is the one that rush knows.
-fn known_grep_function(text: &str, home: &str) -> bool {
+/// The program of a line `if [[ -x program ]]; then` of the function, or an empty string
+/// if rush cannot read the word.
+fn tested_program(line: &str) -> Option<String> {
+    let word = line
+        .strip_prefix("  if [[ -x ")
+        .or_else(|| line.strip_prefix("  elif [[ -x "))?
+        .strip_suffix(" ]]; then")?;
+    Some(unquote_value(word).unwrap_or_default())
+}
+
+/// The programs that `function grep` tests, if the snapshot has one such function and it
+/// is the one that rush knows.
+fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
     let lines: Vec<&str> = text.lines().collect();
     let mut starts = lines
         .iter()
@@ -506,14 +542,15 @@ fn known_grep_function(text: &str, home: &str) -> bool {
         .map(|(i, _)| i);
     let start = match (starts.next(), starts.next()) {
         (Some(s), None) => s,
-        _ => return false,
+        _ => return None,
     };
-    match lines[start..].iter().position(|l| *l == "}") {
-        Some(len) => {
-            grep_function_hash(&lines[start..=start + len], home) == Some(GREP_FUNCTION_HASH)
-        }
-        None => false,
+    let len = lines[start..].iter().position(|l| *l == "}")?;
+    let body = &lines[start..=start + len];
+    if grep_function_hash(body, home) != Some(GREP_FUNCTION_HASH) {
+        return None;
     }
+    let mut programs = body.iter().filter_map(|l| tested_program(l));
+    Some([programs.next()?, programs.next()?])
 }
 
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
@@ -1440,6 +1477,8 @@ struct Check<'a> {
     text: &'a str,
     /// A `grep` that rush takes is in the command.
     takes_grep: Cell<bool>,
+    /// `Index::ugrep_there` was true at the first `grep`.
+    ugrep_found: Cell<bool>,
     /// The depth of loops and functions.
     repeated: Cell<u32>,
     /// The command can turn on `pipefail`.
@@ -1674,6 +1713,13 @@ impl Check<'_> {
         args: &[Option<String>],
         piped: bool,
     ) -> Result<bool, String> {
+        // looked at once, at the first `grep` of the command
+        if !self.ugrep_found.get() {
+            if !self.index.ugrep_there() {
+                return Err("no program of the `grep' function of the snapshot can run".into());
+            }
+            self.ugrep_found.set(true);
+        }
         if !sc.assigns.is_empty()
             || !self.plain_output()
             || std::env::var_os("GREP_OPTIONS").is_some()
@@ -2018,6 +2064,7 @@ pub fn run(inv: &OsStr) -> ! {
             index: &index,
             text: &parsed.command,
             takes_grep: Cell::new(false),
+            ugrep_found: Cell::new(false),
             repeated: Cell::new(0),
             pipefail: Cell::new(false),
         };

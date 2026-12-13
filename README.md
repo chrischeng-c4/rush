@@ -117,7 +117,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 | 項目 | 必須符合 |
 |---|---|
-| snapshot | `grep` 的定義只有這個 function，最多再加上一個上表的 alias；function 的內容是 rush 認得的那一版（比對雜湊，見下） |
+| snapshot | `grep` 的定義只有這個 function，最多再加上一個上表的 alias；function 的內容是 rush 認得的那一版（比對雜湊，見下）；function 裡用 `-x` 測試的兩個 `claude` 執行檔至少有一個可執行 |
 | 位置 | 任何位置都可以（`cd x && grep …`、pipeline、`if`、迴圈）；前面沒有變數指定（`LC_ALL=C grep …`）。檔案在**執行到這個 `grep` 時**才檢查 |
 | 參數 | 旗標與樣式是 literal，檔名可以來自變數或 glob；`grep [旗標] 樣式 檔案`，旗標在樣式之前；沒有 `--` |
 | 旗標 | 只有 `-n -i -c -l -o -w -x -q -v -h -H -s -E -F`、`-A/-B/-C 數字`、`-m 數字`（不是 0）、一個 `-e 樣式`。不接手的組合：`-c` 與 `-l` 或 `-o`；`-h` 與 `-H`；`-o` 與 `-w`、`-x` 或 `-A/-B/-C`；`-m` 與 `-A/-B/-C` |
@@ -217,6 +217,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 這條規則綁在 Claude Code 產生的 function 上：
 
 - 比對的版本是 **Claude Code 2.1.346**。`src/agent.rs` 的 `GREP_FUNCTION_HASH` 是那一版 function 內容的雜湊（不含 home 目錄與 `claude` 執行檔的路徑）。snapshot 裡的 function 雜湊不同時，rush 不接手任何 `grep`，全部照舊走 zsh，所以 Claude Code 改版後結果仍然正確，只是變回原來的速度。
+- 兩個執行檔都不能執行時（例如 Claude Code 更新後舊路徑消失），function 改執行 `command grep`。rush 在指令裡第一個 `grep` 時檢查這兩個路徑（不快取），不成立就把整條指令交給 zsh。沒有 `grep` 的指令不檢查。
 - 檢查目前的 snapshot：`rush --agent-grep-hash ~/.claude/shell-snapshots/<最新的 snapshot>`，會印出雜湊與 `known` 或 `not known`。
 - Claude Code 改版後如果是 `not known`：把新的 function 放進 `tests/fixtures/claude_grep_function.txt`（路徑換成 `@HOME@`、`@BASE@`、`@PARENT@`、`@CLAUDE1@`、`@CLAUDE2@`），把 `GREP_FUNCTION_HASH` 改成新值，然後重跑 `cargo test --test agent_prefix grep_function_of_claude_code`。這個測試把每個接手的形式與 zsh 經 snapshot 的 function（用這台機器的 `~/.local/bin/claude` 當 ugrep）比對 stdout、stderr、結束狀態，在 `C` 與 `en_US.UTF-8` 兩種 locale 下各一次，也確認不符合條件的形式確實退回 zsh。測試通過才提交新的雜湊。
 - 即使雜湊沒變，`claude` 執行檔裡的 ugrep 也可能隨版本改變行為；升級 Claude Code 後重跑同一個測試即可確認。
