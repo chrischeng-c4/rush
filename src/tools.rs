@@ -1125,6 +1125,7 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
     Some(0)
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
     fn acl_get_entry(
@@ -1136,9 +1137,12 @@ extern "C" {
     fn tzset();
 }
 
+#[cfg(target_os = "macos")]
 const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+#[cfg(target_os = "macos")]
 const ACL_FIRST_ENTRY: libc::c_int = 0;
 
+#[cfg(target_os = "macos")]
 /// The mode as `ls -l` shows it, or `None` for a device.
 fn mode_string(mode: libc::mode_t) -> Option<[u8; 10]> {
     let mut m = *b"----------";
@@ -1181,7 +1185,15 @@ fn mode_string(mode: libc::mode_t) -> Option<[u8; 10]> {
     Some(m)
 }
 
+/// The extended attribute and ACL marks of `ls -l` are read with macOS calls; elsewhere
+/// the real program runs.
+#[cfg(not(target_os = "macos"))]
+fn long_listing(_dir: &str, _names: &[Vec<u8>]) -> Option<Vec<u8>> {
+    None
+}
+
 /// `ls -l` of a directory. `None` for anything that needs the real program.
+#[cfg(target_os = "macos")]
 fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
     use std::ffi::{CStr, CString};
     // the date is written with English month names, month before day
