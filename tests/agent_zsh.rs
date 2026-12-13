@@ -291,3 +291,71 @@ fn error_messages() {
         C,
     );
 }
+
+/// The names of a glob have the order of the locale of the shell.
+#[test]
+fn glob_order() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-order", "");
+    const MAKE: &str = "mkdir d d/x d/X-1 d/x.y; cd d; \
+        touch 乙 甲 丙 丁 b A a_ a1 a10 a2 _a .a é e E2 'a b' a-b a.b ab Ab2 あい アイ 한 x/b x/A X-1/c x.y/a; ";
+    let commands: Vec<String> = [
+        "echo *",
+        "echo .*",
+        "echo ?",
+        "echo a*",
+        "echo */*",
+        "echo x*/*",
+        "printf '%s\\n' [[:alpha:]]*",
+        "for f in *; do echo \"$f\"; done",
+        "LC_ALL=C; echo *",
+        "LC_COLLATE=C; echo *",
+        "LANG=C echo *",
+        "LC_ALL=en_US.UTF-8; echo *",
+        "x=$(echo *); echo $x",
+        "ls",
+        "ls -a",
+        "ls x*",
+        "ls -d *",
+    ]
+    .iter()
+    .map(|c| format!("{MAKE}{c}"))
+    .collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    for locale in ["C", "en_US.UTF-8", "zh_TW.UTF-8", "ja_JP.UTF-8"] {
+        env.as_zsh(&commands, &[("LC_ALL", locale)]);
+    }
+    env.as_zsh(&commands, &[("LANG", "en_US.UTF-8")]);
+    env.as_zsh(&["echo *", "echo *.txt", "echo ??.txt", "echo */*"], UTF8);
+}
+
+/// A byte order mark at the start of a file or of the input.
+#[test]
+fn byte_order_mark() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-bom", "");
+    const MAKE: &str = "printf '\\357\\273\\277foo\\nbar\\n' > bom.txt; ";
+    let commands: Vec<String> = [
+        "grep foo bom.txt",
+        "grep '^foo' bom.txt; echo $?",
+        "grep -c '^foo' bom.txt a.txt",
+        "grep '^foo' < bom.txt; echo $?",
+        "cat bom.txt | grep '^foo'; echo $?",
+        "grep -n . bom.txt",
+        "head -1 bom.txt | grep '^foo'; echo $?",
+        "wc -c bom.txt; wc -m bom.txt",
+        "cat bom.txt",
+        "read x < bom.txt; echo \"$x\"; echo ${#x}",
+    ]
+    .iter()
+    .map(|c| format!("{MAKE}{c}"))
+    .collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    for locale in ["C", "en_US.UTF-8"] {
+        env.rush_as_zsh(&commands, &[("LC_ALL", locale)]);
+    }
+}
