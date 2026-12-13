@@ -25,6 +25,11 @@
 **M2：屬於「shell 語法或小工具」的命令，在 rush 內執行的比例。目標 ≥ 99%。**
 - 現況：**94.6%**（2026-12-13，只按命令名稱計算）。
 - 按形式（實際使用的參數）計算的比例**尚未量測**，一定更低。[議題 001](issues/001-measure-coverage-by-form.md) 會量這個數字。
+- 依 rush:console 的計算（2026-12-13），以下是按名稱的覆蓋率對各個小工具組合的結果：
+  - 第 3 節列出的前 14 個小工具全部加入：**99.04%**。其中 `ps` 與 `perl` 不在本計畫內。
+  - 不含 `ps` 與 `perl`：約 **98.7%**。
+  - 再加上 `shasum`、`df`、`mv`、`chmod`、`tee`：約 **99.06%**。
+- 所以 004 至 007 合起來，按名稱才剛好達到 99%。這只是按名稱的數字；按形式仍要由 001 量。
 
 **範圍外：大型程式。**
 - `git`、`gh`、`cargo`、`python3`、`uv`、`docker` 等，占全部命令的 27%。這個「其他」群組也含專案 script，以及計數腳本誤讀的一些字詞。
@@ -59,7 +64,7 @@
 | `df` | 251 | `mv` | 182 |
 | `chmod` | 153 | `tee` | 147 |
 
-前 14 個（`sleep` 到 `du`）加入後，按名稱的覆蓋率是 **99.04%**。
+前 14 個（`sleep` 到 `du`）加入後，按名稱的覆蓋率是 **99.04%**（見第 2 節，含 `ps` 與 `perl`）。
 
 **常見的前端命令**：`grep` 出現在 45% 的 call；`git` 20%；`gh` 19%；`python3` 14%；`cargo` 10%。
 
@@ -105,27 +110,32 @@
 5. **guard 必須仍能看到會刪除或覆寫的命令**。注意：現在的 guard（`src/guard.rs`）只擋 `sudo`、`doas`、`dd`、`diskutil`、`mkfs*`、目標在 Git root 之外的 `rm`/`rmdir`/`unlink`、`find -delete`、`git reset --hard`、`git clean -f`。它**不擋** `mv` 覆寫、`chmod`，也不擋 `>` 覆寫檔案。issue 007 要先決定這些的處理方式。
 6. **不新增 crate**，除非使用者決定。
 7. **互動模式保留外部程式**。互動模式的每個命令都是獨立 process，才能用 Ctrl-C 與 Ctrl-Z。
+8. **agent 模式與 zsh 的結果必須相同**。目前有數項不同（glob、排序、BOM），由 [011](issues/011-agent-mode-differs-from-zsh.md) 處理。在 011 完成之前，agent 不使用 rush。
 
 ## 5. 順序
+
+順序由 `rush:console` 排定。
 
 | 順序 | 議題 | 效果 | 大小 | 依賴 | 狀態 |
 |---:|---|---|---|---|---|
 | 1 | [001 依形式量覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 未開始 |
-| 2 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh | 中 | D1 | 進行中（分支 `claude/grep-many-files-990d5a`） |
-| 3 | [003 其他原因的 zsh 回退](issues/003-fewer-zsh-fallbacks.md) | 減少 zsh 回退（6,000 筆樣本中，命令名稱是變數 184 筆、`which` 22 筆、`time` 6 筆等） | 中 | 001 | 未開始 |
-| 4 | [008 試行與推出](issues/008-trial-and-rollout.md) | 讓 agent 實際使用 rush，並有追蹤與關閉方式 | 中 | 001、002、003 | 未開始 |
-| 5 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008 | 未開始 |
-| 6 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008 | 未開始 |
-| 7 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008 | 未開始 |
-| 8 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep` | 中 | 004、008 | 未開始 |
-| 9 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個 pipeline 少一次 fork，約 1 ms | 大 | 004、005、008 | 未開始 |
-| 10 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 未開始 |
+| 2 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh | 中 | D1 | 進行中（分支 `claude/grep-many-files-990d5a`，未審查） |
+| 3 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；差分測試找出同類問題 | 中 | — | 未開始 |
+| 4 | [003 其他原因的 zsh 回退](issues/003-fewer-zsh-fallbacks.md) | 減少 zsh 回退（6,000 筆樣本中，命令名稱是變數 184 筆、`which` 22 筆、`time` 6 筆等） | 中 | 001、011 | 未開始 |
+| 5 | [008 試行與推出](issues/008-trial-and-rollout.md) | 讓 agent 實際使用 rush，並有追蹤與關閉方式 | 中 | 001、002、003、011 | 未開始 |
+| 6 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 未開始 |
+| 7 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 未開始 |
+| 8 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
+| 9 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 未開始 |
+| 10 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep` | 中 | 004、008、010 | 未開始 |
+| 11 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 未開始 |
 
 為什麼是這個順序：
 
-- **離開 zsh 最有價值**：每個呼叫省下約 10–25 ms（見第 3 節），一個外部程式約 1–2 ms，pipeline 中一次 fork 約 1 ms。所以先處理會讓 call 留在 zsh 的原因（001、002、003），再做小工具。
+- **離開 zsh 最有價值**：每個呼叫省下約 10–25 ms（見第 3 節），一個外部程式約 1–2 ms，pipeline 中每個工具段一次 fork 約 1 ms。所以先處理會讓 call 留在 zsh 的原因（001、002、003），再做小工具。
+- **011 排在 003 與 008 之前**：agent 模式目前有與 zsh 不同的結果，其中 glob 沒有符合時會停止整條命令，這個最嚴重。在它修好之前，agent 不能使用 rush，所以 008 必須依賴 011。
 - **008 排在工具之前**：試行與追蹤要先就位，之後新增的每個工具才能在真實 agent 中觀察結果是否相同。
-- **010 的位置有張力**：優先級是 P1，但依使用者給的順序排在最後。實際上 005、007 會把更多工作放進 shell process，記憶體與錯誤處理的問題會隨之變大。若 005 之前要擴大 in-process 的範圍，應先完成 010 的量測。這一點列為待決定事項（見第 7 節）。
+- **010 排在工具之前**：in-process 的工具只要 panic 就結束整個 shell（`panic = "abort"`）。004 之後的工具會在 shell process 內執行更多工作，所以先處理 010。
 
 ## 6. 不是目標
 
@@ -137,17 +147,17 @@
 
 **D1：多個檔案與遞迴 `grep` 的輸出順序。**
 - 量測（2026-12-13）：用 zsh 執行 `grep -rn`、`grep -rln`、`grep -n` 對多個檔案，30 次執行出現 30 種不同的檔案順序。排序後的行相同；加上 `| head -5` 後，連內容都會不同。
-- 選項 A（建議）：rush 使用固定的順序。
-- 選項 B：rush 把這類呼叫交給 zsh。
+- 選項 A（建議）：rush 使用固定的順序。rush 不需要為了順序回到 zsh。
+- 選項 B：rush 把這類呼叫交給 zsh。grep 分支上已有這個選項的實作（未審查）：只要兩個以上的檔案匹配，仍交給 zsh，所以多數多檔搜尋沒有改善。在 3000 個檔案、第二個匹配很晚出現的搜尋中，CPU 為 154 ms，對照為 116 ms（rush:console 提供；對照條件以分支的報告為準）。
 
 **D2：議題的存放位置。**
 - repo 目前沒有 git remote，所以議題先是檔案。
 - 選項：建立私有的 `faberline/rush` repo，把議題移到 GitHub issues。
 
 **D3：何時對所有 agent 開啟 `CLAUDE_CODE_SHELL_PREFIX`。**
-- 在 008 試行之後決定。目前這個 session 的環境沒有設定這個變數（只確認了這個 session；使用者的設定檔沒有檢查），所以 agent 目前還沒有使用 rush。
+- 在 011 完成、008 試行之後決定。目前這個 session 的環境沒有設定這個變數（只確認了這個 session；使用者的設定檔沒有檢查），所以 agent 目前還沒有使用 rush。
 
 ## 8. 索引
 
 - 議題索引：[issues/README.md](issues/README.md)
-- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)
+- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)

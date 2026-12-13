@@ -2,11 +2,11 @@
 
 - 狀態：未開始
 - 優先級：P0
-- 依賴：001、002、003
+- 依賴：001、002、003、011
 
 ## 問題
 
-目前沒有 agent 實際使用 rush（D3）。在 rush 內執行的命令，目前只在測試與量測裡驗證過，沒有在真實的 Claude Code session 中長期觀察。要推出，需要三件事：
+目前沒有 agent 實際使用 rush（D3）。**在 011 完成之前，任何 agent 都不得使用 rush**：011 列出的差異（glob 沒有符合時停止整條命令、排序、BOM）會直接改變 agent 的結果。在 rush 內執行的命令，目前只在測試與量測裡驗證過，沒有在真實的 Claude Code session 中長期觀察。要推出，需要三件事：
 
 1. 知道每個 Bash call 走哪條路線（trace）。
 2. 比對結果：agent 的命令在 rush 與 zsh 上是否相同。
@@ -42,6 +42,7 @@
 - [ ] 版本檢查腳本在目前的 snapshot 上回報 `known`；用一個假的 snapshot 回報 `not known`，並提示改版步驟。
 - [ ] 關閉開關經過實際測試：設與不設 `CLAUDE_CODE_SHELL_PREFIX`，結果與路線都符合預期。
 - [ ] 推出的每一步都有使用者的明確決定，記錄在 issue 內。
+- [ ] 011 的所有驗收條件已完成。在此之前沒有任何 agent 設定 `CLAUDE_CODE_SHELL_PREFIX`。
 
 ## 風險
 

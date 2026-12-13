@@ -2,11 +2,11 @@
 
 - 狀態：未開始
 - 優先級：P2
-- 依賴：004、005、008
+- 依賴：004、005、008、010
 
 ## 問題
 
-pipeline 的每一段目前各自執行。in-process 的工具在 fork 出來的子 process 裡執行，所以每段都有一次 fork 與 pipe。依路線圖，每次 fork 約 1 ms（2026-12-12 的 BENCHMARKS.md 量到的 in-process 與外部程式差值是 1.1–1.9 ms，兩者成本相近）。
+pipeline 的每一段目前各自執行。in-process 的工具在 fork 出來的子 process 裡執行，所以每段都有一次 fork 與 pipe。省下的是**每個屬於工具的段一次 fork**，不是每個 pipeline 一次。每次約 1 ms（2026-12-12 的 BENCHMARKS.md 量到的 in-process 與外部程式差值是 1.1–1.9 ms，兩者成本相近）。
 
 2026-12-13 的數字（rush:console）：51,335 個 call 含 pipeline；45.5% 的 pipeline 每一段 rush 都有，94.9% 除第一段外每一段都有。也就是說大部分 pipeline 都是 in-process 段的串接，可以在一個 process 中完成。
 

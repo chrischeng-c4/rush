@@ -1,0 +1,49 @@
+# 011 agent 模式：目前與 zsh 結果不同的情況
+
+- 狀態：未開始
+- 優先級：P0
+- 依賴：無。**008（試行與推出）依賴本 issue：本 issue 完成之前，任何 agent 都不得使用 rush。**
+
+## 問題
+
+2026-12-13，rush:console 用安裝的 rush 7787d57，比對 zsh（使用真實的 snapshot）與 `rush --agent-prefix`，找到以下與 zsh 不同的結果：
+
+1. **外部命令的 glob 沒有符合的檔案時，rush 停止整條命令。**
+   - `ls *.zzz; echo after`：zsh 印出 `(eval):1: no matches found: *.zzz`，繼續執行，印出 `after`，結束狀態 0。
+   - `ls *.zzz || echo after`：同樣的 zsh 行為，印出 `after`。
+   - rush 印出 `rush: no matches found: *.zzz`，**停止整條命令**，結束狀態 1。後面的命令都沒有執行。**這是最嚴重的一項**，因為其餘的命令不執行，agent 會得到錯誤的狀態。
+2. **內建命令的 glob 沒有符合時**：`echo *.zzz; echo after`，兩者都停止，結束狀態都是 1，只有錯誤訊息的文字不同（zsh 是 `(eval):1:` 開頭，rush 是 `rush:` 開頭）。
+3. **en_US.UTF-8 的 glob 排序不同**：`echo *.txt`，zsh 得到 `_d.txt a.txt B.txt bom.txt c.txt`，rush 得到 `B.txt _d.txt a.txt bom.txt c.txt`。C locale 也有同樣的差異。
+4. **以 UTF-8 BOM 開頭的檔案或 stdin**：`grep foo bom.txt` 在 rush 會印出 BOM，zsh 不會。
+
+另外，分支 `claude/grep-many-files-990d5a` 有 `c372e5b`（BOM 的修正）與 `834b8b9`（錯誤訊息的文字）。這兩個提交**尚未審查**，本 issue 不假設它們正確。
+
+## 範圍
+
+1. **glob 沒有符合時**（第 1 點）：與 zsh 相同，命令不停止、後面的命令照常執行，結束狀態與 zsh 相同。對外部命令與內建命令分別確認。
+2. **錯誤訊息的文字**（第 2 點）：決定是否與 zsh 相同。若不同，要在 README 的「已知差異」中寫明，而不是默默不同。
+3. **glob 排序**（第 3 點）：確認 zsh 在 `en_US.UTF-8` 與 C 下的排序規則，讓 rush 與之相同。
+4. **BOM**（第 4 點）：確認 zsh 經 snapshot 的 `grep` function 的行為，rush 與之相同。審查 `c372e5b` 後採用或重做。
+5. **更廣的差分測試**：在 glob 與錯誤行為的範圍內，產生多組命令（例如各種 glob 形式、無符合、部分符合、錯誤的 redirection、`set -e`、`pipefail`），比對 rush 與 zsh 的以下項目：什麼會停止命令、什麼會繼續、stdout、stderr、結束狀態。目的是找出同類的其他差異。找到的差異各自開新的 issue 或寫進本 issue 的清單。
+
+## 不在範圍
+
+- 新增任何 in-process 工具（那是 002、004 至 007）。
+- 改變 zsh 的行為。以 zsh 為準。
+
+## 驗收條件
+
+- [ ] 第 1 點的兩個命令（`ls *.zzz; echo after` 與 `ls *.zzz || echo after`）各有一個測試，與 zsh 比對 stdout、stderr、結束狀態，結果相同。
+- [ ] 第 2 點的內建命令有測試，結束狀態相同；錯誤訊息的文字的結論已寫入 README。
+- [ ] 第 3 點：`echo *.txt` 在 C 與 en_US.UTF-8 各有測試，結果與 zsh 相同。
+- [ ] 第 4 點：`grep foo bom.txt` 與 stdin 以 BOM 開頭的測試，輸出與 zsh 相同。
+- [ ] 差分測試存在，可以重複執行，並列出所有不同的案例；目前已知的差異為零，或每一個都有 issue 編號。
+- [ ] `c372e5b` 與 `834b8b9` 的審查結論寫在本 issue 中（採用、修改或拒絕）。
+- [ ] 在 008 開始之前，這個 issue 的所有驗收條件都完成，並在路線圖中標示為完成。
+
+## 風險
+
+- glob 的行為與 zsh 的 `NOMATCH`、`NULL_GLOB` 等選項有關。若 snapshot 有設定，結果會不同；差分測試要使用同一份 snapshot。
+- 排序規則依 locale 與 zsh 版本而定。
+- 差分測試若只測少數形式，會漏掉其他差異。測試的範圍要寫明。
+- 若修正第 1 點，會改變所有 glob 的錯誤路徑；要確認 guard 的檢查仍在執行前完成。

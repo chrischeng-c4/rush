@@ -2,7 +2,7 @@
 
 - 狀態：未開始
 - 優先級：P2
-- 依賴：004、008
+- 依賴：004、008、010
 
 ## 問題
 
@@ -20,11 +20,11 @@
 
 `ps`（500）與 `lsof`（273）也在同一類，但見下面的「需要確認」。
 
-**guard 的現況**（`src/guard.rs`）：只擋 `rm`、`rmdir`、`unlink` 在 Git root 之外，`find -delete`、`dd`、`sudo` 等。**`mv` 覆寫、`chmod`、`>` 覆寫檔案都不在 guard 內。** 這是 rush 與 cap 的現況，所以在接手這些工具之前，要先決定 guard 要擋什麼。
+**guard 的現況**（`src/guard.rs`）：只擋 `rm`、`rmdir`、`unlink` 在 Git root 之外，`find -delete`、`dd`、`sudo` 等。**`mv` 覆寫、`chmod`、`>` 覆寫檔案都不在 guard 內。** 所以在接手這些工具之前，要先決定 guard 要擋什麼。
 
 ## 範圍
 
-1. **唯讀工具先做**：`diff`（只接手無選項或 `-u` 的檔案比對）、`du`（只接手 `du -sk <路徑>`，與 cap 相同）、`df`（只接手 `df -k`）、`pgrep`（只接手 `pgrep 名稱`，依 `/bin/ps` 的結果）。
+1. **唯讀工具先做**：`diff`（只接手無選項或 `-u` 的檔案比對）、`du`（只接手 `du -sk <路徑>`）、`df`（只接手 `df -k`）、`pgrep`（只接手 `pgrep 名稱`，依 `/bin/ps` 的結果）。
 2. **寫入工具後做**：`rm`、`mv`、`chmod`。
    - `rm` 接手時，guard 的 Git root 規則不變；接手的形式只限於單一檔案或空目錄。
    - `mv` 與 `chmod`：只接手不覆寫、目標明確的形式，覆寫或遞迴的形式交給外部程式。
