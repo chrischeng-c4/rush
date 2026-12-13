@@ -109,13 +109,21 @@ fn group_name_for_id(gid: libc::gid_t) -> Option<String> {
     )
 }
 
+extern "C" {
+    /// All the groups of the process. The plain `getgroups` of macOS stops at 16
+    /// (`NGROUPS_MAX`); `id` of the system is built with this one, which does not.
+    #[cfg_attr(target_os = "macos", link_name = "getgroups$DARWIN_EXTSN")]
+    #[cfg_attr(not(target_os = "macos"), link_name = "getgroups")]
+    fn all_groups(size: libc::c_int, list: *mut libc::gid_t) -> libc::c_int;
+}
+
 fn effective_group_ids() -> Result<Vec<libc::gid_t>, &'static str> {
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let count = unsafe { all_groups(0, std::ptr::null_mut()) };
     if count < 0 {
         return Err("id: cannot get groups");
     }
     let mut groups = vec![0 as libc::gid_t; count as usize];
-    let read = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    let read = unsafe { all_groups(count, groups.as_mut_ptr()) };
     if read < 0 {
         return Err("id: cannot get groups");
     }
@@ -180,22 +188,9 @@ pub fn whoami(args: &[String], io: &mut Io) -> Option<i32> {
     )
 }
 
-/// `getgroups` returns no more than `NGROUPS_MAX` groups (16 on macOS), and a user can
-/// be in more. `id` of the system lists all of them, so it runs when the list is full.
-fn groups_may_be_cut() -> bool {
-    unsafe {
-        let max = libc::sysconf(libc::_SC_NGROUPS_MAX);
-        max < 0 || libc::getgroups(0, std::ptr::null_mut()) as libc::c_long >= max
-    }
-}
-
 /// `id` and `id -u | -un | -g | -gn | -G | -Gn`.
 pub fn id(args: &[String], io: &mut Io) -> Option<i32> {
     if !plain_identity() {
-        return None;
-    }
-    let lists_groups = args.is_empty() || matches!(args, [f] if f == "-G" || f == "-Gn");
-    if lists_groups && groups_may_be_cut() {
         return None;
     }
     let value = match args {
