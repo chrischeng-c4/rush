@@ -1928,6 +1928,7 @@ impl Check<'_> {
                     let ok = |n: &Option<String>| {
                         n.as_deref().is_some_and(|n| {
                             !self.index.has(n)
+                                && !parser::RESERVED.contains(&n)
                                 && !ZSH_COMMANDS.contains(&n)
                                 && !zsh::WORDS.contains(&n)
                                 && !self.funcs.borrow().contains(n)
@@ -2459,6 +2460,7 @@ pub fn run(inv: &OsStr) -> ! {
     }
     let mut sh = Shell::new();
     sh.opts.zsh = true;
+    sh.opts.shell = zsh.clone();
     sh.opts.guard = true;
     zsh::start();
     // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it

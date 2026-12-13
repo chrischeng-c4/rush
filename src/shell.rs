@@ -54,6 +54,8 @@ pub struct Opts {
     pub pipefail: bool,
     /// Run cat, wc, head, tail, grep, ls and similar commands inside the shell.
     pub tools: bool,
+    /// Agent prefix mode: the zsh that runs what rush cannot.
+    pub shell: String,
     /// Expand words as zsh does (agent prefix mode): the value of an unquoted parameter
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
@@ -313,7 +315,11 @@ impl Shell {
         match self.vars.get_mut(name) {
             Some(v) => {
                 if v.readonly {
-                    sys::err(&format!("{name}: readonly variable"));
+                    zsh::err(
+                        None,
+                        &format!("read-only variable: {name}"),
+                        &format!("{name}: readonly variable"),
+                    );
                     return Err(Flow::Abort(1));
                 }
                 v.val = val;
@@ -1029,7 +1035,7 @@ impl Shell {
             |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
                 let src = sys::open(path, flags | libc::O_CLOEXEC, 0o666);
                 if src < 0 {
-                    sys::err(&format!("{path}: {}", sys::strerror(sys::errno())));
+                    zsh::file_err(None, path, sys::errno());
                     return false;
                 }
                 for fd in fds {
@@ -1119,7 +1125,8 @@ impl Shell {
                         if unsafe { libc::fcntl(src, libc::F_GETFD) } < 0
                             || self.internal_fds.contains(&src)
                         {
-                            sys::err(&format!("{src}: bad file descriptor"));
+                            let m = format!("{src}: bad file descriptor");
+                            zsh::err(None, &m, &m);
                             return Ok(false);
                         }
                         if src != fd {
@@ -2007,6 +2014,66 @@ impl Shell {
         Some(r)
     }
 
+    /// Run `script` in zsh, for what zsh alone does: an error that has a text of zsh,
+    /// or a form that rush does not have. The script reads `args` as `$@`. A message
+    /// names the place where the shell is. `vars` are added to the environment.
+    pub fn in_zsh(&mut self, script: &str, args: &[String], vars: &[(String, String)]) -> i32 {
+        let place = zsh::get().unwrap_or_default();
+        let lines = |n: u32| "\n".repeat(n as usize);
+        let (outer, inner) = match &place.func {
+            Some((name, at)) => (
+                format!(
+                    "{name}() {{{} {script}\n}}; {name} \"$@\"",
+                    lines(place.line.saturating_sub(*at))
+                ),
+                None,
+            ),
+            None if place.trap => (script.to_string(), None),
+            None => (
+                "c=$1; shift; eval \"$c\"".to_string(),
+                Some(format!("{}{script}", lines(place.line.saturating_sub(1)))),
+            ),
+        };
+        let mut argv = vec![
+            self.opts.shell.clone(),
+            "-f".into(),
+            "-c".into(),
+            outer,
+            "zsh".into(),
+        ];
+        argv.extend(inner);
+        argv.extend_from_slice(args);
+        // the guard has looked at the command of the agent; this is rush's own call
+        let guard = std::mem::replace(&mut self.opts.guard, false);
+        let status = match self.spawn_external(&argv, vars, Mode::Wait) {
+            Launch::Done(s) => s,
+            Launch::Pid(p) => self.wait_pid(p),
+        };
+        self.opts.guard = guard;
+        status
+    }
+
+    /// The output of `script` in zsh, if it succeeds.
+    pub fn zsh_value(&mut self, script: &str, vars: &[(String, String)]) -> Option<String> {
+        let file = crate::agent::temp_file()?;
+        let keep = sys::dup_cloexec(1);
+        if keep < 0 {
+            sys::close(file);
+            return None;
+        }
+        self.internal_fds.push(keep);
+        sys::dup2(file, 1);
+        let status = self.in_zsh(script, &[], vars);
+        sys::dup2(keep, 1);
+        self.internal_fds.retain(|f| *f != keep);
+        sys::close(keep);
+        sys::seek_start(file);
+        let out = sys::read_all(file);
+        sys::close(file);
+        let out = String::from_utf8_lossy(&out).trim_end().to_string();
+        (status == 0).then_some(out)
+    }
+
     /// Run a command by argv with no function lookup (the `command` builtin).
     pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
         // in zsh `command` runs the program even if a builtin has the name
@@ -2069,8 +2136,24 @@ impl Shell {
         let path = match path {
             Some(p) => p,
             None => {
-                sys::err(&format!("{}: command not found", argv[0]));
-                return Launch::Done(127);
+                // zsh says more about a file of this name that cannot run
+                let path = temp
+                    .iter()
+                    .find(|(n, _)| n == "PATH")
+                    .map(|(_, p)| p.as_str());
+                let path = path.unwrap_or_else(|| self.var_str("PATH"));
+                let denied = self.opts.zsh
+                    && !argv[0].is_empty()
+                    && path.split(':').any(|d| {
+                        std::fs::metadata(format!("{d}/{}", argv[0])).is_ok_and(|m| m.is_file())
+                    });
+                let (zsh, status) = if argv[0].is_empty() || denied {
+                    (format!("permission denied: {}", argv[0]), 126)
+                } else {
+                    (format!("command not found: {}", argv[0]), 127)
+                };
+                zsh::err(None, &zsh, &format!("{}: command not found", argv[0]));
+                return Launch::Done(status);
             }
         };
         let cpath = sys::cstr(&path);
@@ -2087,9 +2170,11 @@ impl Shell {
             v.extend(ptrs.iter().skip(1));
             (sh, v)
         };
+        let zsh_mode = self.opts.zsh;
         let fail = |e: i32| -> Launch {
-            sys::err(&format!("{}: {}", argv[0], sys::strerror(e)));
-            Launch::Done(if e == libc::ENOENT { 127 } else { 126 })
+            zsh::file_err(None, &argv[0], e);
+            let not_there = e == libc::ENOENT || (zsh_mode && e == libc::ENOTDIR);
+            Launch::Done(if not_there { 127 } else { 126 })
         };
         if mode == Mode::Exec {
             unsafe {

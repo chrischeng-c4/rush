@@ -42,7 +42,7 @@ pub struct Parser<'a> {
 }
 
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
-const RESERVED: &[&str] = &[
+pub const RESERVED: &[&str] = &[
     "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
     "in", "{", "}", "!",
 ];

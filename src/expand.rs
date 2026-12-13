@@ -319,16 +319,8 @@ impl Shell {
                 Part::Arith(inner) => {
                     let mut e = Fb::new(Target::Str);
                     self.walk(inner, true, false, &mut e)?;
-                    match arith::eval(&e.text, self) {
-                        Ok(v) => {
-                            let s = v.to_string();
-                            self.emit(&s, quoted, fb);
-                        }
-                        Err(m) => {
-                            sys::err(&m);
-                            return Err(Flow::Abort(1));
-                        }
-                    }
+                    let s = self.arithmetic(&e.text)?;
+                    self.emit(&s, quoted, fb);
                 }
                 Part::Tilde(user) => {
                     let v = self.tilde(user);
@@ -337,6 +329,25 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    /// The value of `$(( text ))`.
+    fn arithmetic(&mut self, text: &str) -> Result<String, Flow> {
+        let message = match arith::eval(text, self) {
+            Ok(v) => return Ok(v.to_string()),
+            Err(m) => m,
+        };
+        if !self.opts.zsh {
+            sys::err(&message);
+            return Err(Flow::Abort(1));
+        }
+        // zsh has fractions and its own messages: it reads the expression again
+        let vars: Vec<(String, String)> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter_map(|n| self.vars.get(n).map(|v| (n.to_string(), v.val.clone())))
+            .collect();
+        let script = format!("print -r -- $(({text}))");
+        self.zsh_value(&script, &vars).ok_or(Flow::Abort(1))
     }
 
     fn emit(&mut self, v: &str, quoted: bool, fb: &mut Fb) {
@@ -484,7 +495,8 @@ impl Shell {
         let val = self.get_param(name);
         let unset_err = |sh: &Shell| -> Result<(), Flow> {
             if sh.opts.nounset && !is_list {
-                sys::err(&format!("{name}: parameter not set"));
+                let m = format!("{name}: parameter not set");
+                zsh::err(None, &m, &m);
                 return Err(Flow::Abort(1));
             }
             Ok(())
@@ -538,9 +550,14 @@ impl Shell {
                 if is_null(*colon, &val) {
                     let mut m = self.expand_str(word)?;
                     if m.is_empty() {
-                        m = "parameter null or not set".into();
+                        m = if self.opts.zsh {
+                            "parameter not set".into()
+                        } else {
+                            "parameter null or not set".into()
+                        };
                     }
-                    sys::err(&format!("{name}: {m}"));
+                    let m = format!("{name}: {m}");
+                    zsh::err(None, &m, &m);
                     return Err(Flow::Abort(1));
                 }
                 let v = val.unwrap_or_default();
@@ -607,6 +624,11 @@ impl Shell {
                         let ls = self.expand_str(l)?;
                         let l = ev(self, &ls)?;
                         if l < 0 {
+                            if self.opts.zsh && n + l < o {
+                                let m = format!("substring expression: {} < {o}", n + l);
+                                zsh::err(None, &m, &m);
+                                return Err(Flow::Abort(1));
+                            }
                             (n + l).max(o)
                         } else {
                             (o + l).min(n)
@@ -660,7 +682,7 @@ impl Shell {
                 let path = self.expand_str(&r.word)?;
                 let fd = sys::open(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
                 if fd < 0 {
-                    sys::err(&format!("{path}: {}", sys::strerror(sys::errno())));
+                    zsh::file_err(None, &path, sys::errno());
                     self.last_status = 1;
                     return Ok(Some(String::new()));
                 }
@@ -704,6 +726,10 @@ impl Shell {
                 Some(argv) => argv,
                 None => return Ok(None),
             };
+            // zsh writes to the descriptor, not to the buffer
+            if self.opts.zsh && builtins::needs_zsh(&argv[0], &argv[1..]) {
+                return Ok(None);
+            }
             let mut io = Io::capture();
             let st = flow_status(builtins::run(self, &argv[0], &argv[1..], &mut io));
             self.last_status = st;

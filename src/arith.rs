@@ -83,7 +83,7 @@ impl<'a> Arith<'a> {
         if t.is_empty() {
             return Ok(0);
         }
-        if let Some(n) = parse_int(t) {
+        if let Some(n) = int_of(t, self.sh.opts.zsh) {
             return Ok(n);
         }
         if self.depth >= 8 {
@@ -332,7 +332,8 @@ impl<'a> Arith<'a> {
                 self.i += 1;
             }
             let t = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
-            return parse_int(&t).ok_or_else(|| format!("arithmetic: bad number `{t}'"));
+            return int_of(&t, self.sh.opts.zsh)
+                .ok_or_else(|| format!("arithmetic: bad number `{t}'"));
         }
         if let Some(name) = self.ident() {
             let v = self.var(&name)?;
@@ -349,6 +350,22 @@ impl<'a> Arith<'a> {
             String::from_utf8_lossy(self.s)
         ))
     }
+}
+
+/// `parse_int`, but zsh reads a number with a leading zero as decimal.
+fn int_of(t: &str, zsh: bool) -> Option<i64> {
+    if zsh {
+        let (sign, digits) = match t.strip_prefix('-') {
+            Some(d) => ("-", d),
+            None => ("", t),
+        };
+        if digits.len() > 1 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let digits = digits.trim_start_matches('0');
+            let digits = if digits.is_empty() { "0" } else { digits };
+            return parse_int(&format!("{sign}{digits}"));
+        }
+    }
+    parse_int(t)
 }
 
 /// Parse a shell integer: decimal, `0x` hex, leading-zero octal, or `base#digits`.

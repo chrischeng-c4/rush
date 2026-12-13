@@ -173,3 +173,10 @@ impl Io {
         self.buf.clear();
     }
 }
+
+/// Read the file from its start.
+pub fn seek_start(fd: i32) {
+    unsafe {
+        libc::lseek(fd, 0, libc::SEEK_SET);
+    }
+}

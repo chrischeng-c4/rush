@@ -4,6 +4,7 @@ use crate::arith::parse_int;
 use crate::parser;
 use crate::shell::{catch_signal, Flow, Shell, Var, R};
 use crate::sys::{self, Io};
+use crate::zsh;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 pub const NAMES: &[&str] = &[
@@ -79,7 +80,80 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// True if zsh has to run this builtin: it ends in an error, whose text and status are
+/// those of zsh, or it has a form that rush does not have.
+pub fn needs_zsh(name: &str, args: &[String]) -> bool {
+    match name {
+        "test" => test_eval(args).is_err(),
+        "[" => match args.split_last() {
+            Some((last, rest)) if last == "]" => test_eval(rest).is_err(),
+            _ => true,
+        },
+        "printf" => !plain_printf(args),
+        // zsh asks the locale about the character
+        "echo" => args.iter().any(|a| a.contains("\\u") || a.contains("\\U")),
+        _ => false,
+    }
+}
+
+/// Each conversion is one that rush has, and each argument of a number is a number.
+fn plain_printf(args: &[String]) -> bool {
+    let args = match args.first() {
+        Some(a) if a == "--" => &args[1..],
+        _ => args,
+    };
+    let (format, values) = match args.split_first() {
+        Some(x) => x,
+        None => return false,
+    };
+    let mut conversions = Vec::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        match chars.find(|c| !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9')) {
+            Some('%') => {}
+            Some(c) if "sdiouxXfeEgGcb".contains(c) => conversions.push(c),
+            _ => return false,
+        }
+    }
+    if conversions.is_empty() {
+        return true;
+    }
+    values.iter().zip(conversions.iter().cycle()).all(|(v, c)| {
+        let whole = |v: &str| {
+            let v = v.strip_prefix('-').unwrap_or(v);
+            v == "0"
+                || (!v.starts_with('0') && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match c {
+            'd' | 'i' => whole(v),
+            'o' | 'u' | 'x' | 'X' => whole(v) && !v.starts_with('-'),
+            'f' | 'e' | 'E' | 'g' | 'G' => {
+                let (a, b) = v.split_once('.').unwrap_or((v, "0"));
+                whole(a) && !b.is_empty() && b.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => true,
+        }
+    })
+}
+
+/// The mask, as the shell writes it.
+fn umask_text(sh: &Shell, mask: libc::mode_t) -> String {
+    if sh.opts.zsh {
+        format!("{mask:03o}\n")
+    } else {
+        format!("{mask:04o}\n")
+    }
+}
+
 pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
+    if sh.opts.zsh && needs_zsh(name, args) {
+        io.flush();
+        let script = format!("'{name}' \"$@\"");
+        return Ok(sh.in_zsh(&script, args, &[]));
+    }
     match name {
         ":" | "true" => Ok(0),
         "false" => Ok(1),
@@ -133,7 +207,12 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                 Err(s) => return Ok(s),
             };
             if n < 0 || n as usize > sh.positional.len() {
-                return fail("shift", "shift count out of range");
+                zsh::err(
+                    Some("shift"),
+                    "shift count must be <= $#",
+                    "shift: shift count out of range",
+                );
+                return Ok(1);
             }
             sh.positional.drain(..n as usize);
             Ok(0)
@@ -180,7 +259,13 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             for a in args {
                 match a.parse::<i32>() {
                     Ok(pid) if sh.jobs.contains(&pid) => st = sh.wait_pid(pid),
-                    Ok(_) => st = 127,
+                    Ok(pid) => {
+                        zsh::say(
+                            Some("wait"),
+                            &format!("pid {pid} is not a child of this shell"),
+                        );
+                        st = 127;
+                    }
                     Err(_) => return fail("wait", &format!("{a}: not a pid")),
                 }
             }
@@ -245,7 +330,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                     libc::umask(m);
                     m
                 };
-                io.str(&format!("{:04o}\n", m));
+                io.str(&umask_text(sh, m));
                 Ok(0)
             }
             Some(a) => match u32::from_str_radix(a, 8) {
@@ -339,6 +424,9 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         }
         "kill" => {
             io.flush();
+            if sh.opts.zsh {
+                return Ok(zsh_kill(args));
+            }
             if !args.iter().any(|a| a.starts_with('%')) {
                 // no job is named: the system program does the work
                 let mut argv = vec!["kill".to_string()];
@@ -398,6 +486,61 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     }
 }
 
+/// `kill` as the builtin of zsh, with no job: Check gives `%n` to zsh.
+fn zsh_kill(args: &[String]) -> i32 {
+    let say = |m: String| zsh::say(Some("kill"), &m);
+    let mut sig = libc::SIGTERM;
+    let mut rest = args;
+    if let Some(first) = rest.first().map(|s| s.as_str()) {
+        let name = match first {
+            "--" => None,
+            "-s" | "-n" => {
+                rest = &rest[1..];
+                rest.first().map(|s| s.as_str())
+            }
+            a if a.len() > 1 && a.starts_with('-') => Some(&a[1..]),
+            _ => None,
+        };
+        if let Some(n) = name {
+            sig = match kill_signal(n) {
+                Some(s) => s,
+                None => {
+                    let n = n.to_ascii_uppercase();
+                    let n = n.strip_prefix("SIG").unwrap_or(&n);
+                    say(format!("unknown signal: SIG{n}"));
+                    say("type kill -l for a list of signals".into());
+                    return 1;
+                }
+            };
+            rest = &rest[1..];
+        }
+        if rest.first().is_some_and(|a| a == "--") {
+            rest = &rest[1..];
+        }
+    }
+    if rest.is_empty() {
+        say("not enough arguments".into());
+        return 1;
+    }
+    let mut failed = 0;
+    for t in rest {
+        match t.parse::<i32>() {
+            Ok(pid) => {
+                if unsafe { libc::kill(pid, sig) } != 0 {
+                    let e = zsh::errno_text(sys::errno());
+                    say(format!("kill {pid} failed: {e}"));
+                    failed += 1;
+                }
+            }
+            Err(_) => {
+                say(format!("illegal pid: {t}"));
+                failed += 1;
+            }
+        }
+    }
+    failed
+}
+
 // ---------- echo and printf ----------
 
 /// Decode backslash escapes. Returns false if `\c` asked to stop the output.
@@ -436,6 +579,11 @@ fn unescape(s: &str, out: &mut Vec<u8>, echo_style: bool) -> bool {
                 } else {
                     out.push(v as u8);
                 }
+            }
+            // `echo` reads an octal number only after `\0`
+            b'1'..=b'7' if echo_style => {
+                out.push(b'\\');
+                out.push(c);
             }
             b'0'..=b'7' => {
                 let mut v = 0u32;
@@ -496,6 +644,10 @@ fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
                 _ => escapes = false,
             }
         }
+        i += 1;
+    }
+    // for zsh a lone `-` ends the options
+    if zsh && args.get(i).is_some_and(|a| a == "-") {
         i += 1;
     }
     let rest = &args[i..];
@@ -1061,7 +1213,8 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         },
         Some("-") => match sh.get_var("OLDPWD") {
             Some(o) => {
-                print = true;
+                // a zsh with no terminal does not name the folder
+                print = !sh.opts.zsh;
                 o
             }
             None => return fail("cd", "OLDPWD not set"),
@@ -1081,7 +1234,13 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     let mut new = logical.clone();
     if physical || !try_dir(&logical) {
         if !try_dir(&target) {
-            return fail("cd", &format!("{target}: {}", sys::strerror(sys::errno())));
+            let e = sys::errno();
+            zsh::err(
+                Some("cd"),
+                &format!("{}: {target}", zsh::errno_text(e)),
+                &format!("cd: {target}: {}", sys::strerror(e)),
+            );
+            return Ok(1);
         }
         new = std::env::current_dir()
             .map(|d| d.to_string_lossy().into_owned())
