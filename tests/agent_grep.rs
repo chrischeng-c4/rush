@@ -21,7 +21,9 @@ use std::sync::Mutex;
 const ZSH: &str = "/bin/zsh";
 
 fn claude() -> Option<String> {
-    let c = std::env::var("HOME").ok().map(|home| format!("{home}/.local/bin/claude"));
+    let c = std::env::var("HOME")
+        .ok()
+        .map(|home| format!("{home}/.local/bin/claude"));
     let c = c.filter(|c| !c.contains(' ') && Path::new(c).exists() && Path::new(ZSH).exists());
     if c.is_none() {
         skipped("no ~/.local/bin/claude or no /bin/zsh");
@@ -38,13 +40,15 @@ struct Env {
 fn snapshot_text(home: &Path, claude: &str) -> String {
     let home = home.to_str().unwrap();
     let cut = home.rfind('/').unwrap();
-    let function = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude_grep_function.txt"))
-        .unwrap()
-        .replace("@CLAUDE1@", "/nonexistent/claude")
-        .replace("@CLAUDE2@", claude)
-        .replace("@HOME@", home)
-        .replace("@BASE@", &home[cut..])
-        .replace("@PARENT@", &home[..cut]);
+    let function = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude_grep_function.txt"),
+    )
+    .unwrap()
+    .replace("@CLAUDE1@", "/nonexistent/claude")
+    .replace("@CLAUDE2@", claude)
+    .replace("@HOME@", home)
+    .replace("@BASE@", &home[cut..])
+    .replace("@PARENT@", &home[..cut]);
     // the alias and its removal, as Claude Code writes them
     format!(
         "# Snapshot file\nunalias -a 2>/dev/null || true\n\
@@ -61,12 +65,20 @@ fn write(dir: &Path, path: &str, data: &[u8]) {
 
 /// Files of many kinds.
 fn main_tree(d: &Path) {
-    write(d, "a.txt", b"only_a here\nboth\nother line\nonly_a again x1\n\nOnly_A upper\n");
+    write(
+        d,
+        "a.txt",
+        b"only_a here\nboth\nother line\nonly_a again x1\n\nOnly_A upper\n",
+    );
     write(d, "b.txt", b"first\nboth\nb line only_b\n");
     write(d, "empty.txt", b"");
     write(d, "nonl.txt", b"x\nboth nonl only_nonl");
     write(d, "sp ace.txt", b"only_space foo\n");
-    write(d, "中文.txt", "中文 測試 only_cjk\n第二行 both\n".as_bytes());
+    write(
+        d,
+        "中文.txt",
+        "中文 測試 only_cjk\n第二行 both\n".as_bytes(),
+    );
     write(d, "sub/s.txt", b"only_s\nboth\n");
     write(d, "sub/s.md", b"only_md\n");
     write(d, "sub/deep/d.txt", b"one\nonly_deep foo.bar\ntwo\nthree\n");
@@ -77,8 +89,16 @@ fn main_tree(d: &Path) {
     write(d, "bom.txt", b"\xef\xbb\xbfonly_bom\nnext\n");
     write(d, "latin.txt", b"only_latin \xff\xfa\nplain\n");
     write(d, "ctl.txt", b"only_ctl \x01\n");
-    write(d, "long.txt", format!("{}only_long{}\n", "a".repeat(70000), "b".repeat(70000)).as_bytes());
-    write(d, "kelvin.txt", "only_\u{212a}elvin \u{17f}ome\n".as_bytes());
+    write(
+        d,
+        "long.txt",
+        format!("{}only_long{}\n", "a".repeat(70000), "b".repeat(70000)).as_bytes(),
+    );
+    write(
+        d,
+        "kelvin.txt",
+        "only_\u{212a}elvin \u{17f}ome\n".as_bytes(),
+    );
     write(d, ".git/g", b"only_git\n");
     write(d, "venv/v.txt", b"only_venv\n");
     write(d, "node_modules/m.js", b"only_nm\n");
@@ -162,7 +182,11 @@ impl Env {
     fn new(name: &str, claude: &str, large: bool) -> Env {
         let fx = Fixture::new(name);
         let snapshot = fx.dir.join("shell-snapshots/snapshot-zsh-1-test.sh");
-        write(&fx.dir, "shell-snapshots/snapshot-zsh-1-test.sh", snapshot_text(&fx.dir, claude).as_bytes());
+        write(
+            &fx.dir,
+            "shell-snapshots/snapshot-zsh-1-test.sh",
+            snapshot_text(&fx.dir, claude).as_bytes(),
+        );
         main_tree(&fx.dir.join("main"));
         ignore_tree(&fx.dir.join("ignore"));
         odd_tree(&fx.dir.join("odd"));
@@ -184,15 +208,26 @@ impl Env {
             self.fx.dir.join("cwd-out").display()
         );
         let dir = self.fx.dir.join(case.tree);
-        let vars = [("HOME", self.fx.dir.to_str().unwrap()), ("LC_ALL", locale), ("RUSH_AGENT_TRACE", trace.to_str().unwrap())];
-        let o = if shell == ZSH { run_in(&dir, ZSH, &["-c", &inv], None, &vars[..2]) } else { run_in(&dir, RUSH, &["--agent-prefix", &inv], None, &vars) };
+        let vars = [
+            ("HOME", self.fx.dir.to_str().unwrap()),
+            ("LC_ALL", locale),
+            ("RUSH_AGENT_TRACE", trace.to_str().unwrap()),
+        ];
+        let o = if shell == ZSH {
+            run_in(&dir, ZSH, &["-c", &inv], None, &vars[..2])
+        } else {
+            run_in(&dir, RUSH, &["--agent-prefix", &inv], None, &vars)
+        };
         (o, std::fs::read_to_string(&trace).unwrap_or_default())
     }
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = std::fs::set_permissions(self.fx.dir.join("odd/no"), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(
+            self.fx.dir.join("odd/no"),
+            std::fs::Permissions::from_mode(0o755),
+        );
     }
 }
 
@@ -223,7 +258,10 @@ fn by_file<'a>(dir: &Path, out: &'a str) -> std::collections::BTreeMap<String, V
         let text = line.trim_end_matches('\n');
         let mut ends: Vec<usize> = text.match_indices([':', '-']).map(|m| m.0).collect();
         ends.push(text.len());
-        let file = ends.iter().map(|e| &text[..*e]).find(|n| !n.is_empty() && dir.join(n).is_file());
+        let file = ends
+            .iter()
+            .map(|e| &text[..*e])
+            .find(|n| !n.is_empty() && dir.join(n).is_file());
         let key = match file {
             Some(f) => f.to_string(),
             None if text == "--" => last.clone(),
@@ -241,7 +279,12 @@ fn by_file<'a>(dir: &Path, out: &'a str) -> std::collections::BTreeMap<String, V
 /// The command with `-H` in place of `-h`, if it has `-h` and prints lines of files.
 fn with_names(cmd: &str) -> Option<String> {
     let mut words: Vec<String> = cmd.split(' ').map(String::from).collect();
-    let flags = words.iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('h') && !w.contains(['c', 'l', 'L', 'q']))?;
+    let flags = words.iter().position(|w| {
+        w.starts_with('-')
+            && !w.starts_with("--")
+            && w.contains('h')
+            && !w.contains(['c', 'l', 'L', 'q'])
+    })?;
     words[flags] = words[flags].replace('h', "H");
     Some(words.join(" "))
 }
@@ -250,16 +293,27 @@ fn with_names(cmd: &str) -> Option<String> {
 fn compare(env: &Env, case: &Case, locale: &str) -> Result<By, String> {
     let (z, _) = env.run(ZSH, case, locale);
     let (r, trace) = env.run(RUSH, case, locale);
-    let by = if trace.starts_with("rush") && !trace.contains("grep\tzsh") { By::Rush } else { By::Zsh };
+    let by = if trace.starts_with("rush") && !trace.contains("grep\tzsh") {
+        By::Rush
+    } else {
+        By::Zsh
+    };
     let dir = env.fx.dir.join(case.tree);
     let same = if let Some((whole, rest)) = case.cmd.split_once(" | head -1") {
         // one line of the whole result, whatever it is
-        let whole = Case { tree: case.tree, cmd: format!("{}{rest}", whole.trim_end_matches(" 2>&1")) };
+        let whole = Case {
+            tree: case.tree,
+            cmd: format!("{}{rest}", whole.trim_end_matches(" 2>&1")),
+        };
         let (all, _) = env.run(ZSH, &whole, locale);
         let lines: Vec<&str> = all.stdout.lines().chain(all.stderr.lines()).collect();
-        z.code == r.code && r.stdout.lines().count() == z.stdout.lines().count() && r.stdout.lines().all(|l| lines.contains(&l))
+        z.code == r.code
+            && r.stdout.lines().count() == z.stdout.lines().count()
+            && r.stdout.lines().all(|l| lines.contains(&l))
     } else {
-        let out = z.stdout == r.stdout || by_file(&dir, &z.stdout) == by_file(&dir, &r.stdout) && sorted(&z.stdout) == sorted(&r.stdout);
+        let out = z.stdout == r.stdout
+            || by_file(&dir, &z.stdout) == by_file(&dir, &r.stdout)
+                && sorted(&z.stdout) == sorted(&r.stdout);
         out && sorted(&z.stderr) == sorted(&r.stderr) && z.code == r.code
     };
     // without names the lines of the files cannot be told apart, and only the sorted
@@ -267,12 +321,37 @@ fn compare(env: &Env, case: &Case, locale: &str) -> Result<By, String> {
     // file, and it must be this output when the names are taken away
     if same && by == By::Rush {
         if let Some(named) = with_names(&case.cmd) {
-            let (n, _) = env.run(RUSH, &Case { tree: case.tree, cmd: named.clone() }, locale);
-            let bare: String = n.stdout.split_inclusive('\n').map(|l| l.split_once(':').filter(|(name, _)| dir.join(name).is_file()).map_or(l, |x| x.1)).collect();
+            let (n, _) = env.run(
+                RUSH,
+                &Case {
+                    tree: case.tree,
+                    cmd: named.clone(),
+                },
+                locale,
+            );
+            let bare: String = n
+                .stdout
+                .split_inclusive('\n')
+                .map(|l| {
+                    l.split_once(':')
+                        .filter(|(name, _)| dir.join(name).is_file())
+                        .map_or(l, |x| x.1)
+                })
+                .collect();
             if bare != r.stdout {
-                return Err(format!("{locale} [{}] {:?}: not the lines of {named:?} without the names", case.tree, case.cmd));
+                return Err(format!(
+                    "{locale} [{}] {:?}: not the lines of {named:?} without the names",
+                    case.tree, case.cmd
+                ));
             }
-            compare(env, &Case { tree: case.tree, cmd: named }, locale)?;
+            compare(
+                env,
+                &Case {
+                    tree: case.tree,
+                    cmd: named,
+                },
+                locale,
+            )?;
         }
     }
     if same {
@@ -297,14 +376,84 @@ fn compare(env: &Env, case: &Case, locale: &str) -> Result<By, String> {
 /// Trees with `.gitignore` files of lines from a list, at several depths.
 fn random_ignore_trees(d: &Path, seed: u64, count: usize) {
     const LINES: &[&str] = &[
-        "a", "b.txt", "*.log", "d", "d/", "/a", "/d/", "d/a", "d/e", "e/", "**/a", "d/**", "/d/**", "**/d/", "**/e/a", "d/**/b.txt",
-        "!a", "!*.log", "!d", "!d/", "!/d/a", "!d/a", "!**/b.txt", "!b.txt", "?", "[ab].txt", "[!a]*", "*", "!*/", "**", "d/*",
-        "!d/*.log", "*.t?t", "x y", "é*", "?.txt", "# note", "", "c.log ", "  a", "d/e/", "/d/e/*", "!e", "*/a", "*/*/a", ".h",
-        "!.git", "!.hg", "!*", "a/**", "**/**/a", "/**/b.txt", "./a", "d//a", "[a-c].log", "[^x]", "!", "/", "b.*", "*e*",
+        "a",
+        "b.txt",
+        "*.log",
+        "d",
+        "d/",
+        "/a",
+        "/d/",
+        "d/a",
+        "d/e",
+        "e/",
+        "**/a",
+        "d/**",
+        "/d/**",
+        "**/d/",
+        "**/e/a",
+        "d/**/b.txt",
+        "!a",
+        "!*.log",
+        "!d",
+        "!d/",
+        "!/d/a",
+        "!d/a",
+        "!**/b.txt",
+        "!b.txt",
+        "?",
+        "[ab].txt",
+        "[!a]*",
+        "*",
+        "!*/",
+        "**",
+        "d/*",
+        "!d/*.log",
+        "*.t?t",
+        "x y",
+        "é*",
+        "?.txt",
+        "# note",
+        "",
+        "c.log ",
+        "  a",
+        "d/e/",
+        "/d/e/*",
+        "!e",
+        "*/a",
+        "*/*/a",
+        ".h",
+        "!.git",
+        "!.hg",
+        "!*",
+        "a/**",
+        "**/**/a",
+        "/**/b.txt",
+        "./a",
+        "d//a",
+        "[a-c].log",
+        "[^x]",
+        "!",
+        "/",
+        "b.*",
+        "*e*",
     ];
     const FILES: &[&str] = &[
-        "a", "b.txt", "c.log", "x y", "é.txt", "d/a", "d/b.txt", "d/c.log", "d/e/a", "d/e/b.txt", "d/e/c.log", ".h/a", "f/d",
-        "e/a", ".git/a", "d/.hg/a",
+        "a",
+        "b.txt",
+        "c.log",
+        "x y",
+        "é.txt",
+        "d/a",
+        "d/b.txt",
+        "d/c.log",
+        "d/e/a",
+        "d/e/b.txt",
+        "d/e/c.log",
+        ".h/a",
+        "f/d",
+        "e/a",
+        ".git/a",
+        "d/.hg/a",
     ];
     let mut r = Random(seed | 1);
     for k in 0..count {
@@ -337,7 +486,11 @@ const CASES: &[(&str, &str, By)] = &[
     ("main", "grep -hn only_b a.txt b.txt", By::Rush),
     ("main", "grep -o 'only_[a-z]' a.txt b.txt", By::Rush),
     ("main", "grep -o 'onl+y_b' a.txt b.txt", By::Rush),
-    ("main", "grep -n -A1 -B1 only_b a.txt b.txt nonl.txt", By::Rush),
+    (
+        "main",
+        "grep -n -A1 -B1 only_b a.txt b.txt nonl.txt",
+        By::Rush,
+    ),
     ("main", "grep -w only_b a.txt b.txt", By::Rush),
     ("main", "grep -m1 only_a b.txt a.txt", By::Rush),
     ("main", "grep -i ONLY_B a.txt b.txt", By::Rush),
@@ -349,7 +502,11 @@ const CASES: &[(&str, &str, By)] = &[
     ("main", "grep only_a *.txt", By::Rush),
     ("main", "grep only_b b.t*", By::Rush),
     ("main", "grep only_b *.zzz; echo st=$?", By::Rush),
-    ("main", "grep only_b a.txt *.zzz 2>/dev/null; echo st=$?", By::Rush),
+    (
+        "main",
+        "grep only_b a.txt *.zzz 2>/dev/null; echo st=$?",
+        By::Rush,
+    ),
     ("main", "true\ngrep only_b *.zzz", By::Zsh),
     ("main", "grep -h only_a a.txt missing", By::Rush),
     ("main", "grep only_a a.txt missing empty.txt", By::Rush),
@@ -371,18 +528,42 @@ const CASES: &[(&str, &str, By)] = &[
     ("main", "grep -l only_hidden . .hidden", By::Rush),
     ("main", "grep -l both a.txt sub/ b.txt 2>&1", By::Rush),
     ("main", "grep -rn 'only_s\\|only_md' .", By::Rush),
-    ("main", "grep -rl --exclude-dir='.*' both sub/.; echo st=$?", By::Rush),
-    ("main", "grep -o 'only_[a-z]*\\|only_a here' a.txt b.txt", By::Rush),
-    ("main", "grep -L zzz_none a.txt sub missing; echo st=$?", By::Rush),
+    (
+        "main",
+        "grep -rl --exclude-dir='.*' both sub/.; echo st=$?",
+        By::Rush,
+    ),
+    (
+        "main",
+        "grep -o 'only_[a-z]*\\|only_a here' a.txt b.txt",
+        By::Rush,
+    ),
+    (
+        "main",
+        "grep -L zzz_none a.txt sub missing; echo st=$?",
+        By::Rush,
+    ),
     ("main", "grep -rl only_a . --exclude-dir='.*'", By::Rush),
-    ("main", "grep -rl only_s sub --exclude-dir=sub; echo st=$?", By::Rush),
-    ("main", "grep -rl only_deep sub/deep --exclude-dir=sub", By::Rush),
+    (
+        "main",
+        "grep -rl only_s sub --exclude-dir=sub; echo st=$?",
+        By::Rush,
+    ),
+    (
+        "main",
+        "grep -rl only_deep sub/deep --exclude-dir=sub",
+        By::Rush,
+    ),
     ("main", "grep -c only_a a.txt /dev/null", By::Rush),
     // `-l`, `-L`: the function makes ugrep search one file after the other
     ("main", "grep -l both a.txt b.txt nonl.txt", By::Rush),
     ("main", "grep -l both nonl.txt b.txt a.txt", By::Rush),
     ("main", "grep -il only_a b.txt a.txt 中文.txt", By::Rush),
-    ("main", "grep -L both a.txt empty.txt b.txt 'sp ace.txt'", By::Rush),
+    (
+        "main",
+        "grep -L both a.txt empty.txt b.txt 'sp ace.txt'",
+        By::Rush,
+    ),
     ("main", "grep -L both a.txt b.txt; echo st=$?", By::Rush),
     ("main", "grep -l zzz_none a.txt b.txt; echo st=$?", By::Rush),
     ("main", "grep -l both a.txt b.txt | head -1", By::Rush),
@@ -399,30 +580,58 @@ const CASES: &[(&str, &str, By)] = &[
     ("main", "grep -n only_a missing a.txt nope 2>&1", By::Rush),
     ("main", "grep only_a missing; echo st=$?", By::Rush),
     ("main", "grep -s only_a a.txt missing; echo st=$?", By::Rush),
-    ("main", "grep -l both a.txt missing b.txt 2>/dev/null; echo st=$?", By::Rush),
+    (
+        "main",
+        "grep -l both a.txt missing b.txt 2>/dev/null; echo st=$?",
+        By::Rush,
+    ),
     ("main", "grep only_a a.txt/x; echo st=$?", By::Rush),
     ("main", "grep -w only_a a.txt missing", By::Rush),
     // one file that the routing cannot look at
     ("main", "cd sub && grep -n only_s s.txt", By::Rush),
     ("main", "f=a.txt; grep -c only_a $f", By::Rush),
     ("main", "true && grep -v only_a sub/s.txt", By::Rush),
-    ("main", "cd sub && grep only_md s.md && grep only_s s.txt", By::Rush),
+    (
+        "main",
+        "cd sub && grep only_md s.md && grep only_s s.txt",
+        By::Rush,
+    ),
     ("main", "grep only_a a.txt; grep only_b b.txt", By::Rush),
-    ("main", "for f in a.txt b.txt; do grep only_a $f; done", By::Zsh),
+    (
+        "main",
+        "for f in a.txt b.txt; do grep only_a $f; done",
+        By::Zsh,
+    ),
     ("main", "grep only_a a.txt >&-; echo st=$?", By::Zsh),
-    ("main", "set -o pipefail; grep only_a a.txt b.txt | head -1", By::Zsh),
+    (
+        "main",
+        "set -o pipefail; grep only_a a.txt b.txt | head -1",
+        By::Zsh,
+    ),
     ("main", "grep only_a a.txt >> ./a.txt; echo st=$?", By::Zsh),
     // the output of the search in other places
     ("main", "x=$(grep -rn only_deep .); echo \"[$x]\"", By::Rush),
     ("main", "grep -l both a.txt b.txt | wc -l", By::Rush),
-    ("main", "if grep -q both a.txt b.txt; then echo yes; fi", By::Rush),
+    (
+        "main",
+        "if grep -q both a.txt b.txt; then echo yes; fi",
+        By::Rush,
+    ),
     ("main", "v=only_b; grep $v a.txt b.txt", By::Zsh),
-    ("main", "f='a.txt b.txt'; grep only_b $f; echo st=$?", By::Rush),
+    (
+        "main",
+        "f='a.txt b.txt'; grep only_b $f; echo st=$?",
+        By::Rush,
+    ),
     ("main", "e=; echo only_b | grep only_b $e", By::Rush),
     ("main", "grep only_bom < bom.txt", By::Zsh),
     ("main", "cat bom.txt | grep only_bom", By::Zsh),
     ("main", "grep -rn --exclude='s*' only_deep .", By::Rush),
-    ("main", "grep -l both a.txt '缺 檔' b.txt; echo st=$?", By::Rush),
+    (
+        "main",
+        "grep -l both a.txt '缺 檔' b.txt; echo st=$?",
+        By::Rush,
+    ),
     ("main", "grep only_b b.txt '缺 檔'", By::Rush),
     // folders
     ("main", "grep -r only_deep .", By::Rush),
@@ -466,8 +675,16 @@ const CASES: &[(&str, &str, By)] = &[
     ("main", "grep -rn --exclude='*.txt' only_md sub", By::Rush),
     ("main", "grep -rn --exclude-dir=deep only_s sub", By::Rush),
     ("main", "grep -rn --exclude-dir=sub only_hidden .", By::Rush),
-    ("main", "grep -rn --include=*.md only_md sub; echo st=$?", By::Rush),
-    ("main", "grep -sn only_a missing a.txt; echo st=$?", By::Rush),
+    (
+        "main",
+        "grep -rn --include=*.md only_md sub; echo st=$?",
+        By::Rush,
+    ),
+    (
+        "main",
+        "grep -sn only_a missing a.txt; echo st=$?",
+        By::Rush,
+    ),
     ("main", "grep -rn only_a a.txt", By::Rush),
     ("main", "echo only_deep | grep -r only_deep", By::Zsh),
     // `.gitignore`
@@ -485,10 +702,18 @@ const CASES: &[(&str, &str, By)] = &[
     ("ignore", "grep -r zzz_none .; echo st=$?", By::Rush),
     ("ignore", "grep -l only_ign igfile.txt keep.txt", By::Rush),
     ("ignore", "cd sub && grep -r only_subx .", By::Rush),
-    ("taken", "grep -r only_taken back --exclude='*.txt'", By::Rush),
+    (
+        "taken",
+        "grep -r only_taken back --exclude='*.txt'",
+        By::Rush,
+    ),
     ("taken", "grep -r only_hg back", By::Rush),
     ("taken", "grep -r zzz_none back; echo st=$?", By::Rush),
-    ("taken", "grep -r only_dirsub dirs --exclude-dir=sub", By::Rush),
+    (
+        "taken",
+        "grep -r only_dirsub dirs --exclude-dir=sub",
+        By::Rush,
+    ),
     ("taken", "grep -r only_dirsub dirs", By::Rush),
     // a link as an argument is followed
     ("main", "grep -rn only_a link.txt", By::Rush),
@@ -500,7 +725,11 @@ const CASES: &[(&str, &str, By)] = &[
     ("odd", "grep -rq only_ok .; echo st=$?", By::Rush),
     ("odd", "grep -r only_fifo fifo", By::Rush),
     // a search does not read its own output
-    ("main", "grep -r only_s sub >> sub/s.md; tail -1 sub/s.md; printf 'only_md\\n' > sub/s.md", By::Rush),
+    (
+        "main",
+        "grep -r only_s sub >> sub/s.md; tail -1 sub/s.md; printf 'only_md\\n' > sub/s.md",
+        By::Rush,
+    ),
 ];
 
 #[test]
@@ -513,15 +742,25 @@ fn search_forms_are_the_same() {
     let mut failures = Vec::new();
     for locale in ["C", "en_US.UTF-8"] {
         for (tree, cmd, want) in CASES {
-            let case = Case { tree, cmd: cmd.to_string() };
+            let case = Case {
+                tree,
+                cmd: cmd.to_string(),
+            };
             match compare(&env, &case, locale) {
                 Ok(by) if by == *want => {}
-                Ok(by) => failures.push(format!("{locale} [{tree}] {cmd:?}: {by:?} ran the search, not {want:?}")),
+                Ok(by) => failures.push(format!(
+                    "{locale} [{tree}] {cmd:?}: {by:?} ran the search, not {want:?}"
+                )),
                 Err(e) => failures.push(e),
             }
         }
     }
-    assert!(failures.is_empty(), "{} failures\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} failures\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// The order of the files: the arguments in their order, and in a folder the names
@@ -542,7 +781,14 @@ fn order_of_the_files() {
             ("grep -rl hit b a C", "b\na/A\na/z\nC\n"),
             ("grep hit b a.c C", "b:hit\na.c:hit\nC:hit\n"),
         ] {
-            let (out, trace) = env.run(RUSH, &Case { tree: "order", cmd: cmd.to_string() }, locale);
+            let (out, trace) = env.run(
+                RUSH,
+                &Case {
+                    tree: "order",
+                    cmd: cmd.to_string(),
+                },
+                locale,
+            );
             assert_eq!(out.stdout, want, "{locale} {cmd}");
             assert_eq!(trace, "rush\t\n", "{locale} {cmd}");
         }
@@ -571,7 +817,14 @@ fn search_of_a_large_tree() {
         ("grep -rn common more", By::Rush),
         ("grep -rn 'common.' more/d0/f0.txt more/zlatin.txt", By::Zsh),
     ] {
-        match compare(&env, &Case { tree: "large", cmd: cmd.to_string() }, "C") {
+        match compare(
+            &env,
+            &Case {
+                tree: "large",
+                cmd: cmd.to_string(),
+            },
+            "C",
+        ) {
             Ok(by) if by == want => {}
             Ok(by) => failures.push(format!("{cmd:?}: {by:?} ran the search, not {want:?}")),
             Err(e) => failures.push(e),
@@ -596,7 +849,11 @@ fn search_of_a_long_line() {
         let dir = env.fx.dir.join(dir);
         write(&dir, "no.js", format!("{a}c\n").as_bytes());
         write(&dir, "yes.js", format!("{a}b\nshort ab\n").as_bytes());
-        write(&dir, "dots.js", format!("{}\n", "a.".repeat(n / 2)).as_bytes());
+        write(
+            &dir,
+            "dots.js",
+            format!("{}\n", "a.".repeat(n / 2)).as_bytes(),
+        );
     }
     let mut failures = Vec::new();
     for cmd in [
@@ -613,14 +870,27 @@ fn search_of_a_long_line() {
         "grep -w -n 'a.*b' DIR/yes.js DIR/dots.js",
         "grep -x -c 'a*b' DIR/yes.js DIR/no.js",
     ] {
-        if let Err(e) = compare(&env, &Case { tree: "main", cmd: cmd.replace("DIR", "min") }, "C") {
+        if let Err(e) = compare(
+            &env,
+            &Case {
+                tree: "main",
+                cmd: cmd.replace("DIR", "min"),
+            },
+            "C",
+        ) {
             failures.push(e);
         }
-        let case = Case { tree: "main", cmd: format!("{} > /dev/null", cmd.replace("DIR", "big")) };
+        let case = Case {
+            tree: "main",
+            cmd: format!("{} > /dev/null", cmd.replace("DIR", "big")),
+        };
         let start = std::time::Instant::now();
         let (_, trace) = env.run(RUSH, &case, "C");
         let took = start.elapsed();
-        if !trace.starts_with("rush") || trace.contains("grep\tzsh") || took > std::time::Duration::from_secs(30) {
+        if !trace.starts_with("rush")
+            || trace.contains("grep\tzsh")
+            || took > std::time::Duration::from_secs(30)
+        {
             failures.push(format!("{:?}: {took:?} {trace:?}", case.cmd));
             break;
         }
@@ -638,7 +908,20 @@ fn same_as_zsh(name: &str, files: &[(&str, &str)], cmds: &[&str]) {
     for (file, text) in files {
         write(&env.fx.dir.join("main/min"), file, text.as_bytes());
     }
-    let failures: Vec<String> = cmds.iter().filter_map(|cmd| compare(&env, &Case { tree: "main", cmd: cmd.to_string() }, "C").err()).collect();
+    let failures: Vec<String> = cmds
+        .iter()
+        .filter_map(|cmd| {
+            compare(
+                &env,
+                &Case {
+                    tree: "main",
+                    cmd: cmd.to_string(),
+                },
+                "C",
+            )
+            .err()
+        })
+        .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -648,7 +931,12 @@ fn same_as_zsh(name: &str, files: &[(&str, &str)], cmds: &[&str]) {
 fn inverted_search_that_the_system_grep_runs() {
     same_as_zsh(
         "agent-search-inverted",
-        &[("a", "foo\nbar\n"), ("b", "bar\n"), ("c", "foo\n"), ("nonl", "foo\nbar")],
+        &[
+            ("a", "foo\nbar\n"),
+            ("b", "bar\n"),
+            ("c", "foo\n"),
+            ("nonl", "foo\nbar"),
+        ],
         &[
             "grep -Lv foo min/a min/b min/c",
             "grep -L -v foo min/a min/c",
@@ -670,7 +958,15 @@ fn search_of_a_very_deep_tree() {
         dir.push_str("/d");
     }
     let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), *t)).collect();
-    same_as_zsh("agent-search-deep", &files, &["grep -rl x min/deep", "grep -rc x min", "grep -rl x min/top min/deep/d/d"]);
+    same_as_zsh(
+        "agent-search-deep",
+        &files,
+        &[
+            "grep -rl x min/deep",
+            "grep -rc x min",
+            "grep -rl x min/top min/deep/d/d",
+        ],
+    );
 }
 
 /// The basic pattern `.+` and nothing more means to ugrep what it means to `-E`, with
@@ -723,15 +1019,30 @@ fn word_search_with_an_optional_end() {
 /// status with `-v` and `-L`.
 #[test]
 fn search_with_output_to_null() {
-    let cmds: Vec<String> = ["-rv", "-rvc", "-rL", "-rLv", "-L", "-r", "-rl", "-rc", "-rn", "-rvn"]
-        .iter()
-        .flat_map(|flags| ["all", "some", "none", "empty"].iter().map(move |f| format!("grep {flags} foo min/{f} > /dev/null; echo $?")))
-        .collect();
+    let cmds: Vec<String> = [
+        "-rv", "-rvc", "-rL", "-rLv", "-L", "-r", "-rl", "-rc", "-rn", "-rvn",
+    ]
+    .iter()
+    .flat_map(|flags| {
+        ["all", "some", "none", "empty"]
+            .iter()
+            .map(move |f| format!("grep {flags} foo min/{f} > /dev/null; echo $?"))
+    })
+    .collect();
     let mut cmds: Vec<&str> = cmds.iter().map(|c| c.as_str()).collect();
     cmds.push("grep -n foo min/all min/missing > /dev/null; echo $?");
     cmds.push("grep -rl foo min min/missing > /dev/null; echo $?");
     cmds.push("grep -l foo min min/all > /dev/null; echo $?");
-    same_as_zsh("agent-search-null", &[("all", "foo\nfoo\n"), ("some", "foo\nbar\n"), ("none", "bar\n"), ("empty", "")], &cmds);
+    same_as_zsh(
+        "agent-search-null",
+        &[
+            ("all", "foo\nfoo\n"),
+            ("some", "foo\nbar\n"),
+            ("none", "bar\n"),
+            ("empty", ""),
+        ],
+        &cmds,
+    );
 }
 
 /// After output is written, the function searches a file that rush cannot read as ugrep
@@ -750,7 +1061,10 @@ fn a_file_that_is_not_searched_is_named() {
     let nowhere = env.fx.dir.join("nowhere");
     let no_zsh = nowhere.join("zsh");
     // without the zsh that runs the function, and without a place for its output
-    let broken = [("SHELL", no_zsh.to_str().unwrap()), ("TMPDIR", nowhere.to_str().unwrap())];
+    let broken = [
+        ("SHELL", no_zsh.to_str().unwrap()),
+        ("TMPDIR", nowhere.to_str().unwrap()),
+    ];
     let mut failures = Vec::new();
     for (var, value) in broken {
         for flags in ["-n", "-c", "-l"] {
@@ -760,11 +1074,27 @@ fn a_file_that_is_not_searched_is_named() {
                 env.snapshot.display(),
                 env.fx.dir.join("cwd-out").display()
             );
-            let vars = [("HOME", env.fx.dir.to_str().unwrap()), ("LC_ALL", "C"), (var, value)];
-            let out = run_in(&env.fx.dir.join("main"), RUSH, &["--agent-prefix", &inv], None, &vars);
-            let said = out.stderr.lines().any(|l| l.contains("min/latin") && l.contains("incomplete"));
+            let vars = [
+                ("HOME", env.fx.dir.to_str().unwrap()),
+                ("LC_ALL", "C"),
+                (var, value),
+            ];
+            let out = run_in(
+                &env.fx.dir.join("main"),
+                RUSH,
+                &["--agent-prefix", &inv],
+                None,
+                &vars,
+            );
+            let said = out
+                .stderr
+                .lines()
+                .any(|l| l.contains("min/latin") && l.contains("incomplete"));
             if !said || out.code != 2 {
-                failures.push(format!("{var} {flags}: status {} {:?} {:?}", out.code, out.stdout, out.stderr));
+                failures.push(format!(
+                    "{var} {flags}: status {} {:?} {:?}",
+                    out.code, out.stdout, out.stderr
+                ));
             }
         }
     }
@@ -782,7 +1112,14 @@ fn search_with_a_file_that_cannot_be_read() {
     };
     let env = Env::new("agent-search-unreadable", &claude, false);
     let dir = env.fx.dir.join("main/min");
-    for (file, text) in [("ok", "needle\n"), ("no", "needle\n"), ("none", "x\n"), ("t/a", "needle\n"), ("t/no", "needle\n"), ("t/locked/f", "needle\n")] {
+    for (file, text) in [
+        ("ok", "needle\n"),
+        ("no", "needle\n"),
+        ("none", "x\n"),
+        ("t/a", "needle\n"),
+        ("t/no", "needle\n"),
+        ("t/locked/f", "needle\n"),
+    ] {
         write(&dir, file, text.as_bytes());
     }
     let closed = ["no", "t/no", "t/locked"];
@@ -790,7 +1127,17 @@ fn search_with_a_file_that_cannot_be_read() {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0)).unwrap();
     }
     let mut failures = Vec::new();
-    let files = ["ok no", "no ok", "none ok no", "none no", "ok missing", "-r ok no", "-r no ok", "ok t/locked", "t/locked ok"];
+    let files = [
+        "ok no",
+        "no ok",
+        "none ok no",
+        "none no",
+        "ok missing",
+        "-r ok no",
+        "-r no ok",
+        "ok t/locked",
+        "t/locked ok",
+    ];
     for flags in ["", "-n", "-c", "-l", "-L", "-q", "-s", "-ql", "-ls"] {
         for f in files {
             let (flags, f) = match f.strip_prefix("-r ") {
@@ -803,13 +1150,31 @@ fn search_with_a_file_that_cannot_be_read() {
             }
         }
     }
-    for cmd in ["grep -l -r needle min/t > /dev/null; echo st=$?", "grep -l needle min/t min/ok > /dev/null; echo st=$?"] {
-        failures.extend(compare(&env, &Case { tree: "main", cmd: cmd.to_string() }, "C").err());
+    for cmd in [
+        "grep -l -r needle min/t > /dev/null; echo st=$?",
+        "grep -l needle min/t min/ok > /dev/null; echo st=$?",
+    ] {
+        failures.extend(
+            compare(
+                &env,
+                &Case {
+                    tree: "main",
+                    cmd: cmd.to_string(),
+                },
+                "C",
+            )
+            .err(),
+        );
     }
     for name in closed {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    assert!(failures.is_empty(), "{} differences\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 // ---------- the matrix ----------
@@ -830,54 +1195,221 @@ impl Random {
 }
 
 const PATTERNS: &[&str] = &[
-    "zzz_none", "only_a", "only_b", "only_s", "only_deep", "both", "line", "ONLY_B", "only_[b]", "only.b", "on+ly_b", "onlyy*_b",
-    "^only_b", "only_b$", "nonl$", "only_nonl", "only_space", "only_md", "only_hidden", "only_dot", "only_bin", "only_crlf",
-    "crlf$", "only_bom", "^only_bom", "only_u", "only_latin", "only_ctl", "only_long", "only_kelvin", "only_cjk", "測試",
-    ".+", "only_a\\.*", "only_bb*", "nonl *", "foo.*", "only_[a-z]*", "only_de\\?p", "only_git", "only_venv", "only_nm", "foo.bar", "foo\\.bar", "only_a|zzz_none", "zzz_none\\|only_deep", "(only_deep)",
-    "only_s|only_md", "only_a\\|only_b$", "^only_s\\|both\\|nonl$", "kelvin", "some", "Only_A", "more", "x", "second",
+    "zzz_none",
+    "only_a",
+    "only_b",
+    "only_s",
+    "only_deep",
+    "both",
+    "line",
+    "ONLY_B",
+    "only_[b]",
+    "only.b",
+    "on+ly_b",
+    "onlyy*_b",
+    "^only_b",
+    "only_b$",
+    "nonl$",
+    "only_nonl",
+    "only_space",
+    "only_md",
+    "only_hidden",
+    "only_dot",
+    "only_bin",
+    "only_crlf",
+    "crlf$",
+    "only_bom",
+    "^only_bom",
+    "only_u",
+    "only_latin",
+    "only_ctl",
+    "only_long",
+    "only_kelvin",
+    "only_cjk",
+    "測試",
+    ".+",
+    "only_a\\.*",
+    "only_bb*",
+    "nonl *",
+    "foo.*",
+    "only_[a-z]*",
+    "only_de\\?p",
+    "only_git",
+    "only_venv",
+    "only_nm",
+    "foo.bar",
+    "foo\\.bar",
+    "only_a|zzz_none",
+    "zzz_none\\|only_deep",
+    "(only_deep)",
+    "only_s|only_md",
+    "only_a\\|only_b$",
+    "^only_s\\|both\\|nonl$",
+    "kelvin",
+    "some",
+    "Only_A",
+    "more",
+    "x",
+    "second",
 ];
 
 const IGNORE_PATTERNS: &[&str] = &[
-    "zzz_none", "only_ign", "only_keep", "only_build", "only_anch", "only_subanch", "only_subx", "only_gg", "only_cache",
-    "only_logs", "only_fine", "only_nmd", "only_omd", "only_othermd", "only_buildfile", "both", "only_comment",
+    "zzz_none",
+    "only_ign",
+    "only_keep",
+    "only_build",
+    "only_anch",
+    "only_subanch",
+    "only_subx",
+    "only_gg",
+    "only_cache",
+    "only_logs",
+    "only_fine",
+    "only_nmd",
+    "only_omd",
+    "only_othermd",
+    "only_buildfile",
+    "both",
+    "only_comment",
 ];
 
 const MULTI_FLAGS: &[&str] = &[
-    "", "-n", "-l", "-L", "-q", "-h", "-H", "-i", "-il", "-s", "-sq", "-lm1", "-o", "-w", "-x", "-A1", "-n -C1", "-B2", "-E",
-    "-F", "-c", "-v", "-lv", "-nH", "-qi", "-no", "-m 1", "-lq", "-Lv", "-vL", "-vc", "-nw", "-cw", "-lw", "-wi",
+    "", "-n", "-l", "-L", "-q", "-h", "-H", "-i", "-il", "-s", "-sq", "-lm1", "-o", "-w", "-x",
+    "-A1", "-n -C1", "-B2", "-E", "-F", "-c", "-v", "-lv", "-nH", "-qi", "-no", "-m 1", "-lq",
+    "-Lv", "-vL", "-vc", "-nw", "-cw", "-lw", "-wi",
 ];
 
 const MULTI_FILES: &[&str] = &[
-    "a.txt b.txt", "b.txt a.txt", "a.txt b.txt empty.txt nonl.txt", "a.txt missing.txt", "missing1 missing2", "missing1 b.txt nope",
-    "*.txt", "b*.txt", "'sp ace.txt' 中文.txt", "a.txt link.txt", "b.txt a.txt/x", "bin.dat a.txt", "crlf.txt a.txt",
-    "bom.txt b.txt", "latin.txt b.txt", "*.zzz", "missing1 b.txt empty.txt", "ctl.txt empty.txt", "long.txt b.txt", "kelvin.txt b.txt",
-    "sub/s.txt sub/s.md sub/deep/d.txt", "sub/*", "a.txt sub", "a.txt a.txt", "./b.txt sub/../a.txt", "a.txt /dev/null",
-    "empty.txt", "b.txt", "missing1", "a.txt -", "sub/s.txt dirlink/s.md broken",
+    "a.txt b.txt",
+    "b.txt a.txt",
+    "a.txt b.txt empty.txt nonl.txt",
+    "a.txt missing.txt",
+    "missing1 missing2",
+    "missing1 b.txt nope",
+    "*.txt",
+    "b*.txt",
+    "'sp ace.txt' 中文.txt",
+    "a.txt link.txt",
+    "b.txt a.txt/x",
+    "bin.dat a.txt",
+    "crlf.txt a.txt",
+    "bom.txt b.txt",
+    "latin.txt b.txt",
+    "*.zzz",
+    "missing1 b.txt empty.txt",
+    "ctl.txt empty.txt",
+    "long.txt b.txt",
+    "kelvin.txt b.txt",
+    "sub/s.txt sub/s.md sub/deep/d.txt",
+    "sub/*",
+    "a.txt sub",
+    "a.txt a.txt",
+    "./b.txt sub/../a.txt",
+    "a.txt /dev/null",
+    "empty.txt",
+    "b.txt",
+    "missing1",
+    "a.txt -",
+    "sub/s.txt dirlink/s.md broken",
 ];
 
 const TREE_FLAGS: &[&str] = &[
-    "-r", "-rn", "-rl", "-rq", "-rh", "-rH", "-ri", "-rw", "-ro", "-r -A1", "-rn -C1", "-rm1", "-rc", "-R", "-rs", "-rlq",
-    "-rin", "-rE", "-rF", "-rlw", "-rx", "-rsq", "-r -n -B1", "-rnw", "-rwc", "-rLv",
+    "-r",
+    "-rn",
+    "-rl",
+    "-rq",
+    "-rh",
+    "-rH",
+    "-ri",
+    "-rw",
+    "-ro",
+    "-r -A1",
+    "-rn -C1",
+    "-rm1",
+    "-rc",
+    "-R",
+    "-rs",
+    "-rlq",
+    "-rin",
+    "-rE",
+    "-rF",
+    "-rlw",
+    "-rx",
+    "-rsq",
+    "-r -n -B1",
+    "-rnw",
+    "-rwc",
+    "-rLv",
 ];
 
 const TREE_ROOTS: &[&str] = &[
-    "", ".", "./", "sub", "sub/", "./sub", "sub/.", "a.txt", "sub a.txt", "sub missing", "missing", "sub .", "sub/deep sub/s.txt",
-    "dirlink", "sub/deep/../deep", "link.txt",
+    "",
+    ".",
+    "./",
+    "sub",
+    "sub/",
+    "./sub",
+    "sub/.",
+    "a.txt",
+    "sub a.txt",
+    "sub missing",
+    "missing",
+    "sub .",
+    "sub/deep sub/s.txt",
+    "dirlink",
+    "sub/deep/../deep",
+    "link.txt",
 ];
 
 const FILTERS: &[&str] = &[
-    "", "", "", "--include='*.txt'", "--include='*.md'", "--exclude='*.txt'", "--exclude-dir=sub", "--include='*.txt' --exclude-dir=deep",
-    "--include='s*'", "--exclude-dir='.*'", "--include='*.md' --include='*.txt'", "--exclude='s*' --exclude='*.dat'", "--include=.dot",
+    "",
+    "",
+    "",
+    "--include='*.txt'",
+    "--include='*.md'",
+    "--exclude='*.txt'",
+    "--exclude-dir=sub",
+    "--include='*.txt' --exclude-dir=deep",
+    "--include='s*'",
+    "--exclude-dir='.*'",
+    "--include='*.md' --include='*.txt'",
+    "--exclude='s*' --exclude='*.dat'",
+    "--include=.dot",
 ];
 
-const IGNORE_ROOTS: &[&str] = &["", ".", "sub", "sub/deep", "other", "build", "fine sub", "igfile.txt", "gg", "./"];
+const IGNORE_ROOTS: &[&str] = &[
+    "",
+    ".",
+    "sub",
+    "sub/deep",
+    "other",
+    "build",
+    "fine sub",
+    "igfile.txt",
+    "gg",
+    "./",
+];
 
-const ENDS: &[&str] = &["", "", "", " 2>&1", "; echo st=$?", " 2>/dev/null", " | head -1", " && echo yes", " | cat", " > /dev/null; echo st=$?"];
+const ENDS: &[&str] = &[
+    "",
+    "",
+    "",
+    " 2>&1",
+    "; echo st=$?",
+    " 2>/dev/null",
+    " | head -1",
+    " && echo yes",
+    " | cat",
+    " > /dev/null; echo st=$?",
+];
 
 const RANDOM_TREES: usize = 60;
 
 fn matrix_seed() -> u64 {
-    std::env::var("GREP_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x9e37_79b9_7f4a_7c15)
+    std::env::var("GREP_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
 }
 
 fn matrix_cases(multi: usize, tree: usize, ignore: usize, random: usize) -> Vec<Case> {
@@ -887,47 +1419,129 @@ fn matrix_cases(multi: usize, tree: usize, ignore: usize, random: usize) -> Vec<
     for _ in 0..multi {
         let cmd = format!("grep {} -- {}", r.pick(MULTI_FLAGS), "");
         let flags = cmd.trim_end_matches(" -- ").to_string();
-        let cmd = format!("{flags} '{}' {}{}", r.pick(PATTERNS), r.pick(MULTI_FILES), r.pick(ENDS));
+        let cmd = format!(
+            "{flags} '{}' {}{}",
+            r.pick(PATTERNS),
+            r.pick(MULTI_FILES),
+            r.pick(ENDS)
+        );
         cases.push(Case { tree: "main", cmd });
     }
     for _ in 0..tree {
-        let cmd = format!("grep {} {} '{}' {}{}", r.pick(TREE_FLAGS), r.pick(FILTERS), r.pick(PATTERNS), r.pick(TREE_ROOTS), r.pick(ENDS));
+        let cmd = format!(
+            "grep {} {} '{}' {}{}",
+            r.pick(TREE_FLAGS),
+            r.pick(FILTERS),
+            r.pick(PATTERNS),
+            r.pick(TREE_ROOTS),
+            r.pick(ENDS)
+        );
         cases.push(Case { tree: "main", cmd });
     }
     for _ in 0..ignore {
-        let cmd = format!("grep {} {} '{}' {}{}", r.pick(TREE_FLAGS), r.pick(FILTERS), r.pick(IGNORE_PATTERNS), r.pick(IGNORE_ROOTS), r.pick(ENDS));
-        cases.push(Case { tree: "ignore", cmd });
+        let cmd = format!(
+            "grep {} {} '{}' {}{}",
+            r.pick(TREE_FLAGS),
+            r.pick(FILTERS),
+            r.pick(IGNORE_PATTERNS),
+            r.pick(IGNORE_ROOTS),
+            r.pick(ENDS)
+        );
+        cases.push(Case {
+            tree: "ignore",
+            cmd,
+        });
     }
     for _ in 0..ignore / 2 {
-        let pattern = r.pick(&["only_taken", "only_plain", "only_hg", "only_dirsub", "zzz_none"]);
-        let root = r.pick(&["", ".", "back", "dirs", "back dirs", "back/taken.txt", "back/.hg/h"]);
-        let cmd = format!("grep {} {} '{pattern}' {root}{}", r.pick(TREE_FLAGS), r.pick(FILTERS), r.pick(ENDS));
+        let pattern = r.pick(&[
+            "only_taken",
+            "only_plain",
+            "only_hg",
+            "only_dirsub",
+            "zzz_none",
+        ]);
+        let root = r.pick(&[
+            "",
+            ".",
+            "back",
+            "dirs",
+            "back dirs",
+            "back/taken.txt",
+            "back/.hg/h",
+        ]);
+        let cmd = format!(
+            "grep {} {} '{pattern}' {root}{}",
+            r.pick(TREE_FLAGS),
+            r.pick(FILTERS),
+            r.pick(ENDS)
+        );
         cases.push(Case { tree: "taken", cmd });
     }
-    for flags in ["", "-n", "-l", "-q", "-r", "-rn", "-rl", "-rq", "-s", "-rs", "-c", "-h", "-v", "-vc", "-rvc", "-rvl", "-rvL", "-rvq", "-rvn", "-rvlc"] {
-        for files in ["ok.txt closed.txt", "no/no.txt ok.txt", "ok.txt missing", ".", "fifo", "no", "fifo/f.txt ok.txt", "wide", "wide/utf16.txt ok.txt"] {
+    for flags in [
+        "", "-n", "-l", "-q", "-r", "-rn", "-rl", "-rq", "-s", "-rs", "-c", "-h", "-v", "-vc",
+        "-rvc", "-rvl", "-rvL", "-rvq", "-rvn", "-rvlc",
+    ] {
+        for files in [
+            "ok.txt closed.txt",
+            "no/no.txt ok.txt",
+            "ok.txt missing",
+            ".",
+            "fifo",
+            "no",
+            "fifo/f.txt ok.txt",
+            "wide",
+            "wide/utf16.txt ok.txt",
+        ] {
             for pattern in ["only_ok", "zzz_none", "both", "only_fifo", "only_u"] {
-                cases.push(Case { tree: "odd", cmd: format!("grep {flags} {pattern} {files}; echo st=$?") });
+                cases.push(Case {
+                    tree: "odd",
+                    cmd: format!("grep {flags} {pattern} {files}; echo st=$?"),
+                });
             }
         }
     }
     // no output to show, and a file or a folder that cannot be read, before and after
     // the file that matches
-    for flags in ["", "-n", "-c", "-l", "-L", "-q", "-s", "-ql", "-qL", "-ls", "-o", "-h", "-m1", "-v"] {
+    for flags in [
+        "", "-n", "-c", "-l", "-L", "-q", "-s", "-ql", "-qL", "-ls", "-o", "-h", "-m1", "-v",
+    ] {
         for files in [
-            "ok.txt closed.txt", "closed.txt ok.txt", "ok.txt no/no.txt", "no/no.txt ok.txt", "ok.txt no", "no ok.txt",
-            "wide/utf16.txt ok.txt closed.txt", "closed.txt ok.txt missing", "-r ok.txt closed.txt", "-r ok.txt no",
+            "ok.txt closed.txt",
+            "closed.txt ok.txt",
+            "ok.txt no/no.txt",
+            "no/no.txt ok.txt",
+            "ok.txt no",
+            "no ok.txt",
+            "wide/utf16.txt ok.txt closed.txt",
+            "closed.txt ok.txt missing",
+            "-r ok.txt closed.txt",
+            "-r ok.txt no",
         ] {
             for pattern in ["only_ok", "both", "zzz_none"] {
                 for to in ["", " > /dev/null", " > /dev/null 2>&1"] {
-                    cases.push(Case { tree: "odd", cmd: format!("grep {flags} {} {pattern} {}{to}; echo st=$?", if files.starts_with("-r ") { "-r" } else { "" }, files.trim_start_matches("-r ")) });
+                    cases.push(Case {
+                        tree: "odd",
+                        cmd: format!(
+                            "grep {flags} {} {pattern} {}{to}; echo st=$?",
+                            if files.starts_with("-r ") { "-r" } else { "" },
+                            files.trim_start_matches("-r ")
+                        ),
+                    });
                 }
             }
         }
     }
     for _ in 0..random {
         let flags = r.pick(&["-rl", "-rl", "-rn", "-rc", "-rvc", "-rvl", "-rvL"]);
-        let filter = r.pick(&["", "", "", "--exclude='*.log'", "--exclude-dir=d", "--exclude='a*' --exclude-dir=e", "--include='*.txt'"]);
+        let filter = r.pick(&[
+            "",
+            "",
+            "",
+            "--exclude='*.log'",
+            "--exclude-dir=d",
+            "--exclude='a*' --exclude-dir=e",
+            "--include='*.txt'",
+        ]);
         let t = format!("t{}", r.below(RANDOM_TREES));
         let cmd = match r.below(6) {
             0 => format!("grep {flags} {filter} only_x {t}"),
@@ -937,7 +1551,10 @@ fn matrix_cases(multi: usize, tree: usize, ignore: usize, random: usize) -> Vec<
             4 => format!("cd {t} && grep {flags} {filter} only_x ./d"),
             _ => format!("cd {t} && grep {flags} {filter} only_x d"),
         };
-        cases.push(Case { tree: "random", cmd });
+        cases.push(Case {
+            tree: "random",
+            cmd,
+        });
     }
     cases
 }
@@ -946,15 +1563,26 @@ fn matrix_cases(multi: usize, tree: usize, ignore: usize, random: usize) -> Vec<
 #[ignore]
 fn search_matrix() {
     let claude = claude().expect("the matrix needs ~/.local/bin/claude");
-    let size = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let cases = matrix_cases(size("GREP_MULTI", 2500), size("GREP_TREE", 3000), size("GREP_IGNORE", 700), size("GREP_RANDOM", 1500));
+    let size = |n: &str, d: usize| {
+        std::env::var(n)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let cases = matrix_cases(
+        size("GREP_MULTI", 2500),
+        size("GREP_TREE", 3000),
+        size("GREP_IGNORE", 700),
+        size("GREP_RANDOM", 1500),
+    );
     let next = AtomicUsize::new(0);
     let (by_rush, by_zsh) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let failures = Mutex::new(Vec::new());
     let reasons = Mutex::new(std::collections::BTreeMap::<String, usize>::new());
     std::thread::scope(|scope| {
         for t in 0..4 {
-            let (next, by_rush, by_zsh, failures, cases, claude) = (&next, &by_rush, &by_zsh, &failures, &cases, &claude);
+            let (next, by_rush, by_zsh, failures, cases, claude) =
+                (&next, &by_rush, &by_zsh, &failures, &cases, &claude);
             let reasons = &reasons;
             scope.spawn(move || {
                 let env = Env::new(&format!("agent-matrix-{t}"), claude, false);
@@ -975,8 +1603,13 @@ fn search_matrix() {
                     match result {
                         Ok(By::Rush) => by_rush.fetch_add(1, Ordering::Relaxed),
                         Ok(By::Zsh) => {
-                            let trace = std::fs::read_to_string(env.fx.dir.join("trace-out")).unwrap_or_default();
-                            let why = trace.lines().find(|l| l.starts_with("zsh\t") || l.starts_with("grep\tzsh")).unwrap_or("").to_string();
+                            let trace = std::fs::read_to_string(env.fx.dir.join("trace-out"))
+                                .unwrap_or_default();
+                            let why = trace
+                                .lines()
+                                .find(|l| l.starts_with("zsh\t") || l.starts_with("grep\tzsh"))
+                                .unwrap_or("")
+                                .to_string();
                             *reasons.lock().unwrap().entry(why).or_default() += 1;
                             by_zsh.fetch_add(1, Ordering::Relaxed)
                         }
@@ -990,7 +1623,13 @@ fn search_matrix() {
         }
     });
     let failures = failures.into_inner().unwrap();
-    println!("{} runs: {} by rush, {} by zsh, {} differences", cases.len() * 2, by_rush.into_inner(), by_zsh.into_inner(), failures.len());
+    println!(
+        "{} runs: {} by rush, {} by zsh, {} differences",
+        cases.len() * 2,
+        by_rush.into_inner(),
+        by_zsh.into_inner(),
+        failures.len()
+    );
     for (why, n) in reasons.into_inner().unwrap() {
         println!("{n:6}  {why}");
     }

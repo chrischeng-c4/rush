@@ -10,7 +10,9 @@ pub fn has_glob(s: &str) -> bool {
 /// This keeps the `[` command and a lone bracket away from the file system.
 pub fn word_has_glob(s: &str) -> bool {
     let b = s.as_bytes();
-    b.iter().enumerate().any(|(i, &c)| c == b'*' || c == b'?' || (c == b'[' && b.len() > i + 2 && b[i + 2..].contains(&b']')))
+    b.iter().enumerate().any(|(i, &c)| {
+        c == b'*' || c == b'?' || (c == b'[' && b.len() > i + 2 && b[i + 2..].contains(&b']'))
+    })
 }
 
 /// Escape pattern characters so the text matches itself.
@@ -83,7 +85,9 @@ fn bracket(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
         }
         first = false;
         if p[j] == '[' && j + 1 < p.len() && p[j + 1] == ':' {
-            if let Some(end) = (j + 2..p.len().saturating_sub(1)).find(|k| p[*k] == ':' && p[*k + 1] == ']') {
+            if let Some(end) =
+                (j + 2..p.len().saturating_sub(1)).find(|k| p[*k] == ':' && p[*k + 1] == ']')
+            {
                 let name: String = p[j + 2..end].iter().collect();
                 if class_match(&name, c) {
                     matched = true;
@@ -219,7 +223,10 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
     if comp.is_empty() {
         // a trailing slash, or a doubled slash
         if last {
-            if std::fs::metadata(if prefix.is_empty() { "." } else { prefix }).map(|m| m.is_dir()).unwrap_or(false) {
+            if std::fs::metadata(if prefix.is_empty() { "." } else { prefix })
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
                 out.push(prefix.to_string());
             }
         } else {
@@ -272,7 +279,11 @@ fn glob_rec(prefix: &str, comps: &[&str], out: &mut Vec<String>) {
 /// Expand a pathname pattern. An empty result means no file matched.
 pub fn glob(pat: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let (prefix, rest) = if let Some(r) = pat.strip_prefix('/') { ("/", r) } else { ("", pat) };
+    let (prefix, rest) = if let Some(r) = pat.strip_prefix('/') {
+        ("/", r)
+    } else {
+        ("", pat)
+    };
     let comps: Vec<&str> = rest.split('/').collect();
     if comps.is_empty() {
         return out;

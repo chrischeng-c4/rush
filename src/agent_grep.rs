@@ -39,7 +39,11 @@ pub type Child<'c> = dyn FnMut(&[String]) -> Option<(i32, Vec<u8>)> + 'c;
 /// The parts of a glob of `--include`, `--exclude` or `--exclude-dir` that rush reads as
 /// ugrep does: ordinary characters and `*`.
 pub fn glob_ok(glob: &str) -> bool {
-    !glob.is_empty() && !glob.contains("**") && glob.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'*'))
+    !glob.is_empty()
+        && !glob.contains("**")
+        && glob
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'*'))
 }
 
 fn glob_match(glob: &[u8], name: &[u8]) -> bool {
@@ -64,7 +68,9 @@ fn glob_match(glob: &[u8], name: &[u8]) -> bool {
 }
 
 fn any_match(globs: &[&str], name: &str) -> bool {
-    globs.iter().any(|g| glob_match(g.as_bytes(), name.as_bytes()))
+    globs
+        .iter()
+        .any(|g| glob_match(g.as_bytes(), name.as_bytes()))
 }
 
 enum Item {
@@ -106,7 +112,9 @@ impl Walk<'_> {
             Ok(list) => list,
             Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
                 let name = prefix.strip_suffix('/').unwrap_or(dir);
-                self.errors.push(format!("ugrep: warning: cannot open directory {name}: Permission denied\n"));
+                self.errors.push(format!(
+                    "ugrep: warning: cannot open directory {name}: Permission denied\n"
+                ));
                 return Ok(());
             }
             Err(_) => return Err(CANNOT),
@@ -114,7 +122,10 @@ impl Walk<'_> {
         let mut entries = Vec::new();
         for entry in list {
             let entry = entry.map_err(|_| CANNOT)?;
-            let name = entry.file_name().into_string().map_err(|_| "a file name is not UTF-8")?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "a file name is not UTF-8")?;
             if name.contains('\n') {
                 return Err("a file name has a newline");
             }
@@ -137,7 +148,11 @@ impl Walk<'_> {
             if kind.is_dir() {
                 // a `!' line takes a folder back even from the list of the function
                 // without `-r` only the files of the folder itself are searched
-                if self.args.recursive() && (taken_back || !(VCS_DIRS.contains(&name.as_str()) || any_match(&self.args.exclude_dir, &name))) {
+                if self.args.recursive()
+                    && (taken_back
+                        || !(VCS_DIRS.contains(&name.as_str())
+                            || any_match(&self.args.exclude_dir, &name)))
+                {
                     self.dir(&path, &format!("{shown}/"), level + 1)?;
                 }
             } else if kind.is_file() {
@@ -160,16 +175,33 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
     // for these the function makes ugrep read the files of the command one by one
     let names_folders = !recursive && (args.has('l') || args.has('L'));
     let home = std::env::var("HOME").unwrap_or_default();
-    let parent = home.rfind('/').map_or("/", |i| if i == 0 { "/" } else { &home[..i] });
+    let parent = home
+        .rfind('/')
+        .map_or("/", |i| if i == 0 { "/" } else { &home[..i] });
     if home.is_empty() {
         return Err("no home directory");
     }
-    let special = [home.clone(), format!("{home}/Library"), parent.to_string(), "/".to_string()];
+    let special = [
+        home.clone(),
+        format!("{home}/Library"),
+        parent.to_string(),
+        "/".to_string(),
+    ];
     // in these directories the function gives more flags to ugrep
-    if std::iter::once(&".").chain(&args.operands).any(|p| special.iter().any(|d| same_file(p, d))) {
+    if std::iter::once(&".")
+        .chain(&args.operands)
+        .any(|p| special.iter().any(|d| same_file(p, d)))
+    {
         return Err("the home directory or a directory above it");
     }
-    let mut walk = Walk { args, rules: Rules::default(), files: Vec::new(), errors: Vec::new(), named: 0, folders: false };
+    let mut walk = Walk {
+        args,
+        rules: Rules::default(),
+        files: Vec::new(),
+        errors: Vec::new(),
+        named: 0,
+        folders: false,
+    };
     if args.operands.is_empty() {
         if !input_is_null() {
             return Err("no file, and standard input is not /dev/null");
@@ -203,7 +235,8 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
                 if op.split('/').any(|p| VCS_DIRS.contains(&p)) {
                     return Err("a folder of version control");
                 }
-                walk.files.push(Item::Folder(op.trim_end_matches('/').to_string()));
+                walk.files
+                    .push(Item::Folder(op.trim_end_matches('/').to_string()));
                 continue;
             }
             if op.split('/').any(|p| VCS_DIRS.contains(&p)) {
@@ -215,7 +248,11 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
             if dir != "." && any_match(&args.exclude_dir, last) {
                 continue;
             }
-            let prefix = if *dir == *"." { String::new() } else { format!("{dir}/") };
+            let prefix = if *dir == *"." {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
             walk.dir(dir, &prefix, 1)?;
         } else if meta.is_file() || is_null(&meta) {
             walk.named += 1;
@@ -262,7 +299,12 @@ fn required(pattern: &str, fixed: bool, ere: bool) -> Option<Vec<Vec<u8>>> {
                         _ => {}
                     }
                 }
-                b'[' => i += b[i..].iter().position(|c| *c == b']').unwrap_or(b.len() - i),
+                b'[' => {
+                    i += b[i..]
+                        .iter()
+                        .position(|c| *c == b']')
+                        .unwrap_or(b.len() - i)
+                }
                 // the character before can be absent
                 b'*' | b'?' => {
                     run.pop();
@@ -331,7 +373,12 @@ fn whole_word(line: &[u8], s: usize, e: usize) -> Result<bool, Unsure> {
     if before.map_or(false, word_byte) || after.map_or(false, word_byte) {
         return Ok(false);
     }
-    if before.map_or(false, |c| c >= 0x80) || after.map_or(false, |c| c >= 0x80) || e == s || !word_byte(line[s]) || !word_byte(line[e - 1]) {
+    if before.map_or(false, |c| c >= 0x80)
+        || after.map_or(false, |c| c >= 0x80)
+        || e == s
+        || !word_byte(line[s])
+        || !word_byte(line[e - 1])
+    {
         return Err(Unsure("-w next to other characters"));
     }
     Ok(true)
@@ -347,12 +394,23 @@ impl Query {
         let special = p.bytes().any(|c| b"\\^$.[]*+?(){}|".contains(&c));
         let literal = fixed || !special;
         let matcher = if literal {
-            Matcher::Fixed(if ci { p.to_ascii_lowercase().into_bytes() } else { p.as_bytes().to_vec() })
+            Matcher::Fixed(if ci {
+                p.to_ascii_lowercase().into_bytes()
+            } else {
+                p.as_bytes().to_vec()
+            })
         } else {
             // `\|` is only between whole branches (`grep_pattern_ok`)
-            let branches: Vec<&str> = if ere { vec![p] } else { p.split("\\|").collect() };
+            let branches: Vec<&str> = if ere {
+                vec![p]
+            } else {
+                p.split("\\|").collect()
+            };
             // ugrep reads UTF-8 in every locale
-            let compiled: Option<Vec<Regex>> = branches.iter().map(|b| regex::compile(b, ere, ci, true)).collect();
+            let compiled: Option<Vec<Regex>> = branches
+                .iter()
+                .map(|b| regex::compile(b, ere, ci, true))
+                .collect();
             Matcher::Re(compiled.ok_or("the pattern")?)
         };
         Ok(Query {
@@ -374,7 +432,10 @@ impl Query {
         };
         move |from| match &self.matcher {
             Matcher::Fixed(_) => self.find(line, from),
-            Matcher::Re(_) => finders.iter_mut().filter_map(|f| f.find(from)).min_by_key(|(s, e)| (*s, usize::MAX - e)),
+            Matcher::Re(_) => finders
+                .iter_mut()
+                .filter_map(|f| f.find(from))
+                .min_by_key(|(s, e)| (*s, usize::MAX - e)),
         }
     }
 
@@ -383,11 +444,18 @@ impl Query {
         match &self.matcher {
             Matcher::Fixed(n) => {
                 let hay = &line[from..];
-                let at = if self.ignore_case { find_ci(hay, n) } else { find(hay, n) };
+                let at = if self.ignore_case {
+                    find_ci(hay, n)
+                } else {
+                    find(hay, n)
+                };
                 at.map(|k| (from + k, from + k + n.len()))
             }
             // the leftmost match, and the longest of those
-            Matcher::Re(all) => all.iter().filter_map(|r| r.find(line, from)).min_by_key(|(s, e)| (*s, usize::MAX - e)),
+            Matcher::Re(all) => all
+                .iter()
+                .filter_map(|r| r.find(line, from))
+                .min_by_key(|(s, e)| (*s, usize::MAX - e)),
         }
     }
 
@@ -432,7 +500,10 @@ impl Query {
         }
         // a match that is not a word only because of what rush cannot judge
         let free = |c: Option<u8>| !c.map_or(false, word_byte);
-        if all.iter().any(|r| r.any_match(line, |s| free(before(s)), |e| free(byte(e)))) {
+        if all
+            .iter()
+            .any(|r| r.any_match(line, |s| free(before(s)), |e| free(byte(e))))
+        {
             return Err(Unsure("-w next to other characters"));
         }
         Ok(false)
@@ -460,11 +531,20 @@ impl Query {
         }
         // the long s, the Kelvin sign and the two forms of i match ASCII letters when
         // the case is not used
-        if self.ignore_case && [&b"\xc5\xbf"[..], b"\xe2\x84\xaa", b"\xc4\xb0", b"\xc4\xb1"].iter().any(|s| find(data, s).is_some()) {
+        if self.ignore_case
+            && [&b"\xc5\xbf"[..], b"\xe2\x84\xaa", b"\xc4\xb0", b"\xc4\xb1"]
+                .iter()
+                .any(|s| find(data, s).is_some())
+        {
             return Some("-i and a letter that matches an ASCII letter");
         }
         // only a line that can match, or every line with -v
-        if !self.literal && std::str::from_utf8(data).is_err() && data.split(|c| *c == b'\n').any(|l| (invert || self.can_match(l)) && std::str::from_utf8(l).is_err()) {
+        if !self.literal
+            && std::str::from_utf8(data).is_err()
+            && data
+                .split(|c| *c == b'\n')
+                .any(|l| (invert || self.can_match(l)) && std::str::from_utf8(l).is_err())
+        {
             return Some("a pattern and text that is not UTF-8");
         }
         None
@@ -474,7 +554,13 @@ impl Query {
     fn can_match(&self, data: &[u8]) -> bool {
         match &self.required {
             None => true,
-            Some(strings) => strings.iter().any(|s| if self.ignore_case { find_ci(data, &s.to_ascii_lowercase()).is_some() } else { find(data, s).is_some() }),
+            Some(strings) => strings.iter().any(|s| {
+                if self.ignore_case {
+                    find_ci(data, &s.to_ascii_lowercase()).is_some()
+                } else {
+                    find(data, s).is_some()
+                }
+            }),
         }
     }
 }
@@ -497,18 +583,28 @@ fn decode(data: &[u8]) -> Option<Result<Vec<u8>, ()>> {
     if body.len() % width != 0 {
         return Some(Err(()));
     }
-    let unit = |c: &[u8]| c.iter().enumerate().fold(0u32, |v, (i, b)| v | (*b as u32) << (8 * if big { width - 1 - i } else { i }));
+    let unit = |c: &[u8]| {
+        c.iter().enumerate().fold(0u32, |v, (i, b)| {
+            v | (*b as u32) << (8 * if big { width - 1 - i } else { i })
+        })
+    };
     let units = body.chunks(width).map(unit);
     let text: Option<String> = if width == 4 {
         units.map(char::from_u32).collect()
     } else {
-        char::decode_utf16(units.map(|u| u as u16)).map(Result::ok).collect()
+        char::decode_utf16(units.map(|u| u as u16))
+            .map(Result::ok)
+            .collect()
     };
     Some(text.map(String::into_bytes).ok_or(()))
 }
 
 /// The text that is searched, or why the file needs the function. `None`: a binary file.
-fn text_of<'a>(query: &Query, data: &'a [u8], invert: bool) -> Option<Result<std::borrow::Cow<'a, [u8]>, Zsh>> {
+fn text_of<'a>(
+    query: &Query,
+    data: &'a [u8],
+    invert: bool,
+) -> Option<Result<std::borrow::Cow<'a, [u8]>, Zsh>> {
     use std::borrow::Cow;
     let text: Cow<[u8]> = match decode(data) {
         Some(Ok(text)) => Cow::Owned(text),
@@ -577,7 +673,11 @@ impl Printer<'_> {
         let mut number = 0u64;
         let mut pos = 0;
         // no line matches: nothing to look at
-        let data = if !invert && !self.query.can_match(data) { &data[..0] } else { data };
+        let data = if !invert && !self.query.can_match(data) {
+            &data[..0]
+        } else {
+            data
+        };
         while pos < data.len() {
             let (end, newline) = match data[pos..].iter().position(|c| *c == b'\n') {
                 Some(p) => (pos + p, true),
@@ -664,7 +764,12 @@ impl Printer<'_> {
                 continue;
             }
             // no `-r`: the file is one file
-            let kept: String = arg.chars().filter(|c| !matches!(c, 'r' | 'R') && !(names_only && matches!(c, 'l' | 'L' | 'q' | 'v'))).collect();
+            let kept: String = arg
+                .chars()
+                .filter(|c| {
+                    !matches!(c, 'r' | 'R') && !(names_only && matches!(c, 'l' | 'L' | 'q' | 'v'))
+                })
+                .collect();
             if kept != "-" {
                 call.push(kept);
             }
@@ -698,7 +803,8 @@ pub fn own_output(path: &str) -> Result<bool, Zsh> {
 /// True if this is `/dev/null`, which ugrep searches as an empty file.
 fn is_null(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    meta.file_type().is_char_device() && std::fs::metadata("/dev/null").map_or(false, |n| n.rdev() == meta.rdev())
+    meta.file_type().is_char_device()
+        && std::fs::metadata("/dev/null").map_or(false, |n| n.rdev() == meta.rdev())
 }
 
 /// With no file, ugrep also searches standard input if that is a pipe or a file.
@@ -726,7 +832,10 @@ fn load(path: &str, output: Option<(u64, u64)>, data: &mut Vec<u8>) -> std::io::
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // no wait if the file is a fifo now
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
     if is_null(&meta) {
         data.clear();
@@ -794,8 +903,14 @@ pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
         Mode::Lines
     };
     // ugrep shows no name if only one file of the command is there
-    let show_name = !args.has('h') && (args.has('H') || args.recursive() || walk.folders || walk.named > 1);
-    let printer = Printer { args, query, mode, show_name };
+    let show_name =
+        !args.has('h') && (args.has('H') || args.recursive() || walk.folders || walk.named > 1);
+    let printer = Printer {
+        args,
+        query,
+        mode,
+        show_name,
+    };
     // the function cannot get a name that it reads in another way
     let mut data = Vec::new();
     let odd = walk.files.iter().filter_map(|i| match i {
@@ -833,12 +948,21 @@ fn files_left(files: &[Item], silent: bool, out: &mut Output) -> bool {
     failed
 }
 
-fn search(printer: &Printer, walk: &Walk, stdout: Option<(u64, u64)>, child: &mut Child) -> Result<i32, Zsh> {
+fn search(
+    printer: &Printer,
+    walk: &Walk,
+    stdout: Option<(u64, u64)>,
+    child: &mut Child,
+) -> Result<i32, Zsh> {
     let args = printer.args;
     let mode = printer.mode;
     // no messages about files with -q and -s
     let silent = args.has('q') || args.has('s');
-    let mut out = Output { buf: Vec::with_capacity(PIECE + 4096), failed: false, written: false };
+    let mut out = Output {
+        buf: Vec::with_capacity(PIECE + 4096),
+        failed: false,
+        written: false,
+    };
     if !silent {
         for e in &walk.errors {
             out.message(e);
@@ -851,7 +975,11 @@ fn search(printer: &Printer, walk: &Walk, stdout: Option<(u64, u64)>, child: &mu
         let invert = args.has('v');
         match mode {
             Mode::Count => {
-                let name = if printer.show_name { "(standard input):" } else { "" };
+                let name = if printer.show_name {
+                    "(standard input):"
+                } else {
+                    ""
+                };
                 out.buf.extend_from_slice(format!("{name}0\n").as_bytes());
             }
             Mode::List if invert => {
@@ -929,7 +1057,11 @@ fn search(printer: &Printer, walk: &Walk, stdout: Option<(u64, u64)>, child: &mu
                         }
                         // no number: a binary file
                         _ => {
-                            let number = text.rsplit(|c| *c == b':').next().unwrap_or(b"").trim_ascii();
+                            let number = text
+                                .rsplit(|c| *c == b':')
+                                .next()
+                                .unwrap_or(b"")
+                                .trim_ascii();
                             (!number.is_empty()).then(|| (number != b"0") != args.has('v'))
                         }
                     },

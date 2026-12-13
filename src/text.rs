@@ -23,7 +23,9 @@ pub enum Locale {
 }
 
 pub fn locale_name(category: &str) -> Option<String> {
-    ["LC_ALL", category, "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    ["LC_ALL", category, "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
 pub fn locale(category: &str) -> Locale {
@@ -118,7 +120,10 @@ impl<'a> Lines<'a> {
                 }
                 if n < 0 {
                     let e = sys::errno();
-                    msg(io, &format!("{}: {}: {}", self.prog, self.name, sys::strerror(e)));
+                    msg(
+                        io,
+                        &format!("{}: {}: {}", self.prog, self.name, sys::strerror(e)),
+                    );
                     self.failed = true;
                 }
                 if fd != 0 {
@@ -189,7 +194,11 @@ impl Pat {
         match self {
             Pat::Fixed(n, ci) => {
                 let hay = &line[from..];
-                let r = if *ci { find_ci(hay, n) } else { find_bytes(hay, n) };
+                let r = if *ci {
+                    find_ci(hay, n)
+                } else {
+                    find_bytes(hay, n)
+                };
                 r.map(|k| (from + k, from + k + n.len()))
             }
             Pat::Re(r) => r.find(line, from),
@@ -234,7 +243,16 @@ struct GrepFile<'a> {
 
 impl<'a> GrepFile<'a> {
     fn new(name: &'a str) -> GrepFile<'a> {
-        GrepFile { name, lineno: 0, matched: 0, last_out: 0, after_left: 0, queue: VecDeque::new(), stop: false, binary: false }
+        GrepFile {
+            name,
+            lineno: 0,
+            matched: 0,
+            last_out: 0,
+            after_left: 0,
+            queue: VecDeque::new(),
+            stop: false,
+            binary: false,
+        }
     }
 }
 
@@ -276,7 +294,8 @@ impl Grep {
             }
             if self.only {
                 let mut pos = 0;
-                let mut finders: Vec<PatFinder> = self.pats.iter().map(|p| p.finder(line)).collect();
+                let mut finders: Vec<PatFinder> =
+                    self.pats.iter().map(|p| p.finder(line)).collect();
                 while pos < line.len() {
                     // the leftmost match of all patterns, and the longest of those
                     let mut best: Option<(usize, usize)> = None;
@@ -337,7 +356,11 @@ impl Grep {
     fn lines(&mut self, st: &mut GrepFile, data: &[u8], io: &mut Io) {
         let mut pos = 0;
         while pos < data.len() && !st.stop {
-            let end = data[pos..].iter().position(|c| *c == b'\n').map(|p| pos + p).unwrap_or(data.len());
+            let end = data[pos..]
+                .iter()
+                .position(|c| *c == b'\n')
+                .map(|p| pos + p)
+                .unwrap_or(data.len());
             self.line(st, &data[pos..end], io);
             pos = end + 1;
         }
@@ -380,7 +403,8 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     if loc == Locale::Other {
         return None;
     }
-    let (mut ci, mut fixed, mut ere, mut recursive, mut no_name, mut with_name) = (false, false, false, false, false, false);
+    let (mut ci, mut fixed, mut ere, mut recursive, mut no_name, mut with_name) =
+        (false, false, false, false, false, false);
     let mut g = Grep {
         pats: Vec::new(),
         invert: false,
@@ -436,7 +460,10 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
                     if opt == b'e' {
                         sources.push(val);
                     } else {
-                        if val.is_empty() || val.len() > 4 || !val.bytes().all(|c| c.is_ascii_digit()) {
+                        if val.is_empty()
+                            || val.len() > 4
+                            || !val.bytes().all(|c| c.is_ascii_digit())
+                        {
                             return None;
                         }
                         let n: usize = val.parse().ok()?;
@@ -467,7 +494,8 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     if g.ctx && g.before == 0 && g.after == 0 {
         return None;
     }
-    if (g.only && (g.invert || g.ctx)) || (g.list && (g.count || g.only)) || (no_name && with_name) {
+    if (g.only && (g.invert || g.ctx)) || (g.list && (g.count || g.only)) || (no_name && with_name)
+    {
         return None;
     }
     for src in &sources {
@@ -479,7 +507,11 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
             if ci && !src.is_ascii() {
                 return None;
             }
-            let needle = if ci { src.to_ascii_lowercase().into_bytes() } else { src.as_bytes().to_vec() };
+            let needle = if ci {
+                src.to_ascii_lowercase().into_bytes()
+            } else {
+                src.as_bytes().to_vec()
+            };
             g.pats.push(Pat::Fixed(needle, ci));
         } else {
             let re = regex::compile(src, ere, ci, loc == Locale::Utf8)?;
@@ -499,7 +531,11 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     // binary file or text that is not in the character set goes to the real grep.
     let mut paths: Vec<String> = Vec::new();
     if recursive {
-        let roots: Vec<String> = if files.is_empty() { vec![".".to_string()] } else { files.to_vec() };
+        let roots: Vec<String> = if files.is_empty() {
+            vec![".".to_string()]
+        } else {
+            files.to_vec()
+        };
         for r in &roots {
             match lstat_bytes(r.as_bytes()) {
                 Ok(st) if is_dir(&st) => grep_walk(r, &mut paths)?,
@@ -570,7 +606,10 @@ fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
     loop {
         let n = sys::read_fd(0, &mut chunk);
         if n < 0 {
-            msg(io, &format!("grep: (standard input): {}", sys::strerror(sys::errno())));
+            msg(
+                io,
+                &format!("grep: (standard input): {}", sys::strerror(sys::errno())),
+            );
             return 2;
         }
         if n == 0 {
@@ -621,7 +660,12 @@ enum SedCmd {
     Print,
     Delete,
     Quit,
-    Subst { re: Regex, rep: Vec<Rep>, global: bool, print: bool },
+    Subst {
+        re: Regex,
+        rep: Vec<Rep>,
+        global: bool,
+        print: bool,
+    },
 }
 
 struct SedItem {
@@ -806,7 +850,12 @@ fn sed_parse(src: &str, ere: bool, utf8: bool, out: &mut Vec<SedItem>) -> Option
                     }
                     i += 1;
                 }
-                SedCmd::Subst { re, rep, global, print }
+                SedCmd::Subst {
+                    re,
+                    rep,
+                    global,
+                    print,
+                }
             }
             _ => return None,
         };
@@ -866,10 +915,16 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
     for s in &scripts {
         sed_parse(s, ere, utf8, &mut items)?;
     }
-    let uses_regex = items.iter().any(|it| matches!(it.addr, Addr::Re(_)) || matches!(it.cmd, SedCmd::Subst { .. }));
+    let uses_regex = items
+        .iter()
+        .any(|it| matches!(it.addr, Addr::Re(_)) || matches!(it.cmd, SedCmd::Subst { .. }));
 
     // the place in standard input after the lines that were used; -1: it has none (a pipe)
-    let mut place = if files.is_empty() { unsafe { libc::lseek(0, 0, libc::SEEK_CUR) } } else { -1 };
+    let mut place = if files.is_empty() {
+        unsafe { libc::lseek(0, 0, libc::SEEK_CUR) }
+    } else {
+        -1
+    };
     let mut rd = Lines::new("sed", files);
     let mut cur = rd.next(io);
     let mut n: u64 = 0;
@@ -915,7 +970,12 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
                     quit = true;
                     break;
                 }
-                SedCmd::Subst { re, rep, global, print } => {
+                SedCmd::Subst {
+                    re,
+                    rep,
+                    global,
+                    print,
+                } => {
                     let mut new: Vec<u8> = Vec::new();
                     let mut pos = 0;
                     let mut changed = false;
@@ -986,7 +1046,10 @@ fn parse_num(line: &[u8], sep: Option<u8>) -> Num {
     loop {
         match line.get(i) {
             Some(c) if c.is_ascii_digit() => int.push(*c),
-            Some(c) if Some(*c) == sep && !int.is_empty() && line.get(i + 1).map_or(false, |n| n.is_ascii_digit()) => {}
+            Some(c)
+                if Some(*c) == sep
+                    && !int.is_empty()
+                    && line.get(i + 1).map_or(false, |n| n.is_ascii_digit()) => {}
             _ => break,
         }
         i += 1;
@@ -1017,7 +1080,12 @@ fn cmp_num(a: &Num, b: &Num) -> std::cmp::Ordering {
         (false, true) => return Greater,
         _ => {}
     }
-    let abs = a.int.len().cmp(&b.int.len()).then_with(|| a.int.cmp(&b.int)).then_with(|| a.frac.cmp(&b.frac));
+    let abs = a
+        .int
+        .len()
+        .cmp(&b.int.len())
+        .then_with(|| a.int.cmp(&b.int))
+        .then_with(|| a.frac.cmp(&b.frac));
     if a.neg {
         abs.reverse()
     } else {
@@ -1058,12 +1126,19 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     }
     // In a locale with a digit group character the real sort reads `1,000` as a number:
     // such input goes to the real program.
-    let grouped = numeric && !matches!(locale_name("LC_NUMERIC").as_deref(), None | Some("C") | Some("POSIX"));
+    let grouped = numeric
+        && !matches!(
+            locale_name("LC_NUMERIC").as_deref(),
+            None | Some("C") | Some("POSIX")
+        );
     if grouped && files.is_empty() {
         return None;
     }
     let sep = None;
-    if files.iter().any(|f| f.starts_with('-') || !stat(f).map_or(false, |st| is_reg(&st))) {
+    if files
+        .iter()
+        .any(|f| f.starts_with('-') || !stat(f).map_or(false, |st| is_reg(&st)))
+    {
         return None;
     }
     let mut data: Vec<u8> = Vec::new();
@@ -1099,13 +1174,20 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
         collate = false;
     }
     let lines = split_lines(&data);
-    let nums: Vec<Num> = if numeric { lines.iter().map(|l| parse_num(l, sep)).collect() } else { Vec::new() };
+    let nums: Vec<Num> = if numeric {
+        lines.iter().map(|l| parse_num(l, sep)).collect()
+    } else {
+        Vec::new()
+    };
     let keys: Vec<CString> = if collate {
         unsafe {
             libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
             libc::setlocale(libc::LC_COLLATE, b"\0".as_ptr() as *const libc::c_char);
         }
-        lines.iter().map(|l| CString::new(*l).unwrap_or_default()).collect()
+        lines
+            .iter()
+            .map(|l| CString::new(*l).unwrap_or_default())
+            .collect()
     } else {
         Vec::new()
     };
@@ -1118,7 +1200,11 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
         }
     };
     let key = |a: usize, b: usize| -> std::cmp::Ordering {
-        let o = if numeric { cmp_num(&nums[a], &nums[b]) } else { text(a, b) };
+        let o = if numeric {
+            cmp_num(&nums[a], &nums[b])
+        } else {
+            text(a, b)
+        };
         if reverse {
             o.reverse()
         } else {
@@ -1331,7 +1417,10 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
         } else if chars {
             let (valid, bad) = match std::str::from_utf8(&line) {
                 Ok(s) => (s, false),
-                Err(e) => (std::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or(""), true),
+                Err(e) => (
+                    std::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or(""),
+                    true,
+                ),
             };
             for (k, (at, ch)) in valid.char_indices().enumerate() {
                 if sel(k + 1) {
@@ -1555,7 +1644,11 @@ impl Find {
         if depth >= self.mindepth && self.kinds.iter().all(|k| *k == kind) {
             let ok = match CString::new(name) {
                 Ok(c) => self.names.iter().all(|(pat, fold)| unsafe {
-                    libc::fnmatch(pat.as_ptr(), c.as_ptr(), if *fold { FNM_CASEFOLD } else { 0 }) == 0
+                    libc::fnmatch(
+                        pat.as_ptr(),
+                        c.as_ptr(),
+                        if *fold { FNM_CASEFOLD } else { 0 },
+                    ) == 0
                 }),
                 Err(_) => false,
             };
@@ -1572,7 +1665,10 @@ impl Find {
             Ok(rd) => rd,
             Err(e) => {
                 let text = sys::strerror(e.raw_os_error().unwrap_or(libc::EIO));
-                msg(io, &format!("find: {}: {text}", String::from_utf8_lossy(path)));
+                msg(
+                    io,
+                    &format!("find: {}: {text}", String::from_utf8_lossy(path)),
+                );
                 self.status = 1;
                 return;
             }
@@ -1595,11 +1691,20 @@ impl Find {
 }
 
 pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
-    let roots = args.iter().take_while(|a| !a.starts_with('-') && *a != "!" && *a != "(").count();
+    let roots = args
+        .iter()
+        .take_while(|a| !a.starts_with('-') && *a != "!" && *a != "(")
+        .count();
     if roots == 0 || args[..roots].iter().any(|r| r.is_empty()) {
         return None;
     }
-    let mut f = Find { names: Vec::new(), kinds: Vec::new(), mindepth: 0, maxdepth: usize::MAX, status: 0 };
+    let mut f = Find {
+        names: Vec::new(),
+        kinds: Vec::new(),
+        mindepth: 0,
+        maxdepth: usize::MAX,
+        status: 0,
+    };
     let mut i = roots;
     while i < args.len() {
         let depth = |v: &String| -> Option<usize> {
@@ -1614,7 +1719,10 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
                 i += 1;
                 continue;
             }
-            opt @ ("-name" | "-iname") => f.names.push((CString::new(args.get(i + 1)?.as_bytes()).ok()?, opt == "-iname")),
+            opt @ ("-name" | "-iname") => f.names.push((
+                CString::new(args.get(i + 1)?.as_bytes()).ok()?,
+                opt == "-iname",
+            )),
             "-type" => match args.get(i + 1)?.as_str() {
                 "f" => f.kinds.push(b'f'),
                 "d" => f.kinds.push(b'd'),

@@ -66,8 +66,7 @@ static DIFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Cases that are known to differ, with the reason. A case in this list must differ:
 /// when rush becomes equal, the test fails until the name is removed.
-const KNOWN: &[(&str, &str)] = &[
-];
+const KNOWN: &[(&str, &str)] = &[];
 
 fn note(name: &str, what: String) {
     DIFF.lock().unwrap().push(format!("{name}: {what}"));
@@ -99,7 +98,10 @@ fn command(program: &Path, args: &[&str]) -> Command {
 fn text(b: &[u8]) -> String {
     let s = String::from_utf8_lossy(b);
     if s.len() > 300 {
-        format!("{}...", &s[..s.char_indices().take_while(|(i, _)| *i < 300).count()])
+        format!(
+            "{}...",
+            &s[..s.char_indices().take_while(|(i, _)| *i < 300).count()]
+        )
     } else {
         s.into_owned()
     }
@@ -111,7 +113,15 @@ static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 fn compare(name: &str, cap_out: &Output, original_out: &Output, all_stderr: bool) {
     COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if exit_code(cap_out) != exit_code(original_out) {
-        note(name, format!("exit {:?}, original {:?}; stderr {:?}", exit_code(cap_out), exit_code(original_out), text(&cap_out.stderr)));
+        note(
+            name,
+            format!(
+                "exit {:?}, original {:?}; stderr {:?}",
+                exit_code(cap_out),
+                exit_code(original_out),
+                text(&cap_out.stderr)
+            ),
+        );
     } else if cap_out.stdout != original_out.stdout {
         // RUSH_PARITY_DUMP=<dir>: keep the two outputs whole, to compare them by hand
         if let Some(dir) = std::env::var_os("RUSH_PARITY_DUMP") {
@@ -119,9 +129,23 @@ fn compare(name: &str, cap_out: &Output, original_out: &Output, all_stderr: bool
             let _ = std::fs::write(base.with_extension("rush"), &cap_out.stdout);
             let _ = std::fs::write(base.with_extension("original"), &original_out.stdout);
         }
-        note(name, format!("stdout {:?}, original {:?}", text(&cap_out.stdout), text(&original_out.stdout)));
+        note(
+            name,
+            format!(
+                "stdout {:?}, original {:?}",
+                text(&cap_out.stdout),
+                text(&original_out.stdout)
+            ),
+        );
     } else if all_stderr && cap_out.stderr != original_out.stderr {
-        note(name, format!("stderr {:?}, original {:?}", text(&cap_out.stderr), text(&original_out.stderr)));
+        note(
+            name,
+            format!(
+                "stderr {:?}, original {:?}",
+                text(&cap_out.stderr),
+                text(&original_out.stderr)
+            ),
+        );
     }
 }
 
@@ -132,9 +156,18 @@ fn assert_success_parity(cap: &Path, case: &Case<'_>) -> Result<()> {
     Ok(())
 }
 
-fn assert_success_parity_in_c_locale(cap: &Path, name: &str, cap_args: &[&str], original_program: &str, original_args: &[&str]) -> Result<()> {
+fn assert_success_parity_in_c_locale(
+    cap: &Path,
+    name: &str,
+    cap_args: &[&str],
+    original_program: &str,
+    original_args: &[&str],
+) -> Result<()> {
     let cap_out = command(cap, cap_args).env("LC_ALL", "C").output()?;
-    let original_out = Command::new(original_program).args(original_args).env("LC_ALL", "C").output()?;
+    let original_out = Command::new(original_program)
+        .args(original_args)
+        .env("LC_ALL", "C")
+        .output()?;
     compare(name, &cap_out, &original_out, true);
     Ok(())
 }
@@ -144,7 +177,12 @@ fn assert_success_parity_in_c_locale(cap: &Path, name: &str, cap_args: &[&str], 
 fn assert_error_parity(cap: &Path, case: &Case<'_>, _missing: &str) -> Result<()> {
     let cap_out = run(cap, &case.cap_args)?;
     let original_out = run(Path::new(case.original_program), &case.original_args)?;
-    assert_ne!(exit_code(&original_out), Some(0), "{} original must fail", case.name);
+    assert_ne!(
+        exit_code(&original_out),
+        Some(0),
+        "{} original must fail",
+        case.name
+    );
     compare(case.name, &cap_out, &original_out, true);
     Ok(())
 }
@@ -153,31 +191,62 @@ fn assert_quiet_nonzero_parity(cap: &Path, case: &Case<'_>) -> Result<()> {
     assert_success_parity(cap, case)
 }
 
-fn assert_run_string_success_parity(cap: &Path, name: &str, command: &str, original_program: &str, original_args: &[&str]) -> Result<()> {
+fn assert_run_string_success_parity(
+    cap: &Path,
+    name: &str,
+    command: &str,
+    original_program: &str,
+    original_args: &[&str],
+) -> Result<()> {
     let cap_out = run(cap, &["run", command])?;
     let original_out = run(Path::new(original_program), original_args)?;
     compare(name, &cap_out, &original_out, true);
     Ok(())
 }
 
-fn assert_stdin_success_parity(cap: &Path, name: &str, cap_args: &[&str], original_program: &str, original_args: &[&str], input: &[u8]) -> Result<()> {
+fn assert_stdin_success_parity(
+    cap: &Path,
+    name: &str,
+    cap_args: &[&str],
+    original_program: &str,
+    original_args: &[&str],
+    input: &[u8],
+) -> Result<()> {
     let cap_out = run_with_stdin(cap, cap_args, input)?;
     let original_out = run_with_stdin(Path::new(original_program), original_args, input)?;
     compare(name, &cap_out, &original_out, true);
     Ok(())
 }
 
-fn assert_run_string_stdin_success_parity(cap: &Path, name: &str, command: &str, original_program: &str, original_args: &[&str], input: &[u8]) -> Result<()> {
+fn assert_run_string_stdin_success_parity(
+    cap: &Path,
+    name: &str,
+    command: &str,
+    original_program: &str,
+    original_args: &[&str],
+    input: &[u8],
+) -> Result<()> {
     let cap_out = run_with_stdin(cap, &["run", command], input)?;
     let original_out = run_with_stdin(Path::new(original_program), original_args, input)?;
     compare(name, &cap_out, &original_out, true);
     Ok(())
 }
 
-fn assert_run_string_error_parity(cap: &Path, name: &str, command: &str, original_program: &str, original_args: &[&str], _missing: &str) -> Result<()> {
+fn assert_run_string_error_parity(
+    cap: &Path,
+    name: &str,
+    command: &str,
+    original_program: &str,
+    original_args: &[&str],
+    _missing: &str,
+) -> Result<()> {
     let cap_out = run(cap, &["run", command])?;
     let original_out = run(Path::new(original_program), original_args)?;
-    assert_ne!(exit_code(&original_out), Some(0), "{name} original must fail");
+    assert_ne!(
+        exit_code(&original_out),
+        Some(0),
+        "{name} original must fail"
+    );
     compare(name, &cap_out, &original_out, true);
     Ok(())
 }
@@ -193,7 +262,11 @@ fn run_with_stdin(program: &Path, args: &[&str], input: &[u8]) -> Result<Output>
         .stderr(std::process::Stdio::piped())
         .spawn()?;
     // the program may end before it reads all the input
-    let _ = child.stdin.take().context("child stdin missing")?.write_all(input);
+    let _ = child
+        .stdin
+        .take()
+        .context("child stdin missing")?
+        .write_all(input);
     Ok(child.wait_with_output()?)
 }
 
@@ -213,10 +286,28 @@ fn cap_command_cases_give_the_same_result_in_rush() {
     assert!(count >= 850, "only {count} cases ran");
     let diff = DIFF.lock().unwrap();
     let name_of = |d: &String| d.split(": ").next().unwrap().to_string();
-    let new: Vec<&String> = diff.iter().filter(|d| !KNOWN.iter().any(|(n, _)| *n == name_of(d))).collect();
-    let gone: Vec<&str> = KNOWN.iter().map(|(n, _)| *n).filter(|n| !diff.iter().any(|d| name_of(d) == *n)).collect();
-    assert!(new.is_empty(), "{} cases are not equal:\n{}", new.len(), new.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
-    assert!(gone.is_empty(), "these cases are equal now; remove them from KNOWN: {gone:?}");
+    let new: Vec<&String> = diff
+        .iter()
+        .filter(|d| !KNOWN.iter().any(|(n, _)| *n == name_of(d)))
+        .collect();
+    let gone: Vec<&str> = KNOWN
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| !diff.iter().any(|d| name_of(d) == *n))
+        .collect();
+    assert!(
+        new.is_empty(),
+        "{} cases are not equal:\n{}",
+        new.len(),
+        new.iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        gone.is_empty(),
+        "these cases are equal now; remove them from KNOWN: {gone:?}"
+    );
 }
 
 // CAP-CASES-BEGIN
@@ -6933,7 +7024,6 @@ fn active_replacements_match_success_and_error_behavior() -> Result<()> {
 
     Ok(())
 }
-
 
 struct Case<'a> {
     name: &'a str,

@@ -7,7 +7,8 @@ use common::{run_in, skipped, Fixture, Out, RUSH};
 use std::path::{Path, PathBuf};
 
 const ZSH: &str = "/bin/zsh";
-const FIXTURE_SNAPSHOT: &str = "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh";
+const FIXTURE_SNAPSHOT: &str =
+    "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh";
 
 fn have_zsh() -> bool {
     let there = Path::new(ZSH).exists();
@@ -27,9 +28,17 @@ impl Env {
         let fx = Fixture::new(name);
         let bin = fx.dir.join("snapbin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("hello-tool"), "#!/bin/sh\necho hello from the tool\n").unwrap();
+        std::fs::write(
+            bin.join("hello-tool"),
+            "#!/bin/sh\necho hello from the tool\n",
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("hello-tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            bin.join("hello-tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         let dir = fx.dir.join("shell-snapshots");
         std::fs::create_dir_all(&dir).unwrap();
         let snapshot = dir.join("snapshot-zsh-1-test.sh");
@@ -65,9 +74,22 @@ impl Env {
         let _ = std::fs::remove_file(self.cwd_file());
         let _ = std::fs::remove_file(self.trace_file());
         let trace = self.trace_file();
-        let o = run_in(&self.fx.dir, RUSH, &["--agent-prefix", inv], stdin, &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())]);
+        let o = run_in(
+            &self.fx.dir,
+            RUSH,
+            &["--agent-prefix", inv],
+            stdin,
+            &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())],
+        );
         let cwd = std::fs::read_to_string(self.cwd_file()).ok();
-        (o, cwd, std::fs::read_to_string(&trace).unwrap_or_default().trim_end().to_string())
+        (
+            o,
+            cwd,
+            std::fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .trim_end()
+                .to_string(),
+        )
     }
 
     fn zsh_inv(&self, inv: &str, stdin: Option<&str>) -> (Out, Option<String>) {
@@ -194,8 +216,14 @@ const ZSH_CASES: &[(&str, &str)] = &[
     ("typeset -i n=3; echo $n", "command of zsh"),
     ("eval 'echo nested'", "command of zsh"),
     ("source ./nofile", "command of zsh"),
-    ("echo hi | read v; echo \"v=$v\"", "last command of a pipeline"),
-    ("echo hi | while read l; do echo \"got $l\"; done", "last command of a pipeline"),
+    (
+        "echo hi | read v; echo \"v=$v\"",
+        "last command of a pipeline",
+    ),
+    (
+        "echo hi | while read l; do echo \"got $l\"; done",
+        "last command of a pipeline",
+    ),
     ("cmd=echo; $cmd hi", "not literal"),
     ("echo $RANDOM | wc -l", "not the same in zsh"),
     ("echo $0", "not the same in zsh"),
@@ -212,7 +240,10 @@ const ZSH_CASES: &[(&str, &str)] = &[
     ("echo x | cat <<< y", "MULTIOS"),
     ("echo x > out.txt | cat; cat out.txt", "MULTIOS"),
     ("echo x > out.txt 2>&1 | cat", "MULTIOS"),
-    ("echo x > out.txt > out2.txt; cat out.txt out2.txt", "MULTIOS"),
+    (
+        "echo x > out.txt > out2.txt; cat out.txt out2.txt",
+        "MULTIOS",
+    ),
     ("{ echo x; } > out.txt | cat", "MULTIOS"),
     ("echo x >&2 | cat", "MULTIOS"),
 ];
@@ -234,14 +265,24 @@ fn rush_runs_what_it_knows_and_matches_zsh() {
         let _ = std::fs::remove_file(env.fx.dir.join("out.txt"));
         if route(&trace) != "rush" {
             failures.push(format!("{cmd:?}: route is {trace:?}, not rush"));
-        } else if r.stdout != z.stdout || r.code != z.code || rcwd != zcwd || r.stderr.is_empty() != z.stderr.is_empty() {
+        } else if r.stdout != z.stdout
+            || r.code != z.code
+            || rcwd != zcwd
+            || r.stderr.is_empty() != z.stderr.is_empty()
+        {
             failures.push(format!(
                 "{cmd:?}\n  zsh : {:?} {:?} {} cwd {:?}\n  rush: {:?} {:?} {} cwd {:?}",
                 z.stdout, z.stderr, z.code, zcwd, r.stdout, r.stderr, r.code, rcwd
             ));
         }
     }
-    assert!(failures.is_empty(), "{} of {} differ:\n{}", failures.len(), RUSH_CASES.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} differ:\n{}",
+        failures.len(),
+        RUSH_CASES.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -256,9 +297,14 @@ fn other_commands_go_to_zsh_unchanged() {
         let (z, zcwd) = env.zsh_inv(&inv, None);
         let (r, rcwd, trace) = env.rush_inv(&inv, None);
         if route(&trace) != "zsh" || !trace.contains(why) {
-            failures.push(format!("{cmd:?}: trace is {trace:?}; expected zsh and {why:?}"));
+            failures.push(format!(
+                "{cmd:?}: trace is {trace:?}; expected zsh and {why:?}"
+            ));
         } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
-            failures.push(format!("{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+            failures.push(format!(
+                "{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -272,15 +318,31 @@ fn cwd_file_and_exit_status() {
     let (o, cwd, trace) = env.rush("cd sub/deep");
     assert_eq!(route(&trace), "rush");
     assert_eq!(o.code, 0);
-    assert_eq!(cwd.as_deref(), Some(format!("{}/sub/deep\n", real.display()).as_str()));
+    assert_eq!(
+        cwd.as_deref(),
+        Some(format!("{}/sub/deep\n", real.display()).as_str())
+    );
 
     // the file is written again, not appended to
-    std::fs::write(env.cwd_file(), "old content that is longer than the new content, old content\n").unwrap();
+    std::fs::write(
+        env.cwd_file(),
+        "old content that is longer than the new content, old content\n",
+    )
+    .unwrap();
     let inv = env.inv("true", true);
     let trace = env.trace_file();
-    let o = run_in(&env.fx.dir, RUSH, &["--agent-prefix", &inv], None, &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())]);
+    let o = run_in(
+        &env.fx.dir,
+        RUSH,
+        &["--agent-prefix", &inv],
+        None,
+        &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())],
+    );
     assert_eq!(o.code, 0);
-    assert_eq!(std::fs::read_to_string(env.cwd_file()).unwrap(), format!("{}\n", real.display()));
+    assert_eq!(
+        std::fs::read_to_string(env.cwd_file()).unwrap(),
+        format!("{}\n", real.display())
+    );
 
     // a command that fails: its status, and no cwd file
     let (o, cwd, _) = env.rush("cd sub; sh -c 'exit 9'");
@@ -310,7 +372,13 @@ fn path_comes_from_the_snapshot() {
     let env = Env::new("agent-path");
     let (o, _, trace) = env.rush("hello-tool; echo \"$PATH\"");
     assert_eq!(route(&trace), "rush");
-    assert_eq!(o.stdout, format!("hello from the tool\n{}/snapbin:/usr/bin:/bin\n", env.fx.dir.display()));
+    assert_eq!(
+        o.stdout,
+        format!(
+            "hello from the tool\n{}/snapbin:/usr/bin:/bin\n",
+            env.fx.dir.display()
+        )
+    );
     // a child gets the same PATH
     let (o, _, _) = env.rush("sh -c 'hello-tool'");
     assert_eq!(o.stdout, "hello from the tool\n");
@@ -326,7 +394,14 @@ fn index_follows_a_change_of_the_snapshot() {
     let (_, _, trace) = env.rush("newname; echo status=$?");
     assert_eq!(route(&trace), "rush");
 
-    std::fs::write(&env.snapshot, snapshot_text(&env.fx.dir.join("snapbin"), "alias -- newname='echo from-alias'\n")).unwrap();
+    std::fs::write(
+        &env.snapshot,
+        snapshot_text(
+            &env.fx.dir.join("snapbin"),
+            "alias -- newname='echo from-alias'\n",
+        ),
+    )
+    .unwrap();
     let (o, _, trace) = env.rush("newname; echo status=$?");
     assert_eq!(route(&trace), "zsh", "{trace}");
     if have_zsh() {
@@ -334,7 +409,11 @@ fn index_follows_a_change_of_the_snapshot() {
     }
 
     // a snapshot that sets more than PATH: rush cannot apply it
-    std::fs::write(&env.snapshot, snapshot_text(&env.fx.dir.join("snapbin"), "export OTHER='value'\n")).unwrap();
+    std::fs::write(
+        &env.snapshot,
+        snapshot_text(&env.fx.dir.join("snapbin"), "export OTHER='value'\n"),
+    )
+    .unwrap();
     let (_, _, trace) = env.rush("echo hi");
     assert_eq!(route(&trace), "zsh", "{trace}");
     assert!(trace.contains("snapshot"), "{trace}");
@@ -379,11 +458,20 @@ fn unknown_form_of_invocation_goes_to_zsh() {
 #[test]
 fn what_is_not_a_bash_invocation_goes_to_sh() {
     let env = Env::new("agent-sh");
-    for inv in ["echo plain; echo $0", "if [ -f f.txt ]; then cat g.txt; else cat >/dev/null 2>&1 || :; fi", "exit 4", "cat"] {
+    for inv in [
+        "echo plain; echo $0",
+        "if [ -f f.txt ]; then cat g.txt; else cat >/dev/null 2>&1 || :; fi",
+        "exit 4",
+        "cat",
+    ] {
         let (r, _, trace) = env.rush_inv(inv, Some("input\n"));
         let s = run_in(&env.fx.dir, "/bin/sh", &["-c", inv], Some("input\n"), &[]);
         assert_eq!(route(&trace), "sh", "{inv}");
-        assert_eq!((r.stdout, r.stderr, r.code), (s.stdout, s.stderr, s.code), "{inv}");
+        assert_eq!(
+            (r.stdout, r.stderr, r.code),
+            (s.stdout, s.stderr, s.code),
+            "{inv}"
+        );
     }
 }
 
@@ -393,7 +481,13 @@ fn started_by_the_name_rush_agent() {
     let link = env.fx.dir.join("rush-agent");
     std::os::unix::fs::symlink(RUSH, &link).unwrap();
     let trace = env.trace_file();
-    let o = run_in(&env.fx.dir, link.to_str().unwrap(), &[&env.inv("echo by name", true)], None, &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())]);
+    let o = run_in(
+        &env.fx.dir,
+        link.to_str().unwrap(),
+        &[&env.inv("echo by name", true)],
+        None,
+        &[("RUSH_AGENT_TRACE", trace.to_str().unwrap())],
+    );
     assert_eq!(o.stdout, "by name\n");
     assert_eq!(std::fs::read_to_string(&trace).unwrap(), "rush\t\n");
     // the number of arguments must be one
@@ -404,7 +498,9 @@ fn started_by_the_name_rush_agent() {
 }
 
 fn fixture(name: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude_invocations").join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude_invocations")
+        .join(name);
     std::fs::read_to_string(path).unwrap()
 }
 
@@ -417,10 +513,17 @@ fn recorded_bash_invocations() {
     std::fs::create_dir_all(&work).unwrap();
     let cases = [
         ("bash-quotes.inv", "", None),
-        ("bash-heredoc.inv", "       2\n/tmp\n", Some("/private/tmp\n")),
+        (
+            "bash-heredoc.inv",
+            "       2\n/tmp\n",
+            Some("/private/tmp\n"),
+        ),
         ("bash-background.inv", "bg-done\n", None),
     ];
-    let here = format!("{}\n", std::fs::canonicalize(&env.fx.dir).unwrap().display());
+    let here = format!(
+        "{}\n",
+        std::fs::canonicalize(&env.fx.dir).unwrap().display()
+    );
     for (name, stdout, cwd_want) in cases {
         let text = fixture(name);
         assert!(text.contains(FIXTURE_SNAPSHOT), "{name}");
@@ -440,7 +543,10 @@ fn recorded_bash_invocations() {
     }
     // the fixtures themselves, with no change, are of the known form: the snapshot
     // does not exist, and rush goes on as zsh does
-    let (_, _, trace) = env.rush_inv(&fixture("bash-quotes.inv").replace("/tmp/work", work.to_str().unwrap()), None);
+    let (_, _, trace) = env.rush_inv(
+        &fixture("bash-quotes.inv").replace("/tmp/work", work.to_str().unwrap()),
+        None,
+    );
     assert_eq!(route(&trace), "rush", "{trace}");
 }
 
@@ -459,10 +565,20 @@ fn recorded_prefix_invocations() {
         assert!(text.contains("{ \\builtin shopt -u "), "{name}");
         let snap_end = text.find(" 2>/dev/null").unwrap();
         let cwd_at = text.rfind(" && pwd -P >| ").unwrap() + " && pwd -P >| ".len();
-        let inv = format!("source {}{}{}", env.snapshot.display(), &text[snap_end..cwd_at], env.cwd_file().display());
+        let inv = format!(
+            "source {}{}{}",
+            env.snapshot.display(),
+            &text[snap_end..cwd_at],
+            env.cwd_file().display()
+        );
         let (o, cwd, trace) = env.rush_inv(&inv, None);
         assert_eq!(route(&trace), "rush", "{name}: {trace}");
-        assert_eq!((o.stdout.as_str(), o.code), (stdout, 0), "{name}: {}", o.stderr);
+        assert_eq!(
+            (o.stdout.as_str(), o.code),
+            (stdout, 0),
+            "{name}: {}",
+            o.stderr
+        );
         if have_zsh() {
             let (z, zcwd) = env.zsh_inv(&inv, None);
             assert_eq!((z.stdout, z.code, zcwd), (o.stdout, o.code, cwd), "{name}");
@@ -473,12 +589,21 @@ fn recorded_prefix_invocations() {
 #[test]
 fn recorded_hook_and_mcp_invocations_go_to_sh() {
     let env = Env::new("agent-hooks");
-    for name in ["hook-status.inv", "hook-args.inv", "hook-compound.inv", "mcp-server.inv"] {
+    for name in [
+        "hook-status.inv",
+        "hook-args.inv",
+        "hook-compound.inv",
+        "mcp-server.inv",
+    ] {
         let inv = fixture(name);
         let (r, _, trace) = env.rush_inv(&inv, Some("{}\n"));
         let s = run_in(&env.fx.dir, "/bin/sh", &["-c", &inv], Some("{}\n"), &[]);
         assert_eq!(route(&trace), "sh", "{name}");
-        assert_eq!((r.stdout, r.stderr, r.code), (s.stdout, s.stderr, s.code), "{name}");
+        assert_eq!(
+            (r.stdout, r.stderr, r.code),
+            (s.stdout, s.stderr, s.code),
+            "{name}"
+        );
     }
 }
 
@@ -527,7 +652,10 @@ fn aliases_that_only_add_harmless_flags_run_in_rush() {
         if route(&trace) != "rush" {
             failures.push(format!("{cmd:?}: route is {trace:?}, not rush"));
         } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
-            failures.push(format!("{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+            failures.push(format!(
+                "{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+            ));
         }
     }
     // the flags of the alias can have an effect, or the alias is of another kind
@@ -557,7 +685,10 @@ fn aliases_that_only_add_harmless_flags_run_in_rush() {
         if route(&trace) != "zsh" {
             failures.push(format!("{cmd:?}: route is {trace:?}, not zsh"));
         } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
-            failures.push(format!("{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+            failures.push(format!(
+                "{cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+            ));
         }
     }
     // `--exclude-dir` does have an effect in the search of directories: the reason for the rule
@@ -755,7 +886,10 @@ const GREP_STDIN_CASES: &[(&str, bool)] = &[
     ("grep -n b <<EOF\na\nb\nEOF", false),
     ("printf 'a\\nb\\n' | grep -v a", false),
     ("cd sub && cat x.txt | grep foo", false),
-    ("for f in a.txt ign.txt; do cat $f | grep -c foo; done", false),
+    (
+        "for f in a.txt ign.txt; do cat $f | grep -c foo; done",
+        false,
+    ),
     ("(cat a.txt | grep -c foo)", false),
     ("cat a.txt | (x=$(grep -c foo); echo $x)", false),
     ("x=$(cat a.txt | grep -c foo); echo $x", false),
@@ -763,7 +897,10 @@ const GREP_STDIN_CASES: &[(&str, bool)] = &[
     ("cat crlf.txt | (x=$(grep -c 'foo$'); echo $x)", true),
     ("x=$(grep -c 'foo$' < crlf.txt); echo $x", true),
     ("(head -1; grep -c foo) < a.txt", false),
-    ("while read -r l; do echo \"$l\" | grep foo; done < a.txt", false),
+    (
+        "while read -r l; do echo \"$l\" | grep foo; done < a.txt",
+        false,
+    ),
     ("grep foo <&-; echo $?", true),
     ("yes foo | grep -m2 foo", true),
     ("cat a.txt | grep foo > out.txt; cat out.txt", false),
@@ -789,15 +926,24 @@ const GREP_STDIN_CASES: &[(&str, bool)] = &[
     ("cat nonl.txt | grep -c foo", true),
     ("grep -c foo < nonl.txt", true),
     ("cat nonl.txt | grep -cv foo; echo status=$?", true),
-    ("cat bin.dat | grep -c foo | cat; cat a.txt | grep -c foo", true),
+    (
+        "cat bin.dat | grep -c foo | cat; cat a.txt | grep -c foo",
+        true,
+    ),
     // the end of the input does not come at once: the function reads what rush has
     // read, and the rest
     ("(sleep 0.4; echo foo) | grep foo", true),
     ("(echo foo; sleep 0.4; echo food) | grep -c foo", true),
-    ("(echo foo; sleep 0.4; echo food) | grep -m1 foo | cat", true),
+    (
+        "(echo foo; sleep 0.4; echo food) | grep -m1 foo | cat",
+        true,
+    ),
     // more input than rush keeps
     ("yes 'foo bar' | head -n 3000000 | grep -c foo", true),
-    ("yes 'foo bar' | head -n 3000000 | grep -n foo | tail -1", true),
+    (
+        "yes 'foo bar' | head -n 3000000 | grep -n foo | tail -1",
+        true,
+    ),
 ];
 
 /// A `grep` that stops early (`-q`, `-m`, `-l`) and shares standard input with a later
@@ -857,7 +1003,10 @@ fn grep_files(dir: &Path) {
     w("nonl.txt", b"one foo\ntwo\nthree foo");
     w("empty.txt", b"");
     w("crlf.txt", b"one foo\r\ntwo\r\nFOO three\r\n");
-    w("utf.txt", "中文 foo\nKelvin \u{212a} sign\nfoo 結尾\nnaïve food\nfoo.bar 測試 foo\n".as_bytes());
+    w(
+        "utf.txt",
+        "中文 foo\nKelvin \u{212a} sign\nfoo 結尾\nnaïve food\nfoo.bar 測試 foo\n".as_bytes(),
+    );
     w("latin.txt", b"caf\xe9 foo\nbar\n");
     w("ctl.txt", b"esc \x1b[1m foo\nbar\n");
     w("bin.dat", b"foo\0bar\n");
@@ -886,7 +1035,9 @@ fn grep_function_of_claude_code() {
     }
     // the `claude` program of this machine has the ugrep; without it the function runs
     // `command grep`, and the comparison says less
-    let claude = std::env::var("HOME").map(|h| format!("{h}/.local/bin/claude")).unwrap_or_default();
+    let claude = std::env::var("HOME")
+        .map(|h| format!("{h}/.local/bin/claude"))
+        .unwrap_or_default();
     let claude = if !claude.contains(' ') && Path::new(&claude).exists() {
         claude
     } else {
@@ -913,11 +1064,23 @@ fn grep_function_of_claude_code() {
         let inv = env.inv(cmd, true);
         let _ = std::fs::remove_file(&cwd_file);
         let _ = std::fs::remove_file(&trace_file);
-        let vars = [("HOME", home_s.as_str()), ("LC_ALL", locale), ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap())];
-        let o = if shell == ZSH { run_in(dir, ZSH, &["-c", &inv], None, &vars[..2]) } else { run_in(dir, RUSH, &["--agent-prefix", &inv], None, &vars) };
+        let vars = [
+            ("HOME", home_s.as_str()),
+            ("LC_ALL", locale),
+            ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
+        ];
+        let o = if shell == ZSH {
+            run_in(dir, ZSH, &["-c", &inv], None, &vars[..2])
+        } else {
+            run_in(dir, RUSH, &["--agent-prefix", &inv], None, &vars)
+        };
         let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
         *last_trace.borrow_mut() = trace.clone();
-        (o, std::fs::read_to_string(&cwd_file).ok(), route(trace.trim_end()).to_string())
+        (
+            o,
+            std::fs::read_to_string(&cwd_file).ok(),
+            route(trace.trim_end()).to_string(),
+        )
     };
     let reset = || {
         for f in ["out.txt", "new.txt", "a.txt.out"] {
@@ -939,8 +1102,15 @@ fn grep_function_of_claude_code() {
                 }
                 if got != want {
                     failures.push(format!("{locale} {cmd:?}: route is {got:?}, not {want}"));
-                } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
-                    failures.push(format!("{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+                } else if r.stdout != z.stdout
+                    || r.stderr != z.stderr
+                    || r.code != z.code
+                    || rcwd != zcwd
+                {
+                    failures.push(format!(
+                        "{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                        z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+                    ));
                 }
             }
         }
@@ -955,14 +1125,27 @@ fn grep_function_of_claude_code() {
             if got != "rush" {
                 failures.push(format!("{locale} {cmd:?}: route is {got:?}, not rush"));
             } else if trace.contains("grep\tzsh") != *to_zsh {
-                failures.push(format!("{locale} {cmd:?}: the trace is {trace:?}; the function runs: {to_zsh}"));
-            } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code || rcwd != zcwd {
-                failures.push(format!("{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+                failures.push(format!(
+                    "{locale} {cmd:?}: the trace is {trace:?}; the function runs: {to_zsh}"
+                ));
+            } else if r.stdout != z.stdout
+                || r.stderr != z.stderr
+                || r.code != z.code
+                || rcwd != zcwd
+            {
+                failures.push(format!(
+                    "{locale} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                    z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+                ));
             }
         }
     }
     for (alias, want) in [(true, "zsh"), (false, "rush")] {
-        let snapshot: String = text.lines().filter(|l| alias || !l.starts_with("alias -- grep=")).map(|l| format!("{l}\n")).collect();
+        let snapshot: String = text
+            .lines()
+            .filter(|l| alias || !l.starts_with("alias -- grep="))
+            .map(|l| format!("{l}\n"))
+            .collect();
         std::fs::write(&env.snapshot, snapshot).unwrap();
         for cmd in GREP_FOLDER_CASES {
             reset();
@@ -973,9 +1156,14 @@ fn grep_function_of_claude_code() {
                 got = "zsh".to_string();
             }
             if got != want {
-                failures.push(format!("alias {alias} {cmd:?}: route is {got:?}, not {want}"));
+                failures.push(format!(
+                    "alias {alias} {cmd:?}: route is {got:?}, not {want}"
+                ));
             } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code {
-                failures.push(format!("alias {alias} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}", z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code));
+                failures.push(format!(
+                    "alias {alias} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                    z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+                ));
             }
         }
     }
@@ -989,7 +1177,10 @@ fn grep_function_of_claude_code() {
         if got != "zsh" {
             failures.push(format!("{cmd:?}: route is {got:?}, not zsh"));
         } else if stable && (r.stdout != z.stdout || r.code != z.code) {
-            failures.push(format!("{cmd:?}: zsh {:?} {}; rush {:?} {}", z.stdout, z.code, r.stdout, r.code));
+            failures.push(format!(
+                "{cmd:?}: zsh {:?} {}; rush {:?} {}",
+                z.stdout, z.code, r.stdout, r.code
+            ));
         }
     }
     for cmd in GREP_OWN_INPUT_CASES {
@@ -1000,7 +1191,10 @@ fn grep_function_of_claude_code() {
         if got != "rush" {
             failures.push(format!("{cmd:?}: route is {got:?}, not rush"));
         } else if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code {
-            failures.push(format!("{cmd:?}: zsh {:?} {}; rush {:?} {}", z.stdout, z.code, r.stdout, r.code));
+            failures.push(format!(
+                "{cmd:?}: zsh {:?} {}; rush {:?} {}",
+                z.stdout, z.code, r.stdout, r.code
+            ));
         }
     }
     // the process that gives the input to zsh is not left as a zombie
@@ -1010,14 +1204,20 @@ fn grep_function_of_claude_code() {
     reset();
     let (r, _, got) = run(RUSH, zombies, &work, "C");
     if got != "rush" || !last_trace.borrow().contains("grep\tzsh") || r.stdout != z.stdout {
-        failures.push(format!("zombie: route {got:?}, zsh {:?}, rush {:?}", z.stdout, r.stdout));
+        failures.push(format!(
+            "zombie: route {got:?}, zsh {:?}, rush {:?}",
+            z.stdout, r.stdout
+        ));
     }
     reset();
     // a search of standard input in the home directory is the same
     let (z, _, _) = run(ZSH, "cat work/a.txt | grep -n foo", &home, "C");
     let (r, _, got) = run(RUSH, "cat work/a.txt | grep -n foo", &home, "C");
     if got != "rush" || r.stdout != z.stdout || r.code != z.code {
-        failures.push(format!("standard input in the home directory: route {got:?}, zsh {:?}, rush {:?}", z.stdout, r.stdout));
+        failures.push(format!(
+            "standard input in the home directory: route {got:?}, zsh {:?}, rush {:?}",
+            z.stdout, r.stdout
+        ));
     }
     // in the home directory the function gives more flags to ugrep: zsh
     std::fs::write(home.join("h.txt"), "foo\n").unwrap();

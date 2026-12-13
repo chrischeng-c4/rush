@@ -17,7 +17,11 @@ fn git_branch(pwd: &str) -> Option<String> {
                 let text = std::fs::read_to_string(&dot).ok()?;
                 let p = text.trim().strip_prefix("gitdir: ")?;
                 let p = std::path::Path::new(p);
-                if p.is_absolute() { p.join("HEAD") } else { dir.join(p).join("HEAD") }
+                if p.is_absolute() {
+                    p.join("HEAD")
+                } else {
+                    dir.join(p).join("HEAD")
+                }
             };
             let text = std::fs::read_to_string(head).ok()?;
             let t = text.trim();
@@ -50,7 +54,10 @@ fn prompt(sh: &mut Shell, continuation: bool) -> String {
     let home = sh.var_str("HOME");
     let shown = if !home.is_empty() && pwd == home {
         "~".to_string()
-    } else if !home.is_empty() && pwd.starts_with(home) && pwd.as_bytes().get(home.len()) == Some(&b'/') {
+    } else if !home.is_empty()
+        && pwd.starts_with(home)
+        && pwd.as_bytes().get(home.len()) == Some(&b'/')
+    {
         format!("~{}", &pwd[home.len()..])
     } else {
         pwd.clone()
@@ -133,7 +140,11 @@ fn start_job_control(sh: &mut Shell) -> Option<i32> {
             return None;
         }
         let mut t: libc::termios = std::mem::zeroed();
-        sh.shell_tmodes = if libc::tcgetattr(tty, &mut t) == 0 { Some(t) } else { None };
+        sh.shell_tmodes = if libc::tcgetattr(tty, &mut t) == 0 {
+            Some(t)
+        } else {
+            None
+        };
         sh.tty_fd = tty;
         sh.shell_pgid = pg;
         sh.job_ctl = true;

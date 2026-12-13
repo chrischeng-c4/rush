@@ -87,7 +87,10 @@ fn long_lines_are_searched_in_linear_time() {
         for script in SCRIPTS {
             let script = script.replace('F', file);
             // one failure is enough: each one takes the whole limit
-            assert!(run(&fx.dir, RUSH, &script).is_some(), "{script:?}: not done after {LIMIT:?}");
+            assert!(
+                run(&fx.dir, RUSH, &script).is_some(),
+                "{script:?}: not done after {LIMIT:?}"
+            );
         }
     }
 }

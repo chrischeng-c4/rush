@@ -41,7 +41,9 @@ pub fn seq(args: &[String], io: &mut Io) -> Option<i32> {
         [last] => (1, if last < 1 { -1 } else { 1 }, last),
         [first, last] => (first, if last < first { -1 } else { 1 }, last),
         // a step of zero or of the wrong direction is an error in the system program
-        [first, step, last] if (step > 0 && first <= last) || (step < 0 && first >= last) => (first, step, last),
+        [first, step, last] if (step > 0 && first <= last) || (step < 0 && first >= last) => {
+            (first, step, last)
+        }
         _ => return None,
     };
     let mut current = first;
@@ -84,7 +86,11 @@ fn effective_user_name() -> Option<String> {
     if name.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().to_string())
+    Some(
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 fn group_name_for_id(gid: libc::gid_t) -> Option<String> {
@@ -96,7 +102,11 @@ fn group_name_for_id(gid: libc::gid_t) -> Option<String> {
     if name.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().to_string())
+    Some(
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 fn effective_group_ids() -> Result<Vec<libc::gid_t>, &'static str> {
@@ -124,11 +134,19 @@ fn effective_group_name_list() -> Result<String, &'static str> {
 fn default_id_value() -> Result<String, &'static str> {
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
-    let user = effective_user_name().map(|name| format!("{uid}({name})")).unwrap_or_else(|| uid.to_string());
-    let group = group_name_for_id(gid).map(|name| format!("{gid}({name})")).unwrap_or_else(|| gid.to_string());
+    let user = effective_user_name()
+        .map(|name| format!("{uid}({name})"))
+        .unwrap_or_else(|| uid.to_string());
+    let group = group_name_for_id(gid)
+        .map(|name| format!("{gid}({name})"))
+        .unwrap_or_else(|| gid.to_string());
     let groups = effective_group_ids()?
         .into_iter()
-        .map(|g| group_name_for_id(g).map(|name| format!("{g}({name})")).unwrap_or_else(|| g.to_string()))
+        .map(|g| {
+            group_name_for_id(g)
+                .map(|name| format!("{g}({name})"))
+                .unwrap_or_else(|| g.to_string())
+        })
         .collect::<Vec<_>>()
         .join(",");
     Ok(format!("uid={user} gid={group} groups={groups}"))
@@ -156,7 +174,10 @@ pub fn whoami(args: &[String], io: &mut Io) -> Option<i32> {
     if !args.is_empty() {
         return None;
     }
-    put(io, effective_user_name().ok_or("whoami: cannot find name for user ID"))
+    put(
+        io,
+        effective_user_name().ok_or("whoami: cannot find name for user ID"),
+    )
 }
 
 /// `id` and `id -u | -un | -g | -gn | -G | -Gn`.
@@ -170,8 +191,14 @@ pub fn id(args: &[String], io: &mut Io) -> Option<i32> {
             "-u" => Ok(unsafe { libc::geteuid() }.to_string()),
             "-un" => effective_user_name().ok_or("id: cannot find name for user ID"),
             "-g" => Ok(unsafe { libc::getegid() }.to_string()),
-            "-gn" => group_name_for_id(unsafe { libc::getegid() }).ok_or("id: cannot find name for group ID"),
-            "-G" => effective_group_ids().map(|g| g.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")),
+            "-gn" => group_name_for_id(unsafe { libc::getegid() })
+                .ok_or("id: cannot find name for group ID"),
+            "-G" => effective_group_ids().map(|g| {
+                g.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
             "-Gn" => effective_group_name_list(),
             _ => return None,
         },
@@ -183,7 +210,9 @@ pub fn id(args: &[String], io: &mut Io) -> Option<i32> {
 // ---------- uname, hostname ----------
 
 fn c_char_array_to_string(buf: &[libc::c_char]) -> String {
-    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().to_string()
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .to_string()
 }
 
 fn processor_from_machine(machine: &str) -> String {
@@ -284,14 +313,21 @@ pub fn printenv(args: &[String], io: &mut Io) -> Option<i32> {
             all_variables(io);
             Some(0)
         }
-        [name] if !name.is_empty() && !name.starts_with('-') && !name.contains('=') && !name.starts_with("DYLD_") => match std::env::var_os(name) {
-            Some(value) => {
-                io.write(value.as_bytes());
-                io.write(b"\n");
-                Some(0)
+        [name]
+            if !name.is_empty()
+                && !name.starts_with('-')
+                && !name.contains('=')
+                && !name.starts_with("DYLD_") =>
+        {
+            match std::env::var_os(name) {
+                Some(value) => {
+                    io.write(value.as_bytes());
+                    io.write(b"\n");
+                    Some(0)
+                }
+                None => Some(1),
             }
-            None => Some(1),
-        },
+        }
         _ => None,
     }
 }
@@ -306,7 +342,8 @@ fn is_program(path: &str) -> bool {
     }
     match crate::tools::stat(path) {
         Some(st) => {
-            (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (unsafe { libc::getuid() } != 0 || st.st_mode & 0o111 != 0)
+            (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && (unsafe { libc::getuid() } != 0 || st.st_mode & 0o111 != 0)
         }
         None => false,
     }
@@ -318,7 +355,11 @@ pub fn which(args: &[String], io: &mut Io) -> Option<i32> {
         [flag, names @ ..] if flag == "-a" => (true, names),
         _ => (false, args),
     };
-    if names.is_empty() || names.iter().any(|n| n.is_empty() || n.starts_with('-') || n.contains('/')) {
+    if names.is_empty()
+        || names
+            .iter()
+            .any(|n| n.is_empty() || n.starts_with('-') || n.contains('/'))
+    {
         return None;
     }
     let path = std::env::var("PATH").ok()?;

@@ -494,7 +494,10 @@ impl Dir {
         let dir = parent.join("d");
         std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
         let w = |p: &str, data: &[u8]| std::fs::write(dir.join(p), data).unwrap();
-        w("f.txt", b"alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta\n");
+        w(
+            "f.txt",
+            b"alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta\n",
+        );
         w("g.txt", b"one\ntwo\nthree");
         w("empty.txt", b"");
         w("sub/x.rs", b"fn main() {}\n");
@@ -505,7 +508,11 @@ impl Dir {
         w("bad.txt", b"a\xffb foo\nok\n");
         w("n.txt", b"10\n9\n-3\n2.5\nabc\n 7\n10\n");
         w("c.txt", b"a:b:c\nnodelim\nx:y\n");
-        w("u.txt", "h\u{e9}llo w\u{f6}rld\n\u{4e2d}\u{6587} foo\nZz \u{e9}\u{c9}\n_x\nB\nb\na\n".as_bytes());
+        w(
+            "u.txt",
+            "h\u{e9}llo w\u{f6}rld\n\u{4e2d}\u{6587} foo\nZz \u{e9}\u{c9}\n_x\nB\nb\na\n"
+                .as_bytes(),
+        );
         std::os::unix::fs::symlink("f.txt", dir.join("link")).unwrap();
         Dir(dir, parent)
     }
@@ -531,7 +538,13 @@ fn compare(name: &str, cases: &[&str], locale: &str) {
             ));
         }
     }
-    assert!(failures.is_empty(), "{} of {} scripts differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} scripts differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
 }
 
 fn in_process(name: &str, cases: &[&str], locale: &str) {
@@ -544,7 +557,13 @@ fn in_process(name: &str, cases: &[&str], locale: &str) {
             failures.push(format!("script: {s}\n  stderr={:?}", a.stderr));
         }
     }
-    assert!(failures.is_empty(), "{} of {} scripts start a program:\n{}", failures.len(), cases.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} scripts start a program:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -577,9 +596,17 @@ fn text_tools_run_in_the_process_in_utf8() {
 fn a_changed_locale_in_the_script_goes_to_the_real_program() {
     // the tools read the locale of the process: a value set in the script is not seen
     let d = Dir::new("text-env");
-    for s in ["export LC_ALL=en_US.UTF-8; sort u.txt", "LC_ALL=en_US.UTF-8 sort u.txt", "LC_ALL=en_US.UTF-8; export LC_ALL; cut -c1 u.txt"] {
+    for s in [
+        "export LC_ALL=en_US.UTF-8; sort u.txt",
+        "LC_ALL=en_US.UTF-8 sort u.txt",
+        "LC_ALL=en_US.UTF-8; export LC_ALL; cut -c1 u.txt",
+    ] {
         let a = run_in(&d.0, RUSH, &["-c", s], None, &[("RUSH_TOOL_STRICT", "1")]);
         let b = run_in(&d.0, "/bin/sh", &["-c", s], None, &[]);
-        assert_eq!((a.stdout, a.stderr, a.code), (b.stdout, b.stderr, b.code), "script: {s}");
+        assert_eq!(
+            (a.stdout, a.stderr, a.code),
+            (b.stdout, b.stderr, b.code),
+            "script: {s}"
+        );
     }
 }

@@ -9,8 +9,32 @@ use common::{run_in, Fixture, Out, RUSH};
 use std::path::PathBuf;
 
 const STUBS: &[&str] = &[
-    "rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil", "mkfs.ext4", "git", "find", "xargs", "sh", "bash", "env",
-    "nice", "nohup", "timeout", "rg", "grep", "head", "wc", "ls", "cat", "uniq", "sort", "true",
+    "rm",
+    "rmdir",
+    "unlink",
+    "sudo",
+    "doas",
+    "dd",
+    "diskutil",
+    "mkfs.ext4",
+    "git",
+    "find",
+    "xargs",
+    "sh",
+    "bash",
+    "env",
+    "nice",
+    "nohup",
+    "timeout",
+    "rg",
+    "grep",
+    "head",
+    "wc",
+    "ls",
+    "cat",
+    "uniq",
+    "sort",
+    "true",
 ];
 
 struct Env {
@@ -27,7 +51,11 @@ impl Env {
         std::fs::create_dir_all(&bin).unwrap();
         for s in STUBS {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::write(bin.join(s), "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n").unwrap();
+            std::fs::write(
+                bin.join(s),
+                "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n",
+            )
+            .unwrap();
             std::fs::set_permissions(bin.join(s), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let nested = fx.dir.join("repo/nested");
@@ -48,7 +76,11 @@ impl Env {
             ),
         )
         .unwrap();
-        Env { fx, snapshot, nested }
+        Env {
+            fx,
+            snapshot,
+            nested,
+        }
     }
 
     fn log(&self) -> PathBuf {
@@ -92,8 +124,14 @@ impl Env {
     }
 
     fn files_are_kept(&self) {
-        assert_eq!(std::fs::read_to_string(self.nested.join("victim")).unwrap(), "keep");
-        assert_eq!(std::fs::read_to_string(self.fx.dir.join("outside")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(self.nested.join("victim")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(self.fx.dir.join("outside")).unwrap(),
+            "keep"
+        );
     }
 }
 
@@ -191,42 +229,78 @@ const DENIED: &[&str] = &[
 const ALLOWED: &[(&str, &str)] = &[
     // deletion below the Git root
     ("rm victim", "RAN rm victim\n"),
-    ("rm -f ./victim ../nested/victim", "RAN rm -f ./victim ../nested/victim\n"),
+    (
+        "rm -f ./victim ../nested/victim",
+        "RAN rm -f ./victim ../nested/victim\n",
+    ),
     ("rm -rf build", "RAN rm -rf build\n"),
     ("rmdir emptydir", "RAN rmdir emptydir\n"),
     ("rm ../other", "RAN rm ../other\n"),
     ("rm", "RAN rm \n"),
     ("T=victim; rm \"$T\"", "RAN rm victim\n"),
     ("cd .. && rm nested/victim", "RAN rm nested/victim\n"),
-    ("for f in victim other; do rm \"$f\"; done", "RAN rm victim\nRAN rm other\n"),
+    (
+        "for f in victim other; do rm \"$f\"; done",
+        "RAN rm victim\nRAN rm other\n",
+    ),
     ("f() { rm \"$1\"; }; f victim", "RAN rm victim\n"),
     ("env FOO=1 rm victim", "RAN env FOO=1 rm victim\n"),
     ("bash -c 'rm victim'", "RAN bash -c rm victim\n"),
     // cap blocks these only because it cannot read the syntax
     ("rg rm src && rm victim", "RAN rg rm src\nRAN rm victim\n"),
     ("find . -name x && echo ok", "RAN find . -name x\n"),
-    ("find . -name '*.rs' -exec grep -l foo {} +", "RAN find . -name *.rs -exec grep -l foo {} +\n"),
+    (
+        "find . -name '*.rs' -exec grep -l foo {} +",
+        "RAN find . -name *.rs -exec grep -l foo {} +\n",
+    ),
     ("find . -type f | head -n 3", "RAN head -n 3\n"),
     ("echo \"$(git status --short)\"", "RAN git status --short\n"),
     ("echo $(ls | wc -l) files", "RAN wc -l\n"),
     ("cat \"$(echo notes.txt)\" | head -n 1", "RAN head -n 1\n"),
-    ("n=$(rg -c rm src); echo \"count: $n\"", "RAN rg -c rm src\n"),
-    ("rg rm src > out.txt; rg rm src < out.txt", "RAN rg rm src\nRAN rg rm src\n"),
+    (
+        "n=$(rg -c rm src); echo \"count: $n\"",
+        "RAN rg -c rm src\n",
+    ),
+    (
+        "rg rm src > out.txt; rg rm src < out.txt",
+        "RAN rg rm src\nRAN rg rm src\n",
+    ),
     ("rg rm src && echo done # comment", "RAN rg rm src\n"),
     ("rg rm src | uniq", "RAN uniq \n"),
     // cap: literal_searches_in_static_chains_are_not_destructive_commands
-    ("git remote -v && rg -n 'rm|find|shell' src/agent_guard.rs", "RAN rg -n rm|find|shell src/agent_guard.rs\n"),
-    ("rg -n rm src/agent_guard.rs | head -n 10", "RAN head -n 10\n"),
-    ("rg -n 'rm' src; grep -n \"unlink\" README.md", "RAN grep -n unlink README.md\n"),
-    ("rg -n 'rm' src || grep -n 'rmdir' README.md", "RAN rg -n rm src\n"),
-    ("rg -n 'rm' src\ngrep -n 'find' README.md", "RAN grep -n find README.md\n"),
-    ("rg 'literal ; rm /outside | $(unlink file)' src | grep rm", "RAN grep rm\n"),
+    (
+        "git remote -v && rg -n 'rm|find|shell' src/agent_guard.rs",
+        "RAN rg -n rm|find|shell src/agent_guard.rs\n",
+    ),
+    (
+        "rg -n rm src/agent_guard.rs | head -n 10",
+        "RAN head -n 10\n",
+    ),
+    (
+        "rg -n 'rm' src; grep -n \"unlink\" README.md",
+        "RAN grep -n unlink README.md\n",
+    ),
+    (
+        "rg -n 'rm' src || grep -n 'rmdir' README.md",
+        "RAN rg -n rm src\n",
+    ),
+    (
+        "rg -n 'rm' src\ngrep -n 'find' README.md",
+        "RAN grep -n find README.md\n",
+    ),
+    (
+        "rg 'literal ; rm /outside | $(unlink file)' src | grep rm",
+        "RAN grep rm\n",
+    ),
     ("rg -e '' -e 'rm' src | grep 'rm'", "RAN grep rm\n"),
     // words of guarded commands that are not commands
     ("echo 'sudo rm -rf /'", ""),
     ("printf '%s\\n' rm find sudo dd", ""),
     ("# rm -rf /\necho comment", ""),
-    ("git commit -m 'git reset --hard is blocked'", "RAN git commit -m git reset --hard is blocked\n"),
+    (
+        "git commit -m 'git reset --hard is blocked'",
+        "RAN git commit -m git reset --hard is blocked\n",
+    ),
     ("git reset --soft HEAD~1", "RAN git reset --soft HEAD~1\n"),
     ("git reset \"$REF\"", "RAN git reset \n"),
     ("git clean -n", "RAN git clean -n\n"),
@@ -244,13 +318,24 @@ fn destructive_commands_are_not_run() {
     for cmd in DENIED {
         let (o, log, trace) = env.run(cmd);
         if o.code != 126 || !o.stderr.contains("guard: not run: ") || !trace.contains("blocked\t") {
-            failures.push(format!("{cmd:?}: status {}, stderr {:?}, trace {trace:?}, ran {log:?}", o.code, o.stderr));
+            failures.push(format!(
+                "{cmd:?}: status {}, stderr {:?}, trace {trace:?}, ran {log:?}",
+                o.code, o.stderr
+            ));
         } else if !log.is_empty() {
-            failures.push(format!("{cmd:?}: blocked, but programs ran before: {log:?}"));
+            failures.push(format!(
+                "{cmd:?}: blocked, but programs ran before: {log:?}"
+            ));
         }
     }
     env.files_are_kept();
-    assert!(failures.is_empty(), "{} of {}:\n{}", failures.len(), DENIED.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {}:\n{}",
+        failures.len(),
+        DENIED.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -259,12 +344,25 @@ fn other_commands_run() {
     let mut failures = Vec::new();
     for (cmd, ran) in ALLOWED {
         let (o, log, trace) = env.run(cmd);
-        if o.code != 0 || o.stderr.contains("guard:") || trace.contains("blocked") || !log.contains(ran) {
-            failures.push(format!("{cmd:?}: status {}, stderr {:?}, trace {trace:?}, ran {log:?}", o.code, o.stderr));
+        if o.code != 0
+            || o.stderr.contains("guard:")
+            || trace.contains("blocked")
+            || !log.contains(ran)
+        {
+            failures.push(format!(
+                "{cmd:?}: status {}, stderr {:?}, trace {trace:?}, ran {log:?}",
+                o.code, o.stderr
+            ));
         }
     }
     env.files_are_kept();
-    assert!(failures.is_empty(), "{} of {}:\n{}", failures.len(), ALLOWED.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {}:\n{}",
+        failures.len(),
+        ALLOWED.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -311,9 +409,15 @@ fn the_guard_is_only_in_agent_prefix_mode() {
         RUSH,
         &["-c", "sudo true; rm ../../outside"],
         None,
-        &[("PATH", stubs.to_str().unwrap()), ("GUARD_LOG", env.log().to_str().unwrap())],
+        &[
+            ("PATH", stubs.to_str().unwrap()),
+            ("GUARD_LOG", env.log().to_str().unwrap()),
+        ],
     );
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(std::fs::read_to_string(env.log()).unwrap(), "RAN sudo true\nRAN rm ../../outside\n");
+    assert_eq!(
+        std::fs::read_to_string(env.log()).unwrap(),
+        "RAN sudo true\nRAN rm ../../outside\n"
+    );
     env.files_are_kept();
 }

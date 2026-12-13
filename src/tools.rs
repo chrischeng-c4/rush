@@ -8,13 +8,24 @@ use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "basename", "cat", "cut", "dirname", "env", "find", "grep", "head", "hostname", "id", "ls", "mkdir", "printenv", "sed",
-    "seq", "sort", "tail", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
+    "basename", "cat", "cut", "dirname", "env", "find", "grep", "head", "hostname", "id", "ls",
+    "mkdir", "printenv", "sed", "seq", "sort", "tail", "touch", "tr", "uname", "uniq", "wc",
+    "which", "whoami",
 ];
 
 /// The variables of the environment that change the result of a tool.
-pub const ENV_NAMES: &[&str] =
-    &["LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LANG", "GREP_OPTIONS", "CLICOLOR_FORCE", "BLOCKSIZE", "TZ"];
+pub const ENV_NAMES: &[&str] = &[
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LANG",
+    "GREP_OPTIONS",
+    "CLICOLOR_FORCE",
+    "BLOCKSIZE",
+    "TZ",
+];
 
 pub fn is_tool(name: &str) -> bool {
     let n = name.len();
@@ -389,7 +400,10 @@ fn line_args(args: &[String], plus_ok: bool) -> Option<(Count, &[String])> {
 
 /// The line before the content of each file when there is more than one file.
 fn file_header(io: &mut Io, name: &str, first: &mut bool) {
-    io.str(&format!("{}==> {name} <==\n", if *first { "" } else { "\n" }));
+    io.str(&format!(
+        "{}==> {name} <==\n",
+        if *first { "" } else { "\n" }
+    ));
     *first = false;
 }
 
@@ -438,7 +452,10 @@ fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
         let got = sys::read_fd(fd, &mut buf);
         if got < 0 {
             let name = file.map(|s| s.as_str()).unwrap_or("stdin");
-            msg(io, &format!("head: {name}: {}", sys::strerror(sys::errno())));
+            msg(
+                io,
+                &format!("head: {name}: {}", sys::strerror(sys::errno())),
+            );
             st = 1;
             break;
         }
@@ -455,7 +472,9 @@ fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
                 if fd == 0 && start < chunk.len() {
                     // the next command that reads this file goes on after the last line
                     // (a pipe has no position: no effect)
-                    unsafe { libc::lseek(0, -((chunk.len() - start) as libc::off_t), libc::SEEK_CUR) };
+                    unsafe {
+                        libc::lseek(0, -((chunk.len() - start) as libc::off_t), libc::SEEK_CUR)
+                    };
                 }
                 break 'outer;
             }
@@ -662,7 +681,11 @@ fn mkdir(args: &[String], io: &mut Io) -> Option<i32> {
             let e = make(d);
             if e != 0 {
                 // like mkdir(1): a missing parent is what the message names
-                let shown = if e == libc::ENOENT || e == libc::ENOTDIR { dirname_of(d) } else { d.clone() };
+                let shown = if e == libc::ENOENT || e == libc::ENOTDIR {
+                    dirname_of(d)
+                } else {
+                    d.clone()
+                };
                 msg(io, &format!("mkdir: {shown}: {}", sys::strerror(e)));
                 st = 1;
             }
@@ -718,7 +741,8 @@ fn touch(args: &[String], io: &mut Io) -> Option<i32> {
     let mut st = 0;
     for a in args {
         let c = sys::cstr(a);
-        let mut ok = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) == 0 };
+        let mut ok =
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) == 0 };
         if !ok && sys::errno() == libc::ENOENT {
             let fd = sys::open(a, libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC, 0o666);
             if fd >= 0 {
@@ -772,11 +796,18 @@ pub fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let last_start = hay.len() - n;
     let mut i = 0;
     while i <= last_start {
-        match hay[i..=last_start].iter().position(|c| *c == first || *c == upper) {
+        match hay[i..=last_start]
+            .iter()
+            .position(|c| *c == first || *c == upper)
+        {
             None => return None,
             Some(p) => {
                 i += p;
-                if hay[i..i + n].iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b) {
+                if hay[i..i + n]
+                    .iter()
+                    .zip(needle_lower)
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                {
                     return Some(i);
                 }
                 i += 1;
@@ -801,7 +832,11 @@ struct Grep {
 
 impl Grep {
     fn hit(&self, line: &[u8]) -> bool {
-        let m = if self.ci { find_ci(line, &self.needle).is_some() } else { find(line, &self.needle).is_some() };
+        let m = if self.ci {
+            find_ci(line, &self.needle).is_some()
+        } else {
+            find(line, &self.needle).is_some()
+        };
         m != self.invert
     }
 
@@ -831,8 +866,16 @@ impl Grep {
                     Some(k) => pos + k,
                     None => return,
                 };
-                let start = data[pos..k].iter().rposition(|c| *c == b'\n').map(|p| pos + p + 1).unwrap_or(pos);
-                let end = data[k..].iter().position(|c| *c == b'\n').map(|p| k + p).unwrap_or(data.len());
+                let start = data[pos..k]
+                    .iter()
+                    .rposition(|c| *c == b'\n')
+                    .map(|p| pos + p + 1)
+                    .unwrap_or(pos);
+                let end = data[k..]
+                    .iter()
+                    .position(|c| *c == b'\n')
+                    .map(|p| k + p)
+                    .unwrap_or(data.len());
                 if end < k + self.needle.len() {
                     // the match crosses a line end: it is not a match
                     pos = end + 1;
@@ -844,7 +887,11 @@ impl Grep {
             return;
         }
         while pos < data.len() && !self.stop {
-            let end = data[pos..].iter().position(|c| *c == b'\n').map(|p| pos + p).unwrap_or(data.len());
+            let end = data[pos..]
+                .iter()
+                .position(|c| *c == b'\n')
+                .map(|p| pos + p)
+                .unwrap_or(data.len());
             self.lineno += 1;
             let line = &data[pos..end];
             if self.hit(line) {
@@ -894,7 +941,11 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let pat = args.get(i)?;
     let rest = &args[i + 1..];
-    if rest.len() > 1 || pat.is_empty() || pat.contains('\n') || rest.iter().any(|f| f.starts_with('-')) {
+    if rest.len() > 1
+        || pat.is_empty()
+        || pat.contains('\n')
+        || rest.iter().any(|f| f.starts_with('-'))
+    {
         return None;
     }
     if !fixed && pat.bytes().any(|c| b"\\^$.[]*+?(){}|".contains(&c)) {
@@ -903,7 +954,11 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     if g.ci && !pat.is_ascii() {
         return None;
     }
-    g.needle = if g.ci { pat.to_ascii_lowercase().into_bytes() } else { pat.clone().into_bytes() };
+    g.needle = if g.ci {
+        pat.to_ascii_lowercase().into_bytes()
+    } else {
+        pat.clone().into_bytes()
+    };
     let file = rest.first();
     if file.is_some() && text::locale("LC_CTYPE") != text::Locale::C {
         // the full form checks that the file is in the character set of the locale
@@ -932,7 +987,10 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
         let n = sys::read_fd(fd, &mut chunk);
         if n < 0 {
             let name = file.map(|s| s.as_str()).unwrap_or("(standard input)");
-            msg(io, &format!("grep: {name}: {}", sys::strerror(sys::errno())));
+            msg(
+                io,
+                &format!("grep: {name}: {}", sys::strerror(sys::errno())),
+            );
             if fd != 0 {
                 sys::close(fd);
             }
@@ -980,7 +1038,9 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
 
 /// `ls` sorts with `strcoll`. In the C locale that is the order of the bytes.
 fn byte_order_locale() -> bool {
-    let pick = ["LC_ALL", "LC_COLLATE", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    let pick = ["LC_ALL", "LC_COLLATE", "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
     match pick {
         None => true,
         Some(v) => v == "C" || v == "POSIX",
@@ -997,9 +1057,15 @@ fn sort_names(names: &mut Vec<Vec<u8>>) {
         libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
         libc::setlocale(libc::LC_COLLATE, b"\0".as_ptr() as *const libc::c_char);
     }
-    let mut keyed: Vec<(std::ffi::CString, Vec<u8>)> =
-        std::mem::take(names).into_iter().map(|n| (std::ffi::CString::new(n.clone()).unwrap_or_default(), n)).collect();
-    keyed.sort_by(|a, b| unsafe { libc::strcoll(a.0.as_ptr(), b.0.as_ptr()) }.cmp(&0).then_with(|| a.1.cmp(&b.1)));
+    let mut keyed: Vec<(std::ffi::CString, Vec<u8>)> = std::mem::take(names)
+        .into_iter()
+        .map(|n| (std::ffi::CString::new(n.clone()).unwrap_or_default(), n))
+        .collect();
+    keyed.sort_by(|a, b| {
+        unsafe { libc::strcoll(a.0.as_ptr(), b.0.as_ptr()) }
+            .cmp(&0)
+            .then_with(|| a.1.cmp(&b.1))
+    });
     *names = keyed.into_iter().map(|k| k.1).collect();
 }
 
@@ -1070,7 +1136,11 @@ fn ls(args: &[String], io: &mut Io) -> Option<i32> {
 
 extern "C" {
     fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
-    fn acl_get_entry(acl: *mut libc::c_void, id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+    fn acl_get_entry(
+        acl: *mut libc::c_void,
+        id: libc::c_int,
+        entry: *mut *mut libc::c_void,
+    ) -> libc::c_int;
     fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
     fn tzset();
 }
@@ -1218,9 +1288,18 @@ fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
                 return None;
             }
             let recent = t + SIX_MONTHS > now && t < now + SIX_MONTHS;
-            let fmt: &[u8] = if recent { b"%b %e %H:%M\0" } else { b"%b %e  %Y\0" };
+            let fmt: &[u8] = if recent {
+                b"%b %e %H:%M\0"
+            } else {
+                b"%b %e  %Y\0"
+            };
             let mut buf = [0u8; 64];
-            let len = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), fmt.as_ptr() as *const libc::c_char, &tm);
+            let len = libc::strftime(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                fmt.as_ptr() as *const libc::c_char,
+                &tm,
+            );
             if len == 0 {
                 return None;
             }
@@ -1229,7 +1308,9 @@ fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
         let mut name = n.clone();
         if mode[0] == b'l' {
             let mut buf = vec![0u8; 4096];
-            let len = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+            let len = unsafe {
+                libc::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+            };
             if len < 0 {
                 return None;
             }
@@ -1237,15 +1318,35 @@ fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
             name.extend_from_slice(&buf[..len as usize]);
         }
         blocks += st.st_blocks as i64;
-        rows.push(Row { mode, mark, links: st.st_nlink.to_string(), user, group, size: st.st_size.to_string(), date, name });
+        rows.push(Row {
+            mode,
+            mark,
+            links: st.st_nlink.to_string(),
+            user,
+            group,
+            size: st.st_size.to_string(),
+            date,
+            name,
+        });
     }
     let width = |f: fn(&Row) -> usize| rows.iter().map(f).max().unwrap_or(0);
-    let (lw, uw, gw, sw) = (width(|r| r.links.len()), width(|r| r.user.len()), width(|r| r.group.len()), width(|r| r.size.len()));
+    let (lw, uw, gw, sw) = (
+        width(|r| r.links.len()),
+        width(|r| r.user.len()),
+        width(|r| r.group.len()),
+        width(|r| r.size.len()),
+    );
     let mut out = format!("total {blocks}\n").into_bytes();
     for r in &rows {
         out.extend_from_slice(&r.mode);
         out.push(r.mark);
-        out.extend_from_slice(format!(" {:>lw$} {:<uw$}  {:<gw$}  {:>sw$} {} ", r.links, r.user, r.group, r.size, r.date).as_bytes());
+        out.extend_from_slice(
+            format!(
+                " {:>lw$} {:<uw$}  {:<gw$}  {:>sw$} {} ",
+                r.links, r.user, r.group, r.size, r.date
+            )
+            .as_bytes(),
+        );
         out.extend_from_slice(&r.name);
         out.push(b'\n');
     }

@@ -204,7 +204,14 @@ impl Shell {
             if !parser::is_name(&k) || k == "IFS" {
                 continue;
             }
-            vars.insert(k, Var { val: v.to_string_lossy().into_owned(), exported: true, readonly: false });
+            vars.insert(
+                k,
+                Var {
+                    val: v.to_string_lossy().into_owned(),
+                    exported: true,
+                    readonly: false,
+                },
+            );
         }
         let mut sh = Shell {
             vars,
@@ -215,7 +222,10 @@ impl Shell {
             last_status: 0,
             last_bg: 0,
             jobs: Vec::new(),
-            opts: Opts { tools: true, ..Default::default() },
+            opts: Opts {
+                tools: true,
+                ..Default::default()
+            },
             interactive: false,
             noerrexit: 0,
             path_cache: HashMap::new(),
@@ -264,7 +274,11 @@ impl Shell {
             if let Ok(d) = std::env::current_dir() {
                 sh.vars.insert(
                     "PWD".into(),
-                    Var { val: d.to_string_lossy().into_owned(), exported: true, readonly: false },
+                    Var {
+                        val: d.to_string_lossy().into_owned(),
+                        exported: true,
+                        readonly: false,
+                    },
                 );
                 sh.env_pristine = false;
             }
@@ -303,7 +317,14 @@ impl Shell {
                 }
             }
             None => {
-                self.vars.insert(name.to_string(), Var { val, exported: false, readonly: false });
+                self.vars.insert(
+                    name.to_string(),
+                    Var {
+                        val,
+                        exported: false,
+                        readonly: false,
+                    },
+                );
             }
         }
         Ok(())
@@ -314,7 +335,14 @@ impl Shell {
             Some(v) => v.exported = true,
             None => {
                 // exported without a value: remembered, but not passed on until it is set
-                self.vars.insert(name.to_string(), Var { val: String::new(), exported: true, readonly: false });
+                self.vars.insert(
+                    name.to_string(),
+                    Var {
+                        val: String::new(),
+                        exported: true,
+                        readonly: false,
+                    },
+                );
             }
         }
         self.env_changed();
@@ -339,10 +367,19 @@ impl Shell {
 
     fn envp(&mut self, temp: &[(String, String)]) -> EnvP {
         if temp.is_empty() && self.env_pristine {
-            return EnvP { _own: Vec::new(), _ptrs: Vec::new(), raw: os_environ() };
+            return EnvP {
+                _own: Vec::new(),
+                _ptrs: Vec::new(),
+                raw: os_environ(),
+            };
         }
         if self.env_cache.is_none() {
-            let mut names: Vec<&String> = self.vars.iter().filter(|(_, v)| v.exported).map(|(k, _)| k).collect();
+            let mut names: Vec<&String> = self
+                .vars
+                .iter()
+                .filter(|(_, v)| v.exported)
+                .map(|(k, _)| k)
+                .collect();
             names.sort();
             let list = names
                 .into_iter()
@@ -371,14 +408,22 @@ impl Shell {
         }
         ptrs.push(std::ptr::null());
         let raw = ptrs.as_ptr();
-        EnvP { _own: own, _ptrs: ptrs, raw }
+        EnvP {
+            _own: own,
+            _ptrs: ptrs,
+            raw,
+        }
     }
 
     // ---------- command lookup ----------
 
     fn search_path(path: &str, name: &str) -> Option<String> {
         for dir in path.split(':') {
-            let full = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+            let full = if dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            };
             let c = sys::cstr(&full);
             unsafe {
                 let mut st: libc::stat = std::mem::zeroed();
@@ -400,7 +445,11 @@ impl Shell {
         if let Some(p) = self.path_cache.get(name) {
             return Some(p.clone());
         }
-        let path = self.vars.get("PATH").map(|v| v.val.as_str()).unwrap_or("/usr/bin:/bin");
+        let path = self
+            .vars
+            .get("PATH")
+            .map(|v| v.val.as_str())
+            .unwrap_or("/usr/bin:/bin");
         let found = Self::search_path(path, name)?;
         self.path_cache.insert(name.to_string(), found.clone());
         Some(found)
@@ -418,13 +467,21 @@ impl Shell {
         // A tool reads the environment of the process. If the shell has another value
         // for a variable that changes the result, the real program runs.
         for n in tools::ENV_NAMES {
-            let here = self.vars.get(*n).filter(|v| v.exported).map(|v| v.val.as_str());
+            let here = self
+                .vars
+                .get(*n)
+                .filter(|v| v.exported)
+                .map(|v| v.val.as_str());
             if here != std::env::var(n).ok().as_deref() {
                 return false;
             }
         }
         match self.resolve(name) {
-            Some(p) => p.strip_prefix("/bin/").or_else(|| p.strip_prefix("/usr/bin/")) == Some(name),
+            Some(p) => {
+                p.strip_prefix("/bin/")
+                    .or_else(|| p.strip_prefix("/usr/bin/"))
+                    == Some(name)
+            }
             None => false,
         }
     }
@@ -484,7 +541,13 @@ impl Shell {
             }
             if self.reset_sigs {
                 unsafe {
-                    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTTIN, libc::SIGTTOU, libc::SIGPIPE] {
+                    for sig in [
+                        libc::SIGINT,
+                        libc::SIGQUIT,
+                        libc::SIGTTIN,
+                        libc::SIGTTOU,
+                        libc::SIGPIPE,
+                    ] {
                         libc::signal(sig, libc::SIG_DFL);
                     }
                     if job {
@@ -577,8 +640,16 @@ impl Shell {
     fn job_stopped(&mut self, pid: i32) {
         if self.cur_pids.contains(&pid) {
             let mut t: libc::termios = unsafe { std::mem::zeroed() };
-            let tmodes = if unsafe { libc::tcgetattr(self.tty_fd, &mut t) } == 0 { Some(t) } else { None };
-            let id = if self.cur_id != 0 { self.cur_id } else { self.job_table.iter().map(|j| j.id).max().unwrap_or(0) + 1 };
+            let tmodes = if unsafe { libc::tcgetattr(self.tty_fd, &mut t) } == 0 {
+                Some(t)
+            } else {
+                None
+            };
+            let id = if self.cur_id != 0 {
+                self.cur_id
+            } else {
+                self.job_table.iter().map(|j| j.id).max().unwrap_or(0) + 1
+            };
             let job = Job {
                 id,
                 pgid: self.cur_pgid,
@@ -643,8 +714,15 @@ impl Shell {
                 }
             }
             Some(s) => {
-                let n: usize = s.strip_prefix('%').unwrap_or(s).parse().map_err(|_| format!("{s}: no such job"))?;
-                self.job_table.iter().position(|j| j.id == n).ok_or_else(|| format!("{s}: no such job"))
+                let n: usize = s
+                    .strip_prefix('%')
+                    .unwrap_or(s)
+                    .parse()
+                    .map_err(|_| format!("{s}: no such job"))?;
+                self.job_table
+                    .iter()
+                    .position(|j| j.id == n)
+                    .ok_or_else(|| format!("{s}: no such job"))
             }
         }
     }
@@ -750,7 +828,11 @@ impl Shell {
     }
 
     pub fn wait_pid(&mut self, pid: i32) -> i32 {
-        if self.job_table.iter().any(|j| j.stopped && j.pids.contains(&pid)) {
+        if self
+            .job_table
+            .iter()
+            .any(|j| j.stopped && j.pids.contains(&pid))
+        {
             return 128 + libc::SIGTSTP;
         }
         let mut st: libc::c_int = 0;
@@ -773,7 +855,11 @@ impl Shell {
                     }
                     continue;
                 }
-                if (sig == libc::SIGTTIN || sig == libc::SIGTTOU) && self.tty_given && self.cur_pids.contains(&pid) && nudged < 3 {
+                if (sig == libc::SIGTTIN || sig == libc::SIGTTOU)
+                    && self.tty_given
+                    && self.cur_pids.contains(&pid)
+                    && nudged < 3
+                {
                     // It used the terminal before the shell had handed the terminal over.
                     nudged += 1;
                     unsafe {
@@ -872,8 +958,17 @@ impl Shell {
         }
         self.heredoc_seq += 1;
         let dir = self.get_var("TMPDIR").unwrap_or_else(|| "/tmp".into());
-        let path = format!("{}/rush-here-{}-{}", dir.trim_end_matches('/'), self.pid, self.heredoc_seq);
-        let fd = sys::open(&path, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600);
+        let path = format!(
+            "{}/rush-here-{}-{}",
+            dir.trim_end_matches('/'),
+            self.pid,
+            self.heredoc_seq
+        );
+        let fd = sys::open(
+            &path,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        );
         if fd < 0 {
             return -1;
         }
@@ -908,49 +1003,86 @@ impl Shell {
     }
 
     fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<bool, Flow> {
-        let open_to = |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
-            let src = sys::open(path, flags | libc::O_CLOEXEC, 0o666);
-            if src < 0 {
-                sys::err(&format!("{path}: {}", sys::strerror(sys::errno())));
-                return false;
-            }
-            for fd in fds {
-                sh.save_fd(*fd, save, saved);
-                sys::dup2(src, *fd);
-            }
-            if !fds.contains(&src) {
-                sys::close(src);
-            } else {
-                unsafe {
-                    libc::fcntl(src, libc::F_SETFD, 0);
+        let open_to =
+            |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
+                let src = sys::open(path, flags | libc::O_CLOEXEC, 0o666);
+                if src < 0 {
+                    sys::err(&format!("{path}: {}", sys::strerror(sys::errno())));
+                    return false;
                 }
-            }
-            true
-        };
+                for fd in fds {
+                    sh.save_fd(*fd, save, saved);
+                    sys::dup2(src, *fd);
+                }
+                if !fds.contains(&src) {
+                    sys::close(src);
+                } else {
+                    unsafe {
+                        libc::fcntl(src, libc::F_SETFD, 0);
+                    }
+                }
+                true
+            };
         match r.op {
             RedirOp::In => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_RDONLY, &[r.fd.unwrap_or(0)], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_RDONLY,
+                    &[r.fd.unwrap_or(0)],
+                    saved,
+                ))
             }
             RedirOp::Out => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[r.fd.unwrap_or(1)], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    &[r.fd.unwrap_or(1)],
+                    saved,
+                ))
             }
             RedirOp::Append => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, &[r.fd.unwrap_or(1)], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                    &[r.fd.unwrap_or(1)],
+                    saved,
+                ))
             }
             RedirOp::ReadWrite => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_RDWR | libc::O_CREAT, &[r.fd.unwrap_or(0)], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_RDWR | libc::O_CREAT,
+                    &[r.fd.unwrap_or(0)],
+                    saved,
+                ))
             }
             RedirOp::OutErr => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[1, 2], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    &[1, 2],
+                    saved,
+                ))
             }
             RedirOp::AppendOutErr => {
                 let p = self.expand_str(&r.word)?;
-                Ok(open_to(self, &p, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, &[1, 2], saved))
+                Ok(open_to(
+                    self,
+                    &p,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                    &[1, 2],
+                    saved,
+                ))
             }
             RedirOp::DupIn | RedirOp::DupOut => {
                 let w = self.expand_str(&r.word)?;
@@ -962,7 +1094,9 @@ impl Shell {
                 }
                 match w.parse::<i32>() {
                     Ok(src) => {
-                        if unsafe { libc::fcntl(src, libc::F_GETFD) } < 0 || self.internal_fds.contains(&src) {
+                        if unsafe { libc::fcntl(src, libc::F_GETFD) } < 0
+                            || self.internal_fds.contains(&src)
+                        {
                             sys::err(&format!("{src}: bad file descriptor"));
                             return Ok(false);
                         }
@@ -972,9 +1106,13 @@ impl Shell {
                         }
                         Ok(true)
                     }
-                    Err(_) if r.op == RedirOp::DupOut && r.fd.is_none() => {
-                        Ok(open_to(self, &w, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, &[1, 2], saved))
-                    }
+                    Err(_) if r.op == RedirOp::DupOut && r.fd.is_none() => Ok(open_to(
+                        self,
+                        &w,
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                        &[1, 2],
+                        saved,
+                    )),
                     Err(_) => {
                         sys::err(&format!("{w}: ambiguous redirect"));
                         Ok(false)
@@ -987,7 +1125,11 @@ impl Shell {
                     t.push('\n');
                     t
                 } else {
-                    let body = r.here.as_ref().map(|b| b.borrow().clone()).unwrap_or_default();
+                    let body = r
+                        .here
+                        .as_ref()
+                        .map(|b| b.borrow().clone())
+                        .unwrap_or_default();
                     self.expand_str(&body)?
                 };
                 let src = self.here_fd(&text);
@@ -1045,7 +1187,11 @@ impl Shell {
     }
 
     fn run_andor_tail(&mut self, ao: &AndOr) -> R {
-        if ao.rest.is_empty() && !ao.first.negate && ao.first.cmds.len() == 1 && self.traps.is_empty() {
+        if ao.rest.is_empty()
+            && !ao.first.negate
+            && ao.first.cmds.len() == 1
+            && self.traps.is_empty()
+        {
             if let Command::Simple(sc) = &ao.first.cmds[0] {
                 let st = match self.run_simple(sc, Mode::Exec)? {
                     Launch::Done(s) => s,
@@ -1074,7 +1220,14 @@ impl Shell {
             if pid > 0 {
                 let id = self.job_table.iter().map(|j| j.id).max().unwrap_or(0) + 1;
                 let cmd = self.cur_cmd.clone();
-                self.job_table.push(Job { id, pgid: pid, pids: vec![pid], cmd, stopped: false, tmodes: None });
+                self.job_table.push(Job {
+                    id,
+                    pgid: pid,
+                    pids: vec![pid],
+                    cmd,
+                    stopped: false,
+                    tmodes: None,
+                });
                 sys::err_raw(&format!("[{id}] {pid}"));
             }
             self.cur_pgid = 0;
@@ -1156,7 +1309,11 @@ impl Shell {
         if job {
             self.job_begin();
         }
-        let r = if p.cmds.len() == 1 { self.run_command(&p.cmds[0]) } else { self.run_pipe(&p.cmds) };
+        let r = if p.cmds.len() == 1 {
+            self.run_command(&p.cmds[0])
+        } else {
+            self.run_pipe(&p.cmds)
+        };
         if job {
             self.job_end();
         }
@@ -1430,7 +1587,10 @@ impl Shell {
         r
     }
 
-    fn push_temp(&mut self, assigns: &[(String, Word)]) -> Result<Vec<(String, Option<Var>)>, Flow> {
+    fn push_temp(
+        &mut self,
+        assigns: &[(String, Word)],
+    ) -> Result<Vec<(String, Option<Var>)>, Flow> {
         let mut saved = Vec::with_capacity(assigns.len());
         for (n, w) in assigns {
             let v = match self.expand_str(w) {
@@ -1444,7 +1604,14 @@ impl Shell {
             if n == "PATH" {
                 self.path_cache.clear();
             }
-            self.vars.insert(n.clone(), Var { val: v, exported: true, readonly: false });
+            self.vars.insert(
+                n.clone(),
+                Var {
+                    val: v,
+                    exported: true,
+                    readonly: false,
+                },
+            );
             saved.push((n.clone(), old));
         }
         if !saved.is_empty() {
@@ -1484,14 +1651,25 @@ impl Shell {
         };
         let prog = parser::parse(&val).ok();
         let simple = prog.as_ref().and_then(|p| match p.items.as_slice() {
-            [ListItem { andor: AndOr { first: Pipeline { negate: false, cmds }, rest }, bg: false }]
-                if rest.is_empty() && cmds.len() == 1 =>
-            {
-                match &cmds[0] {
-                    Command::Simple(s) if s.assigns.is_empty() && s.redirs.is_empty() && !s.words.is_empty() => Some(s),
-                    _ => None,
+            [ListItem {
+                andor:
+                    AndOr {
+                        first:
+                            Pipeline {
+                                negate: false,
+                                cmds,
+                            },
+                        rest,
+                    },
+                bg: false,
+            }] if rest.is_empty() && cmds.len() == 1 => match &cmds[0] {
+                Command::Simple(s)
+                    if s.assigns.is_empty() && s.redirs.is_empty() && !s.words.is_empty() =>
+                {
+                    Some(s)
                 }
-            }
+                _ => None,
+            },
             _ => None,
         });
         match simple {
@@ -1504,7 +1682,9 @@ impl Shell {
                 Ok(true)
             }
             None => {
-                sys::err(&format!("{first}: this alias is not a simple command; use a function"));
+                sys::err(&format!(
+                    "{first}: this alias is not a simple command; use a function"
+                ));
                 Ok(false)
             }
         }
@@ -1516,7 +1696,11 @@ impl Shell {
         for w in &sc.words {
             self.expand_word(w, &mut argv)?;
         }
-        if self.interactive && !argv.is_empty() && !self.aliases.is_empty() && !self.splice_alias(sc, &mut argv)? {
+        if self.interactive
+            && !argv.is_empty()
+            && !self.aliases.is_empty()
+            && !self.splice_alias(sc, &mut argv)?
+        {
             return Ok(Launch::Done(1));
         }
         if argv.is_empty() {
@@ -1759,7 +1943,12 @@ impl Shell {
         Some((status, out))
     }
 
-    pub fn spawn_external(&mut self, argv: &[String], temp: &[(String, String)], mode: Mode) -> Launch {
+    pub fn spawn_external(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+        mode: Mode,
+    ) -> Launch {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
                 crate::agent::blocked(&reason);
@@ -1812,7 +2001,13 @@ impl Shell {
                 libc::posix_spawnattr_init(&mut attr);
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);
-                for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTTIN, libc::SIGTTOU, libc::SIGPIPE] {
+                for sig in [
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTTIN,
+                    libc::SIGTTOU,
+                    libc::SIGPIPE,
+                ] {
                     libc::sigaddset(&mut set, sig);
                 }
                 let mut flags = libc::POSIX_SPAWN_SETSIGDEF;

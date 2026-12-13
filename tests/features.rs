@@ -20,13 +20,20 @@ fn unsupported_syntax_is_an_explicit_error() {
     for (script, needle) in cases {
         let o = rush(&f.dir, &format!("echo before; {script}"));
         assert_eq!(o.code, 2, "{script}: {}", o.stderr);
-        assert_eq!(o.stdout, "", "{script}: nothing may run when the script does not parse");
+        assert_eq!(
+            o.stdout, "",
+            "{script}: nothing may run when the script does not parse"
+        );
         assert!(o.stderr.contains("not supported"), "{script}: {}", o.stderr);
         assert!(o.stderr.contains(needle), "{script}: {}", o.stderr);
     }
     for name in ["declare", "typeset", "let", "shopt", "pushd", "popd"] {
         let o = rush(&f.dir, &format!("{name} x; echo after $?"));
-        assert!(o.stderr.contains("not supported by rush"), "{name}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("not supported by rush"),
+            "{name}: {}",
+            o.stderr
+        );
         assert_eq!(o.stdout, "after 2\n", "{name}");
     }
     // job control exists only in an interactive shell on a terminal
@@ -40,7 +47,15 @@ fn unsupported_syntax_is_an_explicit_error() {
 #[test]
 fn syntax_errors_exit_with_status_2() {
     let f = Fixture::new("syntax");
-    for script in ["if true; then echo a", "echo 'unterminated", "echo a | | b", "for do done", "echo $(echo a", "fi", "cat <<EOF\nno end"] {
+    for script in [
+        "if true; then echo a",
+        "echo 'unterminated",
+        "echo a | | b",
+        "for do done",
+        "echo $(echo a",
+        "fi",
+        "cat <<EOF\nno end",
+    ] {
         let o = rush(&f.dir, script);
         assert_eq!(o.code, 2, "{script}: {}", o.stderr);
         assert!(o.stderr.starts_with("rush: "), "{script}: {}", o.stderr);
@@ -69,7 +84,10 @@ fn expansion_errors_stop_the_script() {
 #[test]
 fn extensions_beyond_bash_3() {
     let f = Fixture::new("ext");
-    let o = rush(&f.dir, "echo a &>> o.txt; ls nofile &>> o.txt; wc -l < o.txt");
+    let o = rush(
+        &f.dir,
+        "echo a &>> o.txt; ls nofile &>> o.txt; wc -l < o.txt",
+    );
     assert_eq!(o.stdout.trim(), "2");
     let o = rush(&f.dir, "printf '%q\\n' 'a b' plain");
     assert_eq!(o.stdout, "'a b'\nplain\n");
@@ -97,7 +115,13 @@ fn last_command_replaces_the_shell() {
 #[test]
 fn invocation_forms() {
     let f = Fixture::new("invoke");
-    let o = run_in(&f.dir, RUSH, &["-c", "echo $0 $1 $2 $#", "name", "a", "b"], None, &[]);
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-c", "echo $0 $1 $2 $#", "name", "a", "b"],
+        None,
+        &[],
+    );
     assert_eq!(o.stdout, "name a b 2\n");
     std::fs::write(f.dir.join("s.sh"), "echo \"script $1 $#\"\nexit 4\n").unwrap();
     let o = run_in(&f.dir, RUSH, &["s.sh", "x", "y"], None, &[]);
@@ -106,7 +130,13 @@ fn invocation_forms() {
     assert_eq!(o.code, 127);
     let o = run_in(&f.dir, RUSH, &["-ec", "false; echo no"], None, &[]);
     assert_eq!((o.stdout.as_str(), o.code), ("", 1));
-    let o = run_in(&f.dir, RUSH, &["-o", "pipefail", "-c", "false | true"], None, &[]);
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-o", "pipefail", "-c", "false | true"],
+        None,
+        &[],
+    );
     assert_eq!(o.code, 1);
     let o = run_in(&f.dir, RUSH, &["-lc", "echo login"], None, &[]);
     assert_eq!(o.stdout, "login\n");
@@ -122,23 +152,47 @@ fn invocation_forms() {
 fn script_on_standard_input() {
     let f = Fixture::new("stdin");
     // the commands read the lines that follow them
-    let o = run_in(&f.dir, RUSH, &[], Some("read x\nhello\necho \"got $x\"\ncat\nrest 1\nrest 2\n"), &[]);
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &[],
+        Some("read x\nhello\necho \"got $x\"\ncat\nrest 1\nrest 2\n"),
+        &[],
+    );
     assert_eq!(o.stdout, "got hello\nrest 1\nrest 2\n");
-    let o = run_in(&f.dir, RUSH, &["-s", "a", "b"], Some("echo $2 $1\nif true\nthen\n  echo multi\nfi\nexit 3\necho no\n"), &[]);
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-s", "a", "b"],
+        Some("echo $2 $1\nif true\nthen\n  echo multi\nfi\nexit 3\necho no\n"),
+        &[],
+    );
     assert_eq!((o.stdout.as_str(), o.code), ("b a\nmulti\n", 3));
     let o = run_in(&f.dir, RUSH, &[], Some("echo ok\nif true\n"), &[]);
     assert_eq!((o.stdout.as_str(), o.code), ("ok\n", 2));
-    let o = run_in(&f.dir, RUSH, &[], Some("cat <<EOF\nhere $((1+1))\nEOF\necho end"), &[]);
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &[],
+        Some("cat <<EOF\nhere $((1+1))\nEOF\necho end"),
+        &[],
+    );
     assert_eq!(o.stdout, "here 2\nend\n");
 }
 
 #[test]
 fn large_data_does_not_block() {
     let f = Fixture::new("large");
-    let o = rush(&f.dir, "x=$(cat big.txt); y=$(/bin/cat big.txt); z=$(cat big.txt | cat); echo ${#x} ${#y} ${#z}");
+    let o = rush(
+        &f.dir,
+        "x=$(cat big.txt); y=$(/bin/cat big.txt); z=$(cat big.txt | cat); echo ${#x} ${#y} ${#z}",
+    );
     let n = std::fs::metadata(f.dir.join("big.txt")).unwrap().len() - 1;
     assert_eq!(o.stdout, format!("{n} {n} {n}\n"));
-    let o = rush(&f.dir, "cat big.txt big.txt big.txt | grep -c line; cat big.txt | head -1; yes | head -2 | wc -l");
+    let o = rush(
+        &f.dir,
+        "cat big.txt big.txt big.txt | grep -c line; cat big.txt | head -1; yes | head -2 | wc -l",
+    );
     assert_eq!(o.stdout, "90000\nline 0 of the big file\n       2\n");
     // a here-document that is larger than a pipe buffer
     let body = "0123456789abcdef\n".repeat(8000);
@@ -160,7 +214,10 @@ fn file_descriptors_do_not_leak() {
         }
     }
     assert!(fewest <= 4, "open descriptors: {fewest}");
-    let o = rush(&f.dir, "exec 5< f.txt; read line <&5; echo $line; exec 5<&-; read l2 <&5");
+    let o = rush(
+        &f.dir,
+        "exec 5< f.txt; read line <&5; echo $line; exec 5<&-; read l2 <&5",
+    );
     assert_eq!(o.stdout, "alpha\n");
     assert_eq!(o.code, 1);
 }
@@ -181,11 +238,20 @@ fn signals_and_background_jobs() {
 #[test]
 fn environment_reaches_children() {
     let f = Fixture::new("env");
-    let o = rush(&f.dir, "export A=1; B=2; C=3 env | grep -E '^(A|B|C)=' | sort | tr '\\n' ' '");
+    let o = rush(
+        &f.dir,
+        "export A=1; B=2; C=3 env | grep -E '^(A|B|C)=' | sort | tr '\\n' ' '",
+    );
     assert_eq!(o.stdout, "A=1 C=3 ");
-    let o = rush(&f.dir, "PATH=/nonexistent ls 2>/dev/null; echo $?; PATH=/nonexistent; ls 2>/dev/null; echo $?");
+    let o = rush(
+        &f.dir,
+        "PATH=/nonexistent ls 2>/dev/null; echo $?; PATH=/nonexistent; ls 2>/dev/null; echo $?",
+    );
     assert_eq!(o.stdout, "127\n127\n");
-    let o = rush(&f.dir, "cd sub; /bin/pwd | sed 's|.*/||'; echo ${PWD##*/}; env | grep -c '^PWD=.*/sub$'");
+    let o = rush(
+        &f.dir,
+        "cd sub; /bin/pwd | sed 's|.*/||'; echo ${PWD##*/}; env | grep -c '^PWD=.*/sub$'",
+    );
     assert_eq!(o.stdout, "sub\nsub\n1\n");
     let o = rush(&f.dir, "unset HOME; env | grep -c '^HOME='");
     assert_eq!(o.stdout, "0\n");
@@ -196,24 +262,87 @@ fn environment_reaches_children() {
 #[test]
 fn escape_sequences_other_than_colors_take_no_width() {
     // name, columns, prompt, keys, the screen after them, the cursor (row, column)
-    type Case<'a> = (&'a str, u16, &'a str, &'a str, &'a [&'a str], (usize, usize));
+    type Case<'a> = (
+        &'a str,
+        u16,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        (usize, usize),
+    );
     let cases: &[Case] = &[
         // a window title ended by BEL
-        ("title ended by BEL", 20, "\x1b]0;a window title that is longer than the terminal\x07PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        (
+            "title ended by BEL",
+            20,
+            "\x1b]0;a window title that is longer than the terminal\x07PROMPT> ",
+            "ab\x1b[D",
+            &["PROMPT> ab"],
+            (0, 9),
+        ),
         // a window title ended by ESC \
-        ("title ended by ESC \\", 20, "\x1b]0;a window title that is longer than the terminal\x1b\\PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        (
+            "title ended by ESC \\",
+            20,
+            "\x1b]0;a window title that is longer than the terminal\x1b\\PROMPT> ",
+            "ab\x1b[D",
+            &["PROMPT> ab"],
+            (0, 9),
+        ),
         // an OSC 8 hyperlink: the link text shows, the address does not
-        ("hyperlink", 20, "\x1b]8;;https://example.com/a/long/address\x1b\\link\x1b]8;;\x1b\\> ", "ab\x1b[D", &["link> ab"], (0, 7)),
+        (
+            "hyperlink",
+            20,
+            "\x1b]8;;https://example.com/a/long/address\x1b\\link\x1b]8;;\x1b\\> ",
+            "ab\x1b[D",
+            &["link> ab"],
+            (0, 7),
+        ),
         // a title in CJK characters: it is not shown, so it takes no room
-        ("CJK title", 20, "\x1b]0;標題標題標題標題標題標題標題\x07PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        (
+            "CJK title",
+            20,
+            "\x1b]0;標題標題標題標題標題標題標題\x07PROMPT> ",
+            "ab\x1b[D",
+            &["PROMPT> ab"],
+            (0, 9),
+        ),
         // a title and visible text that really is wider than the terminal
-        ("title and wide prompt", 20, "\x1b]0;title\x07PROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        (
+            "title and wide prompt",
+            20,
+            "\x1b]0;title\x07PROMPT_LONG_0123456789ABCDEF> ",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (1, 11),
+        ),
         // ESC 7 (save cursor) and ESC ( B (character set) take no width
-        ("two-character and intermediate escapes", 20, "\x1b7\x1b(BPROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        (
+            "two-character and intermediate escapes",
+            20,
+            "\x1b7\x1b(BPROMPT_LONG_0123456789ABCDEF> ",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (1, 11),
+        ),
         // DCS, APC, PM and SOS strings, each ended by ESC \
-        ("DCS, APC, PM and SOS", 20, "\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        (
+            "DCS, APC, PM and SOS",
+            20,
+            "\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\PROMPT> ",
+            "ab\x1b[D",
+            &["PROMPT> ab"],
+            (0, 9),
+        ),
         // a lone BEL outside an escape takes no width
-        ("lone BEL", 20, "PROMPT_LONG_0123456789ABCDEF\x07> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        (
+            "lone BEL",
+            20,
+            "PROMPT_LONG_0123456789ABCDEF\x07> ",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (1, 11),
+        ),
     ];
     for (name, cols, ps1, keys, rows, cursor) in cases {
         let (_f, mut p) = start_with_prompt(&format!("esc-{}", cols), *cols, ps1);
@@ -228,7 +357,11 @@ fn escape_sequences_other_than_colors_take_no_width() {
 
 #[test]
 fn a_long_title_does_not_erase_the_output_above_the_prompt() {
-    let (_f, mut p) = start_with_prompt("title-above", 20, "\x1b]0;a window title that is much longer than the terminal\x07PROMPT> ");
+    let (_f, mut p) = start_with_prompt(
+        "title-above",
+        20,
+        "\x1b]0;a window title that is much longer than the terminal\x07PROMPT> ",
+    );
     p.send("echo above\r");
     p.settle();
     // the first key on the new line redraws it; the redraw moves up over the rows of the prompt
@@ -269,7 +402,15 @@ impl Pty {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_col = cols;
         ws.ws_row = 24;
-        let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
+        let r = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        };
         assert_eq!(r, 0);
         // other tests start processes at the same time: they must not inherit the terminal
         unsafe {
@@ -286,7 +427,10 @@ impl Pty {
                 Ok(())
             });
         }
-        c.current_dir(dir).env("HOME", dir).env("PWD", dir).env("TERM", "xterm");
+        c.current_dir(dir)
+            .env("HOME", dir)
+            .env("PWD", dir)
+            .env("TERM", "xterm");
         match ps1 {
             Some(p) => c.env("PS1", p),
             None => c.env_remove("PS1"),
@@ -295,7 +439,12 @@ impl Pty {
         unsafe {
             libc::close(slave);
         }
-        Pty { master, pid: child.id() as i32, seen: Vec::new(), all: Vec::new() }
+        Pty {
+            master,
+            pid: child.id() as i32,
+            seen: Vec::new(),
+            all: Vec::new(),
+        }
     }
 
     fn send(&self, text: &str) {
@@ -316,10 +465,23 @@ impl Pty {
                 self.seen = text.as_bytes()[consumed..].to_vec();
                 return out;
             }
-            assert!(start.elapsed().as_secs() < 10, "timeout waiting for {needle:?}; saw {text:?}");
-            let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "timeout waiting for {needle:?}; saw {text:?}"
+            );
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut fds, 1, 200) } > 0 {
-                let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                let n = unsafe {
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
                 if n > 0 {
                     self.seen.extend_from_slice(&buf[..n as usize]);
                     self.all.extend_from_slice(&buf[..n as usize]);
@@ -338,10 +500,18 @@ impl Pty {
                 return libc::WEXITSTATUS(st);
             }
             assert!(start.elapsed().as_secs() < 10, "the shell did not exit");
-            let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut fds, 1, 20) } > 0 {
                 unsafe {
-                    libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    );
                 }
             }
         }
@@ -360,7 +530,11 @@ impl Drop for Pty {
 #[test]
 fn interactive_session_on_a_pty() {
     let f = Fixture::new("pty");
-    std::fs::write(f.dir.join(".rushrc"), "alias hi='echo alias-works'\nGREETING=from-rc\n").unwrap();
+    std::fs::write(
+        f.dir.join(".rushrc"),
+        "alias hi='echo alias-works'\nGREETING=from-rc\n",
+    )
+    .unwrap();
     let mut p = Pty::spawn(&f.dir);
     // the default prompt
     p.expect("❯");
@@ -423,7 +597,10 @@ fn interactive_session_on_a_pty() {
     assert_eq!(p.wait(), 5);
     let hist = std::fs::read_to_string(f.dir.join(".rush_history")).unwrap();
     assert!(hist.contains("echo from-history\n"), "{hist}");
-    assert!(hist.contains("for i in 1 2; do; echo loop$i; done\n"), "{hist}");
+    assert!(
+        hist.contains("for i in 1 2; do; echo loop$i; done\n"),
+        "{hist}"
+    );
 }
 
 impl Pty {
@@ -431,11 +608,21 @@ impl Pty {
     fn settle(&mut self) {
         let mut buf = [0u8; 4096];
         loop {
-            let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut fds, 1, 300) } <= 0 {
                 return;
             }
-            let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = unsafe {
+                libc::read(
+                    self.master,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
             if n <= 0 {
                 return;
             }
@@ -448,7 +635,10 @@ impl Pty {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_col = cols;
         ws.ws_row = 24;
-        assert_eq!(unsafe { libc::ioctl(self.master, libc::TIOCSWINSZ, &ws) }, 0);
+        assert_eq!(
+            unsafe { libc::ioctl(self.master, libc::TIOCSWINSZ, &ws) },
+            0
+        );
     }
 }
 
@@ -511,7 +701,10 @@ fn job_control_on_a_pty() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     p.send("jobs; echo none-$((1+1))left\r");
     let seen = p.expect("none-2left");
-    assert!(!seen.contains("Running") && !seen.contains("Stopped   sleep"), "{seen}");
+    assert!(
+        !seen.contains("Running") && !seen.contains("Stopped   sleep"),
+        "{seen}"
+    );
     p.expect(P);
     // a pipeline is one job
     p.send("sh -c 'echo two; sleep 32' | cat\r");
@@ -592,7 +785,12 @@ fn is_wide(c: char) -> bool {
 
 impl Screen {
     fn replay(bytes: &[u8], cols: usize) -> Screen {
-        let mut s = Screen { cols, rows: vec![vec![' '; cols]], row: 0, col: 0 };
+        let mut s = Screen {
+            cols,
+            rows: vec![vec![' '; cols]],
+            row: 0,
+            col: 0,
+        };
         let text = String::from_utf8_lossy(bytes).into_owned();
         let mut it = text.chars();
         while let Some(c) = it.next() {
@@ -689,7 +887,17 @@ impl Screen {
 
     /// The text of each row, without blanks at the end. Empty rows at the bottom are left out.
     fn lines(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.rows.iter().map(|r| r.iter().filter(|c| **c != '\0').collect::<String>().trim_end().to_string()).collect();
+        let mut lines: Vec<String> = self
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .filter(|c| **c != '\0')
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
@@ -713,22 +921,78 @@ fn start_with_prompt(name: &str, cols: u16, ps1: &str) -> (Fixture, Pty) {
 #[test]
 fn a_prompt_wider_than_the_terminal_is_drawn_once() {
     // name, columns, prompt, keys, the screen after them, the cursor (row, column)
-    type Case<'a> = (&'a str, u16, &'a str, &'a str, &'a [&'a str], (usize, usize));
+    type Case<'a> = (
+        &'a str,
+        u16,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        (usize, usize),
+    );
     let cases: &[Case] = &[
         // the prompt wraps; the redraw must start at the prompt's first row
-        ("wider prompt", 20, "PROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        (
+            "wider prompt",
+            20,
+            "PROMPT_LONG_0123456789ABCDEF> ",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (1, 11),
+        ),
         // the prompt fills the row exactly; the terminal has not wrapped yet
-        ("prompt of the terminal width", 20, "PROMPT_LONG_01234567", "ab\x1b[D", &["PROMPT_LONG_01234567", "ab"], (1, 1)),
+        (
+            "prompt of the terminal width",
+            20,
+            "PROMPT_LONG_01234567",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "ab"],
+            (1, 1),
+        ),
         // the prompt is two full rows, then the text starts a third row
-        ("prompt of two full rows", 10, "0123456789ABCDEFGHIJ", "xy\x1b[D", &["0123456789", "ABCDEFGHIJ", "xy"], (2, 1)),
+        (
+            "prompt of two full rows",
+            10,
+            "0123456789ABCDEFGHIJ",
+            "xy\x1b[D",
+            &["0123456789", "ABCDEFGHIJ", "xy"],
+            (2, 1),
+        ),
         // a wide character does not fit at the end of the row and moves to the next one
-        ("wide character at the row end", 10, "abcdefghi", "字x\x1b[D", &["abcdefghi", "字x"], (1, 2)),
+        (
+            "wide character at the row end",
+            10,
+            "abcdefghi",
+            "字x\x1b[D",
+            &["abcdefghi", "字x"],
+            (1, 2),
+        ),
         // escape codes take no width
-        ("colors", 20, "\x1b[1;32mPROMPT_LONG_0123456789ABCDEF> \x1b[0m", "ab\x1b[D", &["PROMPT_LONG_01234567", "89ABCDEF> ab"], (1, 11)),
+        (
+            "colors",
+            20,
+            "\x1b[1;32mPROMPT_LONG_0123456789ABCDEF> \x1b[0m",
+            "ab\x1b[D",
+            &["PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (1, 11),
+        ),
         // the last line of a two-line prompt wraps; the first line stays above it
-        ("two-line prompt", 20, "line one\nPROMPT_LONG_0123456789ABCDEF> ", "ab\x1b[D", &["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"], (2, 11)),
+        (
+            "two-line prompt",
+            20,
+            "line one\nPROMPT_LONG_0123456789ABCDEF> ",
+            "ab\x1b[D",
+            &["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"],
+            (2, 11),
+        ),
         // a prompt that does not wrap works as before
-        ("short prompt", 80, "PROMPT> ", "ab\x1b[D", &["PROMPT> ab"], (0, 9)),
+        (
+            "short prompt",
+            80,
+            "PROMPT> ",
+            "ab\x1b[D",
+            &["PROMPT> ab"],
+            (0, 9),
+        ),
     ];
     for (name, cols, ps1, keys, rows, cursor) in cases {
         let (_f, mut p) = start_with_prompt(&format!("wide-{}", cols), *cols, ps1);
@@ -747,7 +1011,10 @@ fn ctrl_l_draws_every_line_of_the_prompt_again() {
     p.send("ab\x0c");
     p.settle();
     let s = Screen::replay(&p.all, 20);
-    assert_eq!(s.lines(), vec!["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"]);
+    assert_eq!(
+        s.lines(),
+        vec!["line one", "PROMPT_LONG_01234567", "89ABCDEF> ab"]
+    );
     assert_eq!(s.cursor(), (2, 12));
 }
 
@@ -777,7 +1044,13 @@ fn completion_list_below_a_wide_prompt() {
     let s = Screen::replay(&p.all, 20);
     assert_eq!(
         s.lines(),
-        vec!["PROMPT_LONG_01234567", "89ABCDEF> cat alpha", "alpha1  alpha2", "PROMPT_LONG_01234567", "89ABCDEF> cat alpha"]
+        vec![
+            "PROMPT_LONG_01234567",
+            "89ABCDEF> cat alpha",
+            "alpha1  alpha2",
+            "PROMPT_LONG_01234567",
+            "89ABCDEF> cat alpha"
+        ]
     );
     assert_eq!(s.cursor(), (4, 19));
     drop(f);

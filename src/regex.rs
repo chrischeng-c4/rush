@@ -177,7 +177,11 @@ impl Parser<'_> {
             self.pos += 1;
             branches.push(self.ere_cat(depth)?);
         }
-        Some(if branches.len() == 1 { branches.pop().unwrap() } else { Node::Alt(branches) })
+        Some(if branches.len() == 1 {
+            branches.pop().unwrap()
+        } else {
+            Node::Alt(branches)
+        })
     }
 
     fn ere_cat(&mut self, depth: u32) -> Option<Node> {
@@ -234,7 +238,11 @@ impl Parser<'_> {
         if items.is_empty() {
             return None; // an empty branch
         }
-        Some(if items.len() == 1 { items.pop().unwrap() } else { Node::Cat(items) })
+        Some(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            Node::Cat(items)
+        })
     }
 
     /// `n}`, `n,}` or `n,m}` after `{`.
@@ -417,7 +425,12 @@ pub fn compile(pat: &str, ere: bool, icase: bool, utf8: bool) -> Option<Regex> {
     if pat.is_empty() || !pat.is_ascii() || pat.bytes().any(|c| c == b'\n' || c == 0) {
         return None;
     }
-    let mut p = Parser { b: pat.as_bytes(), pos: 0, ere, icase };
+    let mut p = Parser {
+        b: pat.as_bytes(),
+        pos: 0,
+        ere,
+        icase,
+    };
     let node = if ere { p.ere_alt(0)? } else { p.bre()? };
     if p.pos != p.b.len() {
         return None;
@@ -430,7 +443,11 @@ pub fn compile(pat: &str, ere: bool, icase: bool, utf8: bool) -> Option<Regex> {
     }
     let nullable = nullable(&node);
     let mut set = Box::new([false; 256]);
-    let first = if !nullable && first_bytes(&node, &mut set) { Some(set) } else { None };
+    let first = if !nullable && first_bytes(&node, &mut set) {
+        Some(set)
+    } else {
+        None
+    };
     let head = match &node {
         Node::Cat(items) => items.first(),
         Node::Alt(_) => None,
@@ -438,7 +455,14 @@ pub fn compile(pat: &str, ere: bool, icase: bool, utf8: bool) -> Option<Regex> {
     };
     let anchored = matches!(head, Some(Node::Bol));
     let leading = matches!(head, Some(Node::Rep(inner, 0, None)) if matches!(**inner, Node::Any));
-    Some(Regex { prog, nullable, utf8, first, anchored, leading })
+    Some(Regex {
+        prog,
+        nullable,
+        utf8,
+        first,
+        anchored,
+        leading,
+    })
 }
 
 /// A thread: the next instruction, the bytes of the current character still to skip,
@@ -454,7 +478,11 @@ struct Threads {
 
 impl Threads {
     fn new(n: usize) -> Threads {
-        Threads { list: Vec::with_capacity(n), seen: vec![0; n * 4], stamp: 1 }
+        Threads {
+            list: Vec::with_capacity(n),
+            seen: vec![0; n * 4],
+            stamp: 1,
+        }
     }
     fn clear(&mut self) {
         self.list.clear();
@@ -528,7 +556,11 @@ impl Regex {
         if !ok {
             return None;
         }
-        Some(if self.utf8 && whole && b >= 0xC0 { char_len(text, at) as usize } else { 1 })
+        Some(if self.utf8 && whole && b >= 0xC0 {
+            char_len(text, at) as usize
+        } else {
+            1
+        })
     }
 
     /// The bytes from a start to the next one: a match does not start inside a character.
@@ -569,7 +601,9 @@ impl Regex {
                     }
                     cur.clear();
                 }
-                let can = self.first.as_ref().map_or(true, |first| text.get(at).map_or(false, |c| first[*c as usize]));
+                let can = self.first.as_ref().map_or(true, |first| {
+                    text.get(at).map_or(false, |c| first[*c as usize])
+                });
                 if can && starts(at) {
                     self.add(cur, (0, 0, at), len, at);
                 }
@@ -592,7 +626,11 @@ impl Regex {
                 if skip > 0 {
                     // inside a multi-byte character
                     if byte.is_some() {
-                        let to = if skip == 1 { (pc + 1, 0, start) } else { (pc, skip - 1, start) };
+                        let to = if skip == 1 {
+                            (pc + 1, 0, start)
+                        } else {
+                            (pc, skip - 1, start)
+                        };
                         self.add(next, to, len, at + 1);
                     }
                     continue;
@@ -600,7 +638,9 @@ impl Regex {
                 let inst = &self.prog[pc as usize];
                 let (ok, whole) = match (inst, byte) {
                     (Inst::Match, _) => {
-                        if ends(at) && best.map_or(true, |(s, e)| start < s || (start == s && at > e)) {
+                        if ends(at)
+                            && best.map_or(true, |(s, e)| start < s || (start == s && at > e))
+                        {
                             best = Some((start, at));
                             if any {
                                 return (best, at);
@@ -614,8 +654,16 @@ impl Regex {
                     _ => continue,
                 };
                 if ok {
-                    let n = if self.utf8 && whole && byte >= Some(0xC0) { char_len(text, at) as u32 } else { 1 };
-                    let to = if n > 1 { (pc, n - 1, start) } else { (pc + 1, 0, start) };
+                    let n = if self.utf8 && whole && byte >= Some(0xC0) {
+                        char_len(text, at) as u32
+                    } else {
+                        1
+                    };
+                    let to = if n > 1 {
+                        (pc, n - 1, start)
+                    } else {
+                        (pc + 1, 0, start)
+                    };
                     self.add(next, to, len, at + 1);
                 }
             }
@@ -634,7 +682,14 @@ impl Regex {
 
     /// The end of the longest match that starts at `start` (or of the first match found
     /// if `any`), and the place where the pass stopped.
-    fn match_at(&self, text: &[u8], start: usize, any: bool, cur: &mut Threads, next: &mut Threads) -> (Option<usize>, usize) {
+    fn match_at(
+        &self,
+        text: &[u8],
+        start: usize,
+        any: bool,
+        cur: &mut Threads,
+        next: &mut Threads,
+    ) -> (Option<usize>, usize) {
         let len = text.len();
         cur.clear();
         self.add(cur, (0, 0, start), len, start);
@@ -647,7 +702,11 @@ impl Regex {
                 if skip > 0 {
                     // inside a multi-byte character
                     if byte.is_some() {
-                        let to = if skip == 1 { (pc + 1, 0, start) } else { (pc, skip - 1, start) };
+                        let to = if skip == 1 {
+                            (pc + 1, 0, start)
+                        } else {
+                            (pc, skip - 1, start)
+                        };
                         self.add(next, to, len, at + 1);
                     }
                     continue;
@@ -666,8 +725,16 @@ impl Regex {
                     _ => continue,
                 };
                 if ok {
-                    let n = if self.utf8 && whole && byte >= Some(0xC0) { char_len(text, at) as u32 } else { 1 };
-                    let to = if n > 1 { (pc, n - 1, start) } else { (pc + 1, 0, start) };
+                    let n = if self.utf8 && whole && byte >= Some(0xC0) {
+                        char_len(text, at) as u32
+                    } else {
+                        1
+                    };
+                    let to = if n > 1 {
+                        (pc, n - 1, start)
+                    } else {
+                        (pc + 1, 0, start)
+                    };
                     self.add(next, to, len, at + 1);
                 }
             }
@@ -682,7 +749,13 @@ impl Regex {
 
     /// A search with no test for the starts and the ends. The second value is the
     /// number of bytes that were passed.
-    fn search(&self, text: &[u8], from: usize, any: bool, (cur, next): (&mut Threads, &mut Threads)) -> (Option<(usize, usize)>, usize) {
+    fn search(
+        &self,
+        text: &[u8],
+        from: usize,
+        any: bool,
+        (cur, next): (&mut Threads, &mut Threads),
+    ) -> (Option<(usize, usize)>, usize) {
         // after `^` no later start can match, and after `.*` the first start finds
         // what a later one finds
         let one = self.anchored || self.leading;
@@ -690,7 +763,10 @@ impl Regex {
         let mut passed = 0;
         loop {
             if let Some(first) = &self.first {
-                match text[s.min(text.len())..].iter().position(|c| first[*c as usize]) {
+                match text[s.min(text.len())..]
+                    .iter()
+                    .position(|c| first[*c as usize])
+                {
                     Some(p) => s += p,
                     None => return (None, passed),
                 }
@@ -714,15 +790,24 @@ impl Regex {
     }
 
     /// True if the line has a match that starts and ends where the two tests allow.
-    pub fn any_match(&self, line: &[u8], starts: impl Fn(usize) -> bool, ends: impl Fn(usize) -> bool) -> bool {
+    pub fn any_match(
+        &self,
+        line: &[u8],
+        starts: impl Fn(usize) -> bool,
+        ends: impl Fn(usize) -> bool,
+    ) -> bool {
         let (mut cur, mut next) = self.threads();
-        self.scan(line, 0, true, (&mut cur, &mut next), starts, ends).0.is_some()
+        self.scan(line, 0, true, (&mut cur, &mut next), starts, ends)
+            .0
+            .is_some()
     }
 
     /// True if the line has a match.
     pub fn is_match(&self, line: &[u8]) -> bool {
         let (mut cur, mut next) = self.threads();
-        self.search(line, 0, true, (&mut cur, &mut next)).0.is_some()
+        self.search(line, 0, true, (&mut cur, &mut next))
+            .0
+            .is_some()
     }
 
     /// The leftmost and longest match at or after `from`. For the matches of a line one
@@ -734,7 +819,15 @@ impl Regex {
 
     pub fn finder<'a>(&'a self, line: &'a [u8]) -> Finder<'a> {
         let (cur, next) = self.threads();
-        Finder { re: self, line, cur, next, memo: Memo::default(), scanned: 0, table: None }
+        Finder {
+            re: self,
+            line,
+            cur,
+            next,
+            memo: Memo::default(),
+            scanned: 0,
+            table: None,
+        }
     }
 
     /// For each place of the line, the end of the longest match that starts there, plus
@@ -743,7 +836,13 @@ impl Regex {
         let n = self.prog.len();
         // the states that a row has: the start, and the state after a byte is taken
         let entries: Vec<usize> = std::iter::once(0)
-            .chain((0..n).filter(|pc| matches!(self.prog[*pc], Inst::Byte(_) | Inst::Any | Inst::Class(..))).map(|pc| pc + 1))
+            .chain(
+                (0..n)
+                    .filter(|pc| {
+                        matches!(self.prog[*pc], Inst::Byte(_) | Inst::Any | Inst::Class(..))
+                    })
+                    .map(|pc| pc + 1),
+            )
             .collect();
         // the instructions that take a byte or end a match, from each of those states
         let closures = |at: usize| -> Vec<Vec<usize>> {
@@ -763,14 +862,21 @@ impl Regex {
         let mut rows = vec![vec![0u32; n + 1]; 5];
         let mut ends = vec![0u32; text.len() + 1];
         for at in (0..=text.len()).rev() {
-            let closure = if at == 0 { &first } else if at == text.len() { &last } else { &middle };
+            let closure = if at == 0 {
+                &first
+            } else if at == text.len() {
+                &last
+            } else {
+                &middle
+            };
             for (e, leaves) in entries.iter().zip(closure) {
                 let mut best = 0;
                 for pc in leaves {
                     best = best.max(if matches!(self.prog[*pc], Inst::Match) {
                         at as u32 + 1
                     } else {
-                        self.takes(*pc, text, at).map_or(0, |len| rows[(at + len) % 5][pc + 1])
+                        self.takes(*pc, text, at)
+                            .map_or(0, |len| rows[(at + len) % 5][pc + 1])
                     });
                 }
                 rows[at % 5][*e] = best;
@@ -787,9 +893,15 @@ impl Regex {
 pub struct Memo(Option<(usize, Option<(usize, usize)>)>);
 
 impl Memo {
-    pub fn get(&mut self, from: usize, search: impl FnOnce() -> Option<(usize, usize)>) -> Option<(usize, usize)> {
+    pub fn get(
+        &mut self,
+        from: usize,
+        search: impl FnOnce() -> Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
         match self.0 {
-            Some((asked, found)) if asked <= from && found.map_or(true, |(s, _)| from <= s) => found,
+            Some((asked, found)) if asked <= from && found.map_or(true, |(s, _)| from <= s) => {
+                found
+            }
             _ => {
                 let found = search();
                 self.0 = Some((from, found));
@@ -816,9 +928,18 @@ pub struct Finder<'a> {
 impl Finder<'_> {
     /// The same result as `Regex::find`.
     pub fn find(&mut self, from: usize) -> Option<(usize, usize)> {
-        let Finder { re, line, cur, next, memo, scanned, table } = self;
+        let Finder {
+            re,
+            line,
+            cur,
+            next,
+            memo,
+            scanned,
+            table,
+        } = self;
         memo.get(from, || {
-            if table.is_none() && *scanned > 8 * line.len() + 1000 && line.len() < u32::MAX as usize {
+            if table.is_none() && *scanned > 8 * line.len() + 1000 && line.len() < u32::MAX as usize
+            {
                 *table = Some(re.longest_ends(line));
             }
             if let Some(ends) = table {
@@ -843,12 +964,19 @@ mod tests {
     use super::*;
 
     /// The plain way, which starts again at each place: the rule that `find` keeps.
-    fn plain(re: &Regex, text: &[u8], from: usize, ends: impl Fn(usize) -> bool + Copy) -> Option<(usize, usize)> {
+    fn plain(
+        re: &Regex,
+        text: &[u8],
+        from: usize,
+        ends: impl Fn(usize) -> bool + Copy,
+    ) -> Option<(usize, usize)> {
         let mut s = from;
         loop {
             // one start only: each pass is the longest match from `s`
             let (mut cur, mut next) = re.threads();
-            let found = re.scan(text, s, false, (&mut cur, &mut next), |at| at == s, ends).0;
+            let found = re
+                .scan(text, s, false, (&mut cur, &mut next), |at| at == s, ends)
+                .0;
             if let Some((start, e)) = found {
                 if start == s {
                     return Some((s, e));
@@ -864,9 +992,41 @@ mod tests {
     #[test]
     fn one_pass_gives_the_matches_of_the_plain_way() {
         let patterns = [
-            ".*a", ".*a.*b", "^a.*b", ".*", "a", "a*b", "a.*b|a", "a.*zz|a|c", "(a|ab)(c|bcd)", "x*", "^a", "b$", "^a*$", "a+b?", "(ab)*c", "[ab]+c", "[^a]b", ".é", "é+", "a{2,3}b", "(a*)*b", "a|", "ab|b|bc*d",
+            ".*a",
+            ".*a.*b",
+            "^a.*b",
+            ".*",
+            "a",
+            "a*b",
+            "a.*b|a",
+            "a.*zz|a|c",
+            "(a|ab)(c|bcd)",
+            "x*",
+            "^a",
+            "b$",
+            "^a*$",
+            "a+b?",
+            "(ab)*c",
+            "[ab]+c",
+            "[^a]b",
+            ".é",
+            "é+",
+            "a{2,3}b",
+            "(a*)*b",
+            "a|",
+            "ab|b|bc*d",
         ];
-        let pieces: [&[u8]; 9] = [b"a", b"a", b"b", b"c", b"d", b"z", b" ", "é".as_bytes(), b"\xff"];
+        let pieces: [&[u8]; 9] = [
+            b"a",
+            b"a",
+            b"b",
+            b"c",
+            b"d",
+            b"z",
+            b" ",
+            "é".as_bytes(),
+            b"\xff",
+        ];
         let mut seed = 7u64;
         let mut below = |n: usize| {
             seed ^= seed << 13;
@@ -882,14 +1042,20 @@ mod tests {
                 };
                 for round in 0..420 {
                     let longest = if round < 400 { 14 } else { 600 };
-                    let line: Vec<u8> = (0..below(longest)).flat_map(|_| pieces[below(pieces.len())].to_vec()).collect();
+                    let line: Vec<u8> = (0..below(longest))
+                        .flat_map(|_| pieces[below(pieces.len())].to_vec())
+                        .collect();
                     let table = re.longest_ends(&line);
                     let mut from = 0;
                     let mut finder = re.finder(&line);
                     while from <= line.len() {
                         let want = plain(&re, &line, from, |_| true);
                         assert_eq!(re.find(&line, from), want, "{pattern:?} {line:?} {from}");
-                        assert_eq!(finder.find(from), want, "finder {pattern:?} {line:?} {from}");
+                        assert_eq!(
+                            finder.find(from),
+                            want,
+                            "finder {pattern:?} {line:?} {from}"
+                        );
                         let mut at = from;
                         while at <= line.len() && table[at] == 0 {
                             at += re.step(&line, at);
@@ -906,12 +1072,26 @@ mod tests {
                         }
                     }
                     let (mut cur, mut next) = re.threads();
-                    let one_pass = re.scan(&line, 0, false, (&mut cur, &mut next), |_| true, |_| true).0;
-                    assert_eq!(one_pass, plain(&re, &line, 0, |_| true), "scan {pattern:?} {line:?}");
-                    assert_eq!(re.is_match(&line), plain(&re, &line, 0, |_| true).is_some(), "{pattern:?} {line:?}");
+                    let one_pass = re
+                        .scan(&line, 0, false, (&mut cur, &mut next), |_| true, |_| true)
+                        .0;
+                    assert_eq!(
+                        one_pass,
+                        plain(&re, &line, 0, |_| true),
+                        "scan {pattern:?} {line:?}"
+                    );
+                    assert_eq!(
+                        re.is_match(&line),
+                        plain(&re, &line, 0, |_| true).is_some(),
+                        "{pattern:?} {line:?}"
+                    );
                     let even = |at: usize| at % 2 == 0;
                     let odd_end = plain(&re, &line, 0, even).is_some();
-                    assert_eq!(re.any_match(&line, |_| true, even), odd_end, "ends {pattern:?} {line:?}");
+                    assert_eq!(
+                        re.any_match(&line, |_| true, even),
+                        odd_end,
+                        "ends {pattern:?} {line:?}"
+                    );
                 }
             }
         }

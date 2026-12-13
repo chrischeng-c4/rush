@@ -55,7 +55,10 @@ pub fn char_width(c: char) -> usize {
     if u < 0x300 {
         return 1;
     }
-    if (0x300..=0x36f).contains(&u) || (0x200b..=0x200f).contains(&u) || (0xfe00..=0xfe0f).contains(&u) {
+    if (0x300..=0x36f).contains(&u)
+        || (0x200b..=0x200f).contains(&u)
+        || (0xfe00..=0xfe0f).contains(&u)
+    {
         return 0;
     }
     if (0x1100..=0x115f).contains(&u)
@@ -180,13 +183,25 @@ struct State<'a> {
 impl<'a> State<'a> {
     /// Where the end of the line is, counted from the row where the prompt starts.
     fn end_pos(&self) -> (usize, usize) {
-        self.buf.iter().fold(put_text((0, 0), self.prompt, self.cols), |p, c| put_char(p, *c, self.cols))
+        self.buf
+            .iter()
+            .fold(put_text((0, 0), self.prompt, self.cols), |p, c| {
+                put_char(p, *c, self.cols)
+            })
     }
 
     /// Where the cursor is. The column is always less than `cols`.
     fn cursor_pos(&self) -> (usize, usize) {
-        let (row, col) = self.buf[..self.cur].iter().fold(put_text((0, 0), self.prompt, self.cols), |p, c| put_char(p, *c, self.cols));
-        if col == self.cols { (row + 1, 0) } else { (row, col) }
+        let (row, col) = self.buf[..self.cur]
+            .iter()
+            .fold(put_text((0, 0), self.prompt, self.cols), |p, c| {
+                put_char(p, *c, self.cols)
+            });
+        if col == self.cols {
+            (row + 1, 0)
+        } else {
+            (row, col)
+        }
     }
 
     fn refresh(&mut self) {
@@ -254,7 +269,27 @@ impl<'a> State<'a> {
 fn shell_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 4);
     for c in s.chars() {
-        if matches!(c, ' ' | '\t' | '\'' | '"' | '\\' | '$' | '`' | '&' | ';' | '|' | '(' | ')' | '<' | '>' | '*' | '?' | '[' | '#' | '!') {
+        if matches!(
+            c,
+            ' ' | '\t'
+                | '\''
+                | '"'
+                | '\\'
+                | '$'
+                | '`'
+                | '&'
+                | ';'
+                | '|'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '*'
+                | '?'
+                | '['
+                | '#'
+                | '!'
+        ) {
             o.push('\\');
         }
         o.push(c);
@@ -265,7 +300,11 @@ fn shell_escape(s: &str) -> String {
 fn common_prefix(items: &[String]) -> String {
     let mut p: Vec<char> = items[0].chars().collect();
     for it in &items[1..] {
-        let n = p.iter().zip(it.chars()).take_while(|(a, b)| **a == *b).count();
+        let n = p
+            .iter()
+            .zip(it.chars())
+            .take_while(|(a, b)| **a == *b)
+            .count();
         p.truncate(n);
     }
     p.into_iter().collect()
@@ -278,7 +317,13 @@ impl Editor {
             Some(_) => None,
             None => sh.get_var("HOME").map(|h| format!("{h}/.rush_history")),
         };
-        Editor { hist: Vec::new(), hist_loaded: false, hist_path, queue: VecDeque::new(), resized: false }
+        Editor {
+            hist: Vec::new(),
+            hist_loaded: false,
+            hist_path,
+            queue: VecDeque::new(),
+            resized: false,
+        }
     }
 
     fn load_history(&mut self) {
@@ -307,7 +352,11 @@ impl Editor {
             return;
         }
         if let Some(p) = &self.hist_path {
-            let fd = sys::open(p, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC, 0o600);
+            let fd = sys::open(
+                p,
+                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC,
+                0o600,
+            );
             if fd >= 0 {
                 sys::write_all(fd, format!("{one}\n").as_bytes());
                 sys::close(fd);
@@ -346,7 +395,11 @@ impl Editor {
     /// The next byte of an escape sequence. It does not wait long: a lone ESC is a key too.
     fn seq_byte(&mut self) -> Option<u8> {
         if self.queue.is_empty() {
-            let mut fds = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            let mut fds = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut fds, 1, 30) } <= 0 {
                 return None;
             }
@@ -400,7 +453,10 @@ impl Editor {
                         None => return Key::Eof,
                     }
                 }
-                match std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
+                match std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
                     Some(c) => Key::Char(c),
                     None => Key::Ignore,
                 }
@@ -484,10 +540,14 @@ impl Editor {
             if let Ok(rd) = std::fs::read_dir(&real_dir) {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
+                    if !name.starts_with(prefix)
+                        || (name.starts_with('.') && !prefix.starts_with('.'))
+                    {
                         continue;
                     }
-                    let is_dir = std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false);
+                    let is_dir = std::fs::metadata(e.path())
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
                     out.push((format!("{dir}{}", shell_escape(&name)), is_dir));
                 }
             }
@@ -505,7 +565,8 @@ impl Editor {
         let word: String = st.buf[start..st.cur].iter().collect();
         let before: String = st.buf[..start].iter().collect();
         let before = before.trim_end();
-        let command_pos = before.is_empty() || before.ends_with(|c| matches!(c, ';' | '|' | '&' | '('));
+        let command_pos =
+            before.is_empty() || before.ends_with(|c| matches!(c, ';' | '|' | '&' | '('));
         let cands = self.candidates(sh, &word, command_pos);
         if cands.is_empty() {
             return;
@@ -571,7 +632,15 @@ impl Editor {
                 libc::tcsetattr(0, libc::TCSANOW, &raw);
             }
         }
-        let mut st = State { prompt, head, cols: term_cols(), buf: Vec::new(), cur: 0, row: 0, dirty: false };
+        let mut st = State {
+            prompt,
+            head,
+            cols: term_cols(),
+            buf: Vec::new(),
+            cur: 0,
+            row: 0,
+            dirty: false,
+        };
         sys::write_all(1, prompt.as_bytes());
         // the cursor is on the row where the prompt ends, which may be below its first row
         st.row = put_text((0, 0), prompt, st.cols).0;

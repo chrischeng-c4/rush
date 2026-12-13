@@ -35,7 +35,16 @@ struct Fb {
 
 impl Fb {
     fn new(target: Target) -> Fb {
-        Fb { target, done: Vec::new(), text: String::new(), pat: None, present: false, brk: false, zsh: false, sub: false }
+        Fb {
+            target,
+            done: Vec::new(),
+            text: String::new(),
+            pat: None,
+            present: false,
+            brk: false,
+            zsh: false,
+            sub: false,
+        }
     }
 
     fn quoted(&mut self, s: &str) {
@@ -228,7 +237,13 @@ impl Shell {
         Ok(fb.text)
     }
 
-    fn walk(&mut self, parts: &[Part], quoted: bool, split_lit: bool, fb: &mut Fb) -> Result<(), Flow> {
+    fn walk(
+        &mut self,
+        parts: &[Part],
+        quoted: bool,
+        split_lit: bool,
+        fb: &mut Fb,
+    ) -> Result<(), Flow> {
         for p in parts {
             match p {
                 Part::Lit(s) => {
@@ -301,7 +316,9 @@ impl Shell {
         unsafe {
             let pw = libc::getpwnam(c.as_ptr());
             if !pw.is_null() && !(*pw).pw_dir.is_null() {
-                return std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned();
+                return std::ffi::CStr::from_ptr((*pw).pw_dir)
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
         format!("~{user}")
@@ -314,7 +331,13 @@ impl Shell {
                 b'?' => return Some(self.last_status.to_string()),
                 b'#' => return Some(self.positional.len().to_string()),
                 b'$' => return Some(self.pid.to_string()),
-                b'!' => return if self.last_bg > 0 { Some(self.last_bg.to_string()) } else { None },
+                b'!' => {
+                    return if self.last_bg > 0 {
+                        Some(self.last_bg.to_string())
+                    } else {
+                        None
+                    }
+                }
                 b'0' => return Some(self.arg0.clone()),
                 b'-' => {
                     let mut s = String::new();
@@ -341,7 +364,12 @@ impl Shell {
                     }
                     let sep = if b[0] == b'*' {
                         match self.vars.get("IFS") {
-                            Some(v) => v.val.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+                            Some(v) => v
+                                .val
+                                .chars()
+                                .next()
+                                .map(|c| c.to_string())
+                                .unwrap_or_default(),
                             None => " ".to_string(),
                         }
                     } else {
@@ -593,7 +621,10 @@ impl Shell {
         }
         if !sc.words.iter().all(|w| pure_word(w))
             || !sc.assigns.iter().all(|(_, w)| pure_word(w))
-            || !sc.redirs.iter().all(|r| pure_word(&r.word) && r.op != RedirOp::HereDoc)
+            || !sc
+                .redirs
+                .iter()
+                .all(|r| pure_word(&r.word) && r.op != RedirOp::HereDoc)
         {
             return Ok(None);
         }
@@ -709,20 +740,32 @@ fn has_meta(pat: &str) -> bool {
 /// Remove the shortest or longest prefix or suffix that matches `pat`.
 fn trim(v: &str, pat: &str, prefix: bool, long: bool) -> String {
     if !has_meta(pat) {
-        let r = if prefix { v.strip_prefix(pat) } else { v.strip_suffix(pat) };
+        let r = if prefix {
+            v.strip_prefix(pat)
+        } else {
+            v.strip_suffix(pat)
+        };
         return r.unwrap_or(v).to_string();
     }
     let chars: Vec<char> = v.chars().collect();
     let p = pattern::Pat::new(pat);
     let n = chars.len();
     if prefix {
-        let hit = if long { (0..=n).rev().find(|i| p.matches(&chars[..*i])) } else { (0..=n).find(|i| p.matches(&chars[..*i])) };
+        let hit = if long {
+            (0..=n).rev().find(|i| p.matches(&chars[..*i]))
+        } else {
+            (0..=n).find(|i| p.matches(&chars[..*i]))
+        };
         match hit {
             Some(i) => chars[i..].iter().collect(),
             None => v.to_string(),
         }
     } else {
-        let hit = if long { (0..=n).find(|i| p.matches(&chars[*i..])) } else { (0..=n).rev().find(|i| p.matches(&chars[*i..])) };
+        let hit = if long {
+            (0..=n).find(|i| p.matches(&chars[*i..]))
+        } else {
+            (0..=n).rev().find(|i| p.matches(&chars[*i..]))
+        };
         match hit {
             Some(i) => chars[..i].iter().collect(),
             None => v.to_string(),

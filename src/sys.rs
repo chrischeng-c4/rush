@@ -141,10 +141,18 @@ pub struct Io {
 
 impl Io {
     pub fn fd() -> Io {
-        Io { buf: Vec::new(), capture: false, failed: false }
+        Io {
+            buf: Vec::new(),
+            capture: false,
+            failed: false,
+        }
     }
     pub fn capture() -> Io {
-        Io { buf: Vec::new(), capture: true, failed: false }
+        Io {
+            buf: Vec::new(),
+            capture: true,
+            failed: false,
+        }
     }
     pub fn write(&mut self, b: &[u8]) {
         self.buf.extend_from_slice(b);

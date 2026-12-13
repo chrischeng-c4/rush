@@ -48,9 +48,15 @@ fn children_cpu_ms() -> f64 {
 /// Returns (CPU ms, wall ms), or `None` if it did not exit with status 0.
 fn run_once(argv: &[CString], env: &[CString]) -> Option<(f64, f64)> {
     unsafe {
-        let mut args: Vec<*mut libc::c_char> = argv.iter().map(|a| a.as_ptr() as *mut libc::c_char).collect();
+        let mut args: Vec<*mut libc::c_char> = argv
+            .iter()
+            .map(|a| a.as_ptr() as *mut libc::c_char)
+            .collect();
         args.push(std::ptr::null_mut());
-        let mut envp: Vec<*mut libc::c_char> = env.iter().map(|a| a.as_ptr() as *mut libc::c_char).collect();
+        let mut envp: Vec<*mut libc::c_char> = env
+            .iter()
+            .map(|a| a.as_ptr() as *mut libc::c_char)
+            .collect();
         envp.push(std::ptr::null_mut());
         let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         libc::posix_spawn_file_actions_init(&mut fa);
@@ -61,7 +67,14 @@ fn run_once(argv: &[CString], env: &[CString]) -> Option<(f64, f64)> {
         let mut pid = 0;
         let cpu0 = children_cpu_ms();
         let start = Instant::now();
-        let rc = libc::posix_spawn(&mut pid, argv[0].as_ptr(), &fa, std::ptr::null(), args.as_ptr(), envp.as_ptr());
+        let rc = libc::posix_spawn(
+            &mut pid,
+            argv[0].as_ptr(),
+            &fa,
+            std::ptr::null(),
+            args.as_ptr(),
+            envp.as_ptr(),
+        );
         libc::posix_spawn_file_actions_destroy(&mut fa);
         if rc != 0 {
             return None;
@@ -144,9 +157,18 @@ fn main() {
     }
     let rush = rush.unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap();
-        exe.parent().unwrap().parent().unwrap().join("rush").to_string_lossy().into_owned()
+        exe.parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("rush")
+            .to_string_lossy()
+            .into_owned()
     });
-    let runs: usize = std::env::var("AGENTBENCH_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let runs: usize = std::env::var("AGENTBENCH_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
     let snapshot = match latest_snapshot() {
         Some(s) => s,
         None => {
@@ -162,7 +184,10 @@ fn main() {
     std::fs::create_dir_all(work.join("src")).unwrap();
     let mut big = String::new();
     for i in 1..=2000 {
-        big.push_str(&format!("line {i} of the file{}\n", if i % 250 == 0 { " with the needle" } else { "" }));
+        big.push_str(&format!(
+            "line {i} of the file{}\n",
+            if i % 250 == 0 { " with the needle" } else { "" }
+        ));
     }
     std::fs::write(work.join("big.txt"), big).unwrap();
     std::fs::write(work.join("notes.txt"), "one\ntwo\nthree\n".repeat(20)).unwrap();
@@ -187,22 +212,41 @@ fn main() {
             argv: Box::new(move |cmd| {
                 let cap = cap.as_ref()?;
                 let wrapped = format!("{cap} run '{}'", cmd.replace('\'', "'\\''"));
-                Some(vec!["/bin/zsh".into(), "-c".into(), invocation(&s1, &wrapped, &c1)])
+                Some(vec![
+                    "/bin/zsh".into(),
+                    "-c".into(),
+                    invocation(&s1, &wrapped, &c1),
+                ])
             }),
         },
         RunPath {
             label: "2: zsh + snapshot",
-            argv: Box::new(move |cmd| Some(vec!["/bin/zsh".into(), "-c".into(), invocation(&s2, cmd, &c2)])),
+            argv: Box::new(move |cmd| {
+                Some(vec![
+                    "/bin/zsh".into(),
+                    "-c".into(),
+                    invocation(&s2, cmd, &c2),
+                ])
+            }),
         },
         RunPath {
             label: "3: rush --agent-prefix",
-            argv: Box::new(move |cmd| Some(vec![rush3.clone(), "--agent-prefix".into(), invocation(&s3, cmd, &c3)])),
+            argv: Box::new(move |cmd| {
+                Some(vec![
+                    rush3.clone(),
+                    "--agent-prefix".into(),
+                    invocation(&s3, cmd, &c3),
+                ])
+            }),
         },
     ];
 
-    let env: Vec<CString> = std::env::vars().map(|(k, v)| cstr(&format!("{k}={v}"))).collect();
+    let env: Vec<CString> = std::env::vars()
+        .map(|(k, v)| cstr(&format!("{k}={v}")))
+        .collect();
     // samples[path][command] = (cpu, wall) of each run; `None` once a run fails
-    let mut samples: Vec<Vec<Option<Vec<(f64, f64)>>>> = vec![vec![Some(Vec::new()); COMMANDS.len()]; paths.len()];
+    let mut samples: Vec<Vec<Option<Vec<(f64, f64)>>>> =
+        vec![vec![Some(Vec::new()); COMMANDS.len()]; paths.len()];
     for round in 0..runs + 3 {
         for (ci, cmd) in COMMANDS.iter().enumerate() {
             if cmd.starts_with("git ") && !git_ok {
@@ -235,9 +279,16 @@ fn main() {
     let _ = std::env::set_current_dir("/");
     let _ = std::fs::remove_dir_all(&work);
 
-    println!("snapshot: `{}` ({} bytes)", snapshot.display(), std::fs::metadata(&snapshot).map_or(0, |m| m.len()));
+    println!(
+        "snapshot: `{}` ({} bytes)",
+        snapshot.display(),
+        std::fs::metadata(&snapshot).map_or(0, |m| m.len())
+    );
     println!("rush: `{rush}`, runs for each command and path: {runs}\n");
-    for (title, pick) in [("CPU time for one call (ms, median)", 0usize), ("Wall time for one call (ms, median)", 1)] {
+    for (title, pick) in [
+        ("CPU time for one call (ms, median)", 0usize),
+        ("Wall time for one call (ms, median)", 1),
+    ] {
         println!("### {title}\n");
         print!("| command |");
         for p in &paths {
@@ -251,7 +302,10 @@ fn main() {
             for pi in 0..paths.len() {
                 match &samples[pi][ci] {
                     Some(v) if !v.is_empty() => {
-                        let mut xs: Vec<f64> = v.iter().map(|s| if pick == 0 { s.0 } else { s.1 }).collect();
+                        let mut xs: Vec<f64> = v
+                            .iter()
+                            .map(|s| if pick == 0 { s.0 } else { s.1 })
+                            .collect();
                         all[pi].extend_from_slice(&xs);
                         print!(" {:.2} |", median(&mut xs));
                     }
@@ -282,7 +336,9 @@ fn main() {
                     println!("check: path 3 ({rush:.2} ms) is below path 1 ({now:.2} ms)\n");
                 }
                 (Some(now), Some(rush)) => {
-                    println!("check FAILED: path 3 ({rush:.2} ms) is not below path 1 ({now:.2} ms)");
+                    println!(
+                        "check FAILED: path 3 ({rush:.2} ms) is not below path 1 ({now:.2} ms)"
+                    );
                     std::process::exit(1);
                 }
                 _ => {

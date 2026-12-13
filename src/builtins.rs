@@ -7,13 +7,16 @@ use crate::sys::{self, Io};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 pub const NAMES: &[&str] = &[
-    ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "declare", "echo",
-    "eval", "exec", "exit", "export", "false", "fg", "getopts", "hash", "history", "jobs", "kill", "let",
-    "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return", "set", "shift", "shopt",
-    "source", "test", "trap", "true", "type", "typeset", "umask", "unalias", "unset", "wait",
+    ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "declare",
+    "echo", "eval", "exec", "exit", "export", "false", "fg", "getopts", "hash", "history", "jobs",
+    "kill", "let", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return", "set",
+    "shift", "shopt", "source", "test", "trap", "true", "type", "typeset", "umask", "unalias",
+    "unset", "wait",
 ];
 
-const UNSUPPORTED: &[&str] = &["declare", "history", "let", "popd", "pushd", "shopt", "typeset"];
+const UNSUPPORTED: &[&str] = &[
+    "declare", "history", "let", "popd", "pushd", "shopt", "typeset",
+];
 
 pub fn is_builtin(name: &str) -> bool {
     let b = name.as_bytes();
@@ -26,7 +29,20 @@ pub fn is_builtin(name: &str) -> bool {
 pub fn is_special(name: &str) -> bool {
     matches!(
         name,
-        ":" | "." | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "trap" | "unset" | "break" | "continue" | "source"
+        ":" | "."
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "trap"
+            | "unset"
+            | "break"
+            | "continue"
+            | "source"
     )
 }
 
@@ -49,7 +65,15 @@ fn num_arg(name: &str, args: &[String], default: i64) -> Result<i64, i32> {
 }
 
 pub fn quote(s: &str) -> String {
-    if !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'/' | b'.' | b'-' | b':' | b',' | b'+' | b'@' | b'%')) {
+    if !s.is_empty()
+        && s.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    b'_' | b'/' | b'.' | b'-' | b':' | b',' | b'+' | b'@' | b'%'
+                )
+        })
+    {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -175,7 +199,11 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                     return fail("local", &format!("`{a}': not a valid identifier"));
                 }
                 let old = sh.vars.get(n).cloned();
-                let already = sh.locals.last().map(|s| s.iter().any(|(k, _)| k == n)).unwrap_or(false);
+                let already = sh
+                    .locals
+                    .last()
+                    .map(|s| s.iter().any(|(k, _)| k == n))
+                    .unwrap_or(false);
                 if !already {
                     if let Some(scope) = sh.locals.last_mut() {
                         scope.push((n.to_string(), old.clone()));
@@ -315,10 +343,12 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                 // no job is named: the system program does the work
                 let mut argv = vec!["kill".to_string()];
                 argv.extend(args.iter().cloned());
-                return Ok(match sh.spawn_external(&argv, &[], crate::shell::Mode::Wait) {
-                    crate::shell::Launch::Done(s) => s,
-                    crate::shell::Launch::Pid(p) => sh.wait_pid(p),
-                });
+                return Ok(
+                    match sh.spawn_external(&argv, &[], crate::shell::Mode::Wait) {
+                        crate::shell::Launch::Done(s) => s,
+                        crate::shell::Launch::Pid(p) => sh.wait_pid(p),
+                    },
+                );
             }
             let mut sig = libc::SIGTERM;
             let mut rest = args;
@@ -498,7 +528,11 @@ fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
 fn c_format(spec: &str, conv: u8, arg: &str, st: &mut i32) -> Vec<u8> {
     let mut buf = vec![0u8; 512];
     let is_float = matches!(conv, b'e' | b'E' | b'f' | b'F' | b'g' | b'G');
-    let fmt = if is_float { format!("{spec}{}", conv as char) } else { format!("{spec}ll{}", conv as char) };
+    let fmt = if is_float {
+        format!("{spec}{}", conv as char)
+    } else {
+        format!("{spec}ll{}", conv as char)
+    };
     let cfmt = sys::cstr(&fmt);
     let n = unsafe {
         if is_float {
@@ -517,7 +551,12 @@ fn c_format(spec: &str, conv: u8, arg: &str, st: &mut i32) -> Vec<u8> {
                     },
                 }
             };
-            libc::snprintf(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), cfmt.as_ptr(), v)
+            libc::snprintf(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                cfmt.as_ptr(),
+                v,
+            )
         } else {
             let v: i64 = if arg.is_empty() {
                 0
@@ -533,13 +572,24 @@ fn c_format(spec: &str, conv: u8, arg: &str, st: &mut i32) -> Vec<u8> {
                             *st = 1;
                             // use the leading digits, as other shells do
                             let t = arg.trim();
-                            let end = t.char_indices().find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && (*c == '-' || *c == '+')))).map(|(i, _)| i).unwrap_or(t.len());
+                            let end = t
+                                .char_indices()
+                                .find(|(i, c)| {
+                                    !(c.is_ascii_digit() || (*i == 0 && (*c == '-' || *c == '+')))
+                                })
+                                .map(|(i, _)| i)
+                                .unwrap_or(t.len());
                             t[..end].parse::<i64>().unwrap_or(0)
                         }
                     },
                 }
             };
-            libc::snprintf(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), cfmt.as_ptr(), v as libc::c_longlong)
+            libc::snprintf(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                cfmt.as_ptr(),
+                v as libc::c_longlong,
+            )
         }
     };
     if n < 0 {
@@ -597,7 +647,10 @@ fn printf(args: &[String], io: &mut Io) -> R {
                     let mut end = i + 1;
                     match fmt[i] {
                         b'0'..=b'7' => {
-                            while end < fmt.len() && end < i + 3 && (b'0'..=b'7').contains(&fmt[end]) {
+                            while end < fmt.len()
+                                && end < i + 3
+                                && (b'0'..=b'7').contains(&fmt[end])
+                            {
                                 end += 1;
                             }
                         }
@@ -720,13 +773,17 @@ fn printf(args: &[String], io: &mut Io) -> R {
                     let s: String = a.chars().take(1).collect();
                     pad(s.as_bytes(), s.chars().count(), width, left, &mut out);
                 }
-                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'e' | b'E' | b'f' | b'F' | b'g'
+                | b'G' => {
                     let a = next(&mut rest);
                     let conv = if conv == b'i' { b'd' } else { conv };
                     out.extend_from_slice(&c_format(&spec, conv, &a, &mut st));
                 }
                 _ => {
-                    sys::err(&format!("printf: `{}': invalid format character", conv as char));
+                    sys::err(&format!(
+                        "printf: `{}': invalid format character",
+                        conv as char
+                    ));
                     io.write(&out);
                     return Ok(1);
                 }
@@ -744,7 +801,9 @@ fn printf(args: &[String], io: &mut Io) -> R {
 
 fn file_test(op: u8, path: &str) -> bool {
     if op == b'L' || op == b'h' {
-        return std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        return std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
     }
     if matches!(op, b'r' | b'w' | b'x') {
         let mode = match op {
@@ -793,11 +852,30 @@ fn unary(op: &str, arg: &str) -> bool {
 }
 
 fn is_binary(op: &str) -> bool {
-    matches!(op, "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef")
+    matches!(
+        op,
+        "=" | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "-eq"
+            | "-ne"
+            | "-lt"
+            | "-le"
+            | "-gt"
+            | "-ge"
+            | "-nt"
+            | "-ot"
+            | "-ef"
+    )
 }
 
 fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
-    let num = |s: &str| -> Result<i64, String> { s.trim().parse::<i64>().map_err(|_| format!("{s}: integer expression expected")) };
+    let num = |s: &str| -> Result<i64, String> {
+        s.trim()
+            .parse::<i64>()
+            .map_err(|_| format!("{s}: integer expression expected"))
+    };
     Ok(match op {
         "=" | "==" => a == b,
         "!=" => a != b,
@@ -991,7 +1069,11 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         Some(d) => d.to_string(),
     };
     let old = sh.var_str("PWD").to_string();
-    let logical = if target.starts_with('/') { normalize(&target) } else { normalize(&format!("{old}/{target}")) };
+    let logical = if target.starts_with('/') {
+        normalize(&target)
+    } else {
+        normalize(&format!("{old}/{target}"))
+    };
     let try_dir = |p: &str| -> bool {
         let c = sys::cstr(p);
         unsafe { libc::chdir(c.as_ptr()) == 0 }
@@ -1001,7 +1083,9 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         if !try_dir(&target) {
             return fail("cd", &format!("{target}: {}", sys::strerror(sys::errno())));
         }
-        new = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or(logical);
+        new = std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or(logical);
     }
     sh.set_var("OLDPWD", old)?;
     sh.set_var("PWD", new.clone())?;
@@ -1016,9 +1100,16 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
 
 fn export(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     let ro = name == "readonly";
-    let names: Vec<&String> = args.iter().filter(|a| a.as_str() != "-p" && a.as_str() != "--").collect();
+    let names: Vec<&String> = args
+        .iter()
+        .filter(|a| a.as_str() != "-p" && a.as_str() != "--")
+        .collect();
     if names.is_empty() {
-        let mut list: Vec<(&String, &Var)> = sh.vars.iter().filter(|(_, v)| if ro { v.readonly } else { v.exported }).collect();
+        let mut list: Vec<(&String, &Var)> = sh
+            .vars
+            .iter()
+            .filter(|(_, v)| if ro { v.readonly } else { v.exported })
+            .collect();
         list.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in list {
             io.str(&format!("{name} {k}={}\n", quote(&v.val)));
@@ -1043,7 +1134,14 @@ fn export(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             match sh.vars.get_mut(n) {
                 Some(var) => var.readonly = true,
                 None => {
-                    sh.vars.insert(n.to_string(), Var { val: String::new(), exported: false, readonly: true });
+                    sh.vars.insert(
+                        n.to_string(),
+                        Var {
+                            val: String::new(),
+                            exported: false,
+                            readonly: true,
+                        },
+                    );
                 }
             }
         } else if sh.vars.contains_key(n) {
@@ -1155,7 +1253,11 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         }
     };
     let mut path = file.clone();
-    if !file.contains('/') && std::fs::metadata(file).map(|m| !m.is_file()).unwrap_or(true) {
+    if !file.contains('/')
+        && std::fs::metadata(file)
+            .map(|m| !m.is_file())
+            .unwrap_or(true)
+    {
         for dir in sh.var_str("PATH").split(':') {
             let p = format!("{dir}/{file}");
             if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
@@ -1167,7 +1269,10 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     let src = match std::fs::read(&path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
-            sys::err(&format!("{name}: {file}: {}", sys::strerror(e.raw_os_error().unwrap_or(0))));
+            sys::err(&format!(
+                "{name}: {file}: {}",
+                sys::strerror(e.raw_os_error().unwrap_or(0))
+            ));
             return Ok(1);
         }
     };
@@ -1178,7 +1283,11 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             return Ok(2);
         }
     };
-    let saved = if args.len() > 1 { Some(std::mem::replace(&mut sh.positional, args[1..].to_vec())) } else { None };
+    let saved = if args.len() > 1 {
+        Some(std::mem::replace(&mut sh.positional, args[1..].to_vec()))
+    } else {
+        None
+    };
     let r = match sh.run_program(&prog) {
         Err(Flow::Return(n)) => Ok(n),
         o => o,
@@ -1200,11 +1309,19 @@ fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
         return true;
     }
     if sh.funcs.contains_key(name) {
-        io.str(&if verbose { format!("{name} is a function\n") } else { format!("{name}\n") });
+        io.str(&if verbose {
+            format!("{name} is a function\n")
+        } else {
+            format!("{name}\n")
+        });
         return true;
     }
     if is_builtin(name) {
-        io.str(&if verbose { format!("{name} is a shell builtin\n") } else { format!("{name}\n") });
+        io.str(&if verbose {
+            format!("{name} is a shell builtin\n")
+        } else {
+            format!("{name}\n")
+        });
         return true;
     }
     if name.contains('/') {
@@ -1212,12 +1329,20 @@ fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
         if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
             return false;
         }
-        io.str(&if verbose { format!("{name} is {name}\n") } else { format!("{name}\n") });
+        io.str(&if verbose {
+            format!("{name} is {name}\n")
+        } else {
+            format!("{name}\n")
+        });
         return true;
     }
     match sh.resolve(name) {
         Some(p) => {
-            io.str(&if verbose { format!("{name} is {p}\n") } else { format!("{p}\n") });
+            io.str(&if verbose {
+                format!("{name} is {p}\n")
+            } else {
+                format!("{p}\n")
+            });
             true
         }
         None => false,
@@ -1355,7 +1480,8 @@ fn read(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         return Ok(eof as i32);
     }
     let chars: Vec<char> = text.chars().collect();
-    let is_ifs = |k: usize| -> bool { ifs.contains(chars[k]) && (raw || k == 0 || chars[k - 1] != '\u{1}') };
+    let is_ifs =
+        |k: usize| -> bool { ifs.contains(chars[k]) && (raw || k == 0 || chars[k - 1] != '\u{1}') };
     let is_ws = |k: usize| -> bool { is_ifs(k) && matches!(chars[k], ' ' | '\t' | '\n') };
     let n = chars.len();
     let mut pos = 0;
@@ -1518,7 +1644,11 @@ fn getopts(sh: &mut Shell, args: &[String]) -> R {
     }
     let optstring = args[0].as_str();
     let var = args[1].as_str();
-    let list: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { sh.positional.clone() };
+    let list: Vec<String> = if args.len() > 2 {
+        args[2..].to_vec()
+    } else {
+        sh.positional.clone()
+    };
     let silent = optstring.starts_with(':');
     let mut optind: usize = sh.var_str("OPTIND").parse().unwrap_or(1).max(1);
     let done = |sh: &mut Shell, optind: usize| -> R {

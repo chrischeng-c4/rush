@@ -47,9 +47,15 @@ fn tv_ms(tv: libc::timeval) -> f64 {
 /// Run one command with the standard streams on /dev/null. Returns `None` if it failed.
 fn run_once(argv: &[CString], env: &[CString]) -> Option<Sample> {
     unsafe {
-        let mut args: Vec<*mut libc::c_char> = argv.iter().map(|a| a.as_ptr() as *mut libc::c_char).collect();
+        let mut args: Vec<*mut libc::c_char> = argv
+            .iter()
+            .map(|a| a.as_ptr() as *mut libc::c_char)
+            .collect();
         args.push(std::ptr::null_mut());
-        let mut envp: Vec<*mut libc::c_char> = env.iter().map(|a| a.as_ptr() as *mut libc::c_char).collect();
+        let mut envp: Vec<*mut libc::c_char> = env
+            .iter()
+            .map(|a| a.as_ptr() as *mut libc::c_char)
+            .collect();
         envp.push(std::ptr::null_mut());
         let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         libc::posix_spawn_file_actions_init(&mut fa);
@@ -59,7 +65,14 @@ fn run_once(argv: &[CString], env: &[CString]) -> Option<Sample> {
         libc::posix_spawn_file_actions_addopen(&mut fa, 2, null.as_ptr(), libc::O_WRONLY, 0);
         let mut pid = 0;
         let start = Instant::now();
-        let rc = libc::posix_spawn(&mut pid, argv[0].as_ptr(), &fa, std::ptr::null(), args.as_ptr(), envp.as_ptr());
+        let rc = libc::posix_spawn(
+            &mut pid,
+            argv[0].as_ptr(),
+            &fa,
+            std::ptr::null(),
+            args.as_ptr(),
+            envp.as_ptr(),
+        );
         if rc != 0 {
             libc::posix_spawn_file_actions_destroy(&mut fa);
             return None;
@@ -76,7 +89,12 @@ fn run_once(argv: &[CString], env: &[CString]) -> Option<Sample> {
             wall_ms: wall.as_secs_f64() * 1000.0,
             cpu_ms: tv_ms(ru.ru_utime) + tv_ms(ru.ru_stime),
             // macOS reports bytes, Linux kilobytes
-            rss_mb: ru.ru_maxrss as f64 / if cfg!(target_os = "macos") { 1048576.0 } else { 1024.0 },
+            rss_mb: ru.ru_maxrss as f64
+                / if cfg!(target_os = "macos") {
+                    1048576.0
+                } else {
+                    1024.0
+                },
         })
     }
 }
@@ -100,13 +118,26 @@ fn which(name: &str) -> Option<String> {
 }
 
 fn version(argv: &[&str]) -> String {
-    match std::process::Command::new(argv[0]).args(&argv[1..]).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string(),
+    match std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string(),
         Err(_) => String::new(),
     }
 }
 
-fn table(title: &str, unit: &str, shells: &[Shell], rows: &[(String, Vec<Option<f64>>)], digits: usize) {
+fn table(
+    title: &str,
+    unit: &str,
+    shells: &[Shell],
+    rows: &[(String, Vec<Option<f64>>)],
+    digits: usize,
+) {
     println!("\n### {title} ({unit})\n");
     print!("| command |");
     for s in shells {
@@ -144,7 +175,16 @@ fn pty_spawn(argv: &[String], env: &[CString]) -> Pty {
         let mut ws: libc::winsize = std::mem::zeroed();
         ws.ws_col = 200;
         ws.ws_row = 50;
-        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws), 0);
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws
+            ),
+            0
+        );
         let cargs: Vec<CString> = argv.iter().map(|a| cstr(a)).collect();
         let mut args: Vec<*const libc::c_char> = cargs.iter().map(|a| a.as_ptr()).collect();
         args.push(std::ptr::null());
@@ -180,9 +220,19 @@ impl Pty {
                 Some(d) => d.as_millis().max(1) as i32,
                 None => return (acc, false),
             };
-            let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut fds, 1, ms) } > 0 {
-                let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                let n = unsafe {
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
                 if n <= 0 {
                     return (acc, false);
                 }
@@ -205,14 +255,27 @@ impl Pty {
                 let mut ru: libc::rusage = std::mem::zeroed();
                 if libc::wait4(self.pid, &mut st, libc::WNOHANG, &mut ru) == self.pid {
                     libc::close(self.master);
-                    return ru.ru_maxrss as f64 / if cfg!(target_os = "macos") { 1048576.0 } else { 1024.0 };
+                    return ru.ru_maxrss as f64
+                        / if cfg!(target_os = "macos") {
+                            1048576.0
+                        } else {
+                            1024.0
+                        };
                 }
                 if start.elapsed() > Duration::from_secs(5) {
                     libc::kill(self.pid, libc::SIGKILL);
                 }
-                let mut fds = libc::pollfd { fd: self.master, events: libc::POLLIN, revents: 0 };
+                let mut fds = libc::pollfd {
+                    fd: self.master,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 if libc::poll(&mut fds, 1, 10) > 0 {
-                    libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    );
                 }
             }
         }
@@ -225,15 +288,23 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 fn interactive(rush: &str) {
     // Shells without user configuration, so that the shells themselves are compared.
-    let mut shells: Vec<(&str, Vec<String>)> = vec![("rush -i", vec![rush.to_string(), "-i".into()])];
+    let mut shells: Vec<(&str, Vec<String>)> =
+        vec![("rush -i", vec![rush.to_string(), "-i".into()])];
     if let Some(z) = which("zsh") {
         shells.push(("zsh -f -i", vec![z, "-f".into(), "-i".into()]));
     }
     if let Some(b) = which("bash") {
-        shells.push(("bash --norc -i", vec![b, "--norc".into(), "--noprofile".into(), "-i".into()]));
+        shells.push((
+            "bash --norc -i",
+            vec![b, "--norc".into(), "--noprofile".into(), "-i".into()],
+        ));
     }
     // no history file and no rc file is touched by the measurement
-    let env = environ_with(&[("RUSH_HISTFILE", ""), ("RUSH_NO_RC", "1"), ("HISTFILE", "/dev/null")]);
+    let env = environ_with(&[
+        ("RUSH_HISTFILE", ""),
+        ("RUSH_NO_RC", "1"),
+        ("HISTFILE", "/dev/null"),
+    ]);
     println!("\n## Interactive mode (on a pseudo-terminal, no user configuration)\n");
     println!("| shell | start to first command output, median ms | keystroke echo, median ms | keystroke echo, p95 ms | peak memory MiB |");
     println!("|---|---:|---:|---:|---:|");
@@ -246,7 +317,9 @@ fn interactive(rush: &str) {
             let p = pty_spawn(argv, &env);
             // typed before the shell is ready: the time includes the start of the shell
             p.send(b"echo RUSH_READY_$((6*7))\r");
-            let (_, ok) = p.read_until(Duration::from_secs(20), |acc| contains(acc, b"RUSH_READY_42"));
+            let (_, ok) = p.read_until(Duration::from_secs(20), |acc| {
+                contains(acc, b"RUSH_READY_42")
+            });
             let t = start.elapsed().as_secs_f64() * 1000.0;
             if ok && round >= 2 {
                 ready.push(t);
@@ -271,7 +344,13 @@ fn interactive(rush: &str) {
             keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
             keys.get(keys.len() * 95 / 100).cloned().unwrap_or(f64::NAN)
         };
-        println!("| `{label}` | {:.1} | {:.3} | {:.3} | {:.1} |", median(&mut ready), median(&mut keys), p95, median(&mut rss));
+        println!(
+            "| `{label}` | {:.1} | {:.3} | {:.3} | {:.1} |",
+            median(&mut ready),
+            median(&mut keys),
+            p95,
+            median(&mut rss)
+        );
     }
 
     // With the configuration of the user: what a new terminal tab costs today.
@@ -280,13 +359,29 @@ fn interactive(rush: &str) {
     println!("|---|---:|---|");
     let home = std::env::var("HOME").unwrap_or_default();
     let mut list: Vec<(String, Vec<String>, String)> = Vec::new();
-    let rc = if std::path::Path::new(&format!("{home}/.rushrc")).exists() { "reads ~/.rushrc" } else { "no ~/.rushrc exists on this machine" };
-    list.push(("rush -i -c exit".into(), vec![rush.to_string(), "-i".into(), "-c".into(), "exit".into()], rc.into()));
+    let rc = if std::path::Path::new(&format!("{home}/.rushrc")).exists() {
+        "reads ~/.rushrc"
+    } else {
+        "no ~/.rushrc exists on this machine"
+    };
+    list.push((
+        "rush -i -c exit".into(),
+        vec![rush.to_string(), "-i".into(), "-c".into(), "exit".into()],
+        rc.into(),
+    ));
     if let Some(z) = which("zsh") {
-        list.push(("zsh -i -c exit".into(), vec![z, "-i".into(), "-c".into(), "exit".into()], "reads the user's ~/.zshenv and ~/.zshrc".into()));
+        list.push((
+            "zsh -i -c exit".into(),
+            vec![z, "-i".into(), "-c".into(), "exit".into()],
+            "reads the user's ~/.zshenv and ~/.zshrc".into(),
+        ));
     }
     if let Some(b) = which("bash") {
-        list.push(("bash -i -c exit".into(), vec![b, "-i".into(), "-c".into(), "exit".into()], "reads the user's ~/.bashrc if there is one".into()));
+        list.push((
+            "bash -i -c exit".into(),
+            vec![b, "-i".into(), "-c".into(), "exit".into()],
+            "reads the user's ~/.bashrc if there is one".into(),
+        ));
     }
     let env = environ_with(&[]);
     for (label, argv, note) in &list {
@@ -306,10 +401,22 @@ fn interactive(rush: &str) {
 fn main() {
     let rush = std::env::args().nth(1).unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap();
-        exe.parent().unwrap().parent().unwrap().join("rush").to_string_lossy().into_owned()
+        exe.parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("rush")
+            .to_string_lossy()
+            .into_owned()
     });
-    assert!(std::path::Path::new(&rush).exists(), "rush binary not found at {rush}");
-    let runs: usize = std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    assert!(
+        std::path::Path::new(&rush).exists(),
+        "rush binary not found at {rush}"
+    );
+    let runs: usize = std::env::var("BENCH_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
 
     // fixture files
     let dir = std::env::temp_dir().join(format!("rush-bench-{}", std::process::id()));
@@ -317,12 +424,18 @@ fn main() {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let mut small = String::new();
     for i in 0..60 {
-        small.push_str(&format!("line {i}: the quick brown fox {}\n", if i % 7 == 0 { "foo" } else { "bar" }));
+        small.push_str(&format!(
+            "line {i}: the quick brown fox {}\n",
+            if i % 7 == 0 { "foo" } else { "bar" }
+        ));
     }
     std::fs::write(dir.join("small.txt"), &small).unwrap();
     let mut big = String::new();
     for i in 0..20000 {
-        big.push_str(&format!("{i:06} some text for a bigger file, pattern{}\n", i % 100));
+        big.push_str(&format!(
+            "{i:06} some text for a bigger file, pattern{}\n",
+            i % 100
+        ));
     }
     std::fs::write(dir.join("big.txt"), &big).unwrap();
     for i in 0..40 {
@@ -331,18 +444,42 @@ fn main() {
     std::env::set_current_dir(&dir).unwrap();
 
     let mut shells = vec![
-        Shell { label: "rush", argv: vec![rush.clone()], env: vec![] },
-        Shell { label: "rush, tools off", argv: vec![rush.clone()], env: vec![("RUSH_EXTERNAL", "1")] },
+        Shell {
+            label: "rush",
+            argv: vec![rush.clone()],
+            env: vec![],
+        },
+        Shell {
+            label: "rush, tools off",
+            argv: vec![rush.clone()],
+            env: vec![("RUSH_EXTERNAL", "1")],
+        },
     ];
     if let Some(p) = which("dash") {
-        shells.push(Shell { label: "dash", argv: vec![p], env: vec![] });
+        shells.push(Shell {
+            label: "dash",
+            argv: vec![p],
+            env: vec![],
+        });
     }
     if let Some(p) = which("bash") {
-        shells.push(Shell { label: "bash", argv: vec![p], env: vec![] });
+        shells.push(Shell {
+            label: "bash",
+            argv: vec![p],
+            env: vec![],
+        });
     }
     if let Some(p) = which("zsh") {
-        shells.push(Shell { label: "zsh", argv: vec![p.clone()], env: vec![] });
-        shells.push(Shell { label: "zsh -f", argv: vec![p, "-f".into()], env: vec![] });
+        shells.push(Shell {
+            label: "zsh",
+            argv: vec![p.clone()],
+            env: vec![],
+        });
+        shells.push(Shell {
+            label: "zsh -f",
+            argv: vec![p, "-f".into()],
+            env: vec![],
+        });
     }
 
     let cases: Vec<&str> = vec![
@@ -375,7 +512,10 @@ fn main() {
 
     println!("# rush benchmark\n");
     println!("- machine: {}", version(&["/usr/bin/uname", "-mrs"]));
-    println!("- cpu: {}", version(&["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]));
+    println!(
+        "- cpu: {}",
+        version(&["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"])
+    );
     println!("- rush: {}", version(&[&rush, "--version"]));
     println!("- bash: {}", version(&["/bin/bash", "--version"]));
     println!("- zsh: {}", version(&["/bin/zsh", "--version"]));
@@ -390,7 +530,10 @@ fn main() {
             floor.push(s.wall_ms);
         }
     }
-    println!("- floor: starting `/usr/bin/true` with no shell takes {:.2} ms (median)", median(&mut floor));
+    println!(
+        "- floor: starting `/usr/bin/true` with no shell takes {:.2} ms (median)",
+        median(&mut floor)
+    );
 
     let envs: Vec<Vec<CString>> = shells.iter().map(|s| environ_with(&s.env)).collect();
     let mut wall_rows = Vec::new();
@@ -424,7 +567,13 @@ fn main() {
             samples
                 .iter()
                 .zip(&failed)
-                .map(|(v, bad)| if *bad || v.is_empty() { None } else { Some(median(&mut v.iter().map(f).collect::<Vec<f64>>())) })
+                .map(|(v, bad)| {
+                    if *bad || v.is_empty() {
+                        None
+                    } else {
+                        Some(median(&mut v.iter().map(f).collect::<Vec<f64>>()))
+                    }
+                })
                 .collect()
         };
         wall_rows.push((case.to_string(), pick(|s| s.wall_ms)));
@@ -433,15 +582,38 @@ fn main() {
         eprintln!("done: {case}");
     }
     println!("\n## Non-interactive: `<shell> -c '<command>'`");
-    table("Wall time, median", "ms, lower is better", &shells, &wall_rows, 2);
-    table("CPU time (user + system, the shell and the programs it waits for), median", "ms", &shells, &cpu_rows, 2);
+    table(
+        "Wall time, median",
+        "ms, lower is better",
+        &shells,
+        &wall_rows,
+        2,
+    );
+    table(
+        "CPU time (user + system, the shell and the programs it waits for), median",
+        "ms",
+        &shells,
+        &cpu_rows,
+        2,
+    );
     // Only commands that every shell runs by itself: with an external program the
     // number would be that program's memory, not the shell's.
     let own: Vec<(String, Vec<Option<f64>>)> = rss_rows
         .into_iter()
-        .filter(|(c, _)| c == "true" || ["echo ", "if ", "for f ", "i=0;"].iter().any(|p| c.starts_with(p)))
+        .filter(|(c, _)| {
+            c == "true"
+                || ["echo ", "if ", "for f ", "i=0;"]
+                    .iter()
+                    .any(|p| c.starts_with(p))
+        })
         .collect();
-    table("Peak memory of the shell process (commands with no external program), median", "MiB", &shells, &own, 2);
+    table(
+        "Peak memory of the shell process (commands with no external program), median",
+        "MiB",
+        &shells,
+        &own,
+        2,
+    );
 
     // summary: geometric mean of the wall time relative to rush
     println!("\n### Wall time relative to rush (geometric mean over all commands; above 1 means slower than rush)\n");
@@ -456,7 +628,11 @@ fn main() {
                 n += 1;
             }
         }
-        println!("| {} | {:.2} |", shells[k].label, (logsum / n.max(1) as f64).exp());
+        println!(
+            "| {} | {:.2} |",
+            shells[k].label,
+            (logsum / n.max(1) as f64).exp()
+        );
     }
 
     interactive(&rush);

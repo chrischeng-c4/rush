@@ -17,7 +17,13 @@ pub fn eval(expr: &str, sh: &mut Shell) -> AR {
 }
 
 fn eval_depth(expr: &str, sh: &mut Shell, depth: u32) -> AR {
-    let mut a = Arith { s: expr.as_bytes(), i: 0, sh, skip: 0, depth };
+    let mut a = Arith {
+        s: expr.as_bytes(),
+        i: 0,
+        sh,
+        skip: 0,
+        depth,
+    };
     a.ws();
     if a.i >= a.s.len() {
         return Ok(0);
@@ -58,8 +64,11 @@ impl<'a> Arith<'a> {
     fn ident(&mut self) -> Option<String> {
         self.ws();
         let start = self.i;
-        if self.i < self.s.len() && (self.s[self.i].is_ascii_alphabetic() || self.s[self.i] == b'_') {
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+        if self.i < self.s.len() && (self.s[self.i].is_ascii_alphabetic() || self.s[self.i] == b'_')
+        {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
                 self.i += 1;
             }
             Some(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
@@ -86,7 +95,9 @@ impl<'a> Arith<'a> {
 
     fn set(&mut self, name: &str, v: i64) -> Result<(), String> {
         if self.skip == 0 {
-            self.sh.set_var(name, v.to_string()).map_err(|_| format!("{name}: readonly variable"))?;
+            self.sh
+                .set_var(name, v.to_string())
+                .map_err(|_| format!("{name}: readonly variable"))?;
         }
         Ok(())
     }
@@ -103,7 +114,9 @@ impl<'a> Arith<'a> {
         let save = self.i;
         if let Some(name) = self.ident() {
             self.ws();
-            const OPS: &[&str] = &["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "="];
+            const OPS: &[&str] = &[
+                "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=",
+            ];
             for op in OPS {
                 if self.looking(op) {
                     if *op == "=" && self.peek_at(1) == b'=' {
@@ -281,8 +294,12 @@ impl<'a> Arith<'a> {
             }
             b'+' | b'-' if a == b => {
                 self.i += 2;
-                let name = self.ident().ok_or("arithmetic: `++'/`--' needs a variable")?;
-                let v = self.var(&name)?.wrapping_add(if a == b'+' { 1 } else { -1 });
+                let name = self
+                    .ident()
+                    .ok_or("arithmetic: `++'/`--' needs a variable")?;
+                let v = self
+                    .var(&name)?
+                    .wrapping_add(if a == b'+' { 1 } else { -1 });
                 self.set(&name, v)?;
                 Ok(v)
             }
@@ -309,7 +326,9 @@ impl<'a> Arith<'a> {
         }
         if self.peek_at(0).is_ascii_digit() {
             let start = self.i;
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'#') {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'#')
+            {
                 self.i += 1;
             }
             let t = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
@@ -325,7 +344,10 @@ impl<'a> Arith<'a> {
             }
             return Ok(v);
         }
-        Err(format!("arithmetic syntax error in `{}'", String::from_utf8_lossy(self.s)))
+        Err(format!(
+            "arithmetic syntax error in `{}'",
+            String::from_utf8_lossy(self.s)
+        ))
     }
 }
 

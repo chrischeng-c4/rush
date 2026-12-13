@@ -217,7 +217,13 @@ fn tools_match_external_programs() {
             ));
         }
     }
-    assert!(failures.is_empty(), "{} of {} scripts differ:\n{}", failures.len(), CASES.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} scripts differ:\n{}",
+        failures.len(),
+        CASES.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -226,15 +232,32 @@ fn rush_external_gives_the_same_output() {
         let fa = Fixture::new("ext-a");
         let fb = Fixture::new("ext-b");
         let a = run_in(&fa.dir, RUSH, &["-c", s], Some("in1\nin2\n"), &[]);
-        let b = run_in(&fb.dir, RUSH, &["-c", s], Some("in1\nin2\n"), &[("RUSH_EXTERNAL", "1")]);
-        assert_eq!((a.stdout, a.stderr, a.code), (b.stdout, b.stderr, b.code), "script: {s}");
+        let b = run_in(
+            &fb.dir,
+            RUSH,
+            &["-c", s],
+            Some("in1\nin2\n"),
+            &[("RUSH_EXTERNAL", "1")],
+        );
+        assert_eq!(
+            (a.stdout, a.stderr, a.code),
+            (b.stdout, b.stderr, b.code),
+            "script: {s}"
+        );
     }
 }
 
 #[test]
 fn tools_handle_a_utf8_locale() {
     // macOS programs sort and count by bytes in a UTF-8 locale too
-    let cases = ["ls", "ls -a sub", "grep foo f.txt", "grep -i FOO f.txt", "wc -l f.txt", "cat g.txt"];
+    let cases = [
+        "ls",
+        "ls -a sub",
+        "grep foo f.txt",
+        "grep -i FOO f.txt",
+        "wc -l f.txt",
+        "cat g.txt",
+    ];
     for s in cases {
         let fa = Fixture::new("utf-a");
         let fb = Fixture::new("utf-b");
@@ -246,7 +269,11 @@ fn tools_handle_a_utf8_locale() {
         let env = [("LC_ALL", "en_US.UTF-8")];
         let a = run_in(&fa.dir, RUSH, &["-c", s], None, &env);
         let b = run_in(&fb.dir, "/bin/sh", &["-c", s], None, &env);
-        assert_eq!((a.stdout, a.stderr, a.code), (b.stdout, b.stderr, b.code), "script: {s}");
+        assert_eq!(
+            (a.stdout, a.stderr, a.code),
+            (b.stdout, b.stderr, b.code),
+            "script: {s}"
+        );
     }
 }
 
@@ -282,7 +309,10 @@ fn cap_tools_run_in_process() {
     let f = Fixture::new("cap-tools");
     let strict = |s: &str| {
         let mut c = std::process::Command::new(RUSH);
-        c.args(["-c", s]).current_dir(&f.dir).env("PWD", &f.dir).env("RUSH_TOOL_STRICT", "1");
+        c.args(["-c", s])
+            .current_dir(&f.dir)
+            .env("PWD", &f.dir)
+            .env("RUSH_TOOL_STRICT", "1");
         // cargo sets a `DYLD_` variable; with one of them `env` is the real program
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("DYLD_") {
@@ -290,17 +320,34 @@ fn cap_tools_run_in_process() {
             }
         }
         let o = c.output().unwrap();
-        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
     };
     for s in cases {
         let (code, stderr) = strict(s);
-        assert!(code != Some(125) && !stderr.contains("not an in-process form"), "{s}: {code:?} {stderr}");
+        assert!(
+            code != Some(125) && !stderr.contains("not an in-process form"),
+            "{s}: {code:?} {stderr}"
+        );
     }
     // not in the process: a form that is not known. (With a changed environment in the
     // shell, `env`, `printenv`, `which` and `uname` are the real programs with no
     // message; `CASES` has those.)
-    for s in ["seq 1.5 3", "seq 1000000", "id root", "uname -sr", "printenv A B", "which /bin/cat", "env X=1 true"] {
+    for s in [
+        "seq 1.5 3",
+        "seq 1000000",
+        "id root",
+        "uname -sr",
+        "printenv A B",
+        "which /bin/cat",
+        "env X=1 true",
+    ] {
         let (code, stderr) = strict(s);
-        assert!(code == Some(125) && stderr.contains("not an in-process form"), "{s}: {code:?} {stderr}");
+        assert!(
+            code == Some(125) && stderr.contains("not an in-process form"),
+            "{s}: {code:?} {stderr}"
+        );
     }
 }

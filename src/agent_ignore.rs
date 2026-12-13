@@ -129,8 +129,17 @@ fn rule(line: &str, prefix: usize) -> Result<Option<Rule>, Zsh> {
     if line.is_empty() {
         return Ok(None);
     }
-    let parts = line.split('/').map(glob).collect::<Option<Vec<Part>>>().ok_or(FORM)?;
-    Ok(Some(Rule { taken_back, folders_only, about, parts }))
+    let parts = line
+        .split('/')
+        .map(glob)
+        .collect::<Option<Vec<Part>>>()
+        .ok_or(FORM)?;
+    Ok(Some(Rule {
+        taken_back,
+        folders_only,
+        about,
+        parts,
+    }))
 }
 
 fn matches_name(tokens: &[Token], name: &str) -> bool {
@@ -146,7 +155,9 @@ fn matches_name(tokens: &[Token], name: &str) -> bool {
             }
             Some(Token::Char(c)) => *c == name[n],
             Some(Token::One) => true,
-            Some(Token::Set(negated, ranges)) => ranges.iter().any(|(a, b)| (*a..=*b).contains(&name[n])) != *negated,
+            Some(Token::Set(negated, ranges)) => {
+                ranges.iter().any(|(a, b)| (*a..=*b).contains(&name[n])) != *negated
+            }
             None => false,
         };
         if step {
@@ -169,7 +180,10 @@ fn matches_path(parts: &[Part], path: &[&str]) -> bool {
         // at the end: everything inside
         Some(Part::Folders) if parts.len() == 1 => !path.is_empty(),
         Some(Part::Folders) => (0..=path.len()).any(|k| matches_path(&parts[1..], &path[k..])),
-        Some(Part::Glob(t)) => path.first().map_or(false, |p| matches_name(t, p)) && matches_path(&parts[1..], &path[1..]),
+        Some(Part::Glob(t)) => {
+            path.first().map_or(false, |p| matches_name(t, p))
+                && matches_path(&parts[1..], &path[1..])
+        }
     }
 }
 
@@ -210,15 +224,23 @@ impl Rules {
         while let Some(rest) = path.strip_prefix("./") {
             path = rest;
         }
-        let split = |p: &str, parts: &[Part]| matches_path(parts, &p.split('/').collect::<Vec<_>>());
+        let split =
+            |p: &str, parts: &[Part]| matches_path(parts, &p.split('/').collect::<Vec<_>>());
         let found = self.0.iter().rev().find(|r| {
             (!r.folders_only || is_dir)
                 && match r.about {
-                    About::Name => matches!(&r.parts[..], [Part::Folders]) || matches!(&r.parts[..], [Part::Glob(t)] if matches_name(t, name)),
+                    About::Name => {
+                        matches!(&r.parts[..], [Part::Folders])
+                            || matches!(&r.parts[..], [Part::Glob(t)] if matches_name(t, name))
+                    }
                     About::Below(prefix) => split(&shown[prefix..], &r.parts),
                     About::Path => split(path, &r.parts),
                 }
         })?;
-        Some(if found.taken_back { Decision::TakenBack } else { Decision::Ignored })
+        Some(if found.taken_back {
+            Decision::TakenBack
+        } else {
+            Decision::Ignored
+        })
     }
 }

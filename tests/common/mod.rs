@@ -16,7 +16,10 @@ pub struct Out {
 pub fn skipped(why: &str) {
     use std::io::Write;
     let name = std::thread::current().name().unwrap_or("?").to_string();
-    let _ = writeln!(std::io::stderr(), "SKIPPED (nothing was compared): {name}: {why}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED (nothing was compared): {name}: {why}"
+    );
 }
 
 /// A directory with fixture files. It is removed when the value is dropped.
@@ -30,7 +33,10 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
         let w = |p: &str, text: &str| std::fs::write(dir.join(p), text).unwrap();
-        w("f.txt", "alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta\n");
+        w(
+            "f.txt",
+            "alpha\nbeta foo\ngamma\nFoo delta\nepsilon foo bar\nzeta\n",
+        );
         w("g.txt", "one\ntwo\nthree");
         w("empty.txt", "");
         w("a.b", "a.b\naxb\n");
@@ -53,7 +59,13 @@ impl Drop for Fixture {
     }
 }
 
-pub fn run_in(dir: &Path, shell: &str, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Out {
+pub fn run_in(
+    dir: &Path,
+    shell: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, &str)],
+) -> Out {
     let mut c = Command::new(shell);
     c.args(args)
         .current_dir(dir)
@@ -68,7 +80,11 @@ pub fn run_in(dir: &Path, shell: &str, args: &[&str], stdin: Option<&str>, env: 
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    c.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut child = c.spawn().unwrap();
     if let Some(text) = stdin {
         use std::io::Write;
@@ -103,5 +119,11 @@ pub fn parity(name: &str, reference: &str, scripts: &[&str]) {
             ));
         }
     }
-    assert!(failures.is_empty(), "{} of {} scripts differ:\n{}", failures.len(), scripts.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} scripts differ:\n{}",
+        failures.len(),
+        scripts.len(),
+        failures.join("\n")
+    );
 }

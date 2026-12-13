@@ -8,13 +8,13 @@ mod agent_ignore;
 mod arith;
 mod ast;
 mod builtins;
+mod captools;
 mod editor;
 mod expand;
 mod guard;
 mod interactive;
 mod parser;
 mod pattern;
-mod captools;
 mod regex;
 mod shell;
 mod sys;
@@ -70,7 +70,9 @@ fn real_main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let by_name = raw.first().map_or(false, |a| a.to_string_lossy().rsplit('/').next() == Some("rush-agent"));
+    let by_name = raw.first().map_or(false, |a| {
+        a.to_string_lossy().rsplit('/').next() == Some("rush-agent")
+    });
     if by_name || raw.get(1).map_or(false, |a| a == "--agent-prefix") {
         let at = if by_name { 1 } else { 2 };
         if raw.len() != at + 1 {
@@ -78,7 +80,10 @@ fn real_main() {
         }
         agent::run(&raw[at]);
     }
-    let args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<String> = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.len() == 3 && args[1] == "--agent-grep-hash" {
         std::process::exit(agent::print_grep_hash(&args[2]));
     }
@@ -94,7 +99,10 @@ fn real_main() {
             break;
         }
         if a == "--version" {
-            sys::write_all(1, format!("rush {}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+            sys::write_all(
+                1,
+                format!("rush {}\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
             return;
         }
         if a == "--help" {
@@ -161,7 +169,10 @@ fn real_main() {
         let src = match std::fs::read(path) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {
-                sys::err(&format!("{path}: {}", sys::strerror(e.raw_os_error().unwrap_or(0))));
+                sys::err(&format!(
+                    "{path}: {}",
+                    sys::strerror(e.raw_os_error().unwrap_or(0))
+                ));
                 unsafe { libc::_exit(127) }
             }
         };

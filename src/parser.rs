@@ -50,7 +50,10 @@ pub fn parse(src: &str) -> PR<Program> {
         t => return Err(p.unexpected(&t)),
     }
     if !p.pending.is_empty() {
-        return Err(ParseError { msg: "here-document has no body".into(), incomplete: true });
+        return Err(ParseError {
+            msg: "here-document has no body".into(),
+            incomplete: true,
+        });
     }
     Ok(prog)
 }
@@ -111,7 +114,12 @@ fn tok_text(t: &Tok) -> String {
 
 impl<'a> Parser<'a> {
     pub fn new(s: &'a [u8]) -> Parser<'a> {
-        Parser { s, pos: 0, tok: None, pending: Vec::new() }
+        Parser {
+            s,
+            pos: 0,
+            tok: None,
+            pending: Vec::new(),
+        }
     }
 
     fn cur(&self) -> Option<u8> {
@@ -123,11 +131,17 @@ impl<'a> Parser<'a> {
     }
 
     fn lex_err<T>(&self, msg: &str) -> PR<T> {
-        Err(ParseError { msg: msg.into(), incomplete: self.pos >= self.s.len() })
+        Err(ParseError {
+            msg: msg.into(),
+            incomplete: self.pos >= self.s.len(),
+        })
     }
 
     fn unsupported<T>(&self, msg: &str) -> PR<T> {
-        Err(ParseError { msg: msg.into(), incomplete: false })
+        Err(ParseError {
+            msg: msg.into(),
+            incomplete: false,
+        })
     }
 
     fn unexpected(&self, t: &Tok) -> ParseError {
@@ -209,7 +223,9 @@ impl<'a> Parser<'a> {
                 (Some(b'<'), _) => op(self, "<<"),
                 (Some(b'&'), _) => op(self, "<&"),
                 (Some(b'>'), _) => op(self, "<>"),
-                (Some(b'('), _) => self.unsupported("process substitution `<(...)' is not supported"),
+                (Some(b'('), _) => {
+                    self.unsupported("process substitution `<(...)' is not supported")
+                }
                 _ => op(self, "<"),
             },
             b'>' => match self.at(1) {
@@ -224,8 +240,12 @@ impl<'a> Parser<'a> {
                 while j < self.s.len() && self.s[j].is_ascii_digit() {
                     j += 1;
                 }
-                if j < self.s.len() && (self.s[j] == b'<' || self.s[j] == b'>') && j - self.pos < 6 {
-                    let n = std::str::from_utf8(&self.s[self.pos..j]).unwrap().parse().unwrap_or(0);
+                if j < self.s.len() && (self.s[j] == b'<' || self.s[j] == b'>') && j - self.pos < 6
+                {
+                    let n = std::str::from_utf8(&self.s[self.pos..j])
+                        .unwrap()
+                        .parse()
+                        .unwrap_or(0);
                     self.pos = j;
                     Ok(Tok::Io(n))
                 } else {
@@ -446,7 +466,11 @@ impl<'a> Parser<'a> {
                 b'(' => depth += 1,
                 b')' => {
                     if depth == 0 {
-                        return if self.s.get(i + 1) == Some(&b')') { Some(i) } else { None };
+                        return if self.s.get(i + 1) == Some(&b')') {
+                            Some(i)
+                        } else {
+                            None
+                        };
                     }
                     depth -= 1;
                 }
@@ -498,12 +522,18 @@ impl<'a> Parser<'a> {
                 }
                 let name = String::from_utf8_lossy(&self.s[start..j]).into_owned();
                 self.pos = j;
-                Ok(Some(Part::Param(Box::new(ParamExp { name, op: ParamOp::Plain }))))
+                Ok(Some(Part::Param(Box::new(ParamExp {
+                    name,
+                    op: ParamOp::Plain,
+                }))))
             }
             Some(c) if c.is_ascii_digit() || b"@*#?$!-".contains(&c) => {
                 self.pos += 2;
                 let name = (c as char).to_string();
-                Ok(Some(Part::Param(Box::new(ParamExp { name, op: ParamOp::Plain }))))
+                Ok(Some(Part::Param(Box::new(ParamExp {
+                    name,
+                    op: ParamOp::Plain,
+                }))))
             }
             _ => {
                 self.pos += 1;
@@ -688,7 +718,10 @@ impl<'a> Parser<'a> {
                     ParamOp::Replace { all, pat, rep }
                 }
                 None => return self.lex_err("unterminated `${'"),
-                _ => return self.unsupported("bad substitution (this `${...}' form is not supported)"),
+                _ => {
+                    return self
+                        .unsupported("bad substitution (this `${...}' form is not supported)")
+                }
             }
         };
         if self.cur() != Some(b'}') {
@@ -1058,7 +1091,11 @@ impl<'a> Parser<'a> {
                     self.expect_kw("do")?;
                     let body = self.parse_list()?;
                     self.expect_kw("done")?;
-                    Compound::While { until: k == "until", cond, body }
+                    Compound::While {
+                        until: k == "until",
+                        cond,
+                        body,
+                    }
                 }
                 "for" => {
                     self.next()?;
@@ -1153,7 +1190,9 @@ impl<'a> Parser<'a> {
             }
             match self.peek()? {
                 Tok::Word(_) => {}
-                Tok::Op("(") if sc.words.len() == 1 && sc.assigns.is_empty() && sc.redirs.is_empty() => {
+                Tok::Op("(")
+                    if sc.words.len() == 1 && sc.assigns.is_empty() && sc.redirs.is_empty() =>
+                {
                     let name = match sc.words[0].as_slice() {
                         [Part::Lit(s)] => s.clone(),
                         _ => return self.unsupported("bad function name"),
@@ -1190,17 +1229,19 @@ impl<'a> Parser<'a> {
                     }
                     if w.len() == 1 {
                         match first.as_str() {
-                            "[[" => return self.unsupported("`[[ ... ]]' is not supported; use `[ ... ]'"),
-                            "function" => {
-                                return self.unsupported(
-                                    "the `function' keyword is not supported; use `name() { ...; }'",
-                                )
+                            "[[" => {
+                                return self
+                                    .unsupported("`[[ ... ]]' is not supported; use `[ ... ]'")
                             }
+                            "function" => return self.unsupported(
+                                "the `function' keyword is not supported; use `name() { ...; }'",
+                            ),
                             "select" => return self.unsupported("`select' is not supported"),
                             _ => {}
                         }
                         if first.starts_with("((") {
-                            return self.unsupported("`(( ... ))' is not supported; use `$(( ... ))'");
+                            return self
+                                .unsupported("`(( ... ))' is not supported; use `$(( ... ))'");
                         }
                     }
                 }
