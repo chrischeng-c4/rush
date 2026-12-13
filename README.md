@@ -244,7 +244,7 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 
 ## 從 cap 來的部分，與後續清單
 
-cap（`/Users/chrischeng/faberlines/cap`）之後會移除，它用 Rust 寫的指令要併進 rush（使用者決定，2026-12-12）。目前的狀態：
+[cap](https://github.com/faberline/cap) 之後會移除，它用 Rust 寫的指令要併進 rush（使用者決定，2026-12-12）。目前的狀態：
 
 - **測試已搬進來**：`tests/cap_parity.rs` 是 cap 的 `tests/behavior_cap_command_replacement_parity.rs` 的案例與 fixture（867 個案例）。cap 以 `cap <argv>` 或 `cap run '<指令>'` 執行，這裡改成用 rush 執行同樣的指令，並與原程式比對標準輸出、標準錯誤與狀態。867 個案例在 rush 上全部相同。
 - **程式沒有搬**：`grep`、`sed`、`cat -n`、`ls -l`、`head`/`tail`、`wc`、`find`、`sort`、`uniq`、`cut`、`tr` 在收到這個決定之前已經在 rush 內寫好並測過（`src/tools.rs`、`src/text.rs`），所以沒有再把 cap 的 `src/command_planner.rs`（22,638 行）裡對應的部分搬進來取代。兩者的做法也不同：cap 比對整條指令的文字，而且多數指令只在輸入夠大時才自己執行（例如檔案 1 MB 以上、目錄 1,024 個項目以上），其餘交給原程式；rush 是 shell，每個指令在語法樹上各自決定。
