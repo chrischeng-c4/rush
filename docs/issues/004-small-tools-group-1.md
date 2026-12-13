@@ -39,6 +39,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] `tests/tools.rs` 新增的每個形式，C 與 en_US.UTF-8 各與系統程式比對 stdout、stderr、結束狀態，全部相同。
 - [ ] 錯誤情況（檔案不存在、目錄不可寫、無效參數）的 stderr 與結束狀態與系統程式相同。
 - [ ] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`；不接手的形式照舊交給外部程式。

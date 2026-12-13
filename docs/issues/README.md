@@ -2,7 +2,7 @@
 
 目標與順序見 [路線圖](../roadmap.md)。數字的來源與量測日期寫在各議題內。順序由 `rush:console` 排定。
 
-目標（2026-12-13）：rush 100% 替換 agent 的 zsh、小工具、`git`、`gh`、`glab`、`gcloud`；script 語言與建置程式不改寫。100% 是終點；在形式被證明之前，原來的程式執行它（回退）；回退只在 trace 顯示 14 天沒有使用、且使用者同意時移除。
+目標（2026-12-13）：rush 100% 替換 agent 的 zsh、bash、sh、小工具、`git`、`gh`、`glab`、`gcloud`；script 語言與建置程式不改寫。100% 是終點；在形式被證明之前，原來的程式執行它（回退）；回退只在 trace 顯示 14 天沒有使用、且使用者同意時移除。
 
 優先級：P0 必須先做；P1 重要；P2 之後做；P3 有空再做。
 
@@ -16,6 +16,7 @@
 | [003c](003c-snapshot-functions-and-aliases.md) | P0 | snapshot 的 function 與 alias | 未開始 | 001、011、008 |
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 未開始 | 001、011 |
 | [003e](003e-last-pipeline-command-and-hooks.md) | P1 | 最後一段改變 shell，與 hooks、status line | 未開始 | 001、011 |
+| [019](019-bash-and-sh.md) | P1 | bash 與 sh | 未開始 | 003a 至 003e、001、011 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 未開始 | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 未開始 | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 未開始 | 008、010 |

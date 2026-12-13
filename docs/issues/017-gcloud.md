@@ -38,6 +38,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] `config get-value`：對測試用的設定目錄（`CLOUDSDK_CONFIG` 指向測試資料夾，不使用使用者的設定）比對 stdout、stderr、結束狀態，與 `gcloud` 相同；C 與 en_US.UTF-8 各一次。
 - [ ] `config list`：同上。
 - [ ] 優先順序測試：環境變數、`--configuration`、`--project` 等覆寫的測試，結果與 `gcloud` 相同。

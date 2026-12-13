@@ -43,6 +43,7 @@ Claude Code 的 `grep` 是 snapshot 裡的 function（ugrep）。現在 rush 只
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] D1 的決定寫進 README（實作時更新）或 `docs/`。本文件與路線圖已寫明。
 - [ ] `tests/tools.rs` 與 `tests/agent_prefix.rs` 新增的多檔案案例，對 C 與 en_US.UTF-8 各與 zsh 經 snapshot 的 Claude Code `function grep`（ugrep）比對，而不是系統 grep。stdout 在依檔案排序後相同（zsh 本身在多檔搜尋沒有穩定順序）；每個檔案內的行順序、stderr、結束狀態必須完全相同。
 - [ ] 固定順序的測試：檔案參數依給定順序；資料夾依深度優先、同層依 bytes 排序（與 C 與 en_US 的 locale 無關）。

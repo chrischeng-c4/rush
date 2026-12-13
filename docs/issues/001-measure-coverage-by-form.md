@@ -26,6 +26,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 模式對一個已知的 invocation（`tests/fixtures/claude_invocations/` 裡的）輸出的路由，與 `RUSH_AGENT_TRACE` 實際記錄的相同。
 - [ ] 模式執行時不產生任何子程序（可用 `dtruss` 之外的方式驗證，例如測試中檢查沒有呼叫 `posix_spawn`；或以 `RUSH_TOOL_STRICT=1` 與空的 `PATH` 驗證）。
 - [ ] 腳本對 6,000 筆樣本的輸出，與 rush:console 的 2026-12-13 數字（`route=rush` 約 58.3%）在計算定義相同時一致；若定義不同，兩者的差異要寫在報告裡。

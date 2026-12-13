@@ -33,6 +33,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 第 1 點的兩個命令（`ls *.zzz; echo after` 與 `ls *.zzz || echo after`）各有一個測試，與 zsh 比對 stdout、stderr、結束狀態，結果相同。
 - [ ] 第 2 點的內建命令有測試，結束狀態相同；錯誤訊息的文字的結論已寫入 README。
 - [ ] 第 3 點：`echo *.txt` 在 C 與 en_US.UTF-8 各有測試，結果與 zsh 相同。

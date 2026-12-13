@@ -37,6 +37,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 每個命令：在一次性 repo 中測試，stdout、stderr、結束狀態、repo 的最終狀態（`git status`、`git ls-files --stage`、refs）與 `git` 相同。
 - [ ] `fetch`、`push`：在一次性的本機 bare remote（`file://` 路徑）中測試；不對真正的遠端寫入，除非使用者決定。
 - [ ] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。

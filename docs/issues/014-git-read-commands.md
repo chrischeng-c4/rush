@@ -43,6 +43,7 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 每個命令的形式清單，附一個匿名的例子。
 - [ ] 用一個測試 repo（由測試建立，不使用使用者的 repo）比對 stdout、stderr、結束狀態，與 `git` 相同；C 與 en_US.UTF-8 各一次。
 - [ ] 測試 repo 包含：`.gitattributes`（eol、textconv、diff driver）、`.gitconfig` 的 `diff.*`、`color.ui`、`core.quotePath`、unicode 檔名、二進位檔、CRLF 檔、重新命名（rename）、submodule、大量檔案（至少 247 個檔案）。

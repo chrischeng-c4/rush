@@ -30,8 +30,34 @@
 
 - `RUSH_AGENT_TRACE` 的記錄：路線與原因，不含命令文字（或只含原因代碼）。001 的腳本可以用來彙總。
 - 結果比對：對每個 rush 執行的命令，用同一個 invocation 在 zsh 執行一次（只在試行期間，且只比對 stdout、stderr、結束狀態），不一致的記錄下來。
-- 關閉開關：不設 `CLAUDE_CODE_SHELL_PREFIX` 即可回到原來的路徑；`RUSH_EXTERNAL=1` 關閉內建工具。
+- 關閉開關：用下面的「一步開啟與關閉」命令。`RUSH_EXTERNAL=1` 只供測試與找錯，不是關閉的方法（見路線圖的設計原則 3）。
 - **版本檢查**：`rush --agent-grep-hash <snapshot>` 的 `known` 或 `not known`，寫成一個檢查腳本，在 Claude Code 更新後執行。`not known` 時，rush 的 `grep` 會全部回到 zsh；檢查要明確告訴使用者，並指出 README 的「Claude Code 改版後」步驟。
+
+## 一步開啟與關閉（設計原則 5）
+
+目前：開啟要設 `CLAUDE_CODE_SHELL_PREFIX`，並建立名為 `rush-agent` 的連結（或用 `rush --agent-prefix`）。目標：一個命令開啟，一個命令關閉。
+
+- 命令名稱待定（例如 `rush agent on`、`rush agent off`，由使用者決定）。
+- 執行前先顯示會改的內容：要改的檔案、舊值、新值。預設只顯示，不寫入；寫入要使用者明確加上確認的旗標。
+- 只有使用者執行這個命令時才改設定檔。agent 不執行它，也不修改使用者的設定。
+- 關閉會還原開啟前記錄的舊值，而不是把設定刪掉。
+- 命令本身不需要 prompt 或 skill 文字告訴 agent。
+
+## Claude Code 更新後的 function（設計原則 6）
+
+目前：`GREP_FUNCTION_HASH`（`src/agent.rs`）寫死在程式裡；Claude Code 改版後，要人工改雜湊與 fixture（見 README 的步驟）。
+
+目標：rush 自己處理更新後的 function。在證明之前，回退保留。
+
+提案（未證明，待決定）：
+
+1. rush 保存每個已知 Claude Code 版本的 function（`tests/fixtures/` 中，一版一份）。
+2. 找到的 function 與某一已知版本相同：使用該版本的規則。
+3. 不同：回退到 zsh，trace 寫 `function not known`。不以「看起來像」接手。
+4. 只有當測試證明：新版與某一已知版的差異，不影響 rush 接手的任何形式（例如只差路徑或版本字串），才自動接受新版。這個判斷在 rush 的測試中完成，不是執行時的猜測。
+5. 任何自動接受都要寫進 trace，並且可以還原。
+
+未決定：第 4 點的自動接受是否允許在執行時發生；或只允許在測試時更新 fixture，並由使用者批准。
 
 ## 不在範圍
 
@@ -40,6 +66,7 @@
 
 ## 驗收條件
 
+- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 試行腳本與關閉步驟寫在 `docs/`，並可在一分鐘內執行完成。
 - [ ] 第一步（一個 session）的 trace 摘要：路線比例與原因計數，與 001 的模式輸出一致。
 - [ ] 結果比對：試行期間，rush 與 zsh 的 stdout、stderr、結束狀態不一致的次數為 0；若不為 0，每一筆都有原因與修正記錄。
@@ -47,6 +74,9 @@
 - [ ] 關閉開關經過實際測試：設與不設 `CLAUDE_CODE_SHELL_PREFIX`，結果與路線都符合預期。
 - [ ] 推出的每一步都有使用者的明確決定，記錄在 issue 內。
 - [ ] 011 的所有驗收條件已完成。在此之前沒有任何 agent 設定 `CLAUDE_CODE_SHELL_PREFIX`。
+- [ ] 一步開啟與關閉：開啟前顯示變更；確認後寫入；關閉後設定與開啟前相同（在暫存的 HOME 中測試）。
+- [ ] 沒有確認旗標時，設定檔不變（測試）。
+- [ ] 新版 function：用兩份 fixture 測試；與已知版相同 → 使用該版規則；不同 → 回退，trace 寫 `function not known`；過程中不需要手改程式。
 
 ## 風險
 
