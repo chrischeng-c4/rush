@@ -6,14 +6,14 @@
 
 ## 問題
 
-以下命令是 zsh 的 builtin 或關鍵字。rush 沒有在 agent 路徑上接手它們，所以交給 zsh（占全部 call 的 0.7%，約 42 筆，由百分比推算，2026-12-13）：
+以下命令是 zsh 的 builtin 或關鍵字。rush 沒有在 agent 路徑上接手它們，所以交給 zsh（占全部 call 的 0.7%，41 筆，2026-12-13）：
 
 | 命令 | 次數（2026-12-13） | 現況 |
 |---|---:|---|
 | `which` | 22 | `which` 在 `src/tools.rs` 的 TOOLS 裡，但 agent 路徑上交給 zsh（zsh 的 `which` 會回報 alias 與 function） |
 | `source` | 9 | rush 有 `source` builtin；回退的原因未確認 |
 | `time` | 6 | zsh 的關鍵字，rush 的 parser 沒有處理；輸出格式與 bash 不同 |
-| `setopt`、`typeset`、`.` | 合計約 42 − 22 − 9 − 6 = 5 筆（由推算，未量測） | 未量測 |
+| `setopt`、`typeset`、`.` | 4 筆（41 − 22 − 9 − 6，由合計推算，未逐一量測） | 未量測 |
 
 ## 範圍
 

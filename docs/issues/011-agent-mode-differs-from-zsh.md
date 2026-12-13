@@ -26,6 +26,8 @@
 4. **BOM**（第 4 點）：確認 zsh 經 snapshot 的 `grep` function 的行為，rush 與之相同。審查 `c372e5b` 後採用或重做。
 5. **更廣的差分測試**：在 glob 與錯誤行為的範圍內，產生多組命令（例如各種 glob 形式、無符合、部分符合、錯誤的 redirection、`set -e`、`pipefail`），比對 rush 與 zsh 的以下項目：什麼會停止命令、什麼會繼續、stdout、stderr、結束狀態。目的是找出同類的其他差異。找到的差異各自開新的 issue 或寫進本 issue 的清單。
 
+6. **bash 呼叫用了 zsh 的規則**（rush:console 的檢查，2026-12-13）：`src/agent.rs` 的 `zsh_path` 對名稱含 `/shell-snapshots/snapshot-bash-` 的 snapshot 選擇 `bash`，但只為了把命令交給它。由 rush 自己執行的呼叫，`run` 設定 `sh.opts.zsh = true`，不看 shell 的種類。結果：bash 的呼叫用 zsh 的語意執行，沒有錯誤訊息。在 [019](019-bash-and-sh.md) 完成之前，`snapshot-bash-` 的呼叫一律交給 bash，不由 rush 以 zsh 規則執行。
+
 ## 不在範圍
 
 - 新增任何 in-process 工具（那是 002、004 至 007）。
@@ -41,6 +43,7 @@
 - [ ] 差分測試存在，可以重複執行，並列出所有不同的案例；目前已知的差異為零，或每一個都有 issue 編號。
 - [ ] `c372e5b` 與 `834b8b9` 的審查結論寫在本 issue 中（採用、修改或拒絕）。
 - [ ] 在 008 開始之前，這個 issue 的所有驗收條件都完成，並在路線圖中標示為完成。
+- [ ] 第 6 點：名稱含 `snapshot-bash-` 的 invocation 交給 bash，不啟動 zsh；測試對 bash 比對 stdout、stderr、結束狀態。測試記錄 bash 的版本（macOS 的 3.2，與 Homebrew 的版本若有）。
 
 ## 風險
 

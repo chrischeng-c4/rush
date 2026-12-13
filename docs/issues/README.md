@@ -10,21 +10,21 @@
 |---|---|---|---|---|
 | [001](001-measure-coverage-by-form.md) | P0 | 依形式量測覆蓋率 | 未開始 | — |
 | [002](002-grep-many-files.md) | P0 | `grep` 多個檔案與資料夾 | 進行中（分支 `claude/grep-many-files-990d5a`，未審查；D1 已決定） | D1（已決定） |
-| [003](003-fewer-zsh-fallbacks.md) | P0 | 替換 zsh 的其他原因（總表） | 未開始（拆為 003a 至 003e） | 001、011 |
+| [003](003-fewer-zsh-fallbacks.md) | P0 | 替換 zsh 的其他原因（總表） | 未開始（拆為 003a 至 003e；順序依 008 步驟 1） | 001、011 |
 | [003a](003a-zsh-syntax.md) | P0 | zsh 語法 | 未開始 | 001、011 |
 | [003b](003b-command-name-from-variable.md) | P0 | 命令名稱是變數 | 未開始 | 001、011 |
-| [003c](003c-snapshot-functions-and-aliases.md) | P0 | snapshot 的 function 與 alias | 未開始 | 001、011、008 |
+| [003c](003c-snapshot-functions-and-aliases.md) | P0 | snapshot 的 function 與 alias；更新後的 function | 未開始 | 001、011 |
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 未開始 | 001、011 |
-| [003e](003e-last-pipeline-command-and-hooks.md) | P1 | 最後一段改變 shell，與 hooks、status line | 未開始 | 001、011 |
+| [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 未開始 | 001、011 |
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 未開始 | 003a 至 003e、001、011 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 未開始 | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 未開始 | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 未開始 | 008、010 |
 | [007](007-file-and-system-state-tools.md) | P2 | 檔案與系統狀態工具 | 未開始 | 004、008、010 |
-| [008](008-trial-and-rollout.md) | P0 | 試行與推出 | 未開始 | 001、002、003、011 |
+| [008](008-trial-and-rollout.md) | P0 | 試行與推出（步驟 1 在階段 1 之後開始） | 未開始 | 001、002、011 |
 | [009](009-pipelines-without-fork.md) | P2 | 無 fork 的 pipeline | 未開始 | 004、005、008、010 |
 | [010](010-native-tool-safety.md) | P1 | 原生工具的安全 | 未開始 | 008 |
-| [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況 | 未開始 | — |
+| [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況（含 bash 呼叫交給 bash） | 未開始 | — |
 | [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 未開始 | D4、D5、010（`--jq` 依 006） |
 | [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 未開始 | 012 |
 | [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 未開始 | 008、010 |

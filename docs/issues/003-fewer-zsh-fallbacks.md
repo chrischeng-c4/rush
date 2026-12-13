@@ -18,12 +18,12 @@
 |---|---:|---:|---|
 | Claude Code 的 `grep` function | 35.4% | 2126 | 002 |
 | 命令名稱不是字面值（變數） | 3.1% | 184 | 003b |
-| `find`、`diff`、`g`、`pkill`、`rg` 等，作為 function 或 alias | 1.4% | 約 84（由百分比推算） | 003c |
-| shell 語法：`${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 0.8% | 約 48（由百分比推算） | 003a |
-| zsh 的命令：`which`、`source`、`time`、`setopt`、`typeset`、`.` | 0.7% | 約 42（由百分比推算） | 003d |
+| `find`、`diff`、`g`、`pkill`、`rg` 等，作為 function 或 alias | 1.4% | 83 | 003c |
+| shell 語法：`${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 0.8% | 46 | 003a |
+| zsh 的命令：`which`、`source`、`time`、`setopt`、`typeset`、`.` | 0.7% | 41 | 003d |
 | 最後一段會改變 shell | 0.1% | 約 7 | 003e |
 
-前兩組由 002 與 003b 接手之後，剩下約 2.95%（177 筆，粗估）仍經 zsh，也就是約 97% 的 call 不經 zsh。要到 100%，003a 至 003e 都要做。
+前兩組由 002 與 003b 接手之後，剩下約 2.95%（177 筆）仍經 zsh，也就是約 97% 的 call 不經 zsh。要到 100%，003a 至 003e 都要做。
 
 回退的代價：`which git` 在 agent path 上，zsh + snapshot 是 13.55 ms，rush prefix 是 15.93 ms（2026-12-12，BENCHMARKS.md）。路由後又回退，比直接用 zsh 慢。所以每個能在路由時判斷的原因都值得處理。
 
@@ -35,7 +35,7 @@
 | [003b](003b-command-name-from-variable.md) | 命令名稱是變數 | 3.1% |
 | [003c](003c-snapshot-functions-and-aliases.md) | snapshot 的 function 與 alias：`find`、`diff`、`g`、`pkill`、`rg`；rush 執行 snapshot 的 alias 與 function，`.zshrc` 的 function 也要能用 | 1.4% |
 | [003d](003d-zsh-builtins.md) | zsh 的內建命令：`which`、`source`、`time`、`setopt`、`typeset`、`.` | 0.7% |
-| [003e](003e-last-pipeline-command-and-hooks.md) | 最後一段改變 shell；hooks 與 status line（先量測） | 0.1% |
+| [003e](003e-last-pipeline-command.md) | 最後一段改變 shell | 0.1% |
 
 ## 範圍（總表）
 

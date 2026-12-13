@@ -170,13 +170,13 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 |---|---:|---|
 | Claude Code 的 `grep` function（snapshot 的 function，見 README） | 35.4%（2126 筆） | [002](issues/002-grep-many-files.md) |
 | 命令名稱不是字面值（變數） | 3.1%（184 筆） | [003b](issues/003b-command-name-from-variable.md) |
-| `find`、`diff`、`g`、`pkill`、`rg` 等，作為 snapshot 的 function 或 alias | 1.4%（約 84 筆，由百分比推算） | [003c](issues/003c-snapshot-functions-and-aliases.md) |
-| shell 語法：`${...}`、`<(...)`、陣列、`[[ ]]`、brace expansion、`**`、MULTIOS | 0.8%（約 48 筆，由百分比推算） | [003a](issues/003a-zsh-syntax.md) |
-| zsh 的命令：`which`、`source`、`time`、`setopt`、`typeset`、`.` | 0.7%（約 42 筆，由百分比推算） | [003d](issues/003d-zsh-builtins.md) |
-| 最後一段會改變 shell | 0.1%（約 7 筆） | [003e](issues/003e-last-pipeline-command-and-hooks.md) |
+| `find`、`diff`、`g`、`pkill`、`rg` 等，作為 snapshot 的 function 或 alias | 1.4%（83 筆） | [003c](issues/003c-snapshot-functions-and-aliases.md) |
+| shell 語法：`${...}`、`<(...)`、陣列、`[[ ]]`、brace expansion、`**`、MULTIOS | 0.8%（46 筆） | [003a](issues/003a-zsh-syntax.md) |
+| zsh 的命令：`which`、`source`、`time`、`setopt`、`typeset`、`.` | 0.7%（41 筆） | [003d](issues/003d-zsh-builtins.md) |
+| 最後一段會改變 shell | 0.1%（7 筆） | [003e](issues/003e-last-pipeline-command.md) |
 | 合計 | 41.5%（2487 筆） | |
 
-前兩組（`grep` function 與命令名稱是變數）由 002 與 003b 接手之後，剩下約 **2.95%**（2487 − 2126 − 184 = 177 筆，粗估）仍經 zsh；也就是約 97% 的 call 不經 zsh。要到 100%，003a 至 003e 都要做。
+前兩組（`grep` function 與命令名稱是變數）由 002 與 003b 接手之後，剩下約 **2.95%**（2487 − 2126 − 184 = 177 筆）仍經 zsh；也就是約 97% 的 call 不經 zsh。要到 100%，003a 至 003e 都要做。
 
 **回退的代價（2026-12-12，BENCHMARKS.md）**：`which git` 在 agent path 上，zsh + snapshot 是 13.55 ms，rush prefix 是 15.93 ms。rush 先判斷、再交給 zsh，會比直接用 zsh 多花約 2.4 ms。所以「交給 zsh」不是免費的，要減少回退。
 
@@ -201,14 +201,16 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 | 階段 | 內容 | 出口條件 |
 |---|---|---|
-| 1 正確 | 002 grep 固定順序、011 與 zsh 的差異、001 量測 | 已知沒有差異；按形式的覆蓋率已知 |
-| 2 不用 zsh | 003（a 至 e）、019 bash 與 sh、008 試行：先一個 session，再數個 | 試行中至少 99% 的 Bash call 不經 zsh；然後 14 天為 0 |
+| 1 正確 | 002 grep 固定順序、011 與 zsh 的差異（含 bash 呼叫交給 bash）、001 量測。008 步驟 1 在本階段結束後開始 | 已知沒有差異；按形式的覆蓋率已知 |
+| 2 不用 zsh | 008 步驟 1（一個 session，階段 1 之後開始），然後 003（a 至 e）與 019（bash 與 sh），最後 008 的步驟 2 與 3 | 試行中至少 99% 的 Bash call 不經 zsh；然後 14 天為 0 |
 | 3 小工具 | 010 先，然後 004、005、006、007 | 至少 99% 的小工具呼叫在 process 內執行 |
 | 4 `gh` 讀取 | 012 基礎（HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template`）、013 讀取命令 | agent 使用的所有 `gh` 讀取命令都在 rush 內 |
 | 5 `git` 讀取 | 014：`rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`，然後 `show`、`diff`、`log`、`grep` | agent 使用的所有 `git` 讀取命令都在 rush 內 |
 | 6 寫入 | 015 `git` 寫入與網路（`add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push`）、016 `gh` 寫入（`pr create`、`issue comment`、`pr merge` 等） | 每個命令有自己對一次性 repo 的測試，並有使用者的決定 |
 | 7 其餘 | 017 `gcloud`（先 `config get-value`、`config list`，其餘依使用）、018 `glab`（14 天無使用，最後） | 依使用量 |
 | 8 更快 | 009 無 fork 的 pipeline | 依 009 |
+
+階段 2 的出口是整個階段的出口，不是 008 步驟 1 的出口。
 
 ### 5.2 順序表
 
@@ -218,38 +220,38 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 |---:|:---:|---|---|---|---|---|
 | 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 未開始 |
 | 2 | 1 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh；依 D1 固定順序 | 中 | D1（已決定） | 進行中（分支 `claude/grep-many-files-990d5a`，未審查） |
-| 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；差分測試找出同類問題 | 中 | — | 未開始 |
-| 4 | 2 | [003 替換 zsh 的其他原因（總表）](issues/003-fewer-zsh-fallbacks.md) | 拆為 003a 至 003e | 大（拆分） | 001、011 | 未開始 |
-| 5 | 2 | [019 bash 與 sh](issues/019-bash-and-sh.md) | rush 依 invocation 選 zsh、bash、sh 規則；bash 與 sh 的已知差異；hooks 與 status line 先量 | 大 | 003a 至 003e、001、011 | 未開始 |
+| 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；bash 呼叫交給 bash；差分測試找出同類問題 | 中 | — | 未開始 |
+| 4 | 2 | [008 試行與推出（步驟 1：一個 session）](issues/008-trial-and-rollout.md) | 一個 session 開始使用 rush，記錄 trace；步驟 2、3 依 008 的條件 | 中 | 001、002、011 | 未開始 |
+| 5 | 2 | [003 替換 zsh 的其他原因（總表）](issues/003-fewer-zsh-fallbacks.md) | 拆為 003a 至 003e；順序依 008 步驟 1 的 trace | 大（拆分） | 001、011 | 未開始 |
 | 6 | 2 | [003a zsh 語法](issues/003a-zsh-syntax.md) | `${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 中 | 001、011 | 未開始 |
 | 7 | 2 | [003b 命令名稱是變數](issues/003b-command-name-from-variable.md) | 184 筆（3.1%） | 小 | 001、011 | 未開始 |
-| 8 | 2 | [003c snapshot 的 function 與 alias](issues/003c-snapshot-functions-and-aliases.md) | `find`、`diff`、`g`、`pkill`、`rg` 等；rush 執行 snapshot 的 alias 與 function | 大 | 001、011、008 | 未開始 |
+| 8 | 2 | [003c snapshot 的 function 與 alias](issues/003c-snapshot-functions-and-aliases.md) | `find`、`diff`、`g`、`pkill`、`rg` 等；rush 執行 snapshot 的 alias 與 function；更新後的 function 處理 | 大 | 001、011 | 未開始 |
 | 9 | 2 | [003d zsh 的內建命令](issues/003d-zsh-builtins.md) | `which`、`source`、`time`、`setopt`、`typeset`、`.` | 中 | 001、011 | 未開始 |
-| 10 | 2 | [003e 最後一段改變 shell，與 hooks、status line](issues/003e-last-pipeline-command-and-hooks.md) | `cd`、`export` 等；hooks 與 status line 的 `/bin/sh` 先量測 | 中 | 001、011 | 未開始 |
+| 10 | 2 | [003e 最後一段改變 shell](issues/003e-last-pipeline-command.md) | `cd`、`export` 等 | 小 | 001、011 | 未開始 |
 | 11 | 2 | [019 bash 與 sh](issues/019-bash-and-sh.md) | rush 依 invocation 選 zsh、bash、sh 規則；bash 與 sh 的已知差異；hooks 與 status line 先量 | 大 | 003a 至 003e、001、011 | 未開始 |
-| 12 | 2 | [008 試行與推出](issues/008-trial-and-rollout.md) | 讓 agent 實際使用 rush，並有追蹤與關閉方式 | 中 | 001、002、003、011 | 未開始 |
-| 13 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 未開始 |
-| 14 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 未開始 |
-| 15 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
-| 16 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 未開始 |
-| 17 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 未開始 |
-| 18 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 未開始 |
-| 19 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 未開始 |
-| 20 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 未開始 |
-| 21 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 未開始 |
-| 22 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 未開始 |
-| 23 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 未開始 |
-| 24 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 未開始 |
-| 25 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 未開始 |
+| 12 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 未開始 |
+| 13 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 未開始 |
+| 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
+| 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 未開始 |
+| 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 未開始 |
+| 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 未開始 |
+| 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 未開始 |
+| 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 未開始 |
+| 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 未開始 |
+| 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 未開始 |
+| 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 未開始 |
+| 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 未開始 |
+| 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 未開始 |
 
 為什麼是這個順序：
 
-- **結果先於速度**：階段 1 先讓結果相同，之後的加速才算數。
+- **結果先於速度**：階段 1 先讓結果相同。011 也修正 bash 呼叫用 zsh 規則的錯誤結果；這不能等到之後。
+- **試行不必等 003**：回退到 zsh 讓 008 步驟 1 是安全的。它的 trace 給出各種回退原因的次數，003a 至 003e 與 019 用它排順序。所以 008 依賴 001、002、011，而不是 003。
 - **zsh 與試行先於大型程式**：agent 在用到 rush 之前不會得到加速。所以 zsh 的回退與試行（階段 2）排在 `gh` 與 `git` 之前。
 - **離開 zsh 最有價值**：每個呼叫省下約 10–25 ms（見第 3.5 節）。一個外部程式約 1–2 ms，pipeline 中每個工具段一次 fork 約 1 ms。
 - **`gh` 先於 `git`**：`gh` 每次啟動約 54 ms CPU，`git` 約 8 ms；每次呼叫省下的 CPU 較多。`gh` 的 HTTPS 與登入（D4、D5）是第一個需要決定的基礎。
 - **寫入在讀取之後**：寫入出錯可能遺失工作或改變公開資料，所以先把讀取做穩（階段 4 與 5），寫入（階段 6）才有測試與決定做依據。
-- **011 排在 003 與 008 之前**：agent 模式目前有與 zsh 不同的結果，其中 glob 沒有符合時會停止整條命令，這個最嚴重。在它修好之前，agent 不能使用 rush，所以 008 必須依賴 011。
+- **011 在 008 之前**：agent 模式目前有與 zsh 不同的結果，其中 glob 沒有符合時會停止整條命令，這個最嚴重。在它修好之前，agent 不能使用 rush，所以 008 依賴 011。
 - **010 排在小工具之前**：in-process 的工具只要 panic 就結束整個 shell（`panic = "abort"`）。004 之後的工具會在 shell process 內執行更多工作，所以先處理 010。
 
 ## 6. 不是目標
@@ -294,4 +296,4 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 ## 8. 索引
 
 - 議題索引：[issues/README.md](issues/README.md)
-- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command-and-hooks.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)
+- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)

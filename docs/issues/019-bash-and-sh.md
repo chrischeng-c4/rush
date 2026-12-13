@@ -37,7 +37,7 @@ rush 替換 agent 的 zsh、bash 與 sh（2026-12-13，使用者決定）。本�
 ## 目前的行為（需要改）
 
 - `run` 對所有 agent 呼叫設定 `sh.opts.zsh = true`，不看 shell 的種類。bash 呼叫因此可能得到 zsh 的結果，而且沒有任何錯誤訊息。
-- 建議：在本議題完成之前，bash 的呼叫先回退到 bash（不交給 zsh 規則）。這會失去一些速度，但不會得到錯誤的結果。
+- 這個錯誤結果由 [011](011-agent-mode-differs-from-zsh.md) 第 6 點先處理：在本議題完成之前，`snapshot-bash-` 的呼叫交給 bash，不由 rush 以 zsh 規則執行。這會失去一些速度，但不會得到錯誤的結果。
 
 ## 不在範圍
 
