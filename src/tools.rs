@@ -168,7 +168,7 @@ fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
 }
 
 fn cat(args: &[String], io: &mut Io) -> Option<i32> {
-    let number = args.first().map_or(false, |a| a == "-n");
+    let number = args.first().is_some_and(|a| a == "-n");
     let args = if number { &args[1..] } else { args };
     if args.iter().any(|a| a.starts_with('-') && a != "-") {
         return None;
@@ -772,16 +772,12 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let last_start = hay.len() - n;
     let mut i = 0;
     while i <= last_start {
-        match hay[i..=last_start].iter().position(|c| *c == first) {
-            None => return None,
-            Some(p) => {
-                i += p;
-                if &hay[i + 1..i + n] == &needle[1..] {
-                    return Some(i);
-                }
-                i += 1;
-            }
+        let p = hay[i..=last_start].iter().position(|c| *c == first)?;
+        i += p;
+        if hay[i + 1..i + n] == needle[1..] {
+            return Some(i);
         }
+        i += 1;
     }
     None
 }
@@ -796,23 +792,18 @@ pub fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let last_start = hay.len() - n;
     let mut i = 0;
     while i <= last_start {
-        match hay[i..=last_start]
+        let p = hay[i..=last_start]
             .iter()
-            .position(|c| *c == first || *c == upper)
+            .position(|c| *c == first || *c == upper)?;
+        i += p;
+        if hay[i..i + n]
+            .iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
         {
-            None => return None,
-            Some(p) => {
-                i += p;
-                if hay[i..i + n]
-                    .iter()
-                    .zip(needle_lower)
-                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
-                {
-                    return Some(i);
-                }
-                i += 1;
-            }
+            return Some(i);
         }
+        i += 1;
     }
     None
 }
@@ -1054,8 +1045,8 @@ fn sort_names(names: &mut Vec<Vec<u8>>) {
     }
     unsafe {
         // the character type too: `strcoll` decodes the names with it
-        libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
-        libc::setlocale(libc::LC_COLLATE, b"\0".as_ptr() as *const libc::c_char);
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
     }
     let mut keyed: Vec<(std::ffi::CString, Vec<u8>)> = std::mem::take(names)
         .into_iter()

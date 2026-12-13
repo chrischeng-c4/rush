@@ -123,7 +123,7 @@ impl Parser<'_> {
                 }
             }
             // a range `a-b`; `-` before `]` is a literal
-            if self.peek() == Some(b'-') && self.b.get(self.pos + 1).map_or(false, |n| *n != b']') {
+            if self.peek() == Some(b'-') && self.b.get(self.pos + 1).is_some_and(|n| *n != b']') {
                 let hi = self.b[self.pos + 1];
                 if hi < c || hi == b'[' {
                     return None;
@@ -249,7 +249,7 @@ impl Parser<'_> {
     fn interval(&mut self) -> Option<(u32, Option<u32>)> {
         let num = |p: &mut Self| -> Option<u32> {
             let start = p.pos;
-            while p.peek().map_or(false, |c| c.is_ascii_digit()) {
+            while p.peek().is_some_and(|c| c.is_ascii_digit()) {
                 p.pos += 1;
             }
             if p.pos == start || p.pos - start > 3 {
@@ -274,7 +274,7 @@ impl Parser<'_> {
             return None;
         }
         self.pos += 1;
-        if min > 60 || max.map_or(false, |m| m > 60 || m < min) {
+        if min > 60 || max.is_some_and(|m| m > 60 || m < min) {
             return None;
         }
         Some((min, max))
@@ -601,9 +601,10 @@ impl Regex {
                     }
                     cur.clear();
                 }
-                let can = self.first.as_ref().map_or(true, |first| {
-                    text.get(at).map_or(false, |c| first[*c as usize])
-                });
+                let can = self
+                    .first
+                    .as_ref()
+                    .is_none_or(|first| text.get(at).is_some_and(|c| first[*c as usize]));
                 if can && starts(at) {
                     self.add(cur, (0, 0, at), len, at);
                 }
@@ -620,7 +621,7 @@ impl Regex {
             let byte = text.get(at).copied();
             for &(pc, skip, start) in &cur.list {
                 // a match that started before is better than all that follow
-                if best.map_or(false, |b| start > b.0) {
+                if best.is_some_and(|b| start > b.0) {
                     break;
                 }
                 if skip > 0 {
@@ -638,8 +639,7 @@ impl Regex {
                 let inst = &self.prog[pc as usize];
                 let (ok, whole) = match (inst, byte) {
                     (Inst::Match, _) => {
-                        if ends(at)
-                            && best.map_or(true, |(s, e)| start < s || (start == s && at > e))
+                        if ends(at) && best.is_none_or(|(s, e)| start < s || (start == s && at > e))
                         {
                             best = Some((start, at));
                             if any {
@@ -899,9 +899,7 @@ impl Memo {
         search: impl FnOnce() -> Option<(usize, usize)>,
     ) -> Option<(usize, usize)> {
         match self.0 {
-            Some((asked, found)) if asked <= from && found.map_or(true, |(s, _)| from <= s) => {
-                found
-            }
+            Some((asked, found)) if asked <= from && found.is_none_or(|(s, _)| from <= s) => found,
             _ => {
                 let found = search();
                 self.0 = Some((from, found));
@@ -1085,7 +1083,7 @@ mod tests {
                         plain(&re, &line, 0, |_| true).is_some(),
                         "{pattern:?} {line:?}"
                     );
-                    let even = |at: usize| at % 2 == 0;
+                    let even = |at: usize| at.is_multiple_of(2);
                     let odd_end = plain(&re, &line, 0, even).is_some();
                     assert_eq!(
                         re.any_match(&line, |_| true, even),

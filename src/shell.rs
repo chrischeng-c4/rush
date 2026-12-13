@@ -905,8 +905,8 @@ impl Shell {
         if std::mem::take(&mut self.pending_stop) {
             return Err(Flow::Abort(128 + libc::SIGTSTP));
         }
-        for sig in 1..NSIG {
-            if PENDING[sig].swap(false, Ordering::Relaxed) {
+        for (sig, pending) in PENDING.iter().enumerate().skip(1) {
+            if pending.swap(false, Ordering::Relaxed) {
                 if let Some(cmd) = self.traps.get(&(sig as i32)).cloned() {
                     let st = self.last_status;
                     self.eval_str(&cmd)?;

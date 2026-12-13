@@ -206,7 +206,7 @@ fn soft_alias(name: &str, value: &str) -> bool {
     match name {
         "grep" => words.all(|w| {
             w == "--color=auto"
-                || w.strip_prefix("--exclude-dir=").map_or(false, |v| {
+                || w.strip_prefix("--exclude-dir=").is_some_and(|v| {
                     !v.is_empty()
                         && v.bytes().all(|c| {
                             c.is_ascii_alphanumeric()
@@ -253,7 +253,7 @@ fn build_index(text: &str, home: &str) -> Index {
                 let name = &r[..eq];
                 idx.names.push_str(name);
                 idx.names.push('\n');
-                if unquote_value(&r[eq + 1..]).map_or(false, |v| soft_alias(name, &v)) {
+                if unquote_value(&r[eq + 1..]).is_some_and(|v| soft_alias(name, &v)) {
                     soft.push(name);
                 }
             }
@@ -1131,7 +1131,7 @@ fn null_output() -> bool {
     let mut null: libc::stat = unsafe { std::mem::zeroed() };
     unsafe {
         libc::fstat(1, &mut out) == 0
-            && libc::stat(b"/dev/null\0".as_ptr() as *const libc::c_char, &mut null) == 0
+            && libc::stat(c"/dev/null".as_ptr(), &mut null) == 0
             && out.st_dev == null.st_dev
             && out.st_ino == null.st_ino
     }
@@ -1206,7 +1206,7 @@ fn grep_stdin(words: &[&str]) -> GrepRun {
     } else {
         match text_bytes(&buf) {
             None => Some("the input is not UTF-8 text"),
-            Some(_) if buf.last().map_or(false, |c| *c != b'\n') => {
+            Some(_) if buf.last().is_some_and(|c| *c != b'\n') => {
                 Some("no newline at the end of the input")
             }
             // ugrep removes the mark
@@ -1505,7 +1505,7 @@ impl Check<'_> {
             let in_shell = match pl.cmds.last() {
                 Some(Command::Simple(sc)) => match sc.words.first() {
                     None => true,
-                    Some(w) => literal(w).map_or(true, |n| STATE_COMMANDS.contains(&n.as_str())),
+                    Some(w) => literal(w).is_none_or(|n| STATE_COMMANDS.contains(&n.as_str())),
                 },
                 Some(Command::Compound(Compound::Subshell(_), _)) => false,
                 _ => true,
@@ -1611,7 +1611,7 @@ impl Check<'_> {
         }
         let flag = |ok: &dyn Fn(&str) -> bool| {
             args.iter()
-                .all(|a| a.as_ref().map_or(true, |a| !a.starts_with('-') || ok(a)))
+                .all(|a| a.as_ref().is_none_or(|a| !a.starts_with('-') || ok(a)))
         };
         let same = match name.as_str() {
             "read" => flag(&|a| a == "-r"),
@@ -1709,7 +1709,7 @@ impl Check<'_> {
             let redirected = |f: &str| {
                 sc.redirs
                     .iter()
-                    .any(|r| literal(&r.word).map_or(true, |w| w == f))
+                    .any(|r| literal(&r.word).is_none_or(|w| w == f))
             };
             // one text file that is there now: rush is sure to run this itself
             let sure =
@@ -1842,7 +1842,7 @@ impl Check<'_> {
                             return Err("`[' with no `]' is a bad pattern in zsh".into());
                         }
                     }
-                    if s.contains(|c| matches!(c, '<' | '>')) {
+                    if s.contains(['<', '>']) {
                         return Err("`<' or `>' in a word".into());
                     }
                 }

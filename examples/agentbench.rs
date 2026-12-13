@@ -107,7 +107,7 @@ fn latest_snapshot() -> Option<PathBuf> {
             continue;
         }
         let t = e.metadata().ok()?.modified().ok()?;
-        if best.as_ref().map_or(true, |(b, _)| t > *b) {
+        if best.as_ref().is_none_or(|(b, _)| t > *b) {
             best = Some((t, e.path()));
         }
     }
@@ -139,10 +139,15 @@ fn invocation(snapshot: &Path, command: &str, cwd_file: &Path) -> String {
     )
 }
 
+/// Builds the argument list for one command; `None` if the path is not available.
+type ArgvBuilder = Box<dyn Fn(&str) -> Option<Vec<String>>>;
+
+/// (CPU ms, wall ms) of each run of one command; `None` once a run fails.
+type Runs = Option<Vec<(f64, f64)>>;
+
 struct RunPath {
     label: &'static str,
-    /// Builds the argument list for one command; `None` if the path is not available.
-    argv: Box<dyn Fn(&str) -> Option<Vec<String>>>,
+    argv: ArgvBuilder,
 }
 
 fn main() {
@@ -198,7 +203,7 @@ fn main() {
         .args(["init", "-q"])
         .current_dir(&work)
         .status()
-        .map_or(false, |s| s.success());
+        .is_ok_and(|s| s.success());
     std::env::set_current_dir(&work).unwrap();
     let cwd_file = work.join("cwd-file");
 
@@ -244,9 +249,8 @@ fn main() {
     let env: Vec<CString> = std::env::vars()
         .map(|(k, v)| cstr(&format!("{k}={v}")))
         .collect();
-    // samples[path][command] = (cpu, wall) of each run; `None` once a run fails
-    let mut samples: Vec<Vec<Option<Vec<(f64, f64)>>>> =
-        vec![vec![Some(Vec::new()); COMMANDS.len()]; paths.len()];
+    // samples[path][command]
+    let mut samples: Vec<Vec<Runs>> = vec![vec![Some(Vec::new()); COMMANDS.len()]; paths.len()];
     for round in 0..runs + 3 {
         for (ci, cmd) in COMMANDS.iter().enumerate() {
             if cmd.starts_with("git ") && !git_ok {

@@ -294,9 +294,8 @@ fn required(pattern: &str, fixed: bool, ere: bool) -> Option<Vec<Vec<u8>>> {
             match c.unwrap() {
                 b'\\' => {
                     i += 1;
-                    match b.get(i) {
-                        Some(c @ (b'.' | b'*' | b'|')) => literal = Some(*c),
-                        _ => {}
+                    if let Some(c @ (b'.' | b'*' | b'|')) = b.get(i) {
+                        literal = Some(*c)
                     }
                 }
                 b'[' => {
@@ -370,11 +369,11 @@ fn word_byte(c: u8) -> bool {
 fn whole_word(line: &[u8], s: usize, e: usize) -> Result<bool, Unsure> {
     let before = s.checked_sub(1).map(|i| line[i]);
     let after = line.get(e).copied();
-    if before.map_or(false, word_byte) || after.map_or(false, word_byte) {
+    if before.is_some_and(word_byte) || after.is_some_and(word_byte) {
         return Ok(false);
     }
-    if before.map_or(false, |c| c >= 0x80)
-        || after.map_or(false, |c| c >= 0x80)
+    if before.is_some_and(|c| c >= 0x80)
+        || after.is_some_and(|c| c >= 0x80)
         || e == s
         || !word_byte(line[s])
         || !word_byte(line[e - 1])
@@ -492,14 +491,14 @@ impl Query {
         // `whole_word` for all matches at once
         let byte = |i: usize| line.get(i).copied();
         let before = |s: usize| s.checked_sub(1).and_then(byte);
-        let clean = |c: Option<u8>| c.map_or(true, |c| c < 0x80 && !word_byte(c));
-        let starts = |s: usize| clean(before(s)) && byte(s).map_or(false, word_byte);
-        let ends = |e: usize| clean(byte(e)) && before(e).map_or(false, word_byte);
+        let clean = |c: Option<u8>| c.is_none_or(|c| c < 0x80 && !word_byte(c));
+        let starts = |s: usize| clean(before(s)) && byte(s).is_some_and(word_byte);
+        let ends = |e: usize| clean(byte(e)) && before(e).is_some_and(word_byte);
         if all.iter().any(|r| r.any_match(line, starts, ends)) {
             return Ok(true);
         }
         // a match that is not a word only because of what rush cannot judge
-        let free = |c: Option<u8>| !c.map_or(false, word_byte);
+        let free = |c: Option<u8>| !c.is_some_and(word_byte);
         if all
             .iter()
             .any(|r| r.any_match(line, |s| free(before(s)), |e| free(byte(e))))
@@ -580,7 +579,7 @@ fn decode(data: &[u8]) -> Option<Result<Vec<u8>, ()>> {
         return None;
     };
     let body = &data[width..];
-    if body.len() % width != 0 {
+    if !body.len().is_multiple_of(width) {
         return Some(Err(()));
     }
     let unit = |c: &[u8]| {
@@ -745,7 +744,7 @@ impl Printer<'_> {
                 out.push(b':');
             }
             // ugrep: with `-v`, a text with no last newline has one line less
-            if invert && data.last().map_or(false, |c| *c != b'\n') {
+            if invert && data.last().is_some_and(|c| *c != b'\n') {
                 selected = selected.saturating_sub(1);
             }
             out.extend_from_slice(format!("{selected}\n").as_bytes());
@@ -790,21 +789,21 @@ fn output_file(fd: i32) -> Result<Option<(u64, u64)>, Zsh> {
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err("an output is closed");
     }
-    Ok((st.st_mode & libc::S_IFMT == libc::S_IFREG).then(|| (st.st_dev as u64, st.st_ino)))
+    Ok((st.st_mode & libc::S_IFMT == libc::S_IFREG).then_some((st.st_dev as u64, st.st_ino)))
 }
 
 /// True if the file is also standard output or standard error.
 pub fn own_output(path: &str) -> Result<bool, Zsh> {
     use std::os::unix::fs::MetadataExt;
     let outputs = [output_file(1)?, output_file(2)?];
-    Ok(std::fs::metadata(path).map_or(false, |m| outputs.contains(&Some((m.dev(), m.ino())))))
+    Ok(std::fs::metadata(path).is_ok_and(|m| outputs.contains(&Some((m.dev(), m.ino())))))
 }
 
 /// True if this is `/dev/null`, which ugrep searches as an empty file.
 fn is_null(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     meta.file_type().is_char_device()
-        && std::fs::metadata("/dev/null").map_or(false, |n| n.rdev() == meta.rdev())
+        && std::fs::metadata("/dev/null").is_ok_and(|n| n.rdev() == meta.rdev())
 }
 
 /// With no file, ugrep also searches standard input if that is a pipe or a file.

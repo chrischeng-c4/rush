@@ -301,7 +301,7 @@ impl Grep {
                     let mut best: Option<(usize, usize)> = None;
                     for p in &mut finders {
                         if let Some((s, e)) = p.find(line, pos) {
-                            if best.map_or(true, |(bs, be)| s < bs || (s == bs && e > be)) {
+                            if best.is_none_or(|(bs, be)| s < bs || (s == bs && e > be)) {
                                 best = Some((s, e));
                             }
                         }
@@ -731,7 +731,7 @@ fn sed_parse(src: &str, ere: bool, utf8: bool, out: &mut Vec<SedItem>) -> Option
     let mut i = 0;
     let number = |i: &mut usize| -> Option<u64> {
         let start = *i;
-        while b.get(*i).map_or(false, |c| c.is_ascii_digit()) {
+        while b.get(*i).is_some_and(|c| c.is_ascii_digit()) {
             *i += 1;
         }
         if *i - start > 12 {
@@ -759,7 +759,7 @@ fn sed_parse(src: &str, ere: bool, utf8: bool, out: &mut Vec<SedItem>) -> Option
                 if b.get(i) == Some(&b'$') {
                     i += 1;
                     Addr::Range(n, None)
-                } else if b.get(i).map_or(false, |c| c.is_ascii_digit()) {
+                } else if b.get(i).is_some_and(|c| c.is_ascii_digit()) {
                     Addr::Range(n, Some(number(&mut i)?))
                 } else {
                     return None;
@@ -1049,7 +1049,7 @@ fn parse_num(line: &[u8], sep: Option<u8>) -> Num {
             Some(c)
                 if Some(*c) == sep
                     && !int.is_empty()
-                    && line.get(i + 1).map_or(false, |n| n.is_ascii_digit()) => {}
+                    && line.get(i + 1).is_some_and(|n| n.is_ascii_digit()) => {}
             _ => break,
         }
         i += 1;
@@ -1095,7 +1095,7 @@ fn cmp_num(a: &Num, b: &Num) -> std::cmp::Ordering {
 
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     let mut lines: Vec<&[u8]> = data.split(|c| *c == b'\n').collect();
-    if lines.last().map_or(false, |l| l.is_empty()) {
+    if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
     lines
@@ -1137,7 +1137,7 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     let sep = None;
     if files
         .iter()
-        .any(|f| f.starts_with('-') || !stat(f).map_or(false, |st| is_reg(&st)))
+        .any(|f| f.starts_with('-') || !stat(f).is_some_and(|st| is_reg(&st)))
     {
         return None;
     }
@@ -1181,8 +1181,8 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     };
     let keys: Vec<CString> = if collate {
         unsafe {
-            libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
-            libc::setlocale(libc::LC_COLLATE, b"\0".as_ptr() as *const libc::c_char);
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+            libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
         }
         lines
             .iter()
@@ -1738,7 +1738,7 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
     if locale("LC_CTYPE") != Locale::C {
         // `fnmatch` reads the names with the character set of the locale
         unsafe {
-            libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const libc::c_char);
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
     }
     for root in &args[..roots] {

@@ -1144,8 +1144,6 @@ fn export(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                     );
                 }
             }
-        } else if sh.vars.contains_key(n) {
-            sh.export_var(n);
         } else {
             sh.export_var(n);
         }

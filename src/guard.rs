@@ -302,7 +302,7 @@ impl Guard {
             }
         };
         let rest = &args[i + 1..];
-        let has = |f: &dyn Fn(&str) -> bool| rest.iter().any(|a| a.as_deref().map_or(false, f));
+        let has = |f: &dyn Fn(&str) -> bool| rest.iter().any(|a| a.as_deref().is_some_and(f));
         match sub {
             "reset" if has(&|a| a == "--hard") => {
                 Verdict::Deny("`git reset --hard' discards changes of the work tree".into())
@@ -394,8 +394,7 @@ impl Guard {
                 let fixed = match op {
                     // a word that the shell can still change: a pattern, a brace, `~`, `=name`
                     Some(t) => {
-                        !t.contains(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~'))
-                            && !t.starts_with('=')
+                        !t.contains(['*', '?', '[', ']', '{', '}', '~']) && !t.starts_with('=')
                     }
                     None => false,
                 };
@@ -404,7 +403,7 @@ impl Guard {
                         "the targets of `{program}' are known only when it runs"
                     ));
                 }
-                if self.moves && !op.as_ref().map_or(false, |t| t.starts_with('/')) {
+                if self.moves && !op.as_ref().is_some_and(|t| t.starts_with('/')) {
                     return Verdict::Runtime(format!(
                         "the directory of `{program}' is known only when it runs"
                     ));
@@ -484,7 +483,7 @@ impl Guard {
                     if let Some(Some(name)) = words.first() {
                         let script = words[1..].iter().any(|a| {
                             a.as_ref()
-                                .map_or(true, |a| !a.starts_with('-') || a.contains('c'))
+                                .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
                         });
                         if SHELLS.contains(&base(name)) && !script {
                             return Verdict::Deny(format!(
@@ -594,7 +593,7 @@ fn changes_dir(p: &Program) -> bool {
                 Compound::Brace(p) | Compound::Subshell(p) => changes_dir(p),
                 Compound::If { conds, els } => {
                     conds.iter().any(|(c, b)| changes_dir(c) || changes_dir(b))
-                        || els.as_ref().map_or(false, changes_dir)
+                        || els.as_ref().is_some_and(changes_dir)
                 }
                 Compound::While { cond, body, .. } => changes_dir(cond) || changes_dir(body),
                 Compound::For { body, .. } => changes_dir(body),
@@ -647,7 +646,7 @@ pub fn deny_text(text: &str) -> Option<String> {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|w| !w.is_empty())
         .collect();
-    let has = |w: &str| words.iter().any(|x| *x == w);
+    let has = |w: &str| words.contains(&w);
     let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
         .iter()
         .find(|w| has(w))

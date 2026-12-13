@@ -70,10 +70,10 @@ fn real_main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let by_name = raw.first().map_or(false, |a| {
-        a.to_string_lossy().rsplit('/').next() == Some("rush-agent")
-    });
-    if by_name || raw.get(1).map_or(false, |a| a == "--agent-prefix") {
+    let by_name = raw
+        .first()
+        .is_some_and(|a| a.to_string_lossy().rsplit('/').next() == Some("rush-agent"));
+    if by_name || raw.get(1).is_some_and(|a| a == "--agent-prefix") {
         let at = if by_name { 1 } else { 2 };
         if raw.len() != at + 1 {
             usage_error("agent prefix mode: exactly one argument (the invocation) is required");

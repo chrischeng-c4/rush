@@ -181,7 +181,7 @@ fn matches_path(parts: &[Part], path: &[&str]) -> bool {
         Some(Part::Folders) if parts.len() == 1 => !path.is_empty(),
         Some(Part::Folders) => (0..=path.len()).any(|k| matches_path(&parts[1..], &path[k..])),
         Some(Part::Glob(t)) => {
-            path.first().map_or(false, |p| matches_name(t, p))
+            path.first().is_some_and(|p| matches_name(t, p))
                 && matches_path(&parts[1..], &path[1..])
         }
     }

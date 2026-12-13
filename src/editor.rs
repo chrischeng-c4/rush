@@ -565,8 +565,7 @@ impl Editor {
         let word: String = st.buf[start..st.cur].iter().collect();
         let before: String = st.buf[..start].iter().collect();
         let before = before.trim_end();
-        let command_pos =
-            before.is_empty() || before.ends_with(|c| matches!(c, ';' | '|' | '&' | '('));
+        let command_pos = before.is_empty() || before.ends_with([';', '|', '&', '(']);
         let cands = self.candidates(sh, &word, command_pos);
         if cands.is_empty() {
             return;
@@ -606,7 +605,7 @@ impl Editor {
             out.push_str("\r\n");
             let save = st.cur;
             st.end_line();
-            sys::write_all(1, out[2..].as_bytes());
+            sys::write_all(1, &out.as_bytes()[2..]);
             st.cur = save;
             st.row = 0;
             st.dirty = true;

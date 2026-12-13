@@ -383,6 +383,7 @@ fn an_unterminated_escape_sequence_in_the_prompt_does_not_stop_the_editor() {
 struct Pty {
     master: i32,
     pid: i32,
+    child: std::process::Child,
     /// The output that `expect` has not consumed yet.
     seen: Vec<u8>,
     /// All the output so far, for the screen model.
@@ -408,7 +409,7 @@ impl Pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                std::ptr::addr_of_mut!(ws),
             )
         };
         assert_eq!(r, 0);
@@ -442,6 +443,7 @@ impl Pty {
         Pty {
             master,
             pid: child.id() as i32,
+            child,
             seen: Vec::new(),
             all: Vec::new(),
         }
@@ -524,6 +526,8 @@ impl Drop for Pty {
             libc::kill(self.pid, libc::SIGKILL);
             libc::close(self.master);
         }
+        // an error means that the test has waited for the child itself
+        let _ = self.child.wait();
     }
 }
 

@@ -150,8 +150,8 @@ fn odd_tree(d: &Path) {
     write(d, "fifo/f.txt", b"only_fifo\n");
     let c = std::ffi::CString::new(d.join("fifo/p").to_str().unwrap()).unwrap();
     unsafe { libc_mkfifo(c.as_ptr(), 0o600) };
-    let _ = std::fs::set_permissions(d.join("closed.txt"), std::fs::Permissions::from_mode(0));
-    let _ = std::fs::set_permissions(d.join("no"), std::fs::Permissions::from_mode(0));
+    let _ = std::fs::set_permissions(d.join("closed.txt"), std::fs::Permissions::from_mode(0o0));
+    let _ = std::fs::set_permissions(d.join("no"), std::fs::Permissions::from_mode(0o0));
 }
 
 extern "C" {
@@ -1124,7 +1124,7 @@ fn search_with_a_file_that_cannot_be_read() {
     }
     let closed = ["no", "t/no", "t/locked"];
     for name in closed {
-        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o0)).unwrap();
     }
     let mut failures = Vec::new();
     let files = [
