@@ -9,6 +9,7 @@
 - 分支 `claude/grep-many-files-990d5a` 有 `c372e5b`（BOM 的修正）與 `834b8b9`（錯誤訊息的文字），**尚未審查**。BOM 的問題見 [011](011-agent-mode-differs-from-zsh.md)。
 - 選項 B 的實作（多檔搜尋交給 zsh）：只要兩個以上的檔案匹配，仍交給 zsh，所以多數多檔搜尋沒有改善。在 3000 個檔案、第二個匹配很晚出現的搜尋中，CPU 為 154 ms，對照為 116 ms（rush:console 提供的數字；兩者對照的條件以該分支的報告為準）。
 - 選項 A 不需要回到 zsh 決定順序。
+- 分支的 README 寫有它已接手的精確形式清單（尚未審查）。以那份清單為準，本文件不重複列出。
 
 ## 問題
 
@@ -27,14 +28,15 @@ Claude Code 的 `grep` 是 snapshot 裡的 function（ugrep）。現在 rush 只
 
 ## 不在範圍
 
-- `-w`、`-x`、`-m`、`-L`、`-f`、`--include`、`--exclude`，以及長選項。這些維持交給 zsh 或系統程式。
+- `-f` 與長選項等其他形式，維持交給 zsh 或系統程式。
+- 注意：`-w`、`-x`、`-m`、`-L`、`--include`、`--exclude` 不在本 issue 的排除清單中。分支已對部分形式接手，哪些形式的精確清單以分支 README 為準（尚未審查）。
 - `GREP_OPTIONS` 有值時的行為。維持交給 zsh。
 - symlink 與特殊檔。維持交給 zsh。
 
 ## 驗收條件
 
 - [ ] D1 已決定，並寫進 README 或 `docs/`。
-- [ ] `tests/tools.rs` 與 `tests/agent_prefix.rs` 新增的多檔案案例，對 C 與 en_US.UTF-8 各與系統 grep 比對 stdout、stderr、結束狀態，全部相同（排序規則依 D1）。
+- [ ] `tests/tools.rs` 與 `tests/agent_prefix.rs` 新增的多檔案案例，對 C 與 en_US.UTF-8 各與 zsh 經 snapshot 的 Claude Code `function grep`（ugrep）比對，而不是系統 grep。stdout 在依檔案排序後相同（zsh 本身在多檔搜尋沒有穩定順序）；每個檔案內的行順序、stderr、結束狀態必須完全相同。
 - [ ] `RUSH_TOOL_STRICT=1 rush -c 'grep -rn foo dir'` 不印出 `not an in-process form`。
 - [ ] 量測：`grep -rn` 的 CPU 時間，對 zsh + snapshot 的差距以 `examples/agentbench.rs` 的格式重量，結果寫入 BENCHMARKS.md。
 - [ ] 未接手的形式照舊交給 zsh；`tests/agent_prefix.rs` 中既有的 `GREP_SHARED_CASES`、`GREP_PIPEFAIL_CASES`、`GREP_OWN_INPUT_CASES` 全部通過。
@@ -42,5 +44,6 @@ Claude Code 的 `grep` 是 snapshot 裡的 function（ugrep）。現在 rush 只
 ## 風險
 
 - 多檔案的內容比對與單一檔案不同：要處理檔名前綴（`-H`、`-h` 的預設值）與 `-c`、`-l` 的計數。
-- ugrep 與系統 grep 的細節不同（例如 `-r` 是否跟隨 symlink）。接手範圍要小，寧可多交給 zsh。
+- 比對對象是 ugrep，不是系統 grep；系統 grep 的結果不能作為依據。ugrep 與系統 grep 的細節不同（例如 `-r` 是否跟隨 symlink），所以接手範圍要小，寧可多交給 zsh。
+- 多檔搜尋的順序在 zsh 本身不穩定（D1 的量測），因此比對時要先依檔案排序，只有檔案之間的順序可以不同。
 - 若 Claude Code 改版，`GREP_FUNCTION_HASH` 會失效，所有 grep 都回到 zsh（見 008）。

@@ -13,7 +13,7 @@
    - `ls *.zzz || echo after`：同樣的 zsh 行為，印出 `after`。
    - rush 印出 `rush: no matches found: *.zzz`，**停止整條命令**，結束狀態 1。後面的命令都沒有執行。**這是最嚴重的一項**，因為其餘的命令不執行，agent 會得到錯誤的狀態。
 2. **內建命令的 glob 沒有符合時**：`echo *.zzz; echo after`，兩者都停止，結束狀態都是 1，只有錯誤訊息的文字不同（zsh 是 `(eval):1:` 開頭，rush 是 `rush:` 開頭）。
-3. **en_US.UTF-8 的 glob 排序不同**：`echo *.txt`，zsh 得到 `_d.txt a.txt B.txt bom.txt c.txt`，rush 得到 `B.txt _d.txt a.txt bom.txt c.txt`。C locale 也有同樣的差異。
+3. **en_US.UTF-8 的 glob 排序不同**：`echo *.txt`，zsh 得到 `_d.txt a.txt B.txt bom.txt c.txt`，rush 得到 `B.txt _d.txt a.txt bom.txt c.txt`。C locale 下 zsh 與 rush 的順序相同，只有 en_US.UTF-8 不同。
 4. **以 UTF-8 BOM 開頭的檔案或 stdin**：`grep foo bom.txt` 在 rush 會印出 BOM，zsh 不會。
 
 另外，分支 `claude/grep-many-files-990d5a` 有 `c372e5b`（BOM 的修正）與 `834b8b9`（錯誤訊息的文字）。這兩個提交**尚未審查**，本 issue 不假設它們正確。
