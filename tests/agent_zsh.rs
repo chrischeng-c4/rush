@@ -3,6 +3,8 @@
 
 mod common;
 use common::zsh::{have_zsh, Env};
+use common::RUSH;
+use std::path::Path;
 
 const UTF8: &[(&str, &str)] = &[("LC_ALL", "en_US.UTF-8")];
 const C: &[(&str, &str)] = &[("LC_ALL", "C")];
@@ -100,4 +102,40 @@ fn errexit_has_no_effect() {
         ],
         C,
     );
+}
+
+/// A call with a snapshot of bash has the rules of bash, not those of zsh.
+#[test]
+fn a_call_of_bash_goes_to_bash() {
+    let env = Env::bash("zsh-bash");
+    // macOS has bash 3.2; Homebrew has a newer one
+    let shells = ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"];
+    let mut bad = Vec::new();
+    for bash in shells.iter().filter(|b| Path::new(b).exists()) {
+        let version = std::process::Command::new(bash)
+            .arg("--version")
+            .output()
+            .unwrap();
+        let version = String::from_utf8_lossy(&version.stdout);
+        println!("{bash}: {}", version.lines().next().unwrap_or(""));
+        for command in [
+            "echo *.zzz; echo after",
+            "ls *.zzz; echo after $?",
+            "set -e; false; echo after",
+            "set -e; (false); echo after",
+            "x='a b'; printf '<%s>' $x; echo",
+            "echo 'a\\tb'",
+            "a=(1 2); echo ${a[0]}",
+        ] {
+            let shell = [("SHELL", *bash)];
+            let (want, _) = env.run(bash, command, &shell);
+            let (got, route) = env.run(RUSH, command, &shell);
+            if want != got || !route.starts_with("bash") {
+                bad.push(format!(
+                    "{bash}: {command:?}\nroute: {route:?}\n  bash: {want:?}\n  rush: {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }

@@ -86,6 +86,18 @@ pub fn invocation(snapshot: &Path, command: &str, cwd_file: &Path) -> String {
 }
 
 impl Env {
+    /// A snapshot of bash: rush must give such a call to bash.
+    pub fn bash(name: &str) -> Env {
+        let env = Env::new(name, "");
+        let snapshot = env.snapshot.with_file_name("snapshot-bash-1-test.sh");
+        std::fs::write(
+            &snapshot,
+            "# Snapshot file\nunalias -a 2>/dev/null || true\nexport PATH='/usr/bin:/bin'\n",
+        )
+        .unwrap();
+        Env { snapshot, ..env }
+    }
+
     pub fn new(name: &str, snapshot_more: &str) -> Env {
         let fx = Fixture::new(name);
         let dir = fx.dir.join("shell-snapshots");
