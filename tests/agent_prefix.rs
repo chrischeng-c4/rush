@@ -701,14 +701,138 @@ fn aliases_that_only_add_harmless_flags_run_in_rush() {
 /// (tests/fixtures/claude_grep_function.txt, from Claude Code 2.1.346), for a home
 /// directory and the path of the `claude` program.
 fn claude_grep_function(home: &Path, claude: &str) -> String {
+    grep_function_of(home, "/nonexistent/claude", claude)
+}
+
+/// The function with its two programs, each written as the snapshot writes it.
+fn grep_function_of(home: &Path, first: &str, second: &str) -> String {
     let home = home.to_str().unwrap();
     let cut = home.rfind('/').unwrap();
     fixture("../claude_grep_function.txt")
-        .replace("@CLAUDE1@", "/nonexistent/claude")
-        .replace("@CLAUDE2@", claude)
+        .replace("@CLAUDE1@", first)
+        .replace("@CLAUDE2@", second)
         .replace("@HOME@", home)
         .replace("@BASE@", &home[cut..])
         .replace("@PARENT@", &home[..cut])
+}
+
+/// The function runs ugrep only when `-x` is true for one of its two programs, and else
+/// `command grep`. rush must not run its own grep in place of a ugrep that is not there.
+/// This needs no Claude Code: each program here is a script that says it ran and then
+/// searches with the system grep, which prints what ugrep prints for one text file.
+#[test]
+fn grep_function_needs_one_of_its_programs() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("agent-grepfn-programs");
+    let home = env.fx.dir.clone();
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("a.txt"), "foo\nbar\nfood\n").unwrap();
+    std::fs::write(work.join("sub/x.txt"), "sub foo\n").unwrap();
+    let marker = home.join("ran");
+    let trace_file = env.trace_file();
+    // a space in the path: the snapshot quotes it
+    let bin = home.join("stand ins");
+    std::fs::create_dir_all(&bin).unwrap();
+    let programs = [bin.join("first"), bin.join("second")];
+    for (n, program) in programs.iter().enumerate() {
+        // the function gives 11 flags of its own before those of the command
+        let script = format!(
+            "#!/bin/sh\necho {n} >> {}\nshift 11\nexec /usr/bin/grep \"$@\"\n",
+            marker.display()
+        );
+        std::fs::write(program, script).unwrap();
+    }
+    let quoted: Vec<String> = programs
+        .iter()
+        .map(|p| format!("'{}'", p.display()))
+        .collect();
+    std::fs::write(
+        &env.snapshot,
+        format!(
+            "# Snapshot file\nunalias -a 2>/dev/null || true\n{}export PATH='/usr/bin:/bin'\n",
+            grep_function_of(&home, &quoted[0], &quoted[1])
+        ),
+    )
+    .unwrap();
+    let run = |shell: &str, cmd: &str| {
+        let inv = env.inv(cmd, true);
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&trace_file);
+        let vars = [
+            ("HOME", home.to_str().unwrap()),
+            ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
+        ];
+        let o = if shell == ZSH {
+            run_in(&work, ZSH, &["-c", &inv], None, &vars[..1])
+        } else {
+            run_in(&work, RUSH, &["--agent-prefix", &inv], None, &vars)
+        };
+        (
+            o,
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            std::fs::read_to_string(&trace_file).unwrap_or_default(),
+        )
+    };
+    let mut failures = Vec::new();
+    // the modes of the two programs (`None`: no file), and the one that the function runs
+    let states: [([Option<u32>; 2], Option<usize>); 7] = [
+        ([None, None], None),
+        ([Some(0o644), None], None),
+        ([Some(0o644), Some(0o600)], None),
+        ([Some(0o755), None], Some(0)),
+        ([None, Some(0o755)], Some(1)),
+        ([Some(0o644), Some(0o755)], Some(1)),
+        ([Some(0o755), Some(0o755)], Some(0)),
+    ];
+    let scripts: Vec<Vec<u8>> = programs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    for (modes, chosen) in states {
+        for ((program, script), mode) in programs.iter().zip(&scripts).zip(modes) {
+            let _ = std::fs::remove_file(program);
+            if let Some(mode) = mode {
+                std::fs::write(program, script).unwrap();
+                std::fs::set_permissions(program, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        // a directory and a file that is not there: system grep and ugrep differ on these,
+        // so they are compared only when no program can run
+        let mut cases = vec![
+            "grep foo a.txt",
+            "grep -c foo a.txt",
+            "cat a.txt | grep foo",
+        ];
+        if chosen.is_none() {
+            cases.extend(["grep foo sub", "grep -L foo a.txt; echo status=$?"]);
+        }
+        for cmd in cases {
+            let (z, ran, _) = run(ZSH, cmd);
+            let want = chosen.map_or_else(String::new, |n| format!("{n}\n"));
+            assert_eq!(ran, want, "{modes:?} {cmd:?}: the program that zsh runs");
+            let (r, _, trace) = run(RUSH, cmd);
+            let got = route(trace.trim_end());
+            let want = if chosen.is_some() { "rush" } else { "zsh" };
+            if got != want {
+                failures.push(format!("{modes:?} {cmd:?}: route is {got:?}, not {want}"));
+            } else if chosen.is_none() && !trace.contains("no program of the `grep' function") {
+                failures.push(format!("{modes:?} {cmd:?}: the reason is {trace:?}"));
+            }
+            if r.stdout != z.stdout || r.stderr != z.stderr || r.code != z.code {
+                failures.push(format!(
+                    "{modes:?} {cmd:?}: zsh {:?} {:?} {}; rush {:?} {:?} {}",
+                    z.stdout, z.stderr, z.code, r.stdout, r.stderr, r.code
+                ));
+            }
+        }
+        // the check is for calls with a `grep`
+        let (_, _, trace) = run(RUSH, "echo hello");
+        if route(trace.trim_end()) != "rush" {
+            failures.push(format!("{modes:?} \"echo hello\": {trace:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Forms of `grep` on files that rush runs in place of the function.
