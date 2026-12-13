@@ -1,0 +1,436 @@
+//! What agent prefix mode does as zsh does: the place that a message names, the text of
+//! the messages, the names that only zsh knows, and the order of the files of a glob.
+
+use crate::sys;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+
+/// Where the shell is, as a message of zsh names it.
+#[derive(Clone, Default)]
+pub struct Place {
+    /// The function that runs, and the line of its definition.
+    pub func: Option<(String, u32)>,
+    /// The line of the command in the text of `eval`.
+    pub line: u32,
+    /// The action of the `EXIT` trap runs.
+    pub trap: bool,
+    /// The line does not change: the body of a here-document.
+    pub pinned: bool,
+}
+
+thread_local! {
+    /// `None`: rush gives its own messages.
+    static PLACE: RefCell<Option<Place>> = const { RefCell::new(None) };
+}
+
+pub fn start() {
+    PLACE.with(|p| {
+        *p.borrow_mut() = Some(Place {
+            line: 1,
+            ..Default::default()
+        })
+    });
+}
+
+pub fn get() -> Option<Place> {
+    PLACE.with(|p| p.borrow().clone())
+}
+
+pub fn put(place: Option<Place>) {
+    PLACE.with(|p| *p.borrow_mut() = place);
+}
+
+/// The command on `line` runs now.
+pub fn at_line(line: u32) {
+    PLACE.with(|p| {
+        if let Some(p) = p.borrow_mut().as_mut() {
+            if !p.pinned && !p.trap {
+                p.line = line;
+            }
+        }
+    });
+}
+
+/// `(eval):1: `, `(eval):cd:1: `, `f: ` or `zsh:1: `.
+fn prefix(p: &Place, builtin: Option<&str>) -> String {
+    let (name, line) = match &p.func {
+        // the line in the function; zsh leaves out a line 0
+        Some((name, at)) => (name.as_str(), p.line.saturating_sub(*at)),
+        None if p.trap => ("zsh", 1),
+        None => ("(eval)", p.line),
+    };
+    let mut s = format!("{name}:");
+    if let Some(b) = builtin {
+        s.push_str(b);
+        s.push(':');
+    }
+    if line > 0 {
+        s.push_str(&format!("{line}:"));
+    }
+    s.push(' ');
+    s
+}
+
+/// A message of zsh, if the shell gives the messages of zsh. `builtin`: the command
+/// that zsh names in the message.
+pub fn say(builtin: Option<&str>, message: &str) -> bool {
+    match get() {
+        Some(p) => {
+            sys::err_raw(&format!("{}{message}", prefix(&p, builtin)));
+            true
+        }
+        None => false,
+    }
+}
+
+/// The message of zsh, or the message of rush.
+pub fn err(builtin: Option<&str>, zsh: &str, rush: &str) {
+    if !say(builtin, zsh) {
+        sys::err(rush);
+    }
+}
+
+/// The text of an error of the system, as zsh writes it.
+pub fn errno_text(e: i32) -> String {
+    let s = sys::strerror(e);
+    let mut c = s.chars();
+    match c.next() {
+        // zsh writes the first letter as a small one, but not in `I/O error`
+        Some(first) if !s.starts_with("I/O") => {
+            first.to_lowercase().collect::<String>() + c.as_str()
+        }
+        _ => s,
+    }
+}
+
+/// An error of the system for a file or a program.
+pub fn file_err(builtin: Option<&str>, path: &str, e: i32) {
+    if !say(builtin, &format!("{}: {path}", errno_text(e))) {
+        sys::err(&format!("{path}: {}", sys::strerror(e)));
+    }
+}
+
+/// The builtins of zsh 5.9. A glob with no match in the words of one of these stops the
+/// command list; in the words of another program it fails that command only.
+pub const BUILTINS: &[&str] = &[
+    "-",
+    ".",
+    ":",
+    "[",
+    "alias",
+    "autoload",
+    "bg",
+    "bindkey",
+    "break",
+    "builtin",
+    "bye",
+    "cd",
+    "chdir",
+    "command",
+    "compadd",
+    "comparguments",
+    "compcall",
+    "compctl",
+    "compdescribe",
+    "compfiles",
+    "compgroups",
+    "compquote",
+    "compset",
+    "comptags",
+    "comptry",
+    "compvalues",
+    "continue",
+    "declare",
+    "dirs",
+    "disable",
+    "disown",
+    "echo",
+    "echotc",
+    "echoti",
+    "emulate",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "float",
+    "functions",
+    "getln",
+    "getopts",
+    "hash",
+    "history",
+    "integer",
+    "jobs",
+    "kill",
+    "let",
+    "limit",
+    "local",
+    "log",
+    "logout",
+    "noglob",
+    "popd",
+    "print",
+    "printf",
+    "private",
+    "pushd",
+    "pushln",
+    "pwd",
+    "r",
+    "read",
+    "readonly",
+    "rehash",
+    "return",
+    "sched",
+    "set",
+    "setopt",
+    "shift",
+    "source",
+    "suspend",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "ttyctl",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unfunction",
+    "unhash",
+    "unlimit",
+    "unset",
+    "unsetopt",
+    "vared",
+    "wait",
+    "whence",
+    "where",
+    "which",
+    "zcompile",
+    "zformat",
+    "zle",
+    "zmodload",
+    "zparseopts",
+    "zregexparse",
+    "zstyle",
+];
+
+/// The builtins that rush runs in agent mode. zsh runs a command with another builtin.
+pub const RUSH_BUILTINS: &[&str] = &[
+    ":", "[", "break", "cd", "command", "continue", "echo", "exec", "exit", "export", "false",
+    "kill", "local", "printf", "pwd", "read", "return", "set", "shift", "test", "trap", "true",
+    "type", "umask", "unset", "wait",
+];
+
+/// The reserved words of zsh that rush does not read as words of its own.
+pub const WORDS: &[&str] = &[
+    "-",
+    "[[",
+    "coproc",
+    "declare",
+    "end",
+    "export_",
+    "float",
+    "foreach",
+    "function",
+    "integer",
+    "nocorrect",
+    "readonly",
+    "repeat",
+    "select",
+    "time",
+    "typeset",
+    "always",
+];
+
+/// Parameters of zsh with rules of their own: a command that sets one of these has
+/// another effect in zsh.
+pub const SPECIAL: &[&str] = &[
+    "0",
+    "ARGC",
+    "CDPATH",
+    "COLUMNS",
+    "EGID",
+    "EUID",
+    "FIGNORE",
+    "FPATH",
+    "FUNCNEST",
+    "GID",
+    "HISTCHARS",
+    "HISTCMD",
+    "HISTSIZE",
+    "KEYBOARD_HACK",
+    "LINENO",
+    "LINES",
+    "MAILPATH",
+    "MANPATH",
+    "MODULE_PATH",
+    "NULLCMD",
+    "OLDPWD",
+    "OPTARG",
+    "OPTIND",
+    "PPID",
+    "PROMPT",
+    "PROMPT2",
+    "PROMPT3",
+    "PROMPT4",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "PSVAR",
+    "PWD",
+    "RANDOM",
+    "READNULLCMD",
+    "SAVEHIST",
+    "SECONDS",
+    "SHLVL",
+    "SPROMPT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "TTYIDLE",
+    "UID",
+    "USERNAME",
+    "WORDCHARS",
+    "ZSH_EVAL_CONTEXT",
+    "ZSH_SUBSHELL",
+    "_",
+    "aliases",
+    "argv",
+    "builtins",
+    "cdpath",
+    "commands",
+    "dirstack",
+    "dis_aliases",
+    "dis_builtins",
+    "dis_functions",
+    "dis_functions_source",
+    "dis_galiases",
+    "dis_patchars",
+    "dis_reswords",
+    "dis_saliases",
+    "errnos",
+    "fignore",
+    "fpath",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "funcstack",
+    "functions",
+    "functions_source",
+    "functrace",
+    "galiases",
+    "histchars",
+    "history",
+    "historywords",
+    "jobdirs",
+    "jobstates",
+    "jobtexts",
+    "keymaps",
+    "langinfo",
+    "mailpath",
+    "manpath",
+    "mapfile",
+    "module_path",
+    "modules",
+    "nameddirs",
+    "options",
+    "parameters",
+    "patchars",
+    "path",
+    "pipestatus",
+    "prompt",
+    "psvar",
+    "reswords",
+    "saliases",
+    "signals",
+    "status",
+    "sysparams",
+    "termcap",
+    "terminfo",
+    "userdirs",
+    "usergroups",
+    "watch",
+    "widgets",
+    "zsh_eval_context",
+    "zsh_scheduled_events",
+    "epochtime",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "ERRNO",
+];
+
+/// The locale that zsh has for a category: the parameters of the shell, not the
+/// environment of the process.
+fn locale(get: &dyn Fn(&str) -> Option<String>, category: &str) -> String {
+    ["LC_ALL", category, "LANG"]
+        .iter()
+        .find_map(|k| get(k).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "C".into())
+}
+
+pub fn c_ctype(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    matches!(locale(get, "LC_CTYPE").as_str(), "C" | "POSIX")
+}
+
+/// Sort the names of a glob as zsh does: `strcoll` with no second key. zsh sorts from
+/// the largest to the smallest and then takes the list from its end; names that are
+/// equal in the locale stay in the order that this gives, so rush does the same.
+pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>) {
+    if names.len() < 2 {
+        return;
+    }
+    let collate = locale(get, "LC_COLLATE");
+    if matches!(collate.as_str(), "C" | "POSIX") {
+        names.sort();
+        return;
+    }
+    let ctype = locale(get, "LC_CTYPE");
+    extern "C" fn descending(a: *const libc::c_void, b: *const libc::c_void) -> libc::c_int {
+        // each element is a pointer to a string that ends with NUL
+        unsafe {
+            libc::strcoll(
+                *(b as *const *const libc::c_char),
+                *(a as *const *const libc::c_char),
+            )
+        }
+    }
+    let owned: Vec<CString> = names
+        .iter()
+        .map(|n| CString::new(n.as_str()).unwrap_or_default())
+        .collect();
+    let mut keys: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    let set = |category: i32, value: &str| {
+        let v = CString::new(value).unwrap_or_default();
+        unsafe {
+            let old = libc::setlocale(category, std::ptr::null());
+            let old = (!old.is_null()).then(|| CStr::from_ptr(old).to_owned());
+            if libc::setlocale(category, v.as_ptr()).is_null() {
+                libc::setlocale(category, c"C".as_ptr());
+            }
+            old
+        }
+    };
+    let old_ctype = set(libc::LC_CTYPE, &ctype);
+    let old_collate = set(libc::LC_COLLATE, &collate);
+    unsafe {
+        libc::qsort(
+            keys.as_mut_ptr() as *mut libc::c_void,
+            keys.len(),
+            std::mem::size_of::<*const libc::c_char>(),
+            Some(descending),
+        );
+        for (category, old) in [(libc::LC_CTYPE, old_ctype), (libc::LC_COLLATE, old_collate)] {
+            if let Some(old) = old {
+                libc::setlocale(category, old.as_ptr());
+            }
+        }
+    }
+    *names = keys
+        .iter()
+        .rev()
+        .map(|k| unsafe { CStr::from_ptr(*k) }.to_string_lossy().into_owned())
+        .collect();
+}

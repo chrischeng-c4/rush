@@ -7,6 +7,10 @@ use crate::pattern;
 use crate::shell::{flow_status, Flow, Kind, Launch, Mode, Shell};
 use crate::sys::{self, Io};
 use crate::tools;
+use crate::zsh;
+
+/// One field of a word: its text, and its pattern if it has one.
+pub type Field = (String, Option<String>);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Target {
@@ -187,33 +191,74 @@ impl Shell {
             }
             _ => {}
         }
+        let mut fields = Vec::new();
+        self.fields(w, &mut fields)?;
+        match self.glob_fields(fields) {
+            Ok(names) => {
+                out.extend(names);
+                Ok(())
+            }
+            Err(word) => {
+                self.no_match(&word);
+                Err(Flow::Abort(1))
+            }
+        }
+    }
+
+    /// The fields of a word, with no pathname expansion yet.
+    pub fn fields(&mut self, w: &Word, out: &mut Vec<Field>) -> Result<(), Flow> {
+        match w.as_slice() {
+            [Part::Lit(s)] if !pattern::word_has_glob(s) => {
+                out.push((s.clone(), None));
+                return Ok(());
+            }
+            [Part::Quoted(s)] => {
+                out.push((s.clone(), None));
+                return Ok(());
+            }
+            _ => {}
+        }
         let mut fb = Fb::new(Target::Fields);
         fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
         fb.finish(false);
-        for (text, pat) in fb.done {
+        out.append(&mut fb.done);
+        Ok(())
+    }
+
+    /// Pathname expansion. `Err`: the word that has no match, which zsh does not accept.
+    pub fn glob_fields(&mut self, fields: Vec<Field>) -> Result<Vec<String>, String> {
+        let mut out = Vec::with_capacity(fields.len());
+        for (text, pat) in fields {
             match pat {
                 Some(p) if !self.opts.noglob => {
                     let m = pattern::glob(&p);
-                    if m.is_empty() {
-                        if self.opts.zsh {
-                            let message = format!("no matches found: {text}");
-                            if self.opts.eval_line {
-                                sys::err_raw(&format!("(eval):1: {message}"));
-                            } else {
-                                sys::err(&message);
-                            }
-                            return Err(Flow::Abort(1));
-                        }
-                        out.push(text);
-                    } else {
+                    if !m.is_empty() {
                         out.extend(m);
+                    } else if self.opts.zsh {
+                        return Err(text);
+                    } else {
+                        out.push(text);
                     }
                 }
                 _ => out.push(text),
             }
         }
-        Ok(())
+        Ok(out)
+    }
+
+    pub fn no_match(&self, word: &str) {
+        let message = format!("no matches found: {word}");
+        zsh::err(None, &message, &message);
+    }
+
+    /// True if a pattern with no match in the words of this command stops the command
+    /// list in zsh.
+    pub fn glob_stops(&self, command: &str) -> bool {
+        self.funcs.contains_key(command)
+            // the `grep` of the snapshot is a function
+            || (command == "grep" && self.opts.grep_fn.is_some())
+            || (command != "command" && zsh::BUILTINS.contains(&command))
     }
 
     /// Expand to one string, with no field splitting and no pathname expansion.
@@ -584,6 +629,16 @@ impl Shell {
         trim_newlines(bytes)
     }
 
+    /// The words of a command whose expansion has no effect. `None`: a pattern has no
+    /// match.
+    fn pure_argv(&mut self, sc: &SimpleCmd) -> Result<Option<Vec<String>>, Flow> {
+        let mut fields = Vec::with_capacity(sc.words.len());
+        for w in &sc.words {
+            self.fields(w, &mut fields)?;
+        }
+        Ok(self.glob_fields(fields).ok())
+    }
+
     fn cmdsub_fast(&mut self, prog: &Program) -> Result<Option<String>, Flow> {
         let item = match prog.items.as_slice() {
             [item] if !item.bg => item,
@@ -644,20 +699,21 @@ impl Shell {
             if !plain || !CAPTURE_BUILTINS.contains(&name) {
                 return Ok(None);
             }
-            let mut argv = Vec::with_capacity(sc.words.len());
-            for w in &sc.words {
-                self.expand_word(w, &mut argv)?;
-            }
+            // a pattern with no match ends the substitution only: a process of its own
+            let argv = match self.pure_argv(sc)? {
+                Some(argv) => argv,
+                None => return Ok(None),
+            };
             let mut io = Io::capture();
             let st = flow_status(builtins::run(self, &argv[0], &argv[1..], &mut io));
             self.last_status = st;
             return Ok(Some(trim_newlines(io.buf)));
         }
         if self.classify(cmd) == Kind::Tool && plain {
-            let mut argv = Vec::with_capacity(sc.words.len());
-            for w in &sc.words {
-                self.expand_word(w, &mut argv)?;
-            }
+            let argv = match self.pure_argv(sc)? {
+                Some(argv) => argv,
+                None => return Ok(None),
+            };
             let mut io = Io::capture();
             if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
                 self.last_status = st;

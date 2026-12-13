@@ -27,9 +27,12 @@ use crate::agent_grep;
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::parser;
+use crate::pattern;
 use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
-use std::cell::Cell;
+use crate::zsh;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
@@ -995,6 +998,56 @@ fn search_ok(a: &GrepArgs) -> bool {
     grep_pattern_ok(a.pattern, has('F'), false, has('E'))
 }
 
+/// zsh has no rule of its own for this parameter, so rush can set it.
+fn settable(name: &str) -> Reason {
+    if zsh::SPECIAL.contains(&name) {
+        Err(format!("`{name}' is a special parameter of zsh"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The name in a word `name=value`.
+fn assigned(w: &Word) -> Option<String> {
+    let s = match w.first()? {
+        Part::Lit(s) => s,
+        _ => return None,
+    };
+    let name = &s[..s.find('=')?];
+    parser::is_name(name).then(|| name.to_string())
+}
+
+/// The system has a user of this name.
+fn user_there(name: &str) -> bool {
+    let c = sys::cstr(name);
+    name.chars()
+        .all(|c| c.is_alphanumeric() || "_-.".contains(c))
+        && !unsafe { libc::getpwnam(c.as_ptr()) }.is_null()
+}
+
+/// Bytes that have a meaning in a pattern of zsh and not in one of rush.
+fn zsh_pattern(w: &[Part]) -> Reason {
+    let other = |p: &Part| matches!(p, Part::Lit(s) if s.contains(['(', '|', '<', '~', '^', '#']));
+    if w.iter().any(other) {
+        Err("a pattern of zsh".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Text of `$(( ))` that zsh reads in another way: its order of `& | ^ << >>` is not the
+/// order of C, `[` and `#` are bases and character codes, and `_` can split digits.
+fn other_arithmetic(s: &str) -> bool {
+    let rest = s.replace("&&", "").replace("||", "");
+    let digits_with_underscore = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('_'));
+    rest.contains(['&', '|', '^', '[', '#'])
+        || rest.contains("<<")
+        || rest.contains(">>")
+        || digits_with_underscore
+}
+
 fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
     args.iter().map(|a| a.as_deref()).collect()
 }
@@ -1374,8 +1427,8 @@ const ZSH_COMMANDS: &[&str] = &[
 /// Commands that change the state of the shell. In zsh the last command of a pipeline
 /// runs in the shell itself; in rush it runs in a child.
 const STATE_COMMANDS: &[&str] = &[
-    "cd", "exec", "exit", "export", "getopts", "local", "read", "readonly", "return", "set",
-    "shift", "trap", "umask", "unset", "wait",
+    "break", "cd", "continue", "exec", "exit", "export", "getopts", "local", "read", "readonly",
+    "return", "set", "shift", "trap", "umask", "unset", "wait",
 ];
 
 /// Parameters that zsh sets and rush does not, or sets to another value.
@@ -1483,6 +1536,31 @@ struct Check<'a> {
     repeated: Cell<u32>,
     /// The command can turn on `pipefail`.
     pipefail: Cell<bool>,
+    /// The depth of loops in the function (or in the command) that is looked at.
+    loops: Cell<u32>,
+    /// A function body is looked at: the names that `local` has declared in it.
+    locals: RefCell<Option<HashSet<String>>>,
+    /// The functions that the command defines.
+    funcs: RefCell<HashSet<String>>,
+    /// The action of a `trap` is looked at.
+    in_trap: Cell<bool>,
+}
+
+impl<'a> Check<'a> {
+    fn new(index: &'a Index, text: &'a str) -> Check<'a> {
+        Check {
+            index,
+            text,
+            takes_grep: Cell::new(false),
+            ugrep_found: Cell::new(false),
+            repeated: Cell::new(0),
+            pipefail: Cell::new(false),
+            loops: Cell::new(0),
+            locals: RefCell::new(None),
+            funcs: RefCell::new(HashSet::new()),
+            in_trap: Cell::new(false),
+        }
+    }
 }
 
 type Reason = Result<(), String>;
@@ -1540,6 +1618,9 @@ impl Check<'_> {
     }
 
     fn pipeline(&self, pl: &Pipeline) -> Reason {
+        if pl.bangs > 1 {
+            return Err("`! !' is not the same in zsh".into());
+        }
         if pl.cmds.len() > 1 {
             let in_shell = match pl.cmds.last() {
                 Some(Command::Simple(sc)) => match sc.words.first() {
@@ -1580,7 +1661,15 @@ impl Check<'_> {
     fn command(&self, c: &Command) -> Reason {
         match c {
             Command::Simple(sc) => self.simple(sc, false),
-            Command::FuncDef(_, body) => self.again(|| self.command(body)),
+            Command::FuncDef(name, body, _) => {
+                self.funcs.borrow_mut().insert(name.clone());
+                let outer = self.locals.replace(Some(HashSet::new()));
+                let loops = self.loops.replace(0);
+                let r = self.again(|| self.command(body));
+                self.locals.replace(outer);
+                self.loops.set(loops);
+                r
+            }
             Command::Compound(comp, redirs) => {
                 self.redirs(redirs)?;
                 match comp {
@@ -1592,20 +1681,24 @@ impl Check<'_> {
                         }
                         els.as_ref().map_or(Ok(()), |p| self.program(p))
                     }
-                    Compound::While { cond, body, .. } => self.again(|| {
+                    Compound::While { cond, body, .. } => self.in_loop(|| {
                         self.program(cond)?;
                         self.program(body)
                     }),
-                    Compound::For { words, body, .. } => {
+                    Compound::For {
+                        var, words, body, ..
+                    } => {
+                        settable(var)?;
                         for w in words.iter().flatten() {
                             self.word(w, false)?;
                         }
-                        self.again(|| self.program(body))
+                        self.in_loop(|| self.program(body))
                     }
-                    Compound::Case { word, arms } => {
+                    Compound::Case { word, arms, .. } => {
                         self.word(word, false)?;
                         for (pats, body) in arms {
                             for p in pats {
+                                zsh_pattern(p)?;
                                 self.word(p, true)?;
                             }
                             self.program(body)?;
@@ -1619,7 +1712,14 @@ impl Check<'_> {
 
     /// `piped`: the command is a part of a pipeline after a `|`.
     fn simple(&self, sc: &SimpleCmd, piped: bool) -> Reason {
-        for (_, w) in &sc.assigns {
+        for (name, w) in &sc.assigns {
+            settable(name)?;
+            // zsh also reads `~` after each `:` of a value
+            if w.iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains(":~")))
+            {
+                return Err("`:~' in an assignment".into());
+            }
             self.word(w, true)?;
         }
         self.redirs(&sc.redirs)?;
@@ -1632,6 +1732,17 @@ impl Check<'_> {
             None => return Err("the name of the command is not literal".into()),
         };
         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
+        let defined = self.funcs.borrow().contains(&name);
+        if zsh::WORDS.contains(&name.as_str())
+            || (!defined
+                && zsh::BUILTINS.contains(&name.as_str())
+                && !zsh::RUSH_BUILTINS.contains(&name.as_str()))
+        {
+            return Err(format!("`{name}' is a command of zsh"));
+        }
+        if !defined {
+            self.builtin(&name, sc, &args)?;
+        }
         let soft = if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
@@ -1648,55 +1759,233 @@ impl Check<'_> {
         if ZSH_COMMANDS.contains(&name.as_str()) {
             return Err(format!("`{name}' is a command of zsh"));
         }
-        let flag = |ok: &dyn Fn(&str) -> bool| {
-            args.iter()
-                .all(|a| a.as_ref().is_none_or(|a| !a.starts_with('-') || ok(a)))
-        };
-        let same = match name.as_str() {
-            "read" => flag(&|a| a == "-r"),
-            "printf" | "export" | "readonly" | "trap" | "umask" | "wait" => {
-                !matches!(args.first(), Some(Some(a)) if a.starts_with('-') && a != "--")
-            }
-            "command" => match args.first() {
-                // `command -v name`: zsh also reports aliases, functions and its own commands
-                Some(Some(a)) if a == "-v" => args[1..].iter().all(|n| match n {
-                    Some(n) => !self.index.has(n) && !ZSH_COMMANDS.contains(&n.as_str()),
-                    None => false,
-                }),
-                Some(Some(a)) => !a.starts_with('-'),
-                _ => true,
-            },
-            "set" => args.iter().all(|a| match a.as_deref() {
-                Some(a) if a.starts_with('-') || a.starts_with('+') => {
-                    a == "--"
-                        || a == "-o"
-                        || a == "+o"
-                        || a[1..]
-                            .bytes()
-                            .all(|c| matches!(c, b'e' | b'u' | b'x' | b'f'))
-                }
-                Some(a) => {
-                    matches!(a, "errexit" | "nounset" | "xtrace" | "noglob" | "pipefail")
-                        || !args.iter().any(|x| x.as_deref() == Some("-o"))
-                }
-                None => true,
-            }),
-            _ => true,
-        };
-        if !same {
-            return Err(format!(
-                "`{name}' with these options is not the same in zsh"
-            ));
-        }
+        // `[` is the command here, not the start of a pattern
         if !(sc.words.len() > 1 && name == "[") {
             self.word(first, false)?;
-        } else {
-            // `[` is the command here, not the start of a pattern
         }
+        // for `export` and `local`, `name=value` is an assignment and not a pattern
+        let declares = matches!(name.as_str(), "export" | "local");
         for w in &sc.words[1..] {
-            self.word(w, false)?;
+            self.word(w, declares && assigned(w).is_some())?;
         }
         Ok(())
+    }
+
+    /// What a builtin does in another way in zsh with these arguments.
+    fn builtin(&self, name: &str, sc: &SimpleCmd, args: &[Option<String>]) -> Reason {
+        let no = || {
+            Err(format!(
+                "`{name}' with these arguments is not the same in zsh"
+            ))
+        };
+        let first = args.first().map(|a| a.as_deref());
+        let option = matches!(first, Some(Some(a)) if a.starts_with('-') && a != "--");
+        let digits = |a: &str| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+        match name {
+            "cd" => {
+                let flag = |a: &str| matches!(a, "-L" | "-P" | "--");
+                let rest = args.iter().skip_while(|a| a.as_deref().is_some_and(flag));
+                let odd = |a: &Option<String>| {
+                    a.as_deref().is_some_and(|a| {
+                        (a.len() > 1 && a.starts_with('-') && !flag(a))
+                            || (a.len() > 1 && a.starts_with('+'))
+                    })
+                };
+                if rest.count() > 1
+                    || args.iter().any(odd)
+                    || std::env::var_os("CDPATH").is_some()
+                    || self.index.has("chpwd")
+                {
+                    return no();
+                }
+            }
+            "break" | "continue" => {
+                let count = match first {
+                    None => true,
+                    Some(Some(a)) => digits(a) && a != "0",
+                    Some(None) => false,
+                };
+                if self.loops.get() == 0 || !count || args.len() > 1 {
+                    return no();
+                }
+            }
+            "exit" | "return" | "shift" => {
+                if self.in_trap.get() && name != "shift" {
+                    return no();
+                }
+                if args.len() > 1 || matches!(first, Some(Some(a)) if !digits(a)) {
+                    return no();
+                }
+            }
+            "read" => {
+                for a in args {
+                    match a.as_deref() {
+                        Some("-r") => {}
+                        Some(a) if parser::is_name(a) => settable(a)?,
+                        _ => return no(),
+                    }
+                }
+            }
+            "unset" => {
+                for a in args {
+                    match a.as_deref() {
+                        Some("-v" | "-f") => {}
+                        Some(a) if parser::is_name(a) => settable(a)?,
+                        _ => return no(),
+                    }
+                }
+            }
+            "export" => {
+                for w in &sc.words[1..] {
+                    match (assigned(w), literal(w)) {
+                        (Some(n), _) => settable(&n)?,
+                        (None, Some(n)) if parser::is_name(&n) => settable(&n)?,
+                        _ => return no(),
+                    }
+                }
+            }
+            "local" => {
+                let mut locals = self.locals.borrow_mut();
+                let declared = match locals.as_mut() {
+                    Some(d) => d,
+                    None => return no(),
+                };
+                for w in &sc.words[1..] {
+                    let (n, bare) = match (assigned(w), literal(w)) {
+                        (Some(n), _) => (n, false),
+                        (None, Some(n)) if parser::is_name(&n) => (n, true),
+                        _ => return no(),
+                    };
+                    settable(&n)?;
+                    // zsh shows a name that is declared again without a value
+                    let again = !declared.insert(n);
+                    if bare && (again || self.loops.get() > 0) {
+                        return no();
+                    }
+                }
+            }
+            "set" => {
+                let mut rest = args.iter();
+                if args.is_empty() {
+                    return no();
+                }
+                while let Some(a) = rest.next() {
+                    let a = match a.as_deref() {
+                        Some(a) => a,
+                        // the word can turn out to be an option
+                        None => return no(),
+                    };
+                    if a == "--" || !(a.starts_with('-') || a.starts_with('+')) {
+                        break;
+                    }
+                    let flags = &a[1..];
+                    let flags = match flags.strip_suffix('o') {
+                        Some(flags) => {
+                            let ok = matches!(
+                                rest.next().and_then(|a| a.as_deref()),
+                                Some("errexit" | "nounset" | "noglob" | "pipefail")
+                            );
+                            if !ok {
+                                return no();
+                            }
+                            flags
+                        }
+                        None if flags.is_empty() => return no(),
+                        None => flags,
+                    };
+                    if !flags.bytes().all(|c| matches!(c, b'e' | b'u')) {
+                        return no();
+                    }
+                }
+            }
+            "trap" => return self.trap(args),
+            "wait" | "kill" => {
+                let job = |a: &Option<String>| a.as_deref().is_some_and(|a| a.starts_with('%'));
+                if args.iter().any(job)
+                    || (name == "wait" && option)
+                    || matches!(first, Some(Some("-l" | "-L")))
+                {
+                    return no();
+                }
+            }
+            "umask" => {
+                if !args.is_empty() && !matches!(first, Some(Some(a)) if digits(a)) {
+                    return no();
+                }
+            }
+            "printf" if option => return no(),
+            "exec" => {
+                let other = |a: &str| {
+                    a.starts_with('-') || zsh::BUILTINS.contains(&a) || zsh::WORDS.contains(&a)
+                };
+                if matches!(first, Some(None)) || matches!(first, Some(Some(a)) if other(a)) {
+                    return no();
+                }
+            }
+            "command" => match first {
+                // `command -v name`: zsh also reports aliases, functions and its own commands
+                Some(Some("-v")) => {
+                    let ok = |n: &Option<String>| {
+                        n.as_deref().is_some_and(|n| {
+                            !self.index.has(n)
+                                && !ZSH_COMMANDS.contains(&n)
+                                && !zsh::WORDS.contains(&n)
+                                && !self.funcs.borrow().contains(n)
+                        })
+                    };
+                    if args.len() < 2 || !args[1..].iter().all(ok) {
+                        return no();
+                    }
+                }
+                Some(Some(a)) if a.starts_with('-') => return no(),
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A `trap` that rush sets: its action is a command that rush can run.
+    fn trap(&self, args: &[Option<String>]) -> Reason {
+        let no = |why: &str| Err(format!("`trap' {why}"));
+        let words = match literal_args(args) {
+            Some(w) => w,
+            None => return no("with a word that is not literal"),
+        };
+        let words = match words.split_first() {
+            Some((&"--", rest)) => rest,
+            _ => &words[..],
+        };
+        let (action, signals) = match words.split_first() {
+            Some((a, s)) if !s.is_empty() => (*a, s),
+            _ => return no("with no action or no signal"),
+        };
+        for s in signals {
+            match *s {
+                "INT" | "TERM" | "HUP" | "QUIT" => {}
+                // in a function the trap of zsh belongs to the function
+                "EXIT" | "0" if self.locals.borrow().is_none() => {}
+                _ => return no("with a signal that rush does not have as zsh does"),
+            }
+        }
+        if action == "-" || action.is_empty() {
+            return Ok(());
+        }
+        let prog = match parser::parse(action) {
+            Ok(p) => p,
+            Err(_) => return no("with an action that rush cannot parse"),
+        };
+        let outer = self.in_trap.replace(true);
+        let r = self.program(&prog);
+        self.in_trap.set(outer);
+        r
+    }
+
+    fn in_loop<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.loops.set(self.loops.get() + 1);
+        let r = self.again(f);
+        self.loops.set(self.loops.get() - 1);
+        r
     }
 
     fn again<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -1853,6 +2142,20 @@ impl Check<'_> {
 
     fn redirs(&self, redirs: &[Redirect]) -> Reason {
         for r in redirs {
+            // zsh matches the target with file names
+            let file = !matches!(r.op, RedirOp::HereDoc | RedirOp::HereStr);
+            let pattern =
+                |p: &Part| matches!(p, Part::Lit(s) if pattern::has_glob(s) || s.contains('{'));
+            if file && r.word.iter().any(pattern) {
+                return Err("a pattern in the target of a redirection".into());
+            }
+            if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut) && r.fd.is_some() {
+                let number = literal(&r.word)
+                    .is_some_and(|w| w == "-" || w.bytes().all(|c| c.is_ascii_digit()));
+                if !number {
+                    return Err("a redirection to a descriptor that is not a number".into());
+                }
+            }
             self.word(&r.word, r.op == RedirOp::HereDoc)?;
             if let Some(h) = &r.here {
                 self.word(&h.borrow(), true)?;
@@ -1866,11 +2169,32 @@ impl Check<'_> {
         if matches!(w.as_slice(), [Part::Lit(s)] if s == "[" || s == "]") {
             return Ok(());
         }
+        // `=name` is the path of the command `name`
+        if matches!(w.first(), Some(Part::Lit(s)) if s.len() > 1 && s.starts_with('=')) {
+            return Err("`=' at the start of a word".into());
+        }
+        let mut open = 0;
+        for p in w {
+            if let Part::Lit(s) = p {
+                for c in s.bytes() {
+                    open += i32::from(c == b'{') - i32::from(c == b'}');
+                    if open < 0 {
+                        return Err("`}' with no `{' is a parse error in zsh".into());
+                    }
+                }
+            }
+        }
         self.parts(w, no_glob)
     }
 
     fn parts(&self, parts: &[Part], quoted: bool) -> Reason {
         for (i, p) in parts.iter().enumerate() {
+            // `$+x`, `$=x`, `$^x`, `$~x` and `$[..]` are expansions in zsh
+            if let Part::Lit(s) = p {
+                if ["$+", "$=", "$^", "$~", "$["].iter().any(|x| s.contains(x)) {
+                    return Err("an expansion of zsh".into());
+                }
+            }
             match p {
                 Part::Lit(s) if !quoted => {
                     if s.contains("**") {
@@ -1892,7 +2216,12 @@ impl Check<'_> {
                         return Err("`<' or `>' in a word".into());
                     }
                 }
-                Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => {}
+                Part::Lit(_) | Part::Quoted(_) => {}
+                Part::Tilde(user) => {
+                    if !user.is_empty() && !user_there(user) {
+                        return Err(format!("`~{user}' is not the same in zsh"));
+                    }
+                }
                 Part::DQ(inner) => self.parts(inner, true)?,
                 Part::CmdSub(prog) => self.program(prog)?,
                 Part::Arith(inner) => {
@@ -1900,6 +2229,9 @@ impl Check<'_> {
                         if let Part::Lit(s) = q {
                             if s.contains('.') {
                                 return Err("arithmetic with a fraction".into());
+                            }
+                            if other_arithmetic(s) {
+                                return Err("arithmetic that is not the same in zsh".into());
                             }
                         }
                     }
@@ -1915,25 +2247,56 @@ impl Check<'_> {
                     if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
                         return Err("a subscript after a parameter".into());
                     }
-                    match &pe.op {
-                        ParamOp::Plain | ParamOp::Length => {}
-                        ParamOp::Default { word, .. }
-                        | ParamOp::Assign { word, .. }
-                        | ParamOp::Error { word, .. }
-                        | ParamOp::Alt { word, .. }
-                        | ParamOp::TrimPrefix { word, .. }
-                        | ParamOp::TrimSuffix { word, .. } => self.parts(word, true)?,
-                        ParamOp::Replace { pat, rep, .. } => {
-                            self.parts(pat, true)?;
-                            self.parts(rep, true)?;
+                    if let Some(Part::Lit(next)) = parts.get(i + 1).filter(|_| !pe.braced) {
+                        let mut c = next.chars();
+                        let (a, b) = (c.next(), c.next());
+                        // `$x:h` and `$x:t` change the value in zsh
+                        let modifier = b.is_some_and(|b| b.is_ascii_alphabetic() || b == '&');
+                        if a == Some(':') && modifier {
+                            return Err("a modifier after a parameter".into());
                         }
-                        ParamOp::Substr { off, len } => {
-                            self.parts(off, true)?;
-                            if let Some(l) = len {
-                                self.parts(l, true)?;
-                            }
+                        // `$#x` is the length of `x`
+                        if pe.name == "#" && a.is_some_and(|a| a.is_alphanumeric() || a == '_') {
+                            return Err("`$#' before a name".into());
                         }
                     }
+                    self.param_word(&pe.op, quoted)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The word of an operation such as `${x:-word}`.
+    fn param_word(&self, op: &ParamOp, quoted: bool) -> Reason {
+        match op {
+            ParamOp::Plain | ParamOp::Length => {}
+            ParamOp::Default { word, .. }
+            | ParamOp::Assign { word, .. }
+            | ParamOp::Alt { word, .. } => {
+                let pattern = |p: &Part| matches!(p, Part::Lit(s) if pattern::has_glob(s));
+                if !quoted && word.iter().any(pattern) {
+                    return Err("a pattern in the word of a parameter".into());
+                }
+                self.parts(word, true)?
+            }
+            ParamOp::Error { word, .. } => self.parts(word, true)?,
+            ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } => {
+                zsh_pattern(word)?;
+                self.parts(word, true)?
+            }
+            ParamOp::Replace { pat, rep, .. } => {
+                zsh_pattern(pat)?;
+                self.parts(pat, true)?;
+                self.parts(rep, true)?;
+            }
+            ParamOp::Substr { off, len } => {
+                for w in std::iter::once(off).chain(len.as_ref()) {
+                    let modifier = |c: char| c.is_ascii_alphabetic() || c == '&';
+                    if matches!(w.first(), Some(Part::Lit(s)) if s.starts_with(modifier)) {
+                        return Err("a modifier of a parameter".into());
+                    }
+                    self.parts(w, true)?;
                 }
             }
         }
@@ -2059,21 +2422,16 @@ pub fn run(inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let to_zsh = if index.ok {
-        let check = Check {
-            index: &index,
-            text: &parsed.command,
-            takes_grep: Cell::new(false),
-            ugrep_found: Cell::new(false),
-            repeated: Cell::new(0),
-            pipefail: Cell::new(false),
-        };
+    let to_zsh = if zsh.ends_with("bash") {
+        Some("a call of bash: rush has no bash rules".to_string())
+    } else if index.ok {
+        let check = Check::new(&index, &parsed.command);
         check.whole(&prog).err()
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
     };
     if let Some(reason) = to_zsh {
-        // zsh runs the command, so this is the last look at it
+        // another shell runs the command, so this is the last look at it
         match verdict {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
@@ -2102,7 +2460,9 @@ pub fn run(inv: &OsStr) -> ! {
     let mut sh = Shell::new();
     sh.opts.zsh = true;
     sh.opts.guard = true;
-    sh.opts.eval_line = !parsed.command.trim_end().contains('\n');
+    zsh::start();
+    // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
+    sh.noerrexit = 1;
     if index.grep_function() {
         sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone(), index.grep_alias()));
     }
@@ -2118,6 +2478,6 @@ pub fn run(inv: &OsStr) -> ! {
         r => flow_status(r),
     };
     sh.last_status = st;
-    sh.run_exit_trap();
+    let st = sh.run_exit_trap().unwrap_or(st);
     unsafe { libc::_exit(st & 0xff) }
 }

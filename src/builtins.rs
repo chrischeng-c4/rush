@@ -1230,7 +1230,17 @@ fn set(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
             }
             continue;
         }
-        for c in a[1..].chars() {
+        // `-euo pipefail`: the `o` takes the next argument
+        let mut flags = &a[1..];
+        if let (Some(rest), Some(n)) = (flags.strip_suffix('o'), args.get(i + 1)) {
+            if !set_option(sh, n, on) {
+                sys::err(&format!("set: {n}: option not supported"));
+                return Ok(2);
+            }
+            flags = rest;
+            i += 1;
+        }
+        for c in flags.chars() {
             if !set_flag(sh, c, on) {
                 sys::err(&format!("set: -{c}: option not supported"));
                 return Ok(2);

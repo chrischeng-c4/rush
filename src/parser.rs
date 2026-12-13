@@ -34,6 +34,11 @@ pub struct Parser<'a> {
     pos: usize,
     tok: Option<Tok>,
     pending: Vec<Pending>,
+    /// Where the last token started.
+    tok_pos: usize,
+    /// The line at `line_pos`: the lines are counted only once.
+    line_pos: usize,
+    line: u32,
 }
 
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
@@ -43,7 +48,13 @@ const RESERVED: &[&str] = &[
 ];
 
 pub fn parse(src: &str) -> PR<Program> {
+    parse_at(src, 1)
+}
+
+/// `parse` for a text whose first line is line `line` of the command.
+fn parse_at(src: &str, line: u32) -> PR<Program> {
     let mut p = Parser::new(src.as_bytes());
+    p.line = line;
     let prog = p.parse_list()?;
     match p.next()? {
         Tok::Eof => {}
@@ -115,6 +126,9 @@ fn tok_text(t: &Tok) -> String {
 impl<'a> Parser<'a> {
     pub fn new(s: &'a [u8]) -> Parser<'a> {
         Parser {
+            tok_pos: 0,
+            line_pos: 0,
+            line: 1,
             s,
             pos: 0,
             tok: None,
@@ -174,6 +188,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.tok_pos = self.pos;
         let c = match self.cur() {
             None => return Ok(Tok::Eof),
             Some(c) => c,
@@ -254,6 +269,26 @@ impl<'a> Parser<'a> {
             }
             _ => Ok(Tok::Word(self.read_word()?)),
         }
+    }
+
+    /// The line of a position, from 1.
+    fn line_at(&mut self, pos: usize) -> u32 {
+        let pos = pos.min(self.s.len());
+        let newlines = |s: &[u8]| s.iter().filter(|c| **c == b'\n').count() as u32;
+        if pos >= self.line_pos {
+            self.line += newlines(&self.s[self.line_pos..pos]);
+        } else {
+            self.line -= newlines(&self.s[pos..self.line_pos]);
+        }
+        self.line_pos = pos;
+        self.line
+    }
+
+    /// The line of the next token.
+    fn here_line(&mut self) -> PR<u32> {
+        self.peek()?;
+        let pos = self.tok_pos;
+        Ok(self.line_at(pos))
     }
 
     /// Take the bytes of one UTF-8 character at the cursor.
@@ -451,7 +486,9 @@ impl<'a> Parser<'a> {
             }
         }
         let text = String::from_utf8_lossy(&body).into_owned();
-        let prog = parse(&text).map_err(|mut e| {
+        let line = self.line_at(self.pos);
+        let lines = body.iter().filter(|c| **c == b'\n').count() as u32;
+        let prog = parse_at(&text, line.saturating_sub(lines)).map_err(|mut e| {
             e.incomplete = false;
             e
         })?;
@@ -489,6 +526,7 @@ impl<'a> Parser<'a> {
                     if let Some(end) = self.find_arith_end(self.pos + 3) {
                         let inner = &self.s[self.pos + 3..end];
                         let mut sub = Parser::new(inner);
+                        sub.line = self.line_at(self.pos);
                         let parts = sub.read_dq(None)?;
                         self.pos = end + 2;
                         return Ok(Some(Part::Arith(parts)));
@@ -524,6 +562,7 @@ impl<'a> Parser<'a> {
                 self.pos = j;
                 Ok(Some(Part::Param(Box::new(ParamExp {
                     name,
+                    braced: false,
                     op: ParamOp::Plain,
                 }))))
             }
@@ -532,6 +571,7 @@ impl<'a> Parser<'a> {
                 let name = (c as char).to_string();
                 Ok(Some(Part::Param(Box::new(ParamExp {
                     name,
+                    braced: false,
                     op: ParamOp::Plain,
                 }))))
             }
@@ -731,7 +771,11 @@ impl<'a> Parser<'a> {
             return self.unsupported("bad substitution");
         }
         self.pos += 1;
-        Ok(Part::Param(Box::new(ParamExp { name, op })))
+        Ok(Part::Param(Box::new(ParamExp {
+            name,
+            braced: true,
+            op,
+        })))
     }
 
     /// Read the word of a `${name<op>word}` form up to an unquoted stop byte (not consumed).
@@ -943,9 +987,11 @@ impl<'a> Parser<'a> {
 
     fn parse_pipeline(&mut self) -> PR<Pipeline> {
         let mut negate = false;
+        let mut bangs = 0;
         while self.kw()? == Some("!") {
             self.next()?;
             negate = !negate;
+            bangs += 1;
         }
         let mut cmds = vec![self.parse_command()?];
         while matches!(self.peek()?, Tok::Op("|")) {
@@ -953,7 +999,11 @@ impl<'a> Parser<'a> {
             self.skip_newlines()?;
             cmds.push(self.parse_command()?);
         }
-        Ok(Pipeline { negate, cmds })
+        Ok(Pipeline {
+            negate,
+            bangs,
+            cmds,
+        })
     }
 
     fn is_redir_start(t: &Tok) -> bool {
@@ -968,6 +1018,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_redirect(&mut self) -> PR<Redirect> {
+        let line = self.here_line()?;
         let fd = match self.peek()? {
             Tok::Io(n) => {
                 let n = *n;
@@ -1028,7 +1079,13 @@ impl<'a> Parser<'a> {
             });
             here = Some(body);
         }
-        Ok(Redirect { fd, op, word, here })
+        Ok(Redirect {
+            line,
+            fd,
+            op,
+            word,
+            here,
+        })
     }
 
     fn parse_redirects(&mut self) -> PR<Vec<Redirect>> {
@@ -1040,6 +1097,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self) -> PR<Command> {
+        let line = self.here_line()?;
+        // the redirections of a compound command have the line where it starts
+        let at = |mut redirs: Vec<Redirect>| {
+            for r in &mut redirs {
+                r.line = line;
+            }
+            redirs
+        };
         if matches!(self.peek()?, Tok::Op("(")) {
             if self.cur() == Some(b'(') {
                 return self.unsupported("`(( ... ))' is not supported; use `$(( ... ))'");
@@ -1047,7 +1112,7 @@ impl<'a> Parser<'a> {
             self.next()?;
             let p = self.parse_list()?;
             self.expect_op(")")?;
-            let redirs = self.parse_redirects()?;
+            let redirs = at(self.parse_redirects()?);
             return Ok(Command::Compound(Compound::Subshell(p), redirs));
         }
         if let Some(k) = self.kw()? {
@@ -1125,7 +1190,12 @@ impl<'a> Parser<'a> {
                     self.expect_kw("do")?;
                     let body = self.parse_list()?;
                     self.expect_kw("done")?;
-                    Compound::For { var, words, body }
+                    Compound::For {
+                        var,
+                        line,
+                        words,
+                        body,
+                    }
                 }
                 "case" => {
                     self.next()?;
@@ -1168,21 +1238,24 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    Compound::Case { word, arms }
+                    Compound::Case { line, word, arms }
                 }
                 _ => {
                     let t = self.next()?;
                     return Err(self.unexpected(&t));
                 }
             };
-            let redirs = self.parse_redirects()?;
+            let redirs = at(self.parse_redirects()?);
             return Ok(Command::Compound(c, redirs));
         }
         self.parse_simple()
     }
 
     fn parse_simple(&mut self) -> PR<Command> {
-        let mut sc = SimpleCmd::default();
+        let mut sc = SimpleCmd {
+            line: self.here_line()?,
+            ..Default::default()
+        };
         loop {
             if Self::is_redir_start(self.peek()?) {
                 sc.redirs.push(self.parse_redirect()?);
@@ -1201,7 +1274,7 @@ impl<'a> Parser<'a> {
                     self.expect_op(")")?;
                     self.skip_newlines()?;
                     let body = self.parse_command()?;
-                    return Ok(Command::FuncDef(name, Rc::new(body)));
+                    return Ok(Command::FuncDef(name, Rc::new(body), sc.line));
                 }
                 _ => break,
             }

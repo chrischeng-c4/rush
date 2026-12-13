@@ -6,6 +6,7 @@ use crate::parser;
 use crate::pattern;
 use crate::sys::{self, Io};
 use crate::tools;
+use crate::zsh;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::rc::Rc;
@@ -57,8 +58,6 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
-    /// The command is one line: a message of zsh names line 1 of `eval`.
-    pub eval_line: bool,
     /// Agent prefix mode: ask the guard before a program starts.
     pub guard: bool,
     /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the
@@ -137,6 +136,8 @@ pub struct Shell {
     pub positional: Vec<String>,
     pub arg0: String,
     pub funcs: HashMap<String, Rc<Command>>,
+    /// The line of the definition of each function, for the messages of zsh.
+    pub func_lines: HashMap<String, u32>,
     pub aliases: HashMap<String, String>,
     pub last_status: i32,
     pub last_bg: i32,
@@ -155,6 +156,8 @@ pub struct Shell {
     pub reset_sigs: bool,
     pub optoff: usize,
     heredoc_seq: u32,
+    /// The pipe on which the last command of a pipeline reports an end of the list.
+    last_stage: Option<i32>,
     /// Job control is on: the shell owns a terminal and puts each job in its own process group.
     pub job_ctl: bool,
     pub tty_fd: i32,
@@ -218,6 +221,7 @@ impl Shell {
             positional: Vec::new(),
             arg0: "rush".into(),
             funcs: HashMap::new(),
+            func_lines: HashMap::new(),
             aliases: HashMap::new(),
             last_status: 0,
             last_bg: 0,
@@ -239,6 +243,7 @@ impl Shell {
             reset_sigs: false,
             optoff: 0,
             heredoc_seq: 0,
+            last_stage: None,
             job_ctl: false,
             tty_fd: -1,
             shell_pgid: 0,
@@ -815,15 +820,32 @@ impl Shell {
     }
 
     pub fn child_exit(&mut self, st: i32) -> ! {
-        self.run_exit_trap();
+        let st = self.run_exit_trap().unwrap_or(st);
         unsafe { libc::_exit(st & 0xff) }
     }
 
-    pub fn run_exit_trap(&mut self) {
-        if let Some(cmd) = self.traps.remove(&0) {
-            let st = self.last_status;
-            let _ = self.eval_str(&cmd);
-            self.last_status = st;
+    /// The value is the new exit status, if the action gives one.
+    pub fn run_exit_trap(&mut self) -> Option<i32> {
+        let cmd = self.traps.remove(&0)?;
+        let st = self.last_status;
+        // zsh runs the action outside `eval`: `set -e` has its effect there, and a
+        // message names no line of `eval`
+        let outer = zsh::get();
+        let noerrexit = self.noerrexit;
+        if let Some(mut place) = outer.clone() {
+            place.trap = true;
+            place.func = None;
+            zsh::put(Some(place));
+            self.noerrexit = 0;
+        }
+        let r = self.eval_str(&cmd);
+        zsh::put(outer);
+        self.noerrexit = noerrexit;
+        self.last_status = st;
+        match r {
+            Err(Flow::Exit(s)) => Some(s),
+            Err(Flow::Abort(s)) if self.opts.zsh => Some(s),
+            _ => None,
         }
     }
 
@@ -1130,7 +1152,15 @@ impl Shell {
                         .as_ref()
                         .map(|b| b.borrow().clone())
                         .unwrap_or_default();
-                    self.expand_str(&body)?
+                    // a message in the body names the line of the command
+                    let outer = zsh::get();
+                    if let Some(mut place) = outer.clone() {
+                        place.pinned = true;
+                        zsh::put(Some(place));
+                    }
+                    let text = self.expand_str(&body);
+                    zsh::put(outer);
+                    text?
                 };
                 let src = self.here_fd(&text);
                 if src < 0 {
@@ -1338,17 +1368,39 @@ impl Shell {
                 return self.run_simple(sc, Mode::Wait);
             }
         }
+        // zsh runs the last command of a pipeline in the shell itself, so an error or
+        // `exit` there ends the whole command list: the child tells the shell
+        let report = if last && self.opts.zsh {
+            sys::pipe_cloexec().map(|(r, w)| {
+                let high = sys::dup_cloexec(w);
+                sys::close(w);
+                unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
+                (r, high)
+            })
+        } else {
+            None
+        };
+        if let Some((r, _)) = report {
+            self.internal_fds.push(r);
+        }
         let pid = self.fork_job();
         if pid == 0 {
-            let st = match cmd {
+            let r = match cmd {
                 Command::Simple(sc) => match self.run_simple(sc, Mode::Exec) {
-                    Ok(Launch::Done(s)) => s,
-                    Ok(Launch::Pid(p)) => self.wait_pid(p),
-                    Err(f) => flow_status(Err(f)),
+                    Ok(Launch::Done(s)) => Ok(s),
+                    Ok(Launch::Pid(p)) => Ok(self.wait_pid(p)),
+                    Err(f) => Err(f),
                 },
-                _ => flow_status(self.run_command(cmd)),
+                _ => self.run_command(cmd),
             };
-            self.child_exit(st);
+            if let (Some((_, w)), Err(Flow::Abort(_) | Flow::Exit(_))) = (report, &r) {
+                sys::write_all(w, b"!");
+            }
+            self.child_exit(flow_status(r));
+        }
+        if let Some((r, w)) = report {
+            sys::close(w);
+            self.last_stage = Some(r);
         }
         if pid < 0 {
             return Ok(Launch::Done(1));
@@ -1426,8 +1478,16 @@ impl Shell {
         for (i, pid) in pids {
             statuses[i] = self.wait_pid(pid);
         }
+        let mut stopped = false;
+        if let Some(r) = self.last_stage.take() {
+            stopped = sys::read_fd(r, &mut [0u8; 1]) == 1;
+            self.close_internal(r);
+        }
         if let Some(f) = flow {
             return Err(f);
+        }
+        if stopped {
+            return Err(Flow::Exit(statuses[n - 1]));
         }
         let mut st = statuses[n - 1];
         if self.opts.pipefail {
@@ -1448,6 +1508,9 @@ impl Shell {
                 if redirs.is_empty() {
                     return self.run_compound(c);
                 }
+                if let Some(r) = redirs.first() {
+                    zsh::at_line(r.line);
+                }
                 let saved = match self.apply_redirs(redirs, true)? {
                     Some(s) => s,
                     None => return Ok(1),
@@ -1456,8 +1519,9 @@ impl Shell {
                 self.restore(saved);
                 r
             }
-            Command::FuncDef(name, body) => {
+            Command::FuncDef(name, body, line) => {
                 self.funcs.insert(name.clone(), body.clone());
+                self.func_lines.insert(name.clone(), *line);
                 Ok(0)
             }
         }
@@ -1528,7 +1592,13 @@ impl Shell {
                 }
                 Ok(st)
             }
-            Compound::For { var, words, body } => {
+            Compound::For {
+                var,
+                line,
+                words,
+                body,
+            } => {
+                zsh::at_line(*line);
                 let list = match words {
                     Some(ws) => {
                         let mut out = Vec::new();
@@ -1548,7 +1618,8 @@ impl Shell {
                 }
                 Ok(st)
             }
-            Compound::Case { word, arms } => {
+            Compound::Case { line, word, arms } => {
+                zsh::at_line(*line);
                 let w = self.expand_str(word)?;
                 for (pats, body) in arms {
                     for p in pats {
@@ -1563,7 +1634,13 @@ impl Shell {
         }
     }
 
-    pub fn call_function(&mut self, body: &Rc<Command>, args: &[String]) -> R {
+    pub fn call_function(&mut self, name: &str, body: &Rc<Command>, args: &[String]) -> R {
+        let outer = zsh::get();
+        if let Some(mut place) = outer.clone() {
+            let line = self.func_lines.get(name).copied().unwrap_or(0);
+            place.func = Some((name.to_string(), line));
+            zsh::put(Some(place));
+        }
         let saved_pos = std::mem::replace(&mut self.positional, args.to_vec());
         self.locals.push(Vec::new());
         let r = match self.run_command(body) {
@@ -1584,6 +1661,7 @@ impl Shell {
             self.env_changed();
         }
         self.positional = saved_pos;
+        zsh::put(outer);
         r
     }
 
@@ -1658,6 +1736,7 @@ impl Shell {
                             Pipeline {
                                 negate: false,
                                 cmds,
+                                ..
                             },
                         rest,
                     },
@@ -1692,10 +1771,38 @@ impl Shell {
 
     pub fn run_simple(&mut self, sc: &SimpleCmd, mode: Mode) -> Result<Launch, Flow> {
         self.cmdsub_ran = false;
-        let mut argv: Vec<String> = Vec::with_capacity(sc.words.len());
+        zsh::at_line(sc.line);
+        // every word is expanded before the first pattern is matched, as in zsh
+        let mut fields = Vec::with_capacity(sc.words.len());
+        // for `export` and `local`, `name=value` is an assignment and not a pattern
+        let declares = self.opts.zsh
+            && matches!(
+                sc.words.first().and_then(|w| w.first()),
+                Some(Part::Lit(s)) if s == "export" || s == "local"
+            );
         for w in &sc.words {
-            self.expand_word(w, &mut argv)?;
+            let assignment = matches!(w.first(), Some(Part::Lit(s))
+                if s.split_once('=').is_some_and(|(n, _)| parser::is_name(n)));
+            if declares && assignment {
+                fields.push((self.expand_str(w)?, None));
+            } else {
+                self.fields(w, &mut fields)?;
+            }
         }
+        let command = fields.first().map(|f| f.0.clone()).unwrap_or_default();
+        let mut argv = match self.glob_fields(fields) {
+            Ok(argv) => argv,
+            Err(word) => {
+                self.no_match(&word);
+                // a builtin or a function of zsh stops the command list; another
+                // command fails alone, and its redirections are not applied
+                return if self.glob_stops(&command) {
+                    Err(Flow::Abort(1))
+                } else {
+                    Ok(Launch::Done(1))
+                };
+            }
+        };
         if self.interactive
             && !argv.is_empty()
             && !self.aliases.is_empty()
@@ -1750,7 +1857,7 @@ impl Shell {
                     return Err(f);
                 }
             };
-            let r = self.call_function(&body, &argv[1..]);
+            let r = self.call_function(&argv[0], &body, &argv[1..]);
             self.restore(saved);
             self.pop_temp(temp);
             return r.map(Launch::Done);
@@ -1902,7 +2009,8 @@ impl Shell {
 
     /// Run a command by argv with no function lookup (the `command` builtin).
     pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
-        if builtins::is_builtin(&argv[0]) {
+        // in zsh `command` runs the program even if a builtin has the name
+        if !self.opts.zsh && builtins::is_builtin(&argv[0]) {
             return builtins::run(self, &argv[0], &argv[1..], io);
         }
         if self.tool_usable(&argv[0]) {

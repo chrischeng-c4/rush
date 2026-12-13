@@ -494,7 +494,7 @@ impl Guard {
                 }
                 v.join(self.words(&words, false))
             }
-            Command::FuncDef(_, body) => self.command(body, false),
+            Command::FuncDef(_, body, _) => self.command(body, false),
             Command::Compound(comp, redirs) => {
                 let v = self.redirs(redirs);
                 v.join(match comp {
@@ -519,7 +519,7 @@ impl Guard {
                         }
                         v.join(self.program(body))
                     }
-                    Compound::Case { word, arms } => {
+                    Compound::Case { word, arms, .. } => {
                         let mut v = self.word(word);
                         for (pats, body) in arms {
                             for p in pats {
@@ -588,7 +588,7 @@ fn changes_dir(p: &Program) -> bool {
                 Some(None) => true,
                 None => false,
             },
-            Command::FuncDef(_, body) => cmd(body),
+            Command::FuncDef(_, body, _) => cmd(body),
             Command::Compound(comp, _) => match comp {
                 Compound::Brace(p) | Compound::Subshell(p) => changes_dir(p),
                 Compound::If { conds, els } => {

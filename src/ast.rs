@@ -23,6 +23,8 @@ pub enum Part {
 #[derive(Debug, Clone)]
 pub struct ParamExp {
     pub name: String,
+    /// Written as `${...}`.
+    pub braced: bool,
     pub op: ParamOp,
 }
 
@@ -61,6 +63,8 @@ pub struct AndOr {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     pub negate: bool,
+    /// The number of `!` before the pipeline.
+    pub bangs: u32,
     pub cmds: Vec<Command>,
 }
 
@@ -68,11 +72,14 @@ pub struct Pipeline {
 pub enum Command {
     Simple(SimpleCmd),
     Compound(Compound, Vec<Redirect>),
-    FuncDef(String, Rc<Command>),
+    /// The name, the body and the line of the name.
+    FuncDef(String, Rc<Command>, u32),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SimpleCmd {
+    /// The line of the first word, from 1.
+    pub line: u32,
     pub assigns: Vec<(String, Word)>,
     pub words: Vec<Word>,
     pub redirs: Vec<Redirect>,
@@ -93,10 +100,12 @@ pub enum Compound {
     },
     For {
         var: String,
+        line: u32,
         words: Option<Vec<Word>>,
         body: Program,
     },
     Case {
+        line: u32,
         word: Word,
         arms: Vec<(Vec<Word>, Program)>,
     },
@@ -118,6 +127,8 @@ pub enum RedirOp {
 
 #[derive(Debug, Clone)]
 pub struct Redirect {
+    /// The line where the command of this redirection starts.
+    pub line: u32,
     pub fd: Option<i32>,
     pub op: RedirOp,
     pub word: Word,

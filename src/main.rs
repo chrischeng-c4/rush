@@ -20,6 +20,7 @@ mod shell;
 mod sys;
 mod text;
 mod tools;
+mod zsh;
 
 use shell::{flow_status, Shell};
 
