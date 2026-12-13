@@ -1106,7 +1106,8 @@ fn a_file_that_is_not_searched_is_named() {
 /// cannot be read by then changes its status from one run to the next: zsh alone, on the
 /// same command, gives `st=2` in most runs and `st=0` in some. rush always counts the
 /// file. So for these commands a difference is run again with zsh, and it is a failure
-/// only if zsh never gives the result of rush.
+/// only if zsh never gives the result of rush. A recursive walk that meets such entries
+/// varies in the warnings that it prints, too.
 fn compare_with_a_racing_zsh(env: &Env, case: &Case) -> Option<String> {
     let difference = compare(env, case, "C").err()?;
     let (rush, _) = env.run(RUSH, case, "C");
@@ -1144,6 +1145,13 @@ fn search_with_a_file_that_cannot_be_read() {
     for name in closed {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o0)).unwrap();
     }
+    // an operand that cannot be read, or a folder that has such an entry
+    let holds_closed = |operand: &str| {
+        let folder = format!("{operand}/");
+        closed
+            .iter()
+            .any(|c| *c == operand || c.starts_with(&folder))
+    };
     let mut failures = Vec::new();
     let files = [
         "ok no",
@@ -1167,7 +1175,7 @@ fn search_with_a_file_that_cannot_be_read() {
                 let case = Case { tree: "main", cmd };
                 // no lines are shown, and a file cannot be read: see `compare_with_a_racing_zsh`
                 let quiet = flags.contains('q') || !to.is_empty();
-                let unreadable = f.split(' ').any(|w| w == "no" || w == "t/locked");
+                let unreadable = f.split(' ').any(holds_closed);
                 failures.extend(if quiet && unreadable {
                     compare_with_a_racing_zsh(&env, &case)
                 } else {
@@ -1176,22 +1184,19 @@ fn search_with_a_file_that_cannot_be_read() {
             }
         }
     }
-    for cmd in [
-        "grep -l -r needle min/t > /dev/null; echo st=$?",
-        "grep -l needle min/t min/ok > /dev/null; echo st=$?",
-    ] {
-        failures.extend(
-            compare(
-                &env,
-                &Case {
-                    tree: "main",
-                    cmd: cmd.to_string(),
-                },
-                "C",
-            )
-            .err(),
-        );
-    }
+    // the walk of `t` meets the closed entries in an order that changes from run to run
+    assert!(holds_closed("t"));
+    let case = Case {
+        tree: "main",
+        cmd: "grep -l -r needle min/t > /dev/null; echo st=$?".to_string(),
+    };
+    failures.extend(compare_with_a_racing_zsh(&env, &case));
+    // without `-r` the first selected file ends the search: zsh gives one result
+    let case = Case {
+        tree: "main",
+        cmd: "grep -l needle min/t min/ok > /dev/null; echo st=$?".to_string(),
+    };
+    failures.extend(compare(&env, &case, "C").err());
     for name in closed {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }

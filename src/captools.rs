@@ -110,8 +110,10 @@ fn group_name_for_id(gid: libc::gid_t) -> Option<String> {
 }
 
 extern "C" {
-    /// All the groups of the process. The plain `getgroups` of macOS stops at 16
-    /// (`NGROUPS_MAX`); `id` of the system is built with this one, which does not.
+    /// All the groups of the user. The plain `getgroups` of macOS returns no more than
+    /// `NGROUPS_MAX` (16); this variant of it has no limit (see getgroups(2)). `id` of
+    /// the system gets its list another way, from `getgrouplist_2` for the user name:
+    /// the two gave the same list in the tests, with 16 and with 17 groups.
     #[cfg_attr(target_os = "macos", link_name = "getgroups$DARWIN_EXTSN")]
     #[cfg_attr(not(target_os = "macos"), link_name = "getgroups")]
     fn all_groups(size: libc::c_int, list: *mut libc::gid_t) -> libc::c_int;
