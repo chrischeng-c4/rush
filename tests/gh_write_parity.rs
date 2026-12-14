@@ -1046,10 +1046,14 @@ fn gh_write_interactive_and_ambiguous_forms_fallback_cleanly() {
             r#"gh issue create --title "T" --body "B" --assignee @me -R acme/demo"#,
             &[],
         ),
-        // Explicit `RUSH_EXTERNAL=1` bypass
+        // Explicit `RUSH_EXTERNAL=1` bypass (env and shell-exported)
         (
             r#"gh issue comment 42 --body "Bypass" -R acme/demo"#,
             &[("RUSH_EXTERNAL", "1")],
+        ),
+        (
+            r#"export RUSH_EXTERNAL=1; gh issue comment 42 --body "Bypass" -R acme/demo"#,
+            &[],
         ),
     ];
 

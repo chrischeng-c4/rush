@@ -12,9 +12,11 @@
 //! without an explicit merge method), or `--jq`/`--template` falls back
 //! transparently to real `gh`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::ipc::{self, Json};
+use crate::shell::Var;
 use crate::sys;
 
 pub struct GhExecResult {
@@ -27,9 +29,15 @@ pub struct GhExecResult {
 // Client-side Parsing & Dispatch
 // ---------------------------------------------------------------------------
 
-fn env_lookup(temp: &[(String, String)], key: &str) -> Option<String> {
+fn env_lookup(vars: &HashMap<String, Var>, temp: &[(String, String)], key: &str) -> Option<String> {
     if let Some((_, v)) = temp.iter().rev().find(|(k, _)| k == key) {
         return Some(v.clone());
+    }
+    if let Some(v) = vars.get(key) {
+        if v.exported {
+            return Some(v.val.clone());
+        }
+        return None;
     }
     std::env::var(key).ok()
 }
@@ -63,6 +71,7 @@ impl GhParsed {
 pub fn try_run_gh_via_daemon(
     argv: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<GhExecResult> {
     if argv.is_empty() {
@@ -76,28 +85,28 @@ pub fn try_run_gh_via_daemon(
     if sys::isatty(1) {
         return None;
     }
-    if env_lookup(temp, "RUSH_EXTERNAL").as_deref() == Some("1") {
+    if env_lookup(vars, temp, "RUSH_EXTERNAL").as_deref() == Some("1") {
         return None;
     }
 
-    let mut parsed = parse_gh_args(&argv[1..], cwd, temp)?;
+    let mut parsed = parse_gh_args(&argv[1..], cwd, vars, temp)?;
 
     let host = parsed
         .host_override
         .filter(|s| !s.is_empty())
-        .or_else(|| env_lookup(temp, "GH_HOST").filter(|s| !s.is_empty()))
+        .or_else(|| env_lookup(vars, temp, "GH_HOST").filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "github.com".to_string());
     let token = if host == "github.com" {
-        env_lookup(temp, "GH_TOKEN")
+        env_lookup(vars, temp, "GH_TOKEN")
             .filter(|s| !s.is_empty())
-            .or_else(|| env_lookup(temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(vars, temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
             .unwrap_or_default()
     } else {
-        env_lookup(temp, "GH_ENTERPRISE_TOKEN")
+        env_lookup(vars, temp, "GH_ENTERPRISE_TOKEN")
             .filter(|s| !s.is_empty())
-            .or_else(|| env_lookup(temp, "GITHUB_ENTERPRISE_TOKEN").filter(|s| !s.is_empty()))
-            .or_else(|| env_lookup(temp, "GH_TOKEN").filter(|s| !s.is_empty()))
-            .or_else(|| env_lookup(temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(vars, temp, "GITHUB_ENTERPRISE_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(vars, temp, "GH_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(vars, temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
             .unwrap_or_default()
     };
 
@@ -127,7 +136,12 @@ pub fn try_run_gh_via_daemon(
 
 /// Parse `gh` arguments (excluding argv[0]) into an RPC request (`gh_read` or
 /// `gh_write`), or return `None` to fall back to real `gh`.
-fn parse_gh_args(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option<GhParsed> {
+fn parse_gh_args(
+    args: &[String],
+    cwd: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<GhParsed> {
     if args.is_empty() {
         return None;
     }
@@ -144,23 +158,25 @@ fn parse_gh_args(args: &[String], cwd: &str, temp: &[(String, String)]) -> Optio
         }
     }
     match args[0].as_str() {
-        "api" => parse_gh_api(&args[1..], cwd, temp),
+        "api" => parse_gh_api(&args[1..], cwd, vars, temp),
         "issue" => match args.get(1).map(|s| s.as_str()) {
-            Some("view") => parse_issue_view(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("list") => parse_issue_list(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("comment") => parse_issue_comment(&args[2..], cwd, temp).map(GhParsed::write),
-            Some("create") => parse_issue_create(&args[2..], cwd, temp).map(GhParsed::write),
-            Some("edit") => parse_issue_edit(&args[2..], cwd, temp).map(GhParsed::write),
-            Some("close") => parse_issue_close(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("view") => parse_issue_view(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("list") => parse_issue_list(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("comment") => {
+                parse_issue_comment(&args[2..], cwd, vars, temp).map(GhParsed::write)
+            }
+            Some("create") => parse_issue_create(&args[2..], cwd, vars, temp).map(GhParsed::write),
+            Some("edit") => parse_issue_edit(&args[2..], cwd, vars, temp).map(GhParsed::write),
+            Some("close") => parse_issue_close(&args[2..], cwd, vars, temp).map(GhParsed::write),
             _ => None,
         },
         "pr" => match args.get(1).map(|s| s.as_str()) {
-            Some("view") => parse_pr_view(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("list") => parse_pr_list(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("checks") => parse_pr_checks(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("diff") => parse_pr_diff(&args[2..], cwd, temp).map(GhParsed::read),
-            Some("create") => parse_pr_create(&args[2..], cwd, temp).map(GhParsed::write),
-            Some("merge") => parse_pr_merge(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("view") => parse_pr_view(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("list") => parse_pr_list(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("checks") => parse_pr_checks(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("diff") => parse_pr_diff(&args[2..], cwd, vars, temp).map(GhParsed::read),
+            Some("create") => parse_pr_create(&args[2..], cwd, vars, temp).map(GhParsed::write),
+            Some("merge") => parse_pr_merge(&args[2..], cwd, vars, temp).map(GhParsed::write),
             _ => None,
         },
         _ => None,
@@ -207,7 +223,12 @@ fn is_numeric_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
 }
 
-fn parse_typed_api_field(val: &str, cwd: &str, temp: &[(String, String)]) -> Option<Json> {
+fn parse_typed_api_field(
+    val: &str,
+    cwd: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<Json> {
     if val == "@-" {
         return None;
     }
@@ -219,12 +240,12 @@ fn parse_typed_api_field(val: &str, cwd: &str, temp: &[(String, String)]) -> Opt
         "false" => return Some(Json::Bool(false)),
         "null" => return Some(Json::Null),
         "{owner}" => {
-            let slug = resolve_repo(None, cwd, temp)?;
+            let slug = resolve_repo(None, cwd, vars, temp)?;
             let (owner, _) = slug.split_once('/')?;
             return Some(Json::Str(owner.to_string()));
         }
         "{repo}" => {
-            let slug = resolve_repo(None, cwd, temp)?;
+            let slug = resolve_repo(None, cwd, vars, temp)?;
             let (_, name) = slug.split_once('/')?;
             return Some(Json::Str(name.to_string()));
         }
@@ -246,10 +267,15 @@ fn parse_typed_api_field(val: &str, cwd: &str, temp: &[(String, String)]) -> Opt
     Some(Json::Str(val.to_string()))
 }
 
-fn expand_api_endpoint(ep: &str, cwd: &str, temp: &[(String, String)]) -> Option<String> {
+fn expand_api_endpoint(
+    ep: &str,
+    cwd: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<String> {
     let mut out = ep.to_string();
     if out.contains("{owner}") || out.contains("{repo}") {
-        let slug = resolve_repo(None, cwd, temp)?;
+        let slug = resolve_repo(None, cwd, vars, temp)?;
         let (owner, name) = slug.split_once('/')?;
         out = out.replace("{owner}", owner).replace("{repo}", name);
     }
@@ -263,7 +289,12 @@ fn expand_api_endpoint(ep: &str, cwd: &str, temp: &[(String, String)]) -> Option
     Some(out)
 }
 
-fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option<GhParsed> {
+fn parse_gh_api(
+    args: &[String],
+    cwd: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<GhParsed> {
     let mut endpoint: Option<String> = None;
     let mut method: Option<String> = None;
     let mut paginate = false;
@@ -319,7 +350,7 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
                 if k.is_empty() || k.contains('[') || k.contains(']') {
                     return None;
                 }
-                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, vars, temp)?));
             }
             s if s.starts_with("--jq=") => {
                 jq_filter = Some(s["--jq=".len()..].to_string());
@@ -367,14 +398,14 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
                 if k.is_empty() || k.contains('[') || k.contains(']') {
                     return None;
                 }
-                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, vars, temp)?));
             }
             s if s.starts_with("--field=") => {
                 let (k, v) = s["--field=".len()..].split_once('=')?;
                 if k.is_empty() || k.contains('[') || k.contains(']') {
                     return None;
                 }
-                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, vars, temp)?));
             }
             s if s.starts_with('-') => return None,
             pos => {
@@ -393,7 +424,7 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
         }
     }
 
-    let ep = expand_api_endpoint(&endpoint?, cwd, temp)?;
+    let ep = expand_api_endpoint(&endpoint?, cwd, vars, temp)?;
     if ep == "graphql" || ep == "/graphql" {
         if paginate {
             return None;
@@ -625,6 +656,7 @@ pub fn is_confirmed_graphql_mutation(q: &str) -> bool {
 fn parse_issue_view(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -668,7 +700,7 @@ fn parse_issue_view(
             return None;
         }
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
     let fields = fields?;
     let mut out = vec![
@@ -686,6 +718,7 @@ fn parse_issue_view(
 fn parse_issue_list(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
@@ -743,7 +776,7 @@ fn parse_issue_list(
             return None;
         }
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let fields = fields?;
     let mut out = vec![
         ("kind".into(), Json::Str("issue_list".into())),
@@ -767,6 +800,7 @@ fn parse_issue_list(
 fn parse_pr_view(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -807,7 +841,7 @@ fn parse_pr_view(
             return None;
         }
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
     let fields = fields?;
     let mut out = vec![
@@ -825,6 +859,7 @@ fn parse_pr_view(
 fn parse_pr_list(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
@@ -882,7 +917,7 @@ fn parse_pr_list(
             return None;
         }
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let fields = fields?;
     let mut out = vec![
         ("kind".into(), Json::Str("pr_list".into())),
@@ -906,6 +941,7 @@ fn parse_pr_list(
 fn parse_pr_checks(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -946,7 +982,7 @@ fn parse_pr_checks(
             return None;
         }
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
     let fields = fields?;
     let mut out = vec![
@@ -964,6 +1000,7 @@ fn parse_pr_checks(
 fn parse_pr_diff(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -986,7 +1023,7 @@ fn parse_pr_diff(
         }
         i += 1;
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
     Some(vec![
         ("kind".into(), Json::Str("pr_diff".into())),
@@ -1002,6 +1039,7 @@ fn parse_pr_diff(
 fn parse_issue_comment(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -1045,7 +1083,7 @@ fn parse_issue_comment(
         (None, Some(f)) => read_file_arg(&f, cwd)?,
         _ => return None, // missing body (interactive) or conflicting flags
     };
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
 
     Some(vec![
@@ -1059,6 +1097,7 @@ fn parse_issue_comment(
 fn parse_issue_create(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
@@ -1121,7 +1160,7 @@ fn parse_issue_create(
     if has_special_assignee(&assignees) {
         return None;
     }
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
 
     let mut out = vec![
         ("kind".into(), Json::Str("issue_create".into())),
@@ -1147,6 +1186,7 @@ fn parse_issue_create(
 fn parse_issue_edit(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -1243,7 +1283,7 @@ fn parse_issue_edit(
         return None;
     }
 
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
 
     let mut out = vec![
@@ -1287,6 +1327,7 @@ fn parse_issue_edit(
 fn parse_issue_close(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -1332,7 +1373,7 @@ fn parse_issue_close(
         Some(_) => return None,
     };
 
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
 
     let mut out = vec![
@@ -1352,6 +1393,7 @@ fn parse_issue_close(
 fn parse_pr_create(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
@@ -1413,7 +1455,7 @@ fn parse_pr_create(
         (None, Some(f)) => read_file_arg(&f, cwd)?,
         _ => return None, // missing body (would open editor) or conflicting flags
     };
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let head = match head {
         Some(h) if !h.is_empty() => h,
         None => detect_git_branch(Path::new(cwd))?,
@@ -1437,6 +1479,7 @@ fn parse_pr_create(
 fn parse_pr_merge(
     args: &[String],
     cwd: &str,
+    vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<Vec<(String, Json)>> {
     let mut num: Option<String> = None;
@@ -1531,7 +1574,7 @@ fn parse_pr_merge(
         (Some(_), Some(_)) => return None,
     };
 
-    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let num = num?;
 
     let mut out = vec![
@@ -1555,11 +1598,16 @@ fn parse_pr_merge(
 }
 
 /// Resolve `owner/repo` from explicit flag, `GH_REPO`, or `.git/config` origin URL.
-fn resolve_repo(explicit: Option<&str>, cwd: &str, temp: &[(String, String)]) -> Option<String> {
+fn resolve_repo(
+    explicit: Option<&str>,
+    cwd: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<String> {
     if let Some(r) = explicit {
         return normalize_repo_slug(r);
     }
-    if let Some(r) = env_lookup(temp, "GH_REPO") {
+    if let Some(r) = env_lookup(vars, temp, "GH_REPO") {
         if !r.is_empty() {
             return normalize_repo_slug(&r);
         }

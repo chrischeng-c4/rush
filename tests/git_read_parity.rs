@@ -709,3 +709,56 @@ fn rush_binary_links_only_libsystem_no_static_libz() {
         "rush binary must only link /usr/lib/libSystem.B.dylib (libz must be dlopen'd), got: {libs:?}"
     );
 }
+
+#[test]
+fn git_large_pipeline_does_not_deadlock() {
+    let tmp = TempDir::new("large-pipe");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_cmd(&repo, &["init", "-b", "main"]);
+    // >128KiB file exceeds the 64KiB pipe buffer; stage 0 must fork when Mode::NoWait.
+    let mut large = String::with_capacity(150_000);
+    for i in 0..3000 {
+        large.push_str(&format!("line {i:04} of a large tracked blob payload\n"));
+    }
+    assert!(large.len() > 100_000);
+    fs::write(repo.join("large.txt"), &large).unwrap();
+    git_cmd(&repo, &["add", "large.txt"]);
+    git_cmd(&repo, &["commit", "-m", "add large file"]);
+
+    assert_git_parity(
+        &repo,
+        "git show HEAD:large.txt | head -n 1",
+        &[("PATH", "/usr/bin:/bin")],
+        true,
+    );
+    assert_git_parity(
+        &repo,
+        "git show HEAD:large.txt | wc -l",
+        &[("PATH", "/usr/bin:/bin")],
+        true,
+    );
+}
+
+#[test]
+fn git_exported_rush_external_bypasses_strict_error() {
+    let tmp = TempDir::new("ext-export");
+    let out = run_in(
+        &tmp.path,
+        RUSH,
+        &["-c", "export RUSH_EXTERNAL=1; git --version"],
+        None,
+        &[("PATH", "/usr/bin:/bin"), ("RUSH_TOOL_STRICT", "1")],
+    );
+    assert_eq!(out.code, 0, "stderr={:?}", out.stderr);
+    assert!(
+        !out.stderr.contains("not an in-process form"),
+        "unexpected strict error: {:?}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.starts_with("git version "),
+        "expected external git version, got: {:?}",
+        out.stdout
+    );
+}

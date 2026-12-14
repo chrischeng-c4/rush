@@ -540,6 +540,14 @@ impl Shell {
             Some(p) => {
                 p.strip_prefix("/bin/")
                     .or_else(|| p.strip_prefix("/usr/bin/"))
+                    .or_else(|| {
+                        (name == "jq")
+                            .then(|| {
+                                p.strip_prefix("/opt/homebrew/bin/")
+                                    .or_else(|| p.strip_prefix("/usr/local/bin/"))
+                            })
+                            .flatten()
+                    })
                     == Some(name)
             }
             None => false,
@@ -2227,19 +2235,18 @@ impl Shell {
                     .map(|(k, v)| (k.clone(), v.val.clone()))
                     .collect();
                 if let Some(res) = crate::git::try_run_git(&argv, &cwd, &exported, &temp) {
-                    if !res.stdout.is_empty() {
-                        sys::write_all(1, &res.stdout);
-                    }
-                    if !res.stderr.is_empty() {
-                        sys::write_all(2, &res.stderr);
-                    }
                     self.telem_route = "rush_inproc";
-                    self.restore_stdin(keep0);
-                    self.restore(saved);
-                    return Ok(Launch::Done(res.status));
+                    return self.finish_buffered_launch(
+                        &res.stdout,
+                        &res.stderr,
+                        res.status,
+                        mode,
+                        keep0,
+                        saved,
+                    );
                 }
                 if std::env::var_os("RUSH_TOOL_STRICT").is_some()
-                    && !temp.iter().any(|(k, v)| k == "RUSH_EXTERNAL" && v == "1")
+                    && !rush_external_enabled(&self.vars, &temp)
                 {
                     sys::err_raw("rush: git: not an in-process form");
                     self.restore_stdin(keep0);
@@ -2257,17 +2264,16 @@ impl Shell {
             let cwd = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
-            if let Some(res) = crate::gh::try_run_gh_via_daemon(&argv, &cwd, &temp) {
-                if !res.stdout.is_empty() {
-                    sys::write_all(1, &res.stdout);
-                }
-                if !res.stderr.is_empty() {
-                    sys::write_all(2, &res.stderr);
-                }
+            if let Some(res) = crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp) {
                 self.telem_route = "rush_daemon";
-                self.restore_stdin(keep0);
-                self.restore(saved);
-                return Ok(Launch::Done(res.status));
+                return self.finish_buffered_launch(
+                    &res.stdout,
+                    &res.stderr,
+                    res.status,
+                    mode,
+                    keep0,
+                    saved,
+                );
             }
         }
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gcloud") {
@@ -2278,31 +2284,14 @@ impl Shell {
             }
             if let Some(res) = crate::gcloud::try_run_gcloud(&argv, &self.vars, &temp) {
                 self.telem_route = res.route;
-                if mode == Mode::NoWait && res.stdout.len() > 32768 {
-                    if !res.stderr.is_empty() {
-                        sys::write_all(2, &res.stderr);
-                    }
-                    let pid = self.fork_job();
-                    if pid == 0 {
-                        sys::write_all(1, &res.stdout);
-                        self.child_exit(res.status);
-                    }
-                    self.restore_stdin(keep0);
-                    self.restore(saved);
-                    if pid < 0 {
-                        return Ok(Launch::Done(1));
-                    }
-                    return Ok(Launch::Pid(pid));
-                }
-                if !res.stdout.is_empty() {
-                    sys::write_all(1, &res.stdout);
-                }
-                if !res.stderr.is_empty() {
-                    sys::write_all(2, &res.stderr);
-                }
-                self.restore_stdin(keep0);
-                self.restore(saved);
-                return Ok(Launch::Done(res.status));
+                return self.finish_buffered_launch(
+                    &res.stdout,
+                    &res.stderr,
+                    res.status,
+                    mode,
+                    keep0,
+                    saved,
+                );
             }
         }
         let l = self.spawn_external(&argv, &temp, mode);
@@ -2312,6 +2301,44 @@ impl Shell {
             (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
             (l, _) => Ok(l),
         }
+    }
+
+    fn finish_buffered_launch(
+        &mut self,
+        stdout: &[u8],
+        stderr: &[u8],
+        status: i32,
+        mode: Mode,
+        keep0: i32,
+        saved: Saved,
+    ) -> Result<Launch, Flow> {
+        // In a pipeline (`Mode::NoWait`), writing >64KiB synchronously in the parent
+        // would fill the pipe buffer before the downstream stage starts; fork a writer.
+        if mode == Mode::NoWait && stdout.len() > 32768 {
+            if !stderr.is_empty() {
+                sys::write_all(2, stderr);
+            }
+            let pid = self.fork_job();
+            if pid == 0 {
+                sys::write_all(1, stdout);
+                self.child_exit(status);
+            }
+            self.restore_stdin(keep0);
+            self.restore(saved);
+            if pid < 0 {
+                return Ok(Launch::Done(1));
+            }
+            return Ok(Launch::Pid(pid));
+        }
+        if !stdout.is_empty() {
+            sys::write_all(1, stdout);
+        }
+        if !stderr.is_empty() {
+            sys::write_all(2, stderr);
+        }
+        self.restore_stdin(keep0);
+        self.restore(saved);
+        Ok(Launch::Done(status))
     }
 
     fn restore_stdin(&mut self, keep0: i32) {
@@ -2623,4 +2650,12 @@ impl Shell {
             Launch::Pid(pid)
         }
     }
+}
+
+fn rush_external_enabled(vars: &HashMap<String, Var>, temp: &[(String, String)]) -> bool {
+    if let Some((_, v)) = temp.iter().rev().find(|(k, _)| k == "RUSH_EXTERNAL") {
+        return v == "1";
+    }
+    vars.get("RUSH_EXTERNAL")
+        .is_some_and(|v| v.exported && v.val == "1")
 }
