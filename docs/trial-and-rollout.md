@@ -87,3 +87,7 @@ rush agent off --apply
 ```
 
 For single-command debugging only (never as a permanent off switch), `RUSH_EXTERNAL=1` disables in-process tools while keeping `rush` active.
+
+## 6. Other Coding Agents (`codex`, `agy` CLI, Antigravity IDE)
+
+See [docs/agent-interception-codex-agy.md](agent-interception-codex-agy.md) for the empirical macOS evaluation of shell interception entry points, Seatbelt sandbox limits, `RUSH_SHIM_DIR` integration/rollback paths, and `C` / `en_US.UTF-8` locale parity findings for Codex CLI, Antigravity CLI (`agy`), and Antigravity IDE.

@@ -164,3 +164,57 @@ fn shim_runs_guard_on_destructive_commands() {
     );
     assert_eq!(trace.split('\t').next().unwrap_or(""), "blocked");
 }
+
+#[test]
+fn shim_locale_parity_c_and_utf8() {
+    let e = ShimEnv::new("010-locale");
+    std::fs::write(e.fx.dir.join("a.txt"), "hello\n世界\nalpha\n").unwrap();
+    std::fs::write(e.fx.dir.join("B.txt"), "beta\n").unwrap();
+    let shell_shim = e.shim_dir.join("zsh").to_string_lossy().to_string();
+
+    let cases = [
+        ("zsh", &["-c", "echo *.txt; wc -l a.txt"][..], "/bin/zsh"),
+        ("zsh", &["-lc", "printf '%s\\n' *.txt"][..], "/bin/zsh"),
+        ("zsh", &["-l", "-c", "grep -n alpha a.txt"][..], "/bin/zsh"),
+        (
+            "bash",
+            &["-c", "wc -l a.txt; grep -n alpha a.txt"][..],
+            "/bin/bash",
+        ),
+        (
+            "bash",
+            &["-lc", "printf '%s\\n' hello 世界"][..],
+            "/bin/bash",
+        ),
+        (
+            "sh",
+            &["-c", "wc -l a.txt; grep -n alpha a.txt"][..],
+            "/bin/sh",
+        ),
+    ];
+
+    for locale in ["C", "en_US.UTF-8"] {
+        let extra = [
+            ("LC_ALL", locale),
+            ("LANG", locale),
+            ("SHELL", shell_shim.as_str()),
+        ];
+        let ref_env = [("LC_ALL", locale), ("LANG", locale)];
+        for (shim, args, real_shell) in cases {
+            let (r, _) = e.run_shim(shim, args, &extra);
+            let ref_out = run_in(&e.fx.dir, real_shell, args, None, &ref_env);
+            assert_eq!(
+                r.code, ref_out.code,
+                "exit code mismatch for {shim} {args:?} under {locale}"
+            );
+            assert_eq!(
+                r.stdout, ref_out.stdout,
+                "stdout mismatch for {shim} {args:?} under {locale}"
+            );
+            assert_eq!(
+                r.stderr, ref_out.stderr,
+                "stderr mismatch for {shim} {args:?} under {locale}"
+            );
+        }
+    }
+}
