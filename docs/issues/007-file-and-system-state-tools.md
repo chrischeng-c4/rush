@@ -49,3 +49,19 @@
 - 寫入工具出錯會造成資料遺失。接手的範圍要小，並先在 008 的試行中只接手唯讀工具。
 - `pgrep` 與 `ps` 的結果依行程權限不同，測試結果在不同環境可能不同。
 - `df` 與 `du` 的輸出格式依 locale 與區塊大小（`BLOCKSIZE`，已在 `ENV_NAMES`）而異。
+
+## `ps` 與 `lsof` 可行性結論（維持外部程式）
+
+2026-12-14 於本機 macOS（arm64）實測結果：
+
+1. **`/bin/ps`（`-rwsr-xr-x 1 root wheel`）**：
+   - `/bin/ps` 具備 **setuid-root** 位元，執行時以 `euid=0` 讀取其他使用者與 root 行程的完整引數列（`KERN_PROCARGS2`）、環境資訊、CPU/RSS 與終端機欄位。
+   - 非特權的 `rush` 程序呼叫 `proc_pidinfo(pid, PROC_PIDTBSDINFO, ...)` 與 `proc_name(pid, ...)` 對 root 行程（如 PID 1 `launchd`）皆回傳 `0`（`EPERM`），無法取得其他使用者行程的完整 `KERN_PROCARGS2` / 狀態細節；即使透過 `sysctl(KERN_PROC_ALL)` 可見基本 `kinfo_proc` 欄位，在 `ps aux` / `ps -ef` 等常見旗標下仍無法保證與 `/bin/ps` 的行程可見範圍與欄位輸出一致。
+   - **結論**：依路線圖規則 9，**維持外部程式回退**，不內建 `ps`。
+2. **`/usr/sbin/lsof`（`-rwxr-xr-x 1 root wheel`）**：
+   - `lsof` 透過 `libproc`（`PROC_PIDLISTFDS`、`PROC_PIDFDVNODEPATHINFO`、`PROC_PIDFDSOCKETINFO`、`PROC_PIDFDPIPEINFO` 等）走訪跨行程的檔案描述子、socket、vnode 與 mount 資訊。
+   - 非特權程序只能枚舉自己 UID 的行程 FD，且對不同類型 FD（socket 狀態、IPv4/IPv6、Unix domain socket、kqueue、mach port、vnode path）有大量與 XNU 版本相依的格式邏輯，維護成本高且難以證明與系統 `/usr/sbin/lsof` 完全等價。
+   - **結論**：**維持外部程式回退**，不內建 `lsof`。
+3. **附註：`pgrep`**：
+   - `/usr/bin/pgrep` 非 setuid（`-rwxr-xr-x`），在現代 macOS 上透過 `libsysmon.dylib`（`sysmond`）查詢行程名稱並以 `libc::regcomp`/`regexec` 比對 ERE。
+   - `rush` 透過非特權 `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)` 取得全系統行程表（含 PID 1 等 root 行程），對截斷的 16-byte `p_comm` 以 `proc_name` / `proc_pidpath` 補齊完整執行檔名稱，排除自身與所有祖先 PID，並使用相同的 `libc::regcomp(REG_EXTENDED)` 比對；僅接手已證明的精簡形式（`pgrep [-xqli] <pattern>`，單一 ASCII/C-locale pattern），其餘旗標（`-f`、`-n`、`-o`、`-u`、`-U`、`-G`、`-P`、`-v`、`-a`、多 pattern 等）皆透明回退 `/usr/bin/pgrep`。

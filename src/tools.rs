@@ -4,13 +4,15 @@
 //! `None` before it reads or writes, and the shell starts the real program.
 
 use crate::captools;
+use crate::fs_tools;
 use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "base64", "basename", "cat", "cp", "cut", "date", "dirname", "env", "find", "grep", "head",
-    "hostname", "id", "jq", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep", "sort",
-    "tail", "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
+    "base64", "basename", "cat", "chmod", "cp", "cut", "date", "df", "diff", "dirname", "du",
+    "env", "find", "grep", "head", "hostname", "id", "jq", "ls", "mkdir", "mv", "pgrep",
+    "printenv", "rm", "sed", "seq", "shasum", "sleep", "sort", "tail", "tee", "timeout", "touch",
+    "tr", "uname", "uniq", "wc", "which", "whoami",
 ];
 
 /// The variables of the environment that change the result of a tool.
@@ -88,6 +90,13 @@ fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
         "shasum" => shasum_tool(args, io),
         "timeout" => timeout_tool(args, io),
         "jq" => crate::jq::run(args, io),
+        "diff" => fs_tools::diff(args, io),
+        "du" => fs_tools::du(args, io),
+        "df" => fs_tools::df(args, io),
+        "pgrep" => fs_tools::pgrep(args, io),
+        "rm" => fs_tools::rm(args, io),
+        "mv" => fs_tools::mv(args, io),
+        "chmod" => fs_tools::chmod(args, io),
         _ => None,
     }
 }

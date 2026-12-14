@@ -17,6 +17,7 @@ mod editor;
 mod env_boot;
 mod expand;
 pub mod form;
+mod fs_tools;
 mod gcloud;
 mod gh;
 mod git;
