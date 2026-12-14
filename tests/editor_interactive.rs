@@ -638,8 +638,8 @@ impl Screen {
         let mut it = text.chars();
         while let Some(c) = it.next() {
             match c {
-                '\x1b' => {
-                    if it.next() == Some('[') {
+                '\x1b' => match it.next() {
+                    Some('[') => {
                         let mut params = String::new();
                         let mut fin = ' ';
                         for d in it.by_ref() {
@@ -651,7 +651,19 @@ impl Screen {
                         }
                         s.csi(&params, fin);
                     }
-                }
+                    Some(']') => {
+                        while let Some(d) = it.next() {
+                            if d == '\x07' {
+                                break;
+                            }
+                            if d == '\x1b' && it.as_str().starts_with('\\') {
+                                it.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 '\r' => s.col = 0,
                 '\n' => {
                     s.row += 1;
