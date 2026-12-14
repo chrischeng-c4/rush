@@ -82,12 +82,22 @@ enum Item {
 /// The number of folders, one in the other, that ugrep reads.
 const MAX_LEVEL: usize = 100;
 
-/// The files of a search, in the order of the output.
-struct Walk<'a> {
+enum Frame {
+    Item(Item),
+    Dir {
+        dir: String,
+        prefix: String,
+        level: usize,
+    },
+    PopRules(usize),
+}
+
+/// Lazy DFS directory walker preserving D1 deterministic byte-sorted order.
+struct LazyWalk<'a> {
     args: &'a GrepArgs<'a>,
     rules: Rules,
-    files: Vec<Item>,
-    /// The messages for paths that are not there or cannot be read.
+    stack: Vec<Frame>,
+    /// The messages for top-level paths that are not there or cannot be read.
     errors: Vec<String>,
     /// The files of the command that are there, and true if a folder is one of the
     /// arguments.
@@ -95,15 +105,20 @@ struct Walk<'a> {
     folders: bool,
 }
 
-impl Walk<'_> {
+impl LazyWalk<'_> {
     fn included(&self, name: &str) -> bool {
         self.args.include.is_empty() || any_match(&self.args.include, name)
     }
 
-    /// `dir`: the path of the folder to read. `prefix`: the start of the shown paths.
-    /// `level`: 1 for a folder of the command.
-    fn dir(&mut self, dir: &str, prefix: &str, level: usize) -> Result<(), Zsh> {
-        // ugrep warns and reads no deeper
+    fn expand_dir(
+        &mut self,
+        dir: &str,
+        prefix: &str,
+        level: usize,
+        out: &mut Output,
+        silent: bool,
+        failed: &mut bool,
+    ) -> Result<(), Zsh> {
         if level > MAX_LEVEL {
             return Err("a tree deeper than ugrep reads");
         }
@@ -111,10 +126,13 @@ impl Walk<'_> {
         let list = match std::fs::read_dir(dir) {
             Ok(list) => list,
             Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
-                let name = prefix.strip_suffix('/').unwrap_or(dir);
-                self.errors.push(format!(
-                    "ugrep: warning: cannot open directory {name}: Permission denied\n"
-                ));
+                *failed = true;
+                if !silent {
+                    let name = prefix.strip_suffix('/').unwrap_or(dir);
+                    out.message(&format!(
+                        "ugrep: warning: cannot open directory {name}: Permission denied\n"
+                    ));
+                }
                 return Ok(());
             }
             Err(_) => return Err(CANNOT),
@@ -135,10 +153,12 @@ impl Walk<'_> {
         let above = self.rules.len();
         if entries.iter().any(|e| e.0 == ".gitignore") {
             self.rules.read(dir, prefix)?;
+            self.stack.push(Frame::PopRules(above));
         }
+        // Push in reverse so popping yields exact D1 byte-sorted depth-first order.
+        let mut frames = Vec::with_capacity(entries.len());
         for (name, kind) in entries {
             let shown = format!("{prefix}{name}");
-            // the last line of a `.gitignore' that matches decides
             let taken_back = match self.rules.decide(&name, &shown, kind.is_dir()) {
                 Some(ignore::Decision::Ignored) => continue,
                 Some(ignore::Decision::TakenBack) => true,
@@ -153,24 +173,59 @@ impl Walk<'_> {
                         || !(VCS_DIRS.contains(&name.as_str())
                             || any_match(&self.args.exclude_dir, &name)))
                 {
-                    self.dir(&path, &format!("{shown}/"), level + 1)?;
+                    frames.push(Frame::Dir {
+                        dir: path,
+                        prefix: format!("{shown}/"),
+                        level: level + 1,
+                    });
                 }
             } else if kind.is_file() {
                 if self.included(&name) && (taken_back || !any_match(&self.args.exclude, &name)) {
-                    self.files.push(Item::File(shown));
+                    frames.push(Frame::Item(Item::File(shown)));
                 }
             } else if kind.is_symlink() && self.args.has('R') {
-                // `-r` does not follow a link that it finds; `-R` does
                 return Err("a symbolic link in a search with -R");
             }
-            // a fifo or a socket in a folder is not searched
         }
-        self.rules.truncate(above);
+        for frame in frames.into_iter().rev() {
+            self.stack.push(frame);
+        }
         Ok(())
+    }
+
+    fn next_item(
+        &mut self,
+        out: &mut Output,
+        silent: bool,
+        failed: &mut bool,
+    ) -> Result<Option<Item>, Zsh> {
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                Frame::Item(it) => return Ok(Some(it)),
+                Frame::PopRules(above) => self.rules.truncate(above),
+                Frame::Dir { dir, prefix, level } => {
+                    self.expand_dir(&dir, &prefix, level, out, silent, failed)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn check_remaining_access(&mut self, silent: bool, out: &mut Output, failed: &mut bool) {
+        while let Ok(Some(item)) = self.next_item(out, silent, failed) {
+            let Item::File(name) = item else { continue };
+            if unsafe { libc::access(sys::cstr(&name).as_ptr(), libc::R_OK) } != 0 {
+                let why = sys::strerror(sys::errno());
+                *failed = true;
+                if !silent {
+                    out.message(&format!("ugrep: warning: cannot read {name}: {why}\n"));
+                }
+            }
+        }
     }
 }
 
-fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
+fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<LazyWalk<'a>, Zsh> {
     let recursive = args.recursive();
     // for these the function makes ugrep read the files of the command one by one
     let names_folders = !recursive && (args.has('l') || args.has('L'));
@@ -194,10 +249,10 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
     {
         return Err("the home directory or a directory above it");
     }
-    let mut walk = Walk {
+    let mut walk = LazyWalk {
         args,
         rules: Rules::default(),
-        files: Vec::new(),
+        stack: Vec::new(),
         errors: Vec::new(),
         named: 0,
         folders: false,
@@ -206,7 +261,11 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
         if !input_is_null() {
             return Err("no file, and standard input is not /dev/null");
         }
-        walk.dir(".", "", 1)?;
+        walk.stack.push(Frame::Dir {
+            dir: ".".into(),
+            prefix: String::new(),
+            level: 1,
+        });
         return Ok(walk);
     }
     // ugrep names the missing files before it searches
@@ -228,6 +287,7 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
             }
         }
     }
+    let mut initial = Vec::new();
     for (op, meta) in there {
         if meta.is_dir() {
             walk.folders = true;
@@ -235,8 +295,9 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
                 if op.split('/').any(|p| VCS_DIRS.contains(&p)) {
                     return Err("a folder of version control");
                 }
-                walk.files
-                    .push(Item::Folder(op.trim_end_matches('/').to_string()));
+                initial.push(Frame::Item(Item::Folder(
+                    op.trim_end_matches('/').to_string(),
+                )));
                 continue;
             }
             if op.split('/').any(|p| VCS_DIRS.contains(&p)) {
@@ -253,17 +314,24 @@ fn walk<'a>(args: &'a GrepArgs<'a>) -> Result<Walk<'a>, Zsh> {
             } else {
                 format!("{dir}/")
             };
-            walk.dir(dir, &prefix, 1)?;
+            initial.push(Frame::Dir {
+                dir: dir.to_string(),
+                prefix,
+                level: 1,
+            });
         } else if meta.is_file() || is_null(&meta) {
             walk.named += 1;
             // the lines of `.gitignore' are not about the files of the command
             let name = op.rsplit('/').next().unwrap_or(op);
             if walk.included(name) && !any_match(&args.exclude, name) {
-                walk.files.push(Item::File(op.to_string()));
+                initial.push(Frame::Item(Item::File(op.to_string())));
             }
         } else {
             return Err("not a regular file");
         }
+    }
+    for frame in initial.into_iter().rev() {
+        walk.stack.push(frame);
     }
     Ok(walk)
 }
@@ -882,13 +950,61 @@ fn odd_name(name: &str) -> bool {
     name.starts_with('-') || name.contains(['$', '^'])
 }
 
+/// Search a single already-loaded file buffer without re-reading the file from disk.
+pub fn run_single_buffer(args: &GrepArgs, name: &str, data: &[u8]) -> Result<i32, Zsh> {
+    let query = Query::new(args)?;
+    let mode = if args.has('q') {
+        Mode::Quiet
+    } else if args.has('l') {
+        Mode::List
+    } else if args.has('L') {
+        Mode::Without
+    } else if args.has('c') {
+        Mode::Count
+    } else {
+        Mode::Lines
+    };
+    let show_name = !args.has('h') && args.has('H');
+    let printer = Printer {
+        args,
+        query,
+        mode,
+        show_name,
+    };
+    let text = match text_of(&printer.query, data, args.has('v')) {
+        Some(Ok(t)) => t,
+        Some(Err(why)) => return Err(why),
+        None => return Ok(1),
+    };
+    let mut out = Output {
+        buf: Vec::with_capacity(PIECE.min(data.len() + 64)),
+        failed: false,
+        written: false,
+    };
+    let selected = printer
+        .file(name, &text, &mut out.buf)
+        .map_err(|Unsure(why)| why)?;
+    if (mode == Mode::List && selected) || (mode == Mode::Without && !selected) {
+        out.buf.extend_from_slice(name.as_bytes());
+        out.buf.push(b'\n');
+    }
+    let old = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    out.flush();
+    unsafe { libc::signal(libc::SIGPIPE, old) };
+    let found = match mode {
+        Mode::Without => !selected,
+        _ => selected,
+    };
+    Ok(if out.failed { 1 } else { i32::from(!found) })
+}
+
 /// Runs the search and returns its status, or the reason why zsh runs it. Nothing is
 /// written before a reason is returned.
 pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
     let stdout = output_file(1)?;
     output_file(2)?;
     let query = Query::new(args)?;
-    let walk = walk(args)?;
+    let mut walk = walk(args)?;
     // `Q`: not a flag of grep; the output goes to `/dev/null`
     let mode = if args.has('q') || args.has('Q') {
         Mode::Quiet
@@ -910,46 +1026,16 @@ pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
         mode,
         show_name,
     };
-    // the function cannot get a name that it reads in another way
-    let mut data = Vec::new();
-    let odd = walk.files.iter().filter_map(|i| match i {
-        Item::File(n) if odd_name(n) => Some(n),
-        _ => None,
-    });
-    for name in odd {
-        let large = matches!(load(name, stdout, &mut data), Ok(Loaded::Large));
-        if large || matches!(text_of(&printer.query, &data, args.has('v')), Some(Err(_))) {
-            return Err("a file with an odd name that rush cannot read");
-        }
-    }
 
     let old = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-    let status = search(&printer, &walk, stdout, child);
+    let status = search(&printer, &mut walk, stdout, child);
     unsafe { libc::signal(libc::SIGPIPE, old) };
     status
 }
 
-/// A search that shows no lines is over at the first selected file. ugrep still reads
-/// the files after it, so those that cannot be read change the status, and with output
-/// to `/dev/null` (no `-q`, no `-s`) they are named.
-fn files_left(files: &[Item], silent: bool, out: &mut Output) -> bool {
-    let mut failed = false;
-    for item in files {
-        let Item::File(name) = item else { continue };
-        if unsafe { libc::access(sys::cstr(name).as_ptr(), libc::R_OK) } != 0 {
-            let why = sys::strerror(sys::errno());
-            failed = true;
-            if !silent {
-                out.message(&format!("ugrep: warning: cannot read {name}: {why}\n"));
-            }
-        }
-    }
-    failed
-}
-
 fn search(
     printer: &Printer,
-    walk: &Walk,
+    walk: &mut LazyWalk,
     stdout: Option<(u64, u64)>,
     child: &mut Child,
 ) -> Result<i32, Zsh> {
@@ -990,16 +1076,17 @@ fn search(
                 found = true;
             }
             Mode::Quiet if invert => {
-                failed |= files_left(&walk.files, silent, &mut out);
+                walk.check_remaining_access(silent, &mut out, &mut failed);
                 return Ok(if failed { 2 } else { 0 });
             }
             _ => {}
         }
     }
+    let is_pipe = stdout.is_none();
     let mut data = Vec::new();
-    for (index, item) in walk.files.iter().enumerate() {
-        let name = match item {
-            Item::File(name) => name,
+    while let Some(item) = walk.next_item(&mut out, silent, &mut failed)? {
+        let name = match &item {
+            Item::File(name) => name.as_str(),
             Item::Folder(name) => {
                 if !silent {
                     out.message(&format!("ugrep: {name} is a directory\n"));
@@ -1041,35 +1128,45 @@ fn search(
                 // Nothing is written yet: the function runs the whole search, which
                 // costs one start of zsh and not one for each such file.
                 if !out.written {
-                    return Err(why);
+                    return Err(if odd_name(name) {
+                        "a file with an odd name that rush cannot read"
+                    } else {
+                        why
+                    });
                 }
-                // the function searches this one file; its output is the output
-                crate::agent::trace("grep", &format!("part: {why}"));
-                if !silent {
-                    out.flush();
-                }
-                match child(&printer.child_args(name)) {
-                    Some((status, text)) if status < 2 => match mode {
-                        Mode::Lines | Mode::Count => {
-                            out.buf.extend_from_slice(&text);
-                            Some(status == 0)
-                        }
-                        // no number: a binary file
+                if odd_name(name) {
+                    out.message(&format!("rush: grep: {name}: not searched (odd file name), the result is incomplete\n"));
+                    failed = true;
+                    None
+                } else {
+                    // the function searches this one file; its output is the output
+                    crate::agent::trace("grep", &format!("part: {why}"));
+                    if !silent {
+                        out.flush();
+                    }
+                    match child(&printer.child_args(name)) {
+                        Some((status, text)) if status < 2 => match mode {
+                            Mode::Lines | Mode::Count => {
+                                out.buf.extend_from_slice(&text);
+                                Some(status == 0)
+                            }
+                            // no number: a binary file
+                            _ => {
+                                let number = text
+                                    .rsplit(|c| *c == b':')
+                                    .next()
+                                    .unwrap_or(b"")
+                                    .trim_ascii();
+                                (!number.is_empty()).then(|| (number != b"0") != args.has('v'))
+                            }
+                        },
                         _ => {
-                            let number = text
-                                .rsplit(|c| *c == b':')
-                                .next()
-                                .unwrap_or(b"")
-                                .trim_ascii();
-                            (!number.is_empty()).then(|| (number != b"0") != args.has('v'))
+                            // said with -s and -q too: a result with a file missing must
+                            // not look complete
+                            out.message(&format!("rush: grep: {name}: not searched (the function of zsh failed), the result is incomplete\n"));
+                            failed = true;
+                            None
                         }
-                    },
-                    _ => {
-                        // said with -s and -q too: a result with a file missing must
-                        // not look complete
-                        out.message(&format!("rush: grep: {name}: not searched (the function of zsh failed), the result is incomplete\n"));
-                        failed = true;
-                        None
                     }
                 }
             }
@@ -1083,7 +1180,7 @@ fn search(
                 Mode::Quiet if selected => {
                     // with `-l` or `-L` and no `-r`, ugrep stops here
                     if !((args.has('l') || args.has('L')) && !args.recursive()) {
-                        failed |= files_left(&walk.files[index + 1..], silent, &mut out);
+                        walk.check_remaining_access(silent, &mut out, &mut failed);
                     }
                     return Ok(if failed { 2 } else { 0 });
                 }
@@ -1094,8 +1191,8 @@ fn search(
                 out.buf.push(b'\n');
             }
         }
-        // output leaves in pieces, so that `head` can stop the search
-        if out.buf.len() >= PIECE {
+        // Flush eagerly on pipes so `| head -5` closes the pipe and stops directory walking immediately.
+        if out.buf.len() >= PIECE || (is_pipe && !out.buf.is_empty()) {
             out.flush();
         }
         if out.failed {

@@ -178,6 +178,10 @@ pub struct Shell {
     cur_bg: bool,
     tty_given: bool,
     pending_stop: bool,
+    pub telem_active: bool,
+    pub telem_route: &'static str,
+    pub telem_gate_wait_us: u64,
+    active_gates: Vec<(i32, crate::ipc::GateGuard)>,
 }
 
 pub fn flow_status(r: R) -> i32 {
@@ -260,6 +264,10 @@ impl Shell {
             cur_bg: false,
             tty_given: false,
             pending_stop: false,
+            telem_active: false,
+            telem_route: "rush_inproc",
+            telem_gate_wait_us: 0,
+            active_gates: Vec::new(),
         };
         if sh.vars.contains_key("RUSH_EXTERNAL") {
             sh.opts.tools = false;
@@ -309,9 +317,6 @@ impl Shell {
     }
 
     pub fn set_var(&mut self, name: &str, val: String) -> Result<(), Flow> {
-        if name == "PATH" {
-            self.path_cache.clear();
-        }
         match self.vars.get_mut(name) {
             Some(v) => {
                 if v.readonly {
@@ -322,12 +327,20 @@ impl Shell {
                     );
                     return Err(Flow::Abort(1));
                 }
-                v.val = val;
-                if v.exported {
-                    self.env_changed();
+                if v.val != val {
+                    if name == "PATH" {
+                        self.path_cache.clear();
+                    }
+                    v.val = val;
+                    if v.exported {
+                        self.env_changed();
+                    }
                 }
             }
             None => {
+                if name == "PATH" {
+                    self.path_cache.clear();
+                }
                 self.vars.insert(
                     name.to_string(),
                     Var {
@@ -343,7 +356,12 @@ impl Shell {
 
     pub fn export_var(&mut self, name: &str) {
         match self.vars.get_mut(name) {
-            Some(v) => v.exported = true,
+            Some(v) => {
+                if v.exported {
+                    return;
+                }
+                v.exported = true;
+            }
             None => {
                 // exported without a value: remembered, but not passed on until it is set
                 self.vars.insert(
@@ -855,6 +873,20 @@ impl Shell {
         }
     }
 
+    pub fn start_telem(&mut self, route: &'static str, reason: &str, form: &str) {
+        self.telem_active = true;
+        self.telem_route = route;
+        self.telem_gate_wait_us = 0;
+        crate::ipc::send_telem_start(route, reason, form, false);
+    }
+
+    pub fn finish_telem(&mut self, exit_code: i32) {
+        if self.telem_active {
+            self.telem_active = false;
+            crate::ipc::send_telem_end(Some(self.telem_route), self.telem_gate_wait_us, exit_code);
+        }
+    }
+
     pub fn wait_pid(&mut self, pid: i32) -> i32 {
         if self
             .job_table
@@ -902,6 +934,7 @@ impl Shell {
         }
         self.jobs.retain(|p| *p != pid);
         self.cur_pids.retain(|p| *p != pid);
+        self.active_gates.retain(|(p, _)| *p != pid);
         if !self.job_table.is_empty() {
             for j in self.job_table.iter_mut() {
                 j.pids.retain(|p| *p != pid);
@@ -1415,7 +1448,186 @@ impl Shell {
         Ok(Launch::Pid(pid))
     }
 
+    fn is_fusible_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "grep"
+                | "cat"
+                | "head"
+                | "tail"
+                | "cut"
+                | "wc"
+                | "ls"
+                | "sort"
+                | "uniq"
+                | "tr"
+                | "sed"
+                | "base64"
+                | "shasum"
+        )
+    }
+
+    fn buf_to_fd(&mut self, data: &[u8]) -> Option<i32> {
+        if data.len() <= 8192 {
+            let (r, w) = sys::pipe_cloexec()?;
+            let ok = sys::write_all(w, data);
+            sys::close(w);
+            if ok {
+                return Some(r);
+            }
+            sys::close(r);
+            return None;
+        }
+        self.heredoc_seq += 1;
+        let dir = self.get_var("TMPDIR").unwrap_or_else(|| "/tmp".into());
+        let path = format!(
+            "{}/rush-fuse-{}-{}",
+            dir.trim_end_matches('/'),
+            self.pid,
+            self.heredoc_seq
+        );
+        let fd = sys::open(
+            &path,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        );
+        if fd < 0 {
+            return None;
+        }
+        let c = sys::cstr(&path);
+        unsafe {
+            libc::unlink(c.as_ptr());
+        }
+        if !sys::write_all(fd, data) || unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
+            sys::close(fd);
+            return None;
+        }
+        Some(fd)
+    }
+
+    /// Issue 009: Run an eligible multi-stage in-process tool pipeline without forking.
+    /// Returns `None` (before writing to real stdout) if any stage cannot be fused so the
+    /// caller can fall back to the normal forked pipeline.
+    fn try_run_fused_pipe(&mut self, cmds: &[Command]) -> Option<R> {
+        const FUSE_MAX: usize = 16 << 20;
+        if self.interactive || !self.opts.tools || cmds.len() < 2 {
+            return None;
+        }
+        // Validate every stage is a plain simple command with an eligible in-process tool.
+        for cmd in cmds {
+            let Command::Simple(sc) = cmd else {
+                return None;
+            };
+            if !sc.assigns.is_empty() || !sc.redirs.is_empty() {
+                return None;
+            }
+            if self.classify(cmd) != Kind::Tool {
+                return None;
+            }
+            let name = static_name(sc)?;
+            if !Self::is_fusible_tool(name) {
+                return None;
+            }
+            if name == "grep" && self.opts.grep_fn.is_some() {
+                return None;
+            }
+        }
+        // Expand all stages upfront; abort fusion cleanly on any expansion/nomatch error.
+        let mut stages: Vec<Vec<String>> = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            let Command::Simple(sc) = cmd else {
+                return None;
+            };
+            let mut argv = Vec::with_capacity(sc.words.len());
+            for w in &sc.words {
+                if self.expand_word(w, &mut argv).is_err() {
+                    return None;
+                }
+            }
+            if argv.is_empty() || !Self::is_fusible_tool(&argv[0]) || !self.tool_usable(&argv[0]) {
+                return None;
+            }
+            if self.opts.guard && crate::guard::deny_argv(&argv).is_some() {
+                return None;
+            }
+            stages.push(argv);
+        }
+        // Under pipefail with downstream `head`, let real kernel pipes decide exact SIGPIPE (141) status.
+        if self.opts.pipefail && stages[1..].iter().any(|a| a[0] == "head") {
+            return None;
+        }
+        // Do not consume shell's own stdin in stage 0 if stage 0 has no file operands (except `ls`).
+        if stages[0][0] != "ls" && stages[0].len() == 1 {
+            return None;
+        }
+        let n = stages.len();
+        let mut saved0 = -1;
+        let restore0 = |sh: &mut Shell, s0: i32| {
+            if s0 >= 0 {
+                sys::dup2(s0, 0);
+                sh.close_internal(s0);
+            }
+        };
+        let mut statuses: Vec<i32> = Vec::with_capacity(n);
+        let mut prev_buf: Vec<u8> = Vec::new();
+        for (i, argv) in stages.iter().enumerate() {
+            let last = i + 1 == n;
+            if i > 0 {
+                if saved0 < 0 {
+                    saved0 = sys::dup_cloexec(0);
+                    if saved0 >= 0 {
+                        self.internal_fds.push(saved0);
+                    }
+                }
+                let Some(in_fd) = self.buf_to_fd(&prev_buf) else {
+                    restore0(self, saved0);
+                    return None;
+                };
+                sys::dup2(in_fd, 0);
+                sys::close(in_fd);
+            }
+            let mut io = if last { Io::fd() } else { Io::capture() };
+            let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) else {
+                restore0(self, saved0);
+                return None;
+            };
+            if last {
+                io.flush();
+            } else {
+                if io.buf.len() > FUSE_MAX {
+                    restore0(self, saved0);
+                    return None;
+                }
+                prev_buf = io.buf;
+            }
+            statuses.push(st);
+        }
+        restore0(self, saved0);
+        if let Ok(trace_path) = std::env::var("RUSH_FUSE_TRACE") {
+            let fd = sys::open(
+                &trace_path,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+                0o600,
+            );
+            if fd >= 0 {
+                let shape: Vec<&str> = stages.iter().map(|a| a[0].as_str()).collect();
+                sys::write_all(fd, format!("fused\t{}\n", shape.join("|")).as_bytes());
+                sys::close(fd);
+            }
+        }
+        let mut st = statuses[n - 1];
+        if self.opts.pipefail {
+            if let Some(s) = statuses.iter().rev().find(|s| **s != 0) {
+                st = *s;
+            }
+        }
+        Some(Ok(st))
+    }
+
     fn run_pipe(&mut self, cmds: &[Command]) -> R {
+        if let Some(res) = self.try_run_fused_pipe(cmds) {
+            return res;
+        }
         let n = cmds.len();
         let saved0 = sys::dup_cloexec(0);
         let saved1 = sys::dup_cloexec(1);
@@ -1954,12 +2166,39 @@ impl Shell {
             }
         }
         if tool && self.tool_usable(&argv[0]) {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
             let mut io = Io::fd();
             if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
                 io.flush();
                 self.restore_stdin(keep0);
                 self.restore(saved);
                 return Ok(Launch::Done(st));
+            }
+        }
+        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh") {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string());
+            if let Some(res) = crate::gh::try_run_gh_via_daemon(&argv, &cwd, &temp) {
+                if !res.stdout.is_empty() {
+                    sys::write_all(1, &res.stdout);
+                }
+                if !res.stderr.is_empty() {
+                    sys::write_all(2, &res.stderr);
+                }
+                self.telem_route = "rush_daemon";
+                self.restore_stdin(keep0);
+                self.restore(saved);
+                return Ok(Launch::Done(res.status));
             }
         }
         let l = self.spawn_external(&argv, &temp, mode);
@@ -2129,7 +2368,29 @@ impl Shell {
                 crate::agent::blocked(&reason);
             }
         }
-        let path = match temp.iter().find(|(n, _)| n == "PATH") {
+        self.telem_route = "rush_ext";
+        let gate_guard = if !self.interactive {
+            crate::ipc::classify_heavy_tool(argv).and_then(crate::ipc::acquire_gate)
+        } else {
+            None
+        };
+        if let Some(ref g) = gate_guard {
+            self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
+        }
+        let mut gate_temp: Vec<(String, String)>;
+        let eff_temp: &[(String, String)] = if gate_guard.is_some() {
+            gate_temp = temp.to_vec();
+            gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
+            &gate_temp
+        } else {
+            temp
+        };
+        let eff_mode = if gate_guard.is_some() && mode == Mode::Exec {
+            Mode::Wait
+        } else {
+            mode
+        };
+        let path = match eff_temp.iter().find(|(n, _)| n == "PATH") {
             Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
             _ => self.resolve(&argv[0]),
         };
@@ -2161,9 +2422,9 @@ impl Shell {
         let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let reset_sigs = self.reset_sigs;
-        let job = self.job_on() && mode != Mode::Exec;
+        let job = self.job_on() && eff_mode != Mode::Exec;
         let job_pgid = self.cur_pgid;
-        let env = self.envp(temp);
+        let env = self.envp(eff_temp);
         let sh_args = |cpath: &CString| -> (CString, Vec<*const libc::c_char>) {
             let sh = sys::cstr("/bin/sh");
             let mut v: Vec<*const libc::c_char> = vec![sh.as_ptr(), cpath.as_ptr()];
@@ -2176,7 +2437,11 @@ impl Shell {
             let not_there = e == libc::ENOENT || (zsh_mode && e == libc::ENOTDIR);
             Launch::Done(if not_there { 127 } else { 126 })
         };
-        if mode == Mode::Exec {
+        if eff_mode == Mode::Exec {
+            if self.telem_active {
+                self.telem_active = false;
+                crate::ipc::send_telem_exec_upgrade("rush_ext");
+            }
             unsafe {
                 libc::execve(cpath.as_ptr(), ptrs.as_ptr(), env.raw);
                 let e = sys::errno();
@@ -2242,6 +2507,14 @@ impl Shell {
             }
             if job {
                 self.job_adopt(pid);
+            }
+            if let Some(g) = gate_guard {
+                if mode == Mode::Exec {
+                    let st = self.wait_pid(pid);
+                    drop(g);
+                    return Launch::Done(st);
+                }
+                self.active_gates.push((pid, g));
             }
             Launch::Pid(pid)
         }

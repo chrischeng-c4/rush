@@ -299,6 +299,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - `$(...)` 與 `read` 遇到非 UTF-8 的 bytes 時會以 U+FFFD 取代。
 - pipeline 中外部程式那幾段的展開在 shell 本身執行，不在 subshell（例如 `x=1 | cmd $((x+=1))` 這類寫法的副作用會留在 shell）。
 - 內建 `grep -i` 只處理 ASCII 樣式；其他情況交給 `/usr/bin/grep`。
+- Agent prefix 模式下，單行指令的 glob 無符合錯誤以 `(eval):1: no matches found: ...` 印出（與 zsh 一致）；多行指令則以 `rush: no matches found: ...` 印出，結束狀態與繼續／中止行為皆與 zsh 相同。
 
 ## 互動模式
 

@@ -384,3 +384,18 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 | `sed 's/[0-9][0-9]*/N/g'` | 0.65 |
 | `sed -E 's/(foo\|common) /X /'` | 0.98 |
 | `sed -n '/value_9[0-9]/p'` | 0.96 |
+
+### 2026-12-14：數百個 Agent 並發、無 Fork Pipeline 融合與 Daemon 架構量測
+
+環境：macOS Apple Silicon，release 二進位檔大小 `1.3M`（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`，零新增 crate、`libcurl` 僅於 `rush --daemon` 內 `dlopen` 載入）。
+
+| 測試項目 | `rush` | `/bin/zsh` | 倍率 |
+|---|---:|---:|---:|
+| 冷啟動 `true`（N=50，平均 wall / CPU） | 9.59 ms / 3.55 ms | 16.89 ms / 4.22 ms | 1.76× wall / 1.19× CPU |
+| 150 個並發 worker（`grep -rn \| head -5` + `shasum -a 256`）wall | 0.600 s | 1.099 s | **1.83×** |
+| 150 個並發 worker（同上）總 CPU | 0.540 s | 1.980 s | **3.67×** |
+| 30,000 行 `grep -rn \| head -5`（lazy DFS + 融合提早終止） | 31 ms | — | 立即 flush 終止 |
+
+補充：
+- `rush --daemon` 透過 `SOCK_DGRAM` + `kqueue(EVFILT_PROC, NOTE_EXIT)` 追蹤所有 `execve` 回退與外部命令，無額外 wrapper process。
+- `gh` 讀取子集（`api`、`issue view/list --json`、`pr view/list/checks --json`、`pr diff`）透過 `rush --daemon` 內常駐 `dlopen` `libcurl` HTTP/2 連線池執行，免除每次 54.4 ms Go binary 啟動成本。

@@ -72,7 +72,11 @@ fn agent_coverage_spawns_zero_children_and_matches_routes() {
     // 3. Guard-blocked command -> blocked
     let o = e.coverage(&e.inv("sudo rm -rf /"));
     assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(o.stdout.contains("route=blocked\n"), "stdout={:?}", o.stdout);
+    assert!(
+        o.stdout.contains("route=blocked\n"),
+        "stdout={:?}",
+        o.stdout
+    );
 
     // 4. Zsh-specific syntax -> zsh
     let o = e.coverage(&e.inv("echo {a,b,c}"));
@@ -92,9 +96,21 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
     ];
     for cmd in secret_cmds {
         let o = e.coverage(&e.inv(cmd));
-        assert_eq!(o.code, 0, "coverage failed for `{cmd}`: stderr={:?}", o.stderr);
+        assert_eq!(
+            o.code, 0,
+            "coverage failed for `{cmd}`: stderr={:?}",
+            o.stderr
+        );
         let combined = format!("{}\n{}", o.stdout, o.stderr);
-        for forbidden in ["ghp_SECRET123", "SECRET", "alice", "credentials", "secret_project", "private-repo", "acme"] {
+        for forbidden in [
+            "ghp_SECRET123",
+            "SECRET",
+            "alice",
+            "credentials",
+            "secret_project",
+            "private-repo",
+            "acme",
+        ] {
             assert!(
                 !combined.contains(forbidden),
                 "LEAKED {forbidden:?} in coverage output for `{cmd}`:\n{combined}"
@@ -109,13 +125,25 @@ fn agent_coverage_classifies_git_gh_gcloud_and_pipelines() {
 
     let o = e.coverage(&e.inv("gh api -X POST /repos/a/b"));
     assert_eq!(o.code, 0);
-    assert!(o.stdout.contains("gh api -X"), "expected `gh api -X` form, got:\n{}", o.stdout);
+    assert!(
+        o.stdout.contains("gh api -X"),
+        "expected `gh api -X` form, got:\n{}",
+        o.stdout
+    );
 
     let o = e.coverage(&e.inv("git status --short"));
     assert_eq!(o.code, 0);
-    assert!(o.stdout.contains("git status"), "expected `git status` form, got:\n{}", o.stdout);
+    assert!(
+        o.stdout.contains("git status"),
+        "expected `git status` form, got:\n{}",
+        o.stdout
+    );
 
     let o = e.coverage(&e.inv("gcloud auth list"));
     assert_eq!(o.code, 0);
-    assert!(o.stdout.contains("gcloud auth list"), "expected `gcloud auth list` form, got:\n{}", o.stdout);
+    assert!(
+        o.stdout.contains("gcloud auth list"),
+        "expected `gcloud auth list` form, got:\n{}",
+        o.stdout
+    );
 }

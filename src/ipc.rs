@@ -1,0 +1,1259 @@
+//! Zero-dependency JSON parser/serializer, secret redaction, non-blocking
+//! telemetry client (`telem.sock`), deadlock-free concurrency gate client
+//! (`rpc.sock`), and `rush stats` CLI.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sys;
+
+static REPLY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Minimal zero-dependency JSON value, parser, and serializer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn parse(input: &str) -> Result<Json, String> {
+        let mut p = JsonParser {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        };
+        p.skip_ws();
+        let v = p.parse_value()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing bytes at offset {}", p.pos));
+        }
+        Ok(v)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(128);
+        self.write_to(&mut out);
+        out
+    }
+
+    pub fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(true) => out.push_str("true"),
+            Json::Bool(false) => out.push_str("false"),
+            Json::Int(n) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{n}");
+            }
+            Json::Float(f) => {
+                if f.is_finite() {
+                    use std::fmt::Write;
+                    let _ = write!(out, "{f}");
+                } else {
+                    out.push_str("0.0");
+                }
+            }
+            Json::Str(s) => write_json_str(s, out),
+            Json::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Object(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(n) => Some(*n),
+            Json::Float(f) => Some(*f as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Int(n) if *n >= 0 => Some(*n as u64),
+            Json::Float(f) if *f >= 0.0 => Some(*f as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Float(f) => Some(*f),
+            Json::Int(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_object(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Object(o) => Some(o.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(entries) => entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(|v| v.as_str())
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.get(key).and_then(|v| v.as_u64())
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get(key).and_then(|v| v.as_i64())
+    }
+
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key).and_then(|v| v.as_f64())
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key).and_then(|v| v.as_bool())
+    }
+}
+
+pub fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Json, String> {
+        if self.depth > 64 {
+            return Err("json nesting too deep".into());
+        }
+        self.skip_ws();
+        let b = self.peek().ok_or_else(|| "unexpected eof".to_string())?;
+        match b {
+            b'n' => self.expect_lit(b"null", Json::Null),
+            b't' => self.expect_lit(b"true", Json::Bool(true)),
+            b'f' => self.expect_lit(b"false", Json::Bool(false)),
+            b'"' => self.parse_string().map(Json::Str),
+            b'[' => self.parse_array(),
+            b'{' => self.parse_object(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(format!("unexpected byte '{}' at {}", b as char, self.pos)),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid literal at {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected '\"'".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| "unterminated escape".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let cp = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            if self.bytes[self.pos..].starts_with(b"\\u") {
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined = 0x10000
+                                        + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(cp as u32) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(format!("invalid escape '\\{}'", esc as char)),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid utf-8 in json string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected eof".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated json string".into())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape".into());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\u escape".to_string())?;
+        let val = u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\u".to_string())?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number".to_string())?;
+        if !is_float {
+            if let Ok(n) = slice.parse::<i64>() {
+                return Ok(Json::Int(n));
+            }
+        }
+        let f = slice
+            .parse::<f64>()
+            .map_err(|_| format!("invalid number '{slice}'"))?;
+        Ok(Json::Float(f))
+    }
+
+    fn parse_array(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Array(arr));
+        }
+        loop {
+            let v = self.parse_value()?;
+            arr.push(v);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Json::Array(arr));
+                }
+                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Json::Object(entries));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret Redaction
+// ---------------------------------------------------------------------------
+
+/// Redact sensitive tokens (`TOKEN=`, `Bearer `, `ghp_`, `github_pat_`,
+/// `glpat-`, `ya29.`) from logs, error messages, and debug traces.
+pub fn redact_secrets(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "TOKEN=",
+        "Bearer ",
+        "ghp_",
+        "github_pat_",
+        "glpat-",
+        "ya29.",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched: Option<&str> = None;
+        for &pref in PREFIXES {
+            if bytes[i..].starts_with(pref.as_bytes()) {
+                matched = Some(pref);
+                break;
+            }
+        }
+        if let Some(pref) = matched {
+            if pref == "TOKEN=" || pref == "Bearer " {
+                out.push_str(pref);
+            } else {
+                // Keep nothing of the secret prefix itself so grep for prefix fails too
+            }
+            out.push_str("[REDACTED]");
+            i += pref.len();
+            while i < bytes.len() && is_token_char(bytes[i]) {
+                i += 1;
+            }
+        } else {
+            let rest = &input[i..];
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Directory, Time, Resource Usage & Env Helpers
+// ---------------------------------------------------------------------------
+
+pub fn daemon_dir(override_dir: Option<&str>) -> PathBuf {
+    if let Some(d) = override_dir {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(d) = std::env::var("RUSH_DAEMON_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    let base = std::env::var("TMPDIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    let trimmed = base.trim_end_matches('/');
+    PathBuf::from(format!("{trimmed}/rush-{uid}"))
+}
+
+pub fn session_id() -> String {
+    std::env::var("HANGAR_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0".to_string())
+}
+
+pub fn gate_held() -> bool {
+    std::env::var("RUSH_GATE_HELD").ok().as_deref() == Some("1")
+}
+
+/// Monotonic uptime clock in nanoseconds (`CLOCK_UPTIME_RAW` on macOS).
+pub fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let clk = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    let clk = libc::CLOCK_MONOTONIC;
+    unsafe {
+        if libc::clock_gettime(clk, &mut ts) == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    0
+}
+
+/// Total CPU microseconds (user + sys) for `RUSAGE_SELF` + `RUSAGE_CHILDREN`.
+pub fn rusage_cpu_us() -> u64 {
+    let mut total = 0u64;
+    for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(who, &mut ru) } == 0 {
+            total = total
+                .saturating_add(tv_to_us(&ru.ru_utime))
+                .saturating_add(tv_to_us(&ru.ru_stime));
+        }
+    }
+    total
+}
+
+fn tv_to_us(tv: &libc::timeval) -> u64 {
+    (tv.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(tv.tv_usec.max(0) as u64)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Unix Socket Helpers
+// ---------------------------------------------------------------------------
+
+pub fn make_sockaddr_un(path: &Path) -> Result<(libc::sockaddr_un, libc::socklen_t), String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| "non-utf8 socket path".to_string())?;
+    let c = CString::new(s).map_err(|_| "interior nul in socket path".to_string())?;
+    let bytes = c.as_bytes_with_nul();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.len() > addr.sun_path.len() {
+        return Err(format!("unix socket path too long: {s}"));
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let len = (std::mem::size_of::<libc::sockaddr_un>() - addr.sun_path.len() + bytes.len())
+        as libc::socklen_t;
+    Ok((addr, len))
+}
+
+pub fn set_nonblock(fd: i32) {
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+}
+
+pub fn connect_unix_stream(path: &Path, timeout_ms: i32) -> Result<i32, String> {
+    let (addr, len) = make_sockaddr_un(path)?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(format!("socket failed: {}", sys::strerror(sys::errno())));
+    }
+    sys::set_cloexec(fd);
+    if timeout_ms > 0 {
+        let tv = libc::timeval {
+            tv_sec: (timeout_ms / 1000) as libc::time_t,
+            tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
+        };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            len,
+        )
+    };
+    if rc < 0 {
+        let e = sys::errno();
+        sys::close(fd);
+        return Err(format!("connect failed: {}", sys::strerror(e)));
+    }
+    Ok(fd)
+}
+
+pub fn read_line_fd(fd: i32) -> Result<String, String> {
+    let mut out = Vec::with_capacity(256);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = sys::read_fd(fd, &mut buf);
+        if n < 0 {
+            return Err(format!("read failed: {}", sys::strerror(sys::errno())));
+        }
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(&chunk[..nl]);
+            break;
+        }
+        out.extend_from_slice(chunk);
+        if out.len() > 16 * 1024 * 1024 {
+            return Err("rpc response too large".into());
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in rpc response".to_string())
+}
+
+pub fn rpc_call(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String> {
+    let sock_path = dir.join("rpc.sock");
+    if let Ok(fd) = connect_unix_stream(&sock_path, timeout_ms) {
+        let mut payload = req.to_json_string();
+        payload.push('\n');
+        let ok = sys::write_all(fd, payload.as_bytes());
+        if !ok {
+            sys::close(fd);
+            return Err("write to rpc.sock failed".into());
+        }
+        let line = read_line_fd(fd);
+        sys::close(fd);
+        let line = line?;
+        if line.is_empty() {
+            return Err("empty response from rpc.sock".into());
+        }
+        return Json::parse(&line);
+    }
+    rpc_call_fifo(dir, req, timeout_ms)
+}
+
+/// Dual-transport v1.1 fallback: send JSON request over `<dir>/rpc.fifo` and
+/// receive single-line JSON reply via `<dir>/reply-<pid>-<seq>.fifo`.
+pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String> {
+    let rpc_fifo = dir.join("rpc.fifo");
+    if !rpc_fifo.exists() {
+        return Err("rpc.fifo not found".into());
+    }
+    let pid = unsafe { libc::getpid() } as u32;
+    let seq = REPLY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let reply_name = format!("reply-{pid}-{seq}.fifo");
+    let reply_path = dir.join(&reply_name);
+    let reply_c = sys::cstr(&reply_path.to_string_lossy());
+    let _ = std::fs::remove_file(&reply_path);
+    if unsafe { libc::mkfifo(reply_c.as_ptr(), 0o600) } != 0 {
+        return Err(format!("mkfifo failed: {}", sys::strerror(sys::errno())));
+    }
+    // Open reply FIFO O_RDONLY | O_NONBLOCK *before* sending request so daemon's O_WRONLY succeeds!
+    let rfd = sys::open(
+        &reply_path.to_string_lossy(),
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    );
+    if rfd < 0 {
+        let e = sys::errno();
+        let _ = std::fs::remove_file(&reply_path);
+        return Err(format!("open reply fifo failed: {}", sys::strerror(e)));
+    }
+
+    // Inject `"reply":"reply-<pid>-<seq>.fifo"` into request JSON object
+    let req_with_reply = match req {
+        Json::Object(entries) => {
+            let mut v = entries.clone();
+            v.push(("reply".into(), Json::Str(reply_name)));
+            Json::Object(v)
+        }
+        other => other.clone(),
+    };
+    let mut payload = req_with_reply.to_json_string();
+    payload.push('\n');
+
+    let wfd = sys::open(
+        &rpc_fifo.to_string_lossy(),
+        libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    );
+    if wfd < 0 {
+        let e = sys::errno();
+        sys::close(rfd);
+        let _ = std::fs::remove_file(&reply_path);
+        return Err(format!("open rpc.fifo failed: {}", sys::strerror(e)));
+    }
+    let wrote = sys::write_all(wfd, payload.as_bytes());
+    sys::close(wfd);
+    if !wrote {
+        sys::close(rfd);
+        let _ = std::fs::remove_file(&reply_path);
+        return Err("write to rpc.fifo failed".into());
+    }
+
+    let line = read_line_fifo_poll(rfd, timeout_ms);
+    sys::close(rfd);
+    let _ = std::fs::remove_file(&reply_path);
+    let line = line?;
+    if line.is_empty() {
+        return Err("empty response from reply fifo".into());
+    }
+    Json::parse(&line)
+}
+
+fn read_line_fifo_poll(fd: i32, timeout_ms: i32) -> Result<String, String> {
+    let mut out = Vec::with_capacity(256);
+    let mut buf = [0u8; 4096];
+    let start_ns = mono_ns();
+    let deadline_ns = if timeout_ms > 0 {
+        Some(start_ns.saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
+    } else {
+        None
+    };
+
+    loop {
+        let n = sys::read_fd(fd, &mut buf);
+        if n > 0 {
+            let chunk = &buf[..n as usize];
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                out.extend_from_slice(&chunk[..nl]);
+                break;
+            }
+            out.extend_from_slice(chunk);
+            if out.len() > 16 * 1024 * 1024 {
+                return Err("fifo rpc response too large".into());
+            }
+            continue;
+        }
+        if n == 0 && !out.is_empty() {
+            break;
+        }
+        if n < 0 {
+            let e = sys::errno();
+            if e != libc::EAGAIN && e != libc::EWOULDBLOCK {
+                return Err(format!("read reply fifo failed: {}", sys::strerror(e)));
+            }
+        }
+        let wait_ms = if let Some(dl) = deadline_ns {
+            let now = mono_ns();
+            if now >= dl {
+                return Err("rpc.fifo reply timeout".into());
+            }
+            (((dl - now) / 1_000_000).min(200) as i32).max(1)
+        } else {
+            200
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if prc < 0 && sys::errno() != libc::EINTR {
+            return Err(format!(
+                "poll reply fifo failed: {}",
+                sys::strerror(sys::errno())
+            ));
+        }
+        // If n == 0 (no writer yet) and POLLIN isn't set, yield briefly to avoid busy spin
+        if n == 0 && (pfd.revents & libc::POLLIN) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in fifo rpc response".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Blocking Telemetry Client (`telem.sock`)
+// ---------------------------------------------------------------------------
+
+pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: bool) -> u64 {
+    let ts = mono_ns();
+    let dir = daemon_dir(None);
+    let sock_path = dir.join("telem.sock");
+    let pid = unsafe { libc::getpid() } as u32;
+    let sid = session_id();
+    let msg = Json::Object(vec![
+        ("ev".into(), Json::Str("start".into())),
+        ("pid".into(), Json::Int(pid as i64)),
+        ("sid".into(), Json::Str(sid)),
+        ("ts".into(), Json::Int(ts as i64)),
+        ("route".into(), Json::Str(route.into())),
+        ("reason".into(), Json::Str(redact_secrets(reason))),
+        ("form".into(), Json::Str(redact_secrets(form))),
+        ("exec".into(), Json::Bool(exec_handoff)),
+    ]);
+    send_dgram_nonblock(&sock_path, msg.to_json_string().as_bytes());
+    ts
+}
+
+pub fn send_telem_exec_upgrade(route: &str) {
+    let dir = daemon_dir(None);
+    let sock_path = dir.join("telem.sock");
+    let pid = unsafe { libc::getpid() } as u32;
+    let msg = Json::Object(vec![
+        ("ev".into(), Json::Str("exec".into())),
+        ("pid".into(), Json::Int(pid as i64)),
+        ("route".into(), Json::Str(route.into())),
+    ]);
+    send_dgram_nonblock(&sock_path, msg.to_json_string().as_bytes());
+}
+
+pub fn send_telem_end(route: Option<&str>, gate_wait_us: u64, exit_code: i32) {
+    let ts = mono_ns();
+    let dir = daemon_dir(None);
+    let sock_path = dir.join("telem.sock");
+    let pid = unsafe { libc::getpid() } as u32;
+    let cpu_us = rusage_cpu_us();
+    let mut fields = vec![
+        ("ev".into(), Json::Str("end".into())),
+        ("pid".into(), Json::Int(pid as i64)),
+        ("ts".into(), Json::Int(ts as i64)),
+        ("cpu_us".into(), Json::Int(cpu_us as i64)),
+        ("gate_wait_us".into(), Json::Int(gate_wait_us as i64)),
+        ("code".into(), Json::Int(exit_code as i64)),
+    ];
+    if let Some(r) = route {
+        fields.push(("route".into(), Json::Str(r.into())));
+    }
+    let msg = Json::Object(fields);
+    send_dgram_nonblock(&sock_path, msg.to_json_string().as_bytes());
+}
+
+fn send_dgram_nonblock(path: &Path, payload: &[u8]) {
+    let mut sent = false;
+    if let Ok((addr, len)) = make_sockaddr_un(path) {
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+        if fd >= 0 {
+            set_nonblock(fd);
+            sys::set_cloexec(fd);
+            let n = unsafe {
+                libc::sendto(
+                    fd,
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                    libc::MSG_DONTWAIT,
+                    &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                    len,
+                )
+            };
+            if n >= 0 {
+                sent = true;
+            }
+            sys::close(fd);
+        }
+    }
+    if !sent {
+        // Dual-transport v1.1 fallback: write atomic < 512-byte line to `<dir>/telem.fifo`
+        if let Some(dir) = path.parent() {
+            let fifo_path = dir.join("telem.fifo");
+            let fd = sys::open(
+                &fifo_path.to_string_lossy(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                0,
+            );
+            if fd >= 0 {
+                let mut line = Vec::with_capacity(payload.len() + 1);
+                line.extend_from_slice(payload);
+                line.push(b'\n');
+                // Ensure atomic PIPE_BUF (< 512 bytes) write
+                if line.len() <= 512 {
+                    let _ = unsafe {
+                        libc::write(fd, line.as_ptr() as *const libc::c_void, line.len())
+                    };
+                }
+                sys::close(fd);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadlock-Free Concurrency Gate Client (`rpc.sock`)
+// ---------------------------------------------------------------------------
+
+/// Return the canonical heavy tool name if `argv` invokes a gated heavy build/test tool.
+pub fn classify_heavy_tool(argv: &[String]) -> Option<&'static str> {
+    let prog = argv.first()?.rsplit('/').next()?;
+    match prog {
+        "cargo" => Some("cargo"),
+        "rustc" => Some("rustc"),
+        "tsc" => Some("tsc"),
+        "pytest" => Some("pytest"),
+        "xcodebuild" => Some("xcodebuild"),
+        "swift" => Some("swift"),
+        "go" => {
+            let sub = first_subcmd(&argv[1..])?;
+            if matches!(sub, "build" | "test") {
+                Some("go")
+            } else {
+                None
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let sub = first_subcmd(&argv[1..])?;
+            if matches!(sub, "run" | "test" | "build") {
+                match prog {
+                    "npm" => Some("npm"),
+                    "pnpm" => Some("pnpm"),
+                    "yarn" => Some("yarn"),
+                    _ => Some("bun"),
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn first_subcmd(args: &[String]) -> Option<&str> {
+    for a in args {
+        if !a.starts_with('-') {
+            return Some(a.as_str());
+        }
+    }
+    None
+}
+
+enum GateTransport {
+    Uds(i32),
+    Fifo { dir: PathBuf, pid: u32 },
+}
+
+/// RAII handle holding a gate slot over either an `FD_CLOEXEC` `rpc.sock`
+/// connection or a `kqueue(EVFILT_PROC)`-watched `rpc.fifo` lease.
+pub struct GateGuard {
+    transport: GateTransport,
+    pub wait_us: u64,
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        match &mut self.transport {
+            GateTransport::Uds(fd) => {
+                if *fd >= 0 {
+                    sys::close(*fd);
+                    *fd = -1;
+                }
+            }
+            GateTransport::Fifo { dir, pid } => {
+                let fifo = dir.join("rpc.fifo");
+                let fd = sys::open(
+                    &fifo.to_string_lossy(),
+                    libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    0,
+                );
+                if fd >= 0 {
+                    let msg = format!("{{\"op\":\"gate_release\",\"pid\":{pid}}}\n");
+                    let _ =
+                        unsafe { libc::write(fd, msg.as_ptr() as *const libc::c_void, msg.len()) };
+                    sys::close(fd);
+                }
+            }
+        }
+    }
+}
+
+/// Acquire a heavy-command concurrency gate slot from `rush --daemon`.
+/// Tries `rpc.sock` first, then automatically falls back to `rpc.fifo` (Seatbelt-safe).
+/// Fail-open: returns `None` if interactive, already holding a gate (`RUSH_GATE_HELD=1`),
+/// or if neither transport is available.
+pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
+    if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
+        return None;
+    }
+    let dir = daemon_dir(None);
+    let pid = unsafe { libc::getpid() } as u32;
+    let sid = session_id();
+    let req = Json::Object(vec![
+        ("op".into(), Json::Str("gate_acquire".into())),
+        ("pid".into(), Json::Int(pid as i64)),
+        ("session_id".into(), Json::Str(sid)),
+        ("tool".into(), Json::Str(tool.into())),
+        ("weight".into(), Json::Int(1)),
+    ]);
+
+    // 1. Try UDS primary transport
+    let sock_path = dir.join("rpc.sock");
+    if let Ok(fd) = connect_unix_stream(&sock_path, 0) {
+        let mut payload = req.to_json_string();
+        payload.push('\n');
+        if !sys::write_all(fd, payload.as_bytes()) {
+            sys::close(fd);
+            return None;
+        }
+        let Ok(line) = read_line_fd(fd) else {
+            sys::close(fd);
+            return None;
+        };
+        let Ok(resp) = Json::parse(&line) else {
+            sys::close(fd);
+            return None;
+        };
+        if resp.get_bool("ok") != Some(true) {
+            sys::close(fd);
+            return None;
+        }
+        let wait_us = resp.get_u64("wait_us").unwrap_or(0);
+        return Some(GateGuard {
+            transport: GateTransport::Uds(fd),
+            wait_us,
+        });
+    }
+
+    // 2. Fallback to POSIX FIFO transport (`rpc.fifo`, Seatbelt-safe!)
+    let resp = rpc_call_fifo(&dir, &req, 0).ok()?;
+    if resp.get_bool("ok") != Some(true) {
+        return None;
+    }
+    let wait_us = resp.get_u64("wait_us").unwrap_or(0);
+    Some(GateGuard {
+        transport: GateTransport::Fifo { dir, pid },
+        wait_us,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `rush stats` CLI
+// ---------------------------------------------------------------------------
+
+pub fn run_stats_cli(args: &[String]) -> i32 {
+    let mut dir_override: Option<String> = None;
+    let mut json_mode = false;
+    let mut reset = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    dir_override = Some(d.clone());
+                } else {
+                    sys::err("stats: --dir requires a path");
+                    return 2;
+                }
+            }
+            "--json" => json_mode = true,
+            "--reset" => reset = true,
+            "--help" | "-h" => {
+                sys::write_all(1, b"usage: rush stats [--dir <path>] [--json] [--reset]\n");
+                return 0;
+            }
+            other => {
+                sys::err(&format!("stats: unknown option '{other}'"));
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let dir = daemon_dir(dir_override.as_deref());
+
+    if reset {
+        let req = Json::Object(vec![("op".into(), Json::Str("reset_stats".into()))]);
+        match rpc_call(&dir, &req, 3000) {
+            Ok(_) => {}
+            Err(_) => {
+                // If daemon is not running, remove stats.json if present.
+                let _ = std::fs::remove_file(dir.join("stats.json"));
+            }
+        }
+    }
+
+    let req = Json::Object(vec![("op".into(), Json::Str("status".into()))]);
+    let status = match rpc_call(&dir, &req, 3000) {
+        Ok(v) => v,
+        Err(_) => {
+            // Fall back to <dir>/stats.json if daemon not running
+            let stats_path = dir.join("stats.json");
+            match std::fs::read_to_string(&stats_path) {
+                Ok(text) => match Json::parse(text.trim()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sys::err(&format!(
+                            "stats: failed to parse {}: {e}",
+                            stats_path.display()
+                        ));
+                        return 1;
+                    }
+                },
+                Err(_) => {
+                    // Return empty valid snapshot when neither daemon nor stats.json exists
+                    empty_status_json()
+                }
+            }
+        }
+    };
+
+    if json_mode {
+        let mut s = status.to_json_string();
+        s.push('\n');
+        sys::write_all(1, s.as_bytes());
+        return 0;
+    }
+
+    print_human_stats(&status);
+    0
+}
+
+pub fn empty_status_json() -> Json {
+    Json::Object(vec![
+        ("ok".into(), Json::Bool(true)),
+        ("daemon_pid".into(), Json::Int(0)),
+        ("uptime_secs".into(), Json::Int(0)),
+        ("total_calls".into(), Json::Int(0)),
+        ("rush_inproc_calls".into(), Json::Int(0)),
+        ("rush_daemon_calls".into(), Json::Int(0)),
+        ("rush_ext_calls".into(), Json::Int(0)),
+        ("fallback_zsh_calls".into(), Json::Int(0)),
+        ("fallback_bash_calls".into(), Json::Int(0)),
+        ("fallback_sh_calls".into(), Json::Int(0)),
+        ("blocked_calls".into(), Json::Int(0)),
+        ("m1_no_shell_pct".into(), Json::Float(0.0)),
+        ("m2_inproc_pct".into(), Json::Float(0.0)),
+        ("total_cpu_us".into(), Json::Int(0)),
+        ("total_wall_us".into(), Json::Int(0)),
+        ("estimated_saved_cpu_us".into(), Json::Int(0)),
+        ("gate_limit".into(), Json::Int(0)),
+        ("gate_active".into(), Json::Int(0)),
+        ("gate_queued".into(), Json::Int(0)),
+        ("total_gate_wait_us".into(), Json::Int(0)),
+        ("sessions".into(), Json::Array(vec![])),
+        ("top_forms".into(), Json::Array(vec![])),
+        ("top_fallbacks".into(), Json::Array(vec![])),
+    ])
+}
+
+fn print_human_stats(st: &Json) {
+    let mut out = String::new();
+    use std::fmt::Write;
+    let pid = st.get_u64("daemon_pid").unwrap_or(0);
+    let uptime = st.get_u64("uptime_secs").unwrap_or(0);
+    let total = st.get_u64("total_calls").unwrap_or(0);
+    let inproc = st.get_u64("rush_inproc_calls").unwrap_or(0);
+    let daemon = st.get_u64("rush_daemon_calls").unwrap_or(0);
+    let ext = st.get_u64("rush_ext_calls").unwrap_or(0);
+    let fz = st.get_u64("fallback_zsh_calls").unwrap_or(0);
+    let fb = st.get_u64("fallback_bash_calls").unwrap_or(0);
+    let fs = st.get_u64("fallback_sh_calls").unwrap_or(0);
+    let blocked = st.get_u64("blocked_calls").unwrap_or(0);
+    let m1 = st.get_f64("m1_no_shell_pct").unwrap_or(0.0);
+    let m2 = st.get_f64("m2_inproc_pct").unwrap_or(0.0);
+    let cpu_ms = st.get_u64("total_cpu_us").unwrap_or(0) as f64 / 1000.0;
+    let wall_ms = st.get_u64("total_wall_us").unwrap_or(0) as f64 / 1000.0;
+    let saved_ms = st.get_u64("estimated_saved_cpu_us").unwrap_or(0) as f64 / 1000.0;
+    let glim = st.get_u64("gate_limit").unwrap_or(0);
+    let gact = st.get_u64("gate_active").unwrap_or(0);
+    let gq = st.get_u64("gate_queued").unwrap_or(0);
+    let gwait_ms = st.get_u64("total_gate_wait_us").unwrap_or(0) as f64 / 1000.0;
+
+    let _ = writeln!(out, "rush daemon: pid={pid} uptime={uptime}s");
+    let _ = writeln!(
+        out,
+        "calls: total={total} inproc={inproc} daemon={daemon} ext={ext} fallback=(zsh:{fz} bash:{fb} sh:{fs}) blocked={blocked}"
+    );
+    let _ = writeln!(out, "rates: M1(no-shell)={m1:.1}%  M2(in-proc)={m2:.1}%");
+    let _ = writeln!(
+        out,
+        "time:  cpu={cpu_ms:.1}ms  wall={wall_ms:.1}ms  est_saved_cpu={saved_ms:.1}ms"
+    );
+    let _ = writeln!(
+        out,
+        "gate:  active={gact}/{glim}  queued={gq}  total_wait={gwait_ms:.1}ms"
+    );
+
+    if let Some(forms) = st.get("top_forms").and_then(|v| v.as_array()) {
+        if !forms.is_empty() {
+            let _ = writeln!(out, "\ntop forms:");
+            for f in forms.iter().take(10) {
+                let form = f.get_str("form").unwrap_or("");
+                let count = f.get_u64("count").unwrap_or(0);
+                let route = f.get_str("route").unwrap_or("");
+                let w_ms = f.get_u64("total_wall_us").unwrap_or(0) as f64 / 1000.0;
+                let _ = writeln!(out, "  {count:>6}  {route:<13}  {w_ms:>8.1}ms  {form}");
+            }
+        }
+    }
+
+    if let Some(fbs) = st.get("top_fallbacks").and_then(|v| v.as_array()) {
+        if !fbs.is_empty() {
+            let _ = writeln!(out, "\ntop fallbacks:");
+            for fb in fbs.iter().take(10) {
+                let reason = fb.get_str("reason").unwrap_or("");
+                let count = fb.get_u64("count").unwrap_or(0);
+                let _ = writeln!(out, "  {count:>6}  {reason}");
+            }
+        }
+    }
+
+    if let Some(sessions) = st.get("sessions").and_then(|v| v.as_array()) {
+        if !sessions.is_empty() {
+            let _ = writeln!(out, "\nsessions:");
+            for s in sessions {
+                let id = s.get_str("id").unwrap_or("");
+                let active = s.get_u64("active_cmds").unwrap_or(0);
+                let calls = s.get_u64("total_calls").unwrap_or(0);
+                let dbg = s.get_bool("debug_trace").unwrap_or(false);
+                let _ = writeln!(
+                    out,
+                    "  id={id}  calls={calls}  active={active}  debug={dbg}"
+                );
+            }
+        }
+    }
+
+    sys::write_all(1, out.as_bytes());
+}
+
+/// Helper to build a JSON object from a `HashMap<String, Json>` with sorted keys.
+#[allow(dead_code)]
+pub fn map_to_json(m: HashMap<String, Json>) -> Json {
+    let mut entries: Vec<(String, Json)> = m.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Json::Object(entries)
+}

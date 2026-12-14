@@ -9,10 +9,16 @@ mod arith;
 mod ast;
 mod builtins;
 mod captools;
+#[cfg(target_os = "macos")]
+mod curl_ffi;
+mod daemon;
 mod editor;
 mod expand;
+pub mod form;
+mod gh;
 mod guard;
 mod interactive;
+mod ipc;
 mod parser;
 mod pattern;
 mod regex;
@@ -49,6 +55,7 @@ environment:
 fn finish(sh: &mut Shell, st: i32) -> ! {
     sh.last_status = st;
     sh.run_exit_trap();
+    sh.finish_telem(st);
     unsafe { libc::_exit(st & 0xff) }
 }
 
@@ -81,10 +88,28 @@ fn real_main() {
         }
         agent::run(&raw[at]);
     }
+    if let Some(dialect) = raw
+        .first()
+        .and_then(|a| agent::Dialect::from_argv0(&a.to_string_lossy()))
+    {
+        agent::run_shim(dialect, &raw);
+    }
+    if raw.get(1).is_some_and(|a| a == "--agent-coverage") {
+        if raw.len() != 3 {
+            usage_error("agent coverage mode: exactly one argument (the invocation) is required");
+        }
+        unsafe { libc::_exit(agent::coverage(&raw[2]) & 0xff) }
+    }
     let args: Vec<String> = raw
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--daemon") {
+        unsafe { libc::_exit(daemon::run_daemon(&args[2..]) & 0xff) }
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("stats") {
+        unsafe { libc::_exit(ipc::run_stats_cli(&args[2..]) & 0xff) }
+    }
     if args.len() == 3 && args[1] == "--agent-grep-hash" {
         std::process::exit(agent::print_grep_hash(&args[2]));
     }
@@ -159,6 +184,8 @@ fn real_main() {
             sh.interactive = true;
             flow_status(sh.run_program(&prog))
         } else {
+            let f = form::classify_program(&prog);
+            sh.start_telem("rush_inproc", "", &f);
             flow_status(sh.run_program_tail(&prog))
         };
         finish(&mut sh, st);

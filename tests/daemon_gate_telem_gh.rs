@@ -46,14 +46,17 @@ impl DaemonGuard {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().expect("spawn rush --daemon");
+        let mut child = cmd.spawn().expect("spawn rush --daemon");
         let sock = dir.join("rpc.sock");
         let fifo = dir.join("rpc.fifo");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if (sock.exists() && UnixStream::connect(&sock).is_ok()) || fifo.exists() {
                 // Confirm daemon responds to status RPC over whichever transport works
-                let guard = DaemonGuard { child, dir: dir.to_path_buf() };
+                let guard = DaemonGuard {
+                    child,
+                    dir: dir.to_path_buf(),
+                };
                 let resp = guard.rpc("{\"op\":\"status\"}");
                 if resp.contains("\"ok\":true") {
                     return guard;
@@ -63,12 +66,16 @@ impl DaemonGuard {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         panic!("rush --daemon did not create rpc.sock or rpc.fifo in time");
     }
 
     fn rpc(&self, req_line: &str) -> String {
         if let Ok(mut stream) = UnixStream::connect(self.dir.join("rpc.sock")) {
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             stream.write_all(req_line.as_bytes()).unwrap();
             stream.write_all(b"\n").unwrap();
             let mut reader = BufReader::new(stream);
@@ -83,7 +90,11 @@ impl DaemonGuard {
         let reply_path = self.dir.join(&reply_name);
         let _ = std::fs::remove_file(&reply_path);
         let c_reply = std::ffi::CString::new(reply_path.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_reply.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        assert_eq!(
+            unsafe { libc::mkfifo(c_reply.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed"
+        );
         let rfd = unsafe {
             libc::open(
                 c_reply.as_ptr(),
@@ -108,7 +119,11 @@ impl DaemonGuard {
         };
         assert!(wfd >= 0, "open rpc.fifo failed");
         let wrote = unsafe {
-            libc::write(wfd, injected.as_ptr() as *const libc::c_void, injected.len())
+            libc::write(
+                wfd,
+                injected.as_ptr() as *const libc::c_void,
+                injected.len(),
+            )
         };
         unsafe { libc::close(wfd) };
         assert_eq!(wrote as usize, injected.len(), "write rpc.fifo failed");
@@ -162,7 +177,11 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         .arg(&dir)
         .output()
         .unwrap();
-    assert!(dup.status.success(), "duplicate daemon should exit 0, got {:?}", dup.status);
+    assert!(
+        dup.status.success(),
+        "duplicate daemon should exit 0, got {:?}",
+        dup.status
+    );
 
     // Run a few in-proc and external commands with telemetry pointing at `dir`
     for _ in 0..3 {
@@ -222,7 +241,10 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         "\"top_fallbacks\":[",
         "\"id\":\"sess-42\"",
     ] {
-        assert!(json.contains(field), "missing field {field} in stats JSON:\n{json}");
+        assert!(
+            json.contains(field),
+            "missing field {field} in stats JSON:\n{json}"
+        );
     }
 
     // Human-readable `rush stats`
@@ -233,7 +255,10 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         .unwrap();
     assert!(human.status.success());
     let htxt = String::from_utf8(human.stdout).unwrap();
-    assert!(htxt.contains("rush daemon:"), "unexpected human stats:\n{htxt}");
+    assert!(
+        htxt.contains("rush daemon:"),
+        "unexpected human stats:\n{htxt}"
+    );
     assert!(htxt.contains("M1(no-shell)="));
 
     // `set_gate` RPC
@@ -249,7 +274,10 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         .unwrap();
     assert!(rst.status.success());
     let rst_json = String::from_utf8(rst.stdout).unwrap();
-    assert!(rst_json.contains("\"total_calls\":0"), "reset failed: {rst_json}");
+    assert!(
+        rst_json.contains("\"total_calls\":0"),
+        "reset failed: {rst_json}"
+    );
 
     // Stop daemon and verify offline fallback to stats.json still works!
     daemon.stop();
@@ -260,7 +288,9 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         .output()
         .unwrap();
     assert!(offline.status.success());
-    assert!(String::from_utf8(offline.stdout).unwrap().contains("\"ok\":true"));
+    assert!(String::from_utf8(offline.stdout)
+        .unwrap()
+        .contains("\"ok\":true"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -422,11 +452,21 @@ fn secret_redaction_and_opt_in_debug_log() {
     let st_json = daemon.rpc("{\"op\":\"status\"}");
     daemon.stop();
 
-    assert!(dir.join("debug-dbg1.log").exists(), "debug-dbg1.log should exist");
-    assert!(!dir.join("debug-nodbg.log").exists(), "debug-nodbg.log must NOT exist");
+    assert!(
+        dir.join("debug-dbg1.log").exists(),
+        "debug-dbg1.log should exist"
+    );
+    assert!(
+        !dir.join("debug-nodbg.log").exists(),
+        "debug-nodbg.log must NOT exist"
+    );
 
     // Verify ZERO secret occurrences in status JSON and every file in RUSH_DAEMON_DIR!
-    let forbidden = ["ghp_SUPERSECRET999", "ghp_INLINE_SECRET_888", "github_pat_SHOULD_NOT_LEAK"];
+    let forbidden = [
+        "ghp_SUPERSECRET999",
+        "ghp_INLINE_SECRET_888",
+        "github_pat_SHOULD_NOT_LEAK",
+    ];
     for s in forbidden {
         assert!(!st_json.contains(s), "secret {s} leaked into status JSON");
     }
@@ -435,7 +475,11 @@ fn secret_redaction_and_opt_in_debug_log() {
         if path.is_file() {
             let content = std::fs::read_to_string(&path).unwrap_or_default();
             for s in forbidden {
-                assert!(!content.contains(s), "secret {s} leaked into {}", path.display());
+                assert!(
+                    !content.contains(s),
+                    "secret {s} leaked into {}",
+                    path.display()
+                );
             }
         }
     }
@@ -450,7 +494,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     // GraphQL mutation rejection over `rpc.fifo`.
     let loopback_listener = TcpListener::bind("127.0.0.1:0").ok().filter(|l| {
         let addr = l.local_addr().ok();
-        addr.map_or(false, |a| std::net::TcpStream::connect(a).is_ok())
+        addr.is_some_and(|a| std::net::TcpStream::connect(a).is_ok())
     });
     let Some(listener) = loopback_listener else {
         let dir = unique_dir("gh-sandbox");
@@ -458,9 +502,15 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
         let mut_resp = daemon.rpc(
             r#"{"op":"gh_read","kind":"api_graphql","host":"github.com","query":"mutation { addComment(input:{}) { clientMutationId } }"}"#,
         );
-        assert!(mut_resp.contains("\"fallback\":true"), "mutation must fallback: {mut_resp}");
+        assert!(
+            mut_resp.contains("\"fallback\":true"),
+            "mutation must fallback: {mut_resp}"
+        );
         let unk_resp = daemon.rpc(r#"{"op":"gh_read","kind":"pr_create","host":"github.com"}"#);
-        assert!(unk_resp.contains("\"fallback\":true"), "unknown kind must fallback: {unk_resp}");
+        assert!(
+            unk_resp.contains("\"fallback\":true"),
+            "unknown kind must fallback: {unk_resp}"
+        );
         daemon.stop();
         let _ = std::fs::remove_dir_all(&dir);
         return;
@@ -571,14 +621,26 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
 
     // 1. `gh issue view 42 --repo acme/demo --json number,title,state`
     let r1 = Command::new(rush_bin())
-        .args(["-c", "gh issue view 42 --repo acme/demo --json number,title,state"])
+        .args([
+            "-c",
+            "gh issue view 42 --repo acme/demo --json number,title,state",
+        ])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
-    assert!(r1.status.success(), "stderr: {}", String::from_utf8_lossy(&r1.stderr));
+    assert!(
+        r1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
     let s1 = String::from_utf8(r1.stdout).unwrap();
-    assert!(s1.contains("\"number\":42") && s1.contains("\"title\":\"Fix bug\"") && s1.contains("\"state\":\"OPEN\""), "got: {s1}");
+    assert!(
+        s1.contains("\"number\":42")
+            && s1.contains("\"title\":\"Fix bug\"")
+            && s1.contains("\"state\":\"OPEN\""),
+        "got: {s1}"
+    );
 
     // 2. `gh issue list --repo acme/demo --json number,title` (filters out PR item #2!)
     let r2 = Command::new(rush_bin())
@@ -589,11 +651,17 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
         .unwrap();
     assert!(r2.status.success());
     let s2 = String::from_utf8(r2.stdout).unwrap();
-    assert!(s2.contains("\"number\":1") && !s2.contains("\"number\":2"), "got: {s2}");
+    assert!(
+        s2.contains("\"number\":1") && !s2.contains("\"number\":2"),
+        "got: {s2}"
+    );
 
     // 3. `gh pr list --repo acme/demo --json number,title,headRefName`
     let r3 = Command::new(rush_bin())
-        .args(["-c", "gh pr list --repo acme/demo --json number,title,headRefName"])
+        .args([
+            "-c",
+            "gh pr list --repo acme/demo --json number,title,headRefName",
+        ])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
@@ -604,14 +672,20 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
 
     // 4. `gh pr checks 7 --repo acme/demo --json name,bucket,state`
     let r4 = Command::new(rush_bin())
-        .args(["-c", "gh pr checks 7 --repo acme/demo --json name,bucket,state"])
+        .args([
+            "-c",
+            "gh pr checks 7 --repo acme/demo --json name,bucket,state",
+        ])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
     assert!(r4.status.success());
     let s4 = String::from_utf8(r4.stdout).unwrap();
-    assert!(s4.contains("\"name\":\"ci\"") && s4.contains("\"bucket\":\"pass\""), "got: {s4}");
+    assert!(
+        s4.contains("\"name\":\"ci\"") && s4.contains("\"bucket\":\"pass\""),
+        "got: {s4}"
+    );
 
     // 5. `gh pr diff 7 --repo acme/demo`
     let r5 = Command::new(rush_bin())
@@ -648,19 +722,30 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
         .output()
         .unwrap();
     assert!(r7.status.success());
-    assert!(String::from_utf8(r7.stdout).unwrap().contains("\"login\":\"alice\""));
+    assert!(String::from_utf8(r7.stdout)
+        .unwrap()
+        .contains("\"login\":\"alice\""));
 
     // 7b. `gh api graphql` mutation MUST NOT be handled by daemon (returns fallback:true)
     let mut_resp = daemon.rpc(
         r#"{"op":"gh_read","kind":"api_graphql","host":"github.com","query":"mutation { addComment(input:{}) { clientMutationId } }"}"#,
     );
-    assert!(mut_resp.contains("\"fallback\":true"), "mutation must fallback: {mut_resp}");
+    assert!(
+        mut_resp.contains("\"fallback\":true"),
+        "mutation must fallback: {mut_resp}"
+    );
 
     // 8. Verify `rush_daemon_calls` incremented and ZERO token leak in stats/files
     thread::sleep(Duration::from_millis(120));
     let st = daemon.rpc("{\"op\":\"status\"}");
-    assert!(!st.contains("ghp_MOCKTOKEN_12345"), "token leaked into status!");
-    assert!(!st.contains("\"rush_daemon_calls\":0"), "expected rush_daemon_calls > 0: {st}");
+    assert!(
+        !st.contains("ghp_MOCKTOKEN_12345"),
+        "token leaked into status!"
+    );
+    assert!(
+        !st.contains("\"rush_daemon_calls\":0"),
+        "expected rush_daemon_calls > 0: {st}"
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
@@ -671,7 +756,10 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
 #[cfg(target_os = "macos")]
 #[test]
 fn rush_binary_does_not_statically_link_libcurl() {
-    let out = Command::new("otool").args(["-L", rush_bin()]).output().unwrap();
+    let out = Command::new("otool")
+        .args(["-L", rush_bin()])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let txt = String::from_utf8_lossy(&out.stdout);
     assert!(

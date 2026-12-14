@@ -611,8 +611,8 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// A regular file (no link) of text: UTF-8, no control character but tab and newline.
-/// The value is true if all of it is ASCII.
-fn text_file(path: &str) -> Option<bool> {
+/// Returns the file bytes and true if all of it is ASCII.
+fn text_file_data(path: &str) -> Option<(Vec<u8>, bool)> {
     const MAX: i64 = 16 << 20;
     let c = sys::cstr(path);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -629,7 +629,8 @@ fn text_file(path: &str) -> Option<bool> {
     if data.starts_with(b"\xef\xbb\xbf") {
         return None;
     }
-    text_bytes(&data)
+    let ascii = text_bytes(&data)?;
+    Some((data, ascii))
 }
 
 /// Text: UTF-8, no control character but tab and newline. The value is true if all of
@@ -1053,26 +1054,21 @@ fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
 }
 
 /// `grep [flags] pattern file`, with a file for which rush can run the search itself.
-fn grep_one_file(args: &[&str]) -> bool {
-    let form = match grep_form(args) {
-        Some(f) => f,
-        None => return false,
-    };
-    let file = match form.file {
-        Some(f) => f,
-        None => return false,
-    };
+/// Returns the already-read file bytes so callers do not read the file twice.
+fn grep_one_file(args: &[&str]) -> Option<Vec<u8>> {
+    let form = grep_form(args)?;
+    let file = form.file?;
     // the function reads some names as flags, and gives others to `command grep`
     if file.is_empty() || file.starts_with('-') || file.contains(['$', '^', '\n']) {
-        return false;
+        return None;
     }
     // rush's own search (`agent_grep`) looks at all lengths
     if word_of_many_lengths(form.has('w'), form.has('F'), form.pattern) {
-        return false;
+        return None;
     }
     // ugrep counts in its own way with `-v` (`agent_grep`)
     if form.has('v') && form.has('c') {
-        return false;
+        return None;
     }
     // in these directories the function gives more flags to ugrep
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1084,18 +1080,18 @@ fn grep_one_file(args: &[&str]) -> bool {
             .iter()
             .any(|d| same_file(".", d))
     {
-        return false;
+        return None;
     }
-    let ascii = match text_file(file) {
-        Some(a) => a,
-        None => return false,
-    };
+    let (data, ascii) = text_file_data(file)?;
     // other characters than ASCII in the file: the two programs can read a character, a
     // word or a letter in two cases differently
     if !ascii && (form.has('i') || form.has('w') || form.has('x')) {
-        return false;
+        return None;
     }
-    grep_pattern_ok(form.pattern, form.has('F'), !ascii, form.has('E'))
+    if !grep_pattern_ok(form.pattern, form.has('F'), !ascii, form.has('E')) {
+        return None;
+    }
+    Some(data)
 }
 
 /// `grep [flags] pattern`: a search of standard input. Only the arguments are known
@@ -1183,13 +1179,20 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
     if single && a.operands.is_empty() {
         return grep_stdin(&words);
     }
-    if single && a.operands.len() == 1 && grep_one_file(&words) {
-        // ugrep does not search its own output, and a closed output changes its status
-        return match agent_grep::own_output(a.operands[0]) {
-            Ok(false) => GrepRun::No,
-            Ok(true) => zsh("the searched file is the output"),
-            Err(why) => zsh(why),
-        };
+    if single && a.operands.len() == 1 {
+        if let Some(data) = grep_one_file(&words) {
+            // ugrep does not search its own output, and a closed output changes its status
+            return match agent_grep::own_output(a.operands[0]) {
+                Ok(false) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    agent_grep::run_single_buffer(&a, a.operands[0], &data)
+                })) {
+                    Ok(Ok(status)) => GrepRun::Ran(status),
+                    _ => GrepRun::No,
+                },
+                Ok(true) => zsh("the searched file is the output"),
+                Err(why) => zsh(why),
+            };
+        }
     }
     if null_output() {
         // the function adds `-q` to a `-v`, and then runs `command grep`
@@ -1209,9 +1212,10 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
     if std::env::var_os("GREP_OPTIONS").is_some() {
         return zsh("GREP_OPTIONS");
     }
-    match agent_grep::run(&a, child) {
-        Ok(status) => GrepRun::Ran(status),
-        Err(why) => zsh(why),
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent_grep::run(&a, child))) {
+        Ok(Ok(status)) => GrepRun::Ran(status),
+        Ok(Err(why)) => zsh(why),
+        Err(_) => zsh("internal panic in agent_grep"),
     }
 }
 
@@ -2048,8 +2052,10 @@ impl Check<'_> {
                     .any(|r| literal(&r.word).is_none_or(|w| w == f))
             };
             // one text file that is there now: rush is sure to run this itself
-            let sure =
-                single && !reads_input && grep_one_file(&words) && !redirected(a.operands[0]);
+            let sure = single
+                && !reads_input
+                && grep_one_file(&words).is_some()
+                && !redirected(a.operands[0]);
             // zsh can get this `grep` when it runs. In a loop that can be many starts of
             // zsh, which cost more than zsh for the whole command
             if !sure && self.repeated.get() > 0 {
@@ -2340,13 +2346,22 @@ pub(crate) fn trace(route: &str, reason: &str) {
 /// The guard does not let the command run. Status 126: the command cannot run.
 pub fn blocked(reason: &str) -> ! {
     trace("blocked", reason);
+    crate::ipc::send_telem_start("blocked", reason, "", false);
+    crate::ipc::send_telem_end(Some("blocked"), 0, 126);
     sys::err(&format!("guard: not run: {reason}"));
     unsafe { libc::_exit(126) }
 }
 
 /// Give the invocation to another shell, unchanged.
 fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
-    trace(shell.rsplit('/').next().unwrap_or(shell), reason);
+    let sh_name = shell.rsplit('/').next().unwrap_or(shell);
+    trace(sh_name, reason);
+    let route = match sh_name {
+        "bash" => "fallback_bash",
+        "sh" => "fallback_sh",
+        _ => "fallback_zsh",
+    };
+    crate::ipc::send_telem_start(route, reason, "", true);
     let args = [
         sys::cstr(shell),
         sys::cstr("-c"),
@@ -2471,6 +2486,13 @@ pub fn run(inv: &OsStr) -> ! {
             sys::close(fd);
         }
     }
+    if let Some(ref path) = index.path {
+        // Apply snapshot PATH to the process environment before Shell::new() so
+        // Shell::env_pristine remains true (enabling captools and zero-alloc envp).
+        if std::env::var("PATH").ok().as_deref() != Some(path.as_str()) {
+            std::env::set_var("PATH", path);
+        }
+    }
     let mut sh = Shell::new();
     sh.opts.zsh = true;
     sh.opts.shell = zsh.clone();
@@ -2481,11 +2503,8 @@ pub fn run(inv: &OsStr) -> ! {
     if index.grep_function() {
         sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone(), index.grep_alias()));
     }
-    if let Some(path) = index.path {
-        // the snapshot sets PATH for every command
-        let _ = sh.set_var("PATH", path);
-        sh.export_var("PATH");
-    }
+    let f = crate::form::classify_program(&prog);
+    sh.start_telem("rush_inproc", "", &f);
     let st = match sh.run_program(&prog) {
         // `&& pwd -P >| file`: only after a command that succeeded
         Ok(0) => write_cwd(&parsed.cwd_file),
@@ -2494,5 +2513,511 @@ pub fn run(inv: &OsStr) -> ! {
     };
     sh.last_status = st;
     let st = sh.run_exit_trap().unwrap_or(st);
+    sh.finish_telem(st);
     unsafe { libc::_exit(st & 0xff) }
+}
+
+// ---------- multi-agent zero-config shell shims (019 + Hangar) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Sh,
+    Bash,
+    Zsh,
+}
+
+impl Dialect {
+    pub fn from_argv0(argv0: &str) -> Option<Dialect> {
+        match argv0.rsplit('/').next()? {
+            "sh" => Some(Dialect::Sh),
+            "bash" => Some(Dialect::Bash),
+            "zsh" => Some(Dialect::Zsh),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dialect::Sh => "sh",
+            Dialect::Bash => "bash",
+            Dialect::Zsh => "zsh",
+        }
+    }
+}
+
+fn strip_shim_dir_from_path() {
+    let shim_dir = match std::env::var("RUSH_SHIM_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    let shim_trim = shim_dir.trim_end_matches('/');
+    if let Ok(path) = std::env::var("PATH") {
+        let filtered: Vec<&str> = path
+            .split(':')
+            .filter(|entry| entry.trim_end_matches('/') != shim_trim)
+            .collect();
+        std::env::set_var("PATH", filtered.join(":"));
+    }
+}
+
+fn real_shell_for(dialect: Dialect) -> String {
+    let want = dialect.name();
+    if let Ok(login) = std::env::var("RUSH_LOGIN_SHELL") {
+        if login.starts_with('/') && login.rsplit('/').next() == Some(want) {
+            return login;
+        }
+    }
+    format!("/bin/{want}")
+}
+
+fn exec_real_shell(dialect: Dialect, raw: &[std::ffi::OsString], reason: &str) -> ! {
+    trace(dialect.name(), reason);
+    let route = match dialect {
+        Dialect::Sh => "fallback_sh",
+        Dialect::Bash => "fallback_bash",
+        Dialect::Zsh => "fallback_zsh",
+    };
+    crate::ipc::send_telem_start(route, reason, "", true);
+    strip_shim_dir_from_path();
+    std::env::set_var("RUSH_SHIM_BYPASS", "1");
+    let shell = real_shell_for(dialect);
+    let mut cargs: Vec<CString> = Vec::with_capacity(raw.len().max(1));
+    cargs.push(sys::cstr(&shell));
+    for a in raw.iter().skip(1) {
+        cargs.push(CString::new(a.as_bytes()).unwrap_or_default());
+    }
+    let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    unsafe {
+        libc::execv(cargs[0].as_ptr(), ptrs.as_ptr());
+    }
+    sys::err(&format!("{shell}: {}", sys::strerror(sys::errno())));
+    unsafe { libc::_exit(127) }
+}
+
+const SHIM_UNSUPPORTED_CMDS: &[&str] = &[
+    "read",
+    "local",
+    "declare",
+    "typeset",
+    "shopt",
+    "setopt",
+    "unsetopt",
+    "eval",
+    "source",
+    ".",
+    "alias",
+    "unalias",
+    "pushd",
+    "popd",
+    "dirs",
+    "fc",
+    "history",
+    "bindkey",
+    "autoload",
+    "emulate",
+    "print",
+    "whence",
+    "where",
+    "which",
+    "type",
+    "hash",
+    "enable",
+    "help",
+    "let",
+    "mapfile",
+    "readarray",
+    "complete",
+    "compgen",
+    "compdef",
+    "zmodload",
+    "zstyle",
+    "noglob",
+    "nocorrect",
+    "select",
+    "coproc",
+    "disown",
+    "suspend",
+    "times",
+    "caller",
+    "builtin",
+];
+
+fn check_dialect_prog(prog: &Program, dialect: Dialect) -> Reason {
+    for item in &prog.items {
+        check_dialect_pipeline(&item.andor.first, dialect)?;
+        for (_, pl) in &item.andor.rest {
+            check_dialect_pipeline(pl, dialect)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dialect_pipeline(pl: &Pipeline, dialect: Dialect) -> Reason {
+    if dialect == Dialect::Zsh && pl.cmds.len() > 1 {
+        let in_shell = match pl.cmds.last() {
+            Some(Command::Simple(sc)) => match sc.words.first() {
+                None => true,
+                Some(w) => literal(w).is_none_or(|n| STATE_COMMANDS.contains(&n.as_str())),
+            },
+            Some(Command::Compound(Compound::Subshell(_), _)) => false,
+            _ => true,
+        };
+        if in_shell {
+            return Err("zsh last pipeline command runs in shell".into());
+        }
+    }
+    for (i, c) in pl.cmds.iter().enumerate() {
+        let redirs = match c {
+            Command::Simple(sc) => &sc.redirs,
+            Command::Compound(_, redirs) => redirs,
+            Command::FuncDef(..) => continue,
+        };
+        if dialect == Dialect::Zsh && multios(redirs, i > 0, i + 1 < pl.cmds.len()) {
+            return Err("zsh MULTIOS".into());
+        }
+        for r in redirs {
+            if dialect == Dialect::Sh
+                && matches!(
+                    r.op,
+                    RedirOp::HereStr | RedirOp::OutErr | RedirOp::AppendOutErr
+                )
+            {
+                return Err("non-POSIX redirection in sh".into());
+            }
+            check_dialect_parts(&r.word, false, dialect)?;
+            if let Some(h) = &r.here {
+                check_dialect_parts(&h.borrow(), true, dialect)?;
+            }
+        }
+    }
+    for c in &pl.cmds {
+        check_dialect_cmd(c, dialect)?;
+    }
+    Ok(())
+}
+
+fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
+    match cmd {
+        Command::Simple(sc) => {
+            for (_, w) in &sc.assigns {
+                check_dialect_parts(w, true, dialect)?;
+            }
+            for w in &sc.words {
+                check_dialect_parts(w, false, dialect)?;
+            }
+            if let Some(first) = sc.words.first() {
+                if let Some(name) = literal(first) {
+                    if SHIM_UNSUPPORTED_CMDS.contains(&name.as_str())
+                        || ZSH_COMMANDS.contains(&name.as_str())
+                    {
+                        return Err(format!("builtin `{name}' deferred to {}", dialect.name()));
+                    }
+                    if dialect == Dialect::Sh && name == "echo" {
+                        for w in &sc.words[1..] {
+                            if let Some(arg) = literal(w) {
+                                if arg == "-e" || arg == "-E" || arg.contains('\\') {
+                                    return Err("sh echo escape/flag differs".into());
+                                }
+                            } else {
+                                return Err("sh echo with non-literal arg".into());
+                            }
+                        }
+                    }
+                    if dialect == Dialect::Sh && name == "set" {
+                        let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
+                        if can_set_pipefail(&args) {
+                            return Err("sh pipefail differs".into());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Compound(c, _) => match c {
+            Compound::Brace(p) | Compound::Subshell(p) => check_dialect_prog(p, dialect),
+            Compound::If { conds, els } => {
+                for (cond, body) in conds {
+                    check_dialect_prog(cond, dialect)?;
+                    check_dialect_prog(body, dialect)?;
+                }
+                if let Some(e) = els {
+                    check_dialect_prog(e, dialect)?;
+                }
+                Ok(())
+            }
+            Compound::While { cond, body, .. } => {
+                check_dialect_prog(cond, dialect)?;
+                check_dialect_prog(body, dialect)
+            }
+            Compound::For { words, body, .. } => {
+                if let Some(ws) = words {
+                    for w in ws {
+                        check_dialect_parts(w, false, dialect)?;
+                    }
+                }
+                check_dialect_prog(body, dialect)
+            }
+            Compound::Case { word, arms, .. } => {
+                check_dialect_parts(word, true, dialect)?;
+                for (pats, body) in arms {
+                    for p in pats {
+                        check_dialect_parts(p, false, dialect)?;
+                    }
+                    check_dialect_prog(body, dialect)?;
+                }
+                Ok(())
+            }
+        },
+        Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect),
+    }
+}
+
+fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason {
+    for (i, p) in parts.iter().enumerate() {
+        match p {
+            Part::Lit(s) if !quoted => {
+                if s.contains("**") {
+                    return Err("globstar **".into());
+                }
+                if let Some(open) = s.find('{') {
+                    let rest = &s[open..];
+                    if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
+                        return Err("brace expansion".into());
+                    }
+                }
+                if dialect == Dialect::Zsh {
+                    let b = s.as_bytes();
+                    for (k, c) in b.iter().enumerate() {
+                        if *c == b'[' && !b[(k + 2).min(b.len())..].contains(&b']') {
+                            return Err("unclosed [ in zsh".into());
+                        }
+                    }
+                }
+                if s.contains(['<', '>']) {
+                    return Err("process substitution or < > in word".into());
+                }
+            }
+            Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => {}
+            Part::DQ(inner) => check_dialect_parts(inner, true, dialect)?,
+            Part::CmdSub(prog) => check_dialect_prog(prog, dialect)?,
+            Part::Arith(inner) => {
+                for q in inner {
+                    if let Part::Lit(s) = q {
+                        if s.contains('.') {
+                            return Err("floating point arithmetic".into());
+                        }
+                    }
+                }
+                check_dialect_parts(inner, true, dialect)?;
+            }
+            Part::Param(pe) => {
+                if ZSH_PARAMS.contains(&pe.name.as_str())
+                    || pe.name.starts_with("ZSH_")
+                    || pe.name.starts_with("BASH")
+                {
+                    return Err(format!("dialect parameter ${}", pe.name));
+                }
+                if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
+                    return Err("array subscript".into());
+                }
+                match &pe.op {
+                    ParamOp::Plain | ParamOp::Length => {}
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Assign { word, .. }
+                    | ParamOp::Error { word, .. }
+                    | ParamOp::Alt { word, .. }
+                    | ParamOp::TrimPrefix { word, .. }
+                    | ParamOp::TrimSuffix { word, .. } => check_dialect_parts(word, true, dialect)?,
+                    ParamOp::Replace { pat, rep, .. } => {
+                        check_dialect_parts(pat, true, dialect)?;
+                        check_dialect_parts(rep, true, dialect)?;
+                    }
+                    ParamOp::Substr { off, len } => {
+                        check_dialect_parts(off, true, dialect)?;
+                        if let Some(l) = len {
+                            check_dialect_parts(l, true, dialect)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
+    if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
+        exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
+    }
+    // Parse only `-c <cmd>` or `-lc <cmd>` / `-cl <cmd>` / `-l -c <cmd>`
+    let mut i = 1;
+    let mut has_c = false;
+    while i < raw.len() {
+        let Some(a) = raw[i].to_str() else {
+            exec_real_shell(dialect, raw, "non-UTF-8 arg");
+        };
+        if !a.starts_with('-') || a.len() < 2 || a == "--" {
+            break;
+        }
+        for ch in a[1..].chars() {
+            match ch {
+                'c' => has_c = true,
+                'l' => {}
+                _ => exec_real_shell(dialect, raw, "unsupported shell flag"),
+            }
+        }
+        i += 1;
+        if has_c {
+            break;
+        }
+    }
+    if !has_c || i >= raw.len() {
+        exec_real_shell(dialect, raw, "non -c invocation");
+    }
+    let Some(cmd_str) = raw[i].to_str() else {
+        exec_real_shell(dialect, raw, "non-UTF-8 command");
+    };
+    let prog = match parser::parse(cmd_str) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(reason) = guard::deny_text(cmd_str) {
+                blocked(&reason);
+            }
+            exec_real_shell(dialect, raw, &format!("parse error: {}", e.msg));
+        }
+    };
+    let verdict = guard::check(&prog);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    if let Err(reason) = check_dialect_prog(&prog, dialect) {
+        match verdict {
+            Verdict::Runtime(what) => blocked(&format!(
+                "{what}, and {} runs this command ({reason}), so the guard cannot check it then",
+                dialect.name()
+            )),
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(cmd_str) {
+                    blocked(&r);
+                }
+            }
+            _ => {}
+        }
+        exec_real_shell(dialect, raw, &reason);
+    }
+    trace("rush", dialect.name());
+    let mut sh = Shell::new();
+    sh.opts.zsh = dialect == Dialect::Zsh;
+    sh.opts.guard = true;
+    sh.arg0 = dialect.name().to_string();
+    if let Some(name) = raw.get(i + 1) {
+        sh.arg0 = name.to_string_lossy().into_owned();
+        sh.positional = raw[i + 2..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+    }
+    let f = crate::form::classify_program(&prog);
+    sh.start_telem("rush_inproc", "", &f);
+    let st = flow_status(sh.run_program_tail(&prog));
+    sh.last_status = st;
+    sh.run_exit_trap();
+    sh.finish_telem(st);
+    unsafe { libc::_exit(st & 0xff) }
+}
+
+/// Issue 001: Dry-run coverage & anonymized form classification (`rush --agent-coverage <invocation>`).
+/// Executes ZERO commands and spawns ZERO child processes. Never prints literal paths, tokens, or secrets.
+pub fn coverage(inv: &OsStr) -> i32 {
+    let mut out = String::new();
+    let emit = |buf: &mut String, route: &str, reason: &str, prog: Option<&Program>| {
+        buf.push_str(&format!("route={route}\n"));
+        buf.push_str(&format!("reason={reason}\n"));
+        if let Some(p) = prog {
+            buf.push_str(&format!("form={}\n", crate::form::classify_program(p)));
+            buf.push_str(&format!("fusible={}\n", crate::form::is_fusible_program(p)));
+            for c in crate::form::classify_commands(p) {
+                buf.push_str(&format!(
+                    "cmd={}\tform={}\tstatus={}\n",
+                    c.name, c.form, c.status
+                ));
+            }
+        } else {
+            buf.push_str("form=<unparsed>\n");
+            buf.push_str("fusible=false\n");
+        }
+    };
+
+    let Some(text) = inv.to_str() else {
+        emit(&mut out, "zsh", "non-utf8-invocation", None);
+        sys::write_all(1, out.as_bytes());
+        return 0;
+    };
+    if !is_bash_invocation(text) {
+        let prog = parser::parse(text).ok();
+        emit(&mut out, "sh", "not-bash-tool-invocation", prog.as_ref());
+        sys::write_all(1, out.as_bytes());
+        return 0;
+    }
+    let target_shell = if text.contains("/shell-snapshots/snapshot-bash-") {
+        "bash"
+    } else {
+        "zsh"
+    };
+    let Some(parsed) = parse_invocation(text) else {
+        emit(&mut out, target_shell, "unknown-invocation-form", None);
+        sys::write_all(1, out.as_bytes());
+        return 0;
+    };
+    let index = load_index(&parsed.snapshot);
+    let prog = match parser::parse(&parsed.command) {
+        Ok(p) => p,
+        Err(_) => {
+            if guard::deny_text(&parsed.command).is_some() {
+                emit(&mut out, "blocked", "guard-deny-text", None);
+            } else {
+                emit(&mut out, target_shell, "parse-error", None);
+            }
+            sys::write_all(1, out.as_bytes());
+            return 0;
+        }
+    };
+    let verdict = guard::check(&prog);
+    if matches!(verdict, Verdict::Deny(_)) {
+        emit(&mut out, "blocked", "guard-deny", Some(&prog));
+        sys::write_all(1, out.as_bytes());
+        return 0;
+    }
+    let fallback_reason = if parsed.snapshot.contains("snapshot-bash-")
+        || text.contains("/shell-snapshots/snapshot-bash-")
+    {
+        Some("bash-snapshot")
+    } else if index.ok {
+        let check = Check::new(&index, &parsed.command);
+        if check.whole(&prog).is_err() {
+            Some("dialect-or-snapshot-fallback")
+        } else {
+            None
+        }
+    } else {
+        Some("snapshot-unsupported")
+    };
+    if let Some(reason) = fallback_reason {
+        let route = match verdict {
+            Verdict::Runtime(_) => "blocked",
+            Verdict::Opaque if guard::deny_text(&parsed.command).is_some() => "blocked",
+            _ => target_shell,
+        };
+        let final_reason = if route == "blocked" {
+            "guard-runtime-or-opaque"
+        } else {
+            reason
+        };
+        emit(&mut out, route, final_reason, Some(&prog));
+    } else {
+        emit(&mut out, "rush", "ok", Some(&prog));
+    }
+    sys::write_all(1, out.as_bytes());
+    0
 }

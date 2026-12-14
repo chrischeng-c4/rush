@@ -48,7 +48,10 @@ impl ShimEnv {
         ];
         env.extend_from_slice(extra_env);
         let o = run_in(&self.fx.dir, shim_bin.to_str().unwrap(), args, None, &env);
-        let t = std::fs::read_to_string(&trace).unwrap_or_default().trim_end().to_string();
+        let t = std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
         (o, t)
     }
 }
@@ -58,9 +61,21 @@ fn proven_commands_run_in_rush_with_dialect_parity() {
     let e = ShimEnv::new("019-proven");
     let cases = [
         ("sh", &["-c", "x='a b'; printf '<%s>\\n' $x"][..], "/bin/sh"),
-        ("bash", &["-c", "x='a b'; printf '<%s>\\n' $x"][..], "/bin/bash"),
-        ("bash", &["-lc", "x='a b'; printf '<%s>\\n' $x"][..], "/bin/bash"),
-        ("zsh", &["-c", "x='a b'; printf '<%s>\\n' $x"][..], "/bin/zsh"),
+        (
+            "bash",
+            &["-c", "x='a b'; printf '<%s>\\n' $x"][..],
+            "/bin/bash",
+        ),
+        (
+            "bash",
+            &["-lc", "x='a b'; printf '<%s>\\n' $x"][..],
+            "/bin/bash",
+        ),
+        (
+            "zsh",
+            &["-c", "x='a b'; printf '<%s>\\n' $x"][..],
+            "/bin/zsh",
+        ),
         ("zsh", &["-lc", "echo hello world"][..], "/bin/zsh"),
         ("bash", &["-c", "echo *.zzz"][..], "/bin/bash"),
         ("sh", &["-c", "echo *.zzz"][..], "/bin/sh"),
@@ -74,8 +89,14 @@ fn proven_commands_run_in_rush_with_dialect_parity() {
             "expected {shim} {args:?} to run in rush, got trace={trace:?}"
         );
         assert_eq!(r.code, ref_out.code, "code mismatch for {shim} {args:?}");
-        assert_eq!(r.stdout, ref_out.stdout, "stdout mismatch for {shim} {args:?}");
-        assert_eq!(r.stderr, ref_out.stderr, "stderr mismatch for {shim} {args:?}");
+        assert_eq!(
+            r.stdout, ref_out.stdout,
+            "stdout mismatch for {shim} {args:?}"
+        );
+        assert_eq!(
+            r.stderr, ref_out.stderr,
+            "stderr mismatch for {shim} {args:?}"
+        );
     }
 }
 
@@ -83,7 +104,11 @@ fn proven_commands_run_in_rush_with_dialect_parity() {
 fn unproven_constructs_fallback_to_real_shell_without_loop() {
     let e = ShimEnv::new("019-fallback");
     let cases = [
-        ("bash", &["-c", "a=(one two); echo ${a[1]}"][..], "/bin/bash"),
+        (
+            "bash",
+            &["-c", "a=(one two); echo ${a[1]}"][..],
+            "/bin/bash",
+        ),
         ("bash", &["-c", "echo {a,b,c}"][..], "/bin/bash"),
         ("zsh", &["-c", "a=(one two); echo $a[2]"][..], "/bin/zsh"),
         ("sh", &["-c", "echo -e 'a\\nb'"][..], "/bin/sh"),
@@ -97,7 +122,10 @@ fn unproven_constructs_fallback_to_real_shell_without_loop() {
             "expected {shim} {args:?} to fallback to {shim}, got trace={trace:?}"
         );
         assert_eq!(r.code, ref_out.code, "code mismatch for {shim} {args:?}");
-        assert_eq!(r.stdout, ref_out.stdout, "stdout mismatch for {shim} {args:?}");
+        assert_eq!(
+            r.stdout, ref_out.stdout,
+            "stdout mismatch for {shim} {args:?}"
+        );
     }
 }
 
@@ -105,7 +133,11 @@ fn unproven_constructs_fallback_to_real_shell_without_loop() {
 fn bypass_env_and_non_c_scripts_pass_through_cleanly() {
     let e = ShimEnv::new("019-bypass");
     // RUSH_SHIM_BYPASS=1 must bypass rush and exec real shell directly
-    let (r, trace) = e.run_shim("bash", &["-c", "echo bypassed"], &[("RUSH_SHIM_BYPASS", "1")]);
+    let (r, trace) = e.run_shim(
+        "bash",
+        &["-c", "echo bypassed"],
+        &[("RUSH_SHIM_BYPASS", "1")],
+    );
     assert_eq!(r.code, 0);
     assert_eq!(r.stdout, "bypassed\n");
     assert_ne!(trace.split('\t').next().unwrap_or(""), "rush");
@@ -122,6 +154,10 @@ fn bypass_env_and_non_c_scripts_pass_through_cleanly() {
 fn shim_runs_guard_on_destructive_commands() {
     let e = ShimEnv::new("019-guard");
     let (r, trace) = e.run_shim("bash", &["-c", "sudo rm -rf /"], &[]);
-    assert_eq!(r.code, 126, "guard must block sudo rm -rf /: stderr={:?}", r.stderr);
+    assert_eq!(
+        r.code, 126,
+        "guard must block sudo rm -rf /: stderr={:?}",
+        r.stderr
+    );
     assert_eq!(trace.split('\t').next().unwrap_or(""), "blocked");
 }

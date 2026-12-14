@@ -8,9 +8,9 @@ use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "basename", "cat", "cut", "dirname", "env", "find", "grep", "head", "hostname", "id", "ls",
-    "mkdir", "printenv", "sed", "seq", "sort", "tail", "touch", "tr", "uname", "uniq", "wc",
-    "which", "whoami",
+    "base64", "basename", "cat", "cp", "cut", "date", "dirname", "env", "find", "grep", "head",
+    "hostname", "id", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep", "sort", "tail",
+    "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
 ];
 
 /// The variables of the environment that change the result of a tool.
@@ -33,7 +33,19 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 pub fn run(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
-    let r = run_tool(name, args, io);
+    let had_output = !io.buf.is_empty();
+    let r =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_tool(name, args, io))) {
+            Ok(res) => res,
+            Err(_) => {
+                if !had_output && io.buf.is_empty() && !io.failed {
+                    None
+                } else {
+                    msg(io, &format!("rush: {name}: internal error"));
+                    Some(1)
+                }
+            }
+        };
     if r.is_none() && std::env::var_os("RUSH_TOOL_STRICT").is_some() {
         // for the tests: show that the form is not run in the process
         msg(io, &format!("rush: {name}: not an in-process form"));
@@ -68,6 +80,13 @@ fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
         "env" => captools::env(args, io),
         "printenv" => captools::printenv(args, io),
         "which" => captools::which(args, io),
+        "sleep" => sleep_tool(args),
+        "cp" => cp_tool(args, io),
+        "date" => date_tool(args, io),
+        "base64" => base64_tool(args, io),
+        "tee" => tee_tool(args, io),
+        "shasum" => shasum_tool(args, io),
+        "timeout" => timeout_tool(args, io),
         _ => None,
     }
 }
@@ -1387,4 +1406,802 @@ fn long_listing(dir: &str, names: &[Vec<u8>]) -> Option<Vec<u8>> {
         out.push(b'\n');
     }
     Some(out)
+}
+
+// ---------- Issue 004: Small tools group 1 ----------
+
+fn parse_duration_secs(s: &str) -> Option<f64> {
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return None;
+    }
+    let num = s.strip_suffix('s').unwrap_or(s);
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let v: f64 = num.parse().ok()?;
+    if !v.is_finite() || v < 0.0 || v > 86400.0 {
+        return None;
+    }
+    Some(v)
+}
+
+fn sleep_tool(args: &[String]) -> Option<i32> {
+    if args.len() != 1 {
+        return None;
+    }
+    let secs = parse_duration_secs(&args[0])?;
+    if secs == 0.0 {
+        return Some(0);
+    }
+    let whole = secs.trunc() as libc::time_t;
+    let nanos = ((secs - secs.trunc()) * 1_000_000_000.0).round() as libc::c_long;
+    let mut req = libc::timespec {
+        tv_sec: whole + (nanos / 1_000_000_000) as libc::time_t,
+        tv_nsec: nanos % 1_000_000_000,
+    };
+    let mut rem = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        let rc = unsafe { libc::nanosleep(&req, &mut rem) };
+        if rc == 0 {
+            return Some(0);
+        }
+        if sys::errno() == libc::EINTR {
+            req = rem;
+            continue;
+        }
+        return Some(1);
+    }
+}
+
+fn cp_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    if args.len() != 2 || args[0].starts_with('-') || args[1].starts_with('-') {
+        return None;
+    }
+    let src = &args[0];
+    let dst = &args[1];
+    let src_st = match stat(src) {
+        Some(st) => st,
+        None => {
+            let e = sys::errno();
+            msg(io, &format!("cp: {src}: {}", sys::strerror(e)));
+            return Some(1);
+        }
+    };
+    if is_dir(&src_st) || !is_reg(&src_st) {
+        return None;
+    }
+    let target = match stat(dst) {
+        Some(dst_st) if is_dir(&dst_st) => {
+            let base = src.rsplit('/').next().unwrap_or(src);
+            format!("{}/{}", dst.trim_end_matches('/'), base)
+        }
+        Some(dst_st) if dst_st.st_dev == src_st.st_dev && dst_st.st_ino == src_st.st_ino => {
+            return None;
+        }
+        _ => dst.clone(),
+    };
+    if let Some(t_st) = stat(&target) {
+        if t_st.st_dev == src_st.st_dev && t_st.st_ino == src_st.st_ino {
+            return None;
+        }
+    }
+    let in_fd = match open_read(src) {
+        Ok(fd) => fd,
+        Err(e) => {
+            msg(io, &format!("cp: {src}: {}", sys::strerror(e)));
+            return Some(1);
+        }
+    };
+    let mode = (src_st.st_mode & 0o777) as u32;
+    let out_fd = sys::open(
+        &target,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+        mode,
+    );
+    if out_fd < 0 {
+        let e = sys::errno();
+        sys::close(in_fd);
+        msg(io, &format!("cp: {target}: {}", sys::strerror(e)));
+        return Some(1);
+    }
+    let mut buf = vec![0u8; 65536];
+    let mut st = 0;
+    loop {
+        let n = sys::read_fd(in_fd, &mut buf);
+        if n < 0 {
+            msg(io, &format!("cp: {src}: {}", sys::strerror(sys::errno())));
+            st = 1;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if !sys::write_all(out_fd, &buf[..n as usize]) {
+            msg(
+                io,
+                &format!("cp: {target}: {}", sys::strerror(sys::errno())),
+            );
+            st = 1;
+            break;
+        }
+    }
+    sys::close(in_fd);
+    sys::close(out_fd);
+    Some(st)
+}
+
+fn date_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    if std::env::var_os("TZ").is_some() {
+        return None;
+    }
+    let fmt = match args {
+        [] => "%a %b %e %H:%M:%S %Z %Y",
+        [f] if f.starts_with('+') && !f.contains('\0') && !f.contains("%N") => &f[1..],
+        _ => return None,
+    };
+    unsafe {
+        libc::setlocale(libc::LC_TIME, c"".as_ptr());
+    }
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return None;
+    }
+    if fmt.is_empty() {
+        io.write(b"\n");
+        return Some(0);
+    }
+    let cfmt = sys::cstr(fmt);
+    let mut buf = vec![0u8; 256];
+    let n = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            cfmt.as_ptr(),
+            &tm,
+        )
+    };
+    if n == 0 {
+        return None;
+    }
+    io.write(&buf[..n]);
+    io.write(b"\n");
+    Some(0)
+}
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_dec_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_encode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4 + 1);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(B64_ENC[((n >> 18) & 63) as usize]);
+        out.push(B64_ENC[((n >> 12) & 63) as usize]);
+        out.push(B64_ENC[((n >> 6) & 63) as usize]);
+        out.push(B64_ENC[(n & 63) as usize]);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(B64_ENC[((n >> 18) & 63) as usize]);
+            out.push(B64_ENC[((n >> 12) & 63) as usize]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(B64_ENC[((n >> 18) & 63) as usize]);
+            out.push(B64_ENC[((n >> 12) & 63) as usize]);
+            out.push(B64_ENC[((n >> 6) & 63) as usize]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    out.push(b'\n');
+    out
+}
+
+fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            quad[qlen] = 0;
+            qlen += 1;
+        } else {
+            if pad > 0 {
+                return None;
+            }
+            quad[qlen] = b64_dec_val(b)?;
+            qlen += 1;
+        }
+        if qlen == 4 {
+            let n = ((quad[0] as u32) << 18)
+                | ((quad[1] as u32) << 12)
+                | ((quad[2] as u32) << 6)
+                | (quad[3] as u32);
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad == 0 {
+                out.push(n as u8);
+            }
+            qlen = 0;
+            pad = 0;
+        }
+    }
+    if qlen != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn base64_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    let mut decode = false;
+    let mut input_file: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "-D" => {
+                decode = true;
+                i += 1;
+            }
+            "-i" => {
+                let f = args.get(i + 1)?;
+                if f.starts_with('-') && f != "-" {
+                    return None;
+                }
+                input_file = Some(f.as_str());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    const MAX_B64: u64 = 16 << 20;
+    let data = match input_file {
+        Some(f) if f != "-" => {
+            let st = stat(f)?;
+            if !is_reg(&st) || (st.st_size as u64) > MAX_B64 {
+                return None;
+            }
+            std::fs::read(f).ok()?
+        }
+        _ => {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 16384];
+            loop {
+                let n = sys::read_fd(0, &mut chunk);
+                if n < 0 {
+                    return Some(1);
+                }
+                if n == 0 {
+                    break;
+                }
+                if out.len() + (n as usize) > (MAX_B64 as usize) {
+                    return Some(1);
+                }
+                out.extend_from_slice(&chunk[..n as usize]);
+            }
+            out
+        }
+    };
+    if decode {
+        match base64_decode(&data) {
+            Some(decoded) => {
+                io.write(&decoded);
+                Some(0)
+            }
+            None => Some(1),
+        }
+    } else {
+        let encoded = base64_encode(&data);
+        io.write(&encoded);
+        Some(0)
+    }
+}
+
+fn tee_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    let (append, files) = match args {
+        [f, rest @ ..] if f == "-a" => (true, rest),
+        _ => (false, args),
+    };
+    if files.iter().any(|f| f.starts_with('-')) {
+        return None;
+    }
+    let flags = libc::O_WRONLY
+        | libc::O_CREAT
+        | libc::O_CLOEXEC
+        | if append {
+            libc::O_APPEND
+        } else {
+            libc::O_TRUNC
+        };
+    let mut fds: Vec<(i32, &str)> = Vec::with_capacity(files.len());
+    let mut st = 0;
+    for f in files {
+        let fd = sys::open(f, flags, 0o666);
+        if fd < 0 {
+            msg(io, &format!("tee: {f}: {}", sys::strerror(sys::errno())));
+            st = 1;
+        } else {
+            fds.push((fd, f.as_str()));
+        }
+    }
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = sys::read_fd(0, &mut buf);
+        if n < 0 {
+            msg(io, &format!("tee: stdin: {}", sys::strerror(sys::errno())));
+            st = 1;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n as usize];
+        io.write(slice);
+        for &(fd, name) in &fds {
+            if !sys::write_all(fd, slice) {
+                msg(io, &format!("tee: {name}: {}", sys::strerror(sys::errno())));
+                st = 1;
+            }
+        }
+    }
+    for (fd, _) in fds {
+        sys::close(fd);
+    }
+    Some(st)
+}
+
+// Pure Rust SHA-1 (FIPS 180-4)
+struct Sha1 {
+    h: [u32; 5],
+    buf: [u8; 64],
+    len: usize,
+    total: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Sha1 {
+            h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            buf: [0; 64],
+            len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        if self.len > 0 {
+            let take = (64 - self.len).min(data.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+            self.len += take;
+            data = &data[take..];
+            if self.len == 64 {
+                let b = self.buf;
+                self.compress(&b);
+                self.len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut b = [0u8; 64];
+            b.copy_from_slice(&data[..64]);
+            self.compress(&b);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.len = data.len();
+        }
+    }
+
+    fn finish(mut self) -> String {
+        let bits = self.total * 8;
+        self.buf[self.len] = 0x80;
+        self.len += 1;
+        if self.len > 56 {
+            self.buf[self.len..64].fill(0);
+            let b = self.buf;
+            self.compress(&b);
+            self.len = 0;
+        }
+        self.buf[self.len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let b = self.buf;
+        self.compress(&b);
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}",
+            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4]
+        )
+    }
+}
+
+// Pure Rust SHA-256 (FIPS 180-4)
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    len: usize,
+    total: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0; 64],
+            len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        if self.len > 0 {
+            let take = (64 - self.len).min(data.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+            self.len += take;
+            data = &data[take..];
+            if self.len == 64 {
+                let b = self.buf;
+                self.compress(&b);
+                self.len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut b = [0u8; 64];
+            b.copy_from_slice(&data[..64]);
+            self.compress(&b);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.len = data.len();
+        }
+    }
+
+    fn finish(mut self) -> String {
+        let bits = self.total * 8;
+        self.buf[self.len] = 0x80;
+        self.len += 1;
+        if self.len > 56 {
+            self.buf[self.len..64].fill(0);
+            let b = self.buf;
+            self.compress(&b);
+            self.len = 0;
+        }
+        self.buf[self.len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let b = self.buf;
+        self.compress(&b);
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7]
+        )
+    }
+}
+
+fn hash_fd(fd: i32, sha256: bool) -> Result<String, i32> {
+    let mut buf = vec![0u8; 65536];
+    if sha256 {
+        let mut h = Sha256::new();
+        loop {
+            let n = sys::read_fd(fd, &mut buf);
+            if n < 0 {
+                return Err(sys::errno());
+            }
+            if n == 0 {
+                return Ok(h.finish());
+            }
+            h.update(&buf[..n as usize]);
+        }
+    } else {
+        let mut h = Sha1::new();
+        loop {
+            let n = sys::read_fd(fd, &mut buf);
+            if n < 0 {
+                return Err(sys::errno());
+            }
+            if n == 0 {
+                return Ok(h.finish());
+            }
+            h.update(&buf[..n as usize]);
+        }
+    }
+}
+
+fn shasum_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    let mut sha256 = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-a" {
+            let alg = args.get(i + 1)?.as_str();
+            match alg {
+                "1" => sha256 = false,
+                "256" => sha256 = true,
+                _ => return None,
+            }
+            i += 2;
+        } else if let Some(alg) = a.strip_prefix("-a") {
+            match alg {
+                "1" => sha256 = false,
+                "256" => sha256 = true,
+                _ => return None,
+            }
+            i += 1;
+        } else if a.starts_with('-') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    let files = &args[i..];
+    if files.iter().any(|f| f.starts_with('-')) {
+        return None;
+    }
+    if files.is_empty() {
+        return match hash_fd(0, sha256) {
+            Ok(hex) => {
+                io.str(&format!("{hex}  -\n"));
+                Some(0)
+            }
+            Err(e) => {
+                msg(io, &format!("shasum: -: {}", sys::strerror(e)));
+                Some(1)
+            }
+        };
+    }
+    let mut st = 0;
+    for f in files {
+        match open_read(f) {
+            Ok(fd) => {
+                let res = hash_fd(fd, sha256);
+                sys::close(fd);
+                match res {
+                    Ok(hex) => io.str(&format!("{hex}  {f}\n")),
+                    Err(e) => {
+                        msg(io, &format!("shasum: {f}: {}", sys::strerror(e)));
+                        st = 1;
+                    }
+                }
+            }
+            Err(e) => {
+                msg(io, &format!("shasum: {f}: {}", sys::strerror(e)));
+                st = 1;
+            }
+        }
+    }
+    Some(st)
+}
+
+fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    if args.len() < 2 {
+        return None;
+    }
+    let secs = parse_duration_secs(&args[0])?;
+    let cmd = &args[1];
+    if cmd.is_empty() || cmd.starts_with('-') {
+        return None;
+    }
+    let resolved = if cmd.contains('/') {
+        cmd.clone()
+    } else {
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let mut found = None;
+        for dir in path.split(':') {
+            let full = if dir.is_empty() {
+                cmd.clone()
+            } else {
+                format!("{dir}/{cmd}")
+            };
+            let c = sys::cstr(&full);
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::stat(c.as_ptr(), &mut st) == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && libc::access(c.as_ptr(), libc::X_OK) == 0
+                {
+                    found = Some(full);
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    io.flush();
+    let cpath = sys::cstr(&resolved);
+    let cargs: Vec<std::ffi::CString> = args[1..].iter().map(|a| sys::cstr(a)).collect();
+    let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let mut pid: libc::pid_t = 0;
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            cpath.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            ptrs.as_ptr() as *const *mut libc::c_char,
+            crate::shell::os_environ() as *const *mut libc::c_char,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+    let mut st: libc::c_int = 0;
+    loop {
+        let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if r == pid {
+            return Some(if libc::WIFEXITED(st) {
+                libc::WEXITSTATUS(st)
+            } else if libc::WIFSIGNALED(st) {
+                128 + libc::WTERMSIG(st)
+            } else {
+                1
+            });
+        }
+        if r < 0 && sys::errno() != libc::EINTR {
+            return Some(1);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            loop {
+                let r2 = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+                if r2 == pid || r2 < 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= grace {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, &mut st, 0);
+                    }
+                    break;
+                }
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 2_000_000,
+                };
+                unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+            }
+            return Some(124);
+        }
+        let left = deadline - now;
+        let sleep_ns = left.as_nanos().min(5_000_000) as libc::c_long;
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: sleep_ns.max(200_000),
+        };
+        unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+    }
 }

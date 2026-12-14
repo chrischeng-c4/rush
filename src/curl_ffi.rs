@@ -1,0 +1,393 @@
+//! Runtime `dlopen` bindings for macOS `/usr/lib/libcurl.4.dylib` with
+//! persistent `curl_multi` HTTP/2 connection pooling.
+//!
+//! IMPORTANT: Only loaded inside `rush --daemon`. Normal `rush` invocations
+//! NEVER link against or `dlopen` `libcurl`.
+
+use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+use std::ptr;
+use std::sync::OnceLock;
+
+// Exact libcurl ABI constants from macOS SDK `<curl/curl.h>` and `<curl/multi.h>`.
+const CURL_GLOBAL_DEFAULT: c_long = 3;
+
+const CURLOPT_WRITEDATA: c_int = 10001;
+const CURLOPT_URL: c_int = 10002;
+const CURLOPT_ERRORBUFFER: c_int = 10010;
+const CURLOPT_WRITEFUNCTION: c_int = 20011;
+const CURLOPT_POSTFIELDS: c_int = 10015;
+const CURLOPT_USERAGENT: c_int = 10018;
+const CURLOPT_HTTPHEADER: c_int = 10023;
+const CURLOPT_HEADERDATA: c_int = 10029;
+const CURLOPT_CUSTOMREQUEST: c_int = 10036;
+const CURLOPT_FOLLOWLOCATION: c_int = 52;
+const CURLOPT_POSTFIELDSIZE: c_int = 60;
+const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+const CURLOPT_HEADERFUNCTION: c_int = 20079;
+const CURLOPT_SSL_VERIFYHOST: c_int = 81;
+const CURLOPT_HTTP_VERSION: c_int = 84;
+const CURLOPT_NOSIGNAL: c_int = 99;
+const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
+const CURLOPT_TIMEOUT_MS: c_int = 155;
+const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
+const CURLOPT_PIPEWAIT: c_int = 237;
+
+const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
+const CURL_HTTP_VERSION_2TLS: c_long = 4;
+
+const CURLMOPT_PIPELINING: c_int = 3;
+const CURLPIPE_MULTIPLEX: c_long = 2;
+const CURLMSG_DONE: c_int = 1;
+
+#[repr(C)]
+struct CurlMsg {
+    msg: c_int,
+    easy_handle: *mut c_void,
+    result: c_int, // union { void *whatever; CURLcode result; }
+}
+
+type FnGlobalInit = unsafe extern "C" fn(c_long) -> c_int;
+type FnEasyInit = unsafe extern "C" fn() -> *mut c_void;
+type FnEasyCleanup = unsafe extern "C" fn(*mut c_void);
+type FnEasyReset = unsafe extern "C" fn(*mut c_void);
+// Variadic C functions MUST be declared variadic (`...`) for ARM64 macOS ABI.
+type FnEasySetopt = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+type FnEasyGetinfo = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+type FnEasyStrerror = unsafe extern "C" fn(c_int) -> *const c_char;
+
+type FnMultiInit = unsafe extern "C" fn() -> *mut c_void;
+type FnMultiCleanup = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnMultiSetopt = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+type FnMultiAddHandle = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FnMultiRemoveHandle = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FnMultiPerform = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnMultiWait =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, libc::c_uint, c_int, *mut c_int) -> c_int;
+type FnMultiInfoRead = unsafe extern "C" fn(*mut c_void, *mut c_int) -> *mut CurlMsg;
+
+type FnSlistAppend = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+type FnSlistFreeAll = unsafe extern "C" fn(*mut c_void);
+
+struct CurlLib {
+    _handle: *mut c_void,
+    easy_init: FnEasyInit,
+    easy_cleanup: FnEasyCleanup,
+    easy_reset: FnEasyReset,
+    easy_setopt: FnEasySetopt,
+    easy_getinfo: FnEasyGetinfo,
+    easy_strerror: FnEasyStrerror,
+    multi_init: FnMultiInit,
+    multi_cleanup: FnMultiCleanup,
+    multi_setopt: FnMultiSetopt,
+    multi_add_handle: FnMultiAddHandle,
+    multi_remove_handle: FnMultiRemoveHandle,
+    multi_perform: FnMultiPerform,
+    multi_wait: FnMultiWait,
+    multi_info_read: FnMultiInfoRead,
+    slist_append: FnSlistAppend,
+    slist_free_all: FnSlistFreeAll,
+}
+
+unsafe impl Send for CurlLib {}
+unsafe impl Sync for CurlLib {}
+
+static CURL_LIB: OnceLock<Result<CurlLib, String>> = OnceLock::new();
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
+    let ptr = libc::dlsym(handle, name.as_ptr());
+    if ptr.is_null() {
+        return Err(format!("dlsym failed for {}", name.to_string_lossy()));
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+fn curl_lib() -> Result<&'static CurlLib, String> {
+    CURL_LIB
+        .get_or_init(|| unsafe {
+            let candidates = [
+                c"/usr/lib/libcurl.4.dylib",
+                c"libcurl.4.dylib",
+                c"libcurl.so.4",
+            ];
+            let mut handle = ptr::null_mut();
+            for cand in candidates {
+                handle = libc::dlopen(cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return Err("dlopen(/usr/lib/libcurl.4.dylib) failed".into());
+            }
+            let global_init: FnGlobalInit = load_sym(handle, c"curl_global_init")?;
+            let rc = global_init(CURL_GLOBAL_DEFAULT);
+            if rc != 0 {
+                return Err(format!("curl_global_init failed ({rc})"));
+            }
+            let lib = CurlLib {
+                _handle: handle,
+                easy_init: load_sym(handle, c"curl_easy_init")?,
+                easy_cleanup: load_sym(handle, c"curl_easy_cleanup")?,
+                easy_reset: load_sym(handle, c"curl_easy_reset")?,
+                easy_setopt: load_sym(handle, c"curl_easy_setopt")?,
+                easy_getinfo: load_sym(handle, c"curl_easy_getinfo")?,
+                easy_strerror: load_sym(handle, c"curl_easy_strerror")?,
+                multi_init: load_sym(handle, c"curl_multi_init")?,
+                multi_cleanup: load_sym(handle, c"curl_multi_cleanup")?,
+                multi_setopt: load_sym(handle, c"curl_multi_setopt")?,
+                multi_add_handle: load_sym(handle, c"curl_multi_add_handle")?,
+                multi_remove_handle: load_sym(handle, c"curl_multi_remove_handle")?,
+                multi_perform: load_sym(handle, c"curl_multi_perform")?,
+                multi_wait: load_sym(handle, c"curl_multi_wait")?,
+                multi_info_read: load_sym(handle, c"curl_multi_info_read")?,
+                slist_append: load_sym(handle, c"curl_slist_append")?,
+                slist_free_all: load_sym(handle, c"curl_slist_free_all")?,
+            };
+            Ok(lib)
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Per-worker persistent `curl_multi` + reusable `CURL*` easy handle.
+/// Keeps HTTP/2 TLS connections alive in `curl_multi`'s connection pool.
+pub struct CurlClient {
+    lib: &'static CurlLib,
+    multi: *mut c_void,
+    easy: *mut c_void,
+}
+
+impl Drop for CurlClient {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.easy.is_null() {
+                (self.lib.easy_cleanup)(self.easy);
+                self.easy = ptr::null_mut();
+            }
+            if !self.multi.is_null() {
+                (self.lib.multi_cleanup)(self.multi);
+                self.multi = ptr::null_mut();
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn write_cb(
+    ptr: *const u8,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    userdata: *mut c_void,
+) -> libc::size_t {
+    let total = size.saturating_mul(nmemb);
+    if total == 0 || ptr.is_null() || userdata.is_null() {
+        return total;
+    }
+    let buf = &mut *(userdata as *mut Vec<u8>);
+    let slice = std::slice::from_raw_parts(ptr, total);
+    buf.extend_from_slice(slice);
+    total
+}
+
+unsafe extern "C" fn header_cb(
+    ptr: *const u8,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    userdata: *mut c_void,
+) -> libc::size_t {
+    let total = size.saturating_mul(nmemb);
+    if total == 0 || ptr.is_null() || userdata.is_null() {
+        return total;
+    }
+    let headers = &mut *(userdata as *mut Vec<(String, String)>);
+    let slice = std::slice::from_raw_parts(ptr, total);
+    if let Ok(line) = std::str::from_utf8(slice) {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("HTTP/") {
+            // Reset headers on redirect so final response headers are clean
+            headers.clear();
+        } else if let Some((k, v)) = trimmed.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    total
+}
+
+impl CurlClient {
+    pub fn new() -> Result<Self, String> {
+        let lib = curl_lib()?;
+        unsafe {
+            let multi = (lib.multi_init)();
+            if multi.is_null() {
+                return Err("curl_multi_init failed".into());
+            }
+            let _ = (lib.multi_setopt)(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+            let easy = (lib.easy_init)();
+            if easy.is_null() {
+                (lib.multi_cleanup)(multi);
+                return Err("curl_easy_init failed".into());
+            }
+            Ok(CurlClient { lib, multi, easy })
+        }
+    }
+
+    pub fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        req_headers: &[String],
+        req_body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
+        let c_url = CString::new(url).map_err(|_| "invalid url".to_string())?;
+        let c_method = CString::new(method).map_err(|_| "invalid method".to_string())?;
+        let c_ua = CString::new("rush-gh/0.1").unwrap();
+        let c_enc = CString::new("").unwrap();
+
+        let mut body_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        let mut errbuf = [0u8; 256];
+
+        unsafe {
+            (self.lib.easy_reset)(self.easy);
+
+            (self.lib.easy_setopt)(self.easy, CURLOPT_URL, c_url.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CUSTOMREQUEST, c_method.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_USERAGENT, c_ua.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ACCEPT_ENCODING, c_enc.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_PIPEWAIT, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_NOSIGNAL, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_TIMEOUT_MS, 30_000 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
+
+            let write_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = write_cb;
+            let header_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = header_cb;
+
+            (self.lib.easy_setopt)(self.easy, CURLOPT_WRITEFUNCTION, write_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_WRITEDATA,
+                &mut body_buf as *mut Vec<u8> as *mut c_void,
+            );
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HEADERFUNCTION, header_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_HEADERDATA,
+                &mut resp_headers as *mut Vec<(String, String)> as *mut c_void,
+            );
+
+            if let Some(b) = req_body {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, b.as_ptr() as *const c_void);
+                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDSIZE, b.len() as c_long);
+            }
+
+            let mut slist: *mut c_void = ptr::null_mut();
+            let mut c_hdrs: Vec<CString> = Vec::with_capacity(req_headers.len());
+            for h in req_headers {
+                if let Ok(ch) = CString::new(h.as_str()) {
+                    slist = (self.lib.slist_append)(slist, ch.as_ptr());
+                    c_hdrs.push(ch);
+                }
+            }
+            if !slist.is_null() {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_HTTPHEADER, slist);
+            }
+
+            let add_rc = (self.lib.multi_add_handle)(self.multi, self.easy);
+            if add_rc != 0 {
+                if !slist.is_null() {
+                    (self.lib.slist_free_all)(slist);
+                }
+                return Err(format!("curl_multi_add_handle failed ({add_rc})"));
+            }
+
+            let mut still_running: c_int = 1;
+            let mut transfer_rc: c_int = 0;
+
+            while still_running > 0 {
+                let mrc = (self.lib.multi_perform)(self.multi, &mut still_running);
+                if mrc != 0 {
+                    transfer_rc = -1;
+                    break;
+                }
+                if still_running > 0 {
+                    let mut numfds: c_int = 0;
+                    let wrc =
+                        (self.lib.multi_wait)(self.multi, ptr::null_mut(), 0, 250, &mut numfds);
+                    if wrc != 0 {
+                        transfer_rc = -1;
+                        break;
+                    }
+                }
+            }
+
+            let mut msgs_left: c_int = 0;
+            loop {
+                let msg = (self.lib.multi_info_read)(self.multi, &mut msgs_left);
+                if msg.is_null() {
+                    break;
+                }
+                if (*msg).msg == CURLMSG_DONE && (*msg).easy_handle == self.easy {
+                    transfer_rc = (*msg).result;
+                }
+            }
+
+            let mut status_code: c_long = 0;
+            if transfer_rc == 0 {
+                (self.lib.easy_getinfo)(
+                    self.easy,
+                    CURLINFO_RESPONSE_CODE,
+                    &mut status_code as *mut c_long,
+                );
+            }
+
+            let _ = (self.lib.multi_remove_handle)(self.multi, self.easy);
+            if !slist.is_null() {
+                (self.lib.slist_free_all)(slist);
+            }
+            drop(c_hdrs);
+
+            if transfer_rc != 0 {
+                let msg = if errbuf[0] != 0 {
+                    let end = errbuf.iter().position(|&b| b == 0).unwrap_or(errbuf.len());
+                    String::from_utf8_lossy(&errbuf[..end]).into_owned()
+                } else if transfer_rc > 0 {
+                    let p = (self.lib.easy_strerror)(transfer_rc);
+                    if p.is_null() {
+                        format!("curl error {transfer_rc}")
+                    } else {
+                        CStr::from_ptr(p).to_string_lossy().into_owned()
+                    }
+                } else {
+                    "curl multi transfer error".to_string()
+                };
+                return Err(crate::ipc::redact_secrets(&msg));
+            }
+
+            Ok(HttpResponse {
+                status: status_code.clamp(0, 999) as u16,
+                headers: resp_headers,
+                body: body_buf,
+            })
+        }
+    }
+}

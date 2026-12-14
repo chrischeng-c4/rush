@@ -1,9 +1,9 @@
 //! Issues 010, 004, and 009:
 //! - 010: Tool safety (malformed UTF-8, missing files, invalid args never abort shell).
 //! - 004: Small tools group 1 (`sleep`, `cp`, `date`, `base64`, `timeout`, `tee`, `shasum`)
-//!        matching system programs and running in-process under `RUSH_TOOL_STRICT=1`.
+//!   matching system programs and running in-process under `RUSH_TOOL_STRICT=1`.
 //! - 009: Forkless pipeline fusion (`grep|head`, `cat|head`, `grep|cut`, `grep|grep|head`,
-//!        `ls|head`, `...|wc`), preserving early-stop, `pipefail`, and `stderr`.
+//!   `ls|head`, `...|wc`), preserving early-stop, `pipefail`, and `stderr`.
 
 mod common;
 use common::{run_in, Fixture, RUSH};
@@ -39,7 +39,11 @@ fn cmp_with_external(name: &str, script: &str, stdin: Option<&str>, locale: &str
 #[test]
 fn issue_010_malformed_utf8_and_missing_files_never_abort_shell() {
     let fx = Fixture::new("010-safety");
-    std::fs::write(fx.dir.join("bad.bin"), b"\xff\xfe\xfdhello\n\x80\x81world\n").unwrap();
+    std::fs::write(
+        fx.dir.join("bad.bin"),
+        b"\xff\xfe\xfdhello\n\x80\x81world\n",
+    )
+    .unwrap();
     for locale in ["C", "en_US.UTF-8"] {
         for script in [
             "cat missing_file_xyz; echo survived",
@@ -54,7 +58,10 @@ fn issue_010_malformed_utf8_and_missing_files_never_abort_shell() {
             let env_b = [("LC_ALL", locale), ("LANG", locale), ("RUSH_EXTERNAL", "1")];
             let a = run_in(&fx.dir, RUSH, &["-c", script], None, &env_a);
             let b = run_in(&fx.dir, RUSH, &["-c", script], None, &env_b);
-            assert!(a.stdout.contains("survived"), "[{locale}] shell aborted on `{script}`");
+            assert!(
+                a.stdout.contains("survived"),
+                "[{locale}] shell aborted on `{script}`"
+            );
             assert_eq!(a.code, b.code, "[{locale}] code mismatch on `{script}`");
         }
     }
@@ -72,14 +79,21 @@ fn issue_004_group1_tools_are_registered_in_process() {
         ("tee", "tee -i out.txt"),
         ("shasum", "shasum -a 512 f.txt"),
     ] {
-        let o = run_in(&fx.dir, RUSH, &["-c", unsupported], None, &[("RUSH_TOOL_STRICT", "1")]);
+        let o = run_in(
+            &fx.dir,
+            RUSH,
+            &["-c", unsupported],
+            None,
+            &[("RUSH_TOOL_STRICT", "1")],
+        );
         assert_eq!(
             o.code, 125,
             "expected {tool} to be registered in-process (exit 125 on unsupported form `{unsupported}`), got code={} stderr={:?}",
             o.code, o.stderr
         );
         assert!(
-            o.stderr.contains(&format!("rush: {tool}: not an in-process form")),
+            o.stderr
+                .contains(&format!("rush: {tool}: not an in-process form")),
             "expected strict fallback message for {tool}, got {:?}",
             o.stderr
         );
@@ -97,9 +111,27 @@ fn issue_004_sleep_in_process() {
 #[test]
 fn issue_004_cp_in_process() {
     for locale in ["C", "en_US.UTF-8"] {
-        cmp_with_external("004-cp-file", "cp f.txt copied.txt && cat copied.txt", None, locale, true);
-        cmp_with_external("004-cp-dir", "cp f.txt sub && cat sub/f.txt", None, locale, true);
-        cmp_with_external("004-cp-miss", "cp no_such_file.txt dst.txt", None, locale, true);
+        cmp_with_external(
+            "004-cp-file",
+            "cp f.txt copied.txt && cat copied.txt",
+            None,
+            locale,
+            true,
+        );
+        cmp_with_external(
+            "004-cp-dir",
+            "cp f.txt sub && cat sub/f.txt",
+            None,
+            locale,
+            true,
+        );
+        cmp_with_external(
+            "004-cp-miss",
+            "cp no_such_file.txt dst.txt",
+            None,
+            locale,
+            true,
+        );
     }
 }
 
@@ -110,7 +142,13 @@ fn issue_004_date_in_process() {
         cmp_with_external("004-date-fmt", "date '+%Y/%m/%d %Z'", None, locale, true);
         // No-arg date: check strict in-process runs and returns 0 with non-empty output
         let fx = Fixture::new("004-date-noarg");
-        let o = run_in(&fx.dir, RUSH, &["-c", "date"], None, &[("LC_ALL", locale), ("RUSH_TOOL_STRICT", "1")]);
+        let o = run_in(
+            &fx.dir,
+            RUSH,
+            &["-c", "date"],
+            None,
+            &[("LC_ALL", locale), ("RUSH_TOOL_STRICT", "1")],
+        );
         assert_eq!(o.code, 0, "date failed under strict mode: {:?}", o.stderr);
         assert!(!o.stdout.trim().is_empty());
     }
@@ -121,8 +159,20 @@ fn issue_004_base64_in_process() {
     for locale in ["C", "en_US.UTF-8"] {
         cmp_with_external("004-b64-enc", "base64", Some("hello world\n"), locale, true);
         cmp_with_external("004-b64-empty", "base64", Some(""), locale, true);
-        cmp_with_external("004-b64-dec-d", "base64 -d", Some("aGVsbG8gd29ybGQK\n"), locale, true);
-        cmp_with_external("004-b64-dec-D", "base64 -D", Some("aGVsbG8gd29ybGQK\n"), locale, true);
+        cmp_with_external(
+            "004-b64-dec-d",
+            "base64 -d",
+            Some("aGVsbG8gd29ybGQK\n"),
+            locale,
+            true,
+        );
+        cmp_with_external(
+            "004-b64-dec-D",
+            "base64 -D",
+            Some("aGVsbG8gd29ybGQK\n"),
+            locale,
+            true,
+        );
         cmp_with_external("004-b64-file", "base64 -i f.txt", None, locale, true);
     }
 }
@@ -130,7 +180,13 @@ fn issue_004_base64_in_process() {
 #[test]
 fn issue_004_tee_in_process() {
     for locale in ["C", "en_US.UTF-8"] {
-        cmp_with_external("004-tee-plain", "tee out1.txt out2.txt && cat out1.txt && cat out2.txt", Some("abc\n123\n"), locale, true);
+        cmp_with_external(
+            "004-tee-plain",
+            "tee out1.txt out2.txt && cat out1.txt && cat out2.txt",
+            Some("abc\n123\n"),
+            locale,
+            true,
+        );
         cmp_with_external(
             "004-tee-append",
             "printf 'first\\n' > out.txt && printf 'second\\n' | tee -a out.txt && cat out.txt",
@@ -146,10 +202,28 @@ fn issue_004_shasum_in_process() {
     for locale in ["C", "en_US.UTF-8"] {
         cmp_with_external("004-sha-def", "shasum f.txt", None, locale, true);
         cmp_with_external("004-sha-1", "shasum -a 1 f.txt g.txt", None, locale, true);
-        cmp_with_external("004-sha-256", "shasum -a 256 f.txt empty.txt", None, locale, true);
+        cmp_with_external(
+            "004-sha-256",
+            "shasum -a 256 f.txt empty.txt",
+            None,
+            locale,
+            true,
+        );
         cmp_with_external("004-sha-stdin1", "shasum", Some("hello\n"), locale, true);
-        cmp_with_external("004-sha-stdin256", "shasum -a 256", Some("hello\n"), locale, true);
-        cmp_with_external("004-sha-miss", "shasum no_such_file.txt", None, locale, true);
+        cmp_with_external(
+            "004-sha-stdin256",
+            "shasum -a 256",
+            Some("hello\n"),
+            locale,
+            true,
+        );
+        cmp_with_external(
+            "004-sha-miss",
+            "shasum no_such_file.txt",
+            None,
+            locale,
+            true,
+        );
     }
 }
 
@@ -157,7 +231,13 @@ fn issue_004_shasum_in_process() {
 fn issue_004_timeout_in_process() {
     for locale in ["C", "en_US.UTF-8"] {
         cmp_with_external("004-timeout-ok", "timeout 5 echo hello", None, locale, true);
-        cmp_with_external("004-timeout-exp", "timeout 0.05 sleep 5", None, locale, true);
+        cmp_with_external(
+            "004-timeout-exp",
+            "timeout 0.05 sleep 5",
+            None,
+            locale,
+            true,
+        );
     }
 }
 
@@ -195,9 +275,22 @@ fn issue_009_forkless_pipeline_fusion_parity() {
         "grep foo f.txt | wc -l",
     ] {
         let _ = std::fs::remove_file(&trace);
-        let o = run_in(&fx.dir, RUSH, &["-c", script], None, &[("RUSH_FUSE_TRACE", trace.to_str().unwrap())]);
-        assert_eq!(o.code, 0, "fused pipeline failed: `{script}` stderr={:?}", o.stderr);
+        let o = run_in(
+            &fx.dir,
+            RUSH,
+            &["-c", script],
+            None,
+            &[("RUSH_FUSE_TRACE", trace.to_str().unwrap())],
+        );
+        assert_eq!(
+            o.code, 0,
+            "fused pipeline failed: `{script}` stderr={:?}",
+            o.stderr
+        );
         let t = std::fs::read_to_string(&trace).unwrap_or_default();
-        assert!(t.starts_with("fused\t"), "expected forkless fusion for `{script}`, got trace={t:?}");
+        assert!(
+            t.starts_with("fused\t"),
+            "expected forkless fusion for `{script}`, got trace={t:?}"
+        );
     }
 }

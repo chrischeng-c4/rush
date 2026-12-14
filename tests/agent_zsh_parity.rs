@@ -77,8 +77,17 @@ impl AgentEnv {
         let trace = self.trace_file();
         let mut all_env = vec![("RUSH_AGENT_TRACE", trace.to_str().unwrap())];
         all_env.extend_from_slice(env);
-        let o = run_in(&self.fx.dir, RUSH, &["--agent-prefix", inv], stdin, &all_env);
-        let t = std::fs::read_to_string(&trace).unwrap_or_default().trim_end().to_string();
+        let o = run_in(
+            &self.fx.dir,
+            RUSH,
+            &["--agent-prefix", inv],
+            stdin,
+            &all_env,
+        );
+        let t = std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
         (o, t)
     }
 
@@ -98,8 +107,16 @@ fn external_glob_nomatch_continues_like_zsh() {
         let inv = e.inv(cmd);
         let (r, trace) = e.run_rush(&inv, None, &[]);
         let z = e.run_ref(ZSH, &inv, None, &[]);
-        assert_eq!(trace.split('\t').next().unwrap_or(""), "rush", "expected rush to handle: {cmd}");
-        assert_eq!(r.code, z.code, "exit code mismatch for {cmd}: rush={:?} zsh={:?}", r.stderr, z.stderr);
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            "rush",
+            "expected rush to handle: {cmd}"
+        );
+        assert_eq!(
+            r.code, z.code,
+            "exit code mismatch for {cmd}: rush={:?} zsh={:?}",
+            r.stderr, z.stderr
+        );
         assert_eq!(r.stdout, z.stdout, "stdout mismatch for {cmd}");
         assert_eq!(r.stderr, z.stderr, "stderr mismatch for {cmd}");
     }
@@ -115,7 +132,11 @@ fn builtin_glob_nomatch_aborts_like_zsh() {
         let inv = e.inv(cmd);
         let (r, trace) = e.run_rush(&inv, None, &[]);
         let z = e.run_ref(ZSH, &inv, None, &[]);
-        assert_eq!(trace.split('\t').next().unwrap_or(""), "rush", "expected rush to handle: {cmd}");
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            "rush",
+            "expected rush to handle: {cmd}"
+        );
         assert_eq!(r.code, z.code, "exit code mismatch for {cmd}");
         assert_eq!(r.stdout, z.stdout, "stdout mismatch for {cmd}");
         assert_eq!(r.stderr, z.stderr, "stderr mismatch for {cmd}");
@@ -139,9 +160,17 @@ fn glob_sort_order_matches_zsh_in_c_and_utf8_locales() {
         let env = [("LC_ALL", locale), ("LANG", locale)];
         let (r, trace) = e.run_rush(&inv, None, &env);
         let z = e.run_ref(ZSH, &inv, None, &env);
-        assert_eq!(trace.split('\t').next().unwrap_or(""), "rush", "expected rush for {locale}");
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            "rush",
+            "expected rush for {locale}"
+        );
         assert_eq!(r.code, z.code, "code mismatch in {locale}");
-        assert_eq!(r.stdout, z.stdout, "glob sort order mismatch in {locale}: rush={:?} zsh={:?}", r.stdout, z.stdout);
+        assert_eq!(
+            r.stdout, z.stdout,
+            "glob sort order mismatch in {locale}: rush={:?} zsh={:?}",
+            r.stdout, z.stdout
+        );
         assert_eq!(r.stderr, z.stderr, "stderr mismatch in {locale}");
     }
 }
@@ -188,10 +217,7 @@ fn snapshot_bash_never_runs_with_zsh_semantics() {
     // Commands where bash and zsh differ:
     // 1. Unquoted parameter word splitting
     // 2. Glob nomatch (bash passes literal `*.zzz`, zsh errors)
-    for cmd in [
-        "x=\"a b\"; printf '<%s>\\n' $x",
-        "echo *.zzz; echo after",
-    ] {
+    for cmd in ["x=\"a b\"; printf '<%s>\\n' $x", "echo *.zzz; echo after"] {
         let inv = e.bash_inv(cmd);
         let (r, trace) = e.run_rush(&inv, None, &[]);
         let b = e.run_ref(BASH, &inv, None, &[]);
@@ -201,7 +227,11 @@ fn snapshot_bash_never_runs_with_zsh_semantics() {
             "snapshot-bash- must never route to zsh for: {cmd}"
         );
         assert_eq!(r.code, b.code, "code mismatch vs bash for {cmd}");
-        assert_eq!(r.stdout, b.stdout, "stdout mismatch vs bash for {cmd}: rush={:?} bash={:?}", r.stdout, b.stdout);
+        assert_eq!(
+            r.stdout, b.stdout,
+            "stdout mismatch vs bash for {cmd}: rush={:?} bash={:?}",
+            r.stdout, b.stdout
+        );
         assert_eq!(r.stderr, b.stderr, "stderr mismatch vs bash for {cmd}");
     }
 }
