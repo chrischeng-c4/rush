@@ -68,7 +68,11 @@ fn real_gcloud_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn run_rush_gcloud(cmd_str: &str, cfg_dir: &Path, extra_env: &[(&str, &str)]) -> (i32, String, String) {
+fn run_rush_gcloud(
+    cmd_str: &str,
+    cfg_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut cmd = Command::new(rush_bin());
     cmd.args(["-c", cmd_str])
         .env("CLOUDSDK_CONFIG", cfg_dir)
@@ -91,7 +95,11 @@ fn run_rush_gcloud(cmd_str: &str, cfg_dir: &Path, extra_env: &[(&str, &str)]) ->
     )
 }
 
-fn run_real_gcloud(args: &[&str], cfg_dir: &Path, extra_env: &[(&str, &str)]) -> (i32, String, String) {
+fn run_real_gcloud(
+    args: &[&str],
+    cfg_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut cmd = Command::new("gcloud");
     cmd.args(args)
         .env("CLOUDSDK_CONFIG", cfg_dir)
@@ -257,14 +265,16 @@ fn config_get_value_and_list_inproc_zero_spawn_and_precedence() {
     assert_eq!(out, "demo-proj\n");
     assert_eq!(err, "");
 
-    let (rc, out, err) =
-        run_rush_gcloud("gcloud config get-value core/project", &cfg, &[("PATH", "")]);
+    let (rc, out, err) = run_rush_gcloud(
+        "gcloud config get-value core/project",
+        &cfg,
+        &[("PATH", "")],
+    );
     assert_eq!(rc, 0);
     assert_eq!(out, "demo-proj\n");
     assert_eq!(err, "");
 
-    let (rc, out, err) =
-        run_rush_gcloud("gcloud config get compute/region", &cfg, &[("PATH", "")]);
+    let (rc, out, err) = run_rush_gcloud("gcloud config get compute/region", &cfg, &[("PATH", "")]);
     assert_eq!(rc, 0);
     assert_eq!(out, "us-central1\n");
     assert_eq!(err, "");
@@ -374,8 +384,7 @@ fn config_get_value_and_list_inproc_zero_spawn_and_precedence() {
     );
     assert_eq!(err, "\nYour active configuration is: [default]\n");
 
-    let (rc, out, err) =
-        run_rush_gcloud("gcloud config list --format=json", &cfg, &[("PATH", "")]);
+    let (rc, out, err) = run_rush_gcloud("gcloud config list --format=json", &cfg, &[("PATH", "")]);
     assert_eq!(rc, 0);
     assert_eq!(
         out,
@@ -450,11 +459,7 @@ fn config_parity_against_real_gcloud_both_locales() {
             vec!["config", "get-value", "project", "--configuration=empty"],
             vec![],
         ),
-        (
-            "gcloud config list",
-            vec!["config", "list"],
-            vec![],
-        ),
+        ("gcloud config list", vec!["config", "list"], vec![]),
         (
             "gcloud config list --format=json",
             vec!["config", "list", "--format=json"],
@@ -462,7 +467,11 @@ fn config_parity_against_real_gcloud_both_locales() {
         ),
         (
             "gcloud config list --format='value(core.project,compute.region)'",
-            vec!["config", "list", "--format=value(core.project,compute.region)"],
+            vec![
+                "config",
+                "list",
+                "--format=value(core.project,compute.region)",
+            ],
             vec![],
         ),
         (
@@ -722,11 +731,7 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
     );
 
     // 6. `gcloud auth print-access-token` via daemon respects CLOUDSDK_AUTH_ACCESS_TOKEN
-    let (rc, out, err) = run_rush_gcloud(
-        "gcloud auth print-access-token",
-        &cfg,
-        &common_env,
-    );
+    let (rc, out, err) = run_rush_gcloud("gcloud auth print-access-token", &cfg, &common_env);
     assert_eq!(rc, 0, "stderr={err}");
     assert_eq!(out, "ya29.TEST_SECRET_TOKEN\n");
 
@@ -871,8 +876,7 @@ fn auth_token_ram_cache_invalidation_and_transparent_fallbacks() {
 
     // Transparent fallbacks hit our fake `gcloud` sentinel:
     // 1. Non-JSON format on container clusters list
-    let (rc_fb1, out_fb1, _) =
-        run_rush_gcloud("gcloud container clusters list", &cfg, &run_env);
+    let (rc_fb1, out_fb1, _) = run_rush_gcloud("gcloud container clusters list", &cfg, &run_env);
     assert_eq!(rc_fb1, 0);
     assert_eq!(out_fb1, "FALLBACK_GCLOUD:container clusters list\n");
 

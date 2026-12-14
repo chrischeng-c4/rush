@@ -110,7 +110,9 @@ pub fn try_run_gh_via_daemon(
             .unwrap_or_default()
     };
 
-    parsed.fields.push(("op".into(), Json::Str(parsed.op.into())));
+    parsed
+        .fields
+        .push(("op".into(), Json::Str(parsed.op.into())));
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
@@ -149,11 +151,7 @@ fn parse_gh_args(
     // when the filter is inside the proven `crate::jq` subset. Note `-t` is
     // `--title` on `issue create`/`edit` and `pr create`, and rejected per-cmd elsewhere.
     for a in args {
-        if a == "--template"
-            || a.starts_with("--template=")
-            || a == "--web"
-            || a == "-w"
-        {
+        if a == "--template" || a.starts_with("--template=") || a == "--web" || a == "-w" {
             return None;
         }
     }
@@ -2122,8 +2120,8 @@ mod daemon_side {
 
         let url = format!("{api_base}/repos/{repo}/issues/{num}/comments");
         let hdrs = base_write_headers(token, &[]);
-        let payload = Json::Object(vec![("body".into(), Json::Str(body_text.to_string()))])
-            .to_json_string();
+        let payload =
+            Json::Object(vec![("body".into(), Json::Str(body_text.to_string()))]).to_json_string();
 
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
@@ -2332,9 +2330,8 @@ mod daemon_side {
 
         if let Some(comment) = req.get_str("comment").filter(|c| !c.is_empty()) {
             let url = format!("{api_base}/repos/{repo}/issues/{num}/comments");
-            let payload =
-                Json::Object(vec![("body".into(), Json::Str(comment.to_string()))])
-                    .to_json_string();
+            let payload = Json::Object(vec![("body".into(), Json::Str(comment.to_string()))])
+                .to_json_string();
             let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
                 Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
@@ -2609,7 +2606,10 @@ mod daemon_side {
         } else if matches!(method, "POST" | "PUT" | "PATCH") {
             (base_write_headers(token, &extra), None)
         } else {
-            (base_headers(token, "application/vnd.github+json", &extra), None)
+            (
+                base_headers(token, "application/vnd.github+json", &extra),
+                None,
+            )
         };
 
         let resp = match client.request(method, &url, &hdrs, body_opt) {

@@ -14,7 +14,8 @@ struct TempHome {
 
 impl TempHome {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rush-rollout008-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rush-rollout008-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self { dir }
@@ -62,7 +63,9 @@ fn instantiated_snapshot(home: &Path) -> String {
         .replace("@HOME@", home_s)
         .replace("@BASE@", &home_s[cut..])
         .replace("@PARENT@", &home_s[..cut]);
-    format!("# Snapshot file\nunalias -a 2>/dev/null || true\n{fn_text}\nexport PATH='/usr/bin:/bin'\n")
+    format!(
+        "# Snapshot file\nunalias -a 2>/dev/null || true\n{fn_text}\nexport PATH='/usr/bin:/bin'\n"
+    )
 }
 
 #[test]
@@ -72,8 +75,15 @@ fn agent_on_dry_run_leaves_settings_untouched() {
     let out = rush_with_home(&th.dir, &["agent", "on"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(out.stdout.contains("dry-run"), "stdout: {}", out.stdout);
-    assert!(out.stdout.contains("--agent-prefix"), "stdout: {}", out.stdout);
-    assert!(!th.settings().exists(), "dry-run must not create settings.json");
+    assert!(
+        out.stdout.contains("--agent-prefix"),
+        "stdout: {}",
+        out.stdout
+    );
+    assert!(
+        !th.settings().exists(),
+        "dry-run must not create settings.json"
+    );
     assert!(!th.backup().exists(), "dry-run must not create backup");
 
     // Case 2: settings.json already exists with custom content
@@ -103,7 +113,10 @@ fn agent_on_apply_and_off_restore_when_key_absent() {
     assert!(th.backup().exists(), "backup file must be created");
 
     let after_on = std::fs::read_to_string(th.settings()).unwrap();
-    assert!(after_on.contains("\"CLAUDE_CODE_SHELL_PREFIX\""), "{after_on}");
+    assert!(
+        after_on.contains("\"CLAUDE_CODE_SHELL_PREFIX\""),
+        "{after_on}"
+    );
     assert!(after_on.contains("--agent-prefix"), "{after_on}");
     assert!(after_on.contains("\"KEEP\": \"1\""), "{after_on}");
 
@@ -117,10 +130,16 @@ fn agent_on_apply_and_off_restore_when_key_absent() {
     // Apply off restores exact prior state (key absent, KEEP intact, backup removed)
     let off = rush_with_home(&th.dir, &["agent", "off", "--apply"]);
     assert_eq!(off.code, 0, "stderr: {}", off.stderr);
-    assert!(!th.backup().exists(), "backup file must be removed on off --apply");
+    assert!(
+        !th.backup().exists(),
+        "backup file must be removed on off --apply"
+    );
 
     let after_off = std::fs::read_to_string(th.settings()).unwrap();
-    assert!(!after_off.contains("CLAUDE_CODE_SHELL_PREFIX"), "{after_off}");
+    assert!(
+        !after_off.contains("CLAUDE_CODE_SHELL_PREFIX"),
+        "{after_off}"
+    );
     assert!(after_off.contains("\"KEEP\": \"1\""), "{after_off}");
     assert!(after_off.contains("\"theme\": \"dark\""), "{after_off}");
 }
@@ -139,7 +158,11 @@ fn agent_on_apply_and_off_restore_previous_custom_value() {
     let s_arg = custom_settings.to_str().unwrap();
     let on1 = rush_with_home(&th.dir, &["agent", "on", "--apply", "--settings", s_arg]);
     assert_eq!(on1.code, 0, "stderr: {}", on1.stderr);
-    assert!(on1.stdout.contains("/custom/wrapper --flag"), "{}", on1.stdout);
+    assert!(
+        on1.stdout.contains("/custom/wrapper --flag"),
+        "{}",
+        on1.stdout
+    );
 
     // Re-applying `on --apply` must not clobber the original custom backup.
     let on2 = rush_with_home(&th.dir, &["agent", "on", "--apply", "--settings", s_arg]);
@@ -159,7 +182,11 @@ fn agent_on_apply_and_off_restore_previous_custom_value() {
     );
     assert!(restored.contains("\"OTHER\": \"v\""), "{restored}");
     assert!(
-        !custom_settings.parent().unwrap().join(".rush-agent-prev.json").exists(),
+        !custom_settings
+            .parent()
+            .unwrap()
+            .join(".rush-agent-prev.json")
+            .exists(),
         "backup must be removed"
     );
 
@@ -241,7 +268,9 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("sample.txt"), "alpha\nbeta\ngamma\n").unwrap();
 
-    let snap = th.dir.join(".claude/shell-snapshots/snapshot-zsh-1-test.sh");
+    let snap = th
+        .dir
+        .join(".claude/shell-snapshots/snapshot-zsh-1-test.sh");
     std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
     std::fs::write(&snap, instantiated_snapshot(&th.dir)).unwrap();
 
@@ -322,7 +351,10 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
     };
 
     // 1. Read-only commands MUST trigger shadow comparison in zsh and match cleanly.
-    let (st, out, err) = run_prefix("echo SECRET_ghp_abcdefghijklmnop12345 && cat sample.txt | wc -l", &spy_zsh);
+    let (st, out, err) = run_prefix(
+        "echo SECRET_ghp_abcdefghijklmnop12345 && cat sample.txt | wc -l",
+        &spy_zsh,
+    );
     assert_eq!(st, 0, "stderr: {err}");
     assert!(out.contains("SECRET_ghp_abcdefghijklmnop12345"), "{out}");
     assert!(out.contains("3"), "{out}");
@@ -370,7 +402,10 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
     );
     assert!(work.join("touched.flag").exists());
     assert!(work.join("created_dir").is_dir());
-    assert_eq!(std::fs::read_to_string(work.join("overwrite.txt")).unwrap(), "overwrite\n");
+    assert_eq!(
+        std::fs::read_to_string(work.join("overwrite.txt")).unwrap(),
+        "overwrite\n"
+    );
 
     // 3. Mismatch detection + redaction (no raw command text or secrets in logs)
     let mismatch_zsh = th.dir.join("bin2").join("zsh");
@@ -387,10 +422,17 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
 
     let cmp_text = std::fs::read_to_string(&compare_log).unwrap();
     let tr_text = std::fs::read_to_string(&trace_file).unwrap();
-    assert!(cmp_text.contains("compare_mismatch\tfields=stdout"), "{cmp_text}");
-    assert!(tr_text.contains("compare_mismatch\tfields=stdout"), "{tr_text}");
     assert!(
-        !cmp_text.contains("MyTopSecretTokenValue999") && !tr_text.contains("MyTopSecretTokenValue999"),
+        cmp_text.contains("compare_mismatch\tfields=stdout"),
+        "{cmp_text}"
+    );
+    assert!(
+        tr_text.contains("compare_mismatch\tfields=stdout"),
+        "{tr_text}"
+    );
+    assert!(
+        !cmp_text.contains("MyTopSecretTokenValue999")
+            && !tr_text.contains("MyTopSecretTokenValue999"),
         "raw command/secret must never appear in compare/trace logs"
     );
 }

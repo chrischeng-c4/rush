@@ -301,7 +301,9 @@ fn xargs_unsupported_forms_strict_and_fallback() {
             strict.code, strict.stderr
         );
         assert!(
-            strict.stderr.contains("rush: xargs: not an in-process form"),
+            strict
+                .stderr
+                .contains("rush: xargs: not an in-process form"),
             "expected strict diagnostic for `{script}`, got {:?}",
             strict.stderr
         );

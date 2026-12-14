@@ -628,7 +628,9 @@ impl ObjectStore {
     /// if necessary so it is unique across loose objects and packs.
     pub fn short_oid(&self, oid: &Oid, min_len: Option<usize>) -> String {
         let hex = oid.to_hex();
-        let mut len = min_len.unwrap_or_else(|| self.default_abbrev_len()).clamp(4, 40);
+        let mut len = min_len
+            .unwrap_or_else(|| self.default_abbrev_len())
+            .clamp(4, 40);
         let loose_dir = self.objects_dir.join(&hex[0..2]);
         let loose_entries: Vec<String> = std::fs::read_dir(&loose_dir)
             .ok()
@@ -822,9 +824,7 @@ impl ObjectStore {
         }
 
         // Split base revision from suffix operators (`~`, `^`)
-        let split_at = spec
-            .find(['~', '^'])
-            .unwrap_or(spec.len());
+        let split_at = spec.find(['~', '^']).unwrap_or(spec.len());
         let base_str = &spec[..split_at];
         let mut suffix = &spec[split_at..];
 
@@ -1060,11 +1060,7 @@ impl ObjectStore {
         }
 
         let compressed = zlib_compress(&raw)?;
-        let tmp_name = format!(
-            "tmp_obj_{}_{}",
-            std::process::id(),
-            &hex[2..10]
-        );
+        let tmp_name = format!("tmp_obj_{}_{}", std::process::id(), &hex[2..10]);
         let tmp_path = dir.join(tmp_name);
         {
             let mut f = OpenOptions::new()

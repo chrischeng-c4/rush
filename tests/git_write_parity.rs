@@ -26,10 +26,8 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rush-git-write-{}-{tag}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rush-git-write-{}-{tag}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         TempDir { path }
@@ -66,7 +64,8 @@ fn real_git(dir: &Path, args: &[&str]) -> (i32, String, String) {
 fn real_git_ok(dir: &Path, args: &[&str]) -> String {
     let (code, stdout, stderr) = real_git(dir, args);
     assert_eq!(
-        code, 0,
+        code,
+        0,
         "git {:?} failed in {}:\nstdout: {stdout}\nstderr: {stderr}",
         args,
         dir.display()
@@ -153,10 +152,16 @@ fn git_add_commit_switch_checkout_parity_and_fsck() {
         fs::write(dir.join("README.md"), "# demo\nline 2\n").unwrap();
         fs::write(dir.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
         fs::write(dir.join("src/sub/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
-        fs::set_permissions(dir.join("src/sub/run.sh"), fs::Permissions::from_mode(0o755))
-            .unwrap();
+        fs::set_permissions(
+            dir.join("src/sub/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
     }
-    run_pair("git add README.md src/lib.rs src/sub/run.sh", "1734150000 +0800");
+    run_pair(
+        "git add README.md src/lib.rs src/sub/run.sh",
+        "1734150000 +0800",
+    );
     run_pair("git commit -m 'initial commit'", "1734150000 +0800");
     assert_repos_identical(&ra, &rb, "after root commit");
 
@@ -186,14 +191,20 @@ fn git_add_commit_switch_checkout_parity_and_fsck() {
         fs::write(dir.join("feat_dir/only_on_feat.txt"), "feature data\n").unwrap();
         fs::write(dir.join("README.md"), "# demo on feat1\nline 2\n").unwrap();
     }
-    run_pair("git add feat_dir/only_on_feat.txt README.md", "1734150300 +0800");
+    run_pair(
+        "git add feat_dir/only_on_feat.txt README.md",
+        "1734150300 +0800",
+    );
     run_pair("git commit -m 'work on feat1'", "1734150300 +0800");
     assert_repos_identical(&ra, &rb, "after feat1 commit");
 
     // 5. `git switch main` (must remove `feat_dir/only_on_feat.txt` and restore `README.md`)
     run_pair("git switch main", "1734150400 +0800");
     assert!(!ra.join("feat_dir/only_on_feat.txt").exists());
-    assert_eq!(fs::read_to_string(ra.join("README.md")).unwrap(), "# demo\nline 2\n");
+    assert_eq!(
+        fs::read_to_string(ra.join("README.md")).unwrap(),
+        "# demo\nline 2\n"
+    );
     assert_repos_identical(&ra, &rb, "after switch main");
 
     // 6. `git switch main` when already on main
@@ -273,14 +284,20 @@ fn git_worktree_list_add_remove_parity() {
     let a = run_in(
         &ra,
         RUSH,
-        &["-c", &format!("git worktree add -b wt_new {}", wta2.display())],
+        &[
+            "-c",
+            &format!("git worktree add -b wt_new {}", wta2.display()),
+        ],
         None,
         &env_in,
     );
     let b = run_in(
         &rb,
         RUSH,
-        &["-c", &format!("git worktree add -b wt_new {}", wtb2.display())],
+        &[
+            "-c",
+            &format!("git worktree add -b wt_new {}", wtb2.display()),
+        ],
         None,
         &env_ext,
     );
@@ -510,7 +527,10 @@ fn git_write_hooks_gpgsign_and_index_lock_safety() {
     let hook_path = repo.join(".git/hooks/pre-commit");
     fs::write(
         &hook_path,
-        format!("#!/bin/sh\necho hook_executed > {}\nexit 0\n", hook_marker.display()),
+        format!(
+            "#!/bin/sh\necho hook_executed > {}\nexit 0\n",
+            hook_marker.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -524,7 +544,9 @@ fn git_write_hooks_gpgsign_and_index_lock_safety() {
         &base_write_env("1734150200 +0800", true, false),
     );
     assert_eq!(strict_out.code, 125);
-    assert!(strict_out.stderr.contains("rush: git: not an in-process form"));
+    assert!(strict_out
+        .stderr
+        .contains("rush: git: not an in-process form"));
 
     // Under normal mode -> transparently runs real `git`, which executes pre-commit hook!
     let normal_out = run_in(
@@ -534,7 +556,11 @@ fn git_write_hooks_gpgsign_and_index_lock_safety() {
         None,
         &base_write_env("1734150200 +0800", false, false),
     );
-    assert_eq!(normal_out.code, 0, "hook commit failed: {}", normal_out.stderr);
+    assert_eq!(
+        normal_out.code, 0,
+        "hook commit failed: {}",
+        normal_out.stderr
+    );
     assert!(hook_marker.exists(), "pre-commit hook did not execute!");
     fs::remove_file(&hook_path).unwrap();
 
@@ -610,7 +636,10 @@ fn guard_blocks_destructive_git_write_commands_before_dispatch() {
             RUSH,
             &["--agent-prefix", &invocation],
             None,
-            &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")],
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
         );
         assert_eq!(
             out.code, 126,

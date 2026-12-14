@@ -287,9 +287,7 @@ impl GitConfig {
                 return None;
             }
             let key_start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'-')
-            {
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'-') {
                 pos += 1;
             }
             if pos == key_start {

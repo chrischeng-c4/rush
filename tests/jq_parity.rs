@@ -619,12 +619,18 @@ fn jq_strict_in_process_and_transparent_fallback() {
     let in_proc_cases = [
         ("jq '.'", r#"{"a":1}"#),
         ("jq -r '.a'", r#"{"a":"hi"}"#),
-        ("jq -rc '.items[] | select(.n > 1) | .k'", r#"{"items":[{"n":1,"k":"a"},{"n":2,"k":"b"}]}"#),
+        (
+            "jq -rc '.items[] | select(.n > 1) | .k'",
+            r#"{"items":[{"n":1,"k":"a"},{"n":2,"k":"b"}]}"#,
+        ),
         ("jq -Sc 'map({k: .a})'", r#"[{"a":1}]"#),
         ("jq -e '.ok'", r#"{"ok":true}"#),
         ("jq -n '[1,2,3] | reverse | unique | add'", ""),
         ("jq -c '.a // .b'", r#"{"a":null,"b":42}"#),
-        (r#"jq -c 'has("a"), keys, keys_unsorted, length, type, first, last'"#, r#"{"a":1}"#),
+        (
+            r#"jq -c 'has("a"), keys, keys_unsorted, length, type, first, last'"#,
+            r#"{"a":1}"#,
+        ),
     ];
     for (script, inp) in in_proc_cases {
         let res = run_in(
@@ -966,9 +972,8 @@ fn gh_json_jq_integration_against_mock_server() {
     assert_eq!(String::from_utf8(r5.stdout).unwrap(), "10\n20\n30\n");
 
     // 6. `gh api graphql ... --jq '.data.viewer.login'`
-    let r6 = run_gh(
-        "gh api graphql -f query='query { viewer { login } }' --jq '.data.viewer.login'",
-    );
+    let r6 =
+        run_gh("gh api graphql -f query='query { viewer { login } }' --jq '.data.viewer.login'");
     assert!(r6.status.success());
     assert_eq!(String::from_utf8(r6.stdout).unwrap(), "alice\n");
 

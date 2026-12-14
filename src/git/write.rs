@@ -198,10 +198,7 @@ fn append_reflog(
     tz: &str,
     msg: &str,
 ) {
-    let enabled = repo
-        .config
-        .log_all_ref_updates
-        .unwrap_or(!repo.config.bare);
+    let enabled = repo.config.log_all_ref_updates.unwrap_or(!repo.config.bare);
     if !enabled && !log_path.exists() {
         return;
     }
@@ -459,7 +456,10 @@ fn is_path_possibly_ignored(wt: &Path, repo_path: &str) -> Option<bool> {
                 // Conservative: if any non-comment rule could match, check exact/ext or fallback.
                 if l.contains('*') || l.contains('?') || l.contains('[') || l.contains('/') {
                     if let Some(ext) = l.strip_prefix("*.") {
-                        if parts.last().is_some_and(|f| f.ends_with(&format!(".{ext}"))) {
+                        if parts
+                            .last()
+                            .is_some_and(|f| f.ends_with(&format!(".{ext}")))
+                        {
                             return Some(true);
                         }
                         if i + 1 < parts.len() {
@@ -752,7 +752,12 @@ fn insert_tree_node(
     }
 }
 
-fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir: bool) -> std::cmp::Ordering {
+fn git_tree_name_cmp(
+    a_name: &[u8],
+    a_is_dir: bool,
+    b_name: &[u8],
+    b_is_dir: bool,
+) -> std::cmp::Ordering {
     let min_len = a_name.len().min(b_name.len());
     match a_name[..min_len].cmp(&b_name[..min_len]) {
         std::cmp::Ordering::Equal => {
@@ -1487,10 +1492,7 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     // Create target worktree directory and canonicalize.
     std::fs::create_dir_all(&wt_path).ok()?;
     let canon_wt = std::fs::canonicalize(&wt_path).ok()?;
-    let base_name = canon_wt
-        .file_name()?
-        .to_string_lossy()
-        .into_owned();
+    let base_name = canon_wt.file_name()?.to_string_lossy().into_owned();
 
     // Pick unique `<common_dir>/worktrees/<name>`
     let wt_root = repo.common_dir.join("worktrees");
@@ -1691,7 +1693,10 @@ fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
     }
 }
 
-fn open_local_remote_store(remote_path: &Path, env: &EnvView) -> Option<(PathBuf, GitConfig, ObjectStore)> {
+fn open_local_remote_store(
+    remote_path: &Path,
+    env: &EnvView,
+) -> Option<(PathBuf, GitConfig, ObjectStore)> {
     let git_dir = if remote_path.join("HEAD").is_file() && remote_path.join("objects").is_dir() {
         std::fs::canonicalize(remote_path).ok()?
     } else if remote_path.join(".git/HEAD").is_file() && remote_path.join(".git/objects").is_dir() {
@@ -1730,7 +1735,8 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
         }
     }
 
-    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url")) {
+    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url"))
+    {
         Some(u) => (u.to_string(), true),
         None => (remote_name.to_string(), false),
     };
@@ -1821,7 +1827,13 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
     // Match Git 2.48+ auto-setting `refs/remotes/<remote>/HEAD` when absent.
     if is_named_remote && specific_branch.is_none() {
         let remote_head_ref = format!("refs/remotes/{remote_name}/HEAD");
-        if repo.store.read_ref_raw(&remote_head_ref).ok().flatten().is_none() {
+        if repo
+            .store
+            .read_ref_raw(&remote_head_ref)
+            .ok()
+            .flatten()
+            .is_none()
+        {
             if let Ok(HeadRef::Symbolic(sym)) = remote_store.read_head() {
                 if let Some(def_branch) = sym.strip_prefix("refs/heads/") {
                     let tracking = format!("refs/remotes/{remote_name}/{def_branch}");
@@ -1853,10 +1865,7 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
             };
             match old_oid {
                 None => {
-                    let _ = writeln!(
-                        &mut s,
-                        " * [new branch]      {branch:<col_width$} -> {dst}"
-                    );
+                    let _ = writeln!(&mut s, " * [new branch]      {branch:<col_width$} -> {dst}");
                 }
                 Some(old) => {
                     let o7 = repo.store.short_oid(old, None);
@@ -1867,10 +1876,7 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
                             " + {o7}...{n7} {branch:<col_width$} -> {dst}  (forced update)"
                         );
                     } else {
-                        let _ = writeln!(
-                            &mut s,
-                            "   {o7}..{n7}  {branch:<col_width$} -> {dst}"
-                        );
+                        let _ = writeln!(&mut s, "   {o7}..{n7}  {branch:<col_width$} -> {dst}");
                     }
                 }
             }
@@ -1940,7 +1946,8 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         (b.clone(), b)
     };
 
-    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url")) {
+    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url"))
+    {
         Some(u) => (u.to_string(), true),
         None => (remote_name.clone(), false),
     };
@@ -1977,7 +1984,10 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     // Fast-forward verification
     if let Some(old_oid) = remote_old_oid {
         let is_ff = repo.store.object_exists(&old_oid)
-            && repo.store.is_ancestor(&old_oid, &local_oid).unwrap_or(false);
+            && repo
+                .store
+                .is_ancestor(&old_oid, &local_oid)
+                .unwrap_or(false);
         if !is_ff {
             let msg = format!(
                 "To {remote_url}\n ! [rejected]        {src_branch} -> {dst_branch} (non-fast-forward)\nerror: failed to push some refs to '{remote_url}'\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for details.\n"
@@ -2014,10 +2024,7 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         let mut s = format!("To {remote_url}\n");
         match remote_old_oid {
             None => {
-                let _ = writeln!(
-                    &mut s,
-                    " * [new branch]      {src_branch} -> {dst_branch}"
-                );
+                let _ = writeln!(&mut s, " * [new branch]      {src_branch} -> {dst_branch}");
             }
             Some(old) => {
                 let o7 = repo.store.short_oid(&old, None);

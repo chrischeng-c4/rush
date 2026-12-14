@@ -10,8 +10,12 @@
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
 use crate::tools::{is_dir, is_reg, msg, open_read, stat};
-use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::ffi::CStr;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 
 // ============================================================================
 // Common helpers
@@ -103,10 +107,7 @@ fn myers_diff(a: &[Line<'_>], b: &[Line<'_>]) -> Option<Vec<Edit>> {
         prefix += 1;
     }
     let mut suffix = 0;
-    while suffix < (n - prefix)
-        && suffix < (m - prefix)
-        && a[n - 1 - suffix] == b[m - 1 - suffix]
-    {
+    while suffix < (n - prefix) && suffix < (m - prefix) && a[n - 1 - suffix] == b[m - 1 - suffix] {
         suffix += 1;
     }
 
@@ -751,6 +752,7 @@ fn apfs_volume_space_used(mount_point: &CStr) -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn decimal_len(mut n: u64) -> usize {
     if n == 0 {
         return 1;
@@ -946,7 +948,13 @@ fn macos_proc_name_full(pid: i32, comm: &str) -> String {
 
     // Try proc_name first (returns up to 31 chars for accessible processes).
     let mut nbuf = [0u8; 64];
-    let n = unsafe { proc_name(pid, nbuf.as_mut_ptr() as *mut libc::c_void, nbuf.len() as u32) };
+    let n = unsafe {
+        proc_name(
+            pid,
+            nbuf.as_mut_ptr() as *mut libc::c_void,
+            nbuf.len() as u32,
+        )
+    };
     if n > 0 {
         let s = std::str::from_utf8(&nbuf[..n as usize])
             .unwrap_or(comm)
@@ -958,8 +966,13 @@ fn macos_proc_name_full(pid: i32, comm: &str) -> String {
 
     // Fall back to proc_pidpath basename (works across users, including root).
     let mut pbuf = [0u8; 4096];
-    let plen =
-        unsafe { proc_pidpath(pid, pbuf.as_mut_ptr() as *mut libc::c_void, pbuf.len() as u32) };
+    let plen = unsafe {
+        proc_pidpath(
+            pid,
+            pbuf.as_mut_ptr() as *mut libc::c_void,
+            pbuf.len() as u32,
+        )
+    };
     if plen > 0 {
         let full = String::from_utf8_lossy(&pbuf[..plen as usize]);
         let base = full.rsplit('/').next().unwrap_or("");
@@ -1118,15 +1131,7 @@ pub fn pgrep(args: &[String], io: &mut Io) -> Option<i32> {
         let Ok(c_name) = CString::new(name.as_str()) else {
             continue;
         };
-        let rc = unsafe {
-            libc::regexec(
-                &preg,
-                c_name.as_ptr(),
-                0,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
+        let rc = unsafe { libc::regexec(&preg, c_name.as_ptr(), 0, std::ptr::null_mut(), 0) };
         if rc == 0 {
             matched = true;
             if !quiet {

@@ -436,9 +436,7 @@ impl Guard {
             j += 1;
         }
         if has_delete && has_force {
-            return Verdict::Deny(
-                "`git branch --delete --force' force-deletes a branch".into(),
-            );
+            return Verdict::Deny("`git branch --delete --force' force-deletes a branch".into());
         }
         Verdict::Allow
     }
@@ -446,9 +444,7 @@ impl Guard {
     fn git_checkout(rest: Words) -> Verdict {
         for (j, arg) in rest.iter().enumerate() {
             if arg.as_deref() == Some("--") && j + 1 < rest.len() {
-                return Verdict::Deny(
-                    "`git checkout --' discards working tree changes".into(),
-                );
+                return Verdict::Deny("`git checkout --' discards working tree changes".into());
             }
         }
         Verdict::Allow
@@ -1011,7 +1007,8 @@ pub fn deny_text(text: &str) -> Option<String> {
                             || has("--delete")
                             || has("-d")))
                     || (has("branch") && has("-D"))
-                    || (has("switch") && (has("--discard-changes") || has("-f") || has("--force")))
+                    || (has("switch")
+                        && (has("--discard-changes") || has("-f") || has("--force")))
                     || (has("worktree") && has("remove") && (has("-f") || has("--force")))))
             .then(|| "destructive git command".to_string())
         })

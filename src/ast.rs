@@ -32,14 +32,40 @@ pub struct ParamExp {
 pub enum ParamOp {
     Plain,
     Length,
-    Default { colon: bool, word: Word },
-    Assign { colon: bool, word: Word },
-    Error { colon: bool, word: Word },
-    Alt { colon: bool, word: Word },
-    TrimPrefix { long: bool, word: Word },
-    TrimSuffix { long: bool, word: Word },
-    Replace { all: bool, anchor: u8, pat: Word, rep: Word },
-    Substr { off: Word, len: Option<Word> },
+    Default {
+        colon: bool,
+        word: Word,
+    },
+    Assign {
+        colon: bool,
+        word: Word,
+    },
+    Error {
+        colon: bool,
+        word: Word,
+    },
+    Alt {
+        colon: bool,
+        word: Word,
+    },
+    TrimPrefix {
+        long: bool,
+        word: Word,
+    },
+    TrimSuffix {
+        long: bool,
+        word: Word,
+    },
+    Replace {
+        all: bool,
+        anchor: u8,
+        pat: Word,
+        rep: Word,
+    },
+    Substr {
+        off: Word,
+        len: Option<Word>,
+    },
     /// Zsh history modifiers on a parameter (e.g. `${var:l}`, `${var:t:r}`).
     Modify(Vec<u8>),
 }

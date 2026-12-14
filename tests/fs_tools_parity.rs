@@ -3,7 +3,7 @@
 
 mod common;
 use common::{run_in, Fixture, Out, RUSH};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -43,7 +43,12 @@ fn assert_parity_env(name: &str, script: &str, env: &[(&str, &str)], setup: impl
     );
 }
 
-fn assert_strict_inproc(name: &str, script: &str, env: &[(&str, &str)], setup: impl Fn(&Path)) -> Out {
+fn assert_strict_inproc(
+    name: &str,
+    script: &str,
+    env: &[(&str, &str)],
+    setup: impl Fn(&Path),
+) -> Out {
     let fx = Fixture::new(&format!("{name}-strict"));
     setup(&fx.dir);
     let mut e = env.to_vec();
@@ -129,11 +134,7 @@ fn diff_parity_c_and_utf8() {
         std::fs::write(d.join("withnl"), "a\nb\n").unwrap();
         std::fs::write(d.join("ctx_nonl1"), "x\na\nb").unwrap();
         std::fs::write(d.join("ctx_nonl2"), "y\na\nb").unwrap();
-        std::fs::write(
-            d.join("multi1"),
-            "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
-        )
-        .unwrap();
+        std::fs::write(d.join("multi1"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n").unwrap();
         std::fs::write(
             d.join("multi2"),
             "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\nELEVEN\n12\n",
@@ -153,13 +154,29 @@ fn diff_parity_c_and_utf8() {
                 setup(d);
                 // Ensure both fixtures share identical mtime for unified headers.
                 for name in [
-                    "empty", "f1", "f2", "nonl1", "nonl2", "withnl", "ctx_nonl1", "ctx_nonl2",
-                    "multi1", "multi2", "utf1", "utf2",
+                    "empty",
+                    "f1",
+                    "f2",
+                    "nonl1",
+                    "nonl2",
+                    "withnl",
+                    "ctx_nonl1",
+                    "ctx_nonl2",
+                    "multi1",
+                    "multi2",
+                    "utf1",
+                    "utf2",
                 ] {
                     let c = std::ffi::CString::new(d.join(name).to_str().unwrap()).unwrap();
                     let ts = [
-                        libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 0 },
-                        libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 0 },
+                        libc::timespec {
+                            tv_sec: 1_700_000_000,
+                            tv_nsec: 0,
+                        },
+                        libc::timespec {
+                            tv_sec: 1_700_000_000,
+                            tv_nsec: 0,
+                        },
                     ];
                     unsafe {
                         libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0);
@@ -194,7 +211,12 @@ fn diff_fallbacks_work_and_match_system() {
     ];
     for (idx, script) in fallbacks.iter().enumerate() {
         assert_strict_fallback(&format!("diff-fb-{idx}"), script, setup);
-        assert_parity_env(&format!("diff-fbp-{idx}"), script, &[("LC_ALL", "C"), ("TZ", "UTC")], setup);
+        assert_parity_env(
+            &format!("diff-fbp-{idx}"),
+            script,
+            &[("LC_ALL", "C"), ("TZ", "UTC")],
+            setup,
+        );
     }
 }
 
@@ -222,8 +244,11 @@ fn du_parity_c_and_utf8() {
         std::fs::create_dir_all(parent_np.join("locked")).unwrap();
         std::fs::write(parent_np.join("ok"), vec![b'k'; 5000]).unwrap();
         std::fs::write(parent_np.join("locked/x"), vec![b'x'; 5000]).unwrap();
-        std::fs::set_permissions(parent_np.join("locked"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        std::fs::set_permissions(
+            parent_np.join("locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
     };
 
     let cases = [
@@ -301,7 +326,11 @@ fn df_parity_c_and_utf8() {
             for (ra, rb) in la[1..].iter().zip(lb[1..].iter()) {
                 let fa: Vec<&str> = ra.split_whitespace().collect();
                 let fb: Vec<&str> = rb.split_whitespace().collect();
-                assert_eq!(fa.len(), fb.len(), "column count mismatch: {ra:?} vs {rb:?}");
+                assert_eq!(
+                    fa.len(),
+                    fb.len(),
+                    "column count mismatch: {ra:?} vs {rb:?}"
+                );
                 // Filesystem, 1024-blocks, Mounted on must match identically.
                 assert_eq!(fa[0], fb[0], "filesystem mismatch");
                 assert_eq!(fa[1], fb[1], "1024-blocks mismatch");
@@ -492,7 +521,12 @@ fn rm_parity_c_and_utf8() {
     .enumerate()
     {
         assert_strict_fallback(&format!("rm-fb-{idx}"), script, dir_setup);
-        assert_parity_env(&format!("rm-fbp-{idx}"), script, &[("LC_ALL", "C")], dir_setup);
+        assert_parity_env(
+            &format!("rm-fbp-{idx}"),
+            script,
+            &[("LC_ALL", "C")],
+            dir_setup,
+        );
     }
 }
 
@@ -542,7 +576,12 @@ fn mv_parity_c_and_utf8() {
     .enumerate()
     {
         assert_strict_fallback(&format!("mv-fb-{idx}"), script, fb_setup);
-        assert_parity_env(&format!("mv-fbp-{idx}"), script, &[("LC_ALL", "C")], fb_setup);
+        assert_parity_env(
+            &format!("mv-fbp-{idx}"),
+            script,
+            &[("LC_ALL", "C")],
+            fb_setup,
+        );
     }
 }
 
@@ -592,7 +631,12 @@ fn chmod_parity_c_and_utf8() {
     .enumerate()
     {
         assert_strict_fallback(&format!("chmod-fb-{idx}"), script, fb_setup);
-        assert_parity_env(&format!("chmod-fbp-{idx}"), script, &[("LC_ALL", "C")], fb_setup);
+        assert_parity_env(
+            &format!("chmod-fbp-{idx}"),
+            script,
+            &[("LC_ALL", "C")],
+            fb_setup,
+        );
     }
 }
 
@@ -635,27 +679,38 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
 
     // 1. Direct rm outside Git root -> blocked (exit 126), file preserved.
     let o1 = run_agent_prefix(&fx, &nested, "rm ../../outside.txt", &[]);
-    assert_eq!(o1.code, 126, "expected guard deny 126, got stderr={:?}", o1.stderr);
+    assert_eq!(
+        o1.code, 126,
+        "expected guard deny 126, got stderr={:?}",
+        o1.stderr
+    );
     assert!(outside.exists(), "outside file must not be deleted");
 
     // 2. rm -f outside Git root -> blocked (exit 126), file preserved.
     let o2 = run_agent_prefix(&fx, &nested, "rm -f ../../outside.txt", &[]);
-    assert_eq!(o2.code, 126, "expected guard deny 126, got stderr={:?}", o2.stderr);
+    assert_eq!(
+        o2.code, 126,
+        "expected guard deny 126, got stderr={:?}",
+        o2.stderr
+    );
     assert!(outside.exists(), "outside file must not be deleted");
 
     // 3. Dynamic variable expansion targeting outside Git root -> blocked at runtime!
     let o3 = run_agent_prefix(&fx, &nested, "T=../../outside.txt; rm \"$T\"", &[]);
-    assert_eq!(o3.code, 126, "expected runtime guard deny 126, got stderr={:?}", o3.stderr);
+    assert_eq!(
+        o3.code, 126,
+        "expected runtime guard deny 126, got stderr={:?}",
+        o3.stderr
+    );
     assert!(outside.exists(), "outside file must not be deleted");
 
     // 4. rm inside Git root -> allowed AND runs in-process under RUSH_TOOL_STRICT=1!
-    let o4 = run_agent_prefix(
-        &fx,
-        &nested,
-        "rm inside.txt",
-        &[("RUSH_TOOL_STRICT", "1")],
+    let o4 = run_agent_prefix(&fx, &nested, "rm inside.txt", &[("RUSH_TOOL_STRICT", "1")]);
+    assert_eq!(
+        o4.code, 0,
+        "expected in-process rm inside git root to succeed: stderr={:?}",
+        o4.stderr
     );
-    assert_eq!(o4.code, 0, "expected in-process rm inside git root to succeed: stderr={:?}", o4.stderr);
     assert!(!inside.exists(), "inside file should be removed");
 }
 
@@ -670,8 +725,15 @@ fn mv_overwrite_and_redirect_overwrite_behavior_unchanged() {
     std::fs::write(nested.join("src.txt"), "from-src\n").unwrap();
     std::fs::write(nested.join("dst.txt"), "old-dst\n").unwrap();
     let o_mv = run_agent_prefix(&fx, &nested, "mv src.txt dst.txt", &[]);
-    assert_eq!(o_mv.code, 0, "mv overwrite should remain allowed: stderr={:?}", o_mv.stderr);
-    assert_eq!(std::fs::read_to_string(nested.join("dst.txt")).unwrap(), "from-src\n");
+    assert_eq!(
+        o_mv.code, 0,
+        "mv overwrite should remain allowed: stderr={:?}",
+        o_mv.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("dst.txt")).unwrap(),
+        "from-src\n"
+    );
     assert!(!nested.join("src.txt").exists());
 
     // `> file` redirect overwrite: remains allowed and overwrites file.

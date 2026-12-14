@@ -1681,7 +1681,9 @@ impl<'a> Check<'a> {
                         | ParamOp::Error { word, .. }
                         | ParamOp::Alt { word, .. }
                         | ParamOp::TrimPrefix { word, .. }
-                        | ParamOp::TrimSuffix { word, .. } => Self::collect_modified_word(word, out),
+                        | ParamOp::TrimSuffix { word, .. } => {
+                            Self::collect_modified_word(word, out)
+                        }
                         ParamOp::Replace { pat, rep, .. } => {
                             Self::collect_modified_word(pat, out);
                             Self::collect_modified_word(rep, out);
@@ -2890,7 +2892,12 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     unsafe { libc::_exit(st & 0xff) }
 }
 
-pub(crate) fn execute_rush_prog(prog: &Program, parsed: &Invocation, index: &Index, zsh: &str) -> i32 {
+pub(crate) fn execute_rush_prog(
+    prog: &Program,
+    parsed: &Invocation,
+    index: &Index,
+    zsh: &str,
+) -> i32 {
     if parsed.stdin_null {
         let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
         if fd < 0 {

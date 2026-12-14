@@ -24,10 +24,8 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rush-git-parity-{}-{tag}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rush-git-parity-{}-{tag}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         TempDir { path }
@@ -92,12 +90,7 @@ fn git_cmd_with_date(dir: &Path, args: &[&str], date: &str) {
 /// `LC_ALL=C` and `LC_ALL=en_US.UTF-8`.
 /// When `strict_inproc` is true, also enforces `RUSH_TOOL_STRICT=1` so any
 /// accidental fallback fails the test immediately.
-fn assert_git_parity(
-    dir: &Path,
-    script: &str,
-    extra_env: &[(&str, &str)],
-    strict_inproc: bool,
-) {
+fn assert_git_parity(dir: &Path, script: &str, extra_env: &[(&str, &str)], strict_inproc: bool) {
     for locale in ["C", "en_US.UTF-8"] {
         let mut env_in = vec![
             ("LC_ALL", locale),
@@ -163,7 +156,9 @@ fn assert_git_fallback_parity(dir: &Path, script: &str, extra_env: &[(&str, &str
         strict_out.code, strict_out.stdout, strict_out.stderr
     );
     assert!(
-        strict_out.stderr.contains("rush: git: not an in-process form"),
+        strict_out
+            .stderr
+            .contains("rush: git: not an in-process form"),
         "expected strict fallback message for `{script}`, got {:?}",
         strict_out.stderr
     );
@@ -196,9 +191,7 @@ fn build_synthetic_repo(root: &Path) -> PathBuf {
             let p = sub.join(format!("file_{f:03}.txt"));
             fs::write(
                 &p,
-                format!(
-                    "module {d} file {f}\nneedle_marker_{d}_{f}\ncommon_token alpha\n"
-                ),
+                format!("module {d} file {f}\nneedle_marker_{d}_{f}\ncommon_token alpha\n"),
             )
             .unwrap();
         }
@@ -213,7 +206,11 @@ fn build_synthetic_repo(root: &Path) -> PathBuf {
     .unwrap();
 
     // 3. Unicode filenames
-    fs::write(repo.join("café.txt"), "bonjour café\ncommon_token unicode\n").unwrap();
+    fs::write(
+        repo.join("café.txt"),
+        "bonjour café\ncommon_token unicode\n",
+    )
+    .unwrap();
     fs::create_dir_all(repo.join("日本語")).unwrap();
     fs::write(repo.join("日本語/檔案.txt"), "內容第一行\nneedle_unicode\n").unwrap();
 
@@ -303,7 +300,14 @@ fn build_synthetic_repo(root: &Path) -> PathBuf {
 
     git_cmd_with_date(
         &repo,
-        &["merge", "-q", "--no-ff", "feature/demo", "-m", "Merge branch 'feature/demo'"],
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "feature/demo",
+            "-m",
+            "Merge branch 'feature/demo'",
+        ],
         "1734150500 +0800",
     );
 
@@ -329,7 +333,11 @@ fn build_synthetic_repo(root: &Path) -> PathBuf {
     git_cmd(&repo, &["pack-refs", "--all"]);
 
     // Add one more loose commit on top of the packfile
-    fs::write(repo.join("loose_note.txt"), "created after repack\ncommon_token loose\n").unwrap();
+    fs::write(
+        repo.join("loose_note.txt"),
+        "created after repack\ncommon_token loose\n",
+    )
+    .unwrap();
     git_cmd(&repo, &["add", "loose_note.txt"]);
     git_cmd_with_date(
         &repo,
@@ -571,7 +579,13 @@ fn git_index_v4_and_worktree_parity() {
     let wt = tmp.path.join("linked_wt");
     git_cmd(
         &repo,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "feature/demo"],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            wt.to_str().unwrap(),
+            "feature/demo",
+        ],
     );
     for cmd in [
         "git rev-parse HEAD --show-toplevel --git-dir --git-common-dir --is-inside-work-tree",

@@ -199,10 +199,25 @@ fn parse_sep(s: &str) -> Option<Sep> {
         return Some(Sep::Byte(bytes[0]));
     }
     // Multi-character FS is treated as an ERE in awk; only accept pure literals without metachars.
-    if bytes
-        .iter()
-        .any(|b| matches!(b, b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|'))
-    {
+    if bytes.iter().any(|b| {
+        matches!(
+            b,
+            b'\\'
+                | b'.'
+                | b'^'
+                | b'$'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+        )
+    }) {
         return None;
     }
     Some(Sep::Literal(bytes.to_vec()))
@@ -1439,13 +1454,8 @@ fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
 
     const MAX_BATCH_ARGS: usize = 5000;
     const MAX_BATCH_BYTES: usize = 200_000;
-    let base_bytes: usize = cfg.cmd.len()
-        + 1
-        + cfg
-            .init_args
-            .iter()
-            .map(|a| a.len() + 1)
-            .sum::<usize>();
+    let base_bytes: usize =
+        cfg.cmd.len() + 1 + cfg.init_args.iter().map(|a| a.len() + 1).sum::<usize>();
 
     let mut overall = 0;
     let mut pos = 0;
@@ -1492,7 +1502,10 @@ fn map_xargs_child_status(cmd: &str, st: i32, io: &mut Io) -> Result<i32, i32> {
         return Ok(0);
     }
     if st == 255 {
-        msg(io, &format!("xargs: {cmd}: exited with status 255; aborting"));
+        msg(
+            io,
+            &format!("xargs: {cmd}: exited with status 255; aborting"),
+        );
         #[cfg(target_os = "macos")]
         {
             return Err(1);

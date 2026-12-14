@@ -9,8 +9,8 @@ use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "awk", "base64", "basename", "cat", "chmod", "cp", "cut", "date", "df", "diff", "dirname", "du",
-    "env", "find", "grep", "head", "hostname", "id", "jq", "ls", "mkdir", "mv", "pgrep",
+    "awk", "base64", "basename", "cat", "chmod", "cp", "cut", "date", "df", "diff", "dirname",
+    "du", "env", "find", "grep", "head", "hostname", "id", "jq", "ls", "mkdir", "mv", "pgrep",
     "printenv", "rm", "sed", "seq", "shasum", "sleep", "sort", "tail", "tee", "timeout", "touch",
     "tr", "uname", "uniq", "wc", "which", "whoami", "xargs",
 ];
@@ -34,12 +34,7 @@ pub fn is_tool(name: &str) -> bool {
     (2..=8).contains(&n) && TOOLS.contains(&name)
 }
 
-pub fn run_with_guard(
-    name: &str,
-    args: &[String],
-    io: &mut Io,
-    guard_active: bool,
-) -> Option<i32> {
+pub fn run_with_guard(name: &str, args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
     let r = run_inproc_direct(name, args, io, guard_active);
     if r.is_none() && std::env::var_os("RUSH_TOOL_STRICT").is_some() {
         // for the tests: show that the form is not run in the process

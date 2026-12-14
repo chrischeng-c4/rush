@@ -1589,18 +1589,25 @@ impl Shell {
                 return None;
             }
         }
-        // Expand all stages upfront; abort fusion cleanly on any expansion/nomatch error.
+        // Expand all stages upfront using side-effect-free fields + glob_fields so
+        // returning `None` never duplicates stderr (e.g. zsh glob nomatch) or side effects.
         let mut stages: Vec<Vec<String>> = Vec::with_capacity(cmds.len());
         for cmd in cmds {
             let Command::Simple(sc) = cmd else {
                 return None;
             };
-            let mut argv = Vec::with_capacity(sc.words.len());
+            let mut fields = Vec::with_capacity(sc.words.len());
             for w in &sc.words {
-                if self.expand_word(w, &mut argv).is_err() {
+                if !crate::expand::is_pure_word(w) {
+                    return None;
+                }
+                if self.fields(w, &mut fields).is_err() {
                     return None;
                 }
             }
+            let Ok(argv) = self.glob_fields(fields) else {
+                return None;
+            };
             if argv.is_empty() || !Self::is_fusible_tool(&argv[0]) || !self.tool_usable(&argv[0]) {
                 return None;
             }

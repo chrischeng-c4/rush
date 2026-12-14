@@ -69,7 +69,12 @@ fn assert_falls_back_to_zsh(env: &ZshEnv, cases: &[(&str, &str)]) {
             }
         }
     }
-    assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{} failures:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }
 
 // ==================== 003a: zsh syntax ====================
@@ -204,7 +209,10 @@ fn issue_003b_literal_variable_command_names_and_fallbacks() {
         &env,
         &[
             ("cmd=$(echo echo); $cmd hi", "not literal"),
-            ("cmd=echo; cmd=$(echo printf); $cmd '%s\n' hi", "not literal"),
+            (
+                "cmd=echo; cmd=$(echo printf); $cmd '%s\n' hi",
+                "not literal",
+            ),
             ("if true; then cmd=echo; fi; $cmd hi", "not literal"),
             ("cmd=echo; unset cmd; echo ok; $cmd", "not literal"),
             ("$UNSET_EXT_CMD hi; echo $?", "not literal"),
@@ -227,7 +235,11 @@ fn issue_003b_guard_blocks_expanded_variable_commands() {
     std::fs::create_dir_all(&bin).unwrap();
     for s in ["rm", "sudo", "echo"] {
         let p = bin.join(s);
-        std::fs::write(&p, "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n").unwrap();
+        std::fs::write(
+            &p,
+            "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let nested = fx.dir.join("repo/nested");
@@ -240,7 +252,10 @@ fn issue_003b_guard_blocks_expanded_variable_commands() {
     let snapshot = snap_dir.join("snapshot-zsh-1-003b.sh");
     std::fs::write(
         &snapshot,
-        format!("unalias -a 2>/dev/null || true\nexport PATH='{}'\n", bin.display()),
+        format!(
+            "unalias -a 2>/dev/null || true\nexport PATH='{}'\n",
+            bin.display()
+        ),
     )
     .unwrap();
 
@@ -283,10 +298,21 @@ fn issue_003b_guard_blocks_expanded_variable_commands() {
         "cmd=$(echo rm); $cmd -rf /outside",
     ] {
         let (o, log, trace) = run_guard(denied);
-        assert_eq!(o.code, 126, "{denied}: stderr={:?} trace={trace:?}", o.stderr);
-        assert!(o.stderr.contains("guard: not run:"), "{denied}: {}", o.stderr);
+        assert_eq!(
+            o.code, 126,
+            "{denied}: stderr={:?} trace={trace:?}",
+            o.stderr
+        );
+        assert!(
+            o.stderr.contains("guard: not run:"),
+            "{denied}: {}",
+            o.stderr
+        );
         assert!(trace.contains("blocked\t"), "{denied}: trace={trace:?}");
-        assert!(log.is_empty(), "{denied}: program ran unexpectedly: {log:?}");
+        assert!(
+            log.is_empty(),
+            "{denied}: program ran unexpectedly: {log:?}"
+        );
     }
 
     // Safe in-repo deletion via variable runs in rush and passes guard
@@ -427,7 +453,11 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
     let r = run_in(&work, RUSH, &["--agent-prefix", &inv], None, &env_vars);
     let z = run_in(&work, ZSH, &["-c", &inv], None, &env_vars);
     let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
-    assert_eq!(route_of(&trace), "zsh", "unknown version must fall back to zsh");
+    assert_eq!(
+        route_of(&trace),
+        "zsh",
+        "unknown version must fall back to zsh"
+    );
     assert!(
         trace.contains("function not known"),
         "trace must say `function not known`, got: {trace:?}"
@@ -490,10 +520,7 @@ fn issue_003d_which_and_safe_builtins() {
     if !have_zsh() {
         return;
     }
-    let env = ZshEnv::new(
-        "003d-builtins",
-        "alias -- ll='ls -l'\n",
-    );
+    let env = ZshEnv::new("003d-builtins", "alias -- ll='ls -l'\n");
     // `which` without snapshot alias/function runs in rush and matches zsh in C & en_US.UTF-8
     assert_rush_matches_zsh(
         &env,
@@ -528,7 +555,10 @@ fn issue_003d_which_and_safe_builtins() {
             ("which -p cat", "not the same in zsh"),
             ("typeset -i n=3; echo $n", "command of zsh"),
             ("setopt extended_glob; echo ok", "command of zsh"),
-            ("source ./nosuch_file_zz 2>/dev/null; echo $?", "command of zsh"),
+            (
+                "source ./nosuch_file_zz 2>/dev/null; echo $?",
+                "command of zsh",
+            ),
             (". ./nosuch_file_zz 2>/dev/null; echo $?", "command of zsh"),
             ("time true 2>/dev/null", "command of zsh"),
         ],
@@ -589,7 +619,13 @@ fn issue_003e_bash_and_sh_preserve_subshell_pipeline_semantics() {
             ("RUSH_SHIM_DIR", shim_dir.to_str().unwrap()),
             ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
         ];
-        let r = run_in(&fx.dir, shim_bin.to_str().unwrap(), &["-c", script], None, &env);
+        let r = run_in(
+            &fx.dir,
+            shim_bin.to_str().unwrap(),
+            &["-c", script],
+            None,
+            &env,
+        );
         let ref_out = run_in(&fx.dir, real_shell, &["-c", script], None, &[]);
         let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
         assert_eq!(
@@ -599,7 +635,13 @@ fn issue_003e_bash_and_sh_preserve_subshell_pipeline_semantics() {
         );
         assert_eq!(r.code, ref_out.code, "{dialect}: exit code mismatch");
         assert_eq!(r.stdout, expected_stdout, "{dialect}: unexpected stdout");
-        assert_eq!(r.stdout, ref_out.stdout, "{dialect}: stdout mismatch vs {real_shell}");
-        assert_eq!(r.stderr, ref_out.stderr, "{dialect}: stderr mismatch vs {real_shell}");
+        assert_eq!(
+            r.stdout, ref_out.stdout,
+            "{dialect}: stdout mismatch vs {real_shell}"
+        );
+        assert_eq!(
+            r.stderr, ref_out.stderr,
+            "{dialect}: stderr mismatch vs {real_shell}"
+        );
     }
 }

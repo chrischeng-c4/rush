@@ -46,7 +46,12 @@ fn resolve_config_dir(vars: &HashMap<String, Var>, temp: &[(String, String)]) ->
         return Some(d);
     }
     if let Some(xdg) = env_lookup(vars, temp, "XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("glab-cli").to_string_lossy().into_owned());
+        return Some(
+            PathBuf::from(xdg)
+                .join("glab-cli")
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     let home = env_lookup(vars, temp, "HOME").filter(|s| !s.is_empty())?;
     Some(
@@ -64,12 +69,7 @@ fn normalize_host(raw: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
-    no_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    no_scheme.split('/').next().unwrap_or("").trim().to_string()
 }
 
 struct GlabParsed {
@@ -137,13 +137,17 @@ pub fn try_run_glab_via_daemon(
         .or_else(|| env_lookup(vars, temp, "GLAB_TOKEN").filter(|s| !s.is_empty()))
         .unwrap_or_default();
 
-    parsed.fields.push(("op".into(), Json::Str(parsed.op.into())));
+    parsed
+        .fields
+        .push(("op".into(), Json::Str(parsed.op.into())));
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
     }
     if let Some(cfg_dir) = resolve_config_dir(vars, temp) {
-        parsed.fields.push(("config_dir".into(), Json::Str(cfg_dir)));
+        parsed
+            .fields
+            .push(("config_dir".into(), Json::Str(cfg_dir)));
     }
 
     let req = Json::Object(parsed.fields);
@@ -1443,7 +1447,12 @@ mod daemon_side {
                 std::env::var("HOME")
                     .ok()
                     .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config").join("glab-cli").join("config.yml"))
+                    .map(|h| {
+                        PathBuf::from(h)
+                            .join(".config")
+                            .join("glab-cli")
+                            .join("config.yml")
+                    })
             });
         let tok = cfg_path
             .as_deref()
@@ -1879,7 +1888,10 @@ mod daemon_side {
         if repo.is_empty() || iid.is_empty() {
             return fallback_json();
         }
-        let url = format!("{api_base}/projects/{}/merge_requests/{iid}", pct_encode(repo));
+        let url = format!(
+            "{api_base}/projects/{}/merge_requests/{iid}",
+            pct_encode(repo)
+        );
         let hdrs = base_headers(token, &[]);
         let resp = match client.request("GET", &url, &hdrs, None) {
             Ok(r) => r,
@@ -2090,17 +2102,17 @@ mod daemon_side {
                 let Ok(proj_json) = Json::parse(&String::from_utf8_lossy(&proj_resp.body)) else {
                     return fallback_json();
                 };
-                match proj_json.get_str("default_branch").filter(|s| !s.is_empty()) {
+                match proj_json
+                    .get_str("default_branch")
+                    .filter(|s| !s.is_empty())
+                {
                     Some(db) => db.to_string(),
                     None => return fallback_json(),
                 }
             }
         };
 
-        let title = if draft
-            && !raw_title.starts_with("Draft:")
-            && !raw_title.starts_with("WIP:")
-        {
+        let title = if draft && !raw_title.starts_with("Draft:") && !raw_title.starts_with("WIP:") {
             format!("Draft: {raw_title}")
         } else {
             raw_title.to_string()
@@ -2286,12 +2298,10 @@ mod daemon_side {
         let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
             .ok()
             .and_then(|j| {
-                j.get_str("web_url")
-                    .map(|u| format!("{u}\n"))
-                    .or_else(|| {
-                        j.get_i64("id")
-                            .map(|id| format!("https://{host}/{repo}/-/issues/{iid}#note_{id}\n"))
-                    })
+                j.get_str("web_url").map(|u| format!("{u}\n")).or_else(|| {
+                    j.get_i64("id")
+                        .map(|id| format!("https://{host}/{repo}/-/issues/{iid}#note_{id}\n"))
+                })
             })
             .unwrap_or_default();
         ok_result(0, stdout, String::new())

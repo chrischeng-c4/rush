@@ -144,6 +144,10 @@ impl Fb {
     }
 }
 
+pub fn is_pure_word(w: &[Part]) -> bool {
+    pure_word(w)
+}
+
 fn pure_word(w: &[Part]) -> bool {
     w.iter().all(|p| match p {
         Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => true,
@@ -1067,7 +1071,8 @@ fn apply_zsh_modifier(s: &str, m: u8, c_locale: bool) -> String {
 const MAX_BRACE_ITEMS: usize = 10_000;
 
 fn word_has_brace(w: &Word) -> bool {
-    w.iter().any(|p| matches!(p, Part::Lit(s) if s.contains('{')))
+    w.iter()
+        .any(|p| matches!(p, Part::Lit(s) if s.contains('{')))
 }
 
 enum BraceSeq {
@@ -1193,7 +1198,11 @@ fn parse_brace_seq(spec: &str) -> Option<BraceSeq> {
             None
         }
         [a, b, s] => {
-            if is_signed_int(a) && is_signed_int(b) && !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+            if is_signed_int(a)
+                && is_signed_int(b)
+                && !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit())
+            {
                 let start: i64 = a.parse().ok()?;
                 let end: i64 = b.parse().ok()?;
                 let step: i64 = s.parse().ok()?;

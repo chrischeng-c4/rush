@@ -27,6 +27,7 @@ pub fn is_supported_filter(filter: &str) -> bool {
 /// Evaluate a proven `jq` filter against a byte slice containing zero or more
 /// JSON values. Returns `None` if `filter` is outside the proven subset.
 /// Otherwise returns `Some(Ok(stdout_bytes))` or `Some(Err(error_message))`.
+#[cfg(target_os = "macos")]
 pub fn eval_jq_str(
     filter: &str,
     input: &[u8],
@@ -64,6 +65,40 @@ pub fn eval_jq_str(
 /// Entry point for in-process `jq` tool dispatch from `src/tools.rs`.
 /// Returns `None` before reading stdin or writing output if any flag,
 /// filter expression, or output mode (e.g. TTY) is outside the proven subset.
+const VERSION_FALLBACK: &str = "__JQ_VERSION_FALLBACK__";
+const STREAM_FALLBACK: i32 = -1;
+
+fn is_version_dependent_err(e: &str) -> bool {
+    e == VERSION_FALLBACK || e.starts_with("Cannot index ") || e.starts_with("Cannot iterate over ")
+}
+
+fn run_external_jq(args: &[String], stdin_data: Option<&[u8]>, io: &mut Io) -> Option<i32> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("jq");
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(bytes) = stdin_data {
+        if let Some(mut pipe) = child.stdin.take() {
+            let _ = pipe.write_all(bytes);
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.stdout.is_empty() {
+        io.write(&out.stdout);
+    }
+    if !out.stderr.is_empty() {
+        io.flush();
+        sys::write_all(2, &out.stderr);
+    }
+    Some(out.status.code().unwrap_or(1))
+}
+
 pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
     // Real `jq` colorizes TTY stdout by default; fall back transparently.
     if !io.capture && sys::isatty(1) {
@@ -107,6 +142,14 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
                 }
             }
             Err(e) => {
+                if !had_output
+                    && is_version_dependent_err(&e)
+                    && std::env::var_os("RUSH_TOOL_STRICT").is_none()
+                {
+                    if let Some(code) = run_external_jq(args, None, io) {
+                        return Some(code);
+                    }
+                }
                 tools::msg(io, &format!("jq: error (at <unknown>): {e}"));
                 return Some(5);
             }
@@ -127,6 +170,12 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
             &mut had_output,
             &mut last_truthy,
         );
+        if st == STREAM_FALLBACK {
+            if let Some(code) = run_external_jq(args, Some(&data), io) {
+                return Some(code);
+            }
+            return None;
+        }
         if st != 0 {
             status = st;
         }
@@ -144,6 +193,12 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
                     &mut had_output,
                     &mut last_truthy,
                 );
+                if st == STREAM_FALLBACK {
+                    if let Some(code) = run_external_jq(args, Some(&data), io) {
+                        return Some(code);
+                    }
+                    return None;
+                }
                 if st != 0 {
                     status = st;
                 }
@@ -162,6 +217,12 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
                             &mut had_output,
                             &mut last_truthy,
                         );
+                        if st == STREAM_FALLBACK {
+                            if let Some(code) = run_external_jq(args, None, io) {
+                                return Some(code);
+                            }
+                            return None;
+                        }
                         if st != 0 {
                             status = st;
                         }
@@ -212,12 +273,24 @@ fn process_stream(
                     }
                 }
                 Err(e) => {
+                    if !*had_output
+                        && is_version_dependent_err(&e)
+                        && std::env::var_os("RUSH_TOOL_STRICT").is_none()
+                    {
+                        return STREAM_FALLBACK;
+                    }
                     tools::msg(io, &format!("jq: error (at {source}:{line_no}): {e}"));
                     return 5;
                 }
             },
             Ok(None) => return 0,
             Err(e) => {
+                if !*had_output
+                    && e.starts_with("Exceeds depth limit")
+                    && std::env::var_os("RUSH_TOOL_STRICT").is_none()
+                {
+                    return STREAM_FALLBACK;
+                }
                 tools::msg(io, &format!("jq: parse error: {e}"));
                 return 5;
             }
@@ -405,11 +478,7 @@ impl JqNum {
             for &d in &b[exp_start..i] {
                 acc = acc.saturating_mul(10).saturating_add((d - b'0') as i64);
             }
-            exp_val = if exp_neg {
-                acc.saturating_neg()
-            } else {
-                acc
-            };
+            exp_val = if exp_neg { acc.saturating_neg() } else { acc };
         }
 
         if i != b.len() {
@@ -2213,10 +2282,7 @@ fn eval(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
                     Value::Null => out.push(Value::Null),
                     other => {
                         if !*optional {
-                            return Err(format!(
-                                "Cannot index {} with number",
-                                other.type_name()
-                            ));
+                            return Err(format!("Cannot index {} with number", other.type_name()));
                         }
                     }
                 }
@@ -2241,10 +2307,7 @@ fn eval(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
                     Value::Null => out.push(Value::Null),
                     other => {
                         if !*optional {
-                            return Err(format!(
-                                "Cannot index {} with object",
-                                other.type_name()
-                            ));
+                            return Err(format!("Cannot index {} with object", other.type_name()));
                         }
                     }
                 }
@@ -2328,7 +2391,12 @@ fn eval(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Value::Array(a) => Ok(vec![Value::Number(JqNum::from_usize(a.len()))]),
             Value::Object(o) => Ok(vec![Value::Number(JqNum::from_usize(o.len()))]),
             Value::Null => Ok(vec![Value::Number(JqNum::from_i64(0))]),
-            Value::Number(n) => Ok(vec![Value::Number(JqNum::from_f64(n.f.abs()))]),
+            Value::Number(n) => {
+                if n.raw.contains(['.', 'e', 'E']) {
+                    return Err(VERSION_FALLBACK.to_string());
+                }
+                Ok(vec![Value::Number(JqNum::from_f64(n.f.abs()))])
+            }
             Value::Bool(b) => Err(format!("boolean ({b}) has no length")),
         },
         Expr::Keys => match input {

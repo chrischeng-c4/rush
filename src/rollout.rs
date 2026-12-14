@@ -49,7 +49,9 @@ pub fn run_agent_cli(args: &[String]) -> i32 {
             return 0;
         }
         other => {
-            sys::err(&format!("rush agent: unknown subcommand '{other}'\n{AGENT_HELP}"));
+            sys::err(&format!(
+                "rush agent: unknown subcommand '{other}'\n{AGENT_HELP}"
+            ));
             return 2;
         }
     };
@@ -123,14 +125,12 @@ fn backup_path_for(settings_path: &Path) -> PathBuf {
 }
 
 fn is_rush_prefix_value(val: &str) -> bool {
-    val.ends_with(" --agent-prefix")
-        || val == "rush-agent"
-        || val.ends_with("/rush-agent")
+    val.ends_with(" --agent-prefix") || val == "rush-agent" || val.ends_with("/rush-agent")
 }
 
 fn desired_prefix_value() -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
     Ok(format!("{} --agent-prefix", exe.display()))
 }
 
@@ -143,10 +143,13 @@ fn read_settings_json(path: &Path) -> Result<(Json, bool), String> {
     if text.trim().is_empty() {
         return Ok((Json::Object(Vec::new()), true));
     }
-    let parsed = Json::parse(&text)
-        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let parsed =
+        Json::parse(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     if !matches!(parsed, Json::Object(_)) {
-        return Err(format!("{}: top-level JSON value must be an object", path.display()));
+        return Err(format!(
+            "{}: top-level JSON value must be an object",
+            path.display()
+        ));
     }
     Ok((parsed, true))
 }
@@ -169,7 +172,11 @@ fn inspect_env_prefix(root: &Json) -> Result<(bool, Option<Json>), String> {
     Ok((true, prev))
 }
 
-fn set_env_prefix(root: &mut Json, new_val: Option<&Json>, remove_empty_env: bool) -> Result<(), String> {
+fn set_env_prefix(
+    root: &mut Json,
+    new_val: Option<&Json>,
+    remove_empty_env: bool,
+) -> Result<(), String> {
     let Json::Object(entries) = root else {
         return Err("top-level JSON value must be an object".into());
     };
@@ -315,7 +322,10 @@ fn read_backup_state(backup_path: &Path) -> Result<Option<BackupState>, String> 
 
 fn write_backup_state(backup_path: &Path, state: &BackupState) -> Result<(), String> {
     let obj = Json::Object(vec![
-        ("settings_existed".into(), Json::Bool(state.settings_existed)),
+        (
+            "settings_existed".into(),
+            Json::Bool(state.settings_existed),
+        ),
         ("had_env".into(), Json::Bool(state.had_env)),
         (
             "prev_prefix".into(),
@@ -389,7 +399,12 @@ fn cmd_on(settings_path: &Path, apply: bool) -> i32 {
         return 1;
     }
 
-    let _ = writeln!(out, "applied: wrote {} (backup: {})", settings_path.display(), backup_path.display());
+    let _ = writeln!(
+        out,
+        "applied: wrote {} (backup: {})",
+        settings_path.display(),
+        backup_path.display()
+    );
     sys::write_all(1, out.as_bytes());
     0
 }
@@ -603,8 +618,7 @@ fn parts_have_side_effects(parts: &[Part]) -> bool {
                     }
                 }
                 ParamOp::Substr { off, len } => {
-                    if word_has_side_effects(off)
-                        || len.as_ref().is_some_and(word_has_side_effects)
+                    if word_has_side_effects(off) || len.as_ref().is_some_and(word_has_side_effects)
                     {
                         return true;
                     }
@@ -666,8 +680,7 @@ fn redirs_are_readonly(redirs: &[Redirect]) -> bool {
 
 fn redirs_supply_stdin(redirs: &[Redirect]) -> bool {
     redirs.iter().any(|r| {
-        r.fd.unwrap_or(0) == 0
-            && matches!(r.op, RedirOp::In | RedirOp::HereDoc | RedirOp::HereStr)
+        r.fd.unwrap_or(0) == 0 && matches!(r.op, RedirOp::In | RedirOp::HereDoc | RedirOp::HereStr)
     })
 }
 
@@ -716,8 +729,8 @@ fn is_readonly_git_branch(args: &[String]) -> bool {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
-            | "--show-current" | "--no-abbrev" | "--color" | "--no-color" => {
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--show-current"
+            | "--no-abbrev" | "--color" | "--no-color" => {
                 i += 1;
             }
             "-l" | "--list" => {
@@ -818,7 +831,13 @@ fn might_read_unredirected_stdin(cmd: &str, args: &[Word]) -> bool {
                 // Non-literal arg could be a file or flag; play safe.
                 return true;
             };
-            if lit == "-e" || lit == "-f" || lit == "-A" || lit == "-B" || lit == "-C" || lit == "-m" {
+            if lit == "-e"
+                || lit == "-f"
+                || lit == "-A"
+                || lit == "-B"
+                || lit == "-C"
+                || lit == "-m"
+            {
                 if lit == "-e" {
                     saw_pattern = true;
                 }
@@ -938,16 +957,14 @@ fn is_readonly_simple_cmd(sc: &SimpleCmd, from_pipe: bool, stdin_null: bool) -> 
             true
         }
         "git" => {
-            let Some(args): Option<Vec<String>> =
-                sc.words[1..].iter().map(literal).collect()
+            let Some(args): Option<Vec<String>> = sc.words[1..].iter().map(literal).collect()
             else {
                 return false;
             };
             is_readonly_git(&args)
         }
         "gcloud" => {
-            let Some(args): Option<Vec<String>> =
-                sc.words[1..].iter().map(literal).collect()
+            let Some(args): Option<Vec<String>> = sc.words[1..].iter().map(literal).collect()
             else {
                 return false;
             };
@@ -994,9 +1011,7 @@ fn is_readonly_pipeline(pl: &Pipeline, stdin_null: bool) -> bool {
                             }
                         }
                     }
-                    Compound::While { .. }
-                    | Compound::For { .. }
-                    | Compound::Case { .. } => {
+                    Compound::While { .. } | Compound::For { .. } | Compound::Case { .. } => {
                         return false;
                     }
                     Compound::Cond { expr, .. } => {
@@ -1280,13 +1295,10 @@ pub(crate) fn maybe_shadow_compare(
         .env_remove("RUSH_AGENT_TRACE");
 
     if let Ok(zsh_out) = cmd.output() {
-        let zsh_status = zsh_out
-            .status
-            .code()
-            .unwrap_or_else(|| {
-                use std::os::unix::process::ExitStatusExt;
-                zsh_out.status.signal().map(|s| 128 + s).unwrap_or(1)
-            });
+        let zsh_status = zsh_out.status.code().unwrap_or_else(|| {
+            use std::os::unix::process::ExitStatusExt;
+            zsh_out.status.signal().map(|s| 128 + s).unwrap_or(1)
+        });
         let mut diffs = Vec::new();
         if rush_stdout != zsh_out.stdout {
             diffs.push("stdout");
@@ -1323,7 +1335,12 @@ pub(crate) fn maybe_shadow_compare(
             log_compare_event(true, "compare_mismatch", &details, &form_str);
         }
     } else {
-        log_compare_event(true, "compare_mismatch", "fields=zsh_spawn_failed", &form_str);
+        log_compare_event(
+            true,
+            "compare_mismatch",
+            "fields=zsh_spawn_failed",
+            &form_str,
+        );
     }
 
     let _ = std::fs::remove_file(&shadow_cwd);

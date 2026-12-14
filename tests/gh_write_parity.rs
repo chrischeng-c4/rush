@@ -581,7 +581,11 @@ fn gh_write_commands_parity_against_mock_server() {
         "https://github.com/acme/demo/issues/42\n"
     );
     let reqs = server.take_recorded();
-    assert_eq!(reqs.len(), 5, "expected 5 requests for full issue edit: {reqs:?}");
+    assert_eq!(
+        reqs.len(),
+        5,
+        "expected 5 requests for full issue edit: {reqs:?}"
+    );
 
     assert_eq!(reqs[0].method, "PATCH");
     assert_eq!(reqs[0].path, "/repos/acme/demo/issues/42");
@@ -692,7 +696,11 @@ fn gh_write_commands_parity_against_mock_server() {
     // Also test omitting `--base` and `--head` inside a git checkout (auto-detects HEAD + default_branch)
     let git_work = dir.join("gitrepo");
     std::fs::create_dir_all(git_work.join(".git")).unwrap();
-    std::fs::write(git_work.join(".git/HEAD"), "ref: refs/heads/feat/local-br\n").unwrap();
+    std::fs::write(
+        git_work.join(".git/HEAD"),
+        "ref: refs/heads/feat/local-br\n",
+    )
+    .unwrap();
     std::fs::write(
         git_work.join(".git/config"),
         "[remote \"origin\"]\n\turl = https://github.com/acme/demo.git\n",
@@ -921,7 +929,9 @@ fn gh_write_commands_parity_against_mock_server() {
     assert_std_write_headers(&reqs[0], token, true);
     assert!(
         reqs[0].body.contains("mutation($id: ID!)")
-            && reqs[0].body.contains(r#""variables":{"id":"I_123","num":7}"#),
+            && reqs[0]
+                .body
+                .contains(r#""variables":{"id":"I_123","num":7}"#),
         "unexpected GraphQL mutation body: {}",
         reqs[0].body
     );
@@ -1024,8 +1034,14 @@ fn gh_write_interactive_and_ambiguous_forms_fallback_cleanly() {
             r#"gh pr create --title "T" --body "B" --fill --head f -R acme/demo"#,
             &[],
         ),
-        (r#"gh pr create --title "No body" --head f -R acme/demo"#, &[]),
-        (r#"gh pr create --body "No title" --head f -R acme/demo"#, &[]),
+        (
+            r#"gh pr create --title "No body" --head f -R acme/demo"#,
+            &[],
+        ),
+        (
+            r#"gh pr create --body "No title" --head f -R acme/demo"#,
+            &[],
+        ),
         // `pr merge` without explicit merge method flag or with conflicting method flags
         ("gh pr merge 17 -R acme/demo", &[]),
         ("gh pr merge 17 --delete-branch -R acme/demo", &[]),

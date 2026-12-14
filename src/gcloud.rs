@@ -795,10 +795,7 @@ fn parse_config_list_format(fmt: Option<&str>) -> Option<ConfigListFormat> {
             if inner.is_empty() {
                 return None;
             }
-            let fields: Vec<String> = inner
-                .split(',')
-                .map(|f| f.trim().to_string())
-                .collect();
+            let fields: Vec<String> = inner.split(',').map(|f| f.trim().to_string()).collect();
             if fields.iter().any(|f| {
                 f.is_empty()
                     || !f
@@ -997,17 +994,18 @@ fn run_auth_print_access_token(
         return None;
     }
     let cfg = load_effective_config(argv0, flags, vars, temp)?;
-    let explicit_account = rest
-        .first()
-        .cloned()
-        .or_else(|| flags.account.clone());
+    let explicit_account = rest.first().cloned().or_else(|| flags.account.clone());
     let effective_account = explicit_account
         .clone()
-        .or_else(|| cfg.props.get("core").and_then(|s| s.get("account")).cloned())
+        .or_else(|| {
+            cfg.props
+                .get("core")
+                .and_then(|s| s.get("account"))
+                .cloned()
+        })
         .unwrap_or_default();
 
-    let env_token = env_lookup(vars, temp, "CLOUDSDK_AUTH_ACCESS_TOKEN")
-        .filter(|s| !s.is_empty());
+    let env_token = env_lookup(vars, temp, "CLOUDSDK_AUTH_ACCESS_TOKEN").filter(|s| !s.is_empty());
 
     let sig = config_file_signature(&cfg.config_dir, &cfg.active_name);
     let mut fields = vec![
@@ -1054,8 +1052,7 @@ fn push_common_api_fields(
         .and_then(|s| s.get("quota_project"))
         .filter(|v| !v.is_empty() && v.as_str() != "CURRENT_PROJECT")
         .cloned();
-    let env_token = env_lookup(vars, temp, "CLOUDSDK_AUTH_ACCESS_TOKEN")
-        .filter(|s| !s.is_empty());
+    let env_token = env_lookup(vars, temp, "CLOUDSDK_AUTH_ACCESS_TOKEN").filter(|s| !s.is_empty());
     let sig = config_file_signature(&cfg.config_dir, &cfg.active_name);
 
     fields.push(("op".into(), Json::Str("gcloud_read".into())));
@@ -1176,15 +1173,13 @@ fn run_container_node_pools_list(
         .and_then(|s| s.get("project"))
         .filter(|s| !s.is_empty())?
         .clone();
-    let cluster = cluster
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            cfg.props
-                .get("container")
-                .and_then(|s| s.get("cluster"))
-                .filter(|s| !s.is_empty())
-                .cloned()
-        })?;
+    let cluster = cluster.filter(|s| !s.is_empty()).or_else(|| {
+        cfg.props
+            .get("container")
+            .and_then(|s| s.get("cluster"))
+            .filter(|s| !s.is_empty())
+            .cloned()
+    })?;
     let location = location
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -1325,7 +1320,9 @@ mod daemon_side {
         client: &mut CurlClient,
     ) -> Json {
         match kind {
-            "container_clusters_list" => exec_container_clusters_list(req, custom_base, token, client),
+            "container_clusters_list" => {
+                exec_container_clusters_list(req, custom_base, token, client)
+            }
             "container_node_pools_list" => {
                 exec_container_node_pools_list(req, custom_base, token, client)
             }
@@ -1336,9 +1333,12 @@ mod daemon_side {
 
     fn strip_internal_flags(resp: Json) -> Json {
         match resp {
-            Json::Object(entries) => {
-                Json::Object(entries.into_iter().filter(|(k, _)| k != "auth_retry").collect())
-            }
+            Json::Object(entries) => Json::Object(
+                entries
+                    .into_iter()
+                    .filter(|(k, _)| k != "auth_retry")
+                    .collect(),
+            ),
             other => other,
         }
     }
@@ -1416,10 +1416,7 @@ mod daemon_side {
         Some(tok)
     }
 
-    fn exec_auth_token(
-        req: &Json,
-        cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
-    ) -> Json {
+    fn exec_auth_token(req: &Json, cache: &Mutex<HashMap<String, GcloudTokenEntry>>) -> Json {
         // Respect CLOUDSDK_AUTH_ACCESS_TOKEN directly (never cached, logged, or persisted)
         if let Some(t) = req.get_str("env_token").filter(|s| !s.is_empty()) {
             return ok_result(0, format!("{t}\n"), String::new());
@@ -1550,8 +1547,14 @@ mod daemon_side {
             .unwrap_or_default();
         // Match `surface/container/clusters/list.py`: sort by (zone, name)
         clusters.sort_by(|a, b| {
-            let za = a.get_str("zone").or_else(|| a.get_str("location")).unwrap_or("");
-            let zb = b.get_str("zone").or_else(|| b.get_str("location")).unwrap_or("");
+            let za = a
+                .get_str("zone")
+                .or_else(|| a.get_str("location"))
+                .unwrap_or("");
+            let zb = b
+                .get_str("zone")
+                .or_else(|| b.get_str("location"))
+                .unwrap_or("");
             let na = a.get_str("name").unwrap_or("");
             let nb = b.get_str("name").unwrap_or("");
             za.cmp(zb).then_with(|| na.cmp(nb))

@@ -54,7 +54,10 @@ impl GitRepo {
         let logical_cwd = env
             .get("PWD")
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && std::fs::canonicalize(p).ok().as_deref() == Some(canon_cwd.as_path()))
+            .filter(|p| {
+                p.is_absolute()
+                    && std::fs::canonicalize(p).ok().as_deref() == Some(canon_cwd.as_path())
+            })
             .unwrap_or_else(|| canon_cwd.clone());
         let mut dir = canon_cwd.as_path();
 
@@ -302,12 +305,7 @@ pub fn try_run_git(
     res.unwrap_or_default()
 }
 
-fn dispatch(
-    subcmd: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &EnvView,
-) -> Option<GitExecResult> {
+fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<GitExecResult> {
     let repo = match GitRepo::discover(cwd, env) {
         Ok(Some(r)) => r,
         Ok(None) => {

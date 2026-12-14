@@ -103,7 +103,11 @@ fn external_glob_nomatch_continues_like_zsh() {
         return;
     }
     let e = AgentEnv::new("011-ext-nomatch", "snapshot-zsh-1-test.sh");
-    for cmd in ["ls *.zzz; echo after", "ls *.zzz || echo after"] {
+    for cmd in [
+        "ls *.zzz; echo after",
+        "ls *.zzz || echo after",
+        "ls *.zzz | wc -l",
+    ] {
         let inv = e.inv(cmd);
         let (r, trace) = e.run_rush(&inv, None, &[]);
         let z = e.run_ref(ZSH, &inv, None, &[]);

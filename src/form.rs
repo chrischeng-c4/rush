@@ -17,8 +17,8 @@ pub struct CommandForm {
 }
 
 const FUSIBLE_TOOLS: &[&str] = &[
-    "awk", "grep", "cat", "head", "tail", "cut", "wc", "ls", "sort", "uniq", "tr", "sed",
-    "base64", "shasum", "xargs",
+    "awk", "grep", "cat", "head", "tail", "cut", "wc", "ls", "sort", "uniq", "tr", "sed", "base64",
+    "shasum", "xargs",
 ];
 
 const GIT_SUBCMDS: &[&str] = &[
@@ -112,30 +112,9 @@ const GH_SUBCMDS: &[&str] = &[
 ];
 
 const GLAB_SUBCMDS: &[&str] = &[
-    "api",
-    "auth",
-    "ci",
-    "close",
-    "config",
-    "create",
-    "delete",
-    "diff",
-    "edit",
-    "issue",
-    "label",
-    "list",
-    "merge",
-    "mr",
-    "note",
-    "pipeline",
-    "release",
-    "reopen",
-    "repo",
-    "search",
-    "snippet",
-    "status",
-    "variable",
-    "view",
+    "api", "auth", "ci", "close", "config", "create", "delete", "diff", "edit", "issue", "label",
+    "list", "merge", "mr", "note", "pipeline", "release", "reopen", "repo", "search", "snippet",
+    "status", "variable", "view",
 ];
 
 const GCLOUD_SUBCMDS: &[&str] = &[
@@ -430,7 +409,15 @@ fn classify_git_status(args: &[Word]) -> &'static str {
     };
     let is_read = matches!(
         sub.as_str(),
-        "rev-parse" | "ls-files" | "ls-tree" | "branch" | "status" | "show" | "diff" | "log" | "grep"
+        "rev-parse"
+            | "ls-files"
+            | "ls-tree"
+            | "branch"
+            | "status"
+            | "show"
+            | "diff"
+            | "log"
+            | "grep"
     );
     let is_write = matches!(
         sub.as_str(),
@@ -860,9 +847,7 @@ fn classify_gcloud_status(args: &[Word]) -> &'static str {
     let s2 = subcmds.get(2).map(|s| s.as_str());
     match (s0, s1, s2) {
         (Some("config"), Some("get-value" | "list"), _) => "in-process",
-        (Some("container"), Some("clusters" | "node-pools"), Some("list" | "describe")) => {
-            "daemon"
-        }
+        (Some("container"), Some("clusters" | "node-pools"), Some("list" | "describe")) => "daemon",
         (Some("storage"), Some("buckets"), Some("list" | "describe")) => "daemon",
         _ => "external",
     }
@@ -1040,7 +1025,10 @@ fn classify_pgrep_status(args: &[Word]) -> &'static str {
         if !lit.starts_with('-') || lit == "-" {
             break;
         }
-        if !lit[1..].bytes().all(|b| matches!(b, b'x' | b'q' | b'l' | b'i')) {
+        if !lit[1..]
+            .bytes()
+            .all(|b| matches!(b, b'x' | b'q' | b'l' | b'i'))
+        {
             return "external";
         }
         i += 1;

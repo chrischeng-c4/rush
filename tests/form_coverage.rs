@@ -157,36 +157,117 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
 
     let cases = [
         // git read/write proven -> in-process, non-proven -> external
-        ("git status --short", "cmd=git\tform=git status --short\tstatus=in-process"),
-        ("git commit -m 'msg'", "cmd=git\tform=git commit -m\tstatus=in-process"),
-        ("git push origin main", "cmd=git\tform=git push\tstatus=in-process"),
+        (
+            "git status --short",
+            "cmd=git\tform=git status --short\tstatus=in-process",
+        ),
+        (
+            "git commit -m 'msg'",
+            "cmd=git\tform=git commit -m\tstatus=in-process",
+        ),
+        (
+            "git push origin main",
+            "cmd=git\tform=git push\tstatus=in-process",
+        ),
         ("git commit", "cmd=git\tform=git commit\tstatus=external"),
-        ("git rebase main", "cmd=git\tform=git rebase\tstatus=external"),
-        ("git log --show-signature", "cmd=git\tform=git log --show-signature\tstatus=external"),
+        (
+            "git rebase main",
+            "cmd=git\tform=git rebase\tstatus=external",
+        ),
+        (
+            "git log --show-signature",
+            "cmd=git\tform=git log --show-signature\tstatus=external",
+        ),
         // gh read/write proven -> daemon, non-proven -> external
-        ("gh api -X POST /repos/a/b", "cmd=gh\tform=gh api -X\tstatus=daemon"),
-        ("gh pr view 42 --json title", "cmd=gh\tform=gh pr view --json\tstatus=daemon"),
-        ("gh pr merge 42 --squash", "cmd=gh\tform=gh pr merge --squash\tstatus=daemon"),
-        ("gh issue comment 42 --body hi", "cmd=gh\tform=gh issue comment --body\tstatus=daemon"),
-        ("gh issue close 42", "cmd=gh\tform=gh issue close\tstatus=daemon"),
-        ("gh repo delete a/b", "cmd=gh\tform=gh repo delete\tstatus=external"),
-        ("gh pr view 42 --web", "cmd=gh\tform=gh pr view --web\tstatus=external"),
+        (
+            "gh api -X POST /repos/a/b",
+            "cmd=gh\tform=gh api -X\tstatus=daemon",
+        ),
+        (
+            "gh pr view 42 --json title",
+            "cmd=gh\tform=gh pr view --json\tstatus=daemon",
+        ),
+        (
+            "gh pr merge 42 --squash",
+            "cmd=gh\tform=gh pr merge --squash\tstatus=daemon",
+        ),
+        (
+            "gh issue comment 42 --body hi",
+            "cmd=gh\tform=gh issue comment --body\tstatus=daemon",
+        ),
+        (
+            "gh issue close 42",
+            "cmd=gh\tform=gh issue close\tstatus=daemon",
+        ),
+        (
+            "gh repo delete a/b",
+            "cmd=gh\tform=gh repo delete\tstatus=external",
+        ),
+        (
+            "gh pr view 42 --web",
+            "cmd=gh\tform=gh pr view --web\tstatus=external",
+        ),
         // glab read/write proven -> daemon, non-proven -> external
-        ("glab api projects/1/issues", "cmd=glab\tform=glab api\tstatus=daemon"),
-        ("glab api -X POST projects/1/issues", "cmd=glab\tform=glab api -X\tstatus=daemon"),
-        ("glab mr view 42 -F json", "cmd=glab\tform=glab mr view -F\tstatus=daemon"),
-        ("glab mr list -F json --state opened", "cmd=glab\tform=glab mr list -F --state\tstatus=daemon"),
-        ("glab mr create --title hi --description desc", "cmd=glab\tform=glab mr create --title --description\tstatus=daemon"),
-        ("glab mr create --title hi", "cmd=glab\tform=glab mr create --title\tstatus=external"),
-        ("glab mr merge 42 --squash", "cmd=glab\tform=glab mr merge --squash\tstatus=daemon"),
-        ("glab issue view 7 -F json", "cmd=glab\tform=glab issue view -F\tstatus=daemon"),
-        ("glab issue list --state closed", "cmd=glab\tform=glab issue list --state\tstatus=daemon"),
-        ("glab issue create --title bug --description details", "cmd=glab\tform=glab issue create --title --description\tstatus=daemon"),
-        ("glab issue close 7", "cmd=glab\tform=glab issue close\tstatus=daemon"),
-        ("glab issue note 7 -m 'looks good'", "cmd=glab\tform=glab issue note -m\tstatus=daemon"),
-        ("glab issue note 7", "cmd=glab\tform=glab issue note\tstatus=external"),
-        ("glab repo delete a/b", "cmd=glab\tform=glab repo delete\tstatus=external"),
-        ("glab mr view 42 --web", "cmd=glab\tform=glab mr view --web\tstatus=external"),
+        (
+            "glab api projects/1/issues",
+            "cmd=glab\tform=glab api\tstatus=daemon",
+        ),
+        (
+            "glab api -X POST projects/1/issues",
+            "cmd=glab\tform=glab api -X\tstatus=daemon",
+        ),
+        (
+            "glab mr view 42 -F json",
+            "cmd=glab\tform=glab mr view -F\tstatus=daemon",
+        ),
+        (
+            "glab mr list -F json --state opened",
+            "cmd=glab\tform=glab mr list -F --state\tstatus=daemon",
+        ),
+        (
+            "glab mr create --title hi --description desc",
+            "cmd=glab\tform=glab mr create --title --description\tstatus=daemon",
+        ),
+        (
+            "glab mr create --title hi",
+            "cmd=glab\tform=glab mr create --title\tstatus=external",
+        ),
+        (
+            "glab mr merge 42 --squash",
+            "cmd=glab\tform=glab mr merge --squash\tstatus=daemon",
+        ),
+        (
+            "glab issue view 7 -F json",
+            "cmd=glab\tform=glab issue view -F\tstatus=daemon",
+        ),
+        (
+            "glab issue list --state closed",
+            "cmd=glab\tform=glab issue list --state\tstatus=daemon",
+        ),
+        (
+            "glab issue create --title bug --description details",
+            "cmd=glab\tform=glab issue create --title --description\tstatus=daemon",
+        ),
+        (
+            "glab issue close 7",
+            "cmd=glab\tform=glab issue close\tstatus=daemon",
+        ),
+        (
+            "glab issue note 7 -m 'looks good'",
+            "cmd=glab\tform=glab issue note -m\tstatus=daemon",
+        ),
+        (
+            "glab issue note 7",
+            "cmd=glab\tform=glab issue note\tstatus=external",
+        ),
+        (
+            "glab repo delete a/b",
+            "cmd=glab\tform=glab repo delete\tstatus=external",
+        ),
+        (
+            "glab mr view 42 --web",
+            "cmd=glab\tform=glab mr view --web\tstatus=external",
+        ),
         // gcloud proven -> in-process / daemon, others -> external
         (
             "gcloud config get-value project",
@@ -205,10 +286,19 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=external",
         ),
         // jq proven -> in-process, unsupported -> external
-        ("jq -rc '.items[] | .name'", "cmd=jq\tform=jq -rc\tstatus=in-process"),
+        (
+            "jq -rc '.items[] | .name'",
+            "cmd=jq\tform=jq -rc\tstatus=in-process",
+        ),
         ("jq '.endpoint'", "cmd=jq\tform=jq\tstatus=in-process"),
-        ("jq --stream '.[]'", "cmd=jq\tform=jq --stream\tstatus=external"),
-        ("jq 'reduce .[] as $x (0; . + $x)'", "cmd=jq\tform=jq\tstatus=external"),
+        (
+            "jq --stream '.[]'",
+            "cmd=jq\tform=jq --stream\tstatus=external",
+        ),
+        (
+            "jq 'reduce .[] as $x (0; . + $x)'",
+            "cmd=jq\tform=jq\tstatus=external",
+        ),
     ];
 
     for (cmd, expected) in cases {

@@ -70,6 +70,8 @@ fn issue_010_malformed_utf8_and_missing_files_never_abort_shell() {
 #[test]
 fn issue_004_group1_tools_are_registered_in_process() {
     let fx = Fixture::new("004-strict-registered");
+    let has_sys_timeout = std::path::Path::new("/usr/bin/timeout").exists()
+        || std::path::Path::new("/bin/timeout").exists();
     for (tool, unsupported) in [
         ("sleep", "sleep --bogus"),
         ("cp", "cp -R f.txt dst"),
@@ -79,12 +81,15 @@ fn issue_004_group1_tools_are_registered_in_process() {
         ("tee", "tee -i out.txt"),
         ("shasum", "shasum -a 512 f.txt"),
     ] {
+        if tool == "timeout" && !has_sys_timeout {
+            continue;
+        }
         let o = run_in(
             &fx.dir,
             RUSH,
             &["-c", unsupported],
             None,
-            &[("RUSH_TOOL_STRICT", "1")],
+            &[("PATH", "/usr/bin:/bin"), ("RUSH_TOOL_STRICT", "1")],
         );
         assert_eq!(
             o.code, 125,
@@ -229,14 +234,22 @@ fn issue_004_shasum_in_process() {
 
 #[test]
 fn issue_004_timeout_in_process() {
+    let has_sys_timeout = std::path::Path::new("/usr/bin/timeout").exists()
+        || std::path::Path::new("/bin/timeout").exists();
     for locale in ["C", "en_US.UTF-8"] {
-        cmp_with_external("004-timeout-ok", "timeout 5 echo hello", None, locale, true);
+        cmp_with_external(
+            "004-timeout-ok",
+            "timeout 5 echo hello",
+            None,
+            locale,
+            has_sys_timeout,
+        );
         cmp_with_external(
             "004-timeout-exp",
             "timeout 0.05 sleep 5",
             None,
             locale,
-            true,
+            has_sys_timeout,
         );
     }
 }

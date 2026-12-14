@@ -306,7 +306,11 @@ impl CurlClient {
                 (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, ptr);
             } else if matches!(method, "POST" | "PUT" | "PATCH") {
                 (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDSIZE, 0 as c_long);
-                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, b"".as_ptr() as *const c_void);
+                (self.lib.easy_setopt)(
+                    self.easy,
+                    CURLOPT_POSTFIELDS,
+                    b"".as_ptr() as *const c_void,
+                );
             }
 
             let mut slist: *mut c_void = ptr::null_mut();

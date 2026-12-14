@@ -390,7 +390,12 @@ pub fn cmd_ls_files(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
         let rel = &entry.path[pref_bytes.len()..];
         if stage {
-            let line = format!("{:06o} {} {}\t", entry.mode, entry.oid.to_hex(), entry.stage);
+            let line = format!(
+                "{:06o} {} {}\t",
+                entry.mode,
+                entry.oid.to_hex(),
+                entry.stage
+            );
             out.extend_from_slice(line.as_bytes());
         }
         if nul_term {
@@ -466,7 +471,11 @@ pub fn cmd_ls_tree(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     let base_tree_oid = if repo.prefix.is_empty() {
         root_tree_oid
     } else {
-        match repo.store.resolve_tree_path(&root_tree_oid, &repo.prefix).ok()? {
+        match repo
+            .store
+            .resolve_tree_path(&root_tree_oid, &repo.prefix)
+            .ok()?
+        {
             Some(oid) => {
                 let obj = repo.store.read_object(&oid).ok()?;
                 if obj.kind != ObjType::Tree {
@@ -581,7 +590,8 @@ fn ls_tree_walk(
                 }
                 if entry.is_tree() {
                     let should_descend = ancestor_of_filter
-                        || (inside_filter && (opts.recurse || flist.iter().any(|(fp, tr)| *fp == full && *tr)))
+                        || (inside_filter
+                            && (opts.recurse || flist.iter().any(|(fp, tr)| *fp == full && *tr)))
                         || (exact_hit && opts.recurse);
                     let should_emit = if exact_hit {
                         !opts.recurse || opts.show_trees
@@ -838,7 +848,11 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
 
     let wt = repo.work_tree.as_ref()?;
     let index = GitIndex::load(&repo.git_dir).ok()?;
-    if index.has_conflicts || index.has_sparse_or_split || index.has_intent_to_add || index.has_assume_valid {
+    if index.has_conflicts
+        || index.has_sparse_or_split
+        || index.has_intent_to_add
+        || index.has_assume_valid
+    {
         return None;
     }
 
@@ -1609,7 +1623,12 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return ok_result(out);
     }
 
-    if format.is_none() || !matches!(format, Some(PrettySpec::OnelineShort | PrettySpec::OnelineFull)) {
+    if format.is_none()
+        || !matches!(
+            format,
+            Some(PrettySpec::OnelineShort | PrettySpec::OnelineFull)
+        )
+    {
         out.push(b'\n');
     }
 
@@ -2509,12 +2528,7 @@ fn scale_linear(it: usize, width: usize, max_change: usize) -> usize {
     ((it - 1) * (width - 1) / (max_change - 1)) + 1
 }
 
-fn emit_unified_diff(
-    repo: &GitRepo,
-    ch: &FileChange,
-    ctx: usize,
-    out: &mut Vec<u8>,
-) -> Option<()> {
+fn emit_unified_diff(repo: &GitRepo, ch: &FileChange, ctx: usize, out: &mut Vec<u8>) -> Option<()> {
     let old_bytes = ch.old_data.as_deref().unwrap_or(&[]);
     let new_bytes = ch.new_data.as_deref().unwrap_or(&[]);
     if buffer_is_binary(old_bytes)
@@ -2718,7 +2732,10 @@ fn emit_unified_diff(
                     out.push(b' ');
                     out.extend_from_slice(a_lines[s.a_idx]);
                     out.push(b'\n');
-                    if !a_nl && s.a_idx + 1 == a_lines.len() && !b_nl && s.b_idx + 1 == b_lines.len()
+                    if !a_nl
+                        && s.a_idx + 1 == a_lines.len()
+                        && !b_nl
+                        && s.b_idx + 1 == b_lines.len()
                     {
                         out.extend_from_slice(b"\\ No newline at end of file\n");
                     }
@@ -2920,7 +2937,10 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             _ if a.starts_with("--max-count=") => {
                 max_count = Some(a["--max-count=".len()..].parse().ok()?);
             }
-            _ if a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            _ if a.starts_with('-')
+                && a.len() > 1
+                && a[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 max_count = Some(a[1..].parse().ok()?);
             }
             _ if a.starts_with("--format=") => {
@@ -3273,11 +3293,10 @@ fn format_commit(
                                 b'n' => out.extend_from_slice(sig.name.as_bytes()),
                                 b'e' => out.extend_from_slice(sig.email.as_bytes()),
                                 b't' => out.extend_from_slice(sig.timestamp.to_string().as_bytes()),
-                                b'd' => out
-                                    .extend_from_slice(format_git_date_default(sig).as_bytes()),
-                                b'i' => {
-                                    out.extend_from_slice(format_git_date_iso(sig).as_bytes())
+                                b'd' => {
+                                    out.extend_from_slice(format_git_date_default(sig).as_bytes())
                                 }
+                                b'i' => out.extend_from_slice(format_git_date_iso(sig).as_bytes()),
                                 b'I' => out
                                     .extend_from_slice(format_git_date_iso_strict(sig).as_bytes()),
                                 b's' => {
@@ -3309,8 +3328,16 @@ fn format_commit_medium(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         }
         s.push('\n');
     }
-    let _ = writeln!(&mut s, "Author: {} <{}>", commit.author.name, commit.author.email);
-    let _ = writeln!(&mut s, "Date:   {}", format_git_date_default(&commit.author));
+    let _ = writeln!(
+        &mut s,
+        "Author: {} <{}>",
+        commit.author.name, commit.author.email
+    );
+    let _ = writeln!(
+        &mut s,
+        "Date:   {}",
+        format_git_date_default(&commit.author)
+    );
     s.push('\n');
     append_indented_message(&commit.message, &mut s);
     out.extend_from_slice(s.as_bytes());
@@ -3326,7 +3353,11 @@ fn format_commit_short(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         }
         s.push('\n');
     }
-    let _ = writeln!(&mut s, "Author: {} <{}>", commit.author.name, commit.author.email);
+    let _ = writeln!(
+        &mut s,
+        "Author: {} <{}>",
+        commit.author.name, commit.author.email
+    );
     s.push('\n');
     let subj = commit_subject(&commit.message);
     if !subj.is_empty() {
@@ -3345,7 +3376,11 @@ fn format_commit_full(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         }
         s.push('\n');
     }
-    let _ = writeln!(&mut s, "Author: {} <{}>", commit.author.name, commit.author.email);
+    let _ = writeln!(
+        &mut s,
+        "Author: {} <{}>",
+        commit.author.name, commit.author.email
+    );
     let _ = writeln!(
         &mut s,
         "Commit: {} <{}>",
@@ -3366,7 +3401,11 @@ fn format_commit_fuller(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         }
         s.push('\n');
     }
-    let _ = writeln!(&mut s, "Author:     {} <{}>", commit.author.name, commit.author.email);
+    let _ = writeln!(
+        &mut s,
+        "Author:     {} <{}>",
+        commit.author.name, commit.author.email
+    );
     let _ = writeln!(
         &mut s,
         "AuthorDate: {}",
@@ -3498,8 +3537,11 @@ impl GrepMatcher {
                 if !icase {
                     line.windows(pat.len()).any(|w| w == pat.as_slice())
                 } else {
-                    line.windows(pat.len())
-                        .any(|w| w.iter().zip(pat.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+                    line.windows(pat.len()).any(|w| {
+                        w.iter()
+                            .zip(pat.iter())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    })
                 }
             }
             GrepMatcher::Regex(re) => re.is_match(line),

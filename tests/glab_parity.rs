@@ -455,7 +455,9 @@ fn create_fake_git_repo(dir: &Path, remote_url: &str, branch: &str) {
     std::fs::create_dir_all(&git_dir).unwrap();
     std::fs::write(
         git_dir.join("config"),
-        format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {remote_url}\n"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {remote_url}\n"
+        ),
     )
     .unwrap();
     std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
@@ -580,7 +582,10 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     // 1. `glab mr view 12 -F json` (repo & host auto-detected from .git/config, subgroup URL-encoded)
     let (rc, out, err) = run_rush(&repo_dir, "glab mr view 12 -F json", &base_env);
     assert_eq!(rc, 0, "stderr={err}");
-    assert!(out.contains("\"title\":\"Add glab fast path\""), "out={out}");
+    assert!(
+        out.contains("\"title\":\"Add glab fast path\""),
+        "out={out}"
+    );
     let reqs = server.take_recorded();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "GET");
@@ -604,7 +609,10 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         &base_env,
     );
     assert_eq!(rc, 0, "stderr={err}");
-    assert!(out.contains("\"Initial setup\"") && out.contains("\"Fix pool\""), "out={out}");
+    assert!(
+        out.contains("\"Initial setup\"") && out.contains("\"Fix pool\""),
+        "out={out}"
+    );
     let reqs = server.take_recorded();
     assert_eq!(
         reqs[0].path,
@@ -651,7 +659,9 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         "/api/v4/projects/acme%2Fdevops%2Fdemo/merge_requests/12/merge"
     );
     assert!(reqs[0].body.contains("\"squash\":true"));
-    assert!(reqs[0].body.contains("\"should_remove_source_branch\":true"));
+    assert!(reqs[0]
+        .body
+        .contains("\"should_remove_source_branch\":true"));
 
     // 6. `glab issue view 42 -F json` & text
     let (rc, out, err) = run_rush(&repo_dir, "glab issue view 42 -F json", &base_env);
@@ -731,13 +741,19 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         &base_env,
     );
     assert_eq!(rc, 0, "stderr={err}");
-    assert!(out.contains("\"bug\"") && out.contains("\"feature\""), "out={out}");
+    assert!(
+        out.contains("\"bug\"") && out.contains("\"feature\""),
+        "out={out}"
+    );
     let reqs = server.take_recorded();
     assert_eq!(reqs.len(), 2);
 
     let (rc, out, err) = run_rush(&repo_dir, "glab api projects/1/tags --paginate", &base_env);
     assert_eq!(rc, 0, "stderr={err}");
-    assert!(out.contains("\"v1.0\"") && out.contains("\"v2.0\""), "out={out}");
+    assert!(
+        out.contains("\"v1.0\"") && out.contains("\"v2.0\""),
+        "out={out}"
+    );
     server.take_recorded();
 
     // 12. `glab api` POST/PATCH/PUT/DELETE + `-f`/`-F` typed fields + `--input <file>`
@@ -802,7 +818,10 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     );
     assert_eq!(rc, 0, "stderr={err}");
     let byte_count: usize = out.trim().parse().unwrap_or(0);
-    assert!(byte_count > 80_000, "expected >80KB piped, got {byte_count}");
+    assert!(
+        byte_count > 80_000,
+        "expected >80KB piped, got {byte_count}"
+    );
     server.take_recorded();
 
     // 14. Token discovery via `GLAB_TOKEN`, `config.yml`, and RAM-cached `glab auth status`
@@ -871,13 +890,12 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     );
 
     // 15. Secret redaction in HTTP error stderr
-    let (rc, _out, err) = run_rush(
-        &repo_dir,
-        "glab api projects/1/secret-error",
-        &base_env,
-    );
+    let (rc, _out, err) = run_rush(&repo_dir, "glab api projects/1/secret-error", &base_env);
     assert_eq!(rc, 1);
-    assert!(err.contains("[REDACTED]"), "expected redaction in stderr={err}");
+    assert!(
+        err.contains("[REDACTED]"),
+        "expected redaction in stderr={err}"
+    );
     assert!(
         !err.contains("glpat-TEST_SECRET") && !err.contains("tok_abc"),
         "secret leaked into stderr={err}"
@@ -969,9 +987,11 @@ fn glab_transparent_fallbacks_and_rush_external_without_network() {
     }
 
     // Verify daemon RPC directly rejects unknown kinds cleanly with fallback:true
-    let r_read = daemon.rpc(r#"{"op":"glab_read","kind":"unknown_kind","token":"glpat-TEST_SECRET"}"#);
+    let r_read =
+        daemon.rpc(r#"{"op":"glab_read","kind":"unknown_kind","token":"glpat-TEST_SECRET"}"#);
     assert!(r_read.contains("\"fallback\":true"), "got: {r_read}");
-    let r_write = daemon.rpc(r#"{"op":"glab_write","kind":"repo_delete","token":"glpat-TEST_SECRET"}"#);
+    let r_write =
+        daemon.rpc(r#"{"op":"glab_write","kind":"repo_delete","token":"glpat-TEST_SECRET"}"#);
     assert!(r_write.contains("\"fallback\":true"), "got: {r_write}");
 
     thread::sleep(Duration::from_millis(120));
@@ -997,7 +1017,11 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
     let log_file = dir.join("ran.log");
     for name in ["glab", "env", "sh"] {
         let p = bin.join(name);
-        std::fs::write(&p, "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n").unwrap();
+        std::fs::write(
+            &p,
+            "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"$GUARD_LOG\"\n",
+        )
+        .unwrap();
         make_executable(&p);
     }
 
@@ -1006,7 +1030,10 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
     let snap = snap_dir.join("snapshot-zsh-1-glab.sh");
     std::fs::write(
         &snap,
-        format!("unalias -a 2>/dev/null || true\nexport PATH='{}'\n", bin.display()),
+        format!(
+            "unalias -a 2>/dev/null || true\nexport PATH='{}'\n",
+            bin.display()
+        ),
     )
     .unwrap();
 
@@ -1052,7 +1079,10 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
         "M=DELETE; glab api -X \"$M\" projects/1/issues/2",
     ] {
         let (rc, stderr, log) = run_prefix(denied);
-        assert_eq!(rc, 126, "expected guard deny for `{denied}`, stderr={stderr}");
+        assert_eq!(
+            rc, 126,
+            "expected guard deny for `{denied}`, stderr={stderr}"
+        );
         assert!(
             stderr.contains("guard: not run:"),
             "expected guard message for `{denied}`, got {stderr}"
