@@ -77,6 +77,9 @@ fn proven_commands_run_in_rush_with_dialect_parity() {
             "/bin/zsh",
         ),
         ("zsh", &["-lc", "echo hello world"][..], "/bin/zsh"),
+        ("zsh", &["-c", "-l", "echo hello world"][..], "/bin/zsh"),
+        ("zsh", &["-l", "-c", "echo hello world"][..], "/bin/zsh"),
+        ("bash", &["-c", "-l", "echo hello world"][..], "/bin/bash"),
         ("bash", &["-c", "echo *.zzz"][..], "/bin/bash"),
         ("sh", &["-c", "echo *.zzz"][..], "/bin/sh"),
     ];

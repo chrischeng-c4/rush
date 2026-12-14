@@ -2909,27 +2909,34 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
     }
-    // Parse only `-c <cmd>` or `-lc <cmd>` / `-cl <cmd>` / `-l -c <cmd>`
+    // Parse `-c <cmd>`, `-lc <cmd>`, `-cl <cmd>`, `-l -c <cmd>`, or `-c -l <cmd>`
+    // (Claude Code invokes `zsh -c -l <cmd>` / `bash -c -l <cmd>`).
     let mut i = 1;
     let mut has_c = false;
     while i < raw.len() {
         let Some(a) = raw[i].to_str() else {
             exec_real_shell(dialect, raw, "non-UTF-8 arg");
         };
-        if !a.starts_with('-') || a.len() < 2 || a == "--" {
+        if a == "--" {
+            i += 1;
             break;
         }
+        if !a.starts_with('-') || a.len() < 2 {
+            break;
+        }
+        let all_supported = a[1..].chars().all(|ch| matches!(ch, 'c' | 'l'));
+        if !all_supported {
+            if has_c {
+                break;
+            }
+            exec_real_shell(dialect, raw, "unsupported shell flag");
+        }
         for ch in a[1..].chars() {
-            match ch {
-                'c' => has_c = true,
-                'l' => {}
-                _ => exec_real_shell(dialect, raw, "unsupported shell flag"),
+            if ch == 'c' {
+                has_c = true;
             }
         }
         i += 1;
-        if has_c {
-            break;
-        }
     }
     if !has_c || i >= raw.len() {
         exec_real_shell(dialect, raw, "non -c invocation");
