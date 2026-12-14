@@ -1,0 +1,1 @@
+{ \builtin setopt NO_EXTENDED_GLOB || \builtin shopt -u extglob; } 2>/dev/null || true && cd /tmp && < /dev/null eval 'pwd -P' && pwd -P >|/tmp/claude-v21-cd-cwd

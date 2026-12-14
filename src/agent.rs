@@ -38,10 +38,12 @@ use std::os::unix::ffi::OsStrExt;
 
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
+    pub(crate) preamble: Vec<String>,
     pub(crate) command: String,
     pub(crate) stdin_null: bool,
     pub(crate) cwd_file: String,
     pub(crate) cwd_offset: usize,
+    pub(crate) cwd_end: usize,
 }
 
 /// One shell word: bare (no quote, no space) or in single quotes.
@@ -50,7 +52,7 @@ fn take_word(s: &str) -> Option<(String, &str)> {
         let end = rest.find('\'')?;
         return Some((rest[..end].to_string(), &rest[end + 1..]));
     }
-    let end = s.find(' ').unwrap_or(s.len());
+    let end = s.find([' ', '\t', ';', '\n']).unwrap_or(s.len());
     let w = &s[..end];
     if w.is_empty()
         || w.contains(|c| {
@@ -65,7 +67,7 @@ fn take_word(s: &str) -> Option<(String, &str)> {
     Some((w.to_string(), &s[end..]))
 }
 
-/// The argument of `eval`: pieces in single quotes, joined by `"'"`.
+/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
 fn take_eval_arg(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = s;
@@ -74,92 +76,346 @@ fn take_eval_arg(s: &str) -> Option<(String, &str)> {
         let end = rest.find('\'')?;
         out.push_str(&rest[..end]);
         rest = &rest[end + 1..];
-        match rest.strip_prefix("\"'\"") {
-            Some(r) => {
-                out.push('\'');
-                rest = r;
-            }
-            None => return Some((out, rest)),
+        if let Some(r) = rest.strip_prefix("\"'\"") {
+            out.push('\'');
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("\\'") {
+            out.push('\'');
+            rest = r;
+        } else {
+            return Some((out, rest));
         }
     }
 }
 
-const QUIET_OK: &str = " 2>/dev/null || true && ";
+/// Find the byte offset of the first top-level ` && ` outside single/double quotes and `{ ... }`.
+fn find_top_level_and_and(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut brace_depth = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if in_sq {
+            if c == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' if i + 1 < b.len() => {
+                i += 2;
+                continue;
+            }
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b' ' if brace_depth == 0 && b[i..].starts_with(b" && ") => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip `2>/dev/null` or `>/dev/null 2>&1` followed by `|| true` or `|| :`.
+fn strip_quiet_ok(s: &str) -> Option<&str> {
+    let s = s.trim_start_matches(' ');
+    let s = s
+        .strip_prefix("2>/dev/null")
+        .or_else(|| s.strip_prefix(">/dev/null 2>&1"))
+        .or_else(|| s.strip_prefix("> /dev/null 2>&1"))
+        .or_else(|| s.strip_prefix("2> /dev/null"))?;
+    let s = s.trim_start_matches(' ');
+    let s = s.strip_prefix("||")?.trim_start_matches(' ');
+    let s = s.strip_prefix("true").or_else(|| s.strip_prefix(':'))?;
+    Some(s)
+}
+
+/// Strip a command-list separator (` && ` or `; `).
+fn strip_sep(s: &str) -> Option<&str> {
+    let s = s.trim_start_matches(' ');
+    if let Some(r) = s.strip_prefix("&&") {
+        let r = r.trim_start_matches(' ');
+        if !r.is_empty() {
+            return Some(r);
+        }
+    } else if let Some(r) = s.strip_prefix(';') {
+        let r = r.trim_start_matches(' ');
+        if !r.is_empty() {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn is_setopt_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b' '))
+}
+
+fn is_shopt_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || matches!(c, b'_' | b' '))
+}
+
+/// Strip a `{ ...; }` option toggle preamble:
+/// `{ [\builtin ]shopt -u ... || [\builtin ]setopt ...; } <quiet_ok>`
+/// or reversed `{ [\builtin ]setopt ... || [\builtin ]shopt -u ...; } <quiet_ok>`.
+fn strip_option_brace_preamble(s: &str) -> Option<&str> {
+    let inner_start = s.strip_prefix("{ ")?;
+    let close = inner_start.find("; }")?;
+    let inner = inner_start[..close].trim();
+    let after_brace = &inner_start[close + "; }".len()..];
+    let after_ok = strip_quiet_ok(after_brace)?;
+    let (lhs, rhs) = inner.split_once(" || ")?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    let check_shopt = |part: &str| {
+        part.strip_prefix("\\builtin shopt -u ")
+            .is_some_and(is_shopt_list)
+    };
+    let check_setopt = |part: &str| {
+        part.strip_prefix("\\builtin setopt ")
+            .is_some_and(is_setopt_list)
+    };
+    if (check_shopt(lhs) && check_setopt(rhs)) || (check_setopt(lhs) && check_shopt(rhs)) {
+        strip_sep(after_ok)
+    } else {
+        None
+    }
+}
+
+/// Strip a `{ ...; }` unalias / unset -f cleanup preamble (no-op in rush because rush
+/// does not load snapshot aliases or functions).
+fn strip_unalias_preamble(s: &str) -> Option<&str> {
+    let inner_start = s.strip_prefix("{ ")?;
+    let close = inner_start.find("; }")?;
+    let inner = inner_start[..close].trim();
+    let after_brace = &inner_start[close + "; }".len()..];
+    let after_ok = strip_quiet_ok(after_brace)?;
+    let mut saw_any = false;
+    for stmt in inner.split(';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let stmt = stmt.strip_prefix("\\builtin ").unwrap_or(stmt);
+        let r = stmt
+            .strip_prefix("unalias ")
+            .or_else(|| stmt.strip_prefix("unset -f "))?;
+        let arg = r.trim().strip_prefix("-- ").unwrap_or(r.trim()).trim();
+        let (name, rem) = take_word(arg)?;
+        if !rem.trim().is_empty() || !parser::is_name(&name) {
+            return None;
+        }
+        saw_any = true;
+    }
+    if saw_any {
+        strip_sep(after_ok)
+    } else {
+        None
+    }
+}
+
+/// Strip a conditional default export preamble:
+/// `{ [\builtin ]test -n "${VAR-}" || [\builtin ]export VAR=...; } && `
+/// Returns `(normalized_stmt, rest)`.
+fn strip_cond_export_preamble(s: &str) -> Option<(String, &str)> {
+    let inner_start = s.strip_prefix("{ ")?;
+    let close = inner_start.find("; }")?;
+    let inner = inner_start[..close].trim();
+    let after = &inner_start[close + "; }".len()..];
+    let rest = strip_sep(after)?;
+    let (lhs, rhs) = inner.split_once(" || ")?;
+    let lhs = lhs.trim().strip_prefix("\\builtin ").unwrap_or(lhs.trim());
+    let rhs = rhs.trim().strip_prefix("\\builtin ").unwrap_or(rhs.trim());
+    let test_arg = lhs.strip_prefix("test -n ")?;
+    // Expect `"${VAR-}"` or `"${VAR:-}"`
+    let inner_var = test_arg
+        .strip_prefix("\"${")
+        .and_then(|r| r.strip_suffix("}\""))?;
+    let var_name = inner_var
+        .strip_suffix(":-")
+        .or_else(|| inner_var.strip_suffix('-'))?;
+    if !parser::is_name(var_name) {
+        return None;
+    }
+    let exp_rest = rhs.strip_prefix("export ")?;
+    let eq = exp_rest.find('=')?;
+    if &exp_rest[..eq] != var_name {
+        return None;
+    }
+    Some((format!("{{ {lhs} || {rhs}; }}"), rest))
+}
+
+fn strip_stdin_null_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("< /dev/null ")
+        .or_else(|| s.strip_prefix("</dev/null "))
+}
+
+fn strip_stdin_null_suffix(s: &str) -> Option<&str> {
+    s.strip_prefix(" < /dev/null")
+        .or_else(|| s.strip_prefix(" </dev/null"))
+}
 
 fn parse_invocation(s: &str) -> Option<Invocation> {
-    let (snapshot, mut rest) = if let Some(r) = s.strip_prefix("source ") {
+    let trimmed = s.trim_end_matches([' ', '\t', '\r', '\n']);
+    let mut rest = trimmed;
+    let mut snapshot = None;
+    let mut preamble = Vec::new();
+
+    // Optional snapshot source prefix: `source <word> <quiet_ok> <sep>` or `. <word> <quiet_ok> <sep>`
+    if let Some(r) = rest
+        .strip_prefix("source ")
+        .or_else(|| rest.strip_prefix(". "))
+    {
         let (snap, r) = take_word(r)?;
-        let r = r.strip_prefix(QUIET_OK)?;
-        (Some(snap), r)
-    } else {
-        (None, s)
-    };
+        let r = strip_quiet_ok(r)?;
+        rest = strip_sep(r)?;
+        snapshot = Some(snap);
+    } else if let Some(r) = rest
+        .strip_prefix("if [ -f ")
+        .or_else(|| rest.strip_prefix("if [ -r "))
+    {
+        let (snap, r) = take_word(r)?;
+        let r = r.strip_prefix(" ]; then ")?;
+        let r = r.strip_prefix("source ").or_else(|| r.strip_prefix(". "))?;
+        let (snap2, r) = take_word(r)?;
+        if snap2 != snap {
+            return None;
+        }
+        let r = strip_quiet_ok(r).unwrap_or(r);
+        let r = r.trim_start_matches(' ').strip_prefix("; fi")?;
+        rest = strip_sep(r)?;
+        snapshot = Some(snap);
+    }
+
+    // Zero or more recognized preamble items before `eval`
     loop {
+        rest = rest.trim_start_matches(' ');
+        if rest.starts_with("eval ")
+            || rest.starts_with("\\builtin eval ")
+            || strip_stdin_null_prefix(rest).is_some()
+        {
+            break;
+        }
         if let Some(r) = rest.strip_prefix("\\builtin setopt ") {
             // options of zsh; rush has its own rules for the same things
-            let end = r.find(QUIET_OK)?;
-            if !r[..end]
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c == b'_' || c == b' ')
-            {
+            let redir_pos = r
+                .find(" 2>/dev/null")
+                .or_else(|| r.find(" >/dev/null 2>&1"))
+                .or_else(|| r.find(" > /dev/null 2>&1"))?;
+            if !is_setopt_list(&r[..redir_pos]) {
                 return None;
             }
-            rest = &r[end + QUIET_OK.len()..];
-        } else if let Some(r) = rest.strip_prefix("{ \\builtin shopt -u ") {
-            // The form with a prefix: Claude Code does not know which shell the prefix
-            // starts, so it tries the options of bash and then those of zsh.
-            let end = r.find(" || \\builtin setopt ")?;
-            if !r[..end]
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c == b'_' || c == b' ')
-            {
+            let after_ok = strip_quiet_ok(&r[redir_pos..])?;
+            rest = strip_sep(after_ok)?;
+        } else if let Some(r) = strip_option_brace_preamble(rest) {
+            rest = r;
+        } else if let Some(r) = strip_unalias_preamble(rest) {
+            rest = r;
+        } else if let Some((stmt, r)) = strip_cond_export_preamble(rest) {
+            preamble.push(stmt);
+            rest = r;
+        } else if let Some(r) = rest
+            .strip_prefix("\\builtin export ")
+            .or_else(|| rest.strip_prefix("export "))
+        {
+            let sep = find_top_level_and_and(r)?;
+            let body = r[..sep].trim();
+            if body.is_empty() {
                 return None;
             }
-            let r = &r[end + " || \\builtin setopt ".len()..];
-            const END: &str = "; } >/dev/null 2>&1 || true && ";
-            let end = r.find(END)?;
-            if !r[..end]
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c == b'_' || c == b' ')
-            {
+            preamble.push(format!("export {body}"));
+            rest = &r[sep + " && ".len()..];
+        } else if let Some(r) = rest
+            .strip_prefix("\\builtin unset ")
+            .or_else(|| rest.strip_prefix("unset "))
+        {
+            let sep = find_top_level_and_and(r)?;
+            let body = r[..sep].trim();
+            if body.is_empty() {
                 return None;
             }
-            rest = &r[end + END.len()..];
-        } else if let Some(r) = rest.strip_prefix("{ \\builtin unalias -- '") {
-            // Claude Code removes a name that the snapshot may define; rush defines none
-            let end = r.find('\'')?;
-            let name = &r[..end];
-            let r = r[end..].strip_prefix("'; \\builtin unset -f -- '")?;
-            let r = r.strip_prefix(name)?;
-            rest = r.strip_prefix("'; } >/dev/null 2>&1 || true && ")?;
+            preamble.push(format!("unset {body}"));
+            rest = &r[sep + " && ".len()..];
+        } else if let Some(r) = rest.strip_prefix("cd ") {
+            let sep = find_top_level_and_and(r)?;
+            let target = r[..sep].trim();
+            let (_, rem) = take_word(target)?;
+            if !rem.is_empty() {
+                return None;
+            }
+            preamble.push(format!("cd {target}"));
+            rest = &r[sep + " && ".len()..];
         } else {
             break;
         }
     }
-    let rest = rest.strip_prefix("eval ")?;
-    let (command, rest) = take_eval_arg(rest)?;
-    let (stdin_null, rest) = match rest.strip_prefix(" < /dev/null") {
-        Some(r) => (true, r),
-        None => (false, rest),
-    };
-    let rest = rest.strip_prefix(" && pwd -P >| ")?;
-    let cwd_offset = s.len() - rest.len();
-    let (cwd_file, rest) = take_word(rest)?;
+
+    let mut stdin_null = false;
+    if let Some(r) = strip_stdin_null_prefix(rest) {
+        stdin_null = true;
+        rest = r.trim_start_matches(' ');
+    }
+    rest = rest
+        .strip_prefix("\\builtin eval ")
+        .or_else(|| rest.strip_prefix("eval "))?;
+    let (command, mut rest) = take_eval_arg(rest)?;
+    if let Some(r) = strip_stdin_null_suffix(rest) {
+        stdin_null = true;
+        rest = r;
+    }
+    rest = rest.strip_prefix(" && pwd -P")?;
+    if let Some(r) = rest.strip_prefix(" 2>/dev/null") {
+        rest = r;
+    }
+    rest = rest
+        .strip_prefix(" >|")
+        .or_else(|| rest.strip_prefix(" >"))?;
+    rest = rest.trim_start_matches(' ');
+    let cwd_offset = trimmed.len() - rest.len();
+    let (cwd_file, mut rest) = take_word(rest)?;
+    let cwd_end = trimmed.len() - rest.len();
+    if let Some(r) = rest.strip_prefix(" 2>/dev/null") {
+        rest = r;
+    }
     if !rest.is_empty() {
         return None;
     }
     Some(Invocation {
         snapshot,
+        preamble,
         command,
         stdin_null,
         cwd_file,
         cwd_offset,
+        cwd_end,
     })
 }
 
 /// True if the string is the invocation of a Bash tool call, known form or not.
 fn is_bash_invocation(s: &str) -> bool {
-    (s.starts_with("source ") && s.contains("/shell-snapshots/")) || s.contains(" && pwd -P >| ")
+    ((s.starts_with("source ") || s.starts_with(". ")) && s.contains("/shell-snapshots/"))
+        || s.contains(" && pwd -P >")
+        || s.contains(" && pwd -P 2>/dev/null >")
 }
 
 // ---------- what the snapshot defines ----------
@@ -3078,6 +3334,19 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     unsafe { libc::_exit(st & 0xff) }
 }
 
+fn check_preamble(preamble: &[String], index: &Index) -> Result<(), String> {
+    if preamble.is_empty() {
+        return Ok(());
+    }
+    let src = preamble.join(" && ");
+    let prog = parser::parse_zsh(&src)
+        .map_err(|e| format!("rush cannot parse the preamble: {}", e.msg))?;
+    if !matches!(guard::check(&prog), Verdict::Allow) {
+        return Err("the preamble is not allowed by rush".into());
+    }
+    Check::new(index, &src).whole(&prog)
+}
+
 pub(crate) fn execute_rush_prog(
     prog: &Program,
     parsed: &Invocation,
@@ -3120,6 +3389,21 @@ pub(crate) fn execute_rush_prog(
     }
     let f = crate::form::classify_program(prog);
     sh.start_telem("rush_inproc", "", &f);
+    if !parsed.preamble.is_empty() {
+        let pre_src = parsed.preamble.join(" && ");
+        if let Ok(pre_prog) = parser::parse_zsh(&pre_src) {
+            match sh.run_program(&pre_prog) {
+                Ok(0) => {}
+                other => {
+                    let st = flow_status(other);
+                    sh.last_status = st;
+                    let st = sh.run_exit_trap().unwrap_or(st);
+                    sh.finish_telem(st);
+                    return st;
+                }
+            }
+        }
+    }
     let end = sh.run_program(prog);
     sh.exits_in_eval |= matches!(end, Err(Flow::Exit(_) | Flow::Return(_)));
     let st = match end {
@@ -3177,8 +3461,12 @@ pub fn run(inv: &OsStr) -> ! {
     } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if index.ok {
-        let check = Check::new(&index, &parsed.command);
-        check.whole(&prog).err()
+        if let Err(reason) = check_preamble(&parsed.preamble, &index) {
+            Some(reason)
+        } else {
+            let check = Check::new(&index, &parsed.command);
+            check.whole(&prog).err()
+        }
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
     };
@@ -3738,11 +4026,15 @@ pub fn coverage(inv: &OsStr) -> i32 {
     {
         Some("bash-snapshot")
     } else if index.ok {
-        let check = Check::new(&index, &parsed.command);
-        if check.whole(&prog).is_err() {
+        if check_preamble(&parsed.preamble, &index).is_err() {
             Some("dialect-or-snapshot-fallback")
         } else {
-            None
+            let check = Check::new(&index, &parsed.command);
+            if check.whole(&prog).is_err() {
+                Some("dialect-or-snapshot-fallback")
+            } else {
+                None
+            }
         }
     } else {
         Some("snapshot-unsupported")

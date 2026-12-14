@@ -1,0 +1,1 @@
+{ \builtin shopt -u extglob failglob || \builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL; } >/dev/null 2>&1 || true && \builtin unset -v RUSH_V21_UNSET && \builtin eval 'echo "unset=${RUSH_V21_UNSET:-gone}"' </dev/null && pwd -P > /tmp/claude-v21-unset-cwd

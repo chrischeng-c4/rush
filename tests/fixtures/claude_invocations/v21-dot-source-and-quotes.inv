@@ -1,0 +1,1 @@
+. /Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh >/dev/null 2>&1 || : && \builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null || : && { \builtin unset -f -- 'which'; \builtin unalias -- 'which'; } >/dev/null 2>&1 || true && eval 'echo "it'\''s v2.1"' </dev/null && pwd -P 2>/dev/null >| /tmp/claude-v21-dot-cwd

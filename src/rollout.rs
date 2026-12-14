@@ -1204,10 +1204,16 @@ fn wait_status_code(pid: libc::pid_t) -> i32 {
     }
 }
 
-fn build_shadow_invocation(raw_inv: &str, cwd_offset: usize, shadow_cwd: &Path) -> String {
+fn build_shadow_invocation(
+    raw_inv: &str,
+    cwd_offset: usize,
+    cwd_end: usize,
+    shadow_cwd: &Path,
+) -> String {
     let prefix = &raw_inv[..cwd_offset];
+    let suffix = &raw_inv[cwd_end..];
     let quoted = shadow_cwd.to_string_lossy().replace('\'', "'\"'\"'");
-    format!("{prefix}'{quoted}'")
+    format!("{prefix}'{quoted}'{suffix}")
 }
 
 /// If `RUSH_AGENT_COMPARE=1` is set and `prog` is strictly read-only, execute `rush` in a
@@ -1282,7 +1288,7 @@ pub(crate) fn maybe_shadow_compare(
         .unwrap_or_else(|| "/tmp".to_string());
     let shadow_cwd = PathBuf::from(base_tmp.trim_end_matches('/'))
         .join(format!("rush-shadow-cwd-{}", unsafe { libc::getpid() }));
-    let zsh_inv = build_shadow_invocation(raw_inv, parsed.cwd_offset, &shadow_cwd);
+    let zsh_inv = build_shadow_invocation(raw_inv, parsed.cwd_offset, parsed.cwd_end, &shadow_cwd);
 
     let mut cmd = std::process::Command::new(zsh);
     cmd.arg("-c")

@@ -1452,3 +1452,145 @@ fn grep_files_reset(dir: &Path) {
         grep_files(dir);
     }
 }
+
+/// Issue #12: newer Claude Code v2.1+ invocation forms (export/unset/conditional
+/// preamble, option/unalias/source variations, POSIX `'\''` quoting, `</dev/null`
+/// spacing/placement, and `pwd -P` tail variations) must route to `rush` and match
+/// `zsh -c`, while preserving guard and dialect checks.
+#[test]
+fn claude_v21_invocation_forms_match_zsh_and_keep_guards() {
+    let env = Env::new("agent-v21-inv");
+    let snap_str = env.snapshot.display().to_string();
+    let cwd_str = env.cwd_file().display().to_string();
+
+    let cases = [
+        (
+            "v21-export-preamble.inv",
+            "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797054308888-bjvfrt.sh",
+            "/tmp/claude-v21-export-cwd",
+            "0|never|from_preamble\n",
+        ),
+        (
+            "v21-snapshotless-unset.inv",
+            "",
+            "/tmp/claude-v21-unset-cwd",
+            "unset=gone\n",
+        ),
+        (
+            "v21-dot-source-and-quotes.inv",
+            "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797044522714-vjitbh.sh",
+            "/tmp/claude-v21-dot-cwd",
+            "it's v2.1\n",
+        ),
+        (
+            "v21-reversed-options-and-cd.inv",
+            "",
+            "/tmp/claude-v21-cd-cwd",
+            "/private/tmp\n",
+        ),
+    ];
+
+    for (name, old_snap, old_cwd, want_stdout) in cases {
+        let mut inv = fixture(name).trim_end_matches('\n').to_string();
+        if !old_snap.is_empty() {
+            inv = inv.replace(old_snap, &snap_str);
+        }
+        inv = inv.replace(old_cwd, &cwd_str);
+        let trace = env.trace_file();
+        let _ = std::fs::remove_file(env.cwd_file());
+        let _ = std::fs::remove_file(&trace);
+        let o = run_in(
+            &env.fx.dir,
+            RUSH,
+            &["--agent-prefix", &inv],
+            None,
+            &[
+                ("RUSH_AGENT_TRACE", trace.to_str().unwrap()),
+                ("RUSH_V21_UNSET", "should_be_removed"),
+            ],
+        );
+        let cwd = std::fs::read_to_string(env.cwd_file()).ok();
+        let tr = std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
+        assert_eq!(
+            route(&tr),
+            "rush",
+            "{name}: expected rush route, got {tr:?}"
+        );
+        assert_eq!(o.code, 0, "{name}: stderr={}", o.stderr);
+        assert_eq!(o.stdout, want_stdout, "{name}");
+        assert!(cwd.is_some(), "{name}: cwd file not written");
+        if have_zsh() {
+            let _ = std::fs::remove_file(env.cwd_file());
+            let z = run_in(
+                &env.fx.dir,
+                ZSH,
+                &["-c", &inv],
+                None,
+                &[("RUSH_V21_UNSET", "should_be_removed")],
+            );
+            let zcwd = std::fs::read_to_string(env.cwd_file()).ok();
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd),
+                "{name} differed from zsh"
+            );
+        }
+    }
+
+    // Export PATH append in preamble must take effect after snapshot PATH.
+    let path_inv = format!(
+        "source {} 2>/dev/null || true && export PATH=\"${{PATH:+$PATH:}}/tmp/rush-v21-extra\" && eval 'echo \"$PATH\"' </dev/null && pwd -P >| {}",
+        snap_str, cwd_str
+    );
+    let (o, _, tr) = env.rush_inv(&path_inv, None);
+    assert_eq!(route(&tr), "rush", "path preamble: {tr}");
+    assert_eq!(o.code, 0);
+    assert!(
+        o.stdout.trim_end().ends_with(":/tmp/rush-v21-extra"),
+        "expected PATH append in preamble, got {:?}",
+        o.stdout
+    );
+
+    // Guard must still block destructive commands inside v2.1+ invocation wrappers.
+    let guarded_inv = format!(
+        "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \\builtin export GIT_TERMINAL_PROMPT=0 && eval 'sudo rm -rf /' </dev/null && pwd -P >| {}",
+        cwd_str
+    );
+    let (o, _, tr) = env.rush_inv(&guarded_inv, None);
+    assert_eq!(route(&tr), "blocked", "guard must block v2.1+ form: {tr}");
+    assert_eq!(o.code, 126);
+
+    // Dialect check: snapshot-bash-* with v2.1+ preamble must still defer to bash.
+    let bash_snap = env.fx.dir.join("shell-snapshots/snapshot-bash-1-test.sh");
+    std::fs::write(&bash_snap, "# bash snapshot\n").unwrap();
+    let bash_inv = format!(
+        ". {} >/dev/null 2>&1 || true && \\builtin export GIT_TERMINAL_PROMPT=0 && eval 'echo from-bash' </dev/null && pwd -P >| {}",
+        bash_snap.display(),
+        cwd_str
+    );
+    let (o, _, tr) = env.rush_inv(&bash_inv, None);
+    assert_eq!(route(&tr), "bash", "snapshot-bash must defer: {tr}");
+    assert_eq!(o.stdout, "from-bash\n");
+
+    // Unknown/unsafe wrappers must still fall back cleanly to zsh rather than dropping semantics.
+    for bad in [
+        format!(
+            "echo side_effect && eval 'echo hi' < /dev/null && pwd -P >| {}",
+            cwd_str
+        ),
+        format!("eval 'echo hi' 2>&1 && pwd -P >| {}", cwd_str),
+        format!(
+            "eval 'echo hi' < /dev/null && pwd -P >| {} && echo trailing",
+            cwd_str
+        ),
+    ] {
+        let (_, _, tr) = env.rush_inv(&bad, None);
+        assert!(
+            tr.starts_with("zsh\tthe form of the invocation is not known"),
+            "unexpected route for unsafe wrapper {bad:?}: {tr:?}"
+        );
+    }
+}
