@@ -295,18 +295,40 @@ impl CurlClient {
                 &mut resp_headers as *mut Vec<(String, String)> as *mut c_void,
             );
 
+            let has_body = req_body.is_some();
             if let Some(b) = req_body {
-                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, b.as_ptr() as *const c_void);
                 (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDSIZE, b.len() as c_long);
+                let ptr = if b.is_empty() {
+                    b"".as_ptr() as *const c_void
+                } else {
+                    b.as_ptr() as *const c_void
+                };
+                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, ptr);
+            } else if matches!(method, "POST" | "PUT" | "PATCH") {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDSIZE, 0 as c_long);
+                (self.lib.easy_setopt)(self.easy, CURLOPT_POSTFIELDS, b"".as_ptr() as *const c_void);
             }
 
             let mut slist: *mut c_void = ptr::null_mut();
-            let mut c_hdrs: Vec<CString> = Vec::with_capacity(req_headers.len());
+            let mut c_hdrs: Vec<CString> = Vec::with_capacity(req_headers.len() + 1);
+            let mut has_expect = false;
             for h in req_headers {
+                if h.split_once(':')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("expect"))
+                {
+                    has_expect = true;
+                }
                 if let Ok(ch) = CString::new(h.as_str()) {
                     slist = (self.lib.slist_append)(slist, ch.as_ptr());
                     c_hdrs.push(ch);
                 }
+            }
+            // Disable libcurl's `Expect: 100-continue` on write requests so HTTP/1.1
+            // servers (including localhost mocks) never stall waiting for 100 Continue.
+            if (has_body || matches!(method, "POST" | "PUT" | "PATCH")) && !has_expect {
+                let ch = CString::new("Expect:").unwrap();
+                slist = (self.lib.slist_append)(slist, ch.as_ptr());
+                c_hdrs.push(ch);
             }
             if !slist.is_null() {
                 (self.lib.easy_setopt)(self.easy, CURLOPT_HTTPHEADER, slist);

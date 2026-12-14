@@ -2,7 +2,7 @@
 //! - `telem.sock` (`SOCK_DGRAM`, `O_NONBLOCK`) zero-blocking telemetry ingestion
 //! - `EVFILT_PROC | NOTE_EXIT` tracking for `execve` handoffs with zero wrapper overhead
 //! - `rpc.sock` (`SOCK_STREAM`) deadlock-free heavy-command concurrency gate (`SIGKILL`-proof)
-//! - `status`, `set_gate`, `set_debug`, `reset_stats`, and pooled `gh_read` RPCs
+//! - `status`, `set_gate`, `set_debug`, `reset_stats`, and pooled `gh_read`/`gh_write` RPCs
 //! - Atomic `stats.json` persistence and per-session opt-in redacted `debug-<sid>.log`
 
 #[cfg(target_os = "macos")]
@@ -178,7 +178,12 @@ mod imp {
                                 curl_client = CurlClient::new().ok();
                             }
                             let resp = match curl_client.as_mut() {
-                                Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
+                                Some(c) => match req.get_str("op") {
+                                    Some("gh_write") => {
+                                        gh::handle_gh_write(&req, c, &pool.token_cache)
+                                    }
+                                    _ => gh::handle_gh_read(&req, c, &pool.token_cache),
+                                },
                                 None => Json::Object(vec![
                                     ("ok".into(), Json::Bool(true)),
                                     ("fallback".into(), Json::Bool(true)),
@@ -738,7 +743,7 @@ mod imp {
                     }
                     false
                 }
-                "gh_read" => {
+                "gh_read" | "gh_write" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -872,7 +877,7 @@ mod imp {
                         self.dirty = true;
                     }
                 }
-                "gh_read" => {
+                "gh_read" | "gh_write" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }
