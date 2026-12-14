@@ -100,6 +100,7 @@ fn is_guarded(program: &str) -> bool {
     always_denied(program).is_some()
         || is_remove(program)
         || program == "git"
+        || program == "gh"
         || SHELLS.contains(&program)
 }
 
@@ -200,6 +201,7 @@ impl Guard {
             }
             "find" | "gfind" | "bfs" => self.find(args),
             "git" => self.git(args),
+            "gh" => self.gh(args),
             "eval" => {
                 let mut text = String::new();
                 for a in args {
@@ -302,21 +304,277 @@ impl Guard {
             }
         };
         let rest = &args[i + 1..];
-        let has = |f: &dyn Fn(&str) -> bool| rest.iter().any(|a| a.as_deref().is_some_and(f));
         match sub {
-            "reset" if has(&|a| a == "--hard") => {
-                Verdict::Deny("`git reset --hard' discards changes of the work tree".into())
+            "reset" => {
+                for arg in rest {
+                    let Some(a) = arg.as_deref() else { continue };
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--hard" {
+                        return Verdict::Deny(
+                            "`git reset --hard' discards changes of the work tree".into(),
+                        );
+                    }
+                }
+                Verdict::Allow
             }
-            "clean"
-                if has(&|a| {
-                    a == "--force"
+            "clean" => {
+                for arg in rest {
+                    let Some(a) = arg.as_deref() else { continue };
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--force"
                         || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
-                }) =>
-            {
-                Verdict::Deny("`git clean -f' removes files that Git does not track".into())
+                    {
+                        return Verdict::Deny(
+                            "`git clean -f' removes files that Git does not track".into(),
+                        );
+                    }
+                }
+                Verdict::Allow
             }
+            "push" => Self::git_push(rest),
+            "branch" => Self::git_branch(rest),
+            "checkout" => Self::git_checkout(rest),
+            "switch" => Self::git_switch(rest),
+            "worktree" => Self::git_worktree(rest),
             _ => Verdict::Allow,
         }
+    }
+
+    fn git_push(rest: Words) -> Verdict {
+        let mut after_dashdash = false;
+        let mut j = 0;
+        while j < rest.len() {
+            let Some(a) = rest[j].as_deref() else {
+                j += 1;
+                continue;
+            };
+            if !after_dashdash {
+                if a == "--" {
+                    after_dashdash = true;
+                    j += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if a == "--force"
+                    || a == "--force-with-lease"
+                    || a.starts_with("--force-with-lease=")
+                    || a == "--delete"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && (a.contains('f') || a.contains('d')))
+                {
+                    return Verdict::Deny(
+                        "`git push' with force or delete rewrites or removes remote refs".into(),
+                    );
+                }
+            }
+            if a.starts_with(':') && a.len() > 1 {
+                return Verdict::Deny(
+                    "`git push' with a `:branch' refspec deletes a remote ref".into(),
+                );
+            }
+            j += 1;
+        }
+        Verdict::Allow
+    }
+
+    fn git_branch(rest: Words) -> Verdict {
+        let mut has_delete = false;
+        let mut has_force = false;
+        let mut j = 0;
+        while j < rest.len() {
+            let Some(a) = rest[j].as_deref() else {
+                j += 1;
+                continue;
+            };
+            if a == "--" {
+                break;
+            }
+            if matches!(
+                a,
+                "-u" | "--set-upstream-to"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--points-at"
+                    | "--sort"
+                    | "--format"
+                    | "--color"
+                    | "--column"
+            ) {
+                j += 2;
+                continue;
+            }
+            if a.starts_with('-') && !a.starts_with("--") {
+                if a.contains('D') {
+                    return Verdict::Deny("`git branch -D' force-deletes a branch".into());
+                }
+                if a.contains('d') {
+                    has_delete = true;
+                }
+                if a.contains('f') {
+                    has_force = true;
+                }
+            } else if a == "--delete" {
+                has_delete = true;
+            } else if a == "--force" {
+                has_force = true;
+            }
+            j += 1;
+        }
+        if has_delete && has_force {
+            return Verdict::Deny(
+                "`git branch --delete --force' force-deletes a branch".into(),
+            );
+        }
+        Verdict::Allow
+    }
+
+    fn git_checkout(rest: Words) -> Verdict {
+        for (j, arg) in rest.iter().enumerate() {
+            if arg.as_deref() == Some("--") && j + 1 < rest.len() {
+                return Verdict::Deny(
+                    "`git checkout --' discards working tree changes".into(),
+                );
+            }
+        }
+        Verdict::Allow
+    }
+
+    fn git_switch(rest: Words) -> Verdict {
+        let mut j = 0;
+        while j < rest.len() {
+            let Some(a) = rest[j].as_deref() else {
+                j += 1;
+                continue;
+            };
+            if a == "--" {
+                break;
+            }
+            if matches!(
+                a,
+                "-c" | "-C" | "--create" | "--force-create" | "--orphan" | "--conflict"
+            ) {
+                j += 2;
+                continue;
+            }
+            if a == "--discard-changes"
+                || a == "--force"
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+            {
+                return Verdict::Deny(
+                    "`git switch --discard-changes' discards working tree changes".into(),
+                );
+            }
+            j += 1;
+        }
+        Verdict::Allow
+    }
+
+    fn git_worktree(rest: Words) -> Verdict {
+        let mut is_remove = false;
+        for arg in rest {
+            let Some(a) = arg.as_deref() else { continue };
+            if a == "--" {
+                break;
+            }
+            if !is_remove {
+                if !a.starts_with('-') {
+                    if a == "remove" {
+                        is_remove = true;
+                    } else {
+                        return Verdict::Allow;
+                    }
+                }
+                continue;
+            }
+            if a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')) {
+                return Verdict::Deny(
+                    "`git worktree remove --force' removes a worktree with uncommitted changes"
+                        .into(),
+                );
+            }
+        }
+        Verdict::Allow
+    }
+
+    fn gh(&self, args: Words) -> Verdict {
+        let mut i = 0;
+        let sub = loop {
+            match args.get(i) {
+                None | Some(None) => return Verdict::Allow,
+                Some(Some(a)) => {
+                    if matches!(a.as_str(), "-R" | "--repo") {
+                        i += 2;
+                    } else if a.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break a.as_str();
+                    }
+                }
+            }
+        };
+        if sub != "api" {
+            return Verdict::Allow;
+        }
+        let rest = &args[i + 1..];
+        let mut j = 0;
+        while j < rest.len() {
+            let Some(a) = rest[j].as_deref() else {
+                j += 1;
+                continue;
+            };
+            if a == "--" {
+                break;
+            }
+            if a == "-X" || a == "--method" {
+                if let Some(Some(m)) = rest.get(j + 1) {
+                    if m.eq_ignore_ascii_case("DELETE") {
+                        return Verdict::Deny(
+                            "`gh api -X DELETE' deletes a GitHub resource".into(),
+                        );
+                    }
+                }
+                j += 2;
+                continue;
+            }
+            if let Some(m) = a.strip_prefix("-X").or_else(|| a.strip_prefix("--method=")) {
+                let m = m.strip_prefix('=').unwrap_or(m);
+                if m.eq_ignore_ascii_case("DELETE") {
+                    return Verdict::Deny("`gh api -X DELETE' deletes a GitHub resource".into());
+                }
+            } else if matches!(
+                a,
+                "-H" | "--header"
+                    | "-f"
+                    | "-F"
+                    | "--raw-field"
+                    | "--field"
+                    | "-q"
+                    | "--jq"
+                    | "-t"
+                    | "--template"
+                    | "--input"
+                    | "--cache"
+                    | "--hostname"
+            ) {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        Verdict::Allow
     }
 
     fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
@@ -665,8 +923,26 @@ pub fn deny_text(text: &str) -> Option<String> {
             .then(|| "find -delete or -exec".to_string())
         })
         .or_else(|| {
-            (has("git") && (has("--hard") || has("clean")))
-                .then(|| "git reset --hard or git clean".to_string())
+            (has("git")
+                && (has("--hard")
+                    || has("clean")
+                    || (has("push")
+                        && (has("--force")
+                            || has("-f")
+                            || has("--force-with-lease")
+                            || has("--delete")
+                            || has("-d")))
+                    || (has("branch") && has("-D"))
+                    || (has("switch") && (has("--discard-changes") || has("-f") || has("--force")))
+                    || (has("worktree") && has("remove") && (has("-f") || has("--force")))))
+            .then(|| "destructive git command".to_string())
+        })
+        .or_else(|| {
+            (has("gh")
+                && has("api")
+                && has("DELETE")
+                && (has("-X") || has("-XDELETE") || has("--method")))
+            .then(|| "gh api -X DELETE".to_string())
         })?;
     Some(format!("the command has `{found}' in it and syntax that rush cannot read, so the guard cannot check it"))
 }

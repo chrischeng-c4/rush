@@ -147,3 +147,58 @@ fn agent_coverage_classifies_git_gh_gcloud_and_pipelines() {
         o.stdout
     );
 }
+
+#[test]
+fn agent_coverage_classifies_proven_and_fallback_statuses() {
+    let e = CovEnv::new("001-statuses");
+
+    let cases = [
+        // git read/write proven -> in-process, non-proven -> external
+        ("git status --short", "cmd=git\tform=git status --short\tstatus=in-process"),
+        ("git commit -m 'msg'", "cmd=git\tform=git commit -m\tstatus=in-process"),
+        ("git push origin main", "cmd=git\tform=git push\tstatus=in-process"),
+        ("git commit", "cmd=git\tform=git commit\tstatus=external"),
+        ("git rebase main", "cmd=git\tform=git rebase\tstatus=external"),
+        ("git log --show-signature", "cmd=git\tform=git log --show-signature\tstatus=external"),
+        // gh read/write proven -> daemon, non-proven -> external
+        ("gh api -X POST /repos/a/b", "cmd=gh\tform=gh api -X\tstatus=daemon"),
+        ("gh pr view 42 --json title", "cmd=gh\tform=gh pr view --json\tstatus=daemon"),
+        ("gh pr merge 42 --squash", "cmd=gh\tform=gh pr merge --squash\tstatus=daemon"),
+        ("gh issue comment 42 --body hi", "cmd=gh\tform=gh issue comment --body\tstatus=daemon"),
+        ("gh issue close 42", "cmd=gh\tform=gh issue close\tstatus=daemon"),
+        ("gh repo delete a/b", "cmd=gh\tform=gh repo delete\tstatus=external"),
+        ("gh pr view 42 --web", "cmd=gh\tform=gh pr view --web\tstatus=external"),
+        // gcloud proven -> in-process / daemon, others -> external
+        (
+            "gcloud config get-value project",
+            "cmd=gcloud\tform=gcloud config get-value\tstatus=in-process",
+        ),
+        (
+            "gcloud config list",
+            "cmd=gcloud\tform=gcloud config list\tstatus=in-process",
+        ),
+        (
+            "gcloud container clusters list",
+            "cmd=gcloud\tform=gcloud container clusters list\tstatus=daemon",
+        ),
+        (
+            "gcloud auth print-access-token",
+            "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=external",
+        ),
+        // jq proven -> in-process, unsupported -> external
+        ("jq -rc '.items[] | .name'", "cmd=jq\tform=jq -rc\tstatus=in-process"),
+        ("jq '.endpoint'", "cmd=jq\tform=jq\tstatus=in-process"),
+        ("jq --stream '.[]'", "cmd=jq\tform=jq --stream\tstatus=external"),
+        ("jq 'reduce .[] as $x (0; . + $x)'", "cmd=jq\tform=jq\tstatus=external"),
+    ];
+
+    for (cmd, expected) in cases {
+        let o = e.coverage(&e.inv(cmd));
+        assert_eq!(o.code, 0, "cmd={cmd} stderr={:?}", o.stderr);
+        assert!(
+            o.stdout.contains(expected),
+            "for `{cmd}`, expected {expected:?}, got:\n{}",
+            o.stdout
+        );
+    }
+}

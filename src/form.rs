@@ -114,10 +114,13 @@ const GH_SUBCMDS: &[&str] = &[
 const GCLOUD_SUBCMDS: &[&str] = &[
     "artifacts",
     "auth",
+    "buckets",
     "builds",
+    "cat",
     "clusters",
     "compute",
     "config",
+    "configurations",
     "container",
     "create",
     "delete",
@@ -125,6 +128,7 @@ const GCLOUD_SUBCMDS: &[&str] = &[
     "describe",
     "functions",
     "get",
+    "get-value",
     "iam",
     "info",
     "init",
@@ -132,6 +136,10 @@ const GCLOUD_SUBCMDS: &[&str] = &[
     "list",
     "logging",
     "login",
+    "ls",
+    "node-pools",
+    "objects",
+    "print-access-token",
     "projects",
     "pubsub",
     "run",
@@ -139,6 +147,7 @@ const GCLOUD_SUBCMDS: &[&str] = &[
     "set",
     "sql",
     "storage",
+    "unset",
     "update",
     "version",
     "zones",
@@ -174,6 +183,541 @@ fn sanitize_flag(arg: &str) -> Option<String> {
     None
 }
 
+fn takes_value_flag(cmd: &str, flag: &str) -> bool {
+    if matches!(
+        flag,
+        "-X" | "-H"
+            | "-m"
+            | "-n"
+            | "-f"
+            | "-o"
+            | "-e"
+            | "-d"
+            | "-a"
+            | "-i"
+            | "-C"
+            | "-A"
+            | "-B"
+            | "--repo"
+            | "--project"
+            | "--header"
+            | "--field"
+            | "--jq"
+            | "--format"
+            | "--method"
+    ) {
+        return true;
+    }
+    match cmd {
+        "git" => matches!(
+            flag,
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ),
+        "gh" | "glab" => matches!(
+            flag,
+            "-R" | "-s"
+                | "-L"
+                | "-l"
+                | "-b"
+                | "-t"
+                | "-q"
+                | "-F"
+                | "--state"
+                | "--limit"
+                | "--label"
+                | "--assignee"
+                | "--base"
+                | "--head"
+                | "--raw-field"
+                | "--template"
+                | "--body"
+                | "--body-file"
+                | "--title"
+                | "--hostname"
+                | "--cache"
+                | "--input"
+        ),
+        "gcloud" => matches!(
+            flag,
+            "--configuration"
+                | "--account"
+                | "--region"
+                | "--zone"
+                | "--cluster"
+                | "--location"
+                | "--filter"
+        ),
+        "jq" => matches!(
+            flag,
+            "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--indent" | "-L" | "--from-file"
+        ),
+        _ => false,
+    }
+}
+
+fn is_proven_jq_filter(filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return false;
+    }
+    let bytes = f.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'@' || b == b'$' {
+            return false;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &f[start..i];
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            let mut k = i;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let followed_by_colon = k < bytes.len() && bytes[k] == b':';
+            if !preceded_by_dot
+                && !followed_by_colon
+                && matches!(
+                    ident,
+                    "reduce"
+                        | "foreach"
+                        | "while"
+                        | "until"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "elif"
+                        | "end"
+                        | "def"
+                        | "try"
+                        | "catch"
+                        | "label"
+                        | "break"
+                        | "import"
+                        | "include"
+                        | "module"
+                        | "input"
+                        | "inputs"
+                        | "env"
+                )
+            {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    !in_str
+}
+
+fn classify_git_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    let mut subcmd: Option<String> = None;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            return "external";
+        };
+        if lit == "--" {
+            return "external";
+        }
+        if matches!(
+            lit.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            i += 2;
+            continue;
+        }
+        if lit.starts_with('-') {
+            if matches!(lit.as_str(), "-h" | "--help" | "--version") {
+                return "external";
+            }
+            i += 1;
+            continue;
+        }
+        subcmd = Some(lit);
+        break;
+    }
+    let Some(sub) = subcmd else {
+        return "external";
+    };
+    let is_read = matches!(
+        sub.as_str(),
+        "rev-parse" | "ls-files" | "ls-tree" | "branch" | "status" | "show" | "diff" | "log" | "grep"
+    );
+    let is_write = matches!(
+        sub.as_str(),
+        "add" | "commit" | "switch" | "checkout" | "worktree" | "fetch" | "push"
+    );
+    if !is_read && !is_write {
+        return "external";
+    }
+
+    let rest = &args[i + 1..];
+    let mut has_commit_msg = false;
+    let mut has_no_edit = false;
+    let mut wt_sub: Option<String> = None;
+    let mut j = 0;
+    while j < rest.len() {
+        let Some(lit) = literal(&rest[j]) else {
+            j += 1;
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if matches!(
+            lit.as_str(),
+            "-h" | "--help" | "--version" | "--show-signature" | "--ext-diff" | "--textconv"
+        ) {
+            return "external";
+        }
+        if sub == "commit" {
+            if lit == "-S" || lit == "--gpg-sign" || lit.starts_with("--gpg-sign=") {
+                return "external";
+            }
+            if lit == "-i" || lit == "--interactive" || lit == "-p" || lit == "--patch" {
+                return "external";
+            }
+            if matches!(
+                lit.as_str(),
+                "-m" | "--message" | "-F" | "--file" | "-C" | "--reuse-message"
+            ) || lit.starts_with("--message=")
+                || lit.starts_with("--file=")
+                || lit.starts_with("--reuse-message=")
+                || (lit.starts_with('-')
+                    && !lit.starts_with("--")
+                    && (lit.contains('m') || lit.contains('F') || lit.contains('C')))
+            {
+                has_commit_msg = true;
+            }
+            if lit == "--no-edit" {
+                has_no_edit = true;
+            }
+        } else if matches!(sub.as_str(), "add" | "checkout")
+            && matches!(lit.as_str(), "-i" | "--interactive" | "-p" | "--patch")
+        {
+            return "external";
+        } else if sub == "worktree" && wt_sub.is_none() && !lit.starts_with('-') {
+            wt_sub = Some(lit.clone());
+        }
+        j += 1;
+    }
+
+    if sub == "commit" && !has_commit_msg && !has_no_edit {
+        return "external";
+    }
+    if sub == "worktree" {
+        match wt_sub.as_deref() {
+            Some("add" | "list" | "lock" | "move" | "prune" | "remove" | "repair" | "unlock") => {}
+            _ => return "external",
+        }
+    }
+    "in-process"
+}
+
+fn classify_gh_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    let mut subcmd: Option<String> = None;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            return "external";
+        };
+        if lit == "--" {
+            return "external";
+        }
+        if matches!(lit.as_str(), "-R" | "--repo") {
+            i += 2;
+            continue;
+        }
+        if lit.starts_with('-') {
+            if matches!(lit.as_str(), "-h" | "--help" | "--version") {
+                return "external";
+            }
+            i += 1;
+            continue;
+        }
+        subcmd = Some(lit);
+        break;
+    }
+    let Some(sub) = subcmd else {
+        return "external";
+    };
+    let rest = &args[i + 1..];
+
+    let mut has_json = false;
+    let mut has_body = false;
+    let mut has_title = false;
+    let mut has_fill = false;
+    let mut has_edit_flag = false;
+    let mut has_merge_mode = false;
+    let mut positionals: Vec<Option<String>> = Vec::new();
+    let mut j = 0;
+    while j < rest.len() {
+        let Some(lit) = literal(&rest[j]) else {
+            positionals.push(None);
+            j += 1;
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if matches!(
+            lit.as_str(),
+            "-w" | "--web" | "-h" | "--help" | "--version" | "--template"
+        ) || lit.starts_with("--template=")
+        {
+            return "external";
+        }
+        if lit == "-q" || lit == "--jq" {
+            let Some(next) = rest.get(j + 1).and_then(literal) else {
+                return "external";
+            };
+            if !is_proven_jq_filter(&next) {
+                return "external";
+            }
+            j += 2;
+            continue;
+        }
+        if let Some(jq_expr) = lit.strip_prefix("--jq=") {
+            if !is_proven_jq_filter(jq_expr) {
+                return "external";
+            }
+            j += 1;
+            continue;
+        }
+        if lit == "--json" || lit.starts_with("--json=") {
+            has_json = true;
+            if lit == "--json" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if lit == "-b" || lit == "--body" || lit.starts_with("--body=") {
+            has_body = true;
+            has_edit_flag = true;
+            if lit == "-b" || lit == "--body" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if lit == "--body-file" {
+            if rest.get(j + 1).and_then(literal).as_deref() == Some("-") {
+                return "external";
+            }
+            has_body = true;
+            has_edit_flag = true;
+            j += 2;
+            continue;
+        }
+        if let Some(bf) = lit.strip_prefix("--body-file=") {
+            if bf == "-" {
+                return "external";
+            }
+            has_body = true;
+            has_edit_flag = true;
+            j += 1;
+            continue;
+        }
+        if lit == "-t" || lit == "--title" || lit.starts_with("--title=") {
+            has_title = true;
+            has_edit_flag = true;
+            if lit == "-t" || lit == "--title" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if matches!(lit.as_str(), "-f" | "--fill") {
+            has_fill = true;
+        }
+        if matches!(
+            lit.as_str(),
+            "--add-label"
+                | "--remove-label"
+                | "--add-assignee"
+                | "--remove-assignee"
+                | "--milestone"
+        ) || lit.starts_with("--add-label=")
+            || lit.starts_with("--remove-label=")
+            || lit.starts_with("--add-assignee=")
+            || lit.starts_with("--remove-assignee=")
+            || lit.starts_with("--milestone=")
+        {
+            has_edit_flag = true;
+        }
+        if matches!(
+            lit.as_str(),
+            "--merge" | "-m" | "--squash" | "-s" | "--rebase" | "-r" | "--auto"
+        ) {
+            has_merge_mode = true;
+        }
+        if sub == "api" && (lit == "--input" || lit.starts_with("--input=")) {
+            return "external";
+        }
+        if sub == "issue" && matches!(lit.as_str(), "-e" | "--editor") {
+            return "external";
+        }
+        if takes_value_flag("gh", &lit) {
+            j += 2;
+            continue;
+        }
+        if !lit.starts_with('-') {
+            positionals.push(Some(lit));
+        }
+        j += 1;
+    }
+
+    match sub.as_str() {
+        "api" => {
+            if has_title {
+                // `-t` on `gh api` is `--template`
+                return "external";
+            }
+            if positionals.is_empty() {
+                "external"
+            } else {
+                "daemon"
+            }
+        }
+        "issue" => match positionals.first().and_then(|o| o.as_deref()) {
+            Some("view" | "list") if !has_title && has_json => "daemon",
+            Some("comment") if has_body => "daemon",
+            Some("create") if has_fill || (has_title && has_body) => "daemon",
+            Some("edit") if has_edit_flag => "daemon",
+            Some("close") => "daemon",
+            _ => "external",
+        },
+        "pr" => match positionals.first().and_then(|o| o.as_deref()) {
+            Some("view" | "list" | "checks") if !has_title && has_json => "daemon",
+            Some("diff") if !has_title => "daemon",
+            Some("create") if has_fill || (has_title && has_body) => "daemon",
+            Some("merge") if has_merge_mode => "daemon",
+            _ => "external",
+        },
+        _ => "external",
+    }
+}
+
+fn classify_gcloud_status(args: &[Word]) -> &'static str {
+    let mut subcmds: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            i += 1;
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if matches!(lit.as_str(), "-h" | "--help" | "--version") {
+            return "external";
+        }
+        if takes_value_flag("gcloud", &lit) {
+            i += 2;
+            continue;
+        }
+        if !lit.starts_with('-') && subcmds.len() < 3 {
+            subcmds.push(lit);
+        }
+        i += 1;
+    }
+    let s0 = subcmds.first().map(|s| s.as_str());
+    let s1 = subcmds.get(1).map(|s| s.as_str());
+    let s2 = subcmds.get(2).map(|s| s.as_str());
+    match (s0, s1, s2) {
+        (Some("config"), Some("get-value" | "list"), _) => "in-process",
+        (Some("container"), Some("clusters" | "node-pools"), Some("list" | "describe")) => {
+            "daemon"
+        }
+        (Some("storage"), Some("buckets"), Some("list" | "describe")) => "daemon",
+        _ => "external",
+    }
+}
+
+fn classify_jq_status(args: &[Word]) -> &'static str {
+    let mut saw_filter = false;
+    for w in args {
+        let Some(lit) = literal(w) else {
+            // Non-literal filter or argument cannot be proven statically.
+            if !saw_filter {
+                return "external";
+            }
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if !saw_filter && lit.starts_with('-') && lit != "-" {
+            if let Some(long) = lit.strip_prefix("--") {
+                if !matches!(
+                    long,
+                    "raw-output" | "compact-output" | "exit-status" | "null-input" | "sort-keys"
+                ) {
+                    return "external";
+                }
+            } else if !lit[1..]
+                .bytes()
+                .all(|b| matches!(b, b'r' | b'c' | b'e' | b'n' | b'S'))
+            {
+                return "external";
+            }
+            continue;
+        }
+        if !saw_filter {
+            saw_filter = true;
+            if !is_proven_jq_filter(&lit) {
+                return "external";
+            }
+        }
+    }
+    "in-process"
+}
+
+fn classify_status(name: &str, words: &[Word]) -> &'static str {
+    if name == "<path-cmd>" {
+        "external"
+    } else if builtins::is_builtin(name) {
+        "builtin"
+    } else {
+        let rest = words.get(1..).unwrap_or(&[]);
+        match name {
+            "git" => classify_git_status(rest),
+            "gh" => classify_gh_status(rest),
+            "gcloud" => classify_gcloud_status(rest),
+            "jq" => classify_jq_status(rest),
+            _ if tools::is_tool(name) => "in-process",
+            _ => "external",
+        }
+    }
+}
+
 fn is_known_subcmd(cmd: &str, word: &str) -> bool {
     match cmd {
         "git" => GIT_SUBCMDS.contains(&word),
@@ -204,15 +748,7 @@ fn classify_simple(sc: &SimpleCmd) -> CommandForm {
         "<path-cmd>".to_string()
     };
 
-    let status = if name == "<path-cmd>" {
-        "external"
-    } else if builtins::is_builtin(&name) {
-        "builtin"
-    } else if tools::is_tool(&name) {
-        "in-process"
-    } else {
-        "external"
-    };
+    let status = classify_status(&name, &sc.words);
 
     let mut tokens: Vec<String> = vec![name.clone()];
     let mut subcmd_budget: usize = match name.as_str() {
@@ -234,29 +770,7 @@ fn classify_simple(sc: &SimpleCmd) -> CommandForm {
             break;
         }
         if let Some(flag) = sanitize_flag(&lit) {
-            // Flags that commonly take an argument value (e.g. -X POST, -H 'Auth...', -m 'msg', -n 5, -f file)
-            if matches!(
-                flag.as_str(),
-                "-X" | "-H"
-                    | "-m"
-                    | "-n"
-                    | "-f"
-                    | "-o"
-                    | "-e"
-                    | "-d"
-                    | "-a"
-                    | "-i"
-                    | "-C"
-                    | "-A"
-                    | "-B"
-                    | "--repo"
-                    | "--project"
-                    | "--header"
-                    | "--field"
-                    | "--jq"
-                    | "--format"
-                    | "--method"
-            ) {
+            if takes_value_flag(&name, flag.as_str()) {
                 skip_next_val = true;
             }
             if !tokens.contains(&flag) && tokens.len() < 6 {
