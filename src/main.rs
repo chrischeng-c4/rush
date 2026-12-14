@@ -17,6 +17,7 @@ mod editor;
 mod env_boot;
 mod expand;
 pub mod form;
+mod gcloud;
 mod gh;
 mod guard;
 mod interactive;

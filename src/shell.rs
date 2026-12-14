@@ -2217,6 +2217,41 @@ impl Shell {
                 return Ok(Launch::Done(res.status));
             }
         }
+        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gcloud") {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
+            if let Some(res) = crate::gcloud::try_run_gcloud(&argv, &self.vars, &temp) {
+                self.telem_route = res.route;
+                if mode == Mode::NoWait && res.stdout.len() > 32768 {
+                    if !res.stderr.is_empty() {
+                        sys::write_all(2, &res.stderr);
+                    }
+                    let pid = self.fork_job();
+                    if pid == 0 {
+                        sys::write_all(1, &res.stdout);
+                        self.child_exit(res.status);
+                    }
+                    self.restore_stdin(keep0);
+                    self.restore(saved);
+                    if pid < 0 {
+                        return Ok(Launch::Done(1));
+                    }
+                    return Ok(Launch::Pid(pid));
+                }
+                if !res.stdout.is_empty() {
+                    sys::write_all(1, &res.stdout);
+                }
+                if !res.stderr.is_empty() {
+                    sys::write_all(2, &res.stderr);
+                }
+                self.restore_stdin(keep0);
+                self.restore(saved);
+                return Ok(Launch::Done(res.status));
+            }
+        }
         let l = self.spawn_external(&argv, &temp, mode);
         self.restore_stdin(keep0);
         self.restore(saved);
