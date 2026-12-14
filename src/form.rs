@@ -17,8 +17,8 @@ pub struct CommandForm {
 }
 
 const FUSIBLE_TOOLS: &[&str] = &[
-    "grep", "cat", "head", "tail", "cut", "wc", "ls", "sort", "uniq", "tr", "sed", "base64",
-    "shasum",
+    "awk", "grep", "cat", "head", "tail", "cut", "wc", "ls", "sort", "uniq", "tr", "sed",
+    "base64", "shasum", "xargs",
 ];
 
 const GIT_SUBCMDS: &[&str] = &[
@@ -306,6 +306,11 @@ fn takes_value_flag(cmd: &str, flag: &str) -> bool {
         "jq" => matches!(
             flag,
             "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--indent" | "-L" | "--from-file"
+        ),
+        "awk" => matches!(flag, "-F" | "-f" | "-v"),
+        "xargs" => matches!(
+            flag,
+            "-P" | "-I" | "-J" | "-L" | "-n" | "-s" | "-E" | "-R" | "-S"
         ),
         _ => false,
     }
@@ -897,6 +902,24 @@ fn classify_jq_status(args: &[Word]) -> &'static str {
     "in-process"
 }
 
+fn classify_awk_status(args: &[Word]) -> &'static str {
+    let lits: Vec<Option<String>> = args.iter().map(literal).collect();
+    if crate::awk_xargs::is_proven_awk_form(&lits) {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_xargs_status(args: &[Word]) -> &'static str {
+    let lits: Vec<Option<String>> = args.iter().map(literal).collect();
+    if crate::awk_xargs::is_proven_xargs_form(&lits) {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
 fn classify_status(name: &str, words: &[Word]) -> &'static str {
     if name == "<path-cmd>" {
         "external"
@@ -910,6 +933,8 @@ fn classify_status(name: &str, words: &[Word]) -> &'static str {
             "glab" => classify_glab_status(rest),
             "gcloud" => classify_gcloud_status(rest),
             "jq" => classify_jq_status(rest),
+            "awk" => classify_awk_status(rest),
+            "xargs" => classify_xargs_status(rest),
             _ if tools::is_tool(name) => "in-process",
             _ => "external",
         }

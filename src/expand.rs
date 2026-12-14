@@ -759,8 +759,14 @@ impl Shell {
                 Some(argv) => argv,
                 None => return Ok(None),
             };
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
             let mut io = Io::capture();
-            if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
+            if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
+            {
                 self.last_status = st;
                 return Ok(Some(trim_newlines(io.buf)));
             }

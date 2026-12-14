@@ -7,6 +7,7 @@ mod agent_grep;
 mod agent_ignore;
 mod arith;
 mod ast;
+mod awk_xargs;
 mod builtins;
 mod captools;
 mod complete;

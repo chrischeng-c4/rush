@@ -8,9 +8,10 @@ use crate::sys::{self, Io};
 use crate::text;
 
 const TOOLS: &[&str] = &[
-    "base64", "basename", "cat", "cp", "cut", "date", "dirname", "env", "find", "grep", "head",
-    "hostname", "id", "jq", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep", "sort",
-    "tail", "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
+    "awk", "base64", "basename", "cat", "cp", "cut", "date", "dirname", "env", "find", "grep",
+    "head", "hostname", "id", "jq", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep",
+    "sort", "tail", "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
+    "xargs",
 ];
 
 /// The variables of the environment that change the result of a tool.
@@ -32,20 +33,13 @@ pub fn is_tool(name: &str) -> bool {
     (2..=8).contains(&n) && TOOLS.contains(&name)
 }
 
-pub fn run(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
-    let had_output = !io.buf.is_empty();
-    let r =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_tool(name, args, io))) {
-            Ok(res) => res,
-            Err(_) => {
-                if !had_output && io.buf.is_empty() && !io.failed {
-                    None
-                } else {
-                    msg(io, &format!("rush: {name}: internal error"));
-                    Some(1)
-                }
-            }
-        };
+pub fn run_with_guard(
+    name: &str,
+    args: &[String],
+    io: &mut Io,
+    guard_active: bool,
+) -> Option<i32> {
+    let r = run_inproc_direct(name, args, io, guard_active);
     if r.is_none() && std::env::var_os("RUSH_TOOL_STRICT").is_some() {
         // for the tests: show that the form is not run in the process
         msg(io, &format!("rush: {name}: not an in-process form"));
@@ -54,8 +48,35 @@ pub fn run(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
     r
 }
 
-fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
+/// Run an in-process tool directly without triggering `RUSH_TOOL_STRICT` exit 125.
+/// Used internally by `xargs` so a batch with an unproven child form can fall back
+/// cleanly to executing the child binary externally.
+pub fn run_inproc_direct(
+    name: &str,
+    args: &[String],
+    io: &mut Io,
+    guard_active: bool,
+) -> Option<i32> {
+    let had_output = !io.buf.is_empty();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_tool(name, args, io, guard_active)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            if !had_output && io.buf.is_empty() && !io.failed {
+                None
+            } else {
+                msg(io, &format!("rush: {name}: internal error"));
+                Some(1)
+            }
+        }
+    }
+}
+
+fn run_tool(name: &str, args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
     match name {
+        "awk" => crate::awk_xargs::run_awk(args, io),
+        "xargs" => crate::awk_xargs::run_xargs(args, io, guard_active),
         "cat" => cat(args, io),
         "wc" => wc(args, io),
         "head" => head(args, io),

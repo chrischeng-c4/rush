@@ -1,0 +1,1529 @@
+//! Zero-dependency in-process `awk` and `xargs` subsets (Issue 005).
+//!
+//! Both tools accept only proven, narrow forms and return `None` BEFORE reading
+//! stdin or writing output for anything outside the proven subset, so `rush`
+//! falls back transparently to `/usr/bin/awk` or `/usr/bin/xargs`.
+//!
+//! ## Proven `awk` shapes (anonymized examples)
+//! - Field projection: `awk '{print $1}'`, `awk '{print $0}'`, `awk '{print $NF}'`,
+//!   `awk '{print $(NF-1)}'`, `awk '{print $1, $2}'`, `awk '{print}'`
+//! - Separator projection: `awk -F: '{print $1}'`, `awk -F ',' '{print $1, $3}'`,
+//!   `awk -F '\t' '{print $2}'`, `awk -F '--' '{print $1}'`
+//! - Line numbers & formatting: `awk '{print NR}'`, `awk '{print NR, $0}'`,
+//!   `awk '{print NR ":" $0}'`, `awk '{print NF}'`
+//! - Total record count: `awk 'END{print NR}'`, `awk 'END { print NR }'`
+//! - Filtered print: `awk '/<pat>/{print $1}'`, `awk '/<pat>/'`,
+//!   `awk 'NR==2'`, `awk 'NR>=2 && NR<=5{print NR, $0}'`
+//! - Filtered line count: `awk '/<pat>/{c++} END{print c+0}'`,
+//!   `awk '/<pat>/{c++} END{print c}'`
+//!
+//! ## Proven `xargs` shapes (anonymized examples)
+//! - Bare `xargs` (defaults to `/bin/echo`)
+//! - `xargs [-r] CMD [args...]` where `CMD` is `echo` or a rush in-process tool
+//!   (`wc`, `cat`, `head`, `tail`, `basename`, `dirname`, `grep`, `stat`, etc.)
+//!   resolving to `/bin/<CMD>` or `/usr/bin/<CMD>` (or Homebrew/local `jq`).
+//! - Unsupported flags (`-P`, `-I`, `-0`, `-n`, `-s`, `-L`, `-J`, `-E`, etc.)
+//!   or non-builtin `CMD` return `None` to fall back to `/usr/bin/xargs`.
+//! - Every constructed child argv is checked via `crate::guard::deny_argv` before
+//!   execution; in guarded mode a denial immediately blocks via `crate::agent::blocked`.
+
+use crate::regex::{self, Regex};
+use crate::sys::{self, Io};
+use crate::text::{self, Locale};
+use crate::tools::{self, find as find_bytes, is_reg, msg, open_read, stat};
+use std::process::{Command as ProcessCommand, Stdio};
+
+// ===========================================================================
+// Public entry points & static classifiers
+// ===========================================================================
+
+/// Entry point for in-process `awk` dispatch from `src/tools.rs`.
+pub fn run_awk(args: &[String], io: &mut Io) -> Option<i32> {
+    let cfg = parse_awk_cli(args)?;
+    let prog = parse_awk_program(cfg.program, true)?;
+
+    // Reject directories / non-regular existing file operands upfront before reading/writing.
+    for f in cfg.files {
+        if let Some(st) = stat(f) {
+            if !is_reg(&st) {
+                return None;
+            }
+        }
+    }
+
+    Some(exec_awk(&cfg, &prog, io))
+}
+
+/// Entry point for in-process `xargs` dispatch from `src/tools.rs`.
+pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
+    let cfg = parse_xargs_cli(args)?;
+
+    // Ensure child command resolves to the system binary (not a custom PATH wrapper).
+    if !child_resolves_to_system(cfg.cmd) {
+        return None;
+    }
+
+    // Static guard check on `[cmd, init_args...]` before consuming stdin.
+    let mut init_argv = Vec::with_capacity(1 + cfg.init_args.len());
+    init_argv.push(cfg.cmd.to_string());
+    init_argv.extend(cfg.init_args.iter().cloned());
+    if let Some(reason) = crate::guard::deny_argv(&init_argv) {
+        if guard_active {
+            crate::agent::blocked(&reason);
+        }
+        return None;
+    }
+
+    Some(exec_xargs(&cfg, io, guard_active))
+}
+
+/// Returns `true` if the `awk` CLI arguments specify at least one explicit file operand.
+/// Used by pipeline fusion to avoid consuming shell stdin when `awk` is stage 0.
+pub fn awk_has_files(args: &[String]) -> bool {
+    parse_awk_cli(args).is_some_and(|c| !c.files.is_empty())
+}
+
+/// Static classifier helper for `src/form.rs`: returns `true` when `awk` arguments
+/// (with `None` for non-literal words) match the proven in-process subset.
+pub fn is_proven_awk_form(args: &[Option<String>]) -> bool {
+    let mut i = 0;
+    let mut end_opts = false;
+    while i < args.len() {
+        let Some(lit) = args[i].as_deref() else {
+            // Non-literal flag or program cannot be proven statically.
+            return false;
+        };
+        if !end_opts && lit == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && lit.starts_with('-') && lit.len() > 1 {
+            if lit == "-F" {
+                let Some(sep) = args.get(i + 1).and_then(|s| s.as_deref()) else {
+                    return false;
+                };
+                if parse_sep(sep).is_none() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(sep) = lit.strip_prefix("-F") {
+                if parse_sep(sep).is_none() {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        // First non-option word is the awk program.
+        if parse_awk_program(lit, false).is_none() {
+            return false;
+        }
+        // Remaining words are file operands (non-literal file paths are allowed,
+        // literal `-...` or `k=v` assignments fall back).
+        for file_arg in &args[i + 1..] {
+            if let Some(f) = file_arg.as_deref() {
+                if f.starts_with('-') || f.contains('=') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Static classifier helper for `src/form.rs`: returns `true` when `xargs` arguments
+/// (with `None` for non-literal words) match the proven in-process subset.
+pub fn is_proven_xargs_form(args: &[Option<String>]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = args[i].as_deref() else {
+            return false;
+        };
+        if lit == "--" {
+            i += 1;
+            break;
+        }
+        if lit == "-r" || lit == "--no-run-if-empty" {
+            i += 1;
+            continue;
+        }
+        if lit.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+    match args.get(i) {
+        None => true, // bare `xargs` defaults to `echo`
+        Some(None) => false,
+        Some(Some(cmd)) => is_supported_xargs_cmd(cmd),
+    }
+}
+
+// ===========================================================================
+// AWK subset
+// ===========================================================================
+
+#[derive(Clone)]
+enum Sep {
+    Whitespace,
+    Byte(u8),
+    Literal(Vec<u8>),
+}
+
+struct AwkCli<'a> {
+    sep: Sep,
+    program: &'a str,
+    files: &'a [String],
+}
+
+fn parse_sep(s: &str) -> Option<Sep> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    if s == " " {
+        return Some(Sep::Whitespace);
+    }
+    if s == "\\t" {
+        return Some(Sep::Byte(b'\t'));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 {
+        if bytes[0] == b'\\' {
+            return None;
+        }
+        return Some(Sep::Byte(bytes[0]));
+    }
+    // Multi-character FS is treated as an ERE in awk; only accept pure literals without metachars.
+    if bytes
+        .iter()
+        .any(|b| matches!(b, b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|'))
+    {
+        return None;
+    }
+    Some(Sep::Literal(bytes.to_vec()))
+}
+
+fn parse_awk_cli(args: &[String]) -> Option<AwkCli<'_>> {
+    let mut sep = Sep::Whitespace;
+    let mut i = 0;
+    let mut end_opts = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a == "-F" {
+                let s = args.get(i + 1)?;
+                sep = parse_sep(s)?;
+                i += 2;
+                continue;
+            }
+            if let Some(s) = a.strip_prefix("-F") {
+                sep = parse_sep(s)?;
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    let program = args.get(i)?.as_str();
+    let files = &args[i + 1..];
+    for f in files {
+        // Reject `-` / `-flags` and `var=val` assignments in file list.
+        if f.starts_with('-') || f.contains('=') {
+            return None;
+        }
+    }
+    Some(AwkCli {
+        sep,
+        program,
+        files,
+    })
+}
+
+enum LineMatcher {
+    Literal(Vec<u8>),
+    Regex(Regex),
+}
+
+impl LineMatcher {
+    fn is_match(&self, line: &[u8]) -> bool {
+        match self {
+            LineMatcher::Literal(needle) => find_bytes(line, needle).is_some(),
+            LineMatcher::Regex(re) => re.is_match(line),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy)]
+struct NrCmp {
+    op: CmpOp,
+    val: u64,
+}
+
+impl NrCmp {
+    fn eval(&self, nr: u64) -> bool {
+        match self.op {
+            CmpOp::Eq => nr == self.val,
+            CmpOp::Ne => nr != self.val,
+            CmpOp::Lt => nr < self.val,
+            CmpOp::Le => nr <= self.val,
+            CmpOp::Gt => nr > self.val,
+            CmpOp::Ge => nr >= self.val,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NrPred {
+    One(NrCmp),
+    And(NrCmp, NrCmp),
+}
+
+impl NrPred {
+    fn eval(&self, nr: u64) -> bool {
+        match *self {
+            NrPred::One(a) => a.eval(nr),
+            NrPred::And(a, b) => a.eval(nr) && b.eval(nr),
+        }
+    }
+}
+
+enum RuleFilter {
+    All,
+    Line(LineMatcher),
+    Nr(NrPred),
+}
+
+enum Atom {
+    WholeLine,
+    Field(usize),   // 1-based positive field index
+    FromEnd(usize), // NF - k (k = 0 is $NF, k = 1 is $(NF-1), ...)
+    Nr,
+    Nf,
+    Literal(Vec<u8>),
+}
+
+enum PrintAction {
+    WholeLine,
+    /// Comma-separated items (joined by OFS `" "`), each a concatenation of atoms.
+    Items(Vec<Vec<Atom>>),
+}
+
+impl PrintAction {
+    fn needs_fields(&self) -> bool {
+        match self {
+            PrintAction::WholeLine => false,
+            PrintAction::Items(items) => items.iter().any(|concat| {
+                concat
+                    .iter()
+                    .any(|a| matches!(a, Atom::Field(_) | Atom::FromEnd(_) | Atom::Nf))
+            }),
+        }
+    }
+}
+
+enum AwkProgram {
+    EndPrintNr,
+    MatchCount {
+        matcher: LineMatcher,
+        plus_zero: bool,
+    },
+    Record {
+        filter: RuleFilter,
+        action: PrintAction,
+    },
+}
+
+fn trim_ws(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_builtin_var(name: &str) -> bool {
+    matches!(
+        name,
+        "NR" | "NF"
+            | "FS"
+            | "OFS"
+            | "ORS"
+            | "RS"
+            | "FNR"
+            | "FILENAME"
+            | "ARGC"
+            | "ARGV"
+            | "ENVIRON"
+            | "OFMT"
+            | "CONVFMT"
+            | "SUBSEP"
+            | "RSTART"
+            | "RLENGTH"
+            | "BEGIN"
+            | "END"
+            | "print"
+            | "printf"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "do"
+            | "break"
+            | "continue"
+            | "next"
+            | "exit"
+            | "return"
+            | "function"
+            | "delete"
+            | "in"
+    )
+}
+
+fn has_ere_meta(s: &str) -> bool {
+    s.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\'
+                | b'.'
+                | b'^'
+                | b'$'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+        )
+    })
+}
+
+/// Parse `/.../` at the start of `s`, returning `(LineMatcher, rest)`.
+fn parse_slash_matcher(s: &str, check_locale: bool) -> Option<(LineMatcher, &str)> {
+    let rest = s.strip_prefix('/')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut raw = String::new();
+    let mut closed = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let next = *bytes.get(i + 1)?;
+            if next == b'/' {
+                raw.push('/');
+            } else {
+                raw.push('\\');
+                raw.push(next as char);
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'/' {
+            closed = true;
+            i += 1;
+            break;
+        }
+        // Preserve multi-byte UTF-8 characters safely.
+        let ch = rest[i..].chars().next()?;
+        raw.push(ch);
+        i += ch.len_utf8();
+    }
+    if !closed || raw.is_empty() {
+        return None;
+    }
+    let after = &rest[i..];
+    if !has_ere_meta(&raw) {
+        return Some((LineMatcher::Literal(raw.into_bytes()), after));
+    }
+    let utf8 = if check_locale {
+        match text::locale("LC_CTYPE") {
+            Locale::C => false,
+            Locale::Utf8 => true,
+            Locale::Other => return None,
+        }
+    } else {
+        true
+    };
+    let re = regex::compile(&raw, true, false, utf8)?;
+    Some((LineMatcher::Regex(re), after))
+}
+
+/// Extract the body of a `{ ... }` block at the start of `s` (respecting `"..."` strings).
+fn take_brace_block(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('{')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => return None, // nested blocks not supported
+            b'}' => return Some((&rest[..i], &rest[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_opt_trailing_semi(s: &str) -> &str {
+    let t = trim_ws(s);
+    match t.strip_suffix(';') {
+        Some(inner) => trim_ws(inner),
+        None => t,
+    }
+}
+
+fn parse_nr_cmp(s: &str) -> Option<(NrCmp, &str)> {
+    let s = trim_ws(s);
+    let rest = s.strip_prefix("NR")?;
+    if rest.as_bytes().first().is_some_and(|b| is_ident_cont(*b)) {
+        return None;
+    }
+    let rest = trim_ws(rest);
+    let (op, rest) = if let Some(r) = rest.strip_prefix("==") {
+        (CmpOp::Eq, r)
+    } else if let Some(r) = rest.strip_prefix("!=") {
+        (CmpOp::Ne, r)
+    } else if let Some(r) = rest.strip_prefix("<=") {
+        (CmpOp::Le, r)
+    } else if let Some(r) = rest.strip_prefix(">=") {
+        (CmpOp::Ge, r)
+    } else if let Some(r) = rest.strip_prefix('<') {
+        (CmpOp::Lt, r)
+    } else {
+        let r = rest.strip_prefix('>')?;
+        (CmpOp::Gt, r)
+    };
+    let rest = trim_ws(rest);
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    // Reject float literals like `2.5` or weird suffixes like `2e3` or `2a`.
+    if bytes
+        .get(end)
+        .is_some_and(|b| *b == b'.' || is_ident_cont(*b))
+    {
+        return None;
+    }
+    let val: u64 = rest[..end].parse().ok()?;
+    Some((NrCmp { op, val }, &rest[end..]))
+}
+
+fn parse_nr_pred(s: &str) -> Option<(NrPred, &str)> {
+    let (first, rest) = parse_nr_cmp(s)?;
+    let rest_ws = trim_ws(rest);
+    if let Some(after_and) = rest_ws.strip_prefix("&&") {
+        let (second, rest2) = parse_nr_cmp(after_and)?;
+        Some((NrPred::And(first, second), rest2))
+    } else {
+        Some((NrPred::One(first), rest))
+    }
+}
+
+fn parse_string_literal(s: &str) -> Option<(Vec<u8>, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, &rest[i + 1..]));
+        }
+        if b == b'\\' {
+            let next = *bytes.get(i + 1)?;
+            match next {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b't' => out.push(b'\t'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                _ => return None,
+            }
+            i += 2;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    None
+}
+
+fn parse_atom(s: &str) -> Option<(Atom, &str)> {
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    match first {
+        b'"' => {
+            let (lit, rest) = parse_string_literal(s)?;
+            Some((Atom::Literal(lit), rest))
+        }
+        b'$' => {
+            let rest = &s[1..];
+            if let Some(r) = rest.strip_prefix("NF") {
+                if !r.as_bytes().first().is_some_and(|b| is_ident_cont(*b)) {
+                    return Some((Atom::FromEnd(0), r));
+                }
+                return None;
+            }
+            if let Some(r) = rest.strip_prefix('(') {
+                let close = r.find(')')?;
+                let inner = trim_ws(&r[..close]);
+                let after = &r[close + 1..];
+                let inner_rest = inner.strip_prefix("NF")?;
+                if inner_rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| is_ident_cont(*b))
+                {
+                    return None;
+                }
+                let inner_rest = trim_ws(inner_rest);
+                if inner_rest.is_empty() {
+                    return Some((Atom::FromEnd(0), after));
+                }
+                let minus_rest = trim_ws(inner_rest.strip_prefix('-')?);
+                if minus_rest.is_empty() || !minus_rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let k: usize = minus_rest.parse().ok()?;
+                return Some((Atom::FromEnd(k), after));
+            }
+            let rbytes = rest.as_bytes();
+            let mut end = 0;
+            while end < rbytes.len() && rbytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == 0 {
+                return None;
+            }
+            if rbytes
+                .get(end)
+                .is_some_and(|b| *b == b'.' || is_ident_cont(*b))
+            {
+                return None;
+            }
+            let n: usize = rest[..end].parse().ok()?;
+            let atom = if n == 0 {
+                Atom::WholeLine
+            } else {
+                Atom::Field(n)
+            };
+            Some((atom, &rest[end..]))
+        }
+        b'N' => {
+            if let Some(r) = s.strip_prefix("NR") {
+                if !r.as_bytes().first().is_some_and(|b| is_ident_cont(*b)) {
+                    return Some((Atom::Nr, r));
+                }
+            }
+            if let Some(r) = s.strip_prefix("NF") {
+                if !r.as_bytes().first().is_some_and(|b| is_ident_cont(*b)) {
+                    return Some((Atom::Nf, r));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_print_action(body: &str) -> Option<PrintAction> {
+    let body = strip_opt_trailing_semi(body);
+    let rest = body.strip_prefix("print")?;
+    if rest
+        .as_bytes()
+        .first()
+        .is_some_and(|b| is_ident_cont(*b) || *b == b'(')
+    {
+        return None;
+    }
+    let mut rest = trim_ws(rest);
+    if rest.is_empty() {
+        return Some(PrintAction::WholeLine);
+    }
+    let mut items: Vec<Vec<Atom>> = Vec::new();
+    loop {
+        let mut concat: Vec<Atom> = Vec::new();
+        loop {
+            let (atom, next) = parse_atom(rest)?;
+            concat.push(atom);
+            rest = trim_ws(next);
+            if rest.is_empty() || rest.starts_with(',') {
+                break;
+            }
+        }
+        items.push(concat);
+        if rest.is_empty() {
+            break;
+        }
+        rest = trim_ws(rest.strip_prefix(',')?);
+        if rest.is_empty() {
+            return None; // trailing comma
+        }
+    }
+    Some(PrintAction::Items(items))
+}
+
+fn parse_ident(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.is_empty() || !is_ident_start(b[0]) || !b[1..].iter().all(|c| is_ident_cont(*c)) {
+        return None;
+    }
+    if is_builtin_var(s) {
+        return None;
+    }
+    Some(s)
+}
+
+fn parse_end_block(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix("END")?;
+    if rest.as_bytes().first().is_some_and(|b| is_ident_cont(*b)) {
+        return None;
+    }
+    let rest = trim_ws(rest);
+    take_brace_block(rest)
+}
+
+fn parse_awk_program(src: &str, check_locale: bool) -> Option<AwkProgram> {
+    // Reject multiline programs (keeps `source line number 1` exact) and NUL bytes.
+    if src.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        return None;
+    }
+    let s = trim_ws(src);
+    if s.is_empty() {
+        return None;
+    }
+
+    // 1. `END { print NR }`
+    if s.starts_with("END") {
+        let (body, after) = parse_end_block(s)?;
+        if !trim_ws(after).is_empty() {
+            return None;
+        }
+        let body = strip_opt_trailing_semi(body);
+        let rest = body.strip_prefix("print")?;
+        if !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+        {
+            return None;
+        }
+        if trim_ws(rest) == "NR" {
+            return Some(AwkProgram::EndPrintNr);
+        }
+        return None;
+    }
+
+    // 2. Match-count idiom: `/<pat>/ { <var>++ } END { print <var> [+ 0] }`
+    if s.starts_with('/') {
+        let (matcher, after_pat) = parse_slash_matcher(s, check_locale)?;
+        let after_pat = trim_ws(after_pat);
+        if after_pat.is_empty() {
+            return Some(AwkProgram::Record {
+                filter: RuleFilter::Line(matcher),
+                action: PrintAction::WholeLine,
+            });
+        }
+        let (body, after_body) = take_brace_block(after_pat)?;
+        let after_body = trim_ws(after_body);
+        let after_body = trim_ws(after_body.strip_prefix(';').unwrap_or(after_body));
+
+        if after_body.is_empty() {
+            let action = parse_print_action(body)?;
+            return Some(AwkProgram::Record {
+                filter: RuleFilter::Line(matcher),
+                action,
+            });
+        }
+
+        // Check for `<var>++` followed by `END { print <var> [+ 0] }`.
+        let inc = strip_opt_trailing_semi(body);
+        let var = if let Some(v) = inc.strip_suffix("++") {
+            parse_ident(trim_ws(v))?
+        } else {
+            let v = inc.strip_prefix("++")?;
+            parse_ident(trim_ws(v))?
+        };
+        let (end_body, trailing) = parse_end_block(after_body)?;
+        if !trim_ws(trailing).is_empty() {
+            return None;
+        }
+        let end_body = strip_opt_trailing_semi(end_body);
+        let rest = end_body.strip_prefix("print")?;
+        if !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+        {
+            return None;
+        }
+        let expr = trim_ws(rest);
+        if expr == var {
+            return Some(AwkProgram::MatchCount {
+                matcher,
+                plus_zero: false,
+            });
+        }
+        if let Some(after_var) = expr.strip_prefix(var) {
+            let after_var = trim_ws(after_var);
+            if let Some(after_plus) = after_var.strip_prefix('+') {
+                if trim_ws(after_plus) == "0" {
+                    return Some(AwkProgram::MatchCount {
+                        matcher,
+                        plus_zero: true,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    // 3. `NR` range / equality filter: `NR==N [ { print ... } ]` or `NR>=A && NR<=B [ { print ... } ]`
+    if s.starts_with("NR") {
+        let (pred, after_pred) = parse_nr_pred(s)?;
+        let after_pred = trim_ws(after_pred);
+        if after_pred.is_empty() {
+            return Some(AwkProgram::Record {
+                filter: RuleFilter::Nr(pred),
+                action: PrintAction::WholeLine,
+            });
+        }
+        let (body, after_body) = take_brace_block(after_pred)?;
+        if !trim_ws(after_body).is_empty() {
+            return None;
+        }
+        let action = parse_print_action(body)?;
+        return Some(AwkProgram::Record {
+            filter: RuleFilter::Nr(pred),
+            action,
+        });
+    }
+
+    // 4. Unfiltered action: `{ print ... }`
+    if s.starts_with('{') {
+        let (body, after_body) = take_brace_block(s)?;
+        if !trim_ws(after_body).is_empty() {
+            return None;
+        }
+        let action = parse_print_action(body)?;
+        return Some(AwkProgram::Record {
+            filter: RuleFilter::All,
+            action,
+        });
+    }
+
+    None
+}
+
+fn split_fields(line: &[u8], sep: &Sep, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    match sep {
+        Sep::Whitespace => {
+            let mut i = 0;
+            let len = line.len();
+            while i < len {
+                while i < len && (line[i] == b' ' || line[i] == b'\t') {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                let start = i;
+                while i < len && line[i] != b' ' && line[i] != b'\t' {
+                    i += 1;
+                }
+                out.push((start, i));
+            }
+        }
+        Sep::Byte(b) => {
+            if line.is_empty() {
+                return;
+            }
+            let mut start = 0;
+            for (i, c) in line.iter().enumerate() {
+                if *c == *b {
+                    out.push((start, i));
+                    start = i + 1;
+                }
+            }
+            out.push((start, line.len()));
+        }
+        Sep::Literal(needle) => {
+            if line.is_empty() {
+                return;
+            }
+            let nlen = needle.len();
+            let mut start = 0;
+            while let Some(rel) = find_bytes(&line[start..], needle) {
+                out.push((start, start + rel));
+                start += rel + nlen;
+            }
+            out.push((start, line.len()));
+        }
+    }
+}
+
+fn awk_open_error(io: &mut Io, path: &str, nr: u64) -> i32 {
+    if nr == 0 {
+        msg(
+            io,
+            &format!("awk: can't open file {path}\n source line number 1"),
+        );
+    } else {
+        msg(
+            io,
+            &format!(
+                "awk: can't open file {path}\n input record number {nr}, file {path}\n source line number 1"
+            ),
+        );
+    }
+    2
+}
+
+fn awk_oob_field_error(io: &mut Io, idx: isize, nr: u64, file_label: &str) -> i32 {
+    msg(
+        io,
+        &format!(
+            "awk: trying to access out of range field {idx}\n input record number {nr}, file {file_label}\n source line number 1"
+        ),
+    );
+    2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_record(
+    line: &[u8],
+    nr: u64,
+    file_label: &str,
+    sep: &Sep,
+    action: &PrintAction,
+    fields: &mut Vec<(usize, usize)>,
+    out_line: &mut Vec<u8>,
+    io: &mut Io,
+) -> Result<(), i32> {
+    match action {
+        PrintAction::WholeLine => {
+            io.write(line);
+            io.write(b"\n");
+            Ok(())
+        }
+        PrintAction::Items(items) => {
+            if action.needs_fields() {
+                split_fields(line, sep, fields);
+            }
+            let nf = fields.len();
+            out_line.clear();
+            for (idx, concat) in items.iter().enumerate() {
+                if idx > 0 {
+                    out_line.push(b' ');
+                }
+                for atom in concat {
+                    match atom {
+                        Atom::WholeLine => out_line.extend_from_slice(line),
+                        Atom::Field(n) => {
+                            if let Some(&(s, e)) = fields.get(*n - 1) {
+                                out_line.extend_from_slice(&line[s..e]);
+                            }
+                        }
+                        Atom::FromEnd(k) => {
+                            let target = (nf as isize) - (*k as isize);
+                            if target < 0 {
+                                return Err(awk_oob_field_error(io, target, nr, file_label));
+                            }
+                            if target == 0 {
+                                out_line.extend_from_slice(line);
+                            } else if let Some(&(s, e)) = fields.get((target - 1) as usize) {
+                                out_line.extend_from_slice(&line[s..e]);
+                            }
+                        }
+                        Atom::Nr => {
+                            use std::io::Write;
+                            let _ = write!(out_line, "{nr}");
+                        }
+                        Atom::Nf => {
+                            use std::io::Write;
+                            let _ = write!(out_line, "{nf}");
+                        }
+                        Atom::Literal(lit) => out_line.extend_from_slice(lit),
+                    }
+                }
+            }
+            out_line.push(b'\n');
+            io.write(out_line);
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_awk_fd(
+    fd: i32,
+    file_label: &str,
+    sep: &Sep,
+    prog: &AwkProgram,
+    nr: &mut u64,
+    match_count: &mut u64,
+    out_line: &mut Vec<u8>,
+    io: &mut Io,
+) -> Result<(), i32> {
+    let mut read_buf = vec![0u8; 65536];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut fields: Vec<(usize, usize)> = Vec::new();
+
+    let mut handle_line = |line: &[u8],
+                           nr: &mut u64,
+                           match_count: &mut u64,
+                           out_line: &mut Vec<u8>,
+                           io: &mut Io|
+     -> Result<(), i32> {
+        *nr += 1;
+        match prog {
+            AwkProgram::EndPrintNr => Ok(()),
+            AwkProgram::MatchCount { matcher, .. } => {
+                if matcher.is_match(line) {
+                    *match_count += 1;
+                }
+                Ok(())
+            }
+            AwkProgram::Record { filter, action } => {
+                let matched = match filter {
+                    RuleFilter::All => true,
+                    RuleFilter::Line(m) => m.is_match(line),
+                    RuleFilter::Nr(p) => p.eval(*nr),
+                };
+                if matched {
+                    emit_record(
+                        line,
+                        *nr,
+                        file_label,
+                        sep,
+                        action,
+                        &mut fields,
+                        out_line,
+                        io,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    };
+
+    loop {
+        let n = sys::read_fd(fd, &mut read_buf);
+        if n < 0 {
+            let e = sys::errno();
+            msg(
+                io,
+                &format!(
+                    "awk: error reading input file {}: {}",
+                    if file_label.is_empty() {
+                        "stdin"
+                    } else {
+                        file_label
+                    },
+                    sys::strerror(e)
+                ),
+            );
+            return Err(2);
+        }
+        if n == 0 {
+            if !pending.is_empty() {
+                handle_line(&pending, nr, match_count, out_line, io)?;
+                pending.clear();
+            }
+            return Ok(());
+        }
+        let chunk = &read_buf[..n as usize];
+        let mut start = 0;
+        while let Some(rel) = chunk[start..].iter().position(|c| *c == b'\n') {
+            let end = start + rel;
+            if pending.is_empty() {
+                handle_line(&chunk[start..end], nr, match_count, out_line, io)?;
+            } else {
+                pending.extend_from_slice(&chunk[start..end]);
+                handle_line(&pending, nr, match_count, out_line, io)?;
+                pending.clear();
+            }
+            start = end + 1;
+        }
+        if start < chunk.len() {
+            pending.extend_from_slice(&chunk[start..]);
+        }
+    }
+}
+
+fn exec_awk(cfg: &AwkCli<'_>, prog: &AwkProgram, io: &mut Io) -> i32 {
+    let mut nr: u64 = 0;
+    let mut match_count: u64 = 0;
+    let mut out_line: Vec<u8> = Vec::with_capacity(256);
+
+    if cfg.files.is_empty() {
+        if let Err(code) = process_awk_fd(
+            0,
+            "",
+            &cfg.sep,
+            prog,
+            &mut nr,
+            &mut match_count,
+            &mut out_line,
+            io,
+        ) {
+            return code;
+        }
+    } else {
+        for f in cfg.files {
+            match open_read(f) {
+                Ok(fd) => {
+                    let r = process_awk_fd(
+                        fd,
+                        f,
+                        &cfg.sep,
+                        prog,
+                        &mut nr,
+                        &mut match_count,
+                        &mut out_line,
+                        io,
+                    );
+                    sys::close(fd);
+                    if let Err(code) = r {
+                        return code;
+                    }
+                }
+                Err(_) => {
+                    return awk_open_error(io, f, nr);
+                }
+            }
+        }
+    }
+
+    match prog {
+        AwkProgram::EndPrintNr => {
+            io.str(&format!("{nr}\n"));
+        }
+        AwkProgram::MatchCount { plus_zero, .. } => {
+            if match_count == 0 && !*plus_zero {
+                io.str("\n");
+            } else {
+                io.str(&format!("{match_count}\n"));
+            }
+        }
+        AwkProgram::Record { .. } => {}
+    }
+
+    0
+}
+
+// ===========================================================================
+// XARGS subset
+// ===========================================================================
+
+struct XargsCli<'a> {
+    no_run_if_empty: bool,
+    cmd: &'a str,
+    init_args: &'a [String],
+}
+
+fn is_supported_xargs_cmd(cmd: &str) -> bool {
+    if cmd.contains('/') {
+        return false;
+    }
+    cmd == "echo" || (tools::is_tool(cmd) && cmd != "xargs")
+}
+
+fn parse_xargs_cli(args: &[String]) -> Option<XargsCli<'_>> {
+    let mut no_run_if_empty = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-r" || a == "--no-run-if-empty" {
+            no_run_if_empty = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return None;
+        }
+        break;
+    }
+    let (cmd, init_args) = match args.get(i) {
+        None => ("echo", &args[args.len()..]),
+        Some(c) => {
+            if !is_supported_xargs_cmd(c) {
+                return None;
+            }
+            (c.as_str(), &args[i + 1..])
+        }
+    };
+    Some(XargsCli {
+        no_run_if_empty,
+        cmd,
+        init_args,
+    })
+}
+
+fn child_resolves_to_system(name: &str) -> bool {
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    for dir in path.split(':') {
+        let full = if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        let c = sys::cstr(&full);
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c.as_ptr(), &mut st) == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && libc::access(c.as_ptr(), libc::X_OK) == 0
+            {
+                return full
+                    .strip_prefix("/bin/")
+                    .or_else(|| full.strip_prefix("/usr/bin/"))
+                    .or_else(|| {
+                        (name == "jq")
+                            .then(|| {
+                                full.strip_prefix("/opt/homebrew/bin/")
+                                    .or_else(|| full.strip_prefix("/usr/local/bin/"))
+                            })
+                            .flatten()
+                    })
+                    == Some(name);
+            }
+        }
+    }
+    false
+}
+
+/// Tokenize stdin according to POSIX/BSD `/usr/bin/xargs` rules:
+/// - Space, tab, newline separate arguments.
+/// - Single and double quotes protect delimiters (not newlines); backslash is literal inside quotes.
+/// - Backslash outside quotes escapes the next byte (including newline); backslash at EOF is an error.
+fn tokenize_xargs_input(data: &[u8]) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let len = data.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && matches!(data[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut tok: Vec<u8> = Vec::new();
+        while i < len {
+            match data[i] {
+                b' ' | b'\t' | b'\n' => break,
+                b'\'' => {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        let b = data[i];
+                        if b == b'\n' {
+                            return Err("xargs: unterminated quote");
+                        }
+                        if b == b'\'' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        tok.push(b);
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("xargs: unterminated quote");
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        let b = data[i];
+                        if b == b'\n' {
+                            return Err("xargs: unterminated quote");
+                        }
+                        if b == b'"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        tok.push(b);
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("xargs: unterminated quote");
+                    }
+                }
+                b'\\' => {
+                    i += 1;
+                    if i >= len {
+                        return Err("xargs: backslash at EOF");
+                    }
+                    tok.push(data[i]);
+                    i += 1;
+                }
+                b => {
+                    tok.push(b);
+                    i += 1;
+                }
+            }
+        }
+        tokens.push(String::from_utf8_lossy(&tok).into_owned());
+    }
+    Ok(tokens)
+}
+
+/// Match macOS `/bin/echo`: only a leading `-n` suppresses the trailing newline; no escape sequences.
+fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
+    let (no_nl, rest) = match args.first() {
+        Some(a) if a == "-n" => (true, &args[1..]),
+        _ => (false, args),
+    };
+    for (i, a) in rest.iter().enumerate() {
+        if i > 0 {
+            io.write(b" ");
+        }
+        io.str(a);
+    }
+    if !no_nl {
+        io.write(b"\n");
+    }
+    0
+}
+
+fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
+    io.flush();
+    let mut cmd = ProcessCommand::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::null());
+    if io.capture {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+        match cmd.output() {
+            Ok(out) => {
+                io.write(&out.stdout);
+                Ok(exit_status_code(out.status))
+            }
+            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
+        }
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(status) => Ok(exit_status_code(status)),
+            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
+        }
+    }
+}
+
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
+    let errno = err.raw_os_error().unwrap_or(0);
+    msg(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
+    if errno == libc::ENOENT {
+        127
+    } else {
+        126
+    }
+}
+
+fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<i32, i32> {
+    // CRITICAL: Always check the constructed child argv with the agent guard before executing.
+    if let Some(reason) = crate::guard::deny_argv(argv) {
+        if guard_active {
+            crate::agent::blocked(&reason);
+        }
+        return run_external_child(argv, io);
+    }
+
+    let cmd = argv[0].as_str();
+    let child_args = &argv[1..];
+    if cmd == "echo" {
+        return Ok(run_bin_echo(child_args, io));
+    }
+    if let Some(st) = tools::run_inproc_direct(cmd, child_args, io, guard_active) {
+        return Ok(st);
+    }
+    run_external_child(argv, io)
+}
+
+fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
+    let data = sys::read_all(0);
+    let tokens = match tokenize_xargs_input(&data) {
+        Ok(t) => t,
+        Err(err_msg) => {
+            msg(io, err_msg);
+            return 1;
+        }
+    };
+
+    if tokens.is_empty() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cfg.no_run_if_empty;
+            return 0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if cfg.no_run_if_empty {
+                return 0;
+            }
+            let mut argv = Vec::with_capacity(1 + cfg.init_args.len());
+            argv.push(cfg.cmd.to_string());
+            argv.extend(cfg.init_args.iter().cloned());
+            return match exec_xargs_batch(&argv, io, guard_active) {
+                Ok(st) => map_xargs_child_status(cfg.cmd, st, io).unwrap_or_else(|abort| abort),
+                Err(spawn_code) => spawn_code,
+            };
+        }
+    }
+
+    const MAX_BATCH_ARGS: usize = 5000;
+    const MAX_BATCH_BYTES: usize = 200_000;
+    let base_bytes: usize = cfg.cmd.len()
+        + 1
+        + cfg
+            .init_args
+            .iter()
+            .map(|a| a.len() + 1)
+            .sum::<usize>();
+
+    let mut overall = 0;
+    let mut pos = 0;
+    while pos < tokens.len() {
+        let mut argv = Vec::with_capacity(1 + cfg.init_args.len() + 64);
+        argv.push(cfg.cmd.to_string());
+        argv.extend(cfg.init_args.iter().cloned());
+
+        let mut batch_count = 0;
+        let mut batch_bytes = base_bytes;
+        while pos < tokens.len() {
+            let add_bytes = tokens[pos].len() + 1;
+            if batch_count > 0
+                && (batch_count >= MAX_BATCH_ARGS || batch_bytes + add_bytes > MAX_BATCH_BYTES)
+            {
+                break;
+            }
+            argv.push(tokens[pos].clone());
+            batch_count += 1;
+            batch_bytes += add_bytes;
+            pos += 1;
+        }
+
+        let st = match exec_xargs_batch(&argv, io, guard_active) {
+            Ok(st) => st,
+            Err(spawn_code) => return spawn_code,
+        };
+        match map_xargs_child_status(cfg.cmd, st, io) {
+            Ok(code) => {
+                if code != 0 {
+                    overall = code;
+                }
+            }
+            Err(abort_code) => return abort_code,
+        }
+    }
+    overall
+}
+
+/// Map a child process exit status according to the host `/usr/bin/xargs` rules.
+/// Returns `Err(code)` when `xargs` must abort immediately, or `Ok(code)` to continue.
+fn map_xargs_child_status(cmd: &str, st: i32, io: &mut Io) -> Result<i32, i32> {
+    if st == 0 {
+        return Ok(0);
+    }
+    if st == 255 {
+        msg(io, &format!("xargs: {cmd}: exited with status 255; aborting"));
+        #[cfg(target_os = "macos")]
+        {
+            return Err(1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err(124);
+        }
+    }
+    if st > 128 {
+        #[cfg(target_os = "macos")]
+        {
+            return Err(1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err(125);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // FreeBSD / macOS `/usr/bin/xargs` exits 1 for any non-zero utility exit status.
+        Ok(1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // GNU xargs exits 123 if any invocation exited 1..=125; 126/127 propagate directly.
+        if st == 126 || st == 127 {
+            Err(st)
+        } else {
+            Ok(123)
+        }
+    }
+}
