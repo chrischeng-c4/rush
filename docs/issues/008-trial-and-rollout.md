@@ -1,6 +1,6 @@
 # 008 試行與推出
 
-- 狀態：未開始
+- 狀態：已完成（`src/rollout.rs` `rush agent on/off/status`、`RUSH_AGENT_COMPARE=1`、`scripts/check-claude-snapshot.sh`、`docs/trial-and-rollout.md`、`tests/rollout_008.rs`）
 - 優先級：P0
 - 依賴：001、002、011。步驟 1 在階段 1 結束後就開始，不需要等 003。
 

@@ -1,6 +1,6 @@
 # 003e 最後一段改變 shell
 
-- 狀態：未開始
+- 狀態：已完成（`opts.zsh` 啟用 zsh `LASTPIPE`，最後一段於 shell process 內執行）
 - 優先級：P1
 - 依賴：001、011。排序依 008 步驟 1 的 trace。
 

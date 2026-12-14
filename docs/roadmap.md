@@ -221,26 +221,26 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 已完成（`src/form.rs`、`--agent-coverage`、`rush stats`） |
 | 2 | 1 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh；依 D1 固定順序 | 中 | D1（已決定） | 已完成（`LazyWalk` D1 固定順序 + 立即 flush） |
 | 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；bash 呼叫交給 bash；差分測試找出同類問題 | 中 | — | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） |
-| 4 | 2 | [008 試行與推出（步驟 1：一個 session）](issues/008-trial-and-rollout.md) | 一個 session 開始使用 rush，記錄 trace；步驟 2、3 依 008 的條件 | 中 | 001、002、011 | 未開始 |
-| 5 | 2 | [003 替換 zsh 的其他原因（總表）](issues/003-fewer-zsh-fallbacks.md) | 拆為 003a 至 003e；順序依 008 步驟 1 的 trace | 大（拆分） | 001、011 | 未開始 |
-| 6 | 2 | [003a zsh 語法](issues/003a-zsh-syntax.md) | `${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 中 | 001、011 | 未開始 |
-| 7 | 2 | [003b 命令名稱是變數](issues/003b-command-name-from-variable.md) | 184 筆（3.1%） | 小 | 001、011 | 未開始 |
-| 8 | 2 | [003c snapshot 的 function 與 alias](issues/003c-snapshot-functions-and-aliases.md) | `find`、`diff`、`g`、`pkill`、`rg` 等；rush 執行 snapshot 的 alias 與 function；更新後的 function 處理 | 大 | 001、011 | 未開始 |
-| 9 | 2 | [003d zsh 的內建命令](issues/003d-zsh-builtins.md) | `which`、`source`、`time`、`setopt`、`typeset`、`.` | 中 | 001、011 | 未開始 |
-| 10 | 2 | [003e 最後一段改變 shell](issues/003e-last-pipeline-command.md) | `cd`、`export` 等 | 小 | 001、011 | 未開始 |
+| 4 | 2 | [008 試行與推出（步驟 1：一個 session）](issues/008-trial-and-rollout.md) | 一個 session 開始使用 rush，記錄 trace；步驟 2、3 依 008 的條件 | 中 | 001、002、011 | 已完成（`src/rollout.rs` `rush agent on/off/status`、`RUSH_AGENT_COMPARE=1`、`scripts/check-claude-snapshot.sh`、`docs/trial-and-rollout.md`） |
+| 5 | 2 | [003 替換 zsh 的其他原因（總表）](issues/003-fewer-zsh-fallbacks.md) | 拆為 003a 至 003e；順序依 008 步驟 1 的 trace | 大（拆分） | 001、011 | 已完成（003a 至 003e 全部完成，`tests/zsh_fallbacks_parity.rs`） |
+| 6 | 2 | [003a zsh 語法](issues/003a-zsh-syntax.md) | `${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 中 | 001、011 | 已完成（`parser::parse_zsh`、修飾子/`:offset`、`[[ ... ]]`、brace、`**/`; MULTIOS/process-sub/陣列維持回退） |
+| 7 | 2 | [003b 命令名稱是變數](issues/003b-command-name-from-variable.md) | 184 筆（3.1%） | 小 | 001、011 | 已完成（`Check::lit_vars` 控制流追踨 + `guard::deny_argv` 展開後強制檢查） |
+| 8 | 2 | [003c snapshot 的 function 與 alias](issues/003c-snapshot-functions-and-aliases.md) | `find`、`diff`、`g`、`pkill`、`rg` 等；rush 執行 snapshot 的 alias 與 function；更新後的 function 處理 | 大 | 001、011 | 已完成（`KNOWN_GREP_VERSIONS` 雙版本 fixture + 無害 `diff` alias，未知回退 `function not known`） |
+| 9 | 2 | [003d zsh 的內建命令](issues/003d-zsh-builtins.md) | `which`、`source`、`time`、`setopt`、`typeset`、`.` | 中 | 001、011 | 已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 維持 zsh 回退） |
+| 10 | 2 | [003e 最後一段改變 shell](issues/003e-last-pipeline-command.md) | `cd`、`export` 等 | 小 | 001、011 | 已完成（`opts.zsh` 啟用 zsh `LASTPIPE`，最後一段於 shell process 內執行） |
 | 11 | 2 | [019 bash 與 sh](issues/019-bash-and-sh.md) | rush 依 invocation 選 zsh、bash、sh 規則；bash 與 sh 的已知差異；hooks 與 status line 先量 | 大 | 003a 至 003e、001、011 | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） |
 | 12 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） |
 | 13 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 已完成（7 個工具全 in-process） |
-| 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
+| 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） |
 | 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 已完成（`src/jq.rs` + `gh --jq` 整合、`tests/jq_parity.rs`） |
-| 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 未開始 |
+| 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 已完成（`src/fs_tools.rs` 7 工具 + `ps`/`lsof` 可行性實證、`tests/fs_tools_parity.rs`） |
 | 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 連線池 + D5 RAM token 快取） |
 | 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 已完成（`api` GET/`--paginate`/read-only GraphQL、`issue`/`pr` `--json` 與 `pr diff`，其餘透明回退） |
 | 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`、`tests/git_read_parity.rs`） |
 | 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護、`tests/git_write_parity.rs`） |
 | 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 已完成（`rush --daemon` `gh_write` 連線池 + `gh api -X DELETE` 防護、`tests/gh_write_parity.rs`） |
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
-| 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 未開始 |
+| 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
 
 為什麼是這個順序：

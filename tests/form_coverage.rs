@@ -78,8 +78,8 @@ fn agent_coverage_spawns_zero_children_and_matches_routes() {
         o.stdout
     );
 
-    // 4. Zsh-specific syntax -> zsh
-    let o = e.coverage(&e.inv("echo {a,b,c}"));
+    // 4. Zsh-specific syntax -> zsh (process substitution stays zsh fallback per 003a)
+    let o = e.coverage(&e.inv("cat <(echo hi)"));
     assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
     assert!(o.stdout.contains("route=zsh\n"), "stdout={:?}", o.stdout);
 }

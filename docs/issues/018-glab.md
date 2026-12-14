@@ -1,6 +1,6 @@
 # 018 `glab`
 
-- 狀態：未開始（依使用量開始）
+- 狀態：已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`）
 - 優先級：P3
 - 依賴：012（HTTPS 與 API 的基礎）、D5（登入來源）
 

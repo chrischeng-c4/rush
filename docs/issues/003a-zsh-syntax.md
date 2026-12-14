@@ -1,6 +1,6 @@
 # 003a zsh 語法
 
-- 狀態：未開始
+- 狀態：已完成（`parser::parse_zsh`、修飾子/`:offset`、`[[ ... ]]`、brace、`**/`; MULTIOS/process-sub/陣列維持回退）
 - 優先級：P0
 - 依賴：001（量出各形式的數字）、011（agent 模式先與 zsh 結果相同）
 

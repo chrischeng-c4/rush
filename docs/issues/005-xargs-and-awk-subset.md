@@ -1,6 +1,6 @@
 # 005 `xargs` 與 `awk` 子集
 
-- 狀態：未開始
+- 狀態：已完成（`src/awk_xargs.rs` + pipeline fusion + `guard::deny_argv`，`tests/awk_xargs_parity.rs`）
 - 優先級：P1
 - 依賴：004（同一批的工具）、008、010
 

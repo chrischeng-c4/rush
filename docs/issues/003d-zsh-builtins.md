@@ -1,6 +1,6 @@
 # 003d zsh 的內建命令
 
-- 狀態：未開始
+- 狀態：已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 維持 zsh 回退）
 - 優先級：P0
 - 依賴：001、011
 

@@ -1,6 +1,6 @@
 # 003c snapshot 的 function 與 alias
 
-- 狀態：未開始
+- 狀態：已完成（`KNOWN_GREP_VERSIONS` 雙版本 fixture + 無害 `diff` alias；未知版本回退 `function not known`）
 - 優先級：P0
 - 依賴：001、011
 
