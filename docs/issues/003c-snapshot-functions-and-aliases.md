@@ -62,3 +62,12 @@ Claude Code 在 snapshot 裡寫入 function 與 alias。命令名稱若是 snaps
 - Claude Code 改版會讓雜湊不符，所有相關命令回到 zsh。這是安全的，但會失去速度，而且沒有錯誤訊息（見上面的「更新後的 function」與 008 的版本檢查）。
 - 執行 snapshot 的 function 需要理解 zsh 語法與語意。這比單純的 `find` 接手大得多；範圍要先小。
 - `find` 的 bfs 順序與 `find` 的 depth-first 順序可能不同（比對時要先確認）。
+
+## 各名稱結論（2026-12-14）
+
+| 名稱 | 結論 | 理由 |
+|---|---|---|
+| `grep`（Claude Code function） | 版本化雜湊表接手 | 以 `KNOWN_GREP_VERSIONS` 對應 `tests/fixtures/claude_grep_function_v*.txt`；未知版本不猜測，回退 zsh 並記錄 `function not known` |
+| `diff`（無害 alias） | 接手 | 僅當 alias 只加 `--color=auto` / `--color` 且輸出非終端機（`CLICOLOR_FORCE` 未設定）時接手；`diff -u`、`--color=always`、`colordiff` 等維持回退 |
+| `ls` / `grep`（無害 alias） | 接手 | 沿用既有 `soft_alias` 規則 |
+| `find`、`g`、`pkill`、`rg` 及 `.zshrc` 自訂 function / 非無害 alias | 維持回退 | 未知 function 記錄 `function not known` 交給 zsh，執行時從不猜測 |

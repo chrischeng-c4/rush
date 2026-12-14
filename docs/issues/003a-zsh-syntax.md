@@ -42,3 +42,17 @@
 
 - zsh 的語法規則與 POSIX 不同（例如 word splitting、`[[ ]]` 的 pattern 比對）。誤判會讓命令以不同方式執行，比交給 zsh 更糟。寧可多交給 zsh。
 - `MULTIOS` 會改變 redirection 的語意，要特別測試。
+
+## 形狀清單與結論（2026-12-14）
+
+| 形狀 | 匿名例子 | 結論 | 理由 |
+|---|---|---|---|
+| `${var:l}` / `:u` / `:t` / `:h` / `:e` / `:r`（含串接） | `${p:t:r}` | 接手 | C 與 `en_US.UTF-8` 與 zsh 100% 相同 |
+| `${var/pat/rep}` / `${var//pat/rep}` / `#` / `%` 錨點 | `${s//a/b}` | 接手 | 與 zsh 比對相同；zsh 擴充樣式字元維持回退 |
+| `${var:offset[:len]}` | `${s:1:3}` | 接手 | C 採位元組切片、UTF-8 採字元切片；未證實 modifier 或 C 下非 ASCII 切半回退 |
+| `[[ ... ]]` 條件式 | `[[ $x == *.rs && -f $x ]]` | 接手 | 檔案/字串/算術/glob 比對與 zsh 相同；`=~` 及未知選項維持回退 |
+| Brace expansion（逗號與範圍） | `{a,b}`、`{1..5}`、`{01..03}`、`{a..d}` | 接手 | 對應 `NO_BRACE_CCL`；負步長、混合字元數字、超大展開維持回退 |
+| 遞迴 glob `**/` | `**/*.rs` | 接手 | 不追蹤 symlink、跳過隱藏目錄、沿用 `zsh::sort_glob`；`***` 維持回退 |
+| `MULTIOS` | `echo x > a > b` | 維持回退 | 同 fd 雙重定向語意由 zsh 處理 |
+| Process substitution `<(...)`、`>(...)` | `cat <(echo hi)` | 維持回退 | 交由 zsh 處理，避免暫存 fifo 生命週期差異 |
+| 陣列 `a=(...)`、下標 `${a[2]}` | `a=(1 2)` | 維持回退 | zsh 1-based 陣列語意未證實，交由 zsh |

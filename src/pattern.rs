@@ -224,6 +224,8 @@ pub struct Read {
     pub as_found: bool,
     /// The locale has one character for each byte.
     pub bytes: bool,
+    /// Enable zsh recursive `**/` pathname expansion (does not follow symlinks).
+    pub globstar: bool,
 }
 
 /// One character for each byte. A byte above ASCII becomes a character for private use,
@@ -262,6 +264,39 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
             }
         } else {
             glob_rec(&format!("{path}/"), &comps[1..], read, out);
+        }
+        return;
+    }
+    if read.globstar && comp == "**" && !last {
+        // Collapse consecutive `**` segments so `a/**/**/b` never duplicates matches.
+        let mut next = 1;
+        while next + 1 < comps.len() && comps[next] == "**" {
+            next += 1;
+        }
+        // Match zero directories
+        glob_rec(prefix, &comps[next..], read, out);
+        // Match one or more real (non-symlink, non-hidden) directories
+        let dir = if prefix.is_empty() { "." } else { prefix };
+        let rd = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut subdirs: Vec<String> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let bytes = name.as_bytes();
+            if bytes.first() == Some(&b'.') {
+                continue;
+            }
+            if e.file_type().is_ok_and(|ft| ft.is_dir()) {
+                subdirs.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+        if !read.as_found {
+            subdirs.sort();
+        }
+        for n in subdirs {
+            glob_rec(&format!("{prefix}{n}/"), &comps[next - 1..], read, out);
         }
         return;
     }

@@ -1257,6 +1257,7 @@ fn collect_cmd(cmd: &Command, out: &mut Vec<CommandForm>) {
                     collect_commands(body, out);
                 }
             }
+            Compound::Cond { .. } => {}
         },
         Command::FuncDef(_, body, _) => collect_cmd(body, out),
     }
@@ -1281,6 +1282,7 @@ fn classify_pipeline_str(pl: &Pipeline) -> String {
                     Compound::While { .. } => "while ...",
                     Compound::For { .. } => "for ...",
                     Compound::Case { .. } => "case ...",
+                    Compound::Cond { .. } => "[[ ... ]]",
                 };
                 parts.push(tag.to_string());
             }

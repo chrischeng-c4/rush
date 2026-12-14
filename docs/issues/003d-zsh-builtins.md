@@ -39,3 +39,14 @@
 
 - `which` 的結果依 alias、function、PATH 而定。路由時要確認這三者都可以在 rush 內判斷。
 - `time` 的輸出含有時間與 locale，比對時要固定環境。
+
+## 各命令結論（2026-12-14）
+
+| 命令 | 結論 | 理由 |
+|---|---|---|
+| `which` | 接手（無 alias/function 時） | 實作 zsh `which` 輸出格式（含 `-a`、`--`、reserved word、builtin、`PATH`、`<name> not found`）；目標為 snapshot alias/function 或 script function，或含其他旗標/非字面名稱時回退 zsh |
+| `local` | 接手（既有限定形式） | 函式內 `local name=val` 與首次 `local name` 接手；其餘旗標或重複宣告回退 zsh |
+| `typeset` | 接手（純 `name=val` 形式） | 無旗標且皆為安全變數指派時在函式內等同 `local`、頂層等同指派；含 `-i`/`-a`/`-A` 等旗標或無引數列印回退 zsh |
+| `setopt` | 接手（已知選項） | `pipefail`/`errexit`/`nounset`/`noglob`/`xtrace`（含 `NO_` 否定與大小寫底線正規化）接手；其餘選項回退 zsh |
+| `source` / `.` | 維持回退 | 載入檔案內容在路由時未知（可能含任意 zsh 語法、alias 或需 guard 檢查的命令），維持交給 zsh |
+| `time` | 維持回退 | zsh 關鍵字輸出受 `TIMEFMT`、locale 與管線 rusage 影響，維持交給 zsh |

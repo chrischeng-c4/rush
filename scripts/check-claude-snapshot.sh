@@ -108,7 +108,9 @@ STATUS=$?
 
 if [ "$STATUS" -eq 0 ]; then
     case "$RESULT" in
-        *" known")
+        *"not known"*)
+            ;;
+        *" known"*)
             printf '%s: %s\n' "$SNAPSHOT" "$RESULT"
             exit 0
             ;;

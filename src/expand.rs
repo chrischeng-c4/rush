@@ -150,7 +150,7 @@ fn pure_word(w: &[Part]) -> bool {
         Part::DQ(inner) => pure_word(inner),
         Part::CmdSub(_) | Part::Arith(_) => false,
         Part::Param(pe) => match &pe.op {
-            ParamOp::Plain | ParamOp::Length => true,
+            ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => true,
             ParamOp::Default { word, .. } | ParamOp::Alt { word, .. } => pure_word(word),
             ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } => pure_word(word),
             ParamOp::Replace { pat, rep, .. } => pure_word(pat) && pure_word(rep),
@@ -181,7 +181,7 @@ impl Shell {
 
     pub fn expand_word(&mut self, w: &Word, out: &mut Vec<String>) -> Result<(), Flow> {
         match w.as_slice() {
-            [Part::Lit(s)] if !pattern::word_has_glob(s) => {
+            [Part::Lit(s)] if !pattern::word_has_glob(s) && !(self.opts.zsh && s.contains('{')) => {
                 out.push(s.clone());
                 return Ok(());
             }
@@ -208,7 +208,7 @@ impl Shell {
     /// The fields of a word, with no pathname expansion yet.
     pub fn fields(&mut self, w: &Word, out: &mut Vec<Field>) -> Result<(), Flow> {
         match w.as_slice() {
-            [Part::Lit(s)] if !pattern::word_has_glob(s) => {
+            [Part::Lit(s)] if !pattern::word_has_glob(s) && !(self.opts.zsh && s.contains('{')) => {
                 out.push((s.clone(), None));
                 return Ok(());
             }
@@ -217,6 +217,19 @@ impl Shell {
                 return Ok(());
             }
             _ => {}
+        }
+        if self.opts.zsh && word_has_brace(w) {
+            let expanded = expand_braces(w);
+            if expanded.len() > 1 {
+                for ew in &expanded {
+                    let mut fb = Fb::new(Target::Fields);
+                    fb.zsh = true;
+                    self.walk(ew, false, false, &mut fb)?;
+                    fb.finish(false);
+                    out.append(&mut fb.done);
+                }
+                return Ok(());
+            }
         }
         let mut fb = Fb::new(Target::Fields);
         fb.zsh = self.opts.zsh;
@@ -253,6 +266,7 @@ impl Shell {
         let read = pattern::Read {
             as_found: self.opts.zsh,
             bytes: self.opts.zsh && zsh::c_ctype(&get),
+            globstar: self.opts.zsh,
         };
         let mut names = pattern::glob(pat, read);
         if self.opts.zsh {
@@ -605,14 +619,19 @@ impl Shell {
                 let r = trim(&v, &pat, false, *long);
                 self.emit(&r, quoted, fb);
             }
-            ParamOp::Replace { all, pat, rep } => {
+            ParamOp::Replace {
+                all,
+                anchor,
+                pat,
+                rep,
+            } => {
                 if val.is_none() {
                     unset_err(self)?;
                 }
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(pat)?;
                 let rep = self.expand_str(rep)?;
-                let r = replace(&v, &pat, &rep, *all);
+                let r = replace(&v, &pat, &rep, *all, *anchor);
                 self.emit(&r, quoted, fb);
             }
             ParamOp::Substr { off, len } => {
@@ -620,8 +639,12 @@ impl Shell {
                     unset_err(self)?;
                 }
                 let v = val.unwrap_or_default();
-                let chars: Vec<char> = v.chars().collect();
-                let n = chars.len() as i64;
+                let by_bytes = self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name));
+                let n = if by_bytes {
+                    v.len() as i64
+                } else {
+                    v.chars().count() as i64
+                };
                 let off_s = self.expand_str(off)?;
                 let ev = |sh: &mut Shell, e: &str| -> Result<i64, Flow> {
                     arith::eval(e, sh).map_err(|m| {
@@ -654,8 +677,29 @@ impl Shell {
                         }
                     }
                 };
-                let r: String = chars[o as usize..end as usize].iter().collect();
+                let r = if by_bytes {
+                    let (lo, hi) = (o as usize, end as usize);
+                    if v.is_char_boundary(lo) && v.is_char_boundary(hi) {
+                        v[lo..hi].to_string()
+                    } else {
+                        String::from_utf8_lossy(&v.as_bytes()[lo..hi]).into_owned()
+                    }
+                } else {
+                    let chars: Vec<char> = v.chars().collect();
+                    chars[o as usize..end as usize].iter().collect()
+                };
                 self.emit(&r, quoted, fb);
+            }
+            ParamOp::Modify(mods) => {
+                if val.is_none() {
+                    unset_err(self)?;
+                }
+                let mut v = val.unwrap_or_default();
+                let c_locale = zsh::c_ctype(&|name| self.get_var(name));
+                for &m in mods {
+                    v = apply_zsh_modifier(&v, m, c_locale);
+                }
+                self.emit(&v, quoted, fb);
             }
         }
         Ok(())
@@ -751,6 +795,19 @@ impl Shell {
             }
             let mut io = Io::capture();
             let st = flow_status(builtins::run(self, &argv[0], &argv[1..], &mut io));
+            self.last_status = st;
+            return Ok(Some(trim_newlines(io.buf)));
+        }
+        if self.opts.zsh && name == "which" {
+            if !plain {
+                return Ok(None);
+            }
+            let argv = match self.pure_argv(sc)? {
+                Some(argv) => argv,
+                None => return Ok(None),
+            };
+            let mut io = Io::capture();
+            let st = flow_status(builtins::zsh_which(self, &argv[1..], &mut io));
             self.last_status = st;
             return Ok(Some(trim_newlines(io.buf)));
         }
@@ -880,7 +937,41 @@ fn trim(v: &str, pat: &str, prefix: bool, long: bool) -> String {
     }
 }
 
-fn replace(v: &str, pat: &str, rep: &str, all: bool) -> String {
+fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: u8) -> String {
+    if anchor == b'#' {
+        if pat.is_empty() {
+            return format!("{rep}{v}");
+        }
+        let chars: Vec<char> = v.chars().collect();
+        let p = pattern::Pat::new(pat);
+        let n = chars.len();
+        if let Some(j) = (0..=n).rev().find(|j| p.matches(&chars[..*j])) {
+            let mut out = String::with_capacity(rep.len() + v.len());
+            out.push_str(rep);
+            for ch in &chars[j..] {
+                out.push(*ch);
+            }
+            return out;
+        }
+        return v.to_string();
+    }
+    if anchor == b'%' {
+        if pat.is_empty() {
+            return format!("{v}{rep}");
+        }
+        let chars: Vec<char> = v.chars().collect();
+        let p = pattern::Pat::new(pat);
+        let n = chars.len();
+        if let Some(i) = (0..=n).find(|i| p.matches(&chars[*i..])) {
+            let mut out = String::with_capacity(v.len() + rep.len());
+            for ch in &chars[..i] {
+                out.push(*ch);
+            }
+            out.push_str(rep);
+            return out;
+        }
+        return v.to_string();
+    }
     if pat.is_empty() {
         return v.to_string();
     }
@@ -905,4 +996,444 @@ fn replace(v: &str, pat: &str, rep: &str, all: bool) -> String {
         i += 1;
     }
     out
+}
+
+/// Apply one proven zsh history modifier (`:l`, `:u`, `:t`, `:h`, `:e`, `:r`).
+fn apply_zsh_modifier(s: &str, m: u8, c_locale: bool) -> String {
+    match m {
+        b'l' => {
+            if c_locale {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_lowercase()
+            }
+        }
+        b'u' => {
+            if c_locale {
+                s.to_ascii_uppercase()
+            } else {
+                s.to_uppercase()
+            }
+        }
+        b't' => {
+            let trimmed = s.trim_end_matches('/');
+            if trimmed.is_empty() {
+                String::new()
+            } else if let Some(pos) = trimmed.rfind('/') {
+                trimmed[pos + 1..].to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        b'h' => {
+            let trimmed = s.trim_end_matches('/');
+            if trimmed.is_empty() {
+                if s.is_empty() {
+                    ".".to_string()
+                } else {
+                    "/".to_string()
+                }
+            } else if let Some(pos) = trimmed.rfind('/') {
+                let head = trimmed[..pos].trim_end_matches('/');
+                if head.is_empty() {
+                    "/".to_string()
+                } else {
+                    head.to_string()
+                }
+            } else {
+                ".".to_string()
+            }
+        }
+        b'e' => {
+            let slash = s.rfind('/').map_or(0, |i| i + 1);
+            match s[slash..].rfind('.') {
+                Some(rel) => s[slash + rel + 1..].to_string(),
+                None => String::new(),
+            }
+        }
+        b'r' => {
+            let slash = s.rfind('/').map_or(0, |i| i + 1);
+            match s[slash..].rfind('.') {
+                Some(rel) => s[..slash + rel].to_string(),
+                None => s.to_string(),
+            }
+        }
+        _ => s.to_string(),
+    }
+}
+
+// ---------- zsh brace expansion ----------
+
+const MAX_BRACE_ITEMS: usize = 10_000;
+
+fn word_has_brace(w: &Word) -> bool {
+    w.iter().any(|p| matches!(p, Part::Lit(s) if s.contains('{')))
+}
+
+enum BraceSeq {
+    Int {
+        start: i64,
+        end: i64,
+        step: i64,
+        width: usize,
+    },
+    Char {
+        start: u8,
+        end: u8,
+    },
+}
+
+impl BraceSeq {
+    fn count(&self) -> usize {
+        match *self {
+            BraceSeq::Int {
+                start, end, step, ..
+            } => {
+                let diff = start.abs_diff(end);
+                (diff / (step as u64)).saturating_add(1) as usize
+            }
+            BraceSeq::Char { start, end } => (start.abs_diff(end) as usize) + 1,
+        }
+    }
+
+    fn expand(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.count());
+        match *self {
+            BraceSeq::Int {
+                start,
+                end,
+                step,
+                width,
+            } => {
+                let mut cur = start;
+                if start <= end {
+                    while cur <= end {
+                        out.push(if width > 0 {
+                            format!("{cur:0width$}")
+                        } else {
+                            cur.to_string()
+                        });
+                        match cur.checked_add(step) {
+                            Some(n) => cur = n,
+                            None => break,
+                        }
+                    }
+                } else {
+                    while cur >= end {
+                        out.push(if width > 0 {
+                            format!("{cur:0width$}")
+                        } else {
+                            cur.to_string()
+                        });
+                        match cur.checked_sub(step) {
+                            Some(n) => cur = n,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            BraceSeq::Char { start, end } => {
+                if start <= end {
+                    for c in start..=end {
+                        out.push((c as char).to_string());
+                    }
+                } else {
+                    for c in (end..=start).rev() {
+                        out.push((c as char).to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn is_signed_int(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_leading_zero(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    digits.len() > 1 && digits.starts_with('0')
+}
+
+/// Parse a proven zsh sequence expression inside `{...}`:
+/// - `{N..M}` or `{N..M..S}` with signed integers and positive step `S >= 1`
+/// - `{a..z}` or `{A..Z}` with same-case ASCII letters and no step
+fn parse_brace_seq(spec: &str) -> Option<BraceSeq> {
+    let parts: Vec<&str> = spec.split("..").collect();
+    match parts.as_slice() {
+        [a, b] => {
+            if is_signed_int(a) && is_signed_int(b) {
+                let start: i64 = a.parse().ok()?;
+                let end: i64 = b.parse().ok()?;
+                let width = if has_leading_zero(a) || has_leading_zero(b) {
+                    a.len().max(b.len())
+                } else {
+                    0
+                };
+                let seq = BraceSeq::Int {
+                    start,
+                    end,
+                    step: 1,
+                    width,
+                };
+                return (seq.count() <= MAX_BRACE_ITEMS).then_some(seq);
+            }
+            let (ab, bb) = (a.as_bytes(), b.as_bytes());
+            if ab.len() == 1 && bb.len() == 1 {
+                let (c1, c2) = (ab[0], bb[0]);
+                if (c1.is_ascii_lowercase() && c2.is_ascii_lowercase())
+                    || (c1.is_ascii_uppercase() && c2.is_ascii_uppercase())
+                {
+                    return Some(BraceSeq::Char { start: c1, end: c2 });
+                }
+            }
+            None
+        }
+        [a, b, s] => {
+            if is_signed_int(a) && is_signed_int(b) && !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+                let start: i64 = a.parse().ok()?;
+                let end: i64 = b.parse().ok()?;
+                let step: i64 = s.parse().ok()?;
+                if step <= 0 {
+                    return None;
+                }
+                let width = if has_leading_zero(a) || has_leading_zero(b) {
+                    a.len().max(b.len())
+                } else {
+                    0
+                };
+                let seq = BraceSeq::Int {
+                    start,
+                    end,
+                    step,
+                    width,
+                };
+                return (seq.count() <= MAX_BRACE_ITEMS).then_some(seq);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Slice a `Word` between `(part_idx, byte_offset)` positions inside `Part::Lit`s.
+fn slice_word(w: &Word, start: (usize, usize), end: (usize, usize)) -> Word {
+    let mut out = Vec::new();
+    let (sp, sb) = start;
+    let (ep, eb) = end;
+    if sp == ep {
+        if let Some(Part::Lit(s)) = w.get(sp) {
+            if sb < eb {
+                out.push(Part::Lit(s[sb..eb].to_string()));
+            }
+        }
+        return out;
+    }
+    match w.get(sp) {
+        Some(Part::Lit(s)) => {
+            if sb < s.len() {
+                out.push(Part::Lit(s[sb..].to_string()));
+            }
+        }
+        Some(p) => out.push(p.clone()),
+        None => {}
+    }
+    for p in &w[sp + 1..ep] {
+        out.push(p.clone());
+    }
+    if let Some(Part::Lit(s)) = w.get(ep) {
+        if eb > 0 {
+            out.push(Part::Lit(s[..eb].to_string()));
+        }
+    }
+    out
+}
+
+fn append_word(dst: &mut Word, src: Word) {
+    for p in src {
+        match (dst.last_mut(), p) {
+            (Some(Part::Lit(prev)), Part::Lit(s)) => prev.push_str(&s),
+            (_, p) => dst.push(p),
+        }
+    }
+}
+
+type WordPos = (usize, usize);
+
+/// Find the first expandable brace group in `w` starting at or after `(min_p, min_b)`.
+/// Returns `(open_pos, close_pos, branches)` where `branches` are the expanded alternatives.
+fn find_expandable_brace(w: &Word) -> Option<(WordPos, WordPos, Vec<Word>)> {
+    for (pi, part) in w.iter().enumerate() {
+        let Part::Lit(s) = part else { continue };
+        for (bi, &b) in s.as_bytes().iter().enumerate() {
+            if b != b'{' {
+                continue;
+            }
+            let open = (pi, bi);
+            let mut depth = 1usize;
+            let mut commas: Vec<(usize, usize)> = Vec::new();
+            let mut close: Option<(usize, usize)> = None;
+            'scan: for (pj, p2) in w.iter().enumerate().skip(pi) {
+                let Part::Lit(s2) = p2 else { continue };
+                let start_j = if pj == pi { bi + 1 } else { 0 };
+                for (bj, &c) in s2.as_bytes().iter().enumerate().skip(start_j) {
+                    match c {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some((pj, bj));
+                                break 'scan;
+                            }
+                        }
+                        b',' if depth == 1 => commas.push((pj, bj)),
+                        _ => {}
+                    }
+                }
+            }
+            let Some(close) = close else { continue };
+            let inner_start = (open.0, open.1 + 1);
+            if !commas.is_empty() {
+                let mut branches = Vec::with_capacity(commas.len() + 1);
+                let mut cur = inner_start;
+                for cpos in commas {
+                    let branch = slice_word(w, cur, cpos);
+                    branches.push(branch);
+                    cur = (cpos.0, cpos.1 + 1);
+                }
+                branches.push(slice_word(w, cur, close));
+                return Some((open, close, branches));
+            }
+            let inner = slice_word(w, inner_start, close);
+            if let [Part::Lit(spec)] = inner.as_slice() {
+                if let Some(seq) = parse_brace_seq(spec) {
+                    let branches = seq
+                        .expand()
+                        .into_iter()
+                        .map(|item| vec![Part::Lit(item)])
+                        .collect();
+                    return Some((open, close, branches));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn expand_braces_into(w: &Word, out: &mut Vec<Word>) {
+    if out.len() >= MAX_BRACE_ITEMS {
+        out.push(w.clone());
+        return;
+    }
+    let Some((open, close, branches)) = find_expandable_brace(w) else {
+        out.push(w.clone());
+        return;
+    };
+    let prefix = slice_word(w, (0, 0), open);
+    let suffix_start = (close.0, close.1 + 1);
+    let suffix_end = match w.last() {
+        Some(Part::Lit(s)) => (w.len() - 1, s.len()),
+        _ => (w.len(), 0),
+    };
+    let suffix = if suffix_start.0 < w.len() {
+        if let Some(Part::Lit(s)) = w.get(suffix_start.0) {
+            if suffix_start.1 <= s.len() {
+                slice_word(w, suffix_start, suffix_end)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    for branch in branches {
+        let mut combined = prefix.clone();
+        append_word(&mut combined, branch);
+        append_word(&mut combined, suffix.clone());
+        if combined.is_empty() {
+            // Preserve empty alternative (e.g. `{a,}` -> `"a"`, `""`)
+            combined.push(Part::Quoted(String::new()));
+        }
+        expand_braces_into(&combined, out);
+        if out.len() >= MAX_BRACE_ITEMS {
+            return;
+        }
+    }
+}
+
+pub fn expand_braces(w: &Word) -> Vec<Word> {
+    let mut out = Vec::new();
+    expand_braces_into(w, &mut out);
+    out
+}
+
+/// Validate that any unquoted `{...}` in `w` is either literal or a proven brace expansion
+/// whose behavior is identical to zsh (with `NO_BRACE_CCL`).
+pub fn brace_check(w: &Word) -> Result<(), String> {
+    if !word_has_brace(w) {
+        return Ok(());
+    }
+    let mut est_total: usize = 1;
+    for (pi, part) in w.iter().enumerate() {
+        let Part::Lit(s) = part else { continue };
+        for (bi, &b) in s.as_bytes().iter().enumerate() {
+            if b != b'{' {
+                continue;
+            }
+            let open = (pi, bi);
+            let mut depth = 1usize;
+            let mut commas = 0usize;
+            let mut close: Option<(usize, usize)> = None;
+            'scan: for (pj, p2) in w.iter().enumerate().skip(pi) {
+                let Part::Lit(s2) = p2 else { continue };
+                let start_j = if pj == pi { bi + 1 } else { 0 };
+                for (bj, &c) in s2.as_bytes().iter().enumerate().skip(start_j) {
+                    match c {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some((pj, bj));
+                                break 'scan;
+                            }
+                        }
+                        b',' if depth == 1 => commas += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let Some(close) = close else { continue };
+            let inner = slice_word(w, (open.0, open.1 + 1), close);
+            if commas > 0 {
+                est_total = est_total.saturating_mul(commas + 1);
+                if est_total > MAX_BRACE_ITEMS {
+                    return Err("brace expansion too large".into());
+                }
+            } else {
+                let has_dotdot = inner
+                    .iter()
+                    .any(|p| matches!(p, Part::Lit(t) if t.contains("..")));
+                if has_dotdot {
+                    match inner.as_slice() {
+                        [Part::Lit(spec)] => match parse_brace_seq(spec) {
+                            Some(seq) => {
+                                est_total = est_total.saturating_mul(seq.count());
+                                if est_total > MAX_BRACE_ITEMS {
+                                    return Err("brace expansion too large".into());
+                                }
+                            }
+                            None => return Err("unproven brace range expansion".into()),
+                        },
+                        _ => return Err("unproven brace range expansion".into()),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -854,8 +854,18 @@ impl Guard {
                         }
                         v
                     }
+                    Compound::Cond { expr, .. } => self.cond_expr(expr),
                 })
             }
+        }
+    }
+
+    fn cond_expr(&self, expr: &CondExpr) -> Verdict {
+        match expr {
+            CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
+            CondExpr::Binary(l, _, r) => self.word(l).join(self.word(r)),
+            CondExpr::Not(e) => self.cond_expr(e),
+            CondExpr::And(a, b) | CondExpr::Or(a, b) => self.cond_expr(a).join(self.cond_expr(b)),
         }
     }
 
@@ -879,7 +889,7 @@ impl Guard {
                 Part::DQ(inner) | Part::Arith(inner) => self.word(inner),
                 Part::CmdSub(prog) => self.program(prog),
                 Part::Param(pe) => match &pe.op {
-                    ParamOp::Plain | ParamOp::Length => Verdict::Allow,
+                    ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => Verdict::Allow,
                     ParamOp::Default { word, .. }
                     | ParamOp::Assign { word, .. }
                     | ParamOp::Error { word, .. }
@@ -923,6 +933,7 @@ fn changes_dir(p: &Program) -> bool {
                 Compound::While { cond, body, .. } => changes_dir(cond) || changes_dir(body),
                 Compound::For { body, .. } => changes_dir(body),
                 Compound::Case { arms, .. } => arms.iter().any(|(_, b)| changes_dir(b)),
+                Compound::Cond { .. } => false,
             },
         }
     }

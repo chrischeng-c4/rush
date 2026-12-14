@@ -586,7 +586,7 @@ fn parts_have_side_effects(parts: &[Part]) -> bool {
             }
             Part::CmdSub(_) => return true,
             Part::Param(pe) => match &pe.op {
-                ParamOp::Plain | ParamOp::Length => {}
+                ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => {}
                 ParamOp::Assign { .. } => return true,
                 ParamOp::Default { word, .. }
                 | ParamOp::Error { word, .. }
@@ -613,6 +613,17 @@ fn parts_have_side_effects(parts: &[Part]) -> bool {
         }
     }
     false
+}
+
+fn cond_has_side_effects(expr: &CondExpr) -> bool {
+    match expr {
+        CondExpr::Word(w) | CondExpr::Unary(_, w) => word_has_side_effects(w),
+        CondExpr::Binary(a, _, b) => word_has_side_effects(a) || word_has_side_effects(b),
+        CondExpr::Not(e) => cond_has_side_effects(e),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            cond_has_side_effects(a) || cond_has_side_effects(b)
+        }
+    }
 }
 
 fn redirs_are_readonly(redirs: &[Redirect]) -> bool {
@@ -983,8 +994,15 @@ fn is_readonly_pipeline(pl: &Pipeline, stdin_null: bool) -> bool {
                             }
                         }
                     }
-                    Compound::While { .. } | Compound::For { .. } | Compound::Case { .. } => {
+                    Compound::While { .. }
+                    | Compound::For { .. }
+                    | Compound::Case { .. } => {
                         return false;
+                    }
+                    Compound::Cond { expr, .. } => {
+                        if cond_has_side_effects(expr) {
+                            return false;
+                        }
                     }
                 }
             }

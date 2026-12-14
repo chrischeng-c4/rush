@@ -32,7 +32,7 @@ use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
 use crate::zsh;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
@@ -167,6 +167,8 @@ fn is_bash_invocation(s: &str) -> bool {
 pub(crate) struct Index {
     /// Names of aliases and functions: "\nname\nname\n".
     names: String,
+    /// Names of functions defined in the snapshot: " name name ".
+    funcs: String,
     /// Names of the aliases that only add flags with no effect while the output is not
     /// a terminal (see `soft_alias`): " name name ". The word `grep()` is in it if `grep`
     /// is the function of Claude Code that rush knows (see `known_grep_function`).
@@ -182,6 +184,7 @@ impl Index {
     fn empty() -> Index {
         Index {
             names: String::from("\n"),
+            funcs: String::from(" "),
             soft: String::from(" "),
             path: None,
             ugrep: Default::default(),
@@ -191,6 +194,10 @@ impl Index {
 
     fn has(&self, name: &str) -> bool {
         !name.contains('\n') && self.names.contains(&format!("\n{name}\n"))
+    }
+
+    fn has_func(&self, name: &str) -> bool {
+        !name.contains([' ', '\n']) && self.funcs.contains(&format!(" {name} "))
     }
 
     fn soft(&self, name: &str) -> bool {
@@ -238,6 +245,7 @@ fn soft_alias(name: &str, value: &str) -> bool {
                 })
         }),
         "ls" => words.all(|w| w == "-G"),
+        "diff" => words.all(|w| matches!(w, "--color=auto" | "--color")),
         _ => false,
     }
 }
@@ -284,6 +292,10 @@ fn build_index(text: &str, home: &str) -> Index {
             if !name.starts_with(|c: char| c.is_whitespace()) {
                 idx.names.push_str(name);
                 idx.names.push('\n');
+                if !name.contains(' ') && !idx.has_func(name) {
+                    idx.funcs.push_str(name);
+                    idx.funcs.push(' ');
+                }
             }
         } else if let Some(r) = line.trim_start().strip_prefix("function ") {
             let name = r
@@ -293,6 +305,10 @@ fn build_index(text: &str, home: &str) -> Index {
             if !name.is_empty() {
                 idx.names.push_str(name);
                 idx.names.push('\n');
+                if !idx.has_func(name) {
+                    idx.funcs.push_str(name);
+                    idx.funcs.push(' ');
+                }
             }
         } else if let Some(r) = line.strip_prefix("export ") {
             match r.strip_prefix("PATH=").and_then(unquote_value) {
@@ -399,7 +415,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 6 {} {} {} {home}",
+        "rush-agent-index 7 {} {} {} {home}",
         st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -408,16 +424,18 @@ fn load_index(snapshot: &str) -> Index {
         if let Some((data, cst)) = read_file(cache, true) {
             if cst.st_uid == unsafe { libc::getuid() } {
                 if let Ok(text) = String::from_utf8(data) {
-                    let mut lines = text.splitn(7, '\n');
+                    let mut lines = text.splitn(8, '\n');
                     if let (
                         Some(head),
                         Some(ok),
                         Some(path),
                         Some(soft),
+                        Some(funcs),
                         Some(first),
                         Some(second),
                         Some(names),
                     ) = (
+                        lines.next(),
                         lines.next(),
                         lines.next(),
                         lines.next(),
@@ -430,9 +448,12 @@ fn load_index(snapshot: &str) -> Index {
                             && names.ends_with('\n')
                             && soft.starts_with(' ')
                             && soft.ends_with(' ')
+                            && funcs.starts_with(' ')
+                            && funcs.ends_with(' ')
                         {
                             return Index {
                                 names: format!("\n{names}"),
+                                funcs: funcs.to_string(),
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
                                 ugrep: [first.to_string(), second.to_string()],
@@ -455,9 +476,10 @@ fn load_index(snapshot: &str) -> Index {
             _ => "-".to_string(),
         };
         let body = format!(
-            "{stamp}\n{}\n{path_line}\n{}\n{}\n{}\n{}",
+            "{stamp}\n{}\n{path_line}\n{}\n{}\n{}\n{}\n{}",
             if idx.ok { "ok" } else { "no" },
             idx.soft,
+            idx.funcs,
             idx.ugrep[0],
             idx.ugrep[1],
             &idx.names[1..]
@@ -498,8 +520,31 @@ fn load_index(snapshot: &str) -> Index {
 /// The flags that the function gives to ugrep.
 const UGREP_FLAGS: &str = " -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl ${1+\"$@\"}";
 
-/// FNV-1a of the normal form of the function, as Claude Code 2.1.346 writes it.
-const GREP_FUNCTION_HASH: u64 = 0x9e5d_d834_82bf_c69a;
+/// One verified Claude Code snapshot `function grep` version backed by a fixture in `tests/fixtures/`.
+pub struct KnownGrepVersion {
+    pub version: &'static str,
+    pub hash: u64,
+    pub fixture: &'static str,
+}
+
+/// Known Claude Code `function grep` hashes (Issue 003c). Unknown versions never guess:
+/// they fall back to zsh with trace reason `function not known`.
+pub const KNOWN_GREP_VERSIONS: &[KnownGrepVersion] = &[
+    KnownGrepVersion {
+        version: "2.1.346",
+        hash: 0x9e5d_d834_82bf_c69a,
+        fixture: "tests/fixtures/claude_grep_function_v2.1.346.txt",
+    },
+    KnownGrepVersion {
+        version: "2.1.350",
+        hash: 0x5d88_cd35_3ff7_91a3,
+        fixture: "tests/fixtures/claude_grep_function_v2.1.350.txt",
+    },
+];
+
+fn lookup_grep_version(hash: u64) -> Option<&'static KnownGrepVersion> {
+    KNOWN_GREP_VERSIONS.iter().find(|v| v.hash == hash)
+}
 
 /// The hash of the lines of the function, from `function grep {` to `}`. The path of the
 /// `claude` program and the home directory are not part of it.
@@ -556,14 +601,12 @@ fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
     };
     let len = lines[start..].iter().position(|l| *l == "}")?;
     let body = &lines[start..=start + len];
-    if grep_function_hash(body, home) != Some(GREP_FUNCTION_HASH) {
-        return None;
-    }
+    grep_function_hash(body, home).and_then(lookup_grep_version)?;
     let mut programs = body.iter().filter_map(|l| tested_program(l));
     Some([programs.next()?, programs.next()?])
 }
 
-/// Check a snapshot file's `function grep` hash against `GREP_FUNCTION_HASH`.
+/// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
 pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
     let (data, _) = read_file(snapshot, false)?;
     let text = String::from_utf8_lossy(&data).into_owned();
@@ -574,7 +617,7 @@ pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
         .iter()
         .position(|l| *l == "}")
         .and_then(|len| grep_function_hash(&lines[start..=start + len], &home))?;
-    Some((hash, hash == GREP_FUNCTION_HASH))
+    Some((hash, lookup_grep_version(hash).is_some()))
 }
 
 /// Locate the most recently modified `~/.claude/shell-snapshots/snapshot-zsh-*.sh`.
@@ -602,15 +645,15 @@ pub(crate) fn latest_claude_snapshot() -> Option<std::path::PathBuf> {
 }
 
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
-/// It is the value for `GREP_FUNCTION_HASH` after the function changed and the comparison
-/// of tests/agent_prefix.rs was run again.
+/// Add verified hashes and their versioned fixtures to `KNOWN_GREP_VERSIONS`.
 pub fn print_grep_hash(snapshot: &str) -> i32 {
     match grep_hash_check(snapshot) {
-        Some((h, known)) => {
-            sys::write_all(
-                1,
-                format!("{h:#018x} {}\n", if known { "known" } else { "not known" }).as_bytes(),
-            );
+        Some((h, _)) => {
+            let status = match lookup_grep_version(h) {
+                Some(v) => format!("known ({}, {})", v.version, v.fixture),
+                None => "function not known".to_string(),
+            };
+            sys::write_all(1, format!("{h:#018x} {status}\n").as_bytes());
             0
         }
         None => 1,
@@ -1425,7 +1468,6 @@ const ZSH_COMMANDS: &[&str] = &[
     "repeat",
     "sched",
     "select",
-    "setopt",
     "shopt",
     "source",
     "suspend",
@@ -1433,7 +1475,6 @@ const ZSH_COMMANDS: &[&str] = &[
     "times",
     "ttyctl",
     "type",
-    "typeset",
     "unalias",
     "unfunction",
     "unhash",
@@ -1442,20 +1483,12 @@ const ZSH_COMMANDS: &[&str] = &[
     "vared",
     "whence",
     "where",
-    "which",
     "zcompile",
     "zformat",
     "zle",
     "zmodload",
     "zparseopts",
     "zstyle",
-];
-
-/// Commands that change the state of the shell. In zsh the last command of a pipeline
-/// runs in the shell itself; in rush it runs in a child.
-const STATE_COMMANDS: &[&str] = &[
-    "break", "cd", "continue", "exec", "exit", "export", "getopts", "local", "read", "readonly",
-    "return", "set", "shift", "trap", "umask", "unset", "wait",
 ];
 
 /// Parameters that zsh sets and rush does not, or sets to another value.
@@ -1571,6 +1604,9 @@ struct Check<'a> {
     funcs: RefCell<HashSet<String>>,
     /// The action of a `trap` is looked at.
     in_trap: Cell<bool>,
+    /// Variables assigned a provably literal string earlier in the same script (Issue 003b).
+    /// `Some(val)` means the variable's runtime value is provably `val`; `None` means unknown.
+    lit_vars: RefCell<HashMap<String, Option<String>>>,
 }
 
 impl<'a> Check<'a> {
@@ -1586,6 +1622,166 @@ impl<'a> Check<'a> {
             locals: RefCell::new(None),
             funcs: RefCell::new(HashSet::new()),
             in_trap: Cell::new(false),
+            lit_vars: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Resolve a word to a single literal string if every part is literal or a plain
+    /// expansion of a variable in `lit_vars` with a known literal value.
+    fn resolve_word_lit(&self, w: &Word) -> Option<String> {
+        let mut out = String::new();
+        for p in w {
+            match p {
+                Part::Lit(s) | Part::Quoted(s) => out.push_str(s),
+                Part::DQ(inner) => out.push_str(&self.resolve_word_lit(inner)?),
+                Part::Param(pe) if matches!(pe.op, ParamOp::Plain) => {
+                    if ZSH_PARAMS.contains(&pe.name.as_str())
+                        || pe.name.starts_with("ZSH_")
+                        || pe.name.starts_with("BASH")
+                    {
+                        return None;
+                    }
+                    let val = self.lit_vars.borrow().get(&pe.name)?.clone()?;
+                    out.push_str(&val);
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Record all variable names that may be modified inside `p` into `out`.
+    fn collect_modified_prog(p: &Program, out: &mut HashSet<String>) {
+        for item in &p.items {
+            Self::collect_modified_pipe(&item.andor.first, out);
+            for (_, pl) in &item.andor.rest {
+                Self::collect_modified_pipe(pl, out);
+            }
+        }
+    }
+
+    fn collect_modified_pipe(pl: &Pipeline, out: &mut HashSet<String>) {
+        // Earlier stages run in subshells; only the last stage (or single command) mutates shell state.
+        if let Some(last) = pl.cmds.last() {
+            Self::collect_modified_cmd(last, out);
+        }
+    }
+
+    fn collect_modified_word(w: &[Part], out: &mut HashSet<String>) {
+        for p in w {
+            match p {
+                Part::DQ(inner) | Part::Arith(inner) => Self::collect_modified_word(inner, out),
+                Part::Param(pe) => {
+                    if matches!(pe.op, ParamOp::Assign { .. }) {
+                        out.insert(pe.name.clone());
+                    }
+                    match &pe.op {
+                        ParamOp::Default { word, .. }
+                        | ParamOp::Assign { word, .. }
+                        | ParamOp::Error { word, .. }
+                        | ParamOp::Alt { word, .. }
+                        | ParamOp::TrimPrefix { word, .. }
+                        | ParamOp::TrimSuffix { word, .. } => Self::collect_modified_word(word, out),
+                        ParamOp::Replace { pat, rep, .. } => {
+                            Self::collect_modified_word(pat, out);
+                            Self::collect_modified_word(rep, out);
+                        }
+                        ParamOp::Substr { off, len } => {
+                            Self::collect_modified_word(off, out);
+                            if let Some(l) = len {
+                                Self::collect_modified_word(l, out);
+                            }
+                        }
+                        ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_modified_cmd(c: &Command, out: &mut HashSet<String>) {
+        match c {
+            Command::Simple(sc) => {
+                if sc.words.is_empty() {
+                    for (name, w) in &sc.assigns {
+                        out.insert(name.clone());
+                        Self::collect_modified_word(w, out);
+                    }
+                } else {
+                    for (_, w) in &sc.assigns {
+                        Self::collect_modified_word(w, out);
+                    }
+                    for w in &sc.words {
+                        Self::collect_modified_word(w, out);
+                    }
+                    if let Some(n) = literal(&sc.words[0]) {
+                        match n.as_str() {
+                            "export" | "local" | "typeset" => {
+                                for w in &sc.words[1..] {
+                                    if let Some(v) = assigned(w) {
+                                        out.insert(v);
+                                    }
+                                }
+                            }
+                            "read" | "unset" => {
+                                for w in &sc.words[1..] {
+                                    match literal(w) {
+                                        Some(a) if parser::is_name(&a) => {
+                                            out.insert(a);
+                                        }
+                                        None => {
+                                            // Non-literal var name: conservatively mark wildcard
+                                            out.insert("*".to_string());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Command::FuncDef(..) => {}
+            Command::Compound(comp, _) => match comp {
+                Compound::Brace(p) => Self::collect_modified_prog(p, out),
+                Compound::Subshell(_) => {}
+                Compound::If { conds, els } => {
+                    for (cond, body) in conds {
+                        Self::collect_modified_prog(cond, out);
+                        Self::collect_modified_prog(body, out);
+                    }
+                    if let Some(e) = els {
+                        Self::collect_modified_prog(e, out);
+                    }
+                }
+                Compound::While { cond, body, .. } => {
+                    Self::collect_modified_prog(cond, out);
+                    Self::collect_modified_prog(body, out);
+                }
+                Compound::For { var, body, .. } => {
+                    out.insert(var.clone());
+                    Self::collect_modified_prog(body, out);
+                }
+                Compound::Case { arms, .. } => {
+                    for (_, body) in arms {
+                        Self::collect_modified_prog(body, out);
+                    }
+                }
+                Compound::Cond { .. } => {}
+            },
+        }
+    }
+
+    fn invalidate_names(&self, names: &HashSet<String>) {
+        let mut lv = self.lit_vars.borrow_mut();
+        if names.contains("*") {
+            lv.clear();
+        } else {
+            for n in names {
+                lv.insert(n.clone(), None);
+            }
         }
     }
 }
@@ -1637,8 +1833,19 @@ impl Check<'_> {
     fn program(&self, p: &Program) -> Reason {
         for item in &p.items {
             self.pipeline(&item.andor.first)?;
-            for (_, pl) in &item.andor.rest {
-                self.pipeline(pl)?;
+            if !item.andor.rest.is_empty() {
+                let base = self.lit_vars.borrow().clone();
+                let mut touched = HashSet::new();
+                for (is_and, pl) in &item.andor.rest {
+                    if !*is_and {
+                        *self.lit_vars.borrow_mut() = base.clone();
+                        self.invalidate_names(&touched);
+                    }
+                    self.pipeline(pl)?;
+                    Self::collect_modified_pipe(pl, &mut touched);
+                }
+                *self.lit_vars.borrow_mut() = base;
+                self.invalidate_names(&touched);
             }
         }
         Ok(())
@@ -1647,21 +1854,6 @@ impl Check<'_> {
     fn pipeline(&self, pl: &Pipeline) -> Reason {
         if pl.bangs > 1 {
             return Err("`! !' is not the same in zsh".into());
-        }
-        if pl.cmds.len() > 1 {
-            let in_shell = match pl.cmds.last() {
-                Some(Command::Simple(sc)) => match sc.words.first() {
-                    None => true,
-                    Some(w) => literal(w).is_none_or(|n| STATE_COMMANDS.contains(&n.as_str())),
-                },
-                Some(Command::Compound(Compound::Subshell(_), _)) => false,
-                _ => true,
-            };
-            if in_shell {
-                return Err(
-                    "the last command of a pipeline runs in the shell itself in zsh".into(),
-                );
-            }
         }
         for (i, c) in pl.cmds.iter().enumerate() {
             let redirs = match c {
@@ -1675,12 +1867,19 @@ impl Check<'_> {
                 );
             }
         }
+        let n = pl.cmds.len();
         for (i, c) in pl.cmds.iter().enumerate() {
-            match c {
+            let in_subshell = n > 1 && i + 1 < n;
+            let saved_vars = in_subshell.then(|| self.lit_vars.borrow().clone());
+            let r = match c {
                 // the input of this command is the pipe, and no other command reads it
-                Command::Simple(sc) if i > 0 => self.simple(sc, true)?,
-                _ => self.command(c)?,
+                Command::Simple(sc) if i > 0 => self.simple(sc, true),
+                _ => self.command(c),
+            };
+            if let Some(sv) = saved_vars {
+                *self.lit_vars.borrow_mut() = sv;
             }
+            r?;
         }
         Ok(())
     }
@@ -1692,7 +1891,9 @@ impl Check<'_> {
                 self.funcs.borrow_mut().insert(name.clone());
                 let outer = self.locals.replace(Some(HashSet::new()));
                 let loops = self.loops.replace(0);
+                let saved_vars = self.lit_vars.replace(HashMap::new());
                 let r = self.again(|| self.command(body));
+                self.lit_vars.replace(saved_vars);
                 self.locals.replace(outer);
                 self.loops.set(loops);
                 r
@@ -1700,18 +1901,46 @@ impl Check<'_> {
             Command::Compound(comp, redirs) => {
                 self.redirs(redirs)?;
                 match comp {
-                    Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
-                    Compound::If { conds, els } => {
-                        for (c, b) in conds {
-                            self.program(c)?;
-                            self.program(b)?;
-                        }
-                        els.as_ref().map_or(Ok(()), |p| self.program(p))
+                    Compound::Brace(p) => self.program(p),
+                    Compound::Subshell(p) => {
+                        let saved_vars = self.lit_vars.borrow().clone();
+                        let r = self.program(p);
+                        *self.lit_vars.borrow_mut() = saved_vars;
+                        r
                     }
-                    Compound::While { cond, body, .. } => self.in_loop(|| {
-                        self.program(cond)?;
-                        self.program(body)
-                    }),
+                    Compound::If { conds, els } => {
+                        let base = self.lit_vars.borrow().clone();
+                        let mut touched = HashSet::new();
+                        for (c, b) in conds {
+                            *self.lit_vars.borrow_mut() = base.clone();
+                            self.invalidate_names(&touched);
+                            self.program(c)?;
+                            Self::collect_modified_prog(c, &mut touched);
+                            self.program(b)?;
+                            Self::collect_modified_prog(b, &mut touched);
+                        }
+                        if let Some(p) = els {
+                            *self.lit_vars.borrow_mut() = base.clone();
+                            self.invalidate_names(&touched);
+                            self.program(p)?;
+                            Self::collect_modified_prog(p, &mut touched);
+                        }
+                        *self.lit_vars.borrow_mut() = base;
+                        self.invalidate_names(&touched);
+                        Ok(())
+                    }
+                    Compound::While { cond, body, .. } => {
+                        let mut touched = HashSet::new();
+                        Self::collect_modified_prog(cond, &mut touched);
+                        Self::collect_modified_prog(body, &mut touched);
+                        self.invalidate_names(&touched);
+                        self.in_loop(|| {
+                            self.program(cond)?;
+                            self.program(body)
+                        })?;
+                        self.invalidate_names(&touched);
+                        Ok(())
+                    }
                     Compound::For {
                         var, words, body, ..
                     } => {
@@ -1719,20 +1948,75 @@ impl Check<'_> {
                         for w in words.iter().flatten() {
                             self.word(w, false)?;
                         }
-                        self.in_loop(|| self.program(body))
+                        let mut touched = HashSet::new();
+                        touched.insert(var.clone());
+                        Self::collect_modified_prog(body, &mut touched);
+                        self.invalidate_names(&touched);
+                        self.in_loop(|| self.program(body))?;
+                        self.invalidate_names(&touched);
+                        Ok(())
                     }
                     Compound::Case { word, arms, .. } => {
                         self.word(word, false)?;
+                        let base = self.lit_vars.borrow().clone();
+                        let mut touched = HashSet::new();
                         for (pats, body) in arms {
+                            *self.lit_vars.borrow_mut() = base.clone();
                             for p in pats {
                                 zsh_pattern(p)?;
                                 self.word(p, true)?;
                             }
                             self.program(body)?;
+                            Self::collect_modified_prog(body, &mut touched);
                         }
+                        *self.lit_vars.borrow_mut() = base;
+                        self.invalidate_names(&touched);
                         Ok(())
                     }
+                    Compound::Cond { expr, .. } => self.cond(expr),
                 }
+            }
+        }
+    }
+
+    fn cond(&self, expr: &CondExpr) -> Reason {
+        match expr {
+            CondExpr::Word(w) => self.word(w, true),
+            CondExpr::Unary(op, w) => {
+                if !crate::builtins::is_unary(op) {
+                    return Err(format!("`[[ {op} ... ]]' is not supported in rush"));
+                }
+                self.word(w, true)
+            }
+            CondExpr::Binary(l, op, r) => match op.as_str() {
+                "==" | "=" | "!=" => {
+                    self.word(l, true)?;
+                    zsh_pattern(r)?;
+                    self.word(r, true)
+                }
+                "<" | ">" | "-nt" | "-ot" | "-ef" => {
+                    self.word(l, true)?;
+                    self.word(r, true)
+                }
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                    for w in [l, r] {
+                        for q in w {
+                            if let Part::Lit(s) | Part::Quoted(s) = q {
+                                if s.contains('.') || other_arithmetic(s) {
+                                    return Err("arithmetic in `[[ ... ]]' differs in zsh".into());
+                                }
+                            }
+                        }
+                        self.word(w, true)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(format!("`[[ ... {op} ... ]]' falls back to zsh")),
+            },
+            CondExpr::Not(e) => self.cond(e),
+            CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+                self.cond(a)?;
+                self.cond(b)
             }
         }
     }
@@ -1752,15 +2036,33 @@ impl Check<'_> {
         self.redirs(&sc.redirs)?;
         let first = match sc.words.first() {
             Some(w) => w,
-            None => return Ok(()),
+            None => {
+                // Pure variable assignment: record literal values for Issue 003b.
+                for (name, w) in &sc.assigns {
+                    let val = self.resolve_word_lit(w);
+                    self.lit_vars.borrow_mut().insert(name.clone(), val);
+                }
+                return Ok(());
+            }
         };
-        let name = match literal(first) {
-            Some(n) => n,
-            None => return Err("the name of the command is not literal".into()),
+        let (name, from_var) = match literal(first) {
+            Some(n) => (n, false),
+            None => match self.resolve_word_lit(first) {
+                Some(n) if !n.is_empty() && !n.chars().any(|c| c.is_whitespace()) => (n, true),
+                _ => return Err("the name of the command is not literal".into()),
+            },
         };
+        if from_var
+            && matches!(
+                name.as_str(),
+                "export" | "local" | "typeset" | "readonly" | "which" | "setopt"
+            )
+        {
+            return Err("the name of the command is not literal".into());
+        }
         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
         let defined = self.funcs.borrow().contains(&name);
-        if zsh::WORDS.contains(&name.as_str())
+        if (zsh::WORDS.contains(&name.as_str()) && name != "typeset")
             || (!defined
                 && zsh::BUILTINS.contains(&name.as_str())
                 && !zsh::RUSH_BUILTINS.contains(&name.as_str()))
@@ -1770,7 +2072,9 @@ impl Check<'_> {
         if !defined {
             self.builtin(&name, sc, &args)?;
         }
-        let soft = if self.index.soft(&name) {
+        let soft = if from_var {
+            false
+        } else if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
             // the `grep` function of Claude Code (`grep_run` looks at the files and the
@@ -1779,6 +2083,11 @@ impl Check<'_> {
         };
         self.state_of_grep(&name, &args)?;
         if self.index.has(&name) && !soft {
+            if self.index.has_func(&name) && !(name == "grep" && self.index.grep_function()) {
+                return Err(format!(
+                    "`{name}' is an alias or a function of the snapshot: function not known"
+                ));
+            }
             return Err(format!(
                 "`{name}' is an alias or a function of the snapshot"
             ));
@@ -1790,10 +2099,42 @@ impl Check<'_> {
         if !(sc.words.len() > 1 && name == "[") {
             self.word(first, false)?;
         }
-        // for `export` and `local`, `name=value` is an assignment and not a pattern
-        let declares = matches!(name.as_str(), "export" | "local");
+        // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
+        let declares = matches!(name.as_str(), "export" | "local" | "typeset");
         for w in &sc.words[1..] {
             self.word(w, declares && assigned(w).is_some())?;
+        }
+        // Keep `lit_vars` sound across commands that mutate variables or invoke functions.
+        if defined {
+            self.lit_vars.borrow_mut().clear();
+        } else {
+            match name.as_str() {
+                "export" | "local" | "typeset" => {
+                    for w in &sc.words[1..] {
+                        if let Some(var_name) = assigned(w) {
+                            let val = self
+                                .resolve_word_lit(w)
+                                .and_then(|s| s.split_once('=').map(|(_, v)| v.to_string()));
+                            self.lit_vars.borrow_mut().insert(var_name, val);
+                        }
+                    }
+                }
+                "unset" | "read" => {
+                    for a in &args {
+                        match a.as_deref() {
+                            Some(s) if parser::is_name(s) => {
+                                self.lit_vars.borrow_mut().insert(s.to_string(), None);
+                            }
+                            None => {
+                                self.lit_vars.borrow_mut().clear();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -1968,6 +2309,61 @@ impl Check<'_> {
                 Some(Some(a)) if a.starts_with('-') => return no(),
                 _ => {}
             },
+            "which" => {
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_deref() {
+                        Some("-a") => i += 1,
+                        Some("--") => {
+                            i += 1;
+                            break;
+                        }
+                        Some(a) if a.starts_with('-') => return no(),
+                        _ => break,
+                    }
+                }
+                let targets = &args[i..];
+                if targets.is_empty() {
+                    return no();
+                }
+                for t in targets {
+                    let Some(target) = t.as_deref() else {
+                        return no();
+                    };
+                    if self.index.has(target) || self.funcs.borrow().contains(target) {
+                        return Err(format!(
+                            "`which {target}' targets a snapshot alias or function"
+                        ));
+                    }
+                }
+            }
+            "typeset" => {
+                if sc.words.len() < 2 {
+                    return Err("`typeset' is a command of zsh".into());
+                }
+                for w in &sc.words[1..] {
+                    match assigned(w) {
+                        Some(n) => settable(&n)?,
+                        None => return Err("`typeset' is a command of zsh".into()),
+                    }
+                }
+            }
+            "setopt" => {
+                if args.is_empty() {
+                    return Err("`setopt' is a command of zsh".into());
+                }
+                for a in args {
+                    let Some(opt) = a.as_deref() else {
+                        return Err("`setopt' is a command of zsh".into());
+                    };
+                    let Some((field, on)) = crate::builtins::parse_zsh_setopt(opt) else {
+                        return Err("`setopt' is a command of zsh".into());
+                    };
+                    if field == "pipefail" && on {
+                        self.pipefail.set(true);
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2156,6 +2552,7 @@ impl Check<'_> {
                     })
             }
             "ls" => std::env::var_os("CLICOLOR_FORCE").is_none(),
+            "diff" => std::env::var_os("CLICOLOR_FORCE").is_none(),
             _ => false,
         }
     }
@@ -2214,6 +2611,9 @@ impl Check<'_> {
                 }
             }
         }
+        if !no_glob {
+            crate::expand::brace_check(w)?;
+        }
         self.parts(w, no_glob)
     }
 
@@ -2227,14 +2627,8 @@ impl Check<'_> {
             }
             match p {
                 Part::Lit(s) if !quoted => {
-                    if s.contains("**") {
-                        return Err("`**' is a recursive pattern in zsh".into());
-                    }
-                    if let Some(open) = s.find('{') {
-                        let rest = &s[open..];
-                        if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
-                            return Err("brace expansion".into());
-                        }
+                    if s.contains("***") {
+                        return Err("`***' follows symlinks in zsh".into());
                     }
                     let b = s.as_bytes();
                     for (k, c) in b.iter().enumerate() {
@@ -2290,6 +2684,9 @@ impl Check<'_> {
                             return Err("`$#' before a name".into());
                         }
                     }
+                    if matches!(pe.op, ParamOp::Assign { .. }) {
+                        self.lit_vars.borrow_mut().insert(pe.name.clone(), None);
+                    }
                     self.param_word(&pe.op, quoted)?;
                 }
             }
@@ -2301,7 +2698,7 @@ impl Check<'_> {
     fn param_word(&self, op: &ParamOp, quoted: bool) -> Reason {
         // where a character is one byte, zsh can cut inside a character of UTF-8
         let by_character = match op {
-            ParamOp::Substr { .. } => true,
+            ParamOp::Substr { .. } => !self.text.is_ascii(),
             ParamOp::TrimPrefix { word, .. }
             | ParamOp::TrimSuffix { word, .. }
             | ParamOp::Replace { pat: word, .. } => word
@@ -2313,7 +2710,7 @@ impl Check<'_> {
             return Err("characters are bytes in this locale".into());
         }
         match op {
-            ParamOp::Plain | ParamOp::Length => {}
+            ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => {}
             ParamOp::Default { word, .. }
             | ParamOp::Assign { word, .. }
             | ParamOp::Alt { word, .. } => {
@@ -2555,7 +2952,11 @@ pub fn run(inv: &OsStr) -> ! {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
-    let prog = match parser::parse(&parsed.command) {
+    let prog = match if zsh.ends_with("bash") {
+        parser::parse(&parsed.command)
+    } else {
+        parser::parse_zsh(&parsed.command)
+    } {
         Ok(p) => p,
         Err(e) => {
             if let Some(reason) = guard::deny_text(&parsed.command) {
@@ -2738,19 +3139,6 @@ fn check_dialect_prog(prog: &Program, dialect: Dialect) -> Reason {
 }
 
 fn check_dialect_pipeline(pl: &Pipeline, dialect: Dialect) -> Reason {
-    if dialect == Dialect::Zsh && pl.cmds.len() > 1 {
-        let in_shell = match pl.cmds.last() {
-            Some(Command::Simple(sc)) => match sc.words.first() {
-                None => true,
-                Some(w) => literal(w).is_none_or(|n| STATE_COMMANDS.contains(&n.as_str())),
-            },
-            Some(Command::Compound(Compound::Subshell(_), _)) => false,
-            _ => true,
-        };
-        if in_shell {
-            return Err("zsh last pipeline command runs in shell".into());
-        }
-    }
     for (i, c) in pl.cmds.iter().enumerate() {
         let redirs = match c {
             Command::Simple(sc) => &sc.redirs,
@@ -2852,22 +3240,67 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
                 }
                 Ok(())
             }
+            Compound::Cond { expr, .. } => {
+                if dialect != Dialect::Zsh {
+                    return Err("[[ ... ]] deferred to real shell".into());
+                }
+                check_dialect_cond(expr, dialect)
+            }
         },
         Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect),
     }
 }
 
+fn check_dialect_cond(expr: &CondExpr, dialect: Dialect) -> Reason {
+    match expr {
+        CondExpr::Word(w) => check_dialect_parts(w, true, dialect),
+        CondExpr::Unary(op, w) => {
+            if !crate::builtins::is_unary(op) {
+                return Err(format!("[[ {op} ]] deferred to zsh"));
+            }
+            check_dialect_parts(w, true, dialect)
+        }
+        CondExpr::Binary(l, op, r) => match op.as_str() {
+            "==" | "=" | "!=" => {
+                check_dialect_parts(l, true, dialect)?;
+                zsh_pattern(r)?;
+                check_dialect_parts(r, true, dialect)
+            }
+            "<" | ">" | "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                check_dialect_parts(l, true, dialect)?;
+                check_dialect_parts(r, true, dialect)
+            }
+            _ => Err(format!("[[ {op} ]] deferred to zsh")),
+        },
+        CondExpr::Not(e) => check_dialect_cond(e, dialect),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            check_dialect_cond(a, dialect)?;
+            check_dialect_cond(b, dialect)
+        }
+    }
+}
+
 fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason {
+    if !quoted && dialect == Dialect::Zsh {
+        let w: Word = parts.to_vec();
+        crate::expand::brace_check(&w)?;
+    }
     for (i, p) in parts.iter().enumerate() {
         match p {
             Part::Lit(s) if !quoted => {
-                if s.contains("**") {
-                    return Err("globstar **".into());
-                }
-                if let Some(open) = s.find('{') {
-                    let rest = &s[open..];
-                    if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
-                        return Err("brace expansion".into());
+                if dialect == Dialect::Zsh {
+                    if s.contains("***") {
+                        return Err("globstar ***".into());
+                    }
+                } else {
+                    if s.contains("**") {
+                        return Err("globstar **".into());
+                    }
+                    if let Some(open) = s.find('{') {
+                        let rest = &s[open..];
+                        if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
+                            return Err("brace expansion".into());
+                        }
                     }
                 }
                 if dialect == Dialect::Zsh {
@@ -2923,6 +3356,11 @@ fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason
                             check_dialect_parts(l, true, dialect)?;
                         }
                     }
+                    ParamOp::Modify(_) => {
+                        if dialect != Dialect::Zsh {
+                            return Err("zsh parameter modifier".into());
+                        }
+                    }
                 }
             }
         }
@@ -2969,7 +3407,11 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     let Some(cmd_str) = raw[i].to_str() else {
         exec_real_shell(dialect, raw, "non-UTF-8 command");
     };
-    let prog = match parser::parse(cmd_str) {
+    let prog = match if dialect == Dialect::Zsh {
+        parser::parse_zsh(cmd_str)
+    } else {
+        parser::parse(cmd_str)
+    } {
         Ok(p) => p,
         Err(e) => {
             if let Some(reason) = guard::deny_text(cmd_str) {
@@ -3065,7 +3507,11 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
-    let prog = match parser::parse(&parsed.command) {
+    let prog = match if target_shell == "bash" {
+        parser::parse(&parsed.command)
+    } else {
+        parser::parse_zsh(&parsed.command)
+    } {
         Ok(p) => p,
         Err(_) => {
             if guard::deny_text(&parsed.command).is_some() {

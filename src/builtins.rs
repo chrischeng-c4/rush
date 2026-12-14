@@ -273,40 +273,9 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             }
             Ok(st)
         }
-        "local" => {
-            if sh.locals.is_empty() {
-                return fail("local", "can only be used in a function");
-            }
-            for a in args {
-                let (n, v) = match a.split_once('=') {
-                    Some((n, v)) => (n, Some(v)),
-                    None => (a.as_str(), None),
-                };
-                if !parser::is_name(n) {
-                    return fail("local", &format!("`{a}': not a valid identifier"));
-                }
-                let old = sh.vars.get(n).cloned();
-                let already = sh
-                    .locals
-                    .last()
-                    .map(|s| s.iter().any(|(k, _)| k == n))
-                    .unwrap_or(false);
-                if !already {
-                    if let Some(scope) = sh.locals.last_mut() {
-                        scope.push((n.to_string(), old.clone()));
-                    }
-                }
-                match v {
-                    Some(v) => sh.set_var(n, v.to_string())?,
-                    None => {
-                        if old.is_none() {
-                            sh.set_var(n, String::new())?;
-                        }
-                    }
-                }
-            }
-            Ok(0)
-        }
+        "local" => local_builtin(sh, args),
+        "typeset" if sh.opts.zsh => typeset_zsh(sh, args),
+        "setopt" if sh.opts.zsh => setopt_zsh(sh, args),
         "type" => {
             let mut st = 0;
             for a in args {
@@ -991,12 +960,12 @@ fn file_test(op: u8, path: &str) -> bool {
     }
 }
 
-fn is_unary(op: &str) -> bool {
+pub(crate) fn is_unary(op: &str) -> bool {
     let b = op.as_bytes();
     b.len() == 2 && b[0] == b'-' && b"bcdefghkLnOGprsStuwxz".contains(&b[1])
 }
 
-fn unary(op: &str, arg: &str) -> bool {
+pub(crate) fn unary(op: &str, arg: &str) -> bool {
     match op.as_bytes()[1] {
         b'n' => !arg.is_empty(),
         b'z' => arg.is_empty(),
@@ -1024,7 +993,7 @@ fn is_binary(op: &str) -> bool {
     )
 }
 
-fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
+pub(crate) fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
     let num = |s: &str| -> Result<i64, String> {
         s.trim()
             .parse::<i64>()
@@ -2181,4 +2150,181 @@ fn getopts(sh: &mut Shell, args: &[String]) -> R {
     }
     sh.set_var("OPTIND", optind.to_string())?;
     Ok(0)
+}
+
+fn local_builtin(sh: &mut Shell, args: &[String]) -> R {
+    if sh.locals.is_empty() {
+        return fail("local", "can only be used in a function");
+    }
+    for a in args {
+        let (n, v) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (a.as_str(), None),
+        };
+        if !parser::is_name(n) {
+            return fail("local", &format!("`{a}': not a valid identifier"));
+        }
+        let old = sh.vars.get(n).cloned();
+        let already = sh
+            .locals
+            .last()
+            .map(|s| s.iter().any(|(k, _)| k == n))
+            .unwrap_or(false);
+        if !already {
+            if let Some(scope) = sh.locals.last_mut() {
+                scope.push((n.to_string(), old.clone()));
+            }
+        }
+        match v {
+            Some(v) => sh.set_var(n, v.to_string())?,
+            None => {
+                if old.is_none() {
+                    sh.set_var(n, String::new())?;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn typeset_zsh(sh: &mut Shell, args: &[String]) -> R {
+    if !sh.locals.is_empty() {
+        return local_builtin(sh, args);
+    }
+    for a in args {
+        let Some((n, v)) = a.split_once('=') else {
+            return fail("typeset", &format!("`{a}': not supported by rush"));
+        };
+        if !parser::is_name(n) {
+            return fail("typeset", &format!("`{a}': not a valid identifier"));
+        }
+        sh.set_var(n, v.to_string())?;
+    }
+    Ok(0)
+}
+
+/// Normalize a zsh option name (lowercase, strip `_`) and return `(field, value)` if supported.
+pub(crate) fn parse_zsh_setopt(raw: &str) -> Option<(&'static str, bool)> {
+    let norm: String = raw
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "pipefail" => Some(("pipefail", true)),
+        "nopipefail" => Some(("pipefail", false)),
+        "errexit" => Some(("errexit", true)),
+        "noerrexit" => Some(("errexit", false)),
+        "nounset" => Some(("nounset", true)),
+        "unset" | "nonounset" => Some(("nounset", false)),
+        "noglob" => Some(("noglob", true)),
+        "glob" | "nonoglob" => Some(("noglob", false)),
+        "xtrace" => Some(("xtrace", true)),
+        "noxtrace" => Some(("xtrace", false)),
+        _ => None,
+    }
+}
+
+pub(crate) fn setopt_zsh(sh: &mut Shell, args: &[String]) -> R {
+    for a in args {
+        let Some((opt, on)) = parse_zsh_setopt(a) else {
+            return fail("setopt", &format!("no such option: {a}"));
+        };
+        set_option(sh, opt, on);
+    }
+    Ok(0)
+}
+
+fn is_exec_file(path: &str) -> bool {
+    let c = sys::cstr(path);
+    if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
+        return false;
+    }
+    match crate::tools::stat(path) {
+        Some(st) => {
+            (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && (unsafe { libc::getuid() } != 0 || st.st_mode & 0o111 != 0)
+        }
+        None => false,
+    }
+}
+
+/// zsh `which` builtin for agent mode (called only when no target is a snapshot alias/function
+/// or script-defined function).
+pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
+    let mut all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-a" => {
+                all = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let names = &args[i..];
+    if names.is_empty() {
+        return Ok(1);
+    }
+    let path = sh.var_str("PATH");
+    let mut status = 0;
+    for name in names {
+        let mut found = false;
+        if name.contains('/') {
+            if is_exec_file(name) {
+                io.str(name);
+                io.str("\n");
+                found = true;
+            }
+        } else {
+            if zsh::ZSH_RESERVED_WORDS.contains(&name.as_str()) {
+                io.str(name);
+                io.str(": shell reserved word\n");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if zsh::BUILTINS.contains(&name.as_str())
+                && !zsh::ZSH_RESERVED_WORDS.contains(&name.as_str())
+            {
+                io.str(name);
+                io.str(": shell built-in command\n");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if !path.is_empty() {
+                for dir in path.split(':') {
+                    let candidate = if dir.is_empty() {
+                        name.clone()
+                    } else if dir == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{dir}/{name}")
+                    };
+                    if is_exec_file(&candidate) {
+                        io.str(&candidate);
+                        io.str("\n");
+                        found = true;
+                        if !all {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            io.str(name);
+            io.str(" not found\n");
+            status = 1;
+        }
+    }
+    Ok(status)
 }
