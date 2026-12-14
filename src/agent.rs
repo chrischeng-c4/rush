@@ -275,6 +275,52 @@ fn unquote_value(v: &str) -> Option<String> {
     }
 }
 
+/// The option of the snapshot has no effect on a command that is not typed by a
+/// person: history, completion, the prompt, the folder stack and the job list.
+fn harmless_option(name: &str) -> bool {
+    let name = name.replace('_', "").to_ascii_lowercase();
+    let name = name.strip_prefix("no").unwrap_or(&name);
+    name.starts_with("hist")
+        || name.starts_with("pushd")
+        || matches!(
+            name,
+            "alwayslastprompt"
+                | "alwaystoend"
+                | "appendhistory"
+                | "autocd"
+                | "autolist"
+                | "automenu"
+                | "autoparamkeys"
+                | "autoparamslash"
+                | "autopushd"
+                | "autoremoveslash"
+                | "beep"
+                | "completealiases"
+                | "completeinword"
+                | "correct"
+                | "correctall"
+                | "extendedhistory"
+                | "flowcontrol"
+                | "hashcmds"
+                | "hashdirs"
+                | "incappendhistory"
+                | "incappendhistorytime"
+                | "interactivecomments"
+                | "listambiguous"
+                | "listpacked"
+                | "listtypes"
+                | "login"
+                | "longlistjobs"
+                | "menucomplete"
+                | "promptcr"
+                | "promptpercent"
+                | "promptsp"
+                | "promptsubst"
+                | "sharehistory"
+                | "transientrprompt"
+        )
+}
+
 fn build_index(text: &str, home: &str) -> Index {
     let mut idx = Index::empty();
     let mut soft = Vec::new();
@@ -310,6 +356,17 @@ fn build_index(text: &str, home: &str) -> Index {
                     idx.funcs.push(' ');
                 }
             }
+        } else if line.starts_with("alias -g ") || line.starts_with("alias -s ") {
+            idx.ok = false;
+        } else if let Some(r) = line
+            .strip_prefix("setopt ")
+            .or_else(|| line.strip_prefix("unsetopt "))
+        {
+            if !r.split_whitespace().all(harmless_option) {
+                idx.ok = false;
+            }
+        } else if line.starts_with("set ") {
+            idx.ok = false;
         } else if let Some(r) = line.strip_prefix("export ") {
             match r.strip_prefix("PATH=").and_then(unquote_value) {
                 Some(p) => idx.path = Some(p),
@@ -1109,7 +1166,8 @@ fn other_arithmetic(s: &str) -> bool {
     let digits_with_underscore = rest
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('_'));
-    rest.contains(['&', '|', '^', '[', '#'])
+    // `$((cmd; cmd))` can be a command substitution in zsh
+    rest.contains(['&', '|', '^', '[', '#', ';', '\'', '"', '\n'])
         || rest.contains("<<")
         || rest.contains(">>")
         || digits_with_underscore
@@ -1249,12 +1307,19 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
         if let Some(data) = grep_one_file(&words) {
             // ugrep does not search its own output, and a closed output changes its status
             return match agent_grep::own_output(a.operands[0]) {
-                Ok(false) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    agent_grep::run_single_buffer(&a, a.operands[0], &data)
-                })) {
-                    Ok(Ok(status)) => GrepRun::Ran(status),
-                    _ => GrepRun::No,
-                },
+                Ok(false) => {
+                    // For non-recursive `-v` with `-l` or `-q`, Claude Code's grep function
+                    // delegates to BSD `command grep` (line-level invert), not ugrep.
+                    if a.has('v') && (a.has('l') || a.has('q')) {
+                        return GrepRun::No;
+                    }
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        agent_grep::run_single_buffer(&a, a.operands[0], &data)
+                    })) {
+                        Ok(Ok(status)) => GrepRun::Ran(status),
+                        _ => GrepRun::No,
+                    }
+                }
                 Ok(true) => zsh("the searched file is the output"),
                 Err(why) => zsh(why),
             };
@@ -1607,6 +1672,8 @@ struct Check<'a> {
     /// Variables assigned a provably literal string earlier in the same script (Issue 003b).
     /// `Some(val)` means the variable's runtime value is provably `val`; `None` means unknown.
     lit_vars: RefCell<HashMap<String, Option<String>>>,
+    /// The depth of pipelines and jobs in the background around the command.
+    apart: Cell<i32>,
 }
 
 impl<'a> Check<'a> {
@@ -1623,6 +1690,7 @@ impl<'a> Check<'a> {
             funcs: RefCell::new(HashSet::new()),
             in_trap: Cell::new(false),
             lit_vars: RefCell::new(HashMap::new()),
+            apart: Cell::new(0),
         }
     }
 
@@ -1790,6 +1858,54 @@ impl<'a> Check<'a> {
 
 type Reason = Result<(), String>;
 
+/// True if `p` contains an unquoted glob metacharacter in any command or redirection word.
+fn prog_has_glob(p: &Program) -> bool {
+    fn word_glob(w: &[Part]) -> bool {
+        w.iter()
+            .any(|p| matches!(p, Part::Lit(s) if pattern::word_has_glob(s)))
+    }
+    fn cmd_glob(c: &Command) -> bool {
+        match c {
+            Command::Simple(sc) => {
+                sc.words.iter().any(|w| word_glob(w))
+                    || sc.redirs.iter().any(|r| word_glob(&r.word))
+            }
+            Command::Compound(comp, redirs) => {
+                redirs.iter().any(|r| word_glob(&r.word))
+                    || match comp {
+                        Compound::Brace(p) | Compound::Subshell(p) => prog_has_glob(p),
+                        Compound::If { conds, els } => {
+                            conds
+                                .iter()
+                                .any(|(c, b)| prog_has_glob(c) || prog_has_glob(b))
+                                || els.as_ref().is_some_and(prog_has_glob)
+                        }
+                        Compound::While { cond, body, .. } => {
+                            prog_has_glob(cond) || prog_has_glob(body)
+                        }
+                        Compound::For { words, body, .. } => {
+                            words
+                                .as_ref()
+                                .is_some_and(|ws| ws.iter().any(|w| word_glob(w)))
+                                || prog_has_glob(body)
+                        }
+                        Compound::Case { arms, .. } => arms.iter().any(|(_, b)| prog_has_glob(b)),
+                        Compound::Cond { .. } => false,
+                    }
+            }
+            Command::FuncDef(_, body, _) => cmd_glob(body),
+        }
+    }
+    p.items.iter().any(|it| {
+        it.andor.first.cmds.iter().any(cmd_glob)
+            || it
+                .andor
+                .rest
+                .iter()
+                .any(|(_, pl)| pl.cmds.iter().any(cmd_glob))
+    })
+}
+
 /// Two redirections of one file descriptor, or one and a pipe: zsh writes to both (or
 /// reads the one and then the other), and rush uses only the last one.
 fn multios(redirs: &[Redirect], pipe_in: bool, pipe_out: bool) -> bool {
@@ -1834,21 +1950,46 @@ impl Check<'_> {
 
     fn program(&self, p: &Program) -> Reason {
         for item in &p.items {
-            self.pipeline(&item.andor.first)?;
-            if !item.andor.rest.is_empty() {
-                let base = self.lit_vars.borrow().clone();
-                let mut touched = HashSet::new();
-                for (is_and, pl) in &item.andor.rest {
-                    if !*is_and {
-                        *self.lit_vars.borrow_mut() = base.clone();
-                        self.invalidate_names(&touched);
-                    }
-                    self.pipeline(pl)?;
-                    Self::collect_modified_pipe(pl, &mut touched);
+            if item.bg {
+                // zsh gives the status of a job in the background with no `!`
+                if item.andor.first.negate {
+                    return Err("`!' in a job in the background".into());
                 }
-                *self.lit_vars.borrow_mut() = base;
-                self.invalidate_names(&touched);
+                // `cd dir && server &`: zsh runs the first parts in the shell itself
+                if !item.andor.rest.is_empty() {
+                    return Err("`&&' or `||' in a job in the background".into());
+                }
+                let first = item.andor.first.cmds.first();
+                if matches!(first, Some(Command::Simple(sc)) if sc.words.is_empty()) {
+                    return Err("an assignment in the background is a parse error in zsh".into());
+                }
+                // zsh runs no `EXIT` trap in a job in the background
+                let saved_vars = self.lit_vars.borrow().clone();
+                let r = self.apart_from_shell(|| self.andor(item));
+                *self.lit_vars.borrow_mut() = saved_vars;
+                r?;
+                continue;
             }
+            self.andor(item)?;
+        }
+        Ok(())
+    }
+
+    fn andor(&self, item: &ListItem) -> Reason {
+        self.pipeline(&item.andor.first)?;
+        if !item.andor.rest.is_empty() {
+            let base = self.lit_vars.borrow().clone();
+            let mut touched = HashSet::new();
+            for (is_and, pl) in &item.andor.rest {
+                if !*is_and {
+                    *self.lit_vars.borrow_mut() = base.clone();
+                    self.invalidate_names(&touched);
+                }
+                self.pipeline(pl)?;
+                Self::collect_modified_pipe(pl, &mut touched);
+            }
+            *self.lit_vars.borrow_mut() = base;
+            self.invalidate_names(&touched);
         }
         Ok(())
     }
@@ -1870,6 +2011,9 @@ impl Check<'_> {
             }
         }
         let n = pl.cmds.len();
+        // and none in a part of a pipeline
+        let apart = i32::from(n > 1);
+        self.apart.set(self.apart.get() + apart);
         for (i, c) in pl.cmds.iter().enumerate() {
             let in_subshell = n > 1 && i + 1 < n;
             let saved_vars = in_subshell.then(|| self.lit_vars.borrow().clone());
@@ -1883,6 +2027,7 @@ impl Check<'_> {
             }
             r?;
         }
+        self.apart.set(self.apart.get() - apart);
         Ok(())
     }
 
@@ -1904,9 +2049,10 @@ impl Check<'_> {
                 self.redirs(redirs)?;
                 match comp {
                     Compound::Brace(p) => self.program(p),
+                    // the `EXIT` trap of a subshell names its lines in another way
                     Compound::Subshell(p) => {
                         let saved_vars = self.lit_vars.borrow().clone();
-                        let r = self.program(p);
+                        let r = self.apart_from_shell(|| self.program(p));
                         *self.lit_vars.borrow_mut() = saved_vars;
                         r
                     }
@@ -1931,13 +2077,20 @@ impl Check<'_> {
                         self.invalidate_names(&touched);
                         Ok(())
                     }
-                    Compound::While { cond, body, .. } => {
+                    Compound::While { cond, body, until } => {
+                        if !*until && self.apart.get() > 0 && prog_has_glob(cond) {
+                            return Err("`while' with a glob in a subshell differs in zsh".into());
+                        }
                         let mut touched = HashSet::new();
                         Self::collect_modified_prog(cond, &mut touched);
                         Self::collect_modified_prog(body, &mut touched);
                         self.invalidate_names(&touched);
                         self.in_loop(|| {
-                            self.program(cond)?;
+                            // in the condition, zsh takes `break` and `continue` for this loop
+                            let loops = self.loops.replace(0);
+                            let r = self.program(cond);
+                            self.loops.set(loops);
+                            r?;
                             self.program(body)
                         })?;
                         self.invalidate_names(&touched);
@@ -2064,7 +2217,9 @@ impl Check<'_> {
         }
         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
         let defined = self.funcs.borrow().contains(&name);
+        // after an assignment a reserved word is a parse error in zsh
         if (zsh::WORDS.contains(&name.as_str()) && name != "typeset")
+            || parser::RESERVED.contains(&name.as_str())
             || (!defined
                 && zsh::BUILTINS.contains(&name.as_str())
                 && !zsh::RUSH_BUILTINS.contains(&name.as_str()))
@@ -2104,6 +2259,9 @@ impl Check<'_> {
         // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
         let declares = matches!(name.as_str(), "export" | "local" | "typeset");
         for w in &sc.words[1..] {
+            if declares && literal(w).is_some_and(|s| s.contains(":~")) {
+                return Err("zsh expands `~' after `:' in this argument".into());
+            }
             self.word(w, declares && assigned(w).is_some())?;
         }
         // Keep `lit_vars` sound across commands that mutate variables or invoke functions.
@@ -2390,7 +2548,7 @@ impl Check<'_> {
             match *s {
                 "INT" | "TERM" | "HUP" | "QUIT" => {}
                 // in a function the trap of zsh belongs to the function
-                "EXIT" | "0" if self.locals.borrow().is_none() => {}
+                "EXIT" | "0" if self.locals.borrow().is_none() && self.apart.get() == 0 => {}
                 _ => return no("with a signal that rush does not have as zsh does"),
             }
         }
@@ -2404,6 +2562,14 @@ impl Check<'_> {
         let outer = self.in_trap.replace(true);
         let r = self.program(&prog);
         self.in_trap.set(outer);
+        r
+    }
+
+    /// Look at commands that another process runs.
+    fn apart_from_shell<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.apart.set(self.apart.get() + 1);
+        let r = f();
+        self.apart.set(self.apart.get() - 1);
         r
     }
 
@@ -2547,8 +2713,8 @@ impl Check<'_> {
                 std::env::var_os("GREP_OPTIONS").is_none()
                     && args.iter().all(|a| match a {
                         Some(a) => {
-                            !(a.starts_with("--") && a.len() > 2)
-                                && !(a.starts_with('-') && a.contains(['r', 'R', 'd']))
+                            !(a.starts_with("--") && a.len() > 2
+                                || a.starts_with('-') && a.contains(['r', 'R', 'd']))
                         }
                         None => false,
                     })
@@ -2649,7 +2815,7 @@ impl Check<'_> {
                     }
                 }
                 Part::DQ(inner) => self.parts(inner, true)?,
-                Part::CmdSub(prog) => self.program(prog)?,
+                Part::CmdSub(prog) => self.apart_from_shell(|| self.program(prog))?,
                 Part::Arith(inner) => {
                     for q in inner {
                         if let Part::Lit(s) = q {
@@ -2775,6 +2941,26 @@ pub fn blocked(reason: &str) -> ! {
 }
 
 /// Give the invocation to another shell, unchanged.
+/// The files that `zsh -c` reads before the command do nothing that rush would miss.
+/// The one statement that is let through adds to `PATH`, and the snapshot sets `PATH`.
+fn quiet_zshenv() -> bool {
+    let own = std::env::var_os("ZDOTDIR")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|d| std::path::PathBuf::from(d).join(".zshenv"));
+    let files = [Some("/etc/zshenv".into()), own];
+    files
+        .into_iter()
+        .flatten()
+        .all(|path| match std::fs::read_to_string(&path) {
+            Ok(text) => text.lines().map(str::trim).all(|l| {
+                l.is_empty()
+                    || l.starts_with('#')
+                    || matches!(l, ". \"$HOME/.cargo/env\"" | "source \"$HOME/.cargo/env\"")
+            }),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
 fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
     let sh_name = shell.rsplit('/').next().unwrap_or(shell);
     trace(sh_name, reason);
@@ -2921,6 +3107,10 @@ pub(crate) fn execute_rush_prog(
     sh.opts.shell = zsh.to_string();
     sh.opts.guard = true;
     zsh::start();
+    // zsh does not take `OLDPWD` from its environment
+    if let Some(here) = sh.get_var("PWD") {
+        let _ = sh.set_var("OLDPWD", here);
+    }
     // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
     sh.noerrexit = 1;
     if index.grep_function() {
@@ -2930,7 +3120,9 @@ pub(crate) fn execute_rush_prog(
     }
     let f = crate::form::classify_program(prog);
     sh.start_telem("rush_inproc", "", &f);
-    let st = match sh.run_program(prog) {
+    let end = sh.run_program(prog);
+    sh.exits_in_eval |= matches!(end, Err(Flow::Exit(_) | Flow::Return(_)));
+    let st = match end {
         // `&& pwd -P >| file`: only after a command that succeeded
         Ok(0) => write_cwd(&parsed.cwd_file),
         Err(Flow::Break(_)) | Err(Flow::Continue(_)) => write_cwd(&parsed.cwd_file),
@@ -2982,6 +3174,8 @@ pub fn run(inv: &OsStr) -> ! {
     }
     let to_zsh = if zsh.ends_with("bash") {
         Some("a call of bash: rush has no bash rules".to_string())
+    } else if !quiet_zshenv() {
+        Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if index.ok {
         let check = Check::new(&index, &parsed.command);
         check.whole(&prog).err()

@@ -78,7 +78,11 @@ impl<'a> Arith<'a> {
     }
 
     fn var(&mut self, name: &str) -> AR {
-        let v = self.sh.get_var(name).unwrap_or_default();
+        let v = self.sh.get_var(name);
+        if v.is_none() && self.sh.opts.zsh && self.sh.opts.nounset && self.skip == 0 {
+            return Err(format!("{name}: parameter not set"));
+        }
+        let v = v.unwrap_or_default();
         let t = v.trim();
         if t.is_empty() {
             return Ok(0);

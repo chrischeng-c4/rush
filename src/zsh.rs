@@ -71,12 +71,44 @@ fn prefix(p: &Place, builtin: Option<&str>) -> String {
     s
 }
 
+/// The text as zsh writes it in a message: a control character is shown as `^x`, and
+/// in the C locale some bytes of the upper half as `\M-x`.
+fn visible(text: &str) -> Vec<u8> {
+    let get = |name: &str| std::env::var(name).ok();
+    let bytes = !text.is_ascii() && c_ctype(&get);
+    if !bytes && !text.bytes().any(|b| b.is_ascii_control()) {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for b in text.bytes() {
+        // zsh on macOS shows these bytes of the upper half so, and no other
+        let high = bytes && (matches!(b, 0x80..=0x9f) || b == 0xad);
+        if !high && !b.is_ascii_control() {
+            out.push(b);
+            continue;
+        }
+        if high {
+            out.extend_from_slice(b"\\M-");
+        }
+        match b & 0x7f {
+            0x7f => out.extend_from_slice(b"^?"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c @ 0..=0x1f => out.extend_from_slice(&[b'^', c + 0x40]),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A message of zsh, if the shell gives the messages of zsh. `builtin`: the command
 /// that zsh names in the message.
 pub fn say(builtin: Option<&str>, message: &str) -> bool {
     match get() {
         Some(p) => {
-            sys::err_raw(&format!("{}{message}", prefix(&p, builtin)));
+            let mut line = visible(&format!("{}{message}", prefix(&p, builtin)));
+            line.push(b'\n');
+            sys::write_all(2, &line);
             true
         }
         None => false,

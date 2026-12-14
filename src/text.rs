@@ -1101,6 +1101,27 @@ fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
+/// Run the program of the system on the input that the tool has read already.
+fn system(program: &str, flags: &[String], data: &[u8], io: &mut Io) -> Option<i32> {
+    use std::os::fd::FromRawFd;
+    let fd = crate::agent::temp_file()?;
+    if !sys::write_all(fd, data) {
+        sys::close(fd);
+        return None;
+    }
+    sys::seek_start(fd);
+    // the descriptor belongs to the process from here
+    let input = unsafe { std::fs::File::from_raw_fd(fd) };
+    let out = std::process::Command::new(program)
+        .args(flags)
+        .stdin(input)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    io.write(&out.stdout);
+    Some(out.status.code().unwrap_or(2))
+}
+
 pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     let (mut reverse, mut numeric, mut unique) = (false, false, false);
     let mut i = 0;
@@ -1172,6 +1193,11 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
             return None;
         }
         collate = false;
+    }
+    // Names that are equal in the locale, such as CJK lines on macOS, come out of the
+    // real `sort` in an order of its own
+    if collate && !data.is_ascii() {
+        return system("/usr/bin/sort", &args[..i], &data, io);
     }
     let lines = split_lines(&data);
     let nums: Vec<Num> = if numeric {
@@ -1260,6 +1286,23 @@ pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
     if files.len() > 1 || (dups && singles) || !plain_operands(files) {
         return None;
     }
+    // the real `uniq` compares as the locale does: two CJK lines can be equal
+    let collate = locale("LC_COLLATE") == Locale::Utf8;
+    if collate {
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+            libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
+        }
+    }
+    let same = |a: &[u8], b: &[u8]| {
+        a == b
+            || collate
+                && !(a.is_ascii() && b.is_ascii())
+                && match (CString::new(a), CString::new(b)) {
+                    (Ok(a), Ok(b)) => unsafe { libc::strcoll(a.as_ptr(), b.as_ptr()) == 0 },
+                    _ => false,
+                }
+    };
     let mut rd = Lines::new("uniq", files);
     let mut group: Option<(Vec<u8>, bool, u64)> = None;
     let flush = |io: &mut Io, g: &(Vec<u8>, bool, u64)| {
@@ -1282,7 +1325,7 @@ pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
     };
     while let Some((line, nl)) = rd.next(io) {
         match &mut group {
-            Some(g) if g.0 == line => g.2 += 1,
+            Some(g) if same(&g.0, &line) => g.2 += 1,
             _ => {
                 if let Some(g) = &group {
                     flush(io, g);

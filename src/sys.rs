@@ -180,3 +180,8 @@ pub fn seek_start(fd: i32) {
         libc::lseek(fd, 0, libc::SEEK_SET);
     }
 }
+
+/// True if this process may read the file.
+pub fn readable(path: &str) -> bool {
+    std::ffi::CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::R_OK) == 0 })
+}

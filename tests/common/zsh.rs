@@ -141,9 +141,15 @@ impl Env {
         let clean = |s: String| {
             s.replace(here.to_str().unwrap(), "<dir>")
                 .replace(dir.to_str().unwrap(), "<dir>")
+                // the folder above, which has another name in each run
+                .replace(here.parent().unwrap().to_str().unwrap(), "<base>")
+                .replace(base.to_str().unwrap(), "<base>")
+                // zsh shows a path with letters changed, such as after `cd a b`
+                .replace(&format!("run{n:06}"), "<run>")
         };
         let mut left = Vec::new();
         listing(&dir, "", &mut left);
+        let left: Vec<String> = left.into_iter().map(clean).collect();
         let seen = Seen {
             stdout: clean(o.stdout),
             stderr: clean(o.stderr),

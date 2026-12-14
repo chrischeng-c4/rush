@@ -115,7 +115,7 @@ impl LazyWalk<'_> {
         dir: &str,
         prefix: &str,
         level: usize,
-        out: &mut Output,
+        out: Option<&mut Output>,
         silent: bool,
         failed: &mut bool,
     ) -> Result<(), Zsh> {
@@ -129,9 +129,14 @@ impl LazyWalk<'_> {
                 *failed = true;
                 if !silent {
                     let name = prefix.strip_suffix('/').unwrap_or(dir);
-                    out.message(&format!(
+                    let msg = format!(
                         "ugrep: warning: cannot open directory {name}: Permission denied\n"
-                    ));
+                    );
+                    if let Some(out) = out {
+                        out.message(&msg);
+                    } else {
+                        self.errors.push(msg);
+                    }
                 }
                 return Ok(());
             }
@@ -204,11 +209,29 @@ impl LazyWalk<'_> {
                 Frame::Item(it) => return Ok(Some(it)),
                 Frame::PopRules(above) => self.rules.truncate(above),
                 Frame::Dir { dir, prefix, level } => {
-                    self.expand_dir(&dir, &prefix, level, out, silent, failed)?;
+                    self.expand_dir(&dir, &prefix, level, Some(out), silent, failed)?;
                 }
             }
         }
         Ok(None)
+    }
+
+    /// With `-R`, a symlink in any operand must fall back to zsh before any output is written.
+    fn preload_deref(&mut self, silent: bool, failed: &mut bool) -> Result<(), Zsh> {
+        let mut items = Vec::new();
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                Frame::Item(it) => items.push(Frame::Item(it)),
+                Frame::PopRules(above) => self.rules.truncate(above),
+                Frame::Dir { dir, prefix, level } => {
+                    self.expand_dir(&dir, &prefix, level, None, silent, failed)?;
+                }
+            }
+        }
+        for frame in items.into_iter().rev() {
+            self.stack.push(frame);
+        }
+        Ok(())
     }
 
     fn check_remaining_access(&mut self, silent: bool, out: &mut Output, failed: &mut bool) {
@@ -834,7 +857,7 @@ impl Printer<'_> {
             let kept: String = arg
                 .chars()
                 .filter(|c| {
-                    !matches!(c, 'r' | 'R') && !(names_only && matches!(c, 'l' | 'L' | 'q' | 'v'))
+                    !(matches!(c, 'r' | 'R') || names_only && matches!(c, 'l' | 'L' | 'q' | 'v'))
                 })
                 .collect();
             if kept != "-" {
@@ -1043,6 +1066,10 @@ fn search(
     let mode = printer.mode;
     // no messages about files with -q and -s
     let silent = args.has('q') || args.has('s');
+    let mut failed = !walk.errors.is_empty();
+    if args.has('R') {
+        walk.preload_deref(silent, &mut failed)?;
+    }
     let mut out = Output {
         buf: Vec::with_capacity(PIECE + 4096),
         failed: false,
@@ -1053,7 +1080,6 @@ fn search(
             out.message(e);
         }
     }
-    let mut failed = !walk.errors.is_empty();
     let mut found = false;
     // with no file, ugrep also searches standard input, which is `/dev/null` here
     if args.operands.is_empty() {
@@ -1082,7 +1108,6 @@ fn search(
             _ => {}
         }
     }
-    let is_pipe = stdout.is_none();
     let mut data = Vec::new();
     while let Some(item) = walk.next_item(&mut out, silent, &mut failed)? {
         let name = match &item {
@@ -1191,8 +1216,7 @@ fn search(
                 out.buf.push(b'\n');
             }
         }
-        // Flush eagerly on pipes so `| head -5` closes the pipe and stops directory walking immediately.
-        if out.buf.len() >= PIECE || (is_pipe && !out.buf.is_empty()) {
+        if out.buf.len() >= PIECE {
             out.flush();
         }
         if out.failed {

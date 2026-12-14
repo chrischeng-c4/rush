@@ -185,7 +185,7 @@ impl Shell {
 
     pub fn expand_word(&mut self, w: &Word, out: &mut Vec<String>) -> Result<(), Flow> {
         match w.as_slice() {
-            [Part::Lit(s)] if !pattern::word_has_glob(s) && !(self.opts.zsh && s.contains('{')) => {
+            [Part::Lit(s)] if !(pattern::word_has_glob(s) || self.opts.zsh && s.contains('{')) => {
                 out.push(s.clone());
                 return Ok(());
             }
@@ -212,7 +212,7 @@ impl Shell {
     /// The fields of a word, with no pathname expansion yet.
     pub fn fields(&mut self, w: &Word, out: &mut Vec<Field>) -> Result<(), Flow> {
         match w.as_slice() {
-            [Part::Lit(s)] if !pattern::word_has_glob(s) && !(self.opts.zsh && s.contains('{')) => {
+            [Part::Lit(s)] if !(pattern::word_has_glob(s) || self.opts.zsh && s.contains('{')) => {
                 out.push((s.clone(), None));
                 return Ok(());
             }
@@ -363,15 +363,24 @@ impl Shell {
         Ok(())
     }
 
+    /// The status of a command list that an error in a word stops: zsh keeps the status
+    /// of the command before, if it is not 0.
+    fn kept_status(&self) -> i32 {
+        match self.last_status {
+            st if st != 0 && self.opts.zsh => st,
+            _ => 1,
+        }
+    }
+
     /// The value of `$(( text ))`.
     fn arithmetic(&mut self, text: &str) -> Result<String, Flow> {
         let message = match arith::eval(text, self) {
             Ok(v) => return Ok(v.to_string()),
             Err(m) => m,
         };
-        if !self.opts.zsh {
-            sys::err(&message);
-            return Err(Flow::Abort(1));
+        if !self.opts.zsh || message.ends_with(": parameter not set") {
+            zsh::err(None, &message, &message);
+            return Err(Flow::Abort(self.kept_status()));
         }
         // zsh has fractions and its own messages: it reads the expression again
         let vars: Vec<(String, String)> = text
@@ -379,7 +388,8 @@ impl Shell {
             .filter_map(|n| self.vars.get(n).map(|v| (n.to_string(), v.val.clone())))
             .collect();
         let script = format!("print -r -- $(({text}))");
-        self.zsh_value(&script, &vars).ok_or(Flow::Abort(1))
+        let status = self.kept_status();
+        self.zsh_value(&script, &vars).ok_or(Flow::Abort(status))
     }
 
     fn emit(&mut self, v: &str, quoted: bool, fb: &mut Fb) {
@@ -525,11 +535,12 @@ impl Shell {
             }
         }
         let val = self.get_param(name);
-        let unset_err = |sh: &Shell| -> Result<(), Flow> {
+        let unset_err = |sh: &mut Shell| -> Result<(), Flow> {
             if sh.opts.nounset && !is_list {
                 let m = format!("{name}: parameter not set");
                 zsh::err(None, &m, &m);
-                return Err(Flow::Abort(1));
+                sh.exits_in_eval = true;
+                return Err(Flow::Abort(sh.kept_status()));
             }
             Ok(())
         };
@@ -595,6 +606,7 @@ impl Shell {
                     }
                     let m = format!("{name}: {m}");
                     zsh::err(None, &m, &m);
+                    self.exits_in_eval = true;
                     return Err(Flow::Abort(1));
                 }
                 let v = val.unwrap_or_default();

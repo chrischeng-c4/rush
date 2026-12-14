@@ -199,8 +199,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 - 交給 zsh 之前讀過的檔案是白讀的，這種情況會比整條交給 zsh 多花那段時間。
 - 在 rush 讀檔與 ugrep 讀檔之間（交給 zsh 時）檔案若被別的程式改掉，看到的是新內容。
 - 寫入失敗（讀取端已關閉）時，`grep` 回傳 1，和 ugrep 相同；rush 每 32 KB 寫出一次，pipe 中斷的時間點可能不同。
-- 未加引號的 glob 沒有符合時，單行指令的訊息和 zsh 相同（`(eval):1: no matches found: …`）。多行指令裡帶 glob 的 `grep` 交給 zsh，因為行號不同。
-- glob 展開的排序：`en_US.UTF-8` 之類的 locale 下，zsh 依 locale 排序，rush 依 byte 排序（`echo *` 也一樣，是既有的差異，見 `docs/issues/011`）。
+- 未加引號的 glob 沒有符合時，訊息、行號與停止的範圍和 zsh 相同（見「和 zsh 的結果」）。
 
 **讀 stdin 的 `grep`。** 沒有檔案參數、從 stdin 讀的形式（`… | grep 樣式`、`grep 樣式 < 檔案`）也由 rush 接手，不限於指令的第一個簡單指令：`cd x && … | grep`、pipeline 中段、`&&` 串接都可以。執行前只能檢查參數，所以分兩步：
 
@@ -248,6 +247,22 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 - **多 Agent Shell Shims（`sh` / `bash` / `zsh` -> `rush`）**：
   - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Hangar 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
   - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。
+
+### 和 zsh 的結果
+
+目標是 stdout、stderr、結束狀態與副作用都和 zsh 相同。做不到完全相同的形式，rush 在任何指令執行**之前**把整個呼叫交給 zsh。清單與細節見 [docs/issues/011](docs/issues/011-agent-mode-differs-from-zsh.md)。
+
+- glob 沒有符合：外部指令只有那一個指令失敗（狀態 1），後面照常執行；builtin、function 與 `exec` 停掉整串。
+- 錯誤訊息的文字與行號照 zsh（`(eval):N:`）。
+- glob、`ls`、`sort`、`uniq` 的順序照 zsh 與系統程式，包括中日文名稱在 macOS 定序裡彼此「相等」的情況。
+- `set -e` 在 zsh 的呼叫裡沒有作用（`EXIT` trap 裡除外），rush 相同。
+- stdout 與 stderr 是同一個檔案或 pipe 時（Claude Code 就是如此），`wc`、`head`、`grep`、`cut`、`sed`、`cat -n` 遇到可讀檔案之後的缺檔，改用系統程式，行的順序才會相同。
+- `a && b &`、`a || b &` 交給 zsh：zsh 在 shell 本身執行前面的部分。
+- 名稱含 `snapshot-bash-` 的呼叫交給 bash。
+
+- `.zshenv` 有註解與 `. "$HOME/.cargo/env"` 以外的敘述時，整個呼叫交給 zsh。
+
+**已知限制：** 同時執行的 process 寫出訊息的先後不保證相同。
 
 ### Guard
 

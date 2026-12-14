@@ -158,6 +158,11 @@ pub struct Shell {
     pub reset_sigs: bool,
     pub optoff: usize,
     heredoc_seq: u32,
+    /// The shell of zsh ends from inside `eval`: `exit`, `return` or a parameter that
+    /// is not set. A message of the `EXIT` trap then names a line of `eval`.
+    pub exits_in_eval: bool,
+    /// `set -e` ends the shell: zsh then runs the trap outside `eval`.
+    errexit_fired: bool,
     /// The pipe on which the last command of a pipeline reports an end of the list.
     last_stage: Option<i32>,
     /// Job control is on: the shell owns a terminal and puts each job in its own process group.
@@ -251,6 +256,8 @@ impl Shell {
             reset_sigs: false,
             optoff: 0,
             heredoc_seq: 0,
+            exits_in_eval: false,
+            errexit_fired: false,
             last_stage: None,
             job_ctl: false,
             tty_fd: -1,
@@ -907,7 +914,9 @@ impl Shell {
         let outer = zsh::get();
         let noerrexit = self.noerrexit;
         if let Some(mut place) = outer.clone() {
-            place.trap = true;
+            place.trap = !self.exits_in_eval || self.errexit_fired;
+            // inside `eval`, the message names the line where the shell ended
+            place.pinned = !place.trap;
             place.func = None;
             zsh::put(Some(place));
             self.noerrexit = 0;
@@ -1377,8 +1386,9 @@ impl Shell {
         Ok(0)
     }
 
-    fn errexit_check(&self, st: i32, negated: bool) -> R {
+    fn errexit_check(&mut self, st: i32, negated: bool) -> R {
         if st != 0 && self.opts.errexit && self.noerrexit == 0 && !negated {
+            self.errexit_fired = true;
             Err(Flow::Exit(st))
         } else {
             Ok(st)
@@ -1440,7 +1450,14 @@ impl Shell {
         if p.negate {
             self.noerrexit -= 1;
         }
-        let mut st = r?;
+        let mut st = match r {
+            // `! return 4` returns with the status 0 in zsh
+            // at the top level of the command the status stays
+            Err(Flow::Return(n)) if p.negate && self.opts.zsh && !self.locals.is_empty() => {
+                return Err(Flow::Return((n == 0) as i32));
+            }
+            r => r?,
+        };
         if p.negate {
             st = (st == 0) as i32;
         }
@@ -1739,6 +1756,9 @@ impl Shell {
             match self.launch_stage(cmd, last) {
                 Ok(Launch::Pid(p)) => pids.push((i, p)),
                 Ok(Launch::Done(s)) => statuses[i] = s,
+                Err(Flow::Abort(s)) if !last => {
+                    statuses[i] = s;
+                }
                 Err(f) => {
                     flow = Some(f);
                     prev_read = next_read;
@@ -1775,6 +1795,16 @@ impl Shell {
         }
         if stopped {
             return Err(Flow::Exit(statuses[n - 1]));
+        }
+        // In zsh (LASTPIPE), a pipeline ending in a pure assignment with no command
+        // substitution (`cmd | x=val`) preserves the status of the preceding stage.
+        if self.opts.zsh
+            && n >= 2
+            && matches!(cmds.last(), Some(Command::Simple(sc)) if sc.words.is_empty())
+            && statuses[n - 1] == 0
+            && !self.cmdsub_ran
+        {
+            statuses[n - 1] = statuses[n - 2];
         }
         let mut st = statuses[n - 1];
         if self.opts.pipefail {
@@ -1997,6 +2027,12 @@ impl Shell {
 
     pub fn call_function(&mut self, name: &str, body: &Rc<Command>, args: &[String]) -> R {
         let outer = zsh::get();
+        // FUNCNEST of zsh
+        if outer.is_some() && self.locals.len() >= 700 {
+            let m = "maximum nested function level reached; increase FUNCNEST?";
+            zsh::say(None, m);
+            return Err(Flow::Abort(1));
+        }
         if let Some(mut place) = outer.clone() {
             let line = self.func_lines.get(name).copied().unwrap_or(0);
             place.func = Some((name.to_string(), line));
@@ -2173,7 +2209,11 @@ impl Shell {
         }
         if argv.is_empty() {
             for (n, w) in &sc.assigns {
-                let v = self.expand_str(w)?;
+                // an error in an assignment gives the status 1 in zsh
+                let v = match self.expand_str(w) {
+                    Err(Flow::Abort(_)) if self.opts.zsh => return Err(Flow::Abort(1)),
+                    v => v?,
+                };
                 self.set_var(n, v)?;
             }
             let mut st = if self.cmdsub_ran { self.last_status } else { 0 };
@@ -2230,6 +2270,17 @@ impl Shell {
             self.pop_temp(temp);
             return r.map(Launch::Done);
         }
+        self.run_simple_non_func(sc, argv, mode, save)
+    }
+
+    #[inline(never)]
+    fn run_simple_non_func(
+        &mut self,
+        sc: &SimpleCmd,
+        mut argv: Vec<String>,
+        mode: Mode,
+        save: bool,
+    ) -> Result<Launch, Flow> {
         if self.opts.zsh && matches!(argv[0].as_str(), "which" | "setopt") {
             let temp = self.push_temp(&sc.assigns)?;
             let saved = match self.apply_redirs(&sc.redirs, save) {
@@ -2287,9 +2338,14 @@ impl Shell {
         for (n, w) in &sc.assigns {
             temp.push((n.clone(), self.expand_str(w)?));
         }
-        let saved = match self.apply_redirs(&sc.redirs, save)? {
-            Some(s) => s,
-            None => return Ok(Launch::Done(1)),
+        let saved = match self.apply_redirs(&sc.redirs, save) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Ok(Launch::Done(1)),
+            // an error in a word of a redirection stops only an external command in zsh
+            Err(Flow::Abort(_)) if self.opts.zsh && !self.glob_stops(&argv[0]) => {
+                return Ok(Launch::Done(1));
+            }
+            Err(f) => return Err(f),
         };
         let mut tool = temp.is_empty();
         // standard input of the shell, if this command has another one
@@ -2561,13 +2617,11 @@ impl Shell {
                 Some(format!("{}{script}", lines(place.line.saturating_sub(1)))),
             ),
         };
-        let mut argv = vec![
-            self.opts.shell.clone(),
-            "-f".into(),
-            "-c".into(),
-            outer,
-            "zsh".into(),
-        ];
+        let mut argv = vec![self.opts.shell.clone(), "-f".into()];
+        if self.opts.nounset {
+            argv.push("-u".into());
+        }
+        argv.extend(["-c".into(), outer, "zsh".into()]);
         argv.extend(inner);
         argv.extend_from_slice(args);
         // the guard has looked at the command of the agent; this is rush's own call

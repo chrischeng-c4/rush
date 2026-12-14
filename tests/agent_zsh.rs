@@ -359,3 +359,112 @@ fn byte_order_mark() {
         env.rush_as_zsh(&commands, &[("LC_ALL", locale)]);
     }
 }
+
+/// Forms that the random commands of `agent_zsh_random.rs` found.
+#[test]
+fn found_by_random_commands() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-found", "");
+    let commands = [
+        "cd -; echo $?",
+        "X=1 ! true; echo $?",
+        "set -u; echo $((nope + 1)); echo no",
+        "cd *.txt; echo $?",
+        "cd a b; echo $?",
+        "! false & wait $!; echo $?",
+        "f() { ! return 0; }; f; echo $?",
+        "f() { ! { return 4; }; }; f; echo $?",
+        "! return 4 || echo no",
+        "head -1 ~; echo $?",
+        "x=1 & wait; echo no",
+        "f() { echo x; f; }; f; echo no",
+        "trap 'nosuchcmd' EXIT & wait; echo $?",
+        "(trap 'nosuchcmd' EXIT; echo a)",
+        "cd $'a\\x01\\tb'; echo $?",
+        "M=中; printf x > $M; wc -l a.txt nope b.txt 2>&1",
+        "head a.txt nope b.txt 2>&1",
+        "grep a a.txt nope b.txt 2>&1",
+        "cat -n a.txt nope b.txt 2>&1",
+        "cut -c1 a.txt nope b.txt 2>&1",
+        "printf '中\\n文\\n文\\n' | sort",
+        "printf '中\\n文\\n文\\n' | uniq -c",
+        "export P=~/x; echo $P; export Q=a:~; echo $Q",
+        "Q=a:~; echo $Q",
+        "trap 'nosuchcmd' EXIT\nreturn",
+        "trap 'nosuchcmd' EXIT\nexit 3",
+        "trap 'nosuchcmd' EXIT\necho\necho ${nope?}",
+        "set -e\ntrap 'nosuchcmd' EXIT\nfalse",
+        "trap 'nosuchcmd' EXIT\necho *.zzz",
+        "cd sub && echo in & wait; pwd",
+        "set -u; cat <<E\n$x\nE\necho m1 $?",
+        "set -u; cat <<< $x; echo m1 $?",
+        "set -u; echo a > $x; echo m1 $?",
+        "set -u; X=$x true; echo m1 $?",
+        "set -u; /bin/echo $x; echo m1 $?",
+        "set -u; (exit 7); echo $x",
+        "set -u; cat > $x; echo m1 $?",
+        "(exit 7); echo $((1+)); echo no",
+        "(exit 7); x=$((1+)); echo no",
+        "(exit 7); : $((1+)); echo no",
+        "false; { echo $((1+)); }; echo no",
+        "y=$((printf '%s\\n' 1; printf '%s\\n' 2)); echo \"$y\"",
+        "f() { return 4 && echo x & wait; echo no; }; f; echo $?",
+        // found by ZSH_SEED=9 and ZSH_SEED=10
+        "false | x=abc; echo $? $x",
+        "(exit 7) | (exit 3) | x=abc; echo $? $x",
+        "false | x=$(echo hi); echo $? $x",
+        "(while test -f [z]*; do echo body; done; echo after); echo $?",
+        "set -u; printf '%d\\n' nofile; echo $?",
+        "set -u; ./a.txt $nope | echo right; echo $?",
+    ];
+    env.as_zsh(&commands, C);
+    env.as_zsh(&commands, UTF8);
+}
+
+/// An option or a global alias of the snapshot changes what a command means.
+#[test]
+fn options_of_the_snapshot() {
+    if !have_zsh() {
+        return;
+    }
+    let lines = [
+        "setopt nullglob",
+        "setopt globdots",
+        "setopt shwordsplit",
+        "unsetopt nomatch",
+        "setopt no_nomatch",
+        "setopt pipefail",
+        "setopt noclobber",
+        "alias -g NUL='>/dev/null'",
+    ];
+    let commands = [
+        "echo *.zzz; echo $?",
+        "echo *.txt",
+        "x='a b'; printf '<%s>' $x",
+        "false | true; echo $?",
+        "echo a > a.txt; echo $?",
+        "echo hi NUL",
+    ];
+    for (n, line) in lines.iter().enumerate() {
+        let env = Env::new(&format!("zsh-option-{n}"), &format!("{line}\n"));
+        env.as_zsh(&commands, C);
+    }
+}
+
+/// `zsh -c` reads `.zshenv`, and rush does not.
+#[test]
+fn a_statement_in_zshenv() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-zshenv", "");
+    let dir = env.fx.dir.join("zdotdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".zshenv"), "# comment\nexport FROM_ZSHENV=1\n").unwrap();
+    env.as_zsh(
+        &["echo $FROM_ZSHENV; echo *.zzz"],
+        &[("LC_ALL", "C"), ("ZDOTDIR", dir.to_str().unwrap())],
+    );
+}

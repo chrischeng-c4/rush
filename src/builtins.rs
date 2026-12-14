@@ -1240,6 +1240,24 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         args = &args[1..];
     }
     let mut print = false;
+    // two words or more, such as a pattern with several files: zsh puts the second word
+    // in place of the first in the name of the folder
+    let replaced;
+    if sh.opts.zsh && args.len() > 1 {
+        let message = if args.len() > 2 {
+            "too many arguments".to_string()
+        } else if sh.var_str("PWD").contains(&args[0]) {
+            replaced = [sh.var_str("PWD").replacen(&args[0], &args[1], 1)];
+            args = &replaced;
+            String::new()
+        } else {
+            format!("string not in pwd: {}", args[0])
+        };
+        if !message.is_empty() {
+            zsh::say(Some("cd"), &message);
+            return Ok(1);
+        }
+    }
     let target = match args.first().map(|s| s.as_str()) {
         None => match sh.get_var("HOME") {
             Some(h) if !h.is_empty() => h,

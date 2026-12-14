@@ -730,6 +730,15 @@ const CASES: &[(&str, &str, By)] = &[
         "grep -r only_s sub >> sub/s.md; tail -1 sub/s.md; printf 'only_md\\n' > sub/s.md",
         By::Rush,
     ),
+    // found by GREP_SEED=731904: single-file -lv uses BSD command grep semantics,
+    // and -R with a symlink in a later operand must fall back before writing output
+    ("main", "grep -lv 'only_a|zzz_none' empty.txt", By::Rush),
+    ("main", "grep -lv 'only_[a-z]*' b.txt", By::Rush),
+    (
+        "main",
+        "grep -R --include='*.txt' --exclude-dir=deep 'only_[a-z]*' sub .",
+        By::Zsh,
+    ),
 ];
 
 #[test]

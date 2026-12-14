@@ -34,8 +34,42 @@ pub fn is_tool(name: &str) -> bool {
     (2..=8).contains(&n) && TOOLS.contains(&name)
 }
 
+/// True if the program of the system writes an error before output that comes first
+/// here. It holds its output back, and writes the errors at once: when the two go to
+/// one place, as in Claude Code, the order of the lines is its own.
+fn late_error(name: &str, args: &[String]) -> bool {
+    let holds = matches!(name, "wc" | "head" | "grep" | "cut" | "sed")
+        || (name == "cat" && args.iter().any(|a| a.len() > 1 && a.starts_with('-')));
+    if !holds || !one_place() {
+        return false;
+    }
+    let mut operands = args.iter().filter(|a| !a.starts_with('-'));
+    // the first operand of `grep` and of `sed` is not a file
+    if matches!(name, "grep" | "sed") {
+        operands.next();
+    }
+    let readable = |a: &&String| stat(a).is_some() && sys::readable(a);
+    operands.skip_while(|a| !readable(a)).any(|a| !readable(&a))
+}
+
+/// True if standard output and standard error are one file or pipe, not a terminal.
+fn one_place() -> bool {
+    let id = |fd| fstat(fd).map(|s| (s.st_dev, s.st_ino));
+    unsafe { libc::isatty(1) == 0 && id(1) == id(2) }
+}
+
 pub fn run_with_guard(name: &str, args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
-    let r = run_inproc_direct(name, args, io, guard_active);
+    // the message for a folder is not the same in each program: the program gives it
+    let folder = matches!(
+        name,
+        "cat" | "wc" | "head" | "tail" | "sed" | "sort" | "uniq" | "cut"
+    ) && args.iter().any(|a| stat(a).is_some_and(|st| is_dir(&st)));
+    let hidden = name == "wc" && byte_order_locale() && args.iter().any(|a| !a.is_ascii());
+    let r = if folder || hidden || late_error(name, args) {
+        None
+    } else {
+        run_inproc_direct(name, args, io, guard_active)
+    };
     if r.is_none() && std::env::var_os("RUSH_TOOL_STRICT").is_some() {
         // for the tests: show that the form is not run in the process
         msg(io, &format!("rush: {name}: not an in-process form"));
@@ -1444,7 +1478,7 @@ fn parse_duration_secs(s: &str) -> Option<f64> {
         return None;
     }
     let v: f64 = num.parse().ok()?;
-    if !v.is_finite() || v < 0.0 || v > 86400.0 {
+    if !v.is_finite() || !(0.0..=86400.0).contains(&v) {
         return None;
     }
     Some(v)

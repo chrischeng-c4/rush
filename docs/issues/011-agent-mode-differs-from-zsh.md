@@ -1,6 +1,6 @@
 # 011 agent 模式：目前與 zsh 結果不同的情況
 
-- 狀態：未開始
+- 狀態：完成（PR #8 與 #9，2026-12-14）
 - 優先級：P0
 - 依賴：無。**008（試行與推出）依賴本 issue：本 issue 完成之前，任何 agent 都不得使用 rush。**
 
@@ -35,15 +35,15 @@
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] 第 1 點的兩個命令（`ls *.zzz; echo after` 與 `ls *.zzz || echo after`）各有一個測試，與 zsh 比對 stdout、stderr、結束狀態，結果相同。
-- [ ] 第 2 點的內建命令有測試，結束狀態相同；錯誤訊息的文字的結論已寫入 README。
-- [ ] 第 3 點：`echo *.txt` 在 C 與 en_US.UTF-8 各有測試，結果與 zsh 相同。
-- [ ] 第 4 點：`grep foo bom.txt` 與 stdin 以 BOM 開頭的測試，輸出與 zsh 相同。
-- [ ] 差分測試存在，可以重複執行，並列出所有不同的案例；目前已知的差異為零，或每一個都有 issue 編號。
-- [ ] `c372e5b` 與 `834b8b9` 的審查結論寫在本 issue 中（採用、修改或拒絕）。
-- [ ] 在 008 開始之前，這個 issue 的所有驗收條件都完成，並在路線圖中標示為完成。
-- [ ] 第 6 點：名稱含 `snapshot-bash-` 的 invocation 交給 bash，不啟動 zsh；測試對 bash 比對 stdout、stderr、結束狀態。測試記錄 bash 的版本（macOS 的 3.2，與 Homebrew 的版本若有）。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] 第 1 點的兩個命令（`ls *.zzz; echo after` 與 `ls *.zzz || echo after`）各有一個測試，與 zsh 比對 stdout、stderr、結束狀態，結果相同。
+- [x] 第 2 點的內建命令有測試，結束狀態相同；錯誤訊息的文字的結論已寫入 README。
+- [x] 第 3 點：`echo *.txt` 在 C 與 en_US.UTF-8 各有測試，結果與 zsh 相同。
+- [x] 第 4 點：`grep foo bom.txt` 與 stdin 以 BOM 開頭的測試，輸出與 zsh 相同。
+- [x] 差分測試存在，可以重複執行，並列出所有不同的案例；目前已知的差異為零，或每一個都有 issue 編號。
+- [x] `c372e5b` 與 `834b8b9` 的審查結論寫在本 issue 中（採用、修改或拒絕）。
+- [x] 在 008 開始之前，這個 issue 的所有驗收條件都完成，並在路線圖中標示為完成。
+- [x] 第 6 點：名稱含 `snapshot-bash-` 的 invocation 交給 bash，不啟動 zsh；測試對 bash 比對 stdout、stderr、結束狀態。測試記錄 bash 的版本（macOS 的 3.2，與 Homebrew 的版本若有）。
 
 ## 風險
 
@@ -51,3 +51,43 @@
 - 排序規則依 locale 與 zsh 版本而定。
 - 差分測試若只測少數形式，會漏掉其他差異。測試的範圍要寫明。
 - 若修正第 1 點，會改變所有 glob 的錯誤路徑；要確認 guard 的檢查仍在執行前完成。
+
+## 結果（2026-12-14）
+
+比對的對象：zsh 5.9、bash 3.2.57(1)-release（這台機器沒有 Homebrew 的 bash）、真實 snapshot 的選項。
+
+### 做法
+
+rush 能得到完全相同結果的形式就自己執行。其他形式在任何指令執行**之前**把整個呼叫交給 zsh。少數只在展開後才知道的情況（`test`、`[`、`printf` 的某些格式、算術的錯誤訊息），只把那一個 builtin 交給 `zsh -f -c`。
+
+### 交給 zsh 的形式（`src/agent.rs` 的 `Check`）
+
+- **指令名稱**：名稱不是 literal；zsh 自己的保留字與 rush 沒有的 builtin（例如 `print`、`source`、`[[`、`setopt`）；snapshot 裡的 alias 與 function（除了 README 寫的例外）。
+- **builtin 的參數**：`cd`（兩個以上的字、其他旗標、有 `CDPATH` 或 `chpwd`）、`break`／`continue`（不在迴圈裡、次數不是正整數）、`exit`／`return`／`shift`（不是數字；`trap` 裡的 `exit`、`return`）、`read`、`unset`、`export`、`local`、`set`、`trap`、`wait`、`kill`、`command` 中少見的寫法。
+- **`trap`**：`INT`、`TERM`、`HUP`、`QUIT`、`EXIT` 以外的訊號；函式、subshell、`$( )`、pipeline 或背景工作裡的 `EXIT`。
+- **特殊參數**的指定（`status`、`path`、`argv`、`UID`、`options` 等）。
+- **背景**：`a && b &`、`a || b &`（zsh 在 shell 本身執行前面的部分，所以 `cd dir && server &` 會改變目前資料夾）、`! cmd &`、`x=1 &`。
+- **語法與展開**：`! !`、沒有 `{` 的 `}`、`=word`、字裡的 `<`、`>`、brace expansion、`**`、沒有 `]` 的 `[`、歷史修飾字（`$x:h`）、`$#name`、`$+x`、`$=x`、`$~x`、不認得的 `~user`、參數後的 subscript、`export` 參數裡的 `:~`。
+- **算術**：小數、位元運算子、`[`、`#`、`<<`、`>>`、含底線的數字、`;`、引號或換行（zsh 可能把 `$((...))` 讀成 command substitution）。
+- **redirection**：目標是 pattern；fd 不是數字；同一個 fd 有兩個目標（MULTIOS）。
+- **pipeline**：最後一段會改變 shell 本身。
+- **locale**：`C` 之類的 locale 下依字元切割的展開。
+- **snapshot**：含有會改變指令意義的 `setopt`／`unsetopt`／`set`（例如 `nullglob`、`globdots`、`shwordsplit`、`nonomatch`、`pipefail`、`noclobber`），或有 `alias -g`、`alias -s`。
+- **`snapshot-bash-`**：整個呼叫交給 bash。
+- **`.zshenv`**：`/etc/zshenv` 或 `${ZDOTDIR:-$HOME}/.zshenv` 有註解與 `. "$HOME/.cargo/env"` 以外的敘述時，整個呼叫交給 zsh（rush 不讀這些檔案）。
+
+### 已知的限制
+
+- 同時執行的 process 寫出訊息的先後（pipeline 的兩端、背景工作）不保證相同；zsh 自己兩次執行也可能不同。
+- `grep -r`、`find` 走訪途中遇到不能讀的資料夾時，stdout 與 stderr 合併後的行順序只用少數例子比對過。
+
+### 兩個提交的審查結論
+
+- `c372e5b`（BOM）：**採用**。`grep`、`cat`、`head`、`wc`、`read` 的 BOM 情況與 zsh 相同（測試 `byte_order_mark`）。另外修了 `C` locale 下 `${#x}` 沒有數 byte 的問題。
+- `834b8b9`（錯誤訊息）：**重做**。它只處理單行指令的 glob 訊息。現在 `src/zsh.rs` 依 zsh 的規則產生所有訊息的前綴與行號。
+
+### 測試
+
+- `tests/agent_zsh.rs`：和 zsh（或 bash）比對固定的指令。
+- `tests/agent_zsh_random.rs`：依 seed 產生指令，比對 stdout、stderr、結束狀態、目前資料夾與檔案。短版在一般測試與 CI；長版 `ZSH_SEED=<n> ZSH_CASES=<n> cargo test --release --test agent_zsh_random -- --ignored --nocapture`。rush 自己執行的比例約 45%（其餘是產生器刻意放進的 zsh 形式）。
+
