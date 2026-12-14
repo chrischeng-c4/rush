@@ -267,3 +267,46 @@ fn sh_echo_non_literal_and_escape_parity() {
         }
     }
 }
+
+/// Issue #13: safe literal-path `source`/`.` scripts run in-process through `sh`/`zsh` shims
+/// while zsh-only or missing sourced files defer cleanly to the real shell.
+#[test]
+fn shim_safe_literal_source_runs_in_rush_and_unsafe_falls_back() {
+    let e = ShimEnv::new("013-shim-source");
+    std::fs::write(e.fx.dir.join("env.sh"), "GREETING='hello from env'\n").unwrap();
+    std::fs::write(e.fx.dir.join("zsh_arr.sh"), "a=(one two)\necho $a[2]\n").unwrap();
+
+    for (shim, script, real_shell, want_route) in [
+        ("sh", ". ./env.sh && echo \"$GREETING\"", "/bin/sh", "rush"),
+        (
+            "zsh",
+            "source ./env.sh && echo \"$GREETING\"",
+            "/bin/zsh",
+            "rush",
+        ),
+        ("zsh", "source ./zsh_arr.sh", "/bin/zsh", "zsh"),
+        (
+            "sh",
+            ". ./no_such_env.sh 2>/dev/null; echo $?",
+            "/bin/sh",
+            "sh",
+        ),
+    ] {
+        let (r, trace) = e.run_shim(shim, &["-c", script], &[]);
+        let ref_out = run_in(&e.fx.dir, real_shell, &["-c", script], None, &[]);
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            want_route,
+            "unexpected route for {shim} `{script}`: trace={trace:?}"
+        );
+        assert_eq!(r.code, ref_out.code, "code mismatch for {shim} `{script}`");
+        assert_eq!(
+            r.stdout, ref_out.stdout,
+            "stdout mismatch for {shim} `{script}`"
+        );
+        assert_eq!(
+            r.stderr, ref_out.stderr,
+            "stderr mismatch for {shim} `{script}`"
+        );
+    }
+}

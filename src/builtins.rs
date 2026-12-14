@@ -1776,10 +1776,12 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         }
     };
     let mut path = file.clone();
+    let search_cwd_first = !(sh.opts.zsh && name == ".");
     if !file.contains('/')
-        && std::fs::metadata(file)
-            .map(|m| !m.is_file())
-            .unwrap_or(true)
+        && (!search_cwd_first
+            || std::fs::metadata(file)
+                .map(|m| !m.is_file())
+                .unwrap_or(true))
     {
         for dir in sh.var_str("PATH").split(':') {
             let p = format!("{dir}/{file}");
@@ -1799,7 +1801,11 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             return Ok(1);
         }
     };
-    let prog = match parser::parse(&src) {
+    let prog = match if sh.opts.zsh {
+        parser::parse_zsh(&src)
+    } else {
+        parser::parse(&src)
+    } {
         Ok(p) => p,
         Err(e) => {
             sys::err(&format!("{file}: {}", e.msg));

@@ -1594,3 +1594,125 @@ fn claude_v21_invocation_forms_match_zsh_and_keep_guards() {
         );
     }
 }
+
+/// Issue #13: safe literal-path `source`/`.` scripts run in-process in `rush` (cached
+/// by `(dev, ino, mtime)` with recursion/size/guard checks), while missing, dynamic,
+/// oversized, post-cd relative, cyclic, and zsh-only sourced scripts defer cleanly to `zsh`.
+#[test]
+fn safe_literal_source_scripts_run_in_process_and_unsafe_defer_or_block() {
+    let env = Env::new("agent-source-13");
+    let dir = &env.fx.dir;
+
+    // 1. Simple .env file + helper script
+    std::fs::write(
+        dir.join(".env"),
+        "# comment\nexport APP_MODE=prod\nAPI_PORT=8080\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("helper.sh"),
+        "greet() { echo \"hi $1 ($APP_MODE:$API_PORT)\"; }\nHELPER_READY=yes\n",
+    )
+    .unwrap();
+
+    // 2. Nested sourcing: outer.sh sources ./inner.sh
+    std::fs::write(dir.join("inner.sh"), "INNER_VAL=from_inner\n").unwrap();
+    std::fs::write(
+        dir.join("outer.sh"),
+        "source ./inner.sh\nOUTER_VAL=\"outer+${INNER_VAL}\"\n",
+    )
+    .unwrap();
+
+    // 3. Zsh-only syntax inside sourced file -> must defer to zsh
+    std::fs::write(dir.join("zsh_only.sh"), "arr=(alpha beta)\necho $arr[2]\n").unwrap();
+
+    // 4. Cyclic sourcing guarded by counter so zsh exits cleanly -> must defer to zsh
+    std::fs::write(
+        dir.join("cycle_a.sh"),
+        "N=$(( ${N:-0} + 1 ))\nif [ \"$N\" -lt 3 ]; then source ./cycle_b.sh; fi\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("cycle_b.sh"), "source ./cycle_a.sh\n").unwrap();
+
+    // 5. Oversized sourced file (> 64 KiB cap) -> must defer to zsh
+    let mut big = String::new();
+    for i in 0..3000 {
+        big.push_str(&format!("# padding line {i:04} 0123456789abcdef\n"));
+    }
+    big.push_str("BIG_OK=1\n");
+    std::fs::write(dir.join("big.sh"), &big).unwrap();
+
+    // 6. Subdirectory .env for post-cd relative source -> must defer to zsh
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/.env"), "SUB_VAR=from_sub\n").unwrap();
+
+    // 7. Destructive command inside sourced file -> must be blocked by guard
+    std::fs::write(dir.join("evil.sh"), "sudo rm -rf /\n").unwrap();
+
+    let abs_helper = dir.join("helper.sh").display().to_string();
+
+    // Cases that MUST run in-process in `rush` and match `zsh -c`
+    let inproc_cases = [
+        "source .env && echo \"$APP_MODE:$API_PORT\"".to_string(),
+        "source ./.env && source ./helper.sh && greet world && echo $HELPER_READY".to_string(),
+        ". ./.env && . ./helper.sh && greet dot".to_string(),
+        format!("source {abs_helper} && echo $HELPER_READY"),
+        "source ./outer.sh && echo \"$OUTER_VAL\"".to_string(),
+        // Repeated sourcing of same file exercises (dev, ino, mtime) cache
+        "source .env && source .env && echo $APP_MODE".to_string(),
+    ];
+
+    for cmd in &inproc_cases {
+        let inv = env.inv(cmd, true);
+        let (o, cwd, tr) = env.rush_inv(&inv, None);
+        assert_eq!(route(&tr), "rush", "expected rush for `{cmd}`, got {tr:?}");
+        assert_eq!(o.code, 0, "`{cmd}` failed: {}", o.stderr);
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(&inv, None);
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd),
+                "parity mismatch for `{cmd}`"
+            );
+        }
+    }
+
+    // Cases that MUST defer cleanly to `zsh` and still match `zsh -c`
+    let fallback_cases = [
+        "source ./missing_file_13.sh 2>/dev/null; echo $?",
+        ". ./missing_file_13.sh 2>/dev/null; echo $?",
+        "f=./helper.sh; source \"$f\" && echo $HELPER_READY",
+        "source ./zsh_only.sh",
+        "source ./cycle_a.sh && echo \"N=$N\"",
+        "source ./big.sh && echo $BIG_OK",
+        "cd sub && source .env && echo $SUB_VAR",
+    ];
+
+    for cmd in fallback_cases {
+        let inv = env.inv(cmd, true);
+        let (o, cwd, tr) = env.rush_inv(&inv, None);
+        assert_eq!(
+            route(&tr),
+            "zsh",
+            "expected zsh fallback for `{cmd}`, got {tr:?}"
+        );
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(&inv, None);
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd),
+                "fallback parity mismatch for `{cmd}`"
+            );
+        }
+    }
+
+    // Destructive command inside sourced file MUST be blocked (exit 126)
+    let evil_inv = env.inv("source ./evil.sh", true);
+    let (o, _, tr) = env.rush_inv(&evil_inv, None);
+    assert_eq!(
+        route(&tr),
+        "blocked",
+        "expected guard block for evil.sh, got {tr:?}"
+    );
+    assert_eq!(o.code, 126);
+}

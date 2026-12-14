@@ -35,6 +35,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
@@ -1905,6 +1906,41 @@ fn own_input(redirs: &[Redirect]) -> bool {
     })
 }
 
+/// Maximum size of a literal-path `source`/`.` target that rush inspects for in-process execution.
+const SOURCE_MAX_BYTES: u64 = 65_536;
+/// Maximum nested `source`/`.` depth inspected for in-process execution.
+const SOURCE_MAX_DEPTH: u32 = 8;
+
+type SourceCacheKey = (u64, u64, i64, i64);
+
+#[derive(Clone)]
+enum SourceCacheEntry {
+    Safe,
+    Defer(String),
+    Deny(String),
+}
+
+/// Stat and read a static literal `source`/`.` target if it is a small regular UTF-8 file.
+fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, String), String> {
+    if path.is_empty() || path.starts_with('-') {
+        return Err("unsupported source path".into());
+    }
+    // `. file` without `/` searches $PATH rather than CWD in POSIX/zsh; require `/` for `.`.
+    if name == "." && !path.contains('/') {
+        return Err("`.' without slash searches PATH".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|_| "target not readable".to_string())?;
+    if !meta.is_file() {
+        return Err("target is not a regular file".into());
+    }
+    if meta.len() > SOURCE_MAX_BYTES {
+        return Err("target exceeds size cap".into());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "target not readable".to_string())?;
+    let src = String::from_utf8(bytes).map_err(|_| "target is not UTF-8".to_string())?;
+    Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), src))
+}
+
 struct Check<'a> {
     index: &'a Index,
     /// The text of the command.
@@ -1930,6 +1966,16 @@ struct Check<'a> {
     lit_vars: RefCell<HashMap<String, Option<String>>>,
     /// The depth of pipelines and jobs in the background around the command.
     apart: Cell<i32>,
+    /// True if an earlier command in this script may change the working directory.
+    cwd_changed: Cell<bool>,
+    /// Current nested `source`/`.` inspection depth.
+    source_depth: Cell<u32>,
+    /// Active `(dev, ino)` files being inspected to prevent cyclic `source`/`.` recursion.
+    source_active: RefCell<HashSet<(u64, u64)>>,
+    /// Per-check cache of inspected `source`/`.` files keyed by `(dev, ino, mtime, mtime_nsec)`.
+    source_cache: RefCell<HashMap<SourceCacheKey, SourceCacheEntry>>,
+    /// Guard denial uncovered inside a literal `source`/`.` target.
+    guard_denied: RefCell<Option<String>>,
 }
 
 impl<'a> Check<'a> {
@@ -1947,6 +1993,11 @@ impl<'a> Check<'a> {
             in_trap: Cell::new(false),
             lit_vars: RefCell::new(HashMap::new()),
             apart: Cell::new(0),
+            cwd_changed: Cell::new(false),
+            source_depth: Cell::new(0),
+            source_active: RefCell::new(HashSet::new()),
+            source_cache: RefCell::new(HashMap::new()),
+            guard_denied: RefCell::new(None),
         }
     }
 
@@ -2466,7 +2517,7 @@ impl Check<'_> {
         if from_var
             && matches!(
                 name.as_str(),
-                "export" | "local" | "typeset" | "readonly" | "which" | "setopt"
+                "export" | "local" | "typeset" | "readonly" | "which" | "setopt" | "source" | "."
             )
         {
             return Err("the name of the command is not literal".into());
@@ -2505,8 +2556,16 @@ impl Check<'_> {
                 "`{name}' is an alias or a function of the snapshot"
             ));
         }
+        if matches!(name.as_str(), "source" | ".") && !defined {
+            self.check_source(&name, &args)?;
+            self.lit_vars.borrow_mut().clear();
+            return Ok(());
+        }
         if ZSH_COMMANDS.contains(&name.as_str()) {
             return Err(format!("`{name}' is a command of zsh"));
+        }
+        if matches!(name.as_str(), "cd" | "pushd" | "popd" | "chdir") {
+            self.cwd_changed.set(true);
         }
         // `[` is the command here, not the start of a pattern
         if !(sc.words.len() > 1 && name == "[") {
@@ -2553,6 +2612,111 @@ impl Check<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Inspect a literal-path `source`/`.` target for safe in-process execution (Issue #13).
+    fn check_source(&self, name: &str, args: &[Option<String>]) -> Reason {
+        let defer = |why: &str| Err(format!("`{name}' is a command of zsh ({why})"));
+        if args.len() != 1 {
+            return defer("extra or missing arguments");
+        }
+        let Some(Some(path)) = args.first() else {
+            return defer("dynamic path");
+        };
+        if !path.starts_with('/') && (self.cwd_changed.get() || self.repeated.get() > 0) {
+            return defer("relative path after cwd change");
+        }
+        let (dev, ino, mtime, mtime_nsec, src) = match stat_regular_source(name, path) {
+            Ok(v) => v,
+            Err(why) => return defer(&why),
+        };
+        let key: SourceCacheKey = (dev, ino, mtime, mtime_nsec);
+        if let Some(entry) = self.source_cache.borrow().get(&key).cloned() {
+            return match entry {
+                SourceCacheEntry::Safe => Ok(()),
+                SourceCacheEntry::Deny(r) => {
+                    *self.guard_denied.borrow_mut() = Some(r.clone());
+                    Err(r)
+                }
+                SourceCacheEntry::Defer(r) => Err(r),
+            };
+        }
+        if self.source_depth.get() >= SOURCE_MAX_DEPTH
+            || self.source_active.borrow().contains(&(dev, ino))
+        {
+            return defer("recursion limit");
+        }
+        let prog = match parser::parse_zsh(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(r) = guard::deny_text(&src) {
+                    *self.guard_denied.borrow_mut() = Some(r.clone());
+                    self.source_cache
+                        .borrow_mut()
+                        .insert(key, SourceCacheEntry::Deny(r.clone()));
+                    return Err(r);
+                }
+                let msg = format!("`{name}' is a command of zsh (parse error: {})", e.msg);
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
+                return Err(msg);
+            }
+        };
+        match guard::check(&prog) {
+            Verdict::Deny(r) => {
+                *self.guard_denied.borrow_mut() = Some(r.clone());
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Deny(r.clone()));
+                return Err(r);
+            }
+            Verdict::Runtime(what) => {
+                let msg = format!("`{name}' is a command of zsh ({what})");
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
+                return Err(msg);
+            }
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(&src) {
+                    *self.guard_denied.borrow_mut() = Some(r.clone());
+                    self.source_cache
+                        .borrow_mut()
+                        .insert(key, SourceCacheEntry::Deny(r.clone()));
+                    return Err(r);
+                }
+                let msg = format!("`{name}' is a command of zsh (opaque guard)");
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
+                return Err(msg);
+            }
+            Verdict::Allow => {}
+        }
+        self.source_active.borrow_mut().insert((dev, ino));
+        self.source_depth.set(self.source_depth.get() + 1);
+        let res = self.program(&prog);
+        self.source_depth.set(self.source_depth.get() - 1);
+        self.source_active.borrow_mut().remove(&(dev, ino));
+        match res {
+            Ok(()) => {
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Safe);
+                Ok(())
+            }
+            Err(why) => {
+                if self.guard_denied.borrow().is_some() {
+                    return Err(why);
+                }
+                let msg = format!("`{name}' is a command of zsh ({why})");
+                self.source_cache
+                    .borrow_mut()
+                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
+                Err(msg)
+            }
+        }
     }
 
     /// What a builtin does in another way in zsh with these arguments.
@@ -3306,7 +3470,11 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh) {
+    let mut state = DialectCheckState::default();
+    if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh, &mut state) {
+        if let Some(denied) = state.guard_denied {
+            blocked(&denied);
+        }
         match verdict {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and sh runs this command ({reason}), so the guard cannot check it then"
@@ -3457,6 +3625,7 @@ pub fn run(inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
+    let mut guard_denied_in_source = None;
     let to_zsh = if zsh.ends_with("bash") {
         Some("a call of bash: rush has no bash rules".to_string())
     } else if !quiet_zshenv() {
@@ -3466,11 +3635,16 @@ pub fn run(inv: &OsStr) -> ! {
             Some(reason)
         } else {
             let check = Check::new(&index, &parsed.command);
-            check.whole(&prog).err()
+            let res = check.whole(&prog).err();
+            guard_denied_in_source = check.guard_denied.into_inner();
+            res
         }
     } else {
         Some("the snapshot has a statement that rush cannot apply".to_string())
     };
+    if let Some(reason) = guard_denied_in_source {
+        blocked(&reason);
+    }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
         match verdict {
@@ -3618,17 +3792,154 @@ const SHIM_UNSUPPORTED_CMDS: &[&str] = &[
     "builtin",
 ];
 
-fn check_dialect_prog(prog: &Program, dialect: Dialect) -> Reason {
+#[derive(Default)]
+struct DialectCheckState {
+    cwd_changed: bool,
+    source_depth: u32,
+    source_active: HashSet<(u64, u64)>,
+    source_cache: HashMap<SourceCacheKey, SourceCacheEntry>,
+    guard_denied: Option<String>,
+}
+
+fn check_dialect_source(
+    name: &str,
+    sc: &SimpleCmd,
+    dialect: Dialect,
+    state: &mut DialectCheckState,
+) -> Reason {
+    let defer = |why: &str| {
+        Err(format!(
+            "builtin `{name}' deferred to {} ({why})",
+            dialect.name()
+        ))
+    };
+    if name == "source" && dialect == Dialect::Sh {
+        return defer("non-POSIX source in sh");
+    }
+    if sc.words.len() != 2 {
+        return defer("extra or missing arguments");
+    }
+    let Some(path) = literal(&sc.words[1]) else {
+        return defer("dynamic path");
+    };
+    if !path.starts_with('/') && state.cwd_changed {
+        return defer("relative path after cwd change");
+    }
+    let (dev, ino, mtime, mtime_nsec, src) = match stat_regular_source(name, &path) {
+        Ok(v) => v,
+        Err(why) => return defer(&why),
+    };
+    let key: SourceCacheKey = (dev, ino, mtime, mtime_nsec);
+    if let Some(entry) = state.source_cache.get(&key).cloned() {
+        return match entry {
+            SourceCacheEntry::Safe => Ok(()),
+            SourceCacheEntry::Deny(r) => {
+                state.guard_denied = Some(r.clone());
+                Err(r)
+            }
+            SourceCacheEntry::Defer(r) => Err(r),
+        };
+    }
+    if state.source_depth >= SOURCE_MAX_DEPTH || state.source_active.contains(&(dev, ino)) {
+        return defer("recursion limit");
+    }
+    let prog = match if dialect == Dialect::Zsh {
+        parser::parse_zsh(&src)
+    } else {
+        parser::parse(&src)
+    } {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(r) = guard::deny_text(&src) {
+                state.guard_denied = Some(r.clone());
+                state
+                    .source_cache
+                    .insert(key, SourceCacheEntry::Deny(r.clone()));
+                return Err(r);
+            }
+            let msg = format!(
+                "builtin `{name}' deferred to {} (parse error: {})",
+                dialect.name(),
+                e.msg
+            );
+            state
+                .source_cache
+                .insert(key, SourceCacheEntry::Defer(msg.clone()));
+            return Err(msg);
+        }
+    };
+    match guard::check(&prog) {
+        Verdict::Deny(r) => {
+            state.guard_denied = Some(r.clone());
+            state
+                .source_cache
+                .insert(key, SourceCacheEntry::Deny(r.clone()));
+            return Err(r);
+        }
+        Verdict::Runtime(what) => {
+            let msg = format!("builtin `{name}' deferred to {} ({what})", dialect.name());
+            state
+                .source_cache
+                .insert(key, SourceCacheEntry::Defer(msg.clone()));
+            return Err(msg);
+        }
+        Verdict::Opaque => {
+            if let Some(r) = guard::deny_text(&src) {
+                state.guard_denied = Some(r.clone());
+                state
+                    .source_cache
+                    .insert(key, SourceCacheEntry::Deny(r.clone()));
+                return Err(r);
+            }
+            let msg = format!(
+                "builtin `{name}' deferred to {} (opaque guard)",
+                dialect.name()
+            );
+            state
+                .source_cache
+                .insert(key, SourceCacheEntry::Defer(msg.clone()));
+            return Err(msg);
+        }
+        Verdict::Allow => {}
+    }
+    state.source_active.insert((dev, ino));
+    state.source_depth += 1;
+    let res = check_dialect_prog(&prog, dialect, state);
+    state.source_depth -= 1;
+    state.source_active.remove(&(dev, ino));
+    match res {
+        Ok(()) => {
+            state.source_cache.insert(key, SourceCacheEntry::Safe);
+            Ok(())
+        }
+        Err(why) => {
+            if state.guard_denied.is_some() {
+                return Err(why);
+            }
+            let msg = format!("builtin `{name}' deferred to {} ({why})", dialect.name());
+            state
+                .source_cache
+                .insert(key, SourceCacheEntry::Defer(msg.clone()));
+            Err(msg)
+        }
+    }
+}
+
+fn check_dialect_prog(prog: &Program, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     for item in &prog.items {
-        check_dialect_pipeline(&item.andor.first, dialect)?;
+        check_dialect_pipeline(&item.andor.first, dialect, state)?;
         for (_, pl) in &item.andor.rest {
-            check_dialect_pipeline(pl, dialect)?;
+            check_dialect_pipeline(pl, dialect, state)?;
         }
     }
     Ok(())
 }
 
-fn check_dialect_pipeline(pl: &Pipeline, dialect: Dialect) -> Reason {
+fn check_dialect_pipeline(
+    pl: &Pipeline,
+    dialect: Dialect,
+    state: &mut DialectCheckState,
+) -> Reason {
     for (i, c) in pl.cmds.iter().enumerate() {
         let redirs = match c {
             Command::Simple(sc) => &sc.redirs,
@@ -3647,29 +3958,35 @@ fn check_dialect_pipeline(pl: &Pipeline, dialect: Dialect) -> Reason {
             {
                 return Err("non-POSIX redirection in sh".into());
             }
-            check_dialect_parts(&r.word, false, dialect)?;
+            check_dialect_parts(&r.word, false, dialect, state)?;
             if let Some(h) = &r.here {
-                check_dialect_parts(&h.borrow(), true, dialect)?;
+                check_dialect_parts(&h.borrow(), true, dialect, state)?;
             }
         }
     }
     for c in &pl.cmds {
-        check_dialect_cmd(c, dialect)?;
+        check_dialect_cmd(c, dialect, state)?;
     }
     Ok(())
 }
 
-fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
+fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match cmd {
         Command::Simple(sc) => {
             for (_, w) in &sc.assigns {
-                check_dialect_parts(w, true, dialect)?;
+                check_dialect_parts(w, true, dialect, state)?;
             }
             for w in &sc.words {
-                check_dialect_parts(w, false, dialect)?;
+                check_dialect_parts(w, false, dialect, state)?;
             }
             if let Some(first) = sc.words.first() {
                 if let Some(name) = literal(first) {
+                    if matches!(name.as_str(), "source" | ".") {
+                        return check_dialect_source(&name, sc, dialect, state);
+                    }
+                    if matches!(name.as_str(), "cd" | "pushd" | "popd" | "chdir") {
+                        state.cwd_changed = true;
+                    }
                     if SHIM_UNSUPPORTED_CMDS.contains(&name.as_str())
                         || ZSH_COMMANDS.contains(&name.as_str())
                     {
@@ -3686,36 +4003,36 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
             Ok(())
         }
         Command::Compound(c, _) => match c {
-            Compound::Brace(p) | Compound::Subshell(p) => check_dialect_prog(p, dialect),
+            Compound::Brace(p) | Compound::Subshell(p) => check_dialect_prog(p, dialect, state),
             Compound::If { conds, els } => {
                 for (cond, body) in conds {
-                    check_dialect_prog(cond, dialect)?;
-                    check_dialect_prog(body, dialect)?;
+                    check_dialect_prog(cond, dialect, state)?;
+                    check_dialect_prog(body, dialect, state)?;
                 }
                 if let Some(e) = els {
-                    check_dialect_prog(e, dialect)?;
+                    check_dialect_prog(e, dialect, state)?;
                 }
                 Ok(())
             }
             Compound::While { cond, body, .. } => {
-                check_dialect_prog(cond, dialect)?;
-                check_dialect_prog(body, dialect)
+                check_dialect_prog(cond, dialect, state)?;
+                check_dialect_prog(body, dialect, state)
             }
             Compound::For { words, body, .. } => {
                 if let Some(ws) = words {
                     for w in ws {
-                        check_dialect_parts(w, false, dialect)?;
+                        check_dialect_parts(w, false, dialect, state)?;
                     }
                 }
-                check_dialect_prog(body, dialect)
+                check_dialect_prog(body, dialect, state)
             }
             Compound::Case { word, arms, .. } => {
-                check_dialect_parts(word, true, dialect)?;
+                check_dialect_parts(word, true, dialect, state)?;
                 for (pats, body) in arms {
                     for p in pats {
-                        check_dialect_parts(p, false, dialect)?;
+                        check_dialect_parts(p, false, dialect, state)?;
                     }
-                    check_dialect_prog(body, dialect)?;
+                    check_dialect_prog(body, dialect, state)?;
                 }
                 Ok(())
             }
@@ -3723,43 +4040,48 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
                 if dialect != Dialect::Zsh {
                     return Err("[[ ... ]] deferred to real shell".into());
                 }
-                check_dialect_cond(expr, dialect)
+                check_dialect_cond(expr, dialect, state)
             }
         },
-        Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect),
+        Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect, state),
     }
 }
 
-fn check_dialect_cond(expr: &CondExpr, dialect: Dialect) -> Reason {
+fn check_dialect_cond(expr: &CondExpr, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match expr {
-        CondExpr::Word(w) => check_dialect_parts(w, true, dialect),
+        CondExpr::Word(w) => check_dialect_parts(w, true, dialect, state),
         CondExpr::Unary(op, w) => {
             if !crate::builtins::is_unary(op) {
                 return Err(format!("[[ {op} ]] deferred to zsh"));
             }
-            check_dialect_parts(w, true, dialect)
+            check_dialect_parts(w, true, dialect, state)
         }
         CondExpr::Binary(l, op, r) => match op.as_str() {
             "==" | "=" | "!=" => {
-                check_dialect_parts(l, true, dialect)?;
+                check_dialect_parts(l, true, dialect, state)?;
                 zsh_pattern(r)?;
-                check_dialect_parts(r, true, dialect)
+                check_dialect_parts(r, true, dialect, state)
             }
             "<" | ">" | "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                check_dialect_parts(l, true, dialect)?;
-                check_dialect_parts(r, true, dialect)
+                check_dialect_parts(l, true, dialect, state)?;
+                check_dialect_parts(r, true, dialect, state)
             }
             _ => Err(format!("[[ {op} ]] deferred to zsh")),
         },
-        CondExpr::Not(e) => check_dialect_cond(e, dialect),
+        CondExpr::Not(e) => check_dialect_cond(e, dialect, state),
         CondExpr::And(a, b) | CondExpr::Or(a, b) => {
-            check_dialect_cond(a, dialect)?;
-            check_dialect_cond(b, dialect)
+            check_dialect_cond(a, dialect, state)?;
+            check_dialect_cond(b, dialect, state)
         }
     }
 }
 
-fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason {
+fn check_dialect_parts(
+    parts: &[Part],
+    quoted: bool,
+    dialect: Dialect,
+    state: &mut DialectCheckState,
+) -> Reason {
     if !quoted && dialect == Dialect::Zsh {
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
@@ -3795,8 +4117,13 @@ fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason
                 }
             }
             Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => {}
-            Part::DQ(inner) => check_dialect_parts(inner, true, dialect)?,
-            Part::CmdSub(prog) => check_dialect_prog(prog, dialect)?,
+            Part::DQ(inner) => check_dialect_parts(inner, true, dialect, state)?,
+            Part::CmdSub(prog) => {
+                let saved_cwd = state.cwd_changed;
+                let r = check_dialect_prog(prog, dialect, state);
+                state.cwd_changed = saved_cwd;
+                r?;
+            }
             Part::Arith(inner) => {
                 for q in inner {
                     if let Part::Lit(s) = q {
@@ -3805,7 +4132,7 @@ fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason
                         }
                     }
                 }
-                check_dialect_parts(inner, true, dialect)?;
+                check_dialect_parts(inner, true, dialect, state)?;
             }
             Part::Param(pe) => {
                 let special = if dialect == Dialect::Zsh {
@@ -3853,15 +4180,17 @@ fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason
                     | ParamOp::Error { word, .. }
                     | ParamOp::Alt { word, .. }
                     | ParamOp::TrimPrefix { word, .. }
-                    | ParamOp::TrimSuffix { word, .. } => check_dialect_parts(word, true, dialect)?,
+                    | ParamOp::TrimSuffix { word, .. } => {
+                        check_dialect_parts(word, true, dialect, state)?
+                    }
                     ParamOp::Replace { pat, rep, .. } => {
-                        check_dialect_parts(pat, true, dialect)?;
-                        check_dialect_parts(rep, true, dialect)?;
+                        check_dialect_parts(pat, true, dialect, state)?;
+                        check_dialect_parts(rep, true, dialect, state)?;
                     }
                     ParamOp::Substr { off, len } => {
-                        check_dialect_parts(off, true, dialect)?;
+                        check_dialect_parts(off, true, dialect, state)?;
                         if let Some(l) = len {
-                            check_dialect_parts(l, true, dialect)?;
+                            check_dialect_parts(l, true, dialect, state)?;
                         }
                     }
                     ParamOp::Modify(_) => {
@@ -3932,7 +4261,11 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    if let Err(reason) = check_dialect_prog(&prog, dialect) {
+    let mut state = DialectCheckState::default();
+    if let Err(reason) = check_dialect_prog(&prog, dialect, &mut state) {
+        if let Some(denied) = state.guard_denied {
+            blocked(&denied);
+        }
         match verdict {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and {} runs this command ({reason}), so the guard cannot check it then",
@@ -4050,7 +4383,13 @@ pub fn coverage(inv: &OsStr) -> i32 {
             Some("dialect-or-snapshot-fallback")
         } else {
             let check = Check::new(&index, &parsed.command);
-            if check.whole(&prog).is_err() {
+            let err = check.whole(&prog).is_err();
+            if check.guard_denied.into_inner().is_some() {
+                emit(&mut out, "blocked", "guard-deny", Some(&prog));
+                sys::write_all(1, out.as_bytes());
+                return 0;
+            }
+            if err {
                 Some("dialect-or-snapshot-fallback")
             } else {
                 None
