@@ -524,6 +524,16 @@ impl Shell {
         if crate::captools::needs_process_env(name) && !self.env_pristine {
             return false;
         }
+        if name == "xargs" {
+            let here_path = self
+                .vars
+                .get("PATH")
+                .filter(|v| v.exported)
+                .map(|v| v.val.as_str());
+            if here_path != std::env::var("PATH").ok().as_deref() {
+                return false;
+            }
+        }
         // A tool reads the environment of the process. If the shell has another value
         // for a variable that changes the result, the real program runs.
         for n in tools::ENV_NAMES {
@@ -1490,7 +1500,8 @@ impl Shell {
     fn is_fusible_tool(name: &str) -> bool {
         matches!(
             name,
-            "grep"
+            "awk"
+                | "grep"
                 | "cat"
                 | "head"
                 | "tail"
@@ -1503,6 +1514,7 @@ impl Shell {
                 | "sed"
                 | "base64"
                 | "shasum"
+                | "xargs"
         )
     }
 
@@ -1595,8 +1607,11 @@ impl Shell {
         if self.opts.pipefail && stages[1..].iter().any(|a| a[0] == "head") {
             return None;
         }
-        // Do not consume shell's own stdin in stage 0 if stage 0 has no file operands (except `ls`).
-        if stages[0][0] != "ls" && stages[0].len() == 1 {
+        // Do not consume shell's own stdin in stage 0 if stage 0 reads stdin.
+        if stages[0][0] == "xargs"
+            || (stages[0][0] == "awk" && !crate::awk_xargs::awk_has_files(&stages[0][1..]))
+            || (stages[0][0] != "ls" && stages[0].len() == 1)
+        {
             return None;
         }
         let n = stages.len();
@@ -1626,7 +1641,8 @@ impl Shell {
                 sys::close(in_fd);
             }
             let mut io = if last { Io::fd() } else { Io::capture() };
-            let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) else {
+            let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
+            else {
                 restore0(self, saved0);
                 return None;
             };
@@ -2211,7 +2227,8 @@ impl Shell {
                 }
             }
             let mut io = Io::fd();
-            if let Some(st) = tools::run(&argv[0], &argv[1..], &mut io) {
+            if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
+            {
                 io.flush();
                 self.restore_stdin(keep0);
                 self.restore(saved);
@@ -2451,7 +2468,12 @@ impl Shell {
             return builtins::run(self, &argv[0], &argv[1..], io);
         }
         if self.tool_usable(&argv[0]) {
-            if let Some(st) = tools::run(&argv[0], &argv[1..], io) {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
+            if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], io, self.opts.guard) {
                 return Ok(st);
             }
         }
