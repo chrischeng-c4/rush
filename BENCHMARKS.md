@@ -417,3 +417,24 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 註記：
 - `git` 讀寫子集（`src/git/`，含動態 `dlopen` `libz.1.dylib`）與 `gcloud config`（`src/gcloud.rs`）免除外部程式與 Python runtime 啟動，`gcloud config get-value` CPU 時間由 `388.82 ms` 降至 `3.87 ms`（**100.52×**），`git add && git commit` CPU 由 `50.99 ms` 降至 `7.86 ms`（**6.49×**）。
 - 單次冷啟動 `rush -c "jq ..."` 對 70 B 短 JSON 與 `/usr/bin/jq` 同為單一程序啟動，CPU 相當（2.89 ms 對 2.63 ms）；主要節省來自迴圈、多段 pipeline 及 `gh --json ... --jq ...` 不再額外 fork `jq` 子程序。
+
+### 2026-12-14：全路線圖工具與語法實測（`awk`、`xargs`、`jq` pipeline、`diff`/`du`/`df`、zsh 語法）
+
+量測日期：2026-12-14（`rush` release 二進位檔大小 `2.5M`，`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。以 Python `time.perf_counter()` 與 `resource.getrusage(RUSAGE_CHILDREN)` 在 `LC_ALL=C`、`PATH=/usr/bin:/bin` 下輪流執行各 20 次（預熱 1 次並驗證 stdout/exit code 一致），比較 `/bin/zsh -f -c`（不含 snapshot 載入成本）與 `rush`（開啟 `RUSH_TOOL_STRICT=1`）的中位數 wall / CPU 時間（ms）：
+
+| 指令 | `/bin/zsh -f -c`（wall / CPU） | `rush`（wall / CPU） | 倍率（wall / CPU） |
+|---|---:|---:|---:|
+| `cat big.txt \| awk '{print $2}' \| head -20`（5,000 行） | 13.56 ms / 10.05 ms | 7.02 ms / 2.97 ms | **1.93× / 3.38×** |
+| `printf 'f1.txt\nf2.txt\n' \| xargs wc -l` | 13.91 ms / 6.91 ms | 7.26 ms / 3.35 ms | **1.92× / 2.06×** |
+| `cat items.json \| jq -r '.items[].name' \| head -5`（200 筆） | 12.69 ms / 8.91 ms | 8.10 ms / 3.85 ms | **1.57× / 2.32×** |
+| `diff -u f1.txt f2.txt`（500 行，2 處修改） | 9.81 ms / 3.90 ms | 6.60 ms / 2.43 ms | **1.48× / 1.61×** |
+| `du -sk tree`（200 檔案） | 11.55 ms / 4.50 ms | 7.84 ms / 3.03 ms | **1.47× / 1.48×** |
+| `df -k /tmp` | 10.26 ms / 3.94 ms | 7.06 ms / 2.54 ms | **1.45× / 1.55×** |
+| `s=HelloWorld; echo ${s:l} ${s:u} ${s/World/Rush}`（003a） | 6.68 ms / 2.64 ms | 6.13 ms / 2.41 ms | **1.09× / 1.10×** |
+| `echo {1..20}`（003a） | 6.37 ms / 2.55 ms | 6.24 ms / 2.38 ms | **1.02× / 1.07×** |
+| `cmd=echo; $cmd hello`（003b） | 6.42 ms / 2.44 ms | 6.05 ms / 2.28 ms | **1.06× / 1.07×** |
+
+註記：
+- 上表對照組為裸 `/bin/zsh -f`（無 snapshot）；在實際 Claude Code agent 路徑上（zsh + snapshot 約 13–16 ms CPU），避免回退至 zsh 額外省下約 10–14 ms CPU。
+- `jq` 在 pipeline 中（`cat items.json | jq -r ... | head -5`）由單次冷啟動的 0.91× 提升至 **2.32× CPU**（8.91 ms → 3.85 ms）。
+- `pgrep` 在 macOS Seatbelt 沙盒內系統 `/usr/bin/pgrep` 會因 `sysmond` 受限報錯（exit 3），而 `rush` 原生 `pgrep`（`sysctl KERN_PROC_ALL`）可正常回傳結果（exit 0）。
