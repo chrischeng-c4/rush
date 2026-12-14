@@ -274,7 +274,7 @@ fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
     p.send("\x12");
     p.expect("(reverse-i-search)'alpha': echo alpha_oldest");
     p.send("\r");
-    p.expect("\r\nalpha_oldest");
+    p.expect("\r\n\x1b]133;C\x07alpha_oldest");
     p.expect("\x1b[?2004h");
 
     // 2. Ctrl-R + Right arrow accepts into edit buffer without submitting; we append text and submit.
@@ -283,7 +283,7 @@ fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
     p.send("\x1b[C");
     p.expect("PROMPT> echo beta_middle");
     p.send("_edited\r");
-    p.expect("\r\nbeta_middle_edited");
+    p.expect("\r\n\x1b]133;C\x07beta_middle_edited");
     p.expect("\x1b[?2004h");
 
     // 3. Ctrl-R + lone Esc accepts into edit buffer.
@@ -293,7 +293,7 @@ fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
     std::thread::sleep(Duration::from_millis(60));
     p.expect("PROMPT> echo gamma_last");
     p.send("_esc\r");
-    p.expect("\r\ngamma_last_esc");
+    p.expect("\r\n\x1b]133;C\x07gamma_last_esc");
     p.expect("\x1b[?2004h");
 
     // 4. Ctrl-R + Ctrl-G cancels search and restores pre-search line.
@@ -304,7 +304,7 @@ fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
     p.send("\x07");
     p.expect("PROMPT> echo keep_me");
     p.send("\r");
-    p.expect("\r\nkeep_me");
+    p.expect("\r\n\x1b]133;C\x07keep_me");
     p.expect("\x1b[?2004h");
 
     // 5. Ctrl-R + Ctrl-C cancels search (restoring pre-search line) without interrupting the prompt.
@@ -315,7 +315,7 @@ fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
     p.send("\x03");
     p.expect("PROMPT> echo keep_ctrlc");
     p.send("\r");
-    p.expect("\r\nkeep_ctrlc");
+    p.expect("\r\n\x1b]133;C\x07keep_ctrlc");
     p.expect("\x1b[?2004h");
 
     // 6. Normal Ctrl-C (outside search) still interrupts as before.
@@ -350,12 +350,12 @@ fn prefix_filtered_history_navigation() {
     // Down again: returns to stashed prefix "echo foo".
     p.send("\x1b[B");
     p.send("_stashed\r");
-    p.expect("\r\nfoo_stashed");
+    p.expect("\r\n\x1b]133;C\x07foo_stashed");
     p.expect("\x1b[?2004h");
 
     // Empty stash navigates all history entries normally.
     p.send("\x1b[A\r");
-    p.expect("\r\nfoo_stashed");
+    p.expect("\r\n\x1b]133;C\x07foo_stashed");
     p.expect("\x1b[?2004h");
 
     p.send("exit 0\r");
@@ -382,14 +382,14 @@ fn ghost_autosuggestion_render_and_accept() {
 
     // Submit and verify the accepted full command executes.
     p.send("\r");
-    p.expect("\r\nghost_one ghost_two ghost_three");
+    p.expect("\r\n\x1b]133;C\x07ghost_one ghost_two ghost_three");
     p.expect("\x1b[?2004h");
 
     // Ctrl-E (\x05) at end of line also accepts full ghost suggestion.
     p.send("echo ghost_o");
     p.expect("\x1b[90mne ghost_two ghost_three\x1b[0m");
     p.send("\x05\r");
-    p.expect("\r\nghost_one ghost_two ghost_three");
+    p.expect("\r\n\x1b]133;C\x07ghost_one ghost_two ghost_three");
     p.expect("\x1b[?2004h");
 
     p.send("exit 0\r");
@@ -422,7 +422,7 @@ fn shift_enter_and_word_key_sequences() {
     p.send("two ");
     p.send("\x1b[1;5C");
     p.send(" four\r");
-    p.expect("\r\none two three four");
+    p.expect("\r\n\x1b]133;C\x07one two three four");
     p.expect("\x1b[?2004h");
 
     p.send("exit 0\r");
@@ -545,13 +545,13 @@ fn tab_completion_vars_dirs_and_cli_subcommands() {
     // 1. `$VAR` completion.
     p.send("echo $RUSH_COMPLETE_TEST_\t\r");
     p.expect("echo $RUSH_COMPLETE_TEST_VAR");
-    p.expect("\r\nok");
+    p.expect("\r\n\x1b]133;C\x07ok");
     p.expect("\x1b[?2004h");
 
     // 2. `${VAR` completion (auto-closes with `}`).
     p.send("echo ${RUSH_COMPLETE_TEST_\t\r");
     p.expect("echo ${RUSH_COMPLETE_TEST_VAR}");
-    p.expect("\r\nok");
+    p.expect("\r\n\x1b]133;C\x07ok");
     p.expect("\x1b[?2004h");
 
     // 3. `cd` completes directories only (picks `only_dir_target/` and ignores `only_dir_file.txt`).
@@ -764,7 +764,7 @@ fn multiline_paste_and_ghost_cursor_positioning() {
     p.send("\x01");
     p.expect("PROMPT> echo hello_ghost_world");
     p.send("true && \r");
-    p.expect("\r\nhello_ghost_world");
+    p.expect("\r\n\x1b]133;C\x07hello_ghost_world");
     p.expect("\x1b[?2004h");
 
     p.send("exit 0\r");

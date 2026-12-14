@@ -139,6 +139,32 @@ fn skip_escape(it: &mut std::str::Chars) {
     }
 }
 
+/// Strip OSC 133 shell integration sequences so prompt redraws do not duplicate marks.
+fn strip_osc_133(s: &str) -> String {
+    if !s.contains("\x1b]133;") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("\x1b]133;") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "\x1b]133;".len()..];
+        let bel = after.find('\x07');
+        let st = after.find("\x1b\\");
+        match (bel, st) {
+            (Some(b), Some(st_pos)) if b < st_pos => rest = &after[b + 1..],
+            (Some(b), None) => rest = &after[b + 1..],
+            (_, Some(st_pos)) => rest = &after[st_pos + 2..],
+            (None, None) => {
+                out.push_str(&rest[pos..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Display width of text that may hold escape sequences.
 fn visible_width(s: &str) -> usize {
     let mut w = 0;
@@ -693,7 +719,7 @@ impl Editor {
         st.refresh_custom(&full, cursor_bytes);
     }
 
-    pub fn read_line(&mut self, prompt: &str, sh: &Shell) -> Line {
+    pub fn read_line(&mut self, prompt: &str, sh: &Shell, prompt_end_mark: Option<&str>) -> Line {
         // lines of the prompt before the last one are printed once
         let (head, prompt) = match prompt.rfind('\n') {
             Some(p) => (prompt[..=p].replace('\n', "\r\n"), &prompt[p + 1..]),
@@ -712,9 +738,11 @@ impl Editor {
                 libc::tcsetattr(0, libc::TCSANOW, &raw);
             }
         }
+        let redraw_prompt = strip_osc_133(prompt);
+        let redraw_head = strip_osc_133(&head);
         let mut st = State {
-            prompt,
-            head,
+            prompt: &redraw_prompt,
+            head: redraw_head,
             cols: term_cols(),
             buf: Vec::new(),
             cur: 0,
@@ -723,12 +751,15 @@ impl Editor {
             ghost_shown: false,
         };
         sys::write_all(1, prompt.as_bytes());
+        if let Some(mark) = prompt_end_mark {
+            sys::write_all(1, mark.as_bytes());
+        }
         let mut paste_enabled = have_tty;
         if paste_enabled {
             sys::write_all(1, b"\x1b[?2004h");
         }
         // the cursor is on the row where the prompt ends, which may be below its first row
-        st.row = put_text((0, 0), prompt, st.cols).0;
+        st.row = put_text((0, 0), st.prompt, st.cols).0;
         let mut hist_pos: Option<usize> = None;
         let mut stash = String::new();
         let mut search: Option<ReverseSearch> = None;

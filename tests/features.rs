@@ -574,8 +574,8 @@ fn interactive_session_on_a_pty() {
     let mut p = Pty::spawn(&f.dir);
     // the default prompt
     p.expect("❯");
-    // A prompt that the test can tell from a redraw of the line: it follows a line break.
-    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
+    // A prompt that the test can tell from a redraw of the line: OSC 133;A is only emitted once per prompt.
+    const P: &str = "\x1b]133;A\x07PROMPT> ";
     p.send("PS1='PROMPT> '\r");
     p.expect(P);
     // a command and its output
@@ -588,10 +588,10 @@ fn interactive_session_on_a_pty() {
     p.expect(P);
     // line editing: go to the start of the line, insert, delete
     p.send("cho edited\x01e\r");
-    p.expect("\r\nedited");
+    p.expect("\r\n\x1b]133;C\x07edited");
     p.expect(P);
     p.send("echo abXc\x02\x7f\r");
-    p.expect("\r\nabc");
+    p.expect("\r\n\x1b]133;C\x07abc");
     p.expect(P);
     // a multi-line command uses the continuation prompt
     p.send("for i in 1 2; do\r");
@@ -601,10 +601,10 @@ fn interactive_session_on_a_pty() {
     p.expect(P);
     // history: the up arrow brings back the last command
     p.send("echo from-history\r");
-    p.expect("\r\nfrom-history");
+    p.expect("\r\n\x1b]133;C\x07from-history");
     p.expect(P);
     p.send("\x1b[A\r");
-    p.expect("\r\nfrom-history");
+    p.expect("\r\n\x1b]133;C\x07from-history");
     p.expect(P);
     // completion of a file name
     p.send("cat em\t\r");
@@ -615,11 +615,11 @@ fn interactive_session_on_a_pty() {
     p.expect("^C");
     p.expect(P);
     p.send("echo still-alive\r");
-    p.expect("\r\nstill-alive");
+    p.expect("\r\n\x1b]133;C\x07still-alive");
     p.expect(P);
     // Ctrl-C stops a running command, not the shell
     p.send("sh -c 'echo started; sleep 30'\r");
-    p.expect("\r\nstarted");
+    p.expect("\r\n\x1b]133;C\x07started");
     p.send("\x03");
     p.expect(P);
     p.send("echo status=$?\r");
@@ -683,12 +683,12 @@ fn job_control_on_a_pty() {
     let f = Fixture::new("jobs");
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
-    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
+    const P: &str = "\x1b]133;A\x07PROMPT> ";
     p.send("PS1='PROMPT> '\r");
     p.expect(P);
     // Ctrl-Z stops the foreground job; the shell comes back and the rest of the line does not run
     p.send("sh -c 'echo one; sleep 30; echo resumed'; echo AF$((6*7))TER\r");
-    p.expect("\r\none");
+    p.expect("\r\n\x1b]133;C\x07one");
     p.send("\x1a");
     p.expect("[1]  Stopped");
     let seen = p.expect(P);
@@ -744,7 +744,7 @@ fn job_control_on_a_pty() {
     p.expect(P);
     // a pipeline is one job
     p.send("sh -c 'echo two; sleep 32' | cat\r");
-    p.expect("\r\ntwo");
+    p.expect("\r\n\x1b]133;C\x07two");
     p.send("\x1a");
     p.expect("Stopped   sh -c 'echo two; sleep 32' | cat");
     p.expect(P);
@@ -778,14 +778,14 @@ fn the_line_is_drawn_again_when_the_terminal_changes_size() {
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
     p.send("PS1='PROMPT> '\r");
-    p.expect("\r\n\x1b]133;A\x07PROMPT> ");
+    p.expect("\x1b]133;A\x07PROMPT> ");
     p.send("echo half-typed");
     p.expect("half-typed");
     p.resize(40);
     // the redraw starts at the left edge and shows the prompt and the text again
-    p.expect("\x1b[J\x1b]133;A\x07PROMPT> echo half-typed");
+    p.expect("\x1b[JPROMPT> echo half-typed");
     p.send("-done\r");
-    p.expect("\r\nhalf-typed-done");
+    p.expect("\r\n\x1b]133;C\x07half-typed-done");
     p.send("exit\r");
     assert_eq!(p.wait(), 0);
 }
@@ -1357,7 +1357,7 @@ fn env_boot_interactive_minimal_path_and_osc_133_a() {
 
     // Check hydrated PATH and re-pinned RUSH_SHIM_DIR after ~/.rushrc
     // Match `\r\n\x1b]133;A\x07` so we wait for the next prompt after command output (not the Enter redraw).
-    const NEXT_PROMPT: &str = "\r\n\x1b]133;A\x07";
+    const NEXT_PROMPT: &str = "\x1b]133;A\x07";
     p.send("echo PATH=$PATH\r");
     let line = p.expect(NEXT_PROMPT);
     assert!(
@@ -1498,7 +1498,7 @@ fn history_builtin_prints_slices_and_clears() {
     // Interactive PTY history command + history -c
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
-    const NEXT_PROMPT: &str = "\r\n\x1b]133;A\x07";
+    const NEXT_PROMPT: &str = "\x1b]133;A\x07";
     p.send("echo hist_alpha\r");
     p.expect("hist_alpha");
     p.expect(NEXT_PROMPT);
@@ -1532,7 +1532,7 @@ fn interactive_bang_command_prefix_and_posix_script_negation() {
     // Interactive prompt strips leading `! ` at top-level so Claude Code HITL `! <cmd>` runs natively
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
-    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
+    const P: &str = "\x1b]133;A\x07PROMPT> ";
     p.send("PS1='PROMPT> '\r");
     p.expect(P);
 
@@ -1541,18 +1541,18 @@ fn interactive_bang_command_prefix_and_posix_script_negation() {
     assert!(out.contains("hitl_a\r\nhitl_b"), "{out:?}");
     p.send("echo st=$?\r");
     let st = p.expect(P);
-    assert!(st.contains("\r\nst=0"), "{st:?}");
+    assert!(st.contains("\r\n\x1b]133;C\x07st=0"), "{st:?}");
 
     p.send("! true && echo bang_ok\r");
     let out = p.expect(P);
-    assert!(out.contains("\r\nbang_ok"), "{out:?}");
+    assert!(out.contains("\r\n\x1b]133;C\x07bang_ok"), "{out:?}");
     p.send("echo st=$?\r");
     let st = p.expect(P);
-    assert!(st.contains("\r\nst=0"), "{st:?}");
+    assert!(st.contains("\r\n\x1b]133;C\x07st=0"), "{st:?}");
 
     p.send("  ! false || echo bang_or_ok\r");
     let out = p.expect(P);
-    assert!(out.contains("\r\nbang_or_ok"), "{out:?}");
+    assert!(out.contains("\r\n\x1b]133;C\x07bang_or_ok"), "{out:?}");
 
     p.send("exit 0\r");
     assert_eq!(p.wait(), 0);

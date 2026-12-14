@@ -38,6 +38,24 @@ fn git_branch(pwd: &str) -> Option<String> {
 }
 
 const OSC_PROMPT_START: &str = "\x1b]133;A\x07";
+const OSC_PROMPT_END: &str = "\x1b]133;B\x07";
+const OSC_CMD_START: &str = "\x1b]133;C\x07";
+
+fn has_osc_133_mark(s: &str, mark: char) -> bool {
+    let mut prefix = [0u8; 7];
+    prefix[..6].copy_from_slice(b"\x1b]133;");
+    prefix[6] = mark as u8;
+    let prefix = std::str::from_utf8(&prefix).unwrap_or("");
+    let mut rest = s;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if after.starts_with('\x07') || after.starts_with("\x1b\\") || after.starts_with(';') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
 
 fn prompt(sh: &mut Shell, continuation: bool) -> String {
     let var = if continuation { "PS2" } else { "PS1" };
@@ -48,10 +66,7 @@ fn prompt(sh: &mut Shell, continuation: bool) -> String {
             Err(_) => ps,
         };
         sh.last_status = st;
-        if continuation || text.starts_with(OSC_PROMPT_START) {
-            return text;
-        }
-        return format!("{OSC_PROMPT_START}{text}");
+        return text;
     }
     if continuation {
         return "> ".to_string();
@@ -68,7 +83,7 @@ fn prompt(sh: &mut Shell, continuation: bool) -> String {
     } else {
         pwd.clone()
     };
-    let mut p = format!("{OSC_PROMPT_START}\x1b[34m{shown}\x1b[0m");
+    let mut p = format!("\x1b[34m{shown}\x1b[0m");
     if let Some(b) = git_branch(&pwd) {
         p.push_str(&format!(" \x1b[35m{b}\x1b[0m"));
     }
@@ -206,8 +221,18 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     loop {
         clear_sigint();
         reap_jobs(sh);
-        let p = prompt(sh, !buf.is_empty());
-        match ed.read_line(&p, sh) {
+        let continuation = !buf.is_empty();
+        let p = prompt(sh, continuation);
+        let osc = sys::isatty(1);
+        if osc && !continuation && !has_osc_133_mark(&p, 'A') {
+            sys::write_all(1, OSC_PROMPT_START.as_bytes());
+        }
+        let prompt_end = if osc && !continuation && !has_osc_133_mark(&p, 'B') {
+            Some(OSC_PROMPT_END)
+        } else {
+            None
+        };
+        match ed.read_line(&p, sh, prompt_end) {
             Line::Eof => {
                 if buf.is_empty() {
                     return sh.last_status;
@@ -246,7 +271,17 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
                 sh.record_history(&src);
                 sh.cur_line.clear();
                 sh.cur_line.push_str(src.trim());
-                if let Some(st) = run_source(sh, &src, true) {
+                let osc_cmd = sys::isatty(1);
+                if osc_cmd {
+                    sys::write_all(1, OSC_CMD_START.as_bytes());
+                }
+                let exit_status = run_source(sh, &src, true);
+                let st = exit_status.unwrap_or(sh.last_status);
+                if osc_cmd && sys::isatty(1) {
+                    let done = format!("\x1b]133;D;{st}\x07");
+                    sys::write_all(1, done.as_bytes());
+                }
+                if let Some(st) = exit_status {
                     return st;
                 }
             }
