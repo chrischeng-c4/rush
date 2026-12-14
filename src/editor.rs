@@ -1,9 +1,9 @@
-//! A small raw-mode line editor: cursor movement, history and completion.
+//! A small raw-mode line editor: cursor movement, history, search, paste, autosuggestions and completion.
 
+use crate::complete;
 use crate::shell::Shell;
 use crate::sys;
 use std::collections::VecDeque;
-use std::os::unix::ffi::OsStrExt;
 
 pub enum Line {
     Text(String),
@@ -15,6 +15,8 @@ enum Key {
     Resize,
     Char(char),
     Enter,
+    ShiftEnter,
+    Paste(String),
     Backspace,
     Delete,
     Left,
@@ -32,11 +34,16 @@ enum Key {
     Tab,
     CtrlC,
     CtrlD,
+    CtrlG,
+    CtrlR,
+    Esc,
     Eof,
     Ignore,
 }
 
 const HIST_MAX: usize = 2000;
+const PASTE_MAX_BYTES: usize = 1024 * 1024;
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 pub struct Editor {
     hist: Vec<String>,
@@ -45,6 +52,13 @@ pub struct Editor {
     queue: VecDeque<u8>,
     /// The size of the terminal changed while the editor waited for a key.
     resized: bool,
+}
+
+struct ReverseSearch {
+    saved_buf: Vec<char>,
+    saved_cur: usize,
+    query: String,
+    match_idx: Option<usize>,
 }
 
 pub fn char_width(c: char) -> usize {
@@ -142,14 +156,17 @@ fn term_cols() -> usize {
     80
 }
 
-fn is_word_break(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=')
-}
-
 /// Where the cursor is after `c` is written at `pos` (row, column), on a terminal `cols` wide.
 /// As in the terminal, a wide character that does not fit in the rest of the row goes to the next row.
 /// A column equal to `cols` means that the row is full and the terminal has not wrapped yet.
 fn put_char(pos: (usize, usize), c: char, cols: usize) -> (usize, usize) {
+    if c == '\n' {
+        return (pos.0 + 1, 0);
+    }
+    if c == '\t' {
+        let next = ((pos.1 / 8) + 1) * 8;
+        return (pos.0, next.min(cols.saturating_sub(1)));
+    }
     let w = char_width(c);
     if w == 0 {
         return pos;
@@ -178,10 +195,12 @@ struct State<'a> {
     /// Row of the terminal cursor, counted from the row where the prompt starts.
     row: usize,
     dirty: bool,
+    /// Whether an inline ghost autosuggestion is currently rendered on screen.
+    ghost_shown: bool,
 }
 
 impl<'a> State<'a> {
-    /// Where the end of the line is, counted from the row where the prompt starts.
+    /// Where the end of the buffer is, counted from the row where the prompt starts.
     fn end_pos(&self) -> (usize, usize) {
         self.buf
             .iter()
@@ -204,15 +223,36 @@ impl<'a> State<'a> {
         }
     }
 
-    fn refresh(&mut self) {
-        let mut out = String::with_capacity(self.buf.len() + self.prompt.len() + 32);
+    fn refresh_with_ghost(&mut self, ghost: Option<&str>) {
+        let ghost = ghost.filter(|g| !g.is_empty());
+        let extra = ghost.map_or(0, |g| g.len() + 16);
+        let mut out = String::with_capacity(self.buf.len() + self.prompt.len() + extra + 32);
         if self.row > 0 {
             out.push_str(&format!("\x1b[{}A", self.row));
         }
         out.push_str("\r\x1b[J");
         out.push_str(self.prompt);
-        out.extend(self.buf.iter());
-        let (mut end_row, end_col) = self.end_pos();
+        for &c in &self.buf {
+            if c == '\n' {
+                out.push_str("\r\n");
+            } else {
+                out.push(c);
+            }
+        }
+        let mut end = self.end_pos();
+        if let Some(g) = ghost {
+            out.push_str("\x1b[90m");
+            for c in g.chars() {
+                if c == '\n' {
+                    out.push_str("\r\n");
+                } else {
+                    out.push(c);
+                }
+            }
+            out.push_str("\x1b[0m");
+            end = put_text(end, g, self.cols);
+        }
+        let (mut end_row, end_col) = end;
         if end_col == self.cols {
             // the row is full and the terminal has not wrapped yet: move to the next row
             out.push_str("\r\n");
@@ -229,16 +269,63 @@ impl<'a> State<'a> {
         sys::write_all(1, out.as_bytes());
         self.row = crow;
         self.dirty = false;
+        self.ghost_shown = ghost.is_some();
     }
 
-    fn insert(&mut self, c: char, pending: bool) {
+    /// Render a custom status/search line (such as `Ctrl-R`) starting at the prompt's row 0.
+    fn refresh_custom(&mut self, text: &str, cursor_bytes: usize) {
+        let mut out = String::with_capacity(text.len() + 32);
+        if self.row > 0 {
+            out.push_str(&format!("\x1b[{}A", self.row));
+        }
+        out.push_str("\r\x1b[J");
+        for c in text.chars() {
+            if c == '\n' {
+                out.push_str("\r\n");
+            } else {
+                out.push(c);
+            }
+        }
+        let (mut end_row, end_col) = put_text((0, 0), text, self.cols);
+        if end_col == self.cols {
+            out.push_str("\r\n");
+            end_row += 1;
+        }
+        let (crow, ccol) = {
+            let (r, c) = put_text((0, 0), &text[..cursor_bytes], self.cols);
+            if c == self.cols {
+                (r + 1, 0)
+            } else {
+                (r, c)
+            }
+        };
+        if end_row > crow {
+            out.push_str(&format!("\x1b[{}A", end_row - crow));
+        }
+        out.push('\r');
+        if ccol > 0 {
+            out.push_str(&format!("\x1b[{ccol}C"));
+        }
+        sys::write_all(1, out.as_bytes());
+        self.row = crow;
+        self.dirty = false;
+        self.ghost_shown = false;
+    }
+
+    fn insert(&mut self, c: char, pending: bool, allow_fast_path: bool) {
         let at_end = self.cur == self.buf.len();
         // where the cursor is before the character goes in
         let before = if at_end { self.end_pos() } else { (0, 0) };
         self.buf.insert(self.cur, c);
         self.cur += 1;
         // fast path: the character goes at the end and stays on the same row, where the cursor is
-        if at_end && !self.dirty && !pending && char_width(c) > 0 {
+        if allow_fast_path
+            && at_end
+            && !self.dirty
+            && !self.ghost_shown
+            && !pending
+            && char_width(c) > 0
+        {
             let after = put_char(before, c, self.cols);
             if after.0 == before.0 && after.1 < self.cols {
                 let mut tmp = [0u8; 4];
@@ -258,56 +345,12 @@ impl<'a> State<'a> {
     fn end_line(&mut self) {
         self.cur = self.buf.len();
         let (_, end_col) = self.end_pos();
-        self.refresh();
+        self.refresh_with_ghost(None);
         // when the row is full, refresh has moved to the next row already
         if end_col != self.cols {
             sys::write_all(1, b"\r\n");
         }
     }
-}
-
-fn shell_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if matches!(
-            c,
-            ' ' | '\t'
-                | '\''
-                | '"'
-                | '\\'
-                | '$'
-                | '`'
-                | '&'
-                | ';'
-                | '|'
-                | '('
-                | ')'
-                | '<'
-                | '>'
-                | '*'
-                | '?'
-                | '['
-                | '#'
-                | '!'
-        ) {
-            o.push('\\');
-        }
-        o.push(c);
-    }
-    o
-}
-
-fn common_prefix(items: &[String]) -> String {
-    let mut p: Vec<char> = items[0].chars().collect();
-    for it in &items[1..] {
-        let n = p
-            .iter()
-            .zip(it.chars())
-            .take_while(|(a, b)| **a == *b)
-            .count();
-        p.truncate(n);
-    }
-    p.into_iter().collect()
 }
 
 impl Editor {
@@ -365,6 +408,44 @@ impl Editor {
         self.hist.push(one);
     }
 
+    fn ghost_suffix(&mut self, st: &State) -> Option<String> {
+        if st.cur != st.buf.len() || st.buf.is_empty() || st.buf.contains(&'\n') {
+            return None;
+        }
+        self.load_history();
+        let cur: String = st.buf.iter().collect();
+        for h in self.hist.iter().rev() {
+            if let Some(rest) = h.strip_prefix(&cur) {
+                if !rest.is_empty() && !rest.contains('\n') {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn find_history_substr(&self, query: &str, max_idx: usize) -> Option<usize> {
+        if self.hist.is_empty() {
+            return None;
+        }
+        let end = max_idx.min(self.hist.len() - 1);
+        (0..=end).rev().find(|&i| self.hist[i].contains(query))
+    }
+
+    fn find_history_prefix_prev(&self, prefix: &str, max_idx: usize) -> Option<usize> {
+        if self.hist.is_empty() {
+            return None;
+        }
+        let end = max_idx.min(self.hist.len() - 1);
+        (0..=end)
+            .rev()
+            .find(|&i| prefix.is_empty() || self.hist[i].starts_with(prefix))
+    }
+
+    fn find_history_prefix_next(&self, prefix: &str, min_idx: usize) -> Option<usize> {
+        (min_idx..self.hist.len()).find(|&i| prefix.is_empty() || self.hist[i].starts_with(prefix))
+    }
+
     fn fill(&mut self) -> bool {
         let mut buf = [0u8; 256];
         let n = loop {
@@ -410,6 +491,43 @@ impl Editor {
         self.queue.pop_front()
     }
 
+    /// Read bracketed paste bytes until `\x1b[201~`, normalizing `\r\n` and `\r` to `\n`.
+    fn read_bracketed_paste(&mut self) -> String {
+        let mut raw = Vec::new();
+        loop {
+            match self.byte() {
+                Some(b) => {
+                    if raw.len() < PASTE_MAX_BYTES {
+                        raw.push(b);
+                    }
+                    if raw.ends_with(PASTE_END) {
+                        raw.truncate(raw.len() - PASTE_END.len());
+                        break;
+                    }
+                }
+                None if std::mem::take(&mut self.resized) => {
+                    // Keep reading paste across SIGWINCH.
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let mut out = String::with_capacity(text.len());
+        let mut it = text.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\r' {
+                if it.peek() == Some(&'\n') {
+                    it.next();
+                }
+                out.push('\n');
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     fn key(&mut self) -> Key {
         let b = match self.byte() {
             Some(b) => b,
@@ -423,6 +541,7 @@ impl Editor {
             4 => Key::CtrlD,
             5 => Key::End,
             6 => Key::Right,
+            7 => Key::CtrlG,
             8 | 127 => Key::Backspace,
             9 => Key::Tab,
             10 | 13 => Key::Enter,
@@ -430,6 +549,7 @@ impl Editor {
             12 => Key::Clear,
             14 => Key::Down,
             16 => Key::Up,
+            18 => Key::CtrlR,
             21 => Key::KillStart,
             23 => Key::KillWord,
             27 => self.escape(),
@@ -484,6 +604,8 @@ impl Editor {
                                 (b'~', "1") | (b'~', "7") => Key::Home,
                                 (b'~', "4") | (b'~', "8") => Key::End,
                                 (b'~', "3") => Key::Delete,
+                                (b'~', "200") => Key::Paste(self.read_bracketed_paste()),
+                                (b'u', "13;2") | (b'~', "27;2;13") => Key::ShiftEnter,
                                 _ => Key::Ignore,
                             };
                         }
@@ -503,102 +625,48 @@ impl Editor {
             Some(b'b') => Key::WordLeft,
             Some(b'f') => Key::WordRight,
             Some(127) | Some(8) => Key::KillWord,
+            None => Key::Esc,
             _ => Key::Ignore,
         }
     }
 
-    fn candidates(&self, sh: &Shell, word: &str, command_pos: bool) -> Vec<(String, bool)> {
-        let mut out: Vec<(String, bool)> = Vec::new();
-        if command_pos && !word.contains('/') {
-            for n in sh.command_names() {
-                if n.starts_with(word) {
-                    out.push((n, false));
-                }
-            }
-            for dir in sh.var_str("PATH").split(':') {
-                if let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
-                    for e in rd.flatten() {
-                        let name = e.file_name();
-                        if name.as_bytes().starts_with(word.as_bytes()) {
-                            out.push((name.to_string_lossy().into_owned(), false));
-                        }
-                    }
-                }
-            }
-        } else {
-            let (dir, prefix) = match word.rfind('/') {
-                Some(p) => (&word[..=p], &word[p + 1..]),
-                None => ("", word),
-            };
-            let real_dir = if let Some(rest) = dir.strip_prefix("~/") {
-                format!("{}/{rest}", sh.var_str("HOME"))
-            } else if dir.is_empty() {
-                ".".to_string()
-            } else {
-                dir.to_string()
-            };
-            if let Ok(rd) = std::fs::read_dir(&real_dir) {
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with(prefix)
-                        || (name.starts_with('.') && !prefix.starts_with('.'))
-                    {
-                        continue;
-                    }
-                    let is_dir = std::fs::metadata(e.path())
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    out.push((format!("{dir}{}", shell_escape(&name)), is_dir));
-                }
-            }
+    fn complete(&mut self, st: &mut State, sh: &Shell) -> bool {
+        let comp = complete::complete(sh, &st.buf, st.cur);
+        if comp.candidates.is_empty() {
+            return false;
         }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    fn complete(&mut self, st: &mut State, sh: &Shell) {
-        let mut start = st.cur;
-        while start > 0 && !is_word_break(st.buf[start - 1]) {
-            start -= 1;
-        }
+        let start = comp.replace_start;
         let word: String = st.buf[start..st.cur].iter().collect();
-        let before: String = st.buf[..start].iter().collect();
-        let before = before.trim_end();
-        let command_pos = before.is_empty() || before.ends_with([';', '|', '&', '(']);
-        let cands = self.candidates(sh, &word, command_pos);
-        if cands.is_empty() {
-            return;
+        let names: Vec<&str> = comp.candidates.iter().map(|c| c.value.as_str()).collect();
+        let mut text = complete::common_prefix(&names);
+        if comp.candidates.len() == 1 {
+            if let Some(suf) = comp.candidates[0].suffix {
+                text.push(suf);
+            }
         }
-        let names: Vec<String> = cands.iter().map(|c| c.0.clone()).collect();
-        let mut text = common_prefix(&names);
-        if cands.len() == 1 {
-            text.push(if cands[0].1 { '/' } else { ' ' });
-        }
-        if text.chars().count() > word.chars().count() {
+        if text != word && text.chars().count() >= word.chars().count() {
             let new: Vec<char> = text.chars().collect();
             st.buf.splice(start..st.cur, new.iter().copied());
             st.cur = start + new.len();
             st.dirty = true;
-            return;
+            return true;
         }
-        if cands.len() > 1 {
+        if comp.candidates.len() > 1 {
             // show the choices below the line, then draw the line again
             let mut out = String::from("\r\n");
             let mut col = 0;
-            for (i, (n, d)) in cands.iter().enumerate() {
+            for (i, cand) in comp.candidates.iter().enumerate() {
                 if i == 200 {
                     out.push_str("...");
                     break;
                 }
-                let base = n.trim_end_matches('/').rsplit('/').next().unwrap_or(n);
-                let item = format!("{base}{}", if *d { "/" } else { "" });
-                let w = visible_width(&item) + 2;
+                let item = &cand.display;
+                let w = visible_width(item) + 2;
                 if col + w > st.cols && col > 0 {
                     out.push_str("\r\n");
                     col = 0;
                 }
-                out.push_str(&item);
+                out.push_str(item);
                 out.push_str("  ");
                 col += w;
             }
@@ -610,6 +678,19 @@ impl Editor {
             st.row = 0;
             st.dirty = true;
         }
+        false
+    }
+
+    fn draw_search(&self, st: &mut State, rs: &ReverseSearch) {
+        let matched = rs
+            .match_idx
+            .and_then(|i| self.hist.get(i))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let prefix = format!("(reverse-i-search)'{}': ", rs.query);
+        let cursor_bytes = "(reverse-i-search)'".len() + rs.query.len();
+        let full = format!("{prefix}{matched}");
+        st.refresh_custom(&full, cursor_bytes);
     }
 
     pub fn read_line(&mut self, prompt: &str, sh: &Shell) -> Line {
@@ -639,43 +720,238 @@ impl Editor {
             cur: 0,
             row: 0,
             dirty: false,
+            ghost_shown: false,
         };
         sys::write_all(1, prompt.as_bytes());
+        let mut paste_enabled = have_tty;
+        if paste_enabled {
+            sys::write_all(1, b"\x1b[?2004h");
+        }
         // the cursor is on the row where the prompt ends, which may be below its first row
         st.row = put_text((0, 0), prompt, st.cols).0;
         let mut hist_pos: Option<usize> = None;
         let mut stash = String::new();
+        let mut search: Option<ReverseSearch> = None;
+
+        let disable_paste = |enabled: &mut bool| {
+            if *enabled {
+                sys::write_all(1, b"\x1b[?2004l");
+                *enabled = false;
+            }
+        };
+
         let result = loop {
-            if st.dirty && self.queue.is_empty() {
-                st.refresh();
+            if search.is_none() && st.dirty && self.queue.is_empty() {
+                let ghost = self.ghost_suffix(&st);
+                st.refresh_with_ghost(ghost.as_deref());
             }
             let key = self.key();
+
+            if let Some(mut rs) = search.take() {
+                match key {
+                    Key::CtrlR => {
+                        if let Some(idx) = rs.match_idx {
+                            if idx > 0 {
+                                if let Some(older) = self.find_history_substr(&rs.query, idx - 1) {
+                                    rs.match_idx = Some(older);
+                                }
+                            }
+                        } else if !self.hist.is_empty() {
+                            rs.match_idx = self.find_history_substr(&rs.query, self.hist.len() - 1);
+                        }
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                    Key::Char(c) => {
+                        rs.query.push(c);
+                        if let Some(idx) = rs.match_idx {
+                            rs.match_idx = self.find_history_substr(&rs.query, idx);
+                        }
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                    Key::Paste(text) => {
+                        for c in text.chars() {
+                            if c != '\n' {
+                                rs.query.push(c);
+                            }
+                        }
+                        if !self.hist.is_empty() {
+                            let start = rs.match_idx.unwrap_or(self.hist.len() - 1);
+                            rs.match_idx = self.find_history_substr(&rs.query, start);
+                        }
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                    Key::Backspace => {
+                        rs.query.pop();
+                        if !self.hist.is_empty() {
+                            rs.match_idx = self.find_history_substr(&rs.query, self.hist.len() - 1);
+                        } else {
+                            rs.match_idx = None;
+                        }
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                    Key::Enter => {
+                        if let Some(idx) = rs.match_idx {
+                            let matched = self.hist[idx].clone();
+                            st.set(&matched);
+                        } else if rs.query.is_empty() {
+                            st.buf = rs.saved_buf;
+                            st.cur = rs.saved_cur;
+                        } else {
+                            st.buf.clear();
+                            st.cur = 0;
+                        }
+                        disable_paste(&mut paste_enabled);
+                        st.end_line();
+                        break Line::Text(st.buf.iter().collect());
+                    }
+                    Key::Right | Key::End | Key::Esc => {
+                        if let Some(idx) = rs.match_idx {
+                            let matched = self.hist[idx].clone();
+                            st.set(&matched);
+                        } else {
+                            st.buf = rs.saved_buf;
+                            st.cur = rs.saved_cur;
+                        }
+                        hist_pos = None;
+                        st.dirty = true;
+                    }
+                    Key::Left => {
+                        if let Some(idx) = rs.match_idx {
+                            let matched = self.hist[idx].clone();
+                            st.set(&matched);
+                            if st.cur > 0 {
+                                st.cur -= 1;
+                            }
+                        } else {
+                            st.buf = rs.saved_buf;
+                            st.cur = rs.saved_cur;
+                        }
+                        hist_pos = None;
+                        st.dirty = true;
+                    }
+                    Key::Home => {
+                        if let Some(idx) = rs.match_idx {
+                            let matched = self.hist[idx].clone();
+                            st.set(&matched);
+                            st.cur = 0;
+                        } else {
+                            st.buf = rs.saved_buf;
+                            st.cur = rs.saved_cur;
+                        }
+                        hist_pos = None;
+                        st.dirty = true;
+                    }
+                    Key::CtrlG | Key::CtrlC => {
+                        st.buf = rs.saved_buf;
+                        st.cur = rs.saved_cur;
+                        st.dirty = true;
+                    }
+                    Key::Eof => {
+                        disable_paste(&mut paste_enabled);
+                        st.end_line();
+                        break Line::Eof;
+                    }
+                    Key::Resize => {
+                        st.cols = term_cols();
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                    _ => {
+                        self.draw_search(&mut st, &rs);
+                        search = Some(rs);
+                    }
+                }
+                continue;
+            }
+
             match key {
                 Key::Char(c) => {
                     let pending = !self.queue.is_empty();
-                    st.insert(c, pending);
+                    let had_ghost = st.ghost_shown;
+                    // Insert first, then check whether a ghost suggestion applies after insertion.
+                    let at_end_before = st.cur == st.buf.len();
+                    let can_fast =
+                        at_end_before && !had_ghost && !st.dirty && !pending && char_width(c) > 0;
+                    if can_fast {
+                        // Peek if inserting `c` would produce a ghost suggestion.
+                        st.buf.insert(st.cur, c);
+                        st.cur += 1;
+                        hist_pos = None;
+                        if self.ghost_suffix(&st).is_some() {
+                            st.dirty = true;
+                        } else {
+                            // Undo temporary insert? No: check if fast path fits on same row.
+                            st.cur -= 1;
+                            st.buf.remove(st.cur);
+                            st.insert(c, pending, true);
+                        }
+                    } else {
+                        st.insert(c, pending, false);
+                        hist_pos = None;
+                    }
+                }
+                Key::ShiftEnter => {
+                    st.buf.insert(st.cur, '\n');
+                    st.cur += 1;
+                    hist_pos = None;
+                    st.dirty = true;
+                }
+                Key::Paste(text) => {
+                    if !text.is_empty() {
+                        let chars: Vec<char> = text.chars().collect();
+                        let n = chars.len();
+                        st.buf.splice(st.cur..st.cur, chars);
+                        st.cur += n;
+                        hist_pos = None;
+                        st.dirty = true;
+                    }
+                }
+                Key::CtrlR => {
+                    self.load_history();
+                    let match_idx = if self.hist.is_empty() {
+                        None
+                    } else {
+                        Some(self.hist.len() - 1)
+                    };
+                    let rs = ReverseSearch {
+                        saved_buf: st.buf.clone(),
+                        saved_cur: st.cur,
+                        query: String::new(),
+                        match_idx,
+                    };
+                    self.draw_search(&mut st, &rs);
+                    search = Some(rs);
                 }
                 Key::Enter => {
+                    disable_paste(&mut paste_enabled);
                     st.end_line();
                     break Line::Text(st.buf.iter().collect());
                 }
                 Key::Eof => {
+                    disable_paste(&mut paste_enabled);
                     st.end_line();
                     break Line::Eof;
                 }
                 Key::CtrlD => {
                     if st.buf.is_empty() {
+                        disable_paste(&mut paste_enabled);
                         st.end_line();
                         break Line::Eof;
                     }
                     if st.cur < st.buf.len() {
                         st.buf.remove(st.cur);
+                        hist_pos = None;
                         st.dirty = true;
                     }
                 }
                 Key::CtrlC => {
                     st.cur = st.buf.len();
-                    st.refresh();
+                    st.refresh_with_ghost(None);
+                    disable_paste(&mut paste_enabled);
                     sys::write_all(1, b"^C\r\n");
                     break Line::Interrupt;
                 }
@@ -683,12 +959,14 @@ impl Editor {
                     if st.cur > 0 {
                         st.cur -= 1;
                         st.buf.remove(st.cur);
+                        hist_pos = None;
                         st.dirty = true;
                     }
                 }
                 Key::Delete => {
                     if st.cur < st.buf.len() {
                         st.buf.remove(st.cur);
+                        hist_pos = None;
                         st.dirty = true;
                     }
                 }
@@ -702,6 +980,11 @@ impl Editor {
                     if st.cur < st.buf.len() {
                         st.cur += 1;
                         st.dirty = true;
+                    } else if let Some(g) = self.ghost_suffix(&st) {
+                        st.buf.extend(g.chars());
+                        st.cur = st.buf.len();
+                        hist_pos = None;
+                        st.dirty = true;
                     }
                 }
                 Key::Home => {
@@ -709,8 +992,17 @@ impl Editor {
                     st.dirty = true;
                 }
                 Key::End => {
-                    st.cur = st.buf.len();
-                    st.dirty = true;
+                    if st.cur == st.buf.len() {
+                        if let Some(g) = self.ghost_suffix(&st) {
+                            st.buf.extend(g.chars());
+                            st.cur = st.buf.len();
+                            hist_pos = None;
+                            st.dirty = true;
+                        }
+                    } else {
+                        st.cur = st.buf.len();
+                        st.dirty = true;
+                    }
                 }
                 Key::WordLeft => {
                     while st.cur > 0 && st.buf[st.cur - 1].is_whitespace() {
@@ -722,22 +1014,43 @@ impl Editor {
                     st.dirty = true;
                 }
                 Key::WordRight => {
-                    let n = st.buf.len();
-                    while st.cur < n && st.buf[st.cur].is_whitespace() {
-                        st.cur += 1;
+                    if st.cur == st.buf.len() {
+                        if let Some(g) = self.ghost_suffix(&st) {
+                            let chars: Vec<char> = g.chars().collect();
+                            let mut take = 0;
+                            while take < chars.len() && chars[take].is_whitespace() {
+                                take += 1;
+                            }
+                            while take < chars.len() && !chars[take].is_whitespace() {
+                                take += 1;
+                            }
+                            if take > 0 {
+                                st.buf.extend(&chars[..take]);
+                                st.cur = st.buf.len();
+                                hist_pos = None;
+                                st.dirty = true;
+                            }
+                        }
+                    } else {
+                        let n = st.buf.len();
+                        while st.cur < n && st.buf[st.cur].is_whitespace() {
+                            st.cur += 1;
+                        }
+                        while st.cur < n && !st.buf[st.cur].is_whitespace() {
+                            st.cur += 1;
+                        }
+                        st.dirty = true;
                     }
-                    while st.cur < n && !st.buf[st.cur].is_whitespace() {
-                        st.cur += 1;
-                    }
-                    st.dirty = true;
                 }
                 Key::KillEnd => {
                     st.buf.truncate(st.cur);
+                    hist_pos = None;
                     st.dirty = true;
                 }
                 Key::KillStart => {
                     st.buf.drain(..st.cur);
                     st.cur = 0;
+                    hist_pos = None;
                     st.dirty = true;
                 }
                 Key::KillWord => {
@@ -749,6 +1062,7 @@ impl Editor {
                         st.cur -= 1;
                     }
                     st.buf.drain(st.cur..end);
+                    hist_pos = None;
                     st.dirty = true;
                 }
                 Key::Clear => {
@@ -759,41 +1073,62 @@ impl Editor {
                 }
                 Key::Up => {
                     self.load_history();
+                    if self.hist.is_empty() {
+                        continue;
+                    }
                     let pos = match hist_pos {
-                        None if !self.hist.is_empty() => {
-                            stash = st.buf.iter().collect();
-                            self.hist.len() - 1
+                        None => {
+                            let prefix: String = st.buf[..st.cur].iter().collect();
+                            match self.find_history_prefix_prev(&prefix, self.hist.len() - 1) {
+                                Some(p) => {
+                                    stash = prefix;
+                                    p
+                                }
+                                None => continue,
+                            }
                         }
-                        Some(p) if p > 0 => p - 1,
+                        Some(p) if p > 0 => match self.find_history_prefix_prev(&stash, p - 1) {
+                            Some(prev) => prev,
+                            None => continue,
+                        },
                         _ => continue,
                     };
                     hist_pos = Some(pos);
                     let text = self.hist[pos].clone();
                     st.set(&text);
                 }
-                Key::Down => match hist_pos {
-                    Some(p) if p + 1 < self.hist.len() => {
-                        hist_pos = Some(p + 1);
-                        let text = self.hist[p + 1].clone();
-                        st.set(&text);
+                Key::Down => {
+                    if let Some(p) = hist_pos {
+                        match self.find_history_prefix_next(&stash, p + 1) {
+                            Some(next) => {
+                                hist_pos = Some(next);
+                                let text = self.hist[next].clone();
+                                st.set(&text);
+                            }
+                            None => {
+                                hist_pos = None;
+                                let text = stash.clone();
+                                st.set(&text);
+                            }
+                        }
                     }
-                    Some(_) => {
+                }
+                Key::Tab => {
+                    if self.complete(&mut st, sh) {
                         hist_pos = None;
-                        let text = stash.clone();
-                        st.set(&text);
                     }
-                    None => {}
-                },
-                Key::Tab => self.complete(&mut st, sh),
-                Key::Ignore => {}
+                }
+                Key::CtrlG | Key::Esc | Key::Ignore => {}
                 Key::Resize => {
                     // The terminal has moved the text to fit; draw the line again from its first row.
                     st.cols = term_cols();
                     st.row = st.cursor_pos().0;
-                    st.refresh();
+                    let ghost = self.ghost_suffix(&st);
+                    st.refresh_with_ghost(ghost.as_deref());
                 }
             }
         };
+        disable_paste(&mut paste_enabled);
         if have_tty {
             unsafe {
                 libc::tcsetattr(0, libc::TCSANOW, &orig);

@@ -1,0 +1,760 @@
+//! Real PTY integration tests for Rush's upgraded line editor (`src/editor.rs`)
+//! and zero-subprocess Tab completion engine (`src/complete.rs`).
+
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const RUSH: &str = env!("CARGO_BIN_EXE_rush");
+const P: &str = "PROMPT> ";
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rush-editor-test-{}-{}-{id}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, content).unwrap();
+    }
+
+    fn mkdir(&self, rel: &str) {
+        std::fs::create_dir_all(self.path.join(rel)).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Pty {
+    master: i32,
+    pid: i32,
+    child: Child,
+    seen: Vec<u8>,
+    all: Vec<u8>,
+}
+
+impl Pty {
+    fn spawn(dir: &Path, cols: u16, extra_env: &[(&str, &str)]) -> Self {
+        let (mut master, mut slave) = (0, 0);
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        ws.ws_col = cols;
+        ws.ws_row = 24;
+        let r = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(ws),
+            )
+        };
+        assert_eq!(r, 0, "openpty failed");
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let mut c = Command::new(RUSH);
+        unsafe {
+            c.pre_exec(move || {
+                if libc::login_tty(slave) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c.current_dir(dir)
+            .env("HOME", dir)
+            .env("PWD", dir)
+            .env("TERM", "xterm-256color")
+            .env("PS1", P)
+            .env("RUSH_NO_RC", "1");
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        let child = c.spawn().unwrap();
+        unsafe {
+            libc::close(slave);
+        }
+        let mut pty = Self {
+            master,
+            pid: child.id() as i32,
+            child,
+            seen: Vec::new(),
+            all: Vec::new(),
+        };
+        // Wait until Rush prints the initial prompt and enables bracketed paste.
+        pty.expect("\x1b[?2004h");
+        pty
+    }
+
+    fn send(&self, text: &str) {
+        let b = text.as_bytes();
+        let n = unsafe { libc::write(self.master, b.as_ptr() as *const libc::c_void, b.len()) };
+        assert_eq!(n as usize, b.len());
+    }
+
+    fn expect(&mut self, needle: &str) -> String {
+        let start = Instant::now();
+        let mut buf = [0u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&self.seen).into_owned();
+            if let Some(p) = text.find(needle) {
+                let consumed = p + needle.len();
+                let out = text[..consumed].to_string();
+                self.seen = text.as_bytes()[consumed..].to_vec();
+                return out;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timeout waiting for {needle:?}; saw {text:?}"
+            );
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut fds, 1, 100) } > 0 {
+                let n = unsafe {
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n > 0 {
+                    self.seen.extend_from_slice(&buf[..n as usize]);
+                    self.all.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+    }
+
+    fn drain_for(&mut self, ms: i32) -> String {
+        let mut buf = [0u8; 4096];
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(ms as u64);
+        while Instant::now() < deadline {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut fds, 1, rem.max(1)) } <= 0 {
+                break;
+            }
+            let n = unsafe {
+                libc::read(
+                    self.master,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n as usize]);
+            self.seen.extend_from_slice(&buf[..n as usize]);
+            self.all.extend_from_slice(&buf[..n as usize]);
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    fn wait(&mut self) -> i32 {
+        let start = Instant::now();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut st = 0;
+            if unsafe { libc::waitpid(self.pid, &mut st, libc::WNOHANG) } == self.pid {
+                return libc::WEXITSTATUS(st);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the shell did not exit"
+            );
+            let mut fds = libc::pollfd {
+                fd: self.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut fds, 1, 20) } > 0 {
+                let n = unsafe {
+                    libc::read(
+                        self.master,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n > 0 {
+                    self.all.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::close(self.master);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn bracketed_paste_multiline_does_not_execute_until_enter() {
+    let d = TempDir::new("bpaste");
+    d.write("empty.txt", "");
+    let mut p = Pty::spawn(&d.path, 80, &[]);
+
+    // Paste two lines using \r\n and \r, plus a tab that must NOT trigger completion of empty.txt.
+    p.send("\x1b[200~echo PASTE_ONE\r\necho PASTE_TWO\recho TAB_em\t\x1b[201~");
+    let during = p.drain_for(250);
+    assert!(
+        !during.contains("empty.txt"),
+        "tab inside bracketed paste must not fire completion: {during:?}"
+    );
+    assert!(
+        !during.contains("\r\nPASTE_ONE\r\n"),
+        "pasted lines must not execute before final Enter: {during:?}"
+    );
+
+    // Now submit with Enter: all three lines execute.
+    p.send("\r");
+    // Bracketed paste must be disabled before returning from read_line.
+    p.expect("\x1b[?2004l");
+    p.expect("PASTE_ONE");
+    p.expect("PASTE_TWO");
+    p.expect("TAB_em");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn ctrl_r_reverse_search_cycle_accept_and_cancel() {
+    let d = TempDir::new("ctrl-r");
+    d.write(
+        ".rush_history",
+        "echo alpha_oldest\necho beta_middle\necho alpha_newest\necho gamma_last\n",
+    );
+    let mut p = Pty::spawn(&d.path, 80, &[]);
+
+    // 1. Ctrl-R search + cycle to older match + Enter submits immediately.
+    p.send("\x12alpha");
+    p.expect("(reverse-i-search)'alpha': echo alpha_newest");
+    p.send("\x12");
+    p.expect("(reverse-i-search)'alpha': echo alpha_oldest");
+    p.send("\r");
+    p.expect("\r\nalpha_oldest");
+    p.expect("\x1b[?2004h");
+
+    // 2. Ctrl-R + Right arrow accepts into edit buffer without submitting; we append text and submit.
+    p.send("\x12beta");
+    p.expect("(reverse-i-search)'beta': echo beta_middle");
+    p.send("\x1b[C");
+    p.expect("PROMPT> echo beta_middle");
+    p.send("_edited\r");
+    p.expect("\r\nbeta_middle_edited");
+    p.expect("\x1b[?2004h");
+
+    // 3. Ctrl-R + lone Esc accepts into edit buffer.
+    p.send("\x12gamma");
+    p.expect("(reverse-i-search)'gamma': echo gamma_last");
+    p.send("\x1b");
+    std::thread::sleep(Duration::from_millis(60));
+    p.expect("PROMPT> echo gamma_last");
+    p.send("_esc\r");
+    p.expect("\r\ngamma_last_esc");
+    p.expect("\x1b[?2004h");
+
+    // 4. Ctrl-R + Ctrl-G cancels search and restores pre-search line.
+    p.send("echo keep_me");
+    p.expect("keep_me");
+    p.send("\x12alpha");
+    p.expect("(reverse-i-search)'alpha':");
+    p.send("\x07");
+    p.expect("PROMPT> echo keep_me");
+    p.send("\r");
+    p.expect("\r\nkeep_me");
+    p.expect("\x1b[?2004h");
+
+    // 5. Ctrl-R + Ctrl-C cancels search (restoring pre-search line) without interrupting the prompt.
+    p.send("echo keep_ctrlc");
+    p.expect("keep_ctrlc");
+    p.send("\x12gamma");
+    p.expect("(reverse-i-search)'gamma':");
+    p.send("\x03");
+    p.expect("PROMPT> echo keep_ctrlc");
+    p.send("\r");
+    p.expect("\r\nkeep_ctrlc");
+    p.expect("\x1b[?2004h");
+
+    // 6. Normal Ctrl-C (outside search) still interrupts as before.
+    p.send("echo drop_this\x03");
+    p.expect("^C");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn prefix_filtered_history_navigation() {
+    let d = TempDir::new("prefix-hist");
+    d.write(
+        ".rush_history",
+        "echo foo_one\nprintf bar_skip\necho foo_two\nprintf baz_skip\n",
+    );
+    let mut p = Pty::spawn(&d.path, 80, &[]);
+
+    // Type prefix "echo foo" and press Up: skips "printf baz_skip" and lands on "echo foo_two".
+    p.send("echo foo");
+    p.expect("echo foo");
+    p.send("\x1b[A");
+    p.expect("echo foo_two");
+    // Up again: skips "printf bar_skip" and lands on "echo foo_one".
+    p.send("\x1b[A");
+    p.expect("echo foo_one");
+    // Down: moves forward to "echo foo_two".
+    p.send("\x1b[B");
+    p.expect("echo foo_two");
+    // Down again: returns to stashed prefix "echo foo".
+    p.send("\x1b[B");
+    p.send("_stashed\r");
+    p.expect("\r\nfoo_stashed");
+    p.expect("\x1b[?2004h");
+
+    // Empty stash navigates all history entries normally.
+    p.send("\x1b[A\r");
+    p.expect("\r\nfoo_stashed");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn ghost_autosuggestion_render_and_accept() {
+    let d = TempDir::new("ghost");
+    d.write(".rush_history", "echo ghost_one ghost_two ghost_three\n");
+    let mut p = Pty::spawn(&d.path, 80, &[]);
+
+    // Typing "echo gh" renders dim gray suggestion "\x1b[90most_one ghost_two ghost_three\x1b[0m".
+    p.send("echo gh");
+    p.expect("\x1b[90most_one ghost_two ghost_three\x1b[0m");
+
+    // Option+Right (\x1b[1;3C) accepts only the next word ("ost_one"), leaving " ghost_two ghost_three" as ghost.
+    p.send("\x1b[1;3C");
+    p.expect("\x1b[90m ghost_two ghost_three\x1b[0m");
+
+    // Right arrow (\x1b[C) accepts the remaining full suggestion.
+    p.send("\x1b[C");
+    p.expect("PROMPT> echo ghost_one ghost_two ghost_three");
+
+    // Submit and verify the accepted full command executes.
+    p.send("\r");
+    p.expect("\r\nghost_one ghost_two ghost_three");
+    p.expect("\x1b[?2004h");
+
+    // Ctrl-E (\x05) at end of line also accepts full ghost suggestion.
+    p.send("echo ghost_o");
+    p.expect("\x1b[90mne ghost_two ghost_three\x1b[0m");
+    p.send("\x05\r");
+    p.expect("\r\nghost_one ghost_two ghost_three");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn shift_enter_and_word_key_sequences() {
+    let d = TempDir::new("keys");
+    let mut p = Pty::spawn(&d.path, 80, &[]);
+
+    // Shift+Enter (\x1b[13;2u) inserts '\n' without submitting.
+    p.send("echo MULTI_A\x1b[13;2uecho MULTI_B");
+    let mid = p.drain_for(200);
+    assert!(
+        !mid.contains("\r\nMULTI_A\r\n"),
+        "Shift+Enter must not submit the line: {mid:?}"
+    );
+    p.send("\r");
+    p.expect("MULTI_A");
+    p.expect("MULTI_B");
+    p.expect("\x1b[?2004h");
+
+    // Option+Left (\x1b[1;3D), Ctrl+Right (\x1b[1;5C), Option+Backspace (\x1b\x7f).
+    p.send("echo one two_bad");
+    p.expect("two_bad");
+    p.send("\x1b\x7f");
+    p.send("three");
+    p.send("\x1b[1;3D");
+    p.send("two ");
+    p.send("\x1b[1;5C");
+    p.send(" four\r");
+    p.expect("\r\none two three four");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn tab_completion_git_refs_zero_subprocess_and_worktree() {
+    let d = TempDir::new("git-complete");
+
+    // Put a poison `git` executable in a custom bin dir on PATH that creates a marker file if ever invoked.
+    let bin_dir = d.path.join("fakebin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let poison_marker = d.path.join("GIT_WAS_SPAWNED");
+    let fake_git = bin_dir.join("git");
+    std::fs::write(
+        &fake_git,
+        format!(
+            "#!/bin/sh\necho spawned > {}\nexit 99\n",
+            poison_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_git).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_git, perms).unwrap();
+
+    // Build a realistic main repo `.git/` directory + a linked worktree directory.
+    let main_repo = d.path.join("mainrepo");
+    std::fs::create_dir_all(main_repo.join(".git/refs/heads/feat")).unwrap();
+    std::fs::create_dir_all(main_repo.join(".git/refs/remotes/origin")).unwrap();
+    std::fs::create_dir_all(main_repo.join(".git/worktrees/wt1")).unwrap();
+    std::fs::write(main_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        main_repo.join(".git/refs/heads/main"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main_repo.join(".git/refs/heads/feat/rush-editor"),
+        "0000000000000000000000000000000000000002\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main_repo.join(".git/refs/remotes/origin/upstream-dev"),
+        "0000000000000000000000000000000000000003\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main_repo.join(".git/packed-refs"),
+        "# pack-refs with: peeled\n0000000000000000000000000000000000000004 refs/heads/packed-branch\n0000000000000000000000000000000000000005 refs/remotes/origin/packed-remote\n",
+    )
+    .unwrap();
+
+    // Linked worktree pointing at mainrepo/.git/worktrees/wt1, with commondir = ../..
+    std::fs::write(main_repo.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+    std::fs::write(
+        main_repo.join(".git/worktrees/wt1/HEAD"),
+        "ref: refs/heads/feat/rush-editor\n",
+    )
+    .unwrap();
+    let wt_dir = d.path.join("wt1");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    std::fs::write(
+        wt_dir.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main_repo.join(".git/worktrees/wt1").display()
+        ),
+    )
+    .unwrap();
+
+    let path_env = format!("{}:/bin:/usr/bin", bin_dir.display());
+    let mut p = Pty::spawn(&wt_dir, 80, &[("PATH", &path_env)]);
+
+    // 1. `git` subcommand completion: `git rev-` -> `git rev-parse `
+    p.send("git rev-\t");
+    p.expect("git rev-parse ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 2. Branch completion from loose refs in worktree (via `.git` gitdir + `commondir`).
+    p.send("git checkout feat/ru\t");
+    p.expect("git checkout feat/rush-editor ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 3. Branch completion from `packed-refs` in worktree!
+    p.send("git switch packed-b\t");
+    p.expect("git switch packed-branch ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 4. Remote ref completion from `refs/remotes` and `packed-refs`!
+    p.send("git diff origin/up\t");
+    p.expect("git diff origin/upstream-dev ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+
+    // Proof: zero `git` subprocesses were spawned!
+    assert!(
+        !poison_marker.exists(),
+        "git subprocess was spawned during completion!"
+    );
+}
+
+#[test]
+fn tab_completion_vars_dirs_and_cli_subcommands() {
+    let d = TempDir::new("smart-complete");
+    d.mkdir("only_dir_target");
+    d.write("only_dir_file.txt", "not a dir");
+    d.write("home_file.txt", "in home");
+    d.write("space file.txt", "has space");
+
+    let mut p = Pty::spawn(&d.path, 80, &[("RUSH_COMPLETE_TEST_VAR", "ok")]);
+
+    // 1. `$VAR` completion.
+    p.send("echo $RUSH_COMPLETE_TEST_\t\r");
+    p.expect("echo $RUSH_COMPLETE_TEST_VAR");
+    p.expect("\r\nok");
+    p.expect("\x1b[?2004h");
+
+    // 2. `${VAR` completion (auto-closes with `}`).
+    p.send("echo ${RUSH_COMPLETE_TEST_\t\r");
+    p.expect("echo ${RUSH_COMPLETE_TEST_VAR}");
+    p.expect("\r\nok");
+    p.expect("\x1b[?2004h");
+
+    // 3. `cd` completes directories only (picks `only_dir_target/` and ignores `only_dir_file.txt`).
+    p.send("cd only_dir_\t");
+    p.expect("cd only_dir_target/");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 4. `cargo`, `gh`, `gl`, `claude`, `codex`, `rush` completion.
+    p.send("cargo cl\t");
+    p.expect("cargo cl");
+    p.send("i\t");
+    p.expect("cargo clippy ");
+    p.send("--work\t");
+    p.expect("--workspace ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("gh pr ch\t");
+    p.expect("gh pr checks ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("gl mr cr\t");
+    p.expect("gl mr create ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("claude --res\t");
+    p.expect("claude --resume ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("codex --mo\t");
+    p.expect("codex --model ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("rush --agent-c\t");
+    p.expect("rush --agent-coverage ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 5. Fallback path completion with `~/` expansion and shell escaping.
+    p.send("cat ~/home_f\t");
+    p.expect("cat ~/home_file.txt ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    p.send("cat space\t");
+    p.expect("cat space\\ file.txt ");
+    p.send("\x03");
+    p.expect("\x1b[?2004h");
+
+    // 6. Command position after `&&` completes builtins/aliases/functions.
+    p.send("alias my_unique_alias='echo ALIAS_OK'\r");
+    p.expect("\x1b[?2004h");
+    p.send("true && my_unique_\t\r");
+    p.expect("my_unique_alias");
+    p.expect("ALIAS_OK");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+/// Minimal ANSI terminal screen model to assert cursor position and rendered rows.
+struct Screen {
+    cols: usize,
+    rows: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+}
+
+impl Screen {
+    fn replay(bytes: &[u8], cols: usize) -> Self {
+        let mut s = Self {
+            cols,
+            rows: vec![vec![' '; cols]],
+            row: 0,
+            col: 0,
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let mut it = text.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '\x1b' => {
+                    if it.next() == Some('[') {
+                        let mut params = String::new();
+                        let mut fin = ' ';
+                        for d in it.by_ref() {
+                            if ('@'..='~').contains(&d) {
+                                fin = d;
+                                break;
+                            }
+                            params.push(d);
+                        }
+                        s.csi(&params, fin);
+                    }
+                }
+                '\r' => s.col = 0,
+                '\n' => {
+                    s.row += 1;
+                    s.ensure(s.row);
+                }
+                c if (c as u32) < 0x20 || c == '\x7f' => {}
+                c => s.put(c),
+            }
+        }
+        s
+    }
+
+    fn ensure(&mut self, row: usize) {
+        while self.rows.len() <= row {
+            self.rows.push(vec![' '; self.cols]);
+        }
+    }
+
+    fn put(&mut self, c: char) {
+        if self.col >= self.cols {
+            self.row += 1;
+            self.col = 0;
+        }
+        self.ensure(self.row);
+        self.rows[self.row][self.col] = c;
+        self.col += 1;
+    }
+
+    fn csi(&mut self, params: &str, fin: char) {
+        let n: usize = params.parse().unwrap_or(0);
+        let col = self.col.min(self.cols - 1);
+        self.ensure(self.row);
+        match fin {
+            'A' => self.row = self.row.saturating_sub(n.max(1)),
+            'B' => {
+                self.row += n.max(1);
+                self.ensure(self.row);
+            }
+            'C' => self.col = (self.col + n.max(1)).min(self.cols - 1),
+            'D' => self.col = self.col.saturating_sub(n.max(1)),
+            'J' => {
+                self.rows[self.row][col..].iter_mut().for_each(|c| *c = ' ');
+                for r in self.rows.iter_mut().skip(self.row + 1) {
+                    r.iter_mut().for_each(|c| *c = ' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .rows
+            .iter()
+            .map(|r| r.iter().collect::<String>().trim_end().to_string())
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+}
+
+#[test]
+fn multiline_paste_and_ghost_cursor_positioning() {
+    let d = TempDir::new("screen-pos");
+    d.write(".rush_history", "echo hello_ghost_world\n");
+    let mut p = Pty::spawn(&d.path, 40, &[]);
+
+    // 1. Type "echo he" -> ghost draws "llo_ghost_world", cursor MUST stay right after "echo he".
+    p.send("echo he");
+    p.expect("\x1b[90mllo_ghost_world\x1b[0m");
+    p.drain_for(100);
+    let s = Screen::replay(&p.all, 40);
+    assert_eq!(s.lines(), vec!["PROMPT> echo hello_ghost_world"]);
+    assert_eq!((s.row, s.col), (0, P.len() + "echo he".len()));
+
+    // 2. Clear line and paste two lines, then move cursor left onto row 0 and edit!
+    p.send("\x15");
+    p.drain_for(80);
+    p.send("\x1b[200~echo L1\necho L2\x1b[201~");
+    p.expect("echo L2");
+    for _ in 0..8 {
+        p.send("\x1b[D");
+    }
+    p.send("_EDIT");
+    p.expect("L1_EDIT");
+    p.send("\r");
+    p.expect("L1_EDIT");
+    p.expect("L2");
+    p.expect("\x1b[?2004h");
+
+    // 3. Verify Ctrl-R Backspace recovery and Home accept.
+    p.send("\x12hello_zzz");
+    p.expect("(reverse-i-search)'hello_zzz': ");
+    p.send("\x7f\x7f\x7f");
+    p.expect("(reverse-i-search)'hello_': echo hello_ghost_world");
+    p.send("\x01");
+    p.expect("PROMPT> echo hello_ghost_world");
+    p.send("true && \r");
+    p.expect("\r\nhello_ghost_world");
+    p.expect("\x1b[?2004h");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}

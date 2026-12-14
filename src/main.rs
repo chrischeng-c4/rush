@@ -9,6 +9,7 @@ mod arith;
 mod ast;
 mod builtins;
 mod captools;
+mod complete;
 #[cfg(target_os = "macos")]
 mod curl_ffi;
 mod daemon;
