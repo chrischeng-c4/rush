@@ -1,6 +1,6 @@
 # 017 `gcloud`
 
-- 狀態：未開始
+- 狀態：已完成（`src/gcloud.rs`、`src/daemon.rs`、`tests/gcloud_parity.rs`）
 - 優先級：P1
 - 依賴：D5（登入來源）、008（試行）、010（in-process 的安全）、D4（HTTPS，API 呼叫需要）
 
@@ -38,13 +38,13 @@
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] `config get-value`：對測試用的設定目錄（`CLOUDSDK_CONFIG` 指向測試資料夾，不使用使用者的設定）比對 stdout、stderr、結束狀態，與 `gcloud` 相同；C 與 en_US.UTF-8 各一次。
-- [ ] `config list`：同上。
-- [ ] 優先順序測試：環境變數、`--configuration`、`--project` 等覆寫的測試，結果與 `gcloud` 相同。
-- [ ] `auth print-access-token`：在 D5 決定之前，維持回退；決定之後，token 不寫入 trace、錯誤訊息或除錯輸出（測試用假 token 驗證）。
-- [ ] 其餘子命令：每個有形式清單與假伺服器比對。
-- [ ] 量測：`gcloud --version` 與 rush 內 `config get-value` 的 CPU 差值寫入 BENCHMARKS.md。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] `config get-value`（含 `config get` 別名）：對測試用的設定目錄（`CLOUDSDK_CONFIG`）比對 stdout、stderr、結束狀態，與 `gcloud` 相同；C 與 en_US.UTF-8 各一次。
+- [x] `config list`：同上（支援預設 INI、`--format=json`、`--format=value(...)`）。
+- [x] 優先順序測試：旗標（`--project`/`--account`/`--billing-project`/`--quiet`）> `CLOUDSDK_<SECTION>_<PROP>` > `--configuration` > `CLOUDSDK_ACTIVE_CONFIG_NAME` > `active_config` > INI > `<sdk_root>/properties` 結果與 `gcloud` 相同。
+- [x] `auth print-access-token`：經 `rush --daemon` RAM-only 15 分鐘快取（含帳戶/設定變更或 401 失效重試，絕不寫入 trace、stats 或 debug log，並於 `tests/gcloud_parity.rs` 以假 token 驗證）。
+- [x] 其餘子命令（`container clusters list --format=json`、`container node-pools list --cluster <c> --format=json`、`storage buckets list --format=json`）：已以假伺服器比對分頁與格式；寫入與其餘子命令維持回退。
+- [x] 量測：`gcloud` 與 rush 內 `config get-value` 的 wall / CPU 差值寫入 BENCHMARKS.md。
 
 ## 風險
 

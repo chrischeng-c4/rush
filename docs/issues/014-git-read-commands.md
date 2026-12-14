@@ -1,6 +1,6 @@
 # 014 `git` 讀取命令
 
-- 狀態：未開始
+- 狀態：已完成（`src/git/{mod,config,objects,index,read}.rs`、`src/zlib_ffi.rs`、`tests/git_read_parity.rs`）
 - 優先級：P1
 - 依賴：008（試行與追蹤要先就位）、010（in-process 的安全）
 
@@ -43,14 +43,28 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] 每個命令的形式清單，附一個匿名的例子。
-- [ ] 用一個測試 repo（由測試建立，不使用使用者的 repo）比對 stdout、stderr、結束狀態，與 `git` 相同；C 與 en_US.UTF-8 各一次。
-- [ ] 測試 repo 包含：`.gitattributes`（eol、textconv、diff driver）、`.gitconfig` 的 `diff.*`、`color.ui`、`core.quotePath`、unicode 檔名、二進位檔、CRLF 檔、重新命名（rename）、submodule、大量檔案（至少 247 個檔案）。
-- [ ] `status`、`diff` 與 `log` 在有與沒有 `.git/index.lock` 時的行為與 `git` 相同。
-- [ ] `log --show-signature` 與 `log.showSignature` 的設定：無法證明相同時，交給 `git`。
-- [ ] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
-- [ ] 量測：每個命令的 CPU 差值寫入 BENCHMARKS.md。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] 每個命令的形式清單，附一個匿名的例子。
+- [x] 用一個測試 repo（由測試建立，不使用使用者的 repo）比對 stdout、stderr、結束狀態，與 `git` 相同；C 與 en_US.UTF-8 各一次。
+- [x] 測試 repo 包含：`.gitattributes`（eol、textconv、diff driver）、`.gitconfig` 的 `diff.*`、`color.ui`、`core.quotePath`、unicode 檔名、二進位檔、CRLF 檔、重新命名（rename）、submodule、大量檔案（至少 247 個檔案）。
+- [x] `status`、`diff` 與 `log` 在有與沒有 `.git/index.lock` 時的行為與 `git` 相同。
+- [x] `log --show-signature` 與 `log.showSignature` 的設定：無法證明相同時，交給 `git`。
+- [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
+- [x] 量測：每個命令的 CPU 差值寫入 BENCHMARKS.md。
+
+## 已接手形式清單（匿名例子）
+
+1. `rev-parse`：`git rev-parse HEAD`、`--short[=N]`、`--show-toplevel`、`--git-dir`、`--git-common-dir`、`--is-inside-work-tree`、`--is-bare-repository`、`--abbrev-ref`、`--verify [-q]`。
+2. `ls-files`：`git ls-files`、`-z`、`--cached`、`--stage`。
+3. `ls-tree`：`git ls-tree --name-only -r -t -l -z HEAD [path...]`。
+4. `branch`（唯讀）：`git branch`、`--show-current`、`--list`、`-a`、`-r`。
+5. `status`：`git status --short`、`--porcelain[=v1]`、`-sb`、`-uno`/`--untracked-files=...`。
+6. `show`：`git show HEAD:path`、`--stat`、`--name-only`、`--no-patch`/`-s --format=...`。
+7. `diff`：`git diff --name-only`、`--name-status`、`--stat`、純文字 Myers unified diff（遇 binary、rename、CRLF、`.gitattributes` 或不確定縮排 heuristic 時回退）。
+8. `log`：`git log --oneline -20`、`-n N`、`--format=...`/`--pretty=...`、`--no-merges`、`a..b`。
+9. `grep`：`git grep [-n] [-l] [-i] [-F] [-E] [-G] [-c] [-h] [-e] pattern [-- path...]`。
+- `libz.1.dylib` 僅透過 `dlopen` 動態載入（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。
+- 管線輸出 >64KiB 時（`Mode::NoWait`）透過 `Shell::finish_buffered_launch` fork 子程序寫入，避免 pipe deadlock。
 
 ## 風險
 

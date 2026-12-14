@@ -8,29 +8,29 @@
 
 | 編號 | 優先級 | 標題 | 狀態 | 依賴 |
 |---|---|---|---|---|
-| [001](001-measure-coverage-by-form.md) | P0 | 依形式量測覆蓋率 | 未開始 | — |
-| [002](002-grep-many-files.md) | P0 | `grep` 多個檔案與資料夾 | 進行中（分支 `claude/grep-many-files-990d5a`，未審查；D1 已決定） | D1（已決定） |
+| [001](001-measure-coverage-by-form.md) | P0 | 依形式量測覆蓋率 | 已完成（`src/form.rs`、`--agent-coverage`、`rush stats`） | — |
+| [002](002-grep-many-files.md) | P0 | `grep` 多個檔案與資料夾 | 已完成（`LazyWalk` D1 固定順序 + 立即 flush） | D1（已決定） |
 | [003](003-fewer-zsh-fallbacks.md) | P0 | 替換 zsh 的其他原因（總表） | 未開始（拆為 003a 至 003e；順序依 008 步驟 1） | 001、011 |
 | [003a](003a-zsh-syntax.md) | P0 | zsh 語法 | 未開始 | 001、011 |
 | [003b](003b-command-name-from-variable.md) | P0 | 命令名稱是變數 | 未開始 | 001、011 |
 | [003c](003c-snapshot-functions-and-aliases.md) | P0 | snapshot 的 function 與 alias；更新後的 function | 未開始 | 001、011 |
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 未開始 | 001、011 |
 | [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 未開始 | 001、011 |
-| [019](019-bash-and-sh.md) | P1 | bash 與 sh | 未開始 | 003a 至 003e、001、011 |
-| [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 未開始 | 008、010 |
+| [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
+| [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 未開始 | 004、008、010 |
-| [006](006-jq-subset.md) | P2 | `jq` 子集 | 未開始 | 008、010 |
+| [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
 | [007](007-file-and-system-state-tools.md) | P2 | 檔案與系統狀態工具 | 未開始 | 004、008、010 |
 | [008](008-trial-and-rollout.md) | P0 | 試行與推出（步驟 1 在階段 1 之後開始） | 未開始 | 001、002、011 |
-| [009](009-pipelines-without-fork.md) | P2 | 無 fork 的 pipeline | 未開始 | 004、005、008、010 |
-| [010](010-native-tool-safety.md) | P1 | 原生工具的安全 | 未開始 | 008 |
-| [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況（含 bash 呼叫交給 bash） | 未開始 | — |
-| [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 未開始 | D4、D5、010（`--jq` 依 006） |
-| [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 未開始 | 012 |
-| [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 未開始 | 008、010 |
-| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 未開始 | 014、008、010、D4 |
-| [016](016-gh-writes.md) | P1 | `gh` 寫入 | 未開始 | 012、013 |
-| [017](017-gcloud.md) | P1 | `gcloud` | 未開始 | D5、008、010、D4 |
+| [009](009-pipelines-without-fork.md) | P2 | 無 fork 的 pipeline | 已完成（`try_run_fused_pipe`） | 004、005、008、010 |
+| [010](010-native-tool-safety.md) | P1 | 原生工具的安全 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） | 008 |
+| [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況（含 bash 呼叫交給 bash） | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） | — |
+| [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 + RAM token） | D4、D5、010（`--jq` 依 006） |
+| [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 已完成（`api` GET/GraphQL query、`issue`/`pr` `--json`、`pr diff`） | 012 |
+| [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`） | 008、010 |
+| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
+| [016](016-gh-writes.md) | P1 | `gh` 寫入 | 已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護） | 012、013 |
+| [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
 | [018](018-glab.md) | P3 | `glab` | 未開始（14 天無使用，依使用再開始） | 012、D5 |
 
 **011 完成之前，任何 agent 都不得使用 rush**（008 依賴 011）。

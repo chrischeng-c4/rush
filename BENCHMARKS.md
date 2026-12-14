@@ -399,3 +399,21 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 補充：
 - `rush --daemon` 透過 `SOCK_DGRAM` + `kqueue(EVFILT_PROC, NOTE_EXIT)` 追蹤所有 `execve` 回退與外部命令，無額外 wrapper process。
 - `gh` 讀取子集（`api`、`issue view/list --json`、`pr view/list/checks --json`、`pr diff`）透過 `rush --daemon` 內常駐 `dlopen` `libcurl` HTTP/2 連線池執行，免除每次 54.4 ms Go binary 啟動成本。
+
+### 2026-12-14：CLI 整合實測（`git` 讀寫、`jq`、`gcloud`）
+
+量測日期：2026-12-14（`rush` release 二進位檔大小 `2.2M`，`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。以 Python `time.perf_counter()` 與 `resource.getrusage(RUSAGE_CHILDREN)` 在暫存 repo（250 個檔案、2 次以上 commit、1 個已修改檔案）與隔離 `CLOUDSDK_CONFIG` 下輪流執行各 20 次（預熱 1 次），比較系統原生工具（`/usr/bin/git`、`/usr/bin/jq`、`/opt/homebrew/share/google-cloud-sdk/bin/gcloud`）與 `rush -c`（開啟 `RUSH_TOOL_STRICT=1` 確認全數於 rush 內執行，無回退）的中位數 wall / CPU 時間（ms）：
+
+| 指令 | 系統工具（wall / CPU） | `rush -c`（wall / CPU） | 倍率（wall / CPU） |
+|---|---:|---:|---:|
+| `git rev-parse HEAD` | 615.55 ms / 15.12 ms | 107.97 ms / 5.58 ms | **5.70× / 2.71×** |
+| `git status --short` | 52.31 ms / 17.39 ms | 24.76 ms / 8.47 ms | **2.11× / 2.05×** |
+| `git log --oneline -20` | 282.48 ms / 16.15 ms | 49.70 ms / 5.47 ms | **5.68× / 2.95×** |
+| `git diff --stat` | 119.62 ms / 16.53 ms | 33.42 ms / 5.66 ms | **3.58× / 2.92×** |
+| `git add && git commit` | 187.40 ms / 50.99 ms | 26.83 ms / 7.86 ms | **6.98× / 6.49×** |
+| `jq -r '.items[0].name'` | 7.89 ms / 2.63 ms | 9.97 ms / 2.89 ms | 0.79× / 0.91× |
+| `gcloud config get-value core/project` | 1130.06 ms / 388.82 ms | 67.86 ms / 3.87 ms | **16.65× / 100.52×** |
+
+註記：
+- `git` 讀寫子集（`src/git/`，含動態 `dlopen` `libz.1.dylib`）與 `gcloud config`（`src/gcloud.rs`）免除外部程式與 Python runtime 啟動，`gcloud config get-value` CPU 時間由 `388.82 ms` 降至 `3.87 ms`（**100.52×**），`git add && git commit` CPU 由 `50.99 ms` 降至 `7.86 ms`（**6.49×**）。
+- 單次冷啟動 `rush -c "jq ..."` 對 70 B 短 JSON 與 `/usr/bin/jq` 同為單一程序啟動，CPU 相當（2.89 ms 對 2.63 ms）；主要節省來自迴圈、多段 pipeline 及 `gh --json ... --jq ...` 不再額外 fork `jq` 子程序。

@@ -232,14 +232,14 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 12 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） |
 | 13 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 已完成（7 個工具全 in-process） |
 | 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
-| 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 未開始 |
+| 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 已完成（`src/jq.rs` + `gh --jq` 整合、`tests/jq_parity.rs`） |
 | 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 未開始 |
 | 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 連線池 + D5 RAM token 快取） |
 | 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 已完成（`api` GET/`--paginate`/read-only GraphQL、`issue`/`pr` `--json` 與 `pr diff`，其餘透明回退） |
-| 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 未開始 |
-| 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 未開始 |
-| 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 未開始 |
-| 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 未開始 |
+| 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`、`tests/git_read_parity.rs`） |
+| 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護、`tests/git_write_parity.rs`） |
+| 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 已完成（`rush --daemon` `gh_write` 連線池 + `gh api -X DELETE` 防護、`tests/gh_write_parity.rs`） |
+| 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 未開始 |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
 

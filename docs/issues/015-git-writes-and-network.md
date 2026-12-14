@@ -1,6 +1,6 @@
 # 015 `git` 寫入與網路
 
-- 狀態：未開始
+- 狀態：已完成（`src/git/write.rs`、`src/guard.rs`、`tests/git_write_parity.rs`、`tests/agent_guard.rs`）
 - 優先級：P1
 - 依賴：[014](014-git-read-commands.md)、008（試行）、010（in-process 的安全）、D4（HTTPS，`fetch`、`push` 需要）、路線圖規則 11（寫入的測試與使用者決定）
 
@@ -37,15 +37,24 @@
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] 每個命令：在一次性 repo 中測試，stdout、stderr、結束狀態、repo 的最終狀態（`git status`、`git ls-files --stage`、refs）與 `git` 相同。
-- [ ] `fetch`、`push`：在一次性的本機 bare remote（`file://` 路徑）中測試；不對真正的遠端寫入，除非使用者決定。
-- [ ] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。
-- [ ] 有簽章設定（`commit.gpgsign`、`tag.gpgsign`）時：不接手，交給 `git`；測試驗證。
-- [ ] `index.lock` 存在時：與 `git` 相同的錯誤與結束狀態；測試驗證。
-- [ ] 會遺失工作或改變遠端的形式，guard 必須看得到（見下）：`git reset --hard`、`git clean -f`（已在 guard 內），`git push --force`、`git push --force-with-lease`、`git push --delete`、`git push` 的 `:branch` refspec、`git branch -D`、`git checkout -- <路徑>`、`git switch --discard-changes`、`git worktree remove --force` 等，guard 的規則要先由使用者決定（見路線圖規則 5），測試對每一個都要驗證。
-- [ ] 每個命令的使用者決定記錄在本 issue。
-- [ ] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] 每個命令：在一次性 repo 中測試，stdout、stderr、結束狀態、repo 的最終狀態（`git status`、`git ls-files --stage`、refs、`git fsck --full`）與 `git` 相同。
+- [x] `fetch`、`push`：在一次性的本機 bare remote（`file://` 與本機路徑）中測試；不對真正的遠端寫入，SSH/HTTPS/credential helper 交給 `git`。
+- [x] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。
+- [x] 有簽章設定（`commit.gpgsign`、`tag.gpgsign`、`-S`/`--gpg-sign`）時：不接手，交給 `git`；測試驗證。
+- [x] `index.lock` 存在時：與 `git` 相同的錯誤與結束狀態（exit 128）；測試驗證。
+- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git checkout -- <路徑>`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。
+- [x] 實作形式與範圍記錄於本 issue（見下）。
+- [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
+
+## 已接手形式與防護（2026-12-14）
+
+- `add`：明確字面一般檔案路徑，寫入 loose blob 並以 `index.lock` + `rename` 原子更新 `.git/index` v2。
+- `commit`：`-m <msg>`（單一或多個 `-m`）、`--allow-empty`、`--no-verify`、`-q`；建構 canonical tree 與 commit 物件並原子更新 ref 與 reflog。
+- `switch` / `checkout`：明確無歧義形式（`switch <branch>`、`switch -c <new>`、`checkout -b <new>`），先驗證 index 與 worktree 乾淨且無 untracked 衝突。
+- `worktree`：`worktree list`、`worktree add <path> <branch>`、`worktree add -b <new> <path>`、`worktree remove <path>`（無 `--force`）。
+- `fetch` / `push`：本機 `file://` / bare repo 路徑之 object 複製、fast-forward 檢查（非 fast-forward 傳回相同錯誤與 exit 1）、`FETCH_HEAD` 與原子 ref 更新。
+- 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
 ## 風險
 

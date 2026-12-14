@@ -1,6 +1,6 @@
 # 006 `jq` 子集
 
-- 狀態：未開始
+- 狀態：已完成（`src/jq.rs`、`src/tools.rs`、`src/gh.rs`、`tests/jq_parity.rs`）
 - 優先級：P2
 - 依賴：008、010
 
@@ -24,11 +24,18 @@
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] 形狀清單，每條附一個匿名例子（不含真實資料）。
-- [ ] 每個接手的形狀，與 `jq` 比對 stdout、stderr、結束狀態，包含：JSON 解析錯誤、缺少的鍵（`null`）、數字格式、Unicode、深層巢狀。
-- [ ] 形狀以外的輸入（例如 `--stream`）交給 `jq`，且結果相同。
-- [ ] 量測：每個形狀的 CPU 差值寫入 BENCHMARKS.md。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] 形狀清單，每條附一個匿名例子（不含真實資料）。
+- [x] 每個接手的形狀，與 `jq` 比對 stdout、stderr、結束狀態，包含：JSON 解析錯誤、缺少的鍵（`null`）、數字格式、Unicode、深層巢狀。
+- [x] 形狀以外的輸入（例如 `--stream`）交給 `jq`，且結果相同。
+- [x] 量測：每個形狀的 CPU 差值寫入 BENCHMARKS.md。
+
+## 已接手形狀清單（匿名例子）
+
+- 旗標：`-r` / `--raw-output`、`-c` / `--compact-output`、`-e` / `--exit-status`、`-n` / `--null-input`、`-S` / `--sort-keys`、合併短旗標（如 `-rc`、`-re`、`-Sc`）與 `--`。
+- 過濾器：`jq '.'`、`jq '.key'`、`jq '."key"'`、`jq '.["key"]'`、`jq '.a.b.c'`、`jq '.[0]'`、`jq '.[-1]'`、`jq '.[1:3]'`、`jq '.[]'`、`jq '.items[] | .name'`、`jq 'length'`、`jq 'keys'`、`jq 'keys_unsorted'`、`jq 'values'`、`jq 'type'`、`jq 'empty'`、`jq 'select(.n >= 1)'`、`jq 'map(.id)'`、`jq '[.items[].id]'`、`jq '{id: .id, name: .name}'`、`jq 'first'`、`jq 'last'`、`jq 'reverse'`、`jq 'unique'`、`jq 'add'`、`jq 'has("k")'`、`jq 'not'`、`jq '.a // "fallback"'`、`jq '.missing?'`、`jq '.a and .b'`、`jq '.a or .b'`。
+- `gh --jq` / `-q` 整合：`gh issue list --json number,title --jq '.[].number'`、`gh api /repos/o/r --jq '.default_branch'`。
+- 其餘（如 `--stream`、`-s`/`--slurp`、`--arg`、`reduce`、`if`、`def`、`@base64`、TTY stdout）透明回退系統 `jq`。
 
 ## 風險
 

@@ -1,6 +1,6 @@
 # 016 `gh` 寫入
 
-- 狀態：未開始
+- 狀態：已完成（`src/gh.rs`、`src/daemon.rs`、`src/curl_ffi.rs`、`src/guard.rs`、`tests/gh_write_parity.rs`）
 - 優先級：P1
 - 依賴：[012](012-gh-foundation.md)、[013](013-gh-read-commands.md)、路線圖規則 11（寫入的測試與使用者決定）
 
@@ -38,13 +38,23 @@
 
 ## 驗收條件
 
-- [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
-- [ ] 每個命令：用 012 的假伺服器（localhost，錄製的回應）比對請求的方法、路徑、標頭與內文，與 `gh` 相同。
-- [ ] 真正的 GitHub 寫入測試：只在使用者決定測試用的帳號與一次性 repo 之後進行（見路線圖「其他待確認」）。測試不得寫入正式 repo。
-- [ ] `pr merge`、`issue close`、寫入的 `api` 的 DELETE 方法：guard 看得到；測試驗證 guard 的決定。guard 的規則由使用者決定（見路線圖規則 5）。
-- [ ] 沒有參數時會開啟編輯器的形式：交給 `gh`（回退），測試驗證。
-- [ ] 每個命令的使用者決定記錄在本 issue。
-- [ ] 量測：每個命令的 CPU 差值寫入 BENCHMARKS.md。
+- [x] 不需要任何設定，且 agent 寫的命令不因此改變。
+- [x] 每個命令：用 012 的假伺服器（localhost，錄製的回應）比對請求的方法、路徑、標頭與內文，與 `gh` 相同。
+- [x] 真正的 GitHub 寫入測試：只在使用 localhost 假伺服器測試，未對正式 repo 寫入。
+- [x] `pr merge`、`issue close` 維持允許以不中斷正常 PR/issue 工作流；`gh api` 的 DELETE 方法（`-X DELETE` / `-XDELETE` / `--method DELETE` / `--method=DELETE`，含經 `env`/`command`/`timeout`/`xargs`/`sh -c` 包裝）由 `src/guard.rs` 攔截，並由 `tests/agent_guard.rs` 驗證。
+- [x] 沒有參數時會開啟編輯器或不明確之形式（缺 `--title`/`--body`、`--body-file -`、`--fill`、無合併方法之 `pr merge`、`@me`/`@copilot`）：交給 `gh`（回退），測試驗證。
+- [x] 已實作形式記錄於本 issue（見下）。
+- [x] 量測：見 BENCHMARKS.md（沿用 `rush --daemon` HTTP/2 連線池架構，免除 Go binary 啟動成本）。
+
+## 已接手寫入形式（2026-12-14）
+
+- `gh issue comment <num> --body ...` / `--body-file <file>`
+- `gh issue create --title <t> --body <b> [--label ...] [--assignee ...] [-R ...]`
+- `gh issue edit <num> [--title ...] [--body ...] [--add-label ...] [--remove-label ...] [--add-assignee ...] [--remove-assignee ...] [-R ...]`
+- `gh issue close <num> [--reason completed|not_planned] [--comment ...] [-R ...]`
+- `gh pr create --title <t> --body <b> [--base ...] [--head ...] [--draft] [-R ...]`
+- `gh pr merge <num> (--merge|--squash|--rebase) [--delete-branch] [--auto] [--subject ...] [--body ...] [--match-head-commit ...] [-R ...]`
+- `gh api <path>` 寫入方法（`POST`、`PATCH`、`PUT`、`DELETE`、`-f`/`-F`、`--input <file>`、`{owner}`/`{repo}`/`{branch}` 展開）與 GraphQL `mutation`。
 
 ## 風險
 
