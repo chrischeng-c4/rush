@@ -114,7 +114,7 @@ fn unproven_constructs_fallback_to_real_shell_without_loop() {
         ),
         ("bash", &["-c", "echo {a,b,c}"][..], "/bin/bash"),
         ("zsh", &["-c", "a=(one two); echo $a[2]"][..], "/bin/zsh"),
-        ("sh", &["-c", "echo -e 'a\\nb'"][..], "/bin/sh"),
+        ("sh", &["-c", "cat <<< hi"][..], "/bin/sh"),
     ];
     for (shim, args, real_shell) in cases {
         let (r, trace) = e.run_shim(shim, args, &[]);
@@ -214,6 +214,55 @@ fn shim_locale_parity_c_and_utf8() {
             assert_eq!(
                 r.stderr, ref_out.stderr,
                 "stderr mismatch for {shim} {args:?} under {locale}"
+            );
+        }
+    }
+}
+
+/// Issue #14: `Dialect::Sh` shim `echo` with literal and non-literal arguments
+/// runs in-process in `rush` and matches macOS `/bin/sh` byte-for-byte.
+#[test]
+fn sh_echo_non_literal_and_escape_parity() {
+    let e = ShimEnv::new("014-sh-echo");
+    let scripts = [
+        "x=hello; echo \"$x\"",
+        "x=-n; echo \"$x\" hi",
+        "x=-n; echo $x",
+        "x=-e; echo \"$x\" 'a\\nb'",
+        "x=-E; echo \"$x\" 'a\\nb'",
+        "x='a\\nb'; echo \"$x\"",
+        "x='a\\\\b'; echo \"$x\"",
+        "x='a\\tb\\rc\\a\\b\\f\\v'; echo \"$x\"",
+        "x='before\\cafter'; echo \"$x\" tail",
+        "x='\\0101\\01011\\x41\\x412\\xZZ\\e\\E\\u00e9\\101\\q\\\\'; echo \"$x\"",
+        "x='\\0\\00\\08\\077\\0777\\0377\\x0\\x0g'; echo \"$x\"",
+        "x=''; echo \"$x\"",
+        "echo -n hi; echo -e 'a\\nb'; echo -E 'a\\nb'; echo 'a\\nb\\c'",
+        "status=42; echo \"status=$status\"",
+        "echo",
+        "echo a 'b\\c' c",
+    ];
+    for locale in ["C", "en_US.UTF-8"] {
+        let env = [("LC_ALL", locale), ("LANG", locale)];
+        for script in scripts {
+            let (r, trace) = e.run_shim("sh", &["-c", script], &env);
+            let ref_out = run_in(&e.fx.dir, "/bin/sh", &["-c", script], None, &env);
+            assert_eq!(
+                trace.split('\t').next().unwrap_or(""),
+                "rush",
+                "[{locale}] expected sh `{script}` to run in rush, got trace={trace:?}"
+            );
+            assert_eq!(
+                r.code, ref_out.code,
+                "[{locale}] exit code mismatch for `{script}`"
+            );
+            assert_eq!(
+                r.stdout, ref_out.stdout,
+                "[{locale}] stdout mismatch for `{script}`"
+            );
+            assert_eq!(
+                r.stderr, ref_out.stderr,
+                "[{locale}] stderr mismatch for `{script}`"
             );
         }
     }

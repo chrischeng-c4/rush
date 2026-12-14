@@ -3323,6 +3323,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     trace("rush", "sh");
     let mut sh = Shell::new();
     sh.opts.zsh = false;
+    sh.opts.sh_echo = true;
     sh.opts.guard = true;
     sh.arg0 = "/bin/sh".to_string();
     let f = crate::form::classify_program(&prog);
@@ -3674,17 +3675,6 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect) -> Reason {
                     {
                         return Err(format!("builtin `{name}' deferred to {}", dialect.name()));
                     }
-                    if dialect == Dialect::Sh && name == "echo" {
-                        for w in &sc.words[1..] {
-                            if let Some(arg) = literal(w) {
-                                if arg == "-e" || arg == "-E" || arg.contains('\\') {
-                                    return Err("sh echo escape/flag differs".into());
-                                }
-                            } else {
-                                return Err("sh echo with non-literal arg".into());
-                            }
-                        }
-                    }
                     if dialect == Dialect::Sh && name == "set" {
                         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
                         if can_set_pipefail(&args) {
@@ -3818,10 +3808,39 @@ fn check_dialect_parts(parts: &[Part], quoted: bool, dialect: Dialect) -> Reason
                 check_dialect_parts(inner, true, dialect)?;
             }
             Part::Param(pe) => {
-                if ZSH_PARAMS.contains(&pe.name.as_str())
-                    || pe.name.starts_with("ZSH_")
-                    || pe.name.starts_with("BASH")
-                {
+                let special = if dialect == Dialect::Zsh {
+                    ZSH_PARAMS.contains(&pe.name.as_str())
+                        || pe.name.starts_with("ZSH_")
+                        || pe.name.starts_with("BASH")
+                } else {
+                    matches!(
+                        pe.name.as_str(),
+                        "0" | "-"
+                            | "_"
+                            | "RANDOM"
+                            | "SECONDS"
+                            | "LINENO"
+                            | "EPOCHSECONDS"
+                            | "EPOCHREALTIME"
+                            | "PIPESTATUS"
+                            | "FUNCNAME"
+                            | "SHLVL"
+                            | "COLUMNS"
+                            | "LINES"
+                            | "HISTFILE"
+                            | "REPLY"
+                            | "OSTYPE"
+                            | "MACHTYPE"
+                            | "HOSTTYPE"
+                            | "UID"
+                            | "EUID"
+                            | "GID"
+                            | "EGID"
+                            | "HOSTNAME"
+                            | "PPID"
+                    ) || pe.name.starts_with("BASH")
+                };
+                if special {
                     return Err(format!("dialect parameter ${}", pe.name));
                 }
                 if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
@@ -3931,6 +3950,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     trace("rush", dialect.name());
     let mut sh = Shell::new();
     sh.opts.zsh = dialect == Dialect::Zsh;
+    sh.opts.sh_echo = dialect == Dialect::Sh;
     sh.opts.guard = true;
     sh.arg0 = dialect.name().to_string();
     if let Some(name) = raw.get(i + 1) {

@@ -60,6 +60,9 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
+    /// Match macOS `/bin/sh` builtin `echo` (POSIX/XSI mode: no `-n`/`-e`/`-E` flag
+    /// parsing, interprets `\a \b \c \f \n \r \t \v \\ \0NNN \xHH`).
+    pub sh_echo: bool,
     /// Agent prefix mode: ask the guard before a program starts.
     pub guard: bool,
     /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the

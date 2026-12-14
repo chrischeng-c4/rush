@@ -155,7 +155,13 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     match name {
         ":" | "true" => Ok(0),
         "false" => Ok(1),
-        "echo" => echo(args, io, sh.opts.zsh),
+        "echo" => {
+            if sh.opts.sh_echo {
+                echo_sh(args, io)
+            } else {
+                echo(args, io, sh.opts.zsh)
+            }
+        }
         "printf" => printf(args, io),
         "test" => Ok(test(args)),
         "[" => {
@@ -596,6 +602,79 @@ fn unescape(s: &str, out: &mut Vec<u8>, echo_style: bool) -> bool {
         }
     }
     true
+}
+
+/// Match macOS `/bin/sh` builtin `echo` (POSIX/XSI mode): no flag parsing (`-n`, `-e`, `-E`
+/// are printed literally) and backslash escapes (`\a \b \c \f \n \r \t \v \\ \0NNN \xHH`).
+fn echo_sh(args: &[String], io: &mut Io) -> R {
+    let mut out = Vec::new();
+    let mut newline = true;
+    for (k, a) in args.iter().enumerate() {
+        if k > 0 {
+            out.push(b' ');
+        }
+        let b = a.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != b'\\' || i + 1 >= b.len() {
+                out.push(b[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let c = b[i];
+            i += 1;
+            match c {
+                b'a' => out.push(7),
+                b'b' => out.push(8),
+                b'c' => {
+                    newline = false;
+                    break;
+                }
+                b'f' => out.push(12),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(11),
+                b'\\' => out.push(b'\\'),
+                b'0' => {
+                    let mut v = 0u32;
+                    let mut n = 0;
+                    while i < b.len() && n < 3 && (b'0'..=b'7').contains(&b[i]) {
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        i += 1;
+                        n += 1;
+                    }
+                    out.push(v as u8);
+                }
+                b'x' => {
+                    let start = i;
+                    let mut v = 0u32;
+                    while i < b.len() && i < start + 2 && b[i].is_ascii_hexdigit() {
+                        v = v * 16 + (b[i] as char).to_digit(16).unwrap();
+                        i += 1;
+                    }
+                    if i == start {
+                        out.extend_from_slice(b"\\x");
+                    } else {
+                        out.push(v as u8);
+                    }
+                }
+                _ => {
+                    out.push(b'\\');
+                    out.push(c);
+                }
+            }
+        }
+        if !newline {
+            break;
+        }
+    }
+    io.write(&out);
+    if newline {
+        io.write(b"\n");
+    }
+    Ok(0)
 }
 
 fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
