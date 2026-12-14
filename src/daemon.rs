@@ -25,6 +25,7 @@ mod imp {
     use std::sync::{Arc, Condvar, Mutex};
 
     use crate::curl_ffi::CurlClient;
+    use crate::gcloud;
     use crate::gh;
     use crate::ipc::{self, Json};
     use crate::sys;
@@ -137,6 +138,7 @@ mod imp {
         cv: Condvar,
         shutdown: AtomicBool,
         token_cache: Arc<Mutex<HashMap<String, String>>>,
+        gcloud_token_cache: Arc<Mutex<HashMap<String, gcloud::GcloudTokenEntry>>>,
         started: AtomicBool,
     }
 
@@ -147,6 +149,7 @@ mod imp {
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
                 token_cache: Arc::new(Mutex::new(HashMap::new())),
+                gcloud_token_cache: Arc::new(Mutex::new(HashMap::new())),
                 started: AtomicBool::new(false),
             })
         }
@@ -177,12 +180,20 @@ mod imp {
                             if curl_client.is_none() {
                                 curl_client = CurlClient::new().ok();
                             }
-                            let resp = match curl_client.as_mut() {
-                                Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
-                                None => Json::Object(vec![
-                                    ("ok".into(), Json::Bool(true)),
-                                    ("fallback".into(), Json::Bool(true)),
-                                ]),
+                            let op = req.get_str("op").unwrap_or("");
+                            let resp = match op {
+                                "gcloud_read" => gcloud::handle_gcloud_read(
+                                    &req,
+                                    curl_client.as_mut(),
+                                    &pool.gcloud_token_cache,
+                                ),
+                                _ => match curl_client.as_mut() {
+                                    Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
+                                    None => Json::Object(vec![
+                                        ("ok".into(), Json::Bool(true)),
+                                        ("fallback".into(), Json::Bool(true)),
+                                    ]),
+                                },
                             };
                             let mut line = resp.to_json_string();
                             line.push('\n');
@@ -738,7 +749,7 @@ mod imp {
                     }
                     false
                 }
-                "gh_read" => {
+                "gh_read" | "gcloud_read" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -872,7 +883,7 @@ mod imp {
                         self.dirty = true;
                     }
                 }
-                "gh_read" => {
+                "gh_read" | "gcloud_read" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }
