@@ -27,7 +27,7 @@ fn unsupported_syntax_is_an_explicit_error() {
         assert!(o.stderr.contains("not supported"), "{script}: {}", o.stderr);
         assert!(o.stderr.contains(needle), "{script}: {}", o.stderr);
     }
-    for name in ["declare", "typeset", "let", "shopt", "pushd", "popd"] {
+    for name in ["declare", "typeset", "let", "shopt"] {
         let o = rush(&f.dir, &format!("{name} x; echo after $?"));
         assert!(
             o.stderr.contains("not supported by rush"),
@@ -575,7 +575,7 @@ fn interactive_session_on_a_pty() {
     // the default prompt
     p.expect("❯");
     // A prompt that the test can tell from a redraw of the line: it follows a line break.
-    const P: &str = "\r\nPROMPT> ";
+    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
     p.send("PS1='PROMPT> '\r");
     p.expect(P);
     // a command and its output
@@ -683,7 +683,7 @@ fn job_control_on_a_pty() {
     let f = Fixture::new("jobs");
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
-    const P: &str = "\r\nPROMPT> ";
+    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
     p.send("PS1='PROMPT> '\r");
     p.expect(P);
     // Ctrl-Z stops the foreground job; the shell comes back and the rest of the line does not run
@@ -778,12 +778,12 @@ fn the_line_is_drawn_again_when_the_terminal_changes_size() {
     let mut p = Pty::spawn(&f.dir);
     p.expect("❯");
     p.send("PS1='PROMPT> '\r");
-    p.expect("\r\nPROMPT> ");
+    p.expect("\r\n\x1b]133;A\x07PROMPT> ");
     p.send("echo half-typed");
     p.expect("half-typed");
     p.resize(40);
     // the redraw starts at the left edge and shows the prompt and the text again
-    p.expect("\x1b[JPROMPT> echo half-typed");
+    p.expect("\x1b[J\x1b]133;A\x07PROMPT> echo half-typed");
     p.send("-done\r");
     p.expect("\r\nhalf-typed-done");
     p.send("exit\r");
@@ -950,6 +950,7 @@ impl Screen {
 fn start_with_prompt(name: &str, cols: u16, ps1: &str) -> (Fixture, Pty) {
     let f = Fixture::new(name);
     let mut p = Pty::spawn_sized(&f.dir, cols, Some(ps1));
+    p.expect("\x1b]133;A\x07");
     p.settle();
     (f, p)
 }
@@ -1071,6 +1072,7 @@ fn completion_list_below_a_wide_prompt() {
         std::fs::write(f.dir.join("alpha1"), "").unwrap();
         std::fs::write(f.dir.join("alpha2"), "").unwrap();
         let mut p = Pty::spawn_sized(&f.dir, 20, Some("PROMPT_LONG_0123456789ABCDEF> "));
+        p.expect("\x1b]133;A\x07");
         p.settle();
         (f, p)
     };
@@ -1090,4 +1092,477 @@ fn completion_list_below_a_wide_prompt() {
     );
     assert_eq!(s.cursor(), (4, 19));
     drop(f);
+}
+
+// ---------- login/developer environment bootstrap, OSC 133;A, dir stack, history ----------
+
+#[test]
+fn env_boot_login_hydrates_minimal_gui_path_and_pins_shim_dir() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let f = Fixture::new("env-boot-login");
+    let local_bin = f.dir.join(".local/bin");
+    let cargo_bin = f.dir.join(".cargo/bin");
+    let bun_bin = f.dir.join(".bun/bin");
+    let go_bin = f.dir.join("go/bin");
+    let shim_dir = f.dir.join("shims");
+    for d in [&local_bin, &cargo_bin, &bun_bin, &go_bin, &shim_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-l", "-c", "printf '%s' \"$PATH\""],
+        None,
+        &[
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("RUSH_SHIM_DIR", shim_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    let entries: Vec<&str> = o.stdout.split(':').collect();
+    assert_eq!(
+        entries[0],
+        shim_dir.to_str().unwrap(),
+        "RUSH_SHIM_DIR must be index 0: {entries:?}"
+    );
+    let pos = |p: &str| {
+        entries
+            .iter()
+            .position(|e| *e == p)
+            .unwrap_or_else(|| panic!("missing {p} in {entries:?}"))
+    };
+    let i_local = pos(local_bin.to_str().unwrap());
+    let i_cargo = pos(cargo_bin.to_str().unwrap());
+    let i_bun = pos(bun_bin.to_str().unwrap());
+    let i_go = pos(go_bin.to_str().unwrap());
+    let i_usr = pos("/usr/bin");
+    assert!(0 < i_local && i_local < i_cargo);
+    assert!(i_cargo < i_bun && i_bun < i_go && i_go < i_usr);
+    if std::path::Path::new("/opt/homebrew/bin").is_dir() {
+        let i_brew = pos("/opt/homebrew/bin");
+        assert!(
+            i_cargo < i_brew,
+            "~/.cargo/bin must precede /opt/homebrew/bin: {entries:?}"
+        );
+    }
+    // Non-existent candidate dirs must not be added
+    let deno_bin = f.dir.join(".deno/bin");
+    assert!(
+        !entries.contains(&deno_bin.to_str().unwrap()),
+        "non-existent .deno/bin should not be added: {entries:?}"
+    );
+    // Deduplication: /usr/bin must appear only once even though /etc/paths also lists it
+    assert_eq!(
+        entries.iter().filter(|e| **e == "/usr/bin").count(),
+        1,
+        "PATH entries must be deduplicated: {entries:?}"
+    );
+
+    // argv[0] starting with '-' also triggers login bootstrap, and missing locale/USER/LOGNAME are populated
+    let out = Command::new(RUSH)
+        .arg0("-rush")
+        .args([
+            "-c",
+            "printf '%s|%s|%s|%s' \"$LANG\" \"$USER\" \"$LOGNAME\" \"$PATH\"",
+        ])
+        .current_dir(&f.dir)
+        .env("HOME", &f.dir)
+        .env("PWD", &f.dir)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("RUSH_SHIM_DIR", &shim_dir)
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env_remove("LANG")
+        .env_remove("USER")
+        .env_remove("LOGNAME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = text.splitn(4, '|').collect();
+    assert_eq!(
+        parts[0], "en_US.UTF-8",
+        "default LANG should be en_US.UTF-8"
+    );
+    assert!(
+        !parts[1].is_empty(),
+        "USER should be populated via getpwuid"
+    );
+    assert_eq!(parts[1], parts[2], "LOGNAME should match USER");
+    assert!(parts[3].starts_with(&format!("{}:", shim_dir.display())));
+    assert!(parts[3].contains(local_bin.to_str().unwrap()));
+}
+
+#[test]
+fn env_boot_non_login_script_leaves_path_untouched() {
+    let f = Fixture::new("env-boot-nonlogin");
+    std::fs::create_dir_all(f.dir.join(".local/bin")).unwrap();
+    std::fs::write(f.dir.join(".rush_profile"), "export FROM_PROFILE=yes\n").unwrap();
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-c", "printf '%s|%s' \"$PATH\" \"$FROM_PROFILE\""],
+        None,
+        &[("PATH", "/usr/bin:/bin")],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(
+        o.stdout, "/usr/bin:/bin|",
+        "non-login rush -c must not touch PATH or source .rush_profile"
+    );
+
+    std::fs::write(f.dir.join("check.sh"), "printf '%s' \"$PATH\"\n").unwrap();
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["check.sh"],
+        None,
+        &[("PATH", "/usr/bin:/bin")],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(
+        o.stdout, "/usr/bin:/bin",
+        "non-login script must not touch PATH"
+    );
+}
+
+#[test]
+fn env_boot_login_sources_rush_profile_and_repins_shim_dir() {
+    let f = Fixture::new("env-boot-profile");
+    let shim_dir = f.dir.join("shims");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::write(
+        f.dir.join(".rush_profile"),
+        "export PROFILE_GREETING=from-profile\nexport PATH=\"/custom/profile/bin:$PATH\"\n",
+    )
+    .unwrap();
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-l", "-c", "printf '%s|%s' \"$PROFILE_GREETING\" \"$PATH\""],
+        None,
+        &[
+            ("PATH", "/usr/bin:/bin"),
+            ("RUSH_SHIM_DIR", shim_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    let (greeting, path) = o.stdout.split_once('|').unwrap();
+    assert_eq!(greeting, "from-profile");
+    let entries: Vec<&str> = path.split(':').collect();
+    assert_eq!(
+        entries[0],
+        shim_dir.to_str().unwrap(),
+        "RUSH_SHIM_DIR must be re-pinned to index 0 after .rush_profile: {entries:?}"
+    );
+    assert_eq!(
+        entries[1], "/custom/profile/bin",
+        "profile PATH addition must be preserved right after shim_dir: {entries:?}"
+    );
+
+    // RUSH_NO_RC skips .rush_profile while still keeping RUSH_SHIM_DIR pinned
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-l", "-c", "printf '%s|%s' \"$PROFILE_GREETING\" \"$PATH\""],
+        None,
+        &[
+            ("PATH", "/usr/bin:/bin"),
+            ("RUSH_SHIM_DIR", shim_dir.to_str().unwrap()),
+            ("RUSH_NO_RC", "1"),
+        ],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    let (greeting, path) = o.stdout.split_once('|').unwrap();
+    assert_eq!(greeting, "");
+    assert_eq!(path.split(':').next(), Some(shim_dir.to_str().unwrap()));
+}
+
+#[test]
+fn env_boot_interactive_minimal_path_and_osc_133_a() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let f = Fixture::new("env-boot-pty");
+    let local_bin = f.dir.join(".local/bin");
+    let shim_dir = f.dir.join("shims");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::write(
+        f.dir.join(".rushrc"),
+        "export PATH=\"/custom/rc/bin:$PATH\"\n",
+    )
+    .unwrap();
+
+    let (mut master, mut slave) = (0, 0);
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    ws.ws_col = 80;
+    ws.ws_row = 24;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(ws),
+            )
+        },
+        0
+    );
+    unsafe {
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let mut c = Command::new(RUSH);
+    unsafe {
+        c.pre_exec(move || {
+            if libc::login_tty(slave) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    c.current_dir(&f.dir)
+        .env("HOME", &f.dir)
+        .env("PWD", &f.dir)
+        .env("TERM", "xterm")
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("RUSH_SHIM_DIR", &shim_dir)
+        .env_remove("PS1");
+    let child = c.spawn().unwrap();
+    unsafe {
+        libc::close(slave);
+    }
+    let mut p = Pty {
+        master,
+        pid: child.id() as i32,
+        child,
+        seen: Vec::new(),
+        all: Vec::new(),
+    };
+
+    // Default interactive prompt must emit OSC 133;A before the prompt glyph
+    let initial = p.expect("❯");
+    assert!(
+        initial.contains("\x1b]133;A\x07"),
+        "expected OSC 133;A in default prompt, got {initial:?}"
+    );
+
+    // Check hydrated PATH and re-pinned RUSH_SHIM_DIR after ~/.rushrc
+    // Match `\r\n\x1b]133;A\x07` so we wait for the next prompt after command output (not the Enter redraw).
+    const NEXT_PROMPT: &str = "\r\n\x1b]133;A\x07";
+    p.send("echo PATH=$PATH\r");
+    let line = p.expect(NEXT_PROMPT);
+    assert!(
+        line.contains(&format!("PATH={}:/custom/rc/bin:", shim_dir.display())),
+        "expected RUSH_SHIM_DIR pinned before /custom/rc/bin: {line:?}"
+    );
+    assert!(
+        line.contains(local_bin.to_str().unwrap()),
+        "expected interactive minimal GUI PATH hydration to include ~/.local/bin: {line:?}"
+    );
+    p.expect("❯");
+
+    // Continuation prompt (PS2) must NOT emit OSC 133;A
+    p.send("for i in 1; do\r");
+    let cont = p.expect("\r\n> ");
+    let after_cmd = cont
+        .rsplit_once("for i in 1; do")
+        .map(|(_, tail)| tail)
+        .unwrap_or(&cont);
+    assert!(
+        !after_cmd.contains("\x1b]133;A\x07"),
+        "continuation prompt must not emit OSC 133;A: {after_cmd:?}"
+    );
+    p.send("echo done$i; done\r");
+    let after = p.expect(NEXT_PROMPT);
+    assert!(after.contains("done1"), "{after:?}");
+    p.expect("❯");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn dir_stack_pushd_popd_dirs() {
+    let f = Fixture::new("dirstack");
+    let o = rush(
+        &f.dir,
+        "type pushd popd dirs history | wc -l; \
+         dirs; \
+         pushd sub; \
+         echo \"PWD=${PWD##*/} OLD=${OLDPWD##*/}\"; \
+         pushd deep; \
+         dirs; \
+         pushd; \
+         echo \"SWAPPED=${PWD##*/} OLD=${OLDPWD##*/}\"; \
+         pushd +2; \
+         pushd -0; \
+         popd +1; \
+         echo \"AFTER_POP1=${PWD##*/}\"; \
+         popd; \
+         echo \"AFTER_POP=${PWD##*/} OLD=${OLDPWD##*/}\"",
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    let home_base = f.dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        o.stdout,
+        format!(
+            "       4\n\
+             ~\n\
+             ~/sub ~\n\
+             PWD=sub OLD={home_base}\n\
+             ~/sub/deep ~/sub ~\n\
+             ~/sub/deep ~/sub ~\n\
+             ~/sub ~/sub/deep ~\n\
+             SWAPPED=sub OLD=deep\n\
+             ~ ~/sub ~/sub/deep\n\
+             ~/sub/deep ~ ~/sub\n\
+             ~/sub/deep ~/sub\n\
+             AFTER_POP1=deep\n\
+             ~/sub\n\
+             AFTER_POP=sub OLD=deep\n"
+        )
+    );
+
+    // dirs -c clears the stack
+    let o = rush(&f.dir, "pushd sub >/dev/null; dirs -c; dirs");
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(o.stdout, "~/sub\n");
+
+    // Error cases: empty stack & out of range
+    let o = rush(&f.dir, "popd");
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("empty"), "{}", o.stderr);
+
+    let o = rush(&f.dir, "pushd");
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("no other directory"), "{}", o.stderr);
+
+    let o = rush(&f.dir, "pushd +5");
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("out of range"), "{}", o.stderr);
+
+    let o = rush(&f.dir, "popd -5");
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("out of range"), "{}", o.stderr);
+}
+
+#[test]
+fn history_builtin_prints_slices_and_clears() {
+    let f = Fixture::new("history-builtin");
+    let hist_file = f.dir.join("my_hist");
+    std::fs::write(&hist_file, "echo one\necho two\necho three\necho four\n").unwrap();
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-c", "history"],
+        None,
+        &[("RUSH_HISTFILE", hist_file.to_str().unwrap())],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "    1  echo one\n    2  echo two\n    3  echo three\n    4  echo four\n"
+    );
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-c", "history 2"],
+        None,
+        &[("RUSH_HISTFILE", hist_file.to_str().unwrap())],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(o.stdout, "    3  echo three\n    4  echo four\n");
+
+    let o = run_in(
+        &f.dir,
+        RUSH,
+        &["-c", "history -c; history"],
+        None,
+        &[("RUSH_HISTFILE", hist_file.to_str().unwrap())],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(o.stdout, "");
+    assert_eq!(std::fs::read_to_string(&hist_file).unwrap(), "");
+
+    // Interactive PTY history command + history -c
+    let mut p = Pty::spawn(&f.dir);
+    p.expect("❯");
+    const NEXT_PROMPT: &str = "\r\n\x1b]133;A\x07";
+    p.send("echo hist_alpha\r");
+    p.expect("hist_alpha");
+    p.expect(NEXT_PROMPT);
+    p.expect("❯");
+    p.send("echo hist_beta\r");
+    p.expect("hist_beta");
+    p.expect(NEXT_PROMPT);
+    p.expect("❯");
+    p.send("history 3\r");
+    let out = p.expect(NEXT_PROMPT);
+    assert!(out.contains("1  echo hist_alpha"), "{out:?}");
+    assert!(out.contains("2  echo hist_beta"), "{out:?}");
+    assert!(out.contains("3  history 3"), "{out:?}");
+    p.expect("❯");
+    p.send("history -c\r");
+    p.expect(NEXT_PROMPT);
+    p.expect("❯");
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+    let remaining = std::fs::read_to_string(f.dir.join(".rush_history")).unwrap();
+    assert!(
+        remaining.trim() == "exit 0",
+        "expected only post-clear command in history file, got {remaining:?}"
+    );
+}
+
+#[test]
+fn interactive_bang_command_prefix_and_posix_script_negation() {
+    let f = Fixture::new("bang-cmd");
+
+    // Interactive prompt strips leading `! ` at top-level so Claude Code HITL `! <cmd>` runs natively
+    let mut p = Pty::spawn(&f.dir);
+    p.expect("❯");
+    const P: &str = "\r\n\x1b]133;A\x07PROMPT> ";
+    p.send("PS1='PROMPT> '\r");
+    p.expect(P);
+
+    p.send("! for g in hitl_a hitl_b; do printf '%s\\n' $g; done\r");
+    let out = p.expect(P);
+    assert!(out.contains("hitl_a\r\nhitl_b"), "{out:?}");
+    p.send("echo st=$?\r");
+    let st = p.expect(P);
+    assert!(st.contains("\r\nst=0"), "{st:?}");
+
+    p.send("! true && echo bang_ok\r");
+    let out = p.expect(P);
+    assert!(out.contains("\r\nbang_ok"), "{out:?}");
+    p.send("echo st=$?\r");
+    let st = p.expect(P);
+    assert!(st.contains("\r\nst=0"), "{st:?}");
+
+    p.send("  ! false || echo bang_or_ok\r");
+    let out = p.expect(P);
+    assert!(out.contains("\r\nbang_or_ok"), "{out:?}");
+
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+
+    // Non-interactive `rush -c` and scripts keep POSIX `!` pipeline negation intact
+    let o = rush(&f.dir, "! true && echo should_not_print; echo st=$?");
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(o.stdout, "st=1\n");
+
+    let o = rush(&f.dir, "! false && echo posix_neg_ok");
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    assert_eq!(o.stdout, "posix_neg_ok\n");
 }

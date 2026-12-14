@@ -182,6 +182,8 @@ pub struct Shell {
     pub telem_route: &'static str,
     pub telem_gate_wait_us: u64,
     active_gates: Vec<(i32, crate::ipc::GateGuard)>,
+    pub dir_stack: Vec<String>,
+    pub history_entries: Vec<String>,
 }
 
 pub fn flow_status(r: R) -> i32 {
@@ -268,6 +270,8 @@ impl Shell {
             telem_route: "rush_inproc",
             telem_gate_wait_us: 0,
             active_gates: Vec::new(),
+            dir_stack: Vec::new(),
+            history_entries: Vec::new(),
         };
         if sh.vars.contains_key("RUSH_EXTERNAL") {
             sh.opts.tools = false;
@@ -299,6 +303,18 @@ impl Shell {
             }
         }
         sh
+    }
+
+    pub fn record_history(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() || (line.contains('\n') && line.len() > 4096) {
+            return;
+        }
+        let one = line.replace('\n', "; ");
+        if self.history_entries.last().map(|s| s.as_str()) == Some(one.as_str()) {
+            return;
+        }
+        self.history_entries.push(one);
     }
 
     // ---------- variables ----------

@@ -1,6 +1,7 @@
 //! The interactive loop, and reading a script from standard input.
 
 use crate::editor::{Editor, Line};
+use crate::env_boot;
 use crate::parser;
 use crate::shell::{catch_signal, clear_sigint, Flow, Shell};
 use crate::sys;
@@ -36,6 +37,8 @@ fn git_branch(pwd: &str) -> Option<String> {
     }
 }
 
+const OSC_PROMPT_START: &str = "\x1b]133;A\x07";
+
 fn prompt(sh: &mut Shell, continuation: bool) -> String {
     let var = if continuation { "PS2" } else { "PS1" };
     if let Some(ps) = sh.get_var(var) {
@@ -45,7 +48,10 @@ fn prompt(sh: &mut Shell, continuation: bool) -> String {
             Err(_) => ps,
         };
         sh.last_status = st;
-        return text;
+        if continuation || text.starts_with(OSC_PROMPT_START) {
+            return text;
+        }
+        return format!("{OSC_PROMPT_START}{text}");
     }
     if continuation {
         return "> ".to_string();
@@ -62,7 +68,7 @@ fn prompt(sh: &mut Shell, continuation: bool) -> String {
     } else {
         pwd.clone()
     };
-    let mut p = format!("\x1b[34m{shown}\x1b[0m");
+    let mut p = format!("{OSC_PROMPT_START}\x1b[34m{shown}\x1b[0m");
     if let Some(b) = git_branch(&pwd) {
         p.push_str(&format!(" \x1b[35m{b}\x1b[0m"));
     }
@@ -156,7 +162,7 @@ fn start_job_control(sh: &mut Shell) -> Option<i32> {
     }
 }
 
-pub fn run(sh: &mut Shell) -> i32 {
+pub fn run(sh: &mut Shell, login: bool) -> i32 {
     sh.interactive = true;
     sh.reset_sigs = true;
     // A person can interrupt or stop any command only if it is a process of its own.
@@ -169,7 +175,7 @@ pub fn run(sh: &mut Shell) -> i32 {
         }
     }
     let before = start_job_control(sh);
-    let st = run_loop(sh);
+    let st = run_loop(sh, login);
     sh.hangup_jobs();
     if let Some(pg) = before {
         unsafe {
@@ -179,10 +185,11 @@ pub fn run(sh: &mut Shell) -> i32 {
     st
 }
 
-fn run_loop(sh: &mut Shell) -> i32 {
+fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     let lvl: i64 = sh.var_str("SHLVL").parse().unwrap_or(0);
     let _ = sh.set_var("SHLVL", (lvl + 1).to_string());
     sh.export_var("SHLVL");
+    env_boot::bootstrap_env(sh, login, true);
     if sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME") {
             if let Ok(b) = std::fs::read(format!("{home}/.rushrc")) {
@@ -193,6 +200,7 @@ fn run_loop(sh: &mut Shell) -> i32 {
             }
         }
     }
+    env_boot::pin_shim_dir(sh);
     let mut ed = Editor::new(sh);
     let mut buf = String::new();
     loop {
@@ -215,7 +223,18 @@ fn run_loop(sh: &mut Shell) -> i32 {
                 if buf.is_empty() && l.trim().is_empty() {
                     continue;
                 }
-                buf.push_str(&l);
+                let line = if buf.is_empty() {
+                    match l.trim_start().strip_prefix("! ") {
+                        Some(rest) => rest,
+                        None => l.as_str(),
+                    }
+                } else {
+                    l.as_str()
+                };
+                if buf.is_empty() && line.trim().is_empty() {
+                    continue;
+                }
+                buf.push_str(line);
                 buf.push('\n');
                 if let Err(e) = parser::parse(&buf) {
                     if e.incomplete {
@@ -224,6 +243,7 @@ fn run_loop(sh: &mut Shell) -> i32 {
                 }
                 let src = std::mem::take(&mut buf);
                 ed.add_history(&src);
+                sh.record_history(&src);
                 sh.cur_line.clear();
                 sh.cur_line.push_str(src.trim());
                 if let Some(st) = run_source(sh, &src, true) {

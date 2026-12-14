@@ -13,6 +13,7 @@ mod captools;
 mod curl_ffi;
 mod daemon;
 mod editor;
+mod env_boot;
 mod expand;
 pub mod form;
 mod gh;
@@ -37,7 +38,7 @@ options:
   -c command   run the command string
   -s           read commands from standard input
   -i           interactive mode
-  -l           accepted and ignored (rush reads no login files)
+  -l           login shell (initialize PATH/locale and read ~/.rush_profile)
   -e -u -x -f  same as `set -e`, `set -u`, `set -x`, `set -f`
   -o name      same as `set -o name` (errexit, nounset, xtrace, noglob, pipefail)
   --version    print the version
@@ -117,6 +118,9 @@ fn real_main() {
     let mut command = false;
     let mut interactive = false;
     let mut stdin = false;
+    let mut login = args.first().is_some_and(|a0| {
+        a0.starts_with('-') || a0.rsplit('/').next().is_some_and(|b| b.starts_with('-'))
+    });
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -145,7 +149,7 @@ fn real_main() {
                 'c' => command = true,
                 'i' => interactive = true,
                 's' => stdin = true,
-                'l' => {}
+                'l' => login = on,
                 'o' => {
                     let name = match args.get(i) {
                         Some(n) => n,
@@ -180,8 +184,13 @@ fn real_main() {
                 unsafe { libc::_exit(2) }
             }
         };
-        let st = if interactive {
+        if interactive {
             sh.interactive = true;
+        }
+        if login {
+            env_boot::bootstrap_env(&mut sh, true, interactive);
+        }
+        let st = if interactive {
             flow_status(sh.run_program(&prog))
         } else {
             let f = form::classify_program(&prog);
@@ -211,13 +220,19 @@ fn real_main() {
                 unsafe { libc::_exit(2) }
             }
         };
+        if login {
+            env_boot::bootstrap_env(&mut sh, true, interactive);
+        }
         let st = flow_status(sh.run_program_tail(&prog));
         finish(&mut sh, st);
     }
     sh.positional = args[i.min(args.len())..].to_vec();
     let st = if interactive || (sys::isatty(0) && sys::isatty(2)) {
-        interactive::run(&mut sh)
+        interactive::run(&mut sh, login)
     } else {
+        if login {
+            env_boot::bootstrap_env(&mut sh, true, false);
+        }
         interactive::run_stream(&mut sh)
     };
     finish(&mut sh, st);

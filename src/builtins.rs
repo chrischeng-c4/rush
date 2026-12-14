@@ -9,15 +9,13 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 pub const NAMES: &[&str] = &[
     ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "declare",
-    "echo", "eval", "exec", "exit", "export", "false", "fg", "getopts", "hash", "history", "jobs",
-    "kill", "let", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return", "set",
-    "shift", "shopt", "source", "test", "trap", "true", "type", "typeset", "umask", "unalias",
-    "unset", "wait",
+    "dirs", "echo", "eval", "exec", "exit", "export", "false", "fg", "getopts", "hash", "history",
+    "jobs", "kill", "let", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return",
+    "set", "shift", "shopt", "source", "test", "trap", "true", "type", "typeset", "umask",
+    "unalias", "unset", "wait",
 ];
 
-const UNSUPPORTED: &[&str] = &[
-    "declare", "history", "let", "popd", "pushd", "shopt", "typeset",
-];
+const UNSUPPORTED: &[&str] = &["declare", "let", "shopt", "typeset"];
 
 pub fn is_builtin(name: &str) -> bool {
     let b = name.as_bytes();
@@ -168,6 +166,10 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             Ok(test(&args[..args.len() - 1]))
         }
         "cd" => cd(sh, args, io),
+        "pushd" => pushd(sh, args, io),
+        "popd" => popd(sh, args, io),
+        "dirs" => dirs(sh, args, io),
+        "history" => history_cmd(sh, args, io),
         "pwd" => {
             if args.first().map(|s| s.as_str()) == Some("-P") {
                 match std::env::current_dir() {
@@ -1190,6 +1192,69 @@ fn normalize(path: &str) -> String {
     s
 }
 
+fn current_pwd(sh: &Shell) -> String {
+    let p = sh.var_str("PWD");
+    if !p.is_empty() {
+        return p.to_string();
+    }
+    std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn shorten_home(dir: &str, home: &str) -> String {
+    if !home.is_empty() && dir == home {
+        "~".to_string()
+    } else if !home.is_empty()
+        && dir.starts_with(home)
+        && dir.as_bytes().get(home.len()) == Some(&b'/')
+    {
+        format!("~{}", &dir[home.len()..])
+    } else {
+        dir.to_string()
+    }
+}
+
+fn chdir_to(
+    sh: &mut Shell,
+    target: &str,
+    physical: bool,
+    cmd: &str,
+) -> Result<Result<String, i32>, Flow> {
+    let old = sh.var_str("PWD").to_string();
+    let logical = if target.starts_with('/') {
+        normalize(target)
+    } else {
+        normalize(&format!("{old}/{target}"))
+    };
+    let try_dir = |p: &str| -> bool {
+        let c = sys::cstr(p);
+        unsafe { libc::chdir(c.as_ptr()) == 0 }
+    };
+    let mut new = logical.clone();
+    if physical || !try_dir(&logical) {
+        if !try_dir(target) {
+            let e = sys::errno();
+            if cmd == "cd" {
+                zsh::err(
+                    Some("cd"),
+                    &format!("{}: {target}", zsh::errno_text(e)),
+                    &format!("cd: {target}: {}", sys::strerror(e)),
+                );
+            } else {
+                sys::err(&format!("{cmd}: {target}: {}", sys::strerror(e)));
+            }
+            return Ok(Err(1));
+        }
+        new = std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or(logical);
+    }
+    sh.set_var("OLDPWD", old)?;
+    sh.set_var("PWD", new.clone())?;
+    Ok(Ok(new))
+}
+
 fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     let mut physical = false;
     let mut args = args;
@@ -1221,36 +1286,261 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         },
         Some(d) => d.to_string(),
     };
-    let old = sh.var_str("PWD").to_string();
-    let logical = if target.starts_with('/') {
-        normalize(&target)
-    } else {
-        normalize(&format!("{old}/{target}"))
-    };
-    let try_dir = |p: &str| -> bool {
-        let c = sys::cstr(p);
-        unsafe { libc::chdir(c.as_ptr()) == 0 }
-    };
-    let mut new = logical.clone();
-    if physical || !try_dir(&logical) {
-        if !try_dir(&target) {
-            let e = sys::errno();
-            zsh::err(
-                Some("cd"),
-                &format!("{}: {target}", zsh::errno_text(e)),
-                &format!("cd: {target}: {}", sys::strerror(e)),
-            );
-            return Ok(1);
+    match chdir_to(sh, &target, physical, "cd")? {
+        Ok(new) => {
+            if print {
+                io.str(&new);
+                io.str("\n");
+            }
+            Ok(0)
         }
-        new = std::env::current_dir()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or(logical);
+        Err(st) => Ok(st),
     }
-    sh.set_var("OLDPWD", old)?;
-    sh.set_var("PWD", new.clone())?;
-    if print {
-        io.str(&new);
+}
+
+fn print_dir_stack(sh: &Shell, io: &mut Io, long: bool, per_line: bool, numbered: bool) {
+    let home = sh.var_str("HOME");
+    let pwd = current_pwd(sh);
+    let mut all = Vec::with_capacity(1 + sh.dir_stack.len());
+    all.push(pwd.as_str());
+    for d in &sh.dir_stack {
+        all.push(d.as_str());
+    }
+    for (i, d) in all.iter().enumerate() {
+        let shown = if long {
+            (*d).to_string()
+        } else {
+            shorten_home(d, home)
+        };
+        if numbered {
+            io.str(&format!(" {i}  {shown}\n"));
+        } else if per_line {
+            io.str(&shown);
+            io.str("\n");
+        } else {
+            if i > 0 {
+                io.str(" ");
+            }
+            io.str(&shown);
+        }
+    }
+    if !per_line && !numbered {
         io.str("\n");
+    }
+}
+
+fn parse_stack_index(arg: &str, len: usize) -> Option<Result<usize, ()>> {
+    if let Some(rest) = arg.strip_prefix('+') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(match rest.parse::<usize>() {
+                Ok(n) if n < len => Ok(n),
+                _ => Err(()),
+            });
+        }
+    } else if let Some(rest) = arg.strip_prefix('-') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(match rest.parse::<usize>() {
+                Ok(n) if n < len => Ok(len - 1 - n),
+                _ => Err(()),
+            });
+        }
+    }
+    None
+}
+
+fn pushd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
+    let (dashdash, rest) = if args.first().map(|s| s.as_str()) == Some("--") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    if rest.len() > 1 {
+        return fail("pushd", "too many arguments");
+    }
+    if rest.is_empty() {
+        if sh.dir_stack.is_empty() {
+            return fail("pushd", "no other directory");
+        }
+        let old = current_pwd(sh);
+        let target = sh.dir_stack[0].clone();
+        return match chdir_to(sh, &target, false, "pushd")? {
+            Ok(_) => {
+                sh.dir_stack[0] = old;
+                print_dir_stack(sh, io, false, false, false);
+                Ok(0)
+            }
+            Err(st) => Ok(st),
+        };
+    }
+    let arg = &rest[0];
+    let len = 1 + sh.dir_stack.len();
+    if !dashdash {
+        if let Some(idx_res) = parse_stack_index(arg, len) {
+            let idx = match idx_res {
+                Ok(i) => i,
+                Err(()) => {
+                    return fail(
+                        "pushd",
+                        &format!("{arg}: directory stack index out of range"),
+                    )
+                }
+            };
+            let mut stack = Vec::with_capacity(len);
+            stack.push(current_pwd(sh));
+            stack.extend(sh.dir_stack.iter().cloned());
+            stack.rotate_left(idx);
+            let target = stack[0].clone();
+            return match chdir_to(sh, &target, false, "pushd")? {
+                Ok(_) => {
+                    sh.dir_stack = stack.into_iter().skip(1).collect();
+                    print_dir_stack(sh, io, false, false, false);
+                    Ok(0)
+                }
+                Err(st) => Ok(st),
+            };
+        }
+    }
+    let old = current_pwd(sh);
+    match chdir_to(sh, arg, false, "pushd")? {
+        Ok(_) => {
+            sh.dir_stack.insert(0, old);
+            print_dir_stack(sh, io, false, false, false);
+            Ok(0)
+        }
+        Err(st) => Ok(st),
+    }
+}
+
+fn popd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
+    if args.len() > 1 {
+        return fail("popd", "too many arguments");
+    }
+    let len = 1 + sh.dir_stack.len();
+    let idx = if let Some(arg) = args.first() {
+        match parse_stack_index(arg, len) {
+            Some(Ok(i)) => i,
+            Some(Err(())) => {
+                return fail(
+                    "popd",
+                    &format!("{arg}: directory stack index out of range"),
+                )
+            }
+            None => return fail("popd", &format!("{arg}: invalid number")),
+        }
+    } else {
+        0
+    };
+    if idx == 0 {
+        if sh.dir_stack.is_empty() {
+            return fail("popd", "directory stack empty");
+        }
+        let target = sh.dir_stack[0].clone();
+        return match chdir_to(sh, &target, false, "popd")? {
+            Ok(_) => {
+                sh.dir_stack.remove(0);
+                print_dir_stack(sh, io, false, false, false);
+                Ok(0)
+            }
+            Err(st) => Ok(st),
+        };
+    }
+    sh.dir_stack.remove(idx - 1);
+    print_dir_stack(sh, io, false, false, false);
+    Ok(0)
+}
+
+fn dirs(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
+    let mut clear = false;
+    let mut long = false;
+    let mut per_line = false;
+    let mut numbered = false;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if !a.starts_with('-') || a.len() < 2 {
+            return fail("dirs", &format!("{a}: invalid option"));
+        }
+        for c in a[1..].chars() {
+            match c {
+                'c' => clear = true,
+                'l' => long = true,
+                'p' => per_line = true,
+                'v' => numbered = true,
+                _ => return fail("dirs", &format!("-{c}: invalid option")),
+            }
+        }
+    }
+    if clear {
+        sh.dir_stack.clear();
+        return Ok(0);
+    }
+    print_dir_stack(sh, io, long, per_line, numbered);
+    Ok(0)
+}
+
+// ---------- history ----------
+
+fn history_file_path(sh: &Shell) -> Option<String> {
+    match sh.get_var("RUSH_HISTFILE") {
+        Some(p) if !p.is_empty() => Some(p),
+        Some(_) => None,
+        None => sh
+            .get_var("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| format!("{h}/.rush_history")),
+    }
+}
+
+fn load_history_entries(sh: &Shell) -> Vec<String> {
+    if let Some(p) = history_file_path(sh) {
+        if let Ok(bytes) = std::fs::read(&p) {
+            let text = String::from_utf8_lossy(&bytes);
+            return text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+        }
+    }
+    sh.history_entries.clone()
+}
+
+fn history_cmd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
+    if args.len() > 1 {
+        return fail("history", "too many arguments");
+    }
+    if let Some(arg) = args.first() {
+        if arg == "-c" {
+            sh.history_entries.clear();
+            if let Some(p) = history_file_path(sh) {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&p);
+            }
+            return Ok(0);
+        }
+        if arg.starts_with('-') {
+            return fail("history", &format!("{arg}: invalid option"));
+        }
+        let n: usize = match arg.parse() {
+            Ok(n) => n,
+            Err(_) => return fail("history", &format!("{arg}: numeric argument required")),
+        };
+        let entries = load_history_entries(sh);
+        if n == 0 {
+            return Ok(0);
+        }
+        let start = entries.len().saturating_sub(n);
+        for (i, line) in entries[start..].iter().enumerate() {
+            io.str(&format!("{:>5}  {line}\n", start + i + 1));
+        }
+        return Ok(0);
+    }
+    let entries = load_history_entries(sh);
+    for (i, line) in entries.iter().enumerate() {
+        io.str(&format!("{:>5}  {line}\n", i + 1));
     }
     Ok(0)
 }

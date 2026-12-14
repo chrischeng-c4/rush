@@ -37,7 +37,7 @@ use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
 struct Invocation {
-    snapshot: String,
+    snapshot: Option<String>,
     command: String,
     stdin_null: bool,
     cwd_file: String,
@@ -86,9 +86,13 @@ fn take_eval_arg(s: &str) -> Option<(String, &str)> {
 const QUIET_OK: &str = " 2>/dev/null || true && ";
 
 fn parse_invocation(s: &str) -> Option<Invocation> {
-    let rest = s.strip_prefix("source ")?;
-    let (snapshot, rest) = take_word(rest)?;
-    let mut rest = rest.strip_prefix(QUIET_OK)?;
+    let (snapshot, mut rest) = if let Some(r) = s.strip_prefix("source ") {
+        let (snap, r) = take_word(r)?;
+        let r = r.strip_prefix(QUIET_OK)?;
+        (Some(snap), r)
+    } else {
+        (None, s)
+    };
     loop {
         if let Some(r) = rest.strip_prefix("\\builtin setopt ") {
             // options of zsh; rush has its own rules for the same things
@@ -2420,20 +2424,73 @@ fn write_cwd(file: &str) -> i32 {
     }
 }
 
+fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
+    let (cmd_str, fallback_inv): (&str, &OsStr) = match text.trim_start().strip_prefix("! ") {
+        Some(rest) => (rest, OsStr::new(rest)),
+        None => (text, inv),
+    };
+    let prog = match parser::parse(cmd_str) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(reason) = guard::deny_text(cmd_str) {
+                blocked(&reason);
+            }
+            hand_over(
+                "/bin/sh",
+                fallback_inv,
+                &format!("rush cannot parse the command: {}", e.msg),
+            )
+        }
+    };
+    let verdict = guard::check(&prog);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh) {
+        match verdict {
+            Verdict::Runtime(what) => blocked(&format!(
+                "{what}, and sh runs this command ({reason}), so the guard cannot check it then"
+            )),
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(cmd_str) {
+                    blocked(&r);
+                }
+            }
+            _ => {}
+        }
+        hand_over("/bin/sh", fallback_inv, &reason);
+    }
+    trace("rush", "sh");
+    let mut sh = Shell::new();
+    sh.opts.zsh = false;
+    sh.opts.guard = true;
+    sh.arg0 = "/bin/sh".to_string();
+    let f = crate::form::classify_program(&prog);
+    sh.start_telem("rush_inproc", "", &f);
+    let st = flow_status(sh.run_program_tail(&prog));
+    sh.last_status = st;
+    let st = sh.run_exit_trap().unwrap_or(st);
+    sh.finish_telem(st);
+    unsafe { libc::_exit(st & 0xff) }
+}
+
 pub fn run(inv: &OsStr) -> ! {
     let text = match inv.to_str() {
         Some(t) => t,
         None => hand_over("/bin/zsh", inv, "the invocation is not UTF-8"),
     };
     if !is_bash_invocation(text) {
-        hand_over("/bin/sh", inv, "not the invocation of a Bash tool call");
+        run_direct_sh(text, inv);
     }
     let zsh = zsh_path(text);
     let parsed = match parse_invocation(text) {
         Some(p) => p,
         None => hand_over(&zsh, inv, "the form of the invocation is not known"),
     };
-    let index = load_index(&parsed.snapshot);
+    let index = match &parsed.snapshot {
+        Some(snap) => load_index(snap),
+        None => Index::empty(),
+    };
     let prog = match parser::parse(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
@@ -2501,7 +2558,9 @@ pub fn run(inv: &OsStr) -> ! {
     // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
     sh.noerrexit = 1;
     if index.grep_function() {
-        sh.opts.grep_fn = Some((zsh.clone(), parsed.snapshot.clone(), index.grep_alias()));
+        if let Some(ref snap) = parsed.snapshot {
+            sh.opts.grep_fn = Some((zsh.clone(), snap.clone(), index.grep_alias()));
+        }
     }
     let f = crate::form::classify_program(&prog);
     sh.start_telem("rush_inproc", "", &f);
@@ -2970,7 +3029,10 @@ pub fn coverage(inv: &OsStr) -> i32 {
         sys::write_all(1, out.as_bytes());
         return 0;
     };
-    let index = load_index(&parsed.snapshot);
+    let index = match &parsed.snapshot {
+        Some(snap) => load_index(snap),
+        None => Index::empty(),
+    };
     let prog = match parser::parse(&parsed.command) {
         Ok(p) => p,
         Err(_) => {
@@ -2989,7 +3051,10 @@ pub fn coverage(inv: &OsStr) -> i32 {
         sys::write_all(1, out.as_bytes());
         return 0;
     }
-    let fallback_reason = if parsed.snapshot.contains("snapshot-bash-")
+    let fallback_reason = if parsed
+        .snapshot
+        .as_deref()
+        .is_some_and(|s| s.contains("snapshot-bash-"))
         || text.contains("/shell-snapshots/snapshot-bash-")
     {
         Some("bash-snapshot")

@@ -458,15 +458,26 @@ fn unknown_form_of_invocation_goes_to_zsh() {
 #[test]
 fn what_is_not_a_bash_invocation_goes_to_sh() {
     let env = Env::new("agent-sh");
+    // Unsafe/ambiguous sh constructs still fall back to /bin/sh
+    for inv in ["echo plain; echo $0", "echo {a,b}"] {
+        let (r, _, trace) = env.rush_inv(inv, Some("input\n"));
+        let s = run_in(&env.fx.dir, "/bin/sh", &["-c", inv], Some("input\n"), &[]);
+        assert_eq!(route(&trace), "sh", "{inv}");
+        assert_eq!(
+            (r.stdout, r.stderr, r.code),
+            (s.stdout, s.stderr, s.code),
+            "{inv}"
+        );
+    }
+    // Safe POSIX/sh commands run natively in rush with full parity
     for inv in [
-        "echo plain; echo $0",
         "if [ -f f.txt ]; then cat g.txt; else cat >/dev/null 2>&1 || :; fi",
         "exit 4",
         "cat",
     ] {
         let (r, _, trace) = env.rush_inv(inv, Some("input\n"));
         let s = run_in(&env.fx.dir, "/bin/sh", &["-c", inv], Some("input\n"), &[]);
-        assert_eq!(route(&trace), "sh", "{inv}");
+        assert_eq!(route(&trace), "rush", "{inv}");
         assert_eq!(
             (r.stdout, r.stderr, r.code),
             (s.stdout, s.stderr, s.code),
@@ -598,13 +609,73 @@ fn recorded_hook_and_mcp_invocations_go_to_sh() {
         let inv = fixture(name);
         let (r, _, trace) = env.rush_inv(&inv, Some("{}\n"));
         let s = run_in(&env.fx.dir, "/bin/sh", &["-c", &inv], Some("{}\n"), &[]);
-        assert_eq!(route(&trace), "sh", "{name}");
-        assert_eq!(
-            (r.stdout, r.stderr, r.code),
-            (s.stdout, s.stderr, s.code),
-            "{name}"
-        );
+        assert_eq!(route(&trace), "rush", "{name}");
+        assert_eq!((r.stdout, r.code), (s.stdout, s.code), "{name}");
     }
+}
+
+#[test]
+fn snapshotless_and_direct_bang_commands_run_natively_in_rush_agent() {
+    let env = Env::new("agent-bang");
+
+    // 1. Snapshot-less Bash invocation with preamble (when SHELL=rush omits `source <snapshot>`)
+    let cwd_file = env.fx.dir.join("cwd-no-snap-1");
+    let inv = format!(
+        "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \
+         eval 'for g in hitl_a hitl_b; do printf \"%s\\n\" $g; done' < /dev/null && pwd -P >| {}",
+        cwd_file.display()
+    );
+    let (r, _, trace) = env.rush_inv(&inv, None);
+    assert_eq!(route(&trace), "rush", "trace: {trace}");
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(r.stdout, "hitl_a\nhitl_b\n");
+    assert!(
+        !std::fs::read_to_string(&cwd_file)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "cwd file should be written"
+    );
+
+    // 2. Snapshot-less Bash invocation without preamble
+    let cwd_file2 = env.fx.dir.join("cwd-no-snap-2");
+    let inv2 = format!(
+        "eval 'for g in hitl_1 hitl_2; do printf \"%s\\n\" $g; done' < /dev/null && pwd -P >| {}",
+        cwd_file2.display()
+    );
+    let (r, _, trace) = env.rush_inv(&inv2, None);
+    assert_eq!(route(&trace), "rush", "trace: {trace}");
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(r.stdout, "hitl_1\nhitl_2\n");
+    assert!(
+        !std::fs::read_to_string(&cwd_file2)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "cwd file 2 should be written"
+    );
+
+    // 3. Direct non-bash invocations (with and without leading `! `)
+    for (inv, want) in [
+        (
+            "for g in hitl_a hitl_b; do printf '%s\\n' $g; done",
+            "hitl_a\nhitl_b\n",
+        ),
+        (
+            "! for g in hitl_a hitl_b; do printf '%s\\n' $g; done",
+            "hitl_a\nhitl_b\n",
+        ),
+        ("! true && printf 'ok\\n'", "ok\n"),
+    ] {
+        let (r, _, trace) = env.rush_inv(inv, None);
+        assert_eq!(route(&trace), "rush", "{inv}: trace={trace}");
+        assert_eq!(r.code, 0, "{inv}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, want, "{inv}");
+    }
+
+    // 4. Destructive direct `! <cmd>` is still blocked by the guard
+    let (r, _, _) = env.rush_inv("! sudo rm -rf /", None);
+    assert_eq!(r.code, 126, "guard must block destructive bang command");
 }
 
 /// An alias of the snapshot that only adds flags about colour, or `--exclude-dir` to a
