@@ -1,0 +1,121 @@
+//! Issue 001: Anonymized command-form classifier and `rush --agent-coverage`.
+//!
+//! Verifies:
+//! 1. Zero child spawns (succeeds with empty `PATH=""` and `RUSH_TOOL_STRICT=1`).
+//! 2. Route matches `RUSH_AGENT_TRACE` for rush, sh, zsh, and blocked invocations.
+//! 3. Zero literal/secret leakage (`ghp_SECRET123`, paths, tokens never appear in output).
+//! 4. Anonymized forms for shell tools, pipelines (with fusible indicator), and `git`/`gh`/`gcloud`.
+
+mod common;
+use common::{run_in, Fixture, RUSH};
+use std::path::PathBuf;
+
+struct CovEnv {
+    fx: Fixture,
+    snapshot: PathBuf,
+}
+
+impl CovEnv {
+    fn new(name: &str) -> CovEnv {
+        let fx = Fixture::new(name);
+        let dir = fx.dir.join("shell-snapshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot = dir.join("snapshot-zsh-1-cov.sh");
+        std::fs::write(
+            &snapshot,
+            "# Snapshot file\nunalias -a 2>/dev/null || true\nexport PATH='/usr/bin:/bin'\n",
+        )
+        .unwrap();
+        CovEnv { fx, snapshot }
+    }
+
+    fn inv(&self, cmd: &str) -> String {
+        format!(
+            "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL \
+             NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && \
+             {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && \
+             {{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; }} >/dev/null 2>&1 || true && \
+             eval '{}' < /dev/null && pwd -P >| {}",
+            self.snapshot.display(),
+            cmd.replace('\'', "'\"'\"'"),
+            self.fx.dir.join("cwd-out").display()
+        )
+    }
+
+    fn coverage(&self, inv: &str) -> common::Out {
+        // Empty PATH + RUSH_TOOL_STRICT=1 proves zero external child spawns!
+        run_in(
+            &self.fx.dir,
+            RUSH,
+            &["--agent-coverage", inv],
+            None,
+            &[("PATH", ""), ("RUSH_TOOL_STRICT", "1")],
+        )
+    }
+}
+
+#[test]
+fn agent_coverage_spawns_zero_children_and_matches_routes() {
+    let e = CovEnv::new("001-routes");
+
+    // 1. Normal rush-eligible command
+    let o = e.coverage(&e.inv("grep -n foo f.txt | head -n 5"));
+    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(o.stdout.contains("route=rush\n"), "stdout={:?}", o.stdout);
+    assert!(o.stdout.contains("fusible=true\n"), "stdout={:?}", o.stdout);
+
+    // 2. Non-bash invocation -> sh
+    let o = e.coverage("echo hello from hook");
+    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(o.stdout.contains("route=sh\n"), "stdout={:?}", o.stdout);
+
+    // 3. Guard-blocked command -> blocked
+    let o = e.coverage(&e.inv("sudo rm -rf /"));
+    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(o.stdout.contains("route=blocked\n"), "stdout={:?}", o.stdout);
+
+    // 4. Zsh-specific syntax -> zsh
+    let o = e.coverage(&e.inv("echo {a,b,c}"));
+    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(o.stdout.contains("route=zsh\n"), "stdout={:?}", o.stdout);
+}
+
+#[test]
+fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
+    let e = CovEnv::new("001-no-leak");
+    let secret_cmds = [
+        "gh api -X POST /repos/acme/private-repo -H 'Authorization: Bearer ghp_SECRET123'",
+        "gh pr view 42 --repo acme/private-repo",
+        "git commit -m 'leak ghp_SECRET123'",
+        "grep -rn ghp_SECRET123 /Users/alice/secret_project/credentials.json | head -n 5",
+        "gcloud compute instances list --project secret-proj-ghp_SECRET123",
+    ];
+    for cmd in secret_cmds {
+        let o = e.coverage(&e.inv(cmd));
+        assert_eq!(o.code, 0, "coverage failed for `{cmd}`: stderr={:?}", o.stderr);
+        let combined = format!("{}\n{}", o.stdout, o.stderr);
+        for forbidden in ["ghp_SECRET123", "SECRET", "alice", "credentials", "secret_project", "private-repo", "acme"] {
+            assert!(
+                !combined.contains(forbidden),
+                "LEAKED {forbidden:?} in coverage output for `{cmd}`:\n{combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_coverage_classifies_git_gh_gcloud_and_pipelines() {
+    let e = CovEnv::new("001-forms");
+
+    let o = e.coverage(&e.inv("gh api -X POST /repos/a/b"));
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("gh api -X"), "expected `gh api -X` form, got:\n{}", o.stdout);
+
+    let o = e.coverage(&e.inv("git status --short"));
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("git status"), "expected `git status` form, got:\n{}", o.stdout);
+
+    let o = e.coverage(&e.inv("gcloud auth list"));
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("gcloud auth list"), "expected `gcloud auth list` form, got:\n{}", o.stdout);
+}

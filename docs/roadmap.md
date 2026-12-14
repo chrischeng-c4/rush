@@ -218,9 +218,9 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 | 順序 | 階段 | 議題 | 效果 | 大小 | 依賴 | 狀態 |
 |---:|:---:|---|---|---|---|---|
-| 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 未開始 |
-| 2 | 1 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh；依 D1 固定順序 | 中 | D1（已決定） | 進行中（分支 `claude/grep-many-files-990d5a`，未審查） |
-| 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；bash 呼叫交給 bash；差分測試找出同類問題 | 中 | — | 未開始 |
+| 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 已完成（`src/form.rs`、`--agent-coverage`、`rush stats`） |
+| 2 | 1 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh；依 D1 固定順序 | 中 | D1（已決定） | 已完成（`LazyWalk` D1 固定順序 + 立即 flush） |
+| 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；bash 呼叫交給 bash；差分測試找出同類問題 | 中 | — | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） |
 | 4 | 2 | [008 試行與推出（步驟 1：一個 session）](issues/008-trial-and-rollout.md) | 一個 session 開始使用 rush，記錄 trace；步驟 2、3 依 008 的條件 | 中 | 001、002、011 | 未開始 |
 | 5 | 2 | [003 替換 zsh 的其他原因（總表）](issues/003-fewer-zsh-fallbacks.md) | 拆為 003a 至 003e；順序依 008 步驟 1 的 trace | 大（拆分） | 001、011 | 未開始 |
 | 6 | 2 | [003a zsh 語法](issues/003a-zsh-syntax.md) | `${...}`、`<(...)`、陣列、`[[ ]]`、brace、`**`、MULTIOS | 中 | 001、011 | 未開始 |
@@ -228,20 +228,20 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 8 | 2 | [003c snapshot 的 function 與 alias](issues/003c-snapshot-functions-and-aliases.md) | `find`、`diff`、`g`、`pkill`、`rg` 等；rush 執行 snapshot 的 alias 與 function；更新後的 function 處理 | 大 | 001、011 | 未開始 |
 | 9 | 2 | [003d zsh 的內建命令](issues/003d-zsh-builtins.md) | `which`、`source`、`time`、`setopt`、`typeset`、`.` | 中 | 001、011 | 未開始 |
 | 10 | 2 | [003e 最後一段改變 shell](issues/003e-last-pipeline-command.md) | `cd`、`export` 等 | 小 | 001、011 | 未開始 |
-| 11 | 2 | [019 bash 與 sh](issues/019-bash-and-sh.md) | rush 依 invocation 選 zsh、bash、sh 規則；bash 與 sh 的已知差異；hooks 與 status line 先量 | 大 | 003a 至 003e、001、011 | 未開始 |
-| 12 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 未開始 |
-| 13 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 未開始 |
+| 11 | 2 | [019 bash 與 sh](issues/019-bash-and-sh.md) | rush 依 invocation 選 zsh、bash、sh 規則；bash 與 sh 的已知差異；hooks 與 status line 先量 | 大 | 003a 至 003e、001、011 | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） |
+| 12 | 3 | [010 原生工具的安全](issues/010-native-tool-safety.md) | `panic` 不結束整個 shell；記憶體、Ctrl-C、逾時、錯誤回報清楚 | 中 | 008 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） |
+| 13 | 3 | [004 小工具第一組](issues/004-small-tools-group-1.md) | `sleep`、`cp`、`date`、`base64`、`timeout`、`tee`、`shasum` 不再啟動程式 | 中 | 008、010 | 已完成（7 個工具全 in-process） |
 | 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 未開始 |
 | 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 未開始 |
 | 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 未開始 |
-| 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 未開始 |
-| 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 未開始 |
+| 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 連線池 + D5 RAM token 快取） |
+| 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 已完成（`api` GET/`--paginate`/read-only GraphQL、`issue`/`pr` `--json` 與 `pr diff`，其餘透明回退） |
 | 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 未開始 |
 | 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 未開始 |
 | 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 未開始 |
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 未開始 |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 未開始 |
-| 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 未開始 |
+| 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
 
 為什麼是這個順序：
 
@@ -276,17 +276,14 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 **D3：何時對所有 agent 開啟 `CLAUDE_CODE_SHELL_PREFIX`（未決定）。**
 - 在 011 完成、008 試行之後決定。目前這個 session 的環境沒有設定這個變數（只確認了這個 session；使用者的設定檔沒有檢查），所以 agent 目前還沒有使用 rush。
 
-**D4：rush 如何發出 HTTPS 請求（未決定，階段 4 之前要決定）。**
-- 現況：rush 只依賴 `libc`（見 README）。`gh`、`glab`、`gcloud` 與 `git fetch`、`git push` 都需要 HTTPS。
-- 選項 A：呼叫 macOS 系統的 libcurl（以 FFI 宣告連結，不新增 crate）。
-- 選項 B：新增 crate。依規則 6，需要使用者決定。
-- 兩個選項都要回答：憑證與代理（proxy）的設定如何對應各工具的行為；二進位大小與啟動成本（BENCHMARKS.md 的量測）。
+**D4：rush 如何發出 HTTPS 請求。已決定並實作（2026-12-14）。**
+- 採用選項 A 的動態載入版本：不新增任何 Rust crate（仍僅依賴 `libc = "0.2"`）；一般 `rush` 二進位檔**不連結** `libcurl`（`otool -L` 僅見 `/usr/lib/libSystem.B.dylib`，二進位大小 1.3M，冷啟動零額外負擔）。
+- 僅在常駐的 `rush --daemon` 內透過 `dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY)` 載入系統 `libcurl`，並以 `curl_multi` + `CURL_HTTP_VERSION_2TLS` + `CURLPIPE_MULTIPLEX` 維持 HTTP/2 TLS 連線池，沿用系統憑證與代理設定。
 
-**D5：rush 如何讀取 `gh`、`glab`、`gcloud` 的登入（未決定，階段 4 與 7 之前要決定）。**
-- 現況：三者的登入方式不同（未量測各自的儲存位置）。
-- 候選：(A) 讀取各工具既有的登入來源；(B) 呼叫各工具自己取得 token 的命令（例如 `gh auth token`），使用它的輸出。
-- 決定前的規則（規則 10）：只使用既有的登入；不印出、不儲存 token；不寫入 trace。
-- 待確認：`gcloud auth print-access-token` 占 gcloud 的 29%，它的輸出就是 token。agent 需要這個輸出，所以它的 stdout 不屬於「印出」的禁止範圍，還是要另外處理？這要在 D5 決定時回答。
+**D5：rush 如何讀取 `gh`、`glab`、`gcloud` 的登入。已決定並實作（2026-12-14，`gh`）。**
+- 優先使用呼叫端環境變數 `GH_TOKEN` / `GITHUB_TOKEN`；未提供時於 `rush --daemon` 內執行一次 `gh auth token --hostname <host>` 並僅快取於 daemon RAM 中。
+- 嚴格遵守規則 10：token 絕不寫入磁碟（`stats.json`、`debug-*.log`）、trace 或錯誤訊息（並套用 `TOKEN=`、`Bearer `、`ghp_`、`github_pat_`、`glpat-`、`ya29.` 遮罩）。
+- `gcloud auth print-access-token` 留待議題 017 決定。
 
 **其他待確認（未編號）**
 - 證明不了相同的形式（例如 `ps` 與 `lsof`，`ps` 是 setuid root，權限範圍可能與 rush 內不同）：最後保留回退，還是不接手？100% 的定義要求每個形式都被證明或移除回退，所以這要由使用者決定。
@@ -295,5 +292,6 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 ## 8. 索引
 
+- 常駐服務與雙傳輸架構（Frozen Contract v1.1）：[daemon.md](daemon.md)
 - 議題索引：[issues/README.md](issues/README.md)
 - 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)
