@@ -1,0 +1,2032 @@
+//! Pure-Rust proven `git` write & local-remote network commands (Issue 015):
+//! - `add` (explicit literal regular files)
+//! - `commit` (`-m`, `--allow-empty`, `--no-verify`, `-q`)
+//! - `switch` (`<branch>`, `-c <new>`) & `checkout` (`-b <new>`)
+//! - `worktree` (`list`, `add <path> <branch>`, `add -b <new> <path>`, `remove <path>`)
+//! - `fetch` & `push` (proven local `file://` / bare repo paths, with fast-forward checks)
+//!
+//! Safety guarantees:
+//! - Any executable hook in `.git/hooks/<relevant>` or `core.hooksPath` -> fallback to `git`.
+//! - `commit.gpgsign=true`, `tag.gpgsign=true`, `-S`, `--gpg-sign` -> fallback to `git`.
+//! - `core.autocrlf != false`, `filter.*` (LFS), `commit.template`, risky `.gitattributes` -> fallback.
+//! - Atomic `.git/index.lock` (`O_CREAT | O_EXCL`) with automatic cleanup on drop/error,
+//!   and exact Git lock-conflict stderr + exit 128 if `index.lock` already exists.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::git::config::{has_executable_hook, has_risky_gitattributes, EnvView, GitConfig};
+use crate::git::index::{GitIndex, IndexEntry};
+use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
+use crate::git::read::{
+    buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, myers_diff,
+    normalize_simple_pathspec, quote_path, split_lines, walk_untracked, worktree_status_for_entry,
+    EditOp, GitIgnoreStack, UntrackedMode,
+};
+use crate::git::{GitExecResult, GitRepo};
+
+fn ok_res(stdout: Vec<u8>, stderr: Vec<u8>) -> Option<GitExecResult> {
+    Some(GitExecResult {
+        status: 0,
+        stdout,
+        stderr,
+    })
+}
+
+fn err_res(status: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Option<GitExecResult> {
+    Some(GitExecResult {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+// ===========================================================================
+// Atomic `.git/index.lock` RAII Guard
+// ===========================================================================
+
+enum LockErr {
+    AlreadyExists,
+    Other,
+}
+
+struct IndexLock {
+    lock_path: PathBuf,
+    index_path: PathBuf,
+    file: Option<File>,
+    committed: bool,
+}
+
+impl IndexLock {
+    fn acquire(git_dir: &Path) -> Result<Self, LockErr> {
+        let index_path = git_dir.join("index");
+        let lock_path = git_dir.join("index.lock");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => Ok(IndexLock {
+                lock_path,
+                index_path,
+                file: Some(f),
+                committed: false,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(LockErr::AlreadyExists),
+            Err(_) => Err(LockErr::Other),
+        }
+    }
+
+    fn commit(mut self, data: &[u8]) -> Result<(), ()> {
+        let mut f = self.file.take().ok_or(())?;
+        if f.write_all(data).is_err() {
+            return Err(());
+        }
+        drop(f);
+        if std::fs::rename(&self.lock_path, &self.index_path).is_err() {
+            return Err(());
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+fn index_lock_conflict_result(repo: &GitRepo) -> Option<GitExecResult> {
+    let lock_path = repo.display_git_dir.join("index.lock");
+    let msg = format!(
+        "fatal: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale\n",
+        lock_path.display()
+    );
+    err_res(128, Vec::new(), msg.into_bytes())
+}
+
+// ===========================================================================
+// Shared Safety & Helper Utilities
+// ===========================================================================
+
+fn has_write_config_hazards(repo: &GitRepo) -> bool {
+    repo.config.bare
+        || repo.config.has_crlf_config
+        || repo.config.has_filter_config
+        || repo.config.has_attributes_file
+        || !repo.config.file_mode
+}
+
+fn has_in_progress_state(git_dir: &Path) -> bool {
+    git_dir.join("MERGE_HEAD").exists()
+        || git_dir.join("CHERRY_PICK_HEAD").exists()
+        || git_dir.join("REVERT_HEAD").exists()
+        || git_dir.join("BISECT_LOG").exists()
+        || git_dir.join("rebase-merge").exists()
+        || git_dir.join("rebase-apply").exists()
+}
+
+fn is_valid_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "HEAD"
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name.contains("/.")
+    {
+        return false;
+    }
+    !name.bytes().any(|b| {
+        b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    })
+}
+
+fn build_index_entry(repo_path: Vec<u8>, full_path: &Path, oid: Oid) -> Result<IndexEntry, ()> {
+    let meta = std::fs::symlink_metadata(full_path).map_err(|_| ())?;
+    if !meta.file_type().is_file() {
+        return Err(());
+    }
+    let mode = if (meta.permissions().mode() & 0o111) != 0 {
+        0o100755
+    } else {
+        0o100644
+    };
+    Ok(IndexEntry {
+        ctime_sec: meta.ctime() as u32,
+        ctime_nsec: meta.ctime_nsec() as u32,
+        mtime_sec: meta.mtime() as u32,
+        mtime_nsec: meta.mtime_nsec() as u32,
+        dev: meta.dev() as u32,
+        ino: meta.ino() as u32,
+        mode,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        file_size: meta.len() as u32,
+        oid,
+        stage: 0,
+        assume_valid: false,
+        skip_worktree: false,
+        intent_to_add: false,
+        path: repo_path,
+    })
+}
+
+/// Append a single line to a Git reflog file if reflogs are enabled.
+#[allow(clippy::too_many_arguments)]
+fn append_reflog(
+    repo: &GitRepo,
+    log_path: &Path,
+    old_oid: Oid,
+    new_oid: Oid,
+    name: &str,
+    email: &str,
+    ts: i64,
+    tz: &str,
+    msg: &str,
+) {
+    let enabled = repo
+        .config
+        .log_all_ref_updates
+        .unwrap_or(!repo.config.bare);
+    if !enabled && !log_path.exists() {
+        return;
+    }
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let line = format!(
+            "{} {} {} <{}> {} {}\t{}\n",
+            old_oid.to_hex(),
+            new_oid.to_hex(),
+            name,
+            email,
+            ts,
+            tz,
+            msg
+        );
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn current_unix_and_tz() -> (i64, String) {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut()) as i64;
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return (now, "+0000".to_string());
+        }
+        let off = tm.tm_gmtoff;
+        let sign = if off < 0 { '-' } else { '+' };
+        let abs = off.unsigned_abs();
+        let hh = abs / 3600;
+        let mm = (abs % 3600) / 60;
+        (now, format!("{sign}{hh:02}{mm:02}"))
+    }
+}
+
+fn parse_git_date_env(raw: &str) -> Option<(i64, String)> {
+    let trimmed = raw.trim();
+    // Format: `<unix_ts> <+HHMM>` (Git internal raw date format, e.g. `1734150000 +0800`)
+    if let Some((ts_s, tz_s)) = trimmed.split_once(' ') {
+        let ts_clean = ts_s.strip_prefix('@').unwrap_or(ts_s);
+        if let Ok(ts) = ts_clean.parse::<i64>() {
+            let tz = tz_s.trim();
+            if tz.len() == 5
+                && (tz.starts_with('+') || tz.starts_with('-'))
+                && tz[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some((ts, tz.to_string()));
+            }
+        }
+    }
+    // Format: `@<unix_ts>`
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        if let Ok(ts) = rest.parse::<i64>() {
+            let (_, tz) = current_unix_and_tz();
+            return Some((ts, tz));
+        }
+    }
+    None
+}
+
+fn resolve_identity(
+    repo: &GitRepo,
+    env: &EnvView,
+    is_author: bool,
+) -> Option<(String, String, i64, String)> {
+    let (name_env, email_env, date_env) = if is_author {
+        ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE")
+    } else {
+        (
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+        )
+    };
+    let name = env
+        .get(name_env)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| repo.config.get("user.name").map(|s| s.to_string()))?;
+    let email = env
+        .get(email_env)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| repo.config.get("user.email").map(|s| s.to_string()))?;
+    if name.trim().is_empty() || email.trim().is_empty() {
+        return None;
+    }
+    let (ts, tz) = if let Some(raw_date) = env.get(date_env).filter(|s| !s.trim().is_empty()) {
+        parse_git_date_env(&raw_date)?
+    } else {
+        current_unix_and_tz()
+    };
+    Some((name, email, ts, tz))
+}
+
+/// Remove empty parent directories up to (not including) `stop_at`.
+fn prune_empty_parents(mut dir: &Path, stop_at: &Path) {
+    while dir != stop_at && dir.starts_with(stop_at) {
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        match dir.parent() {
+            Some(p) => dir = p,
+            None => break,
+        }
+    }
+}
+
+// ===========================================================================
+// 1. `git add <files...>`
+// ===========================================================================
+
+pub fn cmd_add(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+    if has_write_config_hazards(repo) {
+        return None;
+    }
+    if args.is_empty() {
+        return None;
+    }
+
+    let mut after_dd = false;
+    let mut raw_paths: Vec<&str> = Vec::new();
+    for arg in args {
+        let a = arg.as_str();
+        if !after_dd {
+            if a == "--" {
+                after_dd = true;
+                continue;
+            }
+            if a.starts_with('-') {
+                // Reject `-p`, `-i`, `-e`, `-u`, `-A`, `--all`, `-f`, `-n`, etc. -> fallback.
+                return None;
+            }
+        }
+        raw_paths.push(a);
+    }
+    if raw_paths.is_empty() {
+        return None;
+    }
+
+    let wt = repo.work_tree.as_ref()?;
+
+    // Normalize and validate every path upfront (literal existing regular files only).
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    for raw in &raw_paths {
+        let norm = normalize_simple_pathspec(raw, &repo.prefix)?;
+        if norm.is_empty() || norm == "." {
+            return None;
+        }
+        let full = wt.join(&norm);
+        let meta = std::fs::symlink_metadata(&full).ok()?;
+        if !meta.file_type().is_file() {
+            // Directory, symlink, or missing file -> fallback to real git.
+            return None;
+        }
+        targets.push((norm, full));
+    }
+
+    // Check existing index & attributes BEFORE acquiring lock.
+    let mut index = GitIndex::load(&repo.git_dir).ok()?;
+    if index.has_conflicts
+        || index.has_sparse_or_split
+        || index.has_intent_to_add
+        || index.has_assume_valid
+        || index.version == 4
+    {
+        return None;
+    }
+
+    let mut tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
+    for (p, _) in &targets {
+        tracked_paths.push(p.as_bytes());
+    }
+    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+        return None;
+    }
+
+    // Check `.gitignore` for any newly added (untracked) target: if ignored, real git refuses
+    // without `-f`, so fall back to real git for exact ignore error message!
+    let tracked_set: HashSet<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
+    let any_new = targets
+        .iter()
+        .any(|(p, _)| !tracked_set.contains(p.as_bytes()));
+    if any_new {
+        if repo.config.has_excludes_file {
+            return None;
+        }
+        // If root `.gitignore` or any ancestor `.gitignore` or `info/exclude` exists, check if
+        // any new file might be ignored (conservative fallback if `.gitignore` exists in ancestor).
+        if repo.common_dir.join("info/exclude").is_file() {
+            if let Ok(text) = std::fs::read_to_string(repo.common_dir.join("info/exclude")) {
+                if text
+                    .lines()
+                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                {
+                    return None;
+                }
+            }
+        }
+        if wt.join(".gitignore").is_file() {
+            // Check via GitIgnoreStack whether any new target is ignored; if uncertain, fallback.
+            let mut stack = GitIgnoreStack::load_root(&repo.common_dir).ok()?;
+            // Reuse a quick probe: if any ancestor dir has `.gitignore`, check via walk/fallback.
+            let _ = &mut stack;
+            for (p, _) in &targets {
+                if !tracked_set.contains(p.as_bytes()) && is_path_possibly_ignored(wt, p)? {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Acquire `.git/index.lock` atomically (`O_CREAT | O_EXCL`).
+    let lock = match IndexLock::acquire(&repo.git_dir) {
+        Ok(l) => l,
+        Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
+        Err(LockErr::Other) => return None,
+    };
+
+    // Re-read index after holding lock to ensure consistency.
+    index = GitIndex::load(&repo.git_dir).ok()?;
+
+    // Write loose blob objects and update index entries.
+    for (norm, full) in &targets {
+        let data = std::fs::read(full).ok()?;
+        let oid = repo.store.write_loose_object(ObjType::Blob, &data).ok()?;
+        let new_entry = build_index_entry(norm.as_bytes().to_vec(), full, oid).ok()?;
+        if let Some(existing) = index.entries.iter_mut().find(|e| e.path == new_entry.path) {
+            *existing = new_entry;
+        } else {
+            index.entries.push(new_entry);
+        }
+    }
+
+    let serialized = index.serialize_v2();
+    lock.commit(&serialized).ok()?;
+    ok_res(Vec::new(), Vec::new())
+}
+
+fn is_path_possibly_ignored(wt: &Path, repo_path: &str) -> Option<bool> {
+    // Check root and intermediate `.gitignore` files; if any pattern exists, check simple match
+    // or conservatively return `None` (fallback to git) when a nested `.gitignore` is present.
+    let mut cur = wt.to_path_buf();
+    let parts: Vec<&str> = repo_path.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        let gi = cur.join(".gitignore");
+        if gi.is_file() {
+            let text = std::fs::read_to_string(&gi).ok()?;
+            for raw in text.lines() {
+                let l = raw.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                // Conservative: if any non-comment rule could match, check exact/ext or fallback.
+                if l.contains('*') || l.contains('?') || l.contains('[') || l.contains('/') {
+                    if let Some(ext) = l.strip_prefix("*.") {
+                        if parts.last().is_some_and(|f| f.ends_with(&format!(".{ext}"))) {
+                            return Some(true);
+                        }
+                        if i + 1 < parts.len() {
+                            continue;
+                        }
+                    } else {
+                        let dir = l.strip_suffix('/')?;
+                        if parts[..parts.len() - 1].contains(&dir) {
+                            return Some(true);
+                        }
+                    }
+                } else if l == *part || parts.contains(&l) {
+                    return Some(true);
+                }
+            }
+        }
+        if i + 1 < parts.len() {
+            cur.push(part);
+        }
+    }
+    Some(false)
+}
+
+// ===========================================================================
+// 2. `git commit -m <msg> [--allow-empty] [--no-verify] [-q]`
+// ===========================================================================
+
+pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if has_write_config_hazards(repo)
+        || repo.config.has_hooks_path
+        || repo.config.commit_gpgsign
+        || repo.config.has_commit_template
+        || repo.config.has_core_abbrev
+        || has_in_progress_state(&repo.git_dir)
+    {
+        return None;
+    }
+
+    let mut messages: Vec<String> = Vec::new();
+    let mut allow_empty = false;
+    let mut no_verify = false;
+    let mut quiet = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-m" | "--message" => {
+                let m = args.get(i + 1)?;
+                messages.push(m.clone());
+                i += 2;
+            }
+            _ if a.starts_with("-m") && a.len() > 2 => {
+                messages.push(a[2..].to_string());
+                i += 1;
+            }
+            _ if a.starts_with("--message=") => {
+                messages.push(a["--message=".len()..].to_string());
+                i += 1;
+            }
+            "--allow-empty" => {
+                allow_empty = true;
+                i += 1;
+            }
+            "-n" | "--no-verify" => {
+                no_verify = true;
+                i += 1;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            "-S" | "--gpg-sign" => return None,
+            _ if a.starts_with("--gpg-sign=") || a.starts_with("-S") => return None,
+            _ => return None,
+        }
+    }
+
+    if messages.is_empty() {
+        return None;
+    }
+
+    // Hook safety check: `--no-verify` skips `pre-commit` and `commit-msg`,
+    // but `prepare-commit-msg` and `post-commit` STILL run!
+    let hooks_to_check: &[&str] = if no_verify {
+        &["prepare-commit-msg", "post-commit"]
+    } else {
+        &[
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+        ]
+    };
+    if has_executable_hook(&repo.common_dir, hooks_to_check) {
+        return None;
+    }
+
+    // Build commit message (git cleans up trailing whitespace/newlines and joins `-m` paragraphs).
+    let mut full_msg = String::new();
+    for (idx, m) in messages.iter().enumerate() {
+        let cleaned = m.trim_end_matches('\n');
+        if idx > 0 {
+            full_msg.push_str("\n\n");
+        }
+        full_msg.push_str(cleaned);
+    }
+    if full_msg.trim().is_empty() {
+        // Empty message -> fall back to real git for exact abort stderr.
+        return None;
+    }
+    full_msg.push('\n');
+
+    // Require symbolic HEAD (detached HEAD -> fallback).
+    let head_ref = repo.store.read_head().ok()?;
+    let refname = match head_ref {
+        HeadRef::Symbolic(r) => r,
+        HeadRef::Detached(_) => return None,
+    };
+    let branch_short = refname.strip_prefix("refs/heads/").unwrap_or(&refname);
+
+    // Resolve author & committer identities (respecting `user.useConfigOnly` and env vars).
+    let (author_name, author_email, author_ts, author_tz) = resolve_identity(repo, env, true)?;
+    let (committer_name, committer_email, committer_ts, committer_tz) =
+        resolve_identity(repo, env, false)?;
+
+    let wt = repo.work_tree.as_ref()?;
+    let index = GitIndex::load(&repo.git_dir).ok()?;
+    if index.has_conflicts
+        || index.has_sparse_or_split
+        || index.has_intent_to_add
+        || index.has_assume_valid
+    {
+        return None;
+    }
+
+    let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
+    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+        return None;
+    }
+
+    let parent_oid = repo.store.resolve_ref(&refname).ok()?;
+    let old_tree_map = match parent_oid {
+        Some(po) => {
+            let pt = repo.store.resolve_tree(&po).ok()?;
+            repo.store.flatten_tree(&pt).ok()?
+        }
+        None => BTreeMap::new(),
+    };
+
+    let mut new_tree_map: BTreeMap<Vec<u8>, (u32, Oid)> = BTreeMap::new();
+    for e in &index.entries {
+        new_tree_map.insert(e.path.clone(), (e.mode, e.oid));
+    }
+
+    // Nothing to commit without `--allow-empty` -> fall back to real git for exact status output.
+    if old_tree_map == new_tree_map && !allow_empty {
+        return None;
+    }
+
+    // Pre-compute commit diff summary before writing objects (fallback on binary/rename/CRLF
+    // when non-quiet so summary counts match git 100%).
+    let summary_lines = if !quiet && old_tree_map != new_tree_map {
+        Some(compute_commit_summary(repo, &old_tree_map, &new_tree_map)?)
+    } else {
+        None
+    };
+
+    // Acquire `.git/index.lock` to respect lock contention (exact exit 128 if locked).
+    let _lock = match IndexLock::acquire(&repo.git_dir) {
+        Ok(l) => l,
+        Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
+        Err(LockErr::Other) => return None,
+    };
+
+    // Build hierarchical tree objects from index entries and write them as loose objects.
+    let tree_oid = write_tree_from_index(&repo.store, &index.entries).ok()?;
+
+    // Serialize commit object.
+    let mut commit_buf = String::new();
+    let _ = writeln!(&mut commit_buf, "tree {}", tree_oid.to_hex());
+    if let Some(po) = parent_oid {
+        let _ = writeln!(&mut commit_buf, "parent {}", po.to_hex());
+    }
+    let _ = writeln!(
+        &mut commit_buf,
+        "author {} <{}> {} {}",
+        author_name, author_email, author_ts, author_tz
+    );
+    let _ = writeln!(
+        &mut commit_buf,
+        "committer {} <{}> {} {}",
+        committer_name, committer_email, committer_ts, committer_tz
+    );
+    commit_buf.push('\n');
+    commit_buf.push_str(&full_msg);
+
+    let commit_oid = repo
+        .store
+        .write_loose_object(ObjType::Commit, commit_buf.as_bytes())
+        .ok()?;
+
+    // Atomically update branch ref.
+    let ref_path = repo.common_dir.join(&refname);
+    let ref_content = format!("{}\n", commit_oid.to_hex());
+    write_ref_atomic(&ref_path, ref_content.as_bytes()).ok()?;
+
+    // Append reflogs (`logs/HEAD` and `logs/<refname>`).
+    let subject = commit_subject(&full_msg);
+    let reflog_msg = if parent_oid.is_none() {
+        format!("commit (initial): {subject}")
+    } else {
+        format!("commit: {subject}")
+    };
+    let old_oid = parent_oid.unwrap_or(Oid::ZERO);
+    append_reflog(
+        repo,
+        &repo.git_dir.join("logs/HEAD"),
+        old_oid,
+        commit_oid,
+        &committer_name,
+        &committer_email,
+        committer_ts,
+        &committer_tz,
+        &reflog_msg,
+    );
+    append_reflog(
+        repo,
+        &repo.common_dir.join("logs").join(&refname),
+        old_oid,
+        commit_oid,
+        &committer_name,
+        &committer_email,
+        committer_ts,
+        &committer_tz,
+        &reflog_msg,
+    );
+
+    let mut out = Vec::new();
+    if !quiet {
+        let short = repo.store.short_oid(&commit_oid, None);
+        let hdr = if parent_oid.is_none() {
+            format!("[{branch_short} (root-commit) {short}] {subject}\n")
+        } else {
+            format!("[{branch_short} {short}] {subject}\n")
+        };
+        out.extend_from_slice(hdr.as_bytes());
+        if let Some(summary) = summary_lines {
+            out.extend_from_slice(&summary);
+        }
+    }
+
+    ok_res(out, Vec::new())
+}
+
+enum TreeNode {
+    Blob(u32, Oid),
+    Dir(BTreeMap<Vec<u8>, TreeNode>),
+}
+
+fn write_tree_from_index(store: &ObjectStore, entries: &[IndexEntry]) -> Result<Oid, String> {
+    let mut root: BTreeMap<Vec<u8>, TreeNode> = BTreeMap::new();
+    for e in entries {
+        let parts: Vec<&[u8]> = e.path.split(|&b| b == b'/').collect();
+        insert_tree_node(&mut root, &parts, e.mode, e.oid)?;
+    }
+    write_tree_node(store, &root)
+}
+
+fn insert_tree_node(
+    map: &mut BTreeMap<Vec<u8>, TreeNode>,
+    parts: &[&[u8]],
+    mode: u32,
+    oid: Oid,
+) -> Result<(), String> {
+    if parts.is_empty() {
+        return Err("empty path component".into());
+    }
+    let key = parts[0].to_vec();
+    if parts.len() == 1 {
+        map.insert(key, TreeNode::Blob(mode, oid));
+        return Ok(());
+    }
+    let child = map
+        .entry(key)
+        .or_insert_with(|| TreeNode::Dir(BTreeMap::new()));
+    match child {
+        TreeNode::Dir(sub) => insert_tree_node(sub, &parts[1..], mode, oid),
+        TreeNode::Blob(_, _) => Err("file/dir conflict in index".into()),
+    }
+}
+
+fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir: bool) -> std::cmp::Ordering {
+    let min_len = a_name.len().min(b_name.len());
+    match a_name[..min_len].cmp(&b_name[..min_len]) {
+        std::cmp::Ordering::Equal => {
+            let a_next = if a_name.len() > min_len {
+                a_name[min_len]
+            } else if a_is_dir {
+                b'/'
+            } else {
+                0
+            };
+            let b_next = if b_name.len() > min_len {
+                b_name[min_len]
+            } else if b_is_dir {
+                b'/'
+            } else {
+                0
+            };
+            a_next.cmp(&b_next)
+        }
+        other => other,
+    }
+}
+
+fn write_tree_node(store: &ObjectStore, map: &BTreeMap<Vec<u8>, TreeNode>) -> Result<Oid, String> {
+    let mut items: Vec<(&[u8], bool, u32, Oid)> = Vec::with_capacity(map.len());
+    for (name, node) in map {
+        match node {
+            TreeNode::Blob(mode, oid) => items.push((name.as_slice(), false, *mode, *oid)),
+            TreeNode::Dir(sub) => {
+                let sub_oid = write_tree_node(store, sub)?;
+                items.push((name.as_slice(), true, 0o040000, sub_oid));
+            }
+        }
+    }
+    items.sort_by(|a, b| git_tree_name_cmp(a.0, a.1, b.0, b.1));
+
+    let mut raw = Vec::new();
+    for (name, is_dir, mode, oid) in items {
+        let mode_str = if is_dir {
+            "40000".to_string()
+        } else {
+            format!("{mode:o}")
+        };
+        raw.extend_from_slice(mode_str.as_bytes());
+        raw.push(b' ');
+        raw.extend_from_slice(name);
+        raw.push(0);
+        raw.extend_from_slice(&oid.0);
+    }
+    store.write_loose_object(ObjType::Tree, &raw)
+}
+
+fn compute_commit_summary(
+    repo: &GitRepo,
+    old_map: &BTreeMap<Vec<u8>, (u32, Oid)>,
+    new_map: &BTreeMap<Vec<u8>, (u32, Oid)>,
+) -> Option<Vec<u8>> {
+    let mut all_paths: BTreeMap<&[u8], ()> = BTreeMap::new();
+    for k in old_map.keys() {
+        all_paths.insert(k.as_slice(), ());
+    }
+    for k in new_map.keys() {
+        all_paths.insert(k.as_slice(), ());
+    }
+
+    let mut files_changed = 0usize;
+    let mut total_ins = 0usize;
+    let mut total_del = 0usize;
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    let mut mode_lines: Vec<Vec<u8>> = Vec::new();
+
+    for path in all_paths.keys() {
+        let old = old_map.get(*path).copied();
+        let new = new_map.get(*path).copied();
+        match (old, new) {
+            (Some((om, oo)), Some((nm, no))) if om == nm && oo == no => continue,
+            (None, Some((nm, no))) => {
+                adds += 1;
+                files_changed += 1;
+                if nm == 0o120000 || nm == 0o160000 {
+                    return None;
+                }
+                let data = repo.store.read_object(&no).ok()?.data;
+                if buffer_is_binary(&data) || buffer_has_crlf(&data) {
+                    return None;
+                }
+                let (lines, _) = split_lines(&data);
+                total_ins += lines.len();
+                let mut line = format!(" create mode {nm:06o} ").into_bytes();
+                line.extend_from_slice(&quote_path(path));
+                line.push(b'\n');
+                mode_lines.push(line);
+            }
+            (Some((om, oo)), None) => {
+                dels += 1;
+                files_changed += 1;
+                if om == 0o120000 || om == 0o160000 {
+                    return None;
+                }
+                let data = repo.store.read_object(&oo).ok()?.data;
+                if buffer_is_binary(&data) || buffer_has_crlf(&data) {
+                    return None;
+                }
+                let (lines, _) = split_lines(&data);
+                total_del += lines.len();
+                let mut line = format!(" delete mode {om:06o} ").into_bytes();
+                line.extend_from_slice(&quote_path(path));
+                line.push(b'\n');
+                mode_lines.push(line);
+            }
+            (Some((om, oo)), Some((nm, no))) => {
+                files_changed += 1;
+                if om == 0o120000 || nm == 0o120000 || om == 0o160000 || nm == 0o160000 {
+                    return None;
+                }
+                if oo != no {
+                    let old_data = repo.store.read_object(&oo).ok()?.data;
+                    let new_data = repo.store.read_object(&no).ok()?.data;
+                    if buffer_is_binary(&old_data)
+                        || buffer_is_binary(&new_data)
+                        || buffer_has_crlf(&old_data)
+                        || buffer_has_crlf(&new_data)
+                    {
+                        return None;
+                    }
+                    let (a, _) = split_lines(&old_data);
+                    let (b, _) = split_lines(&new_data);
+                    let ops = myers_diff(&a, &b)?;
+                    for op in ops {
+                        match op {
+                            EditOp::Insert => total_ins += 1,
+                            EditOp::Delete => total_del += 1,
+                            EditOp::Equal => {}
+                        }
+                    }
+                }
+                if om != nm {
+                    let mut line = format!(" mode change {om:06o} => {nm:06o} ").into_bytes();
+                    line.extend_from_slice(&quote_path(path));
+                    line.push(b'\n');
+                    mode_lines.push(line);
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    // Both adds and deletes -> rename detection in commit summary could trigger -> fallback.
+    if adds > 0 && dels > 0 {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut summary = format!(
+        " {} {}",
+        files_changed,
+        if files_changed == 1 {
+            "file changed"
+        } else {
+            "files changed"
+        }
+    );
+    if total_ins > 0 || total_del == 0 {
+        let _ = write!(
+            &mut summary,
+            ", {} {}",
+            total_ins,
+            if total_ins == 1 {
+                "insertion(+)"
+            } else {
+                "insertions(+)"
+            }
+        );
+    }
+    if total_del > 0 || total_ins == 0 {
+        let _ = write!(
+            &mut summary,
+            ", {} {}",
+            total_del,
+            if total_del == 1 {
+                "deletion(-)"
+            } else {
+                "deletions(-)"
+            }
+        );
+    }
+    summary.push('\n');
+    out.extend_from_slice(summary.as_bytes());
+    for l in mode_lines {
+        out.extend_from_slice(&l);
+    }
+    Some(out)
+}
+
+// ===========================================================================
+// 3. `git switch` (`<branch>`, `-c <new>`) & `git checkout -b <new>`
+// ===========================================================================
+
+pub fn cmd_switch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    let mut create = false;
+    let mut quiet = false;
+    let mut branch: Option<&str> = None;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-c" | "--create" => {
+                if create || branch.is_some() {
+                    return None;
+                }
+                create = true;
+                branch = Some(args.get(i + 1)?.as_str());
+                i += 2;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            _ if a.starts_with('-') => return None,
+            _ => {
+                if branch.is_some() {
+                    // Explicit start-point or multiple args -> fallback.
+                    return None;
+                }
+                branch = Some(a);
+                i += 1;
+            }
+        }
+    }
+
+    let target_branch = branch?;
+    if create {
+        create_and_switch_branch(repo, target_branch, quiet, env)
+    } else {
+        switch_existing_branch(repo, target_branch, quiet, env)
+    }
+}
+
+pub fn cmd_checkout(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    // Only handle unambiguous `git checkout [-q] -b <new-branch>`; everything else falls back!
+    let mut quiet = false;
+    let mut new_branch: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-b" => {
+                if new_branch.is_some() {
+                    return None;
+                }
+                new_branch = Some(args.get(i + 1)?.as_str());
+                i += 2;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    let branch = new_branch?;
+    create_and_switch_branch(repo, branch, quiet, env)
+}
+
+fn create_and_switch_branch(
+    repo: &GitRepo,
+    new_branch: &str,
+    quiet: bool,
+    env: &EnvView,
+) -> Option<GitExecResult> {
+    if has_write_config_hazards(repo)
+        || repo.config.has_hooks_path
+        || has_in_progress_state(&repo.git_dir)
+        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+    {
+        return None;
+    }
+    if !is_valid_branch_name(new_branch) {
+        return None;
+    }
+
+    let new_ref = format!("refs/heads/{new_branch}");
+    if repo.store.resolve_ref(&new_ref).ok()?.is_some() {
+        // Branch already exists -> fall back to real git for exact fatal error.
+        return None;
+    }
+
+    // Current HEAD must point to a real commit (not unborn).
+    let head_ref = repo.store.read_head().ok()?;
+    let cur_branch_name = match &head_ref {
+        HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
+        HeadRef::Detached(_) => return None,
+    };
+    let head_oid = repo.store.resolve_rev("HEAD").ok()??;
+
+    // Create branch ref + update HEAD atomically (real git does not lock index for `switch -c`).
+    write_ref_atomic(
+        &repo.common_dir.join(&new_ref),
+        format!("{}\n", head_oid.to_hex()).as_bytes(),
+    )
+    .ok()?;
+    write_ref_atomic(
+        &repo.git_dir.join("HEAD"),
+        format!("ref: {new_ref}\n").as_bytes(),
+    )
+    .ok()?;
+
+    if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
+        append_reflog(
+            repo,
+            &repo.common_dir.join("logs").join(&new_ref),
+            Oid::ZERO,
+            head_oid,
+            &cname,
+            &cemail,
+            cts,
+            &ctz,
+            "branch: Created from HEAD",
+        );
+        append_reflog(
+            repo,
+            &repo.git_dir.join("logs/HEAD"),
+            head_oid,
+            head_oid,
+            &cname,
+            &cemail,
+            cts,
+            &ctz,
+            &format!("checkout: moving from {cur_branch_name} to {new_branch}"),
+        );
+    }
+
+    let stderr = if quiet {
+        Vec::new()
+    } else {
+        format!("Switched to a new branch '{new_branch}'\n").into_bytes()
+    };
+    ok_res(Vec::new(), stderr)
+}
+
+fn switch_existing_branch(
+    repo: &GitRepo,
+    target_branch: &str,
+    quiet: bool,
+    env: &EnvView,
+) -> Option<GitExecResult> {
+    if has_write_config_hazards(repo)
+        || repo.config.has_hooks_path
+        || has_in_progress_state(&repo.git_dir)
+        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+    {
+        return None;
+    }
+    if !is_valid_branch_name(target_branch) {
+        return None;
+    }
+
+    let target_ref = format!("refs/heads/{target_branch}");
+    let target_oid = repo.store.resolve_ref(&target_ref).ok()??;
+
+    let head_ref = repo.store.read_head().ok()?;
+    let cur_ref = match &head_ref {
+        HeadRef::Symbolic(r) => r.clone(),
+        HeadRef::Detached(_) => return None,
+    };
+    let cur_branch = cur_ref.strip_prefix("refs/heads/").unwrap_or(&cur_ref);
+
+    if cur_ref == target_ref {
+        let stderr = if quiet {
+            Vec::new()
+        } else {
+            format!("Already on '{target_branch}'\n").into_bytes()
+        };
+        return ok_res(Vec::new(), stderr);
+    }
+
+    let wt = repo.work_tree.as_ref()?;
+    let cur_oid = repo.store.resolve_ref(&cur_ref).ok()??;
+    let cur_tree_oid = repo.store.resolve_tree(&cur_oid).ok()?;
+    let target_tree_oid = repo.store.resolve_tree(&target_oid).ok()?;
+
+    let index = GitIndex::load(&repo.git_dir).ok()?;
+    if index.has_conflicts
+        || index.has_sparse_or_split
+        || index.has_intent_to_add
+        || index.has_assume_valid
+        || index.version == 4
+    {
+        return None;
+    }
+
+    let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
+    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+        return None;
+    }
+
+    // If tree differs, verify working tree + index are clean before touching any file!
+    if cur_tree_oid != target_tree_oid {
+        let cur_tree = repo.store.flatten_tree(&cur_tree_oid).ok()?;
+        let target_tree = repo.store.flatten_tree(&target_tree_oid).ok()?;
+
+        // Reject submodules/symlinks in either tree -> fallback.
+        for &(m, _) in cur_tree.values().chain(target_tree.values()) {
+            if m == 0o120000 || m == 0o160000 {
+                return None;
+            }
+        }
+
+        // Require index == cur_tree and all tracked files clean in worktree (safe conservative check).
+        if index.entries.len() != cur_tree.len() {
+            return None;
+        }
+        for e in &index.entries {
+            match cur_tree.get(&e.path) {
+                Some(&(m, o)) if m == e.mode && o == e.oid => {}
+                _ => return None,
+            }
+            if worktree_status_for_entry(wt, e)? != b' ' {
+                return None;
+            }
+        }
+
+        // Verify no untracked file on disk collides with a newly appearing file in target_tree.
+        for path in target_tree.keys() {
+            if !cur_tree.contains_key(path) {
+                let rel = std::str::from_utf8(path).ok()?;
+                if wt.join(rel).exists() {
+                    return None;
+                }
+            }
+        }
+
+        // Acquire `.git/index.lock` BEFORE modifying working tree files!
+        let lock = match IndexLock::acquire(&repo.git_dir) {
+            Ok(l) => l,
+            Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
+            Err(LockErr::Other) => return None,
+        };
+
+        // Delete removed files first (handles file<->dir transitions cleanly).
+        for path in cur_tree.keys() {
+            if !target_tree.contains_key(path) {
+                let rel = std::str::from_utf8(path).ok()?;
+                let full = wt.join(rel);
+                let _ = std::fs::remove_file(&full);
+                if let Some(parent) = full.parent() {
+                    prune_empty_parents(parent, wt);
+                }
+            }
+        }
+
+        // Write added or modified files and build new index entries.
+        let mut new_entries = Vec::with_capacity(target_tree.len());
+        let old_idx_map: BTreeMap<&[u8], &IndexEntry> = index
+            .entries
+            .iter()
+            .map(|e| (e.path.as_slice(), e))
+            .collect();
+
+        for (path, &(mode, oid)) in &target_tree {
+            if cur_tree.get(path) == Some(&(mode, oid)) {
+                if let Some(&old_e) = old_idx_map.get(path.as_slice()) {
+                    new_entries.push(old_e.clone());
+                    continue;
+                }
+            }
+            let rel = std::str::from_utf8(path).ok()?;
+            let full = wt.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).ok()?;
+            }
+            let obj = repo.store.read_object(&oid).ok()?;
+            std::fs::write(&full, &obj.data).ok()?;
+            let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+            let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm));
+            new_entries.push(build_index_entry(path.clone(), &full, oid).ok()?);
+        }
+
+        let new_index = GitIndex {
+            version: 2,
+            entries: new_entries,
+            ..Default::default()
+        };
+        let bytes = new_index.serialize_v2();
+        lock.commit(&bytes).ok()?;
+    }
+
+    // Update HEAD atomically.
+    write_ref_atomic(
+        &repo.git_dir.join("HEAD"),
+        format!("ref: {target_ref}\n").as_bytes(),
+    )
+    .ok()?;
+
+    if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
+        append_reflog(
+            repo,
+            &repo.git_dir.join("logs/HEAD"),
+            cur_oid,
+            target_oid,
+            &cname,
+            &cemail,
+            cts,
+            &ctz,
+            &format!("checkout: moving from {cur_branch} to {target_branch}"),
+        );
+    }
+
+    let stderr = if quiet {
+        Vec::new()
+    } else {
+        format!("Switched to branch '{target_branch}'\n").into_bytes()
+    };
+    ok_res(Vec::new(), stderr)
+}
+
+// ===========================================================================
+// 4. `git worktree` (`list`, `add <path> <branch>`, `add -b <new> <path>`, `remove <path>`)
+// ===========================================================================
+
+pub fn cmd_worktree(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    let sub = args.first()?.as_str();
+    match sub {
+        "list" => cmd_worktree_list(repo, &args[1..]),
+        "add" => cmd_worktree_add(repo, &args[1..], env),
+        "remove" => cmd_worktree_remove(repo, &args[1..]),
+        _ => None,
+    }
+}
+
+fn cmd_worktree_list(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+    if !args.is_empty() {
+        return None;
+    }
+    if repo.config.has_core_abbrev {
+        return None;
+    }
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+
+    // 1. Main worktree
+    let main_path = if repo.config.bare {
+        repo.common_dir.to_string_lossy().into_owned()
+    } else {
+        repo.common_dir.parent()?.to_string_lossy().into_owned()
+    };
+    let main_desc = if repo.config.bare {
+        "(bare)".to_string()
+    } else {
+        describe_worktree_head(repo, &repo.common_dir)?
+    };
+    rows.push((main_path, main_desc));
+
+    // 2. Linked worktrees sorted by directory name
+    let wt_root = repo.common_dir.join("worktrees");
+    if wt_root.is_dir() {
+        let mut wt_dirs: Vec<PathBuf> = std::fs::read_dir(&wt_root)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        wt_dirs.sort();
+        for wt_git in wt_dirs {
+            let gitdir_txt = std::fs::read_to_string(wt_git.join("gitdir")).ok()?;
+            let dot_git_path = PathBuf::from(gitdir_txt.trim());
+            let wt_dir = dot_git_path.parent()?;
+            let canon_wt = std::fs::canonicalize(wt_dir)
+                .unwrap_or_else(|_| wt_dir.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            let desc = describe_worktree_head(repo, &wt_git)?;
+            rows.push((canon_wt, desc));
+        }
+    }
+
+    let max_path_len = rows.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for (path, desc) in rows {
+        let line = format!("{path:<max_path_len$} {desc}\n");
+        out.extend_from_slice(line.as_bytes());
+    }
+    ok_res(out, Vec::new())
+}
+
+fn describe_worktree_head(repo: &GitRepo, wt_git_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(wt_git_dir.join("HEAD")).ok()?;
+    let line = raw.trim();
+    if let Some(sym) = line.strip_prefix("ref:") {
+        let refname = sym.trim();
+        let short_branch = refname.strip_prefix("refs/heads/").unwrap_or(refname);
+        let oid = repo.store.resolve_ref(refname).ok()??;
+        let short_oid = repo.store.short_oid(&oid, None);
+        Some(format!("{short_oid} [{short_branch}]"))
+    } else if let Some(oid) = Oid::from_hex(line) {
+        let short_oid = repo.store.short_oid(&oid, None);
+        Some(format!("{short_oid} (detached HEAD)"))
+    } else {
+        None
+    }
+}
+
+fn branch_checked_out_somewhere(repo: &GitRepo, refname: &str) -> bool {
+    let check_head = |dir: &Path| -> bool {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("HEAD")) {
+            if let Some(r) = raw.trim().strip_prefix("ref:") {
+                return r.trim() == refname;
+            }
+        }
+        false
+    };
+    if check_head(&repo.common_dir) {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(repo.common_dir.join("worktrees")) {
+        for e in rd.filter_map(|e| e.ok()) {
+            if check_head(&e.path()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if has_write_config_hazards(repo)
+        || repo.config.has_hooks_path
+        || repo.config.has_core_abbrev
+        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+    {
+        return None;
+    }
+
+    let mut new_branch: Option<&str> = None;
+    let mut quiet = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-b" => {
+                if new_branch.is_some() {
+                    return None;
+                }
+                new_branch = Some(args.get(i + 1)?.as_str());
+                i += 2;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            _ if a.starts_with('-') => return None,
+            _ => {
+                positional.push(a);
+                i += 1;
+            }
+        }
+    }
+
+    let (raw_path, branch_name, creating_new) = if let Some(nb) = new_branch {
+        if positional.len() != 1 {
+            return None;
+        }
+        (positional[0], nb, true)
+    } else {
+        if positional.len() != 2 {
+            return None;
+        }
+        (positional[0], positional[1], false)
+    };
+
+    if !is_valid_branch_name(branch_name) {
+        return None;
+    }
+
+    let target_ref = format!("refs/heads/{branch_name}");
+    let target_oid = if creating_new {
+        if repo.store.resolve_ref(&target_ref).ok()?.is_some() {
+            return None; // Branch already exists -> fallback
+        }
+        repo.store.resolve_rev("HEAD").ok()??
+    } else {
+        if branch_checked_out_somewhere(repo, &target_ref) {
+            return None; // Already checked out -> fallback for exact error
+        }
+        repo.store.resolve_ref(&target_ref).ok()??
+    };
+
+    let wt_path = {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.cwd.join(p)
+        }
+    };
+    if wt_path.exists() {
+        return None;
+    }
+
+    // Resolve target commit & tree, checking for submodules/symlinks/attributes.
+    let commit = repo.store.resolve_commit(&target_oid).ok()?;
+    let tree_map = repo.store.flatten_tree(&commit.tree).ok()?;
+    for &(m, _) in tree_map.values() {
+        if m == 0o120000 || m == 0o160000 {
+            return None;
+        }
+    }
+    let tree_paths: Vec<&[u8]> = tree_map.keys().map(|k| k.as_slice()).collect();
+    if has_risky_gitattributes(repo.work_tree.as_deref(), &repo.common_dir, &tree_paths) {
+        return None;
+    }
+    // Check if `.gitattributes` inside target tree has risky attributes!
+    for (p, &(_, oid)) in &tree_map {
+        if p == b".gitattributes" || p.ends_with(b"/.gitattributes") {
+            let obj = repo.store.read_object(&oid).ok()?;
+            if let Ok(text) = std::str::from_utf8(&obj.data) {
+                if text.lines().any(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with('#')
+                }) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Create target worktree directory and canonicalize.
+    std::fs::create_dir_all(&wt_path).ok()?;
+    let canon_wt = std::fs::canonicalize(&wt_path).ok()?;
+    let base_name = canon_wt
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+
+    // Pick unique `<common_dir>/worktrees/<name>`
+    let wt_root = repo.common_dir.join("worktrees");
+    std::fs::create_dir_all(&wt_root).ok()?;
+    let mut wt_admin = wt_root.join(&base_name);
+    let mut suffix = 1usize;
+    while wt_admin.exists() {
+        wt_admin = wt_root.join(format!("{base_name}{suffix}"));
+        suffix += 1;
+    }
+    std::fs::create_dir_all(&wt_admin).ok()?;
+
+    // Write admin files (`gitdir`, `commondir`, `HEAD`) + `.git` file inside worktree.
+    let dot_git_in_wt = canon_wt.join(".git");
+    std::fs::write(
+        wt_admin.join("gitdir"),
+        format!("{}\n", dot_git_in_wt.display()),
+    )
+    .ok()?;
+    std::fs::write(wt_admin.join("commondir"), "../..\n").ok()?;
+
+    if creating_new {
+        write_ref_atomic(
+            &repo.common_dir.join(&target_ref),
+            format!("{}\n", target_oid.to_hex()).as_bytes(),
+        )
+        .ok()?;
+        if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
+            append_reflog(
+                repo,
+                &repo.common_dir.join("logs").join(&target_ref),
+                Oid::ZERO,
+                target_oid,
+                &cname,
+                &cemail,
+                cts,
+                &ctz,
+                "branch: Created from HEAD",
+            );
+        }
+    }
+
+    write_ref_atomic(
+        &wt_admin.join("HEAD"),
+        format!("ref: {target_ref}\n").as_bytes(),
+    )
+    .ok()?;
+    std::fs::write(&dot_git_in_wt, format!("gitdir: {}\n", wt_admin.display())).ok()?;
+
+    // Populate working tree files and build fresh v2 index.
+    let mut entries = Vec::with_capacity(tree_map.len());
+    for (path, &(mode, oid)) in &tree_map {
+        let rel = std::str::from_utf8(path).ok()?;
+        let full = canon_wt.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        let obj = repo.store.read_object(&oid).ok()?;
+        std::fs::write(&full, &obj.data).ok()?;
+        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+        let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm));
+        entries.push(build_index_entry(path.clone(), &full, oid).ok()?);
+    }
+
+    let wt_index = GitIndex {
+        version: 2,
+        entries,
+        ..Default::default()
+    };
+    let lock = IndexLock::acquire(&wt_admin).ok()?;
+    lock.commit(&wt_index.serialize_v2()).ok()?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if !quiet {
+        let prep = if creating_new {
+            format!("Preparing worktree (new branch '{branch_name}')\n")
+        } else {
+            format!("Preparing worktree (checking out '{branch_name}')\n")
+        };
+        stderr.extend_from_slice(prep.as_bytes());
+        let short = repo.store.short_oid(&target_oid, None);
+        let subj = commit_subject(&commit.message);
+        stdout.extend_from_slice(format!("HEAD is now at {short} {subj}\n").as_bytes());
+    }
+    ok_res(stdout, stderr)
+}
+
+fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        // `--force` / `-f` or unknown flags -> blocked by guard / fallback.
+        return None;
+    }
+    let raw_path = &args[0];
+    let wt_path = {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.cwd.join(p)
+        }
+    };
+    let canon_wt = std::fs::canonicalize(&wt_path).ok()?;
+    // Cannot remove the main worktree or current worktree cleanly -> fallback.
+    if repo.work_tree.as_deref() == Some(canon_wt.as_path()) {
+        return None;
+    }
+
+    let wt_root = repo.common_dir.join("worktrees");
+    let mut matched_admin: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&wt_root).ok()?.filter_map(|e| e.ok()) {
+        let admin = entry.path();
+        if let Ok(gitdir_txt) = std::fs::read_to_string(admin.join("gitdir")) {
+            let dot_git = PathBuf::from(gitdir_txt.trim());
+            if let Some(parent) = dot_git.parent() {
+                if std::fs::canonicalize(parent).ok().as_deref() == Some(canon_wt.as_path()) {
+                    matched_admin = Some(admin);
+                    break;
+                }
+            }
+        }
+    }
+    let admin_dir = matched_admin?;
+    if admin_dir.join("locked").exists() {
+        return None;
+    }
+
+    // Verify worktree is 100% clean (no staged/unstaged modifications, no untracked files).
+    let wt_index = GitIndex::load(&admin_dir).ok()?;
+    if wt_index.has_conflicts || wt_index.has_sparse_or_split {
+        return None;
+    }
+    let wt_head_raw = std::fs::read_to_string(admin_dir.join("HEAD")).ok()?;
+    let wt_head_oid = if let Some(sym) = wt_head_raw.trim().strip_prefix("ref:") {
+        repo.store.resolve_ref(sym.trim()).ok()??
+    } else {
+        Oid::from_hex(wt_head_raw.trim())?
+    };
+    let wt_tree_oid = repo.store.resolve_tree(&wt_head_oid).ok()?;
+    let wt_tree = repo.store.flatten_tree(&wt_tree_oid).ok()?;
+    if wt_tree.len() != wt_index.entries.len() {
+        return None;
+    }
+    for e in &wt_index.entries {
+        match wt_tree.get(&e.path) {
+            Some(&(m, o)) if m == e.mode && o == e.oid => {}
+            _ => return None,
+        }
+        if worktree_status_for_entry(&canon_wt, e)? != b' ' {
+            return None;
+        }
+    }
+    let mut ignore_stack = GitIgnoreStack::load_root(&repo.common_dir).ok()?;
+    let tracked_set: HashSet<&[u8]> = wt_index.entries.iter().map(|e| e.path.as_slice()).collect();
+    let tracked_dirs = build_tracked_dirs(&wt_index.entries);
+    let mut untracked = BTreeMap::new();
+    walk_untracked(
+        &canon_wt,
+        &[],
+        UntrackedMode::Normal,
+        &tracked_set,
+        &tracked_dirs,
+        &mut ignore_stack,
+        &mut untracked,
+    )
+    .ok()?;
+    if !untracked.is_empty() {
+        return None;
+    }
+
+    std::fs::remove_dir_all(&canon_wt).ok()?;
+    std::fs::remove_dir_all(&admin_dir).ok()?;
+    let _ = std::fs::remove_dir(&wt_root); // removes only if now empty
+    ok_res(Vec::new(), Vec::new())
+}
+
+// ===========================================================================
+// 5. `git fetch` & `git push` (local `file://` / bare repo paths only)
+// ===========================================================================
+
+fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        // Only local `file:///path` (no hostname).
+        if rest.starts_with('/') {
+            return Some(PathBuf::from(rest));
+        }
+        return None;
+    }
+    if url.contains("://") || url.contains(':') {
+        // SSH / HTTPS / git:// / scp-like remote -> fallback to real git!
+        return None;
+    }
+    let p = PathBuf::from(url);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn open_local_remote_store(remote_path: &Path, env: &EnvView) -> Option<(PathBuf, GitConfig, ObjectStore)> {
+    let git_dir = if remote_path.join("HEAD").is_file() && remote_path.join("objects").is_dir() {
+        std::fs::canonicalize(remote_path).ok()?
+    } else if remote_path.join(".git/HEAD").is_file() && remote_path.join(".git/objects").is_dir() {
+        std::fs::canonicalize(remote_path.join(".git")).ok()?
+    } else {
+        return None;
+    };
+    let cfg = GitConfig::load(&git_dir, env)?;
+    let store = ObjectStore::new(git_dir.clone(), git_dir.clone()).ok()?;
+    Some((git_dir, cfg, store))
+}
+
+pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if repo.config.has_hooks_path || repo.config.has_core_abbrev {
+        return None;
+    }
+
+    let mut quiet = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-q" | "--quiet" => quiet = true,
+            _ if arg.starts_with('-') => return None,
+            a => positional.push(a),
+        }
+    }
+    if positional.len() > 2 {
+        return None;
+    }
+
+    let remote_name = positional.first().copied().unwrap_or("origin");
+    let specific_branch = positional.get(1).copied();
+    if let Some(b) = specific_branch {
+        if b.contains(':') || !is_valid_branch_name(b) {
+            return None;
+        }
+    }
+
+    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url")) {
+        Some(u) => (u.to_string(), true),
+        None => (remote_name.to_string(), false),
+    };
+    let remote_path = resolve_local_remote_path(&remote_url)?;
+    let (_, _, remote_store) = open_local_remote_store(&remote_path, env)?;
+
+    if is_named_remote {
+        let expected_spec = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
+        if let Some(spec) = repo.config.get(&format!("remote.{remote_name}.fetch")) {
+            if spec != expected_spec {
+                return None;
+            }
+        }
+    }
+
+    // If remote has tags we don't have yet, fall back so tag auto-following matches git.
+    let remote_tags = remote_store.list_refs("refs/tags/").ok()?;
+    for (tname, _) in &remote_tags {
+        repo.store.resolve_ref(tname).ok()??;
+    }
+
+    let mut remote_branches: Vec<(String, Oid)> = Vec::new();
+    if let Some(b) = specific_branch {
+        let oid = remote_store
+            .resolve_ref(&format!("refs/heads/{b}"))
+            .ok()??;
+        remote_branches.push((b.to_string(), oid));
+    } else {
+        for (refname, _) in remote_store.list_refs("refs/heads/").ok()? {
+            if let Some(short) = refname.strip_prefix("refs/heads/") {
+                if let Some(oid) = remote_store.resolve_ref(&refname).ok()? {
+                    remote_branches.push((short.to_string(), oid));
+                }
+            }
+        }
+    }
+
+    let mut updates: Vec<(String, Option<Oid>, Oid, bool)> = Vec::new(); // (branch, old, new, forced)
+    let mut fetch_head_lines = String::new();
+    let display_from = remote_url
+        .strip_suffix(".git")
+        .unwrap_or(&remote_url)
+        .to_string();
+
+    for (idx, (branch, new_oid)) in remote_branches.iter().enumerate() {
+        remote_store
+            .copy_reachable_objects(&repo.store, new_oid)
+            .ok()?;
+
+        if is_named_remote {
+            let local_ref = format!("refs/remotes/{remote_name}/{branch}");
+            let old_oid = repo.store.resolve_ref(&local_ref).ok()?;
+            if old_oid != Some(*new_oid) {
+                let forced = match old_oid {
+                    Some(old) => !repo.store.is_ancestor(&old, new_oid).unwrap_or(false),
+                    None => false,
+                };
+                write_ref_atomic(
+                    &repo.common_dir.join(&local_ref),
+                    format!("{}\n", new_oid.to_hex()).as_bytes(),
+                )
+                .ok()?;
+                updates.push((branch.clone(), old_oid, *new_oid, forced));
+            }
+        } else {
+            updates.push((branch.clone(), None, *new_oid, false));
+        }
+
+        let merge_marker = if specific_branch.is_some() && idx == 0 {
+            ""
+        } else {
+            "not-for-merge"
+        };
+        let _ = writeln!(
+            &mut fetch_head_lines,
+            "{}\t{}\tbranch '{}' of {}",
+            new_oid.to_hex(),
+            merge_marker,
+            branch,
+            display_from
+        );
+    }
+
+    if !fetch_head_lines.is_empty() {
+        let _ = std::fs::write(repo.git_dir.join("FETCH_HEAD"), fetch_head_lines.as_bytes());
+    }
+
+    // Match Git 2.48+ auto-setting `refs/remotes/<remote>/HEAD` when absent.
+    if is_named_remote && specific_branch.is_none() {
+        let remote_head_ref = format!("refs/remotes/{remote_name}/HEAD");
+        if repo.store.read_ref_raw(&remote_head_ref).ok().flatten().is_none() {
+            if let Ok(HeadRef::Symbolic(sym)) = remote_store.read_head() {
+                if let Some(def_branch) = sym.strip_prefix("refs/heads/") {
+                    let tracking = format!("refs/remotes/{remote_name}/{def_branch}");
+                    if repo.store.resolve_ref(&tracking).ok().flatten().is_some() {
+                        let _ = write_ref_atomic(
+                            &repo.common_dir.join(&remote_head_ref),
+                            format!("ref: {tracking}\n").as_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stderr = Vec::new();
+    if !quiet && !updates.is_empty() {
+        let mut s = format!("From {display_from}\n");
+        let col_width = updates
+            .iter()
+            .map(|(b, _, _, _)| b.len())
+            .max()
+            .unwrap_or(0)
+            .max(10);
+        for (branch, old_oid, new_oid, forced) in &updates {
+            let dst = if is_named_remote {
+                format!("{remote_name}/{branch}")
+            } else {
+                "FETCH_HEAD".to_string()
+            };
+            match old_oid {
+                None => {
+                    let _ = writeln!(
+                        &mut s,
+                        " * [new branch]      {branch:<col_width$} -> {dst}"
+                    );
+                }
+                Some(old) => {
+                    let o7 = repo.store.short_oid(old, None);
+                    let n7 = repo.store.short_oid(new_oid, None);
+                    if *forced {
+                        let _ = writeln!(
+                            &mut s,
+                            " + {o7}...{n7} {branch:<col_width$} -> {dst}  (forced update)"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            &mut s,
+                            "   {o7}..{n7}  {branch:<col_width$} -> {dst}"
+                        );
+                    }
+                }
+            }
+        }
+        stderr = s.into_bytes();
+    }
+
+    ok_res(Vec::new(), stderr)
+}
+
+pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if repo.config.has_hooks_path
+        || repo.config.has_core_abbrev
+        || has_executable_hook(&repo.common_dir, &["pre-push"])
+    {
+        return None;
+    }
+
+    let mut quiet = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-q" | "--quiet" => quiet = true,
+            // Force, delete, upstream, tags, mirror, dry-run -> guard / fallback!
+            _ if arg.starts_with('-') => return None,
+            a => positional.push(a),
+        }
+    }
+    if positional.len() > 2 {
+        return None;
+    }
+
+    let cur_branch = match repo.store.read_head().ok()? {
+        HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
+        HeadRef::Detached(_) => None,
+    };
+
+    let remote_name = if let Some(&r) = positional.first() {
+        r.to_string()
+    } else if let Some(ref b) = cur_branch {
+        repo.config
+            .get(&format!("branch.{b}.remote"))
+            .unwrap_or("origin")
+            .to_string()
+    } else {
+        return None;
+    };
+
+    let (src_branch, dst_branch) = if let Some(&refspec) = positional.get(1) {
+        if refspec.starts_with('+') || refspec.starts_with(':') {
+            return None; // force or delete refspec -> guard / fallback
+        }
+        if let Some((s, d)) = refspec.split_once(':') {
+            if s.is_empty() || d.is_empty() || !is_valid_branch_name(s) || !is_valid_branch_name(d)
+            {
+                return None;
+            }
+            (s.to_string(), d.to_string())
+        } else {
+            if !is_valid_branch_name(refspec) {
+                return None;
+            }
+            (refspec.to_string(), refspec.to_string())
+        }
+    } else {
+        let b = cur_branch?;
+        (b.clone(), b)
+    };
+
+    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url")) {
+        Some(u) => (u.to_string(), true),
+        None => (remote_name.clone(), false),
+    };
+    let remote_path = resolve_local_remote_path(&remote_url)?;
+    let (remote_git_dir, remote_cfg, remote_store) = open_local_remote_store(&remote_path, env)?;
+
+    // Only push in-process to bare local remotes with no server-side hooks.
+    if !remote_cfg.bare
+        || remote_cfg.has_hooks_path
+        || has_executable_hook(
+            &remote_git_dir,
+            &["pre-receive", "update", "post-receive", "proc-receive"],
+        )
+    {
+        return None;
+    }
+
+    let local_oid = repo
+        .store
+        .resolve_ref(&format!("refs/heads/{src_branch}"))
+        .ok()??;
+    let dst_ref = format!("refs/heads/{dst_branch}");
+    let remote_old_oid = remote_store.resolve_ref(&dst_ref).ok()?;
+
+    if remote_old_oid == Some(local_oid) {
+        let stderr = if quiet {
+            Vec::new()
+        } else {
+            b"Everything up-to-date\n".to_vec()
+        };
+        return ok_res(Vec::new(), stderr);
+    }
+
+    // Fast-forward verification
+    if let Some(old_oid) = remote_old_oid {
+        let is_ff = repo.store.object_exists(&old_oid)
+            && repo.store.is_ancestor(&old_oid, &local_oid).unwrap_or(false);
+        if !is_ff {
+            let msg = format!(
+                "To {remote_url}\n ! [rejected]        {src_branch} -> {dst_branch} (non-fast-forward)\nerror: failed to push some refs to '{remote_url}'\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for details.\n"
+            );
+            return err_res(1, Vec::new(), msg.into_bytes());
+        }
+    }
+
+    // Copy missing reachable objects into remote bare repo.
+    repo.store
+        .copy_reachable_objects(&remote_store, &local_oid)
+        .ok()?;
+
+    // Atomically update remote branch ref.
+    write_ref_atomic(
+        &remote_git_dir.join(&dst_ref),
+        format!("{}\n", local_oid.to_hex()).as_bytes(),
+    )
+    .ok()?;
+
+    // Update local remote-tracking ref if named remote has standard fetch refspec.
+    if is_named_remote {
+        let expected_spec = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
+        if repo.config.get(&format!("remote.{remote_name}.fetch")) == Some(expected_spec.as_str()) {
+            let tracking = repo
+                .common_dir
+                .join(format!("refs/remotes/{remote_name}/{dst_branch}"));
+            let _ = write_ref_atomic(&tracking, format!("{}\n", local_oid.to_hex()).as_bytes());
+        }
+    }
+
+    let mut stderr = Vec::new();
+    if !quiet {
+        let mut s = format!("To {remote_url}\n");
+        match remote_old_oid {
+            None => {
+                let _ = writeln!(
+                    &mut s,
+                    " * [new branch]      {src_branch} -> {dst_branch}"
+                );
+            }
+            Some(old) => {
+                let o7 = repo.store.short_oid(&old, None);
+                let n7 = repo.store.short_oid(&local_oid, None);
+                let _ = writeln!(&mut s, "   {o7}..{n7}  {src_branch} -> {dst_branch}");
+            }
+        }
+        stderr = s.into_bytes();
+    }
+
+    ok_res(Vec::new(), stderr)
+}

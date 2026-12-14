@@ -9,6 +9,7 @@ pub mod config;
 pub mod index;
 pub mod objects;
 pub mod read;
+pub mod write;
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,8 @@ pub struct GitExecResult {
 pub struct GitRepo {
     /// Canonical path to the repository `.git` directory (or worktree gitdir).
     pub git_dir: PathBuf,
+    /// Display path for `.git` (preserves logical `PWD` prefix when `PWD` matches `cwd`, matching real git lock messages).
+    pub display_git_dir: PathBuf,
     /// Canonical path to the common `.git` directory (equals `git_dir` for normal repos).
     pub common_dir: PathBuf,
     /// Raw gitdir path from `.git` file if this is a worktree / submodule gitfile.
@@ -47,6 +50,12 @@ impl GitRepo {
     /// - `Err(())` when we must fall back to real `git` (risky config, inside `.git`, etc.).
     pub fn discover(cwd: &Path, env: &EnvView) -> Result<Option<Self>, ()> {
         let canon_cwd = std::fs::canonicalize(cwd).map_err(|_| ())?;
+        // Preserve logical PWD prefix if PWD points to the same canonical directory as cwd.
+        let logical_cwd = env
+            .get("PWD")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && std::fs::canonicalize(p).ok().as_deref() == Some(canon_cwd.as_path()))
+            .unwrap_or_else(|| canon_cwd.clone());
         let mut dir = canon_cwd.as_path();
 
         loop {
@@ -65,8 +74,10 @@ impl GitRepo {
                             .map_err(|_| ())?;
                         let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                         let prefix = compute_prefix(&work_tree, &canon_cwd);
+                        let display_git_dir = logical_git_dir(&logical_cwd, &prefix, &git_dir);
                         return Ok(Some(GitRepo {
                             git_dir,
+                            display_git_dir,
                             common_dir,
                             gitfile_target: None,
                             work_tree: Some(work_tree),
@@ -99,7 +110,8 @@ impl GitRepo {
                     let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                     let prefix = compute_prefix(&work_tree, &canon_cwd);
                     return Ok(Some(GitRepo {
-                        git_dir,
+                        git_dir: git_dir.clone(),
+                        display_git_dir: git_dir,
                         common_dir,
                         gitfile_target: Some(raw_target),
                         work_tree: Some(work_tree),
@@ -123,7 +135,8 @@ impl GitRepo {
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
                     return Ok(Some(GitRepo {
-                        git_dir,
+                        git_dir: git_dir.clone(),
+                        display_git_dir: git_dir,
                         common_dir,
                         gitfile_target: None,
                         work_tree: None,
@@ -171,6 +184,27 @@ fn compute_prefix(work_tree: &Path, cwd: &Path) -> String {
         }
     } else {
         String::new()
+    }
+}
+
+fn logical_git_dir(logical_cwd: &Path, prefix: &str, canon_git_dir: &Path) -> PathBuf {
+    let depth = prefix
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count();
+    let mut base = logical_cwd;
+    for _ in 0..depth {
+        match base.parent() {
+            Some(p) => base = p,
+            None => return canon_git_dir.to_path_buf(),
+        }
+    }
+    let cand = base.join(".git");
+    if std::fs::canonicalize(&cand).ok().as_deref() == Some(canon_git_dir) {
+        cand
+    } else {
+        canon_git_dir.to_path_buf()
     }
 }
 
@@ -250,6 +284,13 @@ pub fn try_run_git(
             | "diff"
             | "log"
             | "grep"
+            | "add"
+            | "commit"
+            | "switch"
+            | "checkout"
+            | "worktree"
+            | "fetch"
+            | "push"
     ) {
         return None;
     }
@@ -286,6 +327,13 @@ fn dispatch(
         "diff" => read::cmd_diff(&repo, args),
         "log" => read::cmd_log(&repo, args),
         "grep" => read::cmd_grep(&repo, args, env),
+        "add" => write::cmd_add(&repo, args),
+        "commit" => write::cmd_commit(&repo, args, env),
+        "switch" => write::cmd_switch(&repo, args, env),
+        "checkout" => write::cmd_checkout(&repo, args, env),
+        "worktree" => write::cmd_worktree(&repo, args, env),
+        "fetch" => write::cmd_fetch(&repo, args, env),
+        "push" => write::cmd_push(&repo, args, env),
         _ => None,
     }
 }

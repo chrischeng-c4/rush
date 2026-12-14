@@ -97,6 +97,13 @@ pub struct GitConfig {
     pub has_log_config: bool,
     pub has_grep_config: bool,
     pub has_branch_sort: bool,
+    pub has_hooks_path: bool,
+    pub commit_gpgsign: bool,
+    pub tag_gpgsign: bool,
+    pub has_commit_template: bool,
+    pub has_filter_config: bool,
+    pub user_use_config_only: bool,
+    pub log_all_ref_updates: Option<bool>,
     pub bare: bool,
     pub file_mode: bool,
     pub has_crlf_config: bool,
@@ -340,6 +347,39 @@ impl GitConfig {
                 self.quote_path_false = true;
             }
         }
+        if let Some(v) = self.entries.get("core.hookspath") {
+            if !v.trim().is_empty() {
+                self.has_hooks_path = true;
+            }
+        }
+        if let Some(v) = self.entries.get("commit.gpgsign") {
+            if parse_bool(v) == Some(true) {
+                self.commit_gpgsign = true;
+            }
+        }
+        if let Some(v) = self.entries.get("tag.gpgsign") {
+            if parse_bool(v) == Some(true) {
+                self.tag_gpgsign = true;
+            }
+        }
+        if let Some(v) = self.entries.get("commit.template") {
+            if !v.trim().is_empty() {
+                self.has_commit_template = true;
+            }
+        }
+        if let Some(v) = self.entries.get("user.useconfigonly") {
+            if parse_bool(v) == Some(true) {
+                self.user_use_config_only = true;
+            }
+        }
+        if let Some(v) = self.entries.get("core.logallrefupdates") {
+            let low = v.trim().to_ascii_lowercase();
+            if low == "always" {
+                self.log_all_ref_updates = Some(true);
+            } else {
+                self.log_all_ref_updates = parse_bool(v);
+            }
+        }
         if let Some(v) = self.entries.get("core.bare") {
             self.bare = parse_bool(v).unwrap_or(false);
         }
@@ -410,6 +450,8 @@ impl GitConfig {
         for (k, v) in &self.entries {
             if k.starts_with("diff.") {
                 self.has_diff_config = true;
+            } else if k.starts_with("filter.") {
+                self.has_filter_config = true;
             } else if k.starts_with("status.") {
                 self.has_status_config = true;
             } else if k.starts_with("grep.") {
@@ -615,6 +657,22 @@ pub fn has_risky_gitattributes(
                 } else {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any of the named hook scripts exists in `<common_dir>/hooks/`
+/// and has at least one execute bit set.
+pub fn has_executable_hook(common_dir: &Path, hook_names: &[&str]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let hooks_dir = common_dir.join("hooks");
+    for name in hook_names {
+        let p = hooks_dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return true;
             }
         }
     }

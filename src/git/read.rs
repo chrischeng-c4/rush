@@ -44,7 +44,7 @@ fn status_result(status: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Option<GitExe
 // ===========================================================================
 
 /// Git C-style path quoting (`core.quotePath = true`, the default).
-fn quote_path(path: &[u8]) -> Vec<u8> {
+pub(crate) fn quote_path(path: &[u8]) -> Vec<u8> {
     let needs_quote = path
         .iter()
         .any(|&b| !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\');
@@ -114,7 +114,7 @@ fn relativize_to_prefix(path: &[u8], prefix: &str) -> Vec<u8> {
 }
 
 /// Check if a pathspec is a simple literal (no glob metacharacters, no magic `:(...)`, no `..`).
-fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<String> {
+pub(crate) fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<String> {
     if spec.is_empty()
         || spec.starts_with(":(")
         || spec.contains('*')
@@ -159,12 +159,12 @@ fn path_matches_specs(repo_path: &[u8], specs: &[String]) -> bool {
     false
 }
 
-fn buffer_is_binary(data: &[u8]) -> bool {
+pub(crate) fn buffer_is_binary(data: &[u8]) -> bool {
     let check_len = data.len().min(8000);
     data[..check_len].contains(&0)
 }
 
-fn buffer_has_crlf(data: &[u8]) -> bool {
+pub(crate) fn buffer_has_crlf(data: &[u8]) -> bool {
     data.windows(2).any(|w| w == b"\r\n")
 }
 
@@ -782,7 +782,7 @@ pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
 // ===========================================================================
 
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum UntrackedMode {
+pub(crate) enum UntrackedMode {
     Normal,
     No,
     All,
@@ -1003,7 +1003,7 @@ fn emit_status_branch_header(
     }
 }
 
-fn worktree_status_for_entry(wt: &Path, entry: &IndexEntry) -> Option<u8> {
+pub(crate) fn worktree_status_for_entry(wt: &Path, entry: &IndexEntry) -> Option<u8> {
     let rel_str = std::str::from_utf8(&entry.path).ok()?;
     let full_path = wt.join(rel_str);
     let meta = match std::fs::symlink_metadata(&full_path) {
@@ -1120,7 +1120,7 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
     Some(b' ')
 }
 
-fn build_tracked_dirs(entries: &[IndexEntry]) -> HashSet<Vec<u8>> {
+pub(crate) fn build_tracked_dirs(entries: &[IndexEntry]) -> HashSet<Vec<u8>> {
     let mut dirs = HashSet::new();
     for e in entries {
         let mut p = e.path.as_slice();
@@ -1146,12 +1146,12 @@ struct IgnoreRule {
     pattern: Vec<u8>,
 }
 
-struct GitIgnoreStack {
+pub(crate) struct GitIgnoreStack {
     rules: Vec<IgnoreRule>,
 }
 
 impl GitIgnoreStack {
-    fn load_root(common_dir: &Path) -> Result<Self, String> {
+    pub(crate) fn load_root(common_dir: &Path) -> Result<Self, String> {
         let mut stack = GitIgnoreStack { rules: Vec::new() };
         let exclude = common_dir.join("info/exclude");
         if exclude.is_file() {
@@ -1349,7 +1349,7 @@ fn match_bracket(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
     None
 }
 
-fn walk_untracked(
+pub(crate) fn walk_untracked(
     wt: &Path,
     rel_dir: &[u8],
     mode: UntrackedMode,
@@ -2238,13 +2238,13 @@ fn compute_tree_to_worktree_diff(
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum EditOp {
+pub(crate) enum EditOp {
     Equal,
     Delete,
     Insert,
 }
 
-fn split_lines(data: &[u8]) -> (Vec<&[u8]>, bool) {
+pub(crate) fn split_lines(data: &[u8]) -> (Vec<&[u8]>, bool) {
     if data.is_empty() {
         return (Vec::new(), true);
     }
@@ -2264,7 +2264,7 @@ fn split_lines(data: &[u8]) -> (Vec<&[u8]>, bool) {
 }
 
 /// Myers O(ND) shortest edit script. Returns `None` if edit distance exceeds limit.
-fn myers_diff(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<EditOp>> {
+pub(crate) fn myers_diff(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<EditOp>> {
     let n = a.len();
     let m = b.len();
     if n == 0 {
@@ -3121,7 +3121,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     ok_result(out)
 }
 
-fn commit_subject(msg: &str) -> String {
+pub(crate) fn commit_subject(msg: &str) -> String {
     let trimmed = msg.trim_start_matches('\n');
     let mut parts: Vec<&str> = Vec::new();
     for line in trimmed.split('\n') {

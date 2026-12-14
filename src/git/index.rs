@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::git::objects::Oid;
+use crate::tools::Sha1;
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -211,6 +212,46 @@ impl GitIndex {
             has_intent_to_add,
             has_assume_valid,
         })
+    }
+
+    /// Serialize this index in canonical Git index v2 format with trailing SHA-1 checksum.
+    /// Entries are sorted by `(path, stage)` as required by Git.
+    pub fn serialize_v2(&self) -> Vec<u8> {
+        let mut sorted = self.entries.clone();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.stage.cmp(&b.stage)));
+
+        let mut buf = Vec::with_capacity(12 + sorted.len() * 88 + 20);
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&(sorted.len() as u32).to_be_bytes());
+
+        for e in &sorted {
+            let entry_start = buf.len();
+            buf.extend_from_slice(&e.ctime_sec.to_be_bytes());
+            buf.extend_from_slice(&e.ctime_nsec.to_be_bytes());
+            buf.extend_from_slice(&e.mtime_sec.to_be_bytes());
+            buf.extend_from_slice(&e.mtime_nsec.to_be_bytes());
+            buf.extend_from_slice(&e.dev.to_be_bytes());
+            buf.extend_from_slice(&e.ino.to_be_bytes());
+            buf.extend_from_slice(&e.mode.to_be_bytes());
+            buf.extend_from_slice(&e.uid.to_be_bytes());
+            buf.extend_from_slice(&e.gid.to_be_bytes());
+            buf.extend_from_slice(&e.file_size.to_be_bytes());
+            buf.extend_from_slice(&e.oid.0);
+            let name_len = e.path.len().min(0x0fff) as u16;
+            let flags: u16 = ((e.stage as u16 & 0x03) << 12) | name_len;
+            buf.extend_from_slice(&flags.to_be_bytes());
+            buf.extend_from_slice(&e.path);
+            let used = buf.len() - entry_start;
+            let pad = 8 - (used % 8);
+            buf.resize(buf.len() + pad, 0);
+        }
+
+        let mut h = Sha1::new();
+        h.update(&buf);
+        let checksum = h.finish_bytes();
+        buf.extend_from_slice(&checksum);
+        buf
     }
 }
 
