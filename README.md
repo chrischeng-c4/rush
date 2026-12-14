@@ -28,10 +28,25 @@ rush -c '<command>' [name [arg...]]   執行一段指令
 rush script.sh [arg...]               執行 script 檔
 rush                                  終端機上是互動模式；否則從 stdin 讀指令
 rush -i                               強制互動模式
-選項：-e -u -x -f、-o errexit|nounset|xtrace|noglob|pipefail、-s、-l（接受但不做事）
+rush -l / -rush                       Login shell（零子行程環境啟動，並讀取 ~/.rush_profile）
+選項：-e -u -x -f、-o errexit|nounset|xtrace|noglob|pipefail、-s、-l
 ```
 
-非互動模式不讀任何設定檔。互動模式只讀 `~/.rushrc`（設 `RUSH_NO_RC` 可略過）。
+非互動模式（無 `-l`）不讀任何設定檔。Login shell（`-l` 或 `argv[0]` 以 `-` 開頭）依序執行零子行程環境探索並讀取 `~/.rush_profile`（可選）；互動模式另讀取 `~/.rushrc`（設 `RUSH_NO_RC=1` 可略過兩者）。
+
+## 零設定 Login Shell（`rush -l` / `-rush`）
+
+針對從 GUI（如 `Hangar.app`）直接啟動、缺乏 shell 環境的情況，`src/env_boot.rs` 在不啟動任何外部子行程的前提下完成環境初始化（`< 0.1 ms` `stat` 探索）：
+
+- **`PATH` 探索順序**：
+  1. `RUSH_SHIM_DIR`（若設定則永遠固定在索引 `0` 且去重）
+  2. `~/.local/bin`、`~/.cargo/bin`（排在 Homebrew 之前，確保 rustup 工具鏈優先）
+  3. 開發工具鏈：`~/.local/share/mise/shims`、`~/.bun/bin`、`~/.deno/bin`、`~/go/bin`
+  4. Homebrew：`/opt/homebrew/bin`、`/opt/homebrew/sbin`
+  5. Google Cloud SDK：`/opt/homebrew/share/google-cloud-sdk/bin`、`~/google-cloud-sdk/bin`
+  6. 其餘原本 `PATH` 項目與 `/etc/paths`、按字典序排列的 `/etc/paths.d/*`
+- **身分與 Locale 預設**：若缺少 `HOME`/`USER`/`LOGNAME` 則透過 `getpwuid` 補齊；若 `LC_ALL`、`LC_CTYPE`、`LANG` 皆未設定，預設匯出 `LANG=en_US.UTF-8`。
+- **設定檔與略過**：`-l` 會讀取可選的 `~/.rush_profile`（互動模式再讀 `~/.rushrc`），結束後再次確保 `RUSH_SHIM_DIR` 位於 `PATH` 最前面；設定 `RUSH_NO_RC=1`（或任何值）可全部略過。非 `-l` 的互動模式若偵測到 `PATH` 缺少 `~/.local/bin` 與 `/opt/homebrew/bin`，也會自動補齊開發環境 `PATH`。
 
 ## 為什麼快
 
@@ -227,6 +242,13 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 
 注意：除了上面的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有上面列出的形式由 rush 執行，其他形式走 zsh。
 
+- **無 snapshot 與 Claude Code `! <cmd>` 原生支援**：
+  - `parse_invocation` 允許沒有 `source <snapshot>` 的 Bash tool invocation，不需載入 snapshot 也能加速路由。
+  - 非 Bash tool invocation（例如 Claude Code `! <cmd>` 直接指令、hook 等）由 `run_direct_sh` 處理：自動剝除開頭的 `! `（若存在），經過 parser 與 guard 檢查後直接以 `rush` 執行（保留真實結束狀態），不支援才交給 `/bin/sh`。
+- **多 Agent Shell Shims（`sh` / `bash` / `zsh` -> `rush`）**：
+  - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Hangar 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
+  - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。
+
 ### Guard
 
 規則與 cap 的 agent guard 相同：`sudo`、`doas`、`dd`、`diskutil`、`mkfs*`；目標不在目前目錄的 Git root 之下的 `rm`、`rmdir`、`unlink`；`find -delete`；`git reset --hard`、`git clean -f`。
@@ -277,14 +299,14 @@ cap 把約 200 種固定的 pipeline 合成一次執行，不建立 pipe 也不�
 - `~` 展開、欄位分割（`IFS`）、glob（`* ? [...]`）
 - 重導向：`<` `>` `>>` `>|` `<>` `<&` `>&` `n>&m` `n>&-`、here-document `<<` `<<-`、`<<<`、`&>`、`&>>`
 - `if`/`elif`/`else`、`for`、`while`、`until`、`case`、`{ ...; }`、`( ... )`、函式 `name() { ...; }`
-- builtin：`. : [ alias break builtin cd command continue echo eval exec exit export false fg bg getopts hash jobs kill local printf pwd read readonly return set shift source test trap true type umask unalias unset wait`
+- builtin：`. : [ alias break builtin cd command continue dirs echo eval exec exit export false fg bg getopts hash history jobs kill local popd printf pushd pwd read readonly return set shift source test trap true type umask unalias unset wait`
 - `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT`、`HUP`、`INT`、`QUIT`、`TERM`、`USR1`、`USR2`、`PIPE`、`ALRM`）
 
 ## 不支援（會明確報錯，狀態 2）
 
 - `[[ ... ]]`、`(( ... ))`、陣列 `a=(...)`、`+=`、`function` 關鍵字、`select`
 - process substitution `<(...)` `>(...)`、`|&`、`${!x}` 等其他 `${...}` 形式
-- builtin `declare typeset let shopt pushd popd history`
+- builtin `declare typeset let shopt`
 
 script 有不支援的語法時，整份都不會執行（先完整 parse 再執行）。
 
@@ -301,14 +323,23 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - 內建 `grep -i` 只處理 ASCII 樣式；其他情況交給 `/usr/bin/grep`。
 - Agent prefix 模式下，單行指令的 glob 無符合錯誤以 `(eval):1: no matches found: ...` 印出（與 zsh 一致）；多行指令則以 `rush: no matches found: ...` 印出，結束狀態與繼續／中止行為皆與 zsh 相同。
 
-## 互動模式
+## 互動模式與行編輯器
 
-- 提示字元：目前目錄、git branch（直接讀 `.git/HEAD`，不執行 `git`）、上一個指令的狀態顏色。可用 `PS1`、`PS2` 自訂（會做參數與指令展開）。
-- 行編輯：方向鍵、Home/End、Delete、Ctrl-A/E/B/F/K/U/W/L/D/C、Alt-B/F、Ctrl-←/→；支援 CJK 寬字元。
-- 歷史：↑/↓ 或 Ctrl-P/N；存到 `~/.rush_history`（可用 `RUSH_HISTFILE` 改路徑，設為空字串則不存檔）。
-- Tab 補全：第一個字補指令名稱，其餘補檔名。
-- 終端機大小改變時（`SIGWINCH`）會立刻依新寬度重畫輸入列。
-- 沒有：Ctrl-R 搜尋、語法上色、自動建議、可程式化補全。
+- **提示字元與終端整合**：顯示目前目錄、git branch（直接讀 `.git/HEAD`，不執行 `git`）與上一個指令的狀態顏色，並在提示字元開頭發出 `OSC 133;A`（`\x1b]133;A\x07`）供終端機標記 prompt 邊界。可用 `PS1`、`PS2` 自訂。
+- **行編輯與快捷鍵（`src/editor.rs`）**：
+  - 移動與編輯：方向鍵、Home/End、Delete、Ctrl-A/E/B/F/K/U/W/L/D/C、Alt-B/F、Ctrl-←/→；支援 CJK 寬字元。
+  - **Bracketed paste（`?2004h`）**：自動啟用 `\x1b[?2004h` 接收多行貼上（將 `\r\n`/`\r` 轉為 `\n`），避免逐行提前送出。
+  - **`Shift+Enter` 多行輸入**：辨識 `\x1b[13;2u` / `\x1b[27;2;13~` 插入換行字元，方便直接在互動編輯器編寫多行指令。
+  - **Claude Code `! <cmd>` 原生支援**：頂層輸入若以 `! ` 開頭，互動迴圈會自動剝除前綴 `! ` 並直接執行指令，完整保留真實 exit code（`$?`）。
+- **歷史與自動建議**：
+  - **前綴過濾 `↑`/`↓`（及 `Ctrl-P`/`Ctrl-N`）**：依游標前的文字前綴過濾 `~/.rush_history`（可用 `RUSH_HISTFILE` 改路徑，設空字串不存檔）。
+  - **`Ctrl-R` 漸進式反向歷史搜尋**：即時過濾歷史紀錄，按 `Ctrl-R` 往更早一筆切換、`Enter` 直接執行、`→`/`End`/`Esc`/`←`/`Home` 帶回編輯區、`Ctrl-G`/`Ctrl-C` 取消。
+  - **淡灰行內幽靈建議（Ghost autosuggestion）**：自動顯示最符合目前前綴的歷史後續文字，`→` / `End` 整段接受，`Opt-→` / `Ctrl-→` 接受下一個單字。
+- **零子行程智慧補全（`src/complete.rs`）**：
+  - 支援 `$VAR`/`${VAR}` 變數、指令與 `PATH` 執行檔、`~/` 與跳脫字元檔案路徑補全。
+  - 內建情境補全：`git`（直接解析 `.git/refs/`、`packed-refs` 與 worktree `commondir`，不啟動 `git` 子行程）、`cargo`、`gh`、`gl`、`claude`/`codex`、`rush`、`cd`/`pushd`（僅資料夾）。
+- **目錄堆疊與歷史 builtin（`src/builtins.rs`）**：提供 `pushd`、`popd`、`dirs`（支援 `-c -l -p -v`）與 `history`（支援 `history [N]`、`history -c`）。
+- **終端機大小改變時（`SIGWINCH`）**會立刻依新寬度重畫輸入列。
 
 ### Job control
 
@@ -342,7 +373,8 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 | `src/tools.rs`、`src/text.rs`、`src/regex.rs` | 在 process 內執行的小工具、文字工具、regex 引擎 |
 | `src/captools.rs` | 從 cap 搬來的小指令：`seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which` |
 | `src/agent.rs`、`src/guard.rs` | Agent prefix mode 的路由與 guard |
-| `src/editor.rs`、`src/interactive.rs` | 互動模式 |
+| `src/env_boot.rs` | 零子行程 login／GUI `PATH` 與 locale 啟動初始化 |
+| `src/editor.rs`、`src/complete.rs`、`src/interactive.rs` | 互動行編輯器（bracketed paste、`Ctrl-R`、幽靈建議、`Shift+Enter`）、零子行程補全與互動迴圈 |
 | `tests/parity.rs` | 與 `/bin/dash`、`/bin/bash` 比對輸出與結束狀態 |
 | `tests/tools.rs`、`tests/text_tools.rs` | 內建工具與系統程式比對 |
 | `tests/agent_prefix.rs`、`tests/agent_guard.rs` | Agent prefix mode 的路由、fallback、guard |
