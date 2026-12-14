@@ -93,6 +93,8 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "git commit -m 'leak ghp_SECRET123'",
         "grep -rn ghp_SECRET123 /Users/alice/secret_project/credentials.json | head -n 5",
         "gcloud compute instances list --project secret-proj-ghp_SECRET123",
+        "glab api -X POST projects/acme%2Fprivate-repo/issues -H 'PRIVATE-TOKEN: glpat-SECRET123'",
+        "glab mr view 42 -R acme/private-repo",
     ];
     for cmd in secret_cmds {
         let o = e.coverage(&e.inv(cmd));
@@ -104,6 +106,7 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         let combined = format!("{}\n{}", o.stdout, o.stderr);
         for forbidden in [
             "ghp_SECRET123",
+            "glpat-SECRET123",
             "SECRET",
             "alice",
             "credentials",
@@ -168,6 +171,22 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
         ("gh issue close 42", "cmd=gh\tform=gh issue close\tstatus=daemon"),
         ("gh repo delete a/b", "cmd=gh\tform=gh repo delete\tstatus=external"),
         ("gh pr view 42 --web", "cmd=gh\tform=gh pr view --web\tstatus=external"),
+        // glab read/write proven -> daemon, non-proven -> external
+        ("glab api projects/1/issues", "cmd=glab\tform=glab api\tstatus=daemon"),
+        ("glab api -X POST projects/1/issues", "cmd=glab\tform=glab api -X\tstatus=daemon"),
+        ("glab mr view 42 -F json", "cmd=glab\tform=glab mr view -F\tstatus=daemon"),
+        ("glab mr list -F json --state opened", "cmd=glab\tform=glab mr list -F --state\tstatus=daemon"),
+        ("glab mr create --title hi --description desc", "cmd=glab\tform=glab mr create --title --description\tstatus=daemon"),
+        ("glab mr create --title hi", "cmd=glab\tform=glab mr create --title\tstatus=external"),
+        ("glab mr merge 42 --squash", "cmd=glab\tform=glab mr merge --squash\tstatus=daemon"),
+        ("glab issue view 7 -F json", "cmd=glab\tform=glab issue view -F\tstatus=daemon"),
+        ("glab issue list --state closed", "cmd=glab\tform=glab issue list --state\tstatus=daemon"),
+        ("glab issue create --title bug --description details", "cmd=glab\tform=glab issue create --title --description\tstatus=daemon"),
+        ("glab issue close 7", "cmd=glab\tform=glab issue close\tstatus=daemon"),
+        ("glab issue note 7 -m 'looks good'", "cmd=glab\tform=glab issue note -m\tstatus=daemon"),
+        ("glab issue note 7", "cmd=glab\tform=glab issue note\tstatus=external"),
+        ("glab repo delete a/b", "cmd=glab\tform=glab repo delete\tstatus=external"),
+        ("glab mr view 42 --web", "cmd=glab\tform=glab mr view --web\tstatus=external"),
         // gcloud proven -> in-process / daemon, others -> external
         (
             "gcloud config get-value project",

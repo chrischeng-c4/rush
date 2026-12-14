@@ -2294,6 +2294,28 @@ impl Shell {
                 );
             }
         }
+        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("glab") {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string());
+            if let Some(res) = crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
+            {
+                self.telem_route = "rush_daemon";
+                return self.finish_buffered_launch(
+                    &res.stdout,
+                    &res.stderr,
+                    res.status,
+                    mode,
+                    keep0,
+                    saved,
+                );
+            }
+        }
         let l = self.spawn_external(&argv, &temp, mode);
         self.restore_stdin(keep0);
         self.restore(saved);

@@ -20,6 +20,7 @@ pub mod form;
 mod gcloud;
 mod gh;
 mod git;
+mod glab;
 mod guard;
 mod interactive;
 mod ipc;

@@ -27,6 +27,7 @@ mod imp {
     use crate::curl_ffi::CurlClient;
     use crate::gcloud;
     use crate::gh;
+    use crate::glab;
     use crate::ipc::{self, Json};
     use crate::sys;
 
@@ -139,6 +140,7 @@ mod imp {
         shutdown: AtomicBool,
         token_cache: Arc<Mutex<HashMap<String, String>>>,
         gcloud_token_cache: Arc<Mutex<HashMap<String, gcloud::GcloudTokenEntry>>>,
+        glab_token_cache: Arc<Mutex<HashMap<String, String>>>,
         started: AtomicBool,
     }
 
@@ -150,6 +152,7 @@ mod imp {
                 shutdown: AtomicBool::new(false),
                 token_cache: Arc::new(Mutex::new(HashMap::new())),
                 gcloud_token_cache: Arc::new(Mutex::new(HashMap::new())),
+                glab_token_cache: Arc::new(Mutex::new(HashMap::new())),
                 started: AtomicBool::new(false),
             })
         }
@@ -191,6 +194,12 @@ mod imp {
                                 match curl_client.as_mut() {
                                     Some(c) if op == "gh_write" => {
                                         gh::handle_gh_write(&req, c, &pool.token_cache)
+                                    }
+                                    Some(c) if op == "glab_read" => {
+                                        glab::handle_glab_read(&req, c, &pool.glab_token_cache)
+                                    }
+                                    Some(c) if op == "glab_write" => {
+                                        glab::handle_glab_write(&req, c, &pool.glab_token_cache)
                                     }
                                     Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
                                     None => Json::Object(vec![
@@ -753,7 +762,7 @@ mod imp {
                     }
                     false
                 }
-                "gh_read" | "gh_write" | "gcloud_read" => {
+                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -887,7 +896,7 @@ mod imp {
                         self.dirty = true;
                     }
                 }
-                "gh_read" | "gh_write" | "gcloud_read" => {
+                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }
