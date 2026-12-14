@@ -221,8 +221,15 @@ pub const BUILTINS: &[&str] = &[
 /// The builtins that rush runs in agent mode. zsh runs a command with another builtin.
 pub const RUSH_BUILTINS: &[&str] = &[
     ":", "[", "break", "cd", "command", "continue", "echo", "exec", "exit", "export", "false",
-    "kill", "local", "printf", "pwd", "read", "return", "set", "shift", "test", "trap", "true",
-    "type", "umask", "unset", "wait",
+    "kill", "local", "printf", "pwd", "read", "return", "set", "setopt", "shift", "test", "trap",
+    "true", "type", "typeset", "umask", "unset", "wait", "which",
+];
+
+/// Reserved words reported by zsh `which` as `<word>: shell reserved word`.
+pub const ZSH_RESERVED_WORDS: &[&str] = &[
+    "!", "[[", "case", "coproc", "declare", "do", "done", "elif", "else", "end", "esac", "export",
+    "fi", "float", "for", "foreach", "function", "if", "integer", "local", "nocorrect", "readonly",
+    "repeat", "select", "then", "time", "typeset", "until", "while", "{", "}",
 ];
 
 /// The reserved words of zsh that rush does not read as words of its own.

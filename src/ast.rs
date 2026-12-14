@@ -38,8 +38,10 @@ pub enum ParamOp {
     Alt { colon: bool, word: Word },
     TrimPrefix { long: bool, word: Word },
     TrimSuffix { long: bool, word: Word },
-    Replace { all: bool, pat: Word, rep: Word },
+    Replace { all: bool, anchor: u8, pat: Word, rep: Word },
     Substr { off: Word, len: Option<Word> },
+    /// Zsh history modifiers on a parameter (e.g. `${var:l}`, `${var:t:r}`).
+    Modify(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,6 +111,21 @@ pub enum Compound {
         word: Word,
         arms: Vec<(Vec<Word>, Program)>,
     },
+    /// Zsh conditional expression `[[ ... ]]`.
+    Cond {
+        line: u32,
+        expr: Box<CondExpr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum CondExpr {
+    Word(Word),
+    Unary(String, Word),
+    Binary(Word, String, Word),
+    Not(Box<CondExpr>),
+    And(Box<CondExpr>, Box<CondExpr>),
+    Or(Box<CondExpr>, Box<CondExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -278,11 +278,19 @@ const DENIED: &[&str] = &[
     "echo \"$(sudo true)\"",
     "x=${y:-$(rm /outside-zz)}",
     "cat <<EOF\n$(rm /outside-zz)\nEOF",
-    // zsh runs these, so the guard cannot look again when they run
+    // Issue 003b: command name from literal variable still passes through runtime guard
     "x=rm; $x /outside-zz",
-    "[[ -f x ]] && rm x",
+    "cmd=rm; $cmd -rf /outside-zz",
+    "cmd=rm; \"$cmd\" ../../outside",
+    "cmd=sudo; $cmd true",
+    "cmd=$(echo rm); $cmd /outside-zz",
+    // Issue 003a: `[[ ... ]]` and brace expansion now run in rush and still enforce guard
+    "[[ -f victim ]] && rm /outside-zz",
+    "echo {a,b} && T=../../outside; rm \"$T\"",
+    // zsh runs these (unproven syntax or snapshot function), so the guard cannot look again when they run
+    "[[ x =~ ^x$ ]] && rm \"$TARGET\"",
     "find . -name x | while read f; do rm \"$f\"; done",
-    "echo {a,b} && rm \"$TARGET\"",
+    "echo <(ls) && rm \"$TARGET\"",
     "a=(1 2); sudo true",
 ];
 
@@ -299,6 +307,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("rm ../other", "RAN rm ../other\n"),
     ("rm", "RAN rm \n"),
     ("T=victim; rm \"$T\"", "RAN rm victim\n"),
+    ("cmd=rm; $cmd victim", "RAN rm victim\n"),
+    ("[[ -f victim ]] && rm victim", "RAN rm victim\n"),
     ("cd .. && rm nested/victim", "RAN rm nested/victim\n"),
     (
         "for f in victim other; do rm \"$f\"; done",

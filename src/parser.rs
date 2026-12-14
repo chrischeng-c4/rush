@@ -39,6 +39,8 @@ pub struct Parser<'a> {
     /// The line at `line_pos`: the lines are counted only once.
     line_pos: usize,
     line: u32,
+    /// Enable proven zsh syntax extensions (`[[ ... ]]`, `${var:l}`, etc.).
+    zsh: bool,
 }
 
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
@@ -48,13 +50,18 @@ pub const RESERVED: &[&str] = &[
 ];
 
 pub fn parse(src: &str) -> PR<Program> {
-    parse_at(src, 1)
+    parse_at(src, 1, false)
+}
+
+pub fn parse_zsh(src: &str) -> PR<Program> {
+    parse_at(src, 1, true)
 }
 
 /// `parse` for a text whose first line is line `line` of the command.
-fn parse_at(src: &str, line: u32) -> PR<Program> {
+fn parse_at(src: &str, line: u32, zsh: bool) -> PR<Program> {
     let mut p = Parser::new(src.as_bytes());
     p.line = line;
+    p.zsh = zsh;
     let prog = p.parse_list()?;
     match p.next()? {
         Tok::Eof => {}
@@ -129,6 +136,7 @@ impl<'a> Parser<'a> {
             tok_pos: 0,
             line_pos: 0,
             line: 1,
+            zsh: false,
             s,
             pos: 0,
             tok: None,
@@ -488,7 +496,7 @@ impl<'a> Parser<'a> {
         let text = String::from_utf8_lossy(&body).into_owned();
         let line = self.line_at(self.pos);
         let lines = body.iter().filter(|c| **c == b'\n').count() as u32;
-        let prog = parse_at(&text, line.saturating_sub(lines)).map_err(|mut e| {
+        let prog = parse_at(&text, line.saturating_sub(lines), self.zsh).map_err(|mut e| {
             e.incomplete = false;
             e
         })?;
@@ -527,6 +535,7 @@ impl<'a> Parser<'a> {
                         let inner = &self.s[self.pos + 3..end];
                         let mut sub = Parser::new(inner);
                         sub.line = self.line_at(self.pos);
+                        sub.zsh = self.zsh;
                         let parts = sub.read_dq(None)?;
                         self.pos = end + 2;
                         return Ok(Some(Part::Arith(parts)));
@@ -714,15 +723,20 @@ impl<'a> Parser<'a> {
                         }
                     }
                     _ => {
-                        self.pos += 1;
-                        let off = self.read_param_word(b":}", true)?;
-                        let len = if self.cur() == Some(b':') {
-                            self.pos += 1;
-                            Some(self.read_param_word(b"}", true)?)
+                        if let Some((mods, end_pos)) = self.try_zsh_modifiers() {
+                            self.pos = end_pos;
+                            ParamOp::Modify(mods)
                         } else {
-                            None
-                        };
-                        ParamOp::Substr { off, len }
+                            self.pos += 1;
+                            let off = self.read_param_word(b":}", true)?;
+                            let len = if self.cur() == Some(b':') {
+                                self.pos += 1;
+                                Some(self.read_param_word(b"}", true)?)
+                            } else {
+                                None
+                            };
+                            ParamOp::Substr { off, len }
+                        }
                     }
                 },
                 Some(o @ (b'-' | b'=' | b'?' | b'+')) => {
@@ -748,6 +762,21 @@ impl<'a> Parser<'a> {
                 Some(b'/') => {
                     let all = self.at(1) == Some(b'/');
                     self.pos += if all { 2 } else { 1 };
+                    let anchor = if !all {
+                        match self.cur() {
+                            Some(b'#') if self.at(1) != Some(b'%') => {
+                                self.pos += 1;
+                                b'#'
+                            }
+                            Some(b'%') => {
+                                self.pos += 1;
+                                b'%'
+                            }
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
                     let pat = self.read_param_word(b"/}", false)?;
                     let rep = if self.cur() == Some(b'/') {
                         self.pos += 1;
@@ -755,7 +784,12 @@ impl<'a> Parser<'a> {
                     } else {
                         Vec::new()
                     };
-                    ParamOp::Replace { all, pat, rep }
+                    ParamOp::Replace {
+                        all,
+                        anchor,
+                        pat,
+                        rep,
+                    }
                 }
                 None => return self.lex_err("unterminated `${'"),
                 _ => {
@@ -883,6 +917,7 @@ impl<'a> Parser<'a> {
                 vec![Part::Quoted(String::from_utf8_lossy(&body).into_owned())]
             } else {
                 let mut sub = Parser::new(&body);
+                sub.zsh = self.zsh;
                 vec![Part::DQ(sub.read_dq(None)?)]
             };
             *p.body.borrow_mut() = word;
@@ -1115,6 +1150,32 @@ impl<'a> Parser<'a> {
             let redirs = at(self.parse_redirects()?);
             return Ok(Command::Compound(Compound::Subshell(p), redirs));
         }
+        if self.zsh
+            && matches!(
+                self.peek()?,
+                Tok::Word(w) if matches!(w.as_slice(), [Part::Lit(s)] if s == "[[")
+            )
+        {
+            self.next()?;
+            let expr = self.parse_cond_or()?;
+            self.skip_newlines()?;
+            match self.next()? {
+                Tok::Word(w) if matches!(w.as_slice(), [Part::Lit(s)] if s == "]]") => {}
+                t => {
+                    let mut e = self.unexpected(&t);
+                    e.msg.push_str(" (expected `]]')");
+                    return Err(e);
+                }
+            }
+            let redirs = at(self.parse_redirects()?);
+            return Ok(Command::Compound(
+                Compound::Cond {
+                    line,
+                    expr: Box::new(expr),
+                },
+                redirs,
+            ));
+        }
         if let Some(k) = self.kw()? {
             let c = match k {
                 "{" => {
@@ -1326,5 +1387,162 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected(&t));
         }
         Ok(Command::Simple(sc))
+    }
+
+    /// Recognize proven zsh parameter modifiers starting at `self.pos` (which points at `:`):
+    /// one or more `:l`, `:u`, `:t`, `:h`, `:e`, `:r` followed immediately by `}`.
+    fn try_zsh_modifiers(&self) -> Option<(Vec<u8>, usize)> {
+        if !self.zsh {
+            return None;
+        }
+        let mut mods = Vec::new();
+        let mut p = self.pos;
+        while self.s.get(p) == Some(&b':') {
+            let m = *self.s.get(p + 1)?;
+            if !matches!(m, b'l' | b'u' | b't' | b'h' | b'e' | b'r') {
+                return None;
+            }
+            mods.push(m);
+            p += 2;
+        }
+        if !mods.is_empty() && self.s.get(p) == Some(&b'}') {
+            Some((mods, p))
+        } else {
+            None
+        }
+    }
+
+    // ---------- `[[ ... ]]` conditional expressions ----------
+
+    fn peek_cond_binop(&mut self) -> PR<Option<String>> {
+        match self.peek()? {
+            Tok::Op("<") => Ok(Some("<".into())),
+            Tok::Op(">") => Ok(Some(">".into())),
+            Tok::Word(w) => match w.as_slice() {
+                [Part::Lit(op)]
+                    if matches!(
+                        op.as_str(),
+                        "==" | "="
+                            | "!="
+                            | "=~"
+                            | "-eq"
+                            | "-ne"
+                            | "-lt"
+                            | "-le"
+                            | "-gt"
+                            | "-ge"
+                            | "-nt"
+                            | "-ot"
+                            | "-ef"
+                    ) =>
+                {
+                    Ok(Some(op.clone()))
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_cond_or(&mut self) -> PR<CondExpr> {
+        let mut lhs = self.parse_cond_and()?;
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek()?, Tok::Op("||")) {
+                self.next()?;
+                let rhs = self.parse_cond_and()?;
+                lhs = CondExpr::Or(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cond_and(&mut self) -> PR<CondExpr> {
+        let mut lhs = self.parse_cond_not()?;
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek()?, Tok::Op("&&")) {
+                self.next()?;
+                let rhs = self.parse_cond_not()?;
+                lhs = CondExpr::And(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cond_not(&mut self) -> PR<CondExpr> {
+        self.skip_newlines()?;
+        if matches!(
+            self.peek()?,
+            Tok::Word(w) if matches!(w.as_slice(), [Part::Lit(s)] if s == "!")
+        ) {
+            let bang = match self.next()? {
+                Tok::Word(w) => w,
+                _ => unreachable!(),
+            };
+            // `[[ ! == ! ]]` treats `!` as LHS operand; otherwise `!` negates the next condition.
+            if let Some(op) = self.peek_cond_binop()? {
+                self.next()?;
+                self.skip_newlines()?;
+                let rhs = match self.next()? {
+                    Tok::Word(w) => w,
+                    t => return Err(self.unexpected(&t)),
+                };
+                return Ok(CondExpr::Binary(bang, op, rhs));
+            }
+            return Ok(CondExpr::Not(Box::new(self.parse_cond_not()?)));
+        }
+        if matches!(self.peek()?, Tok::Op("(")) {
+            self.next()?;
+            let e = self.parse_cond_or()?;
+            self.skip_newlines()?;
+            self.expect_op(")")?;
+            return Ok(e);
+        }
+        self.parse_cond_atom()
+    }
+
+    fn parse_cond_atom(&mut self) -> PR<CondExpr> {
+        self.skip_newlines()?;
+        let w1 = match self.next()? {
+            Tok::Word(w) => {
+                if matches!(w.as_slice(), [Part::Lit(s)] if s == "]]") {
+                    return Err(self.unexpected(&Tok::Word(w)));
+                }
+                w
+            }
+            t => return Err(self.unexpected(&t)),
+        };
+        if let Some(op) = self.peek_cond_binop()? {
+            self.next()?;
+            self.skip_newlines()?;
+            let w2 = match self.next()? {
+                Tok::Word(w) => w,
+                t => return Err(self.unexpected(&t)),
+            };
+            return Ok(CondExpr::Binary(w1, op, w2));
+        }
+        if let [Part::Lit(op)] = w1.as_slice() {
+            let b = op.as_bytes();
+            if b.len() == 2 && b[0] == b'-' && b[1].is_ascii_alphabetic() {
+                let is_operand = matches!(
+                    self.peek()?,
+                    Tok::Word(w) if !matches!(w.as_slice(), [Part::Lit(s)] if s == "]]")
+                );
+                if is_operand {
+                    let op = op.clone();
+                    let w2 = match self.next()? {
+                        Tok::Word(w) => w,
+                        _ => unreachable!(),
+                    };
+                    return Ok(CondExpr::Unary(op, w2));
+                }
+            }
+        }
+        Ok(CondExpr::Word(w1))
     }
 }

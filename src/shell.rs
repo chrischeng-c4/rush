@@ -560,6 +560,7 @@ impl Shell {
                 if self.funcs.contains_key(n)
                     || (self.interactive && self.aliases.contains_key(n))
                     || builtins::is_builtin(n)
+                    || (self.opts.zsh && matches!(n, "which" | "setopt"))
                 {
                     return Kind::Other;
                 }
@@ -1447,8 +1448,13 @@ impl Shell {
                 return self.run_simple(sc, Mode::Wait);
             }
         }
-        // zsh runs the last command of a pipeline in the shell itself, so an error or
-        // `exit` there ends the whole command list: the child tells the shell
+        // Issue 003e: In zsh dialect (LASTPIPE), the last stage of a pipeline runs in the
+        // current shell process so state mutations (cd, export, read, assignments, { ... })
+        // persist after the pipeline, while `( ... )` still forks as a subshell.
+        if last && self.opts.zsh {
+            let st = self.run_command(cmd)?;
+            return Ok(Launch::Done(st));
+        }
         let report = if last && self.opts.zsh {
             sys::pipe_cloexec().map(|(r, w)| {
                 let high = sys::dup_cloexec(w);
@@ -1889,6 +1895,80 @@ impl Shell {
                 }
                 Ok(0)
             }
+            Compound::Cond { line, expr } => {
+                zsh::at_line(*line);
+                let ok = self.eval_cond(expr)?;
+                Ok(if ok { 0 } else { 1 })
+            }
+        }
+    }
+
+    fn eval_cond(&mut self, expr: &CondExpr) -> Result<bool, Flow> {
+        match expr {
+            CondExpr::Word(w) => Ok(!self.expand_str(w)?.is_empty()),
+            CondExpr::Unary(op, w) => {
+                let v = self.expand_str(w)?;
+                Ok(builtins::unary(op, &v))
+            }
+            CondExpr::Binary(l, op, r) => match op.as_str() {
+                "==" | "=" => {
+                    let lhs = self.expand_str(l)?;
+                    let pat = self.expand_pattern(r)?;
+                    Ok(pattern::fnmatch(&pat, &lhs))
+                }
+                "!=" => {
+                    let lhs = self.expand_str(l)?;
+                    let pat = self.expand_pattern(r)?;
+                    Ok(!pattern::fnmatch(&pat, &lhs))
+                }
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                    let ls = self.expand_str(l)?;
+                    let rs = self.expand_str(r)?;
+                    let ev = |sh: &mut Shell, s: &str| -> Result<i64, Flow> {
+                        crate::arith::eval(s, sh).map_err(|m| {
+                            zsh::err(None, &m, &m);
+                            Flow::Abort(1)
+                        })
+                    };
+                    let a = ev(self, &ls)?;
+                    let b = ev(self, &rs)?;
+                    Ok(match op.as_str() {
+                        "-eq" => a == b,
+                        "-ne" => a != b,
+                        "-lt" => a < b,
+                        "-le" => a <= b,
+                        "-gt" => a > b,
+                        "-ge" => a >= b,
+                        _ => unreachable!(),
+                    })
+                }
+                _ => {
+                    let lhs = self.expand_str(l)?;
+                    let rhs = self.expand_str(r)?;
+                    match builtins::binary(&lhs, op, &rhs) {
+                        Ok(b) => Ok(b),
+                        Err(m) => {
+                            zsh::err(None, &m, &m);
+                            Err(Flow::Abort(1))
+                        }
+                    }
+                }
+            },
+            CondExpr::Not(e) => Ok(!self.eval_cond(e)?),
+            CondExpr::And(a, b) => {
+                if self.eval_cond(a)? {
+                    self.eval_cond(b)
+                } else {
+                    Ok(false)
+                }
+            }
+            CondExpr::Or(a, b) => {
+                if self.eval_cond(a)? {
+                    Ok(true)
+                } else {
+                    self.eval_cond(b)
+                }
+            }
         }
     }
 
@@ -2032,11 +2112,11 @@ impl Shell {
         zsh::at_line(sc.line);
         // every word is expanded before the first pattern is matched, as in zsh
         let mut fields = Vec::with_capacity(sc.words.len());
-        // for `export` and `local`, `name=value` is an assignment and not a pattern
+        // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
         let declares = self.opts.zsh
             && matches!(
                 sc.words.first().and_then(|w| w.first()),
-                Some(Part::Lit(s)) if s == "export" || s == "local"
+                Some(Part::Lit(s)) if matches!(s.as_str(), "export" | "local" | "typeset")
             );
         for w in &sc.words {
             let assignment = matches!(w.first(), Some(Part::Lit(s))
@@ -2085,6 +2165,13 @@ impl Shell {
         if self.opts.xtrace {
             sys::err_raw(&format!("+ {}", argv.join(" ")));
         }
+        // Issue 003b: Always enforce guard on the expanded argv before executing any
+        // builtin, wrapper, in-process tool, or external program.
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(&argv) {
+                crate::agent::blocked(&reason);
+            }
+        }
         let save = mode != Mode::Exec;
         if argv[0] == "exec" {
             if self.apply_redirs(&sc.redirs, false)?.is_none() {
@@ -2116,6 +2203,30 @@ impl Shell {
                 }
             };
             let r = self.call_function(&argv[0], &body, &argv[1..]);
+            self.restore(saved);
+            self.pop_temp(temp);
+            return r.map(Launch::Done);
+        }
+        if self.opts.zsh && matches!(argv[0].as_str(), "which" | "setopt") {
+            let temp = self.push_temp(&sc.assigns)?;
+            let saved = match self.apply_redirs(&sc.redirs, save) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    self.pop_temp(temp);
+                    return Ok(Launch::Done(1));
+                }
+                Err(f) => {
+                    self.pop_temp(temp);
+                    return Err(f);
+                }
+            };
+            let mut io = Io::fd();
+            let r = if argv[0] == "which" {
+                builtins::zsh_which(self, &argv[1..], &mut io)
+            } else {
+                builtins::setopt_zsh(self, &argv[1..])
+            };
+            io.flush();
             self.restore(saved);
             self.pop_temp(temp);
             return r.map(Launch::Done);
@@ -2446,6 +2557,11 @@ impl Shell {
 
     /// Run a command by argv with no function lookup (the `command` builtin).
     pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(argv) {
+                crate::agent::blocked(&reason);
+            }
+        }
         // in zsh `command` runs the program even if a builtin has the name
         if !self.opts.zsh && builtins::is_builtin(&argv[0]) {
             return builtins::run(self, &argv[0], &argv[1..], io);

@@ -28,3 +28,8 @@ hooks 與 status line 不在本議題內：見 [019](019-bash-and-sh.md)。
 ## 風險
 
 - `cd` 與 `export` 的副作用若在子 shell 中執行，結果會不同。
+
+## 結論（2026-12-14）
+
+- **接手（zsh dialect）**：在 `Shell::launch_stage` 中，當 `last && self.opts.zsh` 時直接於目前 shell 程序執行管線最後一段（包含 `cd`、`export`、變數指派、`read`、`{ ... }`、`while read ...` 與函式呼叫），並於恢復 `fd 0`/`fd 1` 後回收上游子程序，與 zsh `LASTPIPE` 及 `pipefail` 語意一致；最後一段為 `( ... )` 子 shell 時仍 fork 隔離不影響父 shell。
+- **bash / sh dialect 維持 POSIX 子 shell 語意**：`self.opts.zsh == false` 時最後一段仍在子程序執行，保留 bash/sh 行為。
