@@ -1777,7 +1777,7 @@ fn tee_tool(args: &[String], io: &mut Io) -> Option<i32> {
 }
 
 // Pure Rust SHA-1 (FIPS 180-4)
-struct Sha1 {
+pub(crate) struct Sha1 {
     h: [u32; 5],
     buf: [u8; 64],
     len: usize,
@@ -1785,7 +1785,7 @@ struct Sha1 {
 }
 
 impl Sha1 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Sha1 {
             h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
             buf: [0; 64],
@@ -1834,7 +1834,7 @@ impl Sha1 {
         self.h[4] = self.h[4].wrapping_add(e);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total += data.len() as u64;
         if self.len > 0 {
             let take = (64 - self.len).min(data.len());
@@ -1859,7 +1859,7 @@ impl Sha1 {
         }
     }
 
-    fn finish(mut self) -> String {
+    pub(crate) fn finish_bytes(mut self) -> [u8; 20] {
         let bits = self.total * 8;
         self.buf[self.len] = 0x80;
         self.len += 1;
@@ -1873,10 +1873,21 @@ impl Sha1 {
         self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
         let b = self.buf;
         self.compress(&b);
-        format!(
-            "{:08x}{:08x}{:08x}{:08x}{:08x}",
-            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4]
-        )
+        let mut out = [0u8; 20];
+        for (i, &w) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    fn finish(self) -> String {
+        let b = self.finish_bytes();
+        let mut s = String::with_capacity(40);
+        for byte in b {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{byte:02x}");
+        }
+        s
     }
 }
 

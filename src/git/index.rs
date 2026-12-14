@@ -1,0 +1,241 @@
+//! Pure-Rust Git index (`.git/index`) v2, v3, and v4 parser.
+
+use std::path::Path;
+
+use crate::git::objects::Oid;
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct IndexEntry {
+    pub ctime_sec: u32,
+    pub ctime_nsec: u32,
+    pub mtime_sec: u32,
+    pub mtime_nsec: u32,
+    pub dev: u32,
+    pub ino: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub file_size: u32,
+    pub oid: Oid,
+    pub stage: u8,
+    pub assume_valid: bool,
+    pub skip_worktree: bool,
+    pub intent_to_add: bool,
+    pub path: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct GitIndex {
+    pub version: u32,
+    pub entries: Vec<IndexEntry>,
+    pub has_conflicts: bool,
+    pub has_sparse_or_split: bool,
+    pub has_intent_to_add: bool,
+    pub has_assume_valid: bool,
+}
+
+impl GitIndex {
+    pub fn load(git_dir: &Path) -> Result<Self, String> {
+        let path = git_dir.join("index");
+        let data = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(GitIndex::default());
+            }
+            Err(e) => return Err(format!("read index: {e}")),
+        };
+        Self::parse(&data)
+    }
+
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if data.len() < 12 + 20 {
+            return Err("index file too short".into());
+        }
+        if &data[0..4] != b"DIRC" {
+            return Err("invalid index signature".into());
+        }
+        let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        if !matches!(version, 2..=4) {
+            return Err(format!("unsupported index version {version}"));
+        }
+        let num_entries = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+
+        let mut entries = Vec::with_capacity(num_entries.min(65536));
+        let mut has_conflicts = false;
+        let mut has_sparse_or_split = false;
+        let mut has_intent_to_add = false;
+        let mut has_assume_valid = false;
+
+        let mut pos = 12usize;
+        let end_limit = data.len() - 20; // trailing 20-byte SHA-1 checksum
+        let mut prev_path: Vec<u8> = Vec::new();
+
+        for _ in 0..num_entries {
+            let entry_start = pos;
+            if pos + 62 > end_limit {
+                return Err("truncated index entry".into());
+            }
+            let ctime_sec = read_u32(data, pos);
+            let ctime_nsec = read_u32(data, pos + 4);
+            let mtime_sec = read_u32(data, pos + 8);
+            let mtime_nsec = read_u32(data, pos + 12);
+            let dev = read_u32(data, pos + 16);
+            let ino = read_u32(data, pos + 20);
+            let mode = read_u32(data, pos + 24);
+            let uid = read_u32(data, pos + 28);
+            let gid = read_u32(data, pos + 32);
+            let file_size = read_u32(data, pos + 36);
+            let mut oid_bytes = [0u8; 20];
+            oid_bytes.copy_from_slice(&data[pos + 40..pos + 60]);
+            let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
+            pos += 62;
+
+            let assume_valid = (flags & 0x8000) != 0;
+            let extended = (flags & 0x4000) != 0;
+            let stage = ((flags >> 12) & 0x03) as u8;
+            let name_len_hint = (flags & 0x0fff) as usize;
+
+            let mut skip_worktree = false;
+            let mut intent_to_add = false;
+            if version >= 3 && extended {
+                if pos + 2 > end_limit {
+                    return Err("truncated index extended flags".into());
+                }
+                let ext_flags = u16::from_be_bytes([data[pos], data[pos + 1]]);
+                pos += 2;
+                skip_worktree = (ext_flags & 0x4000) != 0;
+                intent_to_add = (ext_flags & 0x2000) != 0;
+            }
+
+            let path = if version == 4 {
+                let strip_len = decode_git_varint(data, &mut pos, end_limit)?;
+                if strip_len > prev_path.len() {
+                    return Err("invalid v4 index strip_len".into());
+                }
+                let nul_rel = data[pos..end_limit]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| "missing NUL in v4 index path".to_string())?;
+                let suffix = &data[pos..pos + nul_rel];
+                pos += nul_rel + 1;
+                let keep = prev_path.len() - strip_len;
+                let mut full = Vec::with_capacity(keep + suffix.len());
+                full.extend_from_slice(&prev_path[..keep]);
+                full.extend_from_slice(suffix);
+                prev_path = full.clone();
+                full
+            } else {
+                let name_bytes = if name_len_hint < 0x0fff {
+                    if pos + name_len_hint > end_limit {
+                        return Err("truncated index path".into());
+                    }
+                    let slice = &data[pos..pos + name_len_hint];
+                    pos += name_len_hint;
+                    slice.to_vec()
+                } else {
+                    let nul_rel = data[pos..end_limit]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or_else(|| "missing NUL in index path".to_string())?;
+                    let slice = &data[pos..pos + nul_rel];
+                    pos += nul_rel;
+                    slice.to_vec()
+                };
+                // Pad to 8-byte alignment relative to entry_start, with at least 1 NUL byte.
+                let used = pos - entry_start;
+                let pad = 8 - (used % 8);
+                pos += pad;
+                if pos > end_limit {
+                    return Err("index entry padding past EOF".into());
+                }
+                name_bytes
+            };
+
+            if stage != 0 {
+                has_conflicts = true;
+            }
+            if skip_worktree {
+                has_sparse_or_split = true;
+            }
+            if intent_to_add {
+                has_intent_to_add = true;
+            }
+            if assume_valid {
+                has_assume_valid = true;
+            }
+
+            entries.push(IndexEntry {
+                ctime_sec,
+                ctime_nsec,
+                mtime_sec,
+                mtime_nsec,
+                dev,
+                ino,
+                mode,
+                uid,
+                gid,
+                file_size,
+                oid: Oid(oid_bytes),
+                stage,
+                assume_valid,
+                skip_worktree,
+                intent_to_add,
+                path,
+            });
+        }
+
+        // Scan index extensions up to the 20-byte checksum to detect split-index / sparse-index.
+        while pos + 8 <= end_limit {
+            let sig = &data[pos..pos + 4];
+            let ext_len = read_u32(data, pos + 4) as usize;
+            pos += 8;
+            if sig == b"link" || sig == b"sdir" || sig == b"FSMN" {
+                has_sparse_or_split = true;
+            }
+            let Some(next) = pos.checked_add(ext_len) else {
+                break;
+            };
+            if next > end_limit {
+                break;
+            }
+            pos = next;
+        }
+
+        Ok(GitIndex {
+            version,
+            entries,
+            has_conflicts,
+            has_sparse_or_split,
+            has_intent_to_add,
+            has_assume_valid,
+        })
+    }
+}
+
+fn read_u32(data: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn decode_git_varint(data: &[u8], pos: &mut usize, limit: usize) -> Result<usize, String> {
+    if *pos >= limit {
+        return Err("truncated git varint".into());
+    }
+    let mut c = data[*pos];
+    *pos += 1;
+    let mut val = (c & 0x7f) as usize;
+    while c & 0x80 != 0 {
+        if *pos >= limit {
+            return Err("truncated git varint".into());
+        }
+        val = val
+            .checked_add(1)
+            .and_then(|v| v.checked_shl(7))
+            .ok_or_else(|| "git varint overflow".to_string())?;
+        c = data[*pos];
+        *pos += 1;
+        val |= (c & 0x7f) as usize;
+    }
+    Ok(val)
+}
