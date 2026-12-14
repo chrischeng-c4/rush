@@ -2,13 +2,14 @@
 //! refs / `packed-refs`, revision parser, and commit/tree/tag parsers.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::tools::Sha1;
-use crate::zlib_ffi::{zlib_decompress, zlib_decompress_stream};
+use crate::zlib_ffi::{zlib_compress, zlib_decompress, zlib_decompress_stream};
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct Oid(pub [u8; 20]);
@@ -1033,6 +1034,152 @@ impl ObjectStore {
         prefix.truncate(saved_len);
         Ok(())
     }
+
+    /// Write a loose object (`<type> <len>\0<data>`) atomically into `objects/<xx>/<38>`
+    /// using `zlib_compress`. Returns the computed SHA-1 `Oid`.
+    pub fn write_loose_object(&self, kind: ObjType, data: &[u8]) -> Result<Oid, String> {
+        let header = format!("{} {}\0", kind.as_str(), data.len());
+        let mut raw = Vec::with_capacity(header.len() + data.len());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(data);
+
+        let mut h = Sha1::new();
+        h.update(&raw);
+        let oid = Oid(h.finish_bytes());
+
+        if self.object_exists(&oid) {
+            return Ok(oid);
+        }
+
+        let hex = oid.to_hex();
+        let dir = self.objects_dir.join(&hex[0..2]);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir objects: {e}"))?;
+        let final_path = dir.join(&hex[2..]);
+        if final_path.exists() {
+            return Ok(oid);
+        }
+
+        let compressed = zlib_compress(&raw)?;
+        let tmp_name = format!(
+            "tmp_obj_{}_{}",
+            std::process::id(),
+            &hex[2..10]
+        );
+        let tmp_path = dir.join(tmp_name);
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("create tmp obj: {e}"))?;
+            f.write_all(&compressed)
+                .map_err(|e| format!("write tmp obj: {e}"))?;
+        }
+        // Make read-only like Git loose objects (0444)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o444));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if !final_path.exists() {
+                return Err(format!("rename loose obj: {e}"));
+            }
+        }
+        Ok(oid)
+    }
+
+    /// Returns `true` if `ancestor` is reachable from `descendant` (including equality).
+    pub fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let mut visited: HashSet<Oid> = HashSet::new();
+        let mut stack = vec![*descendant];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if visited.len() > 50_000 {
+                return Err("commit graph too large".into());
+            }
+            let c = self.resolve_commit(&cur)?;
+            for p in c.parents {
+                if p == *ancestor {
+                    return Ok(true);
+                }
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Copy all objects reachable from `root` that are missing in `dst` as loose objects.
+    pub fn copy_reachable_objects(&self, dst: &ObjectStore, root: &Oid) -> Result<(), String> {
+        let mut visited: HashSet<Oid> = HashSet::new();
+        let mut stack = vec![*root];
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) || dst.object_exists(&oid) {
+                continue;
+            }
+            let obj = self.read_object(&oid)?;
+            match obj.kind {
+                ObjType::Commit => {
+                    let c = parse_commit(&obj.data)?;
+                    stack.push(c.tree);
+                    for p in c.parents {
+                        stack.push(p);
+                    }
+                }
+                ObjType::Tree => {
+                    let entries = parse_tree(&obj.data)?;
+                    for e in entries {
+                        // Skip gitlink submodules (mode 160000); their commits live in submodule repos.
+                        if e.mode != 0o160000 {
+                            stack.push(e.oid);
+                        }
+                    }
+                }
+                ObjType::Tag => {
+                    let tag = parse_tag(&obj.data)?;
+                    stack.push(tag.object);
+                }
+                ObjType::Blob => {}
+            }
+            dst.write_loose_object(obj.kind, &obj.data)?;
+        }
+        Ok(())
+    }
+}
+
+/// Atomically write a ref file using `<path>.lock` (`O_CREAT | O_EXCL`) + `rename`.
+pub fn write_ref_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir ref parent: {e}"))?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| format!("lock ref {}: {e}", lock_path.display()))?;
+    if let Err(e) = file.write_all(content) {
+        drop(file);
+        let _ = std::fs::remove_file(&lock_path);
+        return Err(format!("write ref lock: {e}"));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&lock_path, path) {
+        let _ = std::fs::remove_file(&lock_path);
+        return Err(format!("rename ref lock: {e}"));
+    }
+    Ok(())
 }
 
 fn find_path_colon(spec: &str) -> Option<usize> {
