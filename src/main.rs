@@ -21,6 +21,7 @@ mod gh;
 mod guard;
 mod interactive;
 mod ipc;
+mod jq;
 mod parser;
 mod pattern;
 mod regex;

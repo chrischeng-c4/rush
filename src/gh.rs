@@ -96,12 +96,10 @@ fn parse_gh_read_args(
     if args.is_empty() {
         return None;
     }
-    // Reject global --jq / --template anywhere upfront
+    // Reject global --template / --web anywhere upfront; `--jq`/`-q` is allowed
+    // when the filter is inside the proven `crate::jq` subset.
     for a in args {
-        if a == "--jq"
-            || a.starts_with("--jq=")
-            || a == "-q"
-            || a == "--template"
+        if a == "--template"
             || a.starts_with("--template=")
             || a == "-t"
             || a == "--web"
@@ -136,6 +134,7 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
     let mut include_headers = false;
     let mut headers: Vec<Json> = Vec::new();
     let mut gql_query: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut has_write_field = false;
 
     let mut i = 0;
@@ -144,6 +143,10 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
         match a {
             "--paginate" => paginate = true,
             "-i" | "--include" => include_headers = true,
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             "-X" | "--method" => {
                 i += 1;
                 method = Some(args.get(i)?.to_ascii_uppercase());
@@ -162,6 +165,12 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
                 }
             }
             "--input" => return None,
+            s if s.starts_with("--jq=") => {
+                jq_filter = Some(s["--jq=".len()..].to_string());
+            }
+            s if s.starts_with("-q") && s.len() > 2 => {
+                jq_filter = Some(s[2..].to_string());
+            }
             s if s.starts_with("-X") && s.len() > 2 => {
                 method = Some(s[2..].to_ascii_uppercase());
             }
@@ -185,6 +194,12 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
         i += 1;
     }
 
+    if let Some(ref jq) = jq_filter {
+        if include_headers || !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
+
     let ep = endpoint?;
     if ep == "graphql" || ep == "/graphql" {
         // Only allow GraphQL when confirmed read-only query and no extra mutation fields
@@ -200,12 +215,16 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
                 return None;
             }
         }
-        return Some(vec![
+        let mut out = vec![
             ("kind".into(), Json::Str("api_graphql".into())),
             ("query".into(), Json::Str(q)),
             ("headers".into(), Json::Array(headers)),
             ("include".into(), Json::Bool(include_headers)),
-        ]);
+        ];
+        if let Some(jq) = jq_filter {
+            out.push(("jq".into(), Json::Str(jq)));
+        }
+        return Some(out);
     }
 
     // Standard REST `gh api`: reject any write fields or non-GET methods
@@ -218,13 +237,17 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
         }
     }
 
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("api".into())),
         ("endpoint".into(), Json::Str(ep)),
         ("paginate".into(), Json::Bool(paginate)),
         ("include".into(), Json::Bool(include_headers)),
         ("headers".into(), Json::Array(headers)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 /// Confirm that a GraphQL document is a read-only `query` (never `mutation` or `subscription`).
@@ -260,6 +283,7 @@ fn parse_issue_view(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -271,8 +295,14 @@ fn parse_issue_view(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() {
@@ -286,15 +316,24 @@ fn parse_issue_view(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("issue_view".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_issue_list(
@@ -304,6 +343,7 @@ fn parse_issue_list(
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut state = "open".to_string();
     let mut limit: i64 = 30;
     let mut label: Option<String> = None;
@@ -318,6 +358,10 @@ fn parse_issue_list(
             "--json" => {
                 i += 1;
                 fields = Some(args.get(i)?.clone());
+            }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
             }
             "-s" | "--state" => {
                 i += 1;
@@ -337,6 +381,8 @@ fn parse_issue_list(
             }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with("--state=") => state = s["--state=".len()..].to_string(),
             s if s.starts_with("--limit=") => {
                 limit = s["--limit=".len()..].parse::<i64>().ok()?;
@@ -344,6 +390,11 @@ fn parse_issue_list(
             _ => return None,
         }
         i += 1;
+    }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
     }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let fields = fields?;
@@ -360,6 +411,9 @@ fn parse_issue_list(
     if let Some(a) = assignee {
         out.push(("assignee".into(), Json::Str(a)));
     }
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
     Some(out)
 }
 
@@ -371,6 +425,7 @@ fn parse_pr_view(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -382,8 +437,14 @@ fn parse_pr_view(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() || !pos.chars().all(|c| c.is_ascii_digit()) {
@@ -394,15 +455,24 @@ fn parse_pr_view(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("pr_view".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_pr_list(
@@ -412,6 +482,7 @@ fn parse_pr_list(
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut state = "open".to_string();
     let mut limit: i64 = 30;
     let mut base: Option<String> = None;
@@ -426,6 +497,10 @@ fn parse_pr_list(
             "--json" => {
                 i += 1;
                 fields = Some(args.get(i)?.clone());
+            }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
             }
             "-s" | "--state" => {
                 i += 1;
@@ -445,6 +520,8 @@ fn parse_pr_list(
             }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with("--state=") => state = s["--state=".len()..].to_string(),
             s if s.starts_with("--limit=") => {
                 limit = s["--limit=".len()..].parse::<i64>().ok()?;
@@ -452,6 +529,11 @@ fn parse_pr_list(
             _ => return None,
         }
         i += 1;
+    }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
     }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let fields = fields?;
@@ -468,6 +550,9 @@ fn parse_pr_list(
     if let Some(h) = head {
         out.push(("head".into(), Json::Str(h)));
     }
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
     Some(out)
 }
 
@@ -479,6 +564,7 @@ fn parse_pr_checks(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -490,8 +576,14 @@ fn parse_pr_checks(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() || !pos.chars().all(|c| c.is_ascii_digit()) {
@@ -502,15 +594,24 @@ fn parse_pr_checks(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("pr_checks".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_pr_diff(
@@ -690,7 +791,7 @@ mod daemon_side {
             return fallback_json();
         }
 
-        match kind {
+        let res = match kind {
             "api" => exec_api(req, &api_base, token.as_deref(), client),
             "api_graphql" => exec_api_graphql(req, &api_base, token.as_deref(), client),
             "issue_view" => exec_issue_view(req, &api_base, token.as_deref(), client),
@@ -700,7 +801,27 @@ mod daemon_side {
             "pr_checks" => exec_pr_checks(req, &api_base, token.as_deref(), client),
             "pr_diff" => exec_pr_diff(req, &api_base, token.as_deref(), client),
             _ => fallback_json(),
+        };
+
+        if let Some(jq_expr) = req.get_str("jq") {
+            if kind == "pr_diff" {
+                return fallback_json();
+            }
+            if res.get_bool("fallback") != Some(true) && res.get_i64("exit_code") == Some(0) {
+                let stdout = res.get_str("stdout").unwrap_or("");
+                let stderr = res.get_str("stderr").unwrap_or("");
+                return match crate::jq::eval_jq_str(jq_expr, stdout.as_bytes(), true, true) {
+                    Some(Ok(out_bytes)) => ok_result(
+                        0,
+                        String::from_utf8_lossy(&out_bytes).into_owned(),
+                        stderr.to_string(),
+                    ),
+                    Some(Err(err_msg)) => ok_result(1, String::new(), format!("{err_msg}\n")),
+                    None => fallback_json(),
+                };
+            }
         }
+        res
     }
 
     fn resolve_cached_token(host: &str, cache: &Mutex<HashMap<String, String>>) -> Option<String> {
