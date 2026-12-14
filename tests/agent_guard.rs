@@ -19,6 +19,7 @@ const STUBS: &[&str] = &[
     "mkfs.ext4",
     "git",
     "gh",
+    "glab",
     "find",
     "xargs",
     "sh",
@@ -206,6 +207,17 @@ const DENIED: &[&str] = &[
     "gh api --method DELETE repos/o/r",
     "gh api --method=DELETE repos/o/r",
     "gh api -X delete repos/o/r",
+    // glab api DELETE rules (Issue 018 / Roadmap Rule 5)
+    "glab api -X DELETE projects/1/issues/2",
+    "glab api projects/1/issues/2 -X DELETE",
+    "glab api -XDELETE projects/1/issues/2",
+    "glab api --method DELETE projects/1/issues/2",
+    "glab api --method=DELETE projects/1/issues/2",
+    "glab api -X delete projects/1/issues/2",
+    "env glab api -X DELETE projects/1/issues/2",
+    "sh -c 'glab api --method=DELETE projects/1/issues/2'",
+    "a=(1 2); glab api -X DELETE projects/1/issues/2",
+    "M=DELETE; glab api -X \"$M\" projects/1/issues/2",
     // wrappers, runners, shells, eval, runtime, and zsh fallback for git/gh
     "env git push --force origin main",
     "command git branch -D feat",
@@ -404,6 +416,17 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "git commit -m 'gh api -X DELETE is blocked'",
         "RAN git commit -m gh api -X DELETE is blocked\n",
+    ),
+    ("glab mr merge 1 --squash", "RAN glab mr merge 1 --squash\n"),
+    ("glab issue close 1", "RAN glab issue close 1\n"),
+    ("glab api projects/1/issues", "RAN glab api projects/1/issues\n"),
+    (
+        "glab api -X POST projects/1/issues",
+        "RAN glab api -X POST projects/1/issues\n",
+    ),
+    (
+        "glab api --method=PUT projects/1/issues/1",
+        "RAN glab api --method=PUT projects/1/issues/1\n",
     ),
     ("echo 'git push --force'", ""),
     ("git status && git diff --stat", "RAN git diff --stat\n"),

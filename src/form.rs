@@ -111,6 +111,33 @@ const GH_SUBCMDS: &[&str] = &[
     "workflow",
 ];
 
+const GLAB_SUBCMDS: &[&str] = &[
+    "api",
+    "auth",
+    "ci",
+    "close",
+    "config",
+    "create",
+    "delete",
+    "diff",
+    "edit",
+    "issue",
+    "label",
+    "list",
+    "merge",
+    "mr",
+    "note",
+    "pipeline",
+    "release",
+    "reopen",
+    "repo",
+    "search",
+    "snippet",
+    "status",
+    "variable",
+    "view",
+];
+
 const GCLOUD_SUBCMDS: &[&str] = &[
     "artifacts",
     "auth",
@@ -213,7 +240,7 @@ fn takes_value_flag(cmd: &str, flag: &str) -> bool {
             flag,
             "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
         ),
-        "gh" | "glab" => matches!(
+        "gh" => matches!(
             flag,
             "-R" | "-s"
                 | "-L"
@@ -235,6 +262,35 @@ fn takes_value_flag(cmd: &str, flag: &str) -> bool {
                 | "--title"
                 | "--hostname"
                 | "--cache"
+                | "--input"
+        ),
+        "glab" => matches!(
+            flag,
+            "-R" | "-F"
+                | "-t"
+                | "-d"
+                | "-m"
+                | "-s"
+                | "-b"
+                | "-l"
+                | "-a"
+                | "-P"
+                | "-p"
+                | "--state"
+                | "--per-page"
+                | "--page"
+                | "--output"
+                | "--output-format"
+                | "--title"
+                | "--description"
+                | "--message"
+                | "--squash-message"
+                | "--source-branch"
+                | "--target-branch"
+                | "--label"
+                | "--assignee"
+                | "--raw-field"
+                | "--hostname"
                 | "--input"
         ),
         "gcloud" => matches!(
@@ -625,6 +681,147 @@ fn classify_gh_status(args: &[Word]) -> &'static str {
     }
 }
 
+fn classify_glab_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    let mut subcmd: Option<String> = None;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            return "external";
+        };
+        if lit == "--" {
+            return "external";
+        }
+        if matches!(lit.as_str(), "-R" | "--repo" | "--hostname") {
+            i += 2;
+            continue;
+        }
+        if lit.starts_with('-') {
+            if matches!(lit.as_str(), "-h" | "--help" | "--version") {
+                return "external";
+            }
+            i += 1;
+            continue;
+        }
+        subcmd = Some(lit);
+        break;
+    }
+    let Some(sub) = subcmd else {
+        return "external";
+    };
+    let rest = &args[i + 1..];
+
+    let mut has_title = false;
+    let mut has_desc = false;
+    let mut has_msg = false;
+    let mut positionals: Vec<Option<String>> = Vec::new();
+    let mut j = 0;
+    while j < rest.len() {
+        let Some(lit) = literal(&rest[j]) else {
+            positionals.push(None);
+            j += 1;
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if matches!(lit.as_str(), "-w" | "--web" | "-h" | "--help" | "--version") {
+            return "external";
+        }
+        if lit == "-t" || lit == "--title" || lit.starts_with("--title=") {
+            has_title = true;
+            if lit == "-t" || lit == "--title" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if lit == "-d" || lit == "--description" || lit.starts_with("--description=") {
+            // Note: on `mr merge`, `-d` is `--remove-source-branch` (a bool flag, not description).
+            if sub == "mr"
+                && positionals.first().and_then(|o| o.as_deref()) == Some("merge")
+                && lit == "-d"
+            {
+                j += 1;
+                continue;
+            }
+            has_desc = true;
+            if lit == "-d" || lit == "--description" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if lit == "-m"
+            || lit == "--message"
+            || lit.starts_with("--message=")
+            || (lit.starts_with("-m") && lit.len() > 2)
+        {
+            has_msg = true;
+            if lit == "-m" || lit == "--message" {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if sub == "api" && lit == "--input" {
+            if rest.get(j + 1).and_then(literal).as_deref() == Some("-") {
+                return "external";
+            }
+            j += 2;
+            continue;
+        }
+        if sub == "api" && lit == "--input=-" {
+            return "external";
+        }
+        // On `mr merge`, `-s` is `--squash` (bool) and `-d` is `--remove-source-branch` (bool).
+        if sub == "mr"
+            && positionals.first().and_then(|o| o.as_deref()) == Some("merge")
+            && matches!(lit.as_str(), "-s" | "-d")
+        {
+            j += 1;
+            continue;
+        }
+        if takes_value_flag("glab", &lit) {
+            j += 2;
+            continue;
+        }
+        if !lit.starts_with('-') {
+            positionals.push(Some(lit));
+        }
+        j += 1;
+    }
+
+    match sub.as_str() {
+        "api" => {
+            if positionals.is_empty()
+                || matches!(
+                    positionals.first().and_then(|o| o.as_deref()),
+                    Some("graphql" | "/graphql")
+                )
+            {
+                "external"
+            } else {
+                "daemon"
+            }
+        }
+        "mr" => match positionals.first().and_then(|o| o.as_deref()) {
+            Some("view" | "list" | "merge") => "daemon",
+            Some("create") if has_title && has_desc => "daemon",
+            _ => "external",
+        },
+        "issue" => match positionals.first().and_then(|o| o.as_deref()) {
+            Some("view" | "list" | "close") => "daemon",
+            Some("create") if has_title && has_desc => "daemon",
+            Some("note") if has_msg => "daemon",
+            _ => "external",
+        },
+        _ => "external",
+    }
+}
+
 fn classify_gcloud_status(args: &[Word]) -> &'static str {
     let mut subcmds: Vec<String> = Vec::new();
     let mut i = 0;
@@ -710,6 +907,7 @@ fn classify_status(name: &str, words: &[Word]) -> &'static str {
         match name {
             "git" => classify_git_status(rest),
             "gh" => classify_gh_status(rest),
+            "glab" => classify_glab_status(rest),
             "gcloud" => classify_gcloud_status(rest),
             "jq" => classify_jq_status(rest),
             _ if tools::is_tool(name) => "in-process",
@@ -721,7 +919,8 @@ fn classify_status(name: &str, words: &[Word]) -> &'static str {
 fn is_known_subcmd(cmd: &str, word: &str) -> bool {
     match cmd {
         "git" => GIT_SUBCMDS.contains(&word),
-        "gh" | "glab" => GH_SUBCMDS.contains(&word),
+        "gh" => GH_SUBCMDS.contains(&word),
+        "glab" => GLAB_SUBCMDS.contains(&word),
         "gcloud" => GCLOUD_SUBCMDS.contains(&word),
         _ => false,
     }

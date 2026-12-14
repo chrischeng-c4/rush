@@ -101,6 +101,7 @@ fn is_guarded(program: &str) -> bool {
         || is_remove(program)
         || program == "git"
         || program == "gh"
+        || program == "glab"
         || SHELLS.contains(&program)
 }
 
@@ -202,6 +203,7 @@ impl Guard {
             "find" | "gfind" | "bfs" => self.find(args),
             "git" => self.git(args),
             "gh" => self.gh(args),
+            "glab" => self.glab(args),
             "eval" => {
                 let mut text = String::new();
                 for a in args {
@@ -577,6 +579,71 @@ impl Guard {
         Verdict::Allow
     }
 
+    fn glab(&self, args: Words) -> Verdict {
+        let mut i = 0;
+        let sub = loop {
+            match args.get(i) {
+                None | Some(None) => return Verdict::Allow,
+                Some(Some(a)) => {
+                    if matches!(a.as_str(), "-R" | "--repo" | "--hostname") {
+                        i += 2;
+                    } else if a.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break a.as_str();
+                    }
+                }
+            }
+        };
+        if sub != "api" {
+            return Verdict::Allow;
+        }
+        let rest = &args[i + 1..];
+        let mut j = 0;
+        while j < rest.len() {
+            let Some(a) = rest[j].as_deref() else {
+                j += 1;
+                continue;
+            };
+            if a == "--" {
+                break;
+            }
+            if a == "-X" || a == "--method" {
+                if let Some(Some(m)) = rest.get(j + 1) {
+                    if m.eq_ignore_ascii_case("DELETE") {
+                        return Verdict::Deny(
+                            "`glab api -X DELETE' deletes a GitLab resource".into(),
+                        );
+                    }
+                }
+                j += 2;
+                continue;
+            }
+            if let Some(m) = a.strip_prefix("-X").or_else(|| a.strip_prefix("--method=")) {
+                let m = m.strip_prefix('=').unwrap_or(m);
+                if m.eq_ignore_ascii_case("DELETE") {
+                    return Verdict::Deny("`glab api -X DELETE' deletes a GitLab resource".into());
+                }
+            } else if matches!(
+                a,
+                "-H" | "--header"
+                    | "-f"
+                    | "-F"
+                    | "--raw-field"
+                    | "--field"
+                    | "--input"
+                    | "--hostname"
+                    | "-R"
+                    | "--repo"
+            ) {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        Verdict::Allow
+    }
+
     fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
         let mut i = 0;
         while let Some(a) = args.get(i) {
@@ -943,6 +1010,17 @@ pub fn deny_text(text: &str) -> Option<String> {
                 && has("DELETE")
                 && (has("-X") || has("-XDELETE") || has("--method")))
             .then(|| "gh api -X DELETE".to_string())
+        })
+        .or_else(|| {
+            (has("glab")
+                && has("api")
+                && words.iter().any(|w| {
+                    w.eq_ignore_ascii_case("DELETE") || w.eq_ignore_ascii_case("-XDELETE")
+                })
+                && (has("-X")
+                    || has("--method")
+                    || words.iter().any(|w| w.eq_ignore_ascii_case("-XDELETE"))))
+            .then(|| "glab api -X DELETE".to_string())
         })?;
     Some(format!("the command has `{found}' in it and syntax that rush cannot read, so the guard cannot check it"))
 }
