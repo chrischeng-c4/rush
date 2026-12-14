@@ -2,7 +2,7 @@
 //! - `telem.sock` (`SOCK_DGRAM`, `O_NONBLOCK`) zero-blocking telemetry ingestion
 //! - `EVFILT_PROC | NOTE_EXIT` tracking for `execve` handoffs with zero wrapper overhead
 //! - `rpc.sock` (`SOCK_STREAM`) deadlock-free heavy-command concurrency gate (`SIGKILL`-proof)
-//! - `status`, `set_gate`, `set_debug`, `reset_stats`, and pooled `gh_read` RPCs
+//! - `status`, `set_gate`, `set_debug`, `reset_stats`, and pooled `gh_read`/`gh_write` RPCs
 //! - Atomic `stats.json` persistence and per-session opt-in redacted `debug-<sid>.log`
 
 #[cfg(target_os = "macos")]
@@ -181,19 +181,23 @@ mod imp {
                                 curl_client = CurlClient::new().ok();
                             }
                             let op = req.get_str("op").unwrap_or("");
-                            let resp = match op {
-                                "gcloud_read" => gcloud::handle_gcloud_read(
+                            let resp = if op == "gcloud_read" {
+                                gcloud::handle_gcloud_read(
                                     &req,
                                     curl_client.as_mut(),
                                     &pool.gcloud_token_cache,
-                                ),
-                                _ => match curl_client.as_mut() {
+                                )
+                            } else {
+                                match curl_client.as_mut() {
+                                    Some(c) if op == "gh_write" => {
+                                        gh::handle_gh_write(&req, c, &pool.token_cache)
+                                    }
                                     Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
                                     None => Json::Object(vec![
                                         ("ok".into(), Json::Bool(true)),
                                         ("fallback".into(), Json::Bool(true)),
                                     ]),
-                                },
+                                }
                             };
                             let mut line = resp.to_json_string();
                             line.push('\n');
@@ -749,7 +753,7 @@ mod imp {
                     }
                     false
                 }
-                "gh_read" | "gcloud_read" => {
+                "gh_read" | "gh_write" | "gcloud_read" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -883,7 +887,7 @@ mod imp {
                         self.dirty = true;
                     }
                 }
-                "gh_read" | "gcloud_read" => {
+                "gh_read" | "gh_write" | "gcloud_read" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }

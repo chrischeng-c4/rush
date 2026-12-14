@@ -1,12 +1,16 @@
-//! Accelerated `gh` read subset (Issues 012 & 013).
+//! Accelerated `gh` read & write subset (Issues 012, 013, 016).
 //!
 //! Client side (`try_run_gh_via_daemon`) validates the command against the
-//! proven non-TTY read subset and forwards it over `rpc.sock` to `rush --daemon`.
-//! Daemon side (`handle_gh_read`) executes the request over a persistent
-//! `dlopen` `libcurl` HTTP/2 connection pool (`CurlClient`).
+//! proven non-TTY read/write subset and forwards it over `rpc.sock`/`rpc.fifo`
+//! to `rush --daemon` (`op: "gh_read"` or `op: "gh_write"`).
+//! Daemon side (`handle_gh_read`, `handle_gh_write`) executes the request over
+//! a persistent `dlopen` `libcurl` HTTP/2 connection pool (`CurlClient`) sharing
+//! the in-memory RAM `token_cache`.
 //!
-//! Any unrecognized flag, TTY stdout, write method, GraphQL mutation, or
-//! `--jq`/`--template` falls back transparently to real `gh`.
+//! Any unrecognized flag, TTY stdout, interactive form (e.g. missing required
+//! `--title`/`--body` that would open an editor, `--body-file -`, `pr merge`
+//! without an explicit merge method), or `--jq`/`--template` falls back
+//! transparently to real `gh`.
 
 use std::path::Path;
 
@@ -30,7 +34,31 @@ fn env_lookup(temp: &[(String, String)], key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// Attempt to run a proven read-only `gh` command via `rush --daemon`.
+struct GhParsed {
+    op: &'static str,
+    fields: Vec<(String, Json)>,
+    host_override: Option<String>,
+}
+
+impl GhParsed {
+    fn read(fields: Vec<(String, Json)>) -> Self {
+        Self {
+            op: "gh_read",
+            fields,
+            host_override: None,
+        }
+    }
+
+    fn write(fields: Vec<(String, Json)>) -> Self {
+        Self {
+            op: "gh_write",
+            fields,
+            host_override: None,
+        }
+    }
+}
+
+/// Attempt to run a proven non-TTY read or write `gh` command via `rush --daemon`.
 /// Returns `None` to fall back transparently to real `gh`.
 pub fn try_run_gh_via_daemon(
     argv: &[String],
@@ -44,7 +72,7 @@ pub fn try_run_gh_via_daemon(
     if prog != "gh" {
         return None;
     }
-    // Non-TTY stdout only; TTY formatting/colors stay with real `gh`.
+    // Non-TTY stdout only; TTY formatting/colors/prompts stay with real `gh`.
     if sys::isatty(1) {
         return None;
     }
@@ -52,23 +80,34 @@ pub fn try_run_gh_via_daemon(
         return None;
     }
 
-    let mut req_fields = parse_gh_read_args(&argv[1..], cwd, temp)?;
+    let mut parsed = parse_gh_args(&argv[1..], cwd, temp)?;
 
-    let host = env_lookup(temp, "GH_HOST")
+    let host = parsed
+        .host_override
         .filter(|s| !s.is_empty())
+        .or_else(|| env_lookup(temp, "GH_HOST").filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "github.com".to_string());
-    let token = env_lookup(temp, "GH_TOKEN")
-        .filter(|s| !s.is_empty())
-        .or_else(|| env_lookup(temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
-        .unwrap_or_default();
+    let token = if host == "github.com" {
+        env_lookup(temp, "GH_TOKEN")
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_lookup(temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+    } else {
+        env_lookup(temp, "GH_ENTERPRISE_TOKEN")
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_lookup(temp, "GITHUB_ENTERPRISE_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(temp, "GH_TOKEN").filter(|s| !s.is_empty()))
+            .or_else(|| env_lookup(temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+    };
 
-    req_fields.push(("op".into(), Json::Str("gh_read".into())));
-    req_fields.push(("host".into(), Json::Str(host)));
+    parsed.fields.push(("op".into(), Json::Str(parsed.op.into())));
+    parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
-        req_fields.push(("token".into(), Json::Str(token)));
+        parsed.fields.push(("token".into(), Json::Str(token)));
     }
 
-    let req = Json::Object(req_fields);
+    let req = Json::Object(parsed.fields);
     let dir = ipc::daemon_dir(None);
     let resp = ipc::rpc_call(&dir, &req, 35_000).ok()?;
 
@@ -86,57 +125,142 @@ pub fn try_run_gh_via_daemon(
     })
 }
 
-/// Parse `gh` arguments (excluding argv[0]) into an RPC request field list,
-/// or return `None` to fall back to real `gh`.
-fn parse_gh_read_args(
-    args: &[String],
-    cwd: &str,
-    temp: &[(String, String)],
-) -> Option<Vec<(String, Json)>> {
+/// Parse `gh` arguments (excluding argv[0]) into an RPC request (`gh_read` or
+/// `gh_write`), or return `None` to fall back to real `gh`.
+fn parse_gh_args(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option<GhParsed> {
     if args.is_empty() {
         return None;
     }
-    // Reject global --jq / --template anywhere upfront
-    for a in args {
-        if a == "--jq"
-            || a.starts_with("--jq=")
-            || a == "-q"
-            || a == "--template"
-            || a.starts_with("--template=")
-            || a == "-t"
-            || a == "--web"
-            || a == "-w"
-        {
-            return None;
-        }
-    }
-
     match args[0].as_str() {
-        "api" => parse_gh_api(&args[1..]),
+        "api" => parse_gh_api(&args[1..], cwd, temp),
         "issue" => match args.get(1).map(|s| s.as_str()) {
-            Some("view") => parse_issue_view(&args[2..], cwd, temp),
-            Some("list") => parse_issue_list(&args[2..], cwd, temp),
+            Some("view") => parse_issue_view(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("list") => parse_issue_list(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("comment") => parse_issue_comment(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("create") => parse_issue_create(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("edit") => parse_issue_edit(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("close") => parse_issue_close(&args[2..], cwd, temp).map(GhParsed::write),
             _ => None,
         },
         "pr" => match args.get(1).map(|s| s.as_str()) {
-            Some("view") => parse_pr_view(&args[2..], cwd, temp),
-            Some("list") => parse_pr_list(&args[2..], cwd, temp),
-            Some("checks") => parse_pr_checks(&args[2..], cwd, temp),
-            Some("diff") => parse_pr_diff(&args[2..], cwd, temp),
+            Some("view") => parse_pr_view(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("list") => parse_pr_list(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("checks") => parse_pr_checks(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("diff") => parse_pr_diff(&args[2..], cwd, temp).map(GhParsed::read),
+            Some("create") => parse_pr_create(&args[2..], cwd, temp).map(GhParsed::write),
+            Some("merge") => parse_pr_merge(&args[2..], cwd, temp).map(GhParsed::write),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
+fn read_file_arg(path: &str, cwd: &str) -> Option<String> {
+    // Reject "-" (stdin) unless explicitly proven; fall back to real `gh`.
+    if path.is_empty() || path == "-" {
+        return None;
+    }
+    let full = if Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        Path::new(cwd).join(path)
+    };
+    std::fs::read_to_string(full).ok()
+}
+
+fn parse_bool_opt(v: &str) -> Option<bool> {
+    match v {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn push_csv_values(val: &str, out: &mut Vec<String>) {
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+fn has_special_assignee(assignees: &[String]) -> bool {
+    assignees
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("@me") || a.eq_ignore_ascii_case("@copilot"))
+}
+
+fn is_numeric_id(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn parse_typed_api_field(val: &str, cwd: &str, temp: &[(String, String)]) -> Option<Json> {
+    if val == "@-" {
+        return None;
+    }
+    if let Some(fpath) = val.strip_prefix('@') {
+        return Some(Json::Str(read_file_arg(fpath, cwd)?));
+    }
+    match val {
+        "true" => return Some(Json::Bool(true)),
+        "false" => return Some(Json::Bool(false)),
+        "null" => return Some(Json::Null),
+        "{owner}" => {
+            let slug = resolve_repo(None, cwd, temp)?;
+            let (owner, _) = slug.split_once('/')?;
+            return Some(Json::Str(owner.to_string()));
+        }
+        "{repo}" => {
+            let slug = resolve_repo(None, cwd, temp)?;
+            let (_, name) = slug.split_once('/')?;
+            return Some(Json::Str(name.to_string()));
+        }
+        "{branch}" => {
+            return Some(Json::Str(detect_git_branch(Path::new(cwd))?));
+        }
+        _ => {}
+    }
+    // Parse integer literals (e.g. `42`, `-1`, `0`) without leading `+` or leading zeros
+    let digits = val.strip_prefix('-').unwrap_or(val);
+    if !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+    {
+        if let Ok(n) = val.parse::<i64>() {
+            return Some(Json::Int(n));
+        }
+    }
+    Some(Json::Str(val.to_string()))
+}
+
+fn expand_api_endpoint(ep: &str, cwd: &str, temp: &[(String, String)]) -> Option<String> {
+    let mut out = ep.to_string();
+    if out.contains("{owner}") || out.contains("{repo}") {
+        let slug = resolve_repo(None, cwd, temp)?;
+        let (owner, name) = slug.split_once('/')?;
+        out = out.replace("{owner}", owner).replace("{repo}", name);
+    }
+    if out.contains("{branch}") {
+        let br = detect_git_branch(Path::new(cwd))?;
+        out = out.replace("{branch}", &br);
+    }
+    if out.contains('{') || out.contains('}') {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option<GhParsed> {
     let mut endpoint: Option<String> = None;
     let mut method: Option<String> = None;
     let mut paginate = false;
     let mut include_headers = false;
+    let mut silent = false;
+    let mut host_override: Option<String> = None;
     let mut headers: Vec<Json> = Vec::new();
-    let mut gql_query: Option<String> = None;
-    let mut has_write_field = false;
+    let mut fields: Vec<(String, Json)> = Vec::new();
+    let mut input_body: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -144,6 +268,7 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
         match a {
             "--paginate" => paginate = true,
             "-i" | "--include" => include_headers = true,
+            "--silent" => silent = true,
             "-X" | "--method" => {
                 i += 1;
                 method = Some(args.get(i)?.to_ascii_uppercase());
@@ -152,16 +277,33 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
                 i += 1;
                 headers.push(Json::Str(args.get(i)?.clone()));
             }
-            "-f" | "-F" | "--raw-field" | "--field" => {
+            "--hostname" => {
                 i += 1;
-                let kv = args.get(i)?;
-                if let Some(q) = kv.strip_prefix("query=") {
-                    gql_query = Some(q.to_string());
-                } else {
-                    has_write_field = true;
-                }
+                host_override = Some(args.get(i)?.clone());
             }
-            "--input" => return None,
+            "--input" => {
+                i += 1;
+                if input_body.is_some() {
+                    return None;
+                }
+                input_body = Some(read_file_arg(args.get(i)?, cwd)?);
+            }
+            "-f" | "--raw-field" => {
+                i += 1;
+                let (k, v) = args.get(i)?.split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), Json::Str(v.to_string())));
+            }
+            "-F" | "--field" => {
+                i += 1;
+                let (k, v) = args.get(i)?.split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+            }
             s if s.starts_with("-X") && s.len() > 2 => {
                 method = Some(s[2..].to_ascii_uppercase());
             }
@@ -174,6 +316,43 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
             s if s.starts_with("--header=") => {
                 headers.push(Json::Str(s["--header=".len()..].to_string()));
             }
+            s if s.starts_with("--hostname=") => {
+                host_override = Some(s["--hostname=".len()..].to_string());
+            }
+            s if s.starts_with("--input=") => {
+                if input_body.is_some() {
+                    return None;
+                }
+                input_body = Some(read_file_arg(&s["--input=".len()..], cwd)?);
+            }
+            s if s.starts_with("-f") && s.len() > 2 => {
+                let (k, v) = s[2..].split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), Json::Str(v.to_string())));
+            }
+            s if s.starts_with("--raw-field=") => {
+                let (k, v) = s["--raw-field=".len()..].split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), Json::Str(v.to_string())));
+            }
+            s if s.starts_with("-F") && s.len() > 2 => {
+                let (k, v) = s[2..].split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+            }
+            s if s.starts_with("--field=") => {
+                let (k, v) = s["--field=".len()..].split_once('=')?;
+                if k.is_empty() || k.contains('[') || k.contains(']') {
+                    return None;
+                }
+                fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+            }
             s if s.starts_with('-') => return None,
             pos => {
                 if endpoint.is_some() {
@@ -185,14 +364,10 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
         i += 1;
     }
 
-    let ep = endpoint?;
+    let ep = expand_api_endpoint(&endpoint?, cwd, temp)?;
+
     if ep == "graphql" || ep == "/graphql" {
-        // Only allow GraphQL when confirmed read-only query and no extra mutation fields
-        if has_write_field {
-            return None;
-        }
-        let q = gql_query?;
-        if !is_confirmed_graphql_query(&q) {
+        if paginate {
             return None;
         }
         if let Some(ref m) = method {
@@ -200,31 +375,156 @@ fn parse_gh_api(args: &[String]) -> Option<Vec<(String, Json)>> {
                 return None;
             }
         }
-        return Some(vec![
-            ("kind".into(), Json::Str("api_graphql".into())),
+        if let Some(raw_in) = input_body {
+            if !fields.is_empty() {
+                return None;
+            }
+            let parsed = Json::parse(&raw_in).ok()?;
+            let q = parsed.get_str("query")?.to_string();
+            let op = if is_confirmed_graphql_query(&q) {
+                "gh_read"
+            } else if is_confirmed_graphql_mutation(&q) {
+                "gh_write"
+            } else {
+                return None;
+            };
+            let kind = if op == "gh_read" {
+                "api_graphql"
+            } else {
+                "api_graphql_mutation"
+            };
+            return Some(GhParsed {
+                op,
+                fields: vec![
+                    ("kind".into(), Json::Str(kind.into())),
+                    ("query".into(), Json::Str(q)),
+                    ("raw_body".into(), Json::Str(raw_in)),
+                    ("headers".into(), Json::Array(headers)),
+                    ("include".into(), Json::Bool(include_headers)),
+                    ("silent".into(), Json::Bool(silent)),
+                ],
+                host_override,
+            });
+        }
+
+        let mut gql_query: Option<String> = None;
+        let mut operation_name: Option<String> = None;
+        let mut variables: Vec<(String, Json)> = Vec::new();
+        for (k, v) in fields {
+            if k == "query" {
+                gql_query = Some(v.as_str()?.to_string());
+            } else if k == "operationName" {
+                operation_name = Some(v.as_str()?.to_string());
+            } else {
+                variables.push((k, v));
+            }
+        }
+        let q = gql_query?;
+        let is_query = is_confirmed_graphql_query(&q);
+        let is_mutation = !is_query && is_confirmed_graphql_mutation(&q);
+        if !is_query && !is_mutation {
+            return None;
+        }
+        let (op, kind) = if is_query {
+            ("gh_read", "api_graphql")
+        } else {
+            ("gh_write", "api_graphql_mutation")
+        };
+        let mut req_fields = vec![
+            ("kind".into(), Json::Str(kind.into())),
             ("query".into(), Json::Str(q)),
             ("headers".into(), Json::Array(headers)),
             ("include".into(), Json::Bool(include_headers)),
-        ]);
+            ("silent".into(), Json::Bool(silent)),
+        ];
+        if let Some(op_name) = operation_name {
+            req_fields.push(("operation_name".into(), Json::Str(op_name)));
+        }
+        if !variables.is_empty() {
+            req_fields.push(("variables".into(), Json::Object(variables)));
+        }
+        return Some(GhParsed {
+            op,
+            fields: req_fields,
+            host_override,
+        });
     }
 
-    // Standard REST `gh api`: reject any write fields or non-GET methods
-    if has_write_field || gql_query.is_some() {
-        return None;
-    }
-    if let Some(ref m) = method {
-        if m != "GET" {
+    // Standard REST `gh api`
+    let eff_method = match method {
+        Some(m) => m,
+        None => {
+            if !fields.is_empty() || input_body.is_some() {
+                "POST".to_string()
+            } else {
+                "GET".to_string()
+            }
+        }
+    };
+
+    if eff_method == "GET" {
+        if !fields.is_empty() || input_body.is_some() {
             return None;
         }
+        return Some(GhParsed {
+            op: "gh_read",
+            fields: vec![
+                ("kind".into(), Json::Str("api".into())),
+                ("endpoint".into(), Json::Str(ep)),
+                ("paginate".into(), Json::Bool(paginate)),
+                ("include".into(), Json::Bool(include_headers)),
+                ("silent".into(), Json::Bool(silent)),
+                ("headers".into(), Json::Array(headers)),
+            ],
+            host_override,
+        });
     }
 
-    Some(vec![
-        ("kind".into(), Json::Str("api".into())),
-        ("endpoint".into(), Json::Str(ep)),
-        ("paginate".into(), Json::Bool(paginate)),
+    if !matches!(eff_method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") || paginate {
+        return None;
+    }
+
+    let mut final_ep = ep;
+    let (has_body, raw_body) = if let Some(raw_in) = input_body {
+        if !fields.is_empty() {
+            let mut sep = if final_ep.contains('?') { '&' } else { '?' };
+            for (k, v) in fields {
+                let val_str = match v {
+                    Json::Str(s) => s,
+                    other => other.to_json_string(),
+                };
+                final_ep.push(sep);
+                final_ep.push_str(&pct_encode(&k));
+                final_ep.push('=');
+                final_ep.push_str(&pct_encode(&val_str));
+                sep = '&';
+            }
+        }
+        (true, raw_in)
+    } else if !fields.is_empty() {
+        (true, Json::Object(fields).to_json_string())
+    } else {
+        (false, String::new())
+    };
+
+    let mut req_fields = vec![
+        ("kind".into(), Json::Str("api_write".into())),
+        ("method".into(), Json::Str(eff_method)),
+        ("endpoint".into(), Json::Str(final_ep)),
+        ("has_body".into(), Json::Bool(has_body)),
         ("include".into(), Json::Bool(include_headers)),
+        ("silent".into(), Json::Bool(silent)),
         ("headers".into(), Json::Array(headers)),
-    ])
+    ];
+    if has_body {
+        req_fields.push(("raw_body".into(), Json::Str(raw_body)));
+    }
+
+    Some(GhParsed {
+        op: "gh_write",
+        fields: req_fields,
+        host_override,
+    })
 }
 
 /// Confirm that a GraphQL document is a read-only `query` (never `mutation` or `subscription`).
@@ -246,6 +546,28 @@ pub fn is_confirmed_graphql_query(q: &str) -> bool {
         return true;
     }
     if let Some(rest) = s.strip_prefix("query") {
+        return rest.is_empty()
+            || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '{' || c == '(');
+    }
+    false
+}
+
+/// Confirm that a GraphQL document is a `mutation` (never `query` or `subscription`).
+pub fn is_confirmed_graphql_mutation(q: &str) -> bool {
+    let mut s = q;
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            } else {
+                return false;
+            }
+        }
+        break;
+    }
+    if let Some(rest) = s.strip_prefix("mutation") {
         return rest.is_empty()
             || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '{' || c == '(');
     }
@@ -547,6 +869,565 @@ fn parse_pr_diff(
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Client-side Write Command Parsers (Issue 016)
+// ---------------------------------------------------------------------------
+
+fn parse_issue_comment(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut num: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut body_file: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-b" | "--body" => {
+                i += 1;
+                body = Some(args.get(i)?.clone());
+            }
+            "-F" | "--body-file" => {
+                i += 1;
+                body_file = Some(args.get(i)?.clone());
+            }
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--body-file=") => {
+                body_file = Some(s["--body-file=".len()..].to_string());
+            }
+            s if s.starts_with('-') => return None,
+            pos => {
+                if num.is_some() || !is_numeric_id(pos) {
+                    return None;
+                }
+                num = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let final_body = match (body, body_file) {
+        (Some(b), None) => b,
+        (None, Some(f)) => read_file_arg(&f, cwd)?,
+        _ => return None, // missing body (interactive) or conflicting flags
+    };
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let num = num?;
+
+    Some(vec![
+        ("kind".into(), Json::Str("issue_comment".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("number".into(), Json::Str(num)),
+        ("body".into(), Json::Str(final_body)),
+    ])
+}
+
+fn parse_issue_create(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut repo: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut body_file: Option<String> = None;
+    let mut labels: Vec<String> = Vec::new();
+    let mut assignees: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-t" | "--title" => {
+                i += 1;
+                title = Some(args.get(i)?.clone());
+            }
+            "-b" | "--body" => {
+                i += 1;
+                body = Some(args.get(i)?.clone());
+            }
+            "-F" | "--body-file" => {
+                i += 1;
+                body_file = Some(args.get(i)?.clone());
+            }
+            "-l" | "--label" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut labels);
+            }
+            "-a" | "--assignee" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut assignees);
+            }
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--title=") => title = Some(s["--title=".len()..].to_string()),
+            s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--body-file=") => {
+                body_file = Some(s["--body-file=".len()..].to_string());
+            }
+            s if s.starts_with("--label=") => {
+                push_csv_values(&s["--label=".len()..], &mut labels);
+            }
+            s if s.starts_with("--assignee=") => {
+                push_csv_values(&s["--assignee=".len()..], &mut assignees);
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+
+    let title = title.filter(|t| !t.is_empty())?;
+    let final_body = match (body, body_file) {
+        (Some(b), None) => b,
+        (None, Some(f)) => read_file_arg(&f, cwd)?,
+        _ => return None, // missing body (would open editor) or conflicting flags
+    };
+    if has_special_assignee(&assignees) {
+        return None;
+    }
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+
+    let mut out = vec![
+        ("kind".into(), Json::Str("issue_create".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("title".into(), Json::Str(title)),
+        ("body".into(), Json::Str(final_body)),
+    ];
+    if !labels.is_empty() {
+        out.push((
+            "labels".into(),
+            Json::Array(labels.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    if !assignees.is_empty() {
+        out.push((
+            "assignees".into(),
+            Json::Array(assignees.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    Some(out)
+}
+
+fn parse_issue_edit(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut num: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut body_file: Option<String> = None;
+    let mut add_labels: Vec<String> = Vec::new();
+    let mut remove_labels: Vec<String> = Vec::new();
+    let mut add_assignees: Vec<String> = Vec::new();
+    let mut remove_assignees: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-t" | "--title" => {
+                i += 1;
+                title = Some(args.get(i)?.clone());
+            }
+            "-b" | "--body" => {
+                i += 1;
+                body = Some(args.get(i)?.clone());
+            }
+            "-F" | "--body-file" => {
+                i += 1;
+                body_file = Some(args.get(i)?.clone());
+            }
+            "--add-label" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut add_labels);
+            }
+            "--remove-label" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut remove_labels);
+            }
+            "--add-assignee" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut add_assignees);
+            }
+            "--remove-assignee" => {
+                i += 1;
+                push_csv_values(args.get(i)?, &mut remove_assignees);
+            }
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--title=") => title = Some(s["--title=".len()..].to_string()),
+            s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--body-file=") => {
+                body_file = Some(s["--body-file=".len()..].to_string());
+            }
+            s if s.starts_with("--add-label=") => {
+                push_csv_values(&s["--add-label=".len()..], &mut add_labels);
+            }
+            s if s.starts_with("--remove-label=") => {
+                push_csv_values(&s["--remove-label=".len()..], &mut remove_labels);
+            }
+            s if s.starts_with("--add-assignee=") => {
+                push_csv_values(&s["--add-assignee=".len()..], &mut add_assignees);
+            }
+            s if s.starts_with("--remove-assignee=") => {
+                push_csv_values(&s["--remove-assignee=".len()..], &mut remove_assignees);
+            }
+            s if s.starts_with('-') => return None,
+            pos => {
+                if num.is_some() || !is_numeric_id(pos) {
+                    return None;
+                }
+                num = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let final_body = match (body, body_file) {
+        (Some(b), None) => Some(b),
+        (None, Some(f)) => Some(read_file_arg(&f, cwd)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => return None,
+    };
+    if has_special_assignee(&add_assignees) || has_special_assignee(&remove_assignees) {
+        return None;
+    }
+    // Require at least one explicit edit field; otherwise `gh issue edit` is interactive.
+    if title.is_none()
+        && final_body.is_none()
+        && add_labels.is_empty()
+        && remove_labels.is_empty()
+        && add_assignees.is_empty()
+        && remove_assignees.is_empty()
+    {
+        return None;
+    }
+
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let num = num?;
+
+    let mut out = vec![
+        ("kind".into(), Json::Str("issue_edit".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("number".into(), Json::Str(num)),
+    ];
+    if let Some(t) = title {
+        out.push(("title".into(), Json::Str(t)));
+    }
+    if let Some(b) = final_body {
+        out.push(("body".into(), Json::Str(b)));
+    }
+    if !add_labels.is_empty() {
+        out.push((
+            "add_labels".into(),
+            Json::Array(add_labels.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    if !remove_labels.is_empty() {
+        out.push((
+            "remove_labels".into(),
+            Json::Array(remove_labels.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    if !add_assignees.is_empty() {
+        out.push((
+            "add_assignees".into(),
+            Json::Array(add_assignees.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    if !remove_assignees.is_empty() {
+        out.push((
+            "remove_assignees".into(),
+            Json::Array(remove_assignees.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    Some(out)
+}
+
+fn parse_issue_close(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut num: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut comment: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-r" | "--reason" => {
+                i += 1;
+                reason = Some(args.get(i)?.clone());
+            }
+            "-c" | "--comment" => {
+                i += 1;
+                comment = Some(args.get(i)?.clone());
+            }
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--reason=") => reason = Some(s["--reason=".len()..].to_string()),
+            s if s.starts_with("--comment=") => {
+                comment = Some(s["--comment=".len()..].to_string());
+            }
+            s if s.starts_with('-') => return None,
+            pos => {
+                if num.is_some() || !is_numeric_id(pos) {
+                    return None;
+                }
+                num = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let normalized_reason = match reason.as_deref() {
+        None => None,
+        Some("completed") => Some("completed".to_string()),
+        Some("not_planned" | "not planned") => Some("not_planned".to_string()),
+        Some(_) => return None,
+    };
+
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let num = num?;
+
+    let mut out = vec![
+        ("kind".into(), Json::Str("issue_close".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("number".into(), Json::Str(num)),
+    ];
+    if let Some(r) = normalized_reason {
+        out.push(("reason".into(), Json::Str(r)));
+    }
+    if let Some(c) = comment {
+        out.push(("comment".into(), Json::Str(c)));
+    }
+    Some(out)
+}
+
+fn parse_pr_create(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut repo: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut body_file: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut draft = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-t" | "--title" => {
+                i += 1;
+                title = Some(args.get(i)?.clone());
+            }
+            "-b" | "--body" => {
+                i += 1;
+                body = Some(args.get(i)?.clone());
+            }
+            "-F" | "--body-file" => {
+                i += 1;
+                body_file = Some(args.get(i)?.clone());
+            }
+            "-B" | "--base" => {
+                i += 1;
+                base = Some(args.get(i)?.clone());
+            }
+            "-H" | "--head" => {
+                i += 1;
+                head = Some(args.get(i)?.clone());
+            }
+            "-d" | "--draft" => draft = true,
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--title=") => title = Some(s["--title=".len()..].to_string()),
+            s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--body-file=") => {
+                body_file = Some(s["--body-file=".len()..].to_string());
+            }
+            s if s.starts_with("--base=") => base = Some(s["--base=".len()..].to_string()),
+            s if s.starts_with("--head=") => head = Some(s["--head=".len()..].to_string()),
+            s if s.starts_with("--draft=") => {
+                draft = parse_bool_opt(&s["--draft=".len()..])?;
+            }
+            // Reject --fill, -f, --fill-first, --fill-verbose, and any unrecognized flags/args
+            _ => return None,
+        }
+        i += 1;
+    }
+
+    let title = title.filter(|t| !t.is_empty())?;
+    let final_body = match (body, body_file) {
+        (Some(b), None) => b,
+        (None, Some(f)) => read_file_arg(&f, cwd)?,
+        _ => return None, // missing body (would open editor) or conflicting flags
+    };
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let head = match head {
+        Some(h) if !h.is_empty() => h,
+        None => detect_git_branch(Path::new(cwd))?,
+        _ => return None,
+    };
+
+    let mut out = vec![
+        ("kind".into(), Json::Str("pr_create".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("title".into(), Json::Str(title)),
+        ("body".into(), Json::Str(final_body)),
+        ("head".into(), Json::Str(head)),
+        ("draft".into(), Json::Bool(draft)),
+    ];
+    if let Some(b) = base.filter(|s| !s.is_empty()) {
+        out.push(("base".into(), Json::Str(b)));
+    }
+    Some(out)
+}
+
+fn parse_pr_merge(
+    args: &[String],
+    cwd: &str,
+    temp: &[(String, String)],
+) -> Option<Vec<(String, Json)>> {
+    let mut num: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut method_merge = false;
+    let mut method_squash = false;
+    let mut method_rebase = false;
+    let mut delete_branch = false;
+    let mut auto = false;
+    let mut subject: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut body_file: Option<String> = None;
+    let mut match_head_commit: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--repo" => {
+                i += 1;
+                repo = Some(args.get(i)?.clone());
+            }
+            "-m" | "--merge" => method_merge = true,
+            "-s" | "--squash" => method_squash = true,
+            "-r" | "--rebase" => method_rebase = true,
+            "-d" | "--delete-branch" => delete_branch = true,
+            "--auto" => auto = true,
+            "-t" | "--subject" => {
+                i += 1;
+                subject = Some(args.get(i)?.clone());
+            }
+            "-b" | "--body" => {
+                i += 1;
+                body = Some(args.get(i)?.clone());
+            }
+            "-F" | "--body-file" => {
+                i += 1;
+                body_file = Some(args.get(i)?.clone());
+            }
+            "--match-head-commit" => {
+                i += 1;
+                match_head_commit = Some(args.get(i)?.clone());
+            }
+            s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
+            s if s.starts_with("--merge=") => {
+                method_merge = parse_bool_opt(&s["--merge=".len()..])?;
+            }
+            s if s.starts_with("--squash=") => {
+                method_squash = parse_bool_opt(&s["--squash=".len()..])?;
+            }
+            s if s.starts_with("--rebase=") => {
+                method_rebase = parse_bool_opt(&s["--rebase=".len()..])?;
+            }
+            s if s.starts_with("--delete-branch=") => {
+                delete_branch = parse_bool_opt(&s["--delete-branch=".len()..])?;
+            }
+            s if s.starts_with("--auto=") => {
+                auto = parse_bool_opt(&s["--auto=".len()..])?;
+            }
+            s if s.starts_with("--subject=") => {
+                subject = Some(s["--subject=".len()..].to_string());
+            }
+            s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--body-file=") => {
+                body_file = Some(s["--body-file=".len()..].to_string());
+            }
+            s if s.starts_with("--match-head-commit=") => {
+                match_head_commit = Some(s["--match-head-commit=".len()..].to_string());
+            }
+            s if s.starts_with('-') => return None,
+            pos => {
+                if num.is_some() || !is_numeric_id(pos) {
+                    return None;
+                }
+                num = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    // Require an explicit, unambiguous merge method flag so defaults never diverge from `gh`.
+    let merge_method = match (method_merge, method_squash, method_rebase) {
+        (true, false, false) => "merge",
+        (false, true, false) => "squash",
+        (false, false, true) => "rebase",
+        _ => return None,
+    };
+
+    let final_body = match (body, body_file) {
+        (Some(b), None) => Some(b),
+        (None, Some(f)) => Some(read_file_arg(&f, cwd)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => return None,
+    };
+
+    let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
+    let num = num?;
+
+    let mut out = vec![
+        ("kind".into(), Json::Str("pr_merge".into())),
+        ("repo".into(), Json::Str(repo)),
+        ("number".into(), Json::Str(num)),
+        ("merge_method".into(), Json::Str(merge_method.into())),
+        ("delete_branch".into(), Json::Bool(delete_branch)),
+        ("auto".into(), Json::Bool(auto)),
+    ];
+    if let Some(s) = subject {
+        out.push(("subject".into(), Json::Str(s)));
+    }
+    if let Some(b) = final_body {
+        out.push(("body".into(), Json::Str(b)));
+    }
+    if let Some(sha) = match_head_commit {
+        out.push(("sha".into(), Json::Str(sha)));
+    }
+    Some(out)
+}
+
 /// Resolve `owner/repo` from explicit flag, `GH_REPO`, or `.git/config` origin URL.
 fn resolve_repo(explicit: Option<&str>, cwd: &str, temp: &[(String, String)]) -> Option<String> {
     if let Some(r) = explicit {
@@ -626,6 +1507,52 @@ fn detect_repo_from_git(start: &Path) -> Option<String> {
     None
 }
 
+fn detect_git_branch(start: &Path) -> Option<String> {
+    let mut cur = start.to_path_buf();
+    for _ in 0..16 {
+        let dot_git = cur.join(".git");
+        let head_path = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            let txt = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = txt.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                std::path::PathBuf::from(gitdir)
+            } else {
+                cur.join(gitdir)
+            };
+            resolved.join("HEAD")
+        } else {
+            if !cur.pop() {
+                break;
+            }
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let trimmed = head.trim();
+        if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+            if !branch.is_empty() {
+                return Some(branch.to_string());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn parse_git_remote_url(url: &str) -> Option<String> {
     if let Some(rest) = url.strip_prefix("git@") {
         let (_, path) = rest.split_once(':')?;
@@ -644,7 +1571,7 @@ fn parse_git_remote_url(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-pub use daemon_side::handle_gh_read;
+pub use daemon_side::{handle_gh_read, handle_gh_write};
 
 #[cfg(target_os = "macos")]
 mod daemon_side {
@@ -652,17 +1579,15 @@ mod daemon_side {
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
-    use super::is_confirmed_graphql_query;
+    use super::{is_confirmed_graphql_mutation, is_confirmed_graphql_query, pct_encode};
     use crate::curl_ffi::CurlClient;
     use crate::ipc::{self, Json};
 
-    pub fn handle_gh_read(
+    fn resolve_api_context(
         req: &Json,
-        client: &mut CurlClient,
         token_cache: &Mutex<HashMap<String, String>>,
-    ) -> Json {
-        let kind = req.get_str("kind").unwrap_or("");
-        let host = req.get_str("host").unwrap_or("github.com");
+    ) -> Option<(String, String, Option<String>)> {
+        let host = req.get_str("host").unwrap_or("github.com").to_string();
         let custom_base = std::env::var("RUSH_GH_API_BASE")
             .ok()
             .filter(|s| !s.is_empty());
@@ -682,13 +1607,26 @@ mod daemon_side {
         let token = if let Some(t) = req.get_str("token").filter(|s| !s.is_empty()) {
             Some(t.to_string())
         } else {
-            resolve_cached_token(host, token_cache)
+            resolve_cached_token(&host, token_cache)
         };
 
         // If no token and talking to real GitHub, fall back to real `gh`
         if token.is_none() && custom_base.is_none() {
-            return fallback_json();
+            return None;
         }
+
+        Some((host, api_base, token))
+    }
+
+    pub fn handle_gh_read(
+        req: &Json,
+        client: &mut CurlClient,
+        token_cache: &Mutex<HashMap<String, String>>,
+    ) -> Json {
+        let kind = req.get_str("kind").unwrap_or("");
+        let Some((_host, api_base, token)) = resolve_api_context(req, token_cache) else {
+            return fallback_json();
+        };
 
         match kind {
             "api" => exec_api(req, &api_base, token.as_deref(), client),
@@ -699,6 +1637,31 @@ mod daemon_side {
             "pr_list" => exec_pr_list(req, &api_base, token.as_deref(), client),
             "pr_checks" => exec_pr_checks(req, &api_base, token.as_deref(), client),
             "pr_diff" => exec_pr_diff(req, &api_base, token.as_deref(), client),
+            _ => fallback_json(),
+        }
+    }
+
+    pub fn handle_gh_write(
+        req: &Json,
+        client: &mut CurlClient,
+        token_cache: &Mutex<HashMap<String, String>>,
+    ) -> Json {
+        let kind = req.get_str("kind").unwrap_or("");
+        let Some((host, api_base, token)) = resolve_api_context(req, token_cache) else {
+            return fallback_json();
+        };
+
+        match kind {
+            "issue_comment" => exec_issue_comment(req, &api_base, token.as_deref(), client),
+            "issue_create" => exec_issue_create(req, &api_base, token.as_deref(), client),
+            "issue_edit" => exec_issue_edit(req, &host, &api_base, token.as_deref(), client),
+            "issue_close" => exec_issue_close(req, &api_base, token.as_deref(), client),
+            "pr_create" => exec_pr_create(req, &api_base, token.as_deref(), client),
+            "pr_merge" => exec_pr_merge(req, &api_base, token.as_deref(), client),
+            "api_write" => exec_api_write(req, &api_base, token.as_deref(), client),
+            "api_graphql_mutation" => {
+                exec_api_graphql_mutation(req, &api_base, token.as_deref(), client)
+            }
             _ => fallback_json(),
         }
     }
@@ -728,17 +1691,99 @@ mod daemon_side {
         Some(tok)
     }
 
+    fn has_header(headers: &[String], name: &str) -> bool {
+        headers.iter().any(|h| {
+            h.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
     fn base_headers(token: Option<&str>, accept: &str, extra: &[String]) -> Vec<String> {
         let mut h = Vec::with_capacity(extra.len() + 3);
-        h.push(format!("Accept: {accept}"));
-        h.push("X-GitHub-Api-Version: 2022-11-28".to_string());
+        if !has_header(extra, "accept") {
+            h.push(format!("Accept: {accept}"));
+        }
+        if !has_header(extra, "x-github-api-version") {
+            h.push("X-GitHub-Api-Version: 2022-11-28".to_string());
+        }
         if let Some(t) = token {
-            h.push(format!("Authorization: Bearer {t}"));
+            if !has_header(extra, "authorization") {
+                h.push(format!("Authorization: Bearer {t}"));
+            }
         }
         for e in extra {
             h.push(e.clone());
         }
         h
+    }
+
+    fn base_write_headers(token: Option<&str>, extra: &[String]) -> Vec<String> {
+        let mut h = base_headers(token, "application/vnd.github+json", extra);
+        if !has_header(extra, "content-type") {
+            h.push("Content-Type: application/json".to_string());
+        }
+        h
+    }
+
+    fn collect_str_array(req: &Json, key: &str) -> Vec<String> {
+        req.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn pct_encode_ref(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
+
+    fn format_api_output(
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        include: bool,
+        silent: bool,
+    ) -> String {
+        let mut out = String::new();
+        if include {
+            out.push_str(&format!("HTTP/1.1 {status}\n"));
+            for (k, v) in headers {
+                out.push_str(&format!("{k}: {v}\n"));
+            }
+            out.push('\n');
+        }
+        if !silent {
+            out.push_str(&String::from_utf8_lossy(body));
+        }
+        out
+    }
+
+    fn build_graphql_body(req: &Json, query: &str) -> String {
+        if let Some(raw) = req.get_str("raw_body") {
+            return raw.to_string();
+        }
+        let mut payload = vec![("query".into(), Json::Str(query.to_string()))];
+        if let Some(op_name) = req.get_str("operation_name") {
+            payload.push(("operationName".into(), Json::Str(op_name.to_string())));
+        }
+        if let Some(vars) = req.get("variables") {
+            if matches!(vars, Json::Object(entries) if !entries.is_empty()) {
+                payload.push(("variables".into(), vars.clone()));
+            }
+        }
+        Json::Object(payload).to_json_string()
     }
 
     fn fallback_json() -> Json {
@@ -797,15 +1842,8 @@ mod daemon_side {
         let ep = req.get_str("endpoint").unwrap_or("");
         let paginate = req.get_bool("paginate").unwrap_or(false);
         let include = req.get_bool("include").unwrap_or(false);
-        let extra: Vec<String> = req
-            .get("headers")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let silent = req.get_bool("silent").unwrap_or(false);
+        let extra = collect_str_array(req, "headers");
 
         let mut url = if ep.starts_with("http://") || ep.starts_with("https://") {
             ep.to_string()
@@ -824,14 +1862,13 @@ mod daemon_side {
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
-            if include {
-                combined_out.push_str(&format!("HTTP/1.1 {}\n", resp.status));
-                for (k, v) in &resp.headers {
-                    combined_out.push_str(&format!("{k}: {v}\n"));
-                }
-                combined_out.push('\n');
-            }
-            combined_out.push_str(&String::from_utf8_lossy(&resp.body));
+            combined_out.push_str(&format_api_output(
+                resp.status,
+                &resp.headers,
+                &resp.body,
+                include,
+                silent,
+            ));
             if !paginate {
                 break;
             }
@@ -854,20 +1891,12 @@ mod daemon_side {
         if !is_confirmed_graphql_query(query) {
             return fallback_json();
         }
-        let extra: Vec<String> = req
-            .get("headers")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut hdrs = base_headers(token, "application/vnd.github+json", &extra);
-        hdrs.push("Content-Type: application/json".to_string());
+        let include = req.get_bool("include").unwrap_or(false);
+        let silent = req.get_bool("silent").unwrap_or(false);
+        let extra = collect_str_array(req, "headers");
+        let hdrs = base_write_headers(token, &extra);
 
-        let body =
-            Json::Object(vec![("query".into(), Json::Str(query.to_string()))]).to_json_string();
+        let body = build_graphql_body(req, query);
         let url = format!("{api_base}/graphql");
         let resp = match client.request("POST", &url, &hdrs, Some(body.as_bytes())) {
             Ok(r) => r,
@@ -876,11 +1905,556 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        ok_result(
-            0,
-            String::from_utf8_lossy(&resp.body).into_owned(),
-            String::new(),
-        )
+        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
+        ok_result(0, out, String::new())
+    }
+
+    // ---------------------------------------------------------------------------
+    // Daemon-side Write Executors (Issue 016)
+    // ---------------------------------------------------------------------------
+
+    fn exec_issue_comment(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let num = req.get_str("number").unwrap_or("");
+        let body_text = req.get_str("body").unwrap_or("");
+        if repo.is_empty() || num.is_empty() {
+            return fallback_json();
+        }
+
+        let url = format!("{api_base}/repos/{repo}/issues/{num}/comments");
+        let hdrs = base_write_headers(token, &[]);
+        let payload = Json::Object(vec![("body".into(), Json::Str(body_text.to_string()))])
+            .to_json_string();
+
+        let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
+            .ok()
+            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
+            .unwrap_or_default();
+        ok_result(0, stdout, String::new())
+    }
+
+    fn exec_issue_create(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let title = req.get_str("title").unwrap_or("");
+        let body_text = req.get_str("body").unwrap_or("");
+        if repo.is_empty() || title.is_empty() {
+            return fallback_json();
+        }
+
+        let labels = collect_str_array(req, "labels");
+        let assignees = collect_str_array(req, "assignees");
+        let mut entries = vec![
+            ("title".into(), Json::Str(title.to_string())),
+            ("body".into(), Json::Str(body_text.to_string())),
+        ];
+        if !labels.is_empty() {
+            entries.push((
+                "labels".into(),
+                Json::Array(labels.into_iter().map(Json::Str).collect()),
+            ));
+        }
+        if !assignees.is_empty() {
+            entries.push((
+                "assignees".into(),
+                Json::Array(assignees.into_iter().map(Json::Str).collect()),
+            ));
+        }
+
+        let url = format!("{api_base}/repos/{repo}/issues");
+        let hdrs = base_write_headers(token, &[]);
+        let payload = Json::Object(entries).to_json_string();
+
+        let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
+            .ok()
+            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
+            .unwrap_or_default();
+        ok_result(0, stdout, String::new())
+    }
+
+    fn exec_issue_edit(
+        req: &Json,
+        host: &str,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let num = req.get_str("number").unwrap_or("");
+        if repo.is_empty() || num.is_empty() {
+            return fallback_json();
+        }
+
+        let title = req.get_str("title");
+        let body = req.get_str("body");
+        let add_labels = collect_str_array(req, "add_labels");
+        let remove_labels = collect_str_array(req, "remove_labels");
+        let add_assignees = collect_str_array(req, "add_assignees");
+        let remove_assignees = collect_str_array(req, "remove_assignees");
+
+        let write_hdrs = base_write_headers(token, &[]);
+        let plain_hdrs = base_headers(token, "application/vnd.github+json", &[]);
+        let mut issue_url: Option<String> = None;
+
+        if title.is_some() || body.is_some() {
+            let mut entries = Vec::new();
+            if let Some(t) = title {
+                entries.push(("title".into(), Json::Str(t.to_string())));
+            }
+            if let Some(b) = body {
+                entries.push(("body".into(), Json::Str(b.to_string())));
+            }
+            let url = format!("{api_base}/repos/{repo}/issues/{num}");
+            let payload = Json::Object(entries).to_json_string();
+            let resp = match client.request("PATCH", &url, &write_hdrs, Some(payload.as_bytes())) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+            if let Ok(j) = Json::parse(&String::from_utf8_lossy(&resp.body)) {
+                if let Some(u) = j.get_str("html_url") {
+                    issue_url = Some(u.to_string());
+                }
+            }
+        }
+
+        if !add_labels.is_empty() {
+            let url = format!("{api_base}/repos/{repo}/issues/{num}/labels");
+            let payload = Json::Object(vec![(
+                "labels".into(),
+                Json::Array(add_labels.into_iter().map(Json::Str).collect()),
+            )])
+            .to_json_string();
+            let resp = match client.request("POST", &url, &write_hdrs, Some(payload.as_bytes())) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+        }
+
+        for lbl in &remove_labels {
+            let url = format!(
+                "{api_base}/repos/{repo}/issues/{num}/labels/{}",
+                pct_encode(lbl)
+            );
+            let resp = match client.request("DELETE", &url, &plain_hdrs, None) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+        }
+
+        if !add_assignees.is_empty() {
+            let url = format!("{api_base}/repos/{repo}/issues/{num}/assignees");
+            let payload = Json::Object(vec![(
+                "assignees".into(),
+                Json::Array(add_assignees.into_iter().map(Json::Str).collect()),
+            )])
+            .to_json_string();
+            let resp = match client.request("POST", &url, &write_hdrs, Some(payload.as_bytes())) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+            if issue_url.is_none() {
+                if let Ok(j) = Json::parse(&String::from_utf8_lossy(&resp.body)) {
+                    if let Some(u) = j.get_str("html_url") {
+                        issue_url = Some(u.to_string());
+                    }
+                }
+            }
+        }
+
+        if !remove_assignees.is_empty() {
+            let url = format!("{api_base}/repos/{repo}/issues/{num}/assignees");
+            let payload = Json::Object(vec![(
+                "assignees".into(),
+                Json::Array(remove_assignees.into_iter().map(Json::Str).collect()),
+            )])
+            .to_json_string();
+            let resp = match client.request("DELETE", &url, &write_hdrs, Some(payload.as_bytes())) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+            if issue_url.is_none() {
+                if let Ok(j) = Json::parse(&String::from_utf8_lossy(&resp.body)) {
+                    if let Some(u) = j.get_str("html_url") {
+                        issue_url = Some(u.to_string());
+                    }
+                }
+            }
+        }
+
+        let final_url = issue_url.unwrap_or_else(|| format!("https://{host}/{repo}/issues/{num}"));
+        ok_result(0, format!("{final_url}\n"), String::new())
+    }
+
+    fn exec_issue_close(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let num = req.get_str("number").unwrap_or("");
+        if repo.is_empty() || num.is_empty() {
+            return fallback_json();
+        }
+        let hdrs = base_write_headers(token, &[]);
+
+        if let Some(comment) = req.get_str("comment").filter(|c| !c.is_empty()) {
+            let url = format!("{api_base}/repos/{repo}/issues/{num}/comments");
+            let payload =
+                Json::Object(vec![("body".into(), Json::Str(comment.to_string()))])
+                    .to_json_string();
+            let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+        }
+
+        let mut entries = vec![("state".into(), Json::Str("closed".into()))];
+        if let Some(reason) = req.get_str("reason") {
+            entries.push(("state_reason".into(), Json::Str(reason.to_string())));
+        }
+        let url = format!("{api_base}/repos/{repo}/issues/{num}");
+        let payload = Json::Object(entries).to_json_string();
+        let resp = match client.request("PATCH", &url, &hdrs, Some(payload.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        ok_result(0, String::new(), String::new())
+    }
+
+    fn exec_pr_create(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let title = req.get_str("title").unwrap_or("");
+        let body_text = req.get_str("body").unwrap_or("");
+        let head = req.get_str("head").unwrap_or("");
+        let draft = req.get_bool("draft").unwrap_or(false);
+        if repo.is_empty() || title.is_empty() || head.is_empty() {
+            return fallback_json();
+        }
+
+        let base = if let Some(b) = req.get_str("base").filter(|s| !s.is_empty()) {
+            b.to_string()
+        } else {
+            let repo_url = format!("{api_base}/repos/{repo}");
+            let read_hdrs = base_headers(token, "application/vnd.github+json", &[]);
+            let r = match client.request("GET", &repo_url, &read_hdrs, None) {
+                Ok(resp) => resp,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if r.status >= 400 {
+                return http_error_result(r.status, &r.body, &r.headers);
+            }
+            let Ok(j) = Json::parse(&String::from_utf8_lossy(&r.body)) else {
+                return fallback_json();
+            };
+            let Some(def) = j.get_str("default_branch").filter(|s| !s.is_empty()) else {
+                return fallback_json();
+            };
+            def.to_string()
+        };
+
+        let mut entries = vec![
+            ("title".into(), Json::Str(title.to_string())),
+            ("body".into(), Json::Str(body_text.to_string())),
+            ("head".into(), Json::Str(head.to_string())),
+            ("base".into(), Json::Str(base)),
+        ];
+        if draft {
+            entries.push(("draft".into(), Json::Bool(true)));
+        }
+
+        let url = format!("{api_base}/repos/{repo}/pulls");
+        let hdrs = base_write_headers(token, &[]);
+        let payload = Json::Object(entries).to_json_string();
+        let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
+            .ok()
+            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
+            .unwrap_or_default();
+        ok_result(0, stdout, String::new())
+    }
+
+    fn exec_pr_merge(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let repo = req.get_str("repo").unwrap_or("");
+        let num = req.get_str("number").unwrap_or("");
+        let merge_method = req.get_str("merge_method").unwrap_or("");
+        let delete_branch = req.get_bool("delete_branch").unwrap_or(false);
+        let auto = req.get_bool("auto").unwrap_or(false);
+        if repo.is_empty()
+            || num.is_empty()
+            || !matches!(merge_method, "merge" | "squash" | "rebase")
+        {
+            return fallback_json();
+        }
+
+        let read_hdrs = base_headers(token, "application/vnd.github+json", &[]);
+        let write_hdrs = base_write_headers(token, &[]);
+
+        if auto {
+            // Auto-merge uses GitHub GraphQL `enablePullRequestAutoMerge` mutation.
+            let pr_url = format!("{api_base}/repos/{repo}/pulls/{num}");
+            let pr_resp = match client.request("GET", &pr_url, &read_hdrs, None) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if pr_resp.status >= 400 {
+                return http_error_result(pr_resp.status, &pr_resp.body, &pr_resp.headers);
+            }
+            let Ok(pr_json) = Json::parse(&String::from_utf8_lossy(&pr_resp.body)) else {
+                return fallback_json();
+            };
+            let Some(node_id) = pr_json.get_str("node_id").filter(|s| !s.is_empty()) else {
+                return fallback_json();
+            };
+
+            let gql_method = match merge_method {
+                "merge" => "MERGE",
+                "squash" => "SQUASH",
+                "rebase" => "REBASE",
+                _ => return fallback_json(),
+            };
+            let mut input_entries = vec![
+                ("pullRequestId".into(), Json::Str(node_id.to_string())),
+                ("mergeMethod".into(), Json::Str(gql_method.into())),
+            ];
+            if let Some(subj) = req.get_str("subject") {
+                input_entries.push(("commitHeadline".into(), Json::Str(subj.to_string())));
+            }
+            if let Some(body) = req.get_str("body") {
+                input_entries.push(("commitBody".into(), Json::Str(body.to_string())));
+            }
+            if let Some(sha) = req.get_str("sha") {
+                input_entries.push(("expectedHeadOid".into(), Json::Str(sha.to_string())));
+            }
+
+            let mutation = "mutation EnablePullRequestAutoMerge($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { pullRequest { number } } }";
+            let payload = Json::Object(vec![
+                ("query".into(), Json::Str(mutation.into())),
+                (
+                    "variables".into(),
+                    Json::Object(vec![("input".into(), Json::Object(input_entries))]),
+                ),
+            ])
+            .to_json_string();
+            let gql_url = format!("{api_base}/graphql");
+            let resp = match client.request("POST", &gql_url, &write_hdrs, Some(payload.as_bytes()))
+            {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if resp.status >= 400 {
+                return http_error_result(resp.status, &resp.body, &resp.headers);
+            }
+            if let Ok(j) = Json::parse(&String::from_utf8_lossy(&resp.body)) {
+                if let Some(errs) = j.get("errors").and_then(|v| v.as_array()) {
+                    if !errs.is_empty() {
+                        let msg = errs[0]
+                            .get_str("message")
+                            .unwrap_or("GraphQL error enabling auto-merge");
+                        return ok_result(1, String::new(), format!("gh: {msg}\n"));
+                    }
+                }
+            }
+            return ok_result(0, String::new(), String::new());
+        }
+
+        // Capture head branch info before merge if `--delete-branch` is requested.
+        let mut head_delete_target: Option<(String, String)> = None;
+        if delete_branch {
+            let pr_url = format!("{api_base}/repos/{repo}/pulls/{num}");
+            let pr_resp = match client.request("GET", &pr_url, &read_hdrs, None) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if pr_resp.status >= 400 {
+                return http_error_result(pr_resp.status, &pr_resp.body, &pr_resp.headers);
+            }
+            if let Ok(pr_json) = Json::parse(&String::from_utf8_lossy(&pr_resp.body)) {
+                if let Some(head) = pr_json.get("head") {
+                    if let Some(head_ref) = head.get_str("ref").filter(|s| !s.is_empty()) {
+                        let head_repo = head
+                            .get("repo")
+                            .and_then(|r| r.get_str("full_name"))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(repo);
+                        head_delete_target = Some((head_repo.to_string(), head_ref.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut merge_entries = vec![("merge_method".into(), Json::Str(merge_method.into()))];
+        if let Some(subj) = req.get_str("subject") {
+            merge_entries.push(("commit_title".into(), Json::Str(subj.to_string())));
+        }
+        if let Some(body) = req.get_str("body") {
+            merge_entries.push(("commit_message".into(), Json::Str(body.to_string())));
+        }
+        if let Some(sha) = req.get_str("sha") {
+            merge_entries.push(("sha".into(), Json::Str(sha.to_string())));
+        }
+        let merge_url = format!("{api_base}/repos/{repo}/pulls/{num}/merge");
+        let payload = Json::Object(merge_entries).to_json_string();
+        let resp = match client.request("PUT", &merge_url, &write_hdrs, Some(payload.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+
+        if let Some((head_repo, head_ref)) = head_delete_target {
+            let del_url = format!(
+                "{api_base}/repos/{head_repo}/git/refs/heads/{}",
+                pct_encode_ref(&head_ref)
+            );
+            let del_resp = match client.request("DELETE", &del_url, &read_hdrs, None) {
+                Ok(r) => r,
+                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            };
+            if del_resp.status >= 400 {
+                // Ignore 422 when repo's "Automatically delete head branches" already removed it.
+                let body_txt = String::from_utf8_lossy(&del_resp.body);
+                if !(del_resp.status == 422 && body_txt.contains("Reference does not exist")) {
+                    return http_error_result(del_resp.status, &del_resp.body, &del_resp.headers);
+                }
+            }
+        }
+
+        ok_result(0, String::new(), String::new())
+    }
+
+    fn exec_api_write(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let method = req.get_str("method").unwrap_or("");
+        if !matches!(method, "POST" | "PATCH" | "PUT" | "DELETE") {
+            return fallback_json();
+        }
+        let ep = req.get_str("endpoint").unwrap_or("");
+        if ep.is_empty() {
+            return fallback_json();
+        }
+        let include = req.get_bool("include").unwrap_or(false);
+        let silent = req.get_bool("silent").unwrap_or(false);
+        let has_body = req.get_bool("has_body").unwrap_or(false);
+        let raw_body = req.get_str("raw_body").unwrap_or("");
+        let extra = collect_str_array(req, "headers");
+
+        let url = if ep.starts_with("http://") || ep.starts_with("https://") {
+            ep.to_string()
+        } else {
+            format!("{}/{}", api_base, ep.trim_start_matches('/'))
+        };
+
+        let (hdrs, body_opt) = if has_body {
+            (base_write_headers(token, &extra), Some(raw_body.as_bytes()))
+        } else if matches!(method, "POST" | "PUT" | "PATCH") {
+            (base_write_headers(token, &extra), None)
+        } else {
+            (base_headers(token, "application/vnd.github+json", &extra), None)
+        };
+
+        let resp = match client.request(method, &url, &hdrs, body_opt) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
+        ok_result(0, out, String::new())
+    }
+
+    fn exec_api_graphql_mutation(
+        req: &Json,
+        api_base: &str,
+        token: Option<&str>,
+        client: &mut CurlClient,
+    ) -> Json {
+        let query = req.get_str("query").unwrap_or("");
+        if !is_confirmed_graphql_mutation(query) {
+            return fallback_json();
+        }
+        let include = req.get_bool("include").unwrap_or(false);
+        let silent = req.get_bool("silent").unwrap_or(false);
+        let extra = collect_str_array(req, "headers");
+        let hdrs = base_write_headers(token, &extra);
+
+        let body = build_graphql_body(req, query);
+        let url = format!("{api_base}/graphql");
+        let resp = match client.request("POST", &url, &hdrs, Some(body.as_bytes())) {
+            Ok(r) => r,
+            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        };
+        if resp.status >= 400 {
+            return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
+        ok_result(0, out, String::new())
     }
 
     fn exec_issue_view(
@@ -1288,18 +2862,5 @@ mod daemon_side {
             entries.push((f.to_string(), val));
         }
         Some(Json::Object(entries))
-    }
-
-    fn pct_encode(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(b as char);
-            } else {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-        out
     }
 }
