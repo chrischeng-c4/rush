@@ -312,6 +312,11 @@ fn takes_value_flag(cmd: &str, flag: &str) -> bool {
             flag,
             "-P" | "-I" | "-J" | "-L" | "-n" | "-s" | "-E" | "-R" | "-S"
         ),
+        "diff" => matches!(
+            flag,
+            "-U" | "-C" | "-L" | "-I" | "-F" | "-S" | "-X" | "-x" | "-D" | "-A"
+        ),
+        "pgrep" => matches!(flag, "-F" | "-G" | "-P" | "-U" | "-d" | "-g" | "-t" | "-u"),
         _ => false,
     }
 }
@@ -920,6 +925,199 @@ fn classify_xargs_status(args: &[Word]) -> &'static str {
     }
 }
 
+fn classify_diff_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            break;
+        };
+        if lit == "--" {
+            i += 1;
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        if lit == "-u" {
+            i += 1;
+        } else if let Some(rest) = lit.strip_prefix("-u").or_else(|| lit.strip_prefix("-U")) {
+            if rest.is_empty() && lit == "-U" {
+                let Some(next) = args.get(i + 1).and_then(literal) else {
+                    return "external";
+                };
+                if next.is_empty() || !next.bytes().all(|b| b.is_ascii_digit()) {
+                    return "external";
+                }
+                i += 2;
+            } else if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                i += 1;
+            } else {
+                return "external";
+            }
+        } else {
+            return "external";
+        }
+    }
+    let files = &args[i..];
+    if files.len() != 2 {
+        return "external";
+    }
+    for f in files {
+        if literal(f).as_deref() == Some("-") {
+            return "external";
+        }
+    }
+    "in-process"
+}
+
+fn classify_du_status(args: &[Word]) -> &'static str {
+    let mut flag_s = false;
+    let mut flag_k = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            break;
+        };
+        if lit == "--" {
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        for b in lit[1..].bytes() {
+            match b {
+                b's' => flag_s = true,
+                b'k' => flag_k = true,
+                _ => return "external",
+            }
+        }
+        i += 1;
+    }
+    if flag_s && flag_k {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_df_status(args: &[Word]) -> &'static str {
+    let mut flag_k = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            break;
+        };
+        if lit == "--" {
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        if lit == "-k" {
+            flag_k = true;
+            i += 1;
+        } else {
+            return "external";
+        }
+    }
+    if flag_k {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_pgrep_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            break;
+        };
+        if lit == "--" {
+            i += 1;
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        if !lit[1..].bytes().all(|b| matches!(b, b'x' | b'q' | b'l' | b'i')) {
+            return "external";
+        }
+        i += 1;
+    }
+    if args.len().saturating_sub(i) == 1 {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_rm_status(args: &[Word]) -> &'static str {
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(lit) = literal(&args[i]) else {
+            break;
+        };
+        if lit == "--" {
+            i += 1;
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        if !lit[1..].bytes().all(|b| b == b'f') {
+            return "external";
+        }
+        force = true;
+        i += 1;
+    }
+    if i < args.len() || force {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_mv_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    if let Some(lit) = args.first().and_then(literal) {
+        if lit == "--" {
+            i = 1;
+        } else if lit.starts_with('-') && lit != "-" {
+            return "external";
+        }
+    }
+    if args.len().saturating_sub(i) == 2 {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
+fn classify_chmod_status(args: &[Word]) -> &'static str {
+    let mut i = 0;
+    if let Some(lit) = args.first().and_then(literal) {
+        if lit == "--" {
+            i = 1;
+        } else if lit.starts_with('-') {
+            return "external";
+        }
+    }
+    let rest = &args[i..];
+    if rest.len() < 2 {
+        return "external";
+    }
+    let Some(mode) = literal(&rest[0]) else {
+        return "external";
+    };
+    if crate::fs_tools::parse_octal_mode(&mode).is_some() {
+        "in-process"
+    } else {
+        "external"
+    }
+}
+
 fn classify_status(name: &str, words: &[Word]) -> &'static str {
     if name == "<path-cmd>" {
         "external"
@@ -935,6 +1133,13 @@ fn classify_status(name: &str, words: &[Word]) -> &'static str {
             "jq" => classify_jq_status(rest),
             "awk" => classify_awk_status(rest),
             "xargs" => classify_xargs_status(rest),
+            "diff" => classify_diff_status(rest),
+            "du" => classify_du_status(rest),
+            "df" => classify_df_status(rest),
+            "pgrep" => classify_pgrep_status(rest),
+            "rm" => classify_rm_status(rest),
+            "mv" => classify_mv_status(rest),
+            "chmod" => classify_chmod_status(rest),
             _ if tools::is_tool(name) => "in-process",
             _ => "external",
         }
