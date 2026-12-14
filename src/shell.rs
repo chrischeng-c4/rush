@@ -502,6 +502,21 @@ impl Shell {
 
     /// An in-process tool stands in for the system program only when the name
     /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
+    pub fn git_usable(&mut self, arg0: &str) -> bool {
+        if !self.opts.tools {
+            return false;
+        }
+        let resolved = if arg0.contains('/') {
+            Some(arg0.to_string())
+        } else {
+            self.resolve("git")
+        };
+        matches!(
+            resolved.as_deref(),
+            Some("/usr/bin/git" | "/opt/homebrew/bin/git" | "/usr/local/bin/git")
+        )
+    }
+
     pub fn tool_usable(&mut self, name: &str) -> bool {
         if !self.opts.tools || !tools::is_tool(name) {
             return false;
@@ -2193,6 +2208,44 @@ impl Shell {
                 self.restore_stdin(keep0);
                 self.restore(saved);
                 return Ok(Launch::Done(st));
+            }
+        }
+        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("git") {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(&argv) {
+                    crate::agent::blocked(&reason);
+                }
+            }
+            if self.git_usable(&argv[0]) {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| ".".to_string());
+                let exported: Vec<(String, String)> = self
+                    .vars
+                    .iter()
+                    .filter(|(_, v)| v.exported)
+                    .map(|(k, v)| (k.clone(), v.val.clone()))
+                    .collect();
+                if let Some(res) = crate::git::try_run_git(&argv, &cwd, &exported, &temp) {
+                    if !res.stdout.is_empty() {
+                        sys::write_all(1, &res.stdout);
+                    }
+                    if !res.stderr.is_empty() {
+                        sys::write_all(2, &res.stderr);
+                    }
+                    self.telem_route = "rush_inproc";
+                    self.restore_stdin(keep0);
+                    self.restore(saved);
+                    return Ok(Launch::Done(res.status));
+                }
+                if std::env::var_os("RUSH_TOOL_STRICT").is_some()
+                    && !temp.iter().any(|(k, v)| k == "RUSH_EXTERNAL" && v == "1")
+                {
+                    sys::err_raw("rush: git: not an in-process form");
+                    self.restore_stdin(keep0);
+                    self.restore(saved);
+                    return Ok(Launch::Done(125));
+                }
             }
         }
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh") {

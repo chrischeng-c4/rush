@@ -19,6 +19,7 @@ mod expand;
 pub mod form;
 mod gcloud;
 mod gh;
+mod git;
 mod guard;
 mod interactive;
 mod ipc;
@@ -30,6 +31,7 @@ mod shell;
 mod sys;
 mod text;
 mod tools;
+mod zlib_ffi;
 mod zsh;
 
 use shell::{flow_status, Shell};
