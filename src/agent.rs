@@ -36,11 +36,12 @@ use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
-struct Invocation {
-    snapshot: Option<String>,
-    command: String,
-    stdin_null: bool,
-    cwd_file: String,
+pub(crate) struct Invocation {
+    pub(crate) snapshot: Option<String>,
+    pub(crate) command: String,
+    pub(crate) stdin_null: bool,
+    pub(crate) cwd_file: String,
+    pub(crate) cwd_offset: usize,
 }
 
 /// One shell word: bare (no quote, no space) or in single quotes.
@@ -142,6 +143,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         None => (false, rest),
     };
     let rest = rest.strip_prefix(" && pwd -P >| ")?;
+    let cwd_offset = s.len() - rest.len();
     let (cwd_file, rest) = take_word(rest)?;
     if !rest.is_empty() {
         return None;
@@ -151,6 +153,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         command,
         stdin_null,
         cwd_file,
+        cwd_offset,
     })
 }
 
@@ -161,7 +164,7 @@ fn is_bash_invocation(s: &str) -> bool {
 
 // ---------- what the snapshot defines ----------
 
-struct Index {
+pub(crate) struct Index {
     /// Names of aliases and functions: "\nname\nname\n".
     names: String,
     /// Names of the aliases that only add flags with no effect while the output is not
@@ -560,37 +563,53 @@ fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
     Some([programs.next()?, programs.next()?])
 }
 
+/// Check a snapshot file's `function grep` hash against `GREP_FUNCTION_HASH`.
+pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
+    let (data, _) = read_file(snapshot, false)?;
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| *l == "function grep {")?;
+    let hash = lines[start..]
+        .iter()
+        .position(|l| *l == "}")
+        .and_then(|len| grep_function_hash(&lines[start..=start + len], &home))?;
+    Some((hash, hash == GREP_FUNCTION_HASH))
+}
+
+/// Locate the most recently modified `~/.claude/shell-snapshots/snapshot-zsh-*.sh`.
+pub(crate) fn latest_claude_snapshot() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    let dir = std::path::PathBuf::from(home)
+        .join(".claude")
+        .join("shell-snapshots");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with("snapshot-zsh-") && name_s.ends_with(".sh") {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, entry.path()));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
 /// It is the value for `GREP_FUNCTION_HASH` after the function changed and the comparison
 /// of tests/agent_prefix.rs was run again.
 pub fn print_grep_hash(snapshot: &str) -> i32 {
-    let text = match read_file(snapshot, false) {
-        Some((data, _)) => String::from_utf8_lossy(&data).into_owned(),
-        None => return 1,
-    };
-    let home = std::env::var("HOME").unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    let start = match lines.iter().position(|l| *l == "function grep {") {
-        Some(s) => s,
-        None => return 1,
-    };
-    let hash = lines[start..]
-        .iter()
-        .position(|l| *l == "}")
-        .and_then(|len| grep_function_hash(&lines[start..=start + len], &home));
-    match hash {
-        Some(h) => {
+    match grep_hash_check(snapshot) {
+        Some((h, known)) => {
             sys::write_all(
                 1,
-                format!(
-                    "{h:#018x} {}\n",
-                    if h == GREP_FUNCTION_HASH {
-                        "known"
-                    } else {
-                        "not known"
-                    }
-                )
-                .as_bytes(),
+                format!("{h:#018x} {}\n", if known { "known" } else { "not known" }).as_bytes(),
             );
             0
         }
@@ -2474,6 +2493,51 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     unsafe { libc::_exit(st & 0xff) }
 }
 
+pub(crate) fn execute_rush_prog(prog: &Program, parsed: &Invocation, index: &Index, zsh: &str) -> i32 {
+    if parsed.stdin_null {
+        let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
+        if fd < 0 {
+            sys::err(&format!("/dev/null: {}", sys::strerror(sys::errno())));
+            return 1;
+        }
+        if fd != 0 {
+            sys::dup2(fd, 0);
+            sys::close(fd);
+        }
+    }
+    if let Some(ref path) = index.path {
+        // Apply snapshot PATH to the process environment before Shell::new() so
+        // Shell::env_pristine remains true (enabling captools and zero-alloc envp).
+        if std::env::var("PATH").ok().as_deref() != Some(path.as_str()) {
+            std::env::set_var("PATH", path);
+        }
+    }
+    let mut sh = Shell::new();
+    sh.opts.zsh = true;
+    sh.opts.shell = zsh.to_string();
+    sh.opts.guard = true;
+    zsh::start();
+    // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
+    sh.noerrexit = 1;
+    if index.grep_function() {
+        if let Some(ref snap) = parsed.snapshot {
+            sh.opts.grep_fn = Some((zsh.to_string(), snap.clone(), index.grep_alias()));
+        }
+    }
+    let f = crate::form::classify_program(prog);
+    sh.start_telem("rush_inproc", "", &f);
+    let st = match sh.run_program(prog) {
+        // `&& pwd -P >| file`: only after a command that succeeded
+        Ok(0) => write_cwd(&parsed.cwd_file),
+        Err(Flow::Break(_)) | Err(Flow::Continue(_)) => write_cwd(&parsed.cwd_file),
+        r => flow_status(r),
+    };
+    sh.last_status = st;
+    let st = sh.run_exit_trap().unwrap_or(st);
+    sh.finish_telem(st);
+    st
+}
+
 pub fn run(inv: &OsStr) -> ! {
     let text = match inv.to_str() {
         Some(t) => t,
@@ -2532,47 +2596,8 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
-    if parsed.stdin_null {
-        let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
-        if fd < 0 {
-            sys::err(&format!("/dev/null: {}", sys::strerror(sys::errno())));
-            unsafe { libc::_exit(1) }
-        }
-        if fd != 0 {
-            sys::dup2(fd, 0);
-            sys::close(fd);
-        }
-    }
-    if let Some(ref path) = index.path {
-        // Apply snapshot PATH to the process environment before Shell::new() so
-        // Shell::env_pristine remains true (enabling captools and zero-alloc envp).
-        if std::env::var("PATH").ok().as_deref() != Some(path.as_str()) {
-            std::env::set_var("PATH", path);
-        }
-    }
-    let mut sh = Shell::new();
-    sh.opts.zsh = true;
-    sh.opts.shell = zsh.clone();
-    sh.opts.guard = true;
-    zsh::start();
-    // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
-    sh.noerrexit = 1;
-    if index.grep_function() {
-        if let Some(ref snap) = parsed.snapshot {
-            sh.opts.grep_fn = Some((zsh.clone(), snap.clone(), index.grep_alias()));
-        }
-    }
-    let f = crate::form::classify_program(&prog);
-    sh.start_telem("rush_inproc", "", &f);
-    let st = match sh.run_program(&prog) {
-        // `&& pwd -P >| file`: only after a command that succeeded
-        Ok(0) => write_cwd(&parsed.cwd_file),
-        Err(Flow::Break(_)) | Err(Flow::Continue(_)) => write_cwd(&parsed.cwd_file),
-        r => flow_status(r),
-    };
-    sh.last_status = st;
-    let st = sh.run_exit_trap().unwrap_or(st);
-    sh.finish_telem(st);
+    crate::rollout::maybe_shadow_compare(&prog, &parsed, &index, text, &zsh);
+    let st = execute_rush_prog(&prog, &parsed, &index, &zsh);
     unsafe { libc::_exit(st & 0xff) }
 }
 

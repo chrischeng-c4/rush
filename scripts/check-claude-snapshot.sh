@@ -1,0 +1,137 @@
+#!/bin/sh
+# Check whether a Claude Code zsh snapshot's `function grep` matches rush's
+# known GREP_FUNCTION_HASH.
+#
+# Usage:
+#   scripts/check-claude-snapshot.sh [snapshot-path]
+#
+# Without arguments, locates the latest ~/.claude/shell-snapshots/snapshot-zsh-*.sh.
+# Exits 0 on `known`, 1 on `not known` (with README upgrade steps), 2 on error.
+
+set -u
+
+usage() {
+    echo "usage: $0 [snapshot-path]" >&2
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+if [ "$#" -gt 1 ]; then
+    usage
+    exit 2
+fi
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+find_rush() {
+    if [ -n "${RUSH:-}" ] && [ -x "$RUSH" ]; then
+        printf '%s\n' "$RUSH"
+        return 0
+    fi
+    if command -v rush >/dev/null 2>&1; then
+        command -v rush
+        return 0
+    fi
+    for cand in \
+        "/tmp/cargo-target/rush/rollout-008/debug/rush" \
+        "/tmp/cargo-target/rush/rollout-008/release/rush" \
+        "/tmp/cargo-target/rush-main/release/rush" \
+        "/tmp/cargo-target/rush-main/debug/rush" \
+        "$REPO_ROOT/target/release/rush" \
+        "$REPO_ROOT/target/debug/rush"
+    do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+RUSH_BIN=$(find_rush) || {
+    echo "check-claude-snapshot: cannot find rush binary (set RUSH=/path/to/rush or add rush to PATH)" >&2
+    exit 2
+}
+
+SNAPSHOT=${1:-}
+if [ -z "$SNAPSHOT" ]; then
+    SNAP_DIR="${HOME:-}/.claude/shell-snapshots"
+    if [ ! -d "$SNAP_DIR" ]; then
+        echo "check-claude-snapshot: snapshot directory not found: $SNAP_DIR" >&2
+        exit 2
+    fi
+    # Pick most recently modified snapshot-zsh-*.sh
+    SNAPSHOT=$(ls -t "$SNAP_DIR"/snapshot-zsh-*.sh 2>/dev/null | head -n 1)
+    if [ -z "$SNAPSHOT" ]; then
+        echo "check-claude-snapshot: no snapshot-zsh-*.sh found in $SNAP_DIR" >&2
+        exit 2
+    fi
+fi
+
+if [ ! -r "$SNAPSHOT" ]; then
+    echo "check-claude-snapshot: cannot read snapshot: $SNAPSHOT" >&2
+    exit 2
+fi
+
+TMP_SNAP=""
+cleanup() {
+    if [ -n "$TMP_SNAP" ]; then
+        rm -f "$TMP_SNAP"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+TARGET="$SNAPSHOT"
+HASH_HOME="${HOME:-}"
+
+# Support template fixtures (e.g. tests/fixtures/claude_grep_function.txt) that use
+# @HOME@ / @BASE@ / @PARENT@ / @CLAUDE1@ / @CLAUDE2@ placeholders.
+if grep -q '@HOME@' "$SNAPSHOT" && grep -q '@PARENT@' "$SNAPSHOT"; then
+    TMP_SNAP=$(mktemp "${TMPDIR:-/tmp}/rush-snap-check.XXXXXX") || exit 2
+    sed \
+        -e 's|@HOME@|/Users/USER|g' \
+        -e 's|@BASE@|/USER|g' \
+        -e 's|@PARENT@|/Users|g' \
+        -e 's|@CLAUDE1@|/Users/USER/.local/bin/claude|g' \
+        -e 's|@CLAUDE2@|/usr/local/bin/claude|g' \
+        "$SNAPSHOT" > "$TMP_SNAP"
+    TARGET="$TMP_SNAP"
+    HASH_HOME="/Users/USER"
+fi
+
+RESULT=$(HOME="$HASH_HOME" "$RUSH_BIN" --agent-grep-hash "$TARGET" 2>/dev/null)
+STATUS=$?
+
+if [ "$STATUS" -eq 0 ]; then
+    case "$RESULT" in
+        *" known")
+            printf '%s: %s\n' "$SNAPSHOT" "$RESULT"
+            exit 0
+            ;;
+    esac
+fi
+
+if [ -n "$RESULT" ]; then
+    printf '%s: %s\n' "$SNAPSHOT" "$RESULT"
+else
+    printf '%s: not known (missing or unrecognized `function grep`)\n' "$SNAPSHOT"
+fi
+
+cat <<'EOF'
+
+Action required after Claude Code update (see README.md -> "Claude Code 改版後"):
+  When `not known` is reported, rush safely falls back all `grep` calls to zsh
+  (correct output, without in-process grep speedup). To re-enable rush grep:
+  1. Copy the new `function grep { ... }` into tests/fixtures/claude_grep_function.txt
+     (replacing paths with @HOME@, @BASE@, @PARENT@, @CLAUDE1@, @CLAUDE2@).
+  2. Update `GREP_FUNCTION_HASH` in src/agent.rs to the new hash printed above.
+  3. Re-run parity verification:
+     cargo test --test agent_prefix grep_function_of_claude_code
+  4. Commit the updated fixture and hash only after all parity tests pass.
+EOF
+
+exit 1

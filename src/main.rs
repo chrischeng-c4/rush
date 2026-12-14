@@ -27,6 +27,7 @@ mod jq;
 mod parser;
 mod pattern;
 mod regex;
+mod rollout;
 mod shell;
 mod sys;
 mod text;
@@ -52,6 +53,10 @@ options:
                the name `rush-agent` for the program does the same
   --agent-grep-hash snapshot
                print the hash of the `function grep` of a snapshot of Claude Code
+  agent on|off|status [--apply] [--settings <path>]
+               manage CLAUDE_CODE_SHELL_PREFIX rollout safely (dry-run by default)
+  stats [--dir <path>] [--json] [--reset]
+               show rush daemon telemetry and fallback statistics
   --help       print this text
 
 environment:
@@ -115,6 +120,9 @@ fn real_main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("stats") {
         unsafe { libc::_exit(ipc::run_stats_cli(&args[2..]) & 0xff) }
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("agent") {
+        unsafe { libc::_exit(rollout::run_agent_cli(&args[2..]) & 0xff) }
     }
     if args.len() == 3 && args[1] == "--agent-grep-hash" {
         std::process::exit(agent::print_grep_hash(&args[2]));
