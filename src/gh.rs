@@ -131,6 +131,18 @@ fn parse_gh_args(args: &[String], cwd: &str, temp: &[(String, String)]) -> Optio
     if args.is_empty() {
         return None;
     }
+    // Reject global --template / --web anywhere upfront; `--jq`/`-q` is allowed
+    // when the filter is inside the proven `crate::jq` subset. Note `-t` is
+    // `--title` on `issue create`/`edit` and `pr create`, and rejected per-cmd elsewhere.
+    for a in args {
+        if a == "--template"
+            || a.starts_with("--template=")
+            || a == "--web"
+            || a == "-w"
+        {
+            return None;
+        }
+    }
     match args[0].as_str() {
         "api" => parse_gh_api(&args[1..], cwd, temp),
         "issue" => match args.get(1).map(|s| s.as_str()) {
@@ -261,6 +273,7 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
     let mut headers: Vec<Json> = Vec::new();
     let mut fields: Vec<(String, Json)> = Vec::new();
     let mut input_body: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -269,6 +282,10 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
             "--paginate" => paginate = true,
             "-i" | "--include" => include_headers = true,
             "--silent" => silent = true,
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             "-X" | "--method" => {
                 i += 1;
                 method = Some(args.get(i)?.to_ascii_uppercase());
@@ -303,6 +320,12 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
                     return None;
                 }
                 fields.push((k.to_string(), parse_typed_api_field(v, cwd, temp)?));
+            }
+            s if s.starts_with("--jq=") => {
+                jq_filter = Some(s["--jq=".len()..].to_string());
+            }
+            s if s.starts_with("-q") && s.len() > 2 => {
+                jq_filter = Some(s[2..].to_string());
             }
             s if s.starts_with("-X") && s.len() > 2 => {
                 method = Some(s[2..].to_ascii_uppercase());
@@ -364,8 +387,13 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
         i += 1;
     }
 
-    let ep = expand_api_endpoint(&endpoint?, cwd, temp)?;
+    if let Some(ref jq) = jq_filter {
+        if include_headers || !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
 
+    let ep = expand_api_endpoint(&endpoint?, cwd, temp)?;
     if ep == "graphql" || ep == "/graphql" {
         if paginate {
             return None;
@@ -384,6 +412,9 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
             let op = if is_confirmed_graphql_query(&q) {
                 "gh_read"
             } else if is_confirmed_graphql_mutation(&q) {
+                if jq_filter.is_some() {
+                    return None;
+                }
                 "gh_write"
             } else {
                 return None;
@@ -393,16 +424,20 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
             } else {
                 "api_graphql_mutation"
             };
+            let mut req_fields = vec![
+                ("kind".into(), Json::Str(kind.into())),
+                ("query".into(), Json::Str(q)),
+                ("raw_body".into(), Json::Str(raw_in)),
+                ("headers".into(), Json::Array(headers)),
+                ("include".into(), Json::Bool(include_headers)),
+                ("silent".into(), Json::Bool(silent)),
+            ];
+            if let Some(jq) = jq_filter {
+                req_fields.push(("jq".into(), Json::Str(jq)));
+            }
             return Some(GhParsed {
                 op,
-                fields: vec![
-                    ("kind".into(), Json::Str(kind.into())),
-                    ("query".into(), Json::Str(q)),
-                    ("raw_body".into(), Json::Str(raw_in)),
-                    ("headers".into(), Json::Array(headers)),
-                    ("include".into(), Json::Bool(include_headers)),
-                    ("silent".into(), Json::Bool(silent)),
-                ],
+                fields: req_fields,
                 host_override,
             });
         }
@@ -425,6 +460,9 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
         if !is_query && !is_mutation {
             return None;
         }
+        if is_mutation && jq_filter.is_some() {
+            return None;
+        }
         let (op, kind) = if is_query {
             ("gh_read", "api_graphql")
         } else {
@@ -442,6 +480,9 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
         }
         if !variables.is_empty() {
             req_fields.push(("variables".into(), Json::Object(variables)));
+        }
+        if let Some(jq) = jq_filter {
+            req_fields.push(("jq".into(), Json::Str(jq)));
         }
         return Some(GhParsed {
             op,
@@ -466,21 +507,28 @@ fn parse_gh_api(args: &[String], cwd: &str, temp: &[(String, String)]) -> Option
         if !fields.is_empty() || input_body.is_some() {
             return None;
         }
+        let mut req_fields = vec![
+            ("kind".into(), Json::Str("api".into())),
+            ("endpoint".into(), Json::Str(ep)),
+            ("paginate".into(), Json::Bool(paginate)),
+            ("include".into(), Json::Bool(include_headers)),
+            ("silent".into(), Json::Bool(silent)),
+            ("headers".into(), Json::Array(headers)),
+        ];
+        if let Some(jq) = jq_filter {
+            req_fields.push(("jq".into(), Json::Str(jq)));
+        }
         return Some(GhParsed {
             op: "gh_read",
-            fields: vec![
-                ("kind".into(), Json::Str("api".into())),
-                ("endpoint".into(), Json::Str(ep)),
-                ("paginate".into(), Json::Bool(paginate)),
-                ("include".into(), Json::Bool(include_headers)),
-                ("silent".into(), Json::Bool(silent)),
-                ("headers".into(), Json::Array(headers)),
-            ],
+            fields: req_fields,
             host_override,
         });
     }
 
-    if !matches!(eff_method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") || paginate {
+    if jq_filter.is_some()
+        || !matches!(eff_method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE")
+        || paginate
+    {
         return None;
     }
 
@@ -582,6 +630,7 @@ fn parse_issue_view(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -593,8 +642,14 @@ fn parse_issue_view(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() {
@@ -608,15 +663,24 @@ fn parse_issue_view(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("issue_view".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_issue_list(
@@ -626,6 +690,7 @@ fn parse_issue_list(
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut state = "open".to_string();
     let mut limit: i64 = 30;
     let mut label: Option<String> = None;
@@ -640,6 +705,10 @@ fn parse_issue_list(
             "--json" => {
                 i += 1;
                 fields = Some(args.get(i)?.clone());
+            }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
             }
             "-s" | "--state" => {
                 i += 1;
@@ -659,6 +728,8 @@ fn parse_issue_list(
             }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with("--state=") => state = s["--state=".len()..].to_string(),
             s if s.starts_with("--limit=") => {
                 limit = s["--limit=".len()..].parse::<i64>().ok()?;
@@ -666,6 +737,11 @@ fn parse_issue_list(
             _ => return None,
         }
         i += 1;
+    }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
     }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let fields = fields?;
@@ -682,6 +758,9 @@ fn parse_issue_list(
     if let Some(a) = assignee {
         out.push(("assignee".into(), Json::Str(a)));
     }
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
     Some(out)
 }
 
@@ -693,6 +772,7 @@ fn parse_pr_view(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -704,8 +784,14 @@ fn parse_pr_view(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() || !pos.chars().all(|c| c.is_ascii_digit()) {
@@ -716,15 +802,24 @@ fn parse_pr_view(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("pr_view".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_pr_list(
@@ -734,6 +829,7 @@ fn parse_pr_list(
 ) -> Option<Vec<(String, Json)>> {
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut state = "open".to_string();
     let mut limit: i64 = 30;
     let mut base: Option<String> = None;
@@ -748,6 +844,10 @@ fn parse_pr_list(
             "--json" => {
                 i += 1;
                 fields = Some(args.get(i)?.clone());
+            }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
             }
             "-s" | "--state" => {
                 i += 1;
@@ -767,6 +867,8 @@ fn parse_pr_list(
             }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with("--state=") => state = s["--state=".len()..].to_string(),
             s if s.starts_with("--limit=") => {
                 limit = s["--limit=".len()..].parse::<i64>().ok()?;
@@ -774,6 +876,11 @@ fn parse_pr_list(
             _ => return None,
         }
         i += 1;
+    }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
     }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let fields = fields?;
@@ -790,6 +897,9 @@ fn parse_pr_list(
     if let Some(h) = head {
         out.push(("head".into(), Json::Str(h)));
     }
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
     Some(out)
 }
 
@@ -801,6 +911,7 @@ fn parse_pr_checks(
     let mut num: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut fields: Option<String> = None;
+    let mut jq_filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -812,8 +923,14 @@ fn parse_pr_checks(
                 i += 1;
                 fields = Some(args.get(i)?.clone());
             }
+            "-q" | "--jq" => {
+                i += 1;
+                jq_filter = Some(args.get(i)?.clone());
+            }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--json=") => fields = Some(s["--json=".len()..].to_string()),
+            s if s.starts_with("--jq=") => jq_filter = Some(s["--jq=".len()..].to_string()),
+            s if s.starts_with("-q") && s.len() > 2 => jq_filter = Some(s[2..].to_string()),
             s if s.starts_with('-') => return None,
             pos => {
                 if num.is_some() || !pos.chars().all(|c| c.is_ascii_digit()) {
@@ -824,15 +941,24 @@ fn parse_pr_checks(
         }
         i += 1;
     }
+    if let Some(ref jq) = jq_filter {
+        if !crate::jq::is_supported_filter(jq) {
+            return None;
+        }
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, temp)?;
     let num = num?;
     let fields = fields?;
-    Some(vec![
+    let mut out = vec![
         ("kind".into(), Json::Str("pr_checks".into())),
         ("repo".into(), Json::Str(repo)),
         ("number".into(), Json::Str(num)),
         ("json_fields".into(), Json::Str(fields)),
-    ])
+    ];
+    if let Some(jq) = jq_filter {
+        out.push(("jq".into(), Json::Str(jq)));
+    }
+    Some(out)
 }
 
 fn parse_pr_diff(
@@ -1628,7 +1754,7 @@ mod daemon_side {
             return fallback_json();
         };
 
-        match kind {
+        let res = match kind {
             "api" => exec_api(req, &api_base, token.as_deref(), client),
             "api_graphql" => exec_api_graphql(req, &api_base, token.as_deref(), client),
             "issue_view" => exec_issue_view(req, &api_base, token.as_deref(), client),
@@ -1638,7 +1764,27 @@ mod daemon_side {
             "pr_checks" => exec_pr_checks(req, &api_base, token.as_deref(), client),
             "pr_diff" => exec_pr_diff(req, &api_base, token.as_deref(), client),
             _ => fallback_json(),
+        };
+
+        if let Some(jq_expr) = req.get_str("jq") {
+            if kind == "pr_diff" {
+                return fallback_json();
+            }
+            if res.get_bool("fallback") != Some(true) && res.get_i64("exit_code") == Some(0) {
+                let stdout = res.get_str("stdout").unwrap_or("");
+                let stderr = res.get_str("stderr").unwrap_or("");
+                return match crate::jq::eval_jq_str(jq_expr, stdout.as_bytes(), true, true) {
+                    Some(Ok(out_bytes)) => ok_result(
+                        0,
+                        String::from_utf8_lossy(&out_bytes).into_owned(),
+                        stderr.to_string(),
+                    ),
+                    Some(Err(err_msg)) => ok_result(1, String::new(), format!("{err_msg}\n")),
+                    None => fallback_json(),
+                };
+            }
         }
+        res
     }
 
     pub fn handle_gh_write(

@@ -9,8 +9,8 @@ use crate::text;
 
 const TOOLS: &[&str] = &[
     "base64", "basename", "cat", "cp", "cut", "date", "dirname", "env", "find", "grep", "head",
-    "hostname", "id", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep", "sort", "tail",
-    "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
+    "hostname", "id", "jq", "ls", "mkdir", "printenv", "sed", "seq", "shasum", "sleep", "sort",
+    "tail", "tee", "timeout", "touch", "tr", "uname", "uniq", "wc", "which", "whoami",
 ];
 
 /// The variables of the environment that change the result of a tool.
@@ -87,6 +87,7 @@ fn run_tool(name: &str, args: &[String], io: &mut Io) -> Option<i32> {
         "tee" => tee_tool(args, io),
         "shasum" => shasum_tool(args, io),
         "timeout" => timeout_tool(args, io),
+        "jq" => crate::jq::run(args, io),
         _ => None,
     }
 }
