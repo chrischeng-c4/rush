@@ -266,6 +266,197 @@ fn strip_cond_export_preamble(s: &str) -> Option<(String, &str)> {
     Some((format!("{{ {lhs} || {rhs}; }}"), rest))
 }
 
+/// True if `s` is a single-line `export` argument list with balanced quotes and no
+/// unquoted command-list operators (`;`, `&`, `|`, `\n`).
+fn is_single_line_export_body(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_sq {
+            if c == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if c == b'\\' {
+                if i + 1 >= b.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' => {
+                if i + 1 >= b.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'\n' | b'\r' | b';' | b'&' | b'|' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_sq && !in_dq
+}
+
+/// Strip a multi-line `CLAUDE_ENV_FILE` export block terminated by `\n: && ` or `\n: ; `:
+/// ```text
+/// export A=1
+/// export B=2
+/// : && ...
+/// ```
+fn strip_multiline_export_preamble(s: &str) -> Option<(Vec<String>, &str)> {
+    if !(s.starts_with("\\builtin export ") || s.starts_with("export ")) {
+        return None;
+    }
+    let first_nl = s.find('\n')?;
+    if find_top_level_and_and(&s[..first_nl]).is_some() {
+        return None;
+    }
+    let mut exports = Vec::new();
+    let mut cur = s;
+    loop {
+        let cur_trim = cur.trim_start_matches([' ', '\t']);
+        if let Some(after_colon) = cur_trim.strip_prefix(':') {
+            if !exports.is_empty() {
+                if let Some(rest) = strip_sep(after_colon) {
+                    return Some((exports, rest));
+                }
+            }
+            return None;
+        }
+        let (line, after_nl) = cur.split_once('\n')?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            cur = after_nl;
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("\\builtin export ")
+            .or_else(|| trimmed.strip_prefix("export "))?
+            .trim();
+        if !is_single_line_export_body(body) {
+            return None;
+        }
+        exports.push(format!("export {body}"));
+        cur = after_nl;
+    }
+}
+
+/// Strip Claude Code's nested `rm-guard` conditional `PATH` wrapper:
+/// `{ { \builtin test -x <dir>/rm && \builtin test -r <dir>/rm && \builtin test -x /bin/sh && \builtin export PATH=<dir>"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; } && `
+/// and normalize it to a zsh/rush-compatible conditional `PATH` prepend.
+fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
+    let after_outer = s.strip_prefix("{ ")?;
+    let inner_start = after_outer.strip_prefix("{ ")?;
+    let inner_close = inner_start.find("; }")?;
+    let inner = inner_start[..inner_close].trim();
+    let after_inner = &inner_start[inner_close + "; }".len()..];
+    let after_ok = strip_quiet_ok(after_inner)?;
+    let after_outer_close = after_ok.trim_start_matches(' ').strip_prefix("; }")?;
+    let rest = strip_sep(after_outer_close)?;
+
+    let parts: Vec<&str> = inner.split(" && ").collect();
+    if parts.len() != 4 && parts.len() != 5 {
+        return None;
+    }
+    fn strip_bi(p: &str) -> &str {
+        let t = p.trim();
+        t.strip_prefix("\\builtin ").unwrap_or(t)
+    }
+    let p0 = strip_bi(parts[0]).strip_prefix("test -x ")?.trim();
+    let (rm_bin, rem0) = take_word(p0)?;
+    if !rem0.is_empty() {
+        return None;
+    }
+    let p1 = strip_bi(parts[1]).strip_prefix("test -r ")?.trim();
+    let (rm_bin2, rem1) = take_word(p1)?;
+    if !rem1.is_empty() || rm_bin2 != rm_bin {
+        return None;
+    }
+    if strip_bi(parts[2]) != "test -x /bin/sh" {
+        return None;
+    }
+    let p3 = strip_bi(parts[3])
+        .strip_prefix("export PATH=")?
+        .strip_suffix("\"${PATH:+:$PATH}\"")?;
+    let (dir, rem3) = take_word(p3)?;
+    if !rem3.is_empty() {
+        return None;
+    }
+    if parts.len() == 5 && strip_bi(parts[4]) != "shopt -s checkhash" {
+        return None;
+    }
+    if !dir.starts_with('/') || dir.contains(['\'', '"', '$', '`', '\\', '\n', '\r', '\0']) {
+        return None;
+    }
+    if rm_bin != format!("{}/rm", dir.trim_end_matches('/')) {
+        return None;
+    }
+    Some((
+        format!(
+            "{{ test -x '{rm_bin}' && test -r '{rm_bin}' && test -x /bin/sh && export PATH='{dir}'\"${{PATH:+:$PATH}}\" || :; }}"
+        ),
+        rest,
+    ))
+}
+
+/// Strip Claude Code's leading `BASH_VERSINFO` bash-2/3 version guard when `BASH_VERSINFO`
+/// is unset (or empty) in the process environment. If `BASH_VERSINFO` is set and non-empty,
+/// returns `None` so `/bin/zsh` executes the guard for exact parity.
+fn strip_bash_versinfo_guard(s: &str) -> Option<&str> {
+    let inner_start = s.strip_prefix("{ ")?;
+    let close = inner_start.find(";; esac; }")?;
+    let after_brace = &inner_start[close + ";; esac; }".len()..];
+    let rest = strip_sep(after_brace)?;
+    let case_body = inner_start[..close].trim();
+    let body = case_body
+        .strip_prefix("case \"${BASH_VERSINFO-}\" in '2'|'3')")
+        .or_else(|| case_body.strip_prefix("case \"${BASH_VERSINFO:-}\" in '2'|'3')"))?;
+    let mut saw_exit = false;
+    for stmt in body.split(';') {
+        let t = stmt.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let norm = t.strip_prefix("\\builtin ").unwrap_or(t);
+        if norm == "exit 126" || norm == "\\exit 126" {
+            saw_exit = true;
+        } else if norm == "printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2"
+            || norm == "printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION:-}\" >&2"
+        {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if !saw_exit {
+        return None;
+    }
+    if std::env::var_os("BASH_VERSINFO").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    Some(rest)
+}
+
 fn strip_stdin_null_prefix(s: &str) -> Option<&str> {
     s.strip_prefix("< /dev/null ")
         .or_else(|| s.strip_prefix("</dev/null "))
@@ -281,6 +472,11 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     let mut rest = trimmed;
     let mut snapshot = None;
     let mut preamble = Vec::new();
+
+    // Optional leading BASH_VERSINFO version guard before snapshot sourcing
+    while let Some(r) = strip_bash_versinfo_guard(rest.trim_start_matches(' ')) {
+        rest = r;
+    }
 
     // Optional snapshot source prefix: `source <word> <quiet_ok> <sep>` or `. <word> <quiet_ok> <sep>`
     if let Some(r) = rest
@@ -328,6 +524,11 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
             }
             let after_ok = strip_quiet_ok(&r[redir_pos..])?;
             rest = strip_sep(after_ok)?;
+        } else if let Some(r) = strip_bash_versinfo_guard(rest) {
+            rest = r;
+        } else if let Some((stmt, r)) = strip_rm_guard_preamble(rest) {
+            preamble.push(stmt);
+            rest = r;
         } else if let Some(r) = strip_option_brace_preamble(rest) {
             rest = r;
         } else if let Some(r) = strip_unalias_preamble(rest) {
@@ -335,13 +536,16 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         } else if let Some((stmt, r)) = strip_cond_export_preamble(rest) {
             preamble.push(stmt);
             rest = r;
+        } else if let Some((stmts, r)) = strip_multiline_export_preamble(rest) {
+            preamble.extend(stmts);
+            rest = r;
         } else if let Some(r) = rest
             .strip_prefix("\\builtin export ")
             .or_else(|| rest.strip_prefix("export "))
         {
             let sep = find_top_level_and_and(r)?;
             let body = r[..sep].trim();
-            if body.is_empty() {
+            if !is_single_line_export_body(body) {
                 return None;
             }
             preamble.push(format!("export {body}"));
@@ -352,7 +556,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         {
             let sep = find_top_level_and_and(r)?;
             let body = r[..sep].trim();
-            if body.is_empty() {
+            if !is_single_line_export_body(body) {
                 return None;
             }
             preamble.push(format!("unset {body}"));
