@@ -310,3 +310,210 @@ fn shim_safe_literal_source_runs_in_rush_and_unsafe_falls_back() {
         );
     }
 }
+
+/// Issue #24: `run_shim(Dialect::Zsh)` routes Claude Code Bash invocations (>100 KB snapshot
+/// with `extendedglob` + `#23` preambles, and snapshot-less wrappers) through the agent
+/// invocation pipeline while preserving guard checks and non-recursive `exec_real_shell` fallback.
+#[test]
+fn zsh_shim_routes_claude_code_invocations_through_agent_pipeline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = ShimEnv::new("024-zsh-shim-claude");
+    let home_str = e.fx.dir.to_str().unwrap().to_string();
+    let snaps_dir = e.fx.dir.join("shell-snapshots");
+    std::fs::create_dir_all(&snaps_dir).unwrap();
+
+    // >100 KB zsh snapshot with `extendedglob`, `nocaseglob`, `numericglobsort`.
+    let big_snap = snaps_dir.join("snapshot-zsh-big.sh");
+    let mut snap_body = String::from(
+        "# Large macOS/oh-my-zsh snapshot (>100 KB)\n\
+         unalias -a 2>/dev/null || true\n\
+         setopt extendedglob\n\
+         setopt nocaseglob\n\
+         setopt numericglobsort\n\
+         export PATH='/usr/bin:/bin'\n",
+    );
+    for i in 0..2200 {
+        snap_body.push_str(&format!(
+            "# snapshot filler line {i:04}: 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    assert!(snap_body.len() > 100_000, "snapshot should exceed 100 KB");
+    std::fs::write(&big_snap, &snap_body).unwrap();
+
+    // Executable rm-guard directory.
+    let rm_dir = e.fx.dir.join("rm-guard-024");
+    std::fs::create_dir_all(&rm_dir).unwrap();
+    let rm_bin = rm_dir.join("rm");
+    std::fs::write(&rm_bin, "#!/bin/sh\nexec /bin/rm \"$@\"\n").unwrap();
+    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cwd_file = e.fx.dir.join("cwd-024");
+    let cwd_str = cwd_file.display().to_string();
+    let snap_str = big_snap.display().to_string();
+    let rm_dir_str = rm_dir.display().to_string();
+    let clean_home = [("HOME", home_str.as_str())];
+
+    // 1. Full Claude Code invocation with >100 KB snapshot + #23 preambles via `shims/zsh -c` and `-c -l`.
+    let big_inv = format!(
+        "{{ case \"${{BASH_VERSINFO-}}\" in '2'|'3') \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${{BASH_VERSION-}}\" >&2; \\builtin exit 126; \\exit 126;; esac; }} && \
+         source {snap_str} 2>/dev/null || true && \
+         {{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \
+         export RUSH_SHIM_A=alpha\nexport RUSH_SHIM_B=\"$RUSH_SHIM_A/beta\"\n: && \
+         {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && \
+         eval 'printf \"%s|%s\\n\" \"$RUSH_SHIM_B\" \"$(echo ok)\"' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    for argv in [
+        &["-c", big_inv.as_str()][..],
+        &["-c", "-l", big_inv.as_str()][..],
+    ] {
+        let _ = std::fs::remove_file(&cwd_file);
+        let (r, trace) = e.run_shim("zsh", argv, &clean_home);
+        let rcwd = std::fs::read_to_string(&cwd_file).ok();
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            "rush",
+            "expected rush for zsh {argv:?}, got trace={trace:?}"
+        );
+        assert_eq!(r.code, 0, "stderr={}", r.stderr);
+        assert_eq!(r.stdout, "alpha/beta|ok\n");
+        assert!(rcwd.is_some(), "cwd file must be written");
+
+        let _ = std::fs::remove_file(&cwd_file);
+        let ref_out = run_in(&e.fx.dir, "/bin/zsh", &["-c", &big_inv], None, &clean_home);
+        let zcwd = std::fs::read_to_string(&cwd_file).ok();
+        assert_eq!(
+            (r.stdout, r.stderr, r.code, rcwd),
+            (ref_out.stdout, ref_out.stderr, ref_out.code, zcwd),
+            "parity mismatch for {argv:?}"
+        );
+    }
+
+    // 2. Snapshot-less Claude Code wrapper via `shims/zsh -c`.
+    let snapless_inv = format!(
+        "export RUSH_SL_1=one\nexport RUSH_SL_2=two\n: && \
+         {{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \
+         eval 'printf \"%s:%s\\n\" \"$RUSH_SL_1\" \"$RUSH_SL_2\"' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let _ = std::fs::remove_file(&cwd_file);
+    let (r, trace) = e.run_shim("zsh", &["-c", &snapless_inv], &clean_home);
+    let rcwd = std::fs::read_to_string(&cwd_file).ok();
+    assert_eq!(
+        trace.split('\t').next().unwrap_or(""),
+        "rush",
+        "snapshot-less Claude wrapper must run in rush, got trace={trace:?}"
+    );
+    assert_eq!(r.stdout, "one:two\n");
+    let _ = std::fs::remove_file(&cwd_file);
+    let ref_out = run_in(
+        &e.fx.dir,
+        "/bin/zsh",
+        &["-c", &snapless_inv],
+        None,
+        &clean_home,
+    );
+    let zcwd = std::fs::read_to_string(&cwd_file).ok();
+    assert_eq!(
+        (r.stdout, r.stderr, r.code, rcwd),
+        (ref_out.stdout, ref_out.stderr, ref_out.code, zcwd)
+    );
+
+    // 3. `snapshot-bash-*` and zsh-only command inside wrapper fall back via `exec_real_shell` without recursion.
+    let bash_snap = snaps_dir.join("snapshot-bash-024.sh");
+    std::fs::write(&bash_snap, "# bash snapshot\n").unwrap();
+    let bash_inv = format!(
+        "source {} 2>/dev/null || true && eval 'echo from-bash-snap' < /dev/null && pwd -P >| {cwd_str}",
+        bash_snap.display()
+    );
+    let (r, trace) = e.run_shim("zsh", &["-c", &bash_inv], &clean_home);
+    assert_eq!(
+        trace.split('\t').next().unwrap_or(""),
+        "zsh",
+        "snapshot-bash must defer to real zsh: {trace:?}"
+    );
+    assert_eq!(r.code, 0);
+    assert_eq!(r.stdout, "from-bash-snap\n");
+
+    let zsh_arr_inv = format!(
+        "source {snap_str} 2>/dev/null || true && eval 'arr=(first second); echo $arr[2]' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (r, trace) = e.run_shim("zsh", &["-c", &zsh_arr_inv], &clean_home);
+    assert_eq!(
+        trace.split('\t').next().unwrap_or(""),
+        "zsh",
+        "zsh array syntax must defer cleanly without loop: {trace:?}"
+    );
+    assert_eq!(r.code, 0);
+    assert_eq!(r.stdout, "second\n");
+
+    // 4. Destructive command inside Claude Code wrapper through `shims/zsh` is still blocked.
+    let evil_inv = format!(
+        "source {snap_str} 2>/dev/null || true && eval 'sudo rm -rf /' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (r, trace) = e.run_shim("zsh", &["-c", &evil_inv], &clean_home);
+    assert_eq!(trace.split('\t').next().unwrap_or(""), "blocked");
+    assert_eq!(r.code, 126);
+}
+
+/// Issue #24: safe `\builtin <cmd>` runs in-process in zsh/bash shims, while unsafe
+/// `\builtin` forms and POSIX `sh` fall back cleanly to the real shell without recursion.
+#[test]
+fn shim_safe_backslash_builtin_runs_in_rush_and_unsafe_falls_back_without_loop() {
+    let e = ShimEnv::new("024-shim-builtin");
+    let home_str = e.fx.dir.to_str().unwrap().to_string();
+    let clean_home = [("HOME", home_str.as_str())];
+    std::fs::create_dir_all(e.fx.dir.join("sub")).unwrap();
+
+    // Safe `\builtin <cmd>` cases in zsh and bash shims -> must run in `rush` and match real shell.
+    let safe_cases = [
+        ("zsh", "\\builtin echo hi && \\builtin printf '%s\\n' ok", "/bin/zsh"),
+        ("zsh", "\\builtin test -d sub && \\builtin [ -d sub ] && \\builtin true && \\builtin : && \\builtin echo yes", "/bin/zsh"),
+        ("zsh", "\\builtin false; \\builtin echo $?", "/bin/zsh"),
+        ("zsh", "\\builtin export BX=42 && \\builtin echo \"$BX\" && \\builtin unset BX && \\builtin echo \"[${BX-empty}]\"", "/bin/zsh"),
+        ("zsh", "\\builtin cd sub && \\builtin pwd -P", "/bin/zsh"),
+        ("zsh", "f() { \\builtin return 7; }; f; \\builtin echo $?", "/bin/zsh"),
+        ("zsh", "\\builtin exit 0", "/bin/zsh"),
+        ("bash", "\\builtin echo from-bash && \\builtin export BSH=1 && \\builtin printf '%s\\n' \"$BSH\"", "/bin/bash"),
+    ];
+    for (shim, script, real_shell) in safe_cases {
+        let (r, trace) = e.run_shim(shim, &["-c", script], &clean_home);
+        let ref_out = run_in(&e.fx.dir, real_shell, &["-c", script], None, &clean_home);
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            "rush",
+            "expected rush for {shim} `{script}`, got trace={trace:?}"
+        );
+        assert_eq!(
+            (r.stdout, r.stderr, r.code),
+            (ref_out.stdout, ref_out.stderr, ref_out.code),
+            "parity mismatch for {shim} `{script}`"
+        );
+    }
+
+    // Unsafe `\builtin` forms and `sh` dialect -> must defer via `exec_real_shell` without recursion.
+    let fallback_cases = [
+        (
+            "zsh",
+            "\\builtin setopt NO_EXTENDED_GLOB; echo ok",
+            "/bin/zsh",
+        ),
+        ("zsh", "\\builtin eval 'echo evaled'", "/bin/zsh"),
+        ("zsh", "\\builtin", "/bin/zsh"),
+        ("bash", "\\builtin shopt -u extglob; echo ok", "/bin/bash"),
+        ("sh", "\\builtin echo hi", "/bin/sh"),
+    ];
+    for (shim, script, real_shell) in fallback_cases {
+        let (r, trace) = e.run_shim(shim, &["-c", script], &clean_home);
+        let ref_out = run_in(&e.fx.dir, real_shell, &["-c", script], None, &clean_home);
+        assert_eq!(
+            trace.split('\t').next().unwrap_or(""),
+            shim,
+            "expected fallback to {shim} for `{script}`, got trace={trace:?}"
+        );
+        assert_eq!(r.code, ref_out.code, "code mismatch for {shim} `{script}`");
+        assert_eq!(
+            r.stdout, ref_out.stdout,
+            "stdout mismatch for {shim} `{script}`"
+        );
+    }
+}

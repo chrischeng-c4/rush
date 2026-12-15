@@ -4069,6 +4069,11 @@ const SHIM_UNSUPPORTED_CMDS: &[&str] = &[
     "builtin",
 ];
 
+const SAFE_BUILTIN_TARGETS: &[&str] = &[
+    "echo", "printf", "test", "[", "true", "false", "pwd", "cd", "export", "unset", "return",
+    "exit", ":",
+];
+
 #[derive(Default)]
 struct DialectCheckState {
     cwd_changed: bool,
@@ -4261,6 +4266,16 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     if matches!(name.as_str(), "source" | ".") {
                         return check_dialect_source(&name, sc, dialect, state);
                     }
+                    if name == "builtin" && dialect != Dialect::Sh {
+                        if let Some(target) = sc.words.get(1).and_then(literal) {
+                            if SAFE_BUILTIN_TARGETS.contains(&target.as_str()) {
+                                if target == "cd" {
+                                    state.cwd_changed = true;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     if matches!(name.as_str(), "cd" | "pushd" | "popd" | "chdir") {
                         state.cwd_changed = true;
                     }
@@ -4359,6 +4374,9 @@ fn check_dialect_parts(
     dialect: Dialect,
     state: &mut DialectCheckState,
 ) -> Reason {
+    if !quoted && matches!(parts, [Part::Lit(s)] if s == "[" || s == "]") {
+        return Ok(());
+    }
     if !quoted && dialect == Dialect::Zsh {
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
@@ -4482,6 +4500,84 @@ fn check_dialect_parts(
     Ok(())
 }
 
+/// Route Claude Code Bash tool invocations received by `shims/zsh -c` through the
+/// `parse_invocation` -> `load_index` -> `guard::check` -> `Check::whole` -> `execute_rush_prog`
+/// pipeline, falling back via `exec_real_shell` (never `hand_over`) so `RUSH_SHIM_BYPASS=1`
+/// and `"fallback_zsh"` telemetry are always preserved without recursion.
+fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
+    if text.contains("/shell-snapshots/snapshot-bash-") {
+        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
+    }
+    let Some(parsed) = parse_invocation(text) else {
+        exec_real_shell(Dialect::Zsh, raw, "the form of the invocation is not known");
+    };
+    if parsed
+        .snapshot
+        .as_deref()
+        .is_some_and(|s| s.contains("snapshot-bash-"))
+    {
+        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
+    }
+    let index = match &parsed.snapshot {
+        Some(snap) => load_index(snap),
+        None => Index::empty(),
+    };
+    let eff_index = index.effective(&parsed);
+    let prog = match parser::parse_zsh(&parsed.command) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(reason) = guard::deny_text(&parsed.command) {
+                blocked(&reason);
+            }
+            exec_real_shell(
+                Dialect::Zsh,
+                raw,
+                &format!("rush cannot parse the command: {}", e.msg),
+            );
+        }
+    };
+    let verdict = guard::check(&prog);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    let mut guard_denied_in_source = None;
+    let to_zsh = if !quiet_zshenv() {
+        Some("`.zshenv' has a statement that rush does not run".to_string())
+    } else if eff_index.ok {
+        if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
+            Some(reason)
+        } else {
+            let check = Check::new(&eff_index, &parsed.command);
+            let res = check.whole(&prog).err();
+            guard_denied_in_source = check.guard_denied.into_inner();
+            res
+        }
+    } else {
+        Some("the snapshot has a statement that rush cannot apply".to_string())
+    };
+    if let Some(reason) = guard_denied_in_source {
+        blocked(&reason);
+    }
+    if let Some(reason) = to_zsh {
+        match verdict {
+            Verdict::Runtime(what) => blocked(&format!(
+                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
+            )),
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(&parsed.command) {
+                    blocked(&r);
+                }
+            }
+            _ => {}
+        }
+        exec_real_shell(Dialect::Zsh, raw, &reason);
+    }
+    trace("rush", Dialect::Zsh.name());
+    let real_zsh = real_shell_for(Dialect::Zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &real_zsh);
+    unsafe { libc::_exit(st & 0xff) }
+}
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
@@ -4521,6 +4617,9 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     let Some(cmd_str) = raw[i].to_str() else {
         exec_real_shell(dialect, raw, "non-UTF-8 command");
     };
+    if dialect == Dialect::Zsh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
+        run_shim_claude_zsh(raw, cmd_str);
+    }
     let prog = match if dialect == Dialect::Zsh {
         parser::parse_zsh(cmd_str)
     } else {
