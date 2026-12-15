@@ -1546,3 +1546,83 @@ impl<'a> Parser<'a> {
         Ok(CondExpr::Word(w1))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_edge_syntax_escapes_and_errors() {
+        // Here-doc with no body -> incomplete error
+        assert!(parse("cat <<EOF").unwrap_err().incomplete);
+        // Here-doc with double-quoted delimiter & non-literal delimiter error
+        assert!(parse("cat <<\"EOF\"\nhi\nEOF\n").is_ok());
+        assert!(parse("cat <<$DELIM\nhi\n").is_err());
+
+        // Redirections: `<>`, `>|`, process substitution `>(...)`, missing target
+        assert!(parse("cat <> /tmp/x >| /tmp/y").is_ok());
+        assert!(parse("cat >(wc)").is_err());
+        assert!(parse("cat >").is_err());
+        assert!(parse("cat 2>").is_err());
+        assert!(parse("echo hi; >").is_err());
+
+        // Multibyte UTF-8, trailing backslash, tilde in word, DQ line continuation & backtick
+        assert!(parse("echo café \\").is_ok());
+        assert!(parse("echo a~b \"line\\\ncont `echo \\`hi\\` \\$x`\"").is_ok());
+        assert!(parse("echo `unterminated").is_err());
+        assert!(parse("echo `if true; then`").is_err());
+        assert!(parse("echo $((1 + (2))").is_err());
+
+        // ANSI-C `$'...'` escapes (octal, hex, unicode, control, unterminated)
+        assert!(parse("echo $'\\r\\a\\b\\e\\E\\f\\v\\101\\x42\\u0043\\U0001F600'").is_ok());
+        assert!(parse("echo $'unterminated").is_err());
+        assert!(parse("echo $'bad\\").is_err());
+
+        // Parameter expansions: `=`, `+`, escaped chars, DQ, `$`, backtick, unterminated & bad sub
+        assert!(parse("echo ${a=1} ${a+2} ${a:-\"x\"`echo y`\\$\\a}").is_ok());
+        assert!(parse("echo ${").is_err());
+        assert!(parse("echo ${+}").is_err());
+        assert!(parse("echo ${a").is_err());
+        assert!(parse("echo ${a@}").is_err());
+        assert!(parse("echo ${a:-").is_err());
+
+        // Compound errors: `for`, `case`, `(( ... ))`, bad func name, `[[ ... ]]`
+        assert!(parse("for 1bad in a; do :; done").is_err());
+        assert!(parse("for; do :; done").is_err());
+        assert!(parse("for x in a; echo hi").is_err());
+        assert!(parse("case x in a) echo 1;; esac").is_ok());
+        assert!(parse("case x in a) echo 1\nesac").is_ok());
+        assert!(parse("case x; esac").is_err());
+        assert!(parse("case x in ) ;; esac").is_err());
+        assert!(parse("case x in a) echo 1; ) esac").is_err());
+        assert!(parse("$x() { :; }").is_err());
+        assert!(parse("(( 1 + 1 ))").is_err());
+        assert!(parse("echo\n)").is_err());
+
+        // Zsh `[[ ... ]]` edges: `! == x`, missing `]]`, bad token, invalid zsh modifier
+        assert!(parse_zsh("[[ ! == foo ]]").is_ok());
+        assert!(parse_zsh("[[ -n a").is_err());
+        assert!(parse_zsh("[[ ; ]]").is_err());
+        assert!(parse_zsh("[[ ! ; ]]").is_err());
+        assert!(parse_zsh("[[ ( -n a ) ]]").is_ok());
+        assert!(parse_zsh("[[ ( -n a").is_err());
+        assert!(parse_zsh("echo ${a:z}").is_ok());
+
+        // Close split gaps in `parser.rs`: comments, line continuations, heredocs (`<<-`),
+        // here-strings (`<<<`), compound forms (if/elif/else, while, until, for, brace, subshell,
+        // pipelines, `!`, `&&`/`||`, `&`), DQ escapes, param words with single quotes.
+        assert!(parse("# comment\necho a\\\nb \"\\$\\`\\\\\\\"\" ${x:-'sq'}").is_ok());
+        assert!(parse("cat <<-EOF\n\thello\n\tEOF\n").is_ok());
+        assert!(parse("cat <<< 'hi'").is_ok());
+        assert!(parse("if true; then echo 1; elif false; then echo 2; else echo 3; fi").is_ok());
+        assert!(parse("while false; do :; done; until true; do :; done").is_ok());
+        assert!(parse("for i; do echo $i; done; (echo sub) & ! true | false").is_ok());
+        assert!(parse_zsh("[[ a == b && ( ! -z c || d != e ) ]]").is_ok());
+        // Wave M + P + Q: `read_ansi_c` + unquoted/DQ `take_char` UTF-8 + `parse_command` unexpected token & case/brace
+        assert!(parse("echo $'a\\nb\\tc\\1z\\x4z\\u41' '中文😀' café 中文 😀 \"中文😀\"").is_ok());
+        assert!(parse("echo ${a=1} ${a+2} ${a:=3} ${a:+4}").is_ok());
+        assert!(parse("echo a; )").is_err());
+        assert!(parse("echo a; ;;").is_err());
+        assert!(parse("case x in a|b) echo 1;; esac").is_ok());
+    }
+}

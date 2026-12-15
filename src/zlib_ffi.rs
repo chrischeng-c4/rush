@@ -330,3 +330,36 @@ pub fn zlib_compress_level(input: &[u8], level: i32) -> Result<Vec<u8>, String> 
 pub fn zlib_compress(input: &[u8]) -> Result<Vec<u8>, String> {
     zlib_compress_level(input, Z_DEFAULT_COMPRESSION)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zlib_roundtrip_and_error_branches() {
+        let data = b"hello zlib world! ".repeat(200);
+        let comp = zlib_compress(&data).unwrap();
+        let (dec, used) = zlib_decompress_stream(&comp, None).unwrap();
+        assert_eq!(dec, data);
+        assert_eq!(used, comp.len());
+
+        // Empty input compress/decompress
+        let c0 = zlib_compress(b"").unwrap();
+        let (d0, _) = zlib_decompress_stream(&c0, None).unwrap();
+        assert!(d0.is_empty());
+
+        // Invalid level -> deflateInit_ error
+        assert!(zlib_compress_level(b"hi", 99).is_err());
+
+        // Truncated & corrupt streams
+        assert!(zlib_decompress_stream(&comp[..comp.len() / 2], None).is_err());
+        assert!(zlib_decompress_stream(&[0x78, 0x9c], None).is_err());
+        assert!(zlib_decompress_stream(&[0x00, 0x01, 0x02, 0x03], None).is_err());
+        // Wave V: small size hint & multi-chunk >64KiB compress (`Z_NO_FLUSH`)
+        assert!(zlib_decompress_stream(&comp, Some(10)).is_ok());
+        let big = b"0123456789abcdef".repeat(6000);
+        let cbig = zlib_compress(&big).unwrap();
+        let (dbig, _) = zlib_decompress_stream(&cbig, None).unwrap();
+        assert_eq!(dbig.len(), big.len());
+    }
+}

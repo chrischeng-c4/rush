@@ -1475,3 +1475,313 @@ pub fn parse_tag(data: &[u8]) -> Result<Tag, String> {
         object_type: object_type.ok_or_else(|| "tag missing type".to_string())?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_application_tag_commit_and_hex_prefix_coverage() {
+        // 1. apply_delta: base "hello world" (11) -> result "hello rust!" (11)
+        // Copy 6 bytes from offset 0 ("hello "), then insert 5 bytes ("rust!")
+        let base = b"hello world";
+        let delta = [
+            11u8,        // base size
+            11u8,        // result size
+            0x80 | 0x10, // copy: size byte 0 present (offset=0)
+            6u8,         // copy len = 6
+            5u8,         // insert 5 bytes
+            b'r',
+            b'u',
+            b's',
+            b't',
+            b'!',
+        ];
+        assert_eq!(apply_delta(base, &delta).unwrap(), b"hello rust!");
+
+        // Copy with non-zero offset (offset=6, len=5 -> "world")
+        let delta2 = [11u8, 5u8, 0x80 | 0x01 | 0x10, 6u8, 5u8];
+        assert_eq!(apply_delta(base, &delta2).unwrap(), b"world");
+
+        // Error paths: base size mismatch, opcode 0, truncated insert, result size mismatch
+        assert!(apply_delta(b"short", &delta).is_err());
+        assert!(apply_delta(base, &[11u8, 1u8, 0u8]).is_err());
+        assert!(apply_delta(base, &[11u8, 5u8, 5u8, b'a']).is_err());
+        assert!(apply_delta(base, &[11u8, 99u8, 1u8, b'x']).is_err());
+
+        // 2. parse_tag for all object types & missing fields
+        let z = "0".repeat(40);
+        for (ty, expected) in [
+            ("commit", ObjType::Commit),
+            ("tree", ObjType::Tree),
+            ("blob", ObjType::Blob),
+            ("tag", ObjType::Tag),
+        ] {
+            let raw = format!("object {z}\ntype {ty}\ntag v1\n\nmsg\n");
+            let t = parse_tag(raw.as_bytes()).unwrap();
+            assert_eq!(t.object_type, expected);
+        }
+        assert!(parse_tag(b"type commit\n").is_err());
+        assert!(parse_tag(format!("object {z}\ntype bogus\n").as_bytes()).is_err());
+
+        // 3. matches_hex_prefix
+        let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert!(oid.matches_hex_prefix("012345"));
+        assert!(oid.matches_hex_prefix("01234"));
+        assert!(!oid.matches_hex_prefix("012346"));
+        assert!(!oid.matches_hex_prefix("zzzz"));
+
+        // 4. parse_commit with encoding, multiple parents, and multi-line gpgsig
+        let raw_commit = format!(
+            "tree {z}\nparent {z}\nparent {z}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\nencoding UTF-8\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQIzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\nSubject line\n\nBody\n"
+        );
+        let c = parse_commit(raw_commit.as_bytes()).unwrap();
+        assert_eq!(c.parents.len(), 2);
+        assert_eq!(c.message, "Subject line\n\nBody\n");
+        assert!(parse_commit(b"not a commit").is_err());
+
+        // 5. Oid::from_hex error paths
+        assert!(Oid::from_hex("short").is_none());
+        assert!(Oid::from_hex(&"g".repeat(40)).is_none());
+
+        // 6. write_ref_atomic
+        let tmp = std::env::temp_dir().join(format!("rush-obj-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ref_path = tmp.join("refs/heads/test");
+        write_ref_atomic(&ref_path, format!("{z}\n").as_bytes()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&ref_path).unwrap(),
+            format!("{z}\n")
+        );
+
+        // 7. Synthetic packfile (.pack + .idx v2) with REF_DELTA + large-offset table entry
+        let pack_repo = tmp.join("pack_repo");
+        let objects_dir = pack_repo.join("objects");
+        let pack_dir = objects_dir.join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let sha1 = |data: &[u8]| -> [u8; 20] {
+            let mut h = Sha1::new();
+            h.update(data);
+            h.finish_bytes()
+        };
+        let store = ObjectStore::new(pack_repo.clone(), pack_repo.clone()).unwrap();
+        let base_data = b"hello world base content\n";
+        let base_oid = store.write_loose_object(ObjType::Blob, base_data).unwrap();
+        // Delta: base len 25 -> result len 26 ("hello world patched!\n" -> let's copy 12 + insert 9 = 21)
+        let delta_bytes: Vec<u8> = vec![
+            base_data.len() as u8, // base size = 25
+            21u8,                  // result size = 21
+            0x80 | 0x10,           // copy offset=0, size byte 0
+            12u8,                  // "hello world "
+            9u8,                   // insert 9 bytes: "patched!\n"
+            b'p',
+            b'a',
+            b't',
+            b'c',
+            b'h',
+            b'e',
+            b'd',
+            b'!',
+            b'\n',
+        ];
+        let result_data = b"hello world patched!\n";
+        let result_oid = Oid(sha1(
+            &[
+                format!("blob {}\0", result_data.len()).as_bytes(),
+                result_data,
+            ]
+            .concat(),
+        ));
+        let delta_z = zlib_compress(&delta_bytes).unwrap();
+        // Build .pack with 1 REF_DELTA entry at offset 12
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&1u32.to_be_bytes());
+        let entry_off = pack.len() as u64; // 12
+                                           // Pack header for type 7 (REF_DELTA) and uncompressed size delta_bytes.len()
+        let sz = delta_bytes.len();
+        let mut b0 = (7u8 << 4) | ((sz & 0x0f) as u8);
+        let mut rem = sz >> 4;
+        if rem > 0 {
+            b0 |= 0x80;
+        }
+        pack.push(b0);
+        while rem > 0 {
+            let mut nb = (rem & 0x7f) as u8;
+            rem >>= 7;
+            if rem > 0 {
+                nb |= 0x80;
+            }
+            pack.push(nb);
+        }
+        pack.extend_from_slice(&base_oid.0);
+        pack.extend_from_slice(&delta_z);
+        let pack_sha = sha1(&pack);
+        pack.extend_from_slice(&pack_sha);
+        std::fs::write(pack_dir.join("pack-test.pack"), &pack).unwrap();
+
+        // Build .idx v2 with 1 object pointing via 64-bit large-offset table (MSB set!)
+        let mut idx = Vec::new();
+        idx.extend_from_slice(&[0xff, b't', b'O', b'c']);
+        idx.extend_from_slice(&2u32.to_be_bytes());
+        let first_byte = result_oid.0[0] as usize;
+        for b in 0..256 {
+            let cnt: u32 = if b >= first_byte { 1 } else { 0 };
+            idx.extend_from_slice(&cnt.to_be_bytes());
+        }
+        idx.extend_from_slice(&result_oid.0);
+        idx.extend_from_slice(&0u32.to_be_bytes()); // crc
+        idx.extend_from_slice(&0x8000_0000u32.to_be_bytes()); // large offset index 0
+        idx.extend_from_slice(&entry_off.to_be_bytes()); // 8-byte offset = 12
+        idx.extend_from_slice(&pack_sha);
+        let idx_sha = sha1(&idx);
+        idx.extend_from_slice(&idx_sha);
+        std::fs::write(pack_dir.join("pack-test.idx"), &idx).unwrap();
+
+        let store2 = ObjectStore::new(pack_repo.clone(), pack_repo.clone()).unwrap();
+        let obj = store2.read_object(&result_oid).unwrap();
+        assert_eq!(obj.kind, ObjType::Blob);
+        assert_eq!(obj.data, result_data);
+        assert!(store2.object_exists(&result_oid));
+
+        // 8. Pass 11 extra objects coverage: to_short_hex, multi-byte apply_delta copy offset/size,
+        //    PackFile::open error paths (too small, v1, v3, truncated v2), resolve_rev edge cases
+        assert_eq!(result_oid.to_short_hex(7).len(), 7);
+        let big_base = vec![b'A'; 300];
+        // Copy 256 bytes from offset 20 (offset byte 0=20, size byte 1=1 -> 256)
+        let d_multi = [
+            0xac,
+            0x02, // base size = 300 (0x2c | 0x80, 0x02)
+            0x80,
+            0x02,               // result size = 256
+            0x80 | 0x01 | 0x20, // copy: off byte 0 + size byte 1
+            20u8,
+            1u8,
+        ];
+        assert_eq!(apply_delta(&big_base, &d_multi).unwrap().len(), 256);
+        // Delta target too large (> 256 MiB)
+        assert!(apply_delta(&big_base, &[0xac, 0x02, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err());
+
+        // PackFile::open error paths
+        let bad_dir = tmp.join("bad_packs");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let idx_small = bad_dir.join("small.idx");
+        std::fs::write(&idx_small, b"tiny").unwrap();
+        assert!(PackFile::open(&idx_small).is_err());
+        let idx_v1 = bad_dir.join("v1.idx");
+        std::fs::write(&idx_v1, vec![0u8; 1064]).unwrap();
+        assert!(PackFile::open(&idx_v1).is_err());
+        let idx_v3 = bad_dir.join("v3.idx");
+        let mut v3_bytes = vec![0u8; 1064];
+        v3_bytes[..4].copy_from_slice(&[0xff, b't', b'O', b'c']);
+        v3_bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&idx_v3, &v3_bytes).unwrap();
+        assert!(PackFile::open(&idx_v3).is_err());
+        let idx_trunc = bad_dir.join("trunc.idx");
+        let mut tr_bytes = vec![0u8; 1064];
+        tr_bytes[..4].copy_from_slice(&[0xff, b't', b'O', b'c']);
+        tr_bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
+        tr_bytes[8 + 255 * 4..8 + 256 * 4].copy_from_slice(&10u32.to_be_bytes());
+        std::fs::write(&idx_trunc, &tr_bytes).unwrap();
+        assert!(PackFile::open(&idx_trunc).is_err());
+
+        // resolve_rev edge cases (empty, index stage spec, unsupported @{}, missing ref)
+        assert_eq!(store2.resolve_rev("").unwrap(), None);
+        assert!(store2.resolve_rev(":0:file.txt").is_err());
+        assert!(store2.resolve_rev("HEAD@{0}").is_err());
+        assert_eq!(store2.resolve_rev("nonexistent_ref").unwrap(), None);
+
+        // Extra apply_delta multi-byte offset (bits 0x02/0x04/0x08) & size=0 (0x10000) & read_object_with_packs missing base
+        assert!(apply_delta(
+            &big_base,
+            &[
+                0xac,
+                0x02,
+                0x01,
+                0x80 | 0x01 | 0x02 | 0x04 | 0x08,
+                0,
+                0,
+                0,
+                1
+            ]
+        )
+        .is_err());
+        assert!(apply_delta(&big_base, &[0xac, 0x02, 0x01, 0x80 | 0x40, 1]).is_err());
+        let missing_base = Oid([0xabu8; 20]);
+        assert!(store2
+            .read_object_with_packs(&[], &missing_base, 0)
+            .is_err());
+
+        // Pass 13: resolve_prefix (full 40-char, loose prefix, packed prefix, odd-len hex, nonexistent) & short_oid
+        let base_hex = base_oid.to_hex();
+        let res_hex = result_oid.to_hex();
+        assert_eq!(store2.resolve_prefix(&base_hex).unwrap(), Some(base_oid));
+        assert_eq!(
+            store2.resolve_prefix(&base_hex[..7]).unwrap(),
+            Some(base_oid)
+        );
+        assert_eq!(
+            store2.resolve_prefix(&res_hex[..7]).unwrap(),
+            Some(result_oid)
+        );
+        assert_eq!(
+            store2.resolve_prefix(&res_hex[..6]).unwrap(),
+            Some(result_oid)
+        );
+        assert_eq!(store2.resolve_prefix("0000000").unwrap(), None);
+        assert!(store2.short_oid(&base_oid, Some(7)).len() >= 7);
+        assert!(store2.short_oid(&result_oid, None).len() >= 7);
+
+        // Pass 14: parse_commit & parse_tag without body, matches_hex_prefix odd-length mismatch & non-hex
+        let no_body_commit = format!(
+            "tree {z}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000"
+        );
+        assert!(parse_commit(no_body_commit.as_bytes()).is_ok());
+        let no_body_tag = format!("object {z}\ntype commit\ntag v0");
+        assert!(parse_tag(no_body_tag.as_bytes()).is_ok());
+        assert!(!oid.matches_hex_prefix("01235")); // odd-length last nibble mismatch
+        assert!(!oid.matches_hex_prefix("0123z")); // odd-length invalid hex
+        assert!(!oid.matches_hex_prefix(&"0".repeat(41))); // > 40 chars
+
+        // Pass 15: parse_tree valid + malformed, packed-refs list_refs with peeled lines, Oid uppercase hex, hash_blob
+        assert!(Oid::from_hex("0123456789ABCDEF0123456789abcdef01234567").is_some());
+        let hb = hash_blob(b"hello\n");
+        assert_eq!(hb.to_hex().len(), 40);
+        let mut raw_tree = Vec::new();
+        raw_tree.extend_from_slice(b"100644 file.txt\0");
+        raw_tree.extend_from_slice(&hb.0);
+        raw_tree.extend_from_slice(b"40000 sub\0");
+        raw_tree.extend_from_slice(&hb.0);
+        let entries = parse_tree(&raw_tree).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].is_tree());
+        assert!(parse_tree(b"100644_no_space").is_err());
+        assert!(parse_tree(b"100644 no_nul").is_err());
+        assert!(parse_tree(b"100644 short\x001234").is_err());
+        // packed-refs with comments + peeled ^ lines + loose override
+        std::fs::write(
+            pack_repo.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted\n{z} refs/heads/packed-main\n{z} refs/tags/v1\n^{z}\n"),
+        )
+        .unwrap();
+        let store3 = ObjectStore::new(pack_repo.clone(), pack_repo.clone()).unwrap();
+        let refs = store3.list_refs("refs/").unwrap();
+        assert!(refs.iter().any(|(n, _)| n == "refs/heads/packed-main"));
+        assert!(refs.iter().any(|(n, _)| n == "refs/tags/v1"));
+
+        // Pass 16: is_worktree_local_ref, read_head (detached, symbolic, missing), is_ancestor
+        assert!(ObjectStore::is_worktree_local_ref("HEAD"));
+        assert!(ObjectStore::is_worktree_local_ref("MERGE_HEAD"));
+        assert!(ObjectStore::is_worktree_local_ref("refs/bisect/bad"));
+        assert!(!ObjectStore::is_worktree_local_ref("refs/heads/main"));
+        assert!(store3.read_head().is_err());
+        std::fs::write(pack_repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(matches!(store3.read_head().unwrap(), HeadRef::Symbolic(_)));
+        std::fs::write(pack_repo.join("HEAD"), format!("{z}\n")).unwrap();
+        assert!(matches!(store3.read_head().unwrap(), HeadRef::Detached(_)));
+        assert!(store3.is_ancestor(&hb, &hb).unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

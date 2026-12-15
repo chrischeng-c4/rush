@@ -1458,3 +1458,116 @@ pub fn brace_check(w: &Word) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{parse, parse_zsh};
+
+    #[test]
+    fn expand_params_tilde_braces_modifiers_and_errors() {
+        let mut sh = Shell::new();
+        sh.opts.noglob = true;
+        sh.interactive = true;
+        sh.opts.nounset = true;
+        sh.opts.xtrace = true;
+        assert!(sh.get_param("-").unwrap().contains('f'));
+        sh.opts.noglob = false;
+        sh.interactive = false;
+        sh.opts.nounset = false;
+        sh.opts.xtrace = false;
+
+        // `get_param` edge cases: positional `$*` with empty IFS, unset `$1`, `$99`
+        sh.positional = vec!["a".into(), "b".into()];
+        let _ = sh.set_var("IFS", String::new());
+        assert_eq!(sh.get_param("*").as_deref(), Some("ab"));
+        sh.unset_var("IFS");
+        assert_eq!(sh.get_param("*").as_deref(), Some("a b"));
+        assert_eq!(sh.get_param("99"), None);
+
+        // `tilde`: unset HOME, known user `root`, unknown user
+        sh.unset_var("HOME");
+        assert_eq!(sh.tilde(""), "~");
+        let _ = sh.tilde("root");
+        assert_eq!(sh.tilde("no_such_user_xyz_999"), "~no_such_user_xyz_999");
+
+        // `pure_word`, `trim_newlines`, `trim`, `replace`, `apply_zsh_modifier`
+        let p = parse("echo ${a:-x} ${a:+y} ${a/p/r} ${a:=z} ${a:?e} ${a:0:1}").unwrap();
+        if let Command::Simple(sc) = &p.items[0].andor.first.cmds[0] {
+            for w in &sc.words[1..] {
+                let _ = pure_word(w);
+            }
+        }
+        assert_eq!(trim_newlines(vec![0xff, b'\n']), "\u{fffd}");
+        assert_eq!(trim("abc", "zzz", true, false), "abc");
+        assert_eq!(replace("abc", "z", "x", false, b'#'), "abc");
+        assert_eq!(replace("abc", "z", "x", false, b'%'), "abc");
+        assert_eq!(replace("abc", "", "x", false, 0), "abc");
+        assert_eq!(apply_zsh_modifier("abc", b'?', true), "abc");
+
+        // `param` error paths: `${1:=x}` cannot assign, `${u:?}` default error, `${a:1/0}` arith error, `${a:1:2}` non-ascii slice
+        assert!(sh.eval_str("echo ${9:=x}").is_err());
+        assert!(sh.eval_str("echo ${UNSET_VAR_XYZ:?}").is_err());
+        let _ = sh.set_var("S", "hello".into());
+        assert_eq!(
+            sh.eval_str("echo ${S:=fallback} ${S:?ok} ${S:10:2} ${S:-2:1}")
+                .ok(),
+            Some(0)
+        );
+        assert!(sh.eval_str("echo ${S:1/0}").is_err());
+        assert_eq!(sh.eval_str("echo ${#@}").ok(), Some(0));
+
+        // Empty cmdsub `$()`
+        assert_eq!(sh.eval_str("echo $()").ok(), Some(0));
+
+        // Brace expansion & `brace_check`: zero-padded int seq, reverse, bad range, too large
+        assert_eq!(
+            parse_brace_seq("01..03").unwrap().expand(),
+            vec!["01", "02", "03"]
+        );
+        assert!(parse_brace_seq("1..3..0").is_none());
+        let w_big = &match &parse_zsh("echo {1..100000}").unwrap().items[0]
+            .andor
+            .first
+            .cmds[0]
+        {
+            Command::Simple(sc) => sc.words[1].clone(),
+            _ => unreachable!(),
+        };
+        assert!(brace_check(w_big).is_err());
+        let w_unproven = &match &parse_zsh("echo {a..1}").unwrap().items[0].andor.first.cmds[0] {
+            Command::Simple(sc) => sc.words[1].clone(),
+            _ => unreachable!(),
+        };
+        assert!(brace_check(w_unproven).is_err());
+        let w_plain = &match &parse_zsh("echo plain").unwrap().items[0].andor.first.cmds[0] {
+            Command::Simple(sc) => sc.words[1].clone(),
+            _ => unreachable!(),
+        };
+        let mut out_w = Vec::new();
+        expand_braces_into(w_plain, &mut out_w);
+        assert_eq!(out_w.len(), 1);
+
+        // Close split gaps in `expand.rs`: special params ($?, $#, $*, $@, $$, $1), param ops
+        // (default/assign/alt/trim/replace/case/substr/len), tilde, field split, globstar/glob_stops.
+        sh.positional = vec!["one two".into(), "three".into()];
+        let _ = sh.set_var("V", "foo/bar/baz".into());
+        assert_eq!(
+            sh.eval_str(
+                "echo $? $# $$ \"$@\" \"$*\" $1 ${V#*/} ${V##*/} ${V%/*} ${V%%/*} ${V/bar/BAR} ${V//a/A} ${V:+alt} ${UNSET_X:-def} ${#V} ${V:0:3}"
+            )
+            .ok(),
+            Some(0)
+        );
+        let _ = sh.set_var("IFS", ":".into());
+        let _ = sh.set_var("SP", "a:b::c".into());
+        assert_eq!(sh.eval_str("echo $SP").ok(), Some(0));
+        let _ = sh.set_var("IFS", " \t\n".into());
+        assert_eq!(sh.eval_str("echo {a,b}{1..3} ~ ~/sub").ok(), Some(0));
+        assert!(sh.glob_stops("echo"));
+        // Wave M: `get_param` `$!`, `$0`, `$#`
+        assert_eq!(sh.eval_str("echo $! $0 $#").ok(), Some(0));
+        sh.last_bg = 4242;
+        assert_eq!(sh.eval_str("echo $!").ok(), Some(0));
+    }
+}

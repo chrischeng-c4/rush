@@ -1168,3 +1168,247 @@ impl Editor {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_width_escapes_state_keys_search_and_editing() {
+        // `char_width`, `skip_escape`, `strip_osc_133`, `put_char`
+        assert_eq!(char_width('\x00'), 0);
+        assert_eq!(char_width('\u{0301}'), 0);
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('中'), 2);
+        let mut it = "]0;title\x07rest".chars();
+        skip_escape(&mut it);
+        assert_eq!(it.as_str(), "rest");
+        let mut it2 = "Pfoo\x1b\\rest".chars();
+        skip_escape(&mut it2);
+        assert_eq!(it2.as_str(), "rest");
+        let mut it3 = " 1rest".chars();
+        skip_escape(&mut it3);
+        assert_eq!(it3.as_str(), "rest");
+        let mut it4 = "zrest".chars();
+        skip_escape(&mut it4);
+        assert_eq!(it4.as_str(), "rest");
+
+        assert_eq!(
+            strip_osc_133("a\x1b]133;A\x07b\x1b]133;B\x1b\\c\x1b]133;unterminated"),
+            "abc\x1b]133;unterminated"
+        );
+        assert_eq!(put_char((0, 0), '\u{0301}', 10), (0, 0));
+
+        // `State::refresh_custom`, `State::insert`, `State::cursor_pos`
+        let mut st = State {
+            prompt: "$ ",
+            head: String::new(),
+            buf: "abcdefgh".chars().collect(),
+            cur: 8,
+            cols: 10,
+            row: 1,
+            dirty: false,
+            ghost_shown: false,
+        };
+        assert_eq!(st.cursor_pos(), (1, 0));
+        st.refresh_custom("0123456789", 10);
+        st.refresh_with_ghost(Some("1234567890"));
+        st.buf = "a".chars().collect();
+        st.cur = 1;
+        st.dirty = false;
+        st.ghost_shown = false;
+        st.insert('b', false, true);
+
+        // `Editor::new` with empty/set RUSH_HISTFILE, `add_history`, `find_history_*`, `key`, `escape`
+        let mut sh = Shell::new();
+        let _ = sh.set_var("RUSH_HISTFILE", String::new());
+        let mut ed = Editor::new(&sh);
+        ed.add_history("   ");
+        ed.add_history("echo alpha");
+        ed.add_history("echo beta");
+        assert!(ed.find_history_substr("zzz", 1).is_none());
+        assert!(ed.find_history_prefix_prev("zzz", 1).is_none());
+        assert_eq!(ed.find_history_substr("alpha", 1), Some(0));
+
+        // Feed key sequences into `ed.queue` covering Ctrl-D, Ctrl-F, Ctrl-K, Ctrl-N, Ctrl-P, Ctrl-W, UTF-8, CSI, SS3, Alt-b/f, bad UTF-8
+        ed.queue
+            .extend(b"\x04\x06\x0b\x0e\x10\x17\xc3\xa9\xf0\x9f\x98\x80\xff");
+        assert!(matches!(ed.key(), Key::CtrlD));
+        assert!(matches!(ed.key(), Key::Right));
+        assert!(matches!(ed.key(), Key::KillEnd));
+        assert!(matches!(ed.key(), Key::Down));
+        assert!(matches!(ed.key(), Key::Up));
+        assert!(matches!(ed.key(), Key::KillWord));
+        assert!(matches!(ed.key(), Key::Char('é')));
+        assert!(matches!(ed.key(), Key::Char('😀')));
+        assert!(matches!(ed.key(), Key::Ignore));
+
+        // Escape sequences: CSI H/F/unknown, SS3 A/B/C/D/H/F/unknown, Alt-b/f/unknown
+        ed.queue
+            .extend(b"\x1b[H\x1b[F\x1b[Z\x1bOA\x1bOB\x1bOC\x1bOD\x1bOH\x1bOF\x1bOZ\x1bb\x1bf\x1b?");
+        for _ in 0..13 {
+            let _ = ed.key();
+        }
+
+        // `read_line` full flows via queued bytes (no fd 0 read because every sequence terminates on Enter or Ctrl-D!)
+        // 1. Insert, left/right, Ctrl-A/E, Alt-b/f, Ctrl-D delete char, Del (`\x1b[3~`), Ctrl-K, Ctrl-W, Enter
+        ed.queue
+            .extend(b"hello world\x01\x06\x04\x1b[3~\x1bf\x1bb\x0b\x17\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // 2. Empty Ctrl-D -> Eof
+        ed.queue.extend(b"\x04");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Eof));
+
+        // 3. Reverse search (`\x12`): type query, paste, backspace, Ctrl-R again, Left/Right/Enter/Ctrl-G
+        ed.queue
+            .extend(b"\x12alp\x1b[200~h\x1b[201~\x7f\x12\x1b[D\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Reverse search cancel (`\x07`) & abort (`\x03`) & Right accept & unmatched Enter
+        ed.queue.extend(b"init\x12nomatch\x07\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"init\x12alpha\x1b[C\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x12nomatch\x03\x03");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Interrupt));
+
+        // 4. Completion via Tab (`\t`) on empty/ambiguous/many candidates + Up/Down history + search Ctrl-D/Enter/Left/Right/unknown
+        ed.queue.extend(b"ec\t\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"a\t\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x10\x0e\x10\x05\x01\x1b[C\x1b[D\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x12zzz\x1b[D\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x12zzz\x1b[C\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x12zzz\r");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Text(_)));
+        ed.queue.extend(b"\x12zzz\x0b\x03\x04");
+        assert!(matches!(ed.read_line("$ ", &sh, None), Line::Eof));
+
+        // Close split gaps & remaining `editor.rs` branches:
+        // History file load/save, OSC/DCS/APC escape skipping, CJK wide chars, Shift-Enter,
+        // Backspace, KillStart (^U), Clear (^L), Esc, ghost-accept (Right/End/Alt-f),
+        // reverse-search cycle older match + Enter accept + Ctrl-C restore + normal char in search,
+        // Tab single completion with suffix, and multi-line paste with \r\n.
+        let hdir = std::env::temp_dir().join(format!("rush-unit-ed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hdir);
+        std::fs::create_dir_all(&hdir).unwrap();
+        let hfile = hdir.join("hist");
+        std::fs::write(&hfile, "echo first alpha\necho second alpha\n").unwrap();
+        let _ = sh.set_var("RUSH_HISTFILE", hfile.to_string_lossy().into_owned());
+        let mut ed2 = Editor::new(&sh);
+        ed2.add_history("echo third alpha");
+
+        // Escape skipping: CSI, OSC (BEL & ST), DCS/APC/PM/SOS, ESC + intermediate + final
+        assert!(visible_width("\x1b]133;A\x07\x1b]0;t\x1b\\\x1bPignored\x1b\\\x1b(B中文한글") > 0);
+        assert_eq!(strip_osc_133("\x1b]133;A\x07$ \x1b]133;B\x1b\\"), "$ ");
+
+        // Shift-Enter (`\x1b[13;2u` and `\x1b\r`), Backspace, Ctrl-U, Ctrl-L, Paste with \r\n
+        ed2.queue
+            .extend(b"ab\x7f\x1b[13;2ucd\x15ef\x0c\x1b[200~x\r\ny\x1b[201~\r");
+        assert!(matches!(
+            ed2.read_line("top\n$ ", &sh, Some("\x1b]133;B\x07")),
+            Line::Text(_)
+        ));
+
+        // Ghost suffix accept: Right at end, End at end, Alt-f partial word accept
+        ed2.queue.extend(b"echo th\x1b[C\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"echo th\x05\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"echo th\x1bf\x1bf\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Reverse search: Home key with match & without match, empty Ctrl-R, type "alpha", Ctrl-R again to older match, Enter to accept
+        ed2.queue.extend(b"\x12alpha\x1b[H\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"\x12nomatch\x1b[H\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"\x12\x12alpha\x12\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Prefix-filtered Up/Down history navigation through multiple matching entries
+        ed2.queue.extend(b"echo \x1b[A\x1b[A\x1b[B\x1b[B\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Ctrl-W with trailing whitespace & mid-line cursor
+        ed2.queue.extend(b"foo bar   \x17\x1b[D\x17\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Reverse search: Ctrl-C cancels and restores buffer, then Enter submits
+        ed2.queue.extend(b"keep\x12alpha\x03\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Reverse search: typing a non-matching char + backspace + unhandled key (`\x0b`)
+        ed2.queue.extend(b"keep\x12alphaZ\x7f\x0b\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Tab single completion with unique file suffix in hdir
+        let uniq = hdir.join("unique_tab_dir");
+        std::fs::create_dir_all(&uniq).unwrap();
+        let tab_cmd = format!("ls {}/uniq\t\r", hdir.display());
+        ed2.queue.extend(tab_cmd.as_bytes());
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Up/Down history navigation through multiple entries and back to draft
+        ed2.queue.extend(b"dr\x1b[A\x1b[A\x1b[B\x1b[B\x1b[B\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Word movement & kill across whitespace & punctuation
+        ed2.queue.extend(b"  foo   bar  \x1bb\x1bb\x1bf\x17\x17\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Long reverse-search query truncation (`...`)
+        let long_q = format!("\x12{}\x07\r", "q".repeat(80));
+        ed2.queue.extend(long_q.as_bytes());
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Wave O + P: mid-line character insertion, End without ghost, and full reverse-search key matrix
+        ed2.queue.extend(b"ac\x1b[Db\x01\x05\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Reverse-search with Paste (including \n), Left/Right/Esc with match & no match, Ctrl-R when match_idx==None
+        ed2.queue.extend(b"\x12\x1b[200~al\npha\x1b[201~\x1b[D\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"\x12alpha\x1b[C\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"\x12zzz\x12\x1b[C\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"orig\x12zzz\x1b[D\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        ed2.queue.extend(b"orig\x12zzz\r");
+        assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
+        // Empty-history reverse search: Backspace, Enter with empty query (restores saved buf), Enter with non-empty query
+        let mut ed_empty = Editor::new(&sh);
+        ed_empty.hist_loaded = true;
+        ed_empty.hist.clear();
+        ed_empty.queue.extend(b"saved\x12\x7f\r");
+        assert!(matches!(ed_empty.read_line("$ ", &sh, None), Line::Text(ref s) if s == "saved"));
+        ed_empty.queue.extend(b"saved\x12abc\r");
+        assert!(matches!(ed_empty.read_line("$ ", &sh, None), Line::Text(ref s) if s.is_empty()));
+        ed_empty
+            .queue
+            .extend(b"saved\x12\x1b[200~xy\x1b[201~\x1b[C\r");
+        assert!(matches!(ed_empty.read_line("$ ", &sh, None), Line::Text(_)));
+
+        // Wave J + L: Ctrl-B, 3-byte UTF-8, Alt-Backspace, CSI modified arrows, tilde Home/End, CSI params
+        ed2.queue
+            .extend(b"\x02\xe4\xb8\xad\x1b\x7f\x1b\x08\x1b[1;5C\x1b[1;5D\x1b[1;3C\x1b[1;3D\x1b[1~\x1b[4~\x1b[7~\x1b[8~");
+        for _ in 0..12 {
+            let _ = ed2.key();
+        }
+        assert_eq!(visible_width("\x1b[38;5;196mred\x1b[0m"), 3);
+        let mut empty_st = State {
+            prompt: "$ ",
+            head: String::new(),
+            cols: 80,
+            buf: "zzzz_no_such_cmd_999".chars().collect(),
+            cur: 20,
+            row: 0,
+            dirty: false,
+            ghost_shown: false,
+        };
+        assert!(!ed2.complete(&mut empty_st, &sh));
+
+        let _ = std::fs::remove_dir_all(&hdir);
+    }
+}

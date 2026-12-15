@@ -15,9 +15,9 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
 [[bin]]
 name = "rush"
 path = "src/main.rs"
-# The binary has its own C entry point, so a test harness cannot wrap it.
-# All tests are in tests/ and run the built binary.
-test = false

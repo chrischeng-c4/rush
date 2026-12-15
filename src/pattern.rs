@@ -356,3 +356,75 @@ pub fn glob(pat: &str, read: Read) -> Vec<String> {
     glob_rec(prefix, &comps, read, &mut out);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-pattern-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pattern_classes_escapes_and_glob_rec() {
+        for (cls, ch) in [
+            ("digit", '5'),
+            ("alnum", 'a'),
+            ("upper", 'Z'),
+            ("lower", 'm'),
+            ("space", ' '),
+            ("blank", '\t'),
+            ("punct", '!'),
+            ("xdigit", 'f'),
+            ("cntrl", '\x01'),
+            ("print", 'x'),
+            ("graph", 'x'),
+        ] {
+            assert!(class_match(cls, ch));
+        }
+        assert!(!class_match("bogus", 'a'));
+        assert_eq!(unescape("a\\*b\\?"), "a*b?");
+        assert!(fnmatch("[\\a-\\z]", "m"));
+        assert!(fnmatch("a\\*b", "a*b"));
+        assert!(fnmatch("[unclosed", "[unclosed"));
+        assert!(!comp_has_meta("a\\*b"));
+
+        let dir = temp_dir("glob");
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        std::fs::write(dir.join("sub/deep/f.txt"), "hi").unwrap();
+        let read = Read {
+            as_found: false,
+            bytes: false,
+            globstar: true,
+        };
+        let pat = format!("{}/**/f.txt", dir.display());
+        let found = glob(&pat, read);
+        assert_eq!(found.len(), 1);
+        let missing_pat = format!("{}/no_dir/*/f.txt", dir.display());
+        assert!(glob(&missing_pat, read).is_empty());
+
+        // Close split gaps in `pattern.rs`: bracket ranges, negation `[!a-z]`, literal `]` first,
+        // `?` / `*` / backslash escapes, directory-only trailing `/` glob, hidden dotfile glob.
+        assert!(fnmatch("[a-z]?", "m9"));
+        assert!(fnmatch("[!0-9]*", "abc"));
+        assert!(!fnmatch("[!a-z]", "m"));
+        assert!(fnmatch("[]a]", "]"));
+        assert!(fnmatch("a\\*b", "a*b"));
+        std::fs::write(dir.join(".hidden"), "h").unwrap();
+        assert!(!glob(&format!("{}/sub/", dir.display()), read).is_empty());
+        assert!(!glob(&format!("{}/.*", dir.display()), read).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

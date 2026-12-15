@@ -1265,7 +1265,7 @@ pub(crate) fn maybe_shadow_compare(
             sys::close(err_w);
         }
         let st = agent::execute_rush_prog(prog, parsed, index, zsh);
-        unsafe { libc::_exit(st & 0xff) }
+        sys::exit_process(st & 0xff)
     }
 
     sys::close(out_w);
@@ -1350,5 +1350,446 @@ pub(crate) fn maybe_shadow_compare(
     }
 
     let _ = std::fs::remove_file(&shadow_cwd);
-    unsafe { libc::_exit(rush_status & 0xff) }
+    sys::exit_process(rush_status & 0xff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_zsh as parse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-rollout-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_parsing_and_settings_lifecycle() {
+        let dir = temp_dir("cli");
+        let settings = dir.join("settings.json");
+        let s_arg = settings.to_string_lossy().into_owned();
+
+        // Help & arg errors
+        assert_eq!(run_agent_cli(&[]), 2);
+        assert_eq!(run_agent_cli(&["-h".into()]), 0);
+        assert_eq!(run_agent_cli(&["--help".into()]), 0);
+        assert_eq!(run_agent_cli(&["bogus".into()]), 2);
+        assert_eq!(run_agent_cli(&["status".into(), "--apply".into()]), 2);
+        assert_eq!(run_agent_cli(&["on".into(), "--settings".into()]), 2);
+        assert_eq!(run_agent_cli(&["on".into(), "--settings=".into()]), 2);
+        assert_eq!(run_agent_cli(&["on".into(), "--bogus".into()]), 2);
+        assert_eq!(run_agent_cli(&["on".into(), "--help".into()]), 0);
+
+        // Fresh settings: dry-run on, apply on (with --settings= and --confirm), idempotent on, status, off dry-run, off apply (removes empty settings file)
+        assert_eq!(
+            run_agent_cli(&["on".into(), format!("--settings={s_arg}")]),
+            0
+        );
+        assert!(!settings.exists());
+
+        assert_eq!(
+            run_agent_cli(&[
+                "on".into(),
+                "--confirm".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        assert!(settings.exists());
+        let backup = backup_path_for(&settings);
+        assert!(backup.exists());
+
+        // Second `on --apply` keeps existing backup
+        assert_eq!(
+            run_agent_cli(&[
+                "on".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        assert_eq!(
+            run_agent_cli(&["status".into(), "--settings".into(), s_arg.clone()]),
+            0
+        );
+        assert_eq!(
+            run_agent_cli(&["off".into(), "--settings".into(), s_arg.clone()]),
+            0
+        );
+        assert!(settings.exists());
+
+        // Apply off removes empty newly-created settings file & backup
+        assert_eq!(
+            run_agent_cli(&[
+                "off".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        assert!(!settings.exists());
+        assert!(!backup.exists());
+
+        // Off with settings_existed=false but extra keys added afterwards -> writes remaining JSON
+        assert_eq!(
+            run_agent_cli(&[
+                "on".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        std::fs::write(
+            &settings,
+            "{\"extra\":[1,{\"k\":\"v\"},[]],\"empty\":{},\"env\":{\"CLAUDE_CODE_SHELL_PREFIX\":\"rush-agent\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_agent_cli(&[
+                "off".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        assert!(settings.exists());
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(after.contains("\"extra\""));
+        assert!(!after.contains("CLAUDE_CODE_SHELL_PREFIX"));
+
+        // Off without backup when prefix is rush-agent vs custom non-rush value
+        std::fs::write(
+            &settings,
+            "{\"env\":{\"CLAUDE_CODE_SHELL_PREFIX\":\"/usr/bin/rush-agent\",\"OTHER\":\"1\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_agent_cli(&[
+                "off".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        let after2 = std::fs::read_to_string(&settings).unwrap();
+        assert!(!after2.contains("CLAUDE_CODE_SHELL_PREFIX"));
+        assert!(after2.contains("\"OTHER\""));
+
+        std::fs::write(
+            &settings,
+            "{\"env\":{\"CLAUDE_CODE_SHELL_PREFIX\":\"/custom/wrap\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_agent_cli(&[
+                "off".into(),
+                "--apply".into(),
+                "--settings".into(),
+                s_arg.clone()
+            ]),
+            0
+        );
+        assert!(std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("/custom/wrap"));
+
+        // Error branches: non-object JSON, non-object `env`, corrupt backup, empty whitespace settings
+        std::fs::write(&settings, "   \n").unwrap();
+        assert!(read_settings_json(&settings).unwrap().1);
+        std::fs::write(&settings, "[1,2]").unwrap();
+        assert_eq!(cmd_on(&settings, false), 1);
+        assert_eq!(cmd_off(&settings, false), 1);
+        assert_eq!(cmd_status(&settings), 1);
+
+        std::fs::write(&settings, "{\"env\":123}").unwrap();
+        assert_eq!(cmd_on(&settings, false), 1);
+        assert_eq!(cmd_off(&settings, false), 1);
+        assert_eq!(cmd_status(&settings), 1);
+
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::write(&backup, "{bad").unwrap();
+        assert_eq!(cmd_off(&settings, false), 1);
+        let _ = std::fs::remove_file(&backup);
+
+        // Helpers: resolve_settings_path, format_json_opt, write_pretty_json, set_env_prefix errors, atomic_write_file error
+        assert_eq!(
+            resolve_settings_path(Some(settings.clone())).unwrap(),
+            settings
+        );
+        assert!(resolve_settings_path(None).is_ok());
+        assert_eq!(format_json_opt(None), "<absent>");
+        assert_eq!(format_json_opt(Some(&Json::Int(7))), "7");
+        let mut pretty = String::new();
+        write_pretty_json(
+            &Json::Array(vec![
+                Json::Int(1),
+                Json::Array(vec![]),
+                Json::Object(vec![]),
+            ]),
+            0,
+            &mut pretty,
+        );
+        assert!(pretty.contains("[\n  1,\n  [],\n  {}\n]"));
+
+        let mut non_obj = Json::Int(1);
+        assert!(inspect_env_prefix(&non_obj).is_err());
+        assert!(set_env_prefix(&mut non_obj, None, false).is_err());
+        let mut bad_env = Json::Object(vec![("env".into(), Json::Bool(true))]);
+        assert!(set_env_prefix(&mut bad_env, None, false).is_err());
+
+        // atomic_write_file fails when target path is an existing directory
+        let sub = dir.join("is_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(atomic_write_file(&sub, b"x", 0o644).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_classifier_and_shadow_helpers() {
+        let ro = |s: &str, stdin_null: bool| {
+            let p = parse(s).unwrap();
+            is_strictly_readonly_program(&p, stdin_null)
+        };
+
+        // Empty, background, simple builtins, paths
+        assert!(!is_strictly_readonly_program(
+            &Program { items: vec![] },
+            false
+        ));
+        assert!(!ro("echo hi &", false));
+        assert!(ro(
+            "echo hi && true || false; :; /bin/echo ok; /usr/bin/pwd -L -P --",
+            false
+        ));
+        assert!(!ro("pwd extra", false));
+        assert!(!ro("/opt/custom/tool", false));
+        assert!(ro("cd -L -- /tmp", false));
+        assert!(!ro("cd /a /b", false));
+        assert!(!ro("cd $DIR", false));
+        assert!(!ro("rm -rf /tmp/x", false));
+        assert!(!ro("$CMD a", false));
+        assert!(!ro("X=$(id) echo hi", false));
+        assert!(!ro("echo $(id)", false));
+        assert!(!ro("echo \"a$(id)\"", false));
+        assert!(!ro("echo $((1 + $(id)))", false));
+
+        // Parameter expansions side effects
+        assert!(ro(
+            "echo $a ${#a} ${a:-b} ${a:?e} ${a:+c} ${a#p} ${a%s} ${a/x/y} ${a:0:1} ~",
+            false
+        ));
+        assert!(!ro("echo ${a:=b}", false));
+        assert!(!ro("echo ${a:-$(id)}", false));
+        assert!(!ro("echo ${a/$(id)/y}", false));
+        assert!(!ro("echo ${a/x/$(id)}", false));
+        assert!(!ro("echo ${a:$(id):1}", false));
+        assert!(!ro("echo ${a:0:$(id)}", false));
+
+        // Redirections
+        assert!(ro("cat < /etc/hosts 2>&1 1>&- 0<&0", false));
+        assert!(ro("cat <<'EOF'\nhi\nEOF", false));
+        assert!(ro("cat <<< hi", false));
+        assert!(!ro("cat <<EOF\n$(id)\nEOF", false));
+        assert!(!ro("echo hi > /tmp/x", false));
+        assert!(!ro("echo hi >> /tmp/x", false));
+        assert!(!ro("echo hi &> /tmp/x", false));
+        assert!(!ro("echo hi &>> /tmp/x", false));
+        assert!(!ro("echo hi <> /tmp/x", false));
+        assert!(!ro("echo hi 2>&3", false));
+        assert!(!ro("echo hi 0<&3", false));
+        assert!(!ro("echo hi > $(id)", false));
+        assert!(!ro("echo hi 2>&$FD", false));
+        assert!(!ro("echo hi 0<&$FD", false));
+
+        // Stdin-reading tools: cat/head/tail/wc/grep
+        assert!(!ro("cat", false));
+        assert!(ro("cat", true));
+        assert!(ro("echo x | cat", false));
+        assert!(ro("cat file.txt", false));
+        assert!(!ro("cat -", false));
+        assert!(!ro("cat $F", false));
+        assert!(ro("head -n 5 file.txt", false));
+        assert!(ro("tail -n 5 -q file.txt", false));
+        assert!(!ro("wc -l", false));
+        assert!(ro("grep -r pat", false));
+        assert!(ro("grep -R pat", false));
+        assert!(ro("grep -e pat -A 1 -i file.txt", false));
+        assert!(!ro("grep pat", false));
+        assert!(!ro("grep pat -", false));
+        assert!(!ro("grep $PAT file.txt", false));
+        assert!(!ro("grep --save-config=x pat file.txt", false));
+        assert!(!ro("grep -P pat file.txt", false));
+        assert!(!ro("grep --perl-regexp pat file.txt", false));
+
+        // git readonly rules
+        assert!(ro(
+            "git -C /tmp --no-pager -P --bare --git-dir=.git --work-tree=. status",
+            false
+        ));
+        assert!(ro("git --git-dir .git rev-parse HEAD", false));
+        assert!(ro("git log -n 5", false));
+        assert!(ro("git diff HEAD", false));
+        assert!(ro("git show HEAD", false));
+        assert!(!ro("git -C", false));
+        assert!(!ro("git --unknown status", false));
+        assert!(!ro("git --no-pager", false));
+        assert!(!ro("git log --output=/tmp/x", false));
+        assert!(!ro("git diff --ext-diff", false));
+        assert!(!ro("git show --exec=sh", false));
+        assert!(!ro("git commit -m x", false));
+        assert!(!ro("git $SUB", false));
+
+        // git branch readonly rules
+        assert!(ro("git branch -a -r -v --show-current --no-abbrev --color --no-color --contains HEAD --format=%H --abbrev=7 --sort=refname --color=never --merged=main --no-merged=dev --points-at=HEAD --no-contains=main --contains=main", false));
+        assert!(ro("git branch -l 'feat/*'", false));
+        assert!(!ro("git branch new-branch", false));
+        assert!(!ro("git branch --contains", false));
+        assert!(!ro("git branch -D old", false));
+
+        // gcloud readonly rules
+        assert!(ro("gcloud --quiet -q --no-user-output-enabled --uri --project p --format=json --filter=x --verbosity=info --flatten=a --sort-by b --limit 5 --page-size=10 --configuration=c --account=a --billing-project=p -- config get-value core/project", false));
+        assert!(ro("gcloud config get core/project", false));
+        assert!(ro("gcloud config list", false));
+        assert!(!ro("gcloud config set core/project x", false));
+        assert!(!ro("gcloud --project", false));
+        assert!(!ro("gcloud --bogus config list", false));
+        assert!(!ro("gcloud $X list", false));
+
+        // Compounds & conds
+        assert!(ro("{ echo a; } && (echo b)", false));
+        assert!(ro(
+            "if [[ -n a && ! -z b || a == b ]]; then echo y; else echo n; fi",
+            false
+        ));
+        assert!(!ro("if [[ $(id) == a ]]; then echo y; fi", false));
+        assert!(!ro("{ echo a; } > /tmp/out", false));
+        assert!(!ro("while true; do echo a; done", false));
+        assert!(!ro("for x in a; do echo a; done", false));
+        assert!(!ro("case x in a) echo a;; esac", false));
+        assert!(!ro("f() { echo a; }", false));
+
+        // Shadow helpers: build_shadow_invocation, make_pipe + read_two_pipes, wait_status_code, log_compare_event
+        let raw = "cmd >| '/tmp/old' && true";
+        let off = raw.find("'/tmp/old'").unwrap();
+        let end = off + "'/tmp/old'".len();
+        let built = build_shadow_invocation(raw, off, end, Path::new("/tmp/a'b"));
+        assert!(built.contains("'/tmp/a'\"'\"'b'"));
+
+        let (ra, wa) = make_pipe().unwrap();
+        let (rb, wb) = make_pipe().unwrap();
+        sys::write_all(wa, b"out-a");
+        sys::write_all(wb, b"out-b");
+        sys::close(wa);
+        sys::close(wb);
+        assert_eq!(
+            read_two_pipes(ra, rb),
+            (b"out-a".to_vec(), b"out-b".to_vec())
+        );
+
+        assert_eq!(wait_status_code(i32::MAX), 1);
+
+        let dir = temp_dir("log");
+        let log_file = dir.join("sub").join("cmp.log");
+        append_log_line(&log_file, "line1\n");
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "line1\n");
+
+        // Wave K: `cmd_on`/`cmd_off`/`cmd_status` error branches (unwritable path, corrupt JSON, missing backup, read-only dir)
+        assert_eq!(
+            run_agent_cli(&[
+                "on".into(),
+                "--apply".into(),
+                "--settings".into(),
+                "/dev/null/sub/settings.json".into()
+            ]),
+            1
+        );
+        assert_eq!(
+            run_agent_cli(&[
+                "off".into(),
+                "--apply".into(),
+                "--settings".into(),
+                "/dev/null/sub/settings.json".into()
+            ]),
+            0
+        );
+        assert_eq!(
+            run_agent_cli(&[
+                "status".into(),
+                "--settings".into(),
+                "/dev/null/sub/settings.json".into()
+            ]),
+            0
+        );
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, "{not valid json").unwrap();
+        let bad_s = bad_json.to_string_lossy().into_owned();
+        assert_eq!(
+            run_agent_cli(&["on".into(), "--settings".into(), bad_s.clone()]),
+            1
+        );
+        assert_eq!(
+            run_agent_cli(&["off".into(), "--settings".into(), bad_s.clone()]),
+            1
+        );
+        assert_eq!(
+            run_agent_cli(&["status".into(), "--settings".into(), bad_s]),
+            1
+        );
+
+        // Wave P: `cmd_off` error paths (non-object settings.json, corrupt backup, unwritable dir for atomic write & backup removal)
+        let ro_dir = dir.join("ro_off");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_set = ro_dir.join("settings.json");
+        std::fs::write(
+            &ro_set,
+            "{\"env\":{\"CLAUDE_CODE_SHELL_PREFIX\":\"/usr/local/bin/rush\"},\"other\":1}\n",
+        )
+        .unwrap();
+        let ro_bk = backup_path_for(&ro_set);
+        std::fs::write(
+            &ro_bk,
+            "{\"settings_existed\":false,\"had_env\":false,\"prev_prefix\":null}\n",
+        )
+        .unwrap();
+        // Corrupt backup file -> `cmd_off` returns 1
+        let bad_bk_set = dir.join("bad_bk_settings.json");
+        std::fs::write(&bad_bk_set, "{}\n").unwrap();
+        std::fs::write(backup_path_for(&bad_bk_set), "{bad json").unwrap();
+        assert_eq!(cmd_off(&bad_bk_set, true), 1);
+        // Unwritable parent dir: write_json_atomic fails on remove_settings_file=true (with extra key) & false
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(cmd_off(&ro_set, true), 1);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(&ro_bk);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(cmd_off(&ro_set, true), 1);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wave U: `cmd_on` error paths (non-object `env`, unwritable dir for backup & atomic write)
+        let bad_env_set = dir.join("bad_env.json");
+        std::fs::write(&bad_env_set, "{\"env\":123}\n").unwrap();
+        assert_eq!(cmd_on(&bad_env_set, false), 1);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(cmd_on(&ro_set, true), 1);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

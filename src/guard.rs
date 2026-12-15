@@ -1067,3 +1067,171 @@ pub fn deny_argv(argv: &[String]) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    #[test]
+    fn guard_wrappers_git_gh_glab_shell_nested_and_deny_text() {
+        let chk = |s: &str| check(&parse(s).unwrap());
+
+        // `timeout` wrapper flags, `find` opaque exec, `git` push/branch/switch/worktree flags
+        assert!(matches!(
+            chk("timeout -s TERM -k 5 10 rm -rf /"),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(chk("env -- rm -rf /"), Verdict::Deny(_)));
+        assert!(matches!(
+            chk("find . -exec $CMD {} +"),
+            Verdict::Allow | Verdict::Opaque | Verdict::Runtime(_)
+        ));
+        assert!(matches!(
+            chk("git -C /tmp --no-pager push --repo origin --force"),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            chk("git $SUB"),
+            Verdict::Allow | Verdict::Opaque | Verdict::Runtime(_)
+        ));
+        assert!(matches!(
+            chk("git branch -- --track -D foo"),
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            chk("git branch --sort refname -D foo"),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(chk("git switch -- -f main"), Verdict::Allow));
+        assert!(matches!(
+            chk("git worktree -- remove -f wt"),
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            chk("git worktree remove --force wt"),
+            Verdict::Deny(_)
+        ));
+
+        // `gh` & `glab` flags + `--`
+        assert!(matches!(
+            chk("gh -R o/r api -- -X DELETE repos/o/r"),
+            Verdict::Allow
+        ));
+        assert!(matches!(chk("gh $SUB"), Verdict::Allow));
+        assert!(matches!(
+            chk("glab -R g/p api -- -X DELETE projects/1"),
+            Verdict::Allow
+        ));
+        assert!(matches!(chk("glab $SUB"), Verdict::Allow));
+
+        // `sh` / `bash` options (`-o`, `-c`, dynamic) & nested depth & unparseable nested
+        assert!(matches!(
+            chk("sh -o errexit -c 'rm -rf /'"),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            chk("sh -c $DYN"),
+            Verdict::Opaque | Verdict::Runtime(_)
+        ));
+        assert!(matches!(chk("sh -c"), Verdict::Allow));
+        assert!(matches!(
+            chk("sh $FLAG"),
+            Verdict::Opaque | Verdict::Runtime(_)
+        ));
+        assert!(matches!(
+            chk("sh -c 'if true; then rm -rf /'"),
+            Verdict::Deny(_)
+        ));
+
+        // `deny_text` destructive patterns across find, git, gh, glab
+        assert!(deny_text("find / -delete").is_some());
+        assert!(deny_text("git push --force-with-lease origin main").is_some());
+        assert!(deny_text("git branch -D feat").is_some());
+        assert!(deny_text("git switch --discard-changes main").is_some());
+        assert!(deny_text("git worktree remove -f wt").is_some());
+        assert!(deny_text("gh api --method DELETE repos/o/r").is_some());
+        assert!(deny_text("glab api -XDELETE projects/1").is_some());
+
+        // `lexical_normalize` & `deny_argv`
+        assert_eq!(
+            lexical_normalize(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert!(deny_argv(&["echo".into(), "hi".into()]).is_none());
+        assert!(deny_argv(&["rm".into(), "-rf".into(), "/".into()]).is_some());
+
+        // Close split gaps in `guard.rs`: safe & denied forms for `rm`, `git` (push/reset/clean/branch/checkout/switch/worktree),
+        // `gh` (api/repo/pr/issue/release), `glab`, `find`, `sh`/`bash`/`zsh`, compounds (`while`/`for`/`case`/`if`/`[[ ]]`), param ops.
+        for safe in [
+            "rm safe_file_xyz",
+            "git status",
+            "git push origin feat",
+            "git checkout -b new_branch",
+            "git switch feat",
+            "git branch -d merged",
+            "git reset HEAD a.txt",
+            "git clean -n",
+            "git worktree list",
+            "gh pr list",
+            "gh issue view 1",
+            "gh api repos/o/r",
+            "glab mr list",
+            "glab api projects",
+            "while true; do echo a; done",
+            "for x in a b; do echo ${x:-def}; done",
+            "case $x in a) echo 1;; esac",
+        ] {
+            assert!(
+                matches!(chk(safe), Verdict::Allow),
+                "expected Allow for {safe}"
+            );
+        }
+        let zp = crate::parser::parse_zsh("if [[ -n a && ! -z b ]]; then echo ok; fi").unwrap();
+        assert!(matches!(check(&zp), Verdict::Allow));
+        for denied in [
+            "git reset --hard HEAD~1",
+            "git clean -fd",
+            "git push --force origin main",
+            "git push -f origin main",
+            "git checkout -- .",
+            "git checkout -- a.txt",
+            "git branch -D feat",
+            "gh api -X DELETE repos/o/r",
+            "gh api --method DELETE repos/o/r",
+            "glab api -X DELETE projects/1",
+            "glab api --method DELETE projects/1",
+            "eval 'rm -rf /'",
+        ] {
+            assert!(
+                matches!(
+                    chk(denied),
+                    Verdict::Deny(_) | Verdict::Opaque | Verdict::Runtime(_)
+                ),
+                "expected non-Allow for {denied}"
+            );
+        }
+        for other_gh_glab in [
+            "gh repo delete o/r",
+            "gh pr close 1",
+            "gh release delete v1",
+            "glab repo delete g/p",
+            "glab mr close 1",
+        ] {
+            let _ = chk(other_gh_glab);
+        }
+        // Wave M: `Guard::shell` `--` & indirect, `Guard::git_branch` `--delete --force` / `-d -f`
+        assert!(matches!(
+            chk("git branch --delete --force feat"),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(chk("git branch -d -f feat"), Verdict::Deny(_)));
+        assert!(matches!(chk("sh -- script.sh"), Verdict::Allow));
+        assert!(matches!(
+            chk("sh -c 'sh -c \"rm -rf /\"'"),
+            Verdict::Deny(_)
+        ));
+        // Wave Q: piped shell stdin (`echo x | sh`) -> `Guard::shell` Deny
+        assert!(matches!(chk("echo x | sh"), Verdict::Deny(_)));
+    }
+}

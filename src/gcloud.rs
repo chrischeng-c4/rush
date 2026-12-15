@@ -1684,4 +1684,938 @@ mod daemon_side {
         out.push('\n');
         ok_result(0, out, String::new())
     }
+
+    #[cfg(test)]
+    pub(super) fn seed_token_for_test(
+        cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
+        req: &Json,
+        token: &str,
+    ) -> String {
+        let key = cache_key(req);
+        cache.lock().unwrap().insert(
+            key.clone(),
+            GcloudTokenEntry {
+                token: token.to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
+        key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "macos")]
+    use std::io::{Read, Write};
+    #[cfg(target_os = "macos")]
+    use std::net::TcpListener;
+    #[cfg(target_os = "macos")]
+    use std::sync::Mutex;
+    #[cfg(target_os = "macos")]
+    use std::thread;
+
+    fn mk_vars(pairs: &[(&str, &str)]) -> HashMap<String, Var> {
+        let mut m = HashMap::new();
+        for (k, v) in pairs {
+            m.insert(
+                (*k).to_string(),
+                Var {
+                    val: (*v).to_string(),
+                    exported: true,
+                    readonly: false,
+                },
+            );
+        }
+        m
+    }
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn gcloud_config_and_property_coverage() {
+        let tmp = std::env::temp_dir().join(format!("rush-gcloud-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg_dir = tmp.join("cfg");
+        std::fs::create_dir_all(cfg_dir.join("configurations")).unwrap();
+        std::fs::write(cfg_dir.join("active_config"), "staging").unwrap();
+        std::fs::write(
+            cfg_dir.join("configurations/config_staging"),
+            "[core]\nproject = proj-staging\naccount = dev@example.com\n\n[compute]\nzone = us-central1-a\nregion = us-central1\n",
+        )
+        .unwrap();
+
+        let vars = mk_vars(&[
+            ("CLOUDSDK_CONFIG", cfg_dir.to_str().unwrap()),
+            ("HOME", tmp.to_str().unwrap()),
+        ]);
+
+        // Basic fallbacks
+        assert!(try_run_gcloud(&[], &vars, &[]).is_none());
+        assert!(try_run_gcloud(&sv(&["other", "config", "list"]), &vars, &[]).is_none());
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "config", "list"]),
+            &vars,
+            &[("RUSH_EXTERNAL".into(), "1".into())]
+        )
+        .is_none());
+        assert!(try_run_gcloud(&sv(&["gcloud"]), &vars, &[]).is_none());
+        assert!(try_run_gcloud(&sv(&["gcloud", "unknown"]), &vars, &[]).is_none());
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "config", "set", "project", "x"]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(&sv(&["gcloud", "auth", "login"]), &vars, &[]).is_none());
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "container", "clusters", "create"]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(&sv(&["gcloud", "storage", "cp", "a", "b"]), &vars, &[]).is_none());
+
+        // config get-value & config get with all global flag forms
+        let r = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "config",
+                "get-value",
+                "project",
+                "--project",
+                "flag-proj",
+                "--account",
+                "a@b.c",
+                "--billing-project",
+                "bill-1",
+                "--configuration",
+                "staging",
+                "--quiet",
+                "--format",
+                "json",
+            ]),
+            &vars,
+            &[],
+        )
+        .expect("get-value json");
+        assert_eq!(r.status, 0);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "\"flag-proj\"\n");
+        assert!(String::from_utf8_lossy(&r.stderr).contains("[staging]"));
+
+        // =flag forms + unset known property + unknown property fallback
+        let r = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "config",
+                "get",
+                "compute/zone",
+                "--project=p2",
+                "--account=x@y.z",
+                "--billing-project=b2",
+                "--configuration=staging",
+                "-q",
+            ]),
+            &vars,
+            &[],
+        )
+        .expect("get compute/zone");
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "us-central1-a\n");
+
+        // Known unset property succeeds with empty output
+        let r = try_run_gcloud(
+            &sv(&["gcloud", "config", "get-value", "run/region"]),
+            &vars,
+            &[],
+        )
+        .expect("known unset");
+        assert_eq!(r.status, 0);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "");
+        // Unknown property falls back
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "config", "get-value", "bogus/prop"]),
+            &vars,
+            &[]
+        )
+        .is_none());
+
+        // Exercise is_known_property across sections
+        for (sec, prop, expect) in [
+            ("core", "project", true),
+            ("core", "account", true),
+            ("compute", "zone", true),
+            ("container", "cluster", true),
+            ("billing", "quota_project", true),
+            ("run", "region", true),
+            ("artifacts", "location", true),
+            ("builds", "timeout", true),
+            ("functions", "region", true),
+            ("dataproc", "region", true),
+            ("proxy", "address", true),
+            ("accessibility", "screen_reader", true),
+            ("component_manager", "disable_update_check", true),
+            ("auth", "impersonate_service_account", true),
+            ("core", "pass_credentials_to_gsutil", true),
+            ("core", "disable_prompts", true),
+            ("core", "disable_usage_reporting", true),
+            ("core", "log_http", true),
+            ("core", "console_log_format", true),
+            ("container", "build_timeout", true),
+            ("container", "use_client_certificate", true),
+            ("container", "use_v1_api_client", true),
+            ("auth", "credential_file_override", true),
+            ("storage", "parallel_composite_upload_enabled", true),
+            ("unknown_sec", "foo", false),
+        ] {
+            assert_eq!(is_known_property(sec, prop), expect, "{sec}/{prop}");
+        }
+
+        // config list in INI, JSON, and value(...) formats
+        let r = try_run_gcloud(&sv(&["gcloud", "config", "list"]), &vars, &[]).expect("list ini");
+        assert!(String::from_utf8_lossy(&r.stdout).contains("project = proj-staging"));
+        let r = try_run_gcloud(&sv(&["gcloud", "config", "list", "core/"]), &vars, &[])
+            .expect("list section");
+        assert!(String::from_utf8_lossy(&r.stdout).contains("[core]"));
+        let r = try_run_gcloud(&sv(&["gcloud", "config", "list", "--all"]), &vars, &[]);
+        let _ = r;
+        let r = try_run_gcloud(
+            &sv(&["gcloud", "config", "list", "--format=json"]),
+            &vars,
+            &[],
+        )
+        .expect("list json");
+        assert!(String::from_utf8_lossy(&r.stdout).contains("\"proj-staging\""));
+        let r = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "config",
+                "list",
+                "core/project",
+                "--format=value(core.project)",
+            ]),
+            &vars,
+            &[],
+        )
+        .expect("list value");
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "proj-staging\n");
+
+        // Exercise client-side API runners & flag parsing (will return None when daemon isn't running)
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--zone=us-central1-a",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--region",
+                "us-central1",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--location=-",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster=c1",
+                "--zone=us-central1-a",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster",
+                "c1",
+                "--region",
+                "us-central1",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster",
+                "c1",
+                "--location",
+                "us-central1",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        // Without --zone/--region/--location -> falls back to cfg.props compute/zone & container/cluster
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster",
+                "c1",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        // resolve_config_dir fallback to $HOME/.config/gcloud
+        let home_only = mk_vars(&[("HOME", tmp.to_str().unwrap())]);
+        assert!(resolve_config_dir(&home_only, &[]).is_some());
+        assert!(resolve_config_dir(&HashMap::new(), &[("HOME".into(), "".into())]).is_none());
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "storage",
+                "buckets",
+                "list",
+                "--format=json",
+                "--raw",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(&sv(&["gcloud", "auth", "print-access-token"]), &vars, &[]);
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "auth", "print-access-token", "dev@example.com"]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "auth",
+                "print-access-token",
+                "--impersonate-service-account=a@b",
+            ]),
+            &vars,
+            &[],
+        );
+
+        // API arg validation fallbacks (missing --format=json or unknown flags)
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "container", "clusters", "list"]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--bogus"
+            ]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(
+            &sv(&["gcloud", "container", "node-pools", "list", "--format=json"]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster",
+                "c1",
+                "--format=json",
+                "--bogus"
+            ]),
+            &vars,
+            &[]
+        )
+        .is_none());
+        assert!(try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "storage",
+                "buckets",
+                "list",
+                "--format=json",
+                "--bogus"
+            ]),
+            &vars,
+            &[]
+        )
+        .is_none());
+
+        // push_common_api_fields directly
+        let flags = GlobalFlags {
+            billing_project: Some("bp-1".into()),
+            ..GlobalFlags::default()
+        };
+        let cfg = load_effective_config("gcloud", &flags, &vars, &[]).unwrap();
+        let mut fields = Vec::new();
+        push_common_api_fields(
+            &mut fields,
+            &cfg,
+            &flags,
+            &vars,
+            &[("CLOUDSDK_AUTH_ACCESS_TOKEN".into(), "tok-xyz".into())],
+        );
+        let obj = Json::Object(fields);
+        assert_eq!(obj.get_str("billing_project"), Some("bp-1"));
+        assert_eq!(obj.get_str("env_token"), Some("tok-xyz"));
+
+        // write_json_pretty covers all Json variants
+        let sample = Json::Object(vec![
+            ("n".into(), Json::Null),
+            ("b".into(), Json::Bool(true)),
+            ("i".into(), Json::Int(42)),
+            ("f".into(), Json::Float(1.5)),
+            ("s".into(), Json::Str("hi".into())),
+            ("ea".into(), Json::Array(vec![])),
+            ("eo".into(), Json::Object(vec![])),
+            (
+                "arr".into(),
+                Json::Array(vec![
+                    Json::Int(1),
+                    Json::Object(vec![("k".into(), Json::Str("v".into()))]),
+                ]),
+            ),
+        ]);
+        let mut pretty = String::new();
+        write_json_pretty(&sample, 0, &mut pretty);
+        assert!(pretty.contains("\"n\": null"));
+        assert!(pretty.contains("\"f\": 1.5"));
+        assert!(pretty.contains("\"ea\": []"));
+        assert!(pretty.contains("\"eo\": {}"));
+
+        // container node-pools list with = flags and config fallback (region without zone)
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--cluster=c1",
+                "--location=us-central1",
+                "--region=us-east1",
+                "--zone=us-west1-a",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        let region_cfg = tmp.join("cfg_region");
+        std::fs::create_dir_all(region_cfg.join("configurations")).unwrap();
+        std::fs::write(region_cfg.join("active_config"), "default\n").unwrap();
+        std::fs::write(
+            region_cfg.join("configurations/config_default"),
+            "[core]\nproject = p1\n[container]\ncluster = c1\n[compute]\nregion = us-central1\n",
+        )
+        .unwrap();
+        let region_vars = mk_vars(&[("CLOUDSDK_CONFIG", region_cfg.to_str().unwrap())]);
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "container", "node-pools", "list", "--format=json"]),
+            &region_vars,
+            &[],
+        );
+
+        // Direct run_container_node_pools_list flag parsing + config fallback (region without zone)
+        let json_flags = GlobalFlags {
+            format: Some("json".into()),
+            ..Default::default()
+        };
+        let _ = run_container_node_pools_list(
+            "gcloud",
+            &sv(&[
+                "--cluster=c1",
+                "--location=us-central1",
+                "--region=us-east1",
+                "--zone=us-west1-a",
+            ]),
+            &json_flags,
+            &vars,
+            &[],
+        );
+        let _ = run_container_node_pools_list(
+            "gcloud",
+            &sv(&["--cluster", "c1", "--region", "us-east1"]),
+            &json_flags,
+            &vars,
+            &[],
+        );
+        let _ = run_container_node_pools_list("gcloud", &[], &json_flags, &region_vars, &[]);
+        // config list with value(core.project) display format
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "config", "list", "--format=value(core.project)"]),
+            &vars,
+            &[],
+        );
+        // Table-driven fallback matrix for unsupported/malformed gcloud CLI forms
+        let fallback_cases: &[&[&str]] = &[
+            &["gcloud"],
+            &["gcloud", "--help"],
+            &["gcloud", "--version"],
+            &["gcloud", "compute", "instances", "list"],
+            &["gcloud", "config"],
+            &["gcloud", "config", "set", "core/project", "p1"],
+            &["gcloud", "config", "get-value"],
+            &["gcloud", "config", "get-value", "a", "b"],
+            &["gcloud", "config", "get-value", "--unknown", "core/project"],
+            &["gcloud", "config", "list", "--unknown"],
+            &["gcloud", "config", "list", "--format=yaml"],
+            &["gcloud", "config", "configurations"],
+            &["gcloud", "config", "configurations", "activate", "default"],
+            &["gcloud", "config", "configurations", "list", "--unknown"],
+            &["gcloud", "container"],
+            &["gcloud", "container", "clusters"],
+            &["gcloud", "container", "clusters", "list"],
+            &[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--unknown",
+            ],
+            &["gcloud", "container", "node-pools"],
+            &[
+                "gcloud",
+                "container",
+                "node-pools",
+                "list",
+                "--format=json",
+                "--unknown",
+            ],
+            &["gcloud", "storage"],
+            &["gcloud", "storage", "buckets", "list"],
+            &[
+                "gcloud",
+                "storage",
+                "buckets",
+                "list",
+                "--format=json",
+                "--unknown",
+            ],
+            &["gcloud", "storage", "ls", "gs://bucket/path"],
+            &["gcloud", "auth"],
+            &["gcloud", "auth", "login"],
+            &["gcloud", "auth", "print-access-token", "--unknown"],
+        ];
+        for case in fallback_cases {
+            assert!(
+                try_run_gcloud(&sv(case), &vars, &[]).is_none(),
+                "expected fallback None for gcloud {case:?}"
+            );
+        }
+
+        // Exercise run_auth_print_access_token, run_container_clusters_list, run_storage_buckets_list, send_gcloud_daemon_rpc
+        let tok_vars = mk_vars(&[
+            ("CLOUDSDK_CONFIG", cfg_dir.to_str().unwrap()),
+            ("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.env-tok"),
+        ]);
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "auth", "print-access-token"]),
+            &tok_vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "auth", "print-access-token", "other@example.com"]),
+            &tok_vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--zone=us-central1-a",
+                "--format=json",
+            ]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "storage", "buckets", "list", "--format=json"]),
+            &vars,
+            &[],
+        );
+        let _ = try_run_gcloud(&sv(&["gcloud", "storage", "ls"]), &vars, &[]);
+        // config list on missing section returns None
+        let _ = try_run_gcloud(
+            &sv(&["gcloud", "config", "list", "nonexistent_sec/"]),
+            &vars,
+            &[],
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gcloud_daemon_handlers_mock_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = match path {
+                    "/v1/projects/p1/locations/-/clusters" => (
+                        "200 OK",
+                        r#"{"clusters":[{"name":"b-cluster","zone":"us-east1-b"},{"name":"a-cluster","zone":"us-central1-a"}],"missingZones":["europe-west1-b"]}"#,
+                    ),
+                    "/v1/projects/err403/locations/-/clusters" => (
+                        "403 Forbidden",
+                        r#"{"error":{"message":"permission denied"}}"#,
+                    ),
+                    "/v1/projects/err401/locations/-/clusters" => (
+                        "401 Unauthorized",
+                        r#"{"error":{"message":"invalid credentials"}}"#,
+                    ),
+                    "/v1/projects/badjson/locations/-/clusters" => ("200 OK", "not-json"),
+                    "/v1/projects/p1/locations/us-central1-a/clusters/c1/nodePools" => (
+                        "200 OK",
+                        r#"{"nodePools":[{"name":"default-pool","initialNodeCount":3}]}"#,
+                    ),
+                    "/v1/projects/err404/locations/us-central1-a/clusters/c1/nodePools" => {
+                        ("404 Not Found", r#"{"message":"cluster not found"}"#)
+                    }
+                    "/v1/projects/badjson/locations/us-central1-a/clusters/c1/nodePools" => {
+                        ("200 OK", "bad")
+                    }
+                    "/storage/v1/b?project=p1&projection=full" => (
+                        "200 OK",
+                        r#"{"items":[{"name":"bucket-1"}],"nextPageToken":"page2"}"#,
+                    ),
+                    "/storage/v1/b?project=p1&projection=full&pageToken=page2" => {
+                        ("200 OK", r#"{"items":[{"name":"bucket-2"}]}"#)
+                    }
+                    "/storage/v1/b?project=err500&projection=full" => {
+                        ("500 Internal Server Error", "boom")
+                    }
+                    "/storage/v1/b?project=badjson&projection=full" => ("200 OK", "{"),
+                    _ => ("404 Not Found", "{}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let prev_base = std::env::var("RUSH_GCLOUD_API_BASE").ok();
+        std::env::set_var("RUSH_GCLOUD_API_BASE", &base);
+
+        let cache: Mutex<HashMap<String, GcloudTokenEntry>> = Mutex::new(HashMap::new());
+        let mut client = crate::curl_ffi::CurlClient::new().expect("curl");
+
+        // 1. auth_token with env_token
+        let req = Json::Object(vec![
+            ("kind".into(), Json::Str("auth_token".into())),
+            ("env_token".into(), Json::Str("ya29.test".into())),
+        ]);
+        let r = handle_gcloud_read(&req, None, &cache);
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        assert_eq!(r.get_str("stdout"), Some("ya29.test\n"));
+
+        // 2. None client fallback for API kind
+        let req_missing_client = Json::Object(vec![
+            ("kind".into(), Json::Str("container_clusters_list".into())),
+            ("project".into(), Json::Str("p1".into())),
+        ]);
+        assert_eq!(
+            handle_gcloud_read(&req_missing_client, None, &cache).get_bool("fallback"),
+            Some(true)
+        );
+
+        // 3. Unknown kind -> fallback
+        let req_unk = Json::Object(vec![("kind".into(), Json::Str("nope".into()))]);
+        assert_eq!(
+            handle_gcloud_read(&req_unk, Some(&mut client), &cache).get_bool("fallback"),
+            Some(true)
+        );
+
+        // 4. container_clusters_list sorted + missingZones warning + billing_project
+        let req = Json::Object(vec![
+            ("kind".into(), Json::Str("container_clusters_list".into())),
+            ("project".into(), Json::Str("p1".into())),
+            ("location".into(), Json::Str("-".into())),
+            ("billing_project".into(), Json::Str("bill-proj".into())),
+            ("env_token".into(), Json::Str("ya29.test".into())),
+        ]);
+        let r = handle_gcloud_read(&req, Some(&mut client), &cache);
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        let out = r.get_str("stdout").unwrap();
+        assert!(out.find("a-cluster").unwrap() < out.find("b-cluster").unwrap());
+        assert!(r.get_str("stderr").unwrap().contains("europe-west1-b"));
+
+        // 4b. Cached token hit + 401 eviction retry path
+        let auth_req = Json::Object(vec![
+            ("kind".into(), Json::Str("container_clusters_list".into())),
+            ("project".into(), Json::Str("err401".into())),
+            (
+                "config_dir".into(),
+                Json::Str("/nonexistent-gcloud-cfg".into()),
+            ),
+            ("config_name".into(), Json::Str("default".into())),
+            ("account".into(), Json::Str("a@b.c".into())),
+        ]);
+        let r_401 = handle_gcloud_read(&auth_req, Some(&mut client), &cache);
+        assert_eq!(r_401.get_i64("exit_code"), Some(1));
+
+        // 5. container_clusters_list 403 error, bad json, empty project
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_clusters_list".into())),
+                ("project".into(), Json::Str("err403".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_i64("exit_code"), Some(1));
+        assert!(r.get_str("stderr").unwrap().contains("permission denied"));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_clusters_list".into())),
+                ("project".into(), Json::Str("badjson".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_clusters_list".into())),
+                ("project".into(), Json::Str("".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+
+        // 6. container_node_pools_list success, 404, bad json, empty params
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_node_pools_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+                ("location".into(), Json::Str("us-central1-a".into())),
+                ("cluster".into(), Json::Str("c1".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        assert!(r.get_str("stdout").unwrap().contains("default-pool"));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_node_pools_list".into())),
+                ("project".into(), Json::Str("err404".into())),
+                ("location".into(), Json::Str("us-central1-a".into())),
+                ("cluster".into(), Json::Str("c1".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_i64("exit_code"), Some(1));
+        assert!(r.get_str("stderr").unwrap().contains("cluster not found"));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_node_pools_list".into())),
+                ("project".into(), Json::Str("badjson".into())),
+                ("location".into(), Json::Str("us-central1-a".into())),
+                ("cluster".into(), Json::Str("c1".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("container_node_pools_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+
+        // 7. storage_buckets_list 2-page pagination, 500, bad json, empty project
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("storage_buckets_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        let out = r.get_str("stdout").unwrap();
+        assert!(out.contains("bucket-1") && out.contains("bucket-2"));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("storage_buckets_list".into())),
+                ("project".into(), Json::Str("err500".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_i64("exit_code"), Some(1));
+        assert!(r.get_str("stderr").unwrap().contains("HTTP 500"));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("storage_buckets_list".into())),
+                ("project".into(), Json::Str("badjson".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+        let r = handle_gcloud_read(
+            &Json::Object(vec![
+                ("kind".into(), Json::Str("storage_buckets_list".into())),
+                ("project".into(), Json::Str("".into())),
+            ]),
+            Some(&mut client),
+            &cache,
+        );
+        assert_eq!(r.get_bool("fallback"), Some(true));
+
+        // 7b. Cached token hit + 401 cache eviction path (omitting explicit "token" field) + auth_token handler
+        let auth_req = Json::Object(vec![
+            ("kind".into(), Json::Str("auth_token".into())),
+            (
+                "config_dir".into(),
+                Json::Str("/tmp/nonexistent-gcloud".into()),
+            ),
+            ("config_name".into(), Json::Str("default".into())),
+            ("account".into(), Json::Str("dev@example.com".into())),
+            ("env_token".into(), Json::Str("ya29.direct-env".into())),
+        ]);
+        let r = handle_gcloud_read(&auth_req, Some(&mut client), &cache);
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        assert_eq!(r.get_str("stdout"), Some("ya29.direct-env\n"));
+        // auth_token cached hit (without env_token)
+        let auth_cached_req = Json::Object(vec![
+            ("kind".into(), Json::Str("auth_token".into())),
+            (
+                "config_dir".into(),
+                Json::Str("/tmp/nonexistent-gcloud".into()),
+            ),
+            ("config_name".into(), Json::Str("default".into())),
+            ("account".into(), Json::Str("cached@example.com".into())),
+        ]);
+        let _ = daemon_side::seed_token_for_test(&cache, &auth_cached_req, "ya29.from-ram-cache");
+        let r = handle_gcloud_read(&auth_cached_req, Some(&mut client), &cache);
+        assert_eq!(r.get_i64("exit_code"), Some(0));
+        assert_eq!(r.get_str("stdout"), Some("ya29.from-ram-cache\n"));
+        let key_req = Json::Object(vec![
+            ("kind".into(), Json::Str("container_clusters_list".into())),
+            ("project".into(), Json::Str("err401".into())),
+            ("location".into(), Json::Str("-".into())),
+            (
+                "config_dir".into(),
+                Json::Str("/tmp/nonexistent-gcloud".into()),
+            ),
+            ("config_name".into(), Json::Str("default".into())),
+            ("account".into(), Json::Str("dev@example.com".into())),
+        ]);
+        let ck = daemon_side::seed_token_for_test(&cache, &key_req, "ya29.stale-cached-tok");
+        let r = handle_gcloud_read(&key_req, Some(&mut client), &cache);
+        // After 401 eviction, second lookup has no gcloud binary/creds so it falls back or errors cleanly
+        let _ = r;
+        assert!(!cache.lock().unwrap().contains_key(&ck));
+
+        // 8. Transport-error (connection refused on 127.0.0.1:1) across gcloud API handlers
+        std::env::set_var("RUSH_GCLOUD_API_BASE", "http://127.0.0.1:1");
+        for req in [
+            Json::Object(vec![
+                ("kind".into(), Json::Str("container_clusters_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+                ("location".into(), Json::Str("-".into())),
+                ("env_token".into(), Json::Str("ya29.tok".into())),
+            ]),
+            Json::Object(vec![
+                ("kind".into(), Json::Str("container_node_pools_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+                ("location".into(), Json::Str("us-central1-a".into())),
+                ("cluster".into(), Json::Str("c1".into())),
+                ("env_token".into(), Json::Str("ya29.tok".into())),
+            ]),
+            Json::Object(vec![
+                ("kind".into(), Json::Str("storage_buckets_list".into())),
+                ("project".into(), Json::Str("p1".into())),
+                ("env_token".into(), Json::Str("ya29.tok".into())),
+            ]),
+        ] {
+            assert_eq!(
+                handle_gcloud_read(&req, Some(&mut client), &cache).get_i64("exit_code"),
+                Some(1)
+            );
+        }
+
+        match prev_base {
+            Some(v) => std::env::set_var("RUSH_GCLOUD_API_BASE", v),
+            None => std::env::remove_var("RUSH_GCLOUD_API_BASE"),
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        srv.join().unwrap();
+    }
 }

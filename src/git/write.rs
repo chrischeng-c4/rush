@@ -2037,3 +2037,111 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
 
     ok_res(Vec::new(), stderr)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_write_helpers_dates_tree_cmp_and_ignore_checks() {
+        // parse_git_date_env
+        assert_eq!(
+            parse_git_date_env("1734150000 +0800"),
+            Some((1734150000, "+0800".to_string()))
+        );
+        assert_eq!(
+            parse_git_date_env("@1734150000 -0500"),
+            Some((1734150000, "-0500".to_string()))
+        );
+        assert!(parse_git_date_env("@1734150000").is_some());
+        assert!(parse_git_date_env("not-a-date").is_none());
+        assert!(parse_git_date_env("1734150000 +99").is_none());
+
+        // git_tree_name_cmp (trees sort as if trailing '/')
+        assert_eq!(
+            git_tree_name_cmp(b"foo", false, b"foo", true),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            git_tree_name_cmp(b"foo-bar", false, b"foo", true),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            git_tree_name_cmp(b"foo", true, b"foo", true),
+            std::cmp::Ordering::Equal
+        );
+
+        // is_path_possibly_ignored coverage (comments, blanks, globs, dir trailing '/', exact match, nested .gitignore, .git/info/exclude)
+        let tmp = std::env::temp_dir().join(format!("rush-gitign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(wt.join("sub/dir")).unwrap();
+        std::fs::write(
+            wt.join(".gitignore"),
+            "# comment\n\n*.log\nbuild/\nsecret.txt\n!keep.log\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("sub/.gitignore"), "local_ign\n").unwrap();
+        assert_eq!(is_path_possibly_ignored(&wt, "a.log"), Some(true));
+        assert_eq!(is_path_possibly_ignored(&wt, "build/out.o"), Some(true));
+        assert_eq!(is_path_possibly_ignored(&wt, "secret.txt"), Some(true));
+        assert_eq!(is_path_possibly_ignored(&wt, "sub/local_ign"), Some(true));
+        assert_eq!(is_path_possibly_ignored(&wt, "sub/clean.rs"), Some(false));
+
+        // Pass 15: is_valid_branch_name, current_unix_and_tz, prune_empty_parents
+        assert!(is_valid_branch_name("main"));
+        assert!(is_valid_branch_name("feat/my-branch_1"));
+        assert!(!is_valid_branch_name(""));
+        assert!(!is_valid_branch_name("-bad"));
+        assert!(!is_valid_branch_name(".bad"));
+        assert!(!is_valid_branch_name("a..b"));
+        assert!(!is_valid_branch_name("a@{b}"));
+        assert!(!is_valid_branch_name("a~1"));
+        assert!(!is_valid_branch_name("a^1"));
+        assert!(!is_valid_branch_name("a:b"));
+        assert!(!is_valid_branch_name("a?b"));
+        assert!(!is_valid_branch_name("a*b"));
+        assert!(!is_valid_branch_name("a[b"));
+        assert!(!is_valid_branch_name("a\\b"));
+        assert!(!is_valid_branch_name("a b"));
+        assert!(!is_valid_branch_name("a.lock"));
+        assert!(!is_valid_branch_name("a/"));
+        assert!(!is_valid_branch_name("a."));
+        assert!(!is_valid_branch_name("a//b"));
+        assert!(!is_valid_branch_name("HEAD"));
+        let (now_ts, tz) = current_unix_and_tz();
+        assert!(now_ts > 1_000_000_000);
+        assert_eq!(tz.len(), 5);
+        let p_root = tmp.join("prune_root");
+        let p_deep = p_root.join("a/b/c");
+        std::fs::create_dir_all(&p_deep).unwrap();
+        prune_empty_parents(&p_deep, &p_root);
+        assert!(!p_root.join("a").exists());
+        assert!(p_root.exists());
+
+        // Pass 16: has_in_progress_state, resolve_local_remote_path, has_write_config_hazards
+        let state_git = tmp.join("state_git");
+        std::fs::create_dir_all(&state_git).unwrap();
+        assert!(!has_in_progress_state(&state_git));
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+            "rebase-merge",
+            "rebase-apply",
+        ] {
+            let p = state_git.join(marker);
+            std::fs::write(&p, "x").unwrap();
+            assert!(has_in_progress_state(&state_git), "marker {marker}");
+            std::fs::remove_file(&p).unwrap();
+        }
+        assert!(resolve_local_remote_path(&format!("file://{}", tmp.display())).is_some());
+        assert!(resolve_local_remote_path(tmp.to_str().unwrap()).is_some());
+        assert!(resolve_local_remote_path("/nonexistent/repo.git").is_none());
+        assert!(resolve_local_remote_path("https://github.com/a/b.git").is_none());
+        assert!(resolve_local_remote_path("git@github.com:a/b.git").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
