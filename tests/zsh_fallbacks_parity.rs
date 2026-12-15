@@ -281,6 +281,7 @@ fn issue_003b_guard_blocks_expanded_variable_commands() {
             &[
                 ("RUSH_AGENT_TRACE", trace.to_str().unwrap()),
                 ("GUARD_LOG", log.to_str().unwrap()),
+                ("RUSH_GUARD_TRASH", "0"),
             ],
         );
         (

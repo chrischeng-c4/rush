@@ -1631,7 +1631,8 @@ impl Shell {
             if argv.is_empty() || !Self::is_fusible_tool(&argv[0]) || !self.tool_usable(&argv[0]) {
                 return None;
             }
-            if self.opts.guard && crate::guard::deny_argv(&argv).is_some() {
+            if self.opts.guard && crate::guard::check_argv(&argv) != crate::guard::ArgvAction::Allow
+            {
                 return None;
             }
             stages.push(argv);
@@ -2234,8 +2235,23 @@ impl Shell {
         // Issue 003b: Always enforce guard on the expanded argv before executing any
         // builtin, wrapper, in-process tool, or external program.
         if self.opts.guard {
-            if let Some(reason) = crate::guard::deny_argv(&argv) {
-                crate::agent::blocked(&reason);
+            match crate::guard::check_argv(&argv) {
+                crate::guard::ArgvAction::Deny(reason) => {
+                    crate::agent::blocked(&reason);
+                }
+                crate::guard::ArgvAction::Trash => {
+                    let save = mode != Mode::Exec;
+                    let saved = match self.apply_redirs(&sc.redirs, save)? {
+                        Some(s) => s,
+                        None => return Ok(Launch::Done(1)),
+                    };
+                    let mut io = crate::sys::Io::fd();
+                    let st = crate::fs_tools::trash_rm(&argv, &mut io);
+                    io.flush();
+                    self.restore(saved);
+                    return Ok(Launch::Done(st));
+                }
+                crate::guard::ArgvAction::Allow => {}
             }
         }
         let save = mode != Mode::Exec;

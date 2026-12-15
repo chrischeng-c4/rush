@@ -31,9 +31,47 @@ pub enum Verdict {
     /// A command name that is not literal: the guard cannot tell what runs.
     Opaque,
     /// Not decided before the run: the words of a guarded command are not literal, or
-    /// the current directory changes first. The string says which command.
+    /// the current directory changes first, or a direct `rm`/`rmdir`/`unlink` outside
+    /// a Git repository will be redirected to Trash by rush at runtime.
     Runtime(String),
     Deny(String),
+}
+
+/// Runtime guard decision for an expanded `argv` about to execute in rush.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArgvAction {
+    Allow,
+    /// Redirect direct `rm`/`rmdir`/`unlink` outside a Git repository to Trash.
+    Trash,
+    Deny(String),
+}
+
+/// Whether out-of-repo `rm`/`rmdir`/`unlink` redirects to Trash instead of blocking.
+/// Enabled by default; set `RUSH_GUARD_TRASH=0` (or `false`) to restore strict blocking.
+pub fn trash_mode_enabled() -> bool {
+    match std::env::var("RUSH_GUARD_TRASH") {
+        Ok(v) => !matches!(
+            v.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Resolve the Trash directory (`RUSH_TRASH_DIR` if set, otherwise `$HOME/.Trash`).
+pub fn trash_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("RUSH_TRASH_DIR") {
+        if !dir.trim().is_empty() {
+            let p = PathBuf::from(dir);
+            return Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(home).join(".Trash");
+    Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)))
 }
 
 impl Verdict {
@@ -141,6 +179,7 @@ type Words<'a> = &'a [Option<String>];
 impl Guard {
     fn words(&self, words: Words, indirect: bool) -> Verdict {
         let mut i = 0;
+        let mut wrapped = false;
         let program = loop {
             let word = match words.get(i) {
                 None => return Verdict::Allow,
@@ -158,6 +197,7 @@ impl Guard {
             if !WRAPPERS.contains(&name) {
                 break name;
             }
+            wrapped = true;
             // options of the wrapper, and the value of an option that takes one
             while let Some(Some(opt)) = words.get(i) {
                 if !opt.starts_with('-') || opt == "-" {
@@ -197,7 +237,7 @@ impl Guard {
                 if indirect {
                     Verdict::Deny(format!("`{program}' gets its targets from another program; the guard cannot check them"))
                 } else {
-                    self.remove(program, args)
+                    self.remove(program, args, wrapped)
                 }
             }
             "find" | "gfind" | "bfs" => self.find(args),
@@ -697,7 +737,7 @@ impl Guard {
         }
     }
 
-    fn remove(&self, program: &str, args: Words) -> Verdict {
+    fn remove(&self, program: &str, args: Words, wrapped: bool) -> Verdict {
         let mut operands: Vec<&Option<String>> = Vec::new();
         let mut options = true;
         for arg in args {
@@ -741,29 +781,50 @@ impl Guard {
                 return Verdict::Deny(format!("`{program}': the current directory is not known"))
             }
         };
-        let root = match workspace_root(&cwd) {
-            Some(r) => r,
-            None => {
+        let root = workspace_root(&cwd);
+        let can_trash = trash_mode_enabled() && !wrapped && self.depth == 0;
+        let mut needs_trash = root.is_none();
+
+        for op in &operands {
+            let op = op.as_deref().unwrap_or("");
+            if op == "~" {
+                return Verdict::Deny(format!("`{program} ~' targets the home directory"));
+            }
+            if op.starts_with("~/") {
+                if !can_trash {
+                    return Verdict::Deny(format!("`{program} {op}' is in the home directory"));
+                }
+                needs_trash = true;
+                continue;
+            }
+            let target = resolve_target(&cwd, op);
+            if let Some(reason) = is_catastrophic_target(program, op, &target, root.as_deref()) {
+                return Verdict::Deny(reason);
+            }
+            if let Some(ref r) = root {
+                if target == *r || !target.starts_with(r) {
+                    if !can_trash {
+                        return Verdict::Deny(format!(
+                            "`{program}' target `{op}' is not below the Git root `{}'",
+                            r.display()
+                        ));
+                    }
+                    needs_trash = true;
+                }
+            } else if !can_trash {
                 return Verdict::Deny(format!(
                     "`{program}' outside a Git repository: `{}' has no Git root",
                     cwd.display()
-                ))
-            }
-        };
-        for op in operands {
-            let op = op.as_deref().unwrap_or("");
-            if op == "~" || op.starts_with("~/") {
-                return Verdict::Deny(format!("`{program} {op}' is in the home directory"));
-            }
-            let target = resolve_target(&cwd, op);
-            if target == root || !target.starts_with(&root) {
-                return Verdict::Deny(format!(
-                    "`{program}' target `{op}' is not below the Git root `{}'",
-                    root.display()
                 ));
             }
         }
-        Verdict::Allow
+        if needs_trash {
+            Verdict::Runtime(format!(
+                "`{program}' outside a Git repository will be moved to Trash by rush"
+            ))
+        } else {
+            Verdict::Allow
+        }
     }
 
     // ----- the syntax tree -----
@@ -1044,16 +1105,117 @@ pub fn check(prog: &Program) -> Verdict {
     g.program(prog)
 }
 
+/// Targets that must ALWAYS be blocked (never even moved to Trash).
+fn is_catastrophic_target(
+    program: &str,
+    raw_op: &str,
+    target: &Path,
+    git_root: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw_op.trim_end_matches('/');
+    if raw_op.is_empty()
+        || raw_op == "/"
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("/..")
+    {
+        return Some(format!(
+            "`{program}' target `{raw_op}' is a protected directory reference"
+        ));
+    }
+    if target == Path::new("/") {
+        return Some(format!(
+            "`{program}' target `{raw_op}' is the root directory"
+        ));
+    }
+    if let Some(root) = git_root {
+        if target == root {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is the Git root `{}'",
+                root.display()
+            ));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let home_p = PathBuf::from(&home);
+            let home_canon =
+                std::fs::canonicalize(&home_p).unwrap_or_else(|_| lexical_normalize(&home_p));
+            if target == home_canon {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is the home directory"
+                ));
+            }
+        }
+    }
+    if let Some(trash) = trash_dir() {
+        if target == trash || target.starts_with(&trash) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is inside Trash `{}'",
+                trash.display()
+            ));
+        }
+    }
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "/System",
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/etc",
+        "/private/etc",
+        "/dev",
+    ];
+    for prefix in PROTECTED_PREFIXES {
+        let p = Path::new(prefix);
+        if target == p || target.starts_with(p) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is in protected system path `{prefix}'"
+            ));
+        }
+    }
+    const PROTECTED_EXACT: &[&str] = &[
+        "/Applications",
+        "/Library",
+        "/Users",
+        "/Volumes",
+        "/cores",
+        "/opt",
+        "/private",
+        "/private/tmp",
+        "/private/var",
+        "/proc",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
+    ];
+    for exact in PROTECTED_EXACT {
+        if target == Path::new(exact) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is protected system directory `{exact}'"
+            ));
+        }
+    }
+    None
+}
+
 /// The check of one program that rush is about to start, with its final arguments.
-pub fn deny_argv(argv: &[String]) -> Option<String> {
-    let first = base(argv.first()?);
+pub fn check_argv(argv: &[String]) -> ArgvAction {
+    let Some(first_arg) = argv.first() else {
+        return ArgvAction::Allow;
+    };
+    let first = base(first_arg);
     // most programs: no more work than this
     if !(is_guarded(first)
         || WRAPPERS.contains(&first)
         || RUNNERS.contains(&first)
         || matches!(first, "find" | "gfind" | "bfs" | "rg" | "sort"))
     {
-        return None;
+        return ArgvAction::Allow;
     }
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let g = Guard {
@@ -1063,7 +1225,16 @@ pub fn deny_argv(argv: &[String]) -> Option<String> {
         depth: 0,
     };
     match g.words(&words, false) {
-        Verdict::Deny(reason) => Some(reason),
+        Verdict::Deny(reason) => ArgvAction::Deny(reason),
+        Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
+        _ => ArgvAction::Allow,
+    }
+}
+
+/// The check of one program that rush is about to start, with its final arguments.
+pub fn deny_argv(argv: &[String]) -> Option<String> {
+    match check_argv(argv) {
+        ArgvAction::Deny(reason) => Some(reason),
         _ => None,
     }
 }

@@ -1343,3 +1343,288 @@ pub fn chmod(args: &[String], io: &mut Io) -> Option<i32> {
     }
     Some(exit_code)
 }
+
+// ============================================================================
+// Safe Trash redirect for agent-guarded `rm` / `rmdir` / `unlink` outside Git
+// ============================================================================
+
+fn split_name_ext(name: &str) -> (&str, Option<&str>) {
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            return (&name[..dot], Some(&name[dot + 1..]));
+        }
+    }
+    (name, None)
+}
+
+fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32> {
+    let dst_str = dst.to_string_lossy();
+    let c_src = sys::cstr(src);
+    let c_dst = sys::cstr(&dst_str);
+
+    #[cfg(target_os = "macos")]
+    let rc = {
+        const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+        extern "C" {
+            fn renamex_np(
+                from: *const libc::c_char,
+                to: *const libc::c_char,
+                flags: libc::c_uint,
+            ) -> libc::c_int;
+        }
+        unsafe { renamex_np(c_src.as_ptr(), c_dst.as_ptr(), RENAME_EXCL) }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let rc = {
+        if lstat_path(&dst_str).is_ok() {
+            return Err(libc::EEXIST);
+        }
+        unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) }
+    };
+
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(sys::errno())
+    }
+}
+
+fn move_path_to_trash(
+    src: &str,
+    trash_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = src.trim_end_matches('/');
+    let base_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .unwrap_or("item");
+
+    let (stem, ext) = split_name_ext(base_name);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    for attempt in 0u32..10_000 {
+        let candidate = if attempt == 0 {
+            trash_dir.join(base_name)
+        } else if let Some(ext) = ext {
+            trash_dir.join(format!("{stem}-{secs}-{attempt}.{ext}"))
+        } else {
+            trash_dir.join(format!("{base_name}-{secs}-{attempt}"))
+        };
+
+        match atomic_move_no_overwrite(trimmed, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(libc::EEXIST) => continue,
+            Err(libc::EXDEV) => {
+                // Cross-filesystem move: fall back to `/bin/mv -n` to a unique name in Trash.
+                if candidate.exists() {
+                    continue;
+                }
+                let status = std::process::Command::new("/bin/mv")
+                    .arg("-n")
+                    .arg("--")
+                    .arg(trimmed)
+                    .arg(&candidate)
+                    .status()
+                    .map_err(|e| format!("failed to run /bin/mv: {e}"))?;
+                if status.success() {
+                    return Ok(candidate);
+                }
+                return Err(format!(
+                    "/bin/mv exited with status {}",
+                    status.code().unwrap_or(1)
+                ));
+            }
+            Err(e) => return Err(sys::strerror(e)),
+        }
+    }
+
+    Err(format!(
+        "could not allocate unique Trash name for `{base_name}'"
+    ))
+}
+
+fn is_dir_empty(path: &str) -> Result<bool, std::io::Error> {
+    let mut entries = std::fs::read_dir(path)?;
+    Ok(entries.next().is_none())
+}
+
+/// Move targets of `rm`, `rmdir`, or `unlink` into Trash (`~/.Trash` or `RUSH_TRASH_DIR`)
+/// instead of permanently unlinking them.
+pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
+    let Some(first) = argv.first() else {
+        return 0;
+    };
+    let prog = first.rsplit('/').next().unwrap_or(first.as_str());
+    let args = &argv[1..];
+
+    let mut force = false;
+    let mut recursive = false;
+    let mut dir_flag = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        match prog {
+            "rm" => match a {
+                "--force" => force = true,
+                "--recursive" => recursive = true,
+                "--dir" => dir_flag = true,
+                "--verbose" | "--interactive" | "--one-file-system" => {}
+                s if s.starts_with("--") => {
+                    msg(io, &format!("rm: illegal option {s}"));
+                    return 1;
+                }
+                _ => {
+                    for b in a[1..].bytes() {
+                        match b {
+                            b'f' => force = true,
+                            b'r' | b'R' => recursive = true,
+                            b'd' => dir_flag = true,
+                            b'v' | b'i' | b'I' | b'P' | b'W' | b'x' => {}
+                            _ => {
+                                msg(io, &format!("rm: illegal option -- {}", b as char));
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            },
+            "rmdir" => match a {
+                "-p" | "--parents" => {}
+                _ => {
+                    msg(io, &format!("rmdir: illegal option {a}"));
+                    return 1;
+                }
+            },
+            _ => {
+                msg(io, &format!("{prog}: illegal option {a}"));
+                return 1;
+            }
+        }
+        i += 1;
+    }
+
+    let targets = &args[i..];
+    if targets.is_empty() {
+        if prog == "rm" && force {
+            return 0;
+        }
+        msg(io, &format!("{prog}: missing operand"));
+        return 1;
+    }
+    if prog == "unlink" && targets.len() != 1 {
+        msg(io, "unlink: expected a single operand");
+        return 1;
+    }
+
+    let Some(trash_dir) = crate::guard::trash_dir() else {
+        msg(
+            io,
+            "rush: trash: cannot locate Trash directory ($HOME is not set)",
+        );
+        return 1;
+    };
+    if let Err(e) = std::fs::create_dir_all(&trash_dir) {
+        msg(
+            io,
+            &format!(
+                "rush: trash: cannot create Trash directory `{}`: {e}",
+                trash_dir.display()
+            ),
+        );
+        return 1;
+    }
+
+    let mut exit_code = 0;
+    for target in targets {
+        let st = match lstat_path(target) {
+            Ok(st) => st,
+            Err(libc::ENOENT) if prog == "rm" && force => continue,
+            Err(e) => {
+                msg(io, &format!("{prog}: {target}: {}", sys::strerror(e)));
+                exit_code = 1;
+                continue;
+            }
+        };
+
+        let target_is_dir = is_dir(&st);
+        match prog {
+            "rm" => {
+                if target_is_dir && !recursive {
+                    if dir_flag {
+                        match is_dir_empty(target) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                msg(io, &format!("rm: {target}: Directory not empty"));
+                                exit_code = 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                msg(io, &format!("rm: {target}: {e}"));
+                                exit_code = 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        msg(io, &format!("rm: {target}: is a directory"));
+                        exit_code = 1;
+                        continue;
+                    }
+                }
+            }
+            "rmdir" => {
+                if !target_is_dir {
+                    msg(io, &format!("rmdir: {target}: Not a directory"));
+                    exit_code = 1;
+                    continue;
+                }
+                match is_dir_empty(target) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        msg(io, &format!("rmdir: {target}: Directory not empty"));
+                        exit_code = 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        msg(io, &format!("rmdir: {target}: {e}"));
+                        exit_code = 1;
+                        continue;
+                    }
+                }
+            }
+            "unlink" if target_is_dir => {
+                msg(io, &format!("unlink: {target}: is a directory"));
+                exit_code = 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        match move_path_to_trash(target, &trash_dir) {
+            Ok(dst) => {
+                msg(
+                    io,
+                    &format!("rush: trash: moved `{target}' -> `{}'", dst.display()),
+                );
+            }
+            Err(e) => {
+                msg(io, &format!("rush: trash: `{target}': {e}"));
+                exit_code = 1;
+            }
+        }
+    }
+
+    exit_code
+}

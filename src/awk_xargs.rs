@@ -1403,11 +1403,17 @@ fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
 
 fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<i32, i32> {
     // CRITICAL: Always check the constructed child argv with the agent guard before executing.
-    if let Some(reason) = crate::guard::deny_argv(argv) {
-        if guard_active {
-            crate::agent::blocked(&reason);
+    match crate::guard::check_argv(argv) {
+        crate::guard::ArgvAction::Deny(reason) => {
+            if guard_active {
+                crate::agent::blocked(&reason);
+            }
+            return run_external_child(argv, io);
         }
-        return run_external_child(argv, io);
+        crate::guard::ArgvAction::Trash if guard_active => {
+            return Ok(crate::fs_tools::trash_rm(argv, io));
+        }
+        _ => {}
     }
 
     let cmd = argv[0].as_str();
