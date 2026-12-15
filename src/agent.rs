@@ -42,6 +42,7 @@ pub(crate) struct Invocation {
     pub(crate) preamble: Vec<String>,
     pub(crate) command: String,
     pub(crate) stdin_null: bool,
+    pub(crate) no_extended_glob: bool,
     pub(crate) cwd_file: String,
     pub(crate) cwd_offset: usize,
     pub(crate) cwd_end: usize,
@@ -176,10 +177,16 @@ fn is_shopt_list(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || matches!(c, b'_' | b' '))
 }
 
+fn setopt_disables_extended_glob(s: &str) -> bool {
+    s.split_whitespace()
+        .any(|tok| tok.replace('_', "").eq_ignore_ascii_case("noextendedglob"))
+}
+
 /// Strip a `{ ...; }` option toggle preamble:
 /// `{ [\builtin ]shopt -u ... || [\builtin ]setopt ...; } <quiet_ok>`
 /// or reversed `{ [\builtin ]setopt ... || [\builtin ]shopt -u ...; } <quiet_ok>`.
-fn strip_option_brace_preamble(s: &str) -> Option<&str> {
+/// Returns `(disables_extended_glob, rest)`.
+fn strip_option_brace_preamble(s: &str) -> Option<(bool, &str)> {
     let inner_start = s.strip_prefix("{ ")?;
     let close = inner_start.find("; }")?;
     let inner = inner_start[..close].trim();
@@ -192,15 +199,19 @@ fn strip_option_brace_preamble(s: &str) -> Option<&str> {
         part.strip_prefix("\\builtin shopt -u ")
             .is_some_and(is_shopt_list)
     };
-    let check_setopt = |part: &str| {
+    fn get_setopt(part: &str) -> Option<&str> {
         part.strip_prefix("\\builtin setopt ")
-            .is_some_and(is_setopt_list)
-    };
-    if (check_shopt(lhs) && check_setopt(rhs)) || (check_setopt(lhs) && check_shopt(rhs)) {
-        strip_sep(after_ok)
-    } else {
-        None
+            .filter(|list| is_setopt_list(list))
     }
+    let setopt_list = if check_shopt(lhs) {
+        get_setopt(rhs)?
+    } else if check_shopt(rhs) {
+        get_setopt(lhs)?
+    } else {
+        return None;
+    };
+    let rest = strip_sep(after_ok)?;
+    Some((setopt_disables_extended_glob(setopt_list), rest))
 }
 
 /// Strip a `{ ...; }` unalias / unset -f cleanup preamble (no-op in rush because rush
@@ -472,6 +483,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     let mut rest = trimmed;
     let mut snapshot = None;
     let mut preamble = Vec::new();
+    let mut no_extended_glob = false;
 
     // Optional leading BASH_VERSINFO version guard before snapshot sourcing
     while let Some(r) = strip_bash_versinfo_guard(rest.trim_start_matches(' ')) {
@@ -522,6 +534,9 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
             if !is_setopt_list(&r[..redir_pos]) {
                 return None;
             }
+            if setopt_disables_extended_glob(&r[..redir_pos]) {
+                no_extended_glob = true;
+            }
             let after_ok = strip_quiet_ok(&r[redir_pos..])?;
             rest = strip_sep(after_ok)?;
         } else if let Some(r) = strip_bash_versinfo_guard(rest) {
@@ -529,7 +544,8 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         } else if let Some((stmt, r)) = strip_rm_guard_preamble(rest) {
             preamble.push(stmt);
             rest = r;
-        } else if let Some(r) = strip_option_brace_preamble(rest) {
+        } else if let Some((disables_extglob, r)) = strip_option_brace_preamble(rest) {
+            no_extended_glob |= disables_extglob;
             rest = r;
         } else if let Some(r) = strip_unalias_preamble(rest) {
             rest = r;
@@ -610,6 +626,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         preamble,
         command,
         stdin_null,
+        no_extended_glob,
         cwd_file,
         cwd_offset,
         cwd_end,
@@ -625,6 +642,7 @@ fn is_bash_invocation(s: &str) -> bool {
 
 // ---------- what the snapshot defines ----------
 
+#[derive(Clone)]
 pub(crate) struct Index {
     /// Names of aliases and functions: "\nname\nname\n".
     names: String,
@@ -637,6 +655,10 @@ pub(crate) struct Index {
     path: Option<String>,
     /// The programs that the function of Claude Code runs as ugrep, as `-x` gets them.
     ugrep: [String; 2],
+    /// Glob-only zsh options active in the snapshot (defer only when command uses globs).
+    extended_glob: bool,
+    nocase_glob: bool,
+    numeric_glob_sort: bool,
     /// False if the snapshot has a statement that rush cannot apply.
     ok: bool,
 }
@@ -649,8 +671,21 @@ impl Index {
             soft: String::from(" "),
             path: None,
             ugrep: Default::default(),
+            extended_glob: false,
+            nocase_glob: false,
+            numeric_glob_sort: false,
             ok: true,
         }
+    }
+
+    /// Apply invocation-level preamble overrides (such as `NO_EXTENDED_GLOB`) to produce
+    /// the effective snapshot index for this invocation.
+    fn effective(&self, parsed: &Invocation) -> Index {
+        let mut eff = self.clone();
+        if parsed.no_extended_glob {
+            eff.extended_glob = false;
+        }
+        eff
     }
 
     fn has(&self, name: &str) -> bool {
@@ -819,12 +854,25 @@ fn build_index(text: &str, home: &str) -> Index {
             }
         } else if line.starts_with("alias -g ") || line.starts_with("alias -s ") {
             idx.ok = false;
-        } else if let Some(r) = line
+        } else if let Some((is_unsetopt, r)) = line
             .strip_prefix("setopt ")
-            .or_else(|| line.strip_prefix("unsetopt "))
+            .map(|r| (false, r))
+            .or_else(|| line.strip_prefix("unsetopt ").map(|r| (true, r)))
         {
-            if !r.split_whitespace().all(harmless_option) {
-                idx.ok = false;
+            for tok in r.split_whitespace() {
+                let norm = tok.replace('_', "").to_ascii_lowercase();
+                let (negated, base) = match norm.strip_prefix("no") {
+                    Some(b) => (true, b),
+                    None => (false, norm.as_str()),
+                };
+                let enable = !(is_unsetopt ^ negated);
+                match base {
+                    "extendedglob" => idx.extended_glob = enable,
+                    "caseglob" => idx.nocase_glob = !enable,
+                    "numericglobsort" => idx.numeric_glob_sort = enable,
+                    _ if harmless_option(tok) => {}
+                    _ => idx.ok = false,
+                }
             }
         } else if line.starts_with("set ") {
             idx.ok = false;
@@ -933,7 +981,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 7 {} {} {} {home}",
+        "rush-agent-index 8 {} {} {} {home}",
         st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -942,10 +990,11 @@ fn load_index(snapshot: &str) -> Index {
         if let Some((data, cst)) = read_file(cache, true) {
             if cst.st_uid == unsafe { libc::getuid() } {
                 if let Ok(text) = String::from_utf8(data) {
-                    let mut lines = text.splitn(8, '\n');
+                    let mut lines = text.splitn(9, '\n');
                     if let (
                         Some(head),
                         Some(ok),
+                        Some(glob_flags),
                         Some(path),
                         Some(soft),
                         Some(funcs),
@@ -961,8 +1010,12 @@ fn load_index(snapshot: &str) -> Index {
                         lines.next(),
                         lines.next(),
                         lines.next(),
+                        lines.next(),
                     ) {
+                        let gb = glob_flags.as_bytes();
                         if head == stamp
+                            && gb.len() == 3
+                            && gb.iter().all(|b| *b == b'0' || *b == b'1')
                             && names.ends_with('\n')
                             && soft.starts_with(' ')
                             && soft.ends_with(' ')
@@ -975,6 +1028,9 @@ fn load_index(snapshot: &str) -> Index {
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
                                 ugrep: [first.to_string(), second.to_string()],
+                                extended_glob: gb[0] == b'1',
+                                nocase_glob: gb[1] == b'1',
+                                numeric_glob_sort: gb[2] == b'1',
                                 ok: ok == "ok",
                             };
                         }
@@ -993,8 +1049,14 @@ fn load_index(snapshot: &str) -> Index {
             Some(p) if !p.contains('\n') => format!("P{p}"),
             _ => "-".to_string(),
         };
+        let glob_flags = format!(
+            "{}{}{}",
+            u8::from(idx.extended_glob),
+            u8::from(idx.nocase_glob),
+            u8::from(idx.numeric_glob_sort),
+        );
         let body = format!(
-            "{stamp}\n{}\n{path_line}\n{}\n{}\n{}\n{}\n{}",
+            "{stamp}\n{}\n{glob_flags}\n{path_line}\n{}\n{}\n{}\n{}\n{}",
             if idx.ok { "ok" } else { "no" },
             idx.soft,
             idx.funcs,
@@ -3419,6 +3481,16 @@ impl Check<'_> {
             }
             match p {
                 Part::Lit(s) if !quoted => {
+                    if (self.index.nocase_glob || self.index.numeric_glob_sort)
+                        && pattern::has_glob(s)
+                    {
+                        return Err("snapshot glob option affects this pattern".into());
+                    }
+                    if self.index.extended_glob
+                        && (pattern::has_glob(s) || s.contains(['^', '~', '#', '(', '|']))
+                    {
+                        return Err("snapshot extendedglob affects this word".into());
+                    }
                     if s.contains("***") {
                         return Err("`***' follows symlinks in zsh".into());
                     }
@@ -3808,6 +3880,7 @@ pub fn run(inv: &OsStr) -> ! {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
+    let eff_index = index.effective(&parsed);
     let prog = match if zsh.ends_with("bash") {
         parser::parse(&parsed.command)
     } else {
@@ -3834,11 +3907,11 @@ pub fn run(inv: &OsStr) -> ! {
         Some("a call of bash: rush has no bash rules".to_string())
     } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
-    } else if index.ok {
-        if let Err(reason) = check_preamble(&parsed.preamble, &index) {
+    } else if eff_index.ok {
+        if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
             Some(reason)
         } else {
-            let check = Check::new(&index, &parsed.command);
+            let check = Check::new(&eff_index, &parsed.command);
             let res = check.whole(&prog).err();
             guard_denied_in_source = check.guard_denied.into_inner();
             res
@@ -3865,8 +3938,8 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
-    crate::rollout::maybe_shadow_compare(&prog, &parsed, &index, text, &zsh);
-    let st = execute_rush_prog(&prog, &parsed, &index, &zsh);
+    crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh);
     unsafe { libc::_exit(st & 0xff) }
 }
 
@@ -4553,6 +4626,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
+    let eff_index = index.effective(&parsed);
     let prog = match if target_shell == "bash" {
         parser::parse(&parsed.command)
     } else {
@@ -4582,11 +4656,11 @@ pub fn coverage(inv: &OsStr) -> i32 {
         || text.contains("/shell-snapshots/snapshot-bash-")
     {
         Some("bash-snapshot")
-    } else if index.ok {
-        if check_preamble(&parsed.preamble, &index).is_err() {
+    } else if eff_index.ok {
+        if check_preamble(&parsed.preamble, &eff_index).is_err() {
             Some("dialect-or-snapshot-fallback")
         } else {
-            let check = Check::new(&index, &parsed.command);
+            let check = Check::new(&eff_index, &parsed.command);
             let err = check.whole(&prog).is_err();
             if check.guard_denied.into_inner().is_some() {
                 emit(&mut out, "blocked", "guard-deny", Some(&prog));
