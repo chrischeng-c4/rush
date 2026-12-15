@@ -185,3 +185,88 @@ pub fn seek_start(fd: i32) {
 pub fn readable(path: &str) -> bool {
     std::ffi::CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::R_OK) == 0 })
 }
+
+/// Outcome of an APFS Copy-on-Write `clonefileat` attempt.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[allow(dead_code)]
+pub enum CloneOutcome {
+    Cloned,
+    UnsupportedFs,
+    Failed(i32),
+}
+
+/// Clone a single file entry from `src_dirfd/src_name` to `dst_dirfd/dst_name`
+/// without following symlinks (`CLONE_NOFOLLOW`).
+#[cfg(target_os = "macos")]
+pub fn clonefileat_nofollow(
+    src_dirfd: i32,
+    src_name: &CStr,
+    dst_dirfd: i32,
+    dst_name: &CStr,
+) -> CloneOutcome {
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    extern "C" {
+        fn clonefileat(
+            src_dirfd: libc::c_int,
+            src: *const libc::c_char,
+            dst_dirfd: libc::c_int,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    loop {
+        let rc = unsafe {
+            clonefileat(
+                src_dirfd,
+                src_name.as_ptr(),
+                dst_dirfd,
+                dst_name.as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return CloneOutcome::Cloned;
+        }
+        let e = errno();
+        if e == libc::EINTR {
+            continue;
+        }
+        if e == libc::EXDEV || e == libc::ENOTSUP || e == libc::EOPNOTSUPP {
+            return CloneOutcome::UnsupportedFs;
+        }
+        return CloneOutcome::Failed(e);
+    }
+}
+
+/// Non-macOS fallback: APFS `clonefileat` is unavailable.
+#[cfg(not(target_os = "macos"))]
+pub fn clonefileat_nofollow(
+    _src_dirfd: i32,
+    _src_name: &CStr,
+    _dst_dirfd: i32,
+    _dst_name: &CStr,
+) -> CloneOutcome {
+    CloneOutcome::UnsupportedFs
+}
+
+/// Open a directory read-only with `O_DIRECTORY | O_CLOEXEC`.
+pub fn open_dir_ro_cloexec(path: &std::path::Path) -> Option<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    loop {
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            return None;
+        }
+        return Some(fd);
+    }
+}

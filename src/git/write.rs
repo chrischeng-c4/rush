@@ -19,7 +19,9 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::git::config::{has_executable_hook, has_risky_gitattributes, EnvView, GitConfig};
+use crate::git::config::{
+    has_executable_hook, has_risky_gitattributes, parse_bool, EnvView, GitConfig,
+};
 use crate::git::index::{GitIndex, IndexEntry};
 use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
 use crate::git::read::{
@@ -1362,20 +1364,29 @@ fn describe_worktree_head(repo: &GitRepo, wt_git_dir: &Path) -> Option<String> {
 }
 
 fn branch_checked_out_somewhere(repo: &GitRepo, refname: &str) -> bool {
-    let check_head = |dir: &Path| -> bool {
+    let check_dir = |dir: &Path| -> bool {
         if let Ok(raw) = std::fs::read_to_string(dir.join("HEAD")) {
             if let Some(r) = raw.trim().strip_prefix("ref:") {
-                return r.trim() == refname;
+                if r.trim() == refname {
+                    return true;
+                }
+            }
+        }
+        for sub in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+            if let Ok(raw) = std::fs::read_to_string(dir.join(sub)) {
+                if raw.trim() == refname {
+                    return true;
+                }
             }
         }
         false
     };
-    if check_head(&repo.common_dir) {
+    if check_dir(&repo.common_dir) {
         return true;
     }
     if let Ok(rd) = std::fs::read_dir(repo.common_dir.join("worktrees")) {
         for e in rd.filter_map(|e| e.ok()) {
-            if check_head(&e.path()) {
+            if check_dir(&e.path()) {
                 return true;
             }
         }
@@ -1383,69 +1394,352 @@ fn branch_checked_out_somewhere(repo: &GitRepo, refname: &str) -> bool {
     false
 }
 
+/// RAII rollback guard for `cmd_worktree_add`.
+/// Removes newly created worktree directory and admin directory if the command
+/// aborts or falls back before committing `wt_index` and refs.
+struct WorktreeAddGuard {
+    wt_dir: Option<PathBuf>,
+    wt_admin: Option<PathBuf>,
+    wt_root: PathBuf,
+    committed: bool,
+}
+
+impl WorktreeAddGuard {
+    fn new(wt_root: PathBuf) -> Self {
+        WorktreeAddGuard {
+            wt_dir: None,
+            wt_admin: None,
+            wt_root,
+            committed: false,
+        }
+    }
+
+    fn set_wt_dir(&mut self, dir: PathBuf) {
+        self.wt_dir = Some(dir);
+    }
+
+    fn set_wt_admin(&mut self, admin: PathBuf) {
+        self.wt_admin = Some(admin);
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for WorktreeAddGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(dir) = self.wt_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            if let Some(admin) = self.wt_admin.take() {
+                let _ = std::fs::remove_dir_all(&admin);
+            }
+            let _ = std::fs::remove_dir(&self.wt_root);
+        }
+    }
+}
+
+enum WorktreeAddMode<'a> {
+    ExistingBranch {
+        branch: &'a str,
+    },
+    NewBranch {
+        branch: String,
+        start_point: &'a str,
+    },
+    CreateOrResetBranch {
+        branch: &'a str,
+        start_point: &'a str,
+    },
+    Detach {
+        commit_ish: &'a str,
+    },
+}
+
+enum WorktreeBranchAction {
+    CheckoutExisting {
+        branch: String,
+        target_ref: String,
+    },
+    CreateNew {
+        branch: String,
+        target_ref: String,
+        start_point_label: String,
+    },
+    ResetExisting {
+        branch: String,
+        target_ref: String,
+        prev_oid: Oid,
+        start_point_label: String,
+    },
+    Detached,
+}
+
+fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
+    if let Some(v) = repo.config.get("branch.autosetupmerge") {
+        let low = v.trim().to_ascii_lowercase();
+        if !matches!(
+            low.as_str(),
+            "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
+        ) {
+            return true;
+        }
+    }
+    if let Some(v) = repo.config.get("branch.autosetuprebase") {
+        let low = v.trim().to_ascii_lowercase();
+        if !matches!(low.as_str(), "never" | "") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_tracking_start_point(repo: &GitRepo, spec: &str) -> Option<bool> {
+    if spec.starts_with("refs/remotes/") || spec.starts_with("remotes/") {
+        return Some(true);
+    }
+    if spec.contains(['~', '^', ':']) {
+        return Some(false);
+    }
+    if spec == "HEAD"
+        || spec == "@"
+        || repo
+            .store
+            .resolve_ref(&format!("refs/heads/{spec}"))
+            .ok()?
+            .is_some()
+        || repo
+            .store
+            .resolve_ref(&format!("refs/tags/{spec}"))
+            .ok()?
+            .is_some()
+    {
+        return Some(false);
+    }
+    if repo
+        .store
+        .resolve_ref(&format!("refs/remotes/{spec}"))
+        .ok()?
+        .is_some()
+        || repo
+            .store
+            .resolve_ref(&format!("refs/remotes/{spec}/HEAD"))
+            .ok()?
+            .is_some()
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
 fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
         || repo.config.has_hooks_path
         || repo.config.has_core_abbrev
+        || repo
+            .config
+            .get("worktree.userelativepaths")
+            .and_then(parse_bool)
+            == Some(true)
         || has_executable_hook(&repo.common_dir, &["post-checkout"])
     {
         return None;
     }
 
-    let mut new_branch: Option<&str> = None;
+    let mut opt_b: Option<&str> = None;
+    let mut opt_cap_b: Option<&str> = None;
+    let mut detach = false;
     let mut quiet = false;
+    let mut after_dd = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0usize;
 
     while i < args.len() {
         let a = args[i].as_str();
-        match a {
-            "-b" => {
-                if new_branch.is_some() {
-                    return None;
+        if !after_dd {
+            match a {
+                "--" => {
+                    after_dd = true;
+                    i += 1;
+                    continue;
                 }
-                new_branch = Some(args.get(i + 1)?.as_str());
-                i += 2;
-            }
-            "-q" | "--quiet" => {
-                quiet = true;
-                i += 1;
-            }
-            _ if a.starts_with('-') => return None,
-            _ => {
-                positional.push(a);
-                i += 1;
+                "-b" => {
+                    if opt_b.is_some() || opt_cap_b.is_some() || detach {
+                        return None;
+                    }
+                    opt_b = Some(args.get(i + 1)?.as_str());
+                    i += 2;
+                    continue;
+                }
+                "-B" => {
+                    if opt_b.is_some() || opt_cap_b.is_some() || detach {
+                        return None;
+                    }
+                    opt_cap_b = Some(args.get(i + 1)?.as_str());
+                    i += 2;
+                    continue;
+                }
+                "-d" | "--detach" => {
+                    if opt_b.is_some() || opt_cap_b.is_some() {
+                        return None;
+                    }
+                    detach = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    i += 1;
+                    continue;
+                }
+                _ if a.starts_with("-b") && a.len() > 2 => {
+                    if opt_b.is_some() || opt_cap_b.is_some() || detach {
+                        return None;
+                    }
+                    opt_b = Some(&a[2..]);
+                    i += 1;
+                    continue;
+                }
+                _ if a.starts_with("-B") && a.len() > 2 => {
+                    if opt_b.is_some() || opt_cap_b.is_some() || detach {
+                        return None;
+                    }
+                    opt_cap_b = Some(&a[2..]);
+                    i += 1;
+                    continue;
+                }
+                _ if a.starts_with('-') => return None,
+                _ => {}
             }
         }
+        positional.push(a);
+        i += 1;
     }
 
-    let (raw_path, branch_name, creating_new) = if let Some(nb) = new_branch {
-        if positional.len() != 1 {
-            return None;
-        }
-        (positional[0], nb, true)
-    } else {
-        if positional.len() != 2 {
-            return None;
-        }
-        (positional[0], positional[1], false)
-    };
-
-    if !is_valid_branch_name(branch_name) {
+    if positional.is_empty() || positional.len() > 2 {
+        return None;
+    }
+    let raw_path = positional[0];
+    if raw_path.is_empty() {
         return None;
     }
 
-    let target_ref = format!("refs/heads/{branch_name}");
-    let target_oid = if creating_new {
-        if repo.store.resolve_ref(&target_ref).ok()?.is_some() {
-            return None; // Branch already exists -> fallback
+    let mode = if let Some(nb) = opt_b {
+        let start_point = positional.get(1).copied().unwrap_or("HEAD");
+        WorktreeAddMode::NewBranch {
+            branch: nb.to_string(),
+            start_point,
         }
-        repo.store.resolve_rev("HEAD").ok()??
+    } else if let Some(b) = opt_cap_b {
+        let start_point = positional.get(1).copied().unwrap_or("HEAD");
+        WorktreeAddMode::CreateOrResetBranch {
+            branch: b,
+            start_point,
+        }
+    } else if detach {
+        let commit_ish = positional.get(1).copied().unwrap_or("HEAD");
+        WorktreeAddMode::Detach { commit_ish }
+    } else if positional.len() == 2 {
+        WorktreeAddMode::ExistingBranch {
+            branch: positional[1],
+        }
     } else {
-        if branch_checked_out_somewhere(repo, &target_ref) {
-            return None; // Already checked out -> fallback for exact error
+        // Single positional arg: `<path>`.
+        if repo.config.get("worktree.guessremote").and_then(parse_bool) == Some(true) {
+            return None;
         }
-        repo.store.resolve_ref(&target_ref).ok()??
+        if raw_path.ends_with('/') || raw_path == "." || raw_path == ".." {
+            return None;
+        }
+        let derived = Path::new(raw_path).file_name()?.to_str()?;
+        WorktreeAddMode::NewBranch {
+            branch: derived.to_string(),
+            start_point: "HEAD",
+        }
+    };
+
+    let (target_oid, action) = match mode {
+        WorktreeAddMode::ExistingBranch { branch } => {
+            if !is_valid_branch_name(branch) {
+                return None;
+            }
+            let target_ref = format!("refs/heads/{branch}");
+            if branch_checked_out_somewhere(repo, &target_ref) {
+                return None;
+            }
+            let raw_oid = repo.store.resolve_ref(&target_ref).ok()??;
+            let oid = repo.store.peel_tags(&raw_oid).ok()?;
+            (
+                oid,
+                WorktreeBranchAction::CheckoutExisting {
+                    branch: branch.to_string(),
+                    target_ref,
+                },
+            )
+        }
+        WorktreeAddMode::NewBranch {
+            branch,
+            start_point,
+        } => {
+            if !is_valid_branch_name(&branch) || has_custom_auto_setup_config(repo) {
+                return None;
+            }
+            let target_ref = format!("refs/heads/{branch}");
+            if repo.store.resolve_ref(&target_ref).ok()?.is_some() {
+                return None;
+            }
+            if is_remote_tracking_start_point(repo, start_point)? {
+                return None;
+            }
+            let raw_oid = repo.store.resolve_rev(start_point).ok()??;
+            let oid = repo.store.peel_tags(&raw_oid).ok()?;
+            (
+                oid,
+                WorktreeBranchAction::CreateNew {
+                    branch,
+                    target_ref,
+                    start_point_label: start_point.to_string(),
+                },
+            )
+        }
+        WorktreeAddMode::CreateOrResetBranch {
+            branch,
+            start_point,
+        } => {
+            if !is_valid_branch_name(branch) || has_custom_auto_setup_config(repo) {
+                return None;
+            }
+            let target_ref = format!("refs/heads/{branch}");
+            if branch_checked_out_somewhere(repo, &target_ref) {
+                return None;
+            }
+            if is_remote_tracking_start_point(repo, start_point)? {
+                return None;
+            }
+            let raw_oid = repo.store.resolve_rev(start_point).ok()??;
+            let oid = repo.store.peel_tags(&raw_oid).ok()?;
+            let action = match repo.store.resolve_ref(&target_ref).ok()? {
+                Some(prev_oid) => WorktreeBranchAction::ResetExisting {
+                    branch: branch.to_string(),
+                    target_ref,
+                    prev_oid,
+                    start_point_label: start_point.to_string(),
+                },
+                None => WorktreeBranchAction::CreateNew {
+                    branch: branch.to_string(),
+                    target_ref,
+                    start_point_label: start_point.to_string(),
+                },
+            };
+            (oid, action)
+        }
+        WorktreeAddMode::Detach { commit_ish } => {
+            let raw_oid = repo.store.resolve_rev(commit_ish).ok()??;
+            let oid = repo.store.peel_tags(&raw_oid).ok()?;
+            (oid, WorktreeBranchAction::Detached)
+        }
     };
 
     let wt_path = {
@@ -1456,16 +1750,19 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
             repo.cwd.join(p)
         }
     };
-    if wt_path.exists() {
+    if wt_path.symlink_metadata().is_ok() {
         return None;
     }
 
     // Resolve target commit & tree, checking for submodules/symlinks/attributes.
     let commit = repo.store.resolve_commit(&target_oid).ok()?;
     let tree_map = repo.store.flatten_tree(&commit.tree).ok()?;
+    let symlinks_disabled = repo.config.get("core.symlinks").and_then(parse_bool) == Some(false);
     for &(m, _) in tree_map.values() {
-        if m == 0o120000 || m == 0o160000 {
-            return None;
+        match m {
+            0o100644 | 0o100755 => {}
+            0o120000 if !symlinks_disabled => {}
+            _ => return None, // submodules (`0o160000`), disabled symlinks, or unknown modes -> fallback
         }
     }
     let tree_paths: Vec<&[u8]> = tree_map.keys().map(|k| k.as_slice()).collect();
@@ -1489,74 +1786,40 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
         }
     }
 
-    // Create target worktree directory and canonicalize.
-    std::fs::create_dir_all(&wt_path).ok()?;
+    let wt_root = repo.common_dir.join("worktrees");
+    let mut guard = WorktreeAddGuard::new(wt_root.clone());
+
+    // Create target worktree directory atomically and canonicalize.
+    if let Some(parent) = wt_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+    }
+    std::fs::create_dir(&wt_path).ok()?;
+    guard.set_wt_dir(wt_path.clone());
     let canon_wt = std::fs::canonicalize(&wt_path).ok()?;
+    guard.set_wt_dir(canon_wt.clone());
     let base_name = canon_wt.file_name()?.to_string_lossy().into_owned();
 
-    // Pick unique `<common_dir>/worktrees/<name>`
-    let wt_root = repo.common_dir.join("worktrees");
+    // Pick unique `<common_dir>/worktrees/<name>` atomically.
     std::fs::create_dir_all(&wt_root).ok()?;
     let mut wt_admin = wt_root.join(&base_name);
     let mut suffix = 1usize;
-    while wt_admin.exists() {
-        wt_admin = wt_root.join(format!("{base_name}{suffix}"));
-        suffix += 1;
-    }
-    std::fs::create_dir_all(&wt_admin).ok()?;
-
-    // Write admin files (`gitdir`, `commondir`, `HEAD`) + `.git` file inside worktree.
-    let dot_git_in_wt = canon_wt.join(".git");
-    std::fs::write(
-        wt_admin.join("gitdir"),
-        format!("{}\n", dot_git_in_wt.display()),
-    )
-    .ok()?;
-    std::fs::write(wt_admin.join("commondir"), "../..\n").ok()?;
-
-    if creating_new {
-        write_ref_atomic(
-            &repo.common_dir.join(&target_ref),
-            format!("{}\n", target_oid.to_hex()).as_bytes(),
-        )
-        .ok()?;
-        if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
-            append_reflog(
-                repo,
-                &repo.common_dir.join("logs").join(&target_ref),
-                Oid::ZERO,
-                target_oid,
-                &cname,
-                &cemail,
-                cts,
-                &ctz,
-                "branch: Created from HEAD",
-            );
+    loop {
+        match std::fs::create_dir(&wt_admin) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                wt_admin = wt_root.join(format!("{base_name}{suffix}"));
+                suffix += 1;
+            }
+            Err(_) => return None,
         }
     }
+    guard.set_wt_admin(wt_admin.clone());
 
-    write_ref_atomic(
-        &wt_admin.join("HEAD"),
-        format!("ref: {target_ref}\n").as_bytes(),
-    )
-    .ok()?;
-    std::fs::write(&dot_git_in_wt, format!("gitdir: {}\n", wt_admin.display())).ok()?;
-
-    // Populate working tree files and build fresh v2 index.
-    let mut entries = Vec::with_capacity(tree_map.len());
-    for (path, &(mode, oid)) in &tree_map {
-        let rel = std::str::from_utf8(path).ok()?;
-        let full = canon_wt.join(rel);
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent).ok()?;
-        }
-        let obj = repo.store.read_object(&oid).ok()?;
-        std::fs::write(&full, &obj.data).ok()?;
-        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-        let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm));
-        entries.push(build_index_entry(path.clone(), &full, oid).ok()?);
-    }
-
+    // Populate working tree files via APFS CoW / ObjectStore engine and commit v2 index.
+    let (entries, _stats) =
+        crate::git::worktree_apfs::populate_worktree(repo, env, &canon_wt, &tree_map)?;
     let wt_index = GitIndex {
         version: 2,
         entries,
@@ -1565,16 +1828,106 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     let lock = IndexLock::acquire(&wt_admin).ok()?;
     lock.commit(&wt_index.serialize_v2()).ok()?;
 
+    // Write admin metadata (`gitdir`, `commondir`, `HEAD`) and `.git` gitfile first;
+    // defer mutating shared branch refs (`refs/heads/<branch>`) until the very last
+    // fallible step so any error before commit rolls back cleanly with zero ref side effects.
+    let dot_git_in_wt = canon_wt.join(".git");
+    std::fs::write(
+        wt_admin.join("gitdir"),
+        format!("{}\n", dot_git_in_wt.display()),
+    )
+    .ok()?;
+    std::fs::write(wt_admin.join("commondir"), "../..\n").ok()?;
+    let head_content = match &action {
+        WorktreeBranchAction::CheckoutExisting { target_ref, .. }
+        | WorktreeBranchAction::CreateNew { target_ref, .. }
+        | WorktreeBranchAction::ResetExisting { target_ref, .. } => {
+            format!("ref: {target_ref}\n")
+        }
+        WorktreeBranchAction::Detached => format!("{}\n", target_oid.to_hex()),
+    };
+    write_ref_atomic(&wt_admin.join("HEAD"), head_content.as_bytes()).ok()?;
+    std::fs::write(&dot_git_in_wt, format!("gitdir: {}\n", wt_admin.display())).ok()?;
+
+    match &action {
+        WorktreeBranchAction::CreateNew { target_ref, .. }
+        | WorktreeBranchAction::ResetExisting { target_ref, .. } => {
+            write_ref_atomic(
+                &repo.common_dir.join(target_ref),
+                format!("{}\n", target_oid.to_hex()).as_bytes(),
+            )
+            .ok()?;
+        }
+        WorktreeBranchAction::CheckoutExisting { .. } | WorktreeBranchAction::Detached => {}
+    }
+
+    guard.commit();
+
+    match &action {
+        WorktreeBranchAction::CreateNew {
+            target_ref,
+            start_point_label,
+            ..
+        } => {
+            if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
+                append_reflog(
+                    repo,
+                    &repo.common_dir.join("logs").join(target_ref),
+                    Oid::ZERO,
+                    target_oid,
+                    &cname,
+                    &cemail,
+                    cts,
+                    &ctz,
+                    &format!("branch: Created from {start_point_label}"),
+                );
+            }
+        }
+        WorktreeBranchAction::ResetExisting {
+            target_ref,
+            prev_oid,
+            start_point_label,
+            ..
+        } => {
+            if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
+                append_reflog(
+                    repo,
+                    &repo.common_dir.join("logs").join(target_ref),
+                    *prev_oid,
+                    target_oid,
+                    &cname,
+                    &cemail,
+                    cts,
+                    &ctz,
+                    &format!("branch: Reset to {start_point_label}"),
+                );
+            }
+        }
+        WorktreeBranchAction::CheckoutExisting { .. } | WorktreeBranchAction::Detached => {}
+    }
+
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     if !quiet {
-        let prep = if creating_new {
-            format!("Preparing worktree (new branch '{branch_name}')\n")
-        } else {
-            format!("Preparing worktree (checking out '{branch_name}')\n")
+        let short = repo.store.short_oid(&target_oid, None);
+        let prep = match &action {
+            WorktreeBranchAction::CheckoutExisting { branch, .. } => {
+                format!("Preparing worktree (checking out '{branch}')\n")
+            }
+            WorktreeBranchAction::CreateNew { branch, .. } => {
+                format!("Preparing worktree (new branch '{branch}')\n")
+            }
+            WorktreeBranchAction::ResetExisting {
+                branch, prev_oid, ..
+            } => {
+                let prev_short = repo.store.short_oid(prev_oid, None);
+                format!("Preparing worktree (resetting branch '{branch}'; was at {prev_short})\n")
+            }
+            WorktreeBranchAction::Detached => {
+                format!("Preparing worktree (detached HEAD {short})\n")
+            }
         };
         stderr.extend_from_slice(prep.as_bytes());
-        let short = repo.store.short_oid(&target_oid, None);
         let subj = commit_subject(&commit.message);
         stdout.extend_from_slice(format!("HEAD is now at {short} {subj}\n").as_bytes());
     }

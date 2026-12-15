@@ -9,6 +9,7 @@ pub mod config;
 pub mod index;
 pub mod objects;
 pub mod read;
+pub mod worktree_apfs;
 pub mod write;
 
 use std::path::{Path, PathBuf};
@@ -222,9 +223,6 @@ pub fn try_run_git(
     if argv.len() < 2 {
         return None;
     }
-    if sys::isatty(1) {
-        return None;
-    }
 
     let env = EnvView { exported, temp };
     if env.get("RUSH_EXTERNAL").as_deref() == Some("1") {
@@ -274,6 +272,12 @@ pub fn try_run_git(
 
     let subcmd = argv.get(idx)?.as_str();
     let sub_args = &argv[idx + 1..];
+
+    let is_worktree_add =
+        subcmd == "worktree" && sub_args.first().map(|s| s.as_str()) == Some("add");
+    if !is_worktree_add && sys::isatty(1) {
+        return None;
+    }
 
     // Quick subcommand gate before doing any filesystem I/O.
     if !matches!(
