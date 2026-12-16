@@ -973,6 +973,25 @@ fn cloud_service_limits_filters_and_locations() {
     assert!(m
         .success("gcloud compute instances describe one --format=json")
         .contains("one"));
+    assert_eq!(
+        m.success(
+            "gcloud compute instances list --sort-by='~name' --limit=1 --format='value(name)'"
+        ),
+        "B\n"
+    );
+    assert_eq!(
+        m.success("gcloud compute instances list --filter=name=B --format='value(name)'"),
+        "B\n"
+    );
+    assert_eq!(m.success("gcloud run services list --sort-by=metadata.name --limit=1 --format='value(metadata.name)'"),"a\n");
+    assert_eq!(
+        m.success("gcloud projects list --limit=1 --format='csv(projectId,name)'"),
+        "project_id,name\nexample,Example\n"
+    );
+    assert_eq!(
+        m.success("echo \"$(gcloud projects describe demo-proj --format='value(projectId)')\""),
+        "demo-proj\n"
+    );
     let builds = m.success("gcloud builds list --format=json");
     assert_eq!(builds.matches("\"id\"").count(), 50);
     assert!(builds.contains("\"b49\"") && !builds.contains("\"b50\""));

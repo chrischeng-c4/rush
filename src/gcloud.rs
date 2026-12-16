@@ -27,6 +27,7 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+mod output;
 mod reads;
 
 use std::collections::{BTreeMap, HashMap};
@@ -374,6 +375,8 @@ struct GlobalFlags {
     configuration: Option<String>,
     format: Option<String>,
     quiet: bool,
+    display: Option<output::Display>,
+    projects_limit: Option<i64>,
 }
 
 struct LoadedConfig {
@@ -599,18 +602,22 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             "--zones",
             "--regions",
             "--limit",
+            "--filter",
+            "--flatten",
+            "--sort-by",
             "--freshness",
             "--order",
         ],
         &["--quiet", "-q", "--raw", "--enabled", "--available", "--v2"],
     )?;
-    let flags = GlobalFlags {
+    let mut flags = GlobalFlags {
         project: a.take(&["--project"]).map(str::to_owned),
         account: a.take(&["--account"]).map(str::to_owned),
         configuration: a.take(&["--configuration"]).map(str::to_owned),
         billing_project: a.take(&["--billing-project"]).map(str::to_owned),
         format: a.take(&["--format"]).map(str::to_owned),
         quiet: a.take(&["--quiet", "-q"]).is_some(),
+        ..Default::default()
     };
     let fmt = flags.format.as_deref();
     let words = std::mem::take(&mut a.words);
@@ -636,7 +643,16 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             };
             Read::Storage(storage::parse(kind, url)?)
         }
-        _ if fmt == Some("json") => {
+        _ if fmt.is_some() => {
+            let display = output::Display::parse(fmt?, &words, &mut a)?;
+            if display.needed() {
+                flags.display = Some(display);
+            }
+            if words == ["projects", "list"] {
+                if let Some(raw) = a.take(&["--limit"]) {
+                    flags.projects_limit = Some(reads::limit(raw)?);
+                }
+            }
             let (kind, name, location) = match words.as_slice() {
                 ["container", "clusters", "list"] => (
                     "container_clusters_list",
@@ -760,6 +776,9 @@ pub fn try_run_gcloud(
             location,
         } => {
             field(&mut fields, "kind", kind);
+            if let Some(n) = flags.projects_limit {
+                fields.push(("limit".into(), Json::Int(n)))
+            }
             if !matches!(kind, "projects_list" | "project_describe") {
                 let project = cfg.property("core", "project").filter(|s| identifier(s))?;
                 field(&mut fields, "project", project);
@@ -791,7 +810,13 @@ pub fn try_run_gcloud(
         }
     }
     push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
-    rpc(fields)
+    let mut result = rpc(fields)?;
+    if result.status == 0 {
+        if let Some(display) = flags.display {
+            result.stdout = display.render(&result.stdout)?
+        }
+    }
+    Some(result)
 }
 
 pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> Option<CliOutput> {
@@ -1536,10 +1561,15 @@ mod daemon_side {
                 )
             }
             "projects_list" => {
+                let limit = req.get_u64("limit").map_or(usize::MAX, |n| n as usize);
                 let url = format!(
-                    "{crm}/v1/projects?alt=json&filter=lifecycleState%3AACTIVE&pageSize=500"
+                    "{crm}/v1/projects?alt=json&filter=lifecycleState%3AACTIVE&pageSize={}",
+                    limit.min(500)
                 );
-                ("projects.list", api.list(&url, "projects").map(Json::Array))
+                (
+                    "projects.list",
+                    api.list_up_to(&url, "projects", limit).map(Json::Array),
+                )
             }
             "project_describe" => (
                 "projects.describe",

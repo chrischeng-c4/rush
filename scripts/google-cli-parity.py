@@ -125,7 +125,7 @@ def response(path):
     if path.endswith("/functions/demo"):
         return FUNCTION
     for key, item in METADATA.items():
-        if path.endswith("/" + key):
+        if path.endswith("/" + key) and "/projects/example-project/" in path:
             return {key: [item]}
         if path.endswith("/" + key + "/demo"):
             return item
@@ -150,7 +150,7 @@ def response(path):
     if path.endswith("/serviceAccounts"):
         return {"accounts": [ACCOUNT]}
     if path.endswith("/projects"):
-        return dict(projects=[PROJECT])
+        return dict(projects=[PROJECT, dict(PROJECT, projectId="abc", name="Z"), dict(PROJECT, projectId="last", name="A")])
     if path.endswith("/projects/example-project"):
         return PROJECT
     if path.endswith("/services"):
@@ -286,6 +286,33 @@ ERROR_CASES = [
 def cases():
     for cmd in [
         "gcloud config get-value project",
+        "gcloud projects list --format=value(projectId)",
+        "gcloud projects list --format=value(projectId,name,labels.foo,none)",
+        "gcloud projects list --format=json(projectId,name)",
+        "gcloud projects list --sort-by=projectId --limit=2 --format=json",
+        "gcloud projects list --sort-by=~projectId --limit=2 --format=value(projectId)",
+        "gcloud compute instances list --format=value(name,zone.basename(),status)",
+        "gcloud compute instances list --format=json --filter=status=RUNNING",
+        "gcloud compute instances list --sort-by=name --limit=1 --format=value(name)",
+        "gcloud compute instances list --flatten=networkInterfaces[] --format=value(name,networkInterfaces.networkIP)",
+        "gcloud projects describe example-project --format=value(name)",
+        "gcloud run services list --format=value(metadata.name,status.url)",
+        "gcloud run services describe demo --region=us-central1 --format=value(status.url)",
+        "gcloud logging read severity=INFO --format=value(textPayload)",
+        "gcloud iam service-accounts list --format=value(email)",
+        "gcloud iam service-accounts list --filter=disabled=false --format=json",
+        "gcloud run services list --format=json(metadata.name,status.url)",
+        "gcloud compute instances list --filter=status=STOPPED --format=json",
+        "gcloud compute instances list --filter=name=abc --format=value(name) --limit=1",
+        "gcloud iam service-accounts list --filter=disabled=true --format=json",
+        "gcloud projects list --format=json(abc,labels.foo,projectId)",
+        "gcloud compute instances list --format=value(networkInterfaces[0].networkIP)",
+        "gcloud iam service-accounts list --format=value(disabled,unknown)",
+        "gcloud run services list --filter=metadata.name=other --format=value(metadata.name)",
+        "gcloud projects list --format=value(none)",
+        "gcloud projects list --format=csv(projectId,name)",
+        "gcloud projects list --format=csv[no-heading](projectId,name)",
+        "gcloud projects list --format=value(projectId) --sort-by=~projectId",
         "gcloud projects list --format=json",
         "gcloud projects describe example-project --format=json",
         "gcloud run services list --format=json",
@@ -483,16 +510,100 @@ def timing(samples):
     return " ".join(metrics(values) for values in zip(*samples))
 
 
+def startup_and_auth(rush, before, times):
+    """Compare shell-only startup and count invocations of isolated stand-ins."""
+    with tempfile.TemporaryDirectory(prefix="r022-cost-", dir="/tmp") as directory:
+        home = Path(directory)
+        env = dict(PATH="", HOME=directory, PWD=directory, LC_ALL="C",
+                   RUSH_DAEMON_DIR=str(home / "run"), CLOUDSDK_CONFIG=str(home / "sdk"),
+                   CLOUDSDK_CORE_PROJECT="example-project", CLOUDSDK_CORE_ACCOUNT="demo@example.invalid")
+        (home / "sdk").mkdir()
+        versions = [str(before), str(rush)]
+        for case, expected in [("true", b""), ("gcloud config get-value project", b"example-project\n")]:
+            pairs = [[], []]
+            for n in range(times + 2):
+                for i in (range(2) if n % 2 == 0 else (1, 0)):
+                    command = [versions[i], "-c", case]
+                    output, cost = sample(command, env)
+                    if output != (0, expected, b""):
+                        raise RuntimeError(f"unexpected result for {case} from {versions[i]}")
+                    if n >= 2:
+                        pairs[i].append(cost)
+            for i, binary in enumerate(versions):
+                peak = peak_rss([binary, "-c", case], env)
+                print("STARTUP", case, ["before", "after"][i], "wall-cpu(ms)=" + timing(pairs[i]),
+                      f"rss(MiB)={peak:.2f}", f"bytes={Path(binary).stat().st_size}", flush=True)
+        # The helper called by the daemon and the command executed entirely
+        # externally write distinct, countable events. Both use synthetic data.
+        helper_dir = home / "bin"
+        helper_dir.mkdir()
+        stub = helper_dir / "gcloud"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "case \"$1 $2\" in\n"
+            "  'auth print-access-token') echo helper >> \"$CLOUDSDK_CONFIG/calls\"; echo synthetic;;\n"
+            "  'projects list') echo external >> \"$CLOUDSDK_CONFIG/calls\"; echo '[]';;\n"
+            "  *) exit 2;;\n"
+            "esac\n")
+        stub.chmod(0o700)
+        runtime = Path(env["RUSH_DAEMON_DIR"])
+        runtime.mkdir(mode=0o700)
+        counter = home / "sdk/calls"
+        daemon_env = dict(env, PATH=str(helper_dir))
+        hot = [rush, "-c", "gcloud auth print-access-token"]
+        cold, warm, via_external = [], [], []
+        with subprocess.Popen([rush, "--daemon", "--dir", runtime], env=daemon_env, cwd=home) as daemon:
+            try:
+                for _ in range(500):
+                    if (runtime / "rpc.sock").exists():
+                        break
+                    if daemon.poll() is not None:
+                        raise RuntimeError("test daemon exited")
+                    time.sleep(0.01)
+                else:
+                    raise RuntimeError("test daemon unavailable")
+                for n in range(times):
+                    profile = dict(env, RUSH_TOOL_STRICT="1", CLOUDSDK_CORE_ACCOUNT=f"caller{n}@example.invalid")
+                    for samples in (cold, warm):
+                        result, cost = sample(hot, profile)
+                        if result != (0, b"synthetic\n", b""):
+                            raise RuntimeError("unexpected result for simulated authentication")
+                        samples.append(cost)
+                    if counter.read_text().splitlines().count("helper") != n + 1:
+                        raise RuntimeError("cold/hot helper count changed")
+                    command = [rush, "-c", "gcloud projects list --format=json"]
+                    result, cost = sample(command, dict(daemon_env, RUSH_EXTERNAL="1"))
+                    if result != (0, b"[]\n", b""):
+                        raise RuntimeError("unexpected external command result")
+                    via_external.append(cost)
+                inline = dict(env, CLOUDSDK_AUTH_ACCESS_TOKEN="inline", RUSH_TOOL_STRICT="1")
+                result, _ = sample(hot, inline)
+                events = counter.read_text().splitlines()
+                if result != (0, b"inline\n", b"") or events != ["helper", "external"] * times:
+                    raise RuntimeError("unexpected subprocess or inline-token output")
+                for label, group, launches in [("cold", cold, times), ("cached", warm, 0),
+                                               ("external", via_external, times)]:
+                    print("ROUTE", label, "wall-cpu(ms)=" + timing(group), f"launches={launches}", flush=True)
+            finally:
+                daemon.terminate()
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rush", type=Path, default=ROOT / "target/release/rush")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
+    parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     options = parser.parse_args()
     if options.samples < 0 or not 0 <= options.parallel <= 64:
         parser.error("samples must be nonnegative and parallelism 0 to 64")
     rush = options.rush.resolve(strict=True)
+    if options.startup_before:
+        if not 1 <= options.samples <= 250:
+            parser.error("startup tests require 1 to 250 samples (bounded credential cache)")
+        return startup_and_auth(rush, options.startup_before.resolve(strict=True), options.samples)
     selected = [args for args in cases() if shlex.join(args).startswith(options.filter)]
     selected += [cmd.split() for cmd in ERROR_CASES if cmd.startswith(options.filter)]
     if not selected:
