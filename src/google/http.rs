@@ -52,6 +52,32 @@ pub struct Error {
 }
 
 impl Error {
+    /// Server diagnostics can quote an opaque credential without a Bearer
+    /// prefix, including in a nested Workspace reason. Sanitize those fields
+    /// before any CLI-specific formatter or JSON escaping is applied.
+    pub(crate) fn from_response(status: u16, mut body: Json, token: Option<&str>) -> Self {
+        fn scrub(v: &mut Json, token: Option<&str>) {
+            match v {
+                Json::Object(fields) => {
+                    for (key, value) in fields {
+                        if let ("message" | "reason", Json::Str(text)) = (key.as_str(), &mut *value)
+                        {
+                            if let Some(t) = token {
+                                *text = text.replace(t, "[REDACTED]");
+                            }
+                            *text = ipc::redact_secrets(text);
+                        } else {
+                            scrub(value, token);
+                        }
+                    }
+                }
+                Json::Array(a) => a.iter_mut().for_each(|v| scrub(v, token)),
+                _ => {}
+            }
+        }
+        scrub(&mut body, token.filter(|s| !s.is_empty()));
+        Self { status, body }
+    }
     pub fn invalid() -> Self {
         Self {
             status: 0,
@@ -203,10 +229,15 @@ impl<'a> Api<'a> {
             .ok()
             .and_then(|s| Json::parse_exact(s).ok());
         if !(200..300).contains(&response.status) {
-            return Err(Error {
-                status: response.status,
-                body: parsed.unwrap_or(Json::Null),
-            });
+            let token = self
+                .headers
+                .iter()
+                .find_map(|h| h.strip_prefix("Authorization: Bearer "));
+            return Err(Error::from_response(
+                response.status,
+                parsed.unwrap_or(Json::Null),
+                token,
+            ));
         }
         parsed
             .filter(|v| v.as_object().is_some())

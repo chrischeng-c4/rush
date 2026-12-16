@@ -22,6 +22,6 @@ macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行�
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`tests/google/reads.rs` 另測 50 萬中文字的 Workspace 分頁與過大整數。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
+- `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`reflected_access_tokens_are_removed_before_formatting_errors` 驗證 API 回送無已知前綴的 token 時，Cloud、GKE、Storage 與 Workspace 的 message 和 reason 都會遮蔽。`tests/google/reads.rs` 另測 50 萬中文字的 Workspace 分頁與過大整數。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步量測持續並行與連線重用，驗證更多代理設定。

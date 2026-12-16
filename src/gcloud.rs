@@ -88,6 +88,12 @@ fn is_valid_config_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// A missing profile is valid. An unreadable, malformed or non-regular
+/// profile must never silently select another account or stall the shell.
+fn optional_config(path: &Path, limit: u64) -> Option<String> {
+    crate::google::read_text(path, limit).or_else(|| (!path.try_exists().ok()?).then(String::new))
+}
+
 /// Resolve active configuration name using exact `gcloud` precedence:
 /// `--configuration` > `CLOUDSDK_ACTIVE_CONFIG_NAME` > `$CLOUDSDK_CONFIG/active_config` > `"default"`.
 /// Returns `None` to fall back if `active_config` has corrupt/unusual content.
@@ -107,20 +113,11 @@ fn resolve_active_config_name(
             return is_valid_config_name(&c).then_some(c);
         }
     }
-    let active_path = config_dir.join("active_config");
-    match std::fs::read_to_string(&active_path) {
-        Ok(content) => {
-            if content.is_empty() {
-                Some("default".to_string())
-            } else if is_valid_config_name(&content) {
-                Some(content)
-            } else {
-                // Corrupt or trailing-newline active_config: let real gcloud handle it
-                None
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("default".to_string()),
-        Err(_) => None,
+    let content = optional_config(&config_dir.join("active_config"), 4096)?;
+    if content.is_empty() {
+        Some("default".to_string())
+    } else {
+        is_valid_config_name(&content).then_some(content)
     }
 }
 
@@ -159,37 +156,49 @@ fn find_installation_properties(
     }
 }
 
-fn parse_ini_into(content: &str, map: &mut BTreeMap<String, BTreeMap<String, String>>) {
-    let mut current_section: Option<String> = None;
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+fn parse_ini_into(
+    content: &str,
+    map: &mut BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<()> {
+    // Duplicate keys are forbidden within a file. The profile may, however,
+    // intentionally override an installation-level property.
+    let mut file: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut section = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
-            let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            if !sec.is_empty() {
-                current_section = Some(sec);
+        // Indented continuations and nonstandard section syntax require
+        // the full SDK config parser.
+        if line.starts_with(char::is_whitespace) {
+            return None;
+        }
+        if let Some(name) = trimmed.strip_prefix('[') {
+            let name = name.strip_suffix(']')?.to_ascii_lowercase();
+            if name.is_empty() || name.trim() != name || file.contains_key(&name) {
+                return None;
             }
+            section = Some(file.entry(name).or_default());
             continue;
         }
-        let Some(ref sec) = current_section else {
-            continue;
-        };
-        let split_pos = match (line.find('='), line.find(':')) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let Some(pos) = split_pos {
-            let key = line[..pos].trim().to_ascii_lowercase();
-            let val = line[pos + 1..].trim().to_string();
-            if !key.is_empty() {
-                map.entry(sec.clone()).or_default().insert(key, val);
-            }
+        let (key, value) = trimmed.split_once(['=', ':'])?;
+        let key = key.trim_end().to_ascii_lowercase();
+        if key.is_empty()
+            || section
+                .as_mut()?
+                .insert(key, value.trim_start().to_owned())
+                .is_some()
+        {
+            return None;
         }
     }
+    for (name, values) in file {
+        if !values.is_empty() {
+            map.entry(name).or_default().extend(values);
+        }
+    }
+    Some(())
 }
 
 /// Non-property `CLOUDSDK_*` environment variables that must NOT be injected as config properties.
@@ -407,9 +416,7 @@ fn load_effective_config(
 
     // Layer 1: installation properties
     if let Some(inst_path) = find_installation_properties(argv0, vars, temp) {
-        if let Ok(content) = std::fs::read_to_string(&inst_path) {
-            parse_ini_into(&content, &mut props);
-        }
+        parse_ini_into(&optional_config(&inst_path, 1024 * 1024)?, &mut props)?;
     }
 
     // Layer 2: active configuration INI file
@@ -417,9 +424,7 @@ fn load_effective_config(
         let cfg_file = config_dir
             .join("configurations")
             .join(format!("config_{active_name}"));
-        if let Ok(content) = std::fs::read_to_string(&cfg_file) {
-            parse_ini_into(&content, &mut props);
-        }
+        parse_ini_into(&optional_config(&cfg_file, 1024 * 1024)?, &mut props)?;
     }
 
     // Layer 3: CLOUDSDK_<SECTION>_<PROP> environment variables
@@ -1378,16 +1383,9 @@ mod daemon_side {
         h
     }
 
-    fn http_error_result(cmd_name: &str, status: u16, body: &[u8]) -> Json {
-        let msg = Json::parse(&String::from_utf8_lossy(body))
-            .ok()
-            .and_then(|j| {
-                j.get("error")
-                    .and_then(|e| e.get_str("message"))
-                    .map(|s| s.to_string())
-                    .or_else(|| j.get_str("message").map(|s| s.to_string()))
-            })
-            .unwrap_or_else(|| format!("HTTP {status}"));
+    fn http_error_result(cmd_name: &str, error: http::Error) -> Json {
+        let status = error.status;
+        let msg = error.message();
         let err = ipc::redact_secrets(&format!(
             "ERROR: (gcloud.{cmd_name}) HTTPError {status}: {msg}\n"
         ));
@@ -1443,7 +1441,14 @@ mod daemon_side {
             }
         };
         if !(200..300).contains(&resp.status) {
-            return http_error_result("container.clusters.list", resp.status, &resp.body);
+            let body = std::str::from_utf8(&resp.body)
+                .ok()
+                .and_then(|s| Json::parse_exact(s).ok())
+                .unwrap_or(Json::Null);
+            return http_error_result(
+                "container.clusters.list",
+                http::Error::from_response(resp.status, body, token),
+            );
         }
         let Some(raw) = std::str::from_utf8(&resp.body)
             .ok()
@@ -1540,7 +1545,14 @@ mod daemon_side {
             }
         };
         if !(200..300).contains(&resp.status) {
-            return http_error_result("container.node-pools.list", resp.status, &resp.body);
+            let body = std::str::from_utf8(&resp.body)
+                .ok()
+                .and_then(|s| Json::parse_exact(s).ok())
+                .unwrap_or(Json::Null);
+            return http_error_result(
+                "container.node-pools.list",
+                http::Error::from_response(resp.status, body, token),
+            );
         }
         let Some(raw) = std::str::from_utf8(&resp.body)
             .ok()
@@ -1672,7 +1684,7 @@ mod daemon_side {
                 String::new(),
                 format!("ERROR: (gcloud.{command}) network request failed\n"),
             ),
-            Err(e) => http_error_result(command, e.status, e.body.to_json_string().as_bytes()),
+            Err(e) => http_error_result(command, e),
         })
     }
 
@@ -1737,7 +1749,7 @@ mod tests {
         std::fs::write(&cli, "").unwrap();
         std::fs::write(
             root.join("properties"),
-            "unscoped\n[core]\nproject: sdk\n; comment\nempty\n: ignored\n[compute]\nzone=local\n",
+            "[core]\nproject: sdk\n; comment\n[compute]\nzone=local\n",
         )
         .unwrap();
         std::fs::write(config.join("active_config"), "").unwrap();

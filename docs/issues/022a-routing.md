@@ -22,6 +22,6 @@
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- `tests/form_coverage.rs` 和 `tests/google_cli.rs` 涵蓋匿名旗標、值、同名 wrapper、agent prefix、zsh shim、`$(...)`、重導向與管線。
+- `tests/form_coverage.rs` 和 `tests/google_cli.rs` 涵蓋匿名旗標、值、同名 wrapper、帶有 alias 和 function 的 zsh 快照、agent prefix、zsh shim、`$(...)`、重導向與管線。空 PATH 並設 `RUSH_EXTERNAL=1` 時，直接及命令替換均為外部找不到指令的 127。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步依實際匿名統計辨識常用回退。

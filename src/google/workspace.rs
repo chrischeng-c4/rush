@@ -576,11 +576,7 @@ mod daemon {
                     .unwrap_or("unknown");
                 let status = error.get_i64("code").unwrap_or(e.status as i64);
                 let mut fields = vec![("code".into(), Json::Int(status))];
-                field(
-                    &mut fields,
-                    "message",
-                    &e.message().replace(token, "[REDACTED]"),
-                );
+                field(&mut fields, "message", &e.message());
                 field(&mut fields, "reason", reason);
                 http::result(
                     if status == 0 { 5 } else { 1 },

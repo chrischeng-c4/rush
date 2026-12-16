@@ -827,3 +827,106 @@ fn workspace_method_schema_uses_a_fresh_disk_cache_without_auth() {
         assert_native(dir, cmd, text.as_bytes());
     }
 }
+
+#[test]
+fn snapshot_aliases_and_functions_take_priority_over_native_forms() {
+    if !Path::new("/bin/zsh").is_file() {
+        common::skipped("agent snapshot requires zsh");
+        return;
+    }
+    let fx = Fixture::new("022-snapshot");
+    let dir = &fx.dir;
+    fs::write(dir.join("config"), CONFIG).unwrap();
+    let cmd =
+        "kubectl config current-context; echo \"$(gcloud config get project --project=inline)\"";
+    let inv = entry::invocation(dir, cmd);
+    fs::write(
+        dir.join("shell-snapshots/snapshot-zsh-1-google.sh"),
+        "# Snapshot file\nalias -- kubectl='echo intercepted'\ngcloud () {\n  echo function \"$@\"\n}\n",
+    )
+    .unwrap();
+    let out = native(dir)
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--agent-prefix", &inv])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        b"intercepted config current-context\nfunction config get project --project=inline\n"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn external_override_bypasses_native_direct_and_substitution_paths() {
+    let fx = Fixture::new("022-external");
+    let dir = &fx.dir;
+    fs::write(dir.join("config"), CONFIG).unwrap();
+    for cmd in [
+        "kubectl config current-context > out",
+        "ctx=$(kubectl config current-context) > out",
+        "gcloud config get project --project=inline > out",
+        "ctx=$(gcloud config get-value project --project=inline) > out",
+    ] {
+        let out = native(dir)
+            .env("RUSH_EXTERNAL", "1")
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(127), "{cmd} {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(fs::read(dir.join("out")).unwrap().is_empty());
+    }
+    assert_native(
+        dir,
+        "RUSH_EXTERNAL=0 kubectl config current-context",
+        b"west\n",
+    );
+}
+
+#[test]
+fn sdk_reads_reject_invalid_profiles_without_selecting_a_different_account() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fx = Fixture::new("022-ini");
+    let dir = &fx.dir;
+    let sdk = dir.join("sdk");
+    let ini = sdk.join("configurations/config_default");
+    let active = sdk.join("active_config");
+    fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    let cmd = "gcloud config get-value project";
+    let declines = || {
+        let out = native(dir).args(["-c", cmd]).output().unwrap();
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(out.stdout.is_empty());
+    };
+    for bad in [
+        "unscoped=true",
+        "[core]\nproject = ignored\n: missing-key",
+        "[core]\nproject = a\nPROJECT=b",
+        "[core]\nproject = a\n[core]\nproject=b",
+        "[]\nproject = x",
+        "[core \nproject=x",
+        "[core]\nproject=a\n  continuation",
+        "[core]\nproject=bad\0",
+        "[core]\nproject=ignored\nmissing-equals",
+    ] {
+        fs::write(&ini, bad).unwrap();
+        declines();
+    }
+    fs::write(&ini, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    declines();
+    fs::write(&ini, "[core]\nproject = ok\n").unwrap();
+    assert_native(dir, cmd, b"ok\n");
+    for file in [active, ini] {
+        if file.exists() {
+            fs::remove_file(&file).unwrap();
+        }
+        let path = CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        declines();
+        fs::remove_file(&file).unwrap();
+    }
+}

@@ -41,6 +41,9 @@ const DESCRIBE: &str = r#"{
 
 fn answer(target: &str) -> (u16, String) {
     let path = target.split('?').next().unwrap();
+    if target.contains("reflected") {
+        return (429, r#"{"error":{"code":429,"message":"rejected opaque-fixture-token","errors":[{"reason":"invalid opaque-fixture-token"}]}}"#.into());
+    }
     if target.contains("denied") {
         return (
             403,
@@ -1294,4 +1297,38 @@ fn server_tables_and_jsonpath_across_continue_tokens() {
     assert!(!logs
         .iter()
         .any(|r| r.starts_with("GET /api/v1 ") && r.contains("as=Table")));
+}
+
+#[test]
+fn reflected_access_tokens_are_removed_before_formatting_errors() {
+    let Some(m) = Mock::start("022-reflected") else {
+        return;
+    };
+    drive_cache(&m.dir);
+    for cmd in [
+        "gcloud projects describe reflected --format=json",
+        "gcloud container clusters list --project=reflected --format=json",
+        "gcloud container node-pools list --cluster=reflected --zone=us-central1-a --format=json",
+        "gsutil ls gs://reflected/",
+        r#"gws drive files list --params '{"q":"reflected"}'"#,
+    ] {
+        let (rc, out, err) = m.run(&format!("GOOGLE_WORKSPACE_CLI_TOKEN=opaque-fixture-token CLOUDSDK_AUTH_ACCESS_TOKEN=opaque-fixture-token {cmd}"));
+        assert_eq!(rc, 1, "{cmd} {err} {out}");
+        assert!(
+            !out.contains("opaque-fixture-token") && !err.contains("opaque-fixture-token"),
+            "{cmd}"
+        );
+        assert!(
+            out.contains("[REDACTED]") || err.contains("[REDACTED]"),
+            "{cmd} {err} {out}"
+        );
+        if cmd.starts_with("gws ") {
+            assert!(out.contains("invalid [REDACTED]"));
+        }
+    }
+    assert_eq!(m.log.lock().unwrap().len(), 5);
+    assert_eq!(
+        m.success("CLOUDSDK_AUTH_ACCESS_TOKEN=opaque-fixture-token gcloud auth print-access-token"),
+        "opaque-fixture-token\n"
+    );
 }

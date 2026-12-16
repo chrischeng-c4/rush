@@ -10,7 +10,7 @@ Google Cloud SDK、Workspace 及 GKE 各自的登入來源。
 
 ## 進度與限制
 
-區分 `rush_daemon` 與 `rush_daemon_auth`。只接受符合 SDK 形式的非互動 GKE 外掛，原生路徑不執行 kubeconfig 任意命令。Workspace 加密與服務帳戶登入仍走原版。
+區分 `rush_daemon` 與 `rush_daemon_auth`。只接受符合 SDK 形式的非互動 GKE 外掛，原生路徑不執行 kubeconfig 任意命令。Workspace 加密與服務帳戶登入仍走原版。`active_config` 只接受 4 KiB 以內的一般檔案，SDK properties 和 profile 各限 1 MiB。無法讀取、重複鍵、延續行或異常格式保留外部執行，避免讀錯身分。
 
 ## 驗收
 
