@@ -653,6 +653,100 @@ fn out_of_repo_rm_moves_to_trash_by_default() {
 }
 
 #[test]
+fn trash_rejects_bad_arguments_and_never_deletes_as_a_backup() {
+    let env = Env::new("guard-trash-errors");
+    let d = &env.fx.dir;
+    std::fs::create_dir_all(d.join("filled")).unwrap();
+    std::fs::write(d.join("filled/keep"), "recoverable").unwrap();
+    let trash = d.join("trash");
+    let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
+    for (cmd, why) in [
+        ("rm --invalid outside", "illegal option"),
+        ("rm -Z outside", "illegal option"),
+        ("rmdir -Q filled", "illegal option"),
+        ("unlink -Z outside", "illegal option"),
+        ("unlink outside filled/keep", "single operand"),
+        ("rm missing", "No such file"),
+        ("rm filled", "is a directory"),
+        ("rm -d filled", "Directory not empty"),
+        ("rmdir -p filled", "Directory not empty"),
+        ("rmdir outside", "Not a directory"),
+        ("unlink filled", "is a directory"),
+    ] {
+        let (out, log, _) = env.run_at_env(d, cmd, &opts);
+        assert_eq!(out.code, 1, "{cmd} {}", out.stderr);
+        assert!(out.stderr.contains(why), "{cmd} {}", out.stderr);
+        assert_eq!(log, "", "no external deletion for {cmd}");
+        env.files_are_kept();
+        assert_eq!(
+            std::fs::read(d.join("filled/keep")).unwrap(),
+            b"recoverable"
+        );
+    }
+    let blocked_trash = d.join("not-a-directory");
+    std::fs::write(&blocked_trash, "keep too").unwrap();
+    let (out, log, _) = env.run_at_env(
+        d,
+        "rm outside",
+        &[("RUSH_TRASH_DIR", blocked_trash.to_str().unwrap())],
+    );
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("cannot create Trash directory"));
+    assert_eq!(log, "");
+    env.files_are_kept();
+    assert_eq!(std::fs::read(blocked_trash).unwrap(), b"keep too");
+}
+
+#[test]
+fn mixed_trash_batch_preserves_both_versions_and_directory_constraints() {
+    let env = Env::new("guard-trash-versions");
+    let d = &env.fx.dir;
+    let trash = d.join("separate-trash");
+    let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
+    std::fs::create_dir(&trash).unwrap();
+    std::fs::write(trash.join("data.json"), "old").unwrap();
+    std::fs::write(d.join("data.json"), "new").unwrap();
+    std::fs::create_dir(d.join("empty")).unwrap();
+    let (o, log, _) = env.run_at_env(&env.nested, "rm -v -- victim ../../data.json", &opts);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(log, "");
+    assert_eq!(o.stderr.matches("rush: trash: moved").count(), 2);
+    assert_eq!(std::fs::read(trash.join("victim")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(trash.join("data.json")).unwrap(), b"old");
+    let renamed: Vec<_> = std::fs::read_dir(&trash)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("data-"))
+        .collect();
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].path().extension().unwrap(), "json");
+    assert_eq!(std::fs::read(renamed[0].path()).unwrap(), b"new");
+    let (o, log, _) = env.run_at_env(d, "rm -d empty", &opts);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(log.is_empty() && trash.join("empty").is_dir());
+}
+
+#[test]
+fn guarded_nul_runners_and_git_rm_remain_distinct() {
+    let env = Env::new("guard-nul-runners");
+    for cmd in [
+        "xargs -0 rm",
+        "xargs -0 -n 1 unlink",
+        "xargs -0 -P 2 rmdir",
+        "find . -print0 | xargs -0 rm -f",
+    ] {
+        let (out, log, _) = env.run_at_env(&env.nested, cmd, &[]);
+        assert_eq!(out.code, 126, "{cmd} {}", out.stderr);
+        assert!(log.is_empty(), "{cmd} {log}");
+        env.files_are_kept();
+    }
+    let (out, log, _) = env.run_at_env(&env.nested, "git rm --cached -- victim", &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(log, "RAN git rm --cached -- victim\n");
+    env.files_are_kept();
+}
+
+#[test]
 fn catastrophic_and_indirect_rm_still_blocked_in_trash_mode() {
     let env = Env::new("guard-trash-catastrophic");
     let repo = env.fx.dir.join("repo");

@@ -596,6 +596,41 @@ fn git_write_hooks_gpgsign_and_index_lock_safety() {
 }
 
 #[test]
+fn native_git_rm_updates_the_index_and_respects_cached_without_using_trash() {
+    let tmp = TempDir::new("git-rm");
+    let d = &tmp.path;
+    real_git_ok(d, &["init", "-q"]);
+    for file in ["untrack.json", "remove.json"] {
+        fs::write(d.join(file), "{}\n").unwrap();
+    }
+    real_git_ok(d, &["add", "untrack.json", "remove.json"]);
+    real_git_ok(d, &["commit", "-qm", "test files"]);
+    let trash = d.join("private-trash");
+    fs::create_dir(&trash).unwrap();
+    let mut env = base_write_env("1734150000 +0800", false, false);
+    env.push(("RUSH_TRASH_DIR", trash.to_str().unwrap()));
+    env.push(("PATH", "/usr/bin:/bin"));
+    // Each operation occurs once, on a separate synthetic tracked file.
+    for args in ["--cached -- untrack.json", "-- remove.json"] {
+        let inv = format!(
+            "eval 'git rm {args}' < /dev/null && pwd -P >| {}/cwd",
+            d.display()
+        );
+        let result = run_in(d, RUSH, &["--agent-prefix", &inv], None, &env);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        assert!(!result.stderr.contains("rush: trash:"));
+    }
+    assert!(real_git_ok(d, &["ls-files"]).is_empty());
+    assert_eq!(
+        real_git_ok(d, &["diff", "--cached", "--name-status"]),
+        "D\tremove.json\nD\tuntrack.json\n"
+    );
+    assert_eq!(fs::read(d.join("untrack.json")).unwrap(), b"{}\n");
+    assert!(!d.join("remove.json").exists());
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+}
+
+#[test]
 fn guard_blocks_destructive_git_write_commands_before_dispatch() {
     let tmp = TempDir::new("guard-writes");
     let repo = tmp.path.join("repo");
