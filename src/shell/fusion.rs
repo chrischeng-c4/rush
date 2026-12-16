@@ -71,12 +71,18 @@ impl Shell {
                 .map(|(k, v)| (k.clone(), v.val.clone()))
                 .collect::<Vec<_>>()
         });
-        let start = std::time::Instant::now();
+        // The deadline bounds waiting for the rest of a stream. Work done
+        // before the first in-memory transfer is not time spent waiting.
+        let mut start = None;
         let mut host = None;
         Box::new(move |data, eof, out| {
             if host.is_none() {
                 let within = data.len() <= agent::GREP_STDIN_MAX
-                    && start.elapsed().as_millis() < u128::from(agent::GREP_STDIN_WAIT_MS);
+                    && start
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        .as_millis()
+                        < u128::from(agent::GREP_STDIN_WAIT_MS);
                 if within && !eof {
                     return None;
                 }
@@ -133,7 +139,11 @@ impl Shell {
 
     /// Greedily link adjacent stages. Plan at the point of launch: a
     /// preceding ordinary command may have performed expansions of its own.
-    pub(super) fn plan_group<'a>(&mut self, cmds: &'a [Command]) -> Option<Group<'a>> {
+    pub(super) fn plan_group<'a>(
+        &mut self,
+        cmds: &'a [Command],
+        stdout_fd: i32,
+    ) -> Option<Group<'a>> {
         if cmds.len() < 2
             || self.interactive
             || !self.opts.tools
@@ -167,7 +177,7 @@ impl Shell {
                 &argv[1..],
                 self.opts.pipefail,
                 self.opts.guard,
-                i + 1 == cmds.len(),
+                (i + 1 == cmds.len()).then_some(stdout_fd),
             ) else {
                 break;
             };

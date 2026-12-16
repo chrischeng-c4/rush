@@ -1530,7 +1530,7 @@ impl Shell {
     }
 
     fn run_pipe(&mut self, cmds: &[Command]) -> R {
-        let first = self.plan_group(cmds);
+        let first = self.plan_group(cmds, 1);
         if let Some(group) = first {
             if group.len() == cmds.len() {
                 return Ok(self.run_group(group, cmds));
@@ -1562,7 +1562,7 @@ impl Shell {
         let mut start = 0;
         while start < n {
             if start != 0 {
-                group = self.plan_group(&cmds[start..]);
+                group = self.plan_group(&cmds[start..], saved1);
             }
             // Keep indices in the original pipeline for pipefail and zsh
             // LASTPIPE, including a trailing assignment after a group.

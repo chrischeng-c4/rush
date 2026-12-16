@@ -118,7 +118,7 @@ pub fn stdin_filter(
     args: &[String],
     pipefail: bool,
     guard: bool,
-    last: bool,
+    output: Option<i32>,
 ) -> Option<sys::Filter> {
     match name {
         "cat" => {
@@ -203,7 +203,7 @@ pub fn stdin_filter(
         "tr" => text::tr_filter(args),
         "awk" => crate::awk_xargs::awk_filter(args),
         "xargs" => crate::awk_xargs::xargs_filter(args, guard),
-        "jq" if !last || !sys::isatty(1) => crate::jq::stdin_filter(args),
+        "jq" if !output.is_some_and(sys::isatty) => crate::jq::stdin_filter(args),
         "base64" => {
             let (decode, file) = base64_args(args)?;
             if file.is_some_and(|f| f != "-") {
@@ -407,11 +407,22 @@ pub fn is_reg(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+/// Keep short regular files in the same block, including across operands.
+/// Flushing the first file too soon can suppress diagnostics for later
+/// operands (cat f missing | head). Pipes must flush before a blocking read.
+fn copy_stopped(fd: i32, io: &mut Io) -> bool {
+    io.failed
+        || (io.is_pipe()
+            && !io.buf.is_empty()
+            && (fd == 0 || !fstat(fd).is_some_and(|st| is_reg(&st)))
+            && io.pipe_closed())
+}
+
 /// Copy a descriptor to the output. Returns the errno of a failed read.
 pub(crate) fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     let mut buf = vec![0u8; 65536];
     loop {
-        if io.pipe_closed() {
+        if copy_stopped(fd, io) {
             return Ok(());
         }
         let n = sys::read_fd(fd, &mut buf);
@@ -430,7 +441,7 @@ fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     let mut buf = vec![0u8; 65536];
     let mut lines = Numbering::default();
     loop {
-        if io.pipe_closed() {
+        if copy_stopped(fd, io) {
             return Ok(());
         }
         let n = sys::read_fd(fd, &mut buf);
@@ -496,7 +507,7 @@ fn cat(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut st = 0;
     for a in args {
-        if io.pipe_closed() {
+        if io.failed {
             break;
         }
         let r = if a == "-" {
