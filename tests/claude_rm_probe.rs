@@ -229,6 +229,44 @@ fn probe_classification_does_not_execute_anything() {
 }
 
 #[test]
+fn unverified_preambles_cannot_start_the_probe_or_a_pipeline_in_dry_run() {
+    let c = Case::new("probe-preflight");
+    let body = c.inv("find data -type f -print0 | xargs -0 jq -r .name");
+    for prefix in [
+        "cd first second && ",
+        "unset SAMPLE; echo wrong && ",
+        "export SAMPLE=ok\n: malformed && ",
+        r#"{ \builtin test -n "${A-}" || \builtin export B=value; } && "#,
+        r#"{ \builtin test -n "${bad-name-}" || \builtin export bad-name=value; } && "#,
+        r#"\builtin setopt NO_EXTENDED_GLOB; echo wrong 2>/dev/null || true && "#,
+        r#"{ \builtin setopt NO_EXTENDED_GLOB || echo wrong; } 2>/dev/null || true && "#,
+    ] {
+        let inv = format!("{prefix}{body}");
+        let output = c.run("coverage", &inv, "0");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.starts_with("route=zsh\n"), "{prefix} {report}");
+        assert!(!report.contains("data"));
+    }
+    assert!(c.read("probes").is_empty());
+    assert!(c.read("handoffs").is_empty());
+    assert!(!c.fx.dir.join("cwd").exists());
+}
+
+#[test]
+fn failed_directory_change_stops_before_the_probe_and_pipeline() {
+    for route in ["prefix", "shim"] {
+        let c = Case::new("probe-failed-cd");
+        let inv = format!("cd absent && {}", c.inv("echo unexpected | cat"));
+        let o = c.run(route, &inv, "0");
+        assert_eq!(o.status.code(), Some(1), "{route}: {o:?}");
+        assert!(o.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("absent"));
+        assert!(c.read("probes").is_empty());
+        assert!(!c.fx.dir.join("cwd").exists());
+    }
+}
+
+#[test]
 fn unsupported_body_falls_back_before_any_probe() {
     let c = Case::new("probe-fallback");
     let out = c.run("prefix", &c.inv("arr=(first second); echo $arr[2]"), "0");

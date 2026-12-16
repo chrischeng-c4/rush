@@ -65,7 +65,13 @@ impl FindEnv {
         let d = &self.fx.dir;
         let cwd = d.join("cwd");
         let trace = d.join("trace");
-        let inv=format!("source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && eval '{}' < /dev/null && pwd -P >| {}",d.display(),cmd.replace('\'',"'\"'\"'"),cwd.display());
+        let inv = format!(
+            "source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && \
+             eval '{}' < /dev/null && pwd -P >| {}",
+            d.display(),
+            cmd.replace('\'', "'\"'\"'"),
+            cwd.display()
+        );
         let run = |program: &Path, flag: &str| {
             let _ = fs::remove_file(&cwd);
             let _ = fs::remove_file(&trace);
@@ -99,6 +105,7 @@ impl FindEnv {
             assert_eq!(got, want, "{locale}: {cmd}");
             let log = fs::read_to_string(&trace).unwrap();
             assert_eq!(log.split('\t').next(), Some(expected), "{cmd}: {log}");
+            assert_eq!(log.lines().count(), 1, "unexpected nested fallback: {log}");
         }
     }
 }
@@ -149,6 +156,70 @@ fn unknown_find_or_unverified_expressions_stay_in_zsh() {
     f.compare("find data -type f", "zsh", "C");
     f.snapshot(&format!("function find {{\n  echo custom\n}}\n{}", f.body));
     f.compare("find data -type f", "zsh", "C");
+}
+
+#[test]
+fn shared_claude_helpers_preserve_globs_and_json_pipelines_without_installed_cli() {
+    let f = FindEnv::new("find-both-wrappers", false);
+    let dir = &f.fx.dir;
+    let grep = include_str!("fixtures/claude_grep_function.txt")
+        .replace("@HOME@", dir.to_str().unwrap())
+        .replace("@PARENT@", dir.parent().unwrap().to_str().unwrap())
+        .replace(
+            "@BASE@",
+            &format!("/{}", dir.file_name().unwrap().to_str().unwrap()),
+        )
+        .replace("@CLAUDE1@", &format!("'{}/first binary'", dir.display()))
+        .replace("@CLAUDE2@", dir.join("second").to_str().unwrap());
+    f.snapshot(&format!(
+        "setopt nocaseglob numericglobsort\n{}\n{grep}",
+        f.body
+    ));
+    // Stand in for Claude's multicall binary. Require its actual leading
+    // flags and delegate the small read-only fixture to the native tools.
+    let helper = dir.join("second");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+case "$1" in
+    -S)
+        [ "$2 $3 $4" = "dfs -regextype findutils-default" ] || exit 91
+        shift 4
+        exec /usr/bin/find "$@"
+        ;;
+    -G)
+        [ "$2 $3 $4 $5" = "--ignore-files --hidden -I --encoding=UTF-8" ] || exit 92
+        shift 11
+        if [ "$1" = "-J1" ]; then shift 2; fi
+        exec /usr/bin/grep "$@"
+        ;;
+    *) exit 93 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["Item2.JSON", "Item10.json"] {
+        fs::write(
+            dir.join("data").join(name),
+            format!("{{\"name\":\"alpha-{name}\"}}\n"),
+        )
+        .unwrap();
+    }
+    for locale in ["C", "en_US.UTF-8"] {
+        f.compare(
+            "cd data && find . -type f -print0 | xargs -0 jq -r .name | grep '^a' | sort",
+            "rush",
+            locale,
+        );
+        f.compare(
+            "cd data && jq -r .name item*.json | grep '^a'",
+            "rush",
+            locale,
+        );
+        f.compare("cd data && grep -l name **/*.json | sort", "rush", locale);
+        f.compare("trap 'grep name data/Item2.JSON' EXIT; true", "zsh", locale);
+    }
 }
 
 #[test]

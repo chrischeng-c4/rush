@@ -36,6 +36,10 @@ impl Pipes {
     }
 
     fn run(&self, cmd: &str, locale: &str, strict: bool) {
+        self.run_with_path(cmd, locale, strict, "/usr/bin:/bin");
+    }
+
+    fn run_with_path(&self, cmd: &str, locale: &str, strict: bool, path: &str) {
         let d = &self.fx.dir;
         let snap = d.join("shell-snapshots/snapshot-zsh-pipes.sh");
         let preamble = if snap.exists() {
@@ -72,7 +76,7 @@ impl Pipes {
                 .env("RUSH_DAEMON_DIR", d.join("inactive"))
                 .env("RUSH_AGENT_TRACE", &trace)
                 .env("LC_ALL", locale)
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", path)
                 .stdin(Stdio::null())
                 .arg(if entry == "prefix" {
                     "--agent-prefix"
@@ -403,9 +407,77 @@ fn jq_reports_the_same_error_in_and_out_of_pipes() {
 }
 
 #[test]
+fn custom_jq_in_path_is_respected_inside_and_outside_xargs() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Pipes::new("021-custom-jq");
+    let script = p.fx.dir.join("jq");
+    fs::write(&script, "#!/bin/sh\nprintf 'custom <%s>\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    for path in [":/usr/bin:/bin", "./:/usr/bin:/bin"] {
+        p.run_with_path("jq -r .name data/*.json", "C", false, path);
+        p.run_with_path(
+            "find data -type f -print0 | xargs -0 jq -r .name",
+            "C",
+            false,
+            path,
+        );
+    }
+    p.run_with_path(
+        "cat config.json | jq -r .name",
+        "C",
+        false,
+        &format!("{}:/usr/bin:/bin", p.fx.dir.display()),
+    );
+}
+
+#[test]
+fn nul_xargs_preserves_empty_records_and_the_last_unterminated_argument() {
+    let p = Pipes::new("021-xargs-end");
+    fs::write(p.fx.dir.join("records"), b"\0ab\0\0c d\0no terminator").unwrap();
+    for cmd in [
+        "xargs -0 < records",
+        "xargs -r -0 -- echo < records",
+        "cat records | (v=$(xargs -0 echo); echo \"$v\")",
+        "cat records | xargs -0 echo | wc -c",
+    ] {
+        p.run(cmd, "C", false);
+    }
+}
+
+#[test]
+fn strict_nul_xargs_declines_large_input_without_starting_a_batch() {
+    let p = Pipes::new("021-strict-batch");
+    let d = &p.fx.dir;
+    fs::write(d.join("input"), b"data/item.json\0".repeat(5000)).unwrap();
+    let result = common::run_in(
+        d,
+        RUSH,
+        &["-c", "xargs -0 echo < input"],
+        None,
+        &[("PATH", "/usr/bin:/bin"), ("RUSH_TOOL_STRICT", "1")],
+    );
+    assert_eq!(result.code, 125);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("xargs: not an in-process form"));
+}
+
+#[test]
 fn external_tool_is_not_a_shell_fallback() {
     let p = Pipes::new("021-external");
     for cmd in [
+        "jq -n",
+        "jq -n 'true' config.json",
+        "jq -c '.items[.index]' config.json",
+        "jq -r '.items | length - 1' config.json",
+        "jq -c '.items | map(.name) | join(\",\")' config.json",
+        "jq -rs 'map(.name) | sort[]' data/*.json",
+        "jq -r '.items[].name' config.json | tr '[:lower:]' '[:upper:]'",
+        "jq -r '.items[].name' config.json | tr '[:upper:]' '[:lower:]'",
+        "jq -r '.items[].name' config.json | awk '/a\\.b/ { print $1 }'",
+        "jq -r '.items[].name' config.json | awk 'END {print NR+1}'",
+        "jq -r '.items[].name' config.json | awk '/a/{n++} END{print n+1}'",
+        "jq -r '.items[].name' config.json | awk 'NR>1{print $1} END{print NR}'",
+        "find data -type f -print0 | xargs -0 jq -r --arg key name '.[$key]' | sort",
         "jq -r --arg k name '.items[] | .[$k]' config.json | sort",
         "git --version | grep '^git version'",
         "find data -name '*.json' -print0 | xargs -0 -n 1 jq -r '.name' | sort",

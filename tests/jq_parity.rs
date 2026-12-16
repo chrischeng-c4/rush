@@ -403,6 +403,14 @@ const PARITY_CASES: &[JqCase] = &[
         stdin: "",
     },
     // JSON parse errors (exact stdout, stderr, exit code 5)
+    JqCase {
+        script: "jq -c 'map(select(.n < 0))'",
+        stdin: r#"[{"n":-11},{"n":23},{"n":-0.125}]"#,
+    },
+    JqCase {
+        script: "jq -c 'unique'",
+        stdin: "[10, -2, 5, -2, 3, -12]",
+    },
     JqCase { script: "jq '.'", stdin: "{bad\n" },
     JqCase { script: "jq '.'", stdin: "true\nbad\n" },
     JqCase { script: "jq '.'", stdin: "tr\n" },
@@ -656,6 +664,19 @@ fn jq_strict_in_process_and_transparent_fallback() {
     // Unsupported flags & syntax MUST return None (exit 125 under RUSH_TOOL_STRICT=1)
     // AND match real jq transparently when RUSH_TOOL_STRICT is unset!
     let fallback_cases = [
+        ("jq -n", ""),
+        ("jq -n '.' ignored.json", ""),
+        ("jq '.[.index]'", "{}"),
+        ("jq 'length-1'", "[]"),
+        ("jq '.foo .bar .baz? missing'", "{}"),
+        ("jq 'first(.items[]'", "{}"),
+        ("jq 'last(.items[]'", "{}"),
+        ("jq 'select'", "true"),
+        ("jq 'select(.name'", "{}"),
+        ("jq 'map'", "[]"),
+        ("jq 'map(.name'", "[]"),
+        ("jq 'has'", "{}"),
+        ("jq 'has(\"key\"'", "{}"),
         ("jq --stream '.'", r#"{"a":1}"#),
         ("jq -s '.'", "1\n2\n"),
         ("jq --slurp '.'", "1\n2\n"),
