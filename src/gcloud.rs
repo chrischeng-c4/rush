@@ -386,6 +386,9 @@ struct GlobalFlags {
     quiet: bool,
     display: Option<output::Display>,
     projects_limit: Option<i64>,
+    project_filter: Option<String>,
+    compute_page_size: Option<i64>,
+    compute_window: Option<(String, i64)>,
 }
 
 struct LoadedConfig {
@@ -674,11 +677,26 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             Read::Storage(storage::parse(kind, url)?)
         }
         _ => {
+            let raw_filter = a.get("--filter");
             let display = output::Display::parse(fmt.unwrap_or_default(), &words, &mut a)?;
+            if words == ["compute", "instances", "list"] {
+                // Explicit zones use SDK-specific server filter rewrites.
+                if raw_filter.is_some() && a.get("--zones").is_some() {
+                    return None;
+                }
+                flags.compute_page_size = display.compute_page_size();
+                if let Some(limit) = display.compute_match_limit() {
+                    flags.compute_window = Some((raw_filter?.into(), limit));
+                }
+            }
             if display.needed() {
                 flags.display = Some(display);
             }
             if words == ["projects", "list"] {
+                if let Some(raw) = a.take(&["--filter"]) {
+                    output::project_filter(raw)?;
+                    flags.project_filter = Some(raw.into());
+                }
                 if let Some(raw) = a.take(&["--limit"]) {
                     flags.projects_limit = Some(reads::limit(raw)?);
                 }
@@ -808,13 +826,29 @@ pub fn try_run_gcloud(
             &mut fields,
             cfg.property("core", "project").filter(|s| identifier(s)),
         )?,
-        Read::Service(q) => q.fields(&mut fields, &cfg)?,
+        Read::Service(q) => {
+            q.fields(&mut fields, &cfg)?;
+            if let Some(n) = flags.compute_page_size {
+                fields.push(("compute_page_size".into(), Json::Int(n)));
+            }
+            if let Some((expr, count)) = &flags.compute_window {
+                field(&mut fields, "compute_filter", expr);
+                fields.push(("compute_match_limit".into(), Json::Int(*count)));
+            }
+        }
         Read::Api {
             kind,
             name,
             location,
         } => {
-            field(&mut fields, "kind", kind);
+            if let Some(expr) = &flags.project_filter {
+                // A separate operation makes older daemons decline, instead
+                // of returning an unfiltered projects list.
+                field(&mut fields, "kind", "projects_filtered");
+                field(&mut fields, "project_filter", expr);
+            } else {
+                field(&mut fields, "kind", kind);
+            }
             if let Some(n) = flags.projects_limit {
                 fields.push(("limit".into(), Json::Int(n)))
             }
@@ -1240,6 +1274,7 @@ mod daemon_side {
                 | "storage_buckets_list"
                 | "storage_buckets_raw"
                 | "projects_list"
+                | "projects_filtered"
                 | "project_describe"
                 | "services_list"
                 | "service_describe"
@@ -1250,6 +1285,14 @@ mod daemon_side {
             return fallback_json();
         }
 
+        if kind == "projects_filtered"
+            && req
+                .get_str("project_filter")
+                .and_then(super::output::project_filter)
+                .is_none()
+        {
+            return fallback_json();
+        }
         let Some(client) = client else {
             return fallback_json();
         };
@@ -1631,15 +1674,24 @@ mod daemon_side {
                         .and_then(|items| storage::buckets(items, kind == "storage_buckets_raw")),
                 )
             }
-            "projects_list" => {
-                let limit = req.get_u64("limit").map_or(usize::MAX, |n| n as usize);
+            "projects_list" | "projects_filtered" => {
+                let limit = match req.get("limit") {
+                    Some(_) => usize::try_from(req.get_u64("limit").filter(|n| *n > 0)?).ok()?,
+                    None => usize::MAX,
+                };
+                let filter = if kind == "projects_filtered" {
+                    super::output::project_filter(req.get_str("project_filter")?)?
+                } else {
+                    "lifecycleState:ACTIVE".to_string()
+                };
                 let url = format!(
-                    "{crm}/v1/projects?alt=json&filter=lifecycleState%3AACTIVE&pageSize={}",
-                    limit.min(500)
+                    "{crm}/v1/projects?alt=json&filter={}",
+                    pct_encode(&filter).replace("%20", "+")
                 );
                 (
                     "projects.list",
-                    api.list_up_to(&url, "projects", limit).map(Json::Array),
+                    api.list_sized(&url, "projects", limit, 500)
+                        .map(Json::Array),
                 )
             }
             "project_describe" => (

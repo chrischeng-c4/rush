@@ -1,11 +1,14 @@
 //! Verified, non-executable projection subset. Filtering and sorting are
 //! local only for commands whose upstream implementations use those stages.
 //! Unsupported shapes are rejected before any stdout reaches the pipeline.
+mod filter;
 mod table;
 mod yaml;
 use super::{reads, write_json_pretty};
 use crate::google::Args;
 use crate::ipc::{Json, RPC_LIMIT};
+pub(super) use filter::projects as project_filter;
+pub(super) use filter::Filter;
 
 #[derive(PartialEq)]
 enum Style {
@@ -20,8 +23,8 @@ enum Style {
 pub(super) struct Display {
     style: Style,
     columns: Vec<String>,
-    sort: Option<(String, bool)>,
-    filter: Option<(String, String)>,
+    sort: Vec<(String, bool)>,
+    filter: Option<Filter>,
     flatten: bool,
     limit: Option<usize>,
 }
@@ -93,29 +96,24 @@ impl Display {
         let can_filter = compute
             || words == ["iam", "service-accounts", "list"]
             || words == ["run", "services", "list"];
-        let sort = if can_filter || words == ["projects", "list"] {
-            match a.take(&["--sort-by"]) {
-                Some(raw) => {
-                    let key = raw.strip_prefix('~').unwrap_or(raw);
-                    if !path(key, false) {
+        let mut sort = Vec::new();
+        if can_filter || words == ["projects", "list"] {
+            if let Some(raw) = a.take(&["--sort-by"]) {
+                for column in raw.split(',') {
+                    let key = column.strip_prefix('~').unwrap_or(column);
+                    if sort.len() >= 8
+                        || !path(key, false)
+                        || sort.iter().any(|(prev, _)| prev == key)
+                    {
                         return None;
                     }
-                    Some((key.into(), key != raw))
+                    sort.push((key.to_string(), key != column));
                 }
-                None => None,
             }
-        } else {
-            None
-        };
+        }
         let filter = if can_filter {
             match a.take(&["--filter"]) {
-                Some(s) => {
-                    let (key, val) = s.split_once('=')?;
-                    if !path(key, false) || !simple(val) {
-                        return None;
-                    }
-                    Some((key.to_string(), val.to_string()))
-                }
+                Some(s) => Some(Filter::local(s)?),
                 None => None,
             }
         } else {
@@ -127,8 +125,10 @@ impl Display {
                 Some("networkInterfaces[]") => true,
                 _ => return None,
             };
+        // Projects and IAM enforce the API limit before client-side
+        // processing. Run and transformed Compute lists limit their result.
         let limit = if words == ["run", "services", "list"]
-            || (can_filter && (sort.is_some() || filter.is_some() || flatten))
+            || (compute && (!sort.is_empty() || filter.is_some() || flatten))
         {
             match a.take(&["--limit"]) {
                 Some(v) => Some(usize::try_from(reads::limit(v)?).ok()?),
@@ -150,13 +150,34 @@ impl Display {
         })
     }
 
+    // A small Compute page size can coexist with client-side filtering.
+    // The page size and the number of matching rows are independent.
+    pub(super) fn compute_page_size(&self) -> Option<i64> {
+        if !self.sort.is_empty()
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(|f| !f.compute_limit_page())
+        {
+            return None;
+        }
+        Some(self.limit?.min(500) as i64)
+    }
+
+    pub(super) fn compute_match_limit(&self) -> Option<i64> {
+        if self.filter.is_none() || !self.sort.is_empty() || self.flatten {
+            return None;
+        }
+        i64::try_from(self.limit?).ok()
+    }
+
     pub(super) fn default_table(&self) -> bool {
         matches!(self.style,Style::Table(spec) if spec.implicit)
     }
 
     pub(super) fn needed(&self) -> bool {
         self.style != Style::Json
-            || self.sort.is_some()
+            || !self.sort.is_empty()
             || self.filter.is_some()
             || self.flatten
             || self.limit.is_some()
@@ -173,37 +194,28 @@ impl Display {
         if self.flatten {
             rows = flatten(rows)?;
         }
-        if let Some((key, desc)) = &self.sort {
-            if !rows
-                .iter()
-                .all(|row| lookup(row, key).and_then(Json::as_str).is_some())
-            {
-                return None;
+        if !self.sort.is_empty() {
+            for (key, _) in &self.sort {
+                if !rows
+                    .iter()
+                    .all(|row| lookup(row, key).and_then(Json::as_str).is_some())
+                {
+                    return None;
+                }
             }
             rows.sort_by(|a, b| {
-                let get = |row| lookup(row, key).and_then(Json::as_str);
-                let order = get(a).cmp(&get(b));
-                if *desc {
-                    order.reverse()
-                } else {
-                    order
+                for (key, desc) in &self.sort {
+                    let get = |row| lookup(row, key).and_then(Json::as_str);
+                    let order = get(a).cmp(&get(b));
+                    if !order.is_eq() {
+                        return if *desc { order.reverse() } else { order };
+                    }
                 }
+                std::cmp::Ordering::Equal
             });
         }
-        if let Some((key, match_value)) = &self.filter {
-            if !rows
-                .iter()
-                .all(|row| matches!(lookup(row, key), Some(Json::Str(_) | Json::Bool(_))))
-            {
-                return None;
-            }
-            rows.retain(|row| match lookup(row, key) {
-                Some(Json::Str(s)) => s == match_value,
-                Some(Json::Bool(v)) => {
-                    match_value.eq_ignore_ascii_case(if *v { "true" } else { "false" })
-                }
-                _ => false,
-            })
+        if let Some(filter) = &self.filter {
+            filter.apply(&mut rows)?;
         }
         if let Some(limit) = self.limit {
             rows.truncate(limit)
@@ -211,7 +223,7 @@ impl Display {
         let mut out = String::new();
         match self.style {
             Style::Table(spec) => {
-                spec.render(&self.columns, &mut rows, self.sort.is_none(), &mut out)?
+                spec.render(&self.columns, &mut rows, self.sort.is_empty(), &mut out)?
             }
             Style::Json | Style::Select | Style::Yaml => {
                 if !self.columns.is_empty() {
@@ -422,6 +434,41 @@ mod tests {
         assert_eq!(run("json(status,metadata.namespace,metadata.name,unknown)",&[],one).unwrap(),"{\n  \"metadata\": {\n    \"name\": \"web\",\n    \"namespace\": \"prod\"\n  },\n  \"status\": \"Ready\"\n}\n");
         assert_eq!(run("value(none)", &[], r#"{"none":null}"#).unwrap(), "\n");
         assert_eq!(run("value(name)", &[], "[]").unwrap(), "");
+    }
+
+    #[test]
+    fn multi_column_sort_is_stable_before_local_limit() {
+        let rows = r#"[{"name":"n","team":"b","id":"3"},{"name":"a","team":"a","id":"1"},{"name":"b","team":"a","id":"2"},{"name":"b","team":"a","id":"4"}]"#;
+        assert_eq!(
+            run("value(id)", &["--sort-by=team,~name"], rows).unwrap(),
+            "2\n4\n1\n3\n"
+        );
+        assert_eq!(
+            run(
+                "value(name)",
+                &["--sort-by=team,~name", "--limit=1", "--filter=name!=b"],
+                rows
+            )
+            .unwrap(),
+            "a\n"
+        );
+        assert!(run("value(name)", &["--sort-by=team,absent"], rows).is_none());
+        for raw in [
+            "--sort-by=team,~team",
+            "--sort-by=x,y,z,a,b,c,d,e,f",
+            "--sort-by=team,",
+        ] {
+            assert!(projection("json", COMPUTE, &[raw]).is_none());
+        }
+        let page = |args: &[&str]| {
+            projection("json", COMPUTE, args)
+                .unwrap()
+                .compute_page_size()
+        };
+        assert_eq!(page(&["--limit=2", "--filter=status=running"]), Some(2));
+        assert_eq!(page(&["--limit=501", "--filter=name=example"]), Some(500));
+        assert_eq!(page(&["--limit=1", "--sort-by=name"]), None);
+        assert_eq!(page(&["--limit=1", "--filter=labels.env=dev"]), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已在隔離的本�
 |---|---|---|---|---|
 | [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由與啟動基準已驗證 | 001、017 |
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
-| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批、預設表格、YAML 與投影組合 | 022b |
+| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批、表格、YAML、投影與跨頁多欄排序和篩選 | 022b |
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、萬用字元、容量、MD5 與分段 cat | 022b |
 | [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、Sheets +read、分頁與四種格式 | 022b |
 | [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 22 種資源、表格、logs、JSONPath、探索、top、describe 與單次 wait 子集 | 022a、022b |
@@ -42,6 +42,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已在隔離的本�
 - M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄、萬用字元、MD5 與分段下載，Workspace 分頁、schema、Sheets +read 和格式，Kubernetes YAML、表格、Pod 日誌、JSONPath、API 探索、指標、部分 describe 及零逾時 wait，以及本機 overlay、patch、component、replacement 和 generator。
 - 追加的 [45 種 Kubernetes 形式](../../scripts/google_cli_kube.py) 使總數達 362 種。`a009cf1` 的 724 次直接對照和 7,240 次 shell 路徑檢查全部相符。[新一批量測](../benchmarks/google-cli-022-kubernetes.csv) 另比對 930 對，前後兩版本量測合計 7,704 對。
 - 再加入 [5 組 Kustomize 渲染 fixture](022g-kustomize.md) 的兩種入口，總計 372 種形式。744 次直接對照、7,440 次 shell 路徑檢查及 [1,020 對新增量測](../benchmarks/google-cli-022-render.csv) 均無差異。
+- 加入 [45 組多筆 Cloud SDK 清單](022c-gcloud.md) 後累計 417 種形式。新一批的 90 次原版對照也比較 HTTP 順序和分頁參數，900 次 shell 路由檢查及 [990 對量測](../benchmarks/google-cli-022-cloud-rows.csv) 均相符。
 - M6 未接手寫入命令。M7 尚未啟用其他工具。沒有移除任何外部回退，也還沒有 14 天實際使用統計。
 
 ## 功能矩陣

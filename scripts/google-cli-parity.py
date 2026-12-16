@@ -232,6 +232,8 @@ def pod_table(empty=False):
 
 class API(BaseHTTPRequestHandler):
     kube = None
+    cloud = None
+    observed = None
 
     def log_message(self, *_):
         pass
@@ -278,7 +280,15 @@ class API(BaseHTTPRequestHandler):
             return
         status = 200
         try:
-            if path in ("/api/v1/namespaces/default/pods/multi", "/api/v1/namespaces/default/pods/selected"):
+            if self.cloud:
+                if self.observed is not None:
+                    # Temporary test-only data. Only compare the request path
+                    # and paging/filter parameters. Do not record credentials.
+                    allowed = {"filter", "alt", "pageSize", "pageToken", "maxResults", "includeAllScopes"}
+                    self.observed.append((path, {k: v for k, v in query.items() if k in allowed}))
+                fixtures = dict(PROJECT=PROJECT, INSTANCE=INSTANCE, ZONE=ZONE, ACCOUNT=ACCOUNT, SERVICE=SERVICE)
+                data = self.cloud.response(path, query, fixtures)
+            elif path in ("/api/v1/namespaces/default/pods/multi", "/api/v1/namespaces/default/pods/selected"):
                 data = response("/api/v1/namespaces/default/pods/demo")
                 data["metadata"]["name"] = path.rsplit("/", 1)[-1]
                 data["spec"]["containers"].append({"name": "watch", "image": "observer:dev"})
@@ -345,7 +355,7 @@ class API(BaseHTTPRequestHandler):
             if path == "/drive/v3/files" and "pageSize=2" in self.path:
                 data = {"files": [{"id": "two"}]} if "pageToken=" in self.path else {
                     "files": [{"id": "one"}], "nextPageToken": "abc+/="}
-        except (ValueError, StopIteration):
+        except (ValueError, StopIteration, KeyError):
             self.send_error(404)
             return
         self.respond(status, data)
@@ -958,8 +968,8 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
-    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render"), default="all",
-                        help="run all forms, the first 317, additional Kubernetes reads, or new render cases")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud"), default="all",
+                        help="run all, the first 317 forms, or a batch of Kubernetes, Kustomize or multi-row Cloud reads")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
@@ -992,6 +1002,14 @@ def main():
         errors.extend("kubectl " + cmd for cmd in google_cli_kube.ERRORS)
     if options.suite in ("all", "render"):
         regular.extend(render_cases())
+    cloud_cases = set()
+    if options.suite in ("all", "cloud"):
+        import google_cli_cloud
+        for cmd in google_cli_cloud.cases():
+            regular.append(cmd)
+            cloud_cases.add(tuple(cmd))
+    if len(regular) + len(errors) != len({tuple(c) for c in regular} | {tuple(s.split()) for s in errors}):
+        parser.error("duplicate command in the comparison matrix")
     selected = [args for args in regular if shlex.join(args).startswith(options.filter)]
     selected += [cmd.split() for cmd in errors if cmd.startswith(options.filter)]
     if not selected:
@@ -1008,6 +1026,7 @@ def main():
                 from google_cli_routes import Routes
                 routes = Routes(Path(tmp), rush)
             for args in selected:
+                API.cloud = google_cli_cloud if tuple(args) in cloud_cases else None
                 label = shlex.join(args)
                 if not shutil.which(args[0]):
                     print("SKIPPED", label, "(not installed)")
@@ -1028,10 +1047,17 @@ def main():
                     locale = "en_US.UTF-8" if iteration == 1 else "C"
                     pair = [(args, dict(source, LC_ALL=locale)), ([rush, "-c", label], dict(candidate, LC_ALL=locale))]
                     outputs = [None, None]
+                    requests = [[], []] if API.cloud and iteration < 2 else None
                     for i in (range(2) if iteration % 2 == 0 else (1, 0)):
+                        API.observed = requests[i] if requests is not None else None
                         outputs[i], cost = sample(*pair[i])
+                        API.observed = None
                         if iteration >= 2:
                             samples[i].append(cost)
+                    if requests is not None and (not requests[0] or requests[0] != requests[1]):
+                        failed += 1
+                        print("FAIL", label, locale, "HTTP sequence", len(requests[0]), len(requests[1]))
+                        break
                     if outputs[0] != outputs[1] or outputs[0][0] != expected_code:
                         failed += 1
                         print("FAIL", label, locale, [x[0] for x in outputs])

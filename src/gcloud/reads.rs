@@ -163,13 +163,25 @@ mod daemon {
         ) || catalog::known(kind)
     }
 
-    fn aggregate(api: &mut Api<'_>, base: &str, limit: usize) -> Response<Json> {
+    fn aggregate(
+        api: &mut Api<'_>,
+        base: &str,
+        limit: usize,
+        page_size: usize,
+        filter: Option<&crate::gcloud::output::Filter>,
+    ) -> Response<Json> {
         let mut out = Vec::new();
         let mut links = std::collections::HashSet::new();
         let mut cursor = String::new();
+        let take = if filter.is_some() {
+            page_size
+        } else {
+            page_size.min(limit)
+        };
+        let url =
+            format!("{base}/aggregated/instances?alt=json&includeAllScopes=True&maxResults={take}");
         loop {
-            let take = 500.min(limit - out.len());
-            let page=api.get(&format!("{base}/aggregated/instances?alt=json&includeAllScopes=True&maxResults={take}{cursor}"))?;
+            let page = api.get(&format!("{url}{cursor}"))?;
             if page.get("unreachables").is_some() {
                 return Err(Error::invalid());
             }
@@ -187,12 +199,20 @@ mod daemon {
                         .ok_or_else(Error::invalid)?;
                     for instance in instances {
                         let link = instance.get_str("selfLink").ok_or_else(Error::invalid)?;
-                        if links.insert(link.to_owned()) {
-                            out.push(instance.clone());
-                            if out.len() == limit {
-                                return Ok(Json::Array(out));
+                        if !links.insert(link.to_owned()) {
+                            continue;
+                        }
+                        if let Some(predicate) = filter {
+                            if !predicate.matches(instance).ok_or_else(Error::invalid)? {
+                                continue;
                             }
                         }
+                        // The Compute iterator pulls one more matching row
+                        // before completing its requested output window.
+                        if out.len() == limit {
+                            return Ok(Json::Array(out));
+                        }
+                        out.push(instance.clone());
                     }
                 }
             }
@@ -343,6 +363,14 @@ mod daemon {
         };
         Some(match kind {
             "compute.instances.list" | "compute.instances.describe" => {
+                let page_size = match req.get("compute_page_size") {
+                    Some(_) => usize::try_from(
+                        req.get_u64("compute_page_size")
+                            .filter(|n| (1..=500).contains(n))?,
+                    )
+                    .ok()?,
+                    None => 500,
+                };
                 let endpoint = base.unwrap_or("https://compute.googleapis.com");
                 let root = format!("{endpoint}/compute/v1/projects/{p}");
                 if kind.ends_with(".describe") {
@@ -355,11 +383,27 @@ mod daemon {
                     let url = format!(
                         "{root}/zones/{}/instances?alt=json&maxResults={}",
                         encode(zone),
-                        limit.min(500)
+                        limit.min(page_size)
                     );
-                    api.list_up_to(&url, "items", limit).map(Json::Array)
+                    api.list_up_to(&url, "items", limit.saturating_add(1))
+                        .map(|mut rows| {
+                            rows.truncate(limit);
+                            Json::Array(rows)
+                        })
                 } else {
-                    aggregate(api, &root, limit)
+                    let (bound, filter) =
+                        match (req.get("compute_filter"), req.get("compute_match_limit")) {
+                            (None, None) => (limit, None),
+                            (Some(expr), Some(n)) if limit == usize::MAX => {
+                                let matched =
+                                    usize::try_from(n.as_i64().filter(|n| *n > 0)?).ok()?;
+                                let predicate =
+                                    crate::gcloud::output::Filter::local(expr.as_str()?)?;
+                                (matched, Some(predicate))
+                            }
+                            _ => return None,
+                        };
+                    aggregate(api, &root, bound, page_size, filter.as_ref())
                 }
             }
             "builds.list" | "builds.describe" => {
@@ -383,11 +427,9 @@ mod daemon {
             }
             "iam.service-accounts.list" => {
                 let origin = base.unwrap_or("https://iam.googleapis.com");
-                let url = format!(
-                    "{origin}/v1/projects/{p}/serviceAccounts?alt=json&pageSize={}",
-                    limit.min(100)
-                );
-                api.list_up_to(&url, "accounts", limit).map(Json::Array)
+                let url = format!("{origin}/v1/projects/{p}/serviceAccounts?alt=json");
+                api.list_sized(&url, "accounts", limit, 100)
+                    .map(Json::Array)
             }
             "logging.read" => {
                 let fields = query(

@@ -101,6 +101,7 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 ```sh
 rush -c 'echo "$(gcloud config get-value project)"'
 rush -c 'gcloud run services list --format=json'
+rush -c 'gcloud projects list --filter=labels.env=dev --sort-by=name,projectId --format=json'
 rush -c 'gsutil ls "gs://example-bucket/logs/**/*.txt"'
 rush -c 'gws schema drive.files.list'
 rush -c 'gws sheets +read --spreadsheet ID --range A1:B5'

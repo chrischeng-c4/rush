@@ -93,6 +93,8 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "git commit -m 'leak ghp_SECRET123'",
         "grep -rn ghp_SECRET123 /Users/alice/secret_project/credentials.json | head -n 5",
         "gcloud compute instances list --project secret-proj-ghp_SECRET123",
+        "gcloud projects list --filter='projectId=private-repo OR labels.credentials=alice' --format=json",
+        "gcloud iam service-accounts list --filter=email=alice@acme.invalid --sort-by=displayName,email --format=json",
         r#"gws drive files list --params '{"q":"private-repo alice"}'"#,
         "gws gmail users messages get --SECRET=credentials",
         "gws sheets +read --spreadsheet secret_project --range credentials",

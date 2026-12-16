@@ -542,7 +542,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Kustomize 多行文件與產生器
 
-[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `4e6549d` 增加 23.10%。
+[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release `22f41b4` 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `4e6549d` 增加 23.10%。
 
 以下耗時及 CPU 依序列出 P50 / P95 毫秒，RSS（MiB）與每秒呼叫次數為原版 / Rush。各形式用戶端 CPU P50 比值的中位數，`kustomize build` 為 3.92 倍，`kubectl kustomize` 為 14.29 倍。
 
@@ -559,12 +559,31 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 | `kubectl kustomize generator-replace` | 27.07/29.69 | 7.81/10.59 | 33.29/34.77 | 2.31/2.73 | 45.67 / 3.47 | 98.9 / 370.5 |
 | `kubectl kustomize generator-options` | 26.40/28.58 | 7.75/10.12 | 32.22/34.00 | 2.22/2.46 | 46.06 / 3.36 | 120.6 / 385.0 |
 
+### Cloud SDK 多筆清單
+
+[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release 執行檔為 3,352,832 bytes。
+
+按各形式的 P50 比值取中位數，原版 wall time 為 Rush 的 35.23 倍，用戶端 CPU 為 94.78 倍。四路吞吐量為原版的 33.91 倍。daemon RSS 取樣最高為 13.92 MiB。以下單位與代表性命令相同。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' --limit=3 --sort-by=name,projectId` | 291.70/298.50 | 8.27/10.86 | 212.82/218.48 | 2.22/2.47 | 0.50 | 73.09 / 3.25 | 11.2 / 374.5 |
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' '--filter=projectId:c-*'` | 289.17/296.86 | 8.51/10.25 | 211.03/218.11 | 2.25/2.46 | 0.50 | 73.72 / 3.23 | 11.3 / 227.0 |
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' '--filter=name=Alpha AND labels.env=dev'` | 290.92/302.20 | 9.23/14.58 | 212.75/219.73 | 2.41/2.73 | 0.50 | 73.02 / 3.25 | 11.2 / 417.8 |
+| `gcloud compute instances list '--format=value(name,status)' --sort-by=name --limit=1` | 366.98/381.99 | 9.29/10.69 | 288.52/293.52 | 2.34/2.47 | 0.50 | 105.59 / 3.31 | 8.6 / 254.0 |
+| `gcloud compute instances list '--format=value(name,status)' --limit=1 --zones=us-central1-a` | 367.59/392.68 | 9.46/10.53 | 285.81/292.67 | 2.34/2.64 | 0.50 | 105.80 / 3.22 | 8.7 / 298.7 |
+| `gcloud compute instances list '--format=value(name,status)' --filter=labels.env=DEV --limit=1` | 364.56/389.46 | 9.84/17.06 | 286.08/302.46 | 2.44/2.75 | 0.50 | 105.83 / 3.27 | 8.8 / 268.2 |
+| `gcloud iam service-accounts list '--format=value(email,displayName)' --filter=disabled=true --limit=1` | 290.18/300.86 | 9.36/10.52 | 209.38/215.97 | 2.36/2.72 | 0.00 | 72.56 / 3.25 | 11.3 / 419.1 |
+| `gcloud iam service-accounts list '--format=value(email,displayName)' --limit=2 --sort-by=email --filter=displayName=Two` | 286.80/293.97 | 7.95/9.81 | 208.24/215.15 | 2.24/2.39 | 0.00 | 72.53 / 3.27 | 11.3 / 367.4 |
+| `gcloud run services list '--format=value(metadata.name,metadata.labels.env)' '--filter=metadata.name=aa OR metadata.name=bb' '--sort-by=~metadata.name'` | 375.31/390.03 | 9.27/11.25 | 297.30/304.29 | 2.36/2.65 | 0.50 | 95.75 / 3.34 | 8.1 / 306.8 |
+
 ### 重現
 
 ```sh
 cargo build --release --locked
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
 python3 -B scripts/google-cli-parity.py --suite kubernetes --require-all --samples 20 --parallel 4 --csv target/google-cli-kubernetes.csv
+python3 -B scripts/google-cli-parity.py --suite cloud --require-all --samples 20 --parallel 4 --csv target/google-cli-cloud-rows.csv
 python3 -B scripts/google-cli-parity.py --suite render --require-all --samples 100 --parallel 4 --calls-per-worker 50 --csv target/google-cli-render.csv
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
 python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-4e6549d --samples 200

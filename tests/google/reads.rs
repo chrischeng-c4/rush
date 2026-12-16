@@ -4,6 +4,8 @@
 use super::*;
 use std::fs;
 
+#[path = "cloud_filter.rs"]
+mod cloud_filter;
 #[path = "entry.rs"]
 mod entry;
 #[path = "inspect.rs"]
@@ -70,6 +72,9 @@ fn answer(target: &str) -> (u16, String) {
     }
     if target.contains("redirect") {
         return (302, "{}".into());
+    }
+    if let Some(data) = cloud_filter::answer(path, target) {
+        return (200, data);
     }
     if let Some(data) = inspect::answer(path, target) {
         return (200, data);
@@ -1052,8 +1057,9 @@ fn cloud_service_limits_filters_and_locations() {
     assert!(all.contains("\"A\"") && all.contains("\"B\"") && !all.contains("ignored-duplicate"));
     let one = m.success("gcloud compute instances list --limit 1 --format=json");
     assert!(one.contains("\"A\"") && !one.contains("\"B\""));
-    assert_eq!(count("/aggregated/instances"), 3);
-    assert_eq!(count("maxResults=1"), 1);
+    // The SDK consumes the first additional unique row, even across pages.
+    assert_eq!(count("/aggregated/instances"), 4);
+    assert_eq!(count("maxResults=1"), 2);
     assert!(m
         .success("gcloud compute instances list --zones=us-central1-a --format=json")
         .contains("one"));

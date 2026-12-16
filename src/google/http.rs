@@ -277,10 +277,39 @@ impl<'a> Api<'a> {
     }
 
     pub fn list_up_to(&mut self, url: &str, key: &str, limit: usize) -> Response<Vec<Json>> {
+        self.collect(url, key, limit, None)
+    }
+
+    /// IAM and Resource Manager reduce pageSize to the remaining result
+    /// limit after every response, even on a short server page.
+    pub fn list_sized(
+        &mut self,
+        url: &str,
+        key: &str,
+        limit: usize,
+        page_size: usize,
+    ) -> Response<Vec<Json>> {
+        self.collect(url, key, limit, Some(page_size))
+    }
+
+    fn collect(
+        &mut self,
+        url: &str,
+        key: &str,
+        limit: usize,
+        page_size: Option<usize>,
+    ) -> Response<Vec<Json>> {
         self.cursors.clear();
         let mut out = Vec::new();
-        let mut next_url = url.to_owned();
+        let mut cursor = String::new();
+        let separator = if url.contains('?') { '&' } else { '?' };
         loop {
+            let mut next_url = url.to_owned();
+            if let Some(size) = page_size {
+                let n = size.min(limit - out.len());
+                let _ = write!(next_url, "{separator}pageSize={n}");
+            }
+            next_url += &cursor;
             let page = self.get(&next_url)?;
             if page
                 .get("unreachable")
@@ -323,11 +352,8 @@ impl<'a> Api<'a> {
             } else {
                 "continue"
             };
-            next_url = format!(
-                "{url}{}{param}={}",
-                if url.contains('?') { '&' } else { '?' },
-                encode(token)
-            );
+            let sep = if page_size.is_some() { '&' } else { separator };
+            cursor = format!("{sep}{param}={}", encode(token));
         }
         Ok(out)
     }
