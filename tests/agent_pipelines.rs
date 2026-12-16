@@ -314,6 +314,37 @@ fn jq_multiple_file_failures_preserve_output_status_and_filename() {
 }
 
 #[test]
+fn large_input_or_output_uses_native_jq_before_any_output_is_exposed() {
+    let p = Pipes::new("021-jq-limits");
+    let d = &p.fx.dir;
+    fs::write(d.join("blank"), " ".repeat(1 << 20)).unwrap();
+    fs::write(
+        d.join("big"),
+        format!("{{\"key\":\"{}\"}}\n", "x".repeat(540000)),
+    )
+    .unwrap();
+    fs::write(d.join("small"), "{\"key\":\"done\"}\n").unwrap();
+    p.run("jq -r .key blank small", "C", false);
+    p.run("jq -r '.key,.key' big small | wc -c", "C", false);
+    p.run("jq -r .key /dev/null small", "C", false);
+}
+
+#[test]
+fn jq_error_handling_in_command_substitutions_keeps_the_native_status() {
+    let p = Pipes::new("021-jq-subst");
+    fs::write(p.fx.dir.join("stream"), "\"text\"\n{\"name\":\"amy\"}\n").unwrap();
+    for cmd in [
+        "jq -n '\"text\" | .name'",
+        "v=$(jq -r .name stream); echo \"$?:$v\"",
+        "v=$(jq -r .name < stream); echo \"$?:$v\"",
+        "v=$(jq -r .name data/*.json); printf '%s\\n' \"$v\"",
+        "v=$(find data -type f -print0 | xargs -0 jq -r .name | sort); echo \"$v\"",
+    ] {
+        p.run(cmd, "C", false);
+    }
+}
+
+#[test]
 fn jq_can_delegate_a_large_stdin_without_blocking_on_its_output() {
     use std::time::{Duration, Instant};
     let p = Pipes::new("021-jq-large-stdin");

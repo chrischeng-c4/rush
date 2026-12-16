@@ -698,6 +698,44 @@ fn trash_rejects_bad_arguments_and_never_deletes_as_a_backup() {
 }
 
 #[test]
+fn trash_permission_failures_leave_files_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        common::skipped("the superuser can bypass directory permissions");
+        return;
+    }
+    let env = Env::new("guard-trash-permissions");
+    let d = &env.fx.dir;
+    let trash = d.join("separate-trash");
+    let locked = d.join("unreadable");
+    let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::create_dir(&trash).unwrap();
+    let restrict = |dir: &std::path::Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    restrict(&locked, 0o000);
+    let rm = env.run_at_env(d, "rm -d unreadable", &opts);
+    let rmdir = env.run_at_env(d, "rmdir unreadable", &opts);
+    restrict(&locked, 0o700);
+    restrict(&trash, 0o500);
+    let denied = env.run_at_env(d, "rm outside", &opts);
+    restrict(&trash, 0o700);
+    for (output, log, _) in [rm, rmdir, denied] {
+        assert_eq!(output.code, 1, "{}", output.stderr);
+        assert!(
+            output.stderr.contains("Permission denied"),
+            "{}",
+            output.stderr
+        );
+        assert!(log.is_empty());
+    }
+    env.files_are_kept();
+    assert!(locked.exists());
+    assert_eq!(std::fs::read_dir(trash).unwrap().count(), 0);
+}
+
+#[test]
 fn mixed_trash_batch_preserves_both_versions_and_directory_constraints() {
     let env = Env::new("guard-trash-versions");
     let d = &env.fx.dir;

@@ -1977,6 +1977,33 @@ fn snapshot_globs_respect_case_numeric_order_and_extendedglob_override() {
         }
     }
 
+    // No execution when classifying unverified patterns or removal targets.
+    for (cmd, route) in [
+        ("echo a{1,2}*.log", "zsh"),
+        ("echo sub//*.rs", "zsh"),
+        ("d=sub; echo \"$d\"/*.rs", "zsh"),
+        ("ls ***/a.log", "zsh"),
+        ("for file in *.log; do echo \"$file\"; done", "zsh"),
+        ("rm *.log", "blocked"),
+        ("echo *.log > *.out", "zsh"),
+        ("echo [no-close", "zsh"),
+    ] {
+        let invocation = env.inv(cmd, true);
+        let out = run_in(
+            &env.fx.dir,
+            RUSH,
+            &["--agent-coverage", &invocation],
+            None,
+            &[],
+        );
+        assert!(
+            out.stdout.starts_with(&format!("route={route}\n")),
+            "{cmd}: {}",
+            out.stdout
+        );
+    }
+    assert!(env.fx.dir.join("a10.log").exists());
+
     // 2. Snapshot with ONLY `setopt extendedglob`:
     //    - With Claude Code's `NO_EXTENDED_GLOB` preamble, effective extended_glob is FALSE -> globs and `^`/`#` run in `rush`!
     //    - Without `NO_EXTENDED_GLOB` preamble, effective extended_glob is TRUE -> unquoted `^`/`~`/`#`/globs defer to `zsh`, while plain `echo hi` runs in `rush`!
