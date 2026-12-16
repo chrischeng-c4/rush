@@ -115,11 +115,11 @@ fn fail(mut result: CliOutput, message: &str) -> Option<CliOutput> {
 }
 
 impl Cat<'_> {
-    pub(crate) fn run(&self, common: Fields) -> Option<CliOutput> {
+    pub(crate) fn run(&self, common: Fields, env: &crate::google::Env<'_>) -> Option<CliOutput> {
         let mut fields = common.clone();
         field(&mut fields, "kind", "gsutil_cat");
         field(&mut fields, "storage_url", self.url);
-        let mut result = rpc(fields)?;
+        let mut result = rpc(fields, env)?;
         if result.status != 0 {
             return Some(result);
         }
@@ -153,7 +153,7 @@ impl Cat<'_> {
             let mut fields = common.clone();
             fields.push(("begin".into(), Json::Int(start as i64)));
             fields.push(("end".into(), Json::Int(end as i64)));
-            let Some(page) = rpc(fields) else {
+            let Some(page) = rpc(fields, env) else {
                 if !emitted {
                     return None;
                 }

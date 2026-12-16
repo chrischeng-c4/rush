@@ -620,6 +620,10 @@ def fixture(home, rush, need_tls):
                "users": [{"name": "demo", "user": {}}]}
         (home / "kube").write_text(json.dumps(cfg))
         native = dict(env, PATH="", RUSH_TOOL_STRICT="1", GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(home / "native"))
+        # The original SDK's region-prefixed host needs a loopback proxy.
+        # Rush talks directly to the two loopback endpoints.
+        for key in ("http_proxy", "https_proxy", "no_proxy"):
+            native.pop(key)
         daemon_env = dict(native, RUSH_GCLOUD_API_BASE=base, RUSH_GWS_API_BASE=base)
         with subprocess.Popen([rush, "--daemon", "--dir", runtime], env=daemon_env, cwd=home) as daemon:
             try:

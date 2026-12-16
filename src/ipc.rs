@@ -525,12 +525,15 @@ pub fn daemon_dir(override_dir: Option<&str>) -> PathBuf {
             return PathBuf::from(d);
         }
     }
+    runtime_dir(std::env::var("TMPDIR").ok().as_deref())
+}
+
+pub(crate) fn runtime_dir(tmp: Option<&str>) -> PathBuf {
     let uid = unsafe { libc::geteuid() };
-    let base = std::env::var("TMPDIR")
-        .ok()
+    let trimmed = tmp
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
-    let trimmed = base.trim_end_matches('/');
+        .unwrap_or("/tmp")
+        .trim_end_matches('/');
     PathBuf::from(format!("{trimmed}/rush-{uid}"))
 }
 

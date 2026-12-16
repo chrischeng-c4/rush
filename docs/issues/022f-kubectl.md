@@ -10,7 +10,7 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 
 ## 進度與限制
 
-支援 current-context、get-contexts 與22 種資源的單筆或清單，含一般表格、`-o wide/json/name/yaml`、JSONPath 子集、`-n`、`-A`、`-l`、`--context`、`--field-selector`、`--chunk-size` 及 JSON/YAML `--show-managed-fields`。支援多檔 KUBECONFIG、API discovery、continue、行內 CA、明確 token 及限定 SDK 外掛。檔案型用戶端憑證、未知外掛、TLS 略過驗證等保留原版。
+支援 current-context、get-contexts 與22 種資源的單筆或清單，含一般表格、`-o wide/json/name/yaml`、JSONPath 子集、`-n`、`-A`、`-l`、`--context`、`--field-selector`、`--chunk-size` 及 JSON/YAML `--show-managed-fields`。支援多檔 KUBECONFIG、API discovery、continue、行內 CA、明確 token 及限定 SDK 外掛。檔案型用戶端憑證、未知外掛、TLS 略過驗證、自訂 `KUBERC` 和 `~/.kube/kuberc` 偏好設定等保留原版。
 
 ### 已驗證的資源映射
 
@@ -38,4 +38,4 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/google_cli.rs`、`tests/google/reads.rs` 與差分腳本驗證 context 排序、namespace、分頁、TLS 與 selector。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 59 種 kubectl 形式、118 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。`kubernetes_logs_validate_container_and_namespace_before_reading_bytes` 檢查查詢字串，拒絕無效容器、錯誤 namespace、ephemeral container 和不支援的持續讀取。
+- 60 種 kubectl 形式、120 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。`kubernetes_logs_validate_container_and_namespace_before_reading_bytes` 檢查查詢字串，拒絕無效容器、錯誤 namespace、ephemeral container 和不支援的持續讀取。

@@ -184,7 +184,11 @@ mod imp {
                                 curl_client = CurlClient::new().ok();
                             }
                             let op = req.get_str("op").unwrap_or("");
-                            let resp = if matches!(op, "gws_read" | "kubectl_read") {
+                            let resp = if matches!(op, "gws_read" | "kubectl_read" | "gcloud_read")
+                                && !crate::google::daemon_transport_supported()
+                            {
+                                crate::google::http::fallback()
+                            } else if matches!(op, "gws_read" | "kubectl_read") {
                                 crate::google::handle_read(&req, curl_client.as_mut())
                             } else if op == "gcloud_read" {
                                 gcloud::handle_gcloud_read(

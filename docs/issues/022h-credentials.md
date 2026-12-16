@@ -17,11 +17,13 @@ Google Cloud SDK、Workspace 及 GKE 各自的登入來源。
 - [ ] 區分原生、取證輔助程式與整條外部執行，量測快取冷熱及併發。
 - [ ] 驗證 GKE 外掛版本、ExecCredential、到期、context、CA、代理、使用者設定和取消。
 - [ ] 驗證 Workspace 加密登入、keyring、credentials file、服務帳戶、scope 與 token 更新，避免匯出長效憑證。
-- [ ] 驗證不持久化明文，防止跨工具或跨帳戶越權及錯誤重試洩漏。
+- [x] 目前原生子集測試不持久化明文、跨帳戶及跨工具隔離，遮蔽 API 反射的 token。
+- [x] 測試呼叫端與 daemon 自訂 proxy、CA 以及暫時 `RUSH_DAEMON_DIR` 和 `TMPDIR`。自訂網路設定保留上游。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `src/google/credentials.rs` 測試錯誤版本、過期、輸出上限、逾時、輔助程序退出與清理。差分腳本使用假外掛、假 token 及暫存 CA，不使用真實帳戶。
+- `gws auth --help` 在 0.22.5 提供 login、setup、status、export、logout。沒有獨立取得短效 access token 的子命令，Rush 不執行 `auth export`。`unsupported_login_and_writes_run_one_external_command_even_with_compare` 驗證未提供明確 token 時啟動原版一次，測試用加密檔和快取維持不變。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步補上既有 Workspace 登入的相容驗證，持續測試不同的 GKE profile。

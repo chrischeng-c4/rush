@@ -293,7 +293,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 **D5：rush 如何讀取 `gh`、`glab`、`gcloud` 的登入。已決定並實作（2026-12-14，`gh`）。**
 - 優先使用呼叫端環境變數 `GH_TOKEN` / `GITHUB_TOKEN`；未提供時於 `rush --daemon` 內執行一次 `gh auth token --hostname <host>` 並僅快取於 daemon RAM 中。
 - 嚴格遵守規則 10：token 絕不寫入磁碟（`stats.json`、`debug-*.log`）、trace 或錯誤訊息（並套用 `TOKEN=`、`Bearer `、`ghp_`、`github_pat_`、`glpat-`、`ya29.` 遮罩）。
-- `gcloud auth print-access-token` 留待議題 017 決定。
+- `gcloud auth print-access-token` 已由 [017](issues/017-gcloud.md) 實作。僅在使用者明確執行時輸出 token，其他讀取由 [022h](issues/022h-credentials.md) 的 RAM 快取與 SDK 取證處理。
 
 **其他待確認（未編號）**
 - 證明不了相同的形式（例如 `ps` 與 `lsof`，`ps` 是 setuid root，權限範圍可能與 rush 內不同）：最後保留回退，還是不接手？100% 的定義要求每個形式都被證明或移除回退，所以這要由使用者決定。

@@ -353,9 +353,9 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
         field(&mut fields, "quota", &project)
     }
     match read.paging {
-        Some(paging) => pages(fields, paging, read.format),
+        Some(paging) => pages(fields, paging, read.format, env),
         None => {
-            let mut output = rpc(fields)?;
+            let mut output = rpc(fields, env)?;
             if output.status == 0 && read.format != Format::Json {
                 let page = Json::parse_exact(std::str::from_utf8(&output.stdout).ok()?).ok()?;
                 output.stdout = read.format.render(&page, None)?;
@@ -368,10 +368,15 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
 /// Use one RPC per page. A slow consumer applies backpressure to this
 /// client, never to a pooled daemon worker. The first output commits us
 /// to this implementation even if the daemon subsequently disappears.
-fn pages(mut fields: super::Fields, paging: Paging, format: Format) -> Option<CliOutput> {
+fn pages(
+    mut fields: super::Fields,
+    paging: Paging,
+    format: Format,
+    env: &Env<'_>,
+) -> Option<CliOutput> {
     let mut seen = std::collections::HashSet::new();
     for index in 0..paging.limit {
-        let Some(mut output) = rpc(fields.clone()) else {
+        let Some(mut output) = rpc(fields.clone(), env) else {
             if index == 0 {
                 return None;
             }

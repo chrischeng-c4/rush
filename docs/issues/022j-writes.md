@@ -14,6 +14,7 @@
 
 ## 驗收
 
+- [x] 18 種外部登入與寫入案例用替身程式做單次執行檢查，含 `RUSH_AGENT_COMPARE=1`、失敗 exit code、stdout、stderr 及匿名 trace。未對真實環境送出操作。
 - [ ] 針對 gcloud 變更、IAM、部署，gsutil 上傳、同步、刪除建立逐項測試。
 - [ ] 針對 Workspace 寫入、寄信、分享與 Kubernetes apply、patch、scale、delete 分別記錄授權和測試。
 - [ ] 對 kubectl exec、port-forward、kustomize edit 驗證環境、輸入輸出、取消、子程序與檔案變更。
@@ -22,6 +23,6 @@
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- `tests/google_cli.rs` 和 `tests/google/reads.rs` 以 strict 模式與替身程式驗證寫入形式不進入原生讀取路徑。
+- `tests/google_cli.rs` 和 `tests/google/reads.rs` 以 strict 模式及 `unsupported_login_and_writes_run_one_external_command_even_with_compare` 的替身程式驗證寫入形式不進入原生讀取路徑。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步按操作逐項確認並建立一次性資源的測試。

@@ -994,3 +994,99 @@ fn components_and_replacements_use_the_parent_and_reject_partial_results() {
         decline(base);
     }
 }
+
+#[test]
+fn unsupported_login_and_writes_run_one_external_command_even_with_compare() {
+    let fx = Fixture::new("022-once");
+    let dir = &fx.dir;
+    let bin = dir.join("google-cloud-sdk/bin");
+    let gws = dir.join(".config/gws");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&gws).unwrap();
+    fs::write(
+        gws.join("credentials.enc"),
+        "synthetic-encrypted-placeholder",
+    )
+    .unwrap();
+    fs::write(gws.join("token_cache.json"), "synthetic-private-cache").unwrap();
+    let count = dir.join("launches");
+    let compare = dir.join("compare.log");
+    let trace = dir.join("trace");
+    let marker = "private-fixture";
+    for name in ["gcloud", "kubectl", "gsutil", "gws", "kustomize"] {
+        let path = bin.join(name);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+echo running >> "$HOME/launches"
+echo "$1"
+echo "fixture returned a failure" >&2
+exit 9
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let forms = [
+        "gcloud run deploy private-fixture",
+        "gcloud projects delete private-fixture",
+        "gcloud projects add-iam-policy-binding private-fixture",
+        "gcloud storage rm gs://private-fixture/key",
+        "gsutil cp private-fixture gs://private-fixture/key",
+        "gsutil -m rsync -r private-fixture gs://private-fixture/",
+        "gsutil rm gs://private-fixture/key",
+        "gws drive files list",
+        "gws gmail users messages send --json private-fixture",
+        "gws sheets spreadsheets values update --json private-fixture",
+        "gws drive permissions create --json private-fixture",
+        "kubectl apply -f private-fixture",
+        "kubectl patch deployment private-fixture",
+        "kubectl scale deployment private-fixture",
+        "kubectl delete pod private-fixture",
+        "kubectl exec private-fixture -- echo test",
+        "kubectl port-forward private-fixture 3000",
+        "kustomize edit set namespace private-fixture",
+    ];
+    for (i, cmd) in forms.iter().enumerate() {
+        let inv = entry::invocation(dir, cmd);
+        fs::write(
+            dir.join("shell-snapshots/snapshot-zsh-1-google.sh"),
+            format!(
+                "# Snapshot file\nexport PATH='{}:/usr/bin:/bin'\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        let first = cmd.split_whitespace().nth(1).unwrap();
+        let out = env(dir, RUSH)
+            .env("PATH", &bin)
+            .env("RUSH_AGENT_COMPARE", "1")
+            .env("RUSH_AGENT_COMPARE_LOG", &compare)
+            .env("RUSH_AGENT_TRACE", &trace)
+            .args(["--agent-prefix", &inv])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(9), "{cmd} {out:?}");
+        assert_eq!(out.stdout, format!("{first}\n").as_bytes(), "{cmd}");
+        assert_eq!(out.stderr, b"fixture returned a failure\n", "{cmd}");
+        assert_eq!(
+            fs::read_to_string(&count).unwrap().lines().count(),
+            i + 1,
+            "{cmd}"
+        );
+    }
+    let log = fs::read_to_string(compare).unwrap();
+    assert_eq!(log.matches("compare_skip").count(), forms.len(), "{log}");
+    for data in [&log, &fs::read_to_string(trace).unwrap()] {
+        assert!(!data.contains(marker));
+        assert!(!data.contains("synthetic-private-cache"));
+    }
+    assert_eq!(
+        fs::read_to_string(gws.join("credentials.enc")).unwrap(),
+        "synthetic-encrypted-placeholder"
+    );
+    assert_eq!(
+        fs::read_to_string(gws.join("token_cache.json")).unwrap(),
+        "synthetic-private-cache"
+    );
+}

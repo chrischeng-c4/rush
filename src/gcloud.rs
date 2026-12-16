@@ -843,7 +843,7 @@ pub fn try_run_gcloud(
         }
     }
     push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
-    let mut result = rpc(fields)?;
+    let mut result = rpc(fields, &Env { vars, temp })?;
     if result.status == 0 {
         if let Some(display) = flags.display {
             result.stdout = display.render(&result.stdout)?
@@ -888,13 +888,13 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
     let mut fields = Vec::new();
     push_common_api_fields(&mut fields, &cfg, &flags, env.vars, env.temp);
     if let Some(cat) = cat {
-        return cat.run(fields);
+        return cat.run(fields, env);
     }
     read?.fields(
         &mut fields,
         cfg.property("core", "project").filter(|s| identifier(s)),
     )?;
-    rpc(fields)
+    rpc(fields, env)
 }
 
 // ---------------------------------------------------------------------------

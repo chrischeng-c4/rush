@@ -50,6 +50,30 @@ pub fn standard_path(resolved: Option<&str>, home: &str) -> bool {
     ) || (!home.is_empty() && dir.strip_prefix(home) == Some("/google-cloud-sdk/bin"))
 }
 
+// A persistent curl handle does not share the invoking shell's environment.
+// Never send credentials via a daemon-selected proxy or silently ignore the
+// caller's custom trust store. The original client owns these configurations.
+const TRANSPORT: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SSLKEYLOGFILE",
+];
+
+#[cfg(target_os = "macos")]
+pub(crate) fn daemon_transport_supported() -> bool {
+    !TRANSPORT
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
 pub(crate) struct Env<'a> {
     pub vars: &'a HashMap<String, Var>,
     pub temp: &'a [(String, String)],
@@ -68,6 +92,17 @@ impl Env<'_> {
                     .filter(|v| v.exported)
                     .map(|v| v.val.as_str())
             })
+    }
+
+    pub(crate) fn daemon_dir(&self) -> std::path::PathBuf {
+        self.nonempty("RUSH_DAEMON_DIR").map_or_else(
+            || ipc::runtime_dir(self.get("TMPDIR")),
+            std::path::PathBuf::from,
+        )
+    }
+
+    pub(crate) fn standard_transport(&self) -> bool {
+        !TRANSPORT.iter().any(|key| self.nonempty(key).is_some())
     }
 
     pub fn nonempty(&self, name: &str) -> Option<&str> {
@@ -136,12 +171,12 @@ pub struct CliOutput {
     pub route: &'static str,
 }
 
-pub(crate) fn rpc(req_fields: Vec<(String, Json)>) -> Option<CliOutput> {
-    if !cfg!(target_os = "macos") {
+pub(crate) fn rpc(req_fields: Vec<(String, Json)>, env: &Env<'_>) -> Option<CliOutput> {
+    if !cfg!(target_os = "macos") || !env.standard_transport() {
         return None;
     }
     let req = Json::Object(req_fields);
-    let dir = ipc::daemon_dir(None);
+    let dir = env.daemon_dir();
     let mut sent = false;
     let resp = match ipc::rpc_attempt(&dir, &req, 45_000, &mut sent) {
         Ok(resp) => resp,
@@ -239,6 +274,18 @@ pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
 pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
     let name = argv.first()?.rsplit('/').next()?;
     let args = &argv[1..];
+    if name == "kubectl"
+        && env.get("KUBECTL_KUBERC") != Some("false")
+        && (env.nonempty("KUBERC").is_some()
+            || env.nonempty("HOME").is_some_and(|home| {
+                Path::new(home)
+                    .join(".kube/kuberc")
+                    .try_exists()
+                    .unwrap_or(true)
+            }))
+    {
+        return None;
+    }
     match name {
         "gcloud" => gcloud::try_run_gcloud(argv, env.vars, env.temp),
         "gsutil" => {

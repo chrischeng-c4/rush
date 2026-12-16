@@ -1521,3 +1521,81 @@ fn storage_wildcards_expand_only_verified_levels_and_keep_page_order() {
     }
     assert_eq!(m.log.lock().unwrap().len(), seen.len());
 }
+
+#[test]
+fn rpc_routes_honor_temporary_directories_and_reject_custom_transport() {
+    let Some(a) = Mock::start("022-route-a") else {
+        return;
+    };
+    let Some(b) = Mock::start("022-route-b") else {
+        return;
+    };
+    drive_cache(&a.dir);
+    for invoke in [
+        "gcloud projects list --format=json",
+        "gsutil ls gs://example-bucket/",
+        "gws drive files list",
+    ] {
+        assert!(!a
+            .success(&format!("RUSH_DAEMON_DIR={} {invoke}", b.dir.display()))
+            .is_empty());
+        assert!(a.log.lock().unwrap().is_empty());
+    }
+    assert_eq!(b.log.lock().unwrap().len(), 4);
+    assert!(a
+        .success("gcloud projects list --format=json")
+        .contains("Example"));
+    assert_eq!(a.log.lock().unwrap().len(), 1);
+    let runtime = a.dir.join(format!("rush-{}", unsafe { libc::geteuid() }));
+    fs::create_dir(&runtime).unwrap();
+    let isolated = DaemonGuard::start(
+        &runtime,
+        &[("PATH", ""), ("RUSH_GCLOUD_API_BASE", "http://127.0.0.1:1")],
+    );
+    let temp = format!("RUSH_DAEMON_DIR='' TMPDIR={}/", a.dir.display());
+    assert_eq!(
+        a.success(&format!("{temp} gcloud auth print-access-token")),
+        "ya29.fake_cloud\n"
+    );
+    isolated.stop();
+    assert_eq!(
+        a.run(&format!("{temp} gcloud auth print-access-token")).0,
+        125
+    );
+    for cmd in [
+        "http_proxy=http://127.0.0.1:1 gws drive files list",
+        "HTTPS_PROXY=http://127.0.0.1:1 gcloud projects list --format=json",
+        "ALL_PROXY=http://127.0.0.1:1 gsutil ls gs://example-bucket/",
+        "SSL_CERT_FILE=custom kubectl get pods -n default -o name",
+        "REQUESTS_CA_BUNDLE=custom gcloud config get project --bogus",
+        "CURL_CA_BUNDLE=custom gsutil cat gs://example-bucket/example.txt",
+        "KUBERC=preferences kubectl config current-context",
+    ] {
+        assert_eq!(a.run(cmd).0, 125, "{cmd}");
+    }
+    assert_eq!(
+        a.success("HTTP_PROXY=http://127.0.0.1:1 gcloud config get project"),
+        "demo-proj\n"
+    );
+    assert_eq!(
+        a.success("SSL_CERT_FILE=custom kubectl config current-context"),
+        "test\n"
+    );
+    fs::create_dir_all(a.dir.join(".kube")).unwrap();
+    fs::write(a.dir.join(".kube/kuberc"), "kind: Preference\n").unwrap();
+    assert_eq!(a.run("kubectl config current-context").0, 125);
+    assert_eq!(
+        a.success("KUBECTL_KUBERC=false kubectl config current-context"),
+        "test\n"
+    );
+    assert_eq!(a.log.lock().unwrap().len(), 1);
+    let proxy = DaemonGuard::start(
+        &runtime,
+        &[("PATH", ""), ("ALL_PROXY", "http://127.0.0.1:1")],
+    );
+    assert_eq!(
+        a.run(&format!("{temp} gcloud auth print-access-token")).0,
+        125
+    );
+    proxy.stop();
+}

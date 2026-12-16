@@ -491,7 +491,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             (resource, all, fields)
         }
     };
-    if crate::sys::isatty(1) {
+    if crate::sys::isatty(1) || !env.standard_transport() {
         return None;
     }
     let context = cfg.contexts.get(query.context.unwrap_or(&cfg.current))?;
@@ -532,7 +532,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
         let auth = cfg.users.get(user)?;
         let entries = auth.as_object()?;
         if entries.is_empty() {
-            return rpc(fields);
+            return rpc(fields, env);
         }
         if entries.len() != 1 || !server.starts_with("https://") {
             return None;
@@ -544,19 +544,19 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             return None;
             #[cfg(target_os = "macos")]
             {
-                let dir = crate::ipc::daemon_dir(None);
+                let dir = env.daemon_dir();
                 if !dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists() {
                     return None;
                 }
                 let token = super::credentials::gke(auth.get("exec")?, cluster, env)?;
                 field(&mut fields, "token", &token);
-                let mut result = rpc(fields)?;
+                let mut result = rpc(fields, env)?;
                 result.route = "rush_daemon_auth";
                 return Some(result);
             }
         }
     }
-    rpc(fields)
+    rpc(fields, env)
 }
 
 #[cfg(target_os = "macos")]
