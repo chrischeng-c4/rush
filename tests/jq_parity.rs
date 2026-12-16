@@ -403,6 +403,11 @@ const PARITY_CASES: &[JqCase] = &[
         stdin: "",
     },
     // JSON parse errors (exact stdout, stderr, exit code 5)
+    JqCase { script: "jq '.'", stdin: "{bad\n" },
+    JqCase { script: "jq '.'", stdin: "true\nbad\n" },
+    JqCase { script: "jq '.'", stdin: "tr\n" },
+    JqCase { script: "jq '.'", stdin: "truez\n" },
+    JqCase { script: "jq '.'", stdin: "[2e+\n" },
     JqCase {
         script: "jq '.'",
         stdin: "{",

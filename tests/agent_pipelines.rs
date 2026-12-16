@@ -1,0 +1,172 @@
+//! Issue 021: use the original shell as the oracle for entire read-only pipelines.
+//! Assert shell routing separately from the optional in-process tool check.
+mod common;
+
+use common::{Fixture, RUSH};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::process::{Command, Stdio};
+
+struct Pipes {
+    fx: Fixture,
+}
+
+impl Pipes {
+    fn new(name: &str) -> Self {
+        let fx = Fixture::new(name);
+        let d = &fx.dir;
+        symlink(RUSH, d.join("zsh")).unwrap();
+        fs::create_dir_all(d.join("src/nested")).unwrap();
+        fs::create_dir(d.join("data")).unwrap();
+        for (path, body) in [
+            ("src/a.rs", "TODO a\nok\n"),
+            ("src/b.rs", "ok\n"),
+            ("src/nested/c.rs", "TODO c\n"),
+            ("src/nested/.hidden.rs", "TODO hidden\n"),
+            ("data/one file.json", "{\"name\":\"abc\"}\n"),
+            ("data/with'quote.json", "{\"name\":\"anna\"}\n"),
+            ("data/line\nbreak.json", "{\"name\":\"bob\"}\n"),
+            ("data/中文\\字.json", "{\"name\":\"amy\"}\n"),
+            ("config.json", "{\"items\":[{\"name\":\"abc\",\"active\":true},{\"name\":\"bob\",\"active\":false}]}\n"),
+            ("bad.json", "{bad\n"),
+        ] {
+            fs::write(d.join(path), body).unwrap();
+        }
+        Self { fx }
+    }
+
+    fn run(&self, cmd: &str, locale: &str, strict: bool) {
+        let d = &self.fx.dir;
+        let inv = format!(
+            "eval '{}' < /dev/null && pwd -P >| {}/cwd",
+            cmd.replace('\'', "'\"'\"'"),
+            d.display()
+        );
+        let mut expected = None;
+        for entry in ["zsh", "prefix", "shim"] {
+            let trace = d.join("trace");
+            let cwd = d.join("cwd");
+            let _ = fs::remove_file(&trace);
+            let _ = fs::remove_file(&cwd);
+            let mut p = match entry {
+                "zsh" => Command::new("/bin/zsh"),
+                "prefix" => Command::new(RUSH),
+                _ => Command::new(d.join("zsh")),
+            };
+            p.env_clear()
+                .current_dir(d)
+                .env("HOME", d)
+                .env("ZDOTDIR", d)
+                .env("TMPDIR", d)
+                .env("PWD", d)
+                .env("RUSH_DAEMON_DIR", d.join("inactive"))
+                .env("RUSH_AGENT_TRACE", &trace)
+                .env("LC_ALL", locale)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .arg(if entry == "prefix" {
+                    "--agent-prefix"
+                } else {
+                    "-c"
+                })
+                .arg(&inv);
+            if strict && entry != "zsh" {
+                p.env("RUSH_TOOL_STRICT", "1");
+            }
+            let out = p.output().unwrap();
+            let result = (
+                out.status.code(),
+                out.stdout,
+                out.stderr,
+                fs::read(cwd).ok(),
+            );
+            if let Some(reference) = &expected {
+                assert_eq!(&result, reference, "{entry} {locale}: {cmd}");
+                let events = fs::read_to_string(trace).unwrap();
+                assert!(events.starts_with("rush\t"), "{entry} {cmd} {events}");
+                assert_eq!(events.lines().count(), 1, "{entry} {cmd} {events}");
+            } else {
+                expected = Some(result);
+            }
+        }
+    }
+}
+
+#[test]
+fn glob_grep_and_pipeline_status() {
+    let p = Pipes::new("021-glob");
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "grep -l TODO src/**/*.rs | sort",
+            "printf '%s\\n' src/**/*.rs",
+            "echo src/**/*.none",
+            "grep -n TODO src/*.rs | head -n 1",
+            "find src -name '*.rs' | xargs grep -l TODO | sort",
+            "set -o pipefail; grep -l absent src/*.rs | wc -l",
+            "grep -l absent src/*.rs | wc -l",
+        ] {
+            p.run(cmd, locale, true);
+        }
+    }
+}
+
+#[test]
+fn find_xargs_keep_filename_boundaries() {
+    let p = Pipes::new("021-nul");
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "find data -type f -name '*.json' -print0",
+            "find data -type f -name '*.json' -print0 | xargs -0 grep -l name | sort",
+            "find data -name '*.none' -print0 | xargs -0 echo",
+            "find src -name '*.rs' -print0 | xargs -0 wc -l | sort",
+        ] {
+            p.run(cmd, locale, true);
+        }
+    }
+}
+
+#[test]
+fn nul_arguments_do_not_rewrite_non_utf8_bytes() {
+    let p = Pipes::new("021-raw");
+    fs::write(p.fx.dir.join("input.bin"), b"one\0tw\xffo\0").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        p.run("xargs -0 echo < input.bin", locale, false);
+    }
+}
+
+#[test]
+fn jq_composes_with_globs_find_xargs_and_grep() {
+    let p = Pipes::new("021-jq");
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "jq -r '.name' data/*.json | sort",
+            "jq -r '.items[] | select(.active) | .name' config.json | grep '^a' | head -n 2",
+            "cat config.json | jq -r '.items[].name' | grep '^a'",
+            "find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | sort",
+            "jq -e '.items[] | select(.name == \"no\")' config.json",
+        ] {
+            p.run(cmd, locale, true);
+        }
+    }
+}
+
+#[test]
+fn jq_reports_the_same_error_in_and_out_of_pipes() {
+    let p = Pipes::new("021-bad-json");
+    for locale in ["C", "en_US.UTF-8"] {
+        p.run("jq -r .name bad.json", locale, true);
+        p.run("set -o pipefail; cat bad.json | jq . | wc -l", locale, true);
+    }
+}
+
+#[test]
+fn external_tool_is_not_a_shell_fallback() {
+    let p = Pipes::new("021-external");
+    for cmd in [
+        "jq -r --arg k name '.items[] | .[$k]' config.json | sort",
+        "git --version | grep '^git version'",
+        "find data -name '*.json' -print0 | xargs -0 -n 1 jq -r '.name' | sort",
+    ] {
+        p.run(cmd, "C", false);
+    }
+}
