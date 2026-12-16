@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  annotations:
+    app: alpha
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+      - name: app
+        image: original:v1
+        args: [first, second]
+        env:
+        - name: EXISTING
+          value: alpha
+        - name: OTHER
+          value: keep
+      - name: sidecar
+        image: logger:dev

@@ -563,3 +563,43 @@ fn local_gsutil_md5_requires_no_daemon_and_respects_progress() {
         assert_eq!(out.status.code(), Some(125), "{cmd}");
     }
 }
+
+#[test]
+fn modern_patch_sources_are_atomic_and_rooted() {
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/google/patches");
+    let dir = Path::new(DIR);
+    let golden = include_bytes!("fixtures/google/patches/expected.yaml");
+    for cmd in ["kustomize build .", "kubectl kustomize ."] {
+        assert_native(dir, cmd, golden);
+        parity(dir, cmd)
+    }
+
+    let fx = Fixture::new("022-patch-root");
+    let dir = fx.dir.join("sub");
+    fs::write(
+        dir.join("deployment.yaml"),
+        include_str!("fixtures/google/patches/deployment.yaml"),
+    )
+    .unwrap();
+    fs::write(dir.join("bad.json"),r#"[{"op":"remove","path":"/spec/replicas"},{"op":"test","path":"/metadata/name","value":"other"}]"#).unwrap();
+    symlink("../f.txt", dir.join("escape")).unwrap();
+    for entry in [
+        "path: ../f.txt",
+        "path: /tmp/anything",
+        "path: escape",
+        "path: bad.json",
+        "path: https://unknown.invalid/patches",
+        "path: bad.json\n  patch: '[]'",
+        "patch: '[]'",
+        "patch: 3",
+        "unknown: value",
+    ] {
+        fs::write(dir.join("kustomization.yaml"),format!("resources: [deployment.yaml]\npatches:\n- {entry}\n  target: {{name: web, kind: Deployment}}\n")).unwrap();
+        let out = native(&dir)
+            .args(["-c", "kustomize build"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125), "{entry} {out:?}");
+        assert!(out.stdout.is_empty(), "{entry}");
+    }
+}

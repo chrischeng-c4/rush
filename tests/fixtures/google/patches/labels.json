@@ -1,0 +1,6 @@
+[
+  {"op":"test", "path":"/spec/replicas", "value":3},
+  {"op":"copy", "from":"/metadata/annotations/app", "path":"/metadata/labels/original"},
+  {"op":"move", "from":"/metadata/annotations/app", "path":"/metadata/annotations/renamed"},
+  {"op":"add", "path":"/spec/template/spec/containers/0/args/0", "value":"first-again"}
+]

@@ -1,5 +1,6 @@
 //! In-process Kustomize builds for local, non-executable resources.
 mod overlay;
+mod patches;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -238,6 +239,7 @@ fn transform(config: &Json, docs: &mut [Json]) -> Option<()> {
 
 struct Loader {
     remaining: u64,
+    copy_budget: usize,
     dirs: HashSet<PathBuf>,
     files: usize,
 }
@@ -264,7 +266,7 @@ impl Loader {
         if files.next().is_some() || !file.starts_with(dir) {
             return None;
         }
-        let config = yaml::single(&self.read(&file)?)?;
+        let config = patches::config(&self.read(&file)?)?;
         valid_fields(
             &config,
             &[
@@ -278,6 +280,7 @@ impl Loader {
                 "labels",
                 "commonAnnotations",
                 "replicas",
+                "patches",
             ],
         )?;
         for (key, expected) in [
@@ -311,6 +314,7 @@ impl Loader {
                 }
             }
         }
+        patches::run(self, dir, &config, &mut docs)?;
         transform(&config, &mut docs)?;
         overlay::apply(&config, &mut docs)?;
         Some(docs)
@@ -321,6 +325,7 @@ pub(super) fn build(dir: &str) -> Option<CliOutput> {
     let root = Path::new(dir).canonicalize().ok()?;
     let mut loader = Loader {
         remaining: 8 * 1024 * 1024,
+        copy_budget: 8 * 1024 * 1024,
         dirs: HashSet::new(),
         files: 0,
     };

@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    patch: added
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        env:
+        - name: EXISTING
+          value: patched
+        - name: NEW
+          value: here
+      - name: cache
+        image: redis
