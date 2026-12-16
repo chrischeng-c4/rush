@@ -108,22 +108,15 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
     let cfg = parse_cli_args(args)?;
     let expr = parse_filter(&cfg.filter)?;
 
-    // Reject directory file arguments upfront before reading/writing.
-    for f in &cfg.files {
-        if f != "-" {
-            if let Some(st) = tools::stat(f) {
-                if tools::is_dir(&st) {
-                    return None;
-                }
-            }
-        }
-    }
-
     let opts = FormatOpts {
         raw: cfg.raw,
         compact: cfg.compact,
         sort_keys: cfg.sort_keys,
     };
+
+    if cfg.files.len() > 1 {
+        return run_file_batch(&cfg, &expr, opts, io);
+    }
 
     let mut had_output = false;
     let mut last_truthy = false;
@@ -157,93 +150,101 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         return Some(exit_code_for(cfg.exit_status, had_output, last_truthy, 0));
     }
 
-    let mut status = 0;
-    if cfg.files.is_empty() {
-        let data = sys::read_all(0);
-        let st = process_stream(
-            &data,
-            "<stdin>",
-            &expr,
-            opts,
-            io,
-            &mut out_buf,
-            &mut had_output,
-            &mut last_truthy,
-        );
-        if st == STREAM_FALLBACK {
-            if let Some(code) = run_external_jq(args, Some(&data), io) {
-                return Some(code);
-            }
+    let file = cfg.files.first().map_or("-", String::as_str);
+    let (data, source) = if file == "-" {
+        (sys::read_all(0), "<stdin>")
+    } else {
+        if tools::stat(file).is_some_and(|st| !tools::is_reg(&st)) {
             return None;
         }
-        if st != 0 {
-            status = st;
-        }
-    } else {
-        for f in &cfg.files {
-            if f == "-" {
-                let data = sys::read_all(0);
-                let st = process_stream(
-                    &data,
-                    "<stdin>",
-                    &expr,
-                    opts,
+        match tools::open_read(file) {
+            Ok(fd) => {
+                let data = sys::read_all(fd);
+                sys::close(fd);
+                (data, file)
+            }
+            Err(e) => {
+                tools::msg(
                     io,
-                    &mut out_buf,
-                    &mut had_output,
-                    &mut last_truthy,
+                    &format!(
+                        "jq: error: Could not open file {file}: {}",
+                        sys::strerror(e)
+                    ),
                 );
-                if st == STREAM_FALLBACK {
-                    if let Some(code) = run_external_jq(args, Some(&data), io) {
-                        return Some(code);
-                    }
-                    return None;
-                }
-                if st != 0 {
-                    status = st;
-                }
-            } else {
-                match tools::open_read(f) {
-                    Ok(fd) => {
-                        let data = sys::read_all(fd);
-                        sys::close(fd);
-                        let st = process_stream(
-                            &data,
-                            f,
-                            &expr,
-                            opts,
-                            io,
-                            &mut out_buf,
-                            &mut had_output,
-                            &mut last_truthy,
-                        );
-                        if st == STREAM_FALLBACK {
-                            if let Some(code) = run_external_jq(args, None, io) {
-                                return Some(code);
-                            }
-                            return None;
-                        }
-                        if st != 0 {
-                            status = st;
-                        }
-                    }
-                    Err(e) => {
-                        tools::msg(
-                            io,
-                            &format!("jq: error: Could not open file {f}: {}", sys::strerror(e)),
-                        );
-                        return Some(2);
-                    }
-                }
+                return Some(2);
             }
         }
+    };
+    let status = process_stream(
+        &data,
+        source,
+        &expr,
+        opts,
+        io,
+        &mut out_buf,
+        &mut had_output,
+        &mut last_truthy,
+    );
+    if status == STREAM_FALLBACK {
+        return run_external_jq(args, (file == "-").then_some(&data), io);
     }
-
     Some(exit_code_for(
         cfg.exit_status,
         had_output,
         last_truthy,
         status,
+    ))
+}
+
+/// jq parses the input files as a single byte stream. Bound speculative
+/// work to small regular files. On any error let jq handle the complete
+/// argv, including file-specific diagnostics and continuation after errors.
+/// Nothing has been written and stdin has not been touched at that point.
+fn run_file_batch(cfg: &CliConfig, expr: &Expr, opts: FormatOpts, io: &mut Io) -> Option<i32> {
+    use std::io::Read;
+
+    const LIMIT: usize = 1 << 20;
+    let mut size = 0_usize;
+    for file in &cfg.files {
+        if file == "-" || file.starts_with("/dev/") {
+            return None;
+        }
+        let st = tools::stat(file)?;
+        size = size.checked_add(usize::try_from(st.st_size).ok()?)?;
+        if !tools::is_reg(&st) || size > LIMIT {
+            return None;
+        }
+    }
+    let mut data = Vec::with_capacity(size);
+    for file in &cfg.files {
+        std::fs::File::open(file)
+            .ok()?
+            .take((LIMIT + 1 - data.len()) as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > LIMIT {
+            return None;
+        }
+    }
+    let mut parser = StreamParser::new(&data);
+    let mut out = Vec::new();
+    let mut last = None;
+    while let Some((value, _)) = parser.next_value().ok()? {
+        for result in eval(expr, &value).ok()? {
+            last = Some(result.is_truthy());
+            format_value(&result, opts, &mut out);
+            out.push(b'\n');
+            if out.len() > LIMIT {
+                return None;
+            }
+        }
+    }
+    io.write(&out);
+    Some(exit_code_for(
+        cfg.exit_status,
+        last.is_some(),
+        last.unwrap_or(false),
+        0,
     ))
 }
 
