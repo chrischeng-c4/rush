@@ -38,7 +38,7 @@
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、萬用字元、容量、MD5 與分段 cat | 022b |
 | [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、Sheets +read、分頁與四種格式 | 022b |
 | [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 22 種資源、表格、logs、JSONPath、探索、top、describe 與單次 wait 子集 | 022a、022b |
-| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch、component、replacement、generator 子集 | 022a |
+| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch、component、replacement、多行 YAML 與 generator 子集 | 022a |
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
 | [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
 | [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |

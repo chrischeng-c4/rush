@@ -6,7 +6,7 @@ mod replacements;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::{local, read_text, yaml};
+use super::{local, read_bytes, yaml};
 use crate::google::CliOutput;
 use crate::ipc::Json;
 
@@ -240,24 +240,32 @@ struct Loader {
 }
 
 impl Loader {
-    fn read(&mut self, path: &Path) -> Option<String> {
+    fn bytes(&mut self, path: &Path) -> Option<Vec<u8>> {
         self.files += 1;
         if self.files > 1024 {
             return None;
         }
-        let text = read_text(path, self.remaining)?;
-        self.remaining -= text.len() as u64;
-        Some(text)
+        let data = read_bytes(path, self.remaining)?;
+        self.remaining -= data.len() as u64;
+        Some(data)
     }
-    fn local_file(&mut self, dir: &Path, path: &str) -> Option<String> {
+    fn read(&mut self, path: &Path) -> Option<String> {
+        let bytes = self.bytes(path)?;
+        if bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+    fn local_path(dir: &Path, path: &str) -> Option<PathBuf> {
         if path.is_empty() || Path::new(path).is_absolute() || path.contains([':', '?', '#']) {
             return None;
         }
         let file = dir.join(path).canonicalize().ok()?;
-        if !file.starts_with(dir) {
-            return None;
-        }
-        self.read(&file)
+        file.starts_with(dir).then_some(file)
+    }
+
+    fn local_file(&mut self, dir: &Path, path: &str) -> Option<String> {
+        self.read(&Self::local_path(dir, path)?)
     }
 
     // The input byte limit alone is insufficient when one large annotation
@@ -341,7 +349,7 @@ impl Loader {
         if files.next().is_some() || !file.starts_with(dir) {
             return None;
         }
-        let config = patches::config(&self.read(&file)?)?;
+        let config = yaml::local_single(&self.read(&file)?)?;
         valid_fields(
             &config,
             &[
@@ -404,7 +412,7 @@ impl Loader {
                 if content.trim_start().starts_with('{') {
                     docs.push(yaml::single(&content)?)
                 } else {
-                    docs.extend(yaml::documents(&content)?)
+                    docs.extend(yaml::local_documents(&content)?)
                 }
             }
         }

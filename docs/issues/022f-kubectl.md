@@ -54,3 +54,4 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - 60 種 kubectl 形式、120 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。`kubernetes_logs_validate_container_and_namespace_before_reading_bytes` 檢查查詢字串，拒絕無效容器、錯誤 namespace、ephemeral container 和不支援的持續讀取。
 - [整合測試](../../tests/google/inspect.rs) 驗證 discovery 版本選擇、整數 nanocores 先加總再進位、Node 指標與容量對應、Service 連結、ConfigMap 的 UTF-8 和二進位大小、過期 generation 與 RPC 輸入檢查。[差分案例](../../scripts/google_cli_kube.py) 列出新增的 42 種成功和 3 種條件未達成形式。合計 105 種 kubectl 形式，210 組直接比對與 2,100 次 shell 路由檢查一致。
 - [新增的 42 筆量測](../benchmarks/google-cli-022-kubernetes.csv) 各 20 對，搭配雙語系及預期失敗，共 930 對相符。原版用戶端 CPU 及 wall time 的 P50 比值中位數為 14.30 倍和 2.88 倍。下一步驗證進階 JSONPath 和持續讀取。
+- [022g](022g-kustomize.md) 增加 5 個 `kubectl kustomize` 渲染案例，kubectl 合計 110 種。

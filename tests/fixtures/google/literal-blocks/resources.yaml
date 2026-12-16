@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+data:
+  config10: "12:30"
+  config2: "?query"
+  config1: '---'
+  config3: '1_000'
+  config11: '...'
+  app.conf: | # ordinary block, strip extra blank lines
+    # this is configuration data
+    訊息: "first"
+    ---
+    service:
+      endpoint: https://example.invalid/api
+
+    message: hello # retained
+
+  script: |-
+    echo "the first line"
+    echo "the second line"
+
+  keep.conf: |+
+    keep the next blank line
+
+  description: |
+    line
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: worker
+spec:
+  containers:
+  - name: cli
+    image: example.invalid/worker:v1
+    command: [sh, -c]
+    args:
+    - |-
+      echo "first line"
+      echo second
+    - |
+      echo third

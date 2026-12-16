@@ -2,50 +2,8 @@
 //! accepted. A failed test, ambiguous patch or unsupported schema defers the
 //! whole build. No partially patched resource is written to the output.
 use super::{identity, object_mut, valid_fields, yaml, Json, Loader};
-use crate::ipc::write_json_str;
 use std::collections::HashSet;
 use std::path::Path;
-
-// Block scalars stay unsupported for arbitrary manifests. These two literal
-// forms occur specifically in patches. The body must parse again as a patch.
-pub(super) fn config(input: &str) -> Option<Json> {
-    if !input.contains("patch: |") {
-        return yaml::single(input);
-    }
-    let mut lines = input.lines().peekable();
-    let mut text = String::new();
-    while let Some(line) = lines.next() {
-        let mapping = line.trim_start_matches(' ').trim_start_matches("- ");
-        if !matches!(mapping.trim_end(), "patch: |" | "patch: |-") {
-            text.push_str(line);
-            text.push('\n');
-            continue;
-        }
-        let level = line.len() - mapping.len();
-        let mut indent = None;
-        let mut body = String::new();
-        while let Some(next) = lines.peek() {
-            if !next.trim().is_empty() {
-                let spaces = next.len() - next.trim_start_matches(' ').len();
-                if spaces <= level {
-                    break;
-                }
-                let start = *indent.get_or_insert(spaces);
-                if spaces < start {
-                    return None;
-                }
-                body.push_str(&next[start..]);
-            }
-            body.push('\n');
-            lines.next();
-        }
-        text.push_str(&line[..level]);
-        text.push_str("patch: ");
-        write_json_str(body.trim_end(), &mut text);
-        text.push('\n');
-    }
-    yaml::single(&text)
-}
 
 fn pointer(path: &str) -> Option<Vec<String>> {
     if path.len() > 4096 {
@@ -321,7 +279,7 @@ pub(super) fn run(loader: &mut Loader, dir: &Path, config: &Json, docs: &mut [Js
         let patch = if input.trim_start().starts_with('[') {
             Json::parse_exact(&input).ok()?
         } else {
-            yaml::single(&input)?
+            yaml::local_single(&input)?
         };
         apply(&patch, entry.get("target"), docs, &mut loader.copy_budget)?;
     }
@@ -471,6 +429,6 @@ mod tests {
         let mut different = document();
         super::super::set(&mut different, "apiVersion", Json::Str("apps/v2".into())).unwrap();
         assert!(apply(&different, None, &mut [document()], &mut 0).is_none());
-        assert!(config("patches:\n- patch: |\n    a: b\n   c: d").is_none());
+        assert!(yaml::local_single("patches:\n- patch: |\n    a: b\n   c: d").is_none());
     }
 }

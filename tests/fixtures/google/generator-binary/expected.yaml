@@ -1,0 +1,45 @@
+apiVersion: v1
+binaryData:
+  data.bin: /wCABP4=
+kind: ConfigMap
+metadata:
+  name: demo-bytes-tg846g2ktm
+---
+apiVersion: v1
+binaryData:
+  data.bin: /wCABP4=
+data:
+  settings.conf: |
+    alpha
+    beta
+kind: ConfigMap
+metadata:
+  name: demo-mixed-hd8fc69m68
+---
+apiVersion: v1
+data:
+  data.bin: /wCABP4=
+  settings.conf: YWxwaGEKYmV0YQo=
+kind: Secret
+metadata:
+  name: demo-sample-8tkb9h2fk5
+type: Opaque
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo-app
+spec:
+  containers:
+  - envFrom:
+    - configMapRef:
+        name: demo-bytes-tg846g2ktm
+    image: example.invalid/worker:test
+    name: worker
+  volumes:
+  - configMap:
+      name: demo-mixed-hd8fc69m68
+    name: examples
+  - name: private
+    secret:
+      secretName: demo-sample-8tkb9h2fk5

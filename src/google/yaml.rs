@@ -1,8 +1,18 @@
 //! Deliberately bounded YAML subset for kubeconfig and KRM resources.
-//! Reject ambiguous scalars, merges, anchors, tags, block strings, duplicate
+//! Reject ambiguous scalars, merges, anchors, tags, duplicate
 //! keys and malformed indentation *before* a request or any stdout.
 use crate::ipc::{write_json_str, Json};
 use std::collections::HashSet;
+
+mod literals;
+
+pub(super) fn local_single(input: &str) -> Option<Json> {
+    single(&literals::expand(input)?)
+}
+
+pub(super) fn local_documents(input: &str) -> Option<Vec<Json>> {
+    documents(&literals::expand(input)?)
+}
 
 const DEPTH: usize = 64;
 
@@ -187,6 +197,138 @@ fn quoted(s: &str) -> Option<String> {
     }
 }
 
+// Kubernetes' YAML printer orders digit runs by value (key2 before
+// key10). Cloud SDK and Workspace use their own string writers and order.
+fn key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut left, mut right) = (a.as_bytes(), b.as_bytes());
+    while let (Some(&l), Some(&r)) = (left.first(), right.first()) {
+        let rank = |c: u8| {
+            if c.is_ascii_digit() {
+                1
+            } else if c.is_ascii_alphabetic() || !c.is_ascii() {
+                2
+            } else {
+                0
+            }
+        };
+        let kind = rank(l).cmp(&rank(r));
+        if kind != Ordering::Equal {
+            return kind;
+        }
+        if !l.is_ascii_digit() {
+            if l != r {
+                return l.cmp(&r);
+            }
+            left = &left[1..];
+            right = &right[1..];
+            continue;
+        }
+        fn digits(s: &[u8]) -> (&[u8], usize) {
+            let count = s.iter().take_while(|b| b.is_ascii_digit()).count();
+            let zeros = s[..count].iter().take_while(|b| **b == b'0').count();
+            (&s[zeros..count], count)
+        }
+        let (x, n) = digits(left);
+        let (y, m) = digits(right);
+        let order = (x.len(), x, n).cmp(&(y.len(), y, m));
+        if order != Ordering::Equal {
+            return order;
+        }
+        left = &left[n..];
+        right = &right[m..];
+    }
+    left.len().cmp(&right.len())
+}
+
+// Mixed alphanumeric keys can compare inconsistently upstream. For
+// example, a1e5 vs a10 may be ordered by the extra digit or the letter
+// when a2 is also present. Defer rather than emit a version-dependent order.
+fn stable_keys(fields: &[(String, Json)]) -> bool {
+    if fields.len() < 2 {
+        return true;
+    }
+    let mut prefixes = HashSet::new();
+    for (key, _) in fields {
+        if key.len() > 1024 {
+            return false;
+        }
+        for (i, pair) in key.as_bytes().windows(2).enumerate() {
+            if pair[0].is_ascii_digit() && pair[1].is_ascii_alphabetic() {
+                prefixes.insert(&key.as_bytes()[..=i]);
+                if prefixes.len() > 16384 {
+                    return false;
+                }
+            }
+        }
+    }
+    prefixes.is_empty()
+        || !fields.iter().any(|(key, _)| {
+            key.as_bytes().windows(2).enumerate().any(|(i, pair)| {
+                pair[0].is_ascii_digit()
+                    && pair[1].is_ascii_digit()
+                    && prefixes.contains(&key.as_bytes()[..=i])
+            })
+        })
+}
+
+fn base60(s: &str) -> bool {
+    let Some((first, rest)) = s.trim_start_matches(['+', '-']).split_once(':') else {
+        return false;
+    };
+    if !first.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !first.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    let fields = match rest.split_once('.') {
+        None => rest,
+        Some((fields, frac)) if frac.bytes().all(|b| b.is_ascii_digit() || b == b'_') => fields,
+        _ => return false,
+    };
+    fields
+        .split(':')
+        .all(|v| matches!(v.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9']))
+}
+
+fn number_like(s: &str) -> bool {
+    if base60(s) {
+        return true;
+    }
+    if !s
+        .trim_start_matches(['+', '-', '.'])
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let parsed;
+    let v = if s.contains('_') {
+        parsed = s.replace('_', "");
+        parsed.as_str()
+    } else {
+        s
+    };
+    if v.parse::<f64>().is_ok() {
+        return true;
+    }
+    let v = v.trim_start_matches(['-', '+']);
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
+        if let Some(digits) = v.strip_prefix(prefix) {
+            return !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix));
+        }
+    }
+    false
+}
+
 fn ambiguous(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
@@ -204,10 +346,7 @@ fn ambiguous(s: &str) -> bool {
             | ".inf"
             | "-.inf"
             | "+.inf"
-    ) || s.parse::<f64>().is_ok()
-        || ["0x", "0o", "0b"]
-            .iter()
-            .any(|prefix| s.starts_with(prefix))
+    ) || number_like(s)
         || (s.as_bytes().get(4) == Some(&b'-')
             && s.as_bytes().get(7) == Some(&b'-')
             && s[..4].bytes().all(|b| b.is_ascii_digit()))
@@ -281,10 +420,12 @@ fn string(s: &str, out: &mut String) {
         write_json_str(s, out);
     } else if s.trim() != s
         || s.starts_with([
-            '#', '*', '!', '&', '?', '{', '[', '@', '%', ']', '}', ',', '|', '>', '"', '\'', '`',
+            '#', '*', '!', '&', '{', '[', '@', '%', ']', '}', ',', '|', '>', '"', '\'', '`',
         ])
-        || s.starts_with("- ")
-        || s == "-"
+        || ["- ", "? ", "---", "..."]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+        || matches!(s, "-" | "?")
         || s.contains(": ")
         || s.ends_with(':')
         || s.contains(" #")
@@ -305,7 +446,14 @@ fn node(v: &Json, level: usize, out: &mut String, writer: Option<StringWriter>) 
     match v {
         Json::Object(fields) if !fields.is_empty() => {
             let mut sorted: Vec<_> = fields.iter().collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            if writer.is_some() {
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            } else {
+                if !stable_keys(fields) {
+                    return None;
+                }
+                sorted.sort_by(|a, b| key_order(&a.0, &b.0));
+            }
             for (i, (k, value)) in sorted.into_iter().enumerate() {
                 if i > 0 {
                     out.push_str(&" ".repeat(level))
@@ -348,12 +496,17 @@ fn node(v: &Json, level: usize, out: &mut String, writer: Option<StringWriter>) 
         Json::Str(s) if s.contains('\n') => {
             if level == 0
                 || s.starts_with([' ', '\n'])
-                || s.ends_with("\n\n")
                 || s.chars().any(|c| c != '\n' && c.is_control())
             {
                 return None;
             }
-            out.push_str(if s.ends_with('\n') { "|\n" } else { "|-\n" });
+            out.push_str(if s.ends_with("\n\n") {
+                "|+\n"
+            } else if s.ends_with('\n') {
+                "|\n"
+            } else {
+                "|-\n"
+            });
             for line in s.lines() {
                 if line.ends_with(' ') {
                     return None;
@@ -424,6 +577,64 @@ mod tests {
             out,
             "\"n\": \"1\"\nother: \"off\"\nquote: it's me\ntext: 'hello: world'\n"
         );
+    }
+
+    #[test]
+    fn kubernetes_order_and_sensitive_scalar_quoting() {
+        for keys in [["a1e5", "a10"], ["1k", "12"], ["key5a", "key50"]] {
+            let fields = keys.map(|key| (key.to_owned(), Json::Null));
+            assert!(!stable_keys(&fields));
+            assert!(render(&Json::Object(fields.to_vec()), &mut String::new()).is_none());
+        }
+        let fields =
+            ["a1", "a2", "a10", "k8s.io/a", "k8s.io/b"].map(|key| (key.to_owned(), Json::Null));
+        assert!(stable_keys(&fields));
+        assert!(!stable_keys(&[
+            ("x".repeat(1025), Json::Null),
+            ("other".into(), Json::Null)
+        ]));
+        let mut keys = [
+            "a010", "a10", "a2", "z", "a.", "a/", "aX", "a11", "a", "a2.10", "a2.2", "a_", "a-",
+            "a02",
+        ];
+        keys.sort_by(|a, b| key_order(a, b));
+        assert_eq!(
+            keys,
+            [
+                "a", "a-", "a.", "a/", "a_", "a2", "a2.2", "a2.10", "a02", "a10", "a010", "a11",
+                "aX", "z"
+            ]
+        );
+        for value in [
+            "1_000",
+            "12:30",
+            "1:23:45.3",
+            "0xff",
+            "0o77",
+            "0b100",
+            "1e4",
+            "+.3",
+            "-1.2",
+        ] {
+            assert!(number_like(value), "{value}");
+        }
+        for value in [
+            "user:ok", "0xgg", "1:60", "1:2.3a", "1:123", "3.4:2", "1_2text",
+        ] {
+            assert!(!number_like(value), "{value}");
+        }
+        for (value, expected) in [
+            ("---text", "'---text'"),
+            ("...", "'...'"),
+            ("?ok", "?ok"),
+            ("? x", "'? x'"),
+            ("?", "'?'"),
+            ("10:23", "\"10:23\""),
+        ] {
+            let mut out = String::new();
+            string(value, &mut out);
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

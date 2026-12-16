@@ -540,13 +540,33 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 | 同帳戶快取命中 | 8.55/11.55 | 2.83/3.49 | 0 |
 | 強制外部執行 | 20.04/24.91 | 6.05/7.43 | 200 |
 
+### Kustomize 多行文件與產生器
+
+[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `4e6549d` 增加 23.10%。
+
+以下耗時及 CPU 依序列出 P50 / P95 毫秒，RSS（MiB）與每秒呼叫次數為原版 / Rush。各形式用戶端 CPU P50 比值的中位數，`kustomize build` 為 3.92 倍，`kubectl kustomize` 為 14.29 倍。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|
+| `kustomize build literal-blocks` | 13.41/16.19 | 7.62/9.65 | 8.75/9.34 | 2.24/2.52 | 21.83 / 3.34 | 278.3 / 447.3 |
+| `kustomize build generator-binary` | 13.41/15.49 | 7.68/10.33 | 8.92/9.66 | 2.36/2.62 | 22.25 / 3.44 | 255.5 / 513.0 |
+| `kustomize build generator-merge` | 13.52/18.68 | 7.37/9.40 | 9.26/10.34 | 2.27/2.53 | 22.89 / 3.47 | 258.0 / 424.6 |
+| `kustomize build generator-replace` | 14.07/17.56 | 7.67/9.29 | 9.36/10.26 | 2.35/2.80 | 22.38 / 3.45 | 257.9 / 544.1 |
+| `kustomize build generator-options` | 13.47/15.13 | 7.65/9.38 | 8.85/9.49 | 2.26/2.68 | 21.95 / 3.36 | 260.0 / 532.4 |
+| `kubectl kustomize literal-blocks` | 27.70/29.81 | 8.35/10.72 | 32.65/34.16 | 2.42/2.73 | 45.50 / 3.36 | 119.4 / 452.1 |
+| `kubectl kustomize generator-binary` | 27.96/31.14 | 8.42/10.53 | 33.04/35.05 | 2.50/2.82 | 46.09 / 3.44 | 116.9 / 478.1 |
+| `kubectl kustomize generator-merge` | 27.52/29.92 | 7.82/9.73 | 33.58/35.19 | 2.35/2.62 | 45.89 / 3.48 | 115.8 / 359.2 |
+| `kubectl kustomize generator-replace` | 27.07/29.69 | 7.81/10.59 | 33.29/34.77 | 2.31/2.73 | 45.67 / 3.47 | 98.9 / 370.5 |
+| `kubectl kustomize generator-options` | 26.40/28.58 | 7.75/10.12 | 32.22/34.00 | 2.22/2.46 | 46.06 / 3.36 | 120.6 / 385.0 |
+
 ### 重現
 
 ```sh
 cargo build --release --locked
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
 python3 -B scripts/google-cli-parity.py --suite kubernetes --require-all --samples 20 --parallel 4 --csv target/google-cli-kubernetes.csv
-python3 -B scripts/google-cli-parity.py --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
+python3 -B scripts/google-cli-parity.py --suite render --require-all --samples 100 --parallel 4 --calls-per-worker 50 --csv target/google-cli-render.csv
+python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
 python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-4e6549d --samples 200
 ```
 

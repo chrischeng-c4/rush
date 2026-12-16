@@ -1126,3 +1126,130 @@ exit 9
         "synthetic-private-cache"
     );
 }
+
+#[test]
+fn kustomize_literal_blocks_binary_and_overlay_generators_are_byte_exact() {
+    let root = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/google"
+    ));
+    for fixture in [
+        "literal-blocks",
+        "generator-binary",
+        "generator-merge",
+        "generator-replace",
+        "generator-options",
+    ] {
+        let path = root.join(fixture);
+        let expected = fs::read(path.join("expected.yaml")).unwrap();
+        for cmd in ["kustomize build .", "kubectl kustomize ."] {
+            assert_native(&path, cmd, &expected);
+            parity(&path, cmd);
+        }
+    }
+}
+
+#[test]
+fn generator_overlays_only_merge_a_single_supported_target() {
+    let fx = Fixture::new("022-absorb");
+    let dir = &fx.dir;
+    let base="apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\n  labels: {stage: dev}\ndata:\n  one: abc\n  two: original\n";
+    let generated = "configMapGenerator:\n- name: example\n  literals: [one=abc, two=original]\n";
+    let change =
+        "configMapGenerator:\n- name: example\n  behavior: merge\n  literals: [two=changed]\n";
+    fs::write(dir.join("cm.yaml"), base).unwrap();
+    fs::write(dir.join("bad.yaml"), base.replace("data:", "binaryData:")).unwrap();
+    fs::write(dir.join("dup.yaml"), format!("{base}---\n{base}")).unwrap();
+    fs::write(dir.join("nul"), b"foo\x00bar").unwrap();
+    fs::write(dir.join("raw"), [255, 128, 254, 171]).unwrap();
+    fs::write(dir.join("escape.dat"), [255, 128]).unwrap();
+    symlink("../escape.dat", dir.join("sub/escaped")).unwrap();
+    let disabled = "generatorOptions:\n  disableNameSuffixHash: true\n";
+    for (base_layer, overlay) in [
+        (String::new(), format!("resources: [cm.yaml]\n{change}")),
+        (
+            generated.to_string(),
+            format!("resources: [sub]\n{disabled}{change}"),
+        ),
+        (
+            format!("{disabled}{generated}"),
+            format!("resources: [sub]\n{change}"),
+        ),
+    ] {
+        fs::write(dir.join("sub/kustomization.yaml"), base_layer).unwrap();
+        fs::write(dir.join("kustomization.yaml"), overlay).unwrap();
+        let got = native(dir)
+            .args(["-c", "kustomize build ."])
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{got:?}");
+        let rendered = String::from_utf8(got.stdout).unwrap();
+        assert!(rendered.contains("one: abc\n  two: changed"));
+        assert!(rendered.contains("name: example\n"));
+        parity(dir, "kustomize build .");
+        parity(dir, "kubectl kustomize .");
+    }
+    let root = dir.join("kustomization.yaml");
+    for rejected in [
+        format!("resources: [cm.yaml]\n{change}  namespace: other\n"),
+        format!("resources: [dup.yaml]\n{change}"),
+        format!("resources: [bad.yaml]\n{change}"),
+        format!("resources: [cm.yaml]\n{}",change.replace("merge","create")),
+        format!("resources: [cm.yaml]\n{}",change.replace("merge","unknown")),
+        format!("resources: [cm.yaml]\n{change}  files: [raw]\n"),
+        format!("resources: [cm.yaml]\n{change}  options: {{immutable: abc}}\n"),
+        "resources: [cm.yaml]\nconfigMapGenerator:\n- name: test\n  files: [nul]\n".into(),
+        "resources: [cm.yaml]\nconfigMapGenerator:\n- name: test\n  files: [raw]\n  literals: [raw=conflict]\n".into(),
+        "resources: [cm.yaml]\nconfigMapGenerator:\n- name: test\n  files: [raw]\n  options: {unsupported: true}\n".into(),
+    ]{
+        fs::write(&root,&rejected).unwrap();
+        let out=native(dir).args(["-c","kubectl kustomize ."]).output().unwrap();
+        assert_eq!(out.status.code(),Some(125),"{rejected} {out:?}");
+        assert!(out.stdout.is_empty(),"{rejected}");
+    }
+    for kind in ["secret", "configMap"] {
+        fs::write(
+            dir.join("sub/kustomization.yaml"),
+            format!("{kind}Generator:\n- name: test\n  files: [escaped]\n"),
+        )
+        .unwrap();
+        let out = native(dir)
+            .args(["-c", "kustomize build sub"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn literal_manifests_leave_unsupported_blocks_to_the_original_command() {
+    let fx = Fixture::new("022-blocks");
+    let dir = &fx.dir;
+    fs::write(dir.join("kustomization.yaml"), "resources: [cm.yaml]\n").unwrap();
+    let cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: config\ndata:\n  value: ";
+    for raw in [
+        "|2-\n    explicit\n",
+        ">\n    fold\n    this\n",
+        "|\n    under\n   indented\n",
+        "|\n    extra \n",
+        "|\n    x\n---\nkind: Unsupported\n",
+    ] {
+        fs::write(dir.join("cm.yaml"), format!("{cm}{raw}")).unwrap();
+        let out = native(dir)
+            .args(["-c", "kustomize build ."])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125), "{raw} {out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    for raw in [
+        "|\n    no-newline",
+        "|-\n    single\n",
+        "| # comment\n    first\n    second\n\n",
+        "|+\n    first\n\n\n",
+    ] {
+        fs::write(dir.join("cm.yaml"), format!("{cm}{raw}")).unwrap();
+        parity(dir, "kustomize build .");
+    }
+}

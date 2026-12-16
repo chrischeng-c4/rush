@@ -1,7 +1,7 @@
-//! Kustomize generators for explicit literals and local UTF-8 files.
+//! Kustomize generators for explicit literals, env files and local file bytes.
 //! Never read an implicit environment value, run a plugin, or persist a key.
 use super::{identity, overlay, set, valid_fields, Json, Loader};
-use crate::google::field;
+use crate::google::{field, Fields};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -9,7 +9,7 @@ fn entries<'a>(spec: &'a Json, key: &str) -> Option<&'a [Json]> {
     spec.get(key).map_or(Some(&[][..]), Json::as_array)
 }
 
-fn insert(out: &mut BTreeMap<String, String>, key: &str, value: &str) -> Option<()> {
+fn insert(out: &mut BTreeMap<String, Vec<u8>>, key: &str, value: Vec<u8>) -> Option<()> {
     if key.is_empty()
         || key.len() > 253
         || key == "."
@@ -20,10 +20,16 @@ fn insert(out: &mut BTreeMap<String, String>, key: &str, value: &str) -> Option<
     {
         return None;
     }
-    out.insert(key.into(), value.into()).is_none().then_some(())
+    out.insert(key.into(), value).is_none().then_some(())
 }
 
-fn data(loader: &mut Loader, dir: &Path, spec: &Json, secret: bool) -> Option<Json> {
+fn encoded(bytes: &[u8]) -> Option<String> {
+    let mut b = crate::tools::base64_encode(bytes);
+    b.pop();
+    String::from_utf8(b).ok()
+}
+
+fn data(loader: &mut Loader, dir: &Path, spec: &Json, secret: bool) -> Option<Fields> {
     let mut fields = BTreeMap::new();
     for item in entries(spec, "literals")? {
         let (key, value) = item.as_str()?.split_once('=')?;
@@ -32,7 +38,7 @@ fn data(loader: &mut Loader, dir: &Path, spec: &Json, secret: bool) -> Option<Js
             Some(b'\'') => value.strip_prefix('\'')?.strip_suffix('\'')?,
             _ => value,
         };
-        insert(&mut fields, key, value)?;
+        insert(&mut fields, key, value.as_bytes().to_vec())?;
     }
     for file in entries(spec, "envs")? {
         let input = loader.local_file(dir, file.as_str()?)?;
@@ -46,7 +52,7 @@ fn data(loader: &mut Loader, dir: &Path, spec: &Json, secret: bool) -> Option<Js
             {
                 return None;
             }
-            insert(&mut fields, key, value)?;
+            insert(&mut fields, key, value.as_bytes().to_vec())?;
         }
     }
     for file in entries(spec, "files")? {
@@ -55,23 +61,108 @@ fn data(loader: &mut Loader, dir: &Path, spec: &Json, secret: bool) -> Option<Js
             Some(pair) => pair,
             None => (Path::new(file).file_name()?.to_str()?, file),
         };
-        insert(&mut fields, key, &loader.local_file(dir, path)?)?;
+        let bytes = loader.bytes(&Loader::local_path(dir, path)?)?;
+        insert(&mut fields, key, bytes)?;
     }
     if fields.is_empty() {
         return None;
     }
-    let mut out = Vec::new();
-    for (k, v) in fields {
-        let value = if secret {
-            let mut b = crate::tools::base64_encode(v.as_bytes());
-            b.pop();
-            String::from_utf8(b).ok()?
+    let (mut text, mut binary) = (Fields::new(), Fields::new());
+    for (key, bytes) in fields {
+        if secret {
+            text.push((key, Json::Str(encoded(&bytes)?)));
         } else {
-            v
-        };
-        out.push((k, Json::Str(value)));
+            match String::from_utf8(bytes) {
+                Ok(s) if !s.contains('\0') => text.push((key, Json::Str(s))),
+                // A NUL in otherwise valid UTF-8 remains text upstream and
+                // needs YAML escapes outside the supported subset.
+                Ok(_) => return None,
+                Err(e) => binary.push((key, Json::Str(encoded(e.as_bytes())?))),
+            }
+        }
     }
-    Some(Json::Object(out))
+    let mut doc = Fields::new();
+    for (key, values) in [("data", text), ("binaryData", binary)] {
+        if !values.is_empty() {
+            doc.push((key.into(), Json::Object(values)));
+        }
+    }
+    Some(doc)
+}
+
+fn options(value: Option<&Json>) -> Option<()> {
+    if let Some(opts) = value {
+        valid_fields(
+            opts,
+            &[
+                "disableNameSuffixHash",
+                "immutable",
+                "labels",
+                "annotations",
+            ],
+        )?;
+        for key in ["disableNameSuffixHash", "immutable"] {
+            if let Some(b) = opts.get(key) {
+                b.as_bool()?;
+            }
+        }
+        for key in ["labels", "annotations"] {
+            if let Some(m) = opts.get(key) {
+                if !m.as_object()?.iter().all(|(_, v)| v.as_str().is_some()) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+// The overlay overrides individual keys. Metadata is combined for both
+// merge and replace; only merge inherits the earlier data entries.
+fn combined(key: &str, old: Option<&Json>, new: Option<&Json>) -> Option<Fields> {
+    let mut out = BTreeMap::new();
+    for map in [old, new].into_iter().flatten().filter_map(|v| v.get(key)) {
+        for (k, v) in map.as_object()? {
+            v.as_str()?;
+            out.insert(k, v);
+        }
+    }
+    Some(
+        out.into_iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
+}
+
+fn absorb(old: &Json, doc: &mut Json, merge: bool) -> Option<()> {
+    valid_fields(
+        old,
+        &[
+            "apiVersion",
+            "kind",
+            "metadata",
+            "data",
+            "immutable",
+            "type",
+        ],
+    )?;
+    if old.get_str("apiVersion")? != "v1" || doc.get("binaryData").is_some() {
+        return None;
+    }
+    let prev = old.get("metadata")?;
+    valid_fields(prev, &["name", "namespace", "labels", "annotations"])?;
+    let meta = overlay::object(doc, &["metadata"])?;
+    for key in ["labels", "annotations"] {
+        let values = combined(key, Some(prev), Some(meta))?;
+        if !values.is_empty() {
+            set(meta, key, Json::Object(values))?;
+        }
+    }
+    if merge {
+        let values = combined("data", Some(old), Some(doc))?;
+        set(doc, "data", Json::Object(values))?;
+    }
+    Some(())
 }
 
 pub(super) fn generate(
@@ -81,33 +172,44 @@ pub(super) fn generate(
     docs: &mut Vec<Json>,
     generated: &mut Vec<usize>,
 ) -> Option<()> {
-    let options = cfg.get("generatorOptions");
-    let mut defaults = Vec::new();
-    let mut disabled = false;
-    if let Some(opts) = options {
-        valid_fields(opts, &["disableNameSuffixHash", "labels", "annotations"])?;
-        disabled = opts
-            .get("disableNameSuffixHash")
-            .map_or(Some(false), Json::as_bool)?;
-        for key in ["labels", "annotations"] {
-            if let Some(v) = opts.get(key) {
-                if !v.as_object()?.iter().all(|(_, val)| val.as_str().is_some()) {
-                    return None;
-                }
-                defaults.push((key.to_owned(), v.clone()));
-            }
-        }
-    }
-    let repeated = Json::Object(defaults.clone()).to_json_string().len();
+    let defaults = cfg.get("generatorOptions");
+    options(defaults)?;
+    let repeated = defaults.map_or(0, |v| v.to_json_string().len());
+    let mut suppress = HashSet::new();
     for (key, kind) in [
         ("configMapGenerator", "ConfigMap"),
         ("secretGenerator", "Secret"),
     ] {
-        for spec in entries(cfg, key)? {
+        let specs = entries(cfg, key)?;
+        // Construct the lookup only for overlays. A large base must not
+        // be rescanned for each generated resource.
+        let indexed = specs.iter().any(|s| s.get("behavior").is_some());
+        let mut targets = BTreeMap::new();
+        if indexed {
+            for (index, doc) in docs
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| doc.get_str("kind") == Some(kind))
+            {
+                if targets.insert(identity(doc)?, index).is_some() {
+                    return None;
+                }
+            }
+        }
+        for spec in specs {
             let secret = kind == "Secret";
             valid_fields(
                 spec,
-                &["name", "namespace", "literals", "files", "envs", "type"],
+                &[
+                    "name",
+                    "namespace",
+                    "literals",
+                    "files",
+                    "envs",
+                    "type",
+                    "behavior",
+                    "options",
+                ],
             )?;
             if !secret && spec.get("type").is_some() {
                 return None;
@@ -116,18 +218,38 @@ pub(super) fn generate(
             if name.is_empty() || name.len() > 240 {
                 return None;
             }
+            let behavior = spec.get("behavior").map_or(Some("create"), Json::as_str)?;
+            if !matches!(behavior, "merge" | "replace" | "create") {
+                return None;
+            }
+            let local = spec.get("options");
+            options(local)?;
+            let enabled = |k: &str| {
+                [defaults, local]
+                    .into_iter()
+                    .flatten()
+                    .any(|opts| opts.get_bool(k) == Some(true))
+            };
+            let disabled = enabled("disableNameSuffixHash");
             loader.copy_budget = loader.copy_budget.checked_sub(repeated)?;
-            let mut metadata = defaults.clone();
+            let mut metadata = Fields::new();
             field(&mut metadata, "name", name);
             if let Some(namespace) = spec.get("namespace") {
                 field(&mut metadata, "namespace", namespace.as_str()?);
             }
-            let mut doc = vec![
-                ("metadata".into(), Json::Object(metadata)),
-                ("data".into(), data(loader, dir, spec, secret)?),
-            ];
+            for k in ["labels", "annotations"] {
+                let values = combined(k, defaults, local)?;
+                if !values.is_empty() {
+                    metadata.push((k.to_owned(), Json::Object(values)));
+                }
+            }
+            let mut doc = data(loader, dir, spec, secret)?;
+            doc.push(("metadata".into(), Json::Object(metadata)));
             field(&mut doc, "apiVersion", "v1");
             field(&mut doc, "kind", kind);
+            if enabled("immutable") {
+                doc.push(("immutable".into(), Json::Bool(true)));
+            }
             if secret {
                 let ty = spec.get("type").map_or(Some("Opaque"), Json::as_str)?;
                 if ty.is_empty() {
@@ -135,11 +257,32 @@ pub(super) fn generate(
                 }
                 field(&mut doc, "type", ty);
             }
-            if !disabled {
-                generated.push(docs.len())
+            let mut doc = Json::Object(doc);
+            if behavior == "create" {
+                if indexed && targets.insert(identity(&doc)?, docs.len()).is_some() {
+                    return None;
+                }
+                if !disabled {
+                    generated.push(docs.len());
+                }
+                docs.push(doc);
+            } else {
+                let i = *targets.get(&identity(&doc)?)?;
+                loader.copy_budget = loader
+                    .copy_budget
+                    .checked_sub(docs[i].to_json_string().len())?;
+                absorb(&docs[i], &mut doc, behavior == "merge")?;
+                docs[i] = doc;
+                // Both versions must opt into hashing. A regular manifest
+                // (or a hash-disabled base) stays unhashed across a merge.
+                if disabled {
+                    suppress.insert(i);
+                }
             }
-            docs.push(Json::Object(doc));
         }
+    }
+    if !suppress.is_empty() {
+        generated.retain(|index| !suppress.contains(index));
     }
     Some(())
 }
@@ -148,16 +291,32 @@ pub(super) fn generate(
 // literal "metadata/name" key, absent on ordinary nested resources, so its
 // name input is "". Prefixes/suffixes affect the output name only.
 fn suffix(doc: &Json) -> Option<String> {
+    fn sorted(data: &Json) -> Option<Json> {
+        let mut pairs = data.as_object()?.to_vec();
+        if pairs.is_empty() || !pairs.iter().all(|(_, v)| v.as_str().is_some()) {
+            return None;
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(Json::Object(pairs))
+    }
     let kind = doc.get_str("kind")?;
-    let mut pairs = doc.get("data")?.as_object()?.to_vec();
-    if !pairs.iter().all(|(_, v)| v.as_str().is_some())
-        || doc.get("binaryData").is_some()
-        || doc.get("stringData").is_some()
-    {
+    if doc.get("stringData").is_some() || !matches!(kind, "ConfigMap" | "Secret") {
         return None;
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut fields = vec![("data".into(), Json::Object(pairs))];
+    let mut fields = Fields::new();
+    if let Some(bytes) = doc.get("binaryData") {
+        if kind != "ConfigMap" {
+            return None;
+        }
+        fields.push(("binaryData".into(), sorted(bytes)?));
+    }
+    // With only binary input, 5.8.x hashes the absent data field as "".
+    let data = match doc.get("data") {
+        Some(values) => sorted(values)?,
+        None if !fields.is_empty() => Json::Str(String::new()),
+        None => return None,
+    };
+    fields.push(("data".into(), data));
     field(&mut fields, "kind", kind);
     field(&mut fields, "name", "");
     if kind == "Secret" {
@@ -260,12 +419,13 @@ mod tests {
             assert!(suffix(&parse(doc)).is_none());
         }
         let src = parse(r#"{"literals":["quoted='true'","extraCase=a=b=c","tag=value"]}"#);
-        let values = data(&mut loader(), Path::new("."), &src, false).unwrap();
+        let map = Json::Object(data(&mut loader(), Path::new("."), &src, false).unwrap());
+        let values = map.get("data").unwrap();
         assert_eq!(values.get_str("quoted"), Some("true"));
         assert_eq!(values.get_str("extraCase"), Some("a=b=c"));
         let mut obj = BTreeMap::new();
         for invalid in ["", "..", ".", "../unsafe", "spaces here", "λ", "a:b"] {
-            assert!(insert(&mut obj, invalid, "value").is_none());
+            assert!(insert(&mut obj, invalid, b"value".to_vec()).is_none());
         }
     }
 

@@ -257,6 +257,14 @@ pub(crate) fn pretty(mut v: Json) -> String {
 }
 
 pub(crate) fn read_text(file: &Path, limit: u64) -> Option<String> {
+    let data = read_bytes(file, limit)?;
+    if data.contains(&0) {
+        return None;
+    }
+    String::from_utf8(data).ok()
+}
+
+fn read_bytes(file: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -268,9 +276,9 @@ pub(crate) fn read_text(file: &Path, limit: u64) -> Option<String> {
     if !m.is_file() || m.len() > limit {
         return None;
     }
-    let mut data = String::new();
-    f.take(limit + 1).read_to_string(&mut data).ok()?;
-    (data.len() as u64 <= limit && !data.contains('\0')).then_some(data)
+    let mut data = Vec::with_capacity(m.len() as usize);
+    f.take(limit.checked_add(1)?).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= limit).then_some(data)
 }
 
 pub fn status(name: &str, args: &[String]) -> Option<&'static str> {

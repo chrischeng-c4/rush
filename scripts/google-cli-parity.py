@@ -662,6 +662,12 @@ def cases():
         yield ["kubectl", "kustomize", str(OVERLAY.parent / example)]
 
 
+def render_cases():
+    for example in ("literal-blocks", "generator-binary", "generator-merge", "generator-replace", "generator-options"):
+        yield ["kustomize", "build", str(OVERLAY.parent / example)]
+        yield ["kubectl", "kustomize", str(OVERLAY.parent / example)]
+
+
 @contextlib.contextmanager
 def fixture(home, rush, need_tls):
     with contextlib.ExitStack() as stack:
@@ -952,8 +958,8 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
-    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes"), default="all",
-                        help="run all forms, the first 317 forms, or the added Kubernetes reads")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render"), default="all",
+                        help="run all forms, the first 317, additional Kubernetes reads, or new render cases")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
@@ -976,13 +982,16 @@ def main():
         if not 1 <= options.samples <= 250:
             parser.error("startup tests require 1 to 250 samples (bounded credential cache)")
         return startup_and_auth(rush, options.startup_before.resolve(strict=True), options.samples)
-    regular = list(cases()) if options.suite != "kubernetes" else []
-    errors = list(ERROR_CASES) if options.suite != "kubernetes" else []
-    if options.suite != "baseline":
+    baseline = options.suite in ("all", "baseline")
+    regular = list(cases()) if baseline else []
+    errors = list(ERROR_CASES) if baseline else []
+    if options.suite in ("all", "kubernetes"):
         import google_cli_kube
         API.kube = google_cli_kube
         regular.extend(["kubectl", *cmd.split()] for cmd in google_cli_kube.COMMANDS)
         errors.extend("kubectl " + cmd for cmd in google_cli_kube.ERRORS)
+    if options.suite in ("all", "render"):
+        regular.extend(render_cases())
     selected = [args for args in regular if shlex.join(args).startswith(options.filter)]
     selected += [cmd.split() for cmd in errors if cmd.startswith(options.filter)]
     if not selected:

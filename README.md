@@ -113,6 +113,8 @@ rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
 
 本機設定、快取內的 `gws schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用既有的 `GOOGLE_WORKSPACE_CLI_TOKEN`，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。
 
+`kustomize build` 與 `kubectl kustomize` 使用相同的本機渲染器，涵蓋常見 overlay、patch、多行設定、ConfigMap 與 Secret 產生器。詳細限制和輸入範例見 [022g](docs/issues/022g-kustomize.md)。
+
 每次 daemon 回覆上限是 16 MiB。`gsutil cat` 以 1 MiB 分段驗證並輸出，`gws --page-all` 逐頁讀取。中斷後已輸出的片段會保留，Rush 不會自動從頭重跑。設定 `RUSH_EXTERNAL=1` 可要求執行原版 CLI。
 
 [支援矩陣與回退限制](docs/issues/022-google-cli.md) · [原版差分測試](scripts/google-cli-parity.py) · [效能量測](BENCHMARKS.md#google-cli-022)
