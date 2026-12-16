@@ -158,9 +158,8 @@ fn unknown_find_or_unverified_expressions_stay_in_zsh() {
     f.compare("find data -type f", "zsh", "C");
 }
 
-#[test]
-fn shared_claude_helpers_preserve_globs_and_json_pipelines_without_installed_cli() {
-    let f = FindEnv::new("find-both-wrappers", false);
+fn with_both_wrappers(name: &str) -> FindEnv {
+    let f = FindEnv::new(name, false);
     let dir = &f.fx.dir;
     let grep = include_str!("fixtures/claude_grep_function.txt")
         .replace("@HOME@", dir.to_str().unwrap())
@@ -206,6 +205,12 @@ esac
         )
         .unwrap();
     }
+    f
+}
+
+#[test]
+fn shared_claude_helpers_preserve_globs_and_json_pipelines_without_installed_cli() {
+    let f = with_both_wrappers("find-both-wrappers");
     for locale in ["C", "en_US.UTF-8"] {
         f.compare(
             "cd data && find . -type f -print0 | xargs -0 jq -r .name | grep '^a' | sort",
@@ -275,4 +280,101 @@ fn coverage_distinguishes_native_bfs_from_shell_fallback() {
     assert!(coverage(false).contains("cmd=find\tform=find -print0\tstatus=external"));
     f.snapshot("# no find function");
     assert!(coverage(true).contains("cmd=find\tform=find -print0\tstatus=in-process"));
+}
+
+#[test]
+fn known_grep_accepts_finite_text_and_preserves_its_native_fallback() {
+    let f = with_both_wrappers("023-grep-stdin");
+    let dir = &f.fx.dir;
+    let snap = dir.join("shell-snapshots/snapshot-zsh-find.sh");
+    for (cmd, group, nested) in [
+        (
+            "cd data && jq -r .name item*.json | grep '^a' | sort",
+            "jq|grep|sort",
+            false,
+        ),
+        (
+            "cd data && find . -type f -print0 | xargs -0 jq -r .name | grep '^a' | sort",
+            "xargs|grep|sort",
+            false,
+        ),
+        (
+            "cd data && cat Item2.JSON | grep name | wc -c",
+            "cat|grep|wc",
+            false,
+        ),
+        (
+            "cd data && printf 'a\\nb\\n' | grep '^a' | wc -l",
+            "printf|grep|wc",
+            false,
+        ),
+        (
+            "cd data && echo nope | grep absent | sort",
+            "echo|grep|sort",
+            false,
+        ),
+        ("cd data && cat nonl | grep abc | wc -l", "", true),
+        ("cd data && cat crlf | grep abc | sort", "", true),
+        ("cd data && cat bom | grep abc | wc -l", "", true),
+        ("cd data && cat unicode | grep -i abc | wc -l", "", true),
+        ("cd data && printf 'x\\0y\\n' | grep x | wc -l", "", true),
+    ] {
+        let inputs = [
+            ("nonl", "abc"),
+            ("crlf", "abc\r\n"),
+            ("bom", "\u{feff}abc\n"),
+            ("unicode", "中文abc\n"),
+        ];
+        if nested {
+            for (name, content) in inputs {
+                fs::write(dir.join("data").join(name), content).unwrap();
+            }
+        }
+        let cmd = cmd.replace('\'', "'\"'\"'");
+        let inv = format!(
+            "source {} 2>/dev/null || true && eval '{}' < /dev/null && pwd -P >| {}/cwd",
+            snap.display(),
+            cmd,
+            dir.display()
+        );
+        let trace = dir.join("trace");
+        let fused = dir.join("fused");
+        let run = |exe, flag| {
+            let mut c = Command::new(exe);
+            common::isolated(&mut c)
+                .args([flag, inv.as_str()])
+                .current_dir(dir)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("HOME", dir)
+                .env("ZDOTDIR", dir)
+                .env("PWD", dir)
+                .env("TMPDIR", dir)
+                .env("RUSH_DAEMON_DIR", dir.join("disabled"))
+                .env("RUSH_FUSE_TRACE", &fused)
+                .env("RUSH_AGENT_TRACE", &trace)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let expected = run("/bin/zsh", "-c");
+        fs::write(&trace, "").unwrap();
+        fs::write(&fused, "").unwrap();
+        let got = run(RUSH, "--agent-prefix");
+        assert_eq!(got, expected, "{cmd}");
+        let routes = fs::read_to_string(trace).unwrap();
+        assert!(routes.starts_with("rush\t"), "{cmd}: {routes}");
+        assert_eq!(
+            routes.lines().count(),
+            1 + usize::from(nested),
+            "{cmd}: {routes}"
+        );
+        let groups = fs::read_to_string(fused).unwrap();
+        let expected = if group.is_empty() {
+            String::new()
+        } else {
+            format!("fused\t{group}\n")
+        };
+        assert_eq!(groups, expected, "{cmd} {routes}");
+    }
 }
