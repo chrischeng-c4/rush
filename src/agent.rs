@@ -1798,19 +1798,52 @@ fn grep_one_file(args: &[&str]) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// `grep [flags] pattern`: a search of standard input. Only the arguments are known
-/// here; `grep_stdin` looks at the input when the command runs.
-fn grep_stdin_form(args: &[Option<String>]) -> bool {
-    match literal_args(args).and_then(|a| grep_form(&a)) {
-        // `-c` with `-q`: ugrep prints no number
-        Some(f) => {
-            f.file.is_none()
-                && !(f.has('c') && f.has('q'))
-                && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern)
-                && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E'))
+/// A verified stdin form still has to accept the actual bytes. Both a
+/// descriptor and an in-memory pipeline use these same rules.
+pub(crate) struct GrepStdin {
+    non_ascii: bool,
+}
+
+impl GrepStdin {
+    pub(crate) fn new(words: &[&str]) -> Option<Self> {
+        let form = grep_form(words)?;
+        if form.file.is_some()
+            || (form.has('c') && form.has('q'))
+            || word_of_many_lengths(form.has('w'), form.has('F'), form.pattern)
+            || !grep_pattern_ok(form.pattern, form.has('F'), false, form.has('E'))
+        {
+            return None;
         }
-        None => false,
+        Some(Self {
+            non_ascii: !form.has('i')
+                && !form.has('w')
+                && !form.has('x')
+                && grep_pattern_ok(form.pattern, form.has('F'), true, form.has('E')),
+        })
     }
+
+    pub(crate) fn fallback(&self, buf: &[u8], complete: bool) -> Option<&'static str> {
+        if !complete {
+            return Some("the input is long or slow");
+        }
+        match text_bytes(buf) {
+            None => Some("the input is not UTF-8 text"),
+            Some(_) if buf.last().is_some_and(|c| *c != b'\n') => {
+                Some("no newline at the end of the input")
+            }
+            Some(_) if buf.starts_with(b"\xef\xbb\xbf") => {
+                Some("the input starts with a byte order mark")
+            }
+            Some(false) if !self.non_ascii => Some("the input has other characters than ASCII"),
+            _ => None,
+        }
+    }
+}
+
+fn grep_stdin_form(args: &[Option<String>]) -> bool {
+    literal_args(args)
+        .and_then(|a| GrepStdin::new(&a))
+        .is_some()
 }
 
 /// What the shell does with a `grep` that has no alias and no function in rush.
@@ -1829,8 +1862,8 @@ pub enum GrepRun {
 
 /// The most input that rush keeps, and the longest time that it waits for the end of
 /// the input. After that the function of the snapshot reads the input, as before.
-const GREP_STDIN_MAX: usize = 16 << 20;
-const GREP_STDIN_WAIT_MS: u64 = 100;
+pub(crate) const GREP_STDIN_MAX: usize = 16 << 20;
+pub(crate) const GREP_STDIN_WAIT_MS: u64 = 100;
 
 /// A file with no name, for reading and writing.
 pub(crate) fn temp_file() -> Option<i32> {
@@ -1945,19 +1978,9 @@ fn null_output() -> bool {
 /// A search of standard input: rush reads the input first, because the two programs
 /// print the same only for text. For other input zsh runs the function.
 fn grep_stdin(words: &[&str]) -> GrepRun {
-    let form = match grep_form(words) {
-        Some(f)
-            if f.file.is_none()
-                && !(f.has('c') && f.has('q'))
-                && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern)
-                && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E')) =>
-        {
-            f
-        }
-        _ => {
-            trace("grep", "zsh: a form that rush does not take");
-            return GrepRun::Zsh(None);
-        }
+    let Some(form) = GrepStdin::new(words) else {
+        trace("grep", "zsh: a form that rush does not take");
+        return GrepRun::Zsh(None);
     };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(0, &mut st) } != 0 || sys::isatty(0) {
@@ -2006,29 +2029,7 @@ fn grep_stdin(words: &[&str]) -> GrepRun {
         }
         buf.extend_from_slice(&chunk[..n as usize]);
     };
-    let why = if !end {
-        Some("the input is long or slow")
-    } else {
-        match text_bytes(&buf) {
-            None => Some("the input is not UTF-8 text"),
-            Some(_) if buf.last().is_some_and(|c| *c != b'\n') => {
-                Some("no newline at the end of the input")
-            }
-            // ugrep removes the mark
-            Some(_) if buf.starts_with(b"\xef\xbb\xbf") => {
-                Some("the input starts with a byte order mark")
-            }
-            Some(false)
-                if form.has('i')
-                    || form.has('w')
-                    || form.has('x')
-                    || !grep_pattern_ok(form.pattern, form.has('F'), true, form.has('E')) =>
-            {
-                Some("the input has other characters than ASCII")
-            }
-            Some(_) => None,
-        }
-    };
+    let why = form.fallback(&buf, end);
     if let Some(why) = why {
         trace("grep", &format!("zsh: {why}"));
     }

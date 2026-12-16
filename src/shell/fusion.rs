@@ -2,7 +2,7 @@
 //! Only the producer can decline at dispatch. Consumers are parsed before
 //! the producer starts, so neither pipes nor command effects need replay.
 use super::{flow_status, static_name, Command, Io, Launch, Shell};
-use crate::{builtins, expand, guard, sys, tools, zsh};
+use crate::{agent, builtins, expand, guard, sys, tools, zsh};
 
 pub(super) struct Group<'a> {
     producer: Vec<String>,
@@ -54,14 +54,90 @@ fn traced(mut filter: sys::Filter, names: &[&str]) -> sys::Filter {
     })
 }
 
+/// The recognized Claude function is equivalent to a native filter only
+/// on complete, validated text. Keep live stdin and unknown producers on
+/// the original poll-based path, where a slow writer can be interrupted.
+fn finite_source(argv: &[String]) -> bool {
+    match argv[0].as_str() {
+        "echo" | "printf" | "pwd" | "ls" | "find" => true,
+        "cat" => {
+            let files = if argv.get(1).is_some_and(|s| s == "-n") {
+                &argv[2..]
+            } else {
+                &argv[1..]
+            };
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| f != "-" && tools::stat(f).is_some_and(|st| tools::is_reg(&st)))
+        }
+        "jq" => crate::jq::pipeline_input(&argv[1..]) == Some(false),
+        "xargs" => crate::awk_xargs::nul_jq(&argv[1..]),
+        _ => false,
+    }
+}
+
 impl Shell {
+    fn snapshot_grep(
+        &self,
+        args: Vec<String>,
+        check: agent::GrepStdin,
+        mut filter: sys::Filter,
+    ) -> sys::Filter {
+        let (zsh, snapshot, _) = self.opts.grep_fn.as_ref().unwrap().clone();
+        let guard = self.opts.guard;
+        // The normal spawn path also inherits environ when it is pristine.
+        let exported = (!self.env_pristine).then(|| {
+            self.vars
+                .iter()
+                .filter(|(_, v)| v.exported)
+                .map(|(k, v)| (k.clone(), v.val.clone()))
+                .collect::<Vec<_>>()
+        });
+        let start = std::time::Instant::now();
+        let mut host = None;
+        Box::new(move |data, eof, out| {
+            if host.is_none() {
+                let within = data.len() <= agent::GREP_STDIN_MAX
+                    && start.elapsed().as_millis() < u128::from(agent::GREP_STDIN_WAIT_MS);
+                if within && !eof {
+                    return None;
+                }
+                let Some(why) = check.fallback(data, within && eof) else {
+                    return filter(data, true, out);
+                };
+                agent::trace("grep", &format!("zsh: {why}"));
+                // Forward only the bytes at this edge. Never restart jq,
+                // xargs or any other stage to reconstruct them.
+                let argv = agent::grep_zsh_argv(&zsh, &snapshot, &args);
+                if guard {
+                    if let Some(reason) = guard::deny_argv(&argv) {
+                        agent::blocked(&reason);
+                    }
+                }
+                let mut cmd = std::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                if let Some(vars) = &exported {
+                    cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+                }
+                match crate::forward::Forward::new(&mut cmd, out.is_pipe()) {
+                    Ok(child) => host = Some(child),
+                    Err(_) => {
+                        sys::err("grep: cannot give the input to zsh");
+                        return Some(2);
+                    }
+                }
+            }
+            host.as_mut().unwrap().push(data, eof, out)
+        })
+    }
+
     fn group_argv(&mut self, cmd: &Command, name: &str) -> Option<Vec<String>> {
         let Command::Simple(sc) = cmd else {
             return None;
         };
         if self.funcs.contains_key(name)
             || (name == "find" && self.opts.find_fn.is_some())
-            || (name == "grep" && self.opts.grep_fn.is_some())
             || !sc.words.iter().all(|w| expand::is_pure_word(w))
             || (!builtins::is_builtin(name) && !self.tool_usable(name))
         {
@@ -90,12 +166,16 @@ impl Shell {
             return None;
         }
         let name = simple(&cmds[0])?;
-        if !tools::can_produce(name) || !tools::can_consume(simple(&cmds[1])?) {
+        if (name == "grep" && self.opts.grep_fn.is_some())
+            || !tools::can_produce(name)
+            || !tools::can_consume(simple(&cmds[1])?)
+        {
             return None;
         }
         let producer = self.group_argv(&cmds[0], name)?;
         let mut names = vec![name];
         let mut filters = Vec::new();
+        let mut snapshot = None;
         // Propagating a full block can visit the links recursively. Split
         // exceptionally long commands rather than exhausting the stack.
         for (i, cmd) in cmds.iter().enumerate().take(tools::MAX_GROUP).skip(1) {
@@ -114,13 +194,34 @@ impl Shell {
             ) else {
                 break;
             };
+            if name == "grep" && self.opts.grep_fn.is_some() {
+                if snapshot.is_some() || !finite_source(&producer) {
+                    break;
+                }
+                let args: Vec<_> = argv.into_iter().skip(1).collect();
+                let words: Vec<_> = args.iter().map(String::as_str).collect();
+                let Some(check) = agent::GrepStdin::new(&words) else {
+                    break;
+                };
+                snapshot = Some((filters.len(), args, check));
+            }
             names.push(name);
             filters.push(filter);
         }
-        let mut filters = filters.into_iter();
-        let first = traced(filters.next()?, &names);
-        let rest = filters.rfold(Io::fd(), |out, f| Io::pipe(f, out));
-        let out = Io::pipe(first, rest);
+        if filters.is_empty() {
+            return None;
+        }
+        let mut out = Io::fd();
+        let trace_at = snapshot.as_ref().map_or(0, |(i, ..)| *i);
+        for (i, mut filter) in filters.into_iter().enumerate().rev() {
+            if i == trace_at {
+                filter = traced(filter, &names);
+                if let Some((_, args, check)) = snapshot.take() {
+                    filter = self.snapshot_grep(args, check, filter);
+                }
+            }
+            out = Io::pipe(filter, out);
+        }
         Some(Group {
             producer,
             names,

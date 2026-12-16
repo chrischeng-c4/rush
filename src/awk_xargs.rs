@@ -28,6 +28,7 @@
 //! - Every constructed child argv is checked via `crate::guard::deny_argv` before
 //!   execution; in guarded mode a denial immediately blocks via `crate::agent::blocked`.
 
+use crate::forward::{exit_status_code, Forward};
 use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
@@ -60,6 +61,10 @@ fn read_only_child(cmd: &str) -> bool {
         cmd,
         "echo" | "cat" | "grep" | "wc" | "jq" | "head" | "tail" | "basename" | "dirname"
     )
+}
+
+pub fn nul_jq(args: &[String]) -> bool {
+    parse_xargs_cli(args).is_some_and(|cfg| cfg.nul && cfg.cmd == "jq")
 }
 
 pub fn can_pipe_xargs(args: &[String]) -> bool {
@@ -1459,17 +1464,6 @@ fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
     }
 }
 
-fn exit_status_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    if let Some(code) = status.code() {
-        code
-    } else if let Some(sig) = status.signal() {
-        128 + sig
-    } else {
-        1
-    }
-}
-
 fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
     let errno = err.raw_os_error().unwrap_or(0);
     msg(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
@@ -1547,7 +1541,7 @@ struct NulBatch {
     bytes: usize,
     fields: usize,
     scanned: usize,
-    host: Option<HostXargs>,
+    host: Option<Forward>,
 }
 
 impl NulBatch {
@@ -1603,111 +1597,15 @@ impl NulBatch {
                 msg(io, "rush: xargs: not an in-process form");
                 return Some(125);
             }
-            match HostXargs::new(args, io.is_pipe()) {
+            match Forward::new(
+                ProcessCommand::new("/usr/bin/xargs").args(args),
+                io.is_pipe(),
+            ) {
                 Ok(host) => self.host = Some(host),
                 Err(e) => return Some(spawn_err_status("xargs", e, io)),
             }
         }
-        let host = self.host.as_mut().unwrap();
-        let ok = host.send(data, io);
-        data.clear();
-        (eof || !ok).then(|| host.finish(io, ok))
-    }
-}
-
-/// Only a declined -0 batch needs this bridge. A fused consumer reads the
-/// host's stdout while sending stdin, so neither pipe can fill and deadlock.
-struct HostXargs(std::process::Child);
-
-impl HostXargs {
-    fn new(args: &[String], capture: bool) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
-        let mut cmd = ProcessCommand::new("/usr/bin/xargs");
-        cmd.args(args).stdin(Stdio::piped());
-        if capture {
-            cmd.stdout(Stdio::piped());
-        }
-        let mut host = Self(cmd.spawn()?);
-        let fd = host.0.stdin.as_mut().unwrap().as_raw_fd();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1);
-        }
-        if capture && unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(host)
-    }
-
-    fn send(&mut self, mut bytes: &[u8], io: &mut Io) -> bool {
-        use std::io::{ErrorKind, Write};
-        use std::os::fd::AsRawFd;
-        let stdin = self.0.stdin.as_mut().unwrap();
-        let Some(stdout) = &self.0.stdout else {
-            return stdin.write_all(bytes).is_ok();
-        };
-        let mut fds = [
-            libc::pollfd {
-                fd: stdin.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: stdout.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let mut buf = [0u8; 16384];
-        while !bytes.is_empty() {
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                if sys::errno() == libc::EINTR {
-                    continue;
-                }
-                return false;
-            }
-            if fds[1].revents != 0 {
-                let n = sys::read_fd(fds[1].fd, &mut buf);
-                if n <= 0 {
-                    return false;
-                }
-                io.write(&buf[..n as usize]);
-                if io.pipe_closed() {
-                    return false;
-                }
-            }
-            if fds[0].revents != 0 {
-                match stdin.write(bytes) {
-                    Ok(0) => return false,
-                    Ok(n) => bytes = &bytes[n..],
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                    Err(_) => return false,
-                }
-            }
-        }
-        true
-    }
-
-    fn finish(&mut self, io: &mut Io, mut ok: bool) -> i32 {
-        use std::os::fd::AsRawFd;
-        drop(self.0.stdin.take());
-        if let Some(stdout) = self.0.stdout.take() {
-            ok &= tools::copy_fd(stdout.as_raw_fd(), io).is_ok();
-        }
-        match self.0.wait() {
-            Ok(status) if ok || !status.success() => exit_status_code(status),
-            _ => 1,
-        }
-    }
-}
-
-impl Drop for HostXargs {
-    fn drop(&mut self) {
-        // Also reap on a read error or when downstream stopped early.
-        drop(self.0.stdin.take());
-        drop(self.0.stdout.take());
-        let _ = self.0.wait();
+        self.host.as_mut().unwrap().push(data, eof, io)
     }
 }
 
