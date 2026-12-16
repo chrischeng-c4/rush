@@ -415,8 +415,9 @@ def cases():
     yield ["kubectl", "--kubeconfig=kube-plugin", "get", "pods", "-o", "json"]
     yield ["kustomize", "build", str(OVERLAY)]
     yield ["kubectl", "kustomize", str(OVERLAY)]
-    yield ["kustomize", "build", str(OVERLAY.parent / "patches")]
-    yield ["kubectl", "kustomize", str(OVERLAY.parent / "patches")]
+    for example in ("patches", "generators"):
+        yield ["kustomize", "build", str(OVERLAY.parent / example)]
+        yield ["kubectl", "kustomize", str(OVERLAY.parent / example)]
 
 
 @contextlib.contextmanager

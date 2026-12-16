@@ -1,4 +1,5 @@
 //! In-process Kustomize builds for local, non-executable resources.
+mod generators;
 mod overlay;
 mod patches;
 use std::collections::HashSet;
@@ -125,17 +126,13 @@ fn update_images(v: &mut Json, images: &[Image<'_>]) -> Option<()> {
     Some(())
 }
 
+// Legacy order in Kustomize 5.8. Unranked resources are ordered by
+// group/version/kind, with the empty core group sorting last.
 const ORDER: &[&str] = &[
     "Namespace",
-    "ResourceQuota",
-    "LimitRange",
-    "PodSecurityPolicy",
     "ServiceAccount",
-    "CustomResourceDefinition",
-    "ClusterRole",
-    "ClusterRoleBinding",
     "Role",
-    "RoleBinding",
+    "ClusterRole",
     "ConfigMap",
     "Secret",
     "Service",
@@ -156,7 +153,13 @@ fn identity(v: &Json) -> Option<(String, String, String, String)> {
         .unwrap_or("");
     let meta = v.get("metadata")?;
     let name = meta.get_str("name")?;
-    if name.is_empty() || kind.is_empty() {
+    if name.is_empty()
+        || kind.is_empty()
+        || name.len() > 253
+        || meta
+            .get("namespace")
+            .is_some_and(|v| v.as_str().is_none_or(|ns| ns.len() > 63))
+    {
         return None;
     }
     Some((
@@ -180,39 +183,28 @@ fn transform(config: &Json, docs: &mut [Json]) -> Option<()> {
     };
     let mut ids = HashSet::new();
     for doc in docs {
-        let (group, kind, _, _) = identity(doc)?;
+        let (_, kind, _, _) = identity(doc)?;
         if !matches!(
-            group.as_str(),
-            "" | "apps"
-                | "batch"
-                | "networking.k8s.io"
-                | "autoscaling"
-                | "policy"
-                | "rbac.authorization.k8s.io"
-        ) {
-            return None;
-        }
-        if !matches!(
-            kind.as_str(),
-            "Namespace"
-                | "ServiceAccount"
-                | "ConfigMap"
-                | "Secret"
-                | "Service"
-                | "PersistentVolume"
-                | "PersistentVolumeClaim"
-                | "Deployment"
-                | "StatefulSet"
-                | "DaemonSet"
-                | "Job"
-                | "CronJob"
-                | "Pod"
-                | "Ingress"
-                | "NetworkPolicy"
-                | "HorizontalPodAutoscaler"
-                | "PodDisruptionBudget"
-                | "Role"
-                | "ClusterRole"
+            (doc.get_str("apiVersion")?, kind.as_str()),
+            (
+                "v1",
+                "Namespace"
+                    | "ServiceAccount"
+                    | "ConfigMap"
+                    | "Secret"
+                    | "Service"
+                    | "PersistentVolume"
+                    | "PersistentVolumeClaim"
+                    | "Pod"
+            ) | ("apps/v1", "Deployment" | "StatefulSet" | "DaemonSet")
+                | ("batch/v1", "Job" | "CronJob")
+                | ("networking.k8s.io/v1", "Ingress" | "NetworkPolicy")
+                | (
+                    "autoscaling/v1" | "autoscaling/v2",
+                    "HorizontalPodAutoscaler"
+                )
+                | ("policy/v1", "PodDisruptionBudget")
+                | ("rbac.authorization.k8s.io/v1", "Role" | "ClusterRole")
         ) {
             return None;
         }
@@ -254,7 +246,71 @@ impl Loader {
         self.remaining -= text.len() as u64;
         Some(text)
     }
-    fn load(&mut self, dir: &Path, depth: usize) -> Option<Vec<Json>> {
+    fn local_file(&mut self, dir: &Path, path: &str) -> Option<String> {
+        if path.is_empty() || Path::new(path).is_absolute() || path.contains([':', '?', '#']) {
+            return None;
+        }
+        let file = dir.join(path).canonicalize().ok()?;
+        if !file.starts_with(dir) {
+            return None;
+        }
+        self.read(&file)
+    }
+
+    // The input byte limit alone is insufficient when one large annotation
+    // gets copied to thousands of templates. Charge the upper bound of each
+    // repeated transform before cloning it, across all overlay levels.
+    fn charge_transforms(&mut self, config: &Json, docs: &[Json]) -> Option<()> {
+        fn slots(v: &Json, keys: &[&str]) -> usize {
+            match v {
+                Json::Array(a) => a.iter().map(|item| slots(item, keys)).sum(),
+                Json::Object(m) => m
+                    .iter()
+                    .map(|(k, v)| usize::from(keys.contains(&k.as_str())) + slots(v, keys))
+                    .sum(),
+                _ => 0,
+            }
+        }
+        for key in [
+            "labels",
+            "commonAnnotations",
+            "images",
+            "namespace",
+            "namePrefix",
+            "nameSuffix",
+        ] {
+            let Some(value) = config.get(key) else {
+                continue;
+            };
+            let extra: &[&str] = match key {
+                "labels" => &["labelSelector"],
+                "images" => &["image"],
+                "namePrefix" | "nameSuffix" => &[
+                    "name",
+                    "secretName",
+                    "claimName",
+                    "serviceName",
+                    "serviceAccountName",
+                ],
+                _ => &[],
+            };
+            let fixed = match key {
+                "labels" => 3,
+                "commonAnnotations" => 2,
+                "images" => 0,
+                _ => 1,
+            };
+            let mut count = docs.len().checked_mul(fixed)?;
+            if !extra.is_empty() {
+                count += docs.iter().map(|v| slots(v, extra)).sum::<usize>()
+            }
+            let cost = value.to_json_string().len().checked_mul(count)?;
+            self.copy_budget = self.copy_budget.checked_sub(cost)?;
+        }
+        Some(())
+    }
+
+    fn load(&mut self, dir: &Path, depth: usize) -> Option<(Vec<Json>, Vec<usize>)> {
         if depth > 16 || !self.dirs.insert(dir.to_path_buf()) {
             return None;
         }
@@ -281,6 +337,9 @@ impl Loader {
                 "commonAnnotations",
                 "replicas",
                 "patches",
+                "configMapGenerator",
+                "secretGenerator",
+                "generatorOptions",
             ],
         )?;
         for (key, expected) in [
@@ -292,7 +351,18 @@ impl Loader {
             }
         }
         let mut docs = Vec::new();
-        for resource in config.get("resources")?.as_array()? {
+        let mut generated = Vec::new();
+        let resources = config
+            .get("resources")
+            .map_or(Some(&[][..]), Json::as_array)?;
+        if resources.is_empty()
+            && config.get("resources").is_none()
+            && config.get("configMapGenerator").is_none()
+            && config.get("secretGenerator").is_none()
+        {
+            return None;
+        }
+        for resource in resources {
             let raw = resource.as_str()?;
             if raw.is_empty() || Path::new(raw).is_absolute() || raw.contains([':', '?', '#']) {
                 return None;
@@ -301,7 +371,9 @@ impl Loader {
             if path.is_dir() {
                 // A base may live next to the overlay. Files still have to
                 // remain under the root of their own kustomization.
-                docs.extend(self.load(&path, depth + 1)?);
+                let (nested, hashed) = self.load(&path, depth + 1)?;
+                generated.extend(hashed.into_iter().map(|idx| docs.len() + idx));
+                docs.extend(nested);
             } else {
                 if !path.starts_with(dir) {
                     return None;
@@ -314,10 +386,12 @@ impl Loader {
                 }
             }
         }
+        generators::generate(self, dir, &config, &mut docs, &mut generated)?;
         patches::run(self, dir, &config, &mut docs)?;
+        self.charge_transforms(&config, &docs)?;
         transform(&config, &mut docs)?;
         overlay::apply(&config, &mut docs)?;
-        Some(docs)
+        Some((docs, generated))
     }
 }
 
@@ -329,12 +403,15 @@ pub(super) fn build(dir: &str) -> Option<CliOutput> {
         dirs: HashSet::new(),
         files: 0,
     };
-    let mut docs = loader.load(&root, 0)?;
+    let (mut docs, generated) = loader.load(&root, 0)?;
+    generators::finalize(&mut docs, generated)?;
     docs.sort_by_cached_key(|doc| {
         let (group, kind, ns, name) = identity(doc).expect("loader validated resource identity");
         (
             ORDER.iter().position(|k| k == &kind).unwrap_or(ORDER.len()),
+            group.is_empty(),
             group,
+            doc.get_str("apiVersion").unwrap_or_default().to_owned(),
             kind,
             ns,
             name,

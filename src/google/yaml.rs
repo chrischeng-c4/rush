@@ -335,6 +335,26 @@ fn node(v: &Json, level: usize, out: &mut String) -> Option<()> {
                 node(item, level + 2, out)?;
             }
         }
+        Json::Str(s) if s.contains('\n') => {
+            if level == 0
+                || s.starts_with([' ', '\n'])
+                || s.ends_with("\n\n")
+                || s.chars().any(|c| c != '\n' && c.is_control())
+            {
+                return None;
+            }
+            out.push_str(if s.ends_with('\n') { "|\n" } else { "|-\n" });
+            for line in s.lines() {
+                if line.ends_with(' ') {
+                    return None;
+                }
+                if !line.is_empty() {
+                    out.push_str(&" ".repeat(level));
+                }
+                out.push_str(line);
+                out.push('\n')
+            }
+        }
         Json::Str(s) => {
             string(s, out);
             out.push('\n')

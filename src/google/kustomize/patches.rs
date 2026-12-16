@@ -314,20 +314,7 @@ pub(super) fn run(loader: &mut Loader, dir: &Path, config: &Json, docs: &mut [Js
     for entry in patches {
         valid_fields(entry, &["target", "path", "patch"])?;
         let input = match (entry.get("path"), entry.get("patch")) {
-            (Some(value), None) => {
-                let path = value.as_str()?;
-                if path.is_empty()
-                    || Path::new(path).is_absolute()
-                    || path.contains([':', '?', '#'])
-                {
-                    return None;
-                }
-                let file = dir.join(path).canonicalize().ok()?;
-                if !file.starts_with(dir) {
-                    return None;
-                }
-                loader.read(&file)?
-            }
+            (Some(value), None) => loader.local_file(dir, value.as_str()?)?,
             (None, Some(value)) => value.as_str()?.to_owned(),
             _ => return None,
         };

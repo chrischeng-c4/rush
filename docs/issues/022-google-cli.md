@@ -12,11 +12,11 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 |---|---|---|---|---|
 | [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由已實作 | 001、017 |
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
-| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批 JSON 查詢 | 022b |
+| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批與常見投影組合 | 022b |
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 首批及部分第二批 | 022b |
 | [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET 與 NDJSON 分頁 | 022b |
-| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 首批及部分第二批 | 022a、022b |
-| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 首批與本機 overlay 轉換 | 022a |
+| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 首批、表格與 JSONPath 子集 | 022a、022b |
+| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch 與 generator 子集 | 022a |
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
 | [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
 | [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |

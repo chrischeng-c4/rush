@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [app.yml]
+namespace: local
+namePrefix: demo-
+nameSuffix: -trial
+configMapGenerator:
+- name: env
+  files: [greeting.txt]
+  envs: [settings.env]
+  literals:
+  - MODE=dev
+  - CONF=one=two
+  - PORT=8080
+  - ENABLED=true
+  - EMPTY=
+  - MATCH=a&b
+  - 'TAG="off"'
+  - EXTRA=台灣測試
+secretGenerator:
+- name: bucket
+  literals:
+  - TEST=example
+  - NOTE=fake
+generatorOptions:
+  labels:
+    stage: test
+  annotations:
+    generated: local

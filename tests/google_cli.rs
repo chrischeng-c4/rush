@@ -603,3 +603,161 @@ fn modern_patch_sources_are_atomic_and_rooted() {
         assert!(out.stdout.is_empty(), "{entry}");
     }
 }
+
+#[test]
+fn generated_configmaps_and_secrets_use_the_final_overlay_name() {
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/google/generators"
+    ));
+    let expected = include_bytes!("fixtures/google/generators/expected.yaml");
+    for cmd in ["kustomize build .", "kubectl kustomize ."] {
+        assert_native(fixture, cmd, expected);
+        parity(fixture, cmd);
+    }
+    let fx = Fixture::new("022-generate");
+    let dir = &fx.dir;
+    fs::write(
+        dir.join("sub/kustomization.yaml"),
+        "configMapGenerator:\n- name: foo\n  literals: [abc=xyz]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("kustomization.yaml"),
+        "resources: [sub]\nnamePrefix: p-\n",
+    )
+    .unwrap();
+    assert_native(dir,"kustomize build .",b"apiVersion: v1\ndata:\n  abc: xyz\nkind: ConfigMap\nmetadata:\n  name: p-foo-m44bbmkgtt\n");
+    parity(dir, "kustomize build .");
+    fs::write(
+        dir.join("kustomization.yaml"),
+        r#"generatorOptions:
+  disableNameSuffixHash: true
+secretGenerator:
+- name: testing
+  namespace: dev
+  type: Opaque
+  literals: [sample=fake]
+"#,
+    )
+    .unwrap();
+    assert_native(dir,"kustomize build .",b"apiVersion: v1\ndata:\n  sample: ZmFrZQ==\nkind: Secret\nmetadata:\n  name: testing\n  namespace: dev\ntype: Opaque\n");
+    parity(dir, "kubectl kustomize .");
+    symlink("../f.txt", dir.join("sub/linked")).unwrap();
+    fs::write(dir.join("sub/bad.env"), "USE_HOST_ENV\n").unwrap();
+    for source in [
+        "files: [linked]",
+        "files: [../../outside]",
+        "files: [https://example.invalid/x]",
+        "literals: [duplicate=1, duplicate=2]",
+        "envs: [bad.env]",
+        "type: Unsupported",
+        "behavior: merge",
+        "literals: [unbound]",
+    ] {
+        fs::write(
+            dir.join("sub/kustomization.yaml"),
+            format!("configMapGenerator:\n- name: test\n  {source}\n"),
+        )
+        .unwrap();
+        let out = native(dir)
+            .args(["-c", "kustomize build sub"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125), "{source} {out:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn mixed_resource_order_and_fixture_limits() {
+    let fx = Fixture::new("022-order");
+    let dir = &fx.dir;
+    let manifest = dir.join("resources.yaml");
+    let k = dir.join("kustomization.yaml");
+    let mut docs = Vec::new();
+    for (group,kinds) in [
+        ("v1","PersistentVolumeClaim PersistentVolume Service ServiceAccount Pod Secret ConfigMap Namespace"),
+        ("apps/v1","Deployment StatefulSet DaemonSet"),
+        ("batch/v1","Job CronJob"),
+        ("networking.k8s.io/v1","Ingress NetworkPolicy"),
+        ("policy/v1","PodDisruptionBudget"),
+        ("autoscaling/v2","HorizontalPodAutoscaler"),
+        ("rbac.authorization.k8s.io/v1","Role ClusterRole"),
+    ]{
+        for kind in kinds.split_whitespace(){
+            docs.push(format!("apiVersion: {group}\nkind: {kind}\nmetadata: {{name: resource}}\n"))
+        }
+    }
+    fs::write(&manifest, docs.join("---\n")).unwrap();
+    fs::write(&k, "resources: [resources.yaml]").unwrap();
+    for cmd in ["kubectl kustomize .", "kustomize build ."] {
+        parity(dir, cmd);
+    }
+    let build = || {
+        native(dir)
+            .args(["-c", "kustomize build ."])
+            .output()
+            .unwrap()
+    };
+    let types = String::from_utf8(build().stdout).unwrap();
+    let kinds = types
+        .lines()
+        .filter_map(|s| s.strip_prefix("kind: "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(kinds,"Namespace ServiceAccount Role ClusterRole ConfigMap Secret Service PersistentVolume PersistentVolumeClaim Deployment StatefulSet CronJob PodDisruptionBudget DaemonSet HorizontalPodAutoscaler Job Ingress NetworkPolicy Pod");
+
+    let shelved = || {
+        let out = build();
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(out.stdout.is_empty());
+    };
+    fs::write(dir.join("Kustomization"), "resources: []").unwrap();
+    shelved();
+    fs::remove_file(dir.join("Kustomization")).unwrap();
+    for config in [
+        "apiVersion: unknown/v1\nresources: [resources.yaml]",
+        "kind: Component\nresources: [resources.yaml]",
+        "resources: [https://example.invalid/base]",
+        "resources: [/etc/passwd]",
+        "resources: []\npatches: {bad: input}",
+    ] {
+        fs::write(&k, config).unwrap();
+        shelved();
+    }
+    let many = (0..100)
+        .map(|n| format!("apiVersion: v1\nkind: Service\nmetadata: {{name: svc-{n}}}\n"))
+        .collect::<Vec<_>>()
+        .join("---\n");
+    fs::write(&manifest, many).unwrap();
+    fs::write(
+        &k,
+        format!(
+            "resources: [resources.yaml]\ncommonAnnotations:\n  repeated: {}",
+            "X".repeat(50000)
+        ),
+    )
+    .unwrap();
+    shelved();
+    fs::write(
+        &k,
+        format!(
+            "resources: [resources.yaml]\nnamePrefix: {}",
+            "x".repeat(253)
+        ),
+    )
+    .unwrap();
+    shelved();
+    fs::write(
+        &manifest,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo"}}"#,
+    )
+    .unwrap();
+    fs::write(&k, "resources: [resources.yaml]").unwrap();
+    assert_native(
+        dir,
+        "kustomize build .",
+        b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n",
+    );
+}

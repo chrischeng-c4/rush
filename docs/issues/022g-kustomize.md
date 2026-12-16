@@ -18,11 +18,14 @@ kustomize 5.8.3 及 kubectl kustomize 5.8.1 共用渲染引擎。
 - [x] 第二批本機多層 base/overlay、namePrefix、nameSuffix、labels（含 includeSelectors、includeTemplates）、commonAnnotations 與 replicas。
 - [x] 第三批 `patches` 支援 JSON 6902 的 add、replace、test、remove、純量 copy/move。支援 YAML literal patch 及本機 patch 檔。Strategic Merge 限已知的容器、環境變數、volume 和 volumeMount 名稱鍵，args 與 command 用新清單覆蓋。
 - [ ] regex selector、進階 Strategic Merge 指示、replacements、components。
-- [ ] 第四批 configMapGenerator、secretGenerator、名稱雜湊與引用更新。遠端載入、Helm、外掛、edit 及進階轉換另驗。
+- [x] 第四批 configMapGenerator、secretGenerator、名稱雜湊與引用更新。支援明列的 literals、envs、UTF-8 files，generatorOptions 的 labels、annotations、disableNameSuffixHash。
+- [ ] 進階 generator 合併、二進位資料、遠端載入、Helm、外掛、edit 及進階轉換另驗。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - [core 範例](../../tests/fixtures/google/core-gke/SOURCE.md) 已用兩版上游產生相同 golden。`tests/google_cli.rs` 另測本機 overlay、重導向與 5,000 筆管線。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- [混合 patch 範例](../../tests/fixtures/google/patches/kustomization.yaml) 已比對兩個入口。只接受明確選取單一物件的目標。無法套用時原子回退。
+- [混合 patch 範例](../../tests/fixtures/google/patches/kustomization.yaml) 已比對兩個入口。只接受明確選取單一物件的目標。任何一步無法套用都會在輸出之前回退。
+- [Generator 範例](../../tests/fixtures/google/generators/kustomization.yaml) 只使用假資料。兩版上游的雜湊以空字串作名稱欄位，見 [5.8.3 的 hasher](https://github.com/kubernetes-sigs/kustomize/blob/kustomize/v5.8.3/api/hasher/hasher.go)。重用 Rush SHA-256，驗證正規排序、HTML 字元、中文字與名稱引用。
+- `mixed_resource_order_and_fixture_limits` 驗證 18 種資源的排序及重複套用大型註解的限制。多層 overlay 共用 8 MiB 複製預算。

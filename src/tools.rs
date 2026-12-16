@@ -2077,6 +2077,13 @@ impl Sha256 {
     }
 }
 
+/// SHA-256 text used by local Kustomize name suffixes.
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(input);
+    digest.finish()
+}
+
 fn hash_fd(fd: i32, sha256: bool) -> Result<String, i32> {
     let mut buf = vec![0u8; 65536];
     if sha256 {

@@ -4,7 +4,7 @@
 use super::{identity, object_mut, set, valid_fields, Json};
 use std::collections::BTreeMap;
 
-fn object<'a>(v: &'a mut Json, path: &[&str]) -> Option<&'a mut Json> {
+pub(super) fn object<'a>(v: &'a mut Json, path: &[&str]) -> Option<&'a mut Json> {
     let mut cur = v;
     for segment in path {
         if cur.get(segment).is_none() {
@@ -90,7 +90,7 @@ fn metadata(doc: &mut Json, config: &Json, kind: &str) -> Option<()> {
     Some(())
 }
 
-type Names = BTreeMap<(String, String), String>;
+pub(super) type Names = BTreeMap<(String, String), String>;
 
 fn rename_ref(v: &mut Json, key: &str, kind: &str, names: &Names) -> Option<()> {
     if let Some((_, value)) = object_mut(v)?.iter_mut().find(|(k, _)| k == key) {
@@ -209,6 +209,9 @@ pub(super) fn apply(config: &Json, docs: &mut [Json]) -> Option<()> {
         metadata(doc, config, &kind)?;
         if rename {
             let next = format!("{prefix}{name}{suffix}");
+            if next.len() > 253 {
+                return None;
+            }
             if names.insert((kind, name), next.clone()).is_some() {
                 return None;
             }
@@ -219,18 +222,23 @@ pub(super) fn apply(config: &Json, docs: &mut [Json]) -> Option<()> {
         return None;
     }
     if rename {
-        for doc in docs {
-            let kind = doc.get_str("kind")?;
-            if kind == "ServiceAccount" {
-                // Kustomize updates imagePullSecrets here but leaves the
-                // independently managed token list in "secrets" untouched.
-                references(doc, &names)?;
-            } else if matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet" | "Pod") {
-                if kind == "StatefulSet" {
-                    rename_ref(object(doc, &["spec"])?, "serviceName", "Service", &names)?
-                }
-                references(object(doc, &["spec"])?, &names)?;
+        resolve(docs, &names)?;
+    }
+    Some(())
+}
+
+pub(super) fn resolve(docs: &mut [Json], names: &Names) -> Option<()> {
+    for doc in docs {
+        let kind = doc.get_str("kind")?;
+        if kind == "ServiceAccount" {
+            // Kustomize updates imagePullSecrets here but leaves the
+            // independently managed token list in "secrets" untouched.
+            references(doc, names)?;
+        } else if matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet" | "Pod") {
+            if kind == "StatefulSet" {
+                rename_ref(object(doc, &["spec"])?, "serviceName", "Service", names)?
             }
+            references(object(doc, &["spec"])?, names)?;
         }
     }
     Some(())
