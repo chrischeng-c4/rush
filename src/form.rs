@@ -875,6 +875,8 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             "--flatten",
         ],
         "gws" => &[
+            "--spreadsheet",
+            "--range",
             "--params",
             "--format",
             "--api-version",
@@ -914,6 +916,7 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             | "--available"
             | "--v2"
             | "--page-all"
+            | "--resolve-refs"
             | "--enable-helm"
             | "-l"
             | "-r"

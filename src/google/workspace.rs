@@ -28,6 +28,7 @@ pub(crate) fn known_word(word: &str) -> bool {
             | "events"
             | "modelarmor"
             | "schema"
+            | "+read"
             | "auth"
             | "send"
             | "create"
@@ -48,12 +49,15 @@ impl Method {
         let Some((service, rest)) = words.split_first() else {
             return false;
         };
-        let matches_service = match self.service() {
-            "admin" => matches!(*service, "reports" | "admin-reports"),
-            "workspaceevents" => *service == "events",
-            other => *service == other,
-        };
-        matches_service && self.id.split('.').skip(1).eq(rest.iter().copied())
+        self.accepts_service(service) && self.id.split('.').skip(1).eq(rest.iter().copied())
+    }
+
+    fn accepts_service(&self, service: &str) -> bool {
+        match self.service() {
+            "admin" => matches!(service, "reports" | "admin-reports"),
+            "workspaceevents" => service == "events",
+            other => service == other,
+        }
     }
 
     fn valid_resource(&self, value: &str) -> bool {
@@ -88,7 +92,7 @@ impl Method {
         Some(Some(doc))
     }
 
-    fn definition<'a>(&self, doc: &'a Json) -> Option<&'a Json> {
+    fn origin<'a>(&self, doc: &'a Json) -> Option<&'a str> {
         if doc.get_str("name")? != self.service() || doc.get_str("version")? != self.version {
             return None;
         }
@@ -96,6 +100,11 @@ impl Method {
         if root.strip_suffix('/')? != self.origin {
             return None;
         }
+        Some(root)
+    }
+
+    fn definition<'a>(&self, doc: &'a Json) -> Option<&'a Json> {
+        let root = self.origin(doc)?;
         let mut resource = doc;
         let mut parts = self.id.split('.');
         parts.next()?;
@@ -241,6 +250,28 @@ fn paging(a: &Args<'_>) -> Option<Option<Paging>> {
 }
 
 pub(super) fn parse(args: &[String]) -> Option<Read> {
+    if matches!(args,[service,helper,..] if service=="sheets" && helper=="+read") {
+        let flags = Args::parse(&args[2..], &["--spreadsheet", "--range", "--format"], &[])?;
+        if !flags.words.is_empty() {
+            return None;
+        }
+        // gws 0.22.5's +read calls the values.get executor with the default
+        // (JSON) printer, including when a valid global --format is supplied.
+        Format::parse(flags.get("--format").unwrap_or("json"))?;
+        let method = METHODS
+            .iter()
+            .find(|m| m.id == "sheets.spreadsheets.values.get")?;
+        let mut fields = Vec::new();
+        field(&mut fields, "spreadsheetId", flags.get("--spreadsheet")?);
+        field(&mut fields, "range", flags.get("--range")?);
+        let params = Json::Object(fields);
+        return method.valid_params(&params).then_some(Read {
+            method,
+            params,
+            paging: None,
+            format: Format::Json,
+        });
+    }
     let a = Args::parse(
         args,
         &[

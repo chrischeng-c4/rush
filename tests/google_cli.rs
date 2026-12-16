@@ -772,7 +772,9 @@ fn workspace_method_schema_uses_a_fresh_disk_cache_without_auth() {
     let file = cache.join("drive_v3.json");
     let spec = r##"{
         "name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/drive/v3/",
-        "schemas":{"FileList":{"type":"object","description":"A page","properties":{
+        "schemas":{
+        "File":{"type":"object","description":"A file","properties":{"id":{"type":"string","readOnly":true}}},
+        "FileList":{"type":"object","description":"A page","properties":{
             "files":{"type":"array","readOnly":true,"items":{"$ref":"File"}},
             "nextPageToken":{"type":"string","description":"Continuation token"}
         }}},
@@ -801,8 +803,42 @@ fn workspace_method_schema_uses_a_fresh_disk_cache_without_auth() {
         assert!(text.contains(field), "{text}");
     }
     parity(dir, cmd);
-    for unsupported in [
+    for spec_cmd in [
+        "gws schema drive.File",
+        "gws schema drive.FileList",
+        "gws schema drive.FileList --resolve-refs",
         "gws schema drive.files.list --resolve-refs",
+    ] {
+        parity(dir, spec_cmd);
+        let out = run(spec_cmd);
+        assert!(out.status.success(), "{out:?}");
+        if spec_cmd.ends_with("--resolve-refs") {
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.contains("A file")
+                    && text.contains("A page")
+                    && text.contains("\"$ref\": \"File\""),
+                "{text}"
+            );
+        }
+    }
+    fs::write(
+        &file,
+        spec.replace("\"$ref\":\"File\"", "\"$ref\":\"FileList\""),
+    )
+    .unwrap();
+    assert_eq!(
+        run("gws schema drive.FileList --resolve-refs")
+            .status
+            .code(),
+        Some(125)
+    );
+    fs::write(&file, spec).unwrap();
+    for unsupported in [
+        "gws schema drive.files.list --unverified",
+        "gws schema drive.FileMissing",
+        "gws schema drive.File/Other",
+        "gws schema unverified.File",
         "gws schema drive.files.delete",
         "gws schema drive.files.get",
         "gws schema ../../../test",

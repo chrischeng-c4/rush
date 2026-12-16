@@ -440,6 +440,14 @@ fn workspace_methods_parameters_and_identity() {
             "\"values\"",
         ),
         (
+            "gws sheets +read --spreadsheet ID --range A1:B5",
+            "\"values\"",
+        ),
+        (
+            "gws sheets +read --spreadsheet=ID --range=A1:B5 --format=csv",
+            "\"values\"",
+        ),
+        (
             r#"gws gmail users messages list --params '{"userId":"me"}'"#,
             "\"messages\"",
         ),
@@ -460,7 +468,7 @@ fn workspace_methods_parameters_and_identity() {
     assert!(out.contains("\"reason\": \"forbidden\""));
     assert!(err.is_empty());
     let records = m.log.lock().unwrap().clone();
-    assert_eq!(records.len(), 11);
+    assert_eq!(records.len(), 13);
     let (discovery, api): (Vec<_>, Vec<_>) = records
         .iter()
         .partition(|r| r.starts_with("GET /discovery/"));
@@ -472,7 +480,10 @@ fn workspace_methods_parameters_and_identity() {
     assert!(discovery
         .iter()
         .all(|r| !r.contains("Bearer ") && !r.contains("quota-demo")));
-    assert_eq!(api.len(), 8);
+    assert_eq!(api.len(), 10);
+    assert!(api[3..=5]
+        .iter()
+        .all(|r| r.starts_with("GET /v4/spreadsheets/ID/values/A1%3AB5")));
     assert!(api[0].contains("pageSize=10&q=private+search"));
     assert!(api[2].contains("ranges=A&ranges=B"));
     assert!(api.iter().all(|r| r.starts_with("GET ")
@@ -480,6 +491,12 @@ fn workspace_methods_parameters_and_identity() {
         && r.contains("X-Goog-User-Project: quota-demo")
         && !r.contains("ya29.fake_cloud")));
     for cmd in [
+        "gws sheets +read --spreadsheet ID",
+        "gws sheets +read --spreadsheet ID --range 'A1' --dry-run",
+        "gws sheets +read --spreadsheet ID --range A1 extra",
+        "gws sheets +read --spreadsheet .. --range A1",
+        "gws sheets +append --spreadsheet ID --range A1",
+        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws sheets +read --spreadsheet ID --range A1",
         "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws drive files list",
         "GOOGLE_WORKSPACE_CLI_TOKEN='' gws drive files list",
         "gws drive files get --params '{}'",

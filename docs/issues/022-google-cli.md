@@ -14,7 +14,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
 | [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批、預設表格、YAML 與投影組合 | 022b |
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、萬用字元、容量、MD5 與分段 cat | 022b |
-| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、分頁與四種格式 | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、Sheets +read、分頁與四種格式 | 022b |
 | [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 22 種資源、表格、Pod logs 與 JSONPath 子集 | 022a、022b |
 | [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch、component、replacement、generator 子集 | 022a |
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |

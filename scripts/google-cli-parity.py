@@ -389,6 +389,13 @@ def discovery(directory, base):
         url = base + urlsplit(row["base"]).path if base else row["base"]
         root = (base or "https://" + urlsplit(row["base"]).netloc) + "/"
         doc = docs.setdefault(service, dict(name=service, version=version, rootUrl=root, baseUrl=url))
+        if service == "drive":
+            doc["schemas"] = {
+                "FileList": dict(type="object", properties={"files": {"type": "array", "items": {"$ref": "File"}}}),
+                "File": dict(type="object", properties={"id": {"type": "string", "readOnly": True},
+                                                        "owner": {"$ref": "User", "description": "Owner"}}),
+                "User": dict(type="object", description="Account", properties={"displayName": {"type": "string"}}),
+            }
         node = doc
         for resource_name in levels:
             node = node.setdefault("resources", {}).setdefault(resource_name, {})
@@ -399,6 +406,8 @@ def discovery(directory, base):
                                type="integer" if isinstance(value, int) else "string")
         info = dict(httpMethod="GET", path=path, id=row["method"], parameters=fields,
                     scopes=[row["scope"]])
+        if row["method"] == "drive.files.list":
+            info["response"] = {"$ref": "FileList"}
         if "flatPath" in row:
             info["flatPath"] = row["flatPath"]
         node.setdefault("methods", {})[name] = info
@@ -633,6 +642,12 @@ def cases():
                "--page-delay", "0", "--format", fmt]
     for schema in ("drive.files.list", "sheets.spreadsheets.values.get", "slides.presentations.get"):
         yield ["gws", "schema", schema]
+    for schema in ("drive.File", "drive.FileList", "drive.User"):
+        yield ["gws", "schema", schema]
+    for schema in ("drive.FileList", "drive.files.list"):
+        yield ["gws", "schema", schema, "--resolve-refs"]
+    for suffix in ([], ["--format", "csv"], ["--format", "table"]):
+        yield ["gws", "sheets", "+read", "--spreadsheet", "ID", "--range", "A1:B5", *suffix]
     yield ["kubectl", "--kubeconfig=kube-plugin", "get", "pods", "-o", "json"]
     yield ["kustomize", "build", str(OVERLAY)]
     yield ["kubectl", "kustomize", str(OVERLAY)]
@@ -847,9 +862,62 @@ def startup_and_auth(rush, before, times):
     return 0
 
 
+def cached_schemas(rush, source):
+    """Compare only public, revision-pinned Discovery files, with no authentication."""
+    original = shutil.which("gws")
+    if not original:
+        raise RuntimeError("gws is required for --schema-cache")
+    with tempfile.TemporaryDirectory(prefix="r022-schema-", dir="/tmp") as directory:
+        dest = Path(directory) / "cache"
+        dest.mkdir()
+        targets, docs = set(), {}
+        for row in METHODS:
+            svc, version = row["service"], row["version"]
+            filename = f"{svc}_{version}.json"
+            if filename not in docs:
+                # Accept both the gws cache names and the Google API Python client names.
+                src = source / filename
+                if not src.is_file():
+                    src = source / f"{svc}.{version}.json"
+                doc = json.loads(src.read_text())
+                for key, value in [("name", svc), ("version", version), ("revision", row["revision"])]:
+                    if doc.get(key) != value:
+                        raise ValueError(f"unexpected {key} for {filename}")
+                (dest / filename).write_text(json.dumps(doc))
+                docs[filename] = doc
+            current = docs[filename]
+            parts = row["method"].split(".")
+            for part in parts[1:-1]:
+                current = current["resources"][part]
+            definition = current["methods"][parts[-1]]
+            if definition["httpMethod"] != "GET" or definition["id"] != row["method"]:
+                raise ValueError("unexpected method in " + filename)
+            targets.add(row["command"])
+            ref = definition.get("response", {}).get("$ref")
+            if ref:
+                targets.add(row["command"].split(".")[0] + "." + ref)
+        targets.update(key + " --resolve-refs" for key in (
+            "drive.FileList", "drive.files.list", "drive.File", "sheets.ValueRange", "sheets.spreadsheets.values.get"))
+        checked = failed = 0
+        for locale in ("C", "en_US.UTF-8"):
+            base = dict(HOME=directory, LC_ALL=locale, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=directory,
+                        http_proxy="http://127.0.0.1:1", https_proxy="http://127.0.0.1:1")
+            for key in sorted(targets):
+                args = ["gws", "schema", *key.split()]
+                expected, _ = sample([original, *args[1:]], dict(base, PATH=os.environ["PATH"]))
+                actual, _ = sample([rush, "-c", shlex.join(args)], dict(base, PATH="", RUSH_TOOL_STRICT="1"))
+                if expected[0] or actual != expected:
+                    print("FAIL", key, locale, expected[0], actual[0])
+                    failed += 1
+                checked += 1
+        print(f"{len(docs)} documents, {checked} schema comparisons, {failed} mismatches")
+        return int(failed > 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rush", type=Path, default=ROOT / "target/release/rush")
+    parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
@@ -858,6 +926,8 @@ def main():
     if options.samples < 0 or not 0 <= options.parallel <= 64:
         parser.error("samples must be nonnegative and parallelism 0 to 64")
     rush = options.rush.resolve(strict=True)
+    if options.schema_cache:
+        return cached_schemas(rush, options.schema_cache)
     if options.startup_before:
         if not 1 <= options.samples <= 250:
             parser.error("startup tests require 1 to 250 samples (bounded credential cache)")

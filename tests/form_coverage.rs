@@ -95,6 +95,7 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "gcloud compute instances list --project secret-proj-ghp_SECRET123",
         r#"gws drive files list --params '{"q":"private-repo alice"}'"#,
         "gws gmail users messages get --SECRET=credentials",
+        "gws sheets +read --spreadsheet secret_project --range credentials",
         "gsutil ls gs://secret_project/credentials",
         "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
         "kubectl logs alice -c credentials --tail=10 --prefix",
