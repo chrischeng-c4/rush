@@ -72,31 +72,46 @@ fn is_version_dependent_err(e: &str) -> bool {
     e == VERSION_FALLBACK || e.starts_with("Cannot index ") || e.starts_with("Cannot iterate over ")
 }
 
-fn run_external_jq(args: &[String], stdin_data: Option<&[u8]>, io: &mut Io) -> Option<i32> {
-    use std::io::Write;
+fn run_external_jq(args: &[String], stdin_data: Option<&[u8]>, io: &mut Io) -> i32 {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new("jq");
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+    cmd.args(args);
+    if let Some(bytes) = stdin_data {
+        // Never wait for jq to read a full pipe while its output pipe is
+        // also full. stdin is already consumed, so it cannot be retried.
+        let Some(fd) = crate::agent::input_fd(bytes) else {
+            tools::msg(io, "rush: jq: cannot forward standard input");
+            return 1;
+        };
+        // SAFETY: input_fd transfers a fresh, open descriptor to its caller.
+        cmd.stdin(unsafe { OwnedFd::from_raw_fd(fd) });
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().ok()?;
-    if let Some(bytes) = stdin_data {
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(bytes);
+    io.flush();
+    if io.capture {
+        cmd.stdout(Stdio::piped());
+    }
+    match cmd.spawn().and_then(|child| child.wait_with_output()) {
+        Ok(out) => {
+            if io.capture {
+                io.write(&out.stdout);
+            }
+            out.status
+                .code()
+                .unwrap_or_else(|| 128 + out.status.signal().unwrap_or(0))
+        }
+        Err(e) => {
+            tools::msg(io, &format!("rush: jq: {e}"));
+            if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            }
         }
     }
-    let out = child.wait_with_output().ok()?;
-    if !out.stdout.is_empty() {
-        io.write(&out.stdout);
-    }
-    if !out.stderr.is_empty() {
-        io.flush();
-        sys::write_all(2, &out.stderr);
-    }
-    Some(out.status.code().unwrap_or(1))
 }
 
 pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
@@ -139,9 +154,7 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
                     && is_version_dependent_err(&e)
                     && std::env::var_os("RUSH_TOOL_STRICT").is_none()
                 {
-                    if let Some(code) = run_external_jq(args, None, io) {
-                        return Some(code);
-                    }
+                    return Some(run_external_jq(args, None, io));
                 }
                 tools::msg(io, &format!("jq: error (at <unknown>): {e}"));
                 return Some(5);
@@ -186,7 +199,7 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         &mut last_truthy,
     );
     if status == STREAM_FALLBACK {
-        return run_external_jq(args, (file == "-").then_some(&data), io);
+        return Some(run_external_jq(args, (file == "-").then_some(&data), io));
     }
     Some(exit_code_for(
         cfg.exit_status,

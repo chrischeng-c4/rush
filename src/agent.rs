@@ -1847,7 +1847,7 @@ pub(crate) fn temp_file() -> Option<i32> {
 }
 
 /// A file with these bytes, open to read at its start. It has no name.
-fn input_fd(data: &[u8]) -> Option<i32> {
+pub(crate) fn input_fd(data: &[u8]) -> Option<i32> {
     if data.len() <= 8192 {
         // a pipe holds this much with no reader
         let (r, w) = sys::pipe_cloexec()?;
