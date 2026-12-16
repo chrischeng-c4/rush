@@ -300,3 +300,201 @@ fn zsh_lastpipe_reads_and_assignments_keep_their_state() {
         assert_eq!(fs::read(p.0.dir.join("cwd")).unwrap(), cwd);
     }
 }
+
+#[test]
+fn early_consumers_finish_before_stdin_closes() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let p = Pipes::new("023-live-input");
+    for (cmd, input, expected) in [
+        ("cat | grep foo | head -1", "foo\n", "foo\n"),
+        ("cat | grep '^foo' | head -1", "bar\nfoo\n", "foo\n"),
+        ("cat | sed '1q' | wc -l", "a\n", "       1\n"),
+        ("cat | grep -q x | wc -c", "x\n", "       0\n"),
+        ("cat | tr a b | cut -c 1 | head -1", "abc\n", "b\n"),
+    ] {
+        let mut child = p
+            .cmd(RUSH)
+            .args(["-c", cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        writer.write_all(input.as_bytes()).unwrap();
+        // Do not supply EOF until the command has exited.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                drop(writer);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("waited for EOF: {cmd}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(writer);
+        let got = child.wait_with_output().unwrap();
+        assert!(
+            got.status.success() && got.stderr.is_empty(),
+            "{cmd} {got:?}"
+        );
+        assert_eq!(got.stdout, expected.as_bytes(), "{cmd}");
+    }
+}
+
+#[test]
+fn xargs_children_see_empty_input_even_when_the_shell_has_more_data() {
+    let p = Pipes::new("023-xargs-stdin");
+    for (cmd, groups) in [
+        (
+            "printf '%s\\n' - | xargs cat | wc -l; cat",
+            &["printf|xargs|wc"][..],
+        ),
+        (
+            "printf '%s\\0' - | xargs -0 cat | wc -l; cat",
+            &["printf|xargs|wc"],
+        ),
+        (
+            "printf '%s\\n' foo | xargs grep | wc -l; cat",
+            &["printf|xargs|wc"],
+        ),
+        (
+            "printf '%s\\0' - | xargs -0 jq . | wc -l; cat",
+            &["printf|xargs|wc"],
+        ),
+        ("printf '%s\\n' -l | xargs wc; cat", &["printf|xargs"]),
+        ("printf '%s\\n' -1 | xargs head; cat", &["printf|xargs"]),
+        ("printf '%s\\n' -1 | xargs tail; cat", &["printf|xargs"]),
+        (
+            "printf '%s\\n' /dev/stdin | xargs cat | wc -l; cat",
+            &["printf|xargs|wc"],
+        ),
+    ] {
+        if cmd.contains("jq") && !std::path::Path::new("/usr/bin/jq").is_file() {
+            continue;
+        }
+        let run = |name| {
+            let mut c = p.cmd(name);
+            c.args(["-c", cmd])
+                .stdin(fs::File::open(p.0.dir.join("f.txt")).unwrap());
+            c
+        };
+        let got = p.run(&mut run(RUSH), groups);
+        assert_eq!(got, run("/bin/zsh").output().unwrap(), "{cmd}");
+    }
+}
+
+#[test]
+fn partial_records_and_split_codepoints_are_preserved() {
+    let p = Pipes::new("023-split");
+    let row = format!("{}中foo:1\n", "a".repeat(65535));
+    fs::write(
+        p.0.dir.join("split"),
+        format!("{row}{row}foo:2\nbar:3\nfoo:4"),
+    )
+    .unwrap();
+    for (cmd, shape) in [
+        ("cat split | grep foo | wc -lc", "cat|grep|wc"),
+        ("cat split | grep -n '^foo' | wc -c", "cat|grep|wc"),
+        ("cat split | sed -n '$p' | wc -c", "cat|sed|wc"),
+        ("cat split | sed 's/foo/ok/g' | wc -c", "cat|sed|wc"),
+        ("cat split | tr a z | wc -c", "cat|tr|wc"),
+        ("cat split | tr -s a | wc -c", "cat|tr|wc"),
+        ("cat split | tr -d a | sort -u | wc -l", "cat|tr|sort|wc"),
+        ("cat split | uniq -c | wc -l", "cat|uniq|wc"),
+        ("cat split | cut -d: -f2 | wc -c", "cat|cut|wc"),
+        ("cat split | awk -F: '{print $2}' | wc -c", "cat|awk|wc"),
+        ("cat split | tail -n 2 | wc -c", "cat|tail|wc"),
+        ("cat split | head -n 2 | wc -c", "cat|head|wc"),
+        ("cat split | shasum -a 256 | cut -c 1-64", "cat|shasum|cut"),
+        (
+            "cat split | base64 | base64 -D | wc -c",
+            "cat|base64|base64|wc",
+        ),
+        ("cat split | cat -n | wc -lc", "cat|cat|wc"),
+    ] {
+        p.parity(cmd, &[shape]);
+    }
+}
+
+#[test]
+fn large_data_stays_single_pass_and_does_not_repeat_a_diagnostic() {
+    let p = Pipes::new("023-large");
+    let path = p.0.dir.join("large");
+    let mut f = fs::File::create(path).unwrap();
+    use std::io::Write;
+    let block = format!("{}foo\n", "a".repeat(1020)).repeat(1024);
+    for _ in 0..17 {
+        f.write_all(block.as_bytes()).unwrap();
+    }
+    drop(f);
+    p.parity("cat missing large | grep foo | wc -c", &["cat|grep|wc"]);
+    p.parity("cat large | grep foo | /usr/bin/head -n 2", &["cat|grep"]);
+    p.parity(
+        "/bin/cat large | grep foo | head -n 3 | wc -l",
+        &["grep|head|wc"],
+    );
+}
+
+#[test]
+fn unsupported_forms_only_split_their_own_edges() {
+    let p = Pipes::new("023-decline");
+    for (cmd, shapes) in [
+        (
+            "cat f.txt | grep foo | grep -m1 foo | sort | wc -l",
+            &["cat|grep", "sort|wc"][..],
+        ),
+        (
+            "cat f.txt | grep foo | xargs -n 1 echo | sort | wc -l",
+            &["cat|grep", "sort|wc"],
+        ),
+        (
+            "grep -m1 foo f.txt | sort | uniq | /bin/cat",
+            &["sort|uniq"],
+        ),
+        (
+            "cat f.txt | grep foo | head -n 1 | /bin/cat",
+            &["cat|grep|head"],
+        ),
+        ("cat f.txt | grep x f.txt | sort", &["grep|sort"]),
+        (
+            "set -o pipefail; cat big.txt | grep -q line | wc -l",
+            &["grep|wc"],
+        ),
+        (
+            "set -o pipefail; cat big.txt | sed '1q' | wc -l",
+            &["sed|wc"],
+        ),
+        ("set -o pipefail; cat big.txt | grep -l line", &[]),
+        ("cat f.txt | grep -n -C1 foo | wc -c", &["cat|grep|wc"]),
+        ("cat f.txt | wc -l | cat -", &["cat|wc|cat"]),
+        (
+            "cat f.txt | tr -s a | /bin/cat | tail -1 | wc -c",
+            &["cat|tr", "tail|wc"],
+        ),
+        (
+            "cat f.txt | grep foo | sort | uniq -d | wc -l",
+            &["cat|grep|sort|uniq|wc"],
+        ),
+    ] {
+        p.parity(cmd, shapes);
+    }
+}
+
+#[test]
+fn real_writers_are_boundaries_and_execute_exactly_once() {
+    let p = Pipes::new("023-tee");
+    let out = p.run(
+        p.cmd(RUSH)
+            .args(["-c", "cat f.txt | grep foo | tee -a saved | sort | wc -l"]),
+        &["cat|grep", "sort|wc"],
+    );
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"       2\n");
+    assert_eq!(
+        fs::read(p.0.dir.join("saved")).unwrap(),
+        b"beta foo\nepsilon foo bar\n"
+    );
+}
