@@ -53,7 +53,7 @@ fn late_error(name: &str, args: &[String]) -> bool {
 }
 
 /// True if standard output and standard error are one file or pipe, not a terminal.
-fn one_place() -> bool {
+pub(crate) fn one_place() -> bool {
     let id = |fd| fstat(fd).map(|s| (s.st_dev, s.st_ino));
     unsafe { libc::isatty(1) == 0 && id(1) == id(2) }
 }

@@ -3706,12 +3706,52 @@ pub(crate) fn trace(route: &str, reason: &str) {
     }
 }
 
+/// Only errors raised by Rush itself. Never parse or rewrite a tool's stderr.
+pub(crate) enum Diagnostic<'a> {
+    NoMatch(&'a str),
+    NotFound(&'a str),
+    PermissionDenied(&'a str),
+    GuardDenied(&'a str),
+}
+
+impl Diagnostic<'_> {
+    /// True if this replaces the normal message. Keep all formatting and
+    /// opt-in checks off successful calls, even when the option is enabled.
+    #[cold]
+    pub(crate) fn emit(self) -> bool {
+        if std::env::var_os("RUSH_AGENT_ERRORS").as_deref() != Some(OsStr::new("json"))
+            || std::env::var_os("RUSH_AGENT_COMPARE").as_deref() == Some(OsStr::new("1"))
+            || crate::tools::one_place()
+        {
+            return false;
+        }
+        let (code, field, value) = match self {
+            Self::NoMatch(s) => ("glob_no_match", "pattern", s),
+            Self::NotFound(s) => ("command_not_found", "command", s),
+            Self::PermissionDenied(s) => ("permission_denied", "command", s),
+            Self::GuardDenied(s) => ("guard_denied", "reason", s),
+        };
+        use std::fmt::Write;
+        let mut out = format!(r#"{{"source":"rush","error":"{code}""#);
+        if let Some(place) = zsh::get() {
+            let _ = write!(out, ",\"line\":{}", place.line);
+        }
+        let _ = write!(out, ",\"{field}\":");
+        crate::ipc::write_json_str(&crate::ipc::redact_secrets(value), &mut out);
+        out.push_str("}\n");
+        sys::write_all(2, out.as_bytes());
+        true
+    }
+}
+
 /// The guard does not let the command run. Status 126: the command cannot run.
 pub fn blocked(reason: &str) -> ! {
     trace("blocked", reason);
     crate::ipc::send_telem_start("blocked", reason, "", false);
     crate::ipc::send_telem_end(Some("blocked"), 0, 126);
-    sys::err(&format!("guard: not run: {reason}"));
+    if !Diagnostic::GuardDenied(reason).emit() {
+        sys::err(&format!("guard: not run: {reason}"));
+    }
     sys::exit_process(126)
 }
 

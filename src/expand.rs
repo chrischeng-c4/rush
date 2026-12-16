@@ -281,6 +281,9 @@ impl Shell {
     }
 
     pub fn no_match(&self, word: &str) {
+        if self.opts.guard && crate::agent::Diagnostic::NoMatch(word).emit() {
+            return;
+        }
         let message = format!("no matches found: {word}");
         zsh::err(None, &message, &message);
     }

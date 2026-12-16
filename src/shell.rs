@@ -2818,12 +2818,23 @@ impl Shell {
                     && path.split(':').any(|d| {
                         std::fs::metadata(format!("{d}/{}", argv[0])).is_ok_and(|m| m.is_file())
                     });
-                let (zsh, status) = if argv[0].is_empty() || denied {
-                    (format!("permission denied: {}", argv[0]), 126)
+                use crate::agent::Diagnostic;
+                let (message, status, diagnostic) = if argv[0].is_empty() || denied {
+                    (
+                        "permission denied",
+                        126,
+                        Diagnostic::PermissionDenied(&argv[0]),
+                    )
                 } else {
-                    (format!("command not found: {}", argv[0]), 127)
+                    ("command not found", 127, Diagnostic::NotFound(&argv[0]))
                 };
-                zsh::err(None, &zsh, &format!("{}: command not found", argv[0]));
+                if !self.opts.guard || !diagnostic.emit() {
+                    zsh::err(
+                        None,
+                        &format!("{message}: {}", argv[0]),
+                        &format!("{}: command not found", argv[0]),
+                    );
+                }
                 return Launch::Done(status);
             }
         };
