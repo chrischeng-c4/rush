@@ -314,6 +314,55 @@ fn jq_multiple_file_failures_preserve_output_status_and_filename() {
 }
 
 #[test]
+fn jq_can_delegate_a_large_stdin_without_blocking_on_its_output() {
+    use std::time::{Duration, Instant};
+    let p = Pipes::new("021-jq-large-stdin");
+    let d = &p.fx.dir;
+    // The first record requires the installed version's error message.
+    // Both the remaining input and the resulting output exceed a pipe.
+    let data = "\"bad\"\n".to_string() + &"{\"name\":\"alpha\"}\n".repeat(30000);
+    fs::write(d.join("stream.json"), data).unwrap();
+    let inv = format!(
+        "eval 'jq -r .name < stream.json' < /dev/null && pwd -P >| {}/cwd",
+        d.display()
+    );
+    let run = |exe: &str, flag: &str| {
+        let out = d.join("out");
+        let mut child = common::isolated(&mut Command::new(exe))
+            .current_dir(d)
+            .args([flag, &inv])
+            .env("HOME", d)
+            .env("ZDOTDIR", d)
+            .env("PWD", d)
+            .env("TMPDIR", d)
+            .env("RUSH_DAEMON_DIR", d.join("disabled"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{exe} blocked forwarding stdin to jq");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = child.wait_with_output().unwrap();
+        (result.status, result.stderr, fs::read(out).unwrap())
+    };
+    let want = run("/bin/zsh", "-c");
+    let got = run(RUSH, "--agent-prefix");
+    assert_eq!(got.0, want.0);
+    assert_eq!(got.1, want.1);
+    assert!(got.2 == want.2, "truncated or duplicated jq output");
+}
+
+#[test]
 fn jq_reports_the_same_error_in_and_out_of_pipes() {
     let p = Pipes::new("021-bad-json");
     for locale in ["C", "en_US.UTF-8"] {
