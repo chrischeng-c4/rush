@@ -1,6 +1,6 @@
 [package]
 name = "rush"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "rush — a fast POSIX-subset shell for coding agents and people"
 license = "MIT"

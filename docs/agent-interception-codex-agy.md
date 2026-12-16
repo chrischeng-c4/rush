@@ -77,6 +77,8 @@ Measured on macOS against `Antigravity.app` (`language_server`) and `run_command
 
 ## 3. Non-Invasive Integration Architecture & Rollback
 
+Agent execution is [P0](performance.md). For each integration, check which shell processes actually start and measure the CPU cost per tool call, including any outer shell and nested shims. A PTY or an inherited `RUSH_UI=compact` alone must never cause Rush to initialize its line editor for a `-c` invocation. Interactive features belong to the REPL.
+
 ### 3.1 Alignment with `RUSH_SHIM_DIR` (`019`) and `rush agent` (`008`)
 
 `rush` already supports multi-agent dialect shims (`src/agent.rs::Dialect::from_argv0`, tested in `tests/multi_agent_shims.rs`):

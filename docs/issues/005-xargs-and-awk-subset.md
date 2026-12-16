@@ -4,12 +4,16 @@
 - 優先級：P1
 - 依賴：004（同一批的工具）、008、010
 
-## 問題
+## 2026-12-16 的更新
+
+[021](021-agent-pipelines.md) 加入 `find data -name '*.json' -print0 | xargs -0 jq -r '.name'`。小批次以 NUL 分隔，空白、換行、反斜線與引號均保留。大批次、非 UTF-8 與指定分批方式交給原生 xargs。工具超出內建範圍不必重啟 shell。[023](023-partial-pipeline-fusion.md) 讓唯讀子命令的 xargs 也可以在合併區段中間。每批組好參數後仍要檢查 guard，子命令讀取空的標準輸入。下游無法合併時不得重跑任何批次。
+
+## 原始問題
 
 - `awk` 出現 2549 次（2026-12-13，rush:console），是未覆蓋的第二大小工具。
 - `xargs` 出現 443 次。
 
-目前這兩者都由外部程式執行。`xargs` 還會再啟動它所帶的程式，所以一次 `xargs` 呼叫通常有兩次以上的程式啟動。
+當時兩者都由外部程式執行。`xargs` 還會再啟動它所帶的程式，所以一次 `xargs` 呼叫通常有兩次以上的程式啟動。
 
 ## 範圍
 
@@ -27,14 +31,14 @@
 ## 不在範圍
 
 - `awk` 的正規表示式、變數、函式、多個 `BEGIN`/`END` 等通用語法。
-- `xargs -P`、`-I`、`-0`、`-n`、`-s`。這些交給外部程式。
+- `xargs -P`、`-I`、`-n`、`-s` 及其與 `-0` 的組合交給外部程式。
 
 ## 驗收條件
 
 - [ ] 不需要任何設定，且 agent 寫的命令不因此改變。
 - [ ] 形狀清單寫在 issue 或 `docs/`，每條形狀附一個匿名的例子（不含真實路徑或指令文字）。
 - [ ] 每個接手的 `awk` 形狀，C 與 en_US.UTF-8 各與 `/usr/bin/awk` 比對 stdout、stderr、結束狀態，全部相同，含空行、缺欄位、數字與小數的輸入。
-- [ ] `xargs CMD` 的接手形式與 `/usr/bin/xargs` 比對，含 `CMD` 失敗時的結束狀態（`xargs` 的規則：子程式失敗回傳 123，等）。
+- [ ] `xargs CMD` 的接手形式與 `/usr/bin/xargs` 比對，含 `CMD` 失敗時的結束狀態。一般子程式失敗時，macOS xargs 通常回傳 1，GNU xargs 通常回傳 123。
 - [ ] `RUSH_TOOL_STRICT=1` 下，接手的形狀不印出 `not an in-process form`。
 - [ ] 量測：`cat f | awk '...'` 類的 pipeline 與 `awk` 單獨呼叫的 CPU 差值寫入 BENCHMARKS.md。
 

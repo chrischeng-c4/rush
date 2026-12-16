@@ -1,27 +1,19 @@
-# rush 路線圖：agent 的命令在 rush 內完成，最後 100% 替換
+# Rush 路線圖 · 先讓 agent 的管線留在 Rush
 
-狀態日期：2026-12-13。來源：`rush:console` 的量測（只有總數，沒有指令文字），以及 repo 內的 [README.md](../README.md) 與 [BENCHMARKS.md](../BENCHMARKS.md)。標示「2026-12-12」的數字來自 BENCHMARKS.md；標示「2026-12-13」的數字來自 rush:console；由其他數字推算的寫「粗估」；沒有量到的寫「未量測」。
+**產品優先順序（2026-12-16）**　Agent 執行是 P0，人類 REPL 是 P1。新工作依[效能與互動設計原則](performance.md)評估。第 3 節保留原始量測，第 5 節保留各階段的依賴與排程紀錄。
 
-## 0. 目標（2026-12-13，使用者決定）
+資料來源為 [README.md](../README.md)、[BENCHMARKS.md](../BENCHMARKS.md)（2026-12-12）與 `rush:console` 的匿名統計（2026-12-13）。推算值標為「粗估」，沒有量到的項目標為「未量測」。
 
-rush 要 **100%** 替換以下 agent 使用的命令：
+## 0. 目標（2026-12-16）
 
-- zsh、bash 與 sh（agent 的 Bash tool call，以及 agent 直接啟動的 `bash`、`sh`；hook 與 status line 用的 `/bin/sh -c` 也在內）。參照的 shell 是使用者實際使用的 shell：本機是 zsh，bash 呼叫的參照是 bash（見 [019](issues/019-bash-and-sh.md)）。
-- 小工具（`sleep`、`cp`、`date` 等，見議題 003 至 010）
-- `git`
-- `gh`
-- `glab`
-- `gcloud`
+**先做到 agent 的命令不必退回 zsh、bash 或 sh。** Rush 處理 shell 語意與管線，外部程式可以直接執行。只要相容性與 guard 允許，單一工具超出內建範圍時只交出那一段。使用者明確指定的 shell 與腳本解譯器仍須保留原本語意。
 
-不改寫：script 語言（`python3`、`perl`、`node` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
+1. **先支援組合。** 優先讓 `find`、`grep`、glob、`xargs` 和 `jq` 能和其他命令串接。測真正常用的整條管線，包含特殊檔名、引用、錯誤、空輸入和提前結束。見[管線驗收與量測](issues/021-agent-pipelines.md)。
+2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。
+3. **保留必要的相容路徑。** 若 Rush 無法保留方言、函式、alias 或 login 初始化，依 guard 決定是否在執行前交回相應 shell。移除既有回退仍需 trace 顯示 **14 天**沒有使用且使用者同意。受保護的刪除遵守第 4 節規則 5。
+4. **合併同一筆呼叫的相容段落。** 優先整條合併，遇到外部工具保留必要的 pipe。相容的前段和尾段仍可分別合併。見 [023](issues/023-partial-pipeline-fusion.md)。
 
-這個決定取代舊版「`git` 與 `gh` 不是目標」的說法。
-
-**100% 是終點，不是每個階段的目標。** 規則：
-
-1. 在某個形式被證明結果相同之前，**原來的程式執行它**。這叫做回退（fallback）。
-2. 回退只在 trace 顯示 **14 天**沒有使用它，且使用者同意時才移除。
-3. 99% 是途中的一步：M1 的 99% 是階段 2 的出口，見第 2 節。
+2026-12-13 的排程以全面內建為方向。現在先解決 shell 回退，外部工具的內建率用於選擇後續優化項目。
 
 ### 設計原則：開箱即用（2026-12-13，使用者決定）
 
@@ -32,36 +24,42 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 3. **新的設定需要理由。** 只有在正確的預設值不可能時，才新增設定。現有的環境變數 `RUSH_EXTERNAL`、`RUSH_AGENT_TRACE`、`RUSH_TOOL_STRICT` 只供測試與找錯用，不是一般使用。
 4. **rush 無法執行時，自己改用原來的程式**，輸出與訊息和 agent 今天會看到的相同。agent 不需要選擇，也不需要重試。
 5. **開啟與關閉 Claude Code 的 rush 各是一步。** 今天要設 `CLAUDE_CODE_SHELL_PREFIX` 與名為 `rush-agent` 的連結（或 `--agent-prefix`）。目標是一個命令開啟、一個命令關閉，會先顯示變更，只在使用者執行時才改設定檔。見 [008](issues/008-trial-and-rollout.md)。
-6. **Claude Code 更新不需要人工處理。** 今天 `GREP_FUNCTION_HASH` 要手動改。目標是 rush 自己處理更新後的 function；在證明之前，回退保留。見 [008](issues/008-trial-and-rollout.md)。
+6. **Claude Code 更新後保留相容性。** Rush 以已驗證的函式定義與版本表判斷是否接手。未知版本保留回退，驗證方式見 [003c](issues/003c-snapshot-functions-and-aliases.md)。
 
 每個議題的驗收條件都有一條：「不需要任何設定，且 agent 寫的命令不因此改變。」
 
 ## 1. 目標與理由
 
-使用者在同一台機器上同時跑數百個 agent。agent 的命令應該：
+### P0 · Agent 執行
 
-1. **結果相同**：stdout、stderr、結束狀態與原本的程式一致（C 與 en_US.UTF-8 locale 都要一致）。
-2. **總 CPU 較少**：每個命令省下啟動 zsh 與載入 snapshot 的成本，以及啟動 `git`、`gh`、`gcloud` 等程式的成本。
-3. **覆蓋率較高**：更多命令在 rush 內執行，而不是交給 zsh 或外部程式。
+同一台主機上有許多 agent 並行。每次啟動 shell、載入 snapshot 或建立子程序的成本都會累積。依以下順序評估改動。
 
-三者的順序不能換。結果不同的加速不算完成。
+1. **結果與安全性。** 依目標 shell 或工具比對 stdout、stderr、結束狀態與副作用，涵蓋 C 和 en_US.UTF-8。保留 guard 及必要的回退。
+2. **先減少 shell 回退。** 優先修正讓整段命令交回 shell 的呼叫包裝、函式或語法。讓既有內建工具與外部程式能一起工作。
+3. **每次呼叫與整機的 CPU time。** 用 M1 和 M2 找出高頻形式，另量 CPU、吞吐量與等待時間，再衡量開發與維護成本。
 
-每次 Bash tool call 經 zsh 執行時，依 2026-12-12 的 agent path 量測，CPU 約 12.9–16.6 ms（`true`，zsh + snapshot）；由 rush 執行同一個指令約 2.3 ms。換句話說，每個留在 zsh 的呼叫多花約 10–14 ms CPU。數百個 agent 同時執行時，這個數字會累積起來。
+指令的狀態、控制流程和副作用優先於效能。錯誤文字預設相容，另以 [022](issues/022-agent-diagnostics.md) 比較 Rush 自身的錯誤格式是否有助於 agent 修正命令。
+
+2026-12-12 的 agent path 量測中，`true` 經 zsh + snapshot 約用 12.9–16.6 ms CPU，經 rush 約用 2.3 ms。其他命令的差額依各自的執行路徑量測。
+
+### P1 · 人類 REPL
+
+人類操作頻率與併發量低，以好用為主。提示列、配色、行內建議、補全和歷史搜尋可按需使用 CPU。優先處理影響輸入、閱讀、取消和修正指令的問題。共用同一套執行核心，將介面初始化、資料查詢與重畫留在 REPL，讓 agent 路徑不負擔這些工作。
 
 ## 2. 怎麼量
 
-有兩個數字（M1、M2），另有一個範圍外的群組。兩者的目標都是 100%。
+效能工作按**同一期間受影響的呼叫次數 × 每次平均節省的 CPU time**排序，扣除其他路徑新增的成本。主機有多少核心會影響完成時間，累積 CPU 秒仍逐次加總。量測時分開記錄 CPU time、wall time 與吞吐量，方法見[量測與驗收](performance.md)。
 
-**M1：Bash call 不啟動 zsh、bash 或 sh 的比例。目標 100%；99% 是階段 2 的出口。**
-- 現況：**≥ 58.3%**（2026-12-13，6,000 筆 Bash call，只做路由、不執行，只算 zsh 路線）。這是下限：測試資料夾裡缺的檔案被算成「未接手」。bash 與 sh 的路線**未量測**（見 019）。
+M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agent 請求或命令形式評估，daemon 的 `rush stats` 則按 Rush 呼叫計算。巢狀 shim 和被拒絕的命令要另查，見[統計口徑](daemon.md#interpreting-cpu-and-route-counters)。
+
+**M1 · 整條 agent 請求無須回退到 zsh、bash 或 sh 的比例。目標 100%，99% 是原試行里程碑。**
+- 2026-12-13 的歷史估計為 **≥ 58.3%**（6,000 筆 Bash call，只做路由、不執行，只算 zsh 路線）。測試資料夾裡缺的檔案被算成「未接手」。bash 與 sh 的路線當時未量測（見 019）。
 - 由 rush 直接啟動的程式（`git`、`gh`、`cargo`、`python3` 等）不經 zsh，所以算在 M1 內。
 
-**M2：屬於 shell 語法、小工具、`git`、`gh`、`glab`、`gcloud` 的命令，在 rush 內執行的比例（按形式計算）。目標 100%。**
+**M2 · 指定工具按命令形式計算的內建率。直接執行外部工具也能達到 M1，無須先達成特定 M2。**
 - 分母不含 script 語言與建置程式（見第 0 節）。
-- 現況（shell 語法與小工具，只按命令名稱計算，2026-12-13）：**94.6%**。
-- 按形式（實際使用的參數）計算的數字**未量測**，一定更低。[議題 001](issues/001-measure-coverage-by-form.md) 會量這個數字。
-- `git`、`gh`、`glab`、`gcloud` 目前由 rush 直接啟動，不是 rush 內的程式，所以它們在 M2 的比例是 0%（按名稱）。按形式：未量測。
-- 小工具的 99% 是階段 3 的出口。依 rush:console 的計算（2026-12-13，按名稱）：
+- 2026-12-13 的 shell 語法與小工具按名稱計算為 **94.6%**。當時 `git`、`gh`、`glab`、`gcloud` 尚未內建。後續已有部分形式由 Rush 或 daemon 處理，見第 5 節。
+- 原階段 3 以小工具內建率 99% 估算工作量。以下是 2026-12-13 按名稱的估計。
   - 第 3.2 節列出的前 14 個小工具全部加入：**99.04%**。其中 `ps` 與 `perl` 不在本計畫的小工具內（`perl` 屬於不改寫的 script 語言）。
   - 不含 `ps` 與 `perl`：約 **98.7%**。
   - 再加上 `shasum`、`df`、`mv`、`chmod`、`tee`：約 **99.06%**。
@@ -186,18 +184,20 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 2. **只有證明過的形式在 rush 內執行**。其他形式在做任何 I/O 之前交給真正的程式。
 3. **尊重 `PATH`**：`PATH` 前面有同名程式時，執行那個程式。
 4. **`RUSH_EXTERNAL=1` 保留**，只供測試與找錯（見設計原則 3），不是一般使用的開關。
-5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。注意：現在的 guard（`src/guard.rs`）只擋 `sudo`、`doas`、`dd`、`diskutil`、`mkfs*`、目標在 Git root 之外的 `rm`/`rmdir`/`unlink`、`find -delete`、`git reset --hard`、`git clean -f`。它**不擋** `mv` 覆寫、`chmod`，也不擋 `>` 覆寫檔案（`redirs` 只檢查 word 與 here-doc）。`git push --force`、`git branch -D`、`gh pr merge`、`gh issue close` 等也還不在 guard 內。issue 007 要先決定 `mv` 與 `chmod` 的處理；015 與 016 要決定寫入命令的 guard 規則。
+5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。唯一刻意改變刪除效果的例外是 [`rm` 的垃圾桶規則](../README.md#guard)。Rush 的 agent guard 對工作區外的直接刪除預設移到垃圾桶，`rmdir` 和 `unlink` 共用此規則。受保護目標仍拒絕。回退不得使可還原的操作變成永久刪除。已知缺口與驗證進度見 [020](issues/020-claude-prefix-fallbacks.md)，其餘限制見 [guard 實作](../src/guard.rs)與[測試](../tests/agent_guard.rs)。
 6. **不新增 crate，除非使用者決定**（見 D4）。
-7. **互動模式保留外部程式**。互動模式的每個命令都是獨立 process，才能用 Ctrl-C 與 Ctrl-Z。
-8. **agent 模式與 zsh 的結果必須相同**。目前有數項不同（glob、排序、BOM），由 [011](issues/011-agent-mode-differs-from-zsh.md) 處理。在 011 完成之前，agent 不使用 rush。
-9. **回退**：未證明相同的形式由原來的程式執行。回退的移除條件見第 0 節：trace 顯示 14 天沒有使用它，且使用者同意。回退不是完成；100% 才是完成。
+7. **互動模式保留工作控制。** 互動執行外部工具時，保留前景程序群組與 Ctrl-C、Ctrl-Z 的行為。`cd` 等改變 shell 狀態的 builtin 仍由 shell 自己執行。
+8. **agent 模式與目標 shell 的結果必須相同**。[011](issues/011-agent-mode-differs-from-zsh.md) 已處理 glob、排序與 BOM 等已知差異。Claude Code 的呼叫格式更新後，分別驗證外層 login shell 和內層 prefix，見 [020](issues/020-claude-prefix-fallbacks.md)。
+9. **分清楚直接執行與 shell 回退。** 工具的選項或格式超出內建範圍時，優先直接執行該工具。若 shell 語意無法保證，依第 0 節保留必要回退。不得因管線某一段失敗就重跑整條命令。
 10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。
 11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。
 12. **script 語言與建置程式不改寫**：rush 直接啟動 `python3`、`perl`、`node`、`cargo`、`uv`、`docker` 等。
 
 ## 5. 階段與順序
 
-### 5.1 階段
+### 5.1 原始階段（2026-12-13）
+
+下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。
 
 | 階段 | 內容 | 出口條件 |
 |---|---|---|
@@ -214,11 +214,11 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 ### 5.2 順序表
 
-順序由 `rush:console` 排定。同一階段內的順序依列出的順序。
+下表記錄 `rush:console` 當時排定的順序。後續工作先看正確性、安全性和依賴，再用第 2 節的方法比較同一階段各項改動能省下的整機 CPU 秒。
 
 | 順序 | 階段 | 議題 | 效果 | 大小 | 依賴 | 狀態 |
 |---:|:---:|---|---|---|---|---|
-| 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 已完成（`src/form.rs`、`--agent-coverage`、`rush stats`） |
+| 1 | 1 | [001 依形式量測覆蓋率](issues/001-measure-coverage-by-form.md) | 量出 M2 的真實數字；不改執行結果 | 小 | — | 已有分類器、`--agent-coverage` 與 `rush stats`，離線彙整待核對 |
 | 2 | 1 | [002 grep 多檔與資料夾](issues/002-grep-many-files.md) | 多檔與 `-r` 的 grep 不再交給 zsh；依 D1 固定順序 | 中 | D1（已決定） | 已完成（`LazyWalk` D1 固定順序 + 立即 flush） |
 | 3 | 1 | [011 agent 模式與 zsh 不同的結果](issues/011-agent-mode-differs-from-zsh.md) | 修正 glob、排序、BOM 等差異；bash 呼叫交給 bash；差分測試找出同類問題 | 中 | — | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） |
 | 4 | 2 | [008 試行與推出（步驟 1：一個 session）](issues/008-trial-and-rollout.md) | 一個 session 開始使用 rush，記錄 trace；步驟 2、3 依 008 的條件 | 中 | 001、002、011 | 已完成（`src/rollout.rs` `rush agent on/off/status`、`RUSH_AGENT_COMPARE=1`、`scripts/check-claude-snapshot.sh`、`docs/trial-and-rollout.md`） |
@@ -241,9 +241,9 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 已完成（`rush --daemon` `gh_write` 連線池 + `gh api -X DELETE` 防護、`tests/gh_write_parity.rs`） |
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
-| 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
+| 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 原始版本已完成。局部合併與實測見 [023](issues/023-partial-pipeline-fusion.md) |
 
-為什麼是這個順序：
+原始排程的理由如下，數字沿用當時的量測。
 
 - **結果先於速度**：階段 1 先讓結果相同。011 也修正 bash 呼叫用 zsh 規則的錯誤結果；這不能等到之後。
 - **試行不必等 003**：回退到 zsh 讓 008 步驟 1 是安全的。它的 trace 給出各種回退原因的次數，003a 至 003e 與 019 用它排順序。所以 008 依賴 001、002、011，而不是 003。
@@ -257,9 +257,9 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 ## 6. 不是目標
 
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
-- 互動模式的外部程式（規則 7）。
+- 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-舊版的「改寫 `git`、`gh`、`cargo`、`python3`、`uv`、`docker`」與「結果無法證明相同的形式不接手」已取代：`git` 與 `gh` 是 100% 替換的對象（第 0 節）；結果無法證明相同的形式是回退，不是非目標（規則 9）。
+- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。
 
 ## 7. 待使用者決定
 
@@ -270,11 +270,10 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 - 分支 `claude/grep-many-files-990d5a` 的選項 B 實作不採用（見 [002](issues/002-grep-many-files.md)）。
 
 **D2：議題的存放位置（未決定）。**
-- repo 目前沒有 git remote，所以議題先是檔案。
-- 選項：建立私有的 `faberline/rush` repo，把議題移到 GitHub issues。
+- [GitHub #4](https://github.com/faberline/rush/issues/4) 記錄工作順序與合併進度。決定是否搬遷之前，以 [docs/issues/](issues/README.md) 為正本。文件與 GitHub 編號各自獨立。
 
 **D3：何時對所有 agent 開啟 `CLAUDE_CODE_SHELL_PREFIX`（未決定）。**
-- 在 011 完成、008 試行之後決定。目前這個 session 的環境沒有設定這個變數（只確認了這個 session；使用者的設定檔沒有檢查），所以 agent 目前還沒有使用 rush。
+- 011 已完成，008 已提供[試行與回復流程](trial-and-rollout.md)。[Hangar 的取樣](issues/020-claude-prefix-fallbacks.md)確認部分 Claude Code 呼叫已經過 Rush。全面啟用仍由使用者決定。
 
 **D4：rush 如何發出 HTTPS 請求。已決定並實作（2026-12-14）。**
 - 採用選項 A 的動態載入版本：不新增任何 Rust crate（仍僅依賴 `libc = "0.2"`）；一般 `rush` 二進位檔**不連結** `libcurl`（`otool -L` 僅見 `/usr/lib/libSystem.B.dylib`，二進位大小 1.3M，冷啟動零額外負擔）。
@@ -286,12 +285,17 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 - `gcloud auth print-access-token` 留待議題 017 決定。
 
 **其他待確認（未編號）**
-- 證明不了相同的形式（例如 `ps` 與 `lsof`，`ps` 是 setuid root，權限範圍可能與 rush 內不同）：最後保留回退，還是不接手？100% 的定義要求每個形式都被證明或移除回退，所以這要由使用者決定。
 - 寫入命令的 guard 規則（見規則 5）：要擴充哪些 guard 規則，由 015 與 016 的決定帶出。
 - 測試用的 GitHub 帳號與一次性 repo（016 的測試）：由使用者提供或決定。
 
 ## 8. 索引
 
+- [021 搜尋、檔名和 JSON 管線](issues/021-agent-pipelines.md)
+- [022 Agent 錯誤格式實驗](issues/022-agent-diagnostics.md)
+- [023 整條與局部管線合併](issues/023-partial-pipeline-fusion.md)
+
+- [效能與互動設計原則](performance.md)
+- [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)
 - 常駐服務與雙傳輸架構（Frozen Contract v1.1）：[daemon.md](daemon.md)
 - 議題索引：[issues/README.md](issues/README.md)
 - 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)

@@ -4,9 +4,13 @@
 - 優先級：P0
 - 依賴：001、011
 
-## 問題
+## 2026-12-16 的更新
 
-Claude Code 在 snapshot 裡寫入 function 與 alias。命令名稱若是 snapshot 裡的 function 或 alias，rush 目前交給 zsh（見 README 的「snapshot 裡定義的 alias 與 function 一律走 zsh」）。
+[021](021-agent-pipelines.md) 的候選版只在比對完整的 Claude find 函式與唯讀參數後，直接啟動函式原本會選用的 `bfs` 或原生 `find`。包含 `$(find ...)`。驗證 helper 路徑、順序、目錄排除、錯誤與狀態碼，並在每次執行時重查可執行權限。自訂定義與未知版本仍交給 zsh。下方的名稱結論為 12 月 14 日的歷史紀錄。
+
+## 原始問題
+
+Claude Code 在 snapshot 裡寫入 function 與 alias。未驗證的函式和 alias 會讓命令交回 zsh。
 
 占全部 call 的 1.4%（83 筆，2026-12-13）：
 
@@ -30,7 +34,7 @@ Claude Code 在 snapshot 裡寫入 function 與 alias。命令名稱若是 snaps
 
 ## Claude Code 更新後的 function（設計原則 6）
 
-目前：`GREP_FUNCTION_HASH`（`src/agent.rs`）寫死在程式裡；Claude Code 改版後，要人工改雜湊與 fixture（見 README 的步驟）。
+早期只用一個雜湊。現在 `src/agent.rs` 的 `KNOWN_GREP_VERSIONS` 保存已驗證的版本和測試資料路徑。
 
 目標：更新後的 function 不需要人工改程式；在證明之前，回退保留。
 

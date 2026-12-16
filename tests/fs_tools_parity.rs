@@ -672,39 +672,81 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
     let nested = fx.dir.join("repo/nested");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::create_dir_all(fx.dir.join("repo/.git")).unwrap();
+    let trash_dir = fx.dir.join("trash");
+    let trash_env = [("RUSH_TRASH_DIR", trash_dir.to_str().unwrap())];
+    let strict_env = [("RUSH_GUARD_TRASH", "0")];
+
     let outside = fx.dir.join("outside.txt");
+    let outside_dyn = fx.dir.join("outside_dyn.txt");
+    let outside_strict = fx.dir.join("outside_strict.txt");
     let inside = nested.join("inside.txt");
     std::fs::write(&outside, "precious").unwrap();
+    std::fs::write(&outside_dyn, "precious-dyn").unwrap();
+    std::fs::write(&outside_strict, "precious-strict").unwrap();
     std::fs::write(&inside, "temp").unwrap();
 
-    // 1. Direct rm outside Git root -> blocked (exit 126), file preserved.
-    let o1 = run_agent_prefix(&fx, &nested, "rm ../../outside.txt", &[]);
+    // 1. Default mode: direct rm outside Git root moves to Trash instead of blocking.
+    let o1 = run_agent_prefix(&fx, &nested, "rm ../../outside.txt", &trash_env);
     assert_eq!(
-        o1.code, 126,
-        "expected guard deny 126, got stderr={:?}",
+        o1.code, 0,
+        "expected default trash redirect exit 0, got stderr={:?}",
         o1.stderr
     );
-    assert!(outside.exists(), "outside file must not be deleted");
-
-    // 2. rm -f outside Git root -> blocked (exit 126), file preserved.
-    let o2 = run_agent_prefix(&fx, &nested, "rm -f ../../outside.txt", &[]);
+    assert!(!outside.exists(), "outside file should be moved to Trash");
     assert_eq!(
-        o2.code, 126,
-        "expected guard deny 126, got stderr={:?}",
+        std::fs::read_to_string(trash_dir.join("outside.txt")).unwrap(),
+        "precious"
+    );
+
+    // 2. Default mode: dynamic variable expansion targeting outside Git root -> moved to Trash!
+    let o2 = run_agent_prefix(
+        &fx,
+        &nested,
+        "T=../../outside_dyn.txt; rm \"$T\"",
+        &trash_env,
+    );
+    assert_eq!(
+        o2.code, 0,
+        "expected runtime trash redirect exit 0, got stderr={:?}",
         o2.stderr
     );
-    assert!(outside.exists(), "outside file must not be deleted");
+    assert!(
+        !outside_dyn.exists(),
+        "outside_dyn file should be moved to Trash"
+    );
+    assert_eq!(
+        std::fs::read_to_string(trash_dir.join("outside_dyn.txt")).unwrap(),
+        "precious-dyn"
+    );
 
-    // 3. Dynamic variable expansion targeting outside Git root -> blocked at runtime!
-    let o3 = run_agent_prefix(&fx, &nested, "T=../../outside.txt; rm \"$T\"", &[]);
+    // 3. Attempting to delete inside Trash itself -> still hard-blocked (exit 126)!
+    let trash_target = trash_dir.join("outside.txt");
+    let o_trash = run_agent_prefix(
+        &fx,
+        &nested,
+        &format!("rm -rf '{}'", trash_target.display()),
+        &trash_env,
+    );
+    assert_eq!(
+        o_trash.code, 126,
+        "expected deleting inside Trash to be blocked with 126, got stderr={:?}",
+        o_trash.stderr
+    );
+    assert!(trash_target.exists(), "file in Trash must be protected");
+
+    // 4. Strict mode (`RUSH_GUARD_TRASH=0`): rm outside Git root -> blocked (exit 126).
+    let o3 = run_agent_prefix(&fx, &nested, "rm -f ../../outside_strict.txt", &strict_env);
     assert_eq!(
         o3.code, 126,
-        "expected runtime guard deny 126, got stderr={:?}",
+        "expected strict guard deny 126, got stderr={:?}",
         o3.stderr
     );
-    assert!(outside.exists(), "outside file must not be deleted");
+    assert!(
+        outside_strict.exists(),
+        "outside_strict must not be deleted"
+    );
 
-    // 4. rm inside Git root -> allowed AND runs in-process under RUSH_TOOL_STRICT=1!
+    // 5. rm inside Git root -> allowed AND runs in-process under RUSH_TOOL_STRICT=1!
     let o4 = run_agent_prefix(&fx, &nested, "rm inside.txt", &[("RUSH_TOOL_STRICT", "1")]);
     assert_eq!(
         o4.code, 0,

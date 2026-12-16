@@ -72,31 +72,46 @@ fn is_version_dependent_err(e: &str) -> bool {
     e == VERSION_FALLBACK || e.starts_with("Cannot index ") || e.starts_with("Cannot iterate over ")
 }
 
-fn run_external_jq(args: &[String], stdin_data: Option<&[u8]>, io: &mut Io) -> Option<i32> {
-    use std::io::Write;
+fn run_external_jq(args: &[String], stdin_data: Option<&[u8]>, io: &mut Io) -> i32 {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new("jq");
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+    cmd.args(args);
+    if let Some(bytes) = stdin_data {
+        // Never wait for jq to read a full pipe while its output pipe is
+        // also full. stdin is already consumed, so it cannot be retried.
+        let Some(fd) = crate::agent::input_fd(bytes) else {
+            tools::msg(io, "rush: jq: cannot forward standard input");
+            return 1;
+        };
+        // SAFETY: input_fd transfers a fresh, open descriptor to its caller.
+        cmd.stdin(unsafe { OwnedFd::from_raw_fd(fd) });
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().ok()?;
-    if let Some(bytes) = stdin_data {
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(bytes);
+    io.flush();
+    if io.capture {
+        cmd.stdout(Stdio::piped());
+    }
+    match cmd.spawn().and_then(|child| child.wait_with_output()) {
+        Ok(out) => {
+            if io.capture {
+                io.write(&out.stdout);
+            }
+            out.status
+                .code()
+                .unwrap_or_else(|| 128 + out.status.signal().unwrap_or(0))
+        }
+        Err(e) => {
+            tools::msg(io, &format!("rush: jq: {e}"));
+            if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            }
         }
     }
-    let out = child.wait_with_output().ok()?;
-    if !out.stdout.is_empty() {
-        io.write(&out.stdout);
-    }
-    if !out.stderr.is_empty() {
-        io.flush();
-        sys::write_all(2, &out.stderr);
-    }
-    Some(out.status.code().unwrap_or(1))
 }
 
 pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
@@ -108,28 +123,20 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
     let cfg = parse_cli_args(args)?;
     let expr = parse_filter(&cfg.filter)?;
 
-    // Reject directory file arguments upfront before reading/writing.
-    for f in &cfg.files {
-        if f != "-" {
-            if let Some(st) = tools::stat(f) {
-                if tools::is_dir(&st) {
-                    return None;
-                }
-            }
-        }
-    }
-
     let opts = FormatOpts {
         raw: cfg.raw,
         compact: cfg.compact,
         sort_keys: cfg.sort_keys,
     };
 
-    let mut had_output = false;
-    let mut last_truthy = false;
-    let mut out_buf = Vec::with_capacity(4096);
+    if cfg.files.len() > 1 {
+        return run_file_batch(&cfg, &expr, opts, io);
+    }
 
     if cfg.null_input {
+        let mut had_output = false;
+        let mut last_truthy = false;
+        let mut out_buf = Vec::with_capacity(4096);
         match eval(&expr, &Value::Null) {
             Ok(results) => {
                 for r in &results {
@@ -146,9 +153,7 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
                     && is_version_dependent_err(&e)
                     && std::env::var_os("RUSH_TOOL_STRICT").is_none()
                 {
-                    if let Some(code) = run_external_jq(args, None, io) {
-                        return Some(code);
-                    }
+                    return Some(run_external_jq(args, None, io));
                 }
                 tools::msg(io, &format!("jq: error (at <unknown>): {e}"));
                 return Some(5);
@@ -157,93 +162,135 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         return Some(exit_code_for(cfg.exit_status, had_output, last_truthy, 0));
     }
 
-    let mut status = 0;
-    if cfg.files.is_empty() {
-        let data = sys::read_all(0);
-        let st = process_stream(
-            &data,
-            "<stdin>",
-            &expr,
-            opts,
-            io,
-            &mut out_buf,
-            &mut had_output,
-            &mut last_truthy,
-        );
-        if st == STREAM_FALLBACK {
-            if let Some(code) = run_external_jq(args, Some(&data), io) {
-                return Some(code);
-            }
+    let file = cfg.files.first().map_or("-", String::as_str);
+    let (data, source) = if file == "-" {
+        (sys::read_all(0), "<stdin>")
+    } else {
+        if tools::stat(file).is_some_and(|st| !tools::is_reg(&st)) {
             return None;
         }
-        if st != 0 {
-            status = st;
-        }
-    } else {
-        for f in &cfg.files {
-            if f == "-" {
-                let data = sys::read_all(0);
-                let st = process_stream(
-                    &data,
-                    "<stdin>",
-                    &expr,
-                    opts,
+        match tools::open_read(file) {
+            Ok(fd) => {
+                let data = sys::read_all(fd);
+                sys::close(fd);
+                (data, file)
+            }
+            Err(e) => {
+                tools::msg(
                     io,
-                    &mut out_buf,
-                    &mut had_output,
-                    &mut last_truthy,
+                    &format!(
+                        "jq: error: Could not open file {file}: {}",
+                        sys::strerror(e)
+                    ),
                 );
-                if st == STREAM_FALLBACK {
-                    if let Some(code) = run_external_jq(args, Some(&data), io) {
-                        return Some(code);
-                    }
-                    return None;
-                }
-                if st != 0 {
-                    status = st;
-                }
-            } else {
-                match tools::open_read(f) {
-                    Ok(fd) => {
-                        let data = sys::read_all(fd);
-                        sys::close(fd);
-                        let st = process_stream(
-                            &data,
-                            f,
-                            &expr,
-                            opts,
-                            io,
-                            &mut out_buf,
-                            &mut had_output,
-                            &mut last_truthy,
-                        );
-                        if st == STREAM_FALLBACK {
-                            if let Some(code) = run_external_jq(args, None, io) {
-                                return Some(code);
-                            }
-                            return None;
-                        }
-                        if st != 0 {
-                            status = st;
-                        }
-                    }
-                    Err(e) => {
-                        tools::msg(
-                            io,
-                            &format!("jq: error: Could not open file {f}: {}", sys::strerror(e)),
-                        );
-                        return Some(2);
-                    }
-                }
+                return Some(2);
+            }
+        }
+    };
+    Some(run_stream(args, &cfg, &expr, opts, &data, source, io))
+}
+
+pub fn pipeline_input(args: &[String]) -> Option<bool> {
+    let cfg = parse_cli_args(args)?;
+    parse_filter(&cfg.filter)?;
+    Some(cfg.reads_stdin())
+}
+
+pub fn stdin_filter(args: &[String]) -> Option<sys::Filter> {
+    let cfg = parse_cli_args(args)?;
+    if !cfg.reads_stdin() {
+        return None;
+    }
+    let expr = parse_filter(&cfg.filter)?;
+    let opts = FormatOpts {
+        raw: cfg.raw,
+        compact: cfg.compact,
+        sort_keys: cfg.sort_keys,
+    };
+    let args = args.to_vec();
+    Some(Box::new(move |data, eof, io| {
+        eof.then(|| run_stream(&args, &cfg, &expr, opts, data, "<stdin>", io))
+    }))
+}
+
+fn run_stream(
+    args: &[String],
+    cfg: &CliConfig,
+    expr: &Expr,
+    opts: FormatOpts,
+    data: &[u8],
+    source: &str,
+    io: &mut Io,
+) -> i32 {
+    let mut had_output = false;
+    let mut last_truthy = false;
+    let mut out_buf = Vec::with_capacity(4096);
+    let status = process_stream(
+        data,
+        source,
+        expr,
+        opts,
+        io,
+        &mut out_buf,
+        &mut had_output,
+        &mut last_truthy,
+    );
+    if status == STREAM_FALLBACK {
+        let stdin = cfg.files.first().is_none_or(|f| f == "-");
+        return run_external_jq(args, stdin.then_some(data), io);
+    }
+    exit_code_for(cfg.exit_status, had_output, last_truthy, status)
+}
+
+/// jq parses the input files as a single byte stream. Bound speculative
+/// work to small regular files. On any error let jq handle the complete
+/// argv, including file-specific diagnostics and continuation after errors.
+/// Nothing has been written and stdin has not been touched at that point.
+fn run_file_batch(cfg: &CliConfig, expr: &Expr, opts: FormatOpts, io: &mut Io) -> Option<i32> {
+    use std::io::Read;
+
+    const LIMIT: usize = 1 << 20;
+    let mut size = 0_usize;
+    for file in &cfg.files {
+        if file == "-" || file.starts_with("/dev/") {
+            return None;
+        }
+        let st = tools::stat(file)?;
+        size = size.checked_add(usize::try_from(st.st_size).ok()?)?;
+        if !tools::is_reg(&st) || size > LIMIT {
+            return None;
+        }
+    }
+    let mut data = Vec::with_capacity(size);
+    for file in &cfg.files {
+        std::fs::File::open(file)
+            .ok()?
+            .take((LIMIT + 1 - data.len()) as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > LIMIT {
+            return None;
+        }
+    }
+    let mut parser = StreamParser::new(&data);
+    let mut out = Vec::new();
+    let mut last = None;
+    while let Some((value, _)) = parser.next_value().ok()? {
+        for result in eval(expr, &value).ok()? {
+            last = Some(result.is_truthy());
+            format_value(&result, opts, &mut out);
+            out.push(b'\n');
+            if out.len() > LIMIT {
+                return None;
             }
         }
     }
-
+    io.write(&out);
     Some(exit_code_for(
         cfg.exit_status,
-        had_output,
-        last_truthy,
-        status,
+        last.is_some(),
+        last.unwrap_or(false),
+        0,
     ))
 }
 
@@ -270,6 +317,9 @@ fn process_stream(
                         format_value(r, opts, out_buf);
                         out_buf.push(b'\n');
                         io.write(out_buf);
+                        if io.failed {
+                            return 0;
+                        }
                     }
                 }
                 Err(e) => {
@@ -326,6 +376,13 @@ struct CliConfig {
     sort_keys: bool,
     filter: String,
     files: Vec<String>,
+}
+
+impl CliConfig {
+    fn reads_stdin(&self) -> bool {
+        !self.null_input
+            && (self.files.is_empty() || matches!(self.files.as_slice(), [f] if f == "-"))
+    }
 }
 
 fn parse_cli_args(args: &[String]) -> Option<CliConfig> {
@@ -821,6 +878,17 @@ impl<'a> StreamParser<'a> {
         self.col + 1
     }
 
+    /// jq reports a malformed token at the delimiter that completed it.
+    /// A line feed advances to column zero of the following line.
+    fn bad_token(&self, kind: &str) -> String {
+        let (suffix, line, col) = match self.peek() {
+            None => (" at EOF", self.line, self.col),
+            Some(b'\n') => ("", self.line + 1, 0),
+            _ => ("", self.line, self.next_col()),
+        };
+        format!("Invalid {kind}{suffix} at line {line}, column {col}")
+    }
+
     /// Parse the next top-level JSON value in the stream.
     /// Returns `Ok(Some((value, jq_error_line)))`, `Ok(None)` at EOF, or `Err(msg)`.
     fn next_value(&mut self) -> Result<Option<(Value, usize)>, String> {
@@ -886,18 +954,7 @@ impl<'a> StreamParser<'a> {
             }
             self.advance();
         }
-        if self.pos >= self.bytes.len() {
-            Err(format!(
-                "Invalid numeric literal at EOF at line {}, column {}",
-                self.line, self.col
-            ))
-        } else {
-            Err(format!(
-                "Invalid numeric literal at line {}, column {}",
-                self.line,
-                self.next_col()
-            ))
-        }
+        Err(self.bad_token("numeric literal"))
     }
 
     fn parse_literal(&mut self, expected: &[u8], val: Value) -> Result<Value, String> {
@@ -915,24 +972,9 @@ impl<'a> StreamParser<'a> {
                             break;
                         }
                     }
-                    if self.pos >= self.bytes.len() {
-                        return Err(format!(
-                            "Invalid literal at EOF at line {}, column {}",
-                            self.line, self.col
-                        ));
-                    }
-                    return Err(format!(
-                        "Invalid literal at line {}, column {}",
-                        self.line,
-                        self.next_col()
-                    ));
+                    return Err(self.bad_token("literal"));
                 }
-                None => {
-                    return Err(format!(
-                        "Invalid literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ));
-                }
+                None => return Err(self.bad_token("literal")),
             }
         }
         // Make sure literal is not immediately followed by identifier chars (e.g., `truefoo`)
@@ -945,17 +987,7 @@ impl<'a> StreamParser<'a> {
                         break;
                     }
                 }
-                if self.pos >= self.bytes.len() {
-                    return Err(format!(
-                        "Invalid literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ));
-                }
-                return Err(format!(
-                    "Invalid literal at line {}, column {}",
-                    self.line,
-                    self.next_col()
-                ));
+                return Err(self.bad_token("literal"));
             }
         }
         Ok(val)
@@ -974,23 +1006,9 @@ impl<'a> StreamParser<'a> {
             }
         }
         let tok = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        match JqNum::from_token(tok) {
-            Ok(n) => Ok(Value::Number(n)),
-            Err(()) => {
-                if self.pos >= self.bytes.len() {
-                    Err(format!(
-                        "Invalid numeric literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ))
-                } else {
-                    Err(format!(
-                        "Invalid numeric literal at line {}, column {}",
-                        self.line,
-                        self.next_col()
-                    ))
-                }
-            }
-        }
+        JqNum::from_token(tok)
+            .map(Value::Number)
+            .map_err(|()| self.bad_token("numeric literal"))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {

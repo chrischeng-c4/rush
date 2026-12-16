@@ -1,6 +1,6 @@
 # 019 bash 與 sh
 
-- 狀態：未開始
+- 已實作 [sh、bash、zsh shim 路由](../../src/agent.rs)與[多方言測試](../../tests/multi_agent_shims.rs)。Claude Code 外層 login zsh 和內層 prefix 的重複回退另見 [020](020-claude-prefix-fallbacks.md)。
 - 優先級：P1
 - 依賴：001（量出 bash 與 sh 的形式）、011（agent 模式先與 zsh 結果相同）、003a 至 003e（zsh 的工作先完成；共用的 parser 與展開規則先做）
 
@@ -34,10 +34,10 @@ rush 替換 agent 的 zsh、bash 與 sh（2026-12-13，使用者決定）。本�
 5. **hooks 與 status line**：`/bin/sh -c`。先量次數與 CPU（同 003e 的做法），再決定。
 6. **比對的參照**：是該呼叫實際會用的 bash。macOS 的 `/bin/bash` 是 3.2；Homebrew 可能有較新的 bash。測試對 zsh、bash、sh 三個 shell 各比對。
 
-## 目前的行為（需要改）
+## 2026-12-13 的行為與修正
 
-- `run` 對所有 agent 呼叫設定 `sh.opts.zsh = true`，不看 shell 的種類。bash 呼叫因此可能得到 zsh 的結果，而且沒有任何錯誤訊息。
-- 這個錯誤結果由 [011](011-agent-mode-differs-from-zsh.md) 第 6 點先處理：在本議題完成之前，`snapshot-bash-` 的呼叫交給 bash，不由 rush 以 zsh 規則執行。這會失去一些速度，但不會得到錯誤的結果。
+- 原本 `run` 對所有 agent 呼叫設定 `sh.opts.zsh = true`。bash 呼叫可能得到 zsh 的結果，而且沒有錯誤訊息。
+- [011](011-agent-mode-differs-from-zsh.md) 第 6 點已將 prefix 的 `snapshot-bash-` 呼叫交給 bash。shell shim 則依入口名稱選擇方言，無法確認相容時保留原 shell。
 
 ## 不在範圍
 
@@ -59,5 +59,5 @@ rush 替換 agent 的 zsh、bash 與 sh（2026-12-13，使用者決定）。本�
 ## 風險
 
 - bash 3.2 與較新版本的行為不同。比對的版本要寫清；版本不同時回退。
-- 把 zsh 的規則用在 bash 呼叫上，會改變結果且不報錯。這是本議題最大的風險（見「目前的行為」）。
+- 把 zsh 的規則用在 bash 呼叫上，會改變結果且不報錯。這是本議題最大的風險。
 - hooks 與 status line 在 Claude Code 之外執行時，環境不同。量測要在 Claude Code 的呼叫環境中做。

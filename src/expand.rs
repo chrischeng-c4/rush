@@ -271,15 +271,19 @@ impl Shell {
             as_found: self.opts.zsh,
             bytes: self.opts.zsh && zsh::c_ctype(&get),
             globstar: self.opts.zsh,
+            nocase: self.opts.nocase_glob,
         };
         let mut names = pattern::glob(pat, read);
         if self.opts.zsh {
-            zsh::sort_glob(&mut names, &get);
+            zsh::sort_glob(&mut names, &get, self.opts.numeric_glob_sort);
         }
         names
     }
 
     pub fn no_match(&self, word: &str) {
+        if self.opts.guard && crate::agent::Diagnostic::NoMatch(word).emit() {
+            return;
+        }
         let message = format!("no matches found: {word}");
         zsh::err(None, &message, &message);
     }
@@ -288,8 +292,9 @@ impl Shell {
     /// list in zsh.
     pub fn glob_stops(&self, command: &str) -> bool {
         self.funcs.contains_key(command)
-            // the `grep` of the snapshot is a function
+            // The snapshot wrappers are functions even when Rush can dispatch them.
             || (command == "grep" && self.opts.grep_fn.is_some())
+            || (command == "find" && self.opts.find_fn.is_some())
             || (command != "command" && zsh::BUILTINS.contains(&command))
     }
 
@@ -732,7 +737,7 @@ impl Shell {
 
     /// The words of a command whose expansion has no effect. `None`: a pattern has no
     /// match.
-    fn pure_argv(&mut self, sc: &SimpleCmd) -> Result<Option<Vec<String>>, Flow> {
+    pub(crate) fn pure_argv(&mut self, sc: &SimpleCmd) -> Result<Option<Vec<String>>, Flow> {
         let mut fields = Vec::with_capacity(sc.words.len());
         for w in &sc.words {
             self.fields(w, &mut fields)?;
@@ -791,8 +796,11 @@ impl Shell {
         if self.funcs.contains_key(name) || (self.interactive && self.aliases.contains_key(name)) {
             return Ok(None);
         }
-        if name == "grep" && self.opts.grep_fn.is_some() {
-            // `run_simple` looks at the input first (`agent::grep_stdin`)
+        if (name == "grep" && self.opts.grep_fn.is_some())
+            || (name == "find" && self.opts.find_fn.is_some())
+        {
+            // Let run_simple dispatch the snapshot wrapper, and let the parent
+            // drain its output concurrently with the native helper.
             return Ok(None);
         }
         let plain = sc.assigns.is_empty() && sc.redirs.is_empty();
@@ -833,8 +841,13 @@ impl Shell {
                 None => return Ok(None),
             };
             if self.opts.guard {
-                if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                use crate::guard::{check_argv, ArgvAction};
+                match check_argv(&argv) {
+                    ArgvAction::Deny(reason) => crate::agent::blocked(&reason),
+                    // A direct tool call would unlink the file. Leave the
+                    // entire operation to run_simple's normal Trash path.
+                    ArgvAction::Trash => return Ok(None),
+                    ArgvAction::Allow => {}
                 }
             }
             let mut io = Io::capture();

@@ -123,6 +123,89 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
 }
 
 #[test]
+fn dry_run_distinguishes_literal_and_mutable_pipeline_commands() {
+    let e = CovEnv::new("021-dynamic");
+    for (cmd, expected) in [
+        (r#"q=jq; "$q" -r .name data/*.json | grep ^a"#, "rush"),
+        (r#"q=jq; command "$q" . config.json"#, "rush"),
+        (
+            r#"q=jq; if [[ -f config.json ]]; then echo ok; fi; "$q" . config.json"#,
+            "rush",
+        ),
+        (
+            r#"q=jq; if true; then echo "${q:?missing}"; fi; "$q" . data/*.json"#,
+            "rush",
+        ),
+        (
+            r#"q=jq; if true; then echo "${q:=grep}"; fi; "$q" . data/*.json"#,
+            "zsh",
+        ),
+        (
+            r#"q=jq; key=q; if true; then unset "$key"; fi; "$q" . data/*.json"#,
+            "zsh",
+        ),
+        (
+            r#"q=jq; if true; then while false; do q=grep; done; fi; "$q" . data/*.json"#,
+            "zsh",
+        ),
+        (r#"q=which; "$q" jq"#, "zsh"),
+        ("$ZSH_NAME -c true", "zsh"),
+        (
+            "trap 'set -o pipefail' EXIT; jq -r .name data/*.json",
+            "rush",
+        ),
+        ("echo ${a:=$(xargs -0 rm)}", "blocked"),
+        ("echo ${a:?$(xargs -0 unlink)}", "blocked"),
+    ] {
+        let out = e.coverage(&e.inv(cmd));
+        assert_eq!(out.code, 0);
+        assert!(
+            out.stdout.starts_with(&format!("route={expected}\n")),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("config.json"));
+        assert!(!out.stdout.contains("data/"));
+    }
+    assert!(!e.fx.dir.join("cwd-out").exists());
+}
+
+#[test]
+fn dry_run_separates_unknown_filters_and_nonfusible_stages_from_shell_fallback() {
+    let e = CovEnv::new("021-stages");
+    for cmd in [
+        "jq -r .name \"$file\" | awk 'ENDX {print NR}'",
+        "jq -r .name data/*.json | awk 'END {print NR} {print}'",
+        "jq -r .name data/*.json | awk 'END {print(NR)}'",
+        "jq -r .name data/*.json | awk '/a/{NF++} END{print NF}'",
+        "jq -r .name data/*.json | awk '/a/{$1++} END{print $1}'",
+        "jq -r .name data/*.json | awk '/a/{n++} END{print(n)}'",
+        "jq -r .name data/*.json | awk '/a/{n++} END{print n} END{print NR}'",
+        "jq -r .name data/*.json | awk 'NR==999999999999999999999999'",
+        "find data -print0 | xargs -0 -n 1 jq -r .name",
+        "jq --arg key name '.[$key]' config.json | grep needle",
+    ] {
+        let out = e.coverage(&e.inv(cmd));
+        assert!(out.stdout.starts_with("route=rush\nreason=ok\n"), "{cmd}");
+        assert!(
+            out.stdout.contains("status=external"),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("fusible=false"));
+    }
+    for cmd in [
+        "cat f.txt | xargs -n 1 echo | head -1",
+        "cat f.txt | (grep needle; echo done)",
+    ] {
+        let out = e.coverage(&e.inv(cmd));
+        assert!(out.stdout.starts_with("route=rush\n"));
+        assert!(out.stdout.contains("fusible=false"));
+    }
+    assert!(!e.fx.dir.join("cwd-out").exists());
+}
+
+#[test]
 fn agent_coverage_classifies_git_gh_gcloud_and_pipelines() {
     let e = CovEnv::new("001-forms");
 
@@ -310,4 +393,55 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             o.stdout
         );
     }
+}
+
+#[test]
+fn coverage_counts_only_internal_edges_and_never_discloses_the_arguments() {
+    let e = CovEnv::new("023-groups");
+    for (cmd, whole, edges) in [
+        ("cat secret.txt | grep secret | wc -l", true, 2),
+        ("cat secret.txt | grep secret | /usr/bin/wc -l", false, 1),
+        ("/bin/cat secret.txt | grep secret | sort", false, 1),
+        (
+            "cat secret.txt | grep secret | /bin/cat | sort | uniq",
+            false,
+            2,
+        ),
+        ("cat secret.txt | grep -m1 secret | sort | uniq", false, 1),
+        ("cat secret.txt | grep secret | wc -m", false, 1),
+        (
+            "cat secret.txt | grep secret | sort -k 1 | uniq | wc -l",
+            false,
+            2,
+        ),
+        ("cat secret.txt | grep foo secret.txt | sort", false, 1),
+        ("cat secret.txt | xargs echo | head -1", true, 2),
+        (
+            "find data -print0 | xargs -0 jq -r .name | grep secret | sort",
+            true,
+            3,
+        ),
+        ("jq --arg key secret . data | grep secret | sort", false, 1),
+        ("printf '%s' secret | cat | grep s", true, 2),
+        ("echo secret | (cat) | sort", false, 0),
+        ("cat secret.txt | LC_ALL=C grep secret | wc -l", false, 0),
+        ("cat secret.txt | grep secret > out | wc -l", false, 0),
+        ("grep x foo | sort; echo secret | wc -c", true, 2),
+    ] {
+        let out = e.coverage(&e.inv(cmd));
+        assert_eq!(out.code, 0, "{cmd}");
+        assert!(
+            out.stdout.contains(&format!("fusible={whole}\n")),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(&format!("fusible_edges={edges}\n")),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("secret"), "{}", out.stdout);
+    }
+    assert!(!e.fx.dir.join("out").exists());
+    assert!(!e.fx.dir.join("cwd-out").exists());
 }
