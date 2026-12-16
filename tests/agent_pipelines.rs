@@ -63,7 +63,7 @@ impl Pipes {
                 "prefix" => Command::new(RUSH),
                 _ => Command::new(d.join("zsh")),
             };
-            p.env_clear()
+            common::isolated(&mut p)
                 .current_dir(d)
                 .env("HOME", d)
                 .env("ZDOTDIR", d)

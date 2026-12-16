@@ -69,9 +69,8 @@ impl FindEnv {
         let run = |program: &Path, flag: &str| {
             let _ = fs::remove_file(&cwd);
             let _ = fs::remove_file(&trace);
-            let out = Command::new(program)
+            let out = common::isolated(&mut Command::new(program))
                 .args([flag, &inv])
-                .env_clear()
                 .current_dir(d)
                 .env("PATH", "/usr/bin:/bin")
                 .env("LC_ALL", locale)
@@ -157,6 +156,35 @@ fn find_uses_real_claude_bfs_for_json_pipelines_when_installed() {
             "find data -type f -print0",
             "find data -name '*.none' -print0 | xargs -0 echo",
             "find missing -name '*.json'",
-        ] {f.compare(cmd,"rush",locale);}
+        ] {
+            f.compare(cmd, "rush", locale);
+        }
     }
+}
+
+#[test]
+fn coverage_distinguishes_native_bfs_from_shell_fallback() {
+    let f = FindEnv::new("find-dry", false);
+    let d = &f.fx.dir;
+    let inv = format!(
+        "source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && \
+         eval 'find data -print0 | xargs -0 jq -r .name' < /dev/null && pwd -P >| {}/cwd",
+        d.display(),
+        d.display(),
+    );
+    let coverage = || {
+        let out = common::run_in(d, RUSH, &["--agent-coverage", &inv], None, &[]);
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.starts_with("route=rush\nreason=ok\n"));
+        assert!(out.stdout.contains("fusible=false\n"));
+        assert!(out
+            .stdout
+            .contains("cmd=xargs\tform=xargs -0 -r\tstatus=in-process"));
+        assert!(!out.stdout.contains(d.to_str().unwrap()));
+        assert!(!d.join("cwd").exists());
+        out.stdout
+    };
+    assert!(coverage().contains("cmd=find\tform=find -print0\tstatus=external"));
+    f.snapshot("# no find function");
+    assert!(coverage().contains("cmd=find\tform=find -print0\tstatus=in-process"));
 }

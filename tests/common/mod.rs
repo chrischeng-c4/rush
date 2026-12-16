@@ -7,6 +7,16 @@ use std::process::{Command, Stdio};
 
 pub const RUSH: &str = env!("CARGO_BIN_EXE_rush");
 
+/// Isolate commands from user shell settings. Keep coverage counters outside
+/// the fixture so they neither affect globbing nor disappear on cleanup.
+pub fn isolated(cmd: &mut Command) -> &mut Command {
+    cmd.env_clear();
+    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", file);
+    }
+    cmd
+}
+
 pub struct Out {
     pub stdout: String,
     pub stderr: String,

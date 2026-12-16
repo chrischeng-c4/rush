@@ -95,7 +95,7 @@ exit 93
             }
             _ => unreachable!(),
         };
-        p.env_clear()
+        common::isolated(&mut p)
             .current_dir(d.join("repo"))
             .env("HOME", d)
             .env("ZDOTDIR", d)
