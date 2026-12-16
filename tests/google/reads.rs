@@ -112,6 +112,19 @@ fn answer(target: &str) -> (u16, String) {
         "/apis/serving.knative.dev/v1/namespaces/demo-proj/services/demo"=>r#"{"metadata":{"name":"demo"}}"#.into(),
         "/v1/projects/demo-proj/locations/us-central1-a/clusters/demo"=>r#"{"name":"demo","status":"RUNNING"}"#.into(),
         "/v1/projects/demo-proj/locations/-/clusters"=>r#"{"clusters":[{"name":"demo"}]}"#.into(),
+        "/storage/v1/b" if target.contains("projection=noAcl")=>{
+            if target.contains("pageToken=next%2B%2F%3D") {
+                r#"{"items":[{"name":"b","id":"b"}]}"#.into()
+            } else {
+                r#"{"items":[{"name":"a","id":"a"}],"nextPageToken":"next+/="}"#.into()
+            }
+        }
+        "/storage/v1/b/globs/o" if target.contains("prefix=logs%2F")=>r#"{"items":[{"name":"logs/xyz.txt","size":"1024"}]}"#.into(),
+        "/storage/v1/b/globs/o" if target.contains("prefix=log")=>r#"{"prefixes":["logs/"]}"#.into(),
+        "/storage/v1/b/globs/o" if target.contains("prefix=no")=>"{}".into(),
+        "/storage/v1/b/globs/o" if target.contains("pageToken=next%2B%2F%3D")=>r#"{"items":[{"name":"報.txt","size":"2"}]}"#.into(),
+        "/storage/v1/b/globs/o" if target.contains("delimiter=")=>r#"{"items":[{"name":"a.txt","size":"1"}],"prefixes":["logs/"],"nextPageToken":"next+/="}"#.into(),
+        "/storage/v1/b/globs/o"=>r#"{"items":[{"name":"a.txt","size":"1"},{"name":"logs/xyz.txt","size":"1024"}],"nextPageToken":"next+/="}"#.into(),
         "/storage/v1/b"=>{
             if target.contains("project=cycle"){return (200,r#"{"nextPageToken":"repeat"}"#.into())}
             let n=target.split("pageToken=").nth(1).and_then(|v|v.parse::<usize>().ok()).unwrap_or(1);
@@ -848,11 +861,11 @@ fn storage_listing_modes_and_generation_selection() {
         "gsutil ls -m",
         "gsutil ls -l -l",
         "gsutil ls -l --bad",
-        "gsutil du -h",
+        "gsutil du -a",
         "gsutil ls -rx",
         "gsutil stat -r",
     ] {
-        assert_eq!(m.run(&format!("{bad} {bucket}/")).0, 125);
+        assert_eq!(m.run(&format!("{bad} {bucket}/")).0, 125, "{bad}");
     }
 }
 
@@ -1446,4 +1459,65 @@ fn kubernetes_logs_validate_container_and_namespace_before_reading_bytes() {
     ]);
     let stats = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
     assert!(!stats.contains("第一行"));
+}
+
+#[test]
+fn storage_wildcards_expand_only_verified_levels_and_keep_page_order() {
+    let Some(m) = Mock::start("022-wild") else {
+        return;
+    };
+    for cli in ["gsutil", "gcloud storage"] {
+        for flag in ["", " -l"] {
+            assert_eq!(m.success(&format!("{cli} ls{flag}")), "gs://a/\ngs://b/\n");
+        }
+        let ls = |key: &str| m.success(&format!("{cli} ls 'gs://globs/{key}'"));
+        assert_eq!(ls("?.txt"), "gs://globs/a.txt\ngs://globs/報.txt\n");
+        assert_eq!(ls("[ab].txt"), "gs://globs/a.txt\n");
+        assert_eq!(ls("log*"), "gs://globs/logs/xyz.txt\n");
+        assert_eq!(
+            ls("*"),
+            "gs://globs/a.txt\n\ngs://globs/logs/:\ngs://globs/logs/xyz.txt\ngs://globs/報.txt\n"
+        );
+        for pattern in ["**", "**/*.txt"] {
+            assert_eq!(
+                ls(pattern),
+                "gs://globs/a.txt\ngs://globs/logs/xyz.txt\ngs://globs/報.txt\n"
+            );
+        }
+        assert_eq!(ls("**/xyz.txt"), "gs://globs/logs/xyz.txt\n");
+        let (code, out, err) = m.run(&format!("{cli} ls 'gs://globs/no*'"));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("matched no objects"));
+    }
+    assert_eq!(
+        m.success("gsutil du -h 'gs://globs/log*'"),
+        "1 KiB        gs://globs/logs/xyz.txt\n1 KiB        gs://globs/logs/\n"
+    );
+    let long = m.success("gcloud storage ls -l gs://example-bucket/");
+    assert!(long.contains("TOTAL: 1 objects, 7 bytes (7.00B)"));
+    assert!(long.contains(&format!("{:34}gs://example-bucket/demo/\n", "")));
+    let detailed =
+        m.success("gcloud storage ls --long --readable-sizes --recursive gs://example-bucket/");
+    assert!(detailed.starts_with("gs://example-bucket/:\n     7.00B  "));
+    assert!(detailed.contains("TOTAL: 3 objects, 21 bytes (21.00B)"));
+    let seen = m.log.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .any(|r| r.contains("fields=items%2Fid") && r.contains("project=demo-proj")));
+    assert!(seen
+        .iter()
+        .any(|r| r.contains("fields=items%2Fname") && r.contains("pageToken=next%2B%2F%3D")));
+    for cmd in [
+        "gcloud storage ls -lh gs://globs/",
+        "gcloud storage ls -l --long gs://globs/",
+        "gcloud storage ls -r",
+        "gsutil ls 'gs://bad*/a'",
+        "gsutil stat 'gs://globs/*'",
+        "gsutil cat 'gs://globs/**'",
+        "gsutil ls 'gs://globs/a*/subdir'",
+    ] {
+        assert_eq!(m.run(cmd).0, 125, "{cmd}");
+    }
+    assert_eq!(m.log.lock().unwrap().len(), seen.len());
 }

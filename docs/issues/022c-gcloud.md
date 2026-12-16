@@ -33,4 +33,4 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/gcloud_parity.rs`、`tests/google/reads.rs` 驗證設定、認證、51 頁及重複游標。`scripts/google-cli-parity.py` 比對已安裝的 Cloud SDK。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 加入 27 組格式後，78 種 gcloud 形式共 156 組雙 locale 實測一致。下一步擴充更多經驗證的篩選與格式。
+- 加入 27 組格式及 27 組 Storage 形式後，105 種 gcloud 形式共 210 組雙 locale 實測一致。下一步擴充更多經驗證的篩選與格式。

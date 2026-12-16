@@ -278,6 +278,40 @@ class API(BaseHTTPRequestHandler):
                     data["metadata"]["annotations"] = {"kubectl.kubernetes.io/default-container": "watch"}
             elif path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
                 data = pod_table(empty="labelSelector" in query)
+            elif path == "/storage/v1/b" and "fields" in query:
+                data = {"items": [dict(BUCKET, id=BUCKET["name"])]}
+            elif path == "/storage/v1/b/paged-bucket/o":
+                flat = "delimiter" not in query
+                prefix = query.get("prefix", [""])[0]
+                def entry(n):
+                    return dict(OBJECT, name=n, bucket="paged-bucket")
+                if prefix == "folder/":
+                    data = {"items": [entry("folder/record.txt")]}
+                elif query.get("pageToken") == ["next+/="]:
+                    data = {"items": [entry("z.txt")]}
+                elif "pageToken" in query:
+                    self.send_error(400)
+                    return
+                else:
+                    data = {"items": [entry("a.txt")], "nextPageToken": "next+/="}
+                    if flat:
+                        data["items"].append(entry("folder/record.txt"))
+                    else:
+                        data["prefixes"] = ["folder/"]
+            elif path == "/storage/v1/b/globs-bucket/o":
+                prefix = query.get("prefix", [""])[0]
+                names = ["a.txt", "afile", "alpha/1.txt", "alpha/nested/z.txt", "b.csv", "b.txt",
+                         "logs/2026/december.txt", "logs/abc", "logs/demo.txt", "logs/nest.txt/out", "報.txt"]
+                dirs, items = set(), []
+                for name in names:
+                    if not name.startswith(prefix):
+                        continue
+                    suffix = name[len(prefix):]
+                    if "delimiter" in query and "/" in suffix:
+                        dirs.add(prefix + suffix.split("/")[0] + "/")
+                    else:
+                        items.append(dict(OBJECT, name=name, bucket="globs-bucket"))
+                data = {"items": items, "prefixes": sorted(dirs)}
             elif path.endswith("/o") and "prefix" in query:
                 prefix = query["prefix"][0]
                 if prefix in ("demo", "xyz"):
@@ -373,6 +407,9 @@ ERROR_CASES = [
     "gsutil stat gs://example-bucket/missing",
     "gsutil cat gs://example-bucket/missing",
     "gsutil ls gs://example-bucket/empty/",
+    "gsutil ls gs://globs-bucket/no-*",
+    "gsutil du gs://globs-bucket/no-*",
+    "gcloud storage ls gs://globs-bucket/no-*",
     "gcloud storage ls gs://example-bucket/empty/",
     "gcloud storage objects describe gs://example-bucket/missing --format=json",
     "kubectl config get-contexts missing",
@@ -453,6 +490,13 @@ def cases():
         "gcloud services list --available --format=json",
         "gcloud storage buckets list --format=json",
         "gcloud storage buckets list --raw --format=json",
+        "gcloud storage ls",
+        "gcloud storage ls -l",
+        "gcloud storage ls -l gs://example-bucket/",
+        "gcloud storage ls -r gs://example-bucket/",
+        "gcloud storage ls -l --recursive gs://example-bucket/",
+        "gcloud storage ls --long --readable-sizes gs://example-bucket/demo/",
+        "gcloud storage ls --long -r --readable-sizes gs://example-bucket/",
         "gcloud storage ls gs://example-bucket/",
         "gcloud storage ls gs://example-bucket/demo/",
         "gcloud storage objects describe gs://example-bucket/example.txt --raw --format=json",
@@ -461,6 +505,9 @@ def cases():
         "gsutil hash -m hash-test.bin",
         "gsutil hash -m -h hash-empty.bin",
         "gsutil -q hash -m hash-quiet.bin",
+        "gsutil ls",
+        "gsutil ls -l",
+        "gsutil du -h gs://example-bucket/",
         "gsutil ls gs://example-bucket/",
         "gsutil ls gs://example-bucket/demo/",
         "gsutil ls -l gs://example-bucket/",
@@ -499,6 +546,16 @@ def cases():
     ]:
         yield cmd.split()
     yield ["kubectl", "get", "pods", "-o", r'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}']
+    for tool in (["gcloud", "storage"], ["gsutil"]):
+        for pattern in ("*", "**", "a*", "*.txt", "?.txt", "[a-b].txt", "logs/n*", "logs/*.txt",
+                        "logs/**", "**/*.txt", "logs/**/*.txt", "**/demo.txt"):
+            yield [*tool, "ls", "gs://globs-bucket/" + pattern]
+        for pattern in ("", "*", "**", "*.txt"):
+            yield [*tool, "ls", "gs://paged-bucket/" + pattern]
+        for flag, pattern in (("-l", "*"), ("-l", "**"), ("-r", "*")):
+            yield [*tool, "ls", flag, "gs://globs-bucket/" + pattern]
+    yield ["gsutil", "du", "gs://globs-bucket/**"]
+    yield ["gsutil", "du", "gs://globs-bucket/logs/*.txt"]
     for kind, plural, short, version, scope in RESOURCES[4:]:
         yield ["kubectl", "get", short or plural, "-o", "name"]
     for cmd in [
@@ -774,7 +831,7 @@ def main():
                     candidate = dict(native, KUBECONFIG=str(Path(tmp) / "kube-tls"))
                 else:
                     candidate = native
-                expected_code = 1 if label in ERROR_CASES else 0
+                expected_code = 1 if " ".join(args) in ERROR_CASES else 0
                 repeats = 0 if expected_code else options.samples
                 for iteration in range(2 + repeats):
                     if iteration == 2:

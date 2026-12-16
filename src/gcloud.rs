@@ -613,7 +613,19 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             "--freshness",
             "--order",
         ],
-        &["--quiet", "-q", "--raw", "--enabled", "--available", "--v2"],
+        &[
+            "--quiet",
+            "-q",
+            "--raw",
+            "--enabled",
+            "--available",
+            "--v2",
+            "--long",
+            "-l",
+            "--recursive",
+            "-r",
+            "--readable-sizes",
+        ],
     )?;
     let mut flags = GlobalFlags {
         project: a.take(&["--project"]).map(str::to_owned),
@@ -637,8 +649,21 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
         ["auth", "print-access-token", rest @ ..] if rest.len() <= 1 && fmt.is_none() => {
             Read::Token(rest.first().copied())
         }
-        ["storage", "ls", url] if fmt.is_none() => {
-            Read::Storage(storage::parse("storage_ls", url)?)
+        ["storage", "ls", rest @ ..] if fmt.is_none() && rest.len() <= 1 => {
+            let long = a.take(&["-l", "--long"]).is_some();
+            let recursive = a.take(&["-r", "--recursive"]).is_some();
+            let human = long && a.take(&["--readable-sizes"]).is_some();
+            let kind = match (rest.is_empty(), long, recursive, human) {
+                (true, _, false, false) => "storage_ls_buckets",
+                (false, false, false, false) => "storage_ls",
+                (false, true, false, false) => "storage_ls_l",
+                (false, false, true, false) => "storage_ls_r",
+                (false, true, true, false) => "storage_ls_lr",
+                (false, true, false, true) => "storage_ls_lh",
+                (false, true, true, true) => "storage_ls_lrh",
+                _ => return None,
+            };
+            Read::Storage(storage::parse(kind, rest.first().copied().unwrap_or(""))?)
         }
         ["storage", "objects", "describe", url] if fmt == Some("json") => {
             let kind = if a.take(&["--raw"]).is_some() {
@@ -773,7 +798,10 @@ pub fn try_run_gcloud(
         Read::ConfigList(key, fmt) => return run_config_list(&cfg, key, fmt),
         _ if sys::isatty(1) || !cfg.standard_auth() => return None,
         Read::Token(_) => field(&mut fields, "kind", "auth_token"),
-        Read::Storage(read) => read.fields(&mut fields),
+        Read::Storage(read) => read.fields(
+            &mut fields,
+            cfg.property("core", "project").filter(|s| identifier(s)),
+        )?,
         Read::Service(q) => q.fields(&mut fields, &cfg)?,
         Read::Api {
             kind,
@@ -862,7 +890,10 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
     if let Some(cat) = cat {
         return cat.run(fields);
     }
-    read?.fields(&mut fields);
+    read?.fields(
+        &mut fields,
+        cfg.property("core", "project").filter(|s| identifier(s)),
+    )?;
     rpc(fields)
 }
 

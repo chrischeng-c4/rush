@@ -20,18 +20,26 @@ pub(crate) struct Read<'a> {
 }
 
 impl Read<'_> {
-    pub fn fields(&self, fields: &mut Fields) {
+    pub fn fields(&self, fields: &mut Fields, project: Option<&str>) -> Option<()> {
+        if self.url.is_empty() {
+            field(fields, "project", project.filter(|s| !s.is_empty())?);
+        }
         field(fields, "kind", self.kind);
         field(fields, "storage_url", self.url);
+        Some(())
     }
 }
 
 pub fn gsutil(args: &[String]) -> Option<Read<'_>> {
+    if matches!(args, [cmd] if cmd=="ls") || matches!(args,[cmd,flag] if cmd=="ls" && flag=="-l") {
+        return parse("gsutil_buckets", "");
+    }
     let (url, rest) = args.split_last()?;
     let kind = match rest {
         [op] if op == "ls" => "gsutil_ls",
         [op] if op == "stat" => "gsutil_stat",
         [op] if op == "du" => "gsutil_du",
+        [op, flag] if op == "du" && flag == "-h" => "gsutil_du_h",
         [op, flag] if op == "ls" => match flag.as_str() {
             "-l" => "gsutil_ls_l",
             "-lh" | "-hl" => "gsutil_ls_lh",
@@ -66,7 +74,7 @@ fn split(url: &str) -> Option<(&str, &str)> {
         || !bucket.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
         })
-        || key.contains(['*', '?', '[', ']', '#'])
+        || key.contains('#')
         || key.chars().any(char::is_control)
     {
         return None;
@@ -74,13 +82,77 @@ fn split(url: &str) -> Option<(&str, &str)> {
     Some((bucket, key))
 }
 
+fn pattern(key: &str) -> bool {
+    key.contains(['*', '?', '[', ']'])
+}
+
+/// One wildcard component or a recursive ** with an optional filename
+/// suffix. A trailing slash and wildcards in several components are left
+/// to the CLI, which differs between gsutil and gcloud for these cases.
+fn wildcard(key: &str) -> Option<(&str, &str, bool)> {
+    if key.contains('\\') || key.len() > 1024 || key.ends_with('/') || key.contains("//") {
+        return None;
+    }
+    let first = key.find(['*', '?', '['])?;
+    let prefix = &key[..first];
+    let pattern = &key[first..];
+    if prefix.contains(']') {
+        return None;
+    }
+    if let Some(rest) = pattern.strip_prefix("**") {
+        if !prefix.is_empty() && !prefix.ends_with('/') {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((prefix, "", true));
+        }
+        let name = rest.strip_prefix('/')?;
+        let suffix = name.strip_prefix('*').unwrap_or(name);
+        if suffix.is_empty() || suffix.contains(['*', '?', '[', ']', '/']) {
+            return None;
+        }
+        return Some((prefix, name, true));
+    }
+    if pattern.contains("**") || pattern.contains('/') || pattern.len() > 256 {
+        return None;
+    }
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == ']' {
+            return None;
+        }
+        if c != '[' {
+            continue;
+        }
+        let mut found = false;
+        loop {
+            match chars.next()? {
+                ']' if found => break,
+                c if c.is_ascii_alphanumeric() => found = true,
+                '-' => {
+                    if !found || !chars.next()?.is_ascii_alphanumeric() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some((prefix, pattern, false))
+}
+
 pub fn parse<'a>(kind: &'a str, url: &'a str) -> Option<Read<'a>> {
+    if matches!(kind, "gsutil_buckets" | "storage_ls_buckets") {
+        return url.is_empty().then_some(Read { kind, url });
+    }
     let (key_url, gen) = generation(url)?;
     let (_, key) = split(key_url)?;
     let supported = match kind {
-        "storage_ls" | "gsutil_ls" | "gsutil_ls_l" | "gsutil_ls_r" | "gsutil_ls_lr"
-        | "gsutil_ls_lh" | "gsutil_du" => {
+        "storage_ls" | "storage_ls_l" | "storage_ls_r" | "storage_ls_lr" | "storage_ls_lh"
+        | "storage_ls_lrh" | "gsutil_ls" | "gsutil_ls_l" | "gsutil_ls_r" | "gsutil_ls_lr"
+        | "gsutil_ls_lh" | "gsutil_du" | "gsutil_du_h" => {
             gen.is_none()
+                && (!pattern(key) || wildcard(key).is_some())
                 && !matches!(key.trim_end_matches('/'), "." | "..")
                 && !key.ends_with("//")
                 && key != "/"
@@ -88,7 +160,7 @@ pub fn parse<'a>(kind: &'a str, url: &'a str) -> Option<Read<'a>> {
         "gsutil_media" if gen.is_none() => false,
         "gsutil_cat" | "gsutil_media" if key.ends_with('/') => false,
         "gsutil_cat" | "gsutil_media" | "gsutil_stat" | "storage_object" | "storage_object_raw" => {
-            !key.is_empty() && !matches!(key, "." | "..")
+            !key.is_empty() && !pattern(key) && !matches!(key, "." | "..")
         }
         _ => false,
     };
@@ -120,10 +192,13 @@ mod daemon {
                 "ERROR: (gcloud.storage.objects.describe) {} not found: 404.\n",
                 read.url
             ),
-            ("storage_ls", 404) if output.body == Json::Null => {
+            (kind, 404) if kind.starts_with("storage_ls") && output.body == Json::Null => {
                 "ERROR: (gcloud.storage.ls) One or more URLs matched no objects.\n".into()
             }
-            (kind, 404) if kind.starts_with("gsutil_ls") && output.body == Json::Null => {
+            (kind, 404)
+                if (kind.starts_with("gsutil_ls") || kind.starts_with("gsutil_du"))
+                    && output.body == Json::Null =>
+            {
                 "CommandException: One or more URLs matched no objects.\n".into()
             }
             ("gsutil_cat", 404) => format!("CommandException: No URLs matched: {}\n", read.url),
@@ -137,7 +212,7 @@ mod daemon {
                 format!("ServiceException: {s} {}\n", output.message())
             }
             (kind, s) => {
-                let cmd = if kind == "storage_ls" {
+                let cmd = if kind.starts_with("storage_ls") {
                     "ls"
                 } else {
                     "objects.describe"
@@ -163,11 +238,34 @@ mod daemon {
         base: Option<&str>,
         api: &mut Api<'_>,
     ) -> Response<String> {
-        let (url, gen) = generation(read.url).ok_or_else(Error::invalid)?;
-        let (bucket, key) = split(url).ok_or_else(Error::invalid)?;
         let base = base
             .unwrap_or("https://storage.googleapis.com")
             .trim_end_matches('/');
+        if read.url.is_empty() {
+            let project = req
+                .get_str("project")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(Error::invalid)?;
+            let which = if read.kind == "gsutil_buckets" {
+                "id"
+            } else {
+                "name"
+            };
+            let url=format!("{base}/storage/v1/b?alt=json&fields=items%2F{which}%2CnextPageToken&maxResults=1000&project={}&projection=noAcl", encode(project));
+            let mut out = String::new();
+            for bucket in api.list(&url, "items")? {
+                let name = bucket
+                    .get_str(which)
+                    .filter(|n| {
+                        !n.is_empty() && !n.contains('/') && !n.chars().any(char::is_control)
+                    })
+                    .ok_or_else(Error::invalid)?;
+                let _ = writeln!(out, "gs://{name}/");
+            }
+            return Ok(out);
+        }
+        let (url, gen) = generation(read.url).ok_or_else(Error::invalid)?;
+        let (bucket, key) = split(url).ok_or_else(Error::invalid)?;
         let objects = format!("{base}/storage/v1/b/{}/o", encode(bucket));
         if let Some(list) = listing::Listing::for_kind(read.kind) {
             return list.run(api, &objects, bucket, key);
@@ -455,6 +553,46 @@ mod tests {
             }
             assert!(parse(kind, "gs://bucket/file").is_some());
             assert!(parse(kind, "gs://bucket/file#2").is_none());
+        }
+        for invalid in [
+            "a/*/z",
+            "logs/*/",
+            "/***",
+            "**.txt",
+            "pre**",
+            "**/*",
+            "**/file*.txt",
+            "**/a/b",
+            "[0-9",
+            "a]",
+            "a]*",
+            "[-a]",
+            "[a-]",
+            "[a-:]",
+            "[!0-9]",
+            "a//b*",
+            "a\\*",
+        ] {
+            assert!(
+                parse("gsutil_ls", &format!("gs://bucket/{invalid}")).is_none(),
+                "{invalid}"
+            );
+        }
+        for key in [
+            "*",
+            "[0-9]*.txt",
+            "dir/測?.doc",
+            "x[ab]",
+            "**",
+            "logs/**",
+            "logs/**/*.txt",
+        ] {
+            let url = format!("gs://bucket/{key}");
+            assert!(parse("gsutil_ls", &url).is_some(), "{url}");
+            assert!(parse("storage_ls", &url).is_some(), "{url}");
+            for kind in ["gsutil_stat", "gsutil_cat", "storage_object"] {
+                assert!(parse(kind, &url).is_none(), "{kind} {url}");
+            }
         }
         assert!(parse("delete", "gs://bucket/object").is_none());
         assert!(parse("gsutil_stat", "gs://bucket").is_none());
