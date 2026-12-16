@@ -40,6 +40,8 @@ use std::os::unix::fs::MetadataExt;
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
     pub(crate) preamble: Vec<String>,
+    // An external guard self-test must never be run again by shadow comparison.
+    has_rm_probe: bool,
     pub(crate) command: String,
     pub(crate) stdin_null: bool,
     pub(crate) no_extended_glob: bool,
@@ -374,8 +376,9 @@ fn strip_multiline_export_preamble(s: &str) -> Option<(Vec<String>, &str)> {
 
 /// Strip Claude Code's nested `rm-guard` conditional `PATH` wrapper:
 /// `{ { \builtin test -x <dir>/rm && \builtin test -r <dir>/rm && \builtin test -x /bin/sh && \builtin export PATH=<dir>"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; } && `
-/// and normalize it to a zsh/rush-compatible conditional `PATH` prepend.
-fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
+/// Claude Code 2.1.348 replaces the readable check with an executable self-test.
+/// Keep it in the preamble so classification never runs the probe.
+fn strip_rm_guard_preamble(s: &str) -> Option<(String, bool, &str)> {
     let after_outer = s.strip_prefix("{ ")?;
     let inner_start = after_outer.strip_prefix("{ ")?;
     let inner_close = inner_start.find("; }")?;
@@ -398,11 +401,27 @@ fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
     if !rem0.is_empty() {
         return None;
     }
-    let p1 = strip_bi(parts[1]).strip_prefix("test -r ")?.trim();
-    let (rm_bin2, rem1) = take_word(p1)?;
-    if !rem1.is_empty() || rm_bin2 != rm_bin {
-        return None;
-    }
+    let probe = if let Some(p1) = strip_bi(parts[1]).strip_prefix("test -r ") {
+        let (rm_bin2, rem1) = take_word(p1.trim())?;
+        if !rem1.is_empty() || rm_bin2 != rm_bin {
+            return None;
+        }
+        false
+    } else {
+        let target = parts[1]
+            .strip_prefix(r#"PATH="/bin:${PATH-}" "#)?
+            .strip_suffix(" -f >/dev/null")?;
+        // Admit a single literal absolute executable and exactly one option.
+        // Reject shell expansions, substitutions, and additional arguments.
+        if target != rm_bin
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+        {
+            return None;
+        }
+        true
+    };
     if strip_bi(parts[2]) != "test -x /bin/sh" {
         return None;
     }
@@ -422,10 +441,22 @@ fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
     if rm_bin != format!("{}/rm", dir.trim_end_matches('/')) {
         return None;
     }
+    if probe {
+        // Limit executable probes to the observed rm-guard/<id>/rm layout.
+        let (_, id) = dir.rsplit_once("/rm-guard/")?;
+        if id.is_empty() || id.contains('/') || dir.split('/').any(|s| matches!(s, "." | "..")) {
+            return None;
+        }
+        let stmt = format!(
+            r#"{{ {{ test -x '{rm_bin}' && PATH="/bin:${{PATH-}}" '{rm_bin}' -f >/dev/null && test -x /bin/sh && export PATH='{dir}'"${{PATH:+:$PATH}}"; }} 2>/dev/null || :; }}"#
+        );
+        return Some((stmt, true, rest));
+    }
     Some((
         format!(
             "{{ test -x '{rm_bin}' && test -r '{rm_bin}' && test -x /bin/sh && export PATH='{dir}'\"${{PATH:+:$PATH}}\" || :; }}"
         ),
+        false,
         rest,
     ))
 }
@@ -483,6 +514,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     let mut rest = trimmed;
     let mut snapshot = None;
     let mut preamble = Vec::new();
+    let mut has_rm_probe = false;
     let mut no_extended_glob = false;
 
     // Optional leading BASH_VERSINFO version guard before snapshot sourcing
@@ -541,7 +573,8 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
             rest = strip_sep(after_ok)?;
         } else if let Some(r) = strip_bash_versinfo_guard(rest) {
             rest = r;
-        } else if let Some((stmt, r)) = strip_rm_guard_preamble(rest) {
+        } else if let Some((stmt, probe, r)) = strip_rm_guard_preamble(rest) {
+            has_rm_probe |= probe;
             preamble.push(stmt);
             rest = r;
         } else if let Some((disables_extglob, r)) = strip_option_brace_preamble(rest) {
@@ -624,6 +657,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     Some(Invocation {
         snapshot,
         preamble,
+        has_rm_probe,
         command,
         stdin_null,
         no_extended_glob,
@@ -3939,7 +3973,9 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
-    crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    if !parsed.has_rm_probe {
+        crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    }
     let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh);
     sys::exit_process(st & 0xff)
 }
