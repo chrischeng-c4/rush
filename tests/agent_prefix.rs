@@ -1903,11 +1903,10 @@ fn claude_v21_env_rm_guard_and_bash_versinfo_preambles() {
 }
 
 /// Issue #25: glob-only `setopt` flags (`extendedglob`, `nocaseglob`, `numericglobsort`)
-/// must not reject the entire snapshot; non-glob commands run in `rush`, glob / extended-glob
-/// commands defer cleanly to `/bin/zsh` (with `NO_EXTENDED_GLOB` preamble override and v8
-/// cache persistence), while unsupported non-glob options still defer the snapshot.
+/// must not reject the entire snapshot. Issue 021 adds ordinary pathname expansion
+/// with the effective case and numeric options. Active extendedglob still defers.
 #[test]
-fn glob_only_setopt_in_snapshot_routes_non_glob_to_rush_and_globs_to_zsh() {
+fn snapshot_globs_respect_case_numeric_order_and_extendedglob_override() {
     let env = Env::new("agent-v25-glob-setopt");
     let snap_str = env.snapshot.display().to_string();
     let cwd_str = env.cwd_file().display().to_string();
@@ -1925,7 +1924,7 @@ fn glob_only_setopt_in_snapshot_routes_non_glob_to_rush_and_globs_to_zsh() {
     .unwrap();
 
     // Non-glob commands (including quoted globs and `[ -f ... ]`) must run in `rush` —
-    // run twice to exercise BOTH cold index build and warm v8 disk cache load!
+    // run twice to exercise both cold index build and warm disk cache load.
     for pass in ["cold", "cached"] {
         for cmd in [
             "echo hello",
@@ -1958,14 +1957,14 @@ fn glob_only_setopt_in_snapshot_routes_non_glob_to_rush_and_globs_to_zsh() {
             }
         }
 
-        // Unquoted glob commands must defer to `zsh` so nocaseglob + numericglobsort apply accurately.
+        // Literal letters match both cases, bracket members remain case-sensitive.
         for (cmd, want) in [
             ("echo a*.log", "A1.log a2.log a10.log\n"),
             ("echo [a]*.log", "a2.log a10.log\n"),
         ] {
             let inv = env.inv(cmd, true);
             let (o, cwd, tr) = env.rush_inv(&inv, None);
-            assert_eq!(route(&tr), "zsh", "{pass} glob `{cmd}` must defer: {tr:?}");
+            assert_eq!(route(&tr), "rush", "{pass} glob {cmd}: {tr:?}");
             assert_eq!(o.stdout, want, "{pass} `{cmd}`");
             if have_zsh() {
                 let (z, zcwd) = env.zsh_inv(&inv, None);

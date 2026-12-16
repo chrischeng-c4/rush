@@ -37,8 +37,18 @@ impl Pipes {
 
     fn run(&self, cmd: &str, locale: &str, strict: bool) {
         let d = &self.fx.dir;
+        let snap = d.join("shell-snapshots/snapshot-zsh-pipes.sh");
+        let preamble = if snap.exists() {
+            format!(
+                "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB \
+                 NO_BARE_GLOB_QUAL 2>/dev/null || true && ",
+                snap.display()
+            )
+        } else {
+            String::new()
+        };
         let inv = format!(
-            "eval '{}' < /dev/null && pwd -P >| {}/cwd",
+            "{preamble}eval '{}' < /dev/null && pwd -P >| {}/cwd",
             cmd.replace('\'', "'\"'\"'"),
             d.display()
         );
@@ -87,6 +97,92 @@ impl Pipes {
                 assert_eq!(events.lines().count(), 1, "{entry} {cmd} {events}");
             } else {
                 expected = Some(result);
+            }
+        }
+    }
+
+    fn snapshot(&self, opts: &str) {
+        let dir = self.fx.dir.join("shell-snapshots");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("snapshot-zsh-pipes.sh"),
+            format!("setopt extendedglob {opts}\nexport PATH='/usr/bin:/bin'\n"),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn snapshot_globs_compose_with_jq_and_grep() {
+    let p = Pipes::new("021-snapshot-glob");
+    let d = &p.fx.dir;
+    p.snapshot("nocaseglob numericglobsort");
+    fs::create_dir(d.join("src/Lib")).unwrap();
+    symlink("Lib", d.join("src/alias")).unwrap();
+    fs::write(d.join("src/Lib/Module10.RS"), "TODO ten\n").unwrap();
+    fs::write(d.join("src/Lib/Module2.rs"), "TODO two\n").unwrap();
+    fs::write(d.join("data/Item10.JSON"), "{\"name\":\"ten\"}\n").unwrap();
+    fs::write(d.join("data/Item2.json"), "{\"name\":\"two\"}\n").unwrap();
+    fs::write(d.join("data/.skip.json"), "{\"name\":\"skip\"}\n").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "grep -l TODO src/**/*.rs | sort",
+            "printf '%s\\n' ./SRC/lib/*.rs",
+            "printf '%s\\n' src/*/module2.rs",
+            "printf '%s\\n' src/../sRc/**/*.RS",
+            "printf '%s\\n' src/lib/[M]*.rs",
+            "echo src/lib/[m]*.rs",
+            "echo src/lib/*.none",
+            "jq -r '.name' data/*.json",
+            "jq -r '.name' DATA/iTeM*.json | grep '^t'",
+            "jq -r '.name' data/.*.JSON",
+            "jq -r '.name' data/*.none",
+            "printf '%s\\n' 'src/*.rs' src/lib/'m'*.rs",
+            "case A in a*) echo wrong;; *) echo ok;; esac",
+            "[[ Foo == f* ]] || echo case-sensitive",
+        ] {
+            p.run(cmd, locale, true);
+        }
+        p.run("jq -r --arg key name '.[$key]' data/*.json", locale, false);
+    }
+}
+
+#[test]
+fn snapshot_numeric_globs_compare_digit_runs_without_overflow() {
+    let p = Pipes::new("021-snapshot-order");
+    for stem in [
+        "d0",
+        "d00",
+        "d1",
+        "d1z",
+        "d002",
+        "d02",
+        "d2",
+        "d9",
+        "d10",
+        "d020",
+        "d2z10",
+        "d2z3",
+        "d002z3",
+        "d100000000000000000000001",
+        "d99999999999999999999999",
+        "D12",
+        "Ä1",
+        "ä2",
+        "中文12",
+        "中文3",
+    ] {
+        fs::write(p.fx.dir.join(format!("{stem}.log")), "").unwrap();
+    }
+    for opts in [
+        "numericglobsort",
+        "nocaseglob",
+        "numericglobsort nocaseglob",
+    ] {
+        p.snapshot(opts);
+        for locale in ["C", "en_US.UTF-8"] {
+            for cmd in ["echo d*.log", "echo *.log", "echo ä*.log", "echo d?.log"] {
+                p.run(cmd, locale, true);
             }
         }
     }
