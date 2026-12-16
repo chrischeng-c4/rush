@@ -10,13 +10,14 @@ Cloud、Workspace、Kubernetes 的二進位與分頁串流。
 
 ## 進度與限制
 
-Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁。單頁與其他 RPC 都有 16 MiB 上限，超限會報錯。未支援的二進位下載及 watch 等留給上游。不可把大型管線測試當成任意串流支援。
+Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁。單頁與其他 RPC 都有 16 MiB 上限，超限會報錯。`gsutil cat` 分段讀取，每段最多 1 MiB，回傳經 Base64 封裝的資料。只在用戶端解碼為二進位。GCS 媒體請求固定同一 generation，完整物件另驗 CRC32C。部分失敗會非零結束，已寫出的前段會保留。其他下載及 watch 等留給上游。不可把大型管線測試當成任意串流支援。
 
 ## 驗收
 
 - [x] 測試超出 RPC 上限、空結果、NDJSON、部分頁面失敗、SIGPIPE、Ctrl-C 與逾時。
-- [ ] 二進位、持續串流和檔案描述符回收。
-- [ ] 比對 CSV、更多 YAML、table、JSONPath、gsutil cat、Range、下載。
+- [x] gsutil cat、Range、二進位及超過單次 RPC 的完整下載。`tests/google/media.rs` 測 17 MiB 加 7 bytes、CRC、Content-Range、generation、斷線及提前關閉。
+- [ ] 持續串流和長時間檔案描述符回收。
+- [ ] 比對 CSV、更多 YAML、table、JSONPath 及其他下載。
 - [ ] 驗證 logs -f、watch 等長時間操作不阻塞其他 daemon 工作，不重發已輸出的頁面。
 
 ## 證據與下一步

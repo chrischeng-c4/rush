@@ -1471,14 +1471,17 @@ impl Shell {
     fn launch_stage(&mut self, cmd: &Command, last: bool) -> Result<Launch, Flow> {
         let kind = self.classify(cmd);
         if let Command::Simple(sc) = cmd {
-            // A paginated Workspace read writes before it returns. Run it
-            // in the ordinary pipeline child so the reader starts concurrently.
+            // A streaming read writes before it returns. Start a pipeline
+            // child so its reader can drain data concurrently.
             let may_stream = self.opts.tools
-                && static_name(sc).is_some_and(|n| n.rsplit('/').next() == Some("gws"))
-                && sc.words.iter().skip(1).any(|w| {
-                    crate::guard::literal(w)
-                        .is_none_or(|v| v == "--page-all" || pattern::word_has_glob(&v))
-                });
+                && static_name(sc)
+                    .and_then(crate::google::stream_marker)
+                    .is_some_and(|token| {
+                        sc.words.iter().skip(1).any(|w| {
+                            crate::guard::literal(w)
+                                .is_none_or(|v| v == token || pattern::word_has_glob(&v))
+                        })
+                    });
             if kind == Kind::External && !may_stream {
                 return self.run_simple(sc, Mode::NoWait);
             }
@@ -2551,6 +2554,7 @@ impl Shell {
         }
         let path = if let Some((_, p)) = temp
             .iter()
+            .rev()
             .find(|(k, _)| k == "PATH" && !arg0.contains('/'))
         {
             Self::search_path(p, arg0)

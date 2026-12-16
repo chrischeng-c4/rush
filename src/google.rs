@@ -18,6 +18,14 @@ mod workspace;
 pub(crate) use workspace::known_word as workspace_word;
 mod yaml;
 
+pub(crate) fn stream_marker(name: &str) -> Option<&'static str> {
+    match name.rsplit('/').next()? {
+        "gws" => Some("--page-all"),
+        "gsutil" => Some("cat"),
+        _ => None,
+    }
+}
+
 pub fn is_cli(name: &str) -> bool {
     matches!(name, "gcloud" | "gsutil" | "gws" | "kubectl" | "kustomize")
 }
@@ -194,6 +202,7 @@ pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
     match name {
         "gcloud" => gcloud::classify(args),
         "gsutil" if storage::hash::parse(args).is_some() => Some("in-process"),
+        "gsutil" if storage::cat::command(args).is_some() => Some("daemon"),
         "gsutil" => storage::gsutil(args).map(|_| "daemon"),
         "gws" => workspace::parse(args).map(|_| "daemon"),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
@@ -214,7 +223,7 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
             if let Some(hash) = storage::hash::parse(args) {
                 return hash.run();
             }
-            gcloud::run_gsutil(&argv[0], storage::gsutil(args)?, env)
+            gcloud::run_gsutil(&argv[0], args, env)
         }
         "gws" => workspace::run(workspace::parse(args)?, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {

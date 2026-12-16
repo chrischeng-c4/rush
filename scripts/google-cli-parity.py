@@ -36,10 +36,11 @@ SERVICE = dict(apiVersion="serving.knative.dev/v1", kind="Service",
                              labels={"cloud.googleapis.com/location": "us-central1"}),
                spec=dict(template=dict(spec=dict(containers=[dict(image="test")]))),
                status=dict(url="https://test.invalid"))
+MEDIA = b"ab\x00\xffcd\n"
 OBJECT = dict(kind="storage#object", name="example.txt", bucket="example-bucket",
               storageClass="STANDARD", etag="YWJj", size="7", generation="42",
-              metageneration="1", contentType="text/plain", crc32c="abcd",
-              md5Hash="jn1r5p61iJnRHtwFHOHVvA==", metadata={"tag": "ok"},
+              metageneration="1", contentType="text/plain", crc32c="hVUQ2Q==",
+              md5Hash="6wqlFfvH3D3lChPdOrhg9A==", metadata={"tag": "ok"},
               updated="2026-01-02T03:04:05.100Z", timeCreated="2026-01-02T03:04:05.100Z")
 BUCKET = dict(name="example-bucket", location="US", locationType="multi-region",
               kind="storage#bucket", projectNumber="42", storageClass="STANDARD",
@@ -206,6 +207,22 @@ class API(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         query = parse_qs(urlsplit(self.path).query)
+        if path.endswith("/o/example.txt") and query.get("alt") == ["media"]:
+            header = self.headers.get("Range", "")
+            if not header.startswith("bytes="):
+                self.send_error(416)
+                return
+            start, end = map(int, header[6:].split("-"))
+            end = min(end, len(MEDIA) - 1)
+            data = MEDIA[start:end + 1]
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(MEDIA)}")
+            self.send_header("X-Goog-Generation", "42")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         status = 200
         try:
             if path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
@@ -290,6 +307,7 @@ def discovery(directory, base):
 
 ERROR_CASES = [
     "gsutil stat gs://example-bucket/missing",
+    "gsutil cat gs://example-bucket/missing",
     "gsutil ls gs://example-bucket/empty/",
     "gcloud storage ls gs://example-bucket/empty/",
     "gcloud storage objects describe gs://example-bucket/missing --format=json",
@@ -386,6 +404,13 @@ def cases():
         "gsutil ls -lr gs://example-bucket/",
         "gsutil du gs://example-bucket/",
         "gsutil stat gs://example-bucket/example.txt",
+        "gsutil cat gs://example-bucket/example.txt",
+        "gsutil cat -h gs://example-bucket/example.txt",
+        "gsutil cat -r 2-4 gs://example-bucket/example.txt",
+        "gsutil cat -r 4- gs://example-bucket/example.txt",
+        "gsutil cat -r -3 gs://example-bucket/example.txt",
+        "gsutil cat -r 99- gs://example-bucket/example.txt",
+        "gsutil cat gs://example-bucket/example.txt#42",
         "gsutil stat gs://example-bucket/example.txt#42",
         "kubectl config current-context",
         "kubectl config get-contexts",

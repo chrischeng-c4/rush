@@ -4,6 +4,7 @@
 //! these are not filesystem paths and must never pass through Path::join.
 
 use super::{field, Fields};
+pub(crate) mod cat;
 pub(crate) mod hash;
 #[cfg(target_os = "macos")]
 mod listing;
@@ -84,7 +85,9 @@ pub fn parse<'a>(kind: &'a str, url: &'a str) -> Option<Read<'a>> {
                 && !key.ends_with("//")
                 && key != "/"
         }
-        "gsutil_stat" | "storage_object" | "storage_object_raw" => {
+        "gsutil_media" if gen.is_none() => false,
+        "gsutil_cat" | "gsutil_media" if key.ends_with('/') => false,
+        "gsutil_cat" | "gsutil_media" | "gsutil_stat" | "storage_object" | "storage_object_raw" => {
             !key.is_empty() && !matches!(key, "." | "..")
         }
         _ => false,
@@ -106,8 +109,8 @@ mod daemon {
         parse(kind, req.get_str("storage_url")?)
     }
 
-    pub fn request(read: Read<'_>, base: Option<&str>, api: &mut Api<'_>) -> Json {
-        let output = match execute(read, base, api) {
+    pub fn request(read: Read<'_>, req: &Json, base: Option<&str>, api: &mut Api<'_>) -> Json {
+        let output = match execute(read, req, base, api) {
             Ok(text) => return http::result(0, text, String::new()),
             Err(e) if e.status == 0 && e.body == Json::Null => return http::fallback(),
             Err(e) => e,
@@ -123,6 +126,8 @@ mod daemon {
             (kind, 404) if kind.starts_with("gsutil_ls") && output.body == Json::Null => {
                 "CommandException: One or more URLs matched no objects.\n".into()
             }
+            ("gsutil_cat", 404) => format!("CommandException: No URLs matched: {}\n", read.url),
+            ("gsutil_media", 0) => "ServiceException: incomplete object range\n".into(),
             ("gsutil_stat", 404) => format!("No URLs matched: {}\n", read.url),
             ("gsutil_stat", 403) => format!(
                 "You aren't authorized to read {} - skipping\nNo URLs matched: {}\n",
@@ -152,7 +157,12 @@ mod daemon {
         result
     }
 
-    fn execute(read: Read<'_>, base: Option<&str>, api: &mut Api<'_>) -> Response<String> {
+    fn execute(
+        read: Read<'_>,
+        req: &Json,
+        base: Option<&str>,
+        api: &mut Api<'_>,
+    ) -> Response<String> {
         let (url, gen) = generation(read.url).ok_or_else(Error::invalid)?;
         let (bucket, key) = split(url).ok_or_else(Error::invalid)?;
         let base = base
@@ -162,7 +172,15 @@ mod daemon {
         if let Some(list) = listing::Listing::for_kind(read.kind) {
             return list.run(api, &objects, bucket, key);
         }
-        let mut target = format!("{objects}/{}?alt=json&projection=full", encode(key));
+        let path = format!("{objects}/{}", encode(key));
+        if read.kind == "gsutil_media" {
+            return cat::media(api, &path, req, gen);
+        }
+        let mut target = if read.kind == "gsutil_cat" {
+            format!("{path}?alt=json&projection=noAcl&fields=name%2Cbucket%2Cgeneration%2Csize%2Ccrc32c%2CcontentEncoding%2CcustomerEncryption")
+        } else {
+            format!("{path}?alt=json&projection=full")
+        };
         if let Some(gen) = gen {
             let _ = write!(target, "&generation={gen}");
         }
@@ -174,6 +192,15 @@ mod daemon {
             return Err(Error::invalid());
         }
         match read.kind {
+            "gsutil_cat"
+                if obj.get("customerEncryption").is_none()
+                    && obj.get("contentEncoding").is_none()
+                    && obj.get_str("name") == Some(key)
+                    && obj.get_str("bucket") == Some(bucket) =>
+            {
+                Some(obj.to_json_string())
+            }
+            "gsutil_cat" => None,
             "gsutil_stat" => stat(read.url, &obj),
             "storage_object_raw" => metadata::raw(obj).map(http::pretty),
             _ => describe(url, &obj),

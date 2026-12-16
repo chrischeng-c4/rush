@@ -836,7 +836,13 @@ pub(crate) fn standard_boto(env: &Env<'_>) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> Option<CliOutput> {
+pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput> {
+    let cat = storage::cat::command(args);
+    let read = if cat.is_none() {
+        Some(storage::gsutil(args)?)
+    } else {
+        None
+    };
     let flags = GlobalFlags::default();
     let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
     if !cfg.standard_auth()
@@ -847,8 +853,11 @@ pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> 
         return None;
     }
     let mut fields = Vec::new();
-    read.fields(&mut fields);
     push_common_api_fields(&mut fields, &cfg, &flags, env.vars, env.temp);
+    if let Some(cat) = cat {
+        return cat.run(fields);
+    }
+    read?.fields(&mut fields);
     rpc(fields)
 }
 
@@ -1244,7 +1253,7 @@ mod daemon_side {
             _ => {
                 let mut api = Api::new(client, api_headers(req, token));
                 if let Some(read) = storage::from_request(kind, req) {
-                    return storage::request(read, custom_base, &mut api);
+                    return storage::request(read, req, custom_base, &mut api);
                 }
                 cloud_read(kind, req, custom_base, &mut api).unwrap_or_else(fallback_json)
             }

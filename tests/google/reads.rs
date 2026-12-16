@@ -6,6 +6,8 @@ use std::fs;
 
 #[path = "entry.rs"]
 mod entry;
+#[path = "media.rs"]
+mod media;
 
 const OBJECT: &str = r#"{"kind":"storage#object","name":"example.txt","bucket":"example-bucket","storageClass":"STANDARD","etag":"YWJj","timeCreated":"2026-01-02T03:04:05.000Z","updated":"2026-01-02T03:04:05.000Z","size":"7","generation":"42","metageneration":"1","contentType":"text/plain","crc32c":"abcd","md5Hash":"jn1r5p61iJnRHtwFHOHVvA=="}"#;
 const STAT: &str = "gs://example-bucket/example.txt:
@@ -214,6 +216,11 @@ impl Mock {
                 let Some(target) = request.split_whitespace().nth(1) else {
                     continue;
                 };
+                if target.starts_with("/storage/v1/b/binary/o/") {
+                    records.lock().unwrap().push(request.clone());
+                    media::serve(&mut stream, target, &request);
+                    continue;
+                }
                 let (status, body) = if request.contains("as=Table;v=v1")
                     && target.contains("/pods")
                 {

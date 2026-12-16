@@ -128,6 +128,72 @@ impl<'a> Api<'a> {
         self.read(url, None)
     }
 
+    /// Receive one binary GCS range. Never treat a partial reply, an
+    /// encoded representation or a different generation as the requested data.
+    pub fn media(
+        &mut self,
+        url: &str,
+        generation: &str,
+        start: u64,
+        last: u64,
+        size: u64,
+    ) -> Response<Vec<u8>> {
+        let len = last
+            .checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(Error::invalid)?;
+        if len > MAX_BYTES as u64 || last >= size {
+            return Err(Error::invalid());
+        }
+        let mut headers = self.headers.clone();
+        headers.retain(|s| !s.starts_with("Accept:"));
+        headers.push("Accept: */*".into());
+        headers.push("Accept-Encoding: identity".into());
+        headers.push(format!("Range: bytes={start}-{last}"));
+        let transfer_error = || Error {
+            status: 0,
+            body: Json::Str("incomplete object range".into()),
+        };
+        let response = self
+            .client
+            .api_get(
+                url,
+                &headers,
+                ApiOptions {
+                    max_bytes: (len as usize).max(64 * 1024),
+                    timeout_ms: 30_000,
+                    ca_pem: None,
+                },
+            )
+            .map_err(|_| transfer_error())?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error {
+                status: response.status,
+                body: Json::Null,
+            });
+        }
+        let get = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let matched = match response.status {
+            206 => get("content-range") == Some(format!("bytes {start}-{last}/{size}").as_str()),
+            200 => start == 0 && len == size,
+            _ => false,
+        };
+        if !matched
+            || response.body.len() as u64 != len
+            || get("x-goog-generation").is_some_and(|n| n != generation)
+            || get("content-encoding").is_some_and(|s| s != "identity")
+        {
+            return Err(transfer_error());
+        }
+        Ok(response.body)
+    }
+
     pub fn logs(&mut self, base: &str, query: &Json) -> Response<Json> {
         self.read(base, Some(query.to_json_string().as_bytes()))
     }
