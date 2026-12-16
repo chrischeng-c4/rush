@@ -232,6 +232,7 @@ def pod_table(empty=False):
 
 class API(BaseHTTPRequestHandler):
     kube = None
+    jsonpath = None
     cloud = None
     observed = None
 
@@ -297,6 +298,8 @@ class API(BaseHTTPRequestHandler):
                     data["metadata"]["annotations"] = {"kubectl.kubernetes.io/default-container": "watch"}
             elif path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
                 data = pod_table(empty="labelSelector" in query)
+            elif self.jsonpath and path in ("/api/v1/namespaces/default/pods", "/api/v1/namespaces/default/pods/api-0"):
+                data = self.jsonpath.path_response(path)
             elif self.kube and (path == "/apis" or path.startswith(("/api/", "/apis/"))):
                 data = self.kube.extra(path, response)
             elif path == "/storage/v1/b" and "fields" in query:
@@ -968,8 +971,8 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
-    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud"), default="all",
-                        help="run all, the first 317 forms, or a batch of Kubernetes, Kustomize or multi-row Cloud reads")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud", "jsonpath"), default="all",
+                        help="run all, the first 317 forms, or one of the additional read and render batches")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
@@ -1008,6 +1011,12 @@ def main():
         for cmd in google_cli_cloud.cases():
             regular.append(cmd)
             cloud_cases.add(tuple(cmd))
+    jsonpath_cases = set()
+    if options.suite in ("all", "jsonpath"):
+        import google_cli_kube
+        for cmd in google_cli_kube.path_cases():
+            regular.append(cmd)
+            jsonpath_cases.add(tuple(cmd))
     if len(regular) + len(errors) != len({tuple(c) for c in regular} | {tuple(s.split()) for s in errors}):
         parser.error("duplicate command in the comparison matrix")
     selected = [args for args in regular if shlex.join(args).startswith(options.filter)]
@@ -1027,6 +1036,7 @@ def main():
                 routes = Routes(Path(tmp), rush)
             for args in selected:
                 API.cloud = google_cli_cloud if tuple(args) in cloud_cases else None
+                API.jsonpath = google_cli_kube if tuple(args) in jsonpath_cases else None
                 label = shlex.join(args)
                 if not shutil.which(args[0]):
                     print("SKIPPED", label, "(not installed)")

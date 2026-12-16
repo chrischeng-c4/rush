@@ -561,7 +561,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Cloud SDK 多筆清單
 
-[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release 執行檔為 3,352,832 bytes。
+[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release `b634834` 執行檔為 3,352,832 bytes。
 
 按各形式的 P50 比值取中位數，原版 wall time 為 Rush 的 35.23 倍，用戶端 CPU 為 94.78 倍。四路吞吐量為原版的 33.91 倍。daemon RSS 取樣最高為 13.92 MiB。以下單位與代表性命令相同。
 
@@ -577,12 +577,30 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 | `gcloud iam service-accounts list '--format=value(email,displayName)' --limit=2 --sort-by=email --filter=displayName=Two` | 286.80/293.97 | 7.95/9.81 | 208.24/215.15 | 2.24/2.39 | 0.00 | 72.53 / 3.27 | 11.3 / 367.4 |
 | `gcloud run services list '--format=value(metadata.name,metadata.labels.env)' '--filter=metadata.name=aa OR metadata.name=bb' '--sort-by=~metadata.name'` | 375.31/390.03 | 9.27/11.25 | 297.30/304.29 | 2.36/2.65 | 0.50 | 95.75 / 3.34 | 8.1 / 306.8 |
 
+### Kubernetes JSONPath
+
+[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release 執行檔為 3,369,360 bytes。
+
+各形式的原版 / Rush P50 中位數比值為 wall time 2.85 倍、用戶端 CPU 14.85 倍。Rush 的吞吐量為原版的 2.33 倍。daemon RSS 取樣最高為 14.66 MiB。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `kubectl get pods -o 'jsonpath={.items[-2:].metadata.name}'` | 28.46/29.94 | 9.56/10.65 | 32.50/35.80 | 2.16/2.35 | 1.00 | 46.56 / 3.19 | 112.3 / 275.0 |
+| `kubectl get pods -o 'jsonpath={.items[*].metadata.labels.app\.kubernetes\.io/name}'` | 29.95/33.03 | 11.19/12.33 | 34.25/36.62 | 2.46/2.74 | 1.00 | 46.64 / 3.19 | 107.4 / 233.5 |
+| `kubectl get pods -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'` | 30.23/36.43 | 10.97/11.65 | 34.17/36.84 | 2.44/2.66 | 0.50 | 46.61 / 3.19 | 103.2 / 218.8 |
+| `kubectl get pods -o 'jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'` | 29.47/31.41 | 11.11/12.05 | 32.31/35.82 | 2.47/2.61 | 0.50 | 47.20 / 3.19 | 105.8 / 225.5 |
+| `kubectl get pod/api-0 -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'` | 28.47/38.54 | 10.82/13.98 | 32.09/36.09 | 2.26/2.37 | 0.50 | 47.00 / 3.19 | 111.1 / 285.5 |
+| `kubectl get pods -o 'jsonpath={.items[*].status.containerStatuses[?(@.restartCount>0)].restartCount}'` | 27.77/28.79 | 9.77/12.37 | 31.82/34.42 | 2.14/2.32 | 1.00 | 45.80 / 3.19 | 114.7 / 263.1 |
+| `kubectl get pods -o 'jsonpath={.items[::2].metadata.name}'` | 28.54/30.29 | 9.48/11.29 | 32.89/35.56 | 2.13/2.48 | 1.00 | 47.03 / 3.19 | 112.6 / 281.5 |
+| `kubectl get pods -o 'jsonpath={.items[0].metadata.annotations}'` | 28.05/29.38 | 9.66/13.73 | 32.01/35.31 | 2.15/2.38 | 1.00 | 47.11 / 3.19 | 115.8 / 274.8 |
+
 ### 重現
 
 ```sh
 cargo build --release --locked
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
 python3 -B scripts/google-cli-parity.py --suite kubernetes --require-all --samples 20 --parallel 4 --csv target/google-cli-kubernetes.csv
+python3 -B scripts/google-cli-parity.py --suite jsonpath --require-all --samples 20 --parallel 4 --csv target/google-cli-jsonpath.csv
 python3 -B scripts/google-cli-parity.py --suite cloud --require-all --samples 20 --parallel 4 --csv target/google-cli-cloud-rows.csv
 python3 -B scripts/google-cli-parity.py --suite render --require-all --samples 100 --parallel 4 --calls-per-worker 50 --csv target/google-cli-render.csv
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv

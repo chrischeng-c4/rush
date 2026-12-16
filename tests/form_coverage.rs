@@ -102,6 +102,7 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
         "kubectl logs alice -c credentials --tail=10 --prefix",
         "kubectl top pods --sort-by=cpu -l app=alice -n credentials",
+        r#"kubectl get pods -o 'jsonpath={.items[?(@.metadata.name=="alice")].metadata.labels.credentials}'"#,
         "kubectl wait --for=condition=credentials pod/alice --timeout=0s",
         "kubectl api-resources --api-group=private-repo.acme --categories=credentials",
         "kubectl describe cm/credentials -n alice --show-events=false",

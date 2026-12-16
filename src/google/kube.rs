@@ -875,14 +875,16 @@ mod daemon {
             out.push_str(line);
             out.push('\n');
         }
-        out = out
+        escape_json(&out)
+    }
+
+    pub(super) fn escape_json(input: &str) -> String {
+        input
             .replace('&', "\\u0026")
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
             .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029");
-
-        out
+            .replace('\u{2029}', "\\u2029")
     }
 }
 

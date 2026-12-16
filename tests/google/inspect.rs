@@ -279,3 +279,48 @@ fn unknown_forms_and_malformed_inspection_rpc_make_no_requests() {
     }
     assert!(m.log.lock().unwrap().is_empty());
 }
+
+#[test]
+fn selectors_and_slices_see_complete_kubernetes_lists() {
+    let Some(m) = Mock::start("022-templates") else {
+        return;
+    };
+    for (query, expected) in [
+        ("{.items[-1].metadata.name}", "p2"),
+        ("{.items[-2:].metadata.name}", "p1 p2"),
+        ("{.items[:1].metadata.name}", "p1"),
+        (r#"{.items[?(@.metadata.name=="p2")].metadata.name}"#, "p2"),
+        (r#"{.items[?(@.metadata.name!="p2")].metadata.name}"#, "p1"),
+        (r#"{range .items[1:]}{.metadata.name}{"\n"}{end}"#, "p2\n"),
+    ] {
+        assert_eq!(
+            m.success(&format!("kubectl get po -n default -o 'jsonpath={query}'")),
+            expected,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        m.success("kubectl get pod multi -o 'jsonpath={.spec.containers[-1].name}'"),
+        "second"
+    );
+    assert_eq!(m.success(r#"kubectl get pod/multi -o 'jsonpath-as-json={.spec.containers[?(@.name=="main")].name}'"#),"[\n    \"main\"\n]\n");
+    let log = m.log.lock().unwrap().clone();
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.contains("continue=more%2B"))
+            .count(),
+        6
+    );
+    for expr in [
+        "{..name}",
+        "{.items[?(@.metadata.name=~foo)]}",
+        "{.items[::0]}",
+        "{.items[?(@.a==null)]}",
+    ] {
+        let (code, out, _) = m.run(&format!("kubectl get pods -n default -o 'jsonpath={expr}'"));
+        assert_eq!((code, out), (125, String::new()), "{expr}");
+    }
+    assert_eq!(m.log.lock().unwrap().len(), log.len());
+    let (code,out,_)=m.run("kubectl get pods -n default -o 'jsonpath={.items[0].metadata.name}{.items[-3].metadata.name}'");
+    assert_eq!((code, out), (125, String::new()));
+}

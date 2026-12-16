@@ -125,3 +125,102 @@ def extra(path, base):
                 "/api/v1/namespaces/demo/limitranges"):
         return dict(apiVersion="v1", kind="List", items=[])
     return base(path)
+
+
+# Additional JSONPath cases use a stable three-item list with varied fields.
+def path_response(path):
+    rows = []
+    for name, phase, node, tier, restarts in [
+            ("api-0", "Running", "node-a", "api", 0),
+            ("worker-1", "Pending", "", "batch", 1),
+            ("api-2", "Running", "node-b", "api", 3)]:
+        labels = {"app.kubernetes.io/name": tier, "tier": tier}
+        meta = dict(name=name, namespace="default", labels=labels,
+                    annotations={"example.org/key": "release-" + name, "message": "a&b <test>"})
+        spec = dict(containers=[dict(name="main", image="example.invalid/" + tier + ":v1"),
+                                dict(name="sidecar", image="example.invalid/logs:v2")])
+        if node:
+            spec["nodeName"] = node
+        status = dict(phase=phase, conditions=[dict(type="Scheduled", status="True"),
+                                              dict(type="Ready", status="True" if node else "False")],
+                      containerStatuses=[dict(name="main", ready=bool(node), restartCount=restarts)])
+        rows.append(dict(kind="Pod", apiVersion="v1", metadata=meta, spec=spec, status=status))
+    if path.endswith("/api-0"):
+        return rows[0]
+    return dict(kind="PodList", apiVersion="v1", metadata={"resourceVersion": "17"}, items=rows)
+
+
+def path_cases():
+    def args(resource, expr, fmt="jsonpath"):
+        return ["kubectl", "get", resource, "-o", fmt + "=" + expr]
+    for expr in [
+        "{.items[-1].metadata.name}",
+        "{.items[-2].metadata.name}",
+        "{.items[-2:].metadata.name}",
+        "{.items[1:3].metadata.name}",
+        "{.items[:2].metadata.name}",
+        "{.items[1:].metadata.name}",
+        "{.items[:-1].metadata.name}",
+        "{.items[:].metadata.name}",
+        r"{.items[*].metadata.labels.app\.kubernetes\.io/name}",
+        r"{.items[*].metadata.annotations.example\.org/key}",
+        '{.items[?(@.status.phase=="Running")].metadata.name}',
+        '{.items[?(@.status.phase!="Running")].metadata.name}',
+        '{.items[?(@.status.phase=="running")].metadata.name}',
+        '{.items[?(@.metadata.labels.tier=="batch")].metadata.name}',
+        '{.items[?(@.spec.nodeName=="node-b")].metadata.name}',
+        '{.items[?(@.spec.nodeName!="node-b")].metadata.name}',
+        '{.items[?(@.spec.nodeName)].metadata.name}',
+        '{.items[*].status.conditions[?(@.type=="Ready")].status}',
+        '{.items[*].spec.containers[?(@.name=="main")].image}',
+        '{.items[*].status.containerStatuses[?(@.ready==true)].name}',
+        '{.items[*].status.containerStatuses[?(@.restartCount==0)].name}',
+        r'{range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}',
+        r'{range .items[1:]}{.metadata.name}{"\n"}{end}',
+        r'{range .items[*]}{.metadata.name}{"="}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}',
+    ]:
+        yield args("pods", expr)
+    for expr in [
+        r"{.metadata.labels.app\.kubernetes\.io/name}",
+        r'{range .spec.containers[*]}{.name}{"\t"}{.image}{"\n"}{end}',
+        "{.status.containerStatuses[-1].restartCount}",
+        '{.status.conditions[?(@.type=="Ready")].status}',
+        '{.spec.containers[?(@.name=="sidecar")].image}',
+    ]:
+        yield args("pod/api-0", expr)
+    for expr in [
+        '{.items[?(@.status.phase=="Running")].metadata.name}',
+        '{.items[?(@.status.phase=="Unknown")].metadata.name}',
+        "{.items[-1:].metadata.name}",
+        r"{.items[*].metadata.labels.app\.kubernetes\.io/name}",
+    ]:
+        yield args("pods", expr, "jsonpath-as-json")
+    yield from additional_cases()
+
+def additional_cases():
+    for expr in [
+        "{.items[?(@.status.phase=='Running')].metadata.name}",
+        "{.items[?(@.metadata.name!='worker-1')].metadata.name}",
+        r"{range .items[*]}{.metadata.name}{'\n'}{end}",
+        "{.items[*].status.containerStatuses[?(@.restartCount>0)].restartCount}",
+        "{.items[*].status.containerStatuses[?(@.restartCount>=1)].name}",
+        "{.items[*].status.containerStatuses[?(@.restartCount<2)].restartCount}",
+        "{.items[*].status.containerStatuses[?(@.restartCount<=1)].restartCount}",
+        "{.items[*].status.containerStatuses[?(@.ready)].ready}",
+        "{.items[*].status.containerStatuses[?(@.ready==false)].name}",
+        "{.items[0:3:2].metadata.name}",
+        "{.items[::2].metadata.name}",
+        "{.items[-2::2].metadata.name}",
+        "{.items[:0].metadata.name}",
+        "{.items[1:1].metadata.name}",
+        "{.items[?(@.metadata.labels.app\\.kubernetes\\.io/name==\"api\")].metadata.name}",
+        "{.items[*].metadata.labels}",
+        "{.items[0].metadata.annotations}",
+        "{.items[0].metadata}",
+        "{.items[0].spec.containers}",
+        "{.items[*].spec.containers[0]}",
+        "{.items[*].status.conditions[0].type}",
+        "{.items[0].spec.containers[-1:].name}",
+        "{.items[?(@.metadata.name==\"none\")].status.phase}",
+    ]:
+        yield ["kubectl","get","pods","-o","jsonpath="+expr]
