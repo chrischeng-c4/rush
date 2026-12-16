@@ -544,3 +544,36 @@ fn final_jq_sees_the_original_terminal_even_after_an_external_stage() {
     assert_eq!(got.status.code(), Some(125));
     assert_eq!(got.stderr, b"rush: jq: not an in-process form\n");
 }
+
+#[test]
+fn lines_spanning_many_blocks_keep_their_prefix_and_last_line() {
+    let p = Pipes::new("023-long-lines");
+    let mut data = vec![b'x'; 1024 * 1024 + 17];
+    data.extend_from_slice(b":needle\n");
+    // Keep the next newline precisely on a block boundary for sed lookahead.
+    data.resize(18 * 65536 - 1, b'y');
+    data.extend_from_slice(b"\nz:last");
+    fs::write(p.0.dir.join("long"), data).unwrap();
+    for (cmd, expected) in [
+        ("cat long | grep needle | cut -d: -f2", "needle\n"),
+        ("cat long | grep '^x' | cut -d: -f2", "needle\n"),
+        ("grep needle long | cut -d: -f2", "needle\n"),
+        ("grep '^x' long | cut -d: -f2", "needle\n"),
+        ("cat long | sed -n '$p'", "z:last"),
+        ("cat long | awk -F: '{print $2}'", "needle\n\nlast\n"),
+        ("cat long | uniq | wc -c", " 1179654\n"),
+        ("cut -d: -f2 long | head -n 1", "needle\n"),
+        ("cat long | cut -d: -f2 | head -n 1", "needle\n"),
+    ] {
+        let out = p
+            .cmd(RUSH)
+            .args(["-c", cmd])
+            .env("RUSH_TOOL_STRICT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        assert!(out.stderr.is_empty(), "{cmd}: {:?}", out.stderr);
+        assert_eq!(out.stdout.len(), expected.len(), "{cmd}");
+        assert_eq!(out.stdout, expected.as_bytes(), "{cmd}");
+    }
+}
