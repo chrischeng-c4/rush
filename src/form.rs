@@ -1302,12 +1302,12 @@ fn pipeline_is_fusible(pl: &Pipeline) -> bool {
     if pl.cmds.len() < 2 {
         return false;
     }
-    pl.cmds.iter().all(|c| match c {
-        Command::Simple(sc) if sc.assigns.is_empty() && sc.redirs.is_empty() => sc
-            .words
-            .first()
-            .and_then(literal)
-            .is_some_and(|n| FUSIBLE_TOOLS.contains(&n.as_str())),
+    pl.cmds.iter().enumerate().all(|(i, c)| match c {
+        Command::Simple(sc) if sc.assigns.is_empty() && sc.redirs.is_empty() => {
+            sc.words.first().and_then(literal).is_some_and(|n| {
+                FUSIBLE_TOOLS.contains(&n.as_str()) && (n != "xargs" || i + 1 == pl.cmds.len())
+            })
+        }
         _ => false,
     })
 }

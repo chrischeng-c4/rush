@@ -1592,7 +1592,7 @@ impl Shell {
             return None;
         }
         // Validate every stage is a plain simple command with an eligible in-process tool.
-        for cmd in cmds {
+        for (i, cmd) in cmds.iter().enumerate() {
             let Command::Simple(sc) = cmd else {
                 return None;
             };
@@ -1603,6 +1603,11 @@ impl Shell {
                 return None;
             }
             let name = static_name(sc)?;
+            // xargs can launch children. A later refusal to fuse must never
+            // replay those calls. Only a final xargs can write directly.
+            if name == "xargs" && i + 1 != cmds.len() {
+                return None;
+            }
             if !Self::is_fusible_tool(name) {
                 return None;
             }

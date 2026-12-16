@@ -32,8 +32,6 @@ use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
 use crate::tools::{self, find as find_bytes, is_reg, msg, open_read, stat};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::process::{Command as ProcessCommand, Stdio};
 
 // ===========================================================================
@@ -60,6 +58,9 @@ pub fn run_awk(args: &[String], io: &mut Io) -> Option<i32> {
 /// Entry point for in-process `xargs` dispatch from `src/tools.rs`.
 pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
     let cfg = parse_xargs_cli(args)?;
+    if cfg.nul && io.capture {
+        return None;
+    }
 
     // Ensure child command resolves to the system binary (not a custom PATH wrapper).
     if !child_resolves_to_system(cfg.cmd) {
@@ -77,6 +78,9 @@ pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32
         return None;
     }
 
+    if cfg.nul {
+        return Some(exec_nul_xargs(args, &cfg, init_argv, io, guard_active));
+    }
     Some(exec_xargs(&cfg, io, guard_active))
 }
 
@@ -1350,14 +1354,9 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
 }
 
 fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
-    let mut cmd = ProcessCommand::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    run_child(cmd, &argv[0], io)
-}
-
-fn run_child(mut cmd: ProcessCommand, name: &str, io: &mut Io) -> Result<i32, i32> {
     io.flush();
-    cmd.stdin(Stdio::null());
+    let mut cmd = ProcessCommand::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::null());
     if io.capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
         match cmd.output() {
@@ -1365,13 +1364,13 @@ fn run_child(mut cmd: ProcessCommand, name: &str, io: &mut Io) -> Result<i32, i3
                 io.write(&out.stdout);
                 Ok(exit_status_code(out.status))
             }
-            Err(e) => Err(spawn_err_status(name, e, io)),
+            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
         }
     } else {
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         match cmd.status() {
             Ok(status) => Ok(exit_status_code(status)),
-            Err(e) => Err(spawn_err_status(name, e, io)),
+            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
         }
     }
 }
@@ -1423,19 +1422,98 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
     run_external_child(argv, io)
 }
 
+/// Admit a bounded single batch. xargs implementations pick different command
+/// line limits based on the host and environment. If the input is large or
+/// contains non-UTF-8 names, the host xargs must see the original byte stream
+/// exactly once, before any child runs.
+fn exec_nul_xargs(
+    args: &[String],
+    cfg: &XargsCli<'_>,
+    mut argv: Vec<String>,
+    io: &mut Io,
+    guard_active: bool,
+) -> i32 {
+    const MAX_BYTES: usize = 64 * 1024;
+    const MAX_ARGS: usize = 4096;
+    let base_size: usize = argv.iter().map(|s| s.len() + 1).sum();
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut fields = argv.len();
+    loop {
+        let n = sys::read_fd(0, &mut buf);
+        if n < 0 {
+            msg(io, &format!("xargs: {}", sys::strerror(sys::errno())));
+            return 1;
+        }
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        fields += chunk.iter().filter(|&&b| b == 0).count();
+        data.extend_from_slice(chunk);
+        if data.len() + base_size >= MAX_BYTES || fields >= MAX_ARGS {
+            return forward_xargs(args, &data, io);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&data) else {
+        return forward_xargs(args, &data, io);
+    };
+    let initial = argv.len();
+    argv.reserve(fields - initial);
+    // An unterminated final record is an argument too. BSD ignores empty
+    // records. GNU xargs keeps them and by default runs once on empty input.
+    for item in text.split_terminator('\0') {
+        if !cfg!(target_os = "macos") || !item.is_empty() {
+            argv.push(item.to_owned());
+        }
+    }
+    if argv.len() == initial && (cfg!(target_os = "macos") || cfg.no_run_if_empty) {
+        return 0;
+    }
+    match exec_xargs_batch(&argv, io, guard_active) {
+        Ok(st) => map_xargs_child_status(cfg.cmd, st, io).unwrap_or_else(|abort| abort),
+        Err(code) => code,
+    }
+}
+
+/// Only used for the fixed, read-only -0 command set. Stdout goes straight to
+/// the next pipeline stage, so the parent never has to buffer child output.
+fn forward_xargs(args: &[String], prefix: &[u8], io: &mut Io) -> i32 {
+    use std::io::Write;
+    debug_assert!(!io.capture);
+    if std::env::var_os("RUSH_TOOL_STRICT").is_some() {
+        msg(io, "rush: xargs: not an in-process form");
+        return 125;
+    }
+    io.flush();
+    let mut child = match ProcessCommand::new("/usr/bin/xargs")
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return spawn_err_status("xargs", err, io),
+    };
+    let mut input = child.stdin.take().expect("piped xargs stdin");
+    let mut buf = [0u8; 16384];
+    let mut ok = input.write_all(prefix).is_ok();
+    while ok {
+        let n = sys::read_fd(0, &mut buf);
+        if n <= 0 {
+            ok = n == 0;
+            break;
+        }
+        ok = input.write_all(&buf[..n as usize]).is_ok();
+    }
+    drop(input);
+    match child.wait() {
+        Ok(status) if ok || !status.success() => exit_status_code(status),
+        _ => 1,
+    }
+}
+
 fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
     let data = sys::read_all(0);
-    if cfg.nul {
-        // A final delimiter closes the last record. macOS ignores empty
-        // records, whereas GNU xargs preserves empty arguments.
-        let records: Vec<_> = data
-            .split_inclusive(|b| *b == 0)
-            .map(|item| item.strip_suffix(b"\0").unwrap_or(item))
-            .filter(|item| !cfg!(target_os = "macos") || !item.is_empty())
-            .map(OsStr::from_bytes)
-            .collect();
-        return run_batches(cfg, &records, io, guard_active);
-    }
     let tokens = match tokenize_xargs_input(&data) {
         Ok(t) => t,
         Err(err_msg) => {
@@ -1443,15 +1521,7 @@ fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
             return 1;
         }
     };
-    run_batches(cfg, &tokens, io, guard_active)
-}
 
-fn run_batches<T: AsRef<OsStr>>(
-    cfg: &XargsCli<'_>,
-    tokens: &[T],
-    io: &mut Io,
-    guard_active: bool,
-) -> i32 {
     if tokens.is_empty() {
         #[cfg(target_os = "macos")]
         {
@@ -1485,36 +1555,22 @@ fn run_batches<T: AsRef<OsStr>>(
         argv.push(cfg.cmd.to_string());
         argv.extend(cfg.init_args.iter().cloned());
 
-        let start = pos;
-        let mut raw = false;
+        let mut batch_count = 0;
         let mut batch_bytes = base_bytes;
         while pos < tokens.len() {
-            let token = tokens[pos].as_ref();
-            let add_bytes = token.len() + 1;
-            if pos > start
-                && (pos - start >= MAX_BATCH_ARGS || batch_bytes + add_bytes > MAX_BATCH_BYTES)
+            let add_bytes = tokens[pos].len() + 1;
+            if batch_count > 0
+                && (batch_count >= MAX_BATCH_ARGS || batch_bytes + add_bytes > MAX_BATCH_BYTES)
             {
                 break;
             }
-            match token.to_str() {
-                Some(s) => argv.push(s.to_owned()),
-                None => raw = true,
-            }
+            argv.push(tokens[pos].clone());
+            batch_count += 1;
             batch_bytes += add_bytes;
             pos += 1;
         }
 
-        let result = if raw {
-            // Only the read-only -0 subset can yield non-UTF-8 paths. Never
-            // substitute replacement characters into a filename.
-            debug_assert!(cfg.nul);
-            let mut cmd = ProcessCommand::new(cfg.cmd);
-            cmd.args(cfg.init_args).args(&tokens[start..pos]);
-            run_child(cmd, cfg.cmd, io)
-        } else {
-            exec_xargs_batch(&argv, io, guard_active)
-        };
-        let st = match result {
+        let st = match exec_xargs_batch(&argv, io, guard_active) {
             Ok(st) => st,
             Err(spawn_code) => return spawn_code,
         };
