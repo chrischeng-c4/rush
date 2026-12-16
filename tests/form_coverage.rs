@@ -195,7 +195,7 @@ fn dry_run_separates_unknown_filters_and_nonfusible_stages_from_shell_fallback()
         assert!(out.stdout.contains("fusible=false"));
     }
     for cmd in [
-        "cat f.txt | xargs echo | head -1",
+        "cat f.txt | xargs -n 1 echo | head -1",
         "cat f.txt | (grep needle; echo done)",
     ] {
         let out = e.coverage(&e.inv(cmd));
@@ -393,4 +393,55 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             o.stdout
         );
     }
+}
+
+#[test]
+fn coverage_counts_only_internal_edges_and_never_discloses_the_arguments() {
+    let e = CovEnv::new("023-groups");
+    for (cmd, whole, edges) in [
+        ("cat secret.txt | grep secret | wc -l", true, 2),
+        ("cat secret.txt | grep secret | /usr/bin/wc -l", false, 1),
+        ("/bin/cat secret.txt | grep secret | sort", false, 1),
+        (
+            "cat secret.txt | grep secret | /bin/cat | sort | uniq",
+            false,
+            2,
+        ),
+        ("cat secret.txt | grep -m1 secret | sort | uniq", false, 1),
+        ("cat secret.txt | grep secret | wc -m", false, 1),
+        (
+            "cat secret.txt | grep secret | sort -k 1 | uniq | wc -l",
+            false,
+            2,
+        ),
+        ("cat secret.txt | grep foo secret.txt | sort", false, 1),
+        ("cat secret.txt | xargs echo | head -1", true, 2),
+        (
+            "find data -print0 | xargs -0 jq -r .name | grep secret | sort",
+            true,
+            3,
+        ),
+        ("jq --arg key secret . data | grep secret | sort", false, 1),
+        ("printf '%s' secret | cat | grep s", true, 2),
+        ("echo secret | (cat) | sort", false, 0),
+        ("cat secret.txt | LC_ALL=C grep secret | wc -l", false, 0),
+        ("cat secret.txt | grep secret > out | wc -l", false, 0),
+        ("grep x foo | sort; echo secret | wc -c", true, 2),
+    ] {
+        let out = e.coverage(&e.inv(cmd));
+        assert_eq!(out.code, 0, "{cmd}");
+        assert!(
+            out.stdout.contains(&format!("fusible={whole}\n")),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(&format!("fusible_edges={edges}\n")),
+            "{cmd} {}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("secret"), "{}", out.stdout);
+    }
+    assert!(!e.fx.dir.join("out").exists());
+    assert!(!e.fx.dir.join("cwd-out").exists());
 }

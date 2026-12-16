@@ -257,11 +257,14 @@ fn coverage_distinguishes_native_bfs_from_shell_fallback() {
         d.display(),
         d.display(),
     );
-    let coverage = || {
+    let coverage = |whole: bool| {
         let out = common::run_in(d, RUSH, &["--agent-coverage", &inv], None, &[]);
         assert_eq!(out.code, 0);
         assert!(out.stdout.starts_with("route=rush\nreason=ok\n"));
-        assert!(out.stdout.contains("fusible=false\n"));
+        assert!(out.stdout.contains(&format!("fusible={whole}\n")));
+        assert!(out
+            .stdout
+            .contains(&format!("fusible_edges={}\n", usize::from(whole))));
         assert!(out
             .stdout
             .contains("cmd=xargs\tform=xargs -0 -r\tstatus=in-process"));
@@ -269,7 +272,7 @@ fn coverage_distinguishes_native_bfs_from_shell_fallback() {
         assert!(!d.join("cwd").exists());
         out.stdout
     };
-    assert!(coverage().contains("cmd=find\tform=find -print0\tstatus=external"));
+    assert!(coverage(false).contains("cmd=find\tform=find -print0\tstatus=external"));
     f.snapshot("# no find function");
-    assert!(coverage().contains("cmd=find\tform=find -print0\tstatus=in-process"));
+    assert!(coverage(true).contains("cmd=find\tform=find -print0\tstatus=in-process"));
 }
