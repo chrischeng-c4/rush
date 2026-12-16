@@ -15,7 +15,7 @@ pub(super) struct Listing {
     human: bool,
     objects: u64,
     headers: usize,
-    output: String,
+    pub(super) output: String,
 }
 
 impl Listing {
@@ -151,13 +151,25 @@ impl Listing {
             self.headers += 1;
             let _ = writeln!(self.output, "gs://{bucket}/{key}:");
         }
+        let (items, failure) = match self.children(api, objects, key, false) {
+            Ok(items) => (items, None),
+            Err(error) if error.status != 0 => {
+                (api.take_failed_rows().unwrap_or_default(), Some(error))
+            }
+            Err(error) => return Err(error),
+        };
         let mut total = 0u64;
-        for item in self.children(api, objects, key, false)? {
+        for item in items {
             let n = if let Some(prefix) = item.as_str() {
                 if !prefix.starts_with(key) || !prefix.ends_with('/') || prefix == key {
                     return Err(Error::invalid());
                 }
                 if self.recurse {
+                    if failure.is_some() {
+                        // A paged recursive walk with pending prefixes needs
+                        // the original CLI's traversal order.
+                        return Err(Error::invalid());
+                    }
                     let child = self.visit(api, objects, bucket, prefix, depth + 1)?;
                     if self.usage {
                         let n = self.column(child);
@@ -185,6 +197,10 @@ impl Listing {
             if self.output.len() > MAX_BYTES {
                 return Err(Error::invalid());
             }
+        }
+        // Preserve successfully printed rows but never a misleading total.
+        if let Some(error) = failure {
+            return Err(error);
         }
         if self.usage && depth == 0 && !key.is_empty() {
             let n = self.column(total);
@@ -258,7 +274,7 @@ impl Listing {
     }
 
     pub(super) fn run(
-        mut self,
+        &mut self,
         api: &mut Api<'_>,
         objects: &str,
         bucket: &str,
@@ -322,7 +338,7 @@ impl Listing {
                 self.size(total)
             );
         }
-        Ok(self.output)
+        Ok(std::mem::take(&mut self.output))
     }
 }
 

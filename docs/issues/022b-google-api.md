@@ -18,10 +18,12 @@ macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行�
 - [x] 呼叫端 token 不跨請求快取。既有登入依來源、帳戶、設定及目的服務隔離，處理到期、設定切換及 401。
 - [x] 驗證 URL 編碼、HTTP 狀態、前綴、分頁、循環 token、逾時、錯誤 JSON 與回應上限，不靜默截斷。
 - [x] 測試伺服器僅用假身分。憑證、參數、資源內容不進入錯誤附註、trace、stats 或 debug。
+- [x] 分開處理「收到 HTTP 錯誤」和「無法完整解析回應」。只有前者可交給命令的輸出邏輯決定是否保留前頁。游標迴圈、無法解析的 JSON、傳輸與大小限制不會當成完整成功。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`reflected_access_tokens_are_removed_before_formatting_errors` 驗證 API 回送無已知前綴的 token 時，Cloud、GKE、Storage 與 Workspace 的 message 和 reason 都會遮蔽。`tests/google/reads.rs` 另測 50 萬中文字的 Workspace 分頁與過大整數。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- [錯誤情境](../../scripts/google_cli_errors.py) 與 [Rust 回歸測試](../../tests/google/errors.rs) 使用本機 HTTPS、合成 OAuth 回應和不存在的帳戶。記憶體內只比對方法、路徑、游標和驗證是否符合預期。格式化前先遮蔽錯誤中嵌套的鍵、值和訊息，包含經 JSON Unicode 逸出的 token。Artifact Registry 的錯誤 JSON 僅從已辨識的欄位重新產生。未直接輸出原始內容與 HTTP 標頭。
 - 下一步量測持續並行與連線重用，驗證更多代理設定。

@@ -56,21 +56,24 @@ impl Error {
     /// prefix, including in a nested Workspace reason. Sanitize those fields
     /// before any CLI-specific formatter or JSON escaping is applied.
     pub(crate) fn from_response(status: u16, mut body: Json, token: Option<&str>) -> Self {
+        fn scrub_text(text: &mut String, token: Option<&str>) {
+            if let Some(t) = token {
+                if text.contains(t) {
+                    *text = text.replace(t, "[REDACTED]");
+                }
+            }
+            *text = ipc::redact_secrets(text);
+        }
         fn scrub(v: &mut Json, token: Option<&str>) {
             match v {
                 Json::Object(fields) => {
-                    for (key, value) in fields {
-                        if let ("message" | "reason", Json::Str(text)) = (key.as_str(), &mut *value)
-                        {
-                            if let Some(t) = token {
-                                *text = text.replace(t, "[REDACTED]");
-                            }
-                            *text = ipc::redact_secrets(text);
-                        } else {
-                            scrub(value, token);
-                        }
+                    for (name, value) in fields {
+                        // ErrorInfo metadata keys can be user-controlled too.
+                        scrub_text(name, token);
+                        scrub(value, token);
                     }
                 }
+                Json::Str(text) => scrub_text(text, token),
                 Json::Array(a) => a.iter_mut().for_each(|v| scrub(v, token)),
                 _ => {}
             }
@@ -102,6 +105,15 @@ impl Error {
 
 pub type Response<T> = Result<T, Error>;
 
+/// Keep only the spacing used by the server, never an unsanitized body.
+/// Some SDK diagnostics reprint the JSON including the final newline.
+#[derive(Clone, Copy)]
+enum JsonLayout {
+    Compact,
+    Spaced,
+    Indented,
+}
+
 pub struct Api<'a> {
     client: &'a mut CurlClient,
     headers: Vec<String>,
@@ -109,6 +121,8 @@ pub struct Api<'a> {
     remaining: usize,
     started: Instant,
     cursors: HashSet<String>,
+    failed_page: Option<Json>,
+    error_layout: Option<(JsonLayout, bool)>,
 }
 impl<'a> Api<'a> {
     pub fn new(client: &'a mut CurlClient, headers: Vec<String>) -> Self {
@@ -119,6 +133,8 @@ impl<'a> Api<'a> {
             remaining: MAX_BYTES,
             started: Instant::now(),
             cursors: HashSet::new(),
+            failed_page: None,
+            error_layout: None,
         }
     }
     pub fn with_ca(mut self, ca: Option<&'a str>) -> Self {
@@ -133,6 +149,61 @@ impl<'a> Api<'a> {
 
     pub fn get(&mut self, url: &str) -> Response<Json> {
         self.read(url, None)
+    }
+
+    /// Keep the rows preceding an HTTP failure for commands that print
+    /// partial results. Never attach them to transport errors, cursor
+    /// cycles, rejected JSON or diagnostics. Only this request owns them.
+    pub fn page(&mut self, url: &str, rows: &mut Vec<Json>) -> Response<Json> {
+        self.page_with(url, || Json::Array(std::mem::take(rows)))
+    }
+
+    pub fn log_page(&mut self, base: &str, query: &Json, rows: &mut Vec<Json>) -> Response<Json> {
+        self.read_page(base, Some(query.to_json_string().as_bytes()), || {
+            Json::Array(std::mem::take(rows))
+        })
+    }
+
+    pub fn page_with(&mut self, url: &str, previous: impl FnOnce() -> Json) -> Response<Json> {
+        self.read_page(url, None, previous)
+    }
+
+    fn read_page(
+        &mut self,
+        url: &str,
+        logs: Option<&[u8]>,
+        previous: impl FnOnce() -> Json,
+    ) -> Response<Json> {
+        self.read(url, logs).inspect_err(|error| {
+            if error.status != 0 {
+                self.failed_page = Some(previous());
+            }
+        })
+    }
+
+    pub fn take_failed_page(&mut self) -> Option<Json> {
+        self.failed_page.take()
+    }
+
+    pub fn take_failed_rows(&mut self) -> Option<Vec<Json>> {
+        match self.take_failed_page()? {
+            Json::Array(rows) => Some(rows),
+            _ => None,
+        }
+    }
+
+    pub fn error_json(&self, error: &Error) -> Option<String> {
+        let (layout, newline) = self.error_layout?;
+        let mut out = String::new();
+        match layout {
+            JsonLayout::Compact => error.body.write_to(&mut out),
+            JsonLayout::Spaced => error.body.write_delimited(&mut out, ", ", ": "),
+            JsonLayout::Indented => crate::gcloud::write_json_pretty(&error.body, 0, &mut out),
+        }
+        if newline {
+            out.push('\n');
+        }
+        Some(out)
     }
 
     /// Receive one binary GCS range. Never treat a partial reply, an
@@ -201,10 +272,6 @@ impl<'a> Api<'a> {
         Ok(response.body)
     }
 
-    pub fn logs(&mut self, base: &str, query: &Json) -> Response<Json> {
-        self.read(base, Some(query.to_json_string().as_bytes()))
-    }
-
     pub fn pod_logs(&mut self, url: &str) -> Response<String> {
         self.headers.retain(|h| !h.starts_with("Accept:"));
         self.headers.push("Accept: application/json, */*".into());
@@ -221,6 +288,7 @@ impl<'a> Api<'a> {
     }
 
     fn transfer(&mut self, url: &str, logs: Option<&[u8]>) -> Response<Vec<u8>> {
+        self.error_layout = None;
         if self.started.elapsed() >= Duration::from_secs(30) || self.remaining == 0 {
             return Err(Error::invalid());
         }
@@ -244,6 +312,17 @@ impl<'a> Api<'a> {
             let parsed = std::str::from_utf8(&response.body)
                 .ok()
                 .and_then(|s| Json::parse_exact(s).ok());
+            let bytes = &response.body;
+            let layout = if bytes.starts_with(b"{\n  \"error\": ") {
+                Some(JsonLayout::Indented)
+            } else if bytes.starts_with(b"{\"error\": {") {
+                Some(JsonLayout::Spaced)
+            } else if bytes.starts_with(b"{\"error\":{") {
+                Some(JsonLayout::Compact)
+            } else {
+                None
+            };
+            self.error_layout = layout.map(|style| (style, bytes.ends_with(b"\n")));
             let token = self
                 .headers
                 .iter()
@@ -300,6 +379,7 @@ impl<'a> Api<'a> {
         page_size: Option<usize>,
     ) -> Response<Vec<Json>> {
         self.cursors.clear();
+        self.failed_page = None;
         let mut out = Vec::new();
         let mut cursor = String::new();
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -310,7 +390,7 @@ impl<'a> Api<'a> {
                 let _ = write!(next_url, "{separator}pageSize={n}");
             }
             next_url += &cursor;
-            let page = self.get(&next_url)?;
+            let page = self.page(&next_url, &mut out)?;
             if page
                 .get("unreachable")
                 .and_then(Json::as_array)

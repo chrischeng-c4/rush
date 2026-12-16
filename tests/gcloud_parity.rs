@@ -743,7 +743,7 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
     );
     assert_eq!(rc, 1);
     assert!(
-        err.contains("HTTPError 403") && err.contains("[REDACTED]"),
+        err.contains("ResponseError: code=403") && err.contains("[REDACTED]"),
         "expected redacted 403 error, got: {err}"
     );
     assert!(

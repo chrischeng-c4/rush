@@ -673,10 +673,47 @@ mod daemon {
             .is_some_and(|s| s.starts_with("jsonpath"))
             || req.get_bool("show_managed") == Some(true);
         if let Some(name) = req.get_str("name") {
-            if table {
-                return table::request(api, &format!("{url}/{name}"), "", true);
-            }
-            return prepare(api.get(&format!("{url}/{name}"))?, res, keep_managed);
+            let target = format!("{url}/{name}");
+            let fetched = if table {
+                table::request(api, &target, "", true)
+            } else {
+                api.get(&target)
+            };
+            // Like kubectl's resource builder, distinguish a missing object
+            // from a missing non-default namespace. Other lookup errors
+            // (including a denied namespace read) keep the original status.
+            let fetched = fetched.map_err(|error| {
+                if error.status == 404 {
+                    if let Some(ns) = req.get_str("namespace").filter(|ns| *ns != "default") {
+                        if let Err(ns_error) = api.get(&format!("{server}/api/v1/namespaces/{ns}"))
+                        {
+                            if ns_error.status == 404 {
+                                return ns_error;
+                            }
+                        }
+                    }
+                }
+                error
+            });
+            let object = match fetched {
+                Err(e) if e.status == 404 && req.get_str("format") == Some("describe") => {
+                    // The describer checks for matching name prefixes. A
+                    // nonempty secondary list needs kubectl's full printer.
+                    let list = api.page(&format!("{url}?limit=500"), &mut Vec::new())?;
+                    if !complete_list(&list)
+                        || !list
+                            .get("items")
+                            .and_then(Json::as_array)
+                            .is_some_and(|items| items.is_empty())
+                    {
+                        return Err(Error::invalid());
+                    }
+                    return Err(e);
+                }
+                other if table => return other,
+                other => other?,
+            };
+            return prepare(object, res, keep_managed);
         }
         let mut out = Vec::new();
         let mut params = Vec::new();
@@ -698,7 +735,7 @@ mod daemon {
         }
         let mut cursor = String::new();
         loop {
-            let page = api.get(&list_url(&url, &cursor, &params))?;
+            let page = api.page(&list_url(&url, &cursor, &params), &mut out)?;
             for item in page
                 .get("items")
                 .and_then(Json::as_array)
@@ -716,13 +753,17 @@ mod daemon {
             api.remember(next)?;
             cursor = next.to_owned();
         }
+        Ok(list_document(out))
+    }
+
+    fn list_document(out: Vec<Json>) -> Json {
         let mut list =
             Json::parse(r#"{"apiVersion":"v1","kind":"List","metadata":{"resourceVersion":""}}"#)
                 .unwrap();
         if let Json::Object(ref mut fields) = list {
             fields.push(("items".into(), Json::Array(out)))
         }
-        Ok(list)
+        list
     }
 
     pub(in crate::google) fn request(req: &Json, client: &mut CurlClient) -> Option<Json> {
@@ -825,17 +866,70 @@ mod daemon {
             }
             Ok(v) => v,
             Err(e) if e.status == 0 && e.body == Json::Null => return None,
-            Err(e) => {
-                let msg = e.message();
-                let reason = e.body.get_str("reason").unwrap_or("Unknown");
-                return Some(http::result(
-                    1,
-                    String::new(),
-                    format!("Error from server ({reason}): {msg}\n"),
-                ));
-            }
+            Err(e) => return failure(req, format, res, e, api.take_failed_page()),
         };
-        let res = res?;
+        render_get(req, format, res?, value)
+    }
+
+    fn failure(
+        req: &Json,
+        format: &str,
+        res: Option<&Resource>,
+        error: Error,
+        failed_page: Option<Json>,
+    ) -> Option<Json> {
+        let msg = error.message();
+        let reason = error.body.get_str("reason").unwrap_or("Unknown");
+        let listed = failed_page.is_some();
+        let diag = match (error.status, reason) {
+            (401, "Unauthorized") => {
+                format!("error: You must be logged in to the server ({msg})\n")
+            }
+            (404, "NotFound") if format == "logs" => format!(
+                "error: error from server (NotFound): {msg} in namespace \"{}\"\n",
+                req.get_str("namespace")?
+            ),
+            (404, "NotFound") if listed || format == "cluster-info" => {
+                let resource = res?;
+                let group = if resource.group().is_none() { "/" } else { "" };
+                let path = format!(
+                    "{group}{}, Resource={}",
+                    resource.group_version(),
+                    resource.plural
+                );
+                let label = if format == "cluster-info" {
+                    "kubernetes.io/cluster-service=true"
+                } else {
+                    req.get_str("selector").unwrap_or_default()
+                };
+                let field = req.get_str("field_selector").unwrap_or_default();
+                let query = if label.is_empty() && field.is_empty() {
+                    format!("list \"{path}\"")
+                } else {
+                    format!("find \"{path}\" that match label selector \"{label}\", field selector \"{field}\"")
+                };
+                format!("Error from server (NotFound): Unable to {query}: {msg}\n")
+            }
+            _ => format!("Error from server ({reason}): {msg}\n"),
+        };
+        let out = if format == "cluster-info" {
+            discovery::FOOTER.to_owned()
+        } else if let Some(page) = failed_page.filter(|_| format != "describe") {
+            let printed = match page {
+                Json::Array(rows) => render_get(req, format, res?, list_document(rows))?,
+                _ if page.get("rows")?.as_array()?.is_empty() => {
+                    return Some(http::result(1, String::new(), diag))
+                }
+                _ => table::render(&page, req)?,
+            };
+            printed.get_str("stdout")?.to_owned()
+        } else {
+            String::new()
+        };
+        Some(http::result(1, out, diag))
+    }
+
+    fn render_get(req: &Json, format: &str, res: &Resource, value: Json) -> Option<Json> {
         let mut out = String::new();
         if matches!(format, "table" | "wide") {
             return table::render(&value, req);

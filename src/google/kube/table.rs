@@ -16,7 +16,16 @@ pub(super) fn request(api: &mut Api<'_>, base: &str, params: &str, single: bool)
         } else {
             super::daemon::list_url(base, &cursor, params)
         };
-        let page = api.get(&url)?;
+        let page = if single {
+            api.get(&url)?
+        } else {
+            api.page_with(&url, || {
+                document(
+                    columns.take().unwrap_or(Json::Null),
+                    std::mem::take(&mut rows),
+                )
+            })?
+        };
         if page.get_str("kind") != Some("Table")
             || !matches!(
                 page.get_str("apiVersion"),
@@ -47,10 +56,14 @@ pub(super) fn request(api: &mut Api<'_>, base: &str, params: &str, single: bool)
         api.remember(next)?;
         cursor = next.to_owned();
     }
-    Ok(Json::Object(vec![
-        ("columns".into(), columns.ok_or_else(Error::invalid)?),
+    Ok(document(columns.ok_or_else(Error::invalid)?, rows))
+}
+
+fn document(columns: Json, rows: Vec<Json>) -> Json {
+    Json::Object(vec![
+        ("columns".into(), columns),
         ("rows".into(), Json::Array(rows)),
-    ]))
+    ])
 }
 
 fn text(s: &str) -> Option<String> {

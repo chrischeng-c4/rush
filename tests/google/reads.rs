@@ -8,6 +8,8 @@ use std::fs;
 mod cloud_filter;
 #[path = "entry.rs"]
 mod entry;
+#[path = "errors.rs"]
+mod errors;
 #[path = "inspect.rs"]
 mod inspect;
 #[path = "media.rs"]
@@ -196,6 +198,10 @@ struct Mock {
 
 impl Mock {
     fn start(tag: &str) -> Option<Self> {
+        Self::with_replies(tag, answer)
+    }
+
+    fn with_replies(tag: &str, reply: fn(&str) -> (u16, String)) -> Option<Self> {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             eprintln!("SKIPPED (nothing was compared): loopback unavailable");
             return None;
@@ -266,6 +272,7 @@ impl Mock {
                 }
                 let (status, body) = if request.contains("as=Table;v=v1")
                     && target.contains("/pods")
+                    && !target.contains("/namespaces/partial/")
                 {
                     let first = r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","metadata":{"continue":"next+"},"columnDefinitions":[{"name":"Name"},{"name":"Count"},{"name":"Node","priority":1}],"rows":[{"cells":["web",2,"node-a"],"object":{"metadata":{"namespace":"dev"}}}]}"#;
                     let last = r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","metadata":{},"columnDefinitions":null,"rows":[{"cells":["worker",1,"node-b"],"object":{"metadata":{"namespace":"prod"}}}]}"#;
@@ -282,7 +289,7 @@ impl Mock {
                 } else if request.contains(r#""pageToken":"logs+next""#) {
                     (200, r#"{"entries":[{"textPayload":"log second"}]}"#.into())
                 } else {
-                    answer(target)
+                    reply(target)
                 };
                 records.lock().unwrap().push(request);
                 let redirect = if status == 302 {
@@ -475,7 +482,7 @@ fn workspace_methods_parameters_and_identity() {
     let (rc, out, err) = m.run(r#"gws drive files get --params '{"fileId":"denied"}'"#);
     assert_eq!(rc, 1);
     assert!(out.contains("\"reason\": \"forbidden\""));
-    assert!(err.is_empty());
+    assert_eq!(err, "error[api]: not permitted\n");
     let records = m.log.lock().unwrap().clone();
     assert_eq!(records.len(), 13);
     let (discovery, api): (Vec<_>, Vec<_>) = records
@@ -803,8 +810,9 @@ fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
     assert_eq!(rc, 1);
     assert_eq!(out.lines().count(), 1);
     assert!(err.contains("repeated Workspace page"));
-    let (rc, out, _) = m.run(&call.replace(":2", ":4"));
+    let (rc, out, err) = m.run(&call.replace(":2", ":4"));
     assert_eq!(rc, 1);
+    assert_eq!(err, "error[api]: not permitted\n");
     assert!(out.starts_with("{\"files\":[],\"nextPageToken\":\"denied\"}\n"));
     assert!(out.contains("\"reason\": \"forbidden\""));
     let records = m.log.lock().unwrap().clone();

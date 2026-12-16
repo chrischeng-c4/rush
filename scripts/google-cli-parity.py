@@ -234,12 +234,17 @@ class API(BaseHTTPRequestHandler):
     kube = None
     jsonpath = None
     cloud = None
+    scenario = None
     observed = None
 
     def log_message(self, *_):
         pass
 
     def do_POST(self):
+        if self.scenario and urlsplit(self.path).path == "/synthetic/token":
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.respond(200, dict(access_token="ya29.FAKE", token_type="Bearer", expires_in=3600))
+            return
         if urlsplit(self.path).path != "/v2/entries:list":
             self.send_error(405)
             return
@@ -247,12 +252,19 @@ class API(BaseHTTPRequestHandler):
         if data.get("resourceNames") != ["projects/example-project"] or data.get("pageSize") not in (10, 1000):
             self.send_error(400)
             return
+        if self.scenario:
+            self.scenario.respond(self, lambda _: {"entries": [ENTRY]}, data)
+            return
         self.respond(200, {"entries": [ENTRY]})
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         if (any(path == b or path.startswith(b + "/") for b in KUBE_APIS) or path.startswith("/apis/metrics.k8s.io/")) and self.headers.get("Authorization") != "Bearer kube-fixture":
             self.send_error(403)
+            return
+        if self.scenario and path not in ("/version", "/api", "/apis", *KUBE_APIS):
+            table = path.endswith("/pods") and "as=Table" in self.headers.get("Accept", "")
+            self.scenario.respond(self, (lambda _: pod_table()) if table else response)
             return
         query = parse_qs(urlsplit(self.path).query)
         if path.startswith("/api/v1/namespaces/default/pods/") and path.endswith("/log"):
@@ -364,7 +376,9 @@ class API(BaseHTTPRequestHandler):
         self.respond(status, data)
 
     def respond(self, status, data):
-        body = json.dumps(data).encode()
+        self.respond_bytes(status, json.dumps(data).encode())
+
+    def respond_bytes(self, status, body):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -971,8 +985,8 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
-    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud", "jsonpath"), default="all",
-                        help="run all, the first 317 forms, or one of the additional read and render batches")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud", "jsonpath", "errors"), default="all",
+                        help="run the full command matrix, a single batch, or separate API error scenarios")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
@@ -989,6 +1003,8 @@ def main():
         parser.error("--routes runs separately from timing or schema-only checks")
     if options.csv and (not options.samples or options.schema_cache or options.startup_before):
         parser.error("--csv requires a per-command --samples run")
+    if options.suite == "errors" and (options.samples or options.parallel or options.schema_cache or options.startup_before):
+        parser.error("--suite errors runs separately from timing and schema checks")
     if options.schema_cache:
         return cached_schemas(rush, options.schema_cache)
     if options.startup_before:
@@ -1019,27 +1035,38 @@ def main():
             jsonpath_cases.add(tuple(cmd))
     if len(regular) + len(errors) != len({tuple(c) for c in regular} | {tuple(s.split()) for s in errors}):
         parser.error("duplicate command in the comparison matrix")
-    selected = [args for args in regular if shlex.join(args).startswith(options.filter)]
-    selected += [cmd.split() for cmd in errors if cmd.startswith(options.filter)]
+    selected = [(args, None) for args in regular if shlex.join(args).startswith(options.filter)]
+    selected += [(cmd.split(), None) for cmd in errors if cmd.startswith(options.filter)]
+    if options.suite == "errors":
+        import google_cli_errors
+        selected = [(args, case) for args, case in google_cli_errors.cases()
+                    if shlex.join(args).startswith(options.filter)]
+        if len(selected) != len({(tuple(args), case.name) for args, case in selected}):
+            parser.error("duplicate API error scenario")
     if not selected:
         parser.error("no matching case")
     if options.csv:
         with options.csv.open("x", newline="", encoding="utf-8") as stream:
             csv.writer(stream, lineterminator="\n").writerow(CSV_HEADER)
     failed = checked = skipped = 0
-    need_tls = any(a[0] in ("gsutil", "kubectl") and shutil.which(a[0]) for a in selected)
+    need_tls = any(a[0] in ("gsutil", "kubectl") and shutil.which(a[0]) for a, _ in selected)
+    queries = [0, 0]
     with tempfile.TemporaryDirectory(prefix="r022-", dir="/tmp") as tmp:
         with fixture(Path(tmp), rush, need_tls) as (native, ref, gs, daemon_pid):
             routes = None
             if options.routes:
                 from google_cli_routes import Routes
                 routes = Routes(Path(tmp), rush)
-            for args in selected:
+            if need_tls and options.suite == "errors":
+                google_cli_errors.synthetic_boto(Path(tmp), ref["http_proxy"])
+            for args, scenario in selected:
+                API.scenario = scenario
                 API.cloud = google_cli_cloud if tuple(args) in cloud_cases else None
                 API.jsonpath = google_cli_kube if tuple(args) in jsonpath_cases else None
                 label = shlex.join(args)
+                description = f"{label} [{scenario.name}]" if scenario else label
                 if not shutil.which(args[0]):
-                    print("SKIPPED", label, "(not installed)")
+                    print("SKIPPED", description, "(not installed)")
                     skipped += 1
                     continue
                 source = gs if args[0] == "gsutil" else ref
@@ -1049,7 +1076,9 @@ def main():
                     candidate = dict(native, KUBECONFIG=str(Path(tmp) / "kube-tls"))
                 else:
                     candidate = native
-                expected_code = 1 if " ".join(args) in errors else 0
+                expected_code = int(" ".join(args) in errors)
+                if scenario:
+                    expected_code = scenario.exit_code(args)
                 repeats = 0 if expected_code else options.samples
                 for iteration in range(2 + repeats):
                     if iteration == 2:
@@ -1057,20 +1086,27 @@ def main():
                     locale = "en_US.UTF-8" if iteration == 1 else "C"
                     pair = [(args, dict(source, LC_ALL=locale)), ([rush, "-c", label], dict(candidate, LC_ALL=locale))]
                     outputs = [None, None]
-                    requests = [[], []] if API.cloud and iteration < 2 else None
+                    requests = [[], []] if (API.cloud or scenario) and iteration < 2 else None
                     for i in (range(2) if iteration % 2 == 0 else (1, 0)):
                         API.observed = requests[i] if requests is not None else None
+                        if scenario:
+                            scenario.observed = requests[i]
                         outputs[i], cost = sample(*pair[i])
                         API.observed = None
                         if iteration >= 2:
                             samples[i].append(cost)
-                    if requests is not None and (not requests[0] or requests[0] != requests[1]):
-                        failed += 1
-                        print("FAIL", label, locale, "HTTP sequence", len(requests[0]), len(requests[1]))
-                        break
+                    if requests is not None:
+                        valid = (scenario.sequence(args, *requests) if scenario
+                                 else requests[0] and requests[0] == requests[1])
+                        if not valid:
+                            failed += 1
+                            print("FAIL", description, locale, "HTTP sequence", len(requests[0]), len(requests[1]), flush=True)
+                            break
+                        for client, entries in enumerate(requests):
+                            queries[client] += len(entries)
                     if outputs[0] != outputs[1] or outputs[0][0] != expected_code:
                         failed += 1
-                        print("FAIL", label, locale, [x[0] for x in outputs])
+                        print("FAIL", description, locale, [x[0] for x in outputs])
                         for index in (1, 2):
                             texts = [x[index].decode(errors="replace").splitlines() for x in outputs]
                             print("\n".join(difflib.unified_diff(*texts, fromfile="CLI", tofile="rush"))[:1000])
@@ -1098,7 +1134,9 @@ def main():
                     if repeats and options.csv:
                         append_metrics(options.csv, args, samples, options.parallel, daemon_cpu,
                                        daemon_rss, rss, rates)
-                    print("PASS", label, *detail, flush=True)
+                    print("PASS", description, *detail, flush=True)
+    if options.suite == "errors":
+        print(f"{queries[0]} original and {queries[1]} native data requests, excluding OAuth, discovery and routes")
     print(f"{checked} comparisons, {skipped} skipped forms, {failed} mismatches")
     route_failures = routes.report() if routes else 0
     return int(failed > 0 or route_failures > 0 or checked == 0 or (options.require_all and skipped > 0))

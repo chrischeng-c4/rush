@@ -27,4 +27,5 @@ Google Cloud SDK、Workspace 及 GKE 各自的登入來源。
 - `ctrl_c_during_gke_login_stops_the_group_before_discovery` 在獨立程序群組模擬登入時的 Ctrl-C。確認假外掛停止，沒有重複取證或發出 API 請求。
 - `gws auth --help` 在 0.22.5 提供 login、setup、status、export、logout。沒有獨立取得短效 access token 的子命令，Rush 不執行 `auth export`。`unsupported_login_and_writes_run_one_external_command_even_with_compare` 驗證未提供明確 token 時啟動原版一次，測試用加密檔和快取維持不變。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- 原版對合成 401 的重試次數另見 [022k](022k-verification.md#api-錯誤與空清單)。呼叫端明確指定的 token 被拒時不重送，也不換用其他身分。若被拒的是 daemon 的 gcloud RAM 快取，才按同一設定與帳戶嘗試更新一次。
 - 下一步補上既有 Workspace 登入的相容驗證，持續測試不同的 GKE profile。

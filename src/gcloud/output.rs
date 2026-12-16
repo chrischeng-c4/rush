@@ -10,6 +10,11 @@ use crate::ipc::{Json, RPC_LIMIT};
 pub(super) use filter::projects as project_filter;
 pub(super) use filter::Filter;
 
+#[cfg(target_os = "macos")]
+pub(super) fn render_details(value: &Json, out: &mut String) -> Option<()> {
+    yaml::render(value, out)
+}
+
 #[derive(PartialEq)]
 enum Style {
     Json,
@@ -171,6 +176,13 @@ impl Display {
         i64::try_from(self.limit?).ok()
     }
 
+    pub(super) fn sorted(&self) -> bool {
+        !self.sort.is_empty()
+    }
+    pub(super) fn empty_warning(&self) -> Option<String> {
+        self.filter.as_ref().map(Filter::empty_warning)
+    }
+
     pub(super) fn default_table(&self) -> bool {
         matches!(self.style,Style::Table(spec) if spec.implicit)
     }
@@ -253,7 +265,7 @@ impl Display {
                 out.push('\n');
             }
             Style::Value | Style::Csv(_) => {
-                if self.style == Style::Csv(true) {
+                if self.style == Style::Csv(true) && !rows.is_empty() {
                     out.push_str(
                         &self
                             .columns

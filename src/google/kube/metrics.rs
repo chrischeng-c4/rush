@@ -259,21 +259,27 @@ pub(super) fn request(
 ) -> Response<Json> {
     let node = res.kind == "Node";
     let groups = api.get(&format!("{server}/apis"))?;
-    if !groups
+    let groups = groups
         .get("groups")
         .and_then(Json::as_array)
-        .is_some_and(|a| {
-            a.iter().any(|group| {
-                group.get_str("name") == Some("metrics.k8s.io")
-                    && group
-                        .get("versions")
-                        .and_then(Json::as_array)
-                        .is_some_and(|versions| {
-                            versions
-                                .iter()
-                                .any(|v| v.get_str("groupVersion") == Some(VERSION))
-                        })
-            })
+        .ok_or_else(Error::invalid)?;
+    let Some(metrics) = groups
+        .iter()
+        .find(|group| group.get_str("name") == Some("metrics.k8s.io"))
+    else {
+        return Ok(http::result(
+            1,
+            String::new(),
+            "error: Metrics API not available\n".to_owned(),
+        ));
+    };
+    if !metrics
+        .get("versions")
+        .and_then(Json::as_array)
+        .is_some_and(|versions| {
+            versions
+                .iter()
+                .any(|v| v.get_str("groupVersion") == Some(VERSION))
         })
     {
         return Err(Error::invalid());

@@ -617,7 +617,11 @@ mod daemon {
                 http::result(
                     if status == 0 { 5 } else { 1 },
                     http::pretty(Json::Object(vec![("error".into(), Json::Object(fields))])),
-                    String::new(),
+                    if status == 0 {
+                        String::new()
+                    } else {
+                        format!("error[api]: {}\n", e.message())
+                    },
                 )
             }
         })

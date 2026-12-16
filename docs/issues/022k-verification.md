@@ -20,12 +20,22 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95
 cargo build --release --locked
 python3 -B scripts/google-cli-parity.py --require-all --routes
+python3 -B scripts/google-cli-parity.py --suite errors --require-all --routes
 python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
 ```
 
 預設 `--suite all` 涵蓋全部命令。`--suite baseline` 可重跑初始的 317 種，`--suite kubernetes` 只驗證後續新增的 Kubernetes 命令，`--suite render` 涵蓋額外五組 Kustomize 資料和兩個入口。`--suite jsonpath` 覆蓋進階 Kubernetes JSONPath。`--suite cloud` 比對多筆 Cloud SDK 清單的請求參數和輸出。兩種語系均檢查端點路徑、filter、pageSize、maxResults、pageToken 與 includeAllScopes 的順序和內容。僅在記憶體比對合成的查詢，不保留 HTTP 認證資料。CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
 
 `--routes` 會在 C 和 en_US.UTF-8 下檢查 agent prefix、zsh shim、pipefail、重導向、命令替換及暫時環境變數。命令替換去掉結尾換行，二進位 `gsutil cat` 先用 Base64 保留 NUL。另用合成的 PATH wrapper、`RUSH_EXTERNAL=1`、function、alias 確認四種優先順序。每一種都檢查 stdout、stderr 與退出碼。
+
+## API 錯誤與空清單
+
+[額外情境](../../scripts/google_cli_errors.py) 用 `--suite errors` 單獨執行，不計入 473 種指令形式或效能樣本。合成的測試帳戶、CA、OAuth 更新端點及 API 都在隔離環境內。gsutil 的匿名和已登入 403 診斷不同，錯誤測試只給原版暫存的 Boto 設定，使用本機 OAuth 取得假 token。Rush 使用同一個測試 token。
+
+- 307 組包含 gcloud 200、gsutil 20、gws 17、kubectl 70。依設定的主要 HTTP 回應區分為 26 組 401、154 組 403、106 組 404、6 組 429 和 15 組正常回應下的邊界情況。包含 33 組後頁失敗。273 組預期退出 1，34 組預期退出 0，包括 Compute 僅發出警告的情況。
+- 兩種語系共 614 次直接對照、6,140 次 shell 檢查，0 差異、0 跳過。逐次核對 stdout、stderr、退出碼、HTTP 方法、路徑、頁面游標與驗證標頭是否正確。HTTP 查詢內容和憑證不寫入報告。
+- 不計 OAuth、discovery 及 shell 路由，直接比對中原版共 794 次資料請求，Rush 共 748 次。每個語系有 16 組 gcloud 401 由兩次改為一次，3 組 gsutil 401 由三次改為一次。另有一組未加 `--v2` 的 Functions describe 遇 404，原版兩次，Rush 一次。測試逐項檢查差額，不會為了比對次數重送失效 token。
+- [八組 Rust 測試](../../tests/google/errors.rs) 覆蓋權限、服務提示、錯誤內容遮蔽、空清單、後頁錯誤保留前頁、表格、受損回應和不重放。這批完成後 macOS 串行測試 394 項通過、0 失敗、2 項既有忽略，行覆蓋率 95.19%（60,502 / 63,562）。
 
 ## 驗收
 
@@ -51,5 +61,5 @@ python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 
 - 多行 YAML 和 generator 測試加入後，372 種形式的 744 次直接對照、7,440 次 shell 路由以及 [1,020 對新增量測](../benchmarks/google-cli-022-render.csv) 均無差異。前三批合計 8,724 對量測。macOS 串行測試 377 項通過、0 失敗、2 項原有忽略，行覆蓋率 95.16%（59,404 / 62,424）。fmt、Clippy、musl 全目標建置成功。
 - 多筆清單再增加 45 種形式。雙語系 90 次直接對照和 900 次 shell 檢查均相符，另完成 [990 對量測](../benchmarks/google-cli-022-cloud-rows.csv)。累計 417 種形式，四批分別取樣共 9,714 對。macOS 串行測試 382 項通過、0 失敗、2 項原有忽略，行覆蓋率 95.19%（59,762 / 62,785）。fmt、Clippy、musl 全目標建置成功。
 - 加入進階 JSONPath 後，473 種形式，含 460 種成功與 13 種預期錯誤。單一 release 實測 946 次直接對照與 9,460 次 shell 路由全部相符，無跳過。16 份公開 Discovery 的 166 次對照也全部通過。新增 [1,232 對計時與語系驗證](../benchmarks/google-cli-022-jsonpath.csv)，五批個別版本共 10,946 對。macOS 串行測試 386 項通過、0 失敗、2 項原有忽略，行覆蓋率 95.20%（60,016 / 63,044）。fmt、Clippy、musl 全目標建置成功。
-- 額外模擬 401、403、404 時發現上游的錯誤格式與部分操作的退出碼依命令而異。這些額外情境與前述 13 種錯誤分開追蹤。
+- [API 錯誤與空清單](#api-錯誤與空清單) 與指令矩陣內的 13 種預期錯誤分開追蹤。
 - 下一步依 [008](008-trial-and-rollout.md) 的使用者試行決策追蹤實際覆蓋率。沒有啟用使用者環境或移除任何回退。

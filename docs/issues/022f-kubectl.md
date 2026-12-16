@@ -57,6 +57,8 @@ kubectl get pod/api-0 -o 'jsonpath={range .spec.containers[*]}{.name}{"\t"}{.ima
 - [x] 第三批單一 Pod 的 `logs`，含 `-c`、`--previous`、`--tail`、`--limit-bytes`、整數 h/m/s 的 `--since`、`--timestamps`、`--prefix`。確認 Pod 的 namespace 和容器，尊重 default-container 註解。只處理可在 16 MiB RPC 內回傳的 UTF-8 日誌。
 - [x] 第三批 `describe`、`top`、`api-resources`、`cluster-info` 的上述子集。第四批零逾時 `wait`。
 - [x] 進階 JSONPath 的條件、切片、物件、標籤鍵和單層 range 子集。
+- [x] 401、403、404 及部分 429。查無單一物件時，非預設 namespace 另查一次存在性。單筆、清單、selector、logs、describe 與 cluster-info 的診斷分開處理。沒有 Metrics API 時回報原版的 `Metrics API not available`。
+- [x] [續頁失敗測試](../../tests/google/errors.rs) 檢查空 List、已收到的 JSON、YAML、name、JSONPath、一般和 wide 表格，包括欄名及 `--no-headers`。未知的 Table 或損壞回應不會印出誤導性的部分成功。
 - [ ] 更多資源的 describe、複合 JSONPath、watch、logs -f、持續 wait、rollout status、diff。上游 `rollout status --watch=false` 實測仍送出 watch 請求，維持原版執行。
 - [ ] apply、patch、scale、delete、exec、port-forward 交 022j，各自驗證副作用和生命週期。
 

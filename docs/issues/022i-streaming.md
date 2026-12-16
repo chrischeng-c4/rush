@@ -19,7 +19,8 @@ Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁�
 - [x] `bounded_descriptors_are_reused_across_pages_and_merged_stderr` 讓測試 daemon 只用 64 個描述符，完成 384 次分頁及下載請求。128 KiB stderr 經 `2>&1 | cat` 仍保持內容與 `pipefail` 狀態。
 - [ ] 持續串流和長時間檔案描述符回收。
 - [x] 比對 Workspace CSV、YAML 和 table 的單頁與多頁結果，Kubernetes JSONPath、JSONPath-as-JSON 和表格輸出子集。
-- [x] [JSONPath](022f-kubectl.md#jsonpath-支援範圍) 的負索引、步長、條件、物件與跨頁選取。`selectors_and_slices_see_complete_kubernetes_lists` 驗證兩頁合併和失敗不印出部分結果。
+- [x] [JSONPath](022f-kubectl.md#jsonpath-支援範圍) 的負索引、步長、條件、物件與跨頁選取。`selectors_and_slices_see_complete_kubernetes_lists` 驗證兩頁合併，不將無效結果當成成功。
+- [x] [HTTP 錯誤與前頁資料](../../tests/google/errors.rs) 依各 CLI 行為保留已取得的列或空輸出。表格要保留欄位定義，Storage 不計算中斷時的總計。這些結果仍在原有 RPC 大小上限內。
 - [ ] 其他下載與複合 JSONPath。
 - [ ] 驗證 logs -f、watch 等長時間操作不阻塞其他 daemon 工作，不重發已輸出的頁面。
 

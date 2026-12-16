@@ -21,6 +21,7 @@ gsutil 5.38 與 gcloud storage 594.0.1。
 - [x] `gsutil ls` 和 `gcloud storage ls` 支援不帶 URL 列舉、單層 `*`、`?`、`[ab]`、`[0-9]`，以及 `**`、`**/*.txt` 等遞迴形式。兩者使用不同的 `-l`、`-r` 與容量顯示規則。支援 `gsutil du -h` 與 `gcloud storage ls --long --readable-sizes`。
 - [ ] 預設 hash、CRC32C 檔案命令、跨多個 wildcard 層級、bucket 萬用字元。
 - [x] 第三批 `gsutil cat` 支援單一物件、`-h`、`-r M-N`、`-r M-`、`-r -N` 與指定 generation。完整下載驗證 CRC32C。含 Content-Encoding、自訂加密、無法證明 generation 或完整性時保留外部執行。
+- [x] 以本機 OAuth 模擬已驗證的 gsutil，區分 403、找不到 bucket、找不到物件及 `cat` 的前綴查詢。續頁失敗時保留已列出的物件，略過未完整的 TOTAL。一般和 `--raw` bucket 清單各自轉換已取得欄位，維持非零結束。
 - [ ] 第四批 cp、mv、rsync、-m。rm、ACL、IAM、生命週期、版本管理交 022j。
 
 ## 證據與下一步

@@ -173,6 +173,7 @@ mod daemon {
         let mut out = Vec::new();
         let mut links = std::collections::HashSet::new();
         let mut cursor = String::new();
+        let mut matched = 0;
         let take = if filter.is_some() {
             page_size
         } else {
@@ -181,7 +182,7 @@ mod daemon {
         let url =
             format!("{base}/aggregated/instances?alt=json&includeAllScopes=True&maxResults={take}");
         loop {
-            let page = api.get(&format!("{url}{cursor}"))?;
+            let page = api.page(&format!("{url}{cursor}"), &mut out)?;
             if page.get("unreachables").is_some() {
                 return Err(Error::invalid());
             }
@@ -202,15 +203,19 @@ mod daemon {
                         if !links.insert(link.to_owned()) {
                             continue;
                         }
-                        if let Some(predicate) = filter {
-                            if !predicate.matches(instance).ok_or_else(Error::invalid)? {
-                                continue;
+                        let include = match filter {
+                            Some(predicate) => {
+                                predicate.matches(instance).ok_or_else(Error::invalid)?
                             }
-                        }
-                        // The Compute iterator pulls one more matching row
-                        // before completing its requested output window.
-                        if out.len() == limit {
-                            return Ok(Json::Array(out));
+                            None => true,
+                        };
+                        // Look one match ahead, retaining the input so the
+                        // client distinguishes no matches from no rows.
+                        if include {
+                            if matched == limit {
+                                return Ok(Json::Array(out));
+                            }
+                            matched += 1;
                         }
                         out.push(instance.clone());
                     }
@@ -235,6 +240,7 @@ mod daemon {
         project: &str,
         loc: Option<&str>,
         limit: usize,
+        status: &mut String,
     ) -> Response<Json> {
         let locations = if let Some(loc) = loc {
             vec![loc.to_owned()]
@@ -250,6 +256,12 @@ mod daemon {
                 })
                 .collect::<Response<Vec<_>>>()?
         };
+        // The SDK does not print this until location discovery succeeds.
+        let scope = loc.map_or_else(
+            || "across all locations".into(),
+            |s| format!("location {s}"),
+        );
+        *status = format!("Listing items under project {project}, {scope}.\n\n");
         let mut rows = Vec::new();
         for loc in locations {
             let url = format!(
@@ -321,7 +333,7 @@ mod daemon {
             if let Some(token) = cursor.take() {
                 request.push(("pageToken".into(), Json::Str(token)))
             }
-            let page = api.logs(base, &Json::Object(request))?;
+            let page = api.log_page(base, &Json::Object(request), &mut rows)?;
             if let Some(entries) = page.get("entries") {
                 rows.extend_from_slice(entries.as_array().ok_or_else(Error::invalid)?);
             }
@@ -387,6 +399,9 @@ mod daemon {
                     );
                     api.list_up_to(&url, "items", limit.saturating_add(1))
                         .map(|mut rows| {
+                            if rows.is_empty() {
+                                status.push_str(crate::gcloud::errors::EMPTY_ZONE);
+                            }
                             rows.truncate(limit);
                             Json::Array(rows)
                         })
@@ -418,12 +433,7 @@ mod daemon {
             }
             "artifacts.repositories.list" => {
                 let origin = base.unwrap_or("https://artifactregistry.googleapis.com");
-                let scope = loc.map_or_else(
-                    || "across all locations".into(),
-                    |s| format!("location {s}"),
-                );
-                *status = format!("Listing items under project {project}, {scope}.\n\n");
-                repositories(api, origin, &p, loc, limit)
+                repositories(api, origin, &p, loc, limit, status)
             }
             "iam.service-accounts.list" => {
                 let origin = base.unwrap_or("https://iam.googleapis.com");
@@ -528,7 +538,7 @@ mod daemon {
                 "https://logging.googleapis.com/other",
                 "http://127.0.0.1:80/nested",
             ] {
-                assert!(api.logs(invalid, &Json::Null).is_err());
+                assert!(api.log_page(invalid, &Json::Null, &mut Vec::new()).is_err());
             }
         }
     }

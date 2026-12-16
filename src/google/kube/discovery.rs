@@ -228,6 +228,9 @@ fn service_url(server: &str, ns: &str, item: &Json) -> Option<String> {
     ))
 }
 
+pub(super) const FOOTER: &str =
+    "\nTo further debug and diagnose cluster problems, use 'kubectl cluster-info dump'.\n";
+
 pub(super) fn cluster(api: &mut Api<'_>, server: &str, ns: &str) -> Response<Json> {
     let query = "labelSelector=kubernetes.io%2Fcluster-service%3Dtrue";
     let data = api.get(&format!("{server}/api/v1/namespaces/{ns}/services?{query}"))?;
@@ -246,7 +249,7 @@ pub(super) fn cluster(api: &mut Api<'_>, server: &str, ns: &str) -> Response<Jso
             return Err(Error::invalid());
         }
     }
-    out += "\nTo further debug and diagnose cluster problems, use 'kubectl cluster-info dump'.\n";
+    out += FOOTER;
     Ok(http::result(0, out, String::new()))
 }
 

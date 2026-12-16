@@ -21,6 +21,7 @@ gws 0.22.5 的 Discovery API 與 helper。
 - [x] 第四批中的 --page-all、NDJSON、頁數、延遲、重複游標與中途失敗。
 - [x] 第四批方法 schema、CSV、YAML、table 及多頁標題。表格與 CSV 每頁最多 256 欄、100 萬格。
 - [x] `schema` 方法、型別及受限的 `--resolve-refs`。`gws sheets +read --spreadsheet ID --range A1:B5` 共用 values.get。0.22.5 的 +read 會忽略 `--format csv` 或 `table` 並輸出 JSON，已比對。
+- [x] API 失敗時在 stdout 輸出包含 code、message、reason 的 JSON，stderr 另有 `error[api]` 診斷。已測 `--page-all` 的後頁失敗會保留前頁，退出碼為 1。錯誤欄位與訊息先遮蔽呼叫端 token。
 - [ ] 其他 helper 與 workflow。
 - [ ] 寫入、寄信、分享及檔案傳輸交 022i、022j。
 

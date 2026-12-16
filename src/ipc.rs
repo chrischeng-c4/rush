@@ -60,6 +60,10 @@ impl Json {
     }
 
     pub fn write_to(&self, out: &mut String) {
+        self.write_delimited(out, ",", ":")
+    }
+
+    pub(crate) fn write_delimited(&self, out: &mut String, comma: &str, colon: &str) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
@@ -81,9 +85,9 @@ impl Json {
                 out.push('[');
                 for (i, item) in arr.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.push_str(comma);
                     }
-                    item.write_to(out);
+                    item.write_delimited(out, comma, colon);
                 }
                 out.push(']');
             }
@@ -91,11 +95,11 @@ impl Json {
                 out.push('{');
                 for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.push_str(comma);
                     }
                     write_json_str(k, out);
-                    out.push(':');
-                    v.write_to(out);
+                    out.push_str(colon);
+                    v.write_delimited(out, comma, colon);
                 }
                 out.push('}');
             }
@@ -158,6 +162,17 @@ impl Json {
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn get_str_mut(&mut self, key: &str) -> Option<&mut String> {
+        let Json::Object(entries) = self else {
+            return None;
+        };
+        match entries.iter_mut().rev().find(|(k, _)| k == key) {
+            Some((_, Json::Str(value))) => Some(value),
             _ => None,
         }
     }

@@ -27,6 +27,8 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod errors;
 mod output;
 mod reads;
 
@@ -884,10 +886,18 @@ pub fn try_run_gcloud(
     }
     push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
     let mut result = rpc(fields, &Env { vars, temp })?;
-    if result.status == 0 {
-        if let Some(display) = flags.display {
+    if let Some(display) = flags.display {
+        if result.status != 0 && display.sorted() {
+            // Sorting requires the entire result before the first row can print.
+            result.stdout.clear();
+        } else if !result.stdout.is_empty() {
+            if result.status == 0 && result.stdout == b"[]\n" {
+                if let Some(warning) = display.empty_warning() {
+                    result.stderr.extend_from_slice(warning.as_bytes());
+                }
+            }
             result.stdout = display.render(&result.stdout)?;
-            if result.stdout.is_empty() && display.default_table() {
+            if result.status == 0 && result.stdout.is_empty() && display.default_table() {
                 result.stderr.extend_from_slice(b"Listed 0 items.\n");
             }
         }
@@ -1466,7 +1476,15 @@ mod daemon_side {
         h
     }
 
-    fn http_error_result(cmd_name: &str, error: http::Error) -> Json {
+    fn http_error_result(
+        req: &Json,
+        cmd_name: &str,
+        error: http::Error,
+        rows: Option<Vec<Json>>,
+    ) -> Json {
+        if let Some(result) = super::errors::render(req, cmd_name, &error, rows) {
+            return result;
+        }
         let status = error.status;
         let msg = error.message();
         let err = ipc::redact_secrets(&format!(
@@ -1529,8 +1547,10 @@ mod daemon_side {
                 .and_then(|s| Json::parse_exact(s).ok())
                 .unwrap_or(Json::Null);
             return http_error_result(
+                req,
                 "container.clusters.list",
                 http::Error::from_response(resp.status, body, token),
+                None,
             );
         }
         let Some(raw) = std::str::from_utf8(&resp.body)
@@ -1633,8 +1653,10 @@ mod daemon_side {
                 .and_then(|s| Json::parse_exact(s).ok())
                 .unwrap_or(Json::Null);
             return http_error_result(
+                req,
                 "container.node-pools.list",
                 http::Error::from_response(resp.status, body, token),
+                None,
             );
         }
         let Some(raw) = std::str::from_utf8(&resp.body)
@@ -1731,15 +1753,28 @@ mod daemon_side {
                 if kind == "services_list" {
                     (
                         "run.services.list",
-                        api.list(&format!("{url}?alt=json"), "items")
-                            .map(|mut rows| {
-                                rows.sort_by(|a, b| {
-                                    a.get("metadata")
-                                        .and_then(|v| v.get_str("name"))
-                                        .cmp(&b.get("metadata").and_then(|v| v.get_str("name")))
-                                });
-                                Json::Array(rows)
-                            }),
+                        // The Cloud SDK reads exactly one Knative ServiceList.
+                        // Neither metadata.continue nor a Google nextPageToken
+                        // is a continuation argument of this SDK command.
+                        api.get(&format!("{url}?alt=json")).and_then(|list| {
+                            if list
+                                .get("unreachable")
+                                .is_some_and(|v| v.as_array().is_none_or(|rows| !rows.is_empty()))
+                            {
+                                return Err(http::Error::invalid());
+                            }
+                            let mut rows = list
+                                .get("items")
+                                .map_or(Some(&[][..]), Json::as_array)
+                                .ok_or_else(http::Error::invalid)?
+                                .to_vec();
+                            rows.sort_by(|a, b| {
+                                a.get("metadata")
+                                    .and_then(|v| v.get_str("name"))
+                                    .cmp(&b.get("metadata").and_then(|v| v.get_str("name")))
+                            });
+                            Ok(Json::Array(rows))
+                        }),
                     )
                 } else {
                     (
@@ -1776,7 +1811,40 @@ mod daemon_side {
                 String::new(),
                 format!("ERROR: (gcloud.{command}) network request failed\n"),
             ),
-            Err(e) => http_error_result(command, e),
+            Err(e) => {
+                if kind == "artifacts.repositories.list" && !stderr.is_empty() {
+                    if let Some(result) = super::errors::repositories(req, &e, api, &stderr) {
+                        return Some(result);
+                    }
+                }
+                let lookup = kind == "cluster_describe" && e.status == 404;
+                let mut rows = api.take_failed_rows();
+                if matches!(kind, "storage_buckets_list" | "storage_buckets_raw") {
+                    if let Some(items) = rows {
+                        let Json::Array(converted) =
+                            storage::buckets(items, kind == "storage_buckets_raw").ok()?
+                        else {
+                            return None;
+                        };
+                        rows = Some(converted);
+                    }
+                }
+                let mut result = http_error_result(req, command, e, rows);
+                if let Some(text) = result.get_str_mut("stderr") {
+                    text.insert_str(0, &stderr);
+                    if lookup {
+                        let list_url = format!(
+                            "{}/v1/projects/{}/locations/-/clusters?alt=json",
+                            base.unwrap_or("https://container.googleapis.com"),
+                            part("project")?
+                        );
+                        if let Ok(list) = api.get(&list_url) {
+                            text.push_str(&super::errors::cluster_hint(req, &list)?);
+                        }
+                    }
+                }
+                result
+            }
         })
     }
 

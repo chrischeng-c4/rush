@@ -182,11 +182,29 @@ mod daemon {
     }
 
     pub fn request(read: Read<'_>, req: &Json, base: Option<&str>, api: &mut Api<'_>) -> Json {
-        let output = match execute(read, req, base, api) {
+        let mut partial = String::new();
+        let output = match execute(read, req, base, api, &mut partial) {
             Ok(text) => return http::result(0, text, String::new()),
             Err(e) if e.status == 0 && e.body == Json::Null => return http::fallback(),
             Err(e) => e,
         };
+        if output.status == 0 {
+            partial.clear();
+        }
+        let bucket = split(read.url).map(|(b, _)| b).unwrap_or_default();
+        if read.kind.starts_with("storage_") && output.status != 404 {
+            let command = if read.kind.starts_with("storage_ls") {
+                "storage.ls"
+            } else {
+                "storage.objects.describe"
+            };
+            if let Some(mut result) = crate::gcloud::errors::render(req, command, &output, None) {
+                if let Some(text) = result.get_str_mut("stdout") {
+                    *text = partial;
+                }
+                return result;
+            }
+        }
         let message = match (read.kind, output.status) {
             ("storage_object" | "storage_object_raw", 404) => format!(
                 "ERROR: (gcloud.storage.objects.describe) {} not found: 404.\n",
@@ -201,13 +219,29 @@ mod daemon {
             {
                 "CommandException: One or more URLs matched no objects.\n".into()
             }
-            ("gsutil_cat", 404) => format!("CommandException: No URLs matched: {}\n", read.url),
+            ("gsutil_cat", 404) if output.body == Json::Null => {
+                format!("CommandException: No URLs matched: {}\n", read.url)
+            }
+            (kind, 404) if kind.starts_with("storage_ls") && !bucket.is_empty() => {
+                format!("ERROR: (gcloud.storage.ls) gs://{bucket} not found: 404.\n")
+            }
+            (kind, 404)
+                if (kind.starts_with("gsutil_ls")
+                    || kind.starts_with("gsutil_du")
+                    || kind == "gsutil_cat")
+                    && !bucket.is_empty() =>
+            {
+                format!("BucketNotFoundException: 404 gs://{bucket} bucket does not exist.\n")
+            }
             ("gsutil_media", 0) => "ServiceException: incomplete object range\n".into(),
             ("gsutil_stat", 404) => format!("No URLs matched: {}\n", read.url),
             ("gsutil_stat", 403) => format!(
                 "You aren't authorized to read {} - skipping\nNo URLs matched: {}\n",
                 read.url, read.url
             ),
+            (kind, 403) if kind.starts_with("gsutil_") => {
+                format!("AccessDeniedException: 403 {}\n", output.message())
+            }
             (kind, s) if kind.starts_with("gsutil_") => {
                 format!("ServiceException: {s} {}\n", output.message())
             }
@@ -223,7 +257,7 @@ mod daemon {
                 )
             }
         };
-        let mut result = http::result(1, String::new(), message);
+        let mut result = http::result(1, partial, message);
         if output.status == 401 {
             if let Json::Object(m) = &mut result {
                 m.push(("auth_retry".into(), Json::Bool(true)))
@@ -237,6 +271,7 @@ mod daemon {
         req: &Json,
         base: Option<&str>,
         api: &mut Api<'_>,
+        partial: &mut String,
     ) -> Response<String> {
         let base = base
             .unwrap_or("https://storage.googleapis.com")
@@ -252,8 +287,13 @@ mod daemon {
                 "name"
             };
             let url=format!("{base}/storage/v1/b?alt=json&fields=items%2F{which}%2CnextPageToken&maxResults=1000&project={}&projection=noAcl", encode(project));
+            let (buckets, failure) = match api.list(&url, "items") {
+                Ok(items) => (items, None),
+                Err(e) if e.status != 0 => (api.take_failed_rows().unwrap_or_default(), Some(e)),
+                Err(e) => return Err(e),
+            };
             let mut out = String::new();
-            for bucket in api.list(&url, "items")? {
+            for bucket in buckets {
                 let name = bucket
                     .get_str(which)
                     .filter(|n| {
@@ -262,13 +302,19 @@ mod daemon {
                     .ok_or_else(Error::invalid)?;
                 let _ = writeln!(out, "gs://{name}/");
             }
+            if let Some(e) = failure {
+                *partial = out;
+                return Err(e);
+            }
             return Ok(out);
         }
         let (url, gen) = generation(read.url).ok_or_else(Error::invalid)?;
         let (bucket, key) = split(url).ok_or_else(Error::invalid)?;
         let objects = format!("{base}/storage/v1/b/{}/o", encode(bucket));
-        if let Some(list) = listing::Listing::for_kind(read.kind) {
-            return list.run(api, &objects, bucket, key);
+        if let Some(mut list) = listing::Listing::for_kind(read.kind) {
+            let result = list.run(api, &objects, bucket, key);
+            *partial = list.output;
+            return result;
         }
         let path = format!("{objects}/{}", encode(key));
         if read.kind == "gsutil_media" {
@@ -282,7 +328,40 @@ mod daemon {
         if let Some(gen) = gen {
             let _ = write!(target, "&generation={gen}");
         }
-        let obj = api.get(&target)?;
+        let obj = match api.get(&target) {
+            Err(e)
+                if read.kind == "gsutil_cat" && gen.is_none() && matches!(e.status, 403 | 404) =>
+            {
+                // gsutil probes the exact prefix if metadata lookup failed.
+                // An absent bucket and an absent object have different errors.
+                let fields = "items%2Fname%2Cprefixes%2CnextPageToken";
+                let url = format!(
+                    "{objects}?alt=json&fields={fields}&delimiter=%2F&maxResults=1000&prefix={}&projection=noAcl&versions=False",
+                    encode(key)
+                );
+                let listed = api.get(&url)?;
+                if listed.get("nextPageToken").is_some()
+                    || ["items", "prefixes"].iter().any(|k| {
+                        listed
+                            .get(k)
+                            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+                    })
+                {
+                    return Err(Error::invalid());
+                }
+                return Err(Error {
+                    status: 404,
+                    body: Json::Null,
+                });
+            }
+            Err(e) if read.kind == "gsutil_cat" && e.status == 404 => {
+                return Err(Error {
+                    status: 404,
+                    body: Json::Null,
+                })
+            }
+            response => response?,
+        };
         if gen.is_some_and(|n| obj.get_str("generation") != Some(n))
             || obj.get_str("name").is_some_and(|v| v != key)
             || obj.get_str("bucket").is_some_and(|v| v != bucket)

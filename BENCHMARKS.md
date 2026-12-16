@@ -579,7 +579,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Kubernetes JSONPath
 
-[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release 執行檔為 3,369,360 bytes。
+[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release `e0d8afa` 執行檔為 3,369,360 bytes。
 
 各形式的原版 / Rush P50 中位數比值為 wall time 2.85 倍、用戶端 CPU 14.85 倍。Rush 的吞吐量為原版的 2.33 倍。daemon RSS 取樣最高為 14.66 MiB。
 

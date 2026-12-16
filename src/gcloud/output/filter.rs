@@ -104,6 +104,20 @@ impl Filter {
         Self::parse(raw, false)
     }
 
+    pub(super) fn empty_warning(&self) -> String {
+        let mut keys = self
+            .clauses
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        format!(
+            "WARNING: The following filter keys were not present in any resource : {}\n",
+            keys.join(", ")
+        )
+    }
+
     pub(super) fn compute_limit_page(&self) -> bool {
         !self.any
             && self
