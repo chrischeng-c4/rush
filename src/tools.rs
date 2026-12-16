@@ -34,6 +34,34 @@ pub fn is_tool(name: &str) -> bool {
     (2..=8).contains(&n) && TOOLS.contains(&name)
 }
 
+/// Returns whether this supported form reads stdin. Used only by the
+/// dry-run classifier, without checking the working directory or PATH.
+pub fn pipeline_input(name: &str, args: &[String]) -> Option<bool> {
+    match name {
+        "cat" => Some(cat_args(args)?.1.iter().all(|f| f == "-")),
+        "wc" => Some(wc_args(args)?.1.is_empty()),
+        "head" | "tail" => {
+            let (count, files) = line_args(args, name == "tail")?;
+            if name == "head" && matches!(count, Count::N(0)) {
+                return None;
+            }
+            Some(files.is_empty())
+        }
+        "base64" => Some(base64_args(args)?.1.is_none_or(|file| file == "-")),
+        "shasum" => Some(shasum_args(args)?.1.is_empty()),
+        "xargs" => crate::awk_xargs::can_pipe_xargs(args).then_some(true),
+        "awk" => crate::awk_xargs::awk_input(args),
+        "jq" => crate::jq::pipeline_input(args),
+        "ls" => Some(false),
+        n if crate::builtins::is_builtin(n) => {
+            (!crate::builtins::needs_zsh(n, args)).then_some(false)
+        }
+        _ => text::pipeline_input(name, args),
+    }
+}
+
+pub const MAX_GROUP: usize = 32;
+
 /// Producers write only to Io. Commands with effects (including tee and
 /// arbitrary xargs children) must keep their ordinary execution path.
 pub fn can_produce(name: &str) -> bool {

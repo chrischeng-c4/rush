@@ -98,7 +98,7 @@ impl Shell {
         let mut filters = Vec::new();
         // Propagating a full block can visit the links recursively. Split
         // exceptionally long commands rather than exhausting the stack.
-        for (i, cmd) in cmds.iter().enumerate().take(32).skip(1) {
+        for (i, cmd) in cmds.iter().enumerate().take(tools::MAX_GROUP).skip(1) {
             let Some(name) = simple(cmd).filter(|n| tools::can_consume(n)) else {
                 break;
             };

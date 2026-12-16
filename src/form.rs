@@ -16,11 +16,6 @@ pub struct CommandForm {
     pub status: &'static str,
 }
 
-const FUSIBLE_TOOLS: &[&str] = &[
-    "awk", "grep", "cat", "head", "tail", "cut", "wc", "ls", "sort", "uniq", "tr", "sed", "base64",
-    "shasum", "xargs",
-];
-
 const GIT_SUBCMDS: &[&str] = &[
     "add",
     "am",
@@ -1298,33 +1293,52 @@ pub fn classify_program(prog: &Program) -> String {
     items.join("; ")
 }
 
-fn pipeline_is_fusible(pl: &Pipeline) -> bool {
-    if pl.cmds.len() < 2 {
-        return false;
-    }
-    pl.cmds.iter().enumerate().all(|(i, c)| match c {
-        Command::Simple(sc) if sc.assigns.is_empty() && sc.redirs.is_empty() => {
-            sc.words.first().and_then(literal).is_some_and(|n| {
-                FUSIBLE_TOOLS.contains(&n.as_str()) && (n != "xargs" || i + 1 == pl.cmds.len())
-            })
+/// Structural estimate only. Reuse the argument parsers but do not expand
+/// globs, resolve PATH, inspect input files or run snapshot functions.
+pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, usize) {
+    let role = |cmd: &Command| -> Option<bool> {
+        let Command::Simple(sc) = cmd else {
+            return None;
+        };
+        let [Part::Lit(name)] = sc.words.first()?.as_slice() else {
+            return None;
+        };
+        if !sc.assigns.is_empty()
+            || !sc.redirs.is_empty()
+            || !tools::can_produce(name)
+            || (name == "find" && find_fn)
+            || (name == "grep" && grep_fn)
+        {
+            return None;
         }
-        _ => false,
-    })
-}
-
-/// Returns true if the program contains at least one multi-stage pipeline eligible for forkless fusion.
-pub fn is_fusible_program(prog: &Program) -> bool {
+        let args = sc.words[1..]
+            .iter()
+            .map(literal)
+            .collect::<Option<Vec<_>>>()?;
+        tools::pipeline_input(name, &args)
+    };
+    let mut edges = 0;
+    let mut whole = false;
     for item in &prog.items {
-        if pipeline_is_fusible(&item.andor.first) {
-            return true;
-        }
-        for (_, pl) in &item.andor.rest {
-            if pipeline_is_fusible(pl) {
-                return true;
+        let chain =
+            std::iter::once(&item.andor.first).chain(item.andor.rest.iter().map(|(_, p)| p));
+        for pl in chain.filter(|p| p.cmds.len() >= 2) {
+            let before = edges;
+            let mut run = 0;
+            for cmd in &pl.cmds {
+                match role(cmd) {
+                    Some(true) if run > 0 && run < tools::MAX_GROUP => {
+                        edges += 1;
+                        run += 1;
+                    }
+                    Some(_) => run = 1,
+                    None => run = 0,
+                }
             }
+            whole |= edges - before == pl.cmds.len() - 1;
         }
     }
-    false
+    (whole, edges)
 }
 
 #[cfg(test)]
@@ -1335,7 +1349,7 @@ mod tests {
     fn cf(s: &str) -> Vec<CommandForm> {
         let p = parse_zsh(s).unwrap();
         let _ = classify_program(&p);
-        let _ = is_fusible_program(&p);
+        let _ = fusion_coverage(&p, false, false);
         let mut out = Vec::new();
         collect_commands(&p, &mut out);
         out

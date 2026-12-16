@@ -190,10 +190,15 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
     Some(run_stream(args, &cfg, &expr, opts, &data, source, io))
 }
 
+pub fn pipeline_input(args: &[String]) -> Option<bool> {
+    let cfg = parse_cli_args(args)?;
+    parse_filter(&cfg.filter)?;
+    Some(cfg.reads_stdin())
+}
+
 pub fn stdin_filter(args: &[String]) -> Option<sys::Filter> {
     let cfg = parse_cli_args(args)?;
-    if cfg.null_input || !(cfg.files.is_empty() || matches!(cfg.files.as_slice(), [f] if f == "-"))
-    {
+    if !cfg.reads_stdin() {
         return None;
     }
     let expr = parse_filter(&cfg.filter)?;
@@ -371,6 +376,13 @@ struct CliConfig {
     sort_keys: bool,
     filter: String,
     files: Vec<String>,
+}
+
+impl CliConfig {
+    fn reads_stdin(&self) -> bool {
+        !self.null_input
+            && (self.files.is_empty() || matches!(self.files.as_slice(), [f] if f == "-"))
+    }
 }
 
 fn parse_cli_args(args: &[String]) -> Option<CliConfig> {

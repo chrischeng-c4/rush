@@ -4816,7 +4816,12 @@ pub fn coverage(inv: &OsStr) -> i32 {
         buf.push_str(&format!("reason={reason}\n"));
         if let Some(p) = prog {
             buf.push_str(&format!("form={}\n", crate::form::classify_program(p)));
-            buf.push_str(&format!("fusible={}\n", crate::form::is_fusible_program(p)));
+            let (whole, edges) = crate::form::fusion_coverage(
+                p,
+                index.is_some_and(Index::find_function),
+                index.is_some_and(Index::grep_function),
+            );
+            buf.push_str(&format!("fusible={whole}\nfusible_edges={edges}\n"));
             for mut c in crate::form::classify_commands(p) {
                 // A verified find function always launches a native program
                 // (Claude bfs or PATH find), even on a Rush-owned pipeline.
@@ -4830,7 +4835,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
             }
         } else {
             buf.push_str("form=<unparsed>\n");
-            buf.push_str("fusible=false\n");
+            buf.push_str("fusible=false\nfusible_edges=0\n");
         }
     };
 

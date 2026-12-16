@@ -126,6 +126,12 @@ pub fn xargs_filter(args: &[String], guard: bool) -> Option<sys::Filter> {
     }))
 }
 
+pub fn awk_input(args: &[String]) -> Option<bool> {
+    let cfg = parse_awk_cli(args)?;
+    parse_awk_program(cfg.program, false)?;
+    Some(cfg.files.is_empty())
+}
+
 pub fn awk_filter(args: &[String]) -> Option<sys::Filter> {
     let cfg = parse_awk_cli(args)?;
     if !cfg.files.is_empty() {

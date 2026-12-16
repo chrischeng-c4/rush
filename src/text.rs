@@ -986,9 +986,6 @@ fn sed_args(args: &[String]) -> Option<(Sed, &[String])> {
         i += 1;
     }
     let files = &args[i..];
-    if !plain_operands(files) {
-        return None;
-    }
     let utf8 = loc == Locale::Utf8;
     let mut items: Vec<SedItem> = Vec::new();
     for s in &scripts {
@@ -1116,6 +1113,9 @@ pub fn sed_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
 
 pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
     let (script, files) = sed_args(args)?;
+    if !plain_operands(files) {
+        return None;
+    }
     // the place in standard input after the lines that were used; -1: it has none (a pipe)
     let mut place = if files.is_empty() {
         unsafe { libc::lseek(0, 0, libc::SEEK_CUR) }
@@ -1475,7 +1475,7 @@ fn uniq_args(args: &[String]) -> Option<(Uniq, &[String])> {
         i += 1;
     }
     let files = &args[i..];
-    if files.len() > 1 || (dups && singles) || !plain_operands(files) {
+    if files.len() > 1 || (dups && singles) {
         return None;
     }
     Some((
@@ -1566,6 +1566,9 @@ pub fn uniq_filter(args: &[String]) -> Option<sys::Filter> {
 
 pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
     let (mut uniq, files) = uniq_args(args)?;
+    if !plain_operands(files) {
+        return None;
+    }
     let mut rd = Lines::new("uniq", files);
     while let Some((line, nl)) = rd.next(io) {
         uniq.line(&line, nl, io);
@@ -1656,7 +1659,7 @@ fn cut_args(args: &[String]) -> Option<(Cut, &[String])> {
     let mode = mode?;
     let list = list?;
     let files = &args[i..];
-    if !plain_operands(files) || (only_delimited && mode != b'f') {
+    if only_delimited && mode != b'f' {
         return None;
     }
     let loc = locale("LC_CTYPE");
@@ -1690,6 +1693,9 @@ pub fn cut_filter(args: &[String]) -> Option<sys::Filter> {
 
 pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
     let (cut, files) = cut_args(args)?;
+    if !plain_operands(files) {
+        return None;
+    }
     if cut.chars {
         let mut total = 0u64;
         for f in files {
@@ -2031,7 +2037,20 @@ impl Find {
     }
 }
 
-pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
+pub fn pipeline_input(name: &str, args: &[String]) -> Option<bool> {
+    match name {
+        "find" => find_args(args).map(|_| false),
+        "grep" => grep_args(args).map(|(_, files, recursive)| files.is_empty() && !recursive),
+        "sed" => sed_args(args).map(|(_, files)| files.is_empty()),
+        "cut" => cut_args(args).map(|(_, files)| files.is_empty()),
+        "uniq" => uniq_args(args).map(|(_, files)| files.is_empty()),
+        "sort" => sort_args(args).map(|(_, files)| files.is_empty()),
+        "tr" => tr_filter(args).map(|_| true),
+        _ => None,
+    }
+}
+
+fn find_args(args: &[String]) -> Option<(Find, &[String])> {
     let roots = args
         .iter()
         .take_while(|a| !a.starts_with('-') && *a != "!" && *a != "(")
@@ -2079,13 +2098,18 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
         }
         i += 2;
     }
+    Some((f, &args[..roots]))
+}
+
+pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut f, roots) = find_args(args)?;
     if locale("LC_CTYPE") != Locale::C {
         // `fnmatch` reads the names with the character set of the locale
         unsafe {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
     }
-    for root in &args[..roots] {
+    for root in roots {
         let path = root.as_bytes();
         match lstat_bytes(path) {
             Err(e) => {
