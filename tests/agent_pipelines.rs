@@ -126,6 +126,29 @@ fn find_xargs_keep_filename_boundaries() {
 }
 
 #[test]
+fn nul_xargs_large_input_keeps_host_batch_boundaries() {
+    let p = Pipes::new("021-long-nul");
+    for (width, count) in [(240, 1000), (8, 10001)] {
+        let input = format!("{}\0", "a".repeat(width)).repeat(count);
+        fs::write(p.fx.dir.join("long.bin"), input).unwrap();
+        // Hash the raw output, including newlines at batch boundaries.
+        p.run("xargs -0 echo < long.bin | shasum", "C", false);
+        p.run("cat long.bin | xargs -0 echo | shasum", "C", false);
+    }
+}
+
+#[test]
+fn nul_xargs_never_turns_a_filename_into_a_shell_command() {
+    let p = Pipes::new("021-nul-literal");
+    fs::write(
+        p.fx.dir.join("names.bin"),
+        b"$(printf wrong)\0xx'yy\0\\backslash\0*literal*\0two\nlines\0",
+    )
+    .unwrap();
+    p.run("xargs -0 echo < names.bin", "C", true);
+}
+
+#[test]
 fn nul_arguments_do_not_rewrite_non_utf8_bytes() {
     let p = Pipes::new("021-raw");
     fs::write(p.fx.dir.join("input.bin"), b"one\0tw\xffo\0").unwrap();
