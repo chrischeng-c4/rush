@@ -378,3 +378,84 @@ fn known_grep_accepts_finite_text_and_preserves_its_native_fallback() {
         assert_eq!(groups, expected, "{cmd} {routes}");
     }
 }
+
+#[test]
+fn pipeline_launches_one_native_bfs_directly_and_maps_its_status() {
+    let f = FindEnv::new("023-parent", false);
+    let d = &f.fx.dir;
+    let helper = d.join("second");
+    fs::write(&helper, "#!/bin/sh\nprintf '%s\\n' \"$PPID\"\nexit 130\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    for (cmd, code) in [
+        ("find data -print0 | cat | sort", 0),
+        ("set -o pipefail; find data -print0 | cat | sort", 2),
+        ("set -o pipefail; find data -print0 | cat | /bin/cat", 2),
+        (
+            "set -o pipefail; find data -print0 | cat | (cat; exit 9)",
+            9,
+        ),
+    ] {
+        let inv = format!("source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && eval '{cmd}' < /dev/null && pwd -P >| {}/cwd",d.display(), d.display());
+        let child = common::isolated(&mut Command::new(RUSH))
+            .args(["--agent-prefix", &inv])
+            .current_dir(d)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("HOME", d)
+            .env("PWD", d)
+            .env("TMPDIR", d)
+            .env("ZDOTDIR", d)
+            .env("RUSH_DAEMON_DIR", d.join("disabled"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{cmd}: {out:?}");
+        assert_eq!(
+            out.stdout,
+            format!("{pid}\n").as_bytes(),
+            "{cmd}: expected direct child"
+        );
+        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+    }
+}
+
+#[test]
+fn coverage_is_conservative_about_live_or_unknown_snapshot_grep_sources() {
+    let f = with_both_wrappers("023-snapshot-coverage");
+    let d = &f.fx.dir;
+    let path = d.join("shell-snapshots/snapshot-zsh-find.sh");
+    for (cmd, whole, edges) in [
+        (
+            "find data -print0 | xargs -0 jq -r .name | grep abc | sort",
+            false,
+            2,
+        ),
+        ("jq -r .name data/*.json | grep abc | sort", true, 2),
+        ("printf abc | grep abc", true, 1),
+        ("cat | grep abc | wc -l", false, 0),
+        ("cat f.txt | grep abc | wc -l", true, 2),
+        ("grep abc f.txt | wc -l", false, 0),
+        ("cat f.txt | grep abc | grep def | sort", false, 1),
+        ("jq . | grep abc | sort", false, 0),
+    ] {
+        let inv = format!(
+            "source {} 2>/dev/null || true && eval '{cmd}' < /dev/null && pwd -P >| {}/cwd",
+            path.display(),
+            d.display()
+        );
+        let report = common::run_in(d, RUSH, &["--agent-coverage", &inv], None, &[]);
+        assert!(
+            report
+                .stdout
+                .contains(&format!("fusible={whole}\nfusible_edges={edges}\n")),
+            "{cmd}: {}",
+            report.stdout
+        );
+        assert!(!report.stdout.contains("abc"));
+    }
+    assert!(!d.join("cwd").exists());
+}
