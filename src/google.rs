@@ -15,6 +15,7 @@ mod kube;
 mod kustomize;
 pub(crate) mod storage;
 mod workspace;
+pub(crate) use workspace::known_word as workspace_word;
 mod yaml;
 
 pub fn is_cli(name: &str) -> bool {

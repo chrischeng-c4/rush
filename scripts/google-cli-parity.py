@@ -49,16 +49,7 @@ BUCKET = dict(name="example-bucket", location="US", locationType="multi-region",
                                 "publicAccessPrevention": "inherited"},
               versioning={"enabled": False}, softDeletePolicy={
                   "retentionDurationSeconds": "604800", "effectiveTime": OBJECT["updated"]})
-METHODS = [
-    ("drive.files.list", "v3", "drive/v3/files", {"pageSize": 10}),
-    ("drive.files.get", "v3", "drive/v3/files/{fileId}", {"fileId": "abc"}),
-    ("sheets.spreadsheets.get", "v4", "v4/spreadsheets/{spreadsheetId}", {"spreadsheetId": "ID"}),
-    ("sheets.spreadsheets.values.get", "v4", "v4/spreadsheets/{spreadsheetId}/values/{range}",
-     {"spreadsheetId": "ID", "range": "A1:B5"}),
-    ("gmail.users.messages.list", "v1", "gmail/v1/users/{userId}/messages", {"userId": "me"}),
-    ("gmail.users.messages.get", "v1", "gmail/v1/users/{userId}/messages/{id}", {"userId": "me", "id": "x"}),
-    ("calendar.events.list", "v3", "calendar/v3/calendars/{calendarId}/events", {"calendarId": "primary"}),
-]
+METHODS = json.loads((ROOT / "tests/fixtures/google/workspace/methods.json").read_text())
 RESOURCES = [("Pod", "pods"), ("Service", "services"), ("Namespace", "namespaces"),
              ("Deployment", "deployments")]
 
@@ -103,9 +94,10 @@ def response(path):
         return dict(items=[OBJECT], prefixes=["demo/", "xyz/"])
     if path.endswith("/o/example.txt"):
         return OBJECT
-    for method, _, template, params in METHODS:
-        if path == "/" + template.format(**params):
-            return {"query": method, "items": [{"name": "報表", "id": "one"}]}
+    for method in METHODS:
+        template = urlsplit(method["base"]).path + method["path"]
+        if path == template.replace("{+", "{").format(**method["params"]):
+            return {"query": method["method"], "items": [{"name": "報表", "id": "one"}]}
     raise ValueError(path)
 
 
@@ -172,21 +164,24 @@ def serve(home, secure=False):
 
 def discovery(directory, base):
     docs = {}
-    for method, version, path, params in METHODS:
-        service, *levels, name = method.split(".")
-        origin = service if service in ("gmail", "sheets") else "www"
-        url = (base or f"https://{origin}.googleapis.com") + "/"
+    for row in METHODS:
+        service, version, path = row["service"], row["version"], row["path"]
+        _, *levels, name = row["method"].split(".")
+        url = base + urlsplit(row["base"]).path if base else row["base"]
         doc = docs.setdefault(service, dict(name=service, version=version, rootUrl=url, baseUrl=url))
         node = doc
         for resource_name in levels:
             node = node.setdefault("resources", {}).setdefault(resource_name, {})
         fields = {}
-        for key, value in params.items():
-            required = "{" + key + "}" in path
+        for key, value in row["params"].items():
+            required = "{" + key + "}" in path.replace("{+", "{")
             fields[key] = dict(location="path" if required else "query", required=required,
                                type="integer" if isinstance(value, int) else "string")
-        node.setdefault("methods", {})[name] = dict(httpMethod="GET", path=path, id=method,
-                                                    parameters=fields, scopes=["https://www.googleapis.com/auth/" + service])
+        info = dict(httpMethod="GET", path=path, id=row["method"], parameters=fields,
+                    scopes=[row["scope"]])
+        if "flatPath" in row:
+            info["flatPath"] = row["flatPath"]
+        node.setdefault("methods", {})[name] = info
     cache = directory / "cache"
     cache.mkdir(parents=True)
     for service, doc in docs.items():
@@ -240,8 +235,8 @@ def cases():
         "kubectl get namespaces -o json",
     ]:
         yield cmd.split()
-    for method, _, _, params in METHODS:
-        yield ["gws", *method.split("."), "--params", json.dumps(params)]
+    for method in METHODS:
+        yield ["gws", *method["command"].split("."), "--params", json.dumps(method["params"])]
     yield ["gws", "drive", "files", "list", "--params", '{"pageSize":2}', "--page-all", "--page-delay", "0"]
     yield ["kubectl", "--kubeconfig=kube-plugin", "get", "pods", "-o", "json"]
     yield ["kustomize", "build", str(OVERLAY)]

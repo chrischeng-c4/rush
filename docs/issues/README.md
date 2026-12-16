@@ -36,7 +36,7 @@
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
 | [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 首批已實作 | 022b |
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 首批及部分第二批 | 022b |
-| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 首批與 NDJSON 分頁 | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET 與 NDJSON 分頁 | 022b |
 | [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 首批及部分第二批 | 022a、022b |
 | [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 首批與本機 overlay 轉換 | 022a |
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |

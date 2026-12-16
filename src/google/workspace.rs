@@ -12,56 +12,61 @@ struct Method {
     version: &'static str,
     origin: &'static str,
     path: &'static str,
+    shape: &'static str,
 }
 
-const METHODS: &[Method] = &[
-    Method {
-        id: "drive.files.list",
-        version: "v3",
-        origin: "https://www.googleapis.com",
-        path: "drive/v3/files",
-    },
-    Method {
-        id: "drive.files.get",
-        version: "v3",
-        origin: "https://www.googleapis.com",
-        path: "drive/v3/files/{fileId}",
-    },
-    Method {
-        id: "sheets.spreadsheets.get",
-        version: "v4",
-        origin: "https://sheets.googleapis.com",
-        path: "v4/spreadsheets/{spreadsheetId}",
-    },
-    Method {
-        id: "sheets.spreadsheets.values.get",
-        version: "v4",
-        origin: "https://sheets.googleapis.com",
-        path: "v4/spreadsheets/{spreadsheetId}/values/{range}",
-    },
-    Method {
-        id: "gmail.users.messages.list",
-        version: "v1",
-        origin: "https://gmail.googleapis.com",
-        path: "gmail/v1/users/{userId}/messages",
-    },
-    Method {
-        id: "gmail.users.messages.get",
-        version: "v1",
-        origin: "https://gmail.googleapis.com",
-        path: "gmail/v1/users/{userId}/messages/{id}",
-    },
-    Method {
-        id: "calendar.events.list",
-        version: "v3",
-        origin: "https://www.googleapis.com",
-        path: "calendar/v3/calendars/{calendarId}/events",
-    },
-];
+mod methods;
+use methods::METHODS;
+
+pub(crate) fn known_word(word: &str) -> bool {
+    matches!(
+        word,
+        "admin-reports"
+            | "events"
+            | "modelarmor"
+            | "schema"
+            | "auth"
+            | "send"
+            | "create"
+            | "delete"
+            | "update"
+    ) || METHODS.iter().any(|m| m.id.split('.').any(|w| w == word))
+}
 
 impl Method {
     fn service(&self) -> &str {
-        self.id.split('.').next().unwrap_or_default()
+        match self.id.split('.').next().unwrap_or_default() {
+            "reports" => "admin",
+            id => id,
+        }
+    }
+
+    fn command(&self, words: &[&str]) -> bool {
+        let Some((service, rest)) = words.split_first() else {
+            return false;
+        };
+        let matches_service = match self.service() {
+            "admin" => matches!(*service, "reports" | "admin-reports"),
+            "workspaceevents" => *service == "events",
+            other => *service == other,
+        };
+        matches_service && self.id.split('.').skip(1).eq(rest.iter().copied())
+    }
+
+    fn valid_resource(&self, value: &str) -> bool {
+        let mut segments = value.split('/');
+        self.shape.split('/').all(|shape| {
+            segments.next().is_some_and(|s| {
+                if shape != "*" {
+                    return s == shape;
+                }
+                !s.is_empty()
+                    && !matches!(s, "." | "..")
+                    && s.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+                    })
+            })
+        }) && segments.next().is_none()
     }
 
     fn matches(&self, doc: &Json, params: &Json) -> Option<()> {
@@ -81,8 +86,19 @@ impl Method {
         {
             return None;
         }
+        // The CLI uses flatPath only if its placeholder names match
+        // the declared parameters (e.g. presentationId vs presentationsId).
+        let parameters = method
+            .get("parameters")
+            .map_or(Some(&[][..]), Json::as_object)?;
         let path = method
             .get_str("flatPath")
+            .filter(|flat| {
+                parameters
+                    .iter()
+                    .filter(|(_, p)| p.get_str("location") == Some("path"))
+                    .all(|(k, _)| has_marker(flat, k))
+            })
             .unwrap_or(method.get_str("path")?);
         let base = doc
             .get_str("baseUrl")
@@ -97,16 +113,21 @@ impl Method {
         if format!("{base}{path}") != format!("{}/{}", self.origin, self.path) {
             return None;
         }
-        if let Some(fields) = method.get("parameters") {
-            for (k, v) in fields.as_object()? {
-                if v.get_bool("required") == Some(true) && params.get(k).is_none() {
-                    return None;
-                }
-                if params.get(k).and_then(Json::as_array).is_some()
-                    && v.get_bool("repeated") != Some(true)
-                {
-                    return None;
-                }
+        for (k, def) in parameters {
+            if def.get_bool("required") == Some(true) && params.get(k).is_none() {
+                return None;
+            }
+            if def.get_str("location") == Some("path") && !has_marker(path, k) {
+                return None;
+            }
+        }
+        for (k, v) in params.as_object()? {
+            if v.as_array().is_some()
+                && !parameters
+                    .iter()
+                    .any(|(name, p)| name == k && p.get_bool("repeated") == Some(true))
+            {
+                return None;
             }
         }
         Some(())
@@ -118,7 +139,11 @@ impl Method {
         let mut seen = std::collections::HashSet::new();
         let scalar = |v: &Json| matches!(v, Json::Str(_) | Json::Bool(_) | Json::Int(_));
         for (k, v) in fields {
-            if !seen.insert(k)
+            if k.is_empty()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                || !seen.insert(k)
                 || matches!(
                     k.as_str(),
                     "alt" | "callback" | "access_token" | "oauth_token" | "key" | "uploadType"
@@ -127,7 +152,14 @@ impl Method {
                     || v.as_array().is_some_and(|a| {
                         matches!(
                             k.as_str(),
-                            "ranges" | "labelIds" | "metadataHeaders" | "eventTypes"
+                            "ranges"
+                                | "labelIds"
+                                | "metadataHeaders"
+                                | "eventTypes"
+                                | "privateExtendedProperty"
+                                | "sharedExtendedProperty"
+                                | "sources"
+                                | "courseStates"
                         ) && a.iter().all(scalar)
                     }))
             {
@@ -138,11 +170,18 @@ impl Method {
             .split('/')
             .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
             .all(|k| {
+                if let Some(key) = k.strip_prefix('+') {
+                    return params.get_str(key).is_some_and(|v| self.valid_resource(v));
+                }
                 params.get_str(k).is_some_and(|v| {
                     !v.is_empty() && !matches!(v, "." | "..") && !v.chars().any(char::is_control)
                 })
             })
     }
+}
+
+fn has_marker(template: &str, k: &str) -> bool {
+    template.contains(&format!("{{{k}}}")) || template.contains(&format!("{{+{k}}}"))
 }
 
 pub(super) struct Read {
@@ -186,9 +225,7 @@ pub(super) fn parse(args: &[String]) -> Option<Read> {
         &["--page-all"],
     )?;
     let paging = paging(&a)?;
-    let method = METHODS
-        .iter()
-        .find(|m| m.id.split('.').eq(a.words.iter().copied()))?;
+    let method = METHODS.iter().find(|m| m.command(&a.words))?;
     if a.get("--format").unwrap_or("json") != "json"
         || a.get("--api-version").is_some_and(|v| v != method.version)
     {
@@ -236,10 +273,27 @@ fn quota(env: &Env<'_>, dir: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn config_dir(env: &Env<'_>) -> Option<PathBuf> {
+    if let Some(dir) = env.get("GOOGLE_WORKSPACE_CLI_CONFIG_DIR") {
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+    }
+    let home = Path::new(env.nonempty("HOME")?);
+    let dir = home.join(".config/gws");
+    #[cfg(target_os = "macos")]
+    if !dir.try_exists().ok()? {
+        let legacy = home.join("Library/Application Support/gws");
+        if legacy.try_exists().ok()? {
+            return Some(legacy);
+        }
+    }
+    Some(dir)
+}
+
 pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
     if crate::sys::isatty(1)
         || [
             "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
+            "GWS_SANITIZE_TEMPLATE",
             "GOOGLE_WORKSPACE_CLI_SANITIZE_MODE",
             "GOOGLE_WORKSPACE_CLI_LOG",
             "GOOGLE_WORKSPACE_CLI_LOG_FILE",
@@ -250,10 +304,7 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
         return None;
     }
     let token = env.nonempty("GOOGLE_WORKSPACE_CLI_TOKEN")?;
-    let dir = env
-        .nonempty("GOOGLE_WORKSPACE_CLI_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(Path::new(env.nonempty("HOME")?).join(".config/gws")))?;
+    let dir = config_dir(env)?;
     let m = read.method;
     let cache = dir
         .join("cache")
@@ -389,13 +440,37 @@ mod daemon {
             .insert(svc, (Instant::now(), doc.clone()));
         Some(doc)
     }
-    fn url(m: &Method, base: &str, params: &Json) -> Option<String> {
+    // gws escapes all non-alphanumerics in path segments. In reserved
+    // expansions only the already validated separators survive.
+    fn path_value(input: &str, reserved: bool) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_alphanumeric() || (reserved && b == b'/') {
+                out.push(b as char)
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
+
+    fn query_value(input: &str) -> String {
+        encode(input)
+            .replace("%20", "+")
+            .replace('~', "%7E")
+            .replace("%2A", "*")
+    }
+
+    pub(super) fn url(m: &Method, base: &str, params: &Json) -> Option<String> {
         let mut path = m.path.to_string();
         let mut query = Vec::new();
         for (key, v) in params.as_object()? {
-            let marker = format!("{{{key}}}");
-            if m.path.contains(&marker) {
-                path = path.replace(&marker, &encode(v.as_str()?));
+            if has_marker(m.path, key) {
+                let plus = format!("{{+{key}}}");
+                let reserved = m.path.contains(&plus);
+                let marker = if reserved { plus } else { format!("{{{key}}}") };
+                path = path.replace(&marker, &path_value(v.as_str()?, reserved));
                 continue;
             }
             for value in v.as_array().unwrap_or(std::slice::from_ref(v)) {
@@ -403,11 +478,7 @@ mod daemon {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| value.to_json_string());
-                query.push(format!(
-                    "{}={}",
-                    encode(key),
-                    encode(&s).replace("%20", "+")
-                ));
+                query.push(format!("{}={}", query_value(key), query_value(&s)));
             }
         }
         query.sort_by(|a, b| {
@@ -442,7 +513,7 @@ mod daemon {
         if let Some(token) = req.get_str("page") {
             url.push(if url.contains('?') { '&' } else { '?' });
             url.push_str("pageToken=");
-            url.push_str(&encode(token));
+            url.push_str(&query_value(token));
         }
         let mut headers = vec![
             format!("Authorization: Bearer {token}"),
@@ -505,6 +576,178 @@ mod tests {
             assert!(method
                 .matches(&Json::parse(&bad).unwrap(), &params)
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn every_accepted_method_matches_a_discovery_fixture() {
+        let cases = Json::parse(include_str!(
+            "../../tests/fixtures/google/workspace/methods.json"
+        ))
+        .unwrap();
+        let rows = cases.as_array().unwrap();
+        assert_eq!(rows.len(), METHODS.len());
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let id = row.get_str("method").unwrap();
+            assert!(seen.insert(id), "{id}");
+            let mut argv = row
+                .get_str("command")
+                .unwrap()
+                .split('.')
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let params = row.get("params").unwrap();
+            argv.extend(["--params".into(), params.to_json_string()]);
+            let read = parse(&argv).unwrap_or_else(|| panic!("{argv:?}"));
+            let m = read.method;
+            assert_eq!(m.id, id);
+            assert_eq!(Some(m.version), row.get_str("version"));
+            assert_eq!(Some(m.service()), row.get_str("service"));
+            assert_eq!(
+                format!("{}/{}", m.origin, m.path),
+                format!(
+                    "{}{}",
+                    row.get_str("base").unwrap(),
+                    row.get_str("path").unwrap()
+                )
+            );
+            let mut names = id.split_once('.').unwrap().1.rsplit('.');
+            let mut method = vec![
+                ("id".into(), Json::Str(id.into())),
+                ("httpMethod".into(), Json::Str("GET".into())),
+            ];
+            for key in ["path", "flatPath"] {
+                if let Some(v) = row.get(key) {
+                    method.push((key.into(), v.clone()))
+                }
+            }
+            let mut parameters = Vec::new();
+            for (k, _) in params.as_object().unwrap() {
+                let location = if has_marker(m.path, k) {
+                    "path"
+                } else {
+                    "query"
+                };
+                parameters.push((
+                    k.clone(),
+                    Json::Object(vec![
+                        ("location".into(), Json::Str(location.into())),
+                        ("required".into(), Json::Bool(location == "path")),
+                    ]),
+                ));
+            }
+            method.push(("parameters".into(), Json::Object(parameters)));
+            let wrapper = |key: &str, name: &str, value| {
+                vec![(key.into(), Json::Object(vec![(name.into(), value)]))]
+            };
+            let mut level = wrapper("methods", names.next().unwrap(), Json::Object(method));
+            for name in names {
+                level = wrapper("resources", name, Json::Object(level))
+            }
+            field(&mut level, "name", m.service());
+            field(&mut level, "version", m.version);
+            field(&mut level, "baseUrl", row.get_str("base").unwrap());
+            assert!(m.matches(&Json::Object(level), params).is_some(), "{id}");
+            if !m.shape.is_empty() {
+                assert!(!m.valid_resource(".."));
+                assert!(!m.valid_resource("/"));
+                assert!(!m.valid_resource("bad?query"));
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_fields_are_scoped_and_helper_only_services_stay_external() {
+        for value in [
+            "spaces/a/../b",
+            "rooms/demo",
+            "spaces/demo/messages/hello",
+            "spaces/",
+            "spaces/demo%2Fb",
+            "spaces/a?token",
+            "spaces/..",
+            "spaces/秘密",
+            "spaces/test#fragment",
+        ] {
+            let args = vec![
+                "chat".into(),
+                "spaces".into(),
+                "get".into(),
+                "--params".into(),
+                format!(r#"{{"name":"{value}"}}"#),
+            ];
+            assert!(parse(&args).is_none(), "{value}");
+        }
+        for cmd in [
+            "modelarmor projects locations templates list",
+            "modelarmor +sanitize-prompt",
+            "script projects updateContent",
+            "workflow help",
+            "drive files create",
+            "workspaceevents subscriptions list",
+            "events subscriptions delete",
+            "drive files list --format yaml",
+            "",
+        ] {
+            let argv = cmd
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            assert!(parse(&argv).is_none(), "{cmd}");
+        }
+        assert!(!known_word("not-a-command"));
+        assert!(known_word("spaces"));
+        assert!(known_word("admin-reports"));
+        let read = METHODS
+            .iter()
+            .find(|m| m.id == "reports.activities.list")
+            .unwrap();
+        assert!(read.command(&["reports", "activities", "list"]));
+        assert!(!read.command(&["admin", "activities", "list"]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn path_encoding_matches_gws_and_keeps_query_values_separate() {
+        for (id, json, expected) in [
+            (
+                "drive.files.get",
+                r#"{"fileId":"A-B_1./測","fields":"id, name*~"}"#,
+                "drive/v3/files/A%2DB%5F1%2E%2F%E6%B8%AC?fields=id%2C+name*%7E",
+            ),
+            (
+                "chat.spaces.messages.get",
+                r#"{"name":"spaces/test_id/messages/msg.id"}"#,
+                "v1/spaces/test%5Fid/messages/msg%2Eid",
+            ),
+            (
+                "gmail.users.messages.list",
+                r#"{"userId":"me","q":"x+y","labelIds":["test","test2"]}"#,
+                "gmail/v1/users/me/messages?labelIds=test&labelIds=test2&q=x%2By",
+            ),
+            (
+                "sheets.spreadsheets.values.get",
+                r#"{"spreadsheetId":"id","range":"A1:B5"}"#,
+                "v4/spreadsheets/id/values/A1%3AB5",
+            ),
+        ] {
+            let m = METHODS.iter().find(|m| m.id == id).unwrap();
+            let params = Json::parse(json).unwrap();
+            assert!(m.valid_params(&params));
+            assert_eq!(
+                daemon::url(m, m.origin, &params).unwrap(),
+                format!("{}/{expected}", m.origin)
+            );
+        }
+        let method = &METHODS[1];
+        for bad in [
+            r#"{"fileId":"test","key":"x"}"#,
+            r#"{"fileId":"test","{fileId}":"x"}"#,
+            r#"{"fileId":"test","alt":"media"}"#,
+            r#"{"fileId":"test","other":[]}"#,
+        ] {
+            assert!(!method.valid_params(&Json::parse(bad).unwrap()));
         }
     }
 

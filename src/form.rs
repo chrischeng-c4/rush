@@ -1207,29 +1207,7 @@ fn is_known_subcmd(cmd: &str, word: &str) -> bool {
             word,
             "ls" | "stat" | "cat" | "du" | "cp" | "mv" | "rsync" | "rm" | "hash"
         ),
-        "gws" => matches!(
-            word,
-            "drive"
-                | "files"
-                | "sheets"
-                | "spreadsheets"
-                | "values"
-                | "gmail"
-                | "users"
-                | "messages"
-                | "calendar"
-                | "events"
-                | "get"
-                | "list"
-                | "docs"
-                | "documents"
-                | "schema"
-                | "auth"
-                | "send"
-                | "create"
-                | "delete"
-                | "update"
-        ),
+        "gws" => crate::google::workspace_word(word),
         _ => false,
     }
 }

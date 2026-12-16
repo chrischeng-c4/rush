@@ -268,6 +268,9 @@ fn preserve_command_resolution_and_safe_fallbacks() {
         "gcloud config set project new",
         "gsutil cp a b",
         "gws gmail users messages send",
+        "gws modelarmor projects locations templates list --params '{\"parent\":\"projects/test/locations/us-central1\"}'",
+        "gws modelarmor +sanitize-prompt",
+        "gws chat spaces messages create",
         "kustomize build --enable-helm",
         "kustomize build https://example.invalid/repo",
     ] {
