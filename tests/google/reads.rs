@@ -41,6 +41,12 @@ const DESCRIBE: &str = r#"{
 
 fn answer(target: &str) -> (u16, String) {
     let path = target.split('?').next().unwrap();
+    if target.contains("large-error") {
+        return (
+            403,
+            format!(r#"{{"error":{{"message":"{}"}}}}"#, "E".repeat(128 * 1024)),
+        );
+    }
     if target.contains("reflected") {
         return (429, r#"{"error":{"code":429,"message":"rejected opaque-fixture-token","errors":[{"reason":"invalid opaque-fixture-token"}]}}"#.into());
     }
@@ -1648,4 +1654,58 @@ fn sdk_default_table_yaml_and_custom_output_preferences() {
         assert_eq!(m.run(unsupported).0, 125, "{unsupported}");
     }
     assert_eq!(m.log.lock().unwrap().len(), before);
+}
+
+#[test]
+fn bounded_descriptors_are_reused_across_pages_and_merged_stderr() {
+    let Some(m) = Mock::start("022-fds") else {
+        return;
+    };
+    let root = m.dir.join("capped");
+    fs::create_dir(&root).unwrap();
+    let config = fs::read_to_string(m.dir.join("kube")).unwrap();
+    let base = config.split_once("server: ").unwrap().1.trim();
+    let capped = DaemonGuard::start_limited(
+        &root,
+        &[
+            ("RUSH_GCLOUD_API_BASE", base),
+            ("RUSH_GWS_API_BASE", base),
+            ("PATH", ""),
+            ("NO_PROXY", "127.0.0.1"),
+        ],
+        Some(64),
+    );
+    drive_cache(&m.dir);
+    let run = |cmd: &str| {
+        m.client(rush_bin())
+            .env("RUSH_DAEMON_DIR", &root)
+            .args(["-c", cmd])
+            .output()
+            .unwrap()
+    };
+    // 96 iterations x (two pages + metadata + one data range). With even
+    // one unreleased connection per iteration the low FD limit is exhausted.
+    let output = run(r#"i=0
+while [ "$i" -lt 96 ]; do
+  gws drive files list --params '{"pageSize":2}' --page-all --page-delay=0 >/dev/null || exit 31
+  gsutil cat gs://binary/tiny >/dev/null || exit 32
+  i=$((i+1))
+done
+echo "$i""#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"96\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(m.log.lock().unwrap().len(), 384);
+
+    let cmd = "gcloud projects describe large-error --format=json";
+    let direct = run(cmd);
+    assert_eq!(direct.status.code(), Some(1));
+    assert!(direct.stderr.len() > 128 * 1024);
+    let piped = run(&format!("set -o pipefail; {cmd} 2>&1 | cat"));
+    assert_eq!(piped.status.code(), Some(1));
+    assert!(piped.stderr.is_empty());
+    assert_eq!(piped.stdout.len(), direct.stderr.len());
+    assert_eq!(piped.stdout, direct.stderr);
+    assert!(capped.rpc(r#"{"op":"status"}"#).contains("\"ok\":true"));
+    capped.stop();
 }

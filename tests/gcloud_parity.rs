@@ -128,7 +128,28 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_limited(dir, extra_env, None)
+    }
+
+    fn start_limited(dir: &Path, extra_env: &[(&str, &str)], limit: Option<libc::rlim_t>) -> Self {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(rush_bin());
+        if let Some(max) = limit {
+            // Only the child daemon is constrained, never the test runner.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let value = libc::rlimit {
+                        rlim_cur: max,
+                        rlim_max: max,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &value) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+        }
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])

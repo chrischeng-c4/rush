@@ -2600,15 +2600,18 @@ impl Shell {
         keep0: i32,
         saved: Saved,
     ) -> Result<Launch, Flow> {
-        // In a pipeline (`Mode::NoWait`), writing >64KiB synchronously in the parent
-        // would fill the pipe buffer before the downstream stage starts; fork a writer.
-        if mode == Mode::NoWait && stdout.len() > 32768 {
-            if !stderr.is_empty() {
-                sys::write_all(2, stderr);
-            }
+        // The downstream reader has not started yet. With 2>&1 both
+        // streams share the same pipe, so count them together and let the
+        // child drain both if the total could fill a fresh pipe.
+        #[cfg(target_os = "macos")]
+        const SYNC_LIMIT: usize = 16 * 1024;
+        #[cfg(not(target_os = "macos"))]
+        const SYNC_LIMIT: usize = 4096;
+        if mode == Mode::NoWait && stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT {
             let pid = self.fork_job();
             if pid == 0 {
                 sys::write_all(1, stdout);
+                sys::write_all(2, stderr);
                 self.child_exit(status);
             }
             self.restore_stdin(keep0);
