@@ -498,3 +498,49 @@ fn real_writers_are_boundaries_and_execute_exactly_once() {
         b"beta foo\nepsilon foo bar\n"
     );
 }
+
+#[test]
+fn short_reads_do_not_swallow_diagnostics_on_later_operands() {
+    let p = Pipes::new("023-small-finish");
+    p.parity(
+        "cat f.txt missing | grep -l foo | cat -n",
+        &["cat|grep|cat"],
+    );
+    p.parity("cat f.txt missing | head -1", &["cat|head"]);
+    p.parity("cat -n f.txt missing | head -1", &["cat|head"]);
+    p.parity("cat f.txt missing | grep -q foo", &["cat|grep"]);
+}
+
+#[test]
+fn final_jq_sees_the_original_terminal_even_after_an_external_stage() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if !std::path::Path::new("/usr/bin/jq").is_file() {
+        return common::skipped("no /usr/bin/jq");
+    }
+    let p = Pipes::new("023-tty");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: successful openpty returns two newly owned descriptors.
+    let (_master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    fs::write(p.0.dir.join("sample"), "{\"name\":\"alice\"}\n").unwrap();
+    let got = p.run(
+        p.cmd(RUSH)
+            .args(["-c", "/bin/cat sample | grep name | jq .name"])
+            .stdout(slave)
+            .env("RUSH_TOOL_STRICT", "1"),
+        &[],
+    );
+    assert_eq!(got.status.code(), Some(125));
+    assert_eq!(got.stderr, b"rush: jq: not an in-process form\n");
+}
