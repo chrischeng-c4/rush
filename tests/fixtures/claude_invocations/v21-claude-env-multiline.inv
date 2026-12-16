@@ -1,0 +1,3 @@
+source /Users/USER/.claude/shell-snapshots/snapshot-zsh-1797054308888-bjvfrt.sh 2>/dev/null || true && { \builtin shopt -u extglob || \builtin setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 || true && export RUSH_ENV_ONE=/opt/rush-one
+export RUSH_ENV_TWO="$RUSH_ENV_ONE/bin:/opt/rush-two/bin"
+: && eval 'printf "%s|%s\n" "$RUSH_ENV_ONE" "$RUSH_ENV_TWO"' < /dev/null && pwd -P >| /tmp/claude-v21-env-cwd

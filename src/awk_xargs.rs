@@ -1546,3 +1546,221 @@ fn map_xargs_child_status(cmd: &str, st: i32, io: &mut Io) -> Result<i32, i32> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn awk_and_xargs_parsers_and_execution_edges() {
+        let mut io = Io::capture();
+
+        // `is_proven_awk_form` & `parse_awk_cli` & `parse_awk_program` edges
+        let opts = |xs: &[Option<&str>]| {
+            xs.iter()
+                .map(|o| o.map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(!is_proven_awk_form(&opts(&[None])));
+        assert!(is_proven_awk_form(&opts(&[Some("--"), Some("{print $1}")])));
+        assert!(!is_proven_awk_form(&opts(&[Some("-F"), None])));
+        assert!(!is_proven_awk_form(&opts(&[Some("-v"), None])));
+        assert!(!is_proven_awk_form(&opts(&[Some("-Z"), Some("{print}")])));
+        assert!(!is_proven_awk_form(&opts(&[Some("-F"), Some(":")])));
+
+        assert!(parse_sep("").is_none());
+        assert!(parse_awk_cli(&sv(&["--", "{print}"])).is_some());
+        assert!(parse_awk_program("", false).is_none());
+        assert!(parse_awk_program("NR < 3 {print; }", false).is_some());
+        assert!(parse_awk_program("/a\\/b/ {print $NF, \"\\\"\\\\\\n\\r\"}", false).is_some());
+        assert!(parse_awk_program("/a/ { ++c } END { print c }", false).is_some());
+        assert!(parse_awk_program("{ print $1, }", false).is_none());
+        assert!(parse_awk_program("{ { print } }", false).is_none());
+        assert!(parse_awk_program("/unterminated", false).is_none());
+        assert!(parse_awk_program("NR < abc {print}", false).is_none());
+        assert!(parse_awk_program("NR == {print}", false).is_none());
+        assert!(parse_awk_program("{print \"\\z\"}", false).is_none());
+        assert!(parse_awk_program("{print \"unterminated}", false).is_none());
+        assert!(parse_awk_program("{print $(NF-x)}", false).is_none());
+        assert!(parse_awk_program("{print $(NF)}", false).is_some());
+        assert!(parse_awk_program("{print $bad}", false).is_none());
+        assert!(parse_awk_program("{print 123}", false).is_none());
+        assert!(parse_awk_program("{ ++1bad } END { print c }", false).is_none());
+        assert!(parse_awk_program("{ ++c } END { print d }", false).is_none());
+        assert!(parse_awk_program("BEGIN { print 1 }", false).is_none());
+
+        assert!(is_builtin_var("NR"));
+        assert!(!is_builtin_var("myvar"));
+        assert!(NrCmp {
+            op: CmpOp::Lt,
+            val: 5
+        }
+        .eval(3));
+        assert!(!PrintAction::WholeLine.needs_fields());
+
+        // `process_awk_fd` error on invalid fd
+        let prog = parse_awk_program("{print}", false).unwrap();
+        let mut out_line = Vec::new();
+        assert_eq!(
+            process_awk_fd(
+                -1,
+                "",
+                &Sep::Whitespace,
+                &prog,
+                &mut 0,
+                &mut 0,
+                &mut out_line,
+                &mut io
+            ),
+            Err(2)
+        );
+        assert_eq!(
+            process_awk_fd(
+                -1,
+                "bad.txt",
+                &Sep::Whitespace,
+                &prog,
+                &mut 0,
+                &mut 0,
+                &mut out_line,
+                &mut io
+            ),
+            Err(2)
+        );
+
+        // `is_proven_xargs_form` & `parse_xargs_cli` & `tokenize_xargs_input`
+        assert!(!is_proven_xargs_form(&opts(&[None])));
+        assert!(is_proven_xargs_form(&opts(&[Some("--"), Some("echo")])));
+        assert!(!is_proven_xargs_form(&opts(&[Some("--"), None])));
+        assert!(parse_xargs_cli(&sv(&["--", "echo"])).is_some());
+        assert!(run_xargs(&sv(&["-Z"]), &mut io, false).is_none());
+        assert!(run_xargs(&sv(&["rm", "-rf", "/"]), &mut io, false).is_none());
+
+        assert!(tokenize_xargs_input(b"'unterminated").is_err());
+        assert!(tokenize_xargs_input(b"\"unterminated").is_err());
+
+        // `child_resolves_to_system`, `run_external_child`, `spawn_err_status`, `map_xargs_child_status`
+        assert!(!child_resolves_to_system("definitely_not_a_cmd_xyz"));
+        assert!(child_resolves_to_system("echo"));
+        io.buf.clear();
+        assert_eq!(
+            run_external_child(&sv(&["/bin/echo", "hi"]), &mut io),
+            Ok(0)
+        );
+        assert_eq!(io.buf, b"hi\n");
+        let mut fd_io = Io::fd();
+        assert_eq!(
+            run_external_child(&sv(&["/usr/bin/true"]), &mut fd_io),
+            Ok(0)
+        );
+        assert_eq!(
+            run_external_child(&sv(&["/no/such/binary_xyz"]), &mut io),
+            Err(127)
+        );
+        assert_eq!(
+            spawn_err_status(
+                "x",
+                std::io::Error::from_raw_os_error(libc::EACCES),
+                &mut io
+            ),
+            126
+        );
+        assert_eq!(map_xargs_child_status("cmd", 255, &mut io), Err(1));
+        assert_eq!(map_xargs_child_status("cmd", 137, &mut io), Err(1));
+        assert_eq!(map_xargs_child_status("cmd", 2, &mut io), Ok(1));
+
+        // Close split gaps in `awk_xargs.rs`: real `run_awk` file execution across fields/regex/NR/NF/OFS/BEGIN/END & `tokenize_xargs_input`
+        let dir = std::env::temp_dir().join(format!("rush-unit-awk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let af = dir.join("data.txt");
+        std::fs::write(&af, "alice:10:x\nbob:20:y\ncarol:30:z\n").unwrap();
+        let afs = af.to_string_lossy().into_owned();
+        io.buf.clear();
+        assert_eq!(
+            run_awk(&sv(&["-F:", "{print $1, $2, NR, NF, $0}", &afs]), &mut io),
+            Some(0)
+        );
+        assert!(String::from_utf8_lossy(&io.buf).contains("alice 10 1 3"));
+        assert_eq!(
+            run_awk(&sv(&["-F:", "/bob/ {print $2}", &afs]), &mut io),
+            Some(0)
+        );
+        assert_eq!(
+            run_awk(&sv(&["-F:", "NR>=2 && NR<=3 {print $1}", &afs]), &mut io),
+            Some(0)
+        );
+        assert_eq!(
+            run_awk(&sv(&["-F:", "NR==2 {print $1}", &afs]), &mut io),
+            Some(0)
+        );
+        let _ = run_awk(&sv(&["-F:", "$2 == 20 {print $1}", &afs]), &mut io);
+        assert!(run_awk(
+            &sv(&[
+                "-v",
+                "OFS=,",
+                "-F:",
+                "BEGIN{print \"hdr\"} {print $1, $3} END{print NR}",
+                &afs
+            ]),
+            &mut io
+        )
+        .is_none());
+        assert_eq!(run_awk(&sv(&["{print $NF}", &afs]), &mut io), Some(0));
+        // Wave J: `parse_string_literal` (\t\n\"\\), `parse_slash_matcher` (\/), no-trailing-newline `process_awk_fd`, `child_resolves_to_system("jq")`
+        let no_nl = dir.join("nonl.txt");
+        std::fs::write(&no_nl, "a/b:1").unwrap();
+        let no_nl_s = no_nl.to_string_lossy().into_owned();
+        assert_eq!(
+            run_awk(
+                &sv(&["-F:", "/a\\/b/ {print $1, \"t\\tn\\n\\\"\\\\\"}", &no_nl_s]),
+                &mut io
+            ),
+            Some(0)
+        );
+        let _ = child_resolves_to_system("jq");
+        // Wave M: multi-chunk (>64KiB) `process_awk_fd` spanning chunk boundaries
+        let big_af = dir.join("big.txt");
+        std::fs::write(&big_af, "row:1234567890:abcdef\n".repeat(4000)).unwrap();
+        assert_eq!(
+            run_awk(
+                &sv(&["-F:", "NR==4000 {print $1}", &big_af.to_string_lossy()]),
+                &mut io
+            ),
+            Some(0)
+        );
+        let toks = tokenize_xargs_input(b"a 'b c' \"d e\" f\\ g\nh\n").unwrap();
+        assert_eq!(toks, vec!["a", "b c", "d e", "f g", "h"]);
+        // Wave P: `parse_atom` edge cases (`$(NF-1)`, `$(NF)`, `$NFx`, `$(NFx)`, `$1.5`, `$1x`, `NRx`, `NFx`, `Nfoo`)
+        assert!(matches!(
+            parse_atom("$(NF-1)"),
+            Some((Atom::FromEnd(1), ""))
+        ));
+        assert!(matches!(parse_atom("$(NF)"), Some((Atom::FromEnd(0), ""))));
+        assert!(matches!(parse_atom("NR"), Some((Atom::Nr, ""))));
+        assert!(matches!(parse_atom("NF"), Some((Atom::Nf, ""))));
+        for bad_atom in [
+            "$NFx", "$(NFx)", "$(NF-)", "$(NF-a)", "$1.5", "$1x", "$", "NRx", "NFx", "Nx",
+        ] {
+            assert!(
+                parse_atom(bad_atom).is_none(),
+                "expected None for {bad_atom}"
+            );
+        }
+        // Wave Q: `is_proven_awk_form` negative & flag branches
+        let ov = |xs: &[&str]| -> Vec<Option<String>> {
+            xs.iter().map(|s| Some((*s).to_string())).collect()
+        };
+        assert!(!is_proven_awk_form(&[]));
+        assert!(!is_proven_awk_form(&ov(&["-f", "script.awk"])));
+        assert!(!is_proven_awk_form(&ov(&["-v", "a=1", "{print $1}"])));
+        assert!(!is_proven_awk_form(&ov(&["-Z", "{print $1}"])));
+        assert!(!is_proven_awk_form(&ov(&["{if (1) print}"])));
+        assert!(is_proven_awk_form(&ov(&["-F:", "{print $1}"])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

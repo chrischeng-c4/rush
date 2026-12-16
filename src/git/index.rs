@@ -280,3 +280,90 @@ fn decode_git_varint(data: &[u8], pos: &mut usize, limit: usize) -> Result<usize
     }
     Ok(val)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(mut n: usize) -> Vec<u8> {
+        let mut out = vec![(n & 0x7f) as u8];
+        n >>= 7;
+        while n > 0 {
+            n -= 1;
+            out.push(0x80 | ((n & 0x7f) as u8));
+            n >>= 7;
+        }
+        out.reverse();
+        out
+    }
+
+    fn finish_index(mut buf: Vec<u8>) -> Vec<u8> {
+        let mut h = Sha1::new();
+        h.update(&buf);
+        buf.extend_from_slice(&h.finish_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_index_v3_v4_and_error_cases() {
+        // Error cases
+        assert!(GitIndex::parse(b"short").is_err());
+        assert!(GitIndex::parse(&[0u8; 40]).is_err());
+        let mut bad_ver = b"DIRC".to_vec();
+        bad_ver.extend_from_slice(&5u32.to_be_bytes());
+        bad_ver.extend_from_slice(&0u32.to_be_bytes());
+        bad_ver.extend_from_slice(&[0u8; 20]);
+        assert!(GitIndex::parse(&bad_ver).is_err());
+
+        // Varint multi-byte roundtrip
+        for v in [0usize, 1, 127, 128, 300, 16384] {
+            let enc = encode_varint(v);
+            let mut pos = 0;
+            assert_eq!(decode_git_varint(&enc, &mut pos, enc.len()).unwrap(), v);
+        }
+        let mut p = 0;
+        assert!(decode_git_varint(&[], &mut p, 0).is_err());
+        let mut p = 0;
+        assert!(decode_git_varint(&[0x80], &mut p, 1).is_err());
+
+        // Synthetic v3 index with extended flags (skip_worktree + intent_to_add + assume_valid + stage 2)
+        let mut v3 = b"DIRC".to_vec();
+        v3.extend_from_slice(&3u32.to_be_bytes());
+        v3.extend_from_slice(&1u32.to_be_bytes());
+        v3.extend_from_slice(&[0u8; 60]); // stat + oid
+        let flags: u16 = 0x8000 | 0x4000 | (2 << 12) | 5;
+        v3.extend_from_slice(&flags.to_be_bytes());
+        let ext_flags: u16 = 0x4000 | 0x2000; // skip_worktree | intent_to_add
+        v3.extend_from_slice(&ext_flags.to_be_bytes());
+        v3.extend_from_slice(b"a.txt\0");
+        while !(v3.len() - 12).is_multiple_of(8) {
+            v3.push(0);
+        }
+        let parsed = GitIndex::parse(&finish_index(v3)).expect("v3 index parses");
+        assert_eq!(parsed.version, 3);
+        assert!(parsed.has_conflicts);
+        assert!(parsed.has_sparse_or_split);
+        assert!(parsed.has_intent_to_add);
+        assert!(parsed.has_assume_valid);
+        assert_eq!(parsed.entries[0].path, b"a.txt");
+
+        // Synthetic v4 index with prefix-compressed paths
+        let mut v4 = b"DIRC".to_vec();
+        v4.extend_from_slice(&4u32.to_be_bytes());
+        v4.extend_from_slice(&2u32.to_be_bytes());
+        // Entry 1: "dir/alpha.txt" (strip 0)
+        v4.extend_from_slice(&[0u8; 60]);
+        v4.extend_from_slice(&13u16.to_be_bytes());
+        v4.extend_from_slice(&encode_varint(0));
+        v4.extend_from_slice(b"dir/alpha.txt\0");
+        // Entry 2: "dir/beta.txt" (strip 9 bytes "alpha.txt" from previous path)
+        v4.extend_from_slice(&[0u8; 60]);
+        v4.extend_from_slice(&12u16.to_be_bytes());
+        v4.extend_from_slice(&encode_varint(9));
+        v4.extend_from_slice(b"beta.txt\0");
+        let parsed4 = GitIndex::parse(&finish_index(v4)).expect("v4 index parses");
+        assert_eq!(parsed4.version, 4);
+        assert_eq!(parsed4.entries[0].path, b"dir/alpha.txt");
+        assert_eq!(parsed4.entries[1].path, b"dir/beta.txt");
+    }
+}

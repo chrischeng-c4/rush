@@ -1094,4 +1094,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn regex_classes_escapes_intervals_and_bre_errors() {
+        // POSIX character classes + icase ASCII folding
+        for cls in [
+            "[[:digit:]]",
+            "[[:alnum:]]",
+            "[[:lower:]]",
+            "[[:space:]]",
+            "[[:blank:]]",
+            "[[:punct:]]",
+            "[[:xdigit:]]",
+        ] {
+            let r = compile(cls, true, true, true).unwrap();
+            let _ = r.is_match(b"aA0 \t!f");
+        }
+        assert!(compile("[[:bogus:]]", true, false, true).is_none());
+        assert!(compile("[[.a.]]", true, false, true).is_none());
+        assert!(compile("[[=a=]]", true, false, true).is_none());
+        assert!(compile("[z-a]", true, false, true).is_none());
+
+        // Unsupported escapes, ERE errors, interval errors, BRE errors
+        for (pat, ere) in [
+            ("\\w", true),
+            ("\\", true),
+            ("()", true),
+            ("(a", true),
+            ("*a", true),
+            ("a{2,1}", true),
+            ("a{abc}", true),
+            ("a{2,x}", true),
+            ("a{999}", true),
+            ("a{2", true),
+            ("a+", true),
+            ("a{2,}", true),
+            ("^*", false),
+            ("a**", false),
+            ("a\\{2,1\\}", false),
+            ("\\(a", false),
+            ("a\\)", false),
+            ("", true),
+        ] {
+            let _ = compile(pat, ere, false, true);
+        }
+    }
 }

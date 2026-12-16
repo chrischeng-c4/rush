@@ -1,6 +1,6 @@
 //! rush: a small, fast shell for a common subset of POSIX sh.
 
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 mod agent;
 mod agent_grep;
@@ -66,26 +66,30 @@ environment:
   RUSH_EXTERNAL=1   do not run cat, wc, head, tail, grep, ls and similar commands in-process
 ";
 
+#[cfg_attr(test, allow(dead_code))]
 fn finish(sh: &mut Shell, st: i32) -> ! {
     sh.last_status = st;
     sh.run_exit_trap();
     sh.finish_telem(st);
-    unsafe { libc::_exit(st & 0xff) }
+    sys::exit_process(st & 0xff)
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn usage_error(msg: &str) -> ! {
     sys::err(msg);
-    unsafe { libc::_exit(2) }
+    sys::exit_process(2)
 }
 
 /// The C entry point. Rust's own start-up code is skipped: it costs about a third
 /// of a millisecond in every start, and rush needs none of what it sets up.
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn main(_argc: libc::c_int, _argv: *const *const libc::c_char) -> libc::c_int {
     real_main();
     0
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn real_main() {
     unsafe {
         // Rust starts with SIGPIPE ignored; a shell and its children need the default.
@@ -112,20 +116,20 @@ fn real_main() {
         if raw.len() != 3 {
             usage_error("agent coverage mode: exactly one argument (the invocation) is required");
         }
-        unsafe { libc::_exit(agent::coverage(&raw[2]) & 0xff) }
+        sys::exit_process(agent::coverage(&raw[2]) & 0xff)
     }
     let args: Vec<String> = raw
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     if args.get(1).map(|s| s.as_str()) == Some("--daemon") {
-        unsafe { libc::_exit(daemon::run_daemon(&args[2..]) & 0xff) }
+        sys::exit_process(daemon::run_daemon(&args[2..]) & 0xff)
     }
     if args.get(1).map(|s| s.as_str()) == Some("stats") {
-        unsafe { libc::_exit(ipc::run_stats_cli(&args[2..]) & 0xff) }
+        sys::exit_process(ipc::run_stats_cli(&args[2..]) & 0xff)
     }
     if args.get(1).map(|s| s.as_str()) == Some("agent") {
-        unsafe { libc::_exit(rollout::run_agent_cli(&args[2..]) & 0xff) }
+        sys::exit_process(rollout::run_agent_cli(&args[2..]) & 0xff)
     }
     if args.len() == 3 && args[1] == "--agent-grep-hash" {
         std::process::exit(agent::print_grep_hash(&args[2]));
@@ -197,7 +201,7 @@ fn real_main() {
             Ok(p) => p,
             Err(e) => {
                 sys::err(&e.msg);
-                unsafe { libc::_exit(2) }
+                sys::exit_process(2)
             }
         };
         if interactive {
@@ -226,14 +230,14 @@ fn real_main() {
                     "{path}: {}",
                     sys::strerror(e.raw_os_error().unwrap_or(0))
                 ));
-                unsafe { libc::_exit(127) }
+                sys::exit_process(127)
             }
         };
         let prog = match parser::parse(&src) {
             Ok(p) => p,
             Err(e) => {
                 sys::err(&format!("{path}: {}", e.msg));
-                unsafe { libc::_exit(2) }
+                sys::exit_process(2)
             }
         };
         if login {

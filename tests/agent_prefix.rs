@@ -1716,3 +1716,374 @@ fn safe_literal_source_scripts_run_in_process_and_unsafe_defer_or_block() {
     );
     assert_eq!(o.code, 126);
 }
+
+/// Issue #23: `parse_invocation` recognizes multi-line `CLAUDE_ENV_FILE` export blocks
+/// terminated by `\n: && ` / `\n: ; `, nested `rm-guard` conditional `PATH` wrappers, and
+/// leading `BASH_VERSINFO` version guards, matching `/bin/zsh -c` and preserving `guard.rs`.
+#[test]
+fn claude_v21_env_rm_guard_and_bash_versinfo_preambles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new("agent-v23-preambles");
+    let snap_str = env.snapshot.display().to_string();
+    let cwd_str = env.cwd_file().display().to_string();
+    let rm_dir = env.fx.dir.join("rm-guard-dir");
+    std::fs::create_dir_all(&rm_dir).unwrap();
+    let rm_bin = rm_dir.join("rm");
+    std::fs::write(&rm_bin, "#!/bin/sh\nexec /bin/rm \"$@\"\n").unwrap();
+    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rm_dir_str = rm_dir.display().to_string();
+
+    let hydrate = |name: &str, old_cwd: &str| {
+        fixture(name)
+            .trim_end_matches('\n')
+            .replace(
+                "/Users/USER/.claude/shell-snapshots/snapshot-zsh-1797054308888-bjvfrt.sh",
+                &snap_str,
+            )
+            .replace("/Users/USER/.claude/rm-guard/0123456789abcdef", &rm_dir_str)
+            .replace(old_cwd, &cwd_str)
+    };
+
+    // 1. All 3 anonymized fixtures route to `rush` (both --agent-prefix and --agent-coverage)
+    //    and match `/bin/zsh -c` byte-for-byte.
+    let fixture_cases = [
+        ("v21-claude-env-multiline.inv", "/tmp/claude-v21-env-cwd"),
+        ("v21-rm-guard-wrapper.inv", "/tmp/claude-v21-rmguard-cwd"),
+        ("v21-bash-versinfo-guard.inv", "/tmp/claude-v21-combo-cwd"),
+    ];
+    for (name, old_cwd) in fixture_cases {
+        let inv = hydrate(name, old_cwd);
+        let cov = run_in(&env.fx.dir, RUSH, &["--agent-coverage", &inv], None, &[]);
+        assert_eq!(cov.code, 0, "{name}: coverage failed: {}", cov.stderr);
+        assert!(
+            cov.stdout.contains("route=rush\nreason=ok\n"),
+            "{name}: expected route=rush in coverage, got:\n{}",
+            cov.stdout
+        );
+
+        let (o, cwd, tr) = env.rush_inv(&inv, None);
+        assert_eq!(route(&tr), "rush", "{name}: expected rush, got {tr:?}");
+        assert_eq!(o.code, 0, "{name}: stderr={}", o.stderr);
+        assert!(cwd.is_some(), "{name}: cwd file not written");
+        if name == "v21-rm-guard-wrapper.inv" {
+            assert!(
+                o.stdout.starts_with(&format!("{rm_dir_str}:")),
+                "{name}: expected rm-guard dir prepended to PATH, got {:?}",
+                o.stdout
+            );
+        }
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(&inv, None);
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd),
+                "{name}: differed from /bin/zsh"
+            );
+        }
+    }
+
+    // 2. Multi-line `CLAUDE_ENV_FILE` with `\n: ; ` terminator, blank line, and `\builtin export`.
+    let semi_inv = format!(
+        "source {snap_str} 2>/dev/null || true && \\builtin export RUSH_SEMI_A=hello\n\nexport RUSH_SEMI_B=\"$RUSH_SEMI_A world\"\n: ; eval 'echo \"$RUSH_SEMI_B\"' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (o, cwd, tr) = env.rush_inv(&semi_inv, None);
+    assert_eq!(route(&tr), "rush", "semi multiline export: {tr:?}");
+    assert_eq!(o.stdout, "hello world\n");
+    if have_zsh() {
+        let (z, zcwd) = env.zsh_inv(&semi_inv, None);
+        assert_eq!(
+            (z.stdout, z.stderr, z.code, zcwd),
+            (o.stdout, o.stderr, o.code, cwd)
+        );
+    }
+
+    // Unknown non-export line inside multi-line block must fall back to zsh.
+    let bad_multi = format!(
+        "source {snap_str} 2>/dev/null || true && export RUSH_BAD_A=1\necho side_effect\n: && eval 'echo ok' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (o, cwd, tr) = env.rush_inv(&bad_multi, None);
+    assert_eq!(
+        route(&tr),
+        "zsh",
+        "unsafe multiline block must defer: {tr:?}"
+    );
+    if have_zsh() {
+        let (z, zcwd) = env.zsh_inv(&bad_multi, None);
+        assert_eq!(
+            (z.stdout, z.stderr, z.code, zcwd),
+            (o.stdout, o.stderr, o.code, cwd)
+        );
+    }
+
+    // 3. `rm-guard` PATH wrapper when `rm` is non-executable (0o644) or missing: PATH unchanged, matches zsh.
+    let rm_inv = hydrate("v21-rm-guard-wrapper.inv", "/tmp/claude-v21-rmguard-cwd");
+    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (o, cwd, tr) = env.rush_inv(&rm_inv, None);
+    assert_eq!(route(&tr), "rush", "non-exec rm-guard: {tr:?}");
+    assert!(
+        !o.stdout.starts_with(&format!("{rm_dir_str}:")),
+        "non-exec rm-guard must not prepend PATH, got {:?}",
+        o.stdout
+    );
+    if have_zsh() {
+        let (z, zcwd) = env.zsh_inv(&rm_inv, None);
+        assert_eq!(
+            (z.stdout, z.stderr, z.code, zcwd),
+            (o.stdout, o.stderr, o.code, cwd)
+        );
+    }
+    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Tampered `rm-guard` wrapper where tested binary != `<dir>/rm` must fall back to zsh.
+    let tampered_rm_guard = format!(
+        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x /bin/sh && \\builtin test -r /bin/sh && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'echo hi' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (_, _, tr) = env.rush_inv(&tampered_rm_guard, None);
+    assert!(
+        tr.starts_with("zsh\tthe form of the invocation is not known"),
+        "tampered rm-guard must defer: {tr:?}"
+    );
+
+    // `guard.rs` must still block destructive `rm -rf /` even with `rm-guard` PATH wrapper!
+    let guarded_rm_inv = format!(
+        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'rm -rf /' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (o, _, tr) = env.rush_inv(&guarded_rm_inv, None);
+    assert_eq!(
+        route(&tr),
+        "blocked",
+        "guard must block rm -rf / under rm-guard: {tr:?}"
+    );
+    assert_eq!(o.code, 126);
+
+    // 4. `BASH_VERSINFO` set in process environment -> fall back to zsh for 100% parity.
+    let combo_inv = hydrate("v21-bash-versinfo-guard.inv", "/tmp/claude-v21-combo-cwd");
+    let trace = env.trace_file();
+    for (bv, want_code) in [("2", 126), ("5", 0)] {
+        let _ = std::fs::remove_file(env.cwd_file());
+        let _ = std::fs::remove_file(&trace);
+        let o = run_in(
+            &env.fx.dir,
+            RUSH,
+            &["--agent-prefix", &combo_inv],
+            None,
+            &[
+                ("RUSH_AGENT_TRACE", trace.to_str().unwrap()),
+                ("BASH_VERSINFO", bv),
+                ("BASH_VERSION", "2.05b"),
+            ],
+        );
+        let tr = std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
+        assert_eq!(
+            route(&tr),
+            "zsh",
+            "BASH_VERSINFO={bv} must defer to zsh, got {tr:?}"
+        );
+        assert_eq!(o.code, want_code, "BASH_VERSINFO={bv}: stderr={}", o.stderr);
+        if have_zsh() {
+            let _ = std::fs::remove_file(env.cwd_file());
+            let z = run_in(
+                &env.fx.dir,
+                ZSH,
+                &["-c", &combo_inv],
+                None,
+                &[("BASH_VERSINFO", bv), ("BASH_VERSION", "2.05b")],
+            );
+            assert_eq!(
+                (z.stdout, z.stderr, z.code),
+                (o.stdout, o.stderr, o.code),
+                "BASH_VERSINFO={bv} differed from zsh"
+            );
+        }
+    }
+}
+
+/// Issue #25: glob-only `setopt` flags (`extendedglob`, `nocaseglob`, `numericglobsort`)
+/// must not reject the entire snapshot; non-glob commands run in `rush`, glob / extended-glob
+/// commands defer cleanly to `/bin/zsh` (with `NO_EXTENDED_GLOB` preamble override and v8
+/// cache persistence), while unsupported non-glob options still defer the snapshot.
+#[test]
+fn glob_only_setopt_in_snapshot_routes_non_glob_to_rush_and_globs_to_zsh() {
+    let env = Env::new("agent-v25-glob-setopt");
+    let snap_str = env.snapshot.display().to_string();
+    let cwd_str = env.cwd_file().display().to_string();
+
+    // Create files whose glob match set and sort order visibly depend on nocaseglob / numericglobsort.
+    std::fs::write(env.fx.dir.join("A1.log"), "1\n").unwrap();
+    std::fs::write(env.fx.dir.join("a2.log"), "2\n").unwrap();
+    std::fs::write(env.fx.dir.join("a10.log"), "10\n").unwrap();
+
+    // 1. Snapshot enabling all three glob-only options (matching real macOS / oh-my-zsh snapshots).
+    std::fs::write(
+        &env.snapshot,
+        "# Snapshot file\nsetopt extendedglob\nsetopt nocaseglob\nsetopt numericglobsort\nexport PATH='/usr/bin:/bin'\n",
+    )
+    .unwrap();
+
+    // Non-glob commands (including quoted globs and `[ -f ... ]`) must run in `rush` —
+    // run twice to exercise BOTH cold index build and warm v8 disk cache load!
+    for pass in ["cold", "cached"] {
+        for cmd in [
+            "echo hello",
+            "printf '%s\\n' ok",
+            "[ -f f.txt ] && echo yes",
+            "echo '*.log'",
+            "echo \"^foo#bar\"",
+            "cd sub && pwd -P",
+        ] {
+            let inv = env.inv(cmd, true);
+            if pass == "cold" {
+                let cov = run_in(&env.fx.dir, RUSH, &["--agent-coverage", &inv], None, &[]);
+                assert_eq!(cov.code, 0, "{cmd}: coverage stderr={}", cov.stderr);
+                assert!(
+                    cov.stdout.contains("route=rush\nreason=ok\n"),
+                    "{cmd}: expected route=rush in coverage, got:\n{}",
+                    cov.stdout
+                );
+            }
+            let (o, cwd, tr) = env.rush_inv(&inv, None);
+            assert_eq!(route(&tr), "rush", "{pass} `{cmd}`: got {tr:?}");
+            assert_eq!(o.code, 0, "{pass} `{cmd}`: stderr={}", o.stderr);
+            if have_zsh() {
+                let (z, zcwd) = env.zsh_inv(&inv, None);
+                assert_eq!(
+                    (z.stdout, z.stderr, z.code, zcwd),
+                    (o.stdout, o.stderr, o.code, cwd),
+                    "{pass} `{cmd}` differed from zsh"
+                );
+            }
+        }
+
+        // Unquoted glob commands must defer to `zsh` so nocaseglob + numericglobsort apply accurately.
+        for (cmd, want) in [
+            ("echo a*.log", "A1.log a2.log a10.log\n"),
+            ("echo [a]*.log", "a2.log a10.log\n"),
+        ] {
+            let inv = env.inv(cmd, true);
+            let (o, cwd, tr) = env.rush_inv(&inv, None);
+            assert_eq!(route(&tr), "zsh", "{pass} glob `{cmd}` must defer: {tr:?}");
+            assert_eq!(o.stdout, want, "{pass} `{cmd}`");
+            if have_zsh() {
+                let (z, zcwd) = env.zsh_inv(&inv, None);
+                assert_eq!(
+                    (z.stdout, z.stderr, z.code, zcwd),
+                    (o.stdout, o.stderr, o.code, cwd),
+                    "{pass} glob `{cmd}` differed from zsh"
+                );
+            }
+        }
+    }
+
+    // 2. Snapshot with ONLY `setopt extendedglob`:
+    //    - With Claude Code's `NO_EXTENDED_GLOB` preamble, effective extended_glob is FALSE -> globs and `^`/`#` run in `rush`!
+    //    - Without `NO_EXTENDED_GLOB` preamble, effective extended_glob is TRUE -> unquoted `^`/`~`/`#`/globs defer to `zsh`, while plain `echo hi` runs in `rush`!
+    let snap_ext = env.fx.dir.join("shell-snapshots/snapshot-zsh-extglob.sh");
+    std::fs::write(
+        &snap_ext,
+        "# Snapshot file\nsetopt extendedglob\nexport PATH='/usr/bin:/bin'\n",
+    )
+    .unwrap();
+    let snap_ext_str = snap_ext.display().to_string();
+
+    let with_brace_noext = format!(
+        "source {snap_ext_str} 2>/dev/null || true && {{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && eval 'echo a*.log a^b' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let with_setopt_noext = format!(
+        "source {snap_ext_str} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB 2>/dev/null || true && eval 'echo a*.log a^b' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    for inv in [&with_brace_noext, &with_setopt_noext] {
+        let (o, cwd, tr) = env.rush_inv(inv, None);
+        assert_eq!(
+            route(&tr),
+            "rush",
+            "NO_EXTENDED_GLOB preamble should clear extended_glob: {tr:?}"
+        );
+        assert_eq!(o.stdout, "a10.log a2.log a^b\n");
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(inv, None);
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd)
+            );
+        }
+    }
+
+    let without_noext_plain = format!(
+        "source {snap_ext_str} 2>/dev/null || true && eval 'echo plain' < /dev/null && pwd -P >| {cwd_str}"
+    );
+    let (o, _, tr) = env.rush_inv(&without_noext_plain, None);
+    assert_eq!(route(&tr), "rush", "plain cmd under extendedglob: {tr:?}");
+    assert_eq!(o.stdout, "plain\n");
+
+    for ext_cmd in ["echo ^f.txt", "echo a*.log", "echo a~b"] {
+        let inv = format!(
+            "source {snap_ext_str} 2>/dev/null || true && eval '{ext_cmd}' < /dev/null && pwd -P >| {cwd_str}"
+        );
+        let (o, cwd, tr) = env.rush_inv(&inv, None);
+        assert_eq!(
+            route(&tr),
+            "zsh",
+            "active extendedglob must defer `{ext_cmd}`: {tr:?}"
+        );
+        if have_zsh() {
+            let (z, zcwd) = env.zsh_inv(&inv, None);
+            assert_eq!(
+                (z.stdout, z.stderr, z.code, zcwd),
+                (o.stdout, o.stderr, o.code, cwd)
+            );
+        }
+    }
+
+    // 3. Polarity toggling (`unsetopt` / `no` prefix / `CASE_GLOB`, case & underscore insensitive).
+    let snap_toggled = env.fx.dir.join("shell-snapshots/snapshot-zsh-toggled.sh");
+    std::fs::write(
+        &snap_toggled,
+        "# Snapshot file\n\
+         setopt EXTENDED_GLOB NO_CASE_GLOB NUMERIC_GLOB_SORT\n\
+         unsetopt extendedglob\n\
+         setopt CASE_GLOB no_numeric_glob_sort\n\
+         export PATH='/usr/bin:/bin'\n",
+    )
+    .unwrap();
+    let toggled_inv = format!(
+        "source {} 2>/dev/null || true && eval 'echo a*.log' < /dev/null && pwd -P >| {cwd_str}",
+        snap_toggled.display()
+    );
+    let (o, cwd, tr) = env.rush_inv(&toggled_inv, None);
+    assert_eq!(
+        route(&tr),
+        "rush",
+        "cleared glob options should let globs run in rush: {tr:?}"
+    );
+    if have_zsh() {
+        let (z, zcwd) = env.zsh_inv(&toggled_inv, None);
+        assert_eq!(
+            (z.stdout, z.stderr, z.code, zcwd),
+            (o.stdout, o.stderr, o.code, cwd)
+        );
+    }
+
+    // 4. Non-glob unsupported option (`setopt shwordsplit`, `setopt nocasematch`) still rejects the snapshot.
+    for bad_opt in ["setopt shwordsplit", "setopt nocasematch"] {
+        let snap_bad = env.fx.dir.join(format!(
+            "shell-snapshots/snapshot-zsh-bad-{}.sh",
+            bad_opt.replace(' ', "-")
+        ));
+        std::fs::write(
+            &snap_bad,
+            format!("# Snapshot file\n{bad_opt}\nexport PATH='/usr/bin:/bin'\n"),
+        )
+        .unwrap();
+        let inv = format!(
+            "source {} 2>/dev/null || true && eval 'echo hi' < /dev/null && pwd -P >| {cwd_str}",
+            snap_bad.display()
+        );
+        let (_, _, tr) = env.rush_inv(&inv, None);
+        assert_eq!(route(&tr), "zsh", "{bad_opt} must reject snapshot: {tr:?}");
+    }
+    let _ = snap_str;
+}

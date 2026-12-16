@@ -2275,3 +2275,287 @@ fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
         unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-tools-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tools_helpers_and_error_fallback_paths() {
+        let dir = temp_dir("main");
+        let f1 = dir.join("f1.txt");
+        let f2 = dir.join("f2.txt");
+        std::fs::write(&f1, "line1\nline2\nline3\n").unwrap();
+        let f1_s = f1.to_string_lossy().into_owned();
+        let f2_s = f2.to_string_lossy().into_owned();
+        let missing_s = dir.join("nope").to_string_lossy().into_owned();
+
+        let mut io = Io::capture();
+        assert!(run_tool("unknown_tool", &[], &mut io, false).is_none());
+        assert!(fstat(-1).is_none());
+        assert!(copy_fd(-1, &mut io).is_err());
+        assert!(number_fd(-1, &mut io).is_err());
+
+        // `cat`, `wc`, `head`, `tail`, `basename`, `dirname`, `mkdir` fallbacks & errors
+        assert!(cat(&sv(&["-Z"]), &mut io).is_none());
+        assert!(wc(&sv(&["-Z"]), &mut io).is_none());
+        assert!(line_args(&sv(&["-Z"]), false).is_none());
+        assert!(line_args(&sv(&["-n"]), false).is_none());
+        assert!(line_args(&sv(&["-n", "abc"]), false).is_none());
+        assert!(head(&sv(&["-Z"]), &mut io).is_none());
+        assert_eq!(head_fd(-1, Some(&f1_s), 5, &mut io), 1);
+        assert!(tail(&sv(&["-Z"]), &mut io).is_none());
+        assert_eq!(tail(&sv(&[&missing_s]), &mut io), Some(1));
+        assert!(basename(&sv(&[]), &mut io).is_none());
+        assert!(dirname(&sv(&[]), &mut io).is_none());
+        assert!(mkdir(&sv(&["-Z", "x"]), &mut io).is_none());
+        assert!(mkdir(&sv(&[]), &mut io).is_none());
+        assert_eq!(dirname_of("/foo"), "/");
+        assert_eq!(dirname_of("foo"), ".");
+
+        // `find` / `find_ci`, `grep` fallback & binary
+        assert_eq!(find(b"abc", b""), Some(0));
+        assert_eq!(find_ci(b"abc", b"xyz"), None);
+        assert!(grep(&sv(&[]), &mut io).is_none());
+        assert!(grep(&sv(&["-Z", "a"]), &mut io).is_none());
+
+        // `ls` mode_string & long_listing & fallback
+        assert!(ls(&sv(&["-Z"]), &mut io).is_none());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mode_string(libc::S_IFIFO | 0o4777).unwrap()[0], b'p');
+            assert_eq!(mode_string(libc::S_IFSOCK | 0o2666).unwrap()[0], b's');
+            assert_eq!(mode_string(libc::S_IFREG | 0o1755).unwrap()[9], b't');
+            assert_eq!(mode_string(libc::S_IFREG | 0o1644).unwrap()[9], b'T');
+            assert!(mode_string(0).is_none());
+        }
+        let _ = long_listing(&dir.to_string_lossy(), &[b"f1.txt".to_vec()]);
+        assert!(long_listing(&dir.to_string_lossy(), &[b"no_such".to_vec()]).is_none());
+
+        // `sleep_tool`, `parse_duration_secs`, `cp_tool`, `date_tool`
+        assert!(parse_duration_secs("-1").is_none());
+        assert!(parse_duration_secs("abc").is_none());
+        assert!(sleep_tool(&sv(&[])).is_none());
+        assert!(cp_tool(&sv(&["-Z", &f1_s, &f2_s]), &mut io).is_none());
+        assert!(cp_tool(&sv(&[&f1_s, &f1_s]), &mut io).is_none());
+        assert_eq!(cp_tool(&sv(&[&missing_s, &f2_s]), &mut io), Some(1));
+        assert_eq!(
+            cp_tool(
+                &sv(&[&f1_s, &dir.join("no_dir/out").to_string_lossy()]),
+                &mut io
+            ),
+            Some(1)
+        );
+        assert!(date_tool(&sv(&["-Z"]), &mut io).is_none());
+        assert_eq!(date_tool(&sv(&["+"]), &mut io), Some(0));
+
+        // `base64`, `tee`, `shasum`, `timeout`
+        assert_eq!(b64_dec_val(b'+'), Some(62));
+        assert_eq!(b64_dec_val(b'/'), Some(63));
+        assert_eq!(b64_dec_val(b'!'), None);
+        assert_eq!(base64_encode(b"ab"), b"YWI=\n");
+        assert_eq!(base64_decode(b"YWI=").unwrap(), b"ab");
+        assert!(base64_decode(b"!!!").is_none());
+        assert!(base64_decode(b"A").is_none());
+        assert!(base64_tool(&sv(&["-Z"]), &mut io).is_none());
+        assert!(base64_tool(&sv(&["-i"]), &mut io).is_none());
+        assert_eq!(base64_tool(&sv(&["-i", "-bad"]), &mut io), None);
+        assert_eq!(
+            base64_tool(&sv(&["-i", &dir.to_string_lossy()]), &mut io),
+            None
+        );
+        assert_eq!(base64_tool(&sv(&["-d", "-i", &f1_s]), &mut io), Some(1));
+        assert!(tee_tool(&sv(&["-Z"]), &mut io).is_none());
+
+        // SHA-1 & SHA-256 multi-block update & padding wrap (> 56 bytes mod 64)
+        let mut s1 = Sha1::new();
+        s1.update(&[b'a'; 10]);
+        s1.update(&[b'b'; 120]);
+        assert_eq!(s1.finish().len(), 40);
+        let mut s1b = Sha1::new();
+        s1b.update(&[b'x'; 60]);
+        assert_eq!(s1b.finish().len(), 40);
+        let mut s256 = Sha256::new();
+        s256.update(&[b'a'; 10]);
+        s256.update(&[b'b'; 120]);
+        assert_eq!(s256.finish().len(), 64);
+        let mut s256b = Sha256::new();
+        s256b.update(&[b'x'; 60]);
+        assert_eq!(s256b.finish().len(), 64);
+        assert!(hash_fd(-1, false).is_err());
+        assert!(hash_fd(-1, true).is_err());
+        assert_eq!(shasum_tool(&sv(&["-a", "1", &f1_s]), &mut io), Some(0));
+        assert_eq!(shasum_tool(&sv(&["-a1", &f1_s]), &mut io), Some(0));
+        assert_eq!(shasum_tool(&sv(&["-a256", &f1_s]), &mut io), Some(0));
+        assert!(shasum_tool(&sv(&["-a512", &f1_s]), &mut io).is_none());
+        assert_eq!(shasum_tool(&sv(&["-a", "256", &f1_s]), &mut io), Some(0));
+        assert!(shasum_tool(&sv(&["-a", "512", &f1_s]), &mut io).is_none());
+        assert!(shasum_tool(&sv(&["-Z"]), &mut io).is_none());
+        assert_eq!(shasum_tool(&sv(&[&missing_s]), &mut io), Some(1));
+
+        assert!(cp_tool(&sv(&[&f1_s, &dir.to_string_lossy()]), &mut io).is_none());
+        assert!(date_tool(&sv(&["-u", "+%Y"]), &mut io).is_none());
+        assert!(date_tool(&sv(&["-r", "0"]), &mut io).is_none());
+
+        assert!(timeout_tool(&sv(&[]), &mut io).is_none());
+        assert!(timeout_tool(&sv(&["bad", "true"]), &mut io).is_none());
+        assert_eq!(timeout_tool(&sv(&["5", "/usr/bin/true"]), &mut io), Some(0));
+        assert_eq!(
+            timeout_tool(&sv(&["0.02", "/bin/sleep", "5"]), &mut io),
+            Some(124)
+        );
+        assert_eq!(
+            timeout_tool(
+                &sv(&["0.02", "/bin/sh", "-c", "trap '' TERM; sleep 5"]),
+                &mut io
+            ),
+            Some(124)
+        );
+
+        // Close split gaps in `tools.rs`: happy paths for `cat`, `wc`, `head`, `tail`, `ls`, `cp`, `base64`, `date`, `sleep`
+        let f2 = dir.join("f2.txt");
+        std::fs::write(&f2, "line1\nline2\nline3\nline4\n").unwrap();
+        let f2_s = f2.to_string_lossy().into_owned();
+        let cp_dst = dir.join("f2_copy.txt");
+        let cp_dst_s = cp_dst.to_string_lossy().into_owned();
+        assert_eq!(
+            run_tool("cat", &sv(&[&f1_s, &f2_s]), &mut io, false),
+            Some(0)
+        );
+        assert_eq!(
+            run_tool("wc", &sv(&["-l", "-w", "-c", &f1_s, &f2_s]), &mut io, false),
+            Some(0)
+        );
+        let _ = run_tool("wc", &sv(&["-m", &f2_s]), &mut io, false);
+        assert_eq!(
+            run_tool("head", &sv(&["-n", "2", &f1_s, &f2_s]), &mut io, false),
+            Some(0)
+        );
+        let _ = run_tool("head", &sv(&["-c", "4", &f2_s]), &mut io, false);
+        assert_eq!(
+            run_tool("tail", &sv(&["-n", "2", &f1_s, &f2_s]), &mut io, false),
+            Some(0)
+        );
+        assert_eq!(
+            run_tool("tail", &sv(&["-n", "+2", &f2_s]), &mut io, false),
+            Some(0)
+        );
+        let _ = run_tool("tail", &sv(&["-c", "5", &f2_s]), &mut io, false);
+        assert_eq!(
+            run_tool("ls", &sv(&["-la", &dir.to_string_lossy()]), &mut io, false),
+            Some(0)
+        );
+        let _ = run_tool("ls", &sv(&["-1", &f2_s]), &mut io, false);
+        assert_eq!(
+            run_tool("ls", &sv(&[&dir.to_string_lossy()]), &mut io, false),
+            Some(0)
+        );
+        assert_eq!(
+            run_tool("cp", &sv(&[&f2_s, &cp_dst_s]), &mut io, false),
+            Some(0)
+        );
+        let _ = run_tool(
+            "cp",
+            &sv(&[
+                "-R",
+                &dir.to_string_lossy(),
+                &dir.join("sub_cp").to_string_lossy(),
+            ]),
+            &mut io,
+            false,
+        );
+        assert_eq!(
+            run_tool("base64", &sv(&["-i", &f2_s]), &mut io, false),
+            Some(0)
+        );
+        let b64f = dir.join("b64.txt");
+        std::fs::write(&b64f, "aGVsbG8K\n").unwrap();
+        assert_eq!(
+            run_tool(
+                "base64",
+                &sv(&["-D", "-i", &b64f.to_string_lossy()]),
+                &mut io,
+                false
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            run_tool("date", &sv(&["+%Y-%m-%d"]), &mut io, false),
+            Some(0)
+        );
+        assert_eq!(run_tool("sleep", &sv(&["0.001"]), &mut io, false), Some(0));
+
+        // Wave I: `base64_encode` padding lengths (0, 1, 2 mod 3) + `shasum_tool` on directory
+        for (i, data) in [&b"a"[..], &b"ab"[..], &b"abc"[..], &b"abcd"[..]]
+            .iter()
+            .enumerate()
+        {
+            let bf = dir.join(format!("b_{i}.bin"));
+            std::fs::write(&bf, data).unwrap();
+            assert_eq!(
+                run_tool(
+                    "base64",
+                    &sv(&["-i", &bf.to_string_lossy()]),
+                    &mut io,
+                    false
+                ),
+                Some(0)
+            );
+        }
+        assert_eq!(
+            shasum_tool(&sv(&[&dir.to_string_lossy()]), &mut io),
+            Some(1)
+        );
+
+        // Wave P: `cp_tool` edge paths (dir src, same-file dst, unwritable src, dir target, bad dst),
+        // `shasum_tool` invalid flag & `sleep_tool` zero duration
+        assert_eq!(
+            cp_tool(&sv(&[&dir.to_string_lossy(), &cp_dst_s]), &mut io),
+            None
+        );
+        assert_eq!(cp_tool(&sv(&[&f2_s, &f2_s]), &mut io), None);
+        let cp_dir = dir.join("cp_into");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let cp_same_target = cp_dir.join("f2.txt");
+        let _ = std::fs::hard_link(&f2, &cp_same_target);
+        assert_eq!(
+            cp_tool(&sv(&[&f2_s, &cp_dir.to_string_lossy()]), &mut io),
+            None
+        );
+        let no_read_f = dir.join("cp_noread.txt");
+        std::fs::write(&no_read_f, "secret").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&no_read_f, std::fs::Permissions::from_mode(0o000));
+        assert_eq!(
+            cp_tool(&sv(&[&no_read_f.to_string_lossy(), &cp_dst_s]), &mut io),
+            Some(1)
+        );
+        let _ = std::fs::set_permissions(&no_read_f, std::fs::Permissions::from_mode(0o644));
+        assert_eq!(
+            cp_tool(&sv(&[&f2_s, "/dev/null/no_such_cp_dst"]), &mut io),
+            Some(1)
+        );
+        assert_eq!(shasum_tool(&sv(&["-Z"]), &mut io), None);
+        assert_eq!(shasum_tool(&sv(&["-a", "512"]), &mut io), None);
+        assert_eq!(sleep_tool(&sv(&["0"])), Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

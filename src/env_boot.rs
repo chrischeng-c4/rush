@@ -266,3 +266,54 @@ pub fn bootstrap_env(sh: &mut Shell, is_login: bool, is_interactive: bool) {
         pin_shim_dir(sh);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-envboot-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn env_boot_helpers_and_bad_rc_handling() {
+        assert_eq!(trim_trailing_slash("/"), "/");
+        assert_eq!(trim_trailing_slash("/tmp/"), "/tmp");
+        let _ = path_lacks_dev_dirs("/usr/local/bin:/opt/homebrew/bin:/bin", Some("/tmp"));
+        let mut out = Vec::new();
+        read_paths_file(Path::new("/no/such/paths_file"), &mut out);
+        assert!(out.is_empty());
+
+        let dir = temp_dir("rc");
+        let pfile = dir.join("paths");
+        std::fs::write(&pfile, "\n# comment\n/bin\n").unwrap();
+        read_paths_file(&pfile, &mut out);
+        assert_eq!(out, vec!["/bin"]);
+
+        let mut sh = Shell::new();
+        sh.unset_var("HOME");
+        sh.unset_var("USER");
+        populate_identity_and_locale(&mut sh);
+        assert!(sh.get_var("HOME").is_some());
+
+        // Login with bad syntax `.rush_profile` logs error and doesn't panic; non-login non-interactive returns early
+        std::fs::write(dir.join(".rush_profile"), "if true; then\n").unwrap();
+        let _ = sh.set_var("HOME", dir.to_string_lossy().into_owned());
+        sh.unset_var("RUSH_NO_RC");
+        bootstrap_env(&mut sh, false, false);
+        bootstrap_env(&mut sh, true, false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

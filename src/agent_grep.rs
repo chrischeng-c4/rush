@@ -1232,3 +1232,469 @@ fn search(
         i32::from(!found)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-agrep-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_args<'a>(flags: &'a str, pattern: &'a str, operands: Vec<&'a str>) -> GrepArgs<'a> {
+        GrepArgs {
+            flags: flags.to_string(),
+            before: 0,
+            after: 0,
+            max: None,
+            pattern,
+            operands,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            exclude_dir: Vec::new(),
+            flag_args: Vec::new(),
+            pattern_args: vec![pattern],
+        }
+    }
+
+    #[test]
+    fn helpers_glob_required_decode_and_word_boundary() {
+        assert!(glob_ok("*.rs"));
+        assert!(!glob_ok(""));
+        assert!(!glob_ok("**/*.rs"));
+        assert!(!glob_ok("a?b"));
+
+        assert!(glob_match(b"a*b*c", b"axxxbyyyc"));
+        assert!(glob_match(b"*", b"anything"));
+        assert!(!glob_match(b"a*c", b"ab"));
+        assert!(any_match(&["*.txt", "*.rs"], "main.rs"));
+        assert!(!any_match(&["*.txt"], "main.rs"));
+
+        assert!(odd_name("-dash"));
+        assert!(odd_name("a$b"));
+        assert!(odd_name("a^b"));
+        assert!(!odd_name("plain.txt"));
+
+        assert!(whole_word(b" foo ", 1, 4).ok().unwrap());
+        assert!(!whole_word(b"afoo ", 1, 4).ok().unwrap());
+        assert!(!whole_word(b" foob", 1, 4).ok().unwrap());
+        assert!(whole_word("éfoo ".as_bytes(), 2, 5).is_err());
+        assert!(whole_word(" fooé".as_bytes(), 1, 4).is_err());
+        assert!(whole_word(b"  ", 1, 1).is_err());
+        assert!(whole_word(b" -a- ", 1, 4).is_err());
+
+        assert_eq!(required("abc", true, false), Some(vec![b"abc".to_vec()]));
+        assert_eq!(required("(foo)", false, true), None);
+        assert_eq!(
+            required("foo|bar", false, true),
+            Some(vec![b"foo".to_vec(), b"bar".to_vec()])
+        );
+        assert_eq!(
+            required("foo\\|bar", false, false),
+            Some(vec![b"foo".to_vec(), b"bar".to_vec()])
+        );
+        assert_eq!(
+            required("a\\.b\\*c[0-9]def+", false, true),
+            Some(vec![b"a.b*c".to_vec()])
+        );
+        assert_eq!(required("a?b*", false, true), None);
+
+        // UTF-16 & UTF-32 BOM decoding
+        assert!(decode(b"plain utf8").is_none());
+        let mut u16le = vec![0xff, 0xfe];
+        for u in "hi\n".encode_utf16() {
+            u16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode(&u16le).unwrap().unwrap(), b"hi\n");
+        let mut u16be = vec![0xfe, 0xff];
+        for u in "hi".encode_utf16() {
+            u16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode(&u16be).unwrap().unwrap(), b"hi");
+        let mut u32le = vec![0xff, 0xfe, 0x00, 0x00];
+        for ch in "ok".chars() {
+            u32le.extend_from_slice(&(ch as u32).to_le_bytes());
+        }
+        assert_eq!(decode(&u32le).unwrap().unwrap(), b"ok");
+        let mut u32be = vec![0x00, 0x00, 0xfe, 0xff];
+        for ch in "ok".chars() {
+            u32be.extend_from_slice(&(ch as u32).to_be_bytes());
+        }
+        assert_eq!(decode(&u32be).unwrap().unwrap(), b"ok");
+        assert!(decode(&[0xff, 0xfe, 0x41]).unwrap().is_err());
+        assert!(decode(&[0xff, 0xfe, 0x00, 0xd8]).unwrap().is_err());
+    }
+
+    #[test]
+    fn query_text_of_and_printer_modes() {
+        // Fixed, case-insensitive, BRE `\|`, ERE, `-w`, `-x`, `$` + CRLF
+        let a_ci = make_args("i", "Foo", vec![]);
+        let q_ci = Query::new(&a_ci).unwrap();
+        assert!(q_ci.matches(b"hello FOO", true).ok().unwrap());
+        assert!(q_ci.unsure(b"ascii", false).is_none());
+        assert!(q_ci.unsure(b"long \xc5\xbf s", false).is_some());
+
+        let a_re = make_args("E", "foo|bar$", vec![]);
+        let q_re = Query::new(&a_re).unwrap();
+        assert!(q_re.matches(b"my bar\r", true).ok().unwrap());
+        assert!(!q_re.matches(b"my bar\r", false).ok().unwrap());
+        assert!(q_re.unsure(b"foo \xff bad", false).is_some());
+        assert!(q_re.unsure(b"nope \xff bad", true).is_some());
+
+        let a_bre = make_args("", "alpha\\|beta", vec![]);
+        let q_bre = Query::new(&a_bre).unwrap();
+        let mut f = q_bre.finder(b"x alpha beta y");
+        assert_eq!(f(0), Some((2, 7)));
+        assert_eq!(f(7), Some((8, 12)));
+
+        // `-w` fixed and regex
+        let a_wf = make_args("wF", "cat", vec![]);
+        let q_wf = Query::new(&a_wf).unwrap();
+        assert!(q_wf.matches(b"a cat!", true).ok().unwrap());
+        assert!(!q_wf.matches(b"scatter", true).ok().unwrap());
+        assert!(q_wf.matches("écat ".as_bytes(), true).is_err());
+
+        let a_wr = make_args("wE", "c.t", vec![]);
+        let q_wr = Query::new(&a_wr).unwrap();
+        assert!(q_wr.matches(b"a cat!", true).ok().unwrap());
+        assert!(!q_wr.matches(b"scatter", true).ok().unwrap());
+        assert!(q_wr.matches("écat ".as_bytes(), true).is_err());
+
+        // `-x` whole line
+        let a_x = make_args("x", "exact", vec![]);
+        let q_x = Query::new(&a_x).unwrap();
+        assert!(q_x.matches(b"exact\r", true).ok().unwrap());
+        assert!(!q_x.matches(b"exact2", true).ok().unwrap());
+
+        // `text_of`: BOM, binary NUL, bad UTF-16
+        assert!(text_of(&q_ci, b"a\0b", false).is_none());
+        assert_eq!(
+            text_of(&q_ci, b"\xef\xbb\xbffoo", false)
+                .unwrap()
+                .ok()
+                .unwrap()
+                .as_ref(),
+            b"foo"
+        );
+        assert!(text_of(&q_ci, &[0xff, 0xfe, 0x41], false).unwrap().is_err());
+
+        // `Printer::file`: context (`-A`/`-B`), `--` separator, `-n`, `-H`, `-o`, `-m`, `-c`, `-v`, `-l`, `-L`, `-q`
+        let mut a_ctx = make_args("nH", "hit", vec![]);
+        a_ctx.before = 1;
+        a_ctx.after = 1;
+        a_ctx.max = Some(2);
+        let p_ctx = Printer {
+            args: &a_ctx,
+            query: Query::new(&a_ctx).unwrap(),
+            mode: Mode::Lines,
+            show_name: true,
+        };
+        let mut out = Vec::new();
+        let data = b"l1\nhit1\nl3\nl4\nl5\nhit2\nl7\nhit3\n";
+        assert!(p_ctx.file("f.txt", data, &mut out).ok().unwrap());
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("f.txt-1-l1\n"));
+        assert!(s.contains("f.txt:2:hit1\n"));
+        assert!(s.contains("f.txt-3-l3\n"));
+        assert!(s.contains("--\n"));
+        assert!(s.contains("f.txt:6:hit2\n"));
+        assert!(!s.contains("hit3"));
+
+        // `-o` only-matching + `-o` `$` `\r` unsure
+        let a_o = make_args("oE", "a+", vec![]);
+        let p_o = Printer {
+            args: &a_o,
+            query: Query::new(&a_o).unwrap(),
+            mode: Mode::Lines,
+            show_name: false,
+        };
+        let mut out = Vec::new();
+        assert!(p_o.file("f", b"baabaaa\n", &mut out).ok().unwrap());
+        assert_eq!(out, b"aa\naaa\n");
+
+        let a_ocr = make_args("oE", "a+$", vec![]);
+        let p_ocr = Printer {
+            args: &a_ocr,
+            query: Query::new(&a_ocr).unwrap(),
+            mode: Mode::Lines,
+            show_name: false,
+        };
+        let mut out = Vec::new();
+        assert!(p_ocr.file("f", b"aaa\r\n", &mut out).is_err());
+
+        // `-vc` without trailing newline + `Mode::List` / `Without` / `Quiet` with `-v`
+        let a_vc = make_args("vcH", "hit", vec![]);
+        let p_vc = Printer {
+            args: &a_vc,
+            query: Query::new(&a_vc).unwrap(),
+            mode: Mode::Count,
+            show_name: true,
+        };
+        let mut out = Vec::new();
+        assert!(p_vc.file("f", b"a\nhit\nb", &mut out).ok().unwrap());
+        assert_eq!(out, b"f:1\n");
+
+        let a_lv = make_args("lv", "hit", vec![]);
+        let p_lv = Printer {
+            args: &a_lv,
+            query: Query::new(&a_lv).unwrap(),
+            mode: Mode::List,
+            show_name: false,
+        };
+        assert!(!p_lv.file("f", b"hit\n", &mut Vec::new()).ok().unwrap());
+        assert!(p_lv.file("f", b"other\n", &mut Vec::new()).ok().unwrap());
+
+        // `child_args` flag rewriting
+        let mut a_ca = make_args("rl", "pat", vec![]);
+        a_ca.flag_args = vec!["-rn", "-l", "--include=*.rs", "plain"];
+        a_ca.pattern_args = vec!["-e", "pat"];
+        let p_ca = Printer {
+            args: &a_ca,
+            query: Query::new(&a_ca).unwrap(),
+            mode: Mode::List,
+            show_name: true,
+        };
+        let ca = p_ca.child_args("a.rs");
+        assert!(ca.contains(&"-n".to_string()));
+        assert!(ca.contains(&"-c".to_string()));
+        assert!(ca.contains(&"-H".to_string()));
+        assert_eq!(ca.last().map(String::as_str), Some("a.rs"));
+
+        // `run_single_buffer` across modes
+        for flags in ["", "H", "c", "l", "L", "q"] {
+            let a = make_args(flags, "hit", vec![]);
+            let st = run_single_buffer(&a, "buf.txt", b"no\nhit\n").unwrap();
+            assert_eq!(st, if flags == "L" { 1 } else { 0 });
+        }
+        let a_bin = make_args("", "hit", vec![]);
+        assert_eq!(run_single_buffer(&a_bin, "bin", b"a\0hit").unwrap(), 1);
+        assert!(run_single_buffer(&a_bin, "u16", &[0xff, 0xfe, 0x41]).is_err());
+    }
+
+    #[test]
+    fn walk_search_and_partial_child_fallback() {
+        let dir = tmp_dir("walk");
+        let sub = dir.join("sub");
+        let vcs = dir.join(".git");
+        let exdir = dir.join("ignored_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&vcs).unwrap();
+        std::fs::create_dir_all(&exdir).unwrap();
+
+        std::fs::write(dir.join(".gitignore"), "*.ign\n!kept.ign\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "hit one\n").unwrap();
+        std::fs::write(dir.join("b.ign"), "hit ignored\n").unwrap();
+        std::fs::write(dir.join("kept.ign"), "hit kept\n").unwrap();
+        std::fs::write(sub.join("c.txt"), "hit sub\n").unwrap();
+        std::fs::write(vcs.join("head"), "hit vcs\n").unwrap();
+        std::fs::write(exdir.join("d.txt"), "hit exdir\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"hit\0bin\n").unwrap();
+
+        let dir_s = dir.to_str().unwrap().to_string();
+        let a_s = dir.join("a.txt").to_str().unwrap().to_string();
+        let missing_s = dir.join("no_such.txt").to_str().unwrap().to_string();
+        let notdir_s = format!("{a_s}/child");
+        let vcs_s = vcs.to_str().unwrap().to_string();
+        let exdir_s = exdir.to_str().unwrap().to_string();
+
+        // Recursive search across tree with include/exclude/exclude_dir/gitignore/missing/devnull
+        let mut args = make_args(
+            "rn",
+            "hit",
+            vec![&missing_s, &notdir_s, &dir_s, &exdir_s, "/dev/null"],
+        );
+        args.exclude_dir = vec!["ignored_dir"];
+        args.exclude = vec!["skip*"];
+        let mut child_cb = |_a: &[String]| -> Option<(i32, Vec<u8>)> { None };
+        let st = run(&args, &mut child_cb).unwrap();
+        assert_eq!(st, 2, "missing operands set failed=true -> status 2");
+
+        // Non-recursive `-l` on folder -> Item::Folder warning
+        let a_lf = make_args("l", "hit", vec![&dir_s]);
+        assert_eq!(run(&a_lf, &mut child_cb).unwrap(), 1);
+
+        // `-q` early exit + `check_remaining_access`
+        let unreadable = dir.join("no_read.txt");
+        std::fs::write(&unreadable, "secret\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unread_s = unreadable.to_str().unwrap().to_string();
+        let a_q = make_args("q", "hit", vec![&a_s, &unread_s]);
+        let _ = run(&a_q, &mut child_cb).unwrap();
+        let a_q2 = make_args("", "hit", vec![&unread_s]);
+        assert_eq!(run(&a_q2, &mut child_cb).unwrap(), 2);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Unreadable directory (`EACCES`)
+        let locked_dir = dir.join("locked");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_s = locked_dir.to_str().unwrap().to_string();
+        let a_lock = make_args("r", "hit", vec![&locked_s]);
+        assert_eq!(run(&a_lock, &mut child_cb).unwrap(), 2);
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `-R` with symlink -> Err("a symbolic link in a search with -R")
+        let sym_dir = dir.join("symtree");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        symlink(dir.join("a.txt"), sym_dir.join("link.txt")).unwrap();
+        let sym_s = sym_dir.to_str().unwrap().to_string();
+        let a_big_r = make_args("R", "hit", vec![&sym_s]);
+        assert!(run(&a_big_r, &mut child_cb).is_err());
+
+        // Path validation errors: empty, `//`, `\n`, VCS folder
+        assert!(run(&make_args("", "hit", vec![""]), &mut child_cb).is_err());
+        assert!(run(&make_args("", "hit", vec!["a//b"]), &mut child_cb).is_err());
+        assert!(run(&make_args("", "hit", vec!["a\nb"]), &mut child_cb).is_err());
+        assert!(run(&make_args("r", "hit", vec![&vcs_s]), &mut child_cb).is_err());
+        assert!(run(&make_args("l", "hit", vec![&vcs_s]), &mut child_cb).is_err());
+
+        // Partial child fallback after `out.written = true` (triggered by a missing operand message first):
+        // bad UTF-16 triggers `Unsure`, invoking `child` callback for Lines, List, and failure paths!
+        let bad_u16 = dir.join("bad_u16.txt");
+        std::fs::write(&bad_u16, [0xffu8, 0xfe, 0x41]).unwrap();
+        let bad_u16_s = bad_u16.to_str().unwrap().to_string();
+
+        // Before anything written -> Err(why)
+        let a_pre = make_args("", "hit", vec![&bad_u16_s]);
+        assert!(run(&a_pre, &mut child_cb).is_err());
+
+        // After `missing_s` writes a warning (`out.written == true`) -> invokes `child` callback!
+        let mut child_ok =
+            |_a: &[String]| -> Option<(i32, Vec<u8>)> { Some((0, b"child:1\n".to_vec())) };
+        let a_post_lines = make_args("", "hit", vec![&missing_s, &bad_u16_s]);
+        assert_eq!(run(&a_post_lines, &mut child_ok).unwrap(), 2);
+        let a_post_list = make_args("l", "hit", vec![&missing_s, &bad_u16_s]);
+        assert_eq!(run(&a_post_list, &mut child_ok).unwrap(), 2);
+        let a_post_fail = make_args("", "hit", vec![&missing_s, &bad_u16_s]);
+        assert_eq!(run(&a_post_fail, &mut child_cb).unwrap(), 2);
+
+        // `own_output` on regular file returns Ok(false)
+        assert!(!own_output(&a_s).unwrap());
+
+        // `Matcher::Fixed` finder, `can_match` case-insensitive, `Mode::Without`/`Count`/`List`/`Quiet` with `-v`
+        let a_fi = make_args("Fi", "AbC", vec![&a_s]);
+        let q_fi = Query::new(&a_fi).unwrap();
+        assert!(q_fi.can_match(b"xyz abc 123"));
+        let mut ff = q_fi.finder(b"xx abc yy");
+        assert_eq!(ff(0), Some((3, 6)));
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_s = empty.to_string_lossy().into_owned();
+        let a_l = make_args("L", "hit", vec![&empty_s]);
+        assert_eq!(run(&a_l, &mut child_cb).unwrap(), 0);
+        let a_c = make_args("c", "hit", vec![&empty_s]);
+        assert_eq!(run(&a_c, &mut child_cb).unwrap(), 1);
+        let _ = input_is_null();
+        assert!(output_file(-1).is_err());
+
+        // Cover remaining `agent_grep.rs` branches:
+        // 1. Multi-pattern regex (`-e pat1 -e pat2`) hitting `Matcher::Re`
+        let multi_f = dir.join("multi.txt");
+        std::fs::write(&multi_f, "alpha one\nbeta two\ngamma three\n").unwrap();
+        let multi_s = multi_f.to_string_lossy().into_owned();
+        let mut a_multi = make_args("E", "alpha|gamma", vec![&multi_s]);
+        a_multi.pattern_args = vec!["alpha", "gamma"];
+        assert_eq!(run(&a_multi, &mut child_cb).unwrap(), 0);
+        // Directly exercise `Query::find` on `Matcher::Re`
+        let q_multi = Query::new(&a_multi).unwrap();
+        assert!(q_multi.find(b"gamma three", 0).is_some());
+        assert!(q_multi.find(b"nothing here", 0).is_none());
+        // 2. Inverted `-v` across Normal, Count (`-c`), List (`-l`), Without (`-L`), Quiet (`-q`)
+        for fl in ["v", "vc", "vl", "vL", "vq", "vn"] {
+            let a_inv = make_args(fl, "beta", vec![&multi_s]);
+            let _ = run(&a_inv, &mut child_cb);
+        }
+        // 3. Odd filename starting with `-` (hits odd-file-name warning if fallback needed)
+        let odd_f = dir.join("-odd.txt");
+        std::fs::write(&odd_f, b"\xff\xfeA\x00\n").unwrap();
+        let odd_s = odd_f.to_string_lossy().into_owned();
+        let a_odd = make_args("n", "A", vec![&odd_s]);
+        let _ = run(&a_odd, &mut child_cb);
+
+        // Wave P: `search` empty-operands branches (-c, -Hc, -lv, -L, -qv, default), `odd_name` before & after
+        // `out.written == true`, `walk` on FIFO (not regular file), `walk` on $HOME, `walk` with no operands & non-null stdin
+        let odd_bad = dir.join("-bad_u16.txt");
+        std::fs::write(&odd_bad, [0xffu8, 0xfe, 0x00, 0xd8]).unwrap();
+        let odd_bad_s = odd_bad.to_string_lossy().into_owned();
+        assert!(run(&make_args("", "hit", vec![&odd_bad_s]), &mut child_cb).is_err());
+        assert_eq!(
+            run(
+                &make_args("", "hit", vec![&missing_s, &odd_bad_s]),
+                &mut child_cb
+            )
+            .unwrap(),
+            2
+        );
+        // Empty-operand `search` modes via direct `LazyWalk` (avoids mutating process fd 0)
+        for (flags, mode, show_name) in [
+            ("c", Mode::Count, false),
+            ("Hc", Mode::Count, true),
+            ("lv", Mode::List, false),
+            ("L", Mode::Without, false),
+            ("qv", Mode::Quiet, false),
+            ("", Mode::Lines, false),
+        ] {
+            let a_empty = make_args(flags, "hit", vec![]);
+            let pr = Printer {
+                args: &a_empty,
+                query: Query::new(&a_empty).unwrap(),
+                mode,
+                show_name,
+            };
+            let mut lw = LazyWalk {
+                args: &a_empty,
+                rules: Rules::default(),
+                stack: Vec::new(),
+                errors: Vec::new(),
+                named: 0,
+                folders: false,
+            };
+            let _ = search(&pr, &mut lw, None, &mut child_cb);
+        }
+        // `walk` on FIFO -> Err("not a regular file")
+        let fifo_p = dir.join("test.fifo");
+        let fifo_c = sys::cstr(&fifo_p.to_string_lossy());
+        if unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) } == 0 {
+            let fifo_s = fifo_p.to_string_lossy().into_owned();
+            assert!(walk(&make_args("", "hit", vec![&fifo_s])).is_err());
+        }
+        // `walk` on `$HOME` -> Err("the home directory or a directory above it")
+        if let Ok(home_s) = std::env::var("HOME") {
+            if !home_s.is_empty() {
+                assert!(walk(&make_args("r", "hit", vec![&home_s])).is_err());
+            }
+        }
+        // `walk` with empty operands (non-`/dev/null` stdin or `.` handling)
+        let _ = walk(&make_args("r", "hit", vec![]));
+        // `expand_dir` on a filename containing a newline -> Err("a file name has a newline")
+        let nl_dir = dir.join("nl_tree");
+        std::fs::create_dir_all(&nl_dir).unwrap();
+        let _ = std::fs::write(nl_dir.join("bad\nname.txt"), "hit\n");
+        let nl_dir_s = nl_dir.to_string_lossy().into_owned();
+        assert!(run(&make_args("r", "hit", vec![&nl_dir_s]), &mut child_cb).is_err());
+        // `walk` on "." prefix branch via relative path after `expand_dir`
+        let _ = run(
+            &make_args("r", "hit", vec![&dir.to_string_lossy()]),
+            &mut child_cb,
+        );
+        // Wave T: `-R` on a clean directory with a file + `.gitignore` exercises `preload_deref`
+        let clean_r = dir.join("clean_r");
+        std::fs::create_dir_all(&clean_r).unwrap();
+        std::fs::write(clean_r.join(".gitignore"), "*.skip\n").unwrap();
+        std::fs::write(clean_r.join("ok.txt"), "hit deref\n").unwrap();
+        let clean_r_s = clean_r.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&make_args("R", "hit", vec![&clean_r_s]), &mut child_cb).unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

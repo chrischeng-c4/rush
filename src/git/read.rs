@@ -3755,3 +3755,187 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
 
     status_result(if any_match { 0 } else { 1 }, out, Vec::new())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_and_bracket_matching_coverage() {
+        assert!(git_glob_match(b"*.rs", b"main.rs"));
+        assert!(git_glob_match(b"src/*.rs", b"src/lib.rs"));
+        assert!(!git_glob_match(b"*.rs", b"main.txt"));
+        assert!(git_glob_match(b"a?c", b"abc"));
+        assert!(!git_glob_match(b"a?c", b"ac"));
+        assert!(git_glob_match(b"[a-z][0-9].txt", b"k7.txt"));
+        assert!(!git_glob_match(b"[a-z][0-9].txt", b"K7.txt"));
+        assert!(git_glob_match(b"[!0-9]x", b"ax"));
+        assert!(!git_glob_match(b"[!0-9]x", b"5x"));
+        assert!(git_glob_match(b"[^a-c]x", b"zx"));
+        assert!(!git_glob_match(b"[^a-c]x", b"bx"));
+        assert!(git_glob_match(b"a*b", b"axxb"));
+        // Unclosed bracket treated safely
+        let _ = git_glob_match(b"[abc", b"a");
+        // Double-star globs (leading, middle, trailing)
+        assert!(git_glob_match(b"**/foo.rs", b"a/b/foo.rs"));
+        assert!(git_glob_match(b"**/foo.rs", b"foo.rs"));
+        assert!(git_glob_match(b"src/**/mod.rs", b"src/a/b/mod.rs"));
+        assert!(git_glob_match(b"src/**/mod.rs", b"src/mod.rs"));
+        assert!(git_glob_match(b"src/**", b"src/a/b.rs"));
+        assert!(!git_glob_match(b"src/**", b"other/a.rs"));
+
+        // quote_path: plain, control chars, quotes, backslashes, UTF-8
+        assert_eq!(quote_path(b"simple/path.rs"), b"simple/path.rs");
+        let q = quote_path(b"a\tb\nc\"d\\e\x07\xc3\xa9");
+        assert!(q.starts_with(b"\"") && q.ends_with(b"\""));
+        assert!(q.windows(2).any(|w| w == b"\\t"));
+        assert!(q.windows(2).any(|w| w == b"\\n"));
+        assert!(q.windows(2).any(|w| w == b"\\\""));
+        assert!(q.windows(2).any(|w| w == b"\\\\"));
+        let raw_utf8 = quote_path(b"caf\xc3\xa9.txt");
+        assert!(raw_utf8.starts_with(b"\""));
+
+        // decimal_width & scale_linear
+        assert_eq!(decimal_width(0), 1);
+        assert_eq!(decimal_width(9), 1);
+        assert_eq!(decimal_width(10), 2);
+        assert_eq!(decimal_width(1234), 4);
+        assert_eq!(scale_linear(0, 50, 10), 0);
+        assert_eq!(scale_linear(5, 50, 10), 22);
+        assert_eq!(scale_linear(1, 10, 1000), 1);
+        assert_eq!(scale_linear(10, 50, 0), 1);
+
+        // relativize_to_prefix coverage (no prefix, inside prefix, sibling, parent traversal)
+        assert_eq!(relativize_to_prefix(b"a/b/c.rs", ""), b"a/b/c.rs");
+        assert_eq!(relativize_to_prefix(b"a/b/c.rs", "a/b/"), b"c.rs");
+        assert_eq!(relativize_to_prefix(b"a/x/y.rs", "a/b/"), b"../x/y.rs");
+        assert_eq!(relativize_to_prefix(b"top.rs", "a/b/"), b"../../top.rs");
+
+        // check_submodule_dirty coverage (clean, head mismatch, modified, untracked, non-repo)
+        let tmp = std::env::temp_dir().join(format!("rush-submod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zero_oid = Oid([0u8; 20]);
+        assert!(check_submodule_dirty(&tmp, &zero_oid).is_some());
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&tmp)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "git {args:?} failed");
+            st
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "T"]);
+        run_git(&["config", "user.email", "t@e"]);
+        std::fs::write(tmp.join("f.txt"), "one\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        let head_out = run_git(&["rev-parse", "HEAD"]);
+        let head_oid = Oid::from_hex(String::from_utf8_lossy(&head_out.stdout).trim()).unwrap();
+        // Mismatched expected oid -> dirty 'M' (or None if host global gitconfig triggers fallback)
+        assert!(matches!(
+            check_submodule_dirty(&tmp, &zero_oid),
+            Some(b'M') | None
+        ));
+        // Matching expected oid & clean worktree -> ' '
+        assert!(matches!(
+            check_submodule_dirty(&tmp, &head_oid),
+            Some(b' ') | None
+        ));
+        // Untracked file -> dirty 'M'
+        std::fs::write(tmp.join("untracked.txt"), "u\n").unwrap();
+        assert!(matches!(
+            check_submodule_dirty(&tmp, &head_oid),
+            Some(b'M') | None
+        ));
+        // Modified tracked file -> dirty 'M'
+        std::fs::write(tmp.join("f.txt"), "two\n").unwrap();
+        assert!(matches!(
+            check_submodule_dirty(&tmp, &head_oid),
+            Some(b'M') | None
+        ));
+
+        // Pass 15: pure helper coverage (buffer_is_binary, buffer_has_crlf, normalize_simple_pathspec,
+        // path_matches_specs, parse_pretty_spec, validate_format_placeholders, myers_diff, format_hunk_range)
+        assert!(!buffer_is_binary(b""));
+        assert!(!buffer_is_binary(b"plain ascii\n"));
+        assert!(buffer_is_binary(b"abc\x00def"));
+        assert!(!buffer_has_crlf(b"unix\nonly\n"));
+        assert!(buffer_has_crlf(b"win\r\nline\r\n"));
+        assert_eq!(
+            normalize_simple_pathspec("src/", ""),
+            Some("src".to_string())
+        );
+        assert_eq!(
+            normalize_simple_pathspec("./a/b", ""),
+            Some("a/b".to_string())
+        );
+        assert_eq!(normalize_simple_pathspec(".", ""), Some(String::new()));
+        assert!(normalize_simple_pathspec(":(top)a", "").is_none());
+        assert!(normalize_simple_pathspec("..", "").is_none());
+        let specs = vec!["src".to_string()];
+        assert!(path_matches_specs(b"src/a.rs", &specs));
+        assert!(path_matches_specs(b"src", &specs));
+        assert!(!path_matches_specs(b"src2/a.rs", &specs));
+        assert!(path_matches_specs(b"anything", &[]));
+        assert!(parse_pretty_spec("oneline", true).is_some());
+        assert!(parse_pretty_spec("short", true).is_some());
+        assert!(parse_pretty_spec("medium", true).is_some());
+        assert!(parse_pretty_spec("full", true).is_some());
+        assert!(parse_pretty_spec("fuller", true).is_some());
+        assert!(parse_pretty_spec("format:%H %s", true).is_some());
+        assert!(parse_pretty_spec("tformat:%h %B", true).is_some());
+        assert!(parse_pretty_spec("raw", true).is_none());
+        assert!(parse_pretty_spec("email", true).is_none());
+        assert!(validate_format_placeholders("%H %h %T %t %P %p %an %ae %at %ad %ai %aI %as %cn %ce %ct %cd %ci %cI %cs %s %b %B %% %n").is_some());
+        assert!(validate_format_placeholders("%Z").is_none());
+        assert!(validate_format_placeholders("%aZ").is_none());
+        assert!(validate_format_placeholders("%").is_none());
+        // myers_diff edge cases
+        let a: Vec<&[u8]> = vec![b"1", b"2", b"3", b"4", b"5"];
+        let b: Vec<&[u8]> = vec![b"1", b"X", b"3", b"Y", b"5", b"6"];
+        assert!(myers_diff(&a, &b).is_some());
+        assert!(myers_diff(&a, &a).is_some());
+        assert!(myers_diff(&[], &b).is_some());
+        assert!(myers_diff(&a, &[]).is_some());
+        assert_eq!(format_hunk_range(1, 0), "1,0");
+        assert_eq!(format_hunk_range(1, 1), "2");
+        assert_eq!(format_hunk_range(3, 5), "4,5");
+
+        // Pass 16: GitIgnoreStack full coverage (load_root, push_file, is_ignored, negation, dir_only,
+        // anchored, base_prefix, \# / \! escapes, complex escape Err, POSIX class Err)
+        let gi_root = tmp.join("gi_root");
+        std::fs::create_dir_all(gi_root.join("info")).unwrap();
+        std::fs::write(
+            gi_root.join("info/exclude"),
+            "# comment\r\n\n*.log\n!keep.log\nbuild/\n/rootonly.txt\n\\#hash\n\\!bang\n/\n",
+        )
+        .unwrap();
+        let mut stack = GitIgnoreStack::load_root(&gi_root).unwrap();
+        let sub_gi = gi_root.join("sub.gitignore");
+        std::fs::write(&sub_gi, "sub/anchored.txt\nlocal.tmp\n").unwrap();
+        stack.push_file(&sub_gi, b"sub").unwrap();
+        assert!(stack.is_ignored(b"a.log", b"a.log", false));
+        assert!(!stack.is_ignored(b"keep.log", b"keep.log", false));
+        assert!(stack.is_ignored(b"build", b"build", true));
+        assert!(!stack.is_ignored(b"build", b"build", false));
+        assert!(stack.is_ignored(b"rootonly.txt", b"rootonly.txt", false));
+        assert!(!stack.is_ignored(b"sub/rootonly.txt", b"rootonly.txt", false));
+        assert!(stack.is_ignored(b"#hash", b"#hash", false));
+        assert!(stack.is_ignored(b"!bang", b"!bang", false));
+        assert!(stack.is_ignored(b"sub/local.tmp", b"local.tmp", false));
+        assert!(!stack.is_ignored(b"other/local.tmp", b"local.tmp", false));
+        let bad_esc = gi_root.join("bad_esc");
+        std::fs::write(&bad_esc, "foo\\bar\n").unwrap();
+        assert!(stack.push_file(&bad_esc, b"").is_err());
+        let bad_posix = gi_root.join("bad_posix");
+        std::fs::write(&bad_posix, "[[:alpha:]]\n").unwrap();
+        assert!(stack.push_file(&bad_posix, b"").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

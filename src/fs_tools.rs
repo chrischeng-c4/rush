@@ -1628,3 +1628,112 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
 
     exit_code
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-fstools-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fs_tools_edge_flags_and_errors() {
+        let dir = temp_dir("main");
+        let f1 = dir.join("a.txt");
+        let f2 = dir.join("b.txt");
+        let ro = dir.join("ro.txt");
+        std::fs::write(&f1, "a\nb\nc\nd\n").unwrap();
+        std::fs::write(&f2, "a\nx\nc\ny\n").unwrap();
+        std::fs::write(&ro, "readonly").unwrap();
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+        std::fs::set_permissions(&ro, perms).unwrap();
+
+        let f1_s = f1.to_string_lossy().into_owned();
+        let f2_s = f2.to_string_lossy().into_owned();
+        let ro_s = ro.to_string_lossy().into_owned();
+
+        let mut io = Io::capture();
+        assert!(fstat_fd(-1).is_none());
+
+        assert_eq!(diff(&sv(&["-u", "--", &f1_s, &f2_s]), &mut io), Some(1));
+        assert!(diff(&sv(&["-Z", &f1_s, &f2_s]), &mut io).is_none());
+        assert!(diff(&sv(&["--unknown", &f1_s, &f2_s]), &mut io).is_none());
+        assert!(diff(&sv(&[&f1_s]), &mut io).is_none());
+        assert!(diff(&sv(&[&dir.to_string_lossy(), &f2_s]), &mut io).is_none());
+
+        let _ = du(&sv(&["-s", "--", &dir.to_string_lossy()]), &mut io);
+        assert!(df(&sv(&["-Z"]), &mut io).is_none());
+        assert!(df(&sv(&["--", &f1_s, &f2_s]), &mut io).is_none());
+        assert!(pgrep(&sv(&["--", "nonexistent_proc_xyz_999"]), &mut io).is_some());
+        assert!(pgrep(&sv(&["-Z", "x"]), &mut io).is_none());
+        assert!(pgrep(&sv(&["[unclosed"]), &mut io).is_none());
+
+        let ro_res = rm(&sv(&["--", &ro_s]), &mut io);
+        if sys::isatty(0) {
+            assert!(ro_res.is_none());
+        } else {
+            assert_eq!(ro_res, Some(0));
+            std::fs::write(&ro, "readonly").unwrap();
+        }
+        assert_eq!(rm(&sv(&["-f", "--", &ro_s]), &mut io), Some(0));
+        assert!(rm(&sv(&[]), &mut io).is_none());
+
+        assert!(mv(&sv(&["--", &f1_s]), &mut io).is_none());
+        assert!(parse_octal_mode("999").is_none());
+        assert!(parse_octal_mode("").is_none());
+        assert!(chmod(&sv(&["--", "644"]), &mut io).is_none());
+        assert!(chmod(&sv(&["644", "-bad"]), &mut io).is_none());
+        assert_eq!(chmod(&sv(&["--", "644", &f2_s]), &mut io), Some(0));
+        // Wave Q: `chmod` unsupported flag & missing file error
+        assert!(chmod(&sv(&["-R", "644", &f2_s]), &mut io).is_none());
+        assert_eq!(
+            chmod(&sv(&["644", "/no/such/chmod_target_xyz"]), &mut io),
+            Some(1)
+        );
+
+        // Close split gaps in `fs_tools.rs`: normal diff (add/change/del), unified diff `-U 1`,
+        // `du` recursive dir + `-h` + `-a`, `df -h` / `-k` / `-i` on a specific path, `mv`, `rm -rf`.
+        let f3 = dir.join("f3.txt");
+        let f4 = dir.join("f4.txt");
+        std::fs::write(&f3, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(&f4, "one\nTWO\nthree\nfour\n").unwrap();
+        let f3_s = f3.to_string_lossy().into_owned();
+        let f4_s = f4.to_string_lossy().into_owned();
+        assert_eq!(diff(&sv(&[&f3_s, &f4_s]), &mut io), Some(1));
+        assert_eq!(diff(&sv(&["-U", "1", &f3_s, &f4_s]), &mut io), Some(1));
+        assert_eq!(diff(&sv(&["-u", &f3_s, &f3_s]), &mut io), Some(0));
+        assert!(diff(&sv(&["-q", &f3_s, &f4_s]), &mut io).is_none());
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("k.txt"), "hello world").unwrap();
+        let _ = du(&sv(&["-a", "-h", &dir.to_string_lossy()]), &mut io);
+        let _ = du(&sv(&["-k", &dir.to_string_lossy()]), &mut io);
+        let _ = df(&sv(&["-h", &dir.to_string_lossy()]), &mut io);
+        let _ = df(&sv(&["-i", &dir.to_string_lossy()]), &mut io);
+        let moved = dir.join("moved.txt");
+        assert_eq!(
+            mv(&sv(&[&f4_s, &moved.to_string_lossy()]), &mut io),
+            Some(0)
+        );
+        let _ = rm(&sv(&["-rf", &sub.to_string_lossy()]), &mut io);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

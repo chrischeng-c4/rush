@@ -417,3 +417,121 @@ impl CurlClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_test_server(expected_requests: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let resp = if path == "/redirect" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nX-Old: dropme\r\nLocation: http://127.0.0.1:{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr.port()
+                    )
+                } else if path == "/final" {
+                    "HTTP/1.1 200 OK\r\nX-Final: yes\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal"
+                        .to_string()
+                } else if path == "/echo" {
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let out = format!("{method}:{body}");
+                    format!(
+                        "HTTP/1.1 201 Created\r\nX-Method: {method}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                        out.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn curl_client_get_post_patch_redirect_and_errors() {
+        let (base, srv) = spawn_test_server(6);
+        let mut client = CurlClient::new().expect("libcurl available on macOS");
+
+        // 1. Redirect 302 -> 200 resets headers
+        let r = client
+            .request("GET", &format!("{base}/redirect"), &[], None)
+            .expect("redirect succeeds");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"final");
+        assert!(r.headers.iter().any(|(k, v)| k == "x-final" && v == "yes"));
+        assert!(!r.headers.iter().any(|(k, _)| k == "x-old"));
+
+        // 2. POST with non-empty body and custom headers
+        let r = client
+            .request(
+                "POST",
+                &format!("{base}/echo"),
+                &["Content-Type: text/plain".into(), "X-Custom: 1".into()],
+                Some(b"hello"),
+            )
+            .expect("post succeeds");
+        assert_eq!(r.status, 201);
+        assert_eq!(r.body, b"POST:hello");
+
+        // 3. POST with empty body slice + explicit Expect header
+        let r = client
+            .request(
+                "POST",
+                &format!("{base}/echo"),
+                &["Expect:".into()],
+                Some(b""),
+            )
+            .expect("empty post succeeds");
+        assert_eq!(r.status, 201);
+        assert_eq!(r.body, b"POST:");
+
+        // 4. PATCH with None body
+        let r = client
+            .request("PATCH", &format!("{base}/echo"), &[], None)
+            .expect("patch none body succeeds");
+        assert_eq!(r.status, 201);
+        assert_eq!(r.body, b"PATCH:");
+
+        // 5. 404 status
+        let r = client
+            .request("GET", &format!("{base}/missing"), &[], None)
+            .expect("404 succeeds");
+        assert_eq!(r.status, 404);
+        assert_eq!(r.body, b"nope");
+
+        srv.join().unwrap();
+
+        // 6. Invalid URL / method (NUL byte) and transfer error (unsupported protocol)
+        assert!(client.request("GET", "http://bad\0url", &[], None).is_err());
+        assert!(client.request("GE\0T", &base, &[], None).is_err());
+        assert!(client
+            .request("GET", "noscheme://127.0.0.1:1/fail", &[], None)
+            .is_err());
+
+        // 7. Callback null / zero-size edge cases
+        unsafe {
+            assert_eq!(write_cb(ptr::null(), 1, 0, ptr::null_mut()), 0);
+            assert_eq!(header_cb(ptr::null(), 1, 0, ptr::null_mut()), 0);
+        }
+    }
+}

@@ -676,3 +676,260 @@ pub fn has_executable_hook(common_dir: &Path, hook_names: &[&str]) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_parsing_escaping_and_hazard_detection() {
+        let env = EnvView {
+            exported: &[("LANG".into(), "en_US.UTF-8".into())],
+            temp: &[("GIT_AUTHOR_NAME".into(), "Alice".into())],
+        };
+        assert!(env.is_utf8_locale());
+        assert!(!env.has_unknown_git_env());
+
+        let env_bad = EnvView {
+            exported: &[("GIT_CUSTOM_UNKNOWN".into(), "1".into())],
+            temp: &[],
+        };
+        assert!(env_bad.has_unknown_git_env());
+        let env_bad_temp = EnvView {
+            exported: &[],
+            temp: &[("GIT_OTHER_UNKNOWN".into(), "1".into())],
+        };
+        assert!(env_bad_temp.has_unknown_git_env());
+
+        let mut cfg = GitConfig::default();
+        assert!(cfg
+            .parse_str(
+                r#"
+# leading comment
+; semicolon comment
+[core]
+    repositoryformatversion = 2
+    bare = false
+    quotepath = false
+    fsmonitor = true
+    autocrlf = input
+    hookspath = /tmp/hooks
+    multiline = "hello \n\t\b\"\\ world" # trailing comment
+    cont = foo \
+bar
+    noval
+[diff]
+    external = /usr/bin/diff
+    colorMoved = default
+[status]
+    short = true
+[log]
+    showSignature = true
+    decorate = short
+[grep]
+    lineNumber = true
+[branch "main"]
+    remote = origin
+    merge = refs/heads/main
+[branch]
+    sort = -committerdate
+[include]
+    path = extra.cfg
+[includeIf "gitdir:~/work/"]
+    path = work.cfg
+[extensions]
+    objectformat = sha256
+    worktreeConfig = true
+    partialClone = origin
+"#,
+            )
+            .is_some());
+        cfg.finalize();
+        assert!(cfg.has_include);
+        assert!(cfg.has_fsmonitor);
+        assert!(cfg.has_diff_external);
+        assert!(cfg.log_show_signature);
+        assert!(cfg.quote_path_false);
+        assert!(cfg.has_unsupported_extensions);
+        assert!(cfg.has_diff_config);
+        assert!(cfg.has_status_config);
+        assert!(cfg.has_log_config);
+        assert!(cfg.has_grep_config);
+        assert!(cfg.has_branch_sort);
+        assert!(cfg.has_hooks_path);
+        assert_eq!(cfg.get("core.noval"), Some("true"));
+        assert_eq!(cfg.get("branch.main.remote"), Some("origin"));
+        assert_eq!(parse_bool(cfg.get("core.bare").unwrap()), Some(false));
+        assert_eq!(parse_bool(cfg.get("core.noval").unwrap()), Some(true));
+
+        // Test .gitattributes and executable hooks on disk
+        let tmp = std::env::temp_dir().join(format!("rush-gitcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let common = tmp.join("git");
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+
+        assert!(!has_risky_gitattributes(Some(&wt), &common, &[]));
+        std::fs::write(wt.join(".gitattributes"), "# comment\n*.txt text eol=lf\n").unwrap();
+        assert!(has_risky_gitattributes(Some(&wt), &common, &[]));
+        let _ = std::fs::remove_file(wt.join(".gitattributes"));
+        std::fs::write(wt.join("sub/.gitattributes"), "*.bin filter=lfs\n").unwrap();
+        assert!(has_risky_gitattributes(
+            Some(&wt),
+            &common,
+            &[b"sub/.gitattributes".as_slice()]
+        ));
+
+        // Executable hook check
+        let hook = common.join("hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(!has_executable_hook(&common, &["pre-commit"]));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook, perms).unwrap();
+        }
+        assert!(has_executable_hook(&common, &["pre-commit"]));
+
+        // GitConfig::load with GIT_CONFIG_SYSTEM, XDG_CONFIG_HOME, HOME, and escaped/continued values
+        let sys_cfg = tmp.join("sys.gitconfig");
+        std::fs::write(
+            &sys_cfg,
+            "[core]\n\tquotepath = true\n[user]\n\tname = \"Sys \\\"User\\\" \\t\\n\\\\end\" ; inline comment\n\tnote = line1 \\\nline2 # hash comment\n",
+        )
+        .unwrap();
+        let xdg_dir = tmp.join("xdg");
+        std::fs::create_dir_all(xdg_dir.join("git")).unwrap();
+        std::fs::write(
+            xdg_dir.join("git/config"),
+            "[user]\n\temail = xdg@example.com\n",
+        )
+        .unwrap();
+        let home_dir = tmp.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(home_dir.join(".gitconfig"), "[alias]\n\tst = status\n").unwrap();
+        let local_cfg = common.join("config");
+        std::fs::write(&local_cfg, "[core]\n\tbare = false\n").unwrap();
+        let env_pairs = vec![
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                sys_cfg.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                xdg_dir.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+        ];
+        let env_view = EnvView {
+            exported: &[],
+            temp: &env_pairs,
+        };
+        let loaded = GitConfig::load(&common, &env_view).unwrap();
+        assert_eq!(loaded.get("core.quotepath"), Some("true"));
+        assert_eq!(loaded.get("user.email"), Some("xdg@example.com"));
+        assert_eq!(loaded.get("alias.st"), Some("status"));
+        assert!(loaded.get("user.name").unwrap().contains("\"User\""));
+        assert!(loaded.get("user.note").unwrap().contains("line1"));
+
+        // HOME fallback without XDG_CONFIG_HOME + CRLF continuation + unquoted escapes + bad trailing backslash
+        std::fs::create_dir_all(home_dir.join(".config/git")).unwrap();
+        std::fs::write(
+            home_dir.join(".config/git/config"),
+            "[custom]\n\tcrlf = a\\\r\nb\n\tesc = x\\ty\\nz\\\"w\\\\end\n",
+        )
+        .unwrap();
+        let home_only = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+        ];
+        let home_view = EnvView {
+            exported: &[],
+            temp: &home_only,
+        };
+        let loaded2 = GitConfig::load(&common, &home_view).unwrap();
+        assert_eq!(loaded2.get("custom.crlf"), Some("ab"));
+        assert!(loaded2.get("custom.esc").unwrap().contains('\t'));
+        // Trailing lone backslash fails parse
+        let mut bad_cfg = GitConfig::default();
+        assert!(bad_cfg.parse_str("[x]\n\tk = abc\\").is_none());
+
+        // Exercise every finalize() branch in one config parse
+        let mut all_cfg = GitConfig::default();
+        all_cfg
+            .parse_str(
+                "[core]\n\
+                 \tfsmonitor = true\n\
+                 \tquotepath = false\n\
+                 \thookspath = .githooks\n\
+                 \tlogallrefupdates = always\n\
+                 \tbare = true\n\
+                 \tfilemode = false\n\
+                 \tautocrlf = input\n\
+                 \teol = lf\n\
+                 \texcludesfile = ~/.gitignore\n\
+                 \tattributesfile = ~/.gitattributes\n\
+                 \tabbrev = 12\n\
+                 \trepositoryformatversion = 2\n\
+                 [diff]\n\
+                 \texternal = meld\n\
+                 \trenames = true\n\
+                 [log]\n\
+                 \tshowsignature = true\n\
+                 \tdate = iso\n\
+                 \tdecorate = full\n\
+                 [commit]\n\
+                 \tgpgsign = true\n\
+                 \ttemplate = ~/.gitmsg\n\
+                 [tag]\n\
+                 \tgpgsign = true\n\
+                 [user]\n\
+                 \tuseconfigonly = true\n\
+                 [extensions]\n\
+                 \tobjectformat = sha256\n\
+                 \tworktreeconfig = true\n\
+                 \tpartialclone = origin\n\
+                 [color]\n\
+                 \tui = always\n\
+                 [filter \"lfs\"]\n\
+                 \tclean = git-lfs clean\n\
+                 [status]\n\
+                 \tshort = true\n\
+                 [grep]\n\
+                 \tlinenumber = true\n\
+                 [branch]\n\
+                 \tsort = -committerdate\n",
+            )
+            .unwrap();
+        all_cfg.finalize();
+        assert!(all_cfg.has_fsmonitor);
+        assert!(all_cfg.has_diff_external);
+        assert!(all_cfg.log_show_signature);
+        assert!(all_cfg.quote_path_false);
+        assert!(all_cfg.has_hooks_path);
+        assert!(all_cfg.commit_gpgsign);
+        assert!(all_cfg.tag_gpgsign);
+        assert!(all_cfg.has_commit_template);
+        assert!(all_cfg.user_use_config_only);
+        assert_eq!(all_cfg.log_all_ref_updates, Some(true));
+        assert!(all_cfg.bare);
+        assert!(!all_cfg.file_mode);
+        assert!(all_cfg.has_crlf_config);
+        assert!(all_cfg.has_excludes_file);
+        assert!(all_cfg.has_attributes_file);
+        assert!(all_cfg.has_core_abbrev);
+        assert!(all_cfg.has_unsupported_extensions);
+        assert!(all_cfg.color_always_all);
+        assert!(all_cfg.has_diff_config);
+        assert!(all_cfg.has_filter_config);
+        assert!(all_cfg.has_status_config);
+        assert!(all_cfg.has_grep_config);
+        assert!(all_cfg.has_branch_sort);
+        assert!(all_cfg.has_log_config);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -326,3 +326,88 @@ pub fn run_stream(sh: &mut Shell) -> i32 {
     }
     sh.last_status
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-interactive-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn interactive_git_branch_osc133_prompt_reap_and_run_source() {
+        let dir = temp_dir("main");
+        // Regular .git dir with symbolic ref + worktree .git file with detached SHA
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
+        assert_eq!(git_branch(&repo.to_string_lossy()).as_deref(), Some("feat"));
+
+        let wt = dir.join("wt");
+        let gdir = dir.join("gdir");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gdir).unwrap();
+        std::fs::write(gdir.join("HEAD"), "abcdef1234567890\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gdir.display())).unwrap();
+        assert_eq!(
+            git_branch(&wt.to_string_lossy()).as_deref(),
+            Some("abcdef1")
+        );
+
+        let wt_rel = dir.join("wt_rel");
+        std::fs::create_dir_all(&wt_rel).unwrap();
+        std::fs::write(wt_rel.join(".git"), "gitdir: ../gdir\n").unwrap();
+        assert_eq!(
+            git_branch(&wt_rel.to_string_lossy()).as_deref(),
+            Some("abcdef1")
+        );
+
+        // `has_osc_133_mark`
+        assert!(has_osc_133_mark("\x1b]133;A\x07$ ", 'A'));
+        assert!(has_osc_133_mark("\x1b]133;A;k=i\x1b\\$ ", 'A'));
+        assert!(!has_osc_133_mark("\x1b]133;B\x07$ ", 'A'));
+
+        // `prompt` with HOME subdir, outside HOME, git branch, continuation
+        let mut sh = Shell::new();
+        let _ = sh.set_var("HOME", dir.to_string_lossy().into_owned());
+        let _ = sh.set_var("PWD", repo.to_string_lossy().into_owned());
+        sh.unset_var("PS1");
+        let p = prompt(&mut sh, false);
+        assert!(p.contains("~/repo") && p.contains("feat"));
+        let _ = sh.set_var("PWD", "/tmp".into());
+        assert!(prompt(&mut sh, false).contains("/tmp"));
+        let _ = sh.set_var("PS1", "$((".into());
+        let _ = prompt(&mut sh, false);
+        let _ = prompt(&mut sh, true);
+        // Wave Q: `prompt` with `$PWD == $HOME` (`~`), valid expandable `PS1`, and `reap_jobs` with `job_ctl = true`
+        sh.unset_var("PS1");
+        let _ = sh.set_var("PWD", dir.to_string_lossy().into_owned());
+        assert!(prompt(&mut sh, false).contains('~'));
+        let _ = sh.set_var("PS1", "$PWD$ ".into());
+        assert!(prompt(&mut sh, false).contains(&*dir.to_string_lossy()));
+
+        // `reap_jobs` & `run_source`
+        sh.job_ctl = true;
+        reap_jobs(&mut sh);
+        sh.job_ctl = false;
+        sh.jobs.push(999_999);
+        reap_jobs(&mut sh);
+        assert!(sh.jobs.is_empty());
+        assert_eq!(run_source(&mut sh, "exit 7", true), Some(7));
+        assert_eq!(run_source(&mut sh, "true", false), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

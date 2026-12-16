@@ -1257,3 +1257,385 @@ pub fn map_to_json(m: HashMap<String, Json>) -> Json {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Json::Object(entries)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-ipc-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn json_parse_serialize_accessors_and_errors() {
+        let s = r#"{"n":null,"b":true,"f":false,"i":-42,"fl":3.5,"sci":1.5e+2,"neg":-2E-1,"big":999999999999999999999999,"str":"\"\\/\b\f\n\r\t\u0041\uD83D\uDE00é","arr":[1,[]],"empty":{}}"#;
+        let v = Json::parse(s).unwrap();
+        assert!(v.as_object().is_some());
+        assert!(v.as_str().is_none());
+        assert!(v.as_bool().is_none());
+        assert!(v.as_i64().is_none());
+        assert!(v.as_u64().is_none());
+        assert!(v.as_f64().is_none());
+        assert!(v.as_array().is_none());
+        assert!(Json::Null.get("x").is_none());
+
+        assert_eq!(v.get_bool("b"), Some(true));
+        assert_eq!(v.get_bool("f"), Some(false));
+        assert_eq!(v.get_i64("i"), Some(-42));
+        assert_eq!(v.get_u64("i"), None);
+        assert_eq!(v.get_i64("fl"), Some(3));
+        assert_eq!(v.get_u64("fl"), Some(3));
+        assert_eq!(v.get_f64("fl"), Some(3.5));
+        assert_eq!(v.get_f64("i"), Some(-42.0));
+        assert_eq!(v.get_f64("sci"), Some(150.0));
+        assert!(v.get_f64("big").unwrap() > 1e20);
+        let decoded = v.get_str("str").unwrap();
+        assert!(decoded.contains("A😀é"));
+        assert_eq!(v.get("arr").unwrap().as_array().unwrap().len(), 2);
+
+        // Round-trip + control-char escaping + non-finite float
+        let mut special = String::new();
+        write_json_str("\x01\x08\x0c\n\r\t\"\\", &mut special);
+        assert_eq!(special, "\"\\u0001\\b\\f\\n\\r\\t\\\"\\\\\"");
+        assert_eq!(Json::Float(f64::NAN).to_json_string(), "0.0");
+        assert_eq!(Json::Float(f64::INFINITY).to_json_string(), "0.0");
+        assert!(Json::parse(&v.to_json_string()).is_ok());
+
+        let mut hm = HashMap::new();
+        hm.insert("b".into(), Json::Int(2));
+        hm.insert("a".into(), Json::Int(1));
+        assert_eq!(map_to_json(hm).to_json_string(), r#"{"a":1,"b":2}"#);
+
+        // Parse error branches
+        assert!(Json::parse("").is_err());
+        assert!(Json::parse("1 2").is_err());
+        assert!(Json::parse("?").is_err());
+        assert!(Json::parse("nulx").is_err());
+        assert!(Json::parse(r#""unterminated"#).is_err());
+        assert!(Json::parse(r#""\"#).is_err());
+        assert!(Json::parse(r#""\x""#).is_err());
+        assert!(Json::parse(r#""\u12""#).is_err());
+        assert!(Json::parse(r#""\uzzzz""#).is_err());
+        assert!(Json::parse("-").is_err());
+        assert!(Json::parse("[1 2]").is_err());
+        assert!(Json::parse("{1:2}").is_err());
+        assert!(Json::parse(r#"{"a" 1}"#).is_err());
+        assert!(Json::parse(r#"{"a":1 "b":2}"#).is_err());
+        let deep = format!("{}{}", "[".repeat(70), "]".repeat(70));
+        assert!(Json::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn redaction_classification_and_socket_helpers() {
+        let red = redact_secrets(
+            "TOKEN=abc123 Bearer eyJ.tok ghp_secret123 github_pat_xyz glpat-999 ya29.oauth café",
+        );
+        assert!(red.contains("TOKEN=[REDACTED]"));
+        assert!(red.contains("Bearer [REDACTED]"));
+        assert!(!red.contains("ghp_"));
+        assert!(!red.contains("github_pat_"));
+        assert!(!red.contains("glpat-"));
+        assert!(!red.contains("ya29."));
+        assert!(red.contains("café"));
+
+        // Heavy tool classification
+        let sv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            classify_heavy_tool(&sv(&["/usr/bin/cargo", "test"])),
+            Some("cargo")
+        );
+        assert_eq!(classify_heavy_tool(&sv(&["rustc"])), Some("rustc"));
+        assert_eq!(classify_heavy_tool(&sv(&["tsc"])), Some("tsc"));
+        assert_eq!(classify_heavy_tool(&sv(&["pytest"])), Some("pytest"));
+        assert_eq!(
+            classify_heavy_tool(&sv(&["xcodebuild"])),
+            Some("xcodebuild")
+        );
+        assert_eq!(classify_heavy_tool(&sv(&["swift", "build"])), Some("swift"));
+        assert_eq!(classify_heavy_tool(&sv(&["go", "-v", "test"])), Some("go"));
+        assert_eq!(classify_heavy_tool(&sv(&["go", "build"])), Some("go"));
+        assert_eq!(classify_heavy_tool(&sv(&["go", "version"])), None);
+        assert_eq!(classify_heavy_tool(&sv(&["go", "-v"])), None);
+        assert_eq!(
+            classify_heavy_tool(&sv(&["npm", "run", "build"])),
+            Some("npm")
+        );
+        assert_eq!(classify_heavy_tool(&sv(&["pnpm", "test"])), Some("pnpm"));
+        assert_eq!(classify_heavy_tool(&sv(&["yarn", "build"])), Some("yarn"));
+        assert_eq!(classify_heavy_tool(&sv(&["bun", "test"])), Some("bun"));
+        assert_eq!(classify_heavy_tool(&sv(&["npm", "install"])), None);
+        assert_eq!(classify_heavy_tool(&sv(&["echo", "hi"])), None);
+        assert_eq!(classify_heavy_tool(&[]), None);
+
+        // Env/time/sockaddr helpers
+        assert_eq!(
+            daemon_dir(Some("/tmp/custom")),
+            PathBuf::from("/tmp/custom")
+        );
+        assert!(!daemon_dir(Some("")).as_os_str().is_empty());
+        assert!(!session_id().is_empty());
+        let _ = gate_held();
+        assert!(mono_ns() > 0);
+        let _ = rusage_cpu_us();
+
+        assert!(make_sockaddr_un(Path::new("/tmp/ok.sock")).is_ok());
+        let long = "/tmp/".to_string() + &"a".repeat(200);
+        assert!(make_sockaddr_un(Path::new(&long)).is_err());
+        assert!(connect_unix_stream(Path::new("/tmp/no-such-rush-sock.sock"), 50).is_err());
+
+        // `read_line_fd` over a pipe: newline, EOF without newline, bad UTF-8, bad fd
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        sys::write_all(fds[1], b"hello\nrest");
+        sys::close(fds[1]);
+        assert_eq!(read_line_fd(fds[0]).unwrap(), "hello");
+        sys::close(fds[0]);
+
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        sys::write_all(fds[1], b"no-newline");
+        sys::close(fds[1]);
+        assert_eq!(read_line_fd(fds[0]).unwrap(), "no-newline");
+        sys::close(fds[0]);
+
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        sys::write_all(fds[1], &[0xff, 0xfe, b'\n']);
+        sys::close(fds[1]);
+        assert!(read_line_fd(fds[0]).is_err());
+        sys::close(fds[0]);
+
+        assert!(read_line_fd(-1).is_err());
+    }
+
+    #[test]
+    fn fifo_rpc_gate_telem_and_stats_cli() {
+        let dir = temp_dir("fifo");
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // `rpc_call` when neither sock nor fifo exists -> Err
+        assert!(rpc_call(&dir, &Json::Object(vec![]), 50).is_err());
+
+        // `read_line_fifo_poll`: normal line, EOF with partial data, timeout
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblock(fds[0]);
+        sys::write_all(fds[1], b"{\"ok\":true}\n");
+        sys::close(fds[1]);
+        assert_eq!(read_line_fifo_poll(fds[0], 200).unwrap(), "{\"ok\":true}");
+        sys::close(fds[0]);
+
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblock(fds[0]);
+        sys::write_all(fds[1], b"partial");
+        sys::close(fds[1]);
+        assert_eq!(read_line_fifo_poll(fds[0], 200).unwrap(), "partial");
+        sys::close(fds[0]);
+
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblock(fds[0]);
+        assert!(read_line_fifo_poll(fds[0], 25).is_err());
+        sys::close(fds[0]);
+        sys::close(fds[1]);
+
+        // `rpc_call_fifo` with no reader on rpc.fifo -> ENXIO error
+        let rpc_fifo = dir.join("rpc.fifo");
+        let c = sys::cstr(&rpc_fifo.to_string_lossy());
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(rpc_call_fifo(
+            &dir,
+            &Json::Object(vec![("op".into(), Json::Str("status".into()))]),
+            50
+        )
+        .is_err());
+
+        // `rpc_call_fifo` round-trip with background responder thread
+        let rfd = sys::open(
+            &rpc_fifo.to_string_lossy(),
+            libc::O_RDWR | libc::O_CLOEXEC,
+            0,
+        );
+        assert!(rfd >= 0);
+        let dir_clone = dir.clone();
+        let responder = std::thread::spawn(move || {
+            let line = read_line_fd(rfd).unwrap();
+            let req = Json::parse(&line).unwrap();
+            let reply = req.get_str("reply").unwrap();
+            let wfd = sys::open(
+                &dir_clone.join(reply).to_string_lossy(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+                0,
+            );
+            sys::write_all(wfd, b"{\"ok\":true,\"val\":42}\n");
+            sys::close(wfd);
+            sys::close(rfd);
+        });
+        let resp = rpc_call(
+            &dir,
+            &Json::Object(vec![("op".into(), Json::Str("ping".into()))]),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(resp.get_u64("val"), Some(42));
+        responder.join().unwrap();
+
+        // `GateGuard` Drop on both Uds and Fifo transports
+        let mut sp = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) },
+            0
+        );
+        {
+            let _g1 = GateGuard {
+                transport: GateTransport::Uds(sp[0]),
+                wait_us: 0,
+            };
+            let _g2 = GateGuard {
+                transport: GateTransport::Fifo {
+                    dir: dir.clone(),
+                    pid: 123,
+                },
+                wait_us: 0,
+            };
+        }
+        sys::close(sp[1]);
+
+        // `send_dgram_nonblock` fallback to `telem.fifo`
+        let tfifo = dir.join("telem.fifo");
+        let tc = sys::cstr(&tfifo.to_string_lossy());
+        assert_eq!(unsafe { libc::mkfifo(tc.as_ptr(), 0o600) }, 0);
+        let trfd = sys::open(&tfifo.to_string_lossy(), libc::O_RDWR | libc::O_CLOEXEC, 0);
+        send_dgram_nonblock(&dir.join("telem.sock"), b"{\"ev\":\"end\"}");
+        assert_eq!(read_line_fd(trfd).unwrap(), "{\"ev\":\"end\"}");
+        sys::close(trfd);
+
+        // `run_stats_cli`: help, errors, empty fallback, reset, stats.json parse & human print with populated arrays, corrupt stats.json
+        assert_eq!(run_stats_cli(&["--help".into()]), 0);
+        assert_eq!(run_stats_cli(&["--dir".into()]), 2);
+        assert_eq!(run_stats_cli(&["--bogus".into()]), 2);
+        assert_eq!(
+            run_stats_cli(&[
+                "--dir".into(),
+                dir_s.clone(),
+                "--json".into(),
+                "--reset".into()
+            ]),
+            0
+        );
+        let rich = Json::Object(vec![
+            ("ok".into(), Json::Bool(true)),
+            ("daemon_pid".into(), Json::Int(99)),
+            ("uptime_secs".into(), Json::Int(12)),
+            ("total_calls".into(), Json::Int(5)),
+            ("rush_inproc_calls".into(), Json::Int(4)),
+            ("fallback_zsh_calls".into(), Json::Int(1)),
+            ("m1_no_shell_pct".into(), Json::Float(80.0)),
+            ("m2_inproc_pct".into(), Json::Float(80.0)),
+            (
+                "top_forms".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("form".into(), Json::Str("git status".into())),
+                    ("count".into(), Json::Int(4)),
+                    ("route".into(), Json::Str("rush_inproc".into())),
+                    ("total_wall_us".into(), Json::Int(2000)),
+                ])]),
+            ),
+            (
+                "top_fallbacks".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("reason".into(), Json::Str("zsh_glob".into())),
+                    ("count".into(), Json::Int(1)),
+                ])]),
+            ),
+            (
+                "sessions".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("id".into(), Json::Str("s1".into())),
+                    ("active_cmds".into(), Json::Int(0)),
+                    ("total_calls".into(), Json::Int(5)),
+                    ("debug_trace".into(), Json::Bool(true)),
+                ])]),
+            ),
+        ]);
+        std::fs::write(dir.join("stats.json"), rich.to_json_string()).unwrap();
+        assert_eq!(run_stats_cli(&["--dir".into(), dir_s.clone()]), 0);
+        // Wave U: `print_human_stats` with empty top_forms / top_fallbacks / sessions arrays
+        let empty_stats = Json::Object(vec![
+            ("ok".into(), Json::Bool(true)),
+            ("daemon_pid".into(), Json::Int(1)),
+            ("uptime_secs".into(), Json::Int(0)),
+            ("total_calls".into(), Json::Int(0)),
+            ("top_forms".into(), Json::Array(vec![])),
+            ("top_fallbacks".into(), Json::Array(vec![])),
+            ("sessions".into(), Json::Array(vec![])),
+        ]);
+        std::fs::write(dir.join("stats.json"), empty_stats.to_json_string()).unwrap();
+        assert_eq!(run_stats_cli(&["--dir".into(), dir_s.clone()]), 0);
+
+        std::fs::write(dir.join("stats.json"), "{corrupt").unwrap();
+        assert_eq!(run_stats_cli(&["--dir".into(), dir_s]), 1);
+
+        // Wave P: `rpc_call` over live Unix stream socket (valid JSON & empty EOF) + `rpc_call_fifo` non-object req
+        let sock_dir = PathBuf::from(format!("/tmp/ru-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sp = sock_dir.join("rpc.sock");
+        if let Ok(listener) = std::os::unix::net::UnixListener::bind(&sp) {
+            let _ = listener.set_nonblocking(true);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let srv = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let mut served = 0u8;
+                while served < 2 && !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            if served == 0 {
+                                let mut line = String::new();
+                                let _ = BufReader::new(&stream).read_line(&mut line);
+                                let _ = stream.write_all(b"{\"ok\":true,\"echo\":1}\n");
+                            }
+                            served += 1;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let r1 = rpc_call(
+                &sock_dir,
+                &Json::Object(vec![("op".into(), Json::Str("ping".into()))]),
+                1000,
+            );
+            if r1.is_ok() {
+                let r2 = rpc_call(
+                    &sock_dir,
+                    &Json::Object(vec![("op".into(), Json::Str("ping".into()))]),
+                    1000,
+                );
+                assert!(r2.is_err());
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = srv.join();
+        }
+        // `rpc_call_fifo` with non-object request (`Json::Null`) and unreachable/unopened rpc.fifo
+        let fdir = sock_dir.join("fifo_err");
+        std::fs::create_dir_all(&fdir).unwrap();
+        let rf = fdir.join("rpc.fifo");
+        let rfc = sys::cstr(&rf.to_string_lossy());
+        assert_eq!(unsafe { libc::mkfifo(rfc.as_ptr(), 0o600) }, 0);
+        assert!(rpc_call_fifo(&fdir, &Json::Null, 50).is_err());
+        let _ = std::fs::remove_dir_all(&sock_dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

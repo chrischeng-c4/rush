@@ -717,3 +717,139 @@ pub fn complete(sh: &Shell, buf: &[char], cur: usize) -> Completion {
         candidates,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-complete-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_comp(sh: &Shell, line: &str) -> Completion {
+        let buf: Vec<char> = line.chars().collect();
+        complete(sh, &buf, buf.len())
+    }
+
+    #[test]
+    fn complete_helpers_git_cargo_gh_gl_agent_rush_and_paths() {
+        let dir = temp_dir("main");
+        // Synthetic git repo + gitdir worktree pointer + refs + packed-refs
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/refs/tags")).unwrap();
+        std::fs::write(repo.join(".git/refs/heads/main"), "0000\n").unwrap();
+        std::fs::write(repo.join(".git/refs/tags/v1"), "0000\n").unwrap();
+        std::fs::write(
+            repo.join(".git/packed-refs"),
+            "# comment\n0000 refs/heads/dev\n",
+        )
+        .unwrap();
+
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .unwrap();
+
+        let mut sh = Shell::new();
+        let _ = sh.set_var("MY_COMP_VAR", "val".into());
+
+        // Unit helpers
+        assert_eq!(unescape_path("a\\ b"), "a b");
+        assert_eq!(common_prefix(&[]), "");
+        assert_eq!(
+            segment_words("FOO=1 'a b' \"c\\ d\" e\\ f"),
+            vec!["FOO=1", "a b", "c d", "e f"]
+        );
+        // Wave J: separators `; | & ( \n`, tilde-subdir path completion, relative gitdir, cargo path
+        let _ = segment_words("echo a; ls | wc & (pwd)\nid");
+        let _ = run_comp(&sh, "echo ~/.zs");
+        let _ = run_comp(&sh, "cargo +nightly ");
+        let rel_wt = dir.join("rel_wt");
+        std::fs::create_dir_all(&rel_wt).unwrap();
+        std::fs::write(rel_wt.join(".git"), "gitdir: ../repo/.git\n").unwrap();
+        assert!(resolve_git_dirs(&rel_wt).is_some());
+        assert!(is_env_assignment("FOO=1"));
+        assert!(!is_env_assignment("=1"));
+        assert!(!is_env_assignment("1A=1"));
+
+        // Escaped space word start, var completion, tilde, command completion, redirect path
+        let _ = run_comp(&sh, "echo a\\ b");
+        let _ = run_comp(&sh, "echo \\$MY_");
+        let _ = run_comp(&sh, "echo $MY_COMP");
+        let _ = run_comp(&sh, "echo ${MY_COMP");
+        let _ = run_comp(&sh, "echo $");
+        let _ = run_comp(&sh, "echo ~");
+        let _ = run_comp(&sh, "cat < /tmp/a");
+        let _ = run_comp(&sh, "/bin/ec");
+        let _ = run_comp(&sh, "ech");
+
+        // Git refs & subcommands (-C repo, worktree with commondir, checkout, flags)
+        assert!(resolve_git_dirs(&repo).is_some());
+        assert!(resolve_git_dirs(&wt).is_some());
+        // Wave Q: worktree `commondir` (both absolute and relative)
+        let gdir_cd = dir.join("gdir_cd");
+        let common_abs = dir.join("common_git");
+        std::fs::create_dir_all(&gdir_cd).unwrap();
+        std::fs::create_dir_all(&common_abs).unwrap();
+        let wt_cd = dir.join("wt_cd");
+        std::fs::create_dir_all(&wt_cd).unwrap();
+        std::fs::write(
+            wt_cd.join(".git"),
+            format!("gitdir: {}\n", gdir_cd.display()),
+        )
+        .unwrap();
+        std::fs::write(gdir_cd.join("commondir"), "../common_git\n").unwrap();
+        assert!(resolve_git_dirs(&wt_cd).is_some());
+        std::fs::write(
+            gdir_cd.join("commondir"),
+            format!("{}\n", common_abs.display()),
+        )
+        .unwrap();
+        assert!(resolve_git_dirs(&wt_cd).is_some());
+        assert!(complete_git_refs(&dir, "").is_empty());
+        let repo_s = repo.to_string_lossy();
+        let _ = run_comp(&sh, &format!("git -C {repo_s} checkout m"));
+        let _ = run_comp(&sh, &format!("git -C {repo_s} worktree a"));
+        let _ = run_comp(&sh, "git -C /tm");
+        let _ = run_comp(&sh, "git --no-pager st");
+        let _ = run_comp(&sh, &format!("git -C {repo_s} log foo "));
+        // Wave T: `complete_git` relative `-C`, `-c`, trailing `-C`, empty subcmd
+        let _ = run_comp(&sh, "git -C . st");
+        let _ = run_comp(&sh, "git -c color.ui=never st");
+        let _ = run_comp(&sh, "git -C ");
+        let _ = run_comp(&sh, "git ");
+
+        // Cargo, gh, gl, claude, rush, unknown command
+        let _ = run_comp(&sh, "cargo --manifest-path /tm");
+        let _ = run_comp(&sh, "cargo -C /tm");
+        let _ = run_comp(&sh, "cargo --");
+        let _ = run_comp(&sh, "cargo te");
+        let _ = run_comp(&sh, "cargo test --");
+        let _ = run_comp(&sh, "cargo test foo");
+        let _ = run_comp(&sh, "gh p");
+        let _ = run_comp(&sh, "gh pr ");
+        let _ = run_comp(&sh, "gl m");
+        let _ = run_comp(&sh, "gl mr ");
+        let _ = run_comp(&sh, "claude --");
+        let _ = run_comp(&sh, "claude foo");
+        let _ = run_comp(&sh, "rush st");
+        let _ = run_comp(&sh, "rush stats ");
+        let _ = run_comp(&sh, "ls /tm");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

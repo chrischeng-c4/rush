@@ -2431,3 +2431,771 @@ pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
     }
     Ok(status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rush-unit-builtins-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn ok(r: R) -> i32 {
+        r.ok().unwrap()
+    }
+
+    #[test]
+    fn builtins_numeric_alias_hash_jobs_kill_umask_and_set() {
+        let mut sh = Shell::new();
+        let mut io = Io::capture();
+
+        // Missing `]` and non-numeric args
+        assert_eq!(ok(run(&mut sh, "[", &sv(&["a"]), &mut io)), 2);
+        assert_eq!(ok(run(&mut sh, "shift", &sv(&["abc"]), &mut io)), 2);
+        assert!(matches!(
+            run(&mut sh, "exit", &sv(&["abc"]), &mut io),
+            Err(Flow::Exit(2))
+        ));
+        assert!(matches!(
+            run(&mut sh, "return", &sv(&["abc"]), &mut io),
+            Err(Flow::Return(2))
+        ));
+        assert_eq!(ok(run(&mut sh, "break", &sv(&["0"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "break", &sv(&["abc"]), &mut io)), 2);
+        assert_eq!(ok(run(&mut sh, "wait", &sv(&["abc"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "builtin", &sv(&[]), &mut io)), 0);
+        assert_eq!(
+            ok(run(&mut sh, "builtin", &sv(&["notabuiltin"]), &mut io)),
+            1
+        );
+        assert_eq!(ok(run(&mut sh, "umask", &sv(&["u=rwx"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "not_a_builtin", &sv(&[]), &mut io)), 2);
+
+        // `alias` & `unalias`
+        assert_eq!(ok(run(&mut sh, "alias", &sv(&["ll=ls -l"]), &mut io)), 0);
+        io.buf.clear();
+        assert_eq!(ok(run(&mut sh, "alias", &sv(&[]), &mut io)), 0);
+        assert!(String::from_utf8_lossy(&io.buf).contains("alias ll="));
+        io.buf.clear();
+        assert_eq!(
+            ok(run(&mut sh, "alias", &sv(&["ll", "missing"]), &mut io)),
+            1
+        );
+        assert!(String::from_utf8_lossy(&io.buf).contains("alias ll="));
+        assert_eq!(ok(run(&mut sh, "unalias", &sv(&["ll"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "unalias", &sv(&["-a"]), &mut io)), 0);
+
+        // `hash` & `jobs`
+        sh.path_cache.insert("echo".into(), "/bin/echo".into());
+        io.buf.clear();
+        assert_eq!(ok(run(&mut sh, "hash", &sv(&[]), &mut io)), 0);
+        assert!(String::from_utf8_lossy(&io.buf).contains("/bin/echo"));
+        assert_eq!(
+            ok(run(&mut sh, "hash", &sv(&["no_such_cmd_xyz_123"]), &mut io)),
+            1
+        );
+        sh.jobs.push(4242);
+        io.buf.clear();
+        assert_eq!(ok(run(&mut sh, "jobs", &sv(&[]), &mut io)), 0);
+        assert!(String::from_utf8_lossy(&io.buf).contains("[1] 4242"));
+
+        // `kill` & `zsh_kill` (include `%99` to exercise internal job/signal parser too)
+        let pid_s = std::process::id().to_string();
+        assert_eq!(
+            ok(run(&mut sh, "kill", &sv(&["-s", "0", &pid_s]), &mut io)),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "kill", &sv(&["-0", &pid_s]), &mut io)), 0);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "kill",
+                &sv(&["-s", "CONT", &pid_s, "%99"]),
+                &mut io
+            )),
+            1
+        );
+        assert_eq!(ok(run(&mut sh, "kill", &sv(&["-BOGUS", "%1"]), &mut io)), 1);
+        assert_eq!(
+            ok(run(&mut sh, "kill", &sv(&["notapid", "%1"]), &mut io)),
+            1
+        );
+        assert_eq!(ok(run(&mut sh, "kill", &sv(&["999999", "%1"]), &mut io)), 1);
+        assert_eq!(zsh_kill(&sv(&["-s", "CONT", &pid_s])), 0);
+        assert_eq!(zsh_kill(&sv(&["-CONT", "--", &pid_s])), 0);
+
+        // `export`, `readonly`, `set`, `local`, `typeset`, `setopt`
+        assert_eq!(ok(run(&mut sh, "export", &sv(&["1bad=x"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "export", &sv(&["-p"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "readonly", &sv(&["RO_EMPTY"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "readonly", &sv(&["-p"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["-", "a", "b"]), &mut io)), 0);
+        assert_eq!(sh.positional, sv(&["a", "b"]));
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["c", "d"]), &mut io)), 0);
+        assert_eq!(sh.positional, sv(&["c", "d"]));
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["-o"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["-o", "bogus"]), &mut io)), 2);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["+o", "bogus"]), &mut io)), 2);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["-Z"]), &mut io)), 2);
+        assert_eq!(ok(run(&mut sh, "local", &sv(&["x=1"]), &mut io)), 1);
+        assert_eq!(ok(typeset_zsh(&mut sh, &sv(&["-a", "x"]))), 1);
+        assert_eq!(ok(typeset_zsh(&mut sh, &sv(&["1bad"]))), 1);
+        assert_eq!(ok(setopt_zsh(&mut sh, &sv(&["no_such_opt"]))), 1);
+    }
+
+    #[test]
+    fn builtins_printf_test_dirs_history_source_type_trap_getopts_and_which() {
+        let dir = temp_dir("misc");
+        let f1 = dir.join("f1");
+        let f2 = dir.join("f2");
+        std::fs::write(&f1, "a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&f2, "b").unwrap();
+        let f1_s = f1.to_string_lossy().into_owned();
+        let f2_s = f2.to_string_lossy().into_owned();
+        let missing_s = dir.join("nope").to_string_lossy().into_owned();
+
+        let mut sh = Shell::new();
+        let mut io = Io::capture();
+
+        // `printf` escapes, dynamic width/precision, invalid numbers, invalid format
+        assert_eq!(ok(printf(&sv(&[]), &mut io)), 2);
+        io.buf.clear();
+        assert_eq!(
+            ok(printf(
+                &sv(&["\\a\\b\\f\\r\\v\\x\\u0041\\U0001F600\\uZZ%"]),
+                &mut io
+            )),
+            0
+        );
+        assert!(io.buf.contains(&7) && io.buf.contains(&b'A'));
+        io.buf.clear();
+        assert_eq!(
+            ok(printf(
+                &sv(&[
+                    "%*.*s|%d|%d|%d|%f|%f|%b\\cSKIP",
+                    "-5",
+                    "2",
+                    "abcd",
+                    "'A",
+                    "18446744073709551615",
+                    "12abc",
+                    "0x10",
+                    "badf",
+                    "hi\\cno"
+                ]),
+                &mut io
+            )),
+            1
+        );
+        assert_eq!(ok(printf(&sv(&["%z", "1"]), &mut io)), 1);
+        assert_eq!(ok(printf(&sv(&["%10"]), &mut io)), 1);
+
+        // `test` file tests, binary ops, parens, negation, errors
+        for op in [
+            "-w", "-p", "-S", "-b", "-c", "-u", "-g", "-k", "-O", "-G", "-t",
+        ] {
+            let _ = unary(op, &f1_s);
+        }
+        assert!(binary(&f2_s, "-nt", &f1_s).unwrap());
+        assert!(binary(&f1_s, "-ot", &f2_s).unwrap());
+        assert!(binary(&f1_s, "-nt", &missing_s).unwrap());
+        assert!(binary(&missing_s, "-ot", &f1_s).unwrap());
+        assert!(!binary(&missing_s, "-nt", &missing_s).unwrap());
+        assert!(binary(&f1_s, "-ef", &f1_s).unwrap());
+        assert!(!binary(&f1_s, "-ef", &missing_s).unwrap());
+        assert!(binary("a", "-badop", "b").is_err());
+        assert_eq!(test(&sv(&["!", ""])), 0);
+        assert_eq!(test(&sv(&["(", "a", ")"])), 0);
+        assert_eq!(test(&sv(&["(", "a"])), 2);
+        assert_eq!(test(&sv(&["!", "-z", "x"])), 0);
+
+        // `cd`, `pushd`, `popd`, `dirs`, `history`
+        let saved_cwd = std::env::current_dir().unwrap();
+        sh.unset_var("OLDPWD");
+        assert_eq!(ok(run(&mut sh, "cd", &sv(&["-"]), &mut io)), 1);
+        sh.unset_var("HOME");
+        assert_eq!(ok(run(&mut sh, "cd", &sv(&[]), &mut io)), 1);
+        assert_eq!(
+            ok(run(&mut sh, "cd", &sv(&["--", "-P", &missing_s]), &mut io)),
+            1
+        );
+        assert_eq!(
+            ok(run(&mut sh, "cd", &sv(&["zzz_not_in_pwd", "y"]), &mut io)),
+            1
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "pushd",
+                &sv(&["--", &dir.to_string_lossy()]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "pushd", &sv(&["a", "b"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "pushd", &sv(&[&missing_s]), &mut io)), 1);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "dirs",
+                &sv(&["-l", "-p", "-v", "--"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["-z"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["extra"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "popd", &sv(&["a", "b"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "popd", &sv(&["badnum"]), &mut io)), 1);
+        let _ = std::env::set_current_dir(&saved_cwd);
+
+        let _ = sh.set_var("HISTFILE", String::new());
+        sh.history_entries.push("echo 1".into());
+        assert_eq!(ok(run(&mut sh, "history", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["0"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["-z"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["abc"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["1", "2"]), &mut io)), 1);
+
+        // `source` (missing arg, PATH search, parse error, positional args)
+        assert_eq!(ok(run(&mut sh, "source", &sv(&[]), &mut io)), 2);
+        let ok_script = dir.join("s_ok.sh");
+        let bad_script = dir.join("s_bad.sh");
+        std::fs::write(&ok_script, "SRC_ARG=$1\n").unwrap();
+        std::fs::write(&bad_script, "if true; then\n").unwrap();
+        let _ = sh.set_var("PATH", format!("{}:/bin:/usr/bin", dir.display()));
+        assert_eq!(
+            ok(run(&mut sh, "source", &sv(&["s_ok.sh", "hello"]), &mut io)),
+            0
+        );
+        assert_eq!(sh.var_str("SRC_ARG"), "hello");
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "source",
+                &sv(&[&bad_script.to_string_lossy()]),
+                &mut io
+            )),
+            2
+        );
+
+        // `type` / `command` / `zsh_which`
+        sh.aliases.insert("al".into(), "echo ok".into());
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "type",
+                &sv(&["al", "/bin/sh", "/no/such/exe", "sh"]),
+                &mut io
+            )),
+            1
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "command",
+                &sv(&["-v", "al", "/bin/sh"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "command", &sv(&["--"]), &mut io)), 0);
+        assert_eq!(ok(zsh_which(&sh, &sv(&[]), &mut io)), 1);
+        let _ = sh.set_var("PATH", ":/:/bin".into());
+        assert_eq!(ok(zsh_which(&sh, &sv(&["sh"]), &mut io)), 0);
+
+        // `trap` & `sig_name`
+        for s in [
+            0,
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+            libc::SIGPIPE,
+            libc::SIGALRM,
+            99,
+        ] {
+            assert!(!sig_name(s).is_empty());
+        }
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "trap",
+                &sv(&["echo bye", "EXIT", "USR1", "BOGUS"]),
+                &mut io
+            )),
+            1
+        );
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["-p"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["-", "USR1"]), &mut io)), 0);
+        sh.interactive = true;
+        assert_eq!(
+            ok(run(&mut sh, "trap", &sv(&["echo i", "INT"]), &mut io)),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["INT"]), &mut io)), 0);
+        sh.interactive = false;
+
+        // `getopts` explicit args, `--`, non-silent illegal option, attached arg, missing arg
+        let _ = sh.set_var("OPTIND", "1".into());
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-aval", "-x", "-a", "--"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("OPTARG"), "val");
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-aval", "-x", "-a", "--"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("OPT"), "?");
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-aval", "-x", "-a", "--"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-aval", "-x", "-a", "--"]),
+                &mut io
+            )),
+            1
+        );
+
+        // `read` error options & invalid identifier
+        assert_eq!(ok(run(&mut sh, "read", &sv(&["-Z", "x"]), &mut io)), 2);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "read",
+                &sv(&["-p", "p:", "--", "1bad"]),
+                &mut io
+            )),
+            1
+        );
+
+        // Close split gaps & cover remaining `builtins.rs` happy paths in the unit-test binary:
+        // `needs_zsh`, `plain_printf`, `umask_text`, `echo_sh`, `echo` zsh/sh modes, `unescape`
+        assert!(!needs_zsh("echo", &sv(&["hi"])));
+        assert!(needs_zsh("echo", &sv(&["\\u0041"])));
+        assert!(!needs_zsh("test", &sv(&["-n", "a"])));
+        assert!(needs_zsh("test", &sv(&["(", "a"])));
+        assert!(!needs_zsh("[", &sv(&["-n", "a", "]"])));
+        assert!(needs_zsh("[", &sv(&["-n", "a"])));
+        assert!(needs_zsh("printf", &sv(&["%q", "a"])));
+        assert!(!needs_zsh("cd", &sv(&[])));
+        assert!(plain_printf(&sv(&[
+            "--",
+            "%s %d %x %o %f %c %%\\n",
+            "a",
+            "1",
+            "2",
+            "3",
+            "4.5",
+            "z"
+        ])));
+        assert!(!plain_printf(&sv(&[])));
+        assert!(!plain_printf(&sv(&["%q", "a"])));
+        assert!(plain_printf(&sv(&["plain"])));
+        assert_eq!(umask_text(&sh, 0o022), "0022\n");
+        sh.opts.zsh = true;
+        assert_eq!(umask_text(&sh, 0o022), "022\n");
+        sh.opts.zsh = false;
+        assert_eq!(ok(echo_sh(&sv(&["-n", "hi", "there"]), &mut io)), 0);
+        assert_eq!(ok(echo_sh(&sv(&["-e", "a\\nb"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "echo", &sv(&["-n", "a", "b"]), &mut io)), 0);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "echo",
+                &sv(&["-e", "a\\nb\\e\\x41\\0101\\q\\cZ"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "echo", &sv(&["-E", "a\\nb"]), &mut io)), 0);
+        sh.opts.zsh = true;
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "echo",
+                &sv(&["-n", "a\\tb\\101\\x42"]),
+                &mut io
+            )),
+            0
+        );
+        sh.opts.zsh = false;
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "printf",
+                &sv(&[
+                    "%%|%-5s|%.2s|%04x|%c|%u|%o",
+                    "a",
+                    "xyz",
+                    "15",
+                    "Z",
+                    "7",
+                    "8"
+                ]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "pwd", &sv(&["-P"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "pwd", &sv(&["-L"]), &mut io)), 0);
+        sh.funcs.insert(
+            "myfn".into(),
+            std::rc::Rc::new(crate::ast::Command::Simple(crate::ast::SimpleCmd::default())),
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "type",
+                &sv(&["myfn", "echo", "if", "sh", "no_such_cmd_xyz"]),
+                &mut io
+            )),
+            1
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "command",
+                &sv(&["-v", "myfn", "echo", "sh"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "command",
+                &sv(&["-V", "myfn", "echo", "sh"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "unset", &sv(&["-f", "myfn"]), &mut io)), 0);
+        assert_eq!(
+            ok(run(&mut sh, "unset", &sv(&["-v", "UNSET_ME"]), &mut io)),
+            0
+        );
+        sh.positional = sv(&["p1", "p2", "p3"]);
+        assert_eq!(ok(run(&mut sh, "shift", &sv(&["1"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "shift", &sv(&["9"]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "umask", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "umask", &sv(&["022"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "jobs", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "wait", &sv(&[]), &mut io)), 0);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "set",
+                &sv(&[
+                    "-e", "-u", "-x", "+e", "+u", "+x", "-o", "pipefail", "+o", "pipefail", "+o"
+                ]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "export",
+                &sv(&["EX_TEST=1", "EX_BARE"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "export", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "readonly", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "set", &sv(&[]), &mut io)), 0);
+        // `test` happy paths: -e/-f/-d/-r/-x/-L, -a/-o, integer/string ops, `!`, `(`
+        assert_eq!(
+            test(&sv(&["-e", &f1_s, "-a", "-f", &f1_s, "-a", "-r", &f1_s])),
+            0
+        );
+        assert_eq!(
+            test(&sv(&["-d", &dir.to_string_lossy(), "-o", "-L", &f1_s])),
+            0
+        );
+        assert_eq!(
+            test(&sv(&[
+                "10", "-gt", "2", "-a", "2", "-le", "2", "-a", "a", "=", "a", "-a", "a", "!=", "b"
+            ])),
+            0
+        );
+        assert_eq!(test(&sv(&["!", "-f", &missing_s])), 0);
+        assert_eq!(test(&sv(&["!", "(", "-f", &missing_s, ")"])), 0);
+        // `getopts` non-silent missing optarg + attached option + done
+        let _ = sh.set_var("OPTIND", "1".into());
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-b", "-a"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("OPT"), "b");
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&["a:b", "OPT", "-b", "-a"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("OPT"), "?");
+        let _ = sh.set_var("OPTIND", "1".into());
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "getopts",
+                &sv(&[":a:b", "OPT", "-a"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("OPT"), ":");
+        assert_eq!(sh.var_str("OPTARG"), "a");
+        // `dirs -p` without `-v`, `cd -L`/`-P` with HOME/OLDPWD/replace
+        let saved_cwd2 = std::env::current_dir().unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let _ = sh.set_var("HOME", dir.to_string_lossy().into_owned());
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "cd",
+                &sv(&["-P", &sub.to_string_lossy()]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "cd", &sv(&["-L", ".."]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "cd", &sv(&["-"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "cd", &sv(&[]), &mut io)), 0);
+        assert_eq!(
+            ok(run(&mut sh, "cd", &sv(&["nope_not_in_pwd", "x"]), &mut io)),
+            1
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "pushd",
+                &sv(&[&sub.to_string_lossy()]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["-p"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["-v"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["-l"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "pushd", &sv(&["+1"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "pushd", &sv(&["-0"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "popd", &sv(&["+0"]), &mut io)), 0);
+        let _ = run(&mut sh, "popd", &sv(&[]), &mut io);
+        let _ = std::env::set_current_dir(&saved_cwd2);
+        // `history` with a real file
+        let hist_file = dir.join("hist.txt");
+        std::fs::write(&hist_file, "echo one\necho two\n").unwrap();
+        let _ = sh.set_var("RUSH_HISTFILE", hist_file.to_string_lossy().into_owned());
+        assert_eq!(ok(run(&mut sh, "history", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["1"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "history", &sv(&["-c"]), &mut io)), 0);
+        // `alias` / `unalias` / `hash`
+        assert_eq!(ok(run(&mut sh, "alias", &sv(&["ll=ls -l"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "alias", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "alias", &sv(&["ll"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "unalias", &sv(&["ll"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "hash", &sv(&["sh"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "hash", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "hash", &sv(&["-r"]), &mut io)), 0);
+
+        // Wave H split closures in `builtins.rs`: `echo_sh` via `run`, `eval`, `wait` non-child pid,
+        // `jobs` with entry, `fg`/`bg`, unsupported builtin, `printf --` octal/hex/`%q`,
+        // `source` real file, `getopts` via `sh.positional`.
+        sh.opts.sh_echo = true;
+        assert_eq!(ok(run(&mut sh, "echo", &sv(&["-n", "shmode"]), &mut io)), 0);
+        sh.opts.sh_echo = false;
+        assert_eq!(ok(run(&mut sh, "eval", &sv(&["echo", "ev"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "wait", &sv(&["999999"]), &mut io)), 127);
+        assert_eq!(ok(run(&mut sh, "jobs", &sv(&[]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "fg", &sv(&[]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "bg", &sv(&[]), &mut io)), 1);
+        assert_eq!(ok(run(&mut sh, "ulimit", &sv(&[]), &mut io)), 2);
+        assert_eq!(
+            ok(printf(&sv(&["--", "\\0101\\x42%q\\n", "a b"]), &mut io)),
+            0
+        );
+        let src_ok = dir.join("good_src.sh");
+        std::fs::write(&src_ok, "SRC_OK=42\n").unwrap();
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "source",
+                &sv(&[&src_ok.to_string_lossy()]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(sh.var_str("SRC_OK"), "42");
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "source",
+                &sv(&[&dir.join("missing_src.sh").to_string_lossy()]),
+                &mut io
+            )),
+            1
+        );
+        sh.positional = sv(&["-a", "val", "-b"]);
+        let _ = sh.set_var("OPTIND", "1".into());
+        assert_eq!(
+            ok(run(&mut sh, "getopts", &sv(&["a:b", "GOPT"]), &mut io)),
+            0
+        );
+        assert_eq!(sh.var_str("GOPT"), "a");
+        assert_eq!(sh.var_str("OPTARG"), "val");
+        assert_eq!(
+            ok(run(&mut sh, "getopts", &sv(&["a:b", "GOPT"]), &mut io)),
+            0
+        );
+        assert_eq!(sh.var_str("GOPT"), "b");
+        assert_eq!(
+            ok(run(&mut sh, "getopts", &sv(&["a:b", "GOPT"]), &mut io)),
+            1
+        );
+
+        // Wave J: `set --`, `set -o noclobber`, `getopts` usage error, `trap --`
+        assert_eq!(ok(run(&mut sh, "set", &sv(&["--", "x", "y"]), &mut io)), 0);
+        assert_eq!(sh.positional, sv(&["x", "y"]));
+        assert_eq!(
+            ok(run(&mut sh, "set", &sv(&["-o", "noclobber"]), &mut io)),
+            2
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "set",
+                &sv(&["-o", "errexit", "+o", "errexit"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "getopts", &sv(&[]), &mut io)), 2);
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "trap",
+                &sv(&["--", "echo t", "EXIT"]),
+                &mut io
+            )),
+            0
+        );
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["-", "EXIT"]), &mut io)), 0);
+        // Wave O + P: `current_pwd` with `$PWD` unset, `jobs` with `job_ctl`, `kill` with `zsh`,
+        // `UNSUPPORTED` builtin (`fc`), `wait` on real child, and `zsh_only` (`sh.opts.zsh = true` + `in_zsh`)
+        let old_pwd = sh.vars.remove("PWD");
+        assert!(!current_pwd(&sh).is_empty());
+        if let Some(p) = old_pwd {
+            sh.vars.insert("PWD".into(), p);
+        }
+        sh.job_ctl = true;
+        assert_eq!(sh.eval_str("/bin/sleep 0.1 &").ok(), Some(0));
+        assert_eq!(ok(run(&mut sh, "jobs", &[], &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "wait", &[], &mut io)), 0);
+        sh.job_table.clear();
+        sh.job_ctl = false;
+        assert_eq!(ok(run(&mut sh, "shopt", &[], &mut io)), 2);
+        sh.opts.zsh = true;
+        let my_pid_s = std::process::id().to_string();
+        assert_eq!(
+            ok(run(&mut sh, "kill", &sv(&["-BOGUS", &my_pid_s]), &mut io)),
+            1
+        );
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "kill",
+                &sv(&["-s", "CONT", &my_pid_s]),
+                &mut io
+            )),
+            0
+        );
+        let _ = run(&mut sh, "echo", &sv(&["\\u0041"]), &mut io);
+        sh.opts.zsh = false;
+        // `wait` on a real background job pid
+        assert_eq!(sh.eval_str("/bin/sleep 0.05 &").ok(), Some(0));
+        if let Some(bg_pid) = sh.jobs.last().copied() {
+            assert_eq!(
+                ok(run(&mut sh, "wait", &sv(&[&bg_pid.to_string()]), &mut io)),
+                0
+            );
+        }
+
+        // Wave Q: `set -o pipefail`, `getopts` silent unknown opt & `--`, `trap "" USR1` (SIG_IGN), `dirs -c`
+        assert_eq!(
+            ok(run(
+                &mut sh,
+                "set",
+                &sv(&["-o", "pipefail", "+o", "pipefail", "-u", "+u"]),
+                &mut io
+            )),
+            0
+        );
+        sh.positional = sv(&["-x", "--", "rest"]);
+        let _ = sh.set_var("OPTIND", "1".into());
+        assert_eq!(
+            ok(run(&mut sh, "getopts", &sv(&[":a", "GOPT"]), &mut io)),
+            0
+        );
+        assert_eq!(sh.var_str("OPTARG"), "x");
+        assert_eq!(
+            ok(run(&mut sh, "getopts", &sv(&[":a", "GOPT"]), &mut io)),
+            1
+        );
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["", "USR1"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "trap", &sv(&["-", "USR1"]), &mut io)), 0);
+        assert_eq!(ok(run(&mut sh, "dirs", &sv(&["-c"]), &mut io)), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

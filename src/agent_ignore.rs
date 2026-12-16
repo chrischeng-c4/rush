@@ -244,3 +244,165 @@ impl Rules {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-ignore-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn glob_and_rule_parsing_and_matching() {
+        assert!(matches!(glob("**"), Some(Part::Folders)));
+        assert!(glob(".").is_none());
+        assert!(glob("..").is_none());
+        assert!(glob("a**b").is_none());
+        assert!(glob("[").is_none());
+        assert!(glob("[]").is_none());
+        assert!(glob("[!]").is_none());
+        assert!(glob("[a[b]").is_none());
+        assert!(glob("a{b}").is_none());
+        assert!(glob("a]b").is_none());
+        assert!(glob("a\\b").is_none());
+
+        assert!(rule("", 0).unwrap().is_none());
+        assert!(rule("# comment", 0).unwrap().is_none());
+        assert!(rule("/", 0).unwrap().is_none());
+        assert!(rule("a\\b", 0).is_err());
+
+        let r_hash = rule("\\#note", 0).unwrap().unwrap();
+        assert!(!r_hash.taken_back);
+        assert!(matches!(r_hash.about, About::Name));
+        let r_bang = rule("!\\!keep", 0).unwrap().unwrap();
+        assert!(r_bang.taken_back);
+
+        // Character ranges, negation, `?`, `*` backtracking
+        let Some(Part::Glob(toks)) = glob("a*[0-9]?[!x-z]z") else {
+            panic!("expected glob");
+        };
+        assert!(matches_name(&toks, "a_foo_5_az"));
+        assert!(!matches_name(&toks, "a_foo_5_yz"));
+        assert!(!matches_name(&toks, "b5az"));
+        let Some(Part::Glob(neg_caret)) = glob("[^a-c]*") else {
+            panic!("expected glob");
+        };
+        assert!(matches_name(&neg_caret, "d123"));
+        assert!(!matches_name(&neg_caret, "b123"));
+        let Some(Part::Glob(exact)) = glob("abc") else {
+            panic!("expected glob");
+        };
+        assert!(matches_name(&exact, "abc"));
+        assert!(!matches_name(&exact, "abcd"));
+
+        // Path matching with `**`
+        let p_end = vec![Part::Glob(vec![Token::Char('a')]), Part::Folders];
+        assert!(matches_path(&p_end, &["a", "b", "c"]));
+        assert!(!matches_path(&p_end, &["a"]));
+        let p_mid = vec![
+            Part::Glob(vec![Token::Char('a')]),
+            Part::Folders,
+            Part::Glob(vec![Token::Char('z')]),
+        ];
+        assert!(matches_path(&p_mid, &["a", "z"]));
+        assert!(matches_path(&p_mid, &["a", "x", "y", "z"]));
+        assert!(!matches_path(&p_mid, &["a", "x"]));
+    }
+
+    #[test]
+    fn rules_read_decide_and_truncate() {
+        let dir = tmp_dir("rules");
+        let gi = dir.join(".gitignore");
+        std::fs::write(
+            &gi,
+            "\u{feff}# header\n\
+             *.log\n\
+             !keep.log\n\
+             build/\n\
+             /root_only.txt\n\
+             sub/**/gen.rs\n\
+             **\n\
+             !important.txt\n",
+        )
+        .unwrap();
+
+        let mut rules = Rules::default();
+        assert_eq!(rules.len(), 0);
+        rules.read(dir.to_str().unwrap(), "").unwrap();
+        let base_len = rules.len();
+        assert!(base_len >= 6);
+
+        assert_eq!(
+            rules.decide("important.txt", "./important.txt", false),
+            Some(Decision::TakenBack)
+        );
+        assert_eq!(
+            rules.decide("anything.txt", "anything.txt", false),
+            Some(Decision::Ignored)
+        );
+
+        // Test anchored & path rules without trailing `**`
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join(".gitignore"),
+            "*.tmp\n!ok.tmp\nonlydir/\n/here.txt\na/b/*.c\n",
+        )
+        .unwrap();
+        let mut r2 = Rules::default();
+        r2.read(sub.to_str().unwrap(), "sub/").unwrap();
+        let n_sub = r2.len();
+        assert_eq!(
+            r2.decide("x.tmp", "sub/x.tmp", false),
+            Some(Decision::Ignored)
+        );
+        assert_eq!(
+            r2.decide("ok.tmp", "sub/ok.tmp", false),
+            Some(Decision::TakenBack)
+        );
+        assert_eq!(r2.decide("onlydir", "sub/onlydir", false), None);
+        assert_eq!(
+            r2.decide("onlydir", "sub/onlydir", true),
+            Some(Decision::Ignored)
+        );
+        assert_eq!(
+            r2.decide("here.txt", "sub/here.txt", false),
+            Some(Decision::Ignored)
+        );
+        assert_eq!(r2.decide("here.txt", "sub/deep/here.txt", false), None);
+        assert_eq!(
+            r2.decide("f.c", "./a/b/f.c", false),
+            Some(Decision::Ignored)
+        );
+        r2.truncate(0);
+        assert_eq!(r2.len(), 0);
+        assert!(n_sub > 0);
+
+        // `.gitignore` as a directory is skipped silently
+        let d_gi = dir.join("dir_gi");
+        std::fs::create_dir_all(d_gi.join(".gitignore")).unwrap();
+        r2.read(d_gi.to_str().unwrap(), "").unwrap();
+
+        // `.gitignore` as a symlink or non-UTF8 returns Err
+        let s_gi = dir.join("sym_gi");
+        std::fs::create_dir_all(&s_gi).unwrap();
+        symlink(&gi, s_gi.join(".gitignore")).unwrap();
+        assert!(r2.read(s_gi.to_str().unwrap(), "").is_err());
+
+        let bad_utf8 = dir.join("bad_utf8");
+        std::fs::create_dir_all(&bad_utf8).unwrap();
+        std::fs::write(bad_utf8.join(".gitignore"), [0xffu8, 0xfe]).unwrap();
+        assert!(r2.read(bad_utf8.to_str().unwrap(), "").is_err());
+        // Wave V: single-char bracket class `[ab]` in `glob`
+        assert!(glob("[ab]c").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

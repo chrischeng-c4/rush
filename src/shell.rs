@@ -905,7 +905,7 @@ impl Shell {
 
     pub fn child_exit(&mut self, st: i32) -> ! {
         let st = self.run_exit_trap().unwrap_or(st);
-        unsafe { libc::_exit(st & 0xff) }
+        sys::exit_process(st & 0xff)
     }
 
     /// The value is the new exit status, if the action gives one.
@@ -2591,7 +2591,7 @@ impl Shell {
         if pid == 0 {
             let writer = unsafe { libc::fork() };
             if writer != 0 {
-                unsafe { libc::_exit((writer < 0) as i32) }
+                sys::exit_process((writer < 0) as i32)
             }
             // an open output would keep the reader of this command waiting
             sys::close(r);
@@ -2606,7 +2606,7 @@ impl Shell {
                 }
                 ok = sys::write_all(w, &chunk[..n as usize]);
             }
-            unsafe { libc::_exit(0) }
+            sys::exit_process(0)
         }
         sys::close(w);
         if pid < 0 || self.wait_pid(pid) != 0 {
@@ -2813,6 +2813,7 @@ impl Shell {
                 self.telem_active = false;
                 crate::ipc::send_telem_exec_upgrade("rush_ext");
             }
+            sys::flush_coverage();
             unsafe {
                 libc::execve(cpath.as_ptr(), ptrs.as_ptr(), env.raw);
                 let e = sys::errno();
@@ -2898,4 +2899,156 @@ fn rush_external_enabled(vars: &HashMap<String, Var>, temp: &[(String, String)])
     }
     vars.get("RUSH_EXTERNAL")
         .is_some_and(|v| v.exported && v.val == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_vars_jobs_traps_pipes_and_external_helpers() {
+        let mut sh = Shell::new();
+        assert_eq!(flow_status(Err(Flow::Break(1))), 0);
+
+        // `record_history` ignores blank lines
+        let before = sh.history_entries.len();
+        sh.record_history("   ");
+        assert_eq!(sh.history_entries.len(), before);
+
+        // `PATH` mutation clears `path_cache`; readonly `unset_var` returns false
+        sh.path_cache.insert("k".into(), "v".into());
+        let _ = sh.set_var("PATH", "/bin:/usr/bin".into());
+        assert!(sh.path_cache.is_empty());
+        sh.path_cache.insert("k".into(), "v".into());
+        assert!(sh.unset_var("PATH"));
+        assert!(sh.path_cache.is_empty());
+        let _ = sh.set_var("PATH", "/bin:/usr/bin".into());
+
+        sh.vars.insert(
+            "RO_TEST".into(),
+            Var {
+                val: "1".into(),
+                exported: false,
+                readonly: true,
+            },
+        );
+        assert!(!sh.unset_var("RO_TEST"));
+
+        // `search_path` empty component, `git_usable`, `tool_usable`
+        let _ = Shell::search_path(":/bin", "sh");
+        let _ = sh.git_usable("git");
+        assert!(!sh.git_usable("/no/such/git"));
+        assert!(!sh.tool_usable("definitely_not_installed_xyz"));
+
+        // Job helpers: `find_job` empty, `fg`/`bg` errors, `signal_job` error, `hangup_jobs`
+        assert!(sh.find_job(None).is_err());
+        assert_eq!(sh.fg(None), 1);
+        assert_eq!(sh.bg(None), 1);
+        sh.job_table.push(Job {
+            id: 1,
+            pgid: 999_999,
+            pids: vec![999_999],
+            cmd: "sleep 1".into(),
+            stopped: true,
+            tmodes: None,
+        });
+        assert!(sh.signal_job("%1", 0).is_err());
+        sh.job_stopped(999_999);
+        sh.hangup_jobs();
+        sh.job_table.clear();
+        assert_eq!(sh.wait_pid(999_999), 127);
+
+        // `eval_str` syntax error, `<>` redir, ambiguous redirect, `[[ ... ]]` cond error & short-circuit
+        let mut tmp_file = std::env::temp_dir();
+        tmp_file.push(format!("rush-unit-shell-rw-{}", std::process::id()));
+        assert_eq!(sh.eval_str("if true; then").ok(), Some(2));
+        assert_eq!(
+            sh.eval_str(&format!("true <> {}", tmp_file.display())).ok(),
+            Some(0)
+        );
+        let _ = std::fs::remove_file(&tmp_file);
+        assert_eq!(sh.eval_str("echo a > \"\"").ok(), Some(1));
+
+        sh.opts.zsh = true;
+        let run_zsh = |sh: &mut Shell, s: &str| {
+            let p = parser::parse_zsh(s).unwrap();
+            sh.run_program(&p)
+        };
+        assert_eq!(run_zsh(&mut sh, "[[ '' && x ]]").ok(), Some(1));
+        assert_eq!(run_zsh(&mut sh, "[[ '' || x ]]").ok(), Some(0));
+        assert!(run_zsh(&mut sh, "[[ 1/0 -eq 0 ]]").is_err());
+        sh.opts.zsh = false;
+
+        // `splice_alias` non-simple alias error
+        sh.interactive = true;
+        sh.aliases.insert("badal".into(), "echo a; echo b".into());
+        assert_eq!(sh.eval_str("badal").ok(), Some(1));
+        sh.interactive = false;
+
+        // `temp` PATH save/restore & fused pipe with `pipefail`
+        let _ = sh.eval_str("PATH=/bin true");
+        sh.opts.pipefail = true;
+        assert_eq!(sh.eval_str("false | cat").ok(), Some(1));
+        sh.opts.pipefail = false;
+
+        // `run_exit_trap` with zsh Abort, `feed`, `capture`, `rush_external_enabled`
+        sh.opts.zsh = true;
+        sh.traps.insert(0, "echo $((1/0))".into());
+        assert_eq!(sh.run_exit_trap(), Some(1));
+        sh.opts.zsh = false;
+
+        assert!(rush_external_enabled(
+            &sh.vars,
+            &[("RUSH_EXTERNAL".into(), "1".into())]
+        ));
+        assert!(!rush_external_enabled(
+            &sh.vars,
+            &[("RUSH_EXTERNAL".into(), "0".into())]
+        ));
+
+        // Close split gaps & cover `shell.rs` compound/var/redir/function/trap/alias/job paths
+        let sdir = std::env::temp_dir().join(format!("rush-unit-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sdir);
+        std::fs::create_dir_all(&sdir).unwrap();
+        let out_f = sdir.join("out.txt");
+        let script = format!(
+            "X=10; export Y=20; \
+             if [ \"$X\" -eq 10 ]; then R=yes; elif [ \"$X\" -eq 5 ]; then R=no; else R=other; fi; \
+             for i in 1 2 3; do if [ \"$i\" -eq 2 ]; then continue; fi; S=\"$S$i\"; done; \
+             N=0; while [ \"$N\" -lt 3 ]; do N=$((N + 1)); if [ \"$N\" -eq 2 ]; then break; fi; done; \
+             until [ \"$N\" -ge 3 ]; do N=$((N + 1)); done; \
+             case \"$R\" in yes) C=1;; *) C=2;; esac; \
+             myf() {{ local loc=99; echo \"$1:$loc\"; return 0; }}; \
+             myf hi > '{out}'; \
+             echo \"line-$C-$S-$N\" >> '{out}'; \
+             ! false && true || false; \
+             {{ echo grp; }} >> '{out}'",
+            out = out_f.display()
+        );
+        assert_eq!(sh.eval_str(&script).ok(), Some(0));
+        let txt = std::fs::read_to_string(&out_f).unwrap();
+        assert!(txt.contains("hi:99"));
+        assert!(txt.contains("line-1-13-3"));
+        assert!(txt.contains("grp"));
+        sh.job_begin();
+        sh.job_adopt(999_998);
+        sh.reap_jobs();
+        sh.job_end();
+        sh.job_table.clear();
+        // Wave I: `pop_temp` error restore paths (builtin & external redirect failure with temp env)
+        assert_eq!(sh.eval_str("TMP_A=1 echo hi > \"\"").ok(), Some(1));
+        assert_eq!(
+            sh.eval_str("TMP_B=1 cat < /no/such/file_xyz_rush").ok(),
+            Some(1)
+        );
+        // Wave P: `Shell::capture` (wait & done paths)
+        let cap_ok = sh.capture(&["/bin/echo".into(), "cap_ok".into()], &[]);
+        assert!(matches!(
+            cap_ok,
+            Some((0, ref b)) if String::from_utf8_lossy(b).contains("cap_ok")
+        ));
+        let cap_missing = sh.capture(&["/no/such/rush_cap_bin_xyz".into()], &[]);
+        assert!(matches!(cap_missing, Some((127, _))));
+        let _ = std::fs::remove_dir_all(&sdir);
+    }
 }

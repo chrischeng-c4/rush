@@ -2,6 +2,27 @@
 
 use std::ffi::{CStr, CString};
 
+/// Flush LLVM source-based coverage counters when built under `cargo llvm-cov`.
+/// Compiles to a zero-cost no-op in non-coverage builds.
+#[inline]
+pub fn flush_coverage() {
+    #[cfg(coverage)]
+    unsafe {
+        extern "C" {
+            fn __llvm_profile_write_file() -> libc::c_int;
+        }
+        __llvm_profile_write_file();
+    }
+}
+
+/// Terminate the process immediately with `code`, flushing LLVM coverage data first
+/// when built under `#[cfg(coverage)]`.
+#[inline]
+pub fn exit_process(code: i32) -> ! {
+    flush_coverage();
+    unsafe { libc::_exit(code) }
+}
+
 pub fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }

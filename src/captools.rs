@@ -395,3 +395,32 @@ pub fn which(args: &[String], io: &mut Io) -> Option<i32> {
     }
     Some(status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn captools_error_and_fallback_branches() {
+        let mut io = Io::capture();
+        assert_eq!(put(&mut io, Err("boom")), Some(1));
+        assert_eq!(put(&mut io, Ok("ok".into())), Some(0));
+        assert_eq!(whoami(&sv(&[]), &mut io), Some(0));
+        assert_eq!(hostname(&sv(&[]), &mut io), Some(0));
+        assert_eq!(uname(&sv(&["-a"]), &mut io), Some(0));
+        assert!(id(&sv(&["-Z"]), &mut io).is_none());
+        assert!(id(&sv(&["root"]), &mut io).is_none());
+        assert!(group_name_for_id(999_999).is_none());
+        assert_eq!(processor_from_machine("x86_64"), "i386");
+        assert_eq!(processor_from_machine("riscv64"), "riscv64");
+        assert!(uname(&sv(&["-Z"]), &mut io).is_none());
+        assert!(uname(&sv(&["extra"]), &mut io).is_none());
+        assert!(hostname(&sv(&["-Z"]), &mut io).is_none());
+        assert!(which(&sv(&["-Z", "sh"]), &mut io).is_none());
+        assert!(!is_program("/no/such/program"));
+    }
+}

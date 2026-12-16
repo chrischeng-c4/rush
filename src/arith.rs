@@ -396,3 +396,40 @@ pub fn parse_int(t: &str) -> Option<i64> {
     };
     Some(if neg { v.wrapping_neg() } else { v })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arith_operators_recursion_short_circuit_and_bases() {
+        let mut sh = Shell::new();
+        assert_eq!(eval("   ", &mut sh).unwrap(), 0);
+        assert!(eval("1 2", &mut sh).is_err());
+
+        // Comma, assignment, ternary errors, short-circuit `||` & `&&`, `>=`, negative exponent, unary `+`, missing `)`
+        assert_eq!(eval("a=1, a+=2, a", &mut sh).unwrap(), 3);
+        assert_eq!(eval("1 || (1/0)", &mut sh).unwrap(), 1);
+        assert_eq!(eval("0 || 5", &mut sh).unwrap(), 1);
+        assert_eq!(eval("0 && (1/0)", &mut sh).unwrap(), 0);
+        assert_eq!(eval("5 >= 5", &mut sh).unwrap(), 1);
+        assert_eq!(eval("+42", &mut sh).unwrap(), 42);
+        assert_eq!(eval("0 ? 1/0 : 7", &mut sh).unwrap(), 7);
+        assert!(eval("1 ? 2", &mut sh).is_err());
+        assert!(eval("0 ? 2", &mut sh).is_err());
+        assert!(eval("2 ** -1", &mut sh).is_err());
+        assert!(eval("(1 + 2", &mut sh).is_err());
+
+        // Recursion limit on self-referential variable
+        let _ = sh.set_var("LOOP", "LOOP".into());
+        assert!(eval("LOOP", &mut sh).is_err());
+
+        // `parse_int` bases & errors
+        assert_eq!(parse_int("-16#ff"), Some(-255));
+        assert_eq!(parse_int("2#1010"), Some(10));
+        assert!(parse_int("").is_none());
+        assert!(parse_int("1#0").is_none());
+        assert!(parse_int("37#0").is_none());
+        assert_eq!(int_of("-0x10", true), Some(-16));
+    }
+}

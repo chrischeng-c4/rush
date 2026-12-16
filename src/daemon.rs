@@ -1524,4 +1524,491 @@ mod imp {
         }
         Ok(fd)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+
+        static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let n = TMP_SEQ.fetch_add(1, AtomOrd::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("rush-unit-daemon-{}-{tag}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn make_socketpair() -> (i32, i32) {
+            let mut sp = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) },
+                0
+            );
+            (sp[0], sp[1])
+        }
+
+        #[test]
+        fn daemon_state_telemetry_routes_and_debug_log_rotation() {
+            let dir = temp_dir("state");
+            let kq = unsafe { libc::kqueue() };
+            assert!(kq >= 0);
+
+            let mut st = DaemonState::new(dir.clone(), 2);
+            // Enable debug trace for session s1
+            st.sessions.entry("s1".into()).or_default().debug_trace = true;
+
+            // pid=0 ignored
+            st.record_start(kq, &Json::Object(vec![("pid".into(), Json::Int(0))]));
+            st.record_exec_upgrade(kq, &Json::Object(vec![("pid".into(), Json::Int(0))]));
+
+            // Exercise all routes through start -> end (and duplicate pid finalize + exec_handoff ESRCH)
+            let routes = [
+                ("rush_inproc", ""),
+                ("rush_daemon", ""),
+                ("rush_ext", ""),
+                ("fallback_zsh", "zsh_only"),
+                ("fallback_bash", "bash_only"),
+                ("fallback_sh", "sh_only"),
+                ("blocked", ""),
+                ("custom_route", ""),
+            ];
+            for (idx, (route, reason)) in routes.iter().enumerate() {
+                let pid = (1000 + idx) as i64;
+                let start = Json::Object(vec![
+                    ("pid".into(), Json::Int(pid)),
+                    ("sid".into(), Json::Str("s1".into())),
+                    ("ts".into(), Json::Int(1000)),
+                    ("route".into(), Json::Str((*route).into())),
+                    ("reason".into(), Json::Str((*reason).into())),
+                    ("form".into(), Json::Str(format!("form-{idx}"))),
+                    ("exec".into(), Json::Bool(false)),
+                ]);
+                st.record_start(kq, &start);
+                if idx == 0 {
+                    // Starting same pid again finalizes previous
+                    st.record_start(kq, &start);
+                }
+                let end = Json::Object(vec![
+                    ("pid".into(), Json::Int(pid)),
+                    ("ts".into(), Json::Int(5_000_000)),
+                    ("cpu_us".into(), Json::Int(250)),
+                    ("gate_wait_us".into(), Json::Int(10)),
+                    ("route".into(), Json::Str((*route).into())),
+                ]);
+                st.record_end(&end);
+            }
+
+            // exec_handoff on dead pid -> ESRCH immediate finalize
+            let dead_pid = 999_999i64;
+            st.record_start(
+                kq,
+                &Json::Object(vec![
+                    ("pid".into(), Json::Int(dead_pid)),
+                    ("sid".into(), Json::Str("s1".into())),
+                    ("route".into(), Json::Str("rush_ext".into())),
+                    ("exec".into(), Json::Bool(true)),
+                ]),
+            );
+            assert!(!st.active_cmds.contains_key(&(dead_pid as u32)));
+
+            // exec_upgrade on dead pid -> ESRCH immediate finalize
+            st.record_start(
+                kq,
+                &Json::Object(vec![
+                    ("pid".into(), Json::Int(dead_pid)),
+                    ("sid".into(), Json::Str("s1".into())),
+                    ("route".into(), Json::Str("rush_inproc".into())),
+                    ("exec".into(), Json::Bool(false)),
+                ]),
+            );
+            st.record_exec_upgrade(
+                kq,
+                &Json::Object(vec![
+                    ("pid".into(), Json::Int(dead_pid)),
+                    ("route".into(), Json::Str("fallback_zsh".into())),
+                ]),
+            );
+            assert!(!st.active_cmds.contains_key(&(dead_pid as u32)));
+
+            // `query_pid_cpu_us` for self and invalid pid
+            let _ = query_pid_cpu_us(std::process::id());
+            assert_eq!(query_pid_cpu_us(999_999), 0);
+
+            // `record_proc_exit` on active cmd
+            let my_pid = std::process::id();
+            st.record_start(
+                kq,
+                &Json::Object(vec![
+                    ("pid".into(), Json::Int(my_pid as i64)),
+                    ("sid".into(), Json::Str("s1".into())),
+                    ("route".into(), Json::Str("rush_ext".into())),
+                    ("exec".into(), Json::Bool(true)),
+                ]),
+            );
+            st.record_proc_exit(my_pid);
+
+            let status = st.status_json();
+            assert!(status.get_u64("total_calls").unwrap() >= 10);
+            assert_eq!(status.get_u64("fallback_zsh_calls").unwrap(), 2);
+            assert_eq!(status.get_u64("fallback_bash_calls").unwrap(), 1);
+            assert_eq!(status.get_u64("fallback_sh_calls").unwrap(), 1);
+            assert_eq!(status.get_u64("blocked_calls").unwrap(), 1);
+
+            st.flush_stats_atomic();
+            assert!(dir.join("stats.json").exists());
+
+            // Debug log rotation (> 256 KiB) + empty safe_sid -> debug-0.log
+            append_debug_log(&dir, "!!!", "hello\n");
+            assert!(dir.join("debug-0.log").exists());
+            let big = "x".repeat(200 * 1024) + "\n";
+            append_debug_log(&dir, "rot", &big);
+            append_debug_log(&dir, "rot", &big);
+            let meta = std::fs::metadata(dir.join("debug-rot.log")).unwrap();
+            assert!(meta.len() > 256 * 1024 && meta.len() < 360 * 1024);
+
+            sys::close(kq);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn daemon_uds_and_fifo_rpc_gate_and_pool() {
+            let dir = temp_dir("rpc");
+            let kq = unsafe { libc::kqueue() };
+            assert!(kq >= 0);
+            let mut st = DaemonState::new(dir.clone(), 1);
+
+            let (s1, c1) = make_socketpair();
+            let (s2, c2) = make_socketpair();
+            st.clients.insert(
+                s1,
+                RpcClient {
+                    read_buf: Vec::new(),
+                    holding_gate: false,
+                    queued_gate: false,
+                    gate_enqueued_ns: 0,
+                },
+            );
+            st.clients.insert(
+                s2,
+                RpcClient {
+                    read_buf: Vec::new(),
+                    holding_gate: false,
+                    queued_gate: false,
+                    gate_enqueued_ns: 0,
+                },
+            );
+
+            // Invalid JSON, unknown op, status, set_gate (missing + valid), set_debug, reset_stats, gate_release
+            assert!(!st.handle_rpc_line(kq, s1, "{bad"));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("invalid json"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"nope"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("unknown op"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"status"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("daemon_pid"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"set_gate"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("missing limit"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"set_gate","limit":1}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("gate_limit"));
+            assert!(!st.handle_rpc_line(
+                kq,
+                s1,
+                r#"{"op":"set_debug","session_id":"s1","enabled":true}"#
+            ));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("\"ok\":true"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"reset_stats"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("\"ok\":true"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"gate_release","pid":999}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("\"ok\":true"));
+
+            // Gate acquire: c1 gets slot, c1 duplicate immediate ok, c2 queues, closing c1 drains c2!
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"gate_acquire"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("\"ok\":true"));
+            assert!(!st.handle_rpc_line(kq, s1, r#"{"op":"gate_acquire"}"#));
+            assert!(ipc::read_line_fd(c1).unwrap().contains("\"ok\":true"));
+            assert!(!st.handle_rpc_line(kq, s2, r#"{"op":"gate_acquire"}"#));
+            assert_eq!(st.gate_queue.len(), 1);
+            st.close_client(kq, s1);
+            assert!(ipc::read_line_fd(c2).unwrap().contains("\"ok\":true"));
+            st.close_client(kq, s2);
+            sys::close(c1);
+            sys::close(c2);
+
+            // Detached worker pool dispatch (offline fallback, zero network): gh_read, gh_write, glab_read, glab_write, gcloud_read
+            for op in [
+                "gh_read",
+                "gh_write",
+                "glab_read",
+                "glab_write",
+                "gcloud_read",
+            ] {
+                let (sa, ca) = make_socketpair();
+                st.clients.insert(
+                    sa,
+                    RpcClient {
+                        read_buf: Vec::new(),
+                        holding_gate: false,
+                        queued_gate: false,
+                        gate_enqueued_ns: 0,
+                    },
+                );
+                let req = format!(r#"{{"op":"{op}","argv":[]}}"#);
+                assert!(st.handle_rpc_line(kq, sa, &req));
+                let reply = ipc::read_line_fd(ca).unwrap();
+                assert!(reply.contains("\"ok\""));
+                sys::close(ca);
+            }
+
+            // FIFO RPC coverage
+            let make_reply_fifo = |name: &str| -> i32 {
+                let p = dir.join(name);
+                let c = sys::cstr(&p.to_string_lossy());
+                let _ = std::fs::remove_file(&p);
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                let rfd = sys::open(&p.to_string_lossy(), libc::O_RDWR | libc::O_CLOEXEC, 0);
+                assert!(rfd >= 0);
+                rfd
+            };
+            st.handle_fifo_rpc_line(kq, "{bad");
+            st.handle_fifo_rpc_line(kq, r#"{"op":"status","reply":"../escape"}"#);
+            assert!(!write_fifo_reply(&dir, "../bad", b"x"));
+            assert!(!write_fifo_path(&dir.join("no-such-fifo"), b"x"));
+
+            let rf = make_reply_fifo("r1.fifo");
+            st.handle_fifo_rpc_line(kq, r#"{"op":"set_gate","reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("missing limit"));
+            st.handle_fifo_rpc_line(kq, r#"{"op":"set_gate","limit":1,"reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("gate_limit"));
+            st.handle_fifo_rpc_line(
+                kq,
+                r#"{"op":"set_debug","session_id":"f1","enabled":false,"reply":"r1.fifo"}"#,
+            );
+            assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\":true"));
+            st.handle_fifo_rpc_line(kq, r#"{"op":"reset_stats","reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\":true"));
+            st.handle_fifo_rpc_line(kq, r#"{"op":"status","reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("daemon_pid"));
+            st.handle_fifo_rpc_line(kq, r#"{"op":"unknown","reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("unknown op"));
+            st.handle_fifo_rpc_line(kq, r#"{"op":"gate_acquire","pid":0,"reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("missing pid"));
+
+            let my_pid = std::process::id();
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(r#"{{"op":"gate_acquire","pid":{my_pid},"reply":"r1.fifo"}}"#),
+            );
+            assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\":true"));
+            // Duplicate acquire on same pid
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(r#"{{"op":"gate_acquire","pid":{my_pid},"reply":"r1.fifo"}}"#),
+            );
+            assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\":true"));
+            // Dead pid queued directly -> skipped in drain_gate_queue
+            st.fifo_gate_queue.push_back((999_999, "r1.fifo".into(), 0));
+            st.handle_fifo_rpc_line(kq, &format!(r#"{{"op":"gate_release","pid":{my_pid}}}"#));
+            assert_eq!(st.gate_active, 0);
+
+            // FIFO pool dispatch
+            st.handle_fifo_rpc_line(kq, r#"{"op":"gcloud_read","argv":[],"reply":"r1.fifo"}"#);
+            assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\""));
+
+            sys::close(rf);
+            st.gh_pool.stop();
+            sys::close(kq);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn daemon_cli_errors_and_live_loop_shutdown() {
+            assert_eq!(run_daemon(&["--dir".into()]), 2);
+            assert_eq!(run_daemon(&["--gate-limit".into(), "nope".into()]), 2);
+            assert_eq!(run_daemon(&["--bogus".into()]), 2);
+            // Uncreatable daemon dir (`cannot create`)
+            assert_eq!(
+                run_daemon(&["--dir".into(), "/dev/null/sub_rush_d".into()]),
+                1
+            );
+            // `telem.fifo` and `rpc.fifo` creation failures (pre-existing directory at fifo path)
+            let bad_tf = PathBuf::from(format!("/tmp/rd-{}-badtf", std::process::id()));
+            let _ = std::fs::remove_dir_all(&bad_tf);
+            std::fs::create_dir_all(bad_tf.join("telem.fifo")).unwrap();
+            assert_eq!(
+                run_daemon(&["--dir".into(), bad_tf.to_string_lossy().into_owned()]),
+                1
+            );
+            let _ = std::fs::remove_dir_all(&bad_tf);
+
+            let bad_rf = PathBuf::from(format!("/tmp/rd-{}-badrf", std::process::id()));
+            let _ = std::fs::remove_dir_all(&bad_rf);
+            std::fs::create_dir_all(bad_rf.join("rpc.fifo")).unwrap();
+            assert_eq!(
+                run_daemon(&["--dir".into(), bad_rf.to_string_lossy().into_owned()]),
+                1
+            );
+            let _ = std::fs::remove_dir_all(&bad_rf);
+
+            // Use a short `/tmp/rd-<pid>` path so macOS 104-byte sockaddr_un never truncates on CI!
+            let dir = PathBuf::from(format!("/tmp/rd-{}-live", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir_s = dir.to_string_lossy().into_owned();
+            let dir_client = dir.clone();
+            let t = std::thread::spawn(move || {
+                run_daemon(&["--dir".into(), dir_s, "--gate-limit".into(), "1".into()])
+            });
+
+            // Wait until stats.json appears
+            for _ in 0..50 {
+                if dir_client.join("stats.json").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(dir_client.join("stats.json").exists());
+
+            // Second daemon instance sees flock busy and exits 0 immediately
+            assert_eq!(
+                run_daemon(&["--dir".into(), dir_client.to_string_lossy().into_owned()]),
+                0
+            );
+
+            // Send status RPC (over UDS if permitted, else FIFO)
+            let resp = ipc::rpc_call(
+                &dir_client,
+                &Json::Object(vec![("op".into(), Json::Str("status".into()))]),
+                1000,
+            )
+            .unwrap();
+            assert_eq!(resp.get_bool("ok"), Some(true));
+
+            // Exercise UDS `telem.sock` + chunked UDS `rpc.sock` + gate queueing + EOF release when UDS is permitted (CI/non-sandbox)
+            let telem_sock = dir_client.join("telem.sock");
+            if telem_sock.exists() {
+                if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+                    let pkt = format!(
+                        "{{\"ev\":\"start\",\"pid\":{},\"sid\":\"u\",\"route\":\"rush_inproc\",\"form\":\"uds_test\"}}\n",
+                        std::process::id()
+                    );
+                    let _ = sock.send_to(pkt.as_bytes(), &telem_sock);
+                }
+            }
+            let rpc_sock = dir_client.join("rpc.sock");
+            if rpc_sock.exists() {
+                if let Ok(fd1) = ipc::connect_unix_stream(&rpc_sock, 500) {
+                    // Send a chunked RPC line in 2 writes to exercise `read_buf` assembly + gate_acquire
+                    let req = format!(
+                        "{{\"op\":\"gate_acquire\",\"pid\":{},\"session_id\":\"u\",\"tool\":\"cargo\",\"weight\":1}}\n",
+                        std::process::id()
+                    );
+                    let half = req.len() / 2;
+                    sys::write_all(fd1, &req.as_bytes()[..half]);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    sys::write_all(fd1, &req.as_bytes()[half..]);
+                    let line1 = ipc::read_line_fd(fd1).unwrap_or_default();
+                    assert!(line1.contains("\"ok\":true"));
+
+                    // Second client queues behind fd1, then wakes when fd1 closes (EOF release -> drain_gate_queue!)
+                    if let Ok(fd2) = ipc::connect_unix_stream(&rpc_sock, 500) {
+                        let req2 = format!(
+                            "{{\"op\":\"gate_acquire\",\"pid\":{},\"session_id\":\"u2\",\"tool\":\"cargo\",\"weight\":1}}\n",
+                            std::process::id()
+                        );
+                        sys::write_all(fd2, req2.as_bytes());
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        sys::close(fd1); // triggers EOF cleanup + drain_gate_queue!
+                        let line2 = ipc::read_line_fd(fd2).unwrap_or_default();
+                        assert!(line2.contains("\"ok\":true"));
+                        sys::close(fd2);
+                    } else {
+                        sys::close(fd1);
+                    }
+                }
+            }
+
+            // Exercise FIFO gate acquire + queued FIFO gate acquire + release (covers `fifo_gate_queue` & `drain_gate_queue`)
+            let my_pid = std::process::id();
+            let ppid = unsafe { libc::getppid() as u32 };
+            let g1 = ipc::rpc_call_fifo(
+                &dir_client,
+                &Json::Object(vec![
+                    ("op".into(), Json::Str("gate_acquire".into())),
+                    ("pid".into(), Json::Int(my_pid as i64)),
+                    ("session_id".into(), Json::Str("f1".into())),
+                    ("tool".into(), Json::Str("cargo".into())),
+                    ("weight".into(), Json::Int(1)),
+                ]),
+                1000,
+            );
+            assert!(g1.is_ok());
+            let dir_q = dir_client.clone();
+            let q_thread = std::thread::spawn(move || {
+                ipc::rpc_call_fifo(
+                    &dir_q,
+                    &Json::Object(vec![
+                        ("op".into(), Json::Str("gate_acquire".into())),
+                        ("pid".into(), Json::Int(ppid as i64)),
+                        ("session_id".into(), Json::Str("f2".into())),
+                        ("tool".into(), Json::Str("cargo".into())),
+                        ("weight".into(), Json::Int(1)),
+                    ]),
+                    2000,
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let _ = ipc::rpc_call_fifo(
+                &dir_client,
+                &Json::Object(vec![
+                    ("op".into(), Json::Str("gate_release".into())),
+                    ("pid".into(), Json::Int(my_pid as i64)),
+                ]),
+                1000,
+            );
+            let g2 = q_thread.join().unwrap();
+            assert!(g2.is_ok());
+            let _ = ipc::rpc_call_fifo(
+                &dir_client,
+                &Json::Object(vec![
+                    ("op".into(), Json::Str("gate_release".into())),
+                    ("pid".into(), Json::Int(ppid as i64)),
+                ]),
+                1000,
+            );
+            let _ = ipc::rpc_call_fifo(
+                &dir_client,
+                &Json::Object(vec![
+                    ("op".into(), Json::Str("set_gate".into())),
+                    ("limit".into(), Json::Int(2)),
+                ]),
+                1000,
+            );
+
+            // Send telemetry via FIFO (including a dead pid to exercise EVFILT_TIMER reaping)
+            let tf = dir_client.join("telem.fifo");
+            let tfd = sys::open(&tf.to_string_lossy(), libc::O_WRONLY | libc::O_NONBLOCK, 0);
+            if tfd >= 0 {
+                let msg = format!(
+                    "{{\"ev\":\"start\",\"pid\":{},\"sid\":\"t\",\"route\":\"rush_inproc\",\"form\":\"echo\"}}\n{{\"ev\":\"end\",\"pid\":{},\"cpu_us\":5}}\n{{\"ev\":\"start\",\"pid\":999998,\"sid\":\"t\",\"route\":\"rush_inproc\",\"form\":\"dead\"}}\n",
+                    std::process::id(),
+                    std::process::id()
+                );
+                sys::write_all(tfd, msg.as_bytes());
+                sys::close(tfd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2150));
+
+            // Error paths on helpers
+            assert!(open_fifo_rdwr(&dir_client.join("no_dir/x.fifo")).is_err());
+            assert!(bind_unix_dgram(&dir_client.join("no_dir/x.sock")).is_err());
+            assert!(bind_unix_stream(&dir_client.join("no_dir/x.sock")).is_err());
+
+            // Trigger clean shutdown via signal handler helper
+            handle_signal(libc::SIGTERM);
+            assert_eq!(t.join().unwrap(), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

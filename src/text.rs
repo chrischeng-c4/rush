@@ -1809,3 +1809,175 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
     }
     Some(f.status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-text-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn text_grep_sed_sort_uniq_cut_tr_find_edges() {
+        let dir = temp_dir("main");
+        let f1 = dir.join("a.txt");
+        let bin = dir.join("b.bin");
+        std::fs::write(&f1, "hello world\n123\n-5.50\n-10.25\n").unwrap();
+        std::fs::write(&bin, b"hi\0match\n").unwrap();
+        let f1_s = f1.to_string_lossy().into_owned();
+        let bin_s = bin.to_string_lossy().into_owned();
+
+        let mut io = Io::capture();
+
+        // `Lines` read error on bad fd
+        let mut lr = Lines::new("grep", &[]);
+        lr.fd = Some(-1);
+        lr.started = true;
+        lr.name = "bad".into();
+        assert!(lr.next(&mut io).is_none());
+        assert!(lr.failed);
+
+        // `grep`: `--`, binary file fallback, unsupported flags, bad regex, `-e` missing
+        assert_eq!(grep(&sv(&["--", "hello", &f1_s]), &mut io), Some(0));
+        assert!(grep(&sv(&["match", &bin_s]), &mut io).is_none());
+        assert!(grep(&sv(&[]), &mut io).is_none());
+        assert!(grep(&sv(&["-Z", "pat", &f1_s]), &mut io).is_none());
+        assert!(grep(&sv(&["-e"]), &mut io).is_none());
+        assert!(grep(&sv(&["[bad", &f1_s]), &mut io).is_none());
+
+        // `sed`: bracket classes `[:alpha:]`, `-nE` combined, parse failures
+        let mut out_items = Vec::new();
+        assert!(sed_parse("s/[^][:alpha:]]/X/g;", true, true, &mut out_items).is_some());
+        assert!(sed_parse("", false, false, &mut out_items).is_some());
+        assert!(sed_parse("s/a/b/Z", false, false, &mut out_items).is_none());
+        assert!(sed_parse("s/a/b\n/", false, false, &mut out_items).is_none());
+        assert!(sed_parse("s/a", false, false, &mut out_items).is_none());
+        assert!(sed_parse("9999999999999999999999p", false, false, &mut out_items).is_none());
+        assert!(sed_parse("x", false, false, &mut out_items).is_none());
+        assert!(sed(&sv(&[]), &mut io).is_none());
+        assert_eq!(sed(&sv(&["-nE", "s/hello/HI/p", &f1_s]), &mut io), Some(0));
+        assert!(sed(&sv(&["-Z", "p", &f1_s]), &mut io).is_none());
+
+        // `sort`: numeric comparisons (negatives, trailing fractional zeros, thousands sep), bad flags
+        let n1 = parse_num(b"-10.200", Some(b','));
+        let n2 = parse_num(b"-5.50", Some(b','));
+        assert_eq!(cmp_num(&n1, &n2), std::cmp::Ordering::Less);
+        let n3 = parse_num(b"1,000.00", Some(b','));
+        assert_eq!(n3.int, b"1000");
+        assert!(sort(&sv(&["-Z", &f1_s]), &mut io).is_none());
+        assert!(sort(&sv(&["-k", "bad", &f1_s]), &mut io).is_none());
+
+        // `uniq`, `cut`, `tr`, `find`
+        assert!(uniq(&sv(&["-Z", &f1_s]), &mut io).is_none());
+        assert!(cut_list("").is_none());
+        assert!(cut_list("0").is_none());
+        assert!(cut_list("3-1").is_none());
+        assert!(cut(&sv(&["-Z", &f1_s]), &mut io).is_none());
+        assert!(cut(&sv(&["-d", "ab", "-f", "1", &f1_s]), &mut io).is_none());
+        assert!(cut(&sv(&[&f1_s]), &mut io).is_none());
+
+        for cls in [
+            "[:alnum:]",
+            "[:upper:]",
+            "[:lower:]",
+            "[:blank:]",
+            "[:punct:]",
+            "\\r\\\\",
+        ] {
+            assert!(tr_set(cls).is_some());
+        }
+        assert!(tr_set("").is_none());
+        assert!(tr_set("[:bogus:]").is_none());
+        assert!(tr_set("\\z").is_none());
+        assert!(tr_set("z-a").is_none());
+        assert!(tr(&sv(&[]), &mut io).is_none());
+        assert!(tr(&sv(&["-Z", "a", "b"]), &mut io).is_none());
+        assert!(tr(&sv(&["[:upper:]", "[:alnum:]"]), &mut io).is_none());
+        assert!(tr(&sv(&["a"]), &mut io).is_none());
+
+        assert_eq!(kind_of(0), b'?');
+        assert!(find(&sv(&[&dir.to_string_lossy(), "-unknown"]), &mut io).is_none());
+        assert!(find(&sv(&[&dir.to_string_lossy(), "-maxdepth", "abc"]), &mut io).is_none());
+        assert_eq!(
+            find(&sv(&[&dir.join("no_such").to_string_lossy()]), &mut io),
+            Some(1)
+        );
+
+        // Close split gaps in `text.rs`: happy paths for `grep`, `sed`, `sort`, `uniq`, `cut`, `find`
+        let tf = dir.join("sample.txt");
+        std::fs::write(&tf, "beta:2\nalpha:1\nalpha:1\ngamma:3\n").unwrap();
+        let tfs = tf.to_string_lossy().into_owned();
+        assert_eq!(grep(&sv(&["-n", "-i", "ALPHA", &tfs]), &mut io), Some(0));
+        assert_eq!(grep(&sv(&["-c", "-v", "gamma", &tfs]), &mut io), Some(0));
+        assert_eq!(grep(&sv(&["-l", "beta", &tfs]), &mut io), Some(0));
+        assert_eq!(grep(&sv(&["-F", "-o", "alpha", &tfs]), &mut io), Some(0));
+        assert_eq!(grep(&sv(&["-E", "alpha|beta", &tfs]), &mut io), Some(0));
+        assert_eq!(sed(&sv(&["-n", "1,2p", &tfs]), &mut io), Some(0));
+        assert_eq!(sed(&sv(&["s/alpha/ALPHA/g", &tfs]), &mut io), Some(0));
+        assert_eq!(sed(&sv(&["/gamma/d", &tfs]), &mut io), Some(0));
+        assert_eq!(sort(&sv(&["-u", "-r", &tfs]), &mut io), Some(0));
+        assert!(sort(&sv(&["-t:", "-k2,2n", &tfs]), &mut io).is_none());
+        assert_eq!(sort(&sv(&["-n", &tfs]), &mut io), Some(0));
+        assert_eq!(uniq(&sv(&["-c", &tfs]), &mut io), Some(0));
+        assert_eq!(uniq(&sv(&["-d", &tfs]), &mut io), Some(0));
+        assert_eq!(uniq(&sv(&["-u", &tfs]), &mut io), Some(0));
+        assert_eq!(cut(&sv(&["-d:", "-f1,2", &tfs]), &mut io), Some(0));
+        assert_eq!(cut(&sv(&["-c1-4", &tfs]), &mut io), Some(0));
+        assert_eq!(
+            find(
+                &sv(&[
+                    &dir.to_string_lossy(),
+                    "-maxdepth",
+                    "2",
+                    "-type",
+                    "f",
+                    "-name",
+                    "*.txt"
+                ]),
+                &mut io
+            ),
+            Some(0)
+        );
+
+        // Wave K: `sed_regex_text` custom delim escapes, `tr` upper/lower class checks, `find` unreadable dir
+        assert!(sed(&sv(&["s#a\\#b#c#", &tfs]), &mut io).is_none());
+        assert!(sed(&sv(&["s/alpha/\\1/", &tfs]), &mut io).is_none());
+        assert!(sed(&sv(&["s/a\\tb/x/", &tfs]), &mut io).is_none());
+        assert_eq!(sed(&sv(&["s/a\\/b/x/", &tfs]), &mut io), Some(0));
+        assert!(tr(&sv(&["[:lower:]", "[:upper:]", "extra"]), &mut io).is_none());
+        assert!(tr(&sv(&["[:upper:]", "[:upper:]"]), &mut io).is_none());
+        assert!(tr(&sv(&["[:lower:]", "[:lower:]"]), &mut io).is_none());
+        let locked = dir.join("locked_find");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let _ = find(&sv(&[&dir.to_string_lossy()]), &mut io);
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        // Wave Q: `tr_set` escapes & ranges + `parse_num` leading space/minus
+        assert_eq!(
+            tr_set("\\n\\ta-c").map(|(v, _)| v),
+            Some(vec![b'\n', b'\t', b'a', b'b', b'c'])
+        );
+        assert!(tr_set("z-a").is_none());
+        let _ = parse_num(b"  -42", None);
+        let _ = parse_num(b"  +3.5", Some(b'.'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

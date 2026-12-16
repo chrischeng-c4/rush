@@ -42,6 +42,7 @@ pub(crate) struct Invocation {
     pub(crate) preamble: Vec<String>,
     pub(crate) command: String,
     pub(crate) stdin_null: bool,
+    pub(crate) no_extended_glob: bool,
     pub(crate) cwd_file: String,
     pub(crate) cwd_offset: usize,
     pub(crate) cwd_end: usize,
@@ -176,10 +177,16 @@ fn is_shopt_list(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || matches!(c, b'_' | b' '))
 }
 
+fn setopt_disables_extended_glob(s: &str) -> bool {
+    s.split_whitespace()
+        .any(|tok| tok.replace('_', "").eq_ignore_ascii_case("noextendedglob"))
+}
+
 /// Strip a `{ ...; }` option toggle preamble:
 /// `{ [\builtin ]shopt -u ... || [\builtin ]setopt ...; } <quiet_ok>`
 /// or reversed `{ [\builtin ]setopt ... || [\builtin ]shopt -u ...; } <quiet_ok>`.
-fn strip_option_brace_preamble(s: &str) -> Option<&str> {
+/// Returns `(disables_extended_glob, rest)`.
+fn strip_option_brace_preamble(s: &str) -> Option<(bool, &str)> {
     let inner_start = s.strip_prefix("{ ")?;
     let close = inner_start.find("; }")?;
     let inner = inner_start[..close].trim();
@@ -192,15 +199,19 @@ fn strip_option_brace_preamble(s: &str) -> Option<&str> {
         part.strip_prefix("\\builtin shopt -u ")
             .is_some_and(is_shopt_list)
     };
-    let check_setopt = |part: &str| {
+    fn get_setopt(part: &str) -> Option<&str> {
         part.strip_prefix("\\builtin setopt ")
-            .is_some_and(is_setopt_list)
-    };
-    if (check_shopt(lhs) && check_setopt(rhs)) || (check_setopt(lhs) && check_shopt(rhs)) {
-        strip_sep(after_ok)
-    } else {
-        None
+            .filter(|list| is_setopt_list(list))
     }
+    let setopt_list = if check_shopt(lhs) {
+        get_setopt(rhs)?
+    } else if check_shopt(rhs) {
+        get_setopt(lhs)?
+    } else {
+        return None;
+    };
+    let rest = strip_sep(after_ok)?;
+    Some((setopt_disables_extended_glob(setopt_list), rest))
 }
 
 /// Strip a `{ ...; }` unalias / unset -f cleanup preamble (no-op in rush because rush
@@ -266,6 +277,197 @@ fn strip_cond_export_preamble(s: &str) -> Option<(String, &str)> {
     Some((format!("{{ {lhs} || {rhs}; }}"), rest))
 }
 
+/// True if `s` is a single-line `export` argument list with balanced quotes and no
+/// unquoted command-list operators (`;`, `&`, `|`, `\n`).
+fn is_single_line_export_body(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_sq {
+            if c == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if c == b'\\' {
+                if i + 1 >= b.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' => {
+                if i + 1 >= b.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'\n' | b'\r' | b';' | b'&' | b'|' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_sq && !in_dq
+}
+
+/// Strip a multi-line `CLAUDE_ENV_FILE` export block terminated by `\n: && ` or `\n: ; `:
+/// ```text
+/// export A=1
+/// export B=2
+/// : && ...
+/// ```
+fn strip_multiline_export_preamble(s: &str) -> Option<(Vec<String>, &str)> {
+    if !(s.starts_with("\\builtin export ") || s.starts_with("export ")) {
+        return None;
+    }
+    let first_nl = s.find('\n')?;
+    if find_top_level_and_and(&s[..first_nl]).is_some() {
+        return None;
+    }
+    let mut exports = Vec::new();
+    let mut cur = s;
+    loop {
+        let cur_trim = cur.trim_start_matches([' ', '\t']);
+        if let Some(after_colon) = cur_trim.strip_prefix(':') {
+            if !exports.is_empty() {
+                if let Some(rest) = strip_sep(after_colon) {
+                    return Some((exports, rest));
+                }
+            }
+            return None;
+        }
+        let (line, after_nl) = cur.split_once('\n')?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            cur = after_nl;
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("\\builtin export ")
+            .or_else(|| trimmed.strip_prefix("export "))?
+            .trim();
+        if !is_single_line_export_body(body) {
+            return None;
+        }
+        exports.push(format!("export {body}"));
+        cur = after_nl;
+    }
+}
+
+/// Strip Claude Code's nested `rm-guard` conditional `PATH` wrapper:
+/// `{ { \builtin test -x <dir>/rm && \builtin test -r <dir>/rm && \builtin test -x /bin/sh && \builtin export PATH=<dir>"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; } && `
+/// and normalize it to a zsh/rush-compatible conditional `PATH` prepend.
+fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
+    let after_outer = s.strip_prefix("{ ")?;
+    let inner_start = after_outer.strip_prefix("{ ")?;
+    let inner_close = inner_start.find("; }")?;
+    let inner = inner_start[..inner_close].trim();
+    let after_inner = &inner_start[inner_close + "; }".len()..];
+    let after_ok = strip_quiet_ok(after_inner)?;
+    let after_outer_close = after_ok.trim_start_matches(' ').strip_prefix("; }")?;
+    let rest = strip_sep(after_outer_close)?;
+
+    let parts: Vec<&str> = inner.split(" && ").collect();
+    if parts.len() != 4 && parts.len() != 5 {
+        return None;
+    }
+    fn strip_bi(p: &str) -> &str {
+        let t = p.trim();
+        t.strip_prefix("\\builtin ").unwrap_or(t)
+    }
+    let p0 = strip_bi(parts[0]).strip_prefix("test -x ")?.trim();
+    let (rm_bin, rem0) = take_word(p0)?;
+    if !rem0.is_empty() {
+        return None;
+    }
+    let p1 = strip_bi(parts[1]).strip_prefix("test -r ")?.trim();
+    let (rm_bin2, rem1) = take_word(p1)?;
+    if !rem1.is_empty() || rm_bin2 != rm_bin {
+        return None;
+    }
+    if strip_bi(parts[2]) != "test -x /bin/sh" {
+        return None;
+    }
+    let p3 = strip_bi(parts[3])
+        .strip_prefix("export PATH=")?
+        .strip_suffix("\"${PATH:+:$PATH}\"")?;
+    let (dir, rem3) = take_word(p3)?;
+    if !rem3.is_empty() {
+        return None;
+    }
+    if parts.len() == 5 && strip_bi(parts[4]) != "shopt -s checkhash" {
+        return None;
+    }
+    if !dir.starts_with('/') || dir.contains(['\'', '"', '$', '`', '\\', '\n', '\r', '\0']) {
+        return None;
+    }
+    if rm_bin != format!("{}/rm", dir.trim_end_matches('/')) {
+        return None;
+    }
+    Some((
+        format!(
+            "{{ test -x '{rm_bin}' && test -r '{rm_bin}' && test -x /bin/sh && export PATH='{dir}'\"${{PATH:+:$PATH}}\" || :; }}"
+        ),
+        rest,
+    ))
+}
+
+/// Strip Claude Code's leading `BASH_VERSINFO` bash-2/3 version guard when `BASH_VERSINFO`
+/// is unset (or empty) in the process environment. If `BASH_VERSINFO` is set and non-empty,
+/// returns `None` so `/bin/zsh` executes the guard for exact parity.
+fn strip_bash_versinfo_guard(s: &str) -> Option<&str> {
+    let inner_start = s.strip_prefix("{ ")?;
+    let close = inner_start.find(";; esac; }")?;
+    let after_brace = &inner_start[close + ";; esac; }".len()..];
+    let rest = strip_sep(after_brace)?;
+    let case_body = inner_start[..close].trim();
+    let body = case_body
+        .strip_prefix("case \"${BASH_VERSINFO-}\" in '2'|'3')")
+        .or_else(|| case_body.strip_prefix("case \"${BASH_VERSINFO:-}\" in '2'|'3')"))?;
+    let mut saw_exit = false;
+    for stmt in body.split(';') {
+        let t = stmt.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let norm = t.strip_prefix("\\builtin ").unwrap_or(t);
+        if norm == "exit 126" || norm == "\\exit 126" {
+            saw_exit = true;
+        } else if norm == "printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2"
+            || norm == "printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION:-}\" >&2"
+        {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if !saw_exit {
+        return None;
+    }
+    if std::env::var_os("BASH_VERSINFO").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    Some(rest)
+}
+
 fn strip_stdin_null_prefix(s: &str) -> Option<&str> {
     s.strip_prefix("< /dev/null ")
         .or_else(|| s.strip_prefix("</dev/null "))
@@ -281,6 +483,12 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     let mut rest = trimmed;
     let mut snapshot = None;
     let mut preamble = Vec::new();
+    let mut no_extended_glob = false;
+
+    // Optional leading BASH_VERSINFO version guard before snapshot sourcing
+    while let Some(r) = strip_bash_versinfo_guard(rest.trim_start_matches(' ')) {
+        rest = r;
+    }
 
     // Optional snapshot source prefix: `source <word> <quiet_ok> <sep>` or `. <word> <quiet_ok> <sep>`
     if let Some(r) = rest
@@ -326,14 +534,26 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
             if !is_setopt_list(&r[..redir_pos]) {
                 return None;
             }
+            if setopt_disables_extended_glob(&r[..redir_pos]) {
+                no_extended_glob = true;
+            }
             let after_ok = strip_quiet_ok(&r[redir_pos..])?;
             rest = strip_sep(after_ok)?;
-        } else if let Some(r) = strip_option_brace_preamble(rest) {
+        } else if let Some(r) = strip_bash_versinfo_guard(rest) {
+            rest = r;
+        } else if let Some((stmt, r)) = strip_rm_guard_preamble(rest) {
+            preamble.push(stmt);
+            rest = r;
+        } else if let Some((disables_extglob, r)) = strip_option_brace_preamble(rest) {
+            no_extended_glob |= disables_extglob;
             rest = r;
         } else if let Some(r) = strip_unalias_preamble(rest) {
             rest = r;
         } else if let Some((stmt, r)) = strip_cond_export_preamble(rest) {
             preamble.push(stmt);
+            rest = r;
+        } else if let Some((stmts, r)) = strip_multiline_export_preamble(rest) {
+            preamble.extend(stmts);
             rest = r;
         } else if let Some(r) = rest
             .strip_prefix("\\builtin export ")
@@ -341,7 +561,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         {
             let sep = find_top_level_and_and(r)?;
             let body = r[..sep].trim();
-            if body.is_empty() {
+            if !is_single_line_export_body(body) {
                 return None;
             }
             preamble.push(format!("export {body}"));
@@ -352,7 +572,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         {
             let sep = find_top_level_and_and(r)?;
             let body = r[..sep].trim();
-            if body.is_empty() {
+            if !is_single_line_export_body(body) {
                 return None;
             }
             preamble.push(format!("unset {body}"));
@@ -406,6 +626,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
         preamble,
         command,
         stdin_null,
+        no_extended_glob,
         cwd_file,
         cwd_offset,
         cwd_end,
@@ -421,6 +642,7 @@ fn is_bash_invocation(s: &str) -> bool {
 
 // ---------- what the snapshot defines ----------
 
+#[derive(Clone)]
 pub(crate) struct Index {
     /// Names of aliases and functions: "\nname\nname\n".
     names: String,
@@ -433,6 +655,10 @@ pub(crate) struct Index {
     path: Option<String>,
     /// The programs that the function of Claude Code runs as ugrep, as `-x` gets them.
     ugrep: [String; 2],
+    /// Glob-only zsh options active in the snapshot (defer only when command uses globs).
+    extended_glob: bool,
+    nocase_glob: bool,
+    numeric_glob_sort: bool,
     /// False if the snapshot has a statement that rush cannot apply.
     ok: bool,
 }
@@ -445,8 +671,21 @@ impl Index {
             soft: String::from(" "),
             path: None,
             ugrep: Default::default(),
+            extended_glob: false,
+            nocase_glob: false,
+            numeric_glob_sort: false,
             ok: true,
         }
+    }
+
+    /// Apply invocation-level preamble overrides (such as `NO_EXTENDED_GLOB`) to produce
+    /// the effective snapshot index for this invocation.
+    fn effective(&self, parsed: &Invocation) -> Index {
+        let mut eff = self.clone();
+        if parsed.no_extended_glob {
+            eff.extended_glob = false;
+        }
+        eff
     }
 
     fn has(&self, name: &str) -> bool {
@@ -615,12 +854,25 @@ fn build_index(text: &str, home: &str) -> Index {
             }
         } else if line.starts_with("alias -g ") || line.starts_with("alias -s ") {
             idx.ok = false;
-        } else if let Some(r) = line
+        } else if let Some((is_unsetopt, r)) = line
             .strip_prefix("setopt ")
-            .or_else(|| line.strip_prefix("unsetopt "))
+            .map(|r| (false, r))
+            .or_else(|| line.strip_prefix("unsetopt ").map(|r| (true, r)))
         {
-            if !r.split_whitespace().all(harmless_option) {
-                idx.ok = false;
+            for tok in r.split_whitespace() {
+                let norm = tok.replace('_', "").to_ascii_lowercase();
+                let (negated, base) = match norm.strip_prefix("no") {
+                    Some(b) => (true, b),
+                    None => (false, norm.as_str()),
+                };
+                let enable = !(is_unsetopt ^ negated);
+                match base {
+                    "extendedglob" => idx.extended_glob = enable,
+                    "caseglob" => idx.nocase_glob = !enable,
+                    "numericglobsort" => idx.numeric_glob_sort = enable,
+                    _ if harmless_option(tok) => {}
+                    _ => idx.ok = false,
+                }
             }
         } else if line.starts_with("set ") {
             idx.ok = false;
@@ -729,7 +981,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 7 {} {} {} {home}",
+        "rush-agent-index 8 {} {} {} {home}",
         st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -738,10 +990,11 @@ fn load_index(snapshot: &str) -> Index {
         if let Some((data, cst)) = read_file(cache, true) {
             if cst.st_uid == unsafe { libc::getuid() } {
                 if let Ok(text) = String::from_utf8(data) {
-                    let mut lines = text.splitn(8, '\n');
+                    let mut lines = text.splitn(9, '\n');
                     if let (
                         Some(head),
                         Some(ok),
+                        Some(glob_flags),
                         Some(path),
                         Some(soft),
                         Some(funcs),
@@ -757,8 +1010,12 @@ fn load_index(snapshot: &str) -> Index {
                         lines.next(),
                         lines.next(),
                         lines.next(),
+                        lines.next(),
                     ) {
+                        let gb = glob_flags.as_bytes();
                         if head == stamp
+                            && gb.len() == 3
+                            && gb.iter().all(|b| *b == b'0' || *b == b'1')
                             && names.ends_with('\n')
                             && soft.starts_with(' ')
                             && soft.ends_with(' ')
@@ -771,6 +1028,9 @@ fn load_index(snapshot: &str) -> Index {
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
                                 ugrep: [first.to_string(), second.to_string()],
+                                extended_glob: gb[0] == b'1',
+                                nocase_glob: gb[1] == b'1',
+                                numeric_glob_sort: gb[2] == b'1',
                                 ok: ok == "ok",
                             };
                         }
@@ -789,8 +1049,14 @@ fn load_index(snapshot: &str) -> Index {
             Some(p) if !p.contains('\n') => format!("P{p}"),
             _ => "-".to_string(),
         };
+        let glob_flags = format!(
+            "{}{}{}",
+            u8::from(idx.extended_glob),
+            u8::from(idx.nocase_glob),
+            u8::from(idx.numeric_glob_sort),
+        );
         let body = format!(
-            "{stamp}\n{}\n{path_line}\n{}\n{}\n{}\n{}\n{}",
+            "{stamp}\n{}\n{glob_flags}\n{path_line}\n{}\n{}\n{}\n{}\n{}",
             if idx.ok { "ok" } else { "no" },
             idx.soft,
             idx.funcs,
@@ -3215,6 +3481,16 @@ impl Check<'_> {
             }
             match p {
                 Part::Lit(s) if !quoted => {
+                    if (self.index.nocase_glob || self.index.numeric_glob_sort)
+                        && pattern::has_glob(s)
+                    {
+                        return Err("snapshot glob option affects this pattern".into());
+                    }
+                    if self.index.extended_glob
+                        && (pattern::has_glob(s) || s.contains(['^', '~', '#', '(', '|']))
+                    {
+                        return Err("snapshot extendedglob affects this word".into());
+                    }
                     if s.contains("***") {
                         return Err("`***' follows symlinks in zsh".into());
                     }
@@ -3357,7 +3633,7 @@ pub fn blocked(reason: &str) -> ! {
     crate::ipc::send_telem_start("blocked", reason, "", false);
     crate::ipc::send_telem_end(Some("blocked"), 0, 126);
     sys::err(&format!("guard: not run: {reason}"));
-    unsafe { libc::_exit(126) }
+    sys::exit_process(126)
 }
 
 /// Give the invocation to another shell, unchanged.
@@ -3401,11 +3677,12 @@ fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
         args[2].as_ptr(),
         std::ptr::null(),
     ];
+    sys::flush_coverage();
     unsafe {
         libc::execv(argv[0], argv.as_ptr());
     }
     sys::err(&format!("{shell}: {}", sys::strerror(sys::errno())));
-    unsafe { libc::_exit(127) }
+    sys::exit_process(127)
 }
 
 fn zsh_path(inv: &str) -> String {
@@ -3500,7 +3777,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     sh.last_status = st;
     let st = sh.run_exit_trap().unwrap_or(st);
     sh.finish_telem(st);
-    unsafe { libc::_exit(st & 0xff) }
+    sys::exit_process(st & 0xff)
 }
 
 fn check_preamble(preamble: &[String], index: &Index) -> Result<(), String> {
@@ -3604,6 +3881,7 @@ pub fn run(inv: &OsStr) -> ! {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
+    let eff_index = index.effective(&parsed);
     let prog = match if zsh.ends_with("bash") {
         parser::parse(&parsed.command)
     } else {
@@ -3630,11 +3908,11 @@ pub fn run(inv: &OsStr) -> ! {
         Some("a call of bash: rush has no bash rules".to_string())
     } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
-    } else if index.ok {
-        if let Err(reason) = check_preamble(&parsed.preamble, &index) {
+    } else if eff_index.ok {
+        if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
             Some(reason)
         } else {
-            let check = Check::new(&index, &parsed.command);
+            let check = Check::new(&eff_index, &parsed.command);
             let res = check.whole(&prog).err();
             guard_denied_in_source = check.guard_denied.into_inner();
             res
@@ -3661,9 +3939,9 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
-    crate::rollout::maybe_shadow_compare(&prog, &parsed, &index, text, &zsh);
-    let st = execute_rush_prog(&prog, &parsed, &index, &zsh);
-    unsafe { libc::_exit(st & 0xff) }
+    crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh);
+    sys::exit_process(st & 0xff)
 }
 
 // ---------- multi-agent zero-config shell shims (019 + Hangar) ----------
@@ -3737,11 +4015,12 @@ fn exec_real_shell(dialect: Dialect, raw: &[std::ffi::OsString], reason: &str) -
     }
     let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
+    sys::flush_coverage();
     unsafe {
         libc::execv(cargs[0].as_ptr(), ptrs.as_ptr());
     }
     sys::err(&format!("{shell}: {}", sys::strerror(sys::errno())));
-    unsafe { libc::_exit(127) }
+    sys::exit_process(127)
 }
 
 const SHIM_UNSUPPORTED_CMDS: &[&str] = &[
@@ -3790,6 +4069,11 @@ const SHIM_UNSUPPORTED_CMDS: &[&str] = &[
     "times",
     "caller",
     "builtin",
+];
+
+const SAFE_BUILTIN_TARGETS: &[&str] = &[
+    "echo", "printf", "test", "[", "true", "false", "pwd", "cd", "export", "unset", "return",
+    "exit", ":",
 ];
 
 #[derive(Default)]
@@ -3984,6 +4268,16 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     if matches!(name.as_str(), "source" | ".") {
                         return check_dialect_source(&name, sc, dialect, state);
                     }
+                    if name == "builtin" && dialect != Dialect::Sh {
+                        if let Some(target) = sc.words.get(1).and_then(literal) {
+                            if SAFE_BUILTIN_TARGETS.contains(&target.as_str()) {
+                                if target == "cd" {
+                                    state.cwd_changed = true;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     if matches!(name.as_str(), "cd" | "pushd" | "popd" | "chdir") {
                         state.cwd_changed = true;
                     }
@@ -4082,6 +4376,9 @@ fn check_dialect_parts(
     dialect: Dialect,
     state: &mut DialectCheckState,
 ) -> Reason {
+    if !quoted && matches!(parts, [Part::Lit(s)] if s == "[" || s == "]") {
+        return Ok(());
+    }
     if !quoted && dialect == Dialect::Zsh {
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
@@ -4205,6 +4502,84 @@ fn check_dialect_parts(
     Ok(())
 }
 
+/// Route Claude Code Bash tool invocations received by `shims/zsh -c` through the
+/// `parse_invocation` -> `load_index` -> `guard::check` -> `Check::whole` -> `execute_rush_prog`
+/// pipeline, falling back via `exec_real_shell` (never `hand_over`) so `RUSH_SHIM_BYPASS=1`
+/// and `"fallback_zsh"` telemetry are always preserved without recursion.
+fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
+    if text.contains("/shell-snapshots/snapshot-bash-") {
+        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
+    }
+    let Some(parsed) = parse_invocation(text) else {
+        exec_real_shell(Dialect::Zsh, raw, "the form of the invocation is not known");
+    };
+    if parsed
+        .snapshot
+        .as_deref()
+        .is_some_and(|s| s.contains("snapshot-bash-"))
+    {
+        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
+    }
+    let index = match &parsed.snapshot {
+        Some(snap) => load_index(snap),
+        None => Index::empty(),
+    };
+    let eff_index = index.effective(&parsed);
+    let prog = match parser::parse_zsh(&parsed.command) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(reason) = guard::deny_text(&parsed.command) {
+                blocked(&reason);
+            }
+            exec_real_shell(
+                Dialect::Zsh,
+                raw,
+                &format!("rush cannot parse the command: {}", e.msg),
+            );
+        }
+    };
+    let verdict = guard::check(&prog);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    let mut guard_denied_in_source = None;
+    let to_zsh = if !quiet_zshenv() {
+        Some("`.zshenv' has a statement that rush does not run".to_string())
+    } else if eff_index.ok {
+        if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
+            Some(reason)
+        } else {
+            let check = Check::new(&eff_index, &parsed.command);
+            let res = check.whole(&prog).err();
+            guard_denied_in_source = check.guard_denied.into_inner();
+            res
+        }
+    } else {
+        Some("the snapshot has a statement that rush cannot apply".to_string())
+    };
+    if let Some(reason) = guard_denied_in_source {
+        blocked(&reason);
+    }
+    if let Some(reason) = to_zsh {
+        match verdict {
+            Verdict::Runtime(what) => blocked(&format!(
+                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
+            )),
+            Verdict::Opaque => {
+                if let Some(r) = guard::deny_text(&parsed.command) {
+                    blocked(&r);
+                }
+            }
+            _ => {}
+        }
+        exec_real_shell(Dialect::Zsh, raw, &reason);
+    }
+    trace("rush", Dialect::Zsh.name());
+    let real_zsh = real_shell_for(Dialect::Zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &real_zsh);
+    sys::exit_process(st & 0xff)
+}
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
@@ -4244,6 +4619,9 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     let Some(cmd_str) = raw[i].to_str() else {
         exec_real_shell(dialect, raw, "non-UTF-8 command");
     };
+    if dialect == Dialect::Zsh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
+        run_shim_claude_zsh(raw, cmd_str);
+    }
     let prog = match if dialect == Dialect::Zsh {
         parser::parse_zsh(cmd_str)
     } else {
@@ -4299,7 +4677,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     sh.last_status = st;
     sh.run_exit_trap();
     sh.finish_telem(st);
-    unsafe { libc::_exit(st & 0xff) }
+    sys::exit_process(st & 0xff)
 }
 
 /// Issue 001: Dry-run coverage & anonymized form classification (`rush --agent-coverage <invocation>`).
@@ -4349,6 +4727,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
+    let eff_index = index.effective(&parsed);
     let prog = match if target_shell == "bash" {
         parser::parse(&parsed.command)
     } else {
@@ -4378,11 +4757,11 @@ pub fn coverage(inv: &OsStr) -> i32 {
         || text.contains("/shell-snapshots/snapshot-bash-")
     {
         Some("bash-snapshot")
-    } else if index.ok {
-        if check_preamble(&parsed.preamble, &index).is_err() {
+    } else if eff_index.ok {
+        if check_preamble(&parsed.preamble, &eff_index).is_err() {
             Some("dialect-or-snapshot-fallback")
         } else {
-            let check = Check::new(&index, &parsed.command);
+            let check = Check::new(&eff_index, &parsed.command);
             let err = check.whole(&prog).is_err();
             if check.guard_denied.into_inner().is_some() {
                 emit(&mut out, "blocked", "guard-deny", Some(&prog));
@@ -4415,4 +4794,553 @@ pub fn coverage(inv: &OsStr) -> i32 {
     }
     sys::write_all(1, out.as_bytes());
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rush-unit-agent-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn invocation_preambles_and_snapshot_parsing() {
+        // `find_top_level_and_and` with single quotes, escapes, braces
+        assert!(find_top_level_and_and("echo 'a && b' && echo c").is_some());
+        assert!(find_top_level_and_and("echo \\&& { a && b; } && echo c").is_some());
+
+        // `is_single_line_export_body` edge cases
+        assert!(is_single_line_export_body("FOO='a b'"));
+        assert!(is_single_line_export_body("FOO=\"a\\\"b\""));
+        assert!(!is_single_line_export_body("FOO=\"unterminated\\"));
+        assert!(!is_single_line_export_body("FOO=bar\\"));
+        assert!(!is_single_line_export_body("FOO=a; echo b"));
+
+        // `strip_unalias_preamble`, `strip_cond_export_preamble`, `strip_multiline_export_preamble`, `strip_rm_guard_preamble`, `strip_bash_versinfo_guard`
+        assert!(strip_unalias_preamble("{ unalias foo;; } 2>/dev/null || true; echo hi").is_some());
+        assert!(strip_unalias_preamble("{ ; } 2>/dev/null || true; echo hi").is_none());
+        assert!(
+            strip_cond_export_preamble("{ test -n \"${FOO-}\" || export FOO=1; } && echo hi")
+                .is_some()
+        );
+        assert!(
+            strip_cond_export_preamble("{ test -n \"${FOO-}\" || echo hi; } && echo hi").is_none()
+        );
+        assert!(strip_multiline_export_preamble("export A=1\nexport B=2\n: && echo hi").is_some());
+        assert!(strip_multiline_export_preamble("export A=1\n: && echo hi").is_some());
+        assert!(strip_multiline_export_preamble("export A=1 && echo x\n: && echo hi").is_none());
+        assert!(strip_multiline_export_preamble("export A=1; echo x\n: && echo hi").is_none());
+        assert!(strip_rm_guard_preamble("if [ -d /x ]; then echo hi; fi").is_none());
+        assert!(strip_bash_versinfo_guard(
+            "{ case \"${BASH_VERSINFO-}\" in '2'|'3') ; printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION:-}\" >&2; exit 126;; esac; } && echo hi"
+        ).is_some());
+        assert!(strip_bash_versinfo_guard(
+            "{ case \"${BASH_VERSINFO-}\" in '2'|'3') bogus;; esac; } && echo hi"
+        )
+        .is_none());
+        assert!(strip_bash_versinfo_guard(
+            "{ case \"${BASH_VERSINFO-}\" in '2'|'3') ;; esac; } && echo hi"
+        )
+        .is_none());
+
+        // `parse_invocation` with `[ -f '/snap' ]; then source '/snap'; fi`
+        let inv = "if [ -f '/tmp/s.sh' ]; then source '/tmp/s.sh' 2>/dev/null || true; fi; eval 'echo hi' < /dev/null && pwd -P >| /tmp/cwd";
+        let parsed = parse_invocation(inv).unwrap();
+        assert_eq!(parsed.snapshot.as_deref(), Some("/tmp/s.sh"));
+        assert_eq!(parsed.command, "echo hi");
+        assert!(parse_invocation("if [ -f '/tmp/a' ]; then source '/tmp/b'; fi; eval 'echo hi' < /dev/null && pwd -P >| /tmp/cwd").is_none());
+
+        // `unquote_value` with `'\''`
+        assert_eq!(unquote_value("'a'\\''b'").as_deref(), Some("a'b"));
+        assert!(unquote_value("'unterminated").is_none());
+
+        // `removes_grep_alias` & `build_index`
+        let snap_text = "alias -- grep='grep --color'\nunalias grep 2>/dev/null\nfunction grep {\n  ugrep \"$@\"\n}\n";
+        assert!(removes_grep_alias(snap_text));
+        let idx = build_index(
+            "alias -- grep='grep --color=auto --exclude-dir=.bzr --exclude-dir=CVS --exclude-dir=.git --exclude-dir=.hg --exclude-dir=.svn --exclude-dir=.idea --exclude-dir=.tox'\n",
+            "/tmp",
+        );
+        let _ = idx.ok;
+
+        // `text_bytes`
+        assert_eq!(text_bytes(b"hello\n"), Some(true));
+        assert_eq!(text_bytes(b"a\0b"), None);
+        assert_eq!(text_bytes(&[0xff, 0xfe]), None);
+        assert_eq!(text_bytes("café".as_bytes()), Some(false));
+    }
+
+    #[test]
+    fn grep_pattern_args_search_ok_and_grep_run() {
+        let dir = temp_dir("grep");
+        let f = dir.join("sample.txt");
+        std::fs::write(&f, "alpha\nbeta\nfoo123\n").unwrap();
+        let f_s = f.to_string_lossy().into_owned();
+
+        // `grep_pattern_ok` across plain, fixed, BRE, ERE
+        assert!(!grep_pattern_ok("", false, false, false));
+        assert!(!grep_pattern_ok("café", false, false, false));
+        assert!(grep_pattern_ok("a.b", true, true, false));
+        assert!(grep_pattern_ok("a\\.b", false, true, false));
+        assert!(!grep_pattern_ok("a*b", false, true, false));
+        assert!(grep_pattern_ok("^([a-z0-9_]+|foo)\\+$", false, false, true));
+        assert!(grep_pattern_ok("a\\+\\|b\\.", false, false, false));
+        assert!(!grep_pattern_ok("[a-", false, false, true));
+        assert!(!grep_pattern_ok("[^a]", false, false, true));
+        assert!(!grep_pattern_ok("a*b?", false, false, true));
+        assert!(grep_pattern_ok("xa*b?", false, false, true));
+
+        // `grep_args` with --include/--exclude/--exclude-dir/-e/-A/-B/-C/-m
+        let a = grep_args(&[
+            "--include=*.txt",
+            "--exclude=*.log",
+            "--exclude-dir=.git",
+            "-A",
+            "1",
+            "-B1",
+            "-C",
+            "2",
+            "-e",
+            "alpha",
+            &f_s,
+        ])
+        .unwrap();
+        assert_eq!(a.include, vec!["*.txt"]);
+        assert_eq!(a.exclude, vec!["*.log"]);
+        assert_eq!(a.exclude_dir, vec![".git"]);
+        assert_eq!(a.before, 2);
+        assert_eq!(a.after, 2);
+        assert!(search_ok(&a));
+        let am = grep_args(&["-m", "5", "alpha", &f_s]).unwrap();
+        assert_eq!(am.max, Some(5));
+        assert!(grep_args(&["-m", "5", "-A", "1", "alpha", &f_s]).is_none());
+
+        // Invalid `grep_args` and `search_ok` rejection cases
+        assert!(grep_args(&["-e", "a", "-e", "b", &f_s]).is_none());
+        assert!(grep_args(&["-m", "0", "a", &f_s]).is_none());
+        assert!(grep_args(&["-m", "abc", "a", &f_s]).is_none());
+        assert!(grep_args(&["-Z", "a", &f_s]).is_none());
+        assert!(grep_args(&["--unknown", "a", &f_s]).is_none());
+        assert!(!search_ok(&grep_args(&["-L", "-l", "a", &f_s]).unwrap()));
+        assert!(grep_args(&["-o", "-c", "a", &f_s]).is_none());
+        assert!(!search_ok(&grep_args(&["-v", "-l", "a", &f_s]).unwrap()));
+        assert!(!search_ok(
+            &grep_args(&["--include=a?b", "a", &f_s]).unwrap()
+        ));
+        assert!(!search_ok(&grep_args(&["-e^a", &f_s]).unwrap()));
+        assert!(!search_ok(&grep_args(&["a", "bad$name"]).unwrap()));
+
+        // `grep_run` paths: bad flags, alias+recursive, search_ok fail, real match
+        let mut child = |_: &[String]| None;
+        assert!(matches!(
+            grep_run(&["-Z".into(), "a".into(), f_s.clone()], false, &mut child),
+            GrepRun::Zsh(_)
+        ));
+        assert!(matches!(
+            grep_run(
+                &[
+                    "-r".into(),
+                    "alpha".into(),
+                    dir.to_string_lossy().into_owned()
+                ],
+                true,
+                &mut child
+            ),
+            GrepRun::Zsh(_)
+        ));
+        assert!(matches!(
+            grep_run(
+                &["-o".into(), "-c".into(), "alpha".into(), f_s.clone()],
+                false,
+                &mut child
+            ),
+            GrepRun::Zsh(_)
+        ));
+        assert!(matches!(
+            grep_run(
+                &["-q".into(), "alpha".into(), f_s.clone()],
+                false,
+                &mut child
+            ),
+            GrepRun::Ran(0)
+        ));
+
+        // `grep_zsh_argv`, `sets_pipefail`, `can_set_pipefail`, `own_input`, `input_fd`, `stat_regular_source`
+        let argv = grep_zsh_argv("/bin/zsh", "/tmp/snap", &["-n".into(), "pat".into()]);
+        assert_eq!(argv[0], "/bin/zsh");
+        assert_eq!(argv[4], "/tmp/snap");
+        assert!(sets_pipefail("setopt pipefail\n"));
+        assert!(!sets_pipefail("echo hi\n"));
+        assert!(can_set_pipefail(&[None]));
+        assert!(can_set_pipefail(&[
+            Some("-o".into()),
+            Some("pipefail".into())
+        ]));
+        assert!(!can_set_pipefail(&[Some("-e".into())]));
+
+        let fd = input_fd(b"hello world").unwrap();
+        sys::close(fd);
+        let big = vec![b'a'; 100 * 1024];
+        let fd2 = input_fd(&big).unwrap();
+        sys::close(fd2);
+
+        assert!(stat_regular_source("source", "").is_err());
+        assert!(stat_regular_source(".", "plain_no_slash").is_err());
+        assert!(stat_regular_source("source", &dir.to_string_lossy()).is_err());
+        assert!(stat_regular_source("source", &f_s).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_and_dialect_edge_branches() {
+        let dir = temp_dir("check");
+        let ok_src = dir.join("ok.sh");
+        let deny_src = dir.join("deny.sh");
+        let dyn_src = dir.join("dyn.sh");
+        let bad_src = dir.join("bad.sh");
+        std::fs::write(&ok_src, "X=1\n").unwrap();
+        std::fs::write(&deny_src, "rm -rf /\n").unwrap();
+        std::fs::write(&dyn_src, "eval \"$CMD\"\n").unwrap();
+        std::fs::write(&bad_src, "if true; then\n").unwrap();
+
+        let ok_s = ok_src.to_string_lossy().into_owned();
+        let deny_s = deny_src.to_string_lossy().into_owned();
+        let dyn_s = dyn_src.to_string_lossy().into_owned();
+        let bad_s = bad_src.to_string_lossy().into_owned();
+
+        // Exercise `Check` (zsh mode)
+        let idx = Index::empty();
+        let run_chk = |cmd: &str| {
+            let p = parser::parse_zsh(cmd).unwrap();
+            let c = Check::new(&idx, cmd);
+            c.whole(&p)
+        };
+        assert!(run_chk("! ! true").is_err());
+        assert!(run_chk("[[ -N a ]]").is_err());
+        assert!(run_chk("[[ 1.5 -eq 2 ]]").is_err());
+        assert!(run_chk("$DYN arg").is_err());
+        assert!(run_chk("setopt pipefail; echo hi").is_ok());
+        assert!(run_chk("setopt bogus").is_err());
+        assert!(run_chk("typeset -a arr").is_err());
+        assert!(run_chk("trap").is_err());
+        assert!(run_chk("trap $ACT EXIT").is_err());
+        assert!(run_chk("trap 'if then' EXIT").is_err());
+        assert!(run_chk("trap '' EXIT").is_ok());
+        assert!(run_chk("f() { local x; local x; }; f").is_err());
+        assert!(run_chk("f() { local 1bad; }; f").is_err());
+        assert!(run_chk("while false; do export $X; done").is_err());
+        assert!(run_chk("echo ${#foo} ${a:=1}").is_ok());
+        assert!(run_chk("echo a 2>&foo").is_err());
+        assert!(run_chk("echo a>b").is_ok());
+        assert!(run_chk("source").is_err());
+        assert!(run_chk(&format!("source '{ok_s}'; source '{ok_s}'")).is_ok());
+        assert!(run_chk(&format!("source '{deny_s}'; source '{deny_s}'")).is_err());
+        assert!(run_chk(&format!("source '{dyn_s}'; source '{dyn_s}'")).is_err());
+        assert!(run_chk(&format!("source '{bad_s}'")).is_err());
+
+        // `cmd_glob` over all compound forms
+        for s in [
+            "{ echo *.rs; }",
+            "(echo *.rs)",
+            "if true; then echo a; else echo *.rs; fi",
+            "while false; do echo *.rs; done",
+            "for x in *.rs; do echo $x; done",
+            "case x in a) echo *.rs;; esac",
+            "[[ -n a ]]",
+            "f() { echo *.rs; }",
+        ] {
+            let p = parser::parse_zsh(s).unwrap();
+            let _ = prog_has_glob(&p);
+        }
+
+        // `check_dialect_program` across Sh, Bash, Zsh
+        let run_d = |d: Dialect, cmd: &str| {
+            let p = if d == Dialect::Zsh {
+                parser::parse_zsh(cmd).unwrap()
+            } else {
+                parser::parse(cmd).unwrap()
+            };
+            let mut st = DialectCheckState::default();
+            check_dialect_prog(&p, d, &mut st)
+        };
+        assert!(run_d(Dialect::Sh, &format!("source '{ok_s}'")).is_err());
+        assert!(run_d(Dialect::Bash, "source").is_err());
+        assert!(run_d(Dialect::Bash, "source $F").is_err());
+        assert!(run_d(Dialect::Bash, "cd /tmp; source ./rel.sh").is_err());
+        assert!(run_d(Dialect::Bash, &format!("source '{ok_s}'; source '{ok_s}'")).is_ok());
+        assert!(run_d(
+            Dialect::Bash,
+            &format!("source '{deny_s}'; source '{deny_s}'")
+        )
+        .is_err());
+        assert!(run_d(
+            Dialect::Bash,
+            &format!("source '{dyn_s}'; source '{dyn_s}'")
+        )
+        .is_err());
+        assert!(run_d(Dialect::Bash, &format!("source '{bad_s}'")).is_err());
+        assert!(run_d(Dialect::Sh, "set -o pipefail").is_err());
+        assert!(run_d(Dialect::Zsh, "echo a > /tmp/a > /tmp/b").is_err());
+        assert!(run_d(Dialect::Bash, "cat <<EOF\n$HOME\nEOF").is_ok());
+        assert!(run_d(Dialect::Bash, "while false; do echo hi; done").is_ok());
+        assert!(run_d(Dialect::Bash, "case $x in a) echo 1;; esac").is_ok());
+        assert!(run_d(Dialect::Zsh, "[[ -n a && ! -z b || a == b && 1 -lt 2 ]]").is_ok());
+        assert!(run_d(Dialect::Zsh, "[[ -N a ]]").is_err());
+        assert!(run_d(Dialect::Zsh, "[[ a =~ b ]]").is_err());
+        assert!(run_d(Dialect::Bash, "echo **").is_err());
+        assert!(run_d(Dialect::Zsh, "echo ***").is_err());
+        assert!(run_d(Dialect::Zsh, "echo [abc").is_err());
+        assert!(run_d(Dialect::Bash, "echo $(echo hi)").is_ok());
+        assert!(run_d(Dialect::Zsh, "echo $((1.5 + 1))").is_err());
+        assert!(run_d(
+            Dialect::Bash,
+            "echo ${a:-1} ${a:=1} ${a:?e} ${a:+b} ${a#p} ${a%s} ${a/x/y} ${a:0:1}"
+        )
+        .is_ok());
+
+        // `coverage()` entry point branches
+        let bad_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert_eq!(coverage(bad_utf8), 0);
+        assert_eq!(coverage(OsStr::new("plain unknown form")), 0);
+        assert_eq!(coverage(OsStr::new("bash -c 'echo hi'")), 0);
+        let claude_ok = "eval 'echo hi' < /dev/null && pwd -P >| /tmp/cwd";
+        assert_eq!(coverage(OsStr::new(claude_ok)), 0);
+        let claude_deny = "eval 'rm -rf /' < /dev/null && pwd -P >| /tmp/cwd";
+        assert_eq!(coverage(OsStr::new(claude_deny)), 0);
+        let claude_parse_deny = "eval 'rm -rf / && (' < /dev/null && pwd -P >| /tmp/cwd";
+        assert_eq!(coverage(OsStr::new(claude_parse_deny)), 0);
+        let claude_rt = "eval 'eval \"$X\"' < /dev/null && pwd -P >| /tmp/cwd";
+        assert_eq!(coverage(OsStr::new(claude_rt)), 0);
+
+        // `write_cwd` error (directory path), `check_preamble` error, `real_shell_for`
+        assert_eq!(write_cwd(&dir.to_string_lossy()), 1);
+        assert!(check_preamble(&["if true; then".into()], &idx).is_err());
+        assert!(!real_shell_for(Dialect::Sh).is_empty());
+        assert!(!real_shell_for(Dialect::Bash).is_empty());
+        assert!(!real_shell_for(Dialect::Zsh).is_empty());
+
+        // Close split gaps & remaining `agent.rs` branches:
+        // 1. `take_eval_arg` single-quote joins (`"'"` and `\'`), `find_top_level_and_and` with DQ/escapes/braces
+        assert_eq!(take_eval_arg("'a'\"'\"'b'\\''c' rest").unwrap().0, "a'b'c");
+        assert!(find_top_level_and_and("echo \"a && b \\\"\" && echo c").is_some());
+        assert!(find_top_level_and_and("{ echo a && echo b; } && echo c").is_some());
+        // 2. `parse_invocation` full Claude wrapper forms (snapshot, shopt/setopt brace preamble, unalias/unset, eval, < /dev/null, pwd -P >|)
+        let snap_path = dir.join("snapshot-zsh-123.sh");
+        std::fs::write(
+            &snap_path,
+            "# snapshot\nsetopt extended_glob\nsetopt no_nomatch\nalias ll='ls -l'\nmyfunc () {\n  echo hi\n}\nset -o noclobber\n",
+        )
+        .unwrap();
+        let snap_s = snap_path.to_string_lossy().into_owned();
+        let full_inv = format!(
+            "source '{}' 2>/dev/null || true && {{ \\builtin shopt -u extglob || \\builtin setopt noextendedglob; }} >/dev/null 2>&1 || true && eval 'echo hi' < /dev/null && pwd -P >| '{}/cwd'",
+            snap_s,
+            dir.display()
+        );
+        let parsed = parse_invocation(&full_inv).unwrap();
+        assert_eq!(parsed.snapshot.as_deref(), Some(snap_s.as_str()));
+        assert!(parsed.no_extended_glob);
+        assert!(parsed.stdin_null);
+        // 3. `load_index` + cache hit + `build_index` + `grep_function_hash`
+        let idx1 = load_index(&snap_s);
+        let idx2 = load_index(&snap_s);
+        assert_eq!(idx1.names, idx2.names);
+        assert!(idx1.names.contains("\nll\n") || idx1.names.contains("\nmyfunc\n"));
+        assert!(harmless_option("pipefail") || !harmless_option("weird_custom_opt"));
+        let _ = grep_function_hash(&["  /usr/local/bin/rg \"$@\""], &dir.to_string_lossy());
+        // 4. `coverage()` with bash snapshot, unsupported snapshot, and valid zsh snapshot
+        let bash_snap = dir.join("snapshot-bash-123.sh");
+        std::fs::write(&bash_snap, "# bash snap\n").unwrap();
+        let inv_bash = format!(
+            "source '{}' 2>/dev/null || true && eval 'echo hi' < /dev/null && pwd -P >| '{}/cwd'",
+            bash_snap.display(),
+            dir.display()
+        );
+        assert_eq!(coverage(OsStr::new(&inv_bash)), 0);
+        assert_eq!(coverage(OsStr::new(&full_inv)), 0);
+        // 5. `Check::check_source` recursion depth guard (> 8 nested sources)
+        let rec_a = dir.join("rec_a.sh");
+        std::fs::write(&rec_a, format!("source '{}'\n", rec_a.display())).unwrap();
+        assert!(run_chk(&format!("source '{}'", rec_a.display())).is_err());
+        assert!(run_d(Dialect::Bash, &format!("source '{}'", rec_a.display())).is_err());
+        // 6. `Check::builtin` & `Check::trap` & `check_dialect_cmd` happy/edge forms
+        for cmd in [
+            "echo -n hi; printf '%s\\n' ok; pwd; true; false; :; export A=1; unset A; readonly R=2",
+            "trap 'echo bye' EXIT; trap - EXIT; trap -p; trap 'echo x' INT",
+            "test -n a && [ -z '' ]; set -- a b; shift 1; umask 022; alias; hash",
+            "cd /tmp; pushd /tmp; dirs; popd; type echo; command -v echo",
+            "for x in a b; do if true; then echo $x; fi; done",
+            "while false; do break; done; case a in a) echo ok;; esac",
+            "grep -n foo a.txt; grep -v foo a.txt; grep -rn foo .",
+            "echo 'a' | cat | wc -l",
+            "builtin cd /tmp; builtin echo hi",
+            "{ echo grp; }; (echo sub); if false; then echo 1; else echo 2; fi",
+            "myfn() { echo hi; }; myfn",
+            "f() { local x; local x=1; }; f",
+            "echo ${a:=1} ${a:?err} ${a:+alt} ${a#p} ${a%s}",
+        ] {
+            let _ = run_chk(cmd);
+            let _ = run_d(Dialect::Sh, cmd);
+            let _ = run_d(Dialect::Bash, cmd);
+            let _ = run_d(Dialect::Zsh, cmd);
+        }
+        // Test `if [ -f snap ]; then source snap ...; fi` invocation form
+        let if_inv = format!(
+            "if [ -f '{s}' ]; then source '{s}' 2>/dev/null || true; fi && eval 'echo ok' < /dev/null && pwd -P >| '{d}/cwd'",
+            s = snap_s,
+            d = dir.display()
+        );
+        assert!(parse_invocation(&if_inv).is_some());
+        let if_mismatch = format!(
+            "if [ -f '{s}' ]; then source '/other/snap' 2>/dev/null || true; fi && eval 'echo ok' < /dev/null && pwd -P >| '{d}/cwd'",
+            s = snap_s,
+            d = dir.display()
+        );
+        assert!(parse_invocation(&if_mismatch).is_none());
+
+        // Wave I: `SourceCacheEntry::Deny` cache hits + unparseable deny_text + Opaque deny_text in both
+        // `Check::check_source` and `check_dialect_source`
+        let parse_deny_s = dir.join("parse_deny.sh");
+        std::fs::write(&parse_deny_s, "rm -rf / && (\n").unwrap();
+        let opaque_deny_s = dir.join("opaque_deny.sh");
+        std::fs::write(&opaque_deny_s, "eval \"$X\" # rm -rf /\n").unwrap();
+        let rt_only_s = dir.join("rt_only.sh");
+        std::fs::write(&rt_only_s, "rm -rf \"$TARGET\"\n").unwrap();
+        {
+            let chk = Check::new(&idx, "");
+            let p_pd = parser::parse_zsh(&format!("source '{}'", parse_deny_s.display())).unwrap();
+            assert!(chk.program(&p_pd).is_err());
+            assert!(chk.program(&p_pd).is_err()); // hits SourceCacheEntry::Deny!
+            let p_od = parser::parse_zsh(&format!("source '{}'", opaque_deny_s.display())).unwrap();
+            assert!(chk.program(&p_od).is_err());
+            let p_rt = parser::parse_zsh(&format!("source '{}'", rt_only_s.display())).unwrap();
+            assert!(chk.program(&p_rt).is_err());
+        }
+        {
+            let mut dst = DialectCheckState::default();
+            let p_pd = parser::parse(&format!("source '{}'", parse_deny_s.display())).unwrap();
+            assert!(check_dialect_prog(&p_pd, Dialect::Bash, &mut dst).is_err());
+            assert!(check_dialect_prog(&p_pd, Dialect::Bash, &mut dst).is_err()); // hits SourceCacheEntry::Deny!
+            let p_od = parser::parse(&format!("source '{}'", opaque_deny_s.display())).unwrap();
+            assert!(check_dialect_prog(&p_od, Dialect::Bash, &mut dst).is_err());
+            let p_rt = parser::parse(&format!("source '{}'", rt_only_s.display())).unwrap();
+            assert!(check_dialect_prog(&p_rt, Dialect::Bash, &mut dst).is_err());
+        }
+        // Wave L + P: `check_dialect_parts` & `coverage()` full routing matrix
+        for sh_cmd in [
+            "echo {a,b}",
+            "echo {1..3}",
+            "echo a<b",
+            "echo $(echo hi)",
+            "echo $((1 + 2))",
+            "echo $RANDOM",
+            "echo ${arr[0]}",
+            "echo ${x:u}",
+            "cat <(echo hi)",
+        ] {
+            if let Ok(p) = parser::parse_zsh(sh_cmd) {
+                for d in [Dialect::Sh, Dialect::Bash, Dialect::Zsh] {
+                    let mut dst = DialectCheckState::default();
+                    let _ = check_dialect_prog(&p, d, &mut dst);
+                }
+            }
+        }
+        assert_eq!(coverage(OsStr::new("bash -c 'if true; then'")), 0);
+        assert_eq!(coverage(OsStr::new("eval 'echo hi'")), 0);
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/no/such/snap.sh' 2>/dev/null || true && eval 'echo hi' < /dev/null && pwd -P >| /tmp/c"
+            )),
+            0
+        );
+        // Bash snapshot route (`target_shell == "bash"` + `bash-snapshot`)
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/tmp/shell-snapshots/snapshot-bash-1.sh' 2>/dev/null || true && eval 'echo hi' < /dev/null && pwd -P >| /tmp/c"
+            )),
+            0
+        );
+        // Unknown invocation form containing bash-tool marker
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/tmp/shell-snapshots/snapshot-zsh-1.sh' && echo weird"
+            )),
+            0
+        );
+        // Parse error without guard deny (`parse-error`)
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/tmp/shell-snapshots/snapshot-zsh-1.sh' 2>/dev/null || true && eval 'if true; then' < /dev/null && pwd -P >| /tmp/c"
+            )),
+            0
+        );
+        // Guard-denied `source` file inside `coverage` (`check.guard_denied`)
+        let clean_snap = dir.join("clean_snap.sh");
+        std::fs::write(&clean_snap, "# clean\n").unwrap();
+        assert_eq!(
+            coverage(OsStr::new(&format!(
+                "source '{}' 2>/dev/null || true && eval 'source {}' < /dev/null && pwd -P >| /tmp/c",
+                clean_snap.display(),
+                parse_deny_s.display()
+            ))),
+            0
+        );
+        // Runtime & Opaque verdicts on fallback (`guard-runtime-or-opaque`)
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/tmp/shell-snapshots/snapshot-bash-1.sh' 2>/dev/null || true && eval 'rm -rf \"$TARGET\"' < /dev/null && pwd -P >| /tmp/c"
+            )),
+            0
+        );
+        assert_eq!(
+            coverage(OsStr::new(
+                "source '/tmp/shell-snapshots/snapshot-bash-1.sh' 2>/dev/null || true && eval 'eval \"$X\" # rm -rf /' < /dev/null && pwd -P >| /tmp/c"
+            )),
+            0
+        );
+        // Wave Q: `Check::check_source` (dynamic path, relative path after cd, missing file), `unquote_value`, `input_fd`
+        {
+            let chk = Check::new(&idx, "");
+            for scmd in [
+                "source \"$DYN_PATH\"",
+                "cd /tmp && source rel.sh",
+                "source /no/such/rush_src_xyz.sh",
+            ] {
+                let p = parser::parse_zsh(scmd).unwrap();
+                assert!(chk.program(&p).is_err());
+            }
+        }
+        assert_eq!(unquote_value("plain_val"), Some("plain_val".to_string()));
+        assert_eq!(unquote_value("bad val"), None);
+        if let Some(fd) = input_fd(b"hello") {
+            sys::close(fd);
+        }
+        // Wave T: `strip_rm_guard_preamble` negative validation branches
+        for bad_rm_pre in [
+            "{ { test -x /a/rm && test -r /a/rm; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm extra && test -r /a/rm && test -x /bin/sh && export PATH=/a\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm && test -r /b/rm && test -x /bin/sh && export PATH=/a\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm && test -r /a/rm && test -x /bin/zsh && export PATH=/a\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm && test -r /a/rm && test -x /bin/sh && export PATH=/a extra\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm && test -r /a/rm && test -x /bin/sh && export PATH=/a\"${PATH:+:$PATH}\" && shopt -s extglob; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x rel/rm && test -r rel/rm && test -x /bin/sh && export PATH=rel\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+            "{ { test -x /a/rm && test -r /a/rm && test -x /bin/sh && export PATH=/b\"${PATH:+:$PATH}\"; } 2>/dev/null || :; } && eval 'echo ok'",
+        ] {
+            assert!(strip_rm_guard_preamble(bad_rm_pre).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

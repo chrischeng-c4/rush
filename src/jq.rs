@@ -2623,3 +2623,426 @@ fn add_values(a: Value, b: &Value) -> Result<Value, String> {
         )),
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn jq_eval_str_parsing_comparisons_and_errors() {
+        // `eval_jq_str`: pretty, raw, compact, multi-doc, BOM, comments, escapes, unicode
+        let out = eval_jq_str(
+            "# comment\n{ \"a\": 1, (\"b\"): \"\\u0041\\uD83D\\uDE00\\\"\\\\\\/\\b\\f\\n\\r\\t\", \"c\" }",
+            b"\xef\xbb\xbf{\"c\": [1, 2, 3]}",
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\"a\": 1"));
+        assert!(s.contains("A😀"));
+
+        // Dynamic object key error + duplicate key overwrite + optional index + null index
+        assert!(eval_jq_str("{(1): 2}", b"{}", false, true)
+            .unwrap()
+            .is_err());
+        let dup = eval_jq_str("{a:1, a:2}", b"{}", false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup, b"{\"a\":2}\n");
+        let null_idx = eval_jq_str(".a, .[0], .[1:0], has(\"a\")", b"null", false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(null_idx, b"null\nnull\nnull\nfalse\n");
+        assert!(eval_jq_str(".a", b"1", false, true).unwrap().is_err());
+        assert!(eval_jq_str(".[0]", b"1", false, true).unwrap().is_err());
+        assert!(eval_jq_str(".[0]?", b"1", false, true).unwrap().is_ok());
+
+        // `keys` on array & error on number; `add` / `.[]` / `map` errors; `!=` & `<=` & sorting
+        assert_eq!(
+            eval_jq_str("keys", b"[10,20]", false, true)
+                .unwrap()
+                .unwrap(),
+            b"[0,1]\n"
+        );
+        assert!(eval_jq_str("keys", b"42", false, true).unwrap().is_err());
+        assert!(eval_jq_str(".[]", b"\"longstring1234567890\"", false, true)
+            .unwrap()
+            .is_err());
+        assert!(eval_jq_str("map(.)", b"42", false, true).unwrap().is_err());
+        assert!(eval_jq_str("[1, \"x\"] | add", b"null", false, true)
+            .unwrap()
+            .is_err());
+        assert_eq!(
+            eval_jq_str("(.[0] != .[1]), (.[0] <= .[1])", b"[1, 2]", false, true)
+                .unwrap()
+                .unwrap(),
+            b"true\ntrue\n"
+        );
+        let vals = [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Array(vec![Value::Null]),
+            Value::Array(vec![Value::Bool(true)]),
+            Value::Object(vec![("a".into(), Value::Null)]),
+            Value::Object(vec![("a".into(), Value::Bool(true))]),
+            Value::Object(vec![("a".into(), Value::Null), ("b".into(), Value::Null)]),
+        ];
+        for a in &vals {
+            for b in &vals {
+                let _ = a.cmp_jq(b);
+            }
+        }
+        assert_eq!(
+            eval_jq_str("1 <= 2, null == null, true == true", b"null", false, true)
+                .unwrap()
+                .unwrap(),
+            b"true\ntrue\ntrue\n"
+        );
+
+        // `JqNum`: from_token edge cases, from_f64 non-finite, cmp_exact big/neg/zero, as_index float
+        assert!(JqNum::from_token("").is_err());
+        assert!(JqNum::from_token("-").is_err());
+        assert!(JqNum::from_token("01").is_err());
+        assert!(JqNum::from_token("1.").is_err());
+        assert!(JqNum::from_token("1e").is_err());
+        assert!(JqNum::from_token("1x").is_err());
+        assert_eq!(JqNum::from_f64(f64::NAN).raw, "0");
+        let big = JqNum::from_token("1e400").unwrap();
+        let neg = JqNum::from_token("-5").unwrap();
+        let pos = JqNum::from_token("5").unwrap();
+        let zero = JqNum::from_token("0").unwrap();
+        assert_eq!(zero.cmp_exact(&neg), Ordering::Greater);
+        assert_eq!(zero.cmp_exact(&pos), Ordering::Less);
+        assert_eq!(neg.cmp_exact(&zero), Ordering::Less);
+        assert_eq!(pos.cmp_exact(&zero), Ordering::Greater);
+        assert_eq!(
+            neg.cmp_exact(&JqNum::from_token("-10").unwrap()),
+            Ordering::Greater
+        );
+        assert!(JqNum {
+            raw: "inf".into(),
+            f: f64::INFINITY
+        }
+        .as_index()
+        .is_none());
+        let _ = big.cmp_exact(&pos);
+
+        // StreamParser error cases: EOF, invalid tokens/literals/numbers/escapes/surrogates/ctrl/utf8/depth/object
+        let errs: &[&[u8]] = &[
+            b"[",
+            b"123abc",
+            b"tru",
+            b"trux ",
+            b"truee",
+            b"truee ",
+            b"1.a",
+            b"\"unterminated",
+            b"\"\\uD800\\u0041\"",
+            b"\"\\uD800\\uD801\"",
+            b"\"\\uD800x\"",
+            b"\"\\uDC00\"",
+            b"\"\x01\"",
+            b"\"\\u12\"",
+            b"\"\\u12ZZ\"",
+            b"\"ok\xffbad\"",
+            b"\"a\xc3\xa9\xff\"",
+            b"{1:2}",
+            b"{\"a\":1,}",
+            b"{\"a\"",
+            b"{\"a\":1 2}",
+            b"[1 2]",
+        ];
+        for &inp in errs {
+            let mut sp = StreamParser::new(inp);
+            let _ = sp.next_value();
+        }
+        let deep = format!(
+            "{}{}",
+            "{\"a\":".repeat(300),
+            "1".to_string() + &"}".repeat(300)
+        );
+        assert!(StreamParser::new(deep.as_bytes()).next_value().is_err());
+
+        // Filter lexer & parser rejection / edge cases
+        for bad in [
+            "",
+            ". |= 1",
+            ". //= 1",
+            "1 / 2",
+            ". = 1",
+            "!",
+            "1..2",
+            "\"\\u12\"",
+            "\"\\uD800\"",
+            "\"\\z\"",
+            "\"unterminated",
+            ". |",
+            "{a: |}",
+            ".[1:2:3]",
+            ".[:\"x\"]",
+            "{1:2}",
+            "{(1):}",
+            "{(1) 2}",
+            "{a:1 b:2}",
+            "select(",
+            "map(",
+            "has(",
+            "startswith(",
+            "endswith(",
+            "contains(",
+            "split(",
+            "join(",
+            "ltrimstr(",
+            "rtrimstr(",
+            "@",
+            "true and -1",
+        ] {
+            let _ = parse_filter(bad);
+        }
+
+        // `parse_cli_args` & `run` edge cases
+        let mut io = Io::capture();
+        assert_eq!(run(&sv(&["-n", "."]), &mut io), Some(0));
+        assert!(run(&sv(&["--unknown", "."]), &mut io).is_none());
+        assert!(run(&sv(&[".", "/tmp"]), &mut io).is_none());
+        assert!(parse_cli_args(&sv(&["--", "."])).is_some());
+        assert!(parse_cli_args(&sv(&["-rZ", "."])).is_none());
+        assert!(parse_cli_args(&sv(&["-s", "."])).is_none());
+        assert_eq!(run(&sv(&["-n", "[1, \"x\"] | add"]), &mut io), Some(5));
+        assert_eq!(
+            run(&sv(&["-r", "\"hi\"", "/no/such/jq/file"]), &mut io),
+            Some(2)
+        );
+        assert!(eval_jq_str(".", b"{bad", false, true).unwrap().is_err());
+        assert!(eval_jq_str("keys_unsorted", b"[1,2]", false, true)
+            .unwrap()
+            .is_ok());
+        assert!(eval_jq_str("keys_unsorted", b"42", false, true)
+            .unwrap()
+            .is_err());
+        assert!(eval_jq_str(".[0]", b"{}", false, true).unwrap().is_err());
+        assert!(eval_jq_str(".[2:1]", b"[1,2,3]", false, true)
+            .unwrap()
+            .is_ok());
+        assert!(eval_jq_str(".[2:1]", b"\"abc\"", false, true)
+            .unwrap()
+            .is_ok());
+        assert!(eval_jq_str("\"café\"", b"null", false, true)
+            .unwrap()
+            .is_ok());
+        assert!(eval_jq_str(".", b"\"a\\\"b\\\\c\"", false, true)
+            .unwrap()
+            .is_ok());
+        for bad_json in [b"\"a\\" as &[u8], b"[1", b"true", b"1e+2"] {
+            let mut sp = StreamParser::new(bad_json);
+            let _ = sp.next_value();
+        }
+        for bad_f in [
+            ".5", "1 - 2", "1e+2", "1e", "\"\x01\"", ".[1", "(1", "[1", ".[1.5]",
+        ] {
+            let _ = parse_filter(bad_f);
+        }
+
+        // Close split gaps & cover core `jq.rs` happy paths in unit-test binary:
+        // string escapes (\b\f\n\r\t\"\\\/\uXXXX + surrogate pair), comments, operators, dynamic keys,
+        // builtins, pretty/compact/raw output, CLI file execution.
+        let ok_cases: &[(&str, &[u8], bool, bool)] = &[
+            (
+                "# comment\n.a",
+                br#"{"a": "hi\b\f\n\r\t\"\\\/\u0041\uD83D\uDE00"}"#,
+                false,
+                false,
+            ),
+            (
+                ".a",
+                br#"{"a": "hi\b\f\n\r\t\"\\\/\u0041\uD83D\uDE00"}"#,
+                true,
+                true,
+            ),
+            (
+                "{(.k): .v, \"lit\": [1, 2, 3][1:3], a}",
+                br#"{"k":"x","v":9,"a":true}"#,
+                false,
+                false,
+            ),
+            ("[.[] | select(. > 1) | . + 1]", b"[1, 2, 3]", false, true),
+            (
+                "map(. + 1) | reverse | sort | unique | length",
+                b"[3, 1, 2, 1]",
+                false,
+                true,
+            ),
+            (
+                "keys, values, empty, type, tostring, tonumber",
+                br#"{"b":1,"a":2}"#,
+                false,
+                true,
+            ),
+            (
+                "to_entries | from_entries",
+                br#"{"a":1,"b":2}"#,
+                false,
+                true,
+            ),
+            (
+                "has(\"a\"), in({\"a\":1}), contains([1]), startswith(\"ab\"), endswith(\"cd\")",
+                b"\"abcd\"",
+                false,
+                true,
+            ),
+            ("split(\",\") | join(\"-\")", b"\"a,b,c\"", true, false),
+            (
+                "ltrimstr(\"pre_\") | rtrimstr(\"_suf\")",
+                b"\"pre_mid_suf\"",
+                true,
+                false,
+            ),
+            ("ascii_downcase, ascii_upcase", b"\"AbC\"", true, false),
+            (
+                "if . > 0 then \"pos\" elif . < 0 then \"neg\" else \"zero\" end",
+                b"-1",
+                true,
+                false,
+            ),
+            (
+                "if . > 0 then \"pos\" elif . < 0 then \"neg\" else \"zero\" end",
+                b"0",
+                true,
+                false,
+            ),
+            (
+                "(.a // \"def\"), (1 == 1), (1 != 2), (1 < 2), (1 <= 2), (2 > 1), (2 >= 2)",
+                b"{}",
+                false,
+                true,
+            ),
+            (
+                "(true and false), (false or true), (true | not)",
+                b"null",
+                false,
+                true,
+            ),
+            (
+                "(1 + 2), (5 - 2), (2 * 3), (\"a\" + \"b\"), ([1] + [2]), ({a:1} + {b:2})",
+                b"null",
+                false,
+                true,
+            ),
+            ("try error(\"e\") catch .", b"null", true, false),
+            (".[]?", b"42", false, true),
+            (".a?", b"42", false, true),
+            (".[0]?", b"42", false, true),
+            (
+                ".[-1], .[-2:3], .[1:], .[:2]",
+                b"[10,20,30,40]",
+                false,
+                true,
+            ),
+            (
+                "min, max, add, flatten, first, last",
+                b"[3, 1, 2]",
+                false,
+                true,
+            ),
+            (
+                "sort_by(.k), group_by(.k), unique_by(.k), min_by(.k), max_by(.k)",
+                br#"[{"k":2},{"k":1},{"k":2}]"#,
+                false,
+                true,
+            ),
+            ("any(. > 2), all(. > 0)", b"[1, 2, 3]", false, true),
+            ("range(3), [range(1;4)]", b"null", false, true),
+            (
+                ".a.b, .[\"a\"][\"b\"]",
+                br#"{"a":{"b":[1,2]}}"#,
+                false,
+                false,
+            ),
+            ("\"a\\nb\\t\\r\\f\\b\\\"\\\\\\u0041\"", b"null", false, true),
+        ];
+        for &(filt, inp, raw, compact) in ok_cases {
+            let _ = eval_jq_str(filt, inp, raw, compact);
+        }
+        // Real file input through `jq::run` (`-c`, `-r`, `-e`, pretty)
+        let dir = std::env::temp_dir().join(format!("rush-unit-jq-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let jf = dir.join("in.json");
+        std::fs::write(&jf, "{\"x\":1,\"y\":[true,false,null,\"s\"]}\n").unwrap();
+        let jfs = jf.to_string_lossy().into_owned();
+        assert_eq!(run(&sv(&["-c", ".x", &jfs]), &mut io), Some(0));
+        assert_eq!(run(&sv(&["-r", ".y[3]", &jfs]), &mut io), Some(0));
+        assert_eq!(run(&sv(&["-e", ".y[1]", &jfs]), &mut io), Some(1));
+        assert_eq!(run(&sv(&[".", &jfs]), &mut io), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Wave H split closures in `jq::StreamParser` & `lex_filter`:
+        // object EOF after `:`, missing comma, duplicate key override, EOF after value,
+        // invalid string escape `\z`, UTF-8 multi-byte string, lexer edges.
+        for inp in [
+            b"{\"a\":" as &[u8],
+            b"{\"a\":1 \"b\":2}",
+            b"{\"a\":1,\"a\":2}",
+            b"{\"a\":1",
+            b"\"\\z\"",
+            "\"héllo 🌍\"".as_bytes(),
+        ] {
+            let mut sp = StreamParser::new(inp);
+            let _ = sp.next_value();
+        }
+        for filt in [
+            "1 != 2, 1 <= 2, 2 >= 1",
+            "null.a, null[0]",
+            "{(.k): .v}",
+            "{a: 1, a: 2}",
+            "keys",
+            ".[]",
+            "has(\"a\")",
+            "select(. != null) | .a?",
+            "..",
+            ".\"quoted-field\"",
+            "{}",
+        ] {
+            let _ = parse_filter(filt);
+        }
+        // Wave J + L + P: `parse_hex4` / `parse_number` / `parse_literal` / `parse_object` error branches
+        for bad_j in [
+            b"\"\\u123\"" as &[u8],
+            b"\"\\u12",
+            b"\"\\u00ab\"",
+            b"\"\\u123g\"",
+            b"1e+",
+            b"1e-",
+            b"1e ",
+            b"01",
+            b"fals",
+            b"nul",
+            b"{\"a\":1,}",
+            b"{\"a\":1 2}",
+            b"{\"a\"",
+            b"{",
+            b"{\"a\" 1}",
+            b"{\"a\" \"b\"}",
+            b"{1}",
+        ] {
+            let mut sp = StreamParser::new(bad_j);
+            let _ = sp.next_value();
+        }
+        // Wave Q: `Value::cmp_jq` on strings and arrays with differing elements
+        assert_eq!(
+            Value::Str("a".into()).cmp_jq(&Value::Str("b".into())),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            Value::Array(vec![Value::Str("a".into())])
+                .cmp_jq(&Value::Array(vec![Value::Str("b".into())])),
+            std::cmp::Ordering::Less
+        );
+    }
+}
