@@ -23,7 +23,7 @@ python3 -B scripts/google-cli-parity.py --require-all --routes
 python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
 ```
 
-CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
+預設 `--suite all` 涵蓋全部命令。`--suite baseline` 可重跑初始的 317 種，`--suite kubernetes` 只驗證後續新增的 Kubernetes 命令。CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
 
 `--routes` 會在 C 和 en_US.UTF-8 下檢查 agent prefix、zsh shim、pipefail、重導向、命令替換及暫時環境變數。命令替換去掉結尾換行，二進位 `gsutil cat` 先用 Base64 保留 NUL。另用合成的 PATH wrapper、`RUSH_EXTERNAL=1`、function、alias 確認四種優先順序。每一種都檢查 stdout、stderr 與退出碼。
 
@@ -42,7 +42,8 @@ CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命�
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `cargo test --test google_cli --test gcloud_parity --test form_coverage`、`python3 scripts/google-cli-parity.py`。未修改的 4e6549d 在本機 95% 門檻下量得 94.78%。
 - 首批檢查點使用 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95`。302 項通過，0 失敗，2 項原有的 `#[ignore]` 壓力測試未納入（search_matrix、many_random_commands），行覆蓋率 95.01%。加入 Workspace 和 Cloud 資源與格式後重跑為 314 項通過，0 失敗，95.04%。加入 Kubernetes 表格、patch 與 generator 後通過 332 項，0 失敗，95.09%。加入分段下載、Workspace 格式與設定檔防護後通過 343 項，0 失敗，95.09%。
-- `45bfffd` 集合 317 種形式。macOS 完整測試 358 項通過、0 失敗、2 項既有 ignore，60,836 行中覆蓋 57,871 行（95.13%）。fmt、Clippy 及 `x86_64-unknown-linux-musl` 全目標交叉建置成功。musl 建置仍有既有的 `libc` 時間型別棄用與 `MetadataExt` 未使用警告，Linux 未執行測試。
+- `45bfffd` 集合 317 種形式。macOS 完整測試 358 項通過、0 失敗、2 項既有 ignore，60,836 行中覆蓋 57,871 行（95.13%）。加入 GKE 中斷測試後有一輪暫存 Git repo 的監控程序卡住。停止該測試程序後出現 IPC 錯誤。改用 `TMPDIR=/private/tmp` 原樣重跑，該項與全套皆通過，359 項成功、0 失敗、2 項忽略，行覆蓋 95.14%。fmt、Clippy 及 `x86_64-unknown-linux-musl` 全目標交叉建置成功。musl 建置仍有既有的 `libc` 時間型別棄用與 `MetadataExt` 未使用警告，Linux 未執行測試。
 - [逐項數據](../benchmarks/google-cli-022.csv) 共 307 列。成功案例各做 22 對比對，另有 10 種預期錯誤各做 2 對，總計 6,774 對完全相符。另有四路並行結果亦逐次核對。版本、樣本和兩輪一般啟動量測見 [BENCHMARKS.md](../../BENCHMARKS.md#google-cli-022)。
 - [路由檢查](../../scripts/google_cli_routes.py) 另外執行 634 次直接原版對照及 6,340 次 shell 路徑檢查，0 差異、0 跳過。完整 16 份 Discovery 的 schema 對照為 166 組全部相符。
+- 加入 45 種 Kubernetes 監測與查詢形式後，release 全套 362 種形式在兩種 locale 共 724 組原版對照、7,240 次 shell 檢查，無差異或跳過。macOS 完整測試 371 項成功、0 失敗、2 項忽略，行覆蓋率 95.19%（59,028 / 62,013）。其中暫存 Git 監控再次停滯，停止該測試的 fsmonitor 後 Git 自行重啟，該案例通過。Clippy、fmt 與 musl 全目標建置成功。
 - 下一步依 [008](008-trial-and-rollout.md) 的使用者試行決策追蹤實際覆蓋率。沒有啟用使用者環境或移除任何回退。

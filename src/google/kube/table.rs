@@ -89,7 +89,6 @@ pub(super) fn render(response: &Json, req: &Json) -> Option<Json> {
         };
         return Some(http::result(0, String::new(), message));
     }
-    let mut widths = vec![6; header.len()];
     let mut rows = Vec::new();
     if req.get_bool("no_headers") != Some(true) {
         rows.push(header)
@@ -115,7 +114,21 @@ pub(super) fn render(response: &Json, req: &Json) -> Option<Json> {
         }
         rows.push(line);
     }
+    Some(http::result(0, layout(rows, false)?, String::new()))
+}
+
+// tabwriter defaults used by the kubectl printers. 'top' terminates
+// its last field with a tab, so the last column is padded as well.
+pub(super) fn layout(rows: Vec<Vec<String>>, pad_last: bool) -> Option<String> {
+    let mut widths = vec![6; rows.first().map_or(0, Vec::len)];
     for row in &rows {
+        if row.len() != widths.len()
+            || row
+                .iter()
+                .any(|s| s.len() > 4096 || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_control()))
+        {
+            return None;
+        }
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.len() + 3);
         }
@@ -123,17 +136,18 @@ pub(super) fn render(response: &Json, req: &Json) -> Option<Json> {
     let mut out = String::new();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
-            if i + 1 == row.len() {
-                let _ = writeln!(out, "{cell}");
+            if !pad_last && i + 1 == row.len() {
+                out += cell;
             } else {
                 let _ = write!(out, "{cell:<width$}", width = widths[i]);
             }
         }
+        out.push('\n');
         if out.len() > RPC_LIMIT {
             return None;
         }
     }
-    Some(http::result(0, out, String::new()))
+    Some(out)
 }
 
 #[cfg(test)]

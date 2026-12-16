@@ -105,6 +105,8 @@ rush -c 'gsutil ls "gs://example-bucket/logs/**/*.txt"'
 rush -c 'gws schema drive.files.list'
 rush -c 'gws sheets +read --spreadsheet ID --range A1:B5'
 rush -c 'kubectl config current-context'
+rush -c 'kubectl top pods --sort-by=memory'
+rush -c 'kubectl api-resources --api-group=apps -o name'
 rush -c 'kustomize build overlays/dev'
 rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
 ```

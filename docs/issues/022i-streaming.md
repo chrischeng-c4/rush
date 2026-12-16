@@ -10,7 +10,7 @@ Cloud、Workspace、Kubernetes 的二進位與分頁串流。
 
 ## 進度與限制
 
-Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁。單頁與其他 RPC 都有 16 MiB 上限，超限會報錯。`gsutil cat` 分段讀取，每段最多 1 MiB，回傳經 Base64 封裝的資料。只在用戶端解碼為二進位。GCS 媒體請求固定同一 generation，完整物件另驗 CRC32C。部分失敗會非零結束，已寫出的前段會保留。`kubectl logs` 非跟隨模式在單次 RPC 內保留日誌換行與前綴。其他下載及 watch 等留給上游。不可把大型管線測試當成任意串流支援。
+Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁。單頁與其他 RPC 都有 16 MiB 上限，超限會報錯。`gsutil cat` 分段讀取，每段最多 1 MiB，回傳經 Base64 封裝的資料。只在用戶端解碼為二進位。GCS 媒體請求固定同一 generation，完整物件另驗 CRC32C。部分失敗會非零結束，已寫出的前段會保留。`kubectl logs` 非跟隨模式在單次 RPC 內保留日誌換行與前綴。`kubectl wait` 只處理 `--timeout=0` 或 `--timeout=0s` 的單次條件檢查。其他下載及 watch 等留給上游。不可把大型管線測試當成任意串流支援。
 
 ## 驗收
 

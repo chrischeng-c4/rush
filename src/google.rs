@@ -121,6 +121,17 @@ pub(crate) struct Args<'a> {
 
 impl<'a> Args<'a> {
     pub fn parse(args: &'a [String], valued: &[&str], switches: &[&str]) -> Option<Self> {
+        Self::parse_bools(args, valued, switches, &[])
+    }
+
+    // Some CLIs (notably kubectl) allow a bare boolean or --flag=false,
+    // but not a separate false token. Only selected flags opt in.
+    pub(crate) fn parse_bools(
+        args: &'a [String],
+        valued: &[&str],
+        switches: &[&str],
+        bools: &[&str],
+    ) -> Option<Self> {
         let mut parsed = Self::default();
         let mut iter = args.iter().map(String::as_str);
         while let Some(word) = iter.next() {
@@ -137,6 +148,12 @@ impl<'a> Args<'a> {
                     return None;
                 }
                 s
+            } else if bools.contains(&key) {
+                match inline {
+                    None | Some("true") => "true",
+                    Some("false") => "false",
+                    _ => return None,
+                }
             } else if inline.is_none() && switches.contains(&key) {
                 "true"
             } else {
@@ -391,8 +408,8 @@ mod tests {
         let mut curl = crate::curl_ffi::CurlClient::new().unwrap();
         for raw in [
             r#"{"op":"other"}"#,
-            r#"{"op":"kubectl_read","server":"http://example.invalid","resource":"pods"}"#,
-            r#"{"op":"kubectl_read","server":"http://127.0.0.1:1","resource":"pods","token":"private"}"#,
+            r#"{"op":"kubectl_read","format":"json","server":"http://example.invalid","resource":"pods"}"#,
+            r#"{"op":"kubectl_read","format":"json","server":"http://127.0.0.1:1","resource":"pods","token":"private"}"#,
             r#"{"op":"gws_read","method":"drive.files.delete","token":"private"}"#,
             r#"{"op":"gws_read","method":"drive.files.get","params":{},"token":"private"}"#,
         ] {

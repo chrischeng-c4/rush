@@ -10,18 +10,30 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 
 ## 進度與限制
 
-支援 current-context、get-contexts 與22 種資源的單筆或清單，含一般表格、`-o wide/json/name/yaml`、JSONPath 子集、`-n`、`-A`、`-l`、`--context`、`--field-selector`、`--chunk-size` 及 JSON/YAML `--show-managed-fields`。支援多檔 KUBECONFIG、API discovery、continue、行內 CA、明確 token 及限定 SDK 外掛。檔案型用戶端憑證、未知外掛、TLS 略過驗證、自訂 `KUBERC` 和 `~/.kube/kuberc` 偏好設定等保留原版。
+支援 current-context、get-contexts 與 22 種資源的單筆或清單，含一般表格、`-o wide/json/name/yaml`、JSONPath 子集、`-n`、`-A`、`-l`、`--context`、`--field-selector`、`--chunk-size` 及 JSON/YAML `--show-managed-fields`。支援多檔 KUBECONFIG、API discovery、continue、行內 CA、明確 token 及限定 SDK 外掛。檔案型用戶端憑證、未知外掛、TLS 略過驗證、自訂 `KUBERC` 和 `~/.kube/kuberc` 偏好設定等保留原版。
 
 ### 已驗證的資源映射
 
-- `v1` namespace範圍有 pods (po)、services (svc)、configmaps (cm)、persistentvolumeclaims (pvc)、serviceaccounts (sa)、resourcequotas (quota)、limitranges (limits)、replicationcontrollers (rc)。
+- `v1` namespace 範圍有 pods (po)、services (svc)、configmaps (cm)、persistentvolumeclaims (pvc)、serviceaccounts (sa)、resourcequotas (quota)、limitranges (limits)、replicationcontrollers (rc)。
 - `v1` 叢集範圍有 namespaces (ns)、nodes (no)、persistentvolumes (pv)。
-- `apps/v1` namespace範圍有 deployments (deploy)、statefulsets (sts)、daemonsets (ds)、replicasets (rs)。
-- `batch/v1` namespace範圍有 jobs、cronjobs (cj)。
-- `networking.k8s.io/v1` namespace範圍有 ingresses (ing)、networkpolicies (netpol)。
-- `policy/v1` namespace範圍有 poddisruptionbudgets (pdb)。
-- `autoscaling/v2` namespace範圍有 horizontalpodautoscalers (hpa)。
+- `apps/v1` namespace 範圍有 deployments (deploy)、statefulsets (sts)、daemonsets (ds)、replicasets (rs)。
+- `batch/v1` namespace 範圍有 jobs、cronjobs (cj)。
+- `networking.k8s.io/v1` namespace 範圍有 ingresses (ing)、networkpolicies (netpol)。
+- `policy/v1` namespace 範圍有 poddisruptionbudgets (pdb)。
+- `autoscaling/v2` namespace 範圍有 horizontalpodautoscalers (hpa)。
 - `storage.k8s.io/v1` 叢集範圍有 storageclasses (sc)。
+
+### 其他唯讀形式
+
+| 命令 | 原生範圍 | 交給上游的情況 |
+|---|---|---|
+| `api-resources` | `-o name/wide`、`--no-headers`、`--sort-by=name/kind`、`--namespaced[=false]`、`--verbs`、`--categories`、`--api-group` | 非 v1 核心 API、不一致的 group/version、超出每群組 16 個或合計 128 個非核心版本 |
+| `cluster-info` | 預設查 `kube-system`，可用 `-n` 指定。辨識單埠 Service 的 proxy URL、443 與名為 https 的 port | 多埠、外部負載平衡器、namespace 不符、還有下一頁或 `dump` |
+| `top pods`、`top nodes` | `metrics.k8s.io/v1beta1` 單筆及清單，支援 CPU、記憶體排序、selector、隱藏標題。Pod 有 `-A`、`--containers`、`--sum`。Node 預設依 allocatable 計算，也能用 `--show-capacity` | 指標或節點缺失、未完整分頁、數量無法精確解析、數值溢位 |
+| `describe` | 單一 Active Namespace，或單一 ConfigMap 的 data、binaryData 大小與 `--show-events=false` | namespace 有 quota 或 LimitRange、需要列出事件、特殊註解及其他資源 |
+| `wait --timeout=0s` | 單筆 `--for=condition=Ready[=True]` 等條件、`--for=jsonpath={.status.phase}=Running` 等單欄比較，支援 `-o name/json` | 非零或預設逾時、複雜 JSONPath、等待建立或刪除、多筆資源 |
+
+`api-resources` 依群組偏好的 API 版本選擇相同名稱的資源，略過子資源和未宣告動詞的項目。列舉 API 名稱不會開放新類型的資料查詢。一般資源讀取仍受上方 22 種映射限制。一次性的 `wait` 檢查 observedGeneration，未達條件時沿用原版的狀態 1 與 stderr。
 
 ## 驗收
 
@@ -30,7 +42,8 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - [x] 第二批一般及 wide 表格，使用 Kubernetes Table 的優先級與欄名，支援 `--no-headers`。未提供可辨識 Table、欄位含控制字元或非 ASCII、YAML 含浮點數及多行字串時回退。
 - [x] 第三批 JSONPath 的欄位、索引、萬用陣列、單層 range 與 jsonpath-as-json 子集。
 - [x] 第三批單一 Pod 的 `logs`，含 `-c`、`--previous`、`--tail`、`--limit-bytes`、整數 h/m/s 的 `--since`、`--timestamps`、`--prefix`。確認 Pod 的 namespace 和容器，尊重 default-container 註解。只處理可在 16 MiB RPC 內回傳的 UTF-8 日誌。
-- [ ] 第三批 describe、top、api-resources、cluster-info、進階 JSONPath。第四批 watch、logs -f、wait、rollout status、diff。
+- [x] 第三批 `describe`、`top`、`api-resources`、`cluster-info` 的上述子集。第四批零逾時 `wait`。
+- [ ] 更多資源的 describe、進階 JSONPath、watch、logs -f、持續 wait、rollout status、diff。上游 `rollout status --watch=false` 實測仍送出 watch 請求，維持原版執行。
 - [ ] apply、patch、scale、delete、exec、port-forward 交 022j，各自驗證副作用和生命週期。
 
 ## 證據與下一步
@@ -39,3 +52,4 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - `tests/google_cli.rs`、`tests/google/reads.rs` 與差分腳本驗證 context 排序、namespace、分頁、TLS 與 selector。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 60 種 kubectl 形式、120 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。`kubernetes_logs_validate_container_and_namespace_before_reading_bytes` 檢查查詢字串，拒絕無效容器、錯誤 namespace、ephemeral container 和不支援的持續讀取。
+- [整合測試](../../tests/google/inspect.rs) 驗證 discovery 版本選擇、整數 nanocores 先加總再進位、Node 指標與容量對應、Service 連結、ConfigMap 的 UTF-8 和二進位大小、過期 generation 與 RPC 輸入檢查。[差分案例](../../scripts/google_cli_kube.py) 列出新增的 42 種成功和 3 種條件未達成形式。合計 105 種 kubectl 形式，210 組直接比對與 2,100 次 shell 路由檢查一致。

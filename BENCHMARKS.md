@@ -516,7 +516,8 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ```sh
 cargo build --release --locked
-python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
+python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
+python3 -B scripts/google-cli-parity.py --suite kubernetes --require-all --samples 20 --parallel 4 --csv target/google-cli-kubernetes.csv
 python3 -B scripts/google-cli-parity.py --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
 python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-4e6549d --samples 200
 ```

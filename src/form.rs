@@ -848,6 +848,12 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             "--user",
             "--request-timeout",
             "--field-selector",
+            "--sort-by",
+            "--api-group",
+            "--verbs",
+            "--categories",
+            "--timeout",
+            "--for",
             "--container",
             "-c",
             "--since",
@@ -904,6 +910,11 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             | "--all-namespaces"
             | "--no-headers"
             | "--show-managed-fields"
+            | "--containers"
+            | "--show-capacity"
+            | "--sum"
+            | "--namespaced"
+            | "--show-events"
             | "--timestamps"
             | "--prefix"
             | "--previous"
@@ -1223,6 +1234,10 @@ fn is_known_subcmd(cmd: &str, word: &str) -> bool {
                     "get"
                         | "config"
                         | "current-context"
+                        | "api-resources"
+                        | "top"
+                        | "cluster-info"
+                        | "wait"
                         | "get-contexts"
                         | "logs"
                         | "describe"

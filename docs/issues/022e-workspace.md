@@ -30,4 +30,5 @@ gws 0.22.5 的 Discovery API 與 helper。
 - [方法及參數明細](../../tests/fixtures/google/workspace/methods.json) 記錄可用命令、版本、實際主機、Discovery 修訂版、第一個 OAuth scope 與假參數。[來源說明](../../tests/fixtures/google/workspace/SOURCE.md) 說明重現步驟。呼叫端既有 token 沿用其原始授權，Rush 不自動要求額外 scope。
 - `tests/google/reads.rs` 驗證 Discovery、quota、路徑編碼、跨工具 token 和 JSON 錯誤。`tests/google_cli.rs` 覆蓋無登入的 schema、快取過期及來源變更。雙 locale 實測 57 種 GET、分頁、格式、schema 與 +read 共 114 組相符。另以完整公開 Discovery 快取比對 39 個方法、39 個型別及 5 個參照展開案例，兩種 locale 共 166 組全部相符。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- 0.22.5 的 `gmail +read`、`gmail +triage`、`calendar +agenda` 與 `workflow +meeting-prep` 實測繞過 Discovery 快取內的測試端點。測試代理已在本機拒絕對外連線，沒有用實際帳戶驗證，保留外部執行。`+triage` 與 `+agenda` 即使提供 `--dry-run` 仍嘗試發出讀取，不能當作離線路徑。
 - 下一步驗證既有登入及常用 helper 的參數與輸出。

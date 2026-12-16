@@ -6,6 +6,8 @@ use std::fs;
 
 #[path = "entry.rs"]
 mod entry;
+#[path = "inspect.rs"]
+mod inspect;
 #[path = "media.rs"]
 mod media;
 
@@ -69,11 +71,13 @@ fn answer(target: &str) -> (u16, String) {
     if target.contains("redirect") {
         return (302, "{}".into());
     }
+    if let Some(data) = inspect::answer(path, target) {
+        return (200, data);
+    }
     let body=match path {
         "/discovery/v1/apis/sheets/v4/rest"=>r#"{"name":"sheets","version":"v4","rootUrl":"https://sheets.googleapis.com/","baseUrl":"https://sheets.googleapis.com/","resources":{"spreadsheets":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}","httpMethod":"GET","parameters":{"ranges":{"repeated":true}}}},"resources":{"values":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}/values/{range}","httpMethod":"GET"}}}}}}}"#.into(),
         "/discovery/v1/apis/gmail/v1/rest"=>r#"{"name":"gmail","version":"v1","rootUrl":"https://gmail.googleapis.com/","baseUrl":"https://gmail.googleapis.com/","resources":{"users":{"resources":{"messages":{"methods":{"list":{"path":"gmail/v1/users/{userId}/messages","httpMethod":"GET"},"get":{"path":"gmail/v1/users/{userId}/messages/{id}","httpMethod":"GET"}}}}}}}"#.into(),
         "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
-        "/api/v1"=>r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"services","kind":"Service","namespaced":true,"verbs":["list"]},{"name":"namespaces","kind":"Namespace","namespaced":false,"verbs":["list"]}]}"#.into(),
         "/apis/batch/v1"=>r#"{"groupVersion":"batch/v1","resources":[{"name":"cronjobs","kind":"CronJob","namespaced":true,"verbs":["get","list"]},{"name":"jobs","kind":"Job","namespaced":false,"verbs":["get","list"]}]}"#.into(),
         "/apis/batch/v1/namespaces/team/cronjobs"=>r#"{"items":[{"metadata":{"name":"batch-demo"}}]}"#.into(),
         "/apis/batch/v1/namespaces/team/cronjobs/wrong"=>r#"{"kind":"Job","metadata":{"name":"wrong"}}"#.into(),

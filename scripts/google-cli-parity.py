@@ -231,6 +231,8 @@ def pod_table(empty=False):
 
 
 class API(BaseHTTPRequestHandler):
+    kube = None
+
     def log_message(self, *_):
         pass
 
@@ -246,7 +248,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
-        if any(path == b or path.startswith(b + "/") for b in KUBE_APIS) and self.headers.get("Authorization") != "Bearer kube-fixture":
+        if (any(path == b or path.startswith(b + "/") for b in KUBE_APIS) or path.startswith("/apis/metrics.k8s.io/")) and self.headers.get("Authorization") != "Bearer kube-fixture":
             self.send_error(403)
             return
         query = parse_qs(urlsplit(self.path).query)
@@ -285,6 +287,8 @@ class API(BaseHTTPRequestHandler):
                     data["metadata"]["annotations"] = {"kubectl.kubernetes.io/default-container": "watch"}
             elif path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
                 data = pod_table(empty="labelSelector" in query)
+            elif self.kube and (path == "/apis" or path.startswith(("/api/", "/apis/"))):
+                data = self.kube.extra(path, response)
             elif path == "/storage/v1/b" and "fields" in query:
                 data = {"items": [dict(BUCKET, id=BUCKET["name"])]}
             elif path == "/storage/v1/b/paged-bucket/o":
@@ -948,6 +952,8 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes"), default="all",
+                        help="run all forms, the first 317 forms, or the added Kubernetes reads")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
@@ -970,8 +976,15 @@ def main():
         if not 1 <= options.samples <= 250:
             parser.error("startup tests require 1 to 250 samples (bounded credential cache)")
         return startup_and_auth(rush, options.startup_before.resolve(strict=True), options.samples)
-    selected = [args for args in cases() if shlex.join(args).startswith(options.filter)]
-    selected += [cmd.split() for cmd in ERROR_CASES if cmd.startswith(options.filter)]
+    regular = list(cases()) if options.suite != "kubernetes" else []
+    errors = list(ERROR_CASES) if options.suite != "kubernetes" else []
+    if options.suite != "baseline":
+        import google_cli_kube
+        API.kube = google_cli_kube
+        regular.extend(["kubectl", *cmd.split()] for cmd in google_cli_kube.COMMANDS)
+        errors.extend("kubectl " + cmd for cmd in google_cli_kube.ERRORS)
+    selected = [args for args in regular if shlex.join(args).startswith(options.filter)]
+    selected += [cmd.split() for cmd in errors if cmd.startswith(options.filter)]
     if not selected:
         parser.error("no matching case")
     if options.csv:
@@ -998,7 +1011,7 @@ def main():
                     candidate = dict(native, KUBECONFIG=str(Path(tmp) / "kube-tls"))
                 else:
                     candidate = native
-                expected_code = 1 if " ".join(args) in ERROR_CASES else 0
+                expected_code = 1 if " ".join(args) in errors else 0
                 repeats = 0 if expected_code else options.samples
                 for iteration in range(2 + repeats):
                     if iteration == 2:

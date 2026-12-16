@@ -99,6 +99,10 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "gsutil ls gs://secret_project/credentials",
         "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
         "kubectl logs alice -c credentials --tail=10 --prefix",
+        "kubectl top pods --sort-by=cpu -l app=alice -n credentials",
+        "kubectl wait --for=condition=credentials pod/alice --timeout=0s",
+        "kubectl api-resources --api-group=private-repo.acme --categories=credentials",
+        "kubectl describe cm/credentials -n alice --show-events=false",
         "kubectl get cj --field-selector metadata.name=alice --chunk-size=42 -o name",
         "kustomize build /Users/alice/secret_project",
         "glab api -X POST projects/acme%2Fprivate-repo/issues -H 'PRIVATE-TOKEN: glpat-SECRET123'",
@@ -338,6 +342,31 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             "form=kubectl logs -c --since --prefix\tstatus=daemon",
         ),
         ("kubectl logs -f example", "status=external"),
+        (
+            "kubectl api-resources --namespaced=false --api-group=apps -o wide",
+            "form=kubectl api-resources --namespaced --api-group -o\tstatus=daemon",
+        ),
+        (
+            "kubectl top pods --containers -A --sort-by=cpu",
+            "form=kubectl top pods --containers -A --sort-by\tstatus=daemon",
+        ),
+        (
+            "kubectl wait --for=condition=Ready pod/demo --timeout=0s",
+            "form=kubectl wait --for --timeout\tstatus=daemon",
+        ),
+        (
+            "kubectl describe cm/demo --show-events=false",
+            "form=kubectl describe --show-events\tstatus=daemon",
+        ),
+        (
+            "kubectl cluster-info",
+            "form=kubectl cluster-info\tstatus=daemon",
+        ),
+        (
+            "kubectl wait --for=condition=Ready pod/demo --timeout=30s",
+            "status=external",
+        ),
+        ("kubectl describe secret/demo", "status=external"),
         (
             "kubectl get cronjobs.batch --chunk-size=10 -o json",
             "form=kubectl get cronjobs.batch --chunk-size -o\tstatus=daemon",

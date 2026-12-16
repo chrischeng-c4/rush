@@ -1,7 +1,14 @@
 //! Kubeconfig and read-only Kubernetes REST requests. The command examples
 //! are adapted from faberline/core 39a463a (cli-std and e2e-support).
+#[cfg(target_os = "macos")]
+mod detail;
+#[cfg(target_os = "macos")]
+mod discovery;
+mod inspect;
 mod jsonpath;
 mod logs;
+#[cfg(target_os = "macos")]
+mod metrics;
 #[cfg(target_os = "macos")]
 mod table;
 use std::collections::BTreeMap;
@@ -13,6 +20,7 @@ use crate::ipc::Json;
 
 enum Action<'a> {
     Current,
+    Extra(inspect::Extra),
     Logs(crate::google::Fields),
     Contexts {
         names: bool,
@@ -41,7 +49,10 @@ pub(super) struct Query<'a> {
 
 impl Query<'_> {
     pub fn status(&self) -> &'static str {
-        if matches!(self.action, Action::Get { .. } | Action::Logs(_)) {
+        if matches!(
+            self.action,
+            Action::Get { .. } | Action::Logs(_) | Action::Extra(_)
+        ) {
             "daemon"
         } else {
             "in-process"
@@ -187,7 +198,7 @@ fn dns(s: &str) -> bool {
 }
 
 pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
-    let mut a = Args::parse(
+    let mut a = Args::parse_bools(
         args,
         &[
             "--kubeconfig",
@@ -198,6 +209,12 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
             "-o",
             "--selector",
             "--field-selector",
+            "--sort-by",
+            "--api-group",
+            "--verbs",
+            "--categories",
+            "--for",
+            "--timeout",
             "--chunk-size",
             "-c",
             "--container",
@@ -215,7 +232,11 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
             "--timestamps",
             "-p",
             "--previous",
+            "--containers",
+            "--sum",
+            "--show-capacity",
         ],
+        &["--namespaced", "--show-events"],
     )?;
     let file = a.take(&["--kubeconfig"]);
     let context = a.take(&["--context"]);
@@ -285,7 +306,7 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
                 no_headers,
             }
         }
-        _ => return None,
+        _ => Action::Extra(inspect::parse(&words, &mut a, namespace)?),
     };
     a.done().then_some(Query {
         file,
@@ -413,6 +434,13 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn complete_list(doc: &Json) -> bool {
+    doc.get("metadata").is_none_or(|meta| {
+        meta.as_object().is_some() && meta.get("continue").is_none_or(|v| v.as_str() == Some(""))
+    })
+}
+
 fn valid_ca(pem: &str) -> bool {
     pem.len() <= 128 * 1024
         && pem.trim().starts_with("-----BEGIN CERTIFICATE-----")
@@ -456,7 +484,8 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             headers,
             filter,
         } => return Some(cfg.table(names, headers, filter)),
-        Action::Logs(fields) => (resource("pods")?, false, fields),
+        Action::Logs(fields) => (Some(resource("pods")?), false, fields),
+        Action::Extra(extra) => (extra.resource, extra.all, extra.fields),
         Action::Get {
             resource,
             name,
@@ -488,7 +517,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             if no_headers {
                 fields.push(("no_headers".into(), Json::Bool(true)))
             }
-            (resource, all, fields)
+            (Some(resource), all, fields)
         }
     };
     if crate::sys::isatty(1) || !env.standard_transport() {
@@ -509,7 +538,9 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
     }
     field(&mut fields, "op", "kubectl_read");
     field(&mut fields, "server", server);
-    field(&mut fields, "resource", resource.plural);
+    if let Some(resource) = resource {
+        field(&mut fields, "resource", resource.plural);
+    }
     if let Some(data) = cluster.get("certificate-authority-data") {
         let pem =
             String::from_utf8(crate::tools::base64_decode(data.as_str()?.as_bytes())?).ok()?;
@@ -518,7 +549,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
         }
         field(&mut fields, "ca", &pem);
     }
-    if !all && resource.namespaced {
+    if !all && resource.is_some_and(|r| r.namespaced) {
         let ns = query
             .namespace
             .or_else(|| context.get_str("namespace").filter(|s| !s.is_empty()))
@@ -695,39 +726,69 @@ mod daemon {
     }
 
     pub(in crate::google) fn request(req: &Json, client: &mut CurlClient) -> Option<Json> {
-        let res = resource(req.get_str("resource")?)?;
-        let format = req.get_str("format").unwrap_or("json");
-        if format == "logs" {
-            if res.kind != "Pod"
-                || req.get_str("name").is_none()
-                || req.get_str("namespace").is_none()
-            {
+        let format = match req.get("format") {
+            Some(value) => value.as_str()?,
+            None => "json", // Existing get RPCs predate the format field.
+        };
+        let res = if format == "api-resources" {
+            if req.get("resource").is_some() {
                 return None;
             }
-        } else if !matches!(format, "name" | "json" | "yaml" | "table" | "wide")
-            && jsonpath::parse(format).is_none()
+            None
+        } else {
+            Some(resource(req.get_str("resource")?)?)
+        };
+        let name = req.get("name");
+        let ns = req.get("namespace");
+        let named = name.is_some();
+        if name.is_some_and(|v| v.as_str().is_none_or(|n| !dns(n)))
+            || ns.is_some_and(|v| {
+                v.as_str().is_none_or(|n| !dns(n)) || res.is_none_or(|r| !r.namespaced)
+            })
+            || (named && res.is_none_or(|r| r.namespaced != ns.is_some()))
+            || (named && (req.get("selector").is_some() || req.get("field_selector").is_some()))
+            || req
+                .get("chunk")
+                .is_some_and(|n| n.as_i64().is_none_or(|v| u32::try_from(v).is_err()))
         {
             return None;
         }
-        if req
-            .get("chunk")
-            .is_some_and(|n| n.as_i64().is_none_or(|v| u32::try_from(v).is_err()))
-            || req
-                .get_str("namespace")
-                .is_some_and(|n| !dns(n) || !res.namespaced)
-            || req.get_str("name").is_some_and(|n| !dns(n))
-        {
+        // Validate the RPC independently of the CLI parser, before discovery.
+        let valid = match format {
+            "api-resources" => !named && ns.is_none(),
+            "cluster-info" => res?.kind == "Service" && !named && ns.is_some(),
+            "top" => matches!(res?.kind, "Node" | "Pod"),
+            "describe" => named && matches!(res?.kind, "ConfigMap" | "Namespace"),
+            "wait" => {
+                named
+                    && inspect::condition(req.get_str("condition")?)
+                    && req
+                        .get("output")
+                        .is_none_or(|v| matches!(v.as_str(), Some("json" | "name")))
+            }
+            "logs" => named && res?.kind == "Pod",
+            "name" | "json" | "yaml" | "table" | "wide" => true,
+            _ => jsonpath::parse(format).is_some(),
+        };
+        if !valid {
             return None;
         }
         let server = req.get_str("server").filter(|s| valid_server(s))?;
         let mut headers = vec!["Accept: application/json".into()];
-        if let Some(token) = req.get_str("token") {
-            if !server.starts_with("https://") {
+        if let Some(token) = req.get("token") {
+            let token = token.as_str()?;
+            if !server.starts_with("https://")
+                || token.is_empty()
+                || token.chars().any(char::is_control)
+            {
                 return None;
             }
             headers.push(format!("Authorization: Bearer {token}"));
         }
-        let ca = req.get_str("ca");
+        let ca = match req.get("ca") {
+            Some(value) => Some(value.as_str()?),
+            None => None,
+        };
         if ca.is_some_and(|pem| !valid_ca(pem) || !server.starts_with("https://")) {
             return None;
         }
@@ -740,15 +801,28 @@ mod daemon {
             client
         };
         let mut api = Api::new(scoped_client, headers).with_ca(ca);
-        let response = read(&mut api, req, res, server).and_then(|value| {
-            if format == "logs" {
-                logs::request(&mut api, req, server, &value)
-            } else {
-                Ok(value)
+        let response = match format {
+            "api-resources" => discovery::resources(&mut api, server, req),
+            "cluster-info" => discovery::cluster(&mut api, server, req.get_str("namespace")?),
+            "top" => metrics::request(&mut api, req, res?, server),
+            "describe" | "wait" => {
+                let resource = res?;
+                read(&mut api, req, resource, server)
+                    .and_then(|value| detail::request(&mut api, req, resource, server, &value))
             }
-        });
+            "logs" => read(&mut api, req, res?, server)
+                .and_then(|v| logs::request(&mut api, req, server, &v)),
+            _ => read(&mut api, req, res?, server),
+        };
         let value = match response {
-            Ok(v) if format == "logs" => return Some(v),
+            Ok(v)
+                if matches!(
+                    format,
+                    "logs" | "top" | "cluster-info" | "api-resources" | "describe" | "wait"
+                ) =>
+            {
+                return Some(v)
+            }
             Ok(v) => v,
             Err(e) if e.status == 0 && e.body == Json::Null => return None,
             Err(e) => {
@@ -761,6 +835,7 @@ mod daemon {
                 ));
             }
         };
+        let res = res?;
         let mut out = String::new();
         if matches!(format, "table" | "wide") {
             return table::render(&value, req);
