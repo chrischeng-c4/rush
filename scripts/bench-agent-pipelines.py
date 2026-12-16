@@ -29,6 +29,34 @@ CASES = [
 ]
 
 
+# Issue 023. Both builds already know the component commands. Use absolute
+# paths for intentional process boundaries, even on a system tool.
+FUSION_CASES = [
+    ("prefix", "cat names | grep foo | /usr/bin/wc -l", False, 72),
+    ("middle", "/bin/cat names | grep foo | cut -d: -f1 | /usr/bin/sort", False, 64),
+    ("suffix", "/bin/cat names | grep foo | wc -l", False, 72),
+    ("disjoint", "cat names | grep foo | /bin/cat | sort | uniq", False, 64),
+    ("builtin", "printf 'foo\\nnonmatch\\n' | grep foo | wc -l", False, 80),
+    ("whole", "cat names | grep foo | wc -l", False, 96),
+    ("early", "cat large | head -n 5", False, 72),
+    ("large", "cat large | grep foo | wc -l", False, 48),
+    ("find+jq", FIND, False, 72),
+    ("glob+jq", JQ, False, 72),
+    ("find+jq/snapshot", FIND, True, 40),
+    ("glob+jq/snapshot", JQ, True, 56),
+    ("external", "cat names | /usr/bin/grep foo | wc -l", False, 80),
+    ("short", "true", False, 144),
+]
+
+
+def fusion_inputs(work):
+    def row(i):
+        return f"file-{i % 97:03}:row {i} " + ("foo\n" if i % 3 == 0 else "bar\n")
+
+    for name, size in (("names", 256), ("large", 30000)):
+        (work / name).write_text("".join(map(row, range(size))))
+
+
 def setup(home, claude):
     work = home / "work"
     for sub in ("work/data", "work/src/deep", "shell-snapshots", "bin", "tmp"):
@@ -62,14 +90,19 @@ def setup(home, claude):
     return work, snap, env
 
 
-def verify(home, env, binaries, invocation):
+def verify(home, env, binaries, invocation, show_groups=False):
     trace = home / "trace"
     cwd = home / "cwd"
+    groups = home / "fused"
 
     def run(argv):
         trace.write_text("")
         cwd.unlink(missing_ok=True)
-        p = subprocess.run([*argv, invocation], env=dict(env, RUSH_AGENT_TRACE=str(trace)),
+        check_env = dict(env, RUSH_AGENT_TRACE=str(trace))
+        if show_groups:
+            groups.write_text("")
+            check_env["RUSH_FUSE_TRACE"] = str(groups)
+        p = subprocess.run([*argv, invocation], env=check_env,
                            capture_output=True, timeout=10, check=True)
         return (p.stdout, p.stderr, cwd.read_bytes()), trace.read_text().strip()
 
@@ -80,6 +113,9 @@ def verify(home, env, binaries, invocation):
         if result != reference:
             raise RuntimeError(f"output, diagnostics or cwd differ for {path.name}")
         routes.append(route.split("\t", 1)[0])
+        if show_groups:
+            forms = sorted(line.split("\t", 1)[1] for line in groups.read_text().splitlines())
+            routes[-1] += "[" + ", ".join(forms) + "]"
         if path == binaries[1] and route != "rush":
             raise RuntimeError(f"candidate did not stay in Rush: {route}")
     return routes
@@ -108,6 +144,7 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--claude", type=Path, default=Path.home() / ".local/bin/claude")
     parser.add_argument("--verify", action="store_true", help="only check parity and routes")
+    parser.add_argument("--fusion", action="store_true", help="measure whole and partial groups")
     parser.add_argument("--samples", type=Path, help="write raw paired samples to a new file")
     args = parser.parse_args()
     if not args.claude.is_file():
@@ -117,6 +154,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rush-bench-", dir="/private/tmp") as tmp:
         home = Path(tmp)
         work, snap, env = setup(home, args.claude.resolve())
+        if args.fusion:
+            fusion_inputs(work)
+        cases = FUSION_CASES if args.fusion else CASES
         binaries = []
         for label, source in zip(("A", "B"), (args.baseline, args.candidate)):
             copy = home / label / "rush"
@@ -131,13 +171,13 @@ def main():
             os.chdir(work)
             for seed in (48623, 9786):
                 rng = random.Random(seed)
-                for label, cmd, snapshot, n in CASES:
+                for label, cmd, snapshot, n in cases:
                     prefix = (f"source {snap} 2>/dev/null || true && "
                               "\\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL "
                               "2>/dev/null || true && ") if snapshot else ""
                     quoted = cmd.replace("'", "'\"'\"'")
                     inv = f"{prefix}eval '{quoted}' < /dev/null && pwd -P >| {home}/cwd"
-                    routes = verify(home, env, binaries, inv)
+                    routes = verify(home, env, binaries, inv, args.fusion)
                     if label not in results:
                         results[label] = [[], []]
                         print(label, *routes)
