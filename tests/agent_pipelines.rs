@@ -270,6 +270,50 @@ fn jq_composes_with_globs_find_xargs_and_grep() {
 }
 
 #[test]
+fn jq_treats_multiple_files_as_one_input_stream() {
+    let p = Pipes::new("021-jq-stream");
+    for (name, data) in [
+        ("part1", "{\"name\":"),
+        ("part2", "\"joined\"}\n"),
+        ("num1", "1"),
+        ("num2", "2"),
+        ("false", "false\n"),
+    ] {
+        fs::write(p.fx.dir.join(name), data).unwrap();
+    }
+    for locale in ["C", "en_US.UTF-8"] {
+        p.run("jq -r .name part1 part2", locale, true);
+        p.run("jq -c . num1 num2", locale, true);
+        p.run("jq -e . config.json false", locale, true);
+        p.run("jq -e . false config.json", locale, true);
+    }
+}
+
+#[test]
+fn jq_multiple_file_failures_preserve_output_status_and_filename() {
+    let p = Pipes::new("021-jq-file-errors");
+    let d = &p.fx.dir;
+    fs::write(d.join("first"), "{\"name\":\"alpha\"}\n").unwrap();
+    fs::write(d.join("last"), "{\"name\":\"beta\"}\n").unwrap();
+    fs::write(d.join("wrong-type"), "\"text\"\n").unwrap();
+    fs::write(d.join("large"), "{\"name\":\"once\"}\n".repeat(16000)).unwrap();
+    fs::write(d.join("list"), b"first\0bad.json\0last\0").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "jq -r .name first bad.json last",
+            "jq -r .name first nonexistent last",
+            "jq -er .name first wrong-type last",
+            "jq -r .name large bad.json last | wc -l",
+            "jq -r .name first - last < bad.json",
+            "xargs -0 jq -r .name < list",
+            "set -o pipefail; cat list | xargs -0 jq -r .name | grep alpha",
+        ] {
+            p.run(cmd, locale, false);
+        }
+    }
+}
+
+#[test]
 fn jq_reports_the_same_error_in_and_out_of_pipes() {
     let p = Pipes::new("021-bad-json");
     for locale in ["C", "en_US.UTF-8"] {
