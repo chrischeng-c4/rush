@@ -181,6 +181,27 @@ pub fn local(status: i32, stdout: String, stderr: String) -> CliOutput {
     }
 }
 
+fn sort_keys(v: &mut Json) {
+    match v {
+        Json::Object(m) => {
+            m.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, value) in m {
+                sort_keys(value);
+            }
+        }
+        Json::Array(a) => a.iter_mut().for_each(sort_keys),
+        _ => {}
+    }
+}
+
+pub(crate) fn pretty(mut v: Json) -> String {
+    sort_keys(&mut v);
+    let mut output = String::new();
+    crate::gcloud::write_json_pretty(&v, 0, &mut output);
+    output.push('\n');
+    output
+}
+
 pub(crate) fn read_text(file: &Path, limit: u64) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -204,6 +225,7 @@ pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
         "gsutil" if storage::hash::parse(args).is_some() => Some("in-process"),
         "gsutil" if storage::cat::command(args).is_some() => Some("daemon"),
         "gsutil" => storage::gsutil(args).map(|_| "daemon"),
+        "gws" if workspace::schema::supported(args) => Some("in-process"),
         "gws" => workspace::parse(args).map(|_| "daemon"),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::parse(args).map(|q| q.status())
@@ -225,6 +247,7 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
             }
             gcloud::run_gsutil(&argv[0], args, env)
         }
+        "gws" if workspace::schema::supported(args) => workspace::schema::run(args, env),
         "gws" => workspace::run(workspace::parse(args)?, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::run(kube::parse(args)?, env)

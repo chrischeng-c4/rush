@@ -16,6 +16,9 @@ struct Method {
 }
 
 mod methods;
+mod output;
+use output::Format;
+pub(crate) mod schema;
 use methods::METHODS;
 
 pub(crate) fn known_word(word: &str) -> bool {
@@ -69,8 +72,28 @@ impl Method {
         }) && segments.next().is_none()
     }
 
-    fn matches(&self, doc: &Json, params: &Json) -> Option<()> {
+    fn cached(&self, dir: &Path) -> Option<Option<Json>> {
+        let cache = dir
+            .join("cache")
+            .join(format!("{}_{}.json", self.service(), self.version));
+        let fresh = cache
+            .metadata()
+            .ok()
+            .and_then(|v| v.modified().ok())
+            .is_some_and(|t| t.elapsed().unwrap_or_default() < TTL);
+        if !fresh {
+            return Some(None);
+        }
+        let doc = Json::parse_exact(&read_text(&cache, 8 * 1024 * 1024)?).ok()?;
+        Some(Some(doc))
+    }
+
+    fn definition<'a>(&self, doc: &'a Json) -> Option<&'a Json> {
         if doc.get_str("name")? != self.service() || doc.get_str("version")? != self.version {
+            return None;
+        }
+        let root = doc.get_str("rootUrl")?;
+        if root.strip_suffix('/')? != self.origin {
             return None;
         }
         let mut resource = doc;
@@ -104,20 +127,24 @@ impl Method {
             .get_str("baseUrl")
             .map(str::to_string)
             .unwrap_or_else(|| {
-                format!(
-                    "{}{}",
-                    doc.get_str("rootUrl").unwrap_or_default(),
-                    doc.get_str("servicePath").unwrap_or_default()
-                )
+                format!("{}{}", root, doc.get_str("servicePath").unwrap_or_default())
             });
         if format!("{base}{path}") != format!("{}/{}", self.origin, self.path) {
             return None;
         }
+        Some(method)
+    }
+
+    fn matches(&self, doc: &Json, params: &Json) -> Option<()> {
+        let method = self.definition(doc)?;
+        let parameters = method
+            .get("parameters")
+            .map_or(Some(&[][..]), Json::as_object)?;
         for (k, def) in parameters {
             if def.get_bool("required") == Some(true) && params.get(k).is_none() {
                 return None;
             }
-            if def.get_str("location") == Some("path") && !has_marker(path, k) {
+            if def.get_str("location") == Some("path") && !has_marker(self.path, k) {
                 return None;
             }
         }
@@ -188,6 +215,7 @@ pub(super) struct Read {
     method: &'static Method,
     params: Json,
     paging: Option<Paging>,
+    format: Format,
 }
 
 struct Paging {
@@ -226,9 +254,8 @@ pub(super) fn parse(args: &[String]) -> Option<Read> {
     )?;
     let paging = paging(&a)?;
     let method = METHODS.iter().find(|m| m.command(&a.words))?;
-    if a.get("--format").unwrap_or("json") != "json"
-        || a.get("--api-version").is_some_and(|v| v != method.version)
-    {
+    let format = Format::parse(a.get("--format").unwrap_or("json"))?;
+    if a.get("--api-version").is_some_and(|v| v != method.version) {
         return None;
     }
     let params = Json::parse_exact(a.get("--params").unwrap_or("{}")).ok()?;
@@ -239,6 +266,7 @@ pub(super) fn parse(args: &[String]) -> Option<Read> {
         method,
         params,
         paging,
+        format,
     })
 }
 
@@ -289,8 +317,8 @@ fn config_dir(env: &Env<'_>) -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
-    if crate::sys::isatty(1)
+fn custom_output(env: &Env<'_>) -> bool {
+    crate::sys::isatty(1)
         || [
             "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
             "GWS_SANITIZE_TEMPLATE",
@@ -300,23 +328,19 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
         ]
         .iter()
         .any(|s| env.get(s).is_some())
-    {
+}
+
+pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
+    if custom_output(env) {
         return None;
     }
     let token = env.nonempty("GOOGLE_WORKSPACE_CLI_TOKEN")?;
     let dir = config_dir(env)?;
     let m = read.method;
-    let cache = dir
-        .join("cache")
-        .join(format!("{}_{}.json", m.service(), m.version));
-    let fresh = cache
-        .metadata()
-        .ok()
-        .and_then(|v| v.modified().ok())
-        .is_some_and(|t| t.elapsed().unwrap_or_default() < TTL);
-    if fresh {
-        let doc = Json::parse_exact(&read_text(&cache, 8 * 1024 * 1024)?).ok()?;
-        m.matches(&doc, &read.params)?;
+    let cached = m.cached(&dir)?;
+    let fresh = cached.is_some();
+    if let Some(doc) = cached {
+        m.matches(&doc, &read.params)?
     }
     let mut fields = vec![
         ("params".into(), read.params),
@@ -329,15 +353,22 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
         field(&mut fields, "quota", &project)
     }
     match read.paging {
-        Some(paging) => pages(fields, paging),
-        None => rpc(fields),
+        Some(paging) => pages(fields, paging, read.format),
+        None => {
+            let mut output = rpc(fields)?;
+            if output.status == 0 && read.format != Format::Json {
+                let page = Json::parse_exact(std::str::from_utf8(&output.stdout).ok()?).ok()?;
+                output.stdout = read.format.render(&page, None)?;
+            }
+            Some(output)
+        }
     }
 }
 
 /// Use one RPC per page. A slow consumer applies backpressure to this
 /// client, never to a pooled daemon worker. The first output commits us
 /// to this implementation even if the daemon subsequently disappears.
-fn pages(mut fields: super::Fields, paging: Paging) -> Option<CliOutput> {
+fn pages(mut fields: super::Fields, paging: Paging, format: Format) -> Option<CliOutput> {
     let mut seen = std::collections::HashSet::new();
     for index in 0..paging.limit {
         let Some(mut output) = rpc(fields.clone()) else {
@@ -363,8 +394,16 @@ fn pages(mut fields: super::Fields, paging: Paging) -> Option<CliOutput> {
                 "rush: invalid Workspace page\n".into(),
             ));
         };
-        output.stdout = page.to_json_string().into_bytes();
-        output.stdout.push(b'\n');
+        let Some(bytes) = format.render(&page, Some(index == 0)) else {
+            if index == 0 {
+                return None;
+            }
+            output.status = 1;
+            output.stdout.clear();
+            output.stderr = b"rush: unsupported Workspace page format\n".to_vec();
+            return Some(output);
+        };
+        output.stdout = bytes;
         let Some(next) = page
             .get_str("nextPageToken")
             .filter(|s| !s.is_empty() && index + 1 < paging.limit)
@@ -560,7 +599,7 @@ mod tests {
 
     #[test]
     fn discovery_rejects_changed_methods_and_parameters() {
-        let spec = r#"{"name":"drive","version":"v3","baseUrl":"https://www.googleapis.com/drive/v3/","resources":{"files":{"methods":{"get":{"id":"drive.files.get","httpMethod":"GET","path":"files/{fileId}","parameters":{"fileId":{"required":true},"ranges":{"repeated":false}}}}}}}"#;
+        let spec = r#"{"name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/drive/v3/","resources":{"files":{"methods":{"get":{"id":"drive.files.get","httpMethod":"GET","path":"files/{fileId}","parameters":{"fileId":{"required":true},"ranges":{"repeated":false}}}}}}}"#;
         let method = &METHODS[1];
         let doc = Json::parse(spec).unwrap();
         let params = Json::parse(r#"{"fileId":"hello"}"#).unwrap();
@@ -573,6 +612,8 @@ mod tests {
             spec.replace("files/{fileId}", "files/{fileId}/other"),
             spec.replace("www.googleapis.com", "example.invalid"),
             spec.replace("GET", "PUT"),
+            spec.replace("rootUrl", "missingRoot"),
+            spec.replacen("www.googleapis.com", "example.invalid", 1),
         ] {
             assert!(method
                 .matches(&Json::parse(&bad).unwrap(), &params)
@@ -648,6 +689,7 @@ mod tests {
             }
             field(&mut level, "name", m.service());
             field(&mut level, "version", m.version);
+            field(&mut level, "rootUrl", &format!("{}/", m.origin));
             field(&mut level, "baseUrl", row.get_str("base").unwrap());
             assert!(m.matches(&Json::Object(level), params).is_some(), "{id}");
             if !m.shape.is_empty() {
@@ -688,7 +730,7 @@ mod tests {
             "drive files create",
             "workspaceevents subscriptions list",
             "events subscriptions delete",
-            "drive files list --format yaml",
+            "drive files list --format xml",
             "",
         ] {
             let argv = cmd

@@ -17,7 +17,8 @@ Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁�
 - [x] 測試超出 RPC 上限、空結果、NDJSON、部分頁面失敗、SIGPIPE、Ctrl-C 與逾時。
 - [x] gsutil cat、Range、二進位及超過單次 RPC 的完整下載。`tests/google/media.rs` 測 17 MiB 加 7 bytes、CRC、Content-Range、generation、斷線及提前關閉。
 - [ ] 持續串流和長時間檔案描述符回收。
-- [ ] 比對 CSV、更多 YAML、table、JSONPath 及其他下載。
+- [x] 比對 Workspace CSV、YAML 和 table 的單頁與多頁結果，Kubernetes JSONPath、JSONPath-as-JSON 和表格輸出子集。
+- [ ] 其他下載及進階 JSONPath。
 - [ ] 驗證 logs -f、watch 等長時間操作不阻塞其他 daemon 工作，不重發已輸出的頁面。
 
 ## 證據與下一步

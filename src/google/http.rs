@@ -36,26 +36,7 @@ pub fn result(code: i32, stdout: String, stderr: String) -> Json {
     ])
 }
 
-pub fn sort_keys(v: &mut Json) {
-    match v {
-        Json::Object(m) => {
-            m.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, value) in m {
-                sort_keys(value);
-            }
-        }
-        Json::Array(a) => a.iter_mut().for_each(sort_keys),
-        _ => {}
-    }
-}
-
-pub fn pretty(mut v: Json) -> String {
-    sort_keys(&mut v);
-    let mut output = String::new();
-    crate::gcloud::write_json_pretty(&v, 0, &mut output);
-    output.push('\n');
-    output
-}
+pub(crate) use super::pretty;
 
 pub fn loopback(base: &str) -> bool {
     base.trim_end_matches('/')

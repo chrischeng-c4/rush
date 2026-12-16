@@ -61,9 +61,9 @@ fn answer(target: &str) -> (u16, String) {
         return (302, "{}".into());
     }
     let body=match path {
-        "/discovery/v1/apis/sheets/v4/rest"=>r#"{"name":"sheets","version":"v4","baseUrl":"https://sheets.googleapis.com/","resources":{"spreadsheets":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}","httpMethod":"GET","parameters":{"ranges":{"repeated":true}}}},"resources":{"values":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}/values/{range}","httpMethod":"GET"}}}}}}}"#.into(),
-        "/discovery/v1/apis/gmail/v1/rest"=>r#"{"name":"gmail","version":"v1","baseUrl":"https://gmail.googleapis.com/","resources":{"users":{"resources":{"messages":{"methods":{"list":{"path":"gmail/v1/users/{userId}/messages","httpMethod":"GET"},"get":{"path":"gmail/v1/users/{userId}/messages/{id}","httpMethod":"GET"}}}}}}}"#.into(),
-        "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
+        "/discovery/v1/apis/sheets/v4/rest"=>r#"{"name":"sheets","version":"v4","rootUrl":"https://sheets.googleapis.com/","baseUrl":"https://sheets.googleapis.com/","resources":{"spreadsheets":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}","httpMethod":"GET","parameters":{"ranges":{"repeated":true}}}},"resources":{"values":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}/values/{range}","httpMethod":"GET"}}}}}}}"#.into(),
+        "/discovery/v1/apis/gmail/v1/rest"=>r#"{"name":"gmail","version":"v1","rootUrl":"https://gmail.googleapis.com/","baseUrl":"https://gmail.googleapis.com/","resources":{"users":{"resources":{"messages":{"methods":{"list":{"path":"gmail/v1/users/{userId}/messages","httpMethod":"GET"},"get":{"path":"gmail/v1/users/{userId}/messages/{id}","httpMethod":"GET"}}}}}}}"#.into(),
+        "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
         "/api/v1"=>r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"services","kind":"Service","namespaced":true,"verbs":["list"]},{"name":"namespaces","kind":"Namespace","namespaced":false,"verbs":["list"]}]}"#.into(),
         "/apis/apps/v1"=>r#"{"groupVersion":"apps/v1","resources":[{"name":"deployments","kind":"Deployment","namespaced":true,"verbs":["list","get"]}]}"#.into(),
         "/compute/v1/projects/demo-proj/aggregated/instances" if target.contains("pageToken=compute2")=>r#"{"items":{"zones/central-a":{"instances":[{"selfLink":"vm/A","name":"ignored-duplicate"},{"selfLink":"vm/B","name":"B"}]}}}"#.into(),
@@ -453,7 +453,7 @@ fn workspace_methods_parameters_and_identity() {
         "gws drive files list --params '{\"alt\":\"media\"}'",
         "gws drive files list --output response",
         "gws drive files list --params '{\"pageSize\":10,\"pageSize\":1}'",
-        "gws drive files list --format=csv",
+        "gws drive files list --format=xml",
         "gws drive files list --params '[]'",
         "gws drive files get --params '{\"fileId\":\"..\"}'",
         "gws drive files list --params '{}' --json '{}'",
@@ -720,6 +720,14 @@ fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
     let call = r#"gws drive files list --params '{"pageSize":2}' --page-all --page-delay=0"#;
     let first = "{\"files\":[{\"id\":\"one\"}],\"nextPageToken\":\"abc+/=\"}\n";
     let expected = format!("{first}{{\"files\":[{{\"id\":\"two\"}}]}}\n");
+    assert_eq!(
+        m.success("gws drive files list --format csv"),
+        "id,name\n1,報表\n\n"
+    );
+    assert_eq!(
+        m.success(&format!("{call} --format csv")),
+        "id\none\n\ntwo\n\n"
+    );
     assert_eq!(m.success(call), expected);
     assert_eq!(m.success(&format!("{call} --page-limit 1")), first);
     assert_eq!(
@@ -740,13 +748,13 @@ fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
     assert!(out.starts_with("{\"files\":[],\"nextPageToken\":\"denied\"}\n"));
     assert!(out.contains("\"reason\": \"forbidden\""));
     let records = m.log.lock().unwrap().clone();
-    assert_eq!(records.len(), 11);
+    assert_eq!(records.len(), 14);
     assert_eq!(
         records
             .iter()
             .filter(|r| r.contains("pageToken=abc%2B%2F%3D"))
             .count(),
-        3
+        4
     );
     for bad in [
         "--page-limit 2",
@@ -836,7 +844,7 @@ fn storage_listing_modes_and_generation_selection() {
 fn drive_cache(dir: &Path) {
     let cache = dir.join(".config/gws/cache");
     fs::create_dir_all(&cache).unwrap();
-    fs::write(cache.join("drive_v3.json"),r#"{"name":"drive","version":"v3","baseUrl":"https://www.googleapis.com/drive/v3/","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files"}}}}}"#).unwrap();
+    fs::write(cache.join("drive_v3.json"),r#"{"name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/drive/v3/","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files"}}}}}"#).unwrap();
 }
 
 #[test]

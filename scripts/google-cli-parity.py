@@ -240,6 +240,12 @@ class API(BaseHTTPRequestHandler):
                 data = {"error": {"code": status, "message": "not found"}}
             else:
                 data = response(path)
+            if path == "/drive/v3/files" and "pageSize=3" in self.path:
+                data = {"kind": "drive#fileList", "files": [
+                    {"id": "one", "name": '報表, "一"', "labels": {"type": "Demo"}, "level": 1},
+                    {"id": "two", "name": "多行\n資料", "ok": True, "notes": None},
+                    {"id": "three", "name": "名稱" * 40, "tags": ["a", "b"]},
+                ]}
             if path == "/drive/v3/files" and "pageSize=2" in self.path:
                 data = {"files": [{"id": "two"}]} if "pageToken=" in self.path else {
                     "files": [{"id": "one"}], "nextPageToken": "abc+/="}
@@ -285,7 +291,8 @@ def discovery(directory, base):
         service, version, path = row["service"], row["version"], row["path"]
         _, *levels, name = row["method"].split(".")
         url = base + urlsplit(row["base"]).path if base else row["base"]
-        doc = docs.setdefault(service, dict(name=service, version=version, rootUrl=url, baseUrl=url))
+        root = (base or "https://" + urlsplit(row["base"]).netloc) + "/"
+        doc = docs.setdefault(service, dict(name=service, version=version, rootUrl=root, baseUrl=url))
         node = doc
         for resource_name in levels:
             node = node.setdefault("resources", {}).setdefault(resource_name, {})
@@ -437,6 +444,12 @@ def cases():
     for method in METHODS:
         yield ["gws", *method["command"].split("."), "--params", json.dumps(method["params"])]
     yield ["gws", "drive", "files", "list", "--params", '{"pageSize":2}', "--page-all", "--page-delay", "0"]
+    for fmt in ("csv", "yaml", "table"):
+        yield ["gws", "drive", "files", "list", "--params", '{"pageSize":3}', "--format", fmt]
+        yield ["gws", "drive", "files", "list", "--params", '{"pageSize":2}', "--page-all",
+               "--page-delay", "0", "--format", fmt]
+    for schema in ("drive.files.list", "sheets.spreadsheets.values.get", "slides.presentations.get"):
+        yield ["gws", "schema", schema]
     yield ["kubectl", "--kubeconfig=kube-plugin", "get", "pods", "-o", "json"]
     yield ["kustomize", "build", str(OVERLAY)]
     yield ["kubectl", "kustomize", str(OVERLAY)]

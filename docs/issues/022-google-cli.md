@@ -13,8 +13,8 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 | [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由已實作 | 001、017 |
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
 | [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批與常見投影組合 | 022b |
-| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 首批及部分第二批 | 022b |
-| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET 與 NDJSON 分頁 | 022b |
+| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、容量、MD5 與分段 cat | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、分頁與四種格式 | 022b |
 | [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 首批、表格與 JSONPath 子集 | 022a、022b |
 | [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch 與 generator 子集 | 022a |
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
@@ -39,7 +39,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 ### 本輪可驗證的範圍
 
 - M0–M2 已建立文件、路由、量測與共用 Rust 模組。M3 五個工具已涵蓋下方首批組合。對照版本、限制與未完成項目分別列在 022a–k。
-- M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄與容量、Workspace 分頁、Kubernetes YAML 和本機 overlay。
+- M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄、MD5 與分段下載，Workspace 分頁、schema 和格式，Kubernetes YAML、表格與 JSONPath，以及本機 overlay、patch 和 generator。
 - M6 未接手寫入命令。M7 尚未啟用其他工具。沒有移除任何外部回退，也還沒有 14 天實際使用統計。
 
 ## 功能矩陣

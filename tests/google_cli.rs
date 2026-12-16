@@ -761,3 +761,69 @@ fn mixed_resource_order_and_fixture_limits() {
         b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n",
     );
 }
+
+#[test]
+fn workspace_method_schema_uses_a_fresh_disk_cache_without_auth() {
+    use std::time::{Duration, SystemTime};
+    let fx = Fixture::new("022-schema");
+    let dir = &fx.dir;
+    let cache = dir.join(".config/gws/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let file = cache.join("drive_v3.json");
+    let spec = r##"{
+        "name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/drive/v3/",
+        "schemas":{"FileList":{"type":"object","description":"A page","properties":{
+            "files":{"type":"array","readOnly":true,"items":{"$ref":"File"}},
+            "nextPageToken":{"type":"string","description":"Continuation token"}
+        }}},
+        "resources":{"files":{"methods":{"list":{"id":"drive.files.list","httpMethod":"GET",
+           "description":"List files","path":"files","parameterOrder":["pageSize"],
+           "scopes":["https://www.googleapis.com/auth/drive.readonly"],
+           "parameters":{"pageSize":{"type":"integer","location":"query","format":"int32","default":"100"},
+               "labels":{"location":"query","enum":["alpha","beta"],"repeated":true,"deprecated":true}},
+           "response":{"$ref":"FileList"}
+        }}}}
+    }"##;
+    fs::write(&file, spec).unwrap();
+    let run = |cmd: &str| native(dir).args(["-c", cmd]).output().unwrap();
+    let cmd = "gws schema drive.files.list";
+    let output = run(cmd);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        r#""required": false"#,
+        r#""schemaRef": "FileList""#,
+        r#""$ref": "File""#,
+        r#""readOnly": true"#,
+        r#""format": "int32""#,
+        r#""repeated": true"#,
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    parity(dir, cmd);
+    for unsupported in [
+        "gws schema drive.files.list --resolve-refs",
+        "gws schema drive.files.delete",
+        "gws schema drive.files.get",
+        "gws schema ../../../test",
+    ] {
+        let out = run(unsupported);
+        assert_eq!(out.status.code(), Some(125), "{unsupported}");
+        assert!(out.stdout.is_empty());
+    }
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86401))
+        .unwrap();
+    assert_eq!(run(cmd).status.code(), Some(125));
+    fs::write(&file, spec.replace("\"GET\"", "\"PATCH\"")).unwrap();
+    assert_eq!(run(cmd).status.code(), Some(125));
+    #[cfg(target_os = "macos")]
+    {
+        let legacy = dir.join("Library/Application Support/gws");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::rename(dir.join(".config/gws"), &legacy).unwrap();
+        fs::write(legacy.join("cache/drive_v3.json"), spec).unwrap();
+        assert_native(dir, cmd, text.as_bytes());
+    }
+}
