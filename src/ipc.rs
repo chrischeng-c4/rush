@@ -28,8 +28,19 @@ pub enum Json {
 
 impl Json {
     pub fn parse(input: &str) -> Result<Json, String> {
+        Self::parse_with_mode(input, false)
+    }
+
+    /// API clients must be able to render the decoded number without
+    /// losing integer precision or changing a numeric field's type.
+    pub(crate) fn parse_exact(input: &str) -> Result<Json, String> {
+        Self::parse_with_mode(input, true)
+    }
+
+    fn parse_with_mode(input: &str, exact: bool) -> Result<Json, String> {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
+            exact,
             pos: 0,
             depth: 0,
         };
@@ -195,6 +206,7 @@ pub fn write_json_str(s: &str, out: &mut String) {
 
 struct JsonParser<'a> {
     bytes: &'a [u8],
+    exact: bool,
     pos: usize,
     depth: usize,
 }
@@ -269,36 +281,41 @@ impl<'a> JsonParser<'a> {
                     b't' => out.push('\t'),
                     b'u' => {
                         let cp = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&cp) {
-                            if self.bytes[self.pos..].starts_with(b"\\u") {
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                    }
-                                }
+                        let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err("missing low surrogate".into());
                             }
-                        } else if let Some(ch) = char::from_u32(cp as u32) {
-                            out.push(ch);
-                        }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate".into());
+                            }
+                            0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                        } else {
+                            cp as u32
+                        };
+                        out.push(char::from_u32(codepoint).ok_or("invalid Unicode scalar")?);
                     }
                     _ => return Err(format!("invalid escape '\\{}'", esc as char)),
                 }
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid utf-8 in json string".to_string())?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unexpected eof".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Validate an entire string segment once. Validating the
+                // remaining document for every non-ASCII character makes
+                // Chinese Workspace responses quadratic in their length.
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if matches!(c, b'"' | b'\\') {
+                        break;
+                    }
+                    if c < 0x20 {
+                        return Err("unescaped control in JSON string".into());
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "invalid utf-8 in json string")?,
+                );
             }
         }
         Err("unterminated json string".into())
@@ -357,12 +374,21 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| "invalid number".to_string())?;
         if !is_float {
             if let Ok(n) = slice.parse::<i64>() {
+                if self.exact && n.to_string() != slice {
+                    return Err("non-canonical integer".into());
+                }
                 return Ok(Json::Int(n));
             }
         }
         let f = slice
             .parse::<f64>()
             .map_err(|_| format!("invalid number '{slice}'"))?;
+        if !f.is_finite()
+            || (self.exact
+                && (!is_float || f.to_string() != slice || f.fract() == 0.0 || f.abs() < 1e-4))
+        {
+            return Err("unsupported numeric representation".into());
+        }
         Ok(Json::Float(f))
     }
 
@@ -396,6 +422,7 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         self.depth += 1;
         let mut entries = Vec::new();
+        let mut names = std::collections::HashSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -405,6 +432,9 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
+            if self.exact && !names.insert(key.clone()) {
+                return Err("duplicate JSON key".into());
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(format!("expected ':' at {}", self.pos));
@@ -1399,6 +1429,42 @@ mod tests {
         assert!(Json::parse(r#"{"a":1 "b":2}"#).is_err());
         let deep = format!("{}{}", "[".repeat(70), "]".repeat(70));
         assert!(Json::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn api_json_preserves_unicode_and_rejects_lossy_numbers() {
+        let raw = "中文試算表🙂".repeat(100_000);
+        let encoded =
+            format!(r#"{{"data":"{raw}\n\uD83D\uDE00", "amount":0.125,"id":9007199254740993}}"#);
+        let parsed = Json::parse_exact(&encoded).unwrap();
+        let data = parsed.get_str("data").unwrap();
+        assert!(data.starts_with(&raw));
+        assert!(data.ends_with("\n😀"));
+        assert_eq!(parsed.get_i64("id"), Some(9_007_199_254_740_993));
+        assert_eq!(parsed.get_f64("amount"), Some(0.125));
+        assert_eq!(Json::parse_exact(&parsed.to_json_string()).unwrap(), parsed);
+        for invalid in [
+            r#""\uDE00""#,
+            r#""\uD83D""#,
+            r#""\uD83D\u0041""#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"a":{"a":1,"a":2}}"#,
+            "\"line\nbreak\"",
+            "0001",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "1.0",
+            "1.234567890123456789",
+            "1e20",
+            "1e9999",
+            "1e-500",
+            "-0",
+            "-.2",
+        ] {
+            assert!(Json::parse_exact(invalid).is_err(), "{invalid}");
+        }
+        // Ordinary IPC stats still accept numbers that require f64.
+        assert_eq!(Json::parse("1.0").unwrap().as_f64(), Some(1.0));
     }
 
     #[test]

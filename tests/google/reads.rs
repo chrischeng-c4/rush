@@ -118,6 +118,8 @@ fn answer(target: &str) -> (u16, String) {
         "/storage/v1/b/example-bucket/o"=>format!(r#"{{"items":[{OBJECT}],"nextPageToken":"a/b="}}"#),
         "/storage/v1/b/example-bucket/o/example.txt"=>OBJECT.into(),
         "/storage/v1/b/example-bucket/o/a%2F%2Fhello%20world"=>r#"{"name":"a//hello world","generation":"11"}"#.into(),
+        "/drive/v3/files" if target.contains("pageSize=8")=>format!(r#"{{"files":[{{"name":"{}"}}]}}"#,"臺灣工作表".repeat(100_000)),
+        "/drive/v3/files" if target.contains("pageSize=9")=>r#"{"files":[{"id":18446744073709551616}]}"#.into(),
         "/drive/v3/files" if target.contains("pageSize=3")=>r#"{"files":[],"nextPageToken":"repeat"}"#.into(),
         "/drive/v3/files" if target.contains("pageToken=abc%2B%2F%3D")=>r#"{"files":[{"id":"two"}]}"#.into(),
         "/drive/v3/files" if target.contains("pageSize=2")=>r#"{"nextPageToken":"abc+/=","files":[{"id":"one"}]}"#.into(),
@@ -1185,4 +1187,23 @@ fn metadata_catalog_routes_only_known_resources() {
         assert_eq!(m.run(s).0,125,"{s}");
     }
     assert_eq!(m.log.lock().unwrap().len(), requests.len());
+}
+
+#[test]
+fn workspace_large_utf8_pages_and_lossless_fallback() {
+    let Some(m) = Mock::start("022-unicode") else {
+        return;
+    };
+    drive_cache(&m.dir);
+    let result = m.success(r#"gws drive files list --params '{"pageSize":8}' --page-all"#);
+    let name = "臺灣工作表".repeat(100_000);
+    assert_eq!(
+        result.len(),
+        name.len() + "{\"files\":[{\"name\":\"\"}]}\n".len()
+    );
+    assert!(result.contains(&name));
+    let (rc, out, _) = m.run(r#"gws drive files list --params '{"pageSize":9}'"#);
+    assert_eq!(rc, 125);
+    assert!(out.is_empty());
+    assert_eq!(m.log.lock().unwrap().len(), 2);
 }

@@ -231,7 +231,7 @@ pub(super) fn parse(args: &[String]) -> Option<Read> {
     {
         return None;
     }
-    let params = Json::parse(a.get("--params").unwrap_or("{}")).ok()?;
+    let params = Json::parse_exact(a.get("--params").unwrap_or("{}")).ok()?;
     if paging.is_some() && params.get("pageToken").is_some() {
         return None;
     }
@@ -243,7 +243,7 @@ pub(super) fn parse(args: &[String]) -> Option<Read> {
 }
 
 fn config_json(path: &Path) -> Option<Json> {
-    Json::parse(&read_text(path, 1024 * 1024)?).ok()
+    Json::parse_exact(&read_text(path, 1024 * 1024)?).ok()
 }
 
 fn quota(env: &Env<'_>, dir: &Path) -> Option<String> {
@@ -315,7 +315,7 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
         .and_then(|v| v.modified().ok())
         .is_some_and(|t| t.elapsed().unwrap_or_default() < TTL);
     if fresh {
-        let doc = Json::parse(&read_text(&cache, 8 * 1024 * 1024)?).ok()?;
+        let doc = Json::parse_exact(&read_text(&cache, 8 * 1024 * 1024)?).ok()?;
         m.matches(&doc, &read.params)?;
     }
     let mut fields = vec![
@@ -355,7 +355,7 @@ fn pages(mut fields: super::Fields, paging: Paging) -> Option<CliOutput> {
         }
         let Ok(page) = std::str::from_utf8(&output.stdout)
             .map_err(|_| ())
-            .and_then(|s| Json::parse(s).map_err(|_| ()))
+            .and_then(|s| Json::parse_exact(s).map_err(|_| ()))
         else {
             return Some(super::local(
                 1,
@@ -525,6 +525,7 @@ mod daemon {
         let mut api = Api::new(client, headers);
         Some(match api.get(&url) {
             Ok(v) => http::result(0, http::pretty(v), String::new()),
+            Err(e) if e.status == 0 && e.body == Json::Null => return None,
             Err(e) => {
                 let error = e.body.get("error").unwrap_or(&e.body);
                 let reason = error

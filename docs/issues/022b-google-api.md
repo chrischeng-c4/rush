@@ -10,7 +10,7 @@ macOS daemon 上的 Google 與 Kubernetes 唯讀請求。
 
 ## 進度與限制
 
-macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行標頭和重新導向。跨信任根的 Kubernetes 請求使用獨立連線。Unix socket 會驗證對端使用者。FIFO 請求與回覆檢查檔案類型、擁有者和權限，不跟隨符號連結。大於 FIFO 原子寫入上限且沒有 socket 的請求走原程式。
+macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行標頭和重新導向。跨信任根的 Kubernetes 請求使用獨立連線。Unix socket 會驗證對端使用者。FIFO 請求與回覆檢查檔案類型、擁有者和權限，不跟隨符號連結。大於 FIFO 原子寫入上限且沒有 socket 的請求走原程式。API 使用嚴格 JSON 解析，拒絕重複鍵、無效的 Unicode 和無法精確重現的數字。UTF-8 按字串區段驗證。
 
 ## 驗收
 
@@ -22,6 +22,6 @@ macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行�
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
+- `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`tests/google/reads.rs` 另測 50 萬中文字的 Workspace 分頁與過大整數。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步量測持續並行與連線重用，驗證更多代理設定。

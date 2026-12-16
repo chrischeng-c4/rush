@@ -149,7 +149,7 @@ impl<'a> Api<'a> {
         self.remaining -= response.body.len();
         let parsed = std::str::from_utf8(&response.body)
             .ok()
-            .and_then(|s| Json::parse(s).ok());
+            .and_then(|s| Json::parse_exact(s).ok());
         if !(200..300).contains(&response.status) {
             return Err(Error {
                 status: response.status,

@@ -88,7 +88,7 @@ fn valid_expiry(s: &str) -> bool {
 }
 
 fn parse_reply(raw: &str, version: &str) -> Option<String> {
-    let response = Json::parse(raw).ok()?;
+    let response = Json::parse_exact(raw).ok()?;
     if response.get_str("kind") != Some("ExecCredential")
         || response.get_str("apiVersion") != Some(version)
     {

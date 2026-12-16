@@ -54,7 +54,7 @@ pub fn documents(input: &str) -> Option<Vec<Json>> {
 
 pub fn single(s: &str) -> Option<Json> {
     if s.trim_start().starts_with('{') {
-        let json = Json::parse(s).ok()?;
+        let json = Json::parse_exact(s).ok()?;
         return unique(&json, 0).then_some(json);
     }
     let mut docs = documents(s)?;
@@ -183,7 +183,7 @@ fn quoted(s: &str) -> Option<String> {
         }
         Some(v.replace("''", "'"))
     } else {
-        Json::parse(s).ok()?.as_str().map(str::to_owned)
+        Json::parse_exact(s).ok()?.as_str().map(str::to_owned)
     }
 }
 
@@ -221,7 +221,7 @@ fn scalar(s: &str, depth: usize) -> Option<Json> {
         return Some(Json::Str(quoted(s)?));
     }
     if s.starts_with(['[', '{']) {
-        if let Ok(j) = Json::parse(s) {
+        if let Ok(j) = Json::parse_exact(s) {
             return unique(&j, depth).then_some(j);
         }
         // Support simple flow lists and maps. Complex flow syntax is left

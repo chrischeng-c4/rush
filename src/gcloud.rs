@@ -1436,7 +1436,10 @@ mod daemon_side {
         if !(200..300).contains(&resp.status) {
             return http_error_result("container.clusters.list", resp.status, &resp.body);
         }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
+        let Some(raw) = std::str::from_utf8(&resp.body)
+            .ok()
+            .and_then(|s| Json::parse_exact(s).ok())
+        else {
             return fallback_json();
         };
         let mut clusters: Vec<Json> = raw
@@ -1530,7 +1533,10 @@ mod daemon_side {
         if !(200..300).contains(&resp.status) {
             return http_error_result("container.node-pools.list", resp.status, &resp.body);
         }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
+        let Some(raw) = std::str::from_utf8(&resp.body)
+            .ok()
+            .and_then(|s| Json::parse_exact(s).ok())
+        else {
             return fallback_json();
         };
         let pools: Vec<Json> = raw
