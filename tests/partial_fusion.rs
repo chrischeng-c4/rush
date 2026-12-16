@@ -509,6 +509,13 @@ fn short_reads_do_not_swallow_diagnostics_on_later_operands() {
     p.parity("cat f.txt missing | head -1", &["cat|head"]);
     p.parity("cat -n f.txt missing | head -1", &["cat|head"]);
     p.parity("cat f.txt missing | grep -q foo", &["cat|grep"]);
+    p.parity("grep foo f.txt missing | head -1", &["grep|head"]);
+    p.parity("cut -c1 f.txt missing | head -1", &["cut|head"]);
+    p.parity("sed -n 1p f.txt missing | head -1", &["sed|head"]);
+    p.parity(
+        "grep -E '^a' f.txt missing | grep -l alpha | sort",
+        &["grep|grep|sort"],
+    );
 }
 
 #[test]
