@@ -1668,6 +1668,7 @@ const FNM_CASEFOLD: libc::c_int = 0x10;
 struct Find {
     names: Vec<(CString, bool)>,
     kinds: Vec<u8>,
+    terminator: u8,
     mindepth: usize,
     maxdepth: usize,
     status: i32,
@@ -1697,7 +1698,7 @@ impl Find {
             };
             if ok {
                 io.write(path);
-                io.write(b"\n");
+                io.write(&[self.terminator]);
             }
         }
         if kind != b'd' || depth >= self.maxdepth {
@@ -1744,6 +1745,7 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
     let mut f = Find {
         names: Vec::new(),
         kinds: Vec::new(),
+        terminator: b'\n',
         mindepth: 0,
         maxdepth: usize::MAX,
         status: 0,
@@ -1758,9 +1760,11 @@ pub fn find(args: &[String], io: &mut Io) -> Option<i32> {
             }
         };
         match args[i].as_str() {
-            "-print" if i + 1 == args.len() => {
-                i += 1;
-                continue;
+            action @ ("-print" | "-print0") if i + 1 == args.len() => {
+                if action == "-print0" {
+                    f.terminator = 0;
+                }
+                break;
             }
             opt @ ("-name" | "-iname") => f.names.push((
                 CString::new(args.get(i + 1)?.as_bytes()).ok()?,

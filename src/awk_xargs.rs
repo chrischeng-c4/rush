@@ -22,7 +22,8 @@
 //! - `xargs [-r] CMD [args...]` where `CMD` is `echo` or a rush in-process tool
 //!   (`wc`, `cat`, `head`, `tail`, `basename`, `dirname`, `grep`, `stat`, etc.)
 //!   resolving to `/bin/<CMD>` or `/usr/bin/<CMD>` (or Homebrew/local `jq`).
-//! - Unsupported flags (`-P`, `-I`, `-0`, `-n`, `-s`, `-L`, `-J`, `-E`, etc.)
+//! - `-0` takes NUL-delimited records for a limited set of read-only tools.
+//! - Unsupported flags (`-P`, `-I`, `-n`, `-s`, `-L`, `-J`, `-E`, etc.)
 //!   or non-builtin `CMD` return `None` to fall back to `/usr/bin/xargs`.
 //! - Every constructed child argv is checked via `crate::guard::deny_argv` before
 //!   execution; in guarded mode a denial immediately blocks via `crate::agent::blocked`.
@@ -31,6 +32,8 @@ use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
 use crate::tools::{self, find as find_bytes, is_reg, msg, open_read, stat};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command as ProcessCommand, Stdio};
 
 // ===========================================================================
@@ -139,29 +142,7 @@ pub fn is_proven_awk_form(args: &[Option<String>]) -> bool {
 /// Static classifier helper for `src/form.rs`: returns `true` when `xargs` arguments
 /// (with `None` for non-literal words) match the proven in-process subset.
 pub fn is_proven_xargs_form(args: &[Option<String>]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let Some(lit) = args[i].as_deref() else {
-            return false;
-        };
-        if lit == "--" {
-            i += 1;
-            break;
-        }
-        if lit == "-r" || lit == "--no-run-if-empty" {
-            i += 1;
-            continue;
-        }
-        if lit.starts_with('-') {
-            return false;
-        }
-        break;
-    }
-    match args.get(i) {
-        None => true, // bare `xargs` defaults to `echo`
-        Some(None) => false,
-        Some(Some(cmd)) => is_supported_xargs_cmd(cmd),
-    }
+    xargs_options(args.iter().map(Option::as_deref)).is_some()
 }
 
 // ===========================================================================
@@ -1182,6 +1163,7 @@ fn exec_awk(cfg: &AwkCli<'_>, prog: &AwkProgram, io: &mut Io) -> i32 {
 
 struct XargsCli<'a> {
     no_run_if_empty: bool,
+    nul: bool,
     cmd: &'a str,
     init_args: &'a [String],
 }
@@ -1193,38 +1175,47 @@ fn is_supported_xargs_cmd(cmd: &str) -> bool {
     cmd == "echo" || (tools::is_tool(cmd) && cmd != "xargs")
 }
 
-fn parse_xargs_cli(args: &[String]) -> Option<XargsCli<'_>> {
+/// Share option and command validation with --agent-coverage. A nonliteral
+/// option or program name cannot be approved by the static classifier.
+fn xargs_options<'a>(
+    mut args: impl Iterator<Item = Option<&'a str>>,
+) -> Option<(usize, bool, bool, &'a str)> {
     let mut no_run_if_empty = false;
+    let mut nul = false;
     let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            i += 1;
-            break;
-        }
-        if a == "-r" || a == "--no-run-if-empty" {
-            no_run_if_empty = true;
-            i += 1;
-            continue;
-        }
-        if a.starts_with('-') {
-            return None;
-        }
-        break;
-    }
-    let (cmd, init_args) = match args.get(i) {
-        None => ("echo", &args[args.len()..]),
-        Some(c) => {
-            if !is_supported_xargs_cmd(c) {
-                return None;
-            }
-            (c.as_str(), &args[i + 1..])
+    let mut options = true;
+    let cmd = loop {
+        let Some(arg) = args.next() else { break "echo" };
+        i += 1;
+        match arg? {
+            "--" if options => options = false,
+            "-r" | "--no-run-if-empty" if options => no_run_if_empty = true,
+            "-0" if options => nul = true,
+            other if options && other.starts_with('-') => return None,
+            cmd => break cmd,
         }
     };
+    // Only admit commands that cannot use input records to select another
+    // program or mutate files. Leave all other -0 forms to the host xargs.
+    if !is_supported_xargs_cmd(cmd)
+        || (nul
+            && !matches!(
+                cmd,
+                "echo" | "cat" | "grep" | "wc" | "jq" | "head" | "tail" | "basename" | "dirname"
+            ))
+    {
+        return None;
+    }
+    Some((i, no_run_if_empty, nul, cmd))
+}
+
+fn parse_xargs_cli(args: &[String]) -> Option<XargsCli<'_>> {
+    let (i, no_run_if_empty, nul, cmd) = xargs_options(args.iter().map(|s| Some(s.as_str())))?;
     Some(XargsCli {
         no_run_if_empty,
+        nul,
         cmd,
-        init_args,
+        init_args: &args[i..],
     })
 }
 
@@ -1359,9 +1350,14 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
 }
 
 fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
-    io.flush();
     let mut cmd = ProcessCommand::new(&argv[0]);
-    cmd.args(&argv[1..]).stdin(Stdio::null());
+    cmd.args(&argv[1..]);
+    run_child(cmd, &argv[0], io)
+}
+
+fn run_child(mut cmd: ProcessCommand, name: &str, io: &mut Io) -> Result<i32, i32> {
+    io.flush();
+    cmd.stdin(Stdio::null());
     if io.capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
         match cmd.output() {
@@ -1369,13 +1365,13 @@ fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
                 io.write(&out.stdout);
                 Ok(exit_status_code(out.status))
             }
-            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
+            Err(e) => Err(spawn_err_status(name, e, io)),
         }
     } else {
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         match cmd.status() {
             Ok(status) => Ok(exit_status_code(status)),
-            Err(e) => Err(spawn_err_status(&argv[0], e, io)),
+            Err(e) => Err(spawn_err_status(name, e, io)),
         }
     }
 }
@@ -1429,6 +1425,17 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
 
 fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
     let data = sys::read_all(0);
+    if cfg.nul {
+        // A final delimiter closes the last record. macOS ignores empty
+        // records, whereas GNU xargs preserves empty arguments.
+        let records: Vec<_> = data
+            .split_inclusive(|b| *b == 0)
+            .map(|item| item.strip_suffix(b"\0").unwrap_or(item))
+            .filter(|item| !cfg!(target_os = "macos") || !item.is_empty())
+            .map(OsStr::from_bytes)
+            .collect();
+        return run_batches(cfg, &records, io, guard_active);
+    }
     let tokens = match tokenize_xargs_input(&data) {
         Ok(t) => t,
         Err(err_msg) => {
@@ -1436,7 +1443,15 @@ fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
             return 1;
         }
     };
+    run_batches(cfg, &tokens, io, guard_active)
+}
 
+fn run_batches<T: AsRef<OsStr>>(
+    cfg: &XargsCli<'_>,
+    tokens: &[T],
+    io: &mut Io,
+    guard_active: bool,
+) -> i32 {
     if tokens.is_empty() {
         #[cfg(target_os = "macos")]
         {
@@ -1470,22 +1485,36 @@ fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
         argv.push(cfg.cmd.to_string());
         argv.extend(cfg.init_args.iter().cloned());
 
-        let mut batch_count = 0;
+        let start = pos;
+        let mut raw = false;
         let mut batch_bytes = base_bytes;
         while pos < tokens.len() {
-            let add_bytes = tokens[pos].len() + 1;
-            if batch_count > 0
-                && (batch_count >= MAX_BATCH_ARGS || batch_bytes + add_bytes > MAX_BATCH_BYTES)
+            let token = tokens[pos].as_ref();
+            let add_bytes = token.len() + 1;
+            if pos > start
+                && (pos - start >= MAX_BATCH_ARGS || batch_bytes + add_bytes > MAX_BATCH_BYTES)
             {
                 break;
             }
-            argv.push(tokens[pos].clone());
-            batch_count += 1;
+            match token.to_str() {
+                Some(s) => argv.push(s.to_owned()),
+                None => raw = true,
+            }
             batch_bytes += add_bytes;
             pos += 1;
         }
 
-        let st = match exec_xargs_batch(&argv, io, guard_active) {
+        let result = if raw {
+            // Only the read-only -0 subset can yield non-UTF-8 paths. Never
+            // substitute replacement characters into a filename.
+            debug_assert!(cfg.nul);
+            let mut cmd = ProcessCommand::new(cfg.cmd);
+            cmd.args(cfg.init_args).args(&tokens[start..pos]);
+            run_child(cmd, cfg.cmd, io)
+        } else {
+            exec_xargs_batch(&argv, io, guard_active)
+        };
+        let st = match result {
             Ok(st) => st,
             Err(spawn_code) => return spawn_code,
         };

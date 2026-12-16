@@ -1186,7 +1186,13 @@ fn classify_simple(sc: &SimpleCmd) -> CommandForm {
         if lit == "--" {
             break;
         }
-        if let Some(flag) = sanitize_flag(&lit) {
+        // Retain the two NUL delimiters without accepting arbitrary numbers
+        // or attached flag values as telemetry.
+        let flag = match (name.as_str(), lit.as_str()) {
+            ("xargs", "-0") | ("find", "-print0") => Some(lit.clone()),
+            _ => sanitize_flag(&lit),
+        };
+        if let Some(flag) = flag {
             if takes_value_flag(&name, flag.as_str()) {
                 skip_next_val = true;
             }

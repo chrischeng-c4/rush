@@ -821,6 +821,17 @@ impl<'a> StreamParser<'a> {
         self.col + 1
     }
 
+    /// jq reports a malformed token at the delimiter that completed it.
+    /// A line feed advances to column zero of the following line.
+    fn bad_token(&self, kind: &str) -> String {
+        let (suffix, line, col) = match self.peek() {
+            None => (" at EOF", self.line, self.col),
+            Some(b'\n') => ("", self.line + 1, 0),
+            _ => ("", self.line, self.next_col()),
+        };
+        format!("Invalid {kind}{suffix} at line {line}, column {col}")
+    }
+
     /// Parse the next top-level JSON value in the stream.
     /// Returns `Ok(Some((value, jq_error_line)))`, `Ok(None)` at EOF, or `Err(msg)`.
     fn next_value(&mut self) -> Result<Option<(Value, usize)>, String> {
@@ -886,18 +897,7 @@ impl<'a> StreamParser<'a> {
             }
             self.advance();
         }
-        if self.pos >= self.bytes.len() {
-            Err(format!(
-                "Invalid numeric literal at EOF at line {}, column {}",
-                self.line, self.col
-            ))
-        } else {
-            Err(format!(
-                "Invalid numeric literal at line {}, column {}",
-                self.line,
-                self.next_col()
-            ))
-        }
+        Err(self.bad_token("numeric literal"))
     }
 
     fn parse_literal(&mut self, expected: &[u8], val: Value) -> Result<Value, String> {
@@ -915,24 +915,9 @@ impl<'a> StreamParser<'a> {
                             break;
                         }
                     }
-                    if self.pos >= self.bytes.len() {
-                        return Err(format!(
-                            "Invalid literal at EOF at line {}, column {}",
-                            self.line, self.col
-                        ));
-                    }
-                    return Err(format!(
-                        "Invalid literal at line {}, column {}",
-                        self.line,
-                        self.next_col()
-                    ));
+                    return Err(self.bad_token("literal"));
                 }
-                None => {
-                    return Err(format!(
-                        "Invalid literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ));
-                }
+                None => return Err(self.bad_token("literal")),
             }
         }
         // Make sure literal is not immediately followed by identifier chars (e.g., `truefoo`)
@@ -945,17 +930,7 @@ impl<'a> StreamParser<'a> {
                         break;
                     }
                 }
-                if self.pos >= self.bytes.len() {
-                    return Err(format!(
-                        "Invalid literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ));
-                }
-                return Err(format!(
-                    "Invalid literal at line {}, column {}",
-                    self.line,
-                    self.next_col()
-                ));
+                return Err(self.bad_token("literal"));
             }
         }
         Ok(val)
@@ -974,23 +949,9 @@ impl<'a> StreamParser<'a> {
             }
         }
         let tok = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        match JqNum::from_token(tok) {
-            Ok(n) => Ok(Value::Number(n)),
-            Err(()) => {
-                if self.pos >= self.bytes.len() {
-                    Err(format!(
-                        "Invalid numeric literal at EOF at line {}, column {}",
-                        self.line, self.col
-                    ))
-                } else {
-                    Err(format!(
-                        "Invalid numeric literal at line {}, column {}",
-                        self.line,
-                        self.next_col()
-                    ))
-                }
-            }
-        }
+        JqNum::from_token(tok)
+            .map(Value::Number)
+            .map_err(|()| self.bad_token("numeric literal"))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
