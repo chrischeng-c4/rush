@@ -1,0 +1,43 @@
+function find {
+  if [[ -x @CLAUDE1@ ]]; then
+    local _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2
+    \builtin unset _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2
+    local +i _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare
+    _cc_named= _cc_tell= _cc_root= _cc_here= _cc_bare=
+    for _cc_word in ${1+"$@"}; do case "$_cc_word" in *Containers*|*containers*|-exec|-execdir|-ok|-okdir|-delete|-rm|-fprint|-fprint0|-fprintf|-fls|-print0) _cc_named=1 ;; @HOME@/Library|@HOME@/Library/|@HOME@|@HOME@/|@PARENT@|@PARENT@/|/) _cc_root=1 ;; .|./) _cc_here=1 ;; esac; done
+    _cc_word=
+    case "${1--print}" in -[a-z][a-z]*|'('|'!') _cc_here=1 ;; esac
+    if [[ -z $_cc_named ]]; then
+      if [[ -e @HOME@/Library/Containers ]]; then _cc_tell=1; set -- -exclude '(' -type d -name Containers -iname Containers -samefile @HOME@/Library/Containers ')' ${1+"$@"}; fi
+      if [[ -e '@HOME@/Library/Group Containers' ]]; then _cc_tell=1; set -- -exclude '(' -type d -name 'Group Containers' -iname 'Group Containers' -samefile '@HOME@/Library/Group Containers' ')' ${1+"$@"}; fi
+      if [[ -n $_cc_tell && ( -n $_cc_root || ( -n $_cc_here && ( . -ef @HOME@/Library || . -ef @HOME@ || . -ef @PARENT@ || . -ef / ) ) ) ]]; then _cc_word=$(printf '%s\n' 'find: skips ~/Library/Containers and ~/Library/Group Containers (data from other apps). To search one, give its path.' >&2) || true; fi
+    fi
+  if [[ -n ${ZSH_VERSION:-} || -n ${ZSH_EVAL_CONTEXT:-} ]]; then
+    ( ! \builtin jobs -Z \_ 2>/dev/null; ARGV0=bfs @CLAUDE1@ -S dfs -regextype findutils-default ${1+"$@"} || \builtin return "$(( $? > 127 ? 2 : $? ))" )
+  elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$OSTYPE" == "win32" ]]; then
+    ARGV0=bfs @CLAUDE1@ -S dfs -regextype findutils-default ${1+"$@"}
+  else
+    (exec -a bfs @CLAUDE1@ -S dfs -regextype findutils-default ${1+"$@"})
+  fi
+  elif [[ -x @CLAUDE2@ ]]; then
+    local _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2
+    \builtin unset _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2
+    local +i _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare
+    _cc_named= _cc_tell= _cc_root= _cc_here= _cc_bare=
+    for _cc_word in ${1+"$@"}; do case "$_cc_word" in *Containers*|*containers*|-exec|-execdir|-ok|-okdir|-delete|-rm|-fprint|-fprint0|-fprintf|-fls|-print0) _cc_named=1 ;; @HOME@/Library|@HOME@/Library/|@HOME@|@HOME@/|@PARENT@|@PARENT@/|/) _cc_root=1 ;; .|./) _cc_here=1 ;; esac; done
+    _cc_word=
+    case "${1--print}" in -[a-z][a-z]*|'('|'!') _cc_here=1 ;; esac
+    if [[ -z $_cc_named ]]; then
+      if [[ -e @HOME@/Library/Containers ]]; then _cc_tell=1; set -- -exclude '(' -type d -name Containers -iname Containers -samefile @HOME@/Library/Containers ')' ${1+"$@"}; fi
+      if [[ -e '@HOME@/Library/Group Containers' ]]; then _cc_tell=1; set -- -exclude '(' -type d -name 'Group Containers' -iname 'Group Containers' -samefile '@HOME@/Library/Group Containers' ')' ${1+"$@"}; fi
+      if [[ -n $_cc_tell && ( -n $_cc_root || ( -n $_cc_here && ( . -ef @HOME@/Library || . -ef @HOME@ || . -ef @PARENT@ || . -ef / ) ) ) ]]; then _cc_word=$(printf '%s\n' 'find: skips ~/Library/Containers and ~/Library/Group Containers (data from other apps). To search one, give its path.' >&2) || true; fi
+    fi
+  if [[ -n ${ZSH_VERSION:-} || -n ${ZSH_EVAL_CONTEXT:-} ]]; then
+    ( ! \builtin jobs -Z \_ 2>/dev/null; ARGV0=bfs @CLAUDE2@ -S dfs -regextype findutils-default ${1+"$@"} || \builtin return "$(( $? > 127 ? 2 : $? ))" )
+  elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$OSTYPE" == "win32" ]]; then
+    ARGV0=bfs @CLAUDE2@ -S dfs -regextype findutils-default ${1+"$@"}
+  else
+    (exec -a bfs @CLAUDE2@ -S dfs -regextype findutils-default ${1+"$@"})
+  fi
+  else if [[ -n ${ZSH_VERSION:-} || -n ${ZSH_EVAL_CONTEXT:-} ]]; then ( ! \builtin jobs -Z \_ 2>/dev/null; command find ${1+"$@"} || \builtin return "$(( $? > 127 ? 2 : $? ))" ); else command find ${1+"$@"}; fi; fi
+}

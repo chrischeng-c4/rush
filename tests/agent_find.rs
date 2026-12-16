@@ -1,0 +1,162 @@
+//! Issue 021. The known Claude wrapper dispatches BFS, with additional
+//! exclusions on macOS. Never replace a user-defined function by name.
+mod common;
+
+use common::{Fixture, RUSH};
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const WRAPPER: &str = include_str!("fixtures/claude_find_function.txt");
+const JOBS: &str = r" ! \builtin jobs -Z \_ 2>/dev/null;";
+
+struct FindEnv {
+    fx: Fixture,
+    body: String,
+}
+
+impl FindEnv {
+    fn new(name: &str, older: bool) -> Self {
+        let fx = Fixture::new(name);
+        let d = &fx.dir;
+        for sub in [
+            "shell-snapshots",
+            "Library/Containers",
+            "Library/Group Containers",
+            "data/nested",
+        ] {
+            fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        symlink(RUSH, d.join("zsh")).unwrap();
+        fs::write(d.join("data/one file.json"), "{\"name\":\"amy\"}\n").unwrap();
+        fs::write(d.join("data/nested/中文.json"), "{\"name\":\"bob\"}\n").unwrap();
+        let mut body = WRAPPER
+            .replace("@HOME@", d.to_str().unwrap())
+            .replace("@PARENT@", d.parent().unwrap().to_str().unwrap())
+            .replace("@CLAUDE1@", &format!("'{}/first binary'", d.display()))
+            .replace("@CLAUDE2@", d.join("second").to_str().unwrap());
+        if older {
+            body = body.replace(JOBS, "");
+        }
+        let this = Self { fx, body };
+        this.snapshot(&this.body);
+        this
+    }
+
+    fn snapshot(&self, body: &str) {
+        fs::write(
+            self.fx.dir.join("shell-snapshots/snapshot-zsh-find.sh"),
+            format!("{body}\nexport PATH='/usr/bin:/bin'\n"),
+        )
+        .unwrap();
+    }
+    fn fake(&self, name: &str, status: i32) {
+        let bin = self.fx.dir.join(name);
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{name}' \"$@\"\nexit {status}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn compare(&self, cmd: &str, expected: &str, locale: &str) {
+        let d = &self.fx.dir;
+        let cwd = d.join("cwd");
+        let trace = d.join("trace");
+        let inv=format!("source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && eval '{}' < /dev/null && pwd -P >| {}",d.display(),cmd.replace('\'',"'\"'\"'"),cwd.display());
+        let run = |program: &Path, flag: &str| {
+            let _ = fs::remove_file(&cwd);
+            let _ = fs::remove_file(&trace);
+            let out = Command::new(program)
+                .args([flag, &inv])
+                .env_clear()
+                .current_dir(d)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", locale)
+                .env("HOME", d)
+                .env("ZDOTDIR", d)
+                .env("TMPDIR", d)
+                .env("PWD", d)
+                .env("RUSH_DAEMON_DIR", d.join("disabled"))
+                .env("RUSH_AGENT_TRACE", &trace)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                out.stdout,
+                out.stderr,
+                fs::read(&cwd).ok(),
+            )
+        };
+        let want = run(Path::new("/bin/zsh"), "-c");
+        for (bin, flag) in [
+            (Path::new(RUSH).to_path_buf(), "--agent-prefix"),
+            (d.join("zsh"), "-c"),
+        ] {
+            let got = run(&bin, flag);
+            assert_eq!(got, want, "{locale}: {cmd}");
+            let log = fs::read_to_string(&trace).unwrap();
+            assert_eq!(log.split('\t').next(), Some(expected), "{cmd}: {log}");
+        }
+    }
+}
+
+#[test]
+fn find_uses_verified_programs_and_rechecks_availability_on_cache_hits() {
+    for older in [true, false] {
+        let f = FindEnv::new("find-programs", older);
+        f.fake("second", 0);
+        f.compare("find data -type f -name '*.json'", "rush", "C");
+        f.fake("first binary", 0);
+        f.compare("find data -type f -print0 | cat", "rush", "C");
+        f.compare("find . -maxdepth 1 -type d", "rush", "C");
+        f.compare("find data -name '*Containers*' -print", "rush", "C");
+        f.fake("first binary", 130);
+        f.compare("find data -name '*.json'", "rush", "C");
+        fs::remove_file(f.fx.dir.join("first binary")).unwrap();
+        fs::remove_file(f.fx.dir.join("second")).unwrap();
+        f.compare(
+            "find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | sort",
+            "rush",
+            "C",
+        );
+    }
+}
+
+#[test]
+fn unknown_find_or_unverified_expressions_stay_in_zsh() {
+    let f = FindEnv::new("find-unknown", false);
+    f.compare("find data -type f -o -type d", "zsh", "C");
+    f.snapshot(&f.body.replace("-S dfs", "-S bfs"));
+    f.compare("find data -type f", "zsh", "C");
+    f.snapshot("function find {\n  printf 'custom\\n'\n}");
+    f.compare("find data -type f", "zsh", "C");
+    f.snapshot(&format!("function find {{\n  echo custom\n}}\n{}", f.body));
+    f.compare("find data -type f", "zsh", "C");
+}
+
+#[test]
+fn find_uses_real_claude_bfs_for_json_pipelines_when_installed() {
+    let Some(exe) = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join(".local/bin/claude"))
+        .filter(|p| p.is_file())
+    else {
+        common::skipped("Claude's bundled bfs is unavailable");
+        return;
+    };
+    let f = FindEnv::new("find-real-bfs", false);
+    symlink(exe, f.fx.dir.join("second")).unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for cmd in [
+            "find data -type f -name '*.json'",
+            "find data -mindepth 1 -maxdepth 2 -type f -print0 | xargs -0 jq -r '.name' | grep '^a'",
+            "find data -type f -print0",
+            "find data -name '*.none' -print0 | xargs -0 echo",
+            "find missing -name '*.json'",
+        ] {f.compare(cmd,"rush",locale);}
+    }
+}
