@@ -46,4 +46,6 @@ python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 
 - [逐項數據](../benchmarks/google-cli-022.csv) 共 307 列。成功案例各做 22 對比對，另有 10 種預期錯誤各做 2 對，總計 6,774 對完全相符。另有四路並行結果亦逐次核對。版本、樣本和兩輪一般啟動量測見 [BENCHMARKS.md](../../BENCHMARKS.md#google-cli-022)。
 - [路由檢查](../../scripts/google_cli_routes.py) 另外執行 634 次直接原版對照及 6,340 次 shell 路徑檢查，0 差異、0 跳過。完整 16 份 Discovery 的 schema 對照為 166 組全部相符。
 - 加入 45 種 Kubernetes 監測與查詢形式後，release 全套 362 種形式在兩種 locale 共 724 組原版對照、7,240 次 shell 檢查，無差異或跳過。macOS 完整測試 371 項成功、0 失敗、2 項忽略，行覆蓋率 95.19%（59,028 / 62,013）。其中暫存 Git 監控再次停滯，停止該測試的 fsmonitor 後 Git 自行重啟，該案例通過。Clippy、fmt 與 musl 全目標建置成功。
+- 原樣複測時 Git 正常完成，已有的 guard 單元測試在 `rm safe_file_xyz` 的靜態判斷失敗。單獨重跑通過，另以 `RUST_TEST_THREADS=1 TMPDIR=/private/tmp` 跑完整的同一檢查，無干預下 371 項成功、0 失敗、2 項忽略，覆蓋率 95.13%（58,996 / 62,013）。保留 guard 與所有原測試。
+- `a009cf1` 的 [Kubernetes 量測](../benchmarks/google-cli-022-kubernetes.csv) 有 42 種成功形式各 22 對，加上 3 種預期錯誤各 2 對，930 對全部相符。兩批計時與雙語系對照共 7,704 對，分別保留量測版本。
 - 下一步依 [008](008-trial-and-rollout.md) 的使用者試行決策追蹤實際覆蓋率。沒有啟用使用者環境或移除任何回退。

@@ -40,7 +40,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已在隔離的本�
 
 - M0–M2 已建立文件、路由、量測與共用 Rust 模組。M3 五個工具已涵蓋下方首批組合。release `45bfffd` 比對 317 種形式，含 10 種預期失敗。6,774 對輸出與狀態均一致。另跑 6,340 次 shell 路徑檢查，包含命令替換、管線與同名覆蓋。[量測說明](../../BENCHMARKS.md#google-cli-022)與 [CSV](../benchmarks/google-cli-022.csv) 記錄各項成本。對照版本、限制與未完成項目分別列在 022a–k。
 - M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄、萬用字元、MD5 與分段下載，Workspace 分頁、schema、Sheets +read 和格式，Kubernetes YAML、表格、Pod 日誌、JSONPath、API 探索、指標、部分 describe 及零逾時 wait，以及本機 overlay、patch、component、replacement 和 generator。
-- 追加的 [45 種 Kubernetes 形式](../../scripts/google_cli_kube.py) 使總數達 362 種。新 release 的 724 次直接對照和 7,240 次 shell 路徑檢查全部相符。
+- 追加的 [45 種 Kubernetes 形式](../../scripts/google_cli_kube.py) 使總數達 362 種。`a009cf1` 的 724 次直接對照和 7,240 次 shell 路徑檢查全部相符。[新一批量測](../benchmarks/google-cli-022-kubernetes.csv) 另比對 930 對，前後兩版本量測合計 7,704 對。
 - M6 未接手寫入命令。M7 尚未啟用其他工具。沒有移除任何外部回退，也還沒有 14 天實際使用統計。
 
 ## 功能矩陣
