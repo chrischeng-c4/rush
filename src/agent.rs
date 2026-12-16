@@ -690,7 +690,8 @@ pub(crate) struct Index {
     /// Verified Claude helpers share the same paths. No executable discovery
     /// is needed on invocations that use neither grep nor find.
     claude: Option<std::rc::Rc<crate::agent_find::Programs>>,
-    /// Glob-only zsh options active in the snapshot (defer only when command uses globs).
+    /// Effective zsh filename generation options. Other kinds of patterns
+    /// (case, [[ ... ]], parameter substitutions) keep their own semantics.
     extended_glob: bool,
     nocase_glob: bool,
     numeric_glob_sort: bool,
@@ -2897,11 +2898,12 @@ impl Check<'_> {
         }
         // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
         let declares = matches!(name.as_str(), "export" | "local" | "typeset");
+        let arg_of = (!defined && !from_var).then_some(name.as_str());
         for w in &sc.words[1..] {
             if declares && literal(w).is_some_and(|s| s.contains(":~")) {
                 return Err("zsh expands `~' after `:' in this argument".into());
             }
-            self.word(w, declares && assigned(w).is_some())?;
+            self.word_for(w, declares && assigned(w).is_some(), arg_of)?;
         }
         // Keep `lit_vars` sound across commands that mutate variables or invoke functions.
         if defined {
@@ -3508,6 +3510,10 @@ impl Check<'_> {
 
     /// `no_glob`: the word is not expanded to file names (an assignment, a here-document).
     fn word(&self, w: &Word, no_glob: bool) -> Reason {
+        self.word_for(w, no_glob, None)
+    }
+
+    fn word_for(&self, w: &Word, no_glob: bool, arg_of: Option<&str>) -> Reason {
         if matches!(w.as_slice(), [Part::Lit(s)] if s == "[" || s == "]") {
             return Ok(());
         }
@@ -3527,6 +3533,23 @@ impl Check<'_> {
             }
         }
         if !no_glob {
+            // Only opt in ordinary, literal pathname patterns on known consumers.
+            // Preserve the old decision for command names, removal targets,
+            // generated patterns and unverified syntax.
+            if (self.index.nocase_glob || self.index.numeric_glob_sort)
+                && w.iter()
+                    .any(|p| matches!(p, Part::Lit(s) if pattern::has_glob(s)))
+                && (!matches!(
+                    arg_of,
+                    Some("echo" | "printf" | "cat" | "grep" | "head" | "tail" | "wc" | "ls" | "jq")
+                ) || w.iter().any(|p| match p {
+                    Part::Lit(s) => s.contains(['{', '}']) || s.contains("//"),
+                    Part::Quoted(_) => false,
+                    _ => true,
+                }))
+            {
+                return Err("snapshot glob option affects this pattern".into());
+            }
             crate::expand::brace_check(w)?;
         }
         self.parts(w, no_glob)
@@ -3542,11 +3565,6 @@ impl Check<'_> {
             }
             match p {
                 Part::Lit(s) if !quoted => {
-                    if (self.index.nocase_glob || self.index.numeric_glob_sort)
-                        && pattern::has_glob(s)
-                    {
-                        return Err("snapshot glob option affects this pattern".into());
-                    }
                     if self.index.extended_glob
                         && (pattern::has_glob(s) || s.contains(['^', '~', '#', '(', '|']))
                     {
@@ -3880,6 +3898,8 @@ pub(crate) fn execute_rush_prog(
     }
     let mut sh = Shell::new();
     sh.opts.zsh = true;
+    sh.opts.nocase_glob = index.nocase_glob;
+    sh.opts.numeric_glob_sort = index.numeric_glob_sort;
     sh.opts.shell = zsh.to_string();
     sh.opts.guard = true;
     zsh::start();

@@ -60,6 +60,9 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
+    /// Snapshot options used only while expanding pathnames.
+    pub nocase_glob: bool,
+    pub numeric_glob_sort: bool,
     /// Match macOS `/bin/sh` builtin `echo` (POSIX/XSI mode: no `-n`/`-e`/`-E` flag
     /// parsing, interprets `\a \b \c \f \n \r \t \v \\ \0NNN \xHH`).
     pub sh_echo: bool,

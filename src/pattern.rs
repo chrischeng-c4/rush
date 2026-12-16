@@ -119,7 +119,19 @@ fn bracket(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
     Some((matched != neg, j))
 }
 
-fn match_chars(p: &[char], s: &[char]) -> bool {
+fn match_chars(p: &[char], s: &[char], nocase: bool) -> bool {
+    // NO_CASE_GLOB folds literal characters, including quoted ones. Bracket
+    // expressions still compare the original characters. The C locale has
+    // already mapped non-ASCII bytes to private-use characters.
+    let same = |a: char, b: char| {
+        a == b
+            || nocase
+                && if a.is_ascii() && b.is_ascii() {
+                    a.eq_ignore_ascii_case(&b)
+                } else {
+                    a.to_lowercase().next() == b.to_lowercase().next()
+                }
+    };
     let (mut pi, mut si) = (0usize, 0usize);
     let mut star_p = usize::MAX;
     let mut star_s = 0usize;
@@ -153,14 +165,14 @@ fn match_chars(p: &[char], s: &[char]) -> bool {
                     }
                 },
                 '\\' if pi + 1 < p.len() => {
-                    if p[pi + 1] == s[si] {
+                    if same(p[pi + 1], s[si]) {
                         pi += 2;
                         si += 1;
                         continue;
                     }
                 }
                 c => {
-                    if c == s[si] {
+                    if same(c, s[si]) {
                         pi += 1;
                         si += 1;
                         continue;
@@ -185,7 +197,7 @@ fn match_chars(p: &[char], s: &[char]) -> bool {
 pub fn fnmatch(pat: &str, s: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = s.chars().collect();
-    match_chars(&p, &t)
+    match_chars(&p, &t, false)
 }
 
 pub struct Pat(Vec<char>);
@@ -195,7 +207,7 @@ impl Pat {
         Pat(pat.chars().collect())
     }
     pub fn matches(&self, s: &[char]) -> bool {
-        match_chars(&self.0, s)
+        match_chars(&self.0, s, false)
     }
 }
 
@@ -226,17 +238,17 @@ pub struct Read {
     pub bytes: bool,
     /// Enable zsh recursive `**/` pathname expansion (does not follow symlinks).
     pub globstar: bool,
+    /// NO_CASE_GLOB applies to all components of a globbed path.
+    pub nocase: bool,
 }
 
 /// One character for each byte. A byte above ASCII becomes a character for private use,
 /// which is in no class such as `[[:alpha:]]`, as in the C locale.
-fn widen(s: &[u8]) -> String {
-    s.iter()
-        .map(|b| match b {
-            0..=0x7f => *b as char,
-            _ => char::from_u32(0xf700 + u32::from(*b)).unwrap_or('?'),
-        })
-        .collect()
+fn widen(s: &[u8]) -> impl Iterator<Item = char> + '_ {
+    s.iter().map(|b| match b {
+        0..=0x7f => *b as char,
+        _ => char::from_u32(0xf700 + u32::from(*b)).unwrap_or('?'),
+    })
 }
 
 fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
@@ -256,7 +268,9 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         }
         return;
     }
-    if !comp_has_meta(comp) {
+    // Under NO_CASE_GLOB even a literal directory name needs its actual
+    // spelling from readdir. Dot and dot-dot are never directory entries.
+    if matches!(comp, "." | "..") || (!read.nocase && !comp_has_meta(comp)) {
         let path = format!("{prefix}{}", unescape(comp));
         if last {
             if exists(&path) {
@@ -305,27 +319,29 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         Ok(r) => r,
         Err(_) => return,
     };
-    let pat = if read.bytes {
-        Pat::new(&widen(comp.as_bytes()))
+    let pat: Vec<char> = if read.bytes {
+        widen(comp.as_bytes()).collect()
     } else {
-        Pat::new(comp)
+        comp.chars().collect()
     };
     let dot_ok = comp.starts_with('.');
     let mut names: Vec<String> = Vec::new();
+    let mut chars = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name();
         let bytes = name.as_bytes();
         if bytes.first() == Some(&b'.') && !dot_ok {
             continue;
         }
-        let name = String::from_utf8_lossy(bytes).into_owned();
-        let chars: Vec<char> = if read.bytes {
-            widen(bytes).chars().collect()
+        let name = String::from_utf8_lossy(bytes);
+        chars.clear();
+        if read.bytes && !bytes.is_ascii() {
+            chars.extend(widen(bytes));
         } else {
-            name.chars().collect()
-        };
-        if pat.matches(&chars) {
-            names.push(name);
+            chars.extend(name.chars());
+        }
+        if match_chars(&pat, &chars, read.nocase) {
+            names.push(name.into_owned());
         }
     }
     if !read.as_found {
@@ -407,6 +423,7 @@ mod tests {
             as_found: false,
             bytes: false,
             globstar: true,
+            nocase: false,
         };
         let pat = format!("{}/**/f.txt", dir.display());
         let found = glob(&pat, read);

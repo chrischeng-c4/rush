@@ -271,10 +271,11 @@ impl Shell {
             as_found: self.opts.zsh,
             bytes: self.opts.zsh && zsh::c_ctype(&get),
             globstar: self.opts.zsh,
+            nocase: self.opts.nocase_glob,
         };
         let mut names = pattern::glob(pat, read);
         if self.opts.zsh {
-            zsh::sort_glob(&mut names, &get);
+            zsh::sort_glob(&mut names, &get, self.opts.numeric_glob_sort);
         }
         names
     }
