@@ -126,8 +126,22 @@ fn find_uses_verified_programs_and_rechecks_availability_on_cache_hits() {
 }
 
 #[test]
+fn command_substitution_must_still_use_the_snapshot_find_function() {
+    let f = FindEnv::new("find-capture", false);
+    f.fake("second", 0);
+    f.compare("echo \"$(find data -type f)\"", "rush", "C");
+    f.fake("second", 130);
+    f.compare("files=$(find data -print)", "rush", "en_US.UTF-8");
+}
+
+#[test]
 fn unknown_find_or_unverified_expressions_stay_in_zsh() {
     let f = FindEnv::new("find-unknown", false);
+    f.compare("find data/* -type f", "zsh", "C");
+    f.compare("root=data; find \"$root\" -print", "zsh", "C");
+    f.compare("find -name '*.json'", "zsh", "C");
+    f.compare("find data -print -name '*.json'", "zsh", "C");
+    f.compare("trap 'find data -type f' EXIT; true", "zsh", "C");
     f.compare("find data -type f -o -type d", "zsh", "C");
     f.snapshot(&f.body.replace("-S dfs", "-S bfs"));
     f.compare("find data -type f", "zsh", "C");

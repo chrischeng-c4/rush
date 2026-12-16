@@ -148,6 +148,53 @@ fn probe_does_not_replace_the_trash_policy() {
 }
 
 #[test]
+fn command_substitution_honors_trash_even_with_a_builtin_rm() {
+    for invalid in [true, false] {
+        let fx = Fixture::new("020-subst");
+        let d = &fx.dir;
+        let repo = d.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let trash = d.join("isolated-trash");
+        let cmd = if invalid {
+            // A failed Trash setup must still be reported for a missing
+            // target. No deletable operand is needed to expose a bypass.
+            fs::write(&trash, "not a directory").unwrap();
+            "out=$(rm -f ../missing)"
+        } else {
+            fs::write(d.join("marker"), "recoverable").unwrap();
+            "out=$(rm ../marker)"
+        };
+        let invocation = format!("eval '{cmd}' < /dev/null && pwd -P >| {}/cwd", d.display());
+        let result = common::isolated(&mut Command::new(RUSH))
+            .args(["--agent-prefix", &invocation])
+            .current_dir(&repo)
+            .env("PWD", &repo)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", d)
+            .env("ZDOTDIR", d)
+            .env("TMPDIR", d)
+            .env("RUSH_DAEMON_DIR", d.join("disabled"))
+            .env("RUSH_TRASH_DIR", &trash)
+            .env("RUSH_TOOL_STRICT", "1")
+            .env("RUSH_AGENT_COMPARE", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.stdout.is_empty());
+        if invalid {
+            assert_eq!(result.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("cannot create Trash directory"));
+            assert_eq!(fs::read(&trash).unwrap(), b"not a directory");
+        } else {
+            assert_eq!(result.status.code(), Some(0), "{stderr}");
+            assert_eq!(stderr.matches("rush: trash: moved").count(), 1);
+            assert_eq!(fs::read(trash.join("marker")).unwrap(), b"recoverable");
+            assert!(!d.join("marker").exists());
+        }
+    }
+}
+
+#[test]
 fn recognized_invocation_preserves_the_protected_target() {
     let c = Case::new("probe-deny");
     let o = c.run("outer", &c.inv("rm ../trash/existing"), "0");
