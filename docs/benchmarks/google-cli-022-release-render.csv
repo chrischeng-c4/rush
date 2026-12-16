@@ -1,0 +1,11 @@
+command,pairs,workers,original_wall_p50_ms,original_wall_p95_ms,original_cpu_p50_ms,original_cpu_p95_ms,rush_wall_p50_ms,rush_wall_p95_ms,rush_cpu_p50_ms,rush_cpu_p95_ms,daemon_cpu_mean_ms,daemon_sample_rss_mib,original_peak_rss_mib,rush_peak_rss_mib,original_calls_per_second,rush_calls_per_second
+kustomize build tests/fixtures/google/literal-blocks,100,4,12.64,14.56,8.45,8.87,7.19,8.12,2.13,2.31,0.10,2.86,21.56,3.31,282.6,468.7
+kubectl kustomize tests/fixtures/google/literal-blocks,100,4,25.90,28.37,31.69,33.81,7.27,8.21,2.17,2.44,0.00,2.92,46.64,3.34,127.6,458.5
+kustomize build tests/fixtures/google/generator-binary,100,4,13.13,16.73,8.84,9.94,7.52,10.02,2.38,2.81,0.00,2.94,22.06,3.38,272.1,415.4
+kubectl kustomize tests/fixtures/google/generator-binary,100,4,25.93,28.00,32.24,34.18,7.45,10.72,2.29,2.59,0.00,2.98,45.92,3.44,126.5,525.2
+kustomize build tests/fixtures/google/generator-merge,100,4,13.04,15.41,8.98,10.47,7.01,8.85,2.21,2.49,0.10,3.02,22.38,3.47,262.2,430.5
+kubectl kustomize tests/fixtures/google/generator-merge,100,4,26.42,28.46,32.85,34.75,7.36,8.27,2.26,2.46,0.10,3.05,46.92,3.50,122.5,539.9
+kustomize build tests/fixtures/google/generator-replace,100,4,13.04,16.81,9.00,10.16,7.16,9.37,2.23,2.68,0.00,3.05,22.59,3.47,257.9,421.9
+kubectl kustomize tests/fixtures/google/generator-replace,100,4,26.35,27.67,32.92,34.56,7.32,8.30,2.26,2.42,0.00,3.06,46.75,3.48,123.8,481.0
+kustomize build tests/fixtures/google/generator-options,100,4,12.65,14.78,8.58,9.26,6.97,9.66,2.13,2.44,0.00,3.08,21.84,3.39,269.7,541.3
+kubectl kustomize tests/fixtures/google/generator-options,100,4,25.65,28.26,31.86,33.98,7.26,9.38,2.15,2.51,0.10,3.09,46.53,3.39,125.9,436.9

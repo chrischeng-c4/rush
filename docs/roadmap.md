@@ -249,7 +249,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 ### 5.3 階段 9 的決策（2026-12-16）
 
-- 本機差分驗收涵蓋五個 CLI 共 473 種形式，兩種語系的 946 組原版對照與 9,460 次 shell 路由檢查皆相符。另外驗證 307 組 API 錯誤與空清單、4 組 SDK 限流，未重複計入指令覆蓋。見 [022k](issues/022k-verification.md) 與[逐項效能紀錄](../BENCHMARKS.md#google-cli-022)。尚未移除回退或更動使用者的 agent 設定。
+- 本機差分驗收涵蓋五個 CLI 共 473 種形式，兩種語系的 946 組原版對照與 9,460 次 shell 路由檢查皆相符。另外驗證 307 組 API 錯誤與空清單、4 組 SDK 限流，未重複計入指令覆蓋。`9705daa` 的 [460 筆同版量測](benchmarks/google-cli-022-release.csv) 和雙語系檢查共 10,146 對相符。見 [022k](issues/022k-verification.md) 與[逐項效能紀錄](../BENCHMARKS.md#google-cli-022)。尚未移除回退或更動使用者的 agent 設定。
 
 - P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
 - 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。

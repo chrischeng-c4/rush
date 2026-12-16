@@ -49,8 +49,9 @@ python3 -B scripts/google-cli-parity.py --report target/google-cli.csv
 
 ## 最後一輪建置與回歸
 
-- 最終 release 的三套命令驗收共 1,568 次原版對照、15,680 次 shell 路徑檢查，0 差異、0 跳過。計算方式為 473 種指令、307 組 API 錯誤與邊界情況及 4 組慢速限流，各跑兩種語系。每個直接對照都有十次額外的路徑驗證。這些數字不代表 784 種不同命令，也未計入另外的 schema、啟動或效能量測。
+- `9705daa` 的三套命令驗收共 1,568 次原版對照、15,680 次 shell 路徑檢查，0 差異、0 跳過。計算方式為 473 種指令、307 組 API 錯誤與邊界情況及 4 組慢速限流，各跑兩種語系。每個直接對照都有十次額外的路徑驗證。這些數字不代表 784 種不同命令，也未計入另外的 schema、啟動或效能量測。
 - 以 `RUST_TEST_THREADS=1 TMPDIR=/private/tmp` 執行相同的 Cargo 覆蓋率檢查。macOS 共 33 個測試執行檔，396 項通過、0 失敗，60,624 / 63,692 行（95.18%）。兩項原本標記忽略的壓力測試 `search_matrix` 和 `many_random_commands` 未執行。沒有降低門檻、增加忽略或重設個人環境。
+- 同一個 `9705daa` 執行檔的 [460 筆計時](../benchmarks/google-cli-022-release.csv) 各有 20 對樣本。加上雙語系驗收與 13 個預期失敗，共 10,146 對相符。每端另外核對 5,520 次並行命令。首輪 `generator-binary` 吞吐量偏低，對 10 個渲染命令做[加長複測](../benchmarks/google-cli-022-release-render.csv) 後未再出現。額外 1,020 對及每端 2,000 次並行命令皆相符。這兩個計時批次的正確性檢查與原版對照有重疊，不相加計算指令覆蓋。
 - 離線報表已對照五批原有的 460 筆成功形式與 Kustomize 的 4 筆延長量測。另以暫存檔確認缺行、重複命令、NaN、無效百分位數、欄位變更及混合樣本數均報錯。可用 [報表模組](../../scripts/google_cli_report.py) 重算表中比值。
 - macOS `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通過。Linux `x86_64-unknown-linux-musl` 的 `cargo build --locked --all-targets` 和一般 Clippy 交叉檢查成功，未執行 Linux 測試。Linux 仍有既有的 libc 時間型別棄用、APFS 測試未使用匯入與函式、APFS 模組不必要轉型警告。沒有新增相依，`cargo tree --depth 1` 只有 `libc 0.2.191`。
 - 兩個 Kustomize 入口各核對 9 組 fixture，18 次均與版本庫內的預期 YAML 逐位元組一致。16 份完整公開 Discovery 的 166 次離線 schema 檢查都相符。實際安裝目錄的 [20 次本機命令檢查](022a-routing.md#證據與下一步) 全部走行程內路徑。
