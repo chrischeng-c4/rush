@@ -819,7 +819,7 @@ pub fn try_run_gcloud(
     Some(result)
 }
 
-pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> Option<CliOutput> {
+pub(crate) fn standard_boto(env: &Env<'_>) -> Option<()> {
     // Only SDK credential passthrough is interchangeable with gcloud.
     // A .boto file can change hosts, accounts, proxies or even providers.
     if sys::isatty(1)
@@ -833,6 +833,10 @@ pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> 
     {
         return None;
     }
+    Some(())
+}
+
+pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> Option<CliOutput> {
     let flags = GlobalFlags::default();
     let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
     if !cfg.standard_auth()

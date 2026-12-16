@@ -17,7 +17,8 @@ gsutil 5.38 與 gcloud storage 594.0.1。
 - [x] 第一批 gsutil ls/stat、gcloud storage ls/objects describe。比對空結果、子目錄、特殊名稱、CRC32C、MD5、generation 與 404。
 - [x] 驗證 .boto、BOTO_CONFIG、BOTO_PATH、SDK 傳遞憑證的優先序與不相容設定回退。
 - [x] 第二批 gsutil ls -l、-lh、-r、-lr 及 du。核對縮排、容量、分層加總、順序、沒有符合項目和指定 generation。
-- [ ] 第二批 hash 與萬用字元。第三批 cat、Range、串流與大型物件。
+- [x] 本機單一檔案 `gsutil hash -m` 和 `-h`、`-q` 形式，16 KiB 分塊。非靜默模式限 1 MiB 以內，較大的檔案保留原版的週期進度輸出。
+- [ ] 預設 hash、CRC32C 與萬用字元。第三批 cat、Range、串流與大型物件。
 - [ ] 第四批 cp、mv、rsync、-m。rm、ACL、IAM、生命週期、版本管理交 022j。
 
 ## 證據與下一步
@@ -25,4 +26,4 @@ gsutil 5.38 與 gcloud storage 594.0.1。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/google/reads.rs` 與 `scripts/google-cli-parity.py` 比對本機 GCS 的完整列舉和時間、hash、物件 generation 與欄位排序。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 下一步擴大物件選擇、hash 及串流。
+- 原版 5.38 在本機預設 hash 遇到 crcmod 的 `sys.maxint` 錯誤，未啟用該形式。已驗證的 14 種 gsutil 形式共 28 組原版比對相符。下一步擴大物件選擇及串流。

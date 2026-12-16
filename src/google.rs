@@ -193,6 +193,7 @@ pub(crate) fn read_text(file: &Path, limit: u64) -> Option<String> {
 pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
     match name {
         "gcloud" => gcloud::classify(args),
+        "gsutil" if storage::hash::parse(args).is_some() => Some("in-process"),
         "gsutil" => storage::gsutil(args).map(|_| "daemon"),
         "gws" => workspace::parse(args).map(|_| "daemon"),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
@@ -208,7 +209,13 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
     let args = &argv[1..];
     match name {
         "gcloud" => gcloud::try_run_gcloud(argv, env.vars, env.temp),
-        "gsutil" => gcloud::run_gsutil(&argv[0], storage::gsutil(args)?, env),
+        "gsutil" => {
+            gcloud::standard_boto(env)?;
+            if let Some(hash) = storage::hash::parse(args) {
+                return hash.run();
+            }
+            gcloud::run_gsutil(&argv[0], storage::gsutil(args)?, env)
+        }
         "gws" => workspace::run(workspace::parse(args)?, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::run(kube::parse(args)?, env)

@@ -4,6 +4,7 @@
 //! these are not filesystem paths and must never pass through Path::join.
 
 use super::{field, Fields};
+pub(crate) mod hash;
 #[cfg(target_os = "macos")]
 mod listing;
 #[cfg(target_os = "macos")]

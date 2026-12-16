@@ -520,3 +520,46 @@ spec:
         parity(dir, "kubectl kustomize .");
     }
 }
+
+#[test]
+fn local_gsutil_md5_requires_no_daemon_and_respects_progress() {
+    let fx = Fixture::new("022-md5");
+    let dir = &fx.dir;
+    fs::write(dir.join("abc.bin"), b"abc").unwrap();
+    assert_native(
+        dir,
+        "gsutil -q hash -m abc.bin",
+        b"Hashes [base64] for abc.bin:\n\tHash (md5):\t\tkAFQmDzST7DWlj99KOF/cg==\n",
+    );
+    assert_native(
+        dir,
+        "gsutil -q hash -mh abc.bin",
+        b"Hashes [hex] for abc.bin:\n\tHash (md5):\t\t900150983cd24fb0d6963f7d28e17f72\n",
+    );
+    let run = |cmd: &str| native(dir).args(["-c", cmd]).output().unwrap();
+    let out = run("gsutil hash -m abc.bin");
+    assert!(out.status.success());
+    assert_eq!(out.stderr.len(), 245);
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("objects/3.0 B."));
+    fs::write(dir.join("empty"), b"").unwrap();
+    let out = run("gsutil hash -h -m empty");
+    assert_eq!(
+        out.stdout,
+        b"Hashes [hex] for empty:\n\tHash (md5):\t\td41d8cd98f00b204e9800998ecf8427e\n"
+    );
+    fs::write(dir.join("large"), vec![0; 1048577]).unwrap();
+    for cmd in [
+        "gsutil hash -m large",
+        "gsutil hash -m .",
+        "gsutil hash -m missing",
+        "gsutil hash -c abc.bin",
+        "gsutil hash abc.bin",
+        "BOTO_CONFIG=special gsutil hash -m abc.bin",
+    ] {
+        let out = run(cmd);
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(125), "{cmd}");
+    }
+}

@@ -361,6 +361,9 @@ def cases():
         "gcloud storage objects describe gs://example-bucket/example.txt --raw --format=json",
         "gcloud storage objects describe gs://example-bucket/example.txt#42 --format=json",
         "gcloud storage objects describe gs://example-bucket/example.txt --format=json",
+        "gsutil hash -m hash-test.bin",
+        "gsutil hash -m -h hash-empty.bin",
+        "gsutil -q hash -m hash-quiet.bin",
         "gsutil ls gs://example-bucket/",
         "gsutil ls gs://example-bucket/demo/",
         "gsutil ls -l gs://example-bucket/",
@@ -397,6 +400,9 @@ def fixture(home, rush, need_tls):
         base = f"http://127.0.0.1:{port}"
         runtime = home / "run"
         runtime.mkdir(mode=0o700)
+        (home / "hash-test.bin").write_bytes(bytes(range(256)) * 31 + b"tail")
+        (home / "hash-empty.bin").write_bytes(b"")
+        (home / "hash-quiet.bin").write_bytes(bytes(range(256)) * 8192)
         env = dict(HOME=str(home), PATH=os.environ["PATH"], LC_ALL="C",
                    CLOUDSDK_CONFIG=str(home / "gcloud"), KUBECONFIG=str(home / "kube"),
                    CLOUDSDK_CORE_PROJECT="example-project", CLOUDSDK_CORE_ACCOUNT="test@example.invalid",

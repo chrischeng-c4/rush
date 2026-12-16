@@ -1644,7 +1644,7 @@ fn b64_dec_val(b: u8) -> Option<u8> {
     }
 }
 
-fn base64_encode(input: &[u8]) -> Vec<u8> {
+pub(crate) fn base64_encode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4 + 1);
     let mut i = 0;
     while i + 3 <= input.len() {
