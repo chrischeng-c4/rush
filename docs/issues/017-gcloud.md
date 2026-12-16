@@ -1,5 +1,7 @@
 # 017 `gcloud`
 
+本頁保留階段 7 的初始範圍和量測。階段 9 的現行指令、分頁、設定和認證行為見 [022c](022c-gcloud.md)、[022d](022d-storage.md)、[022h](022h-credentials.md)。
+
 - 狀態：已完成（`src/gcloud.rs`、`src/daemon.rs`、`tests/gcloud_parity.rs`）
 - 優先級：P1
 - 依賴：D5（登入來源）、008（試行）、010（in-process 的安全）、D4（HTTPS，API 呼叫需要）
@@ -50,6 +52,6 @@
 
 - **設定的優先順序**：`CLOUDSDK_*` 環境變數、`--configuration`、`--project` 與 active configuration 的順序若錯，會讀到錯誤的 project。
 - **設定檔格式**：gcloud 的設定檔格式由 gcloud 版本決定。要記錄測試用的版本；版本不符時交給 `gcloud`。
-- **token**：`auth print-access-token` 的 stdout 是 token。這個輸出本來就是給 agent 的；但 rush 不得在 log、trace 或其他地方保存它（見路線圖規則 10 與 D5 的待確認事項）。
+- **token**：`auth print-access-token` 的 stdout 是 token。這個輸出本來就是給 agent 的；但 rush 不得在 log、trace 或其他地方保存它（見路線圖規則 10 與 D5）。
 - **API 的分頁與錯誤**：`container`、`storage` 的 API 分頁與錯誤訊息要與 `gcloud` 相同，否則 agent 會得到不完整的結果。
 - **輸出格式**：`--format`（json、yaml、table）與預設格式的細節。

@@ -34,4 +34,4 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/gcloud_parity.rs`、`tests/google/reads.rs` 驗證設定、認證、51 頁及重複游標。`scripts/google-cli-parity.py` 比對已安裝的 Cloud SDK。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 差分腳本共 148 種 gcloud 形式。預設表格、指定欄位及 YAML 另以中文專案名稱、VM 外部 IP 和 Cloud Run 部署資料核對。`sdk_default_table_yaml_and_custom_output_preferences` 驗證空結果、stderr 和自訂偏好回退。下一步擴充更多經驗證的篩選與格式。
+- 差分腳本共 148 種 gcloud 形式，145 種計時、3 種比對預期錯誤。預設表格、指定欄位及 YAML 另以中文專案名稱、VM 外部 IP 和 Cloud Run 部署資料核對。`sdk_default_table_yaml_and_custom_output_preferences` 驗證空結果、stderr 和自訂偏好回退。下一步擴充更多經驗證的篩選與格式。

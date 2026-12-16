@@ -10,7 +10,22 @@
 
 ## 進度與限制
 
-差分腳本分開執行原版與 Rush，僅使用本機假資料。常駐 daemon CPU 必須和單次 CLI 啟動成本分開解讀。
+差分腳本分開執行原版與 Rush，僅使用本機假資料。常駐 daemon CPU 必須和單次 CLI 啟動成本分開解讀。release 本機建置在 macOS arm64 測試，Linux 只交叉建置。
+
+### 重現步驟
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95
+cargo build --release --locked
+python3 -B scripts/google-cli-parity.py --require-all --routes
+python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
+```
+
+CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
+
+`--routes` 會在 C 和 en_US.UTF-8 下檢查 agent prefix、zsh shim、pipefail、重導向、命令替換及暫時環境變數。命令替換去掉結尾換行，二進位 `gsutil cat` 先用 Base64 保留 NUL。另用合成的 PATH wrapper、`RUSH_EXTERNAL=1`、function、alias 確認四種優先順序。每一種都檢查 stdout、stderr 與退出碼。
 
 ## 驗收
 
@@ -18,7 +33,7 @@
 - [x] 覆蓋直接、agent prefix、zsh shim、pipeline、命令替換、重導向、pipefail、訊號、下游提早結束。
 - [x] 覆蓋 PATH、wrapper、alias、function、暫時指派、RUSH_EXTERNAL、daemon 不可用與回退。
 - [x] 覆蓋 URL、標頭、分頁、401、403、429、逾時、token 與內容不入紀錄。
-- [ ] 量測 CPU、wall、P50/P95、RSS、大小、外部程序數、冷熱快取與並行吞吐量。更新 BENCHMARKS.md。
+- [x] 量測 CPU、wall、P50/P95、RSS、大小、外部程序數、冷熱快取與並行吞吐量。更新 BENCHMARKS.md。
 - [x] 通過 fmt、Clippy、macOS 測試、95% 行覆蓋及 Linux 建置。未跑或跳過的項目需明列。
 - [ ] 依 008 試行。回退移除需 14 天未使用且經使用者同意。
 
@@ -26,6 +41,8 @@
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `cargo test --test google_cli --test gcloud_parity --test form_coverage`、`python3 scripts/google-cli-parity.py`。未修改的 4e6549d 在本機 95% 門檻下量得 94.78%。
-- 首批檢查點使用 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95`。302 項通過，0 失敗，2 項原有的 `#[ignore]` 壓力測試未納入（search_matrix、many_random_commands），行覆蓋率 95.01%。加入 Workspace 和 Cloud 資源與格式後重跑為 314 項通過，0 失敗，95.04%。加入 Kubernetes 表格、patch 與 generator 後通過 332 項，0 失敗，95.09%。加入分段 download、Workspace 格式與設定檔防護後通過 343 項，0 失敗，95.09%。另已通過 fmt、Clippy 和 `x86_64-unknown-linux-musl` 全目標交叉建置。Linux 沒有執行網路測試。
-- 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 下一步完成 release 基準與 rollout 檢查。
+- 首批檢查點使用 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95`。302 項通過，0 失敗，2 項原有的 `#[ignore]` 壓力測試未納入（search_matrix、many_random_commands），行覆蓋率 95.01%。加入 Workspace 和 Cloud 資源與格式後重跑為 314 項通過，0 失敗，95.04%。加入 Kubernetes 表格、patch 與 generator 後通過 332 項，0 失敗，95.09%。加入分段下載、Workspace 格式與設定檔防護後通過 343 項，0 失敗，95.09%。
+- `45bfffd` 集合 317 種形式。macOS 完整測試 358 項通過、0 失敗、2 項既有 ignore，60,836 行中覆蓋 57,871 行（95.13%）。fmt、Clippy 及 `x86_64-unknown-linux-musl` 全目標交叉建置成功。musl 建置仍有既有的 `libc` 時間型別棄用與 `MetadataExt` 未使用警告，Linux 未執行測試。
+- [逐項數據](../benchmarks/google-cli-022.csv) 共 307 列。成功案例各做 22 對比對，另有 10 種預期錯誤各做 2 對，總計 6,774 對完全相符。另有四路並行結果亦逐次核對。版本、樣本和兩輪一般啟動量測見 [BENCHMARKS.md](../../BENCHMARKS.md#google-cli-022)。
+- [路由檢查](../../scripts/google_cli_routes.py) 另外執行 634 次直接原版對照及 6,340 次 shell 路徑檢查，0 差異、0 跳過。完整 16 份 Discovery 的 schema 對照為 166 組全部相符。
+- 下一步依 [008](008-trial-and-rollout.md) 的使用者試行決策追蹤實際覆蓋率。沒有啟用使用者環境或移除任何回退。

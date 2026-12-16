@@ -3,13 +3,15 @@
 
 Run cargo build --locked --release, then python3 scripts/google-cli-parity.py.
 Use --samples N to alternate reference CLI and native Rush N times per form.
-Each client gets an isolated HOME, fake identity and a local API. No Google
-account or cluster is needed. Timings exclude the persistent daemon and mock.
+Both clients use an isolated HOME, a fake identity and a local API. No Google
+account or cluster is needed. Client CPU excludes the daemon and mock. The
+daemon CPU and resident size are sampled independently.
 """
 import argparse
 import base64
 import contextlib
 import concurrent.futures
+import csv
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -765,22 +767,48 @@ def daemon_cost(pid):
     return seconds * 1000, int(rss) / 1024
 
 
-def throughput(cmd, env, expected, workers):
+def throughput(cmd, env, expected, workers, calls_per_worker):
     def one(_):
         result = subprocess.run(cmd, env=env, cwd=env["HOME"], capture_output=True, timeout=60)
         if (result.returncode, result.stdout, result.stderr) != expected:
             raise RuntimeError(f"concurrent result changed for {cmd}")
-    count = workers * 3
+    count = workers * calls_per_worker
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         start = time.perf_counter()
         list(pool.map(one, range(count)))
         return count / (time.perf_counter() - start)
 
 
+def distribution(samples):
+    for values in zip(*samples):
+        yield f"{statistics.median(values):.2f}", f"{sorted(values)[math.ceil(.95 * len(values))-1]:.2f}"
+
+
 def timing(samples):
-    def metrics(values):
-        return f"{statistics.median(values):.2f}/{sorted(values)[math.ceil(.95 * len(values))-1]:.2f}"
-    return " ".join(metrics(values) for values in zip(*samples))
+    return " ".join("/".join(pair) for pair in distribution(samples))
+
+
+CSV_HEADER = [
+    "command", "pairs", "workers",
+    *[f"{side}_{metric}_{percentile}_ms" for side in ("original", "rush")
+      for metric in ("wall", "cpu") for percentile in ("p50", "p95")],
+    "daemon_cpu_mean_ms", "daemon_sample_rss_mib", "original_peak_rss_mib", "rush_peak_rss_mib",
+    "original_calls_per_second", "rush_calls_per_second",
+]
+
+
+def append_metrics(path, args, samples, workers, daemon_cpu, daemon_rss, rss, rates):
+    # Only synthetic command arguments belong in the report. The per-run
+    # temporary HOME, socket names and the user's checkout path stay private.
+    public = [s.removeprefix(str(ROOT) + "/") for s in args]
+    values = [shlex.join(public), len(samples[0]), workers]
+    for sample_group in samples:
+        for pair in distribution(sample_group):
+            values.extend(pair)
+    values += [f"{v:.2f}" for v in (daemon_cpu, daemon_rss, *rss)]
+    values += [f"{v:.1f}" for v in rates] if rates else ["", ""]
+    with path.open("a", newline="", encoding="utf-8") as stream:
+        csv.writer(stream, lineterminator="\n").writerow(values)
 
 
 def startup_and_auth(rush, before, times):
@@ -922,10 +950,20 @@ def main():
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
+    parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
+    parser.add_argument("--csv", type=Path, help="save successful timing samples as CSV, one row per form")
+    parser.add_argument("--routes", action="store_true", help="also check ten shell routes against both locales")
+    parser.add_argument("--require-all", action="store_true", help="fail if an original program is unavailable")
     options = parser.parse_args()
+    if options.calls_per_worker < 1 or (not options.parallel and options.calls_per_worker != 3):
+        parser.error("--calls-per-worker requires parallel workers and a positive count")
     if options.samples < 0 or not 0 <= options.parallel <= 64:
         parser.error("samples must be nonnegative and parallelism 0 to 64")
     rush = options.rush.resolve(strict=True)
+    if options.routes and (options.samples or options.parallel or options.schema_cache or options.startup_before):
+        parser.error("--routes runs separately from timing or schema-only checks")
+    if options.csv and (not options.samples or options.schema_cache or options.startup_before):
+        parser.error("--csv requires a per-command --samples run")
     if options.schema_cache:
         return cached_schemas(rush, options.schema_cache)
     if options.startup_before:
@@ -936,10 +974,17 @@ def main():
     selected += [cmd.split() for cmd in ERROR_CASES if cmd.startswith(options.filter)]
     if not selected:
         parser.error("no matching case")
+    if options.csv:
+        with options.csv.open("x", newline="", encoding="utf-8") as stream:
+            csv.writer(stream, lineterminator="\n").writerow(CSV_HEADER)
     failed = checked = skipped = 0
     need_tls = any(a[0] in ("gsutil", "kubectl") and shutil.which(a[0]) for a in selected)
     with tempfile.TemporaryDirectory(prefix="r022-", dir="/tmp") as tmp:
         with fixture(Path(tmp), rush, need_tls) as (native, ref, gs, daemon_pid):
+            routes = None
+            if options.routes:
+                from google_cli_routes import Routes
+                routes = Routes(Path(tmp), rush)
             for args in selected:
                 label = shlex.join(args)
                 if not shutil.which(args[0]):
@@ -973,6 +1018,8 @@ def main():
                             print("\n".join(difflib.unified_diff(*texts, fromfile="CLI", tofile="rush"))[:1000])
                         break
                     checked += 1
+                    if routes:
+                        routes.check(args, pair[1][1], outputs[0])
                 else:
                     detail = []
                     if expected_code:
@@ -980,14 +1027,23 @@ def main():
                     if repeats:
                         daemon_end, daemon_rss = daemon_cost(daemon_pid)
                         detail.extend([f"wall-cpu(ms)={timing(values)}" for values in samples])
-                        detail.append(f"daemon-cpu(ms)={(daemon_end-daemon_start)/options.samples:.2f}")
+                        daemon_cpu = (daemon_end - daemon_start) / repeats
+                        detail.append(f"daemon-cpu(ms)={daemon_cpu:.2f}")
                         detail.append(f"daemon-rss(MiB)={daemon_rss:.2f}")
-                        detail.extend([f"rss(MiB)={peak_rss(*v):.2f}" for v in pair])
+                        rss = [peak_rss(*v) for v in pair]
+                        detail.extend(f"rss(MiB)={v:.2f}" for v in rss)
+                    rates = []
                     if options.parallel and not expected_code:
-                        detail.extend([f"calls/s={throughput(*v, outputs[0], options.parallel):.1f}" for v in pair])
+                        rates = [throughput(*v, outputs[0], options.parallel, options.calls_per_worker)
+                                 for v in pair]
+                        detail.extend(f"calls/s={v:.1f}" for v in rates)
+                    if repeats and options.csv:
+                        append_metrics(options.csv, args, samples, options.parallel, daemon_cpu,
+                                       daemon_rss, rss, rates)
                     print("PASS", label, *detail, flush=True)
     print(f"{checked} comparisons, {skipped} skipped forms, {failed} mismatches")
-    return int(failed > 0 or checked == 0)
+    route_failures = routes.report() if routes else 0
+    return int(failed > 0 or route_failures > 0 or checked == 0 or (options.require_all and skipped > 0))
 
 
 if __name__ == "__main__":

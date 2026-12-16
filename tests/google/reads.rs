@@ -1726,3 +1726,98 @@ echo "$i""#);
     assert!(capped.rpc(r#"{"op":"status"}"#).contains("\"ok\":true"));
     capped.stop();
 }
+
+#[test]
+fn ctrl_c_during_gke_login_stops_the_group_before_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let Some(m) = Mock::start("022-gke-stop") else {
+        return;
+    };
+    let sdk = m.dir.join("google-cloud-sdk/bin");
+    fs::create_dir_all(&sdk).unwrap();
+    let helper = sdk.join("gke-gcloud-auth-plugin");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+test -n "$KUBERNETES_EXEC_INFO" || exit 2
+echo "$$" >> plugin-started
+exec /bin/sleep 8
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let base = fs::read_to_string(m.dir.join("kube")).unwrap();
+    let addr = base
+        .split_once("server: ")
+        .unwrap()
+        .1
+        .trim()
+        .replace("http:", "https:");
+    let config = format!(
+        r#"apiVersion: v1
+kind: Config
+current-context: demo
+contexts:
+- name: demo
+  context: {{cluster: cluster, user: user}}
+clusters:
+- name: cluster
+  cluster:
+    server: {addr}
+users:
+- name: user
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: {}
+      provideClusterInfo: true
+      interactiveMode: Never
+"#,
+        helper.display()
+    );
+    fs::write(m.dir.join("kube"), config).unwrap();
+    let marker = m.dir.join("plugin-started");
+    let mut child = m
+        .client(rush_bin())
+        .args(["-c", "kubectl get pods -o json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = child.id() as libc::pid_t;
+    let end = Instant::now() + Duration::from_secs(3);
+    let plugin = loop {
+        if let Some(pid) = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        {
+            break pid;
+        }
+        if Instant::now() >= end || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("isolated GKE helper did not start");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(unsafe { libc::getpgid(plugin) }, group);
+    // As with terminal Ctrl-C, send SIGINT only to this test's new process
+    // group. The runner and the simulated API server are outside the group.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.signal() == Some(libc::SIGINT) || result.status.code() == Some(130),
+        "{result:?}"
+    );
+    assert!(result.stdout.is_empty());
+    let end = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::getpgid(plugin) } == group && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(unsafe { libc::getpgid(plugin) }, group);
+    assert_eq!(fs::read_to_string(marker).unwrap().lines().count(), 1);
+    assert!(m.log.lock().unwrap().is_empty());
+}

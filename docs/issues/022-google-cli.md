@@ -6,11 +6,11 @@
 
 五個 P0 是 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。首批各支援常用唯讀操作或本機渲染。長期目標是覆蓋 agent 實際使用的全部形式。沿用原指令、設定及登入方式。依正確性、節省 CPU、使用覆蓋率的順序驗收。
 
-M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式基準為 [017](017-gcloud.md)。本表列出各批目標，勾選狀態與證據以子議題為準。實作時同步更新本頁、子議題與量測，未證明相容的形式交回原版 CLI。
+M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已在隔離的本機 API 和 fixture 上驗收，程式基準為 [017](017-gcloud.md)。本表列出各批目標，勾選狀態與證據以子議題為準。實作時同步更新本頁、子議題與量測，未證明相容的形式交回原版 CLI。
 
 | 議題 | 優先級 | 範圍 | 進度 | 依賴 |
 |---|---|---|---|---|
-| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由已實作 | 001、017 |
+| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由與啟動基準已驗證 | 001、017 |
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
 | [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批、預設表格、YAML 與投影組合 | 022b |
 | [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、萬用字元、容量、MD5 與分段 cat | 022b |
@@ -20,7 +20,7 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
 | [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
 | [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |
-| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 驗證中 | 貫穿各階段 |
+| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 本機驗收，尚未試行 | 貫穿各階段 |
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 
 ## 里程碑
@@ -38,8 +38,8 @@ M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式�
 
 ### 本輪可驗證的範圍
 
-- M0–M2 已建立文件、路由、量測與共用 Rust 模組。M3 五個工具已涵蓋下方首批組合。對照版本、限制與未完成項目分別列在 022a–k。
-- M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄、MD5 與分段下載，Workspace 分頁、schema 和格式，Kubernetes YAML、表格與 JSONPath，以及本機 overlay、patch 和 generator。
+- M0–M2 已建立文件、路由、量測與共用 Rust 模組。M3 五個工具已涵蓋下方首批組合。release `45bfffd` 比對 317 種形式，含 10 種預期失敗。6,774 對輸出與狀態均一致。另跑 6,340 次 shell 路徑檢查，包含命令替換、管線與同名覆蓋。[量測說明](../../BENCHMARKS.md#google-cli-022)與 [CSV](../benchmarks/google-cli-022.csv) 記錄各項成本。對照版本、限制與未完成項目分別列在 022a–k。
+- M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄、萬用字元、MD5 與分段下載，Workspace 分頁、schema、Sheets +read 和格式，Kubernetes YAML、表格、Pod 日誌與 JSONPath，以及本機 overlay、patch、component、replacement 和 generator。
 - M6 未接手寫入命令。M7 尚未啟用其他工具。沒有移除任何外部回退，也還沒有 14 天實際使用統計。
 
 ## 功能矩陣
