@@ -18,6 +18,7 @@ pub(crate) mod storage;
 mod workspace;
 pub(crate) use workspace::known_word as workspace_word;
 mod yaml;
+pub(crate) use yaml::render_with as render_yaml_with;
 
 pub(crate) fn stream_marker(name: &str) -> Option<&'static str> {
     match name.rsplit('/').next()? {

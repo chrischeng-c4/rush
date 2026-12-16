@@ -10,7 +10,7 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 
 ## 進度與限制
 
-保留 017。新增清單與 describe 支援 `--format=json` 與下方投影子集，Run 區域查詢用 `--region`，GKE 可用設定中的 zone/region。`storage ls` 輸出文字。無法保證相容的旗標走外部。
+保留 017。新增清單與 describe 支援 `--format=json`、`--format=yaml` 與下方投影子集，Run 區域查詢用 `--region`，GKE 可用設定中的 zone/region。`storage ls` 輸出文字。無法保證相容的旗標走外部。
 
 - Compute 支援全域或單一 `--zones` 列舉及單筆 `--zone`。Builds 依 `--region`、設定及 global 選擇，預設每頁 20 筆、最多 50 筆。IAM 每頁上限 100 筆。
 - Artifact Registry 支援單一 `--location`、設定值及跨區域列舉，保留 stderr 狀態訊息。全部區域目前逐一查詢，共用總時間限制。
@@ -26,6 +26,7 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 - [x] 第二批 compute instances list/describe、logging read、builds list/describe、artifacts repositories list、iam service-accounts list。
 - [x] 第三批 sql、pubsub、functions、secrets 中繼資料、dns、scheduler、ai、services。
 - [x] 第四批常用組合支援 `--project`、`--limit`、JSON 欄位選擇、`value(...)`、`csv(...)` 和 `csv[no-heading](...)`。支援單欄字串排序（Projects、Compute、Run、IAM）、Compute、Run 與 IAM 的簡單相等篩選、Compute 的 `--flatten=networkInterfaces[]`。只在能完整渲染後輸出。
+- [x] 預設表格涵蓋 `projects list`、`run services list`、`compute instances list`、`iam service-accounts list` 與 `services list`。支援 `table(...)`、`table[no-heading](...)`、簡單 label 及 `yaml(...)`。Projects、Compute、GKE 的部分 describe 可省略 YAML 旗標。長行折行、非單一網卡的預設表格、複雜格式與自訂輸出偏好保留原程式。
 - [ ] 更完整的伺服器端 filter、多欄排序、任意格式與 flatten。create、update、deploy、delete、IAM 變更交 022j。
 
 ## 證據與下一步
@@ -33,4 +34,4 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/gcloud_parity.rs`、`tests/google/reads.rs` 驗證設定、認證、51 頁及重複游標。`scripts/google-cli-parity.py` 比對已安裝的 Cloud SDK。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 加入 27 組格式及 27 組 Storage 形式後，105 種 gcloud 形式共 210 組雙 locale 實測一致。下一步擴充更多經驗證的篩選與格式。
+- 差分腳本共 148 種 gcloud 形式。預設表格、指定欄位及 YAML 另以中文專案名稱、VM 外部 IP 和 Cloud Run 部署資料核對。`sdk_default_table_yaml_and_custom_output_preferences` 驗證空結果、stderr 和自訂偏好回退。下一步擴充更多經驗證的篩選與格式。

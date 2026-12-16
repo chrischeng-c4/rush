@@ -297,7 +297,8 @@ fn string(s: &str, out: &mut String) {
     }
 }
 
-fn node(v: &Json, level: usize, out: &mut String) -> Option<()> {
+type StringWriter = fn(&str, &mut String) -> Option<()>;
+fn node(v: &Json, level: usize, out: &mut String, writer: Option<StringWriter>) -> Option<()> {
     if level > 2 * DEPTH || out.len() > 16 * 1024 * 1024 {
         return None;
     }
@@ -309,12 +310,16 @@ fn node(v: &Json, level: usize, out: &mut String) -> Option<()> {
                 if i > 0 {
                     out.push_str(&" ".repeat(level))
                 }
-                string(k, out);
+                if let Some(custom) = writer {
+                    custom(k, out)?;
+                } else {
+                    string(k, out);
+                }
                 out.push(':');
                 if value.as_array().is_some_and(|a| !a.is_empty()) {
                     out.push('\n');
                     out.push_str(&" ".repeat(level));
-                    node(value, level, out)?;
+                    node(value, level, out, writer)?;
                 } else {
                     if value.as_object().is_some_and(|m| !m.is_empty()) {
                         out.push('\n');
@@ -322,7 +327,7 @@ fn node(v: &Json, level: usize, out: &mut String) -> Option<()> {
                     } else {
                         out.push(' ')
                     }
-                    node(value, level + 2, out)?;
+                    node(value, level + 2, out, writer)?;
                 }
             }
         }
@@ -332,9 +337,14 @@ fn node(v: &Json, level: usize, out: &mut String) -> Option<()> {
                     out.push_str(&" ".repeat(level))
                 }
                 out.push_str("- ");
-                node(item, level + 2, out)?;
+                node(item, level + 2, out, writer)?;
             }
         }
+        Json::Str(s) if writer.is_some() => {
+            writer?(s, out)?;
+            out.push('\n');
+        }
+        Json::Float(_) if writer.is_some() => return None,
         Json::Str(s) if s.contains('\n') => {
             if level == 0
                 || s.starts_with([' ', '\n'])
@@ -383,7 +393,11 @@ pub fn printable(v: &Json) -> bool {
 }
 
 pub fn render(v: &Json, out: &mut String) -> Option<()> {
-    node(v, 0, out)
+    node(v, 0, out, None)
+}
+
+pub(crate) fn render_with(v: &Json, out: &mut String, writer: StringWriter) -> Option<()> {
+    node(v, 0, out, Some(writer))
 }
 
 #[cfg(test)]
@@ -450,6 +464,6 @@ mod tests {
         assert!(unique(&Json::Null, DEPTH));
         assert!(!unique(&Json::Null, DEPTH + 1));
         assert!(scalar("tag", DEPTH + 1).is_none());
-        assert!(node(&Json::Null, DEPTH * 2 + 1, &mut String::new()).is_none());
+        assert!(node(&Json::Null, DEPTH * 2 + 1, &mut String::new(), None).is_none());
     }
 }

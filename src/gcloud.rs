@@ -673,8 +673,8 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             };
             Read::Storage(storage::parse(kind, url)?)
         }
-        _ if fmt.is_some() => {
-            let display = output::Display::parse(fmt?, &words, &mut a)?;
+        _ => {
+            let display = output::Display::parse(fmt.unwrap_or_default(), &words, &mut a)?;
             if display.needed() {
                 flags.display = Some(display);
             }
@@ -727,7 +727,6 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
                 location,
             }
         }
-        _ => return None,
     };
     a.done().then_some((flags, op))
 }
@@ -766,6 +765,13 @@ impl LoadedConfig {
             && !set("auth", "disable_credentials")
             && !set("auth", "disable_ssl_validation")
             && !set("core", "custom_ca_certs_file")
+            && !set("core", "format")
+            && !set("core", "default_format")
+            && !set("core", "log_http")
+            && !set("core", "trace_token")
+            && self
+                .property("core", "user_output_enabled")
+                .is_none_or(|s| matches!(s, "true" | "True" | "1"))
             && !set("proxy", "address")
             && !self.props.contains_key("api_endpoint_overrides")
             && self
@@ -846,7 +852,10 @@ pub fn try_run_gcloud(
     let mut result = rpc(fields, &Env { vars, temp })?;
     if result.status == 0 {
         if let Some(display) = flags.display {
-            result.stdout = display.render(&result.stdout)?
+            result.stdout = display.render(&result.stdout)?;
+            if result.stdout.is_empty() && display.default_table() {
+                result.stderr.extend_from_slice(b"Listed 0 items.\n");
+            }
         }
     }
     Some(result)
@@ -2361,7 +2370,13 @@ mod tests {
             &["gcloud"],
             &["gcloud", "--help"],
             &["gcloud", "--version"],
-            &["gcloud", "compute", "instances", "list"],
+            &[
+                "gcloud",
+                "compute",
+                "instances",
+                "list",
+                "--format=unsupported",
+            ],
             &["gcloud", "config"],
             &["gcloud", "config", "set", "core/project", "p1"],
             &["gcloud", "config", "get-value"],

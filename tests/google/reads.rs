@@ -1599,3 +1599,53 @@ fn rpc_routes_honor_temporary_directories_and_reject_custom_transport() {
     );
     proxy.stop();
 }
+
+#[test]
+fn sdk_default_table_yaml_and_custom_output_preferences() {
+    let Some(m) = Mock::start("022-cloud-output") else {
+        return;
+    };
+    assert_eq!(
+        m.success("gcloud projects list"),
+        "PROJECT_ID  NAME     PROJECT_NUMBER  ENVIRONMENT\nexample     Example\n"
+    );
+    assert_eq!(
+        m.success("gcloud projects describe demo-proj"),
+        "projectId: demo-proj\n"
+    );
+    assert_eq!(
+        m.success("gcloud projects list --format='table[no-heading](projectId,name)'"),
+        "example  Example\n"
+    );
+    assert_eq!(
+        m.success("gcloud compute instances list --format='table(name)'"),
+        "NAME\nA\nB\n"
+    );
+    assert_eq!(
+        m.success("gcloud projects list --format=yaml"),
+        "---\nname: Example\nprojectId: example\n"
+    );
+    assert_eq!(
+        m.run("gcloud compute instances list --filter=name=absent"),
+        (0, String::new(), "Listed 0 items.\n".into())
+    );
+    assert_eq!(
+        m.run("gcloud compute instances list --filter=name=absent --format='table(name)'"),
+        (0, String::new(), String::new())
+    );
+    let before = m.log.lock().unwrap().len();
+    for unsupported in [
+        "CLOUDSDK_CORE_FORMAT=value gcloud projects list",
+        "CLOUDSDK_CORE_DEFAULT_FORMAT=csv gcloud projects list",
+        "CLOUDSDK_CORE_LOG_HTTP=true gcloud projects list",
+        "CLOUDSDK_CORE_USER_OUTPUT_ENABLED=false gcloud projects list",
+        "CLOUDSDK_CORE_TRACE_TOKEN=redacted gcloud projects list",
+        "gcloud projects list --format='table(name:sort=1)'",
+        "gcloud compute instances list --flatten='networkInterfaces[]'",
+        "gcloud projects list --format='yaml(name:label=title)'",
+        "gcloud run services describe demo --region=us-central1",
+    ] {
+        assert_eq!(m.run(unsupported).0, 125, "{unsupported}");
+    }
+    assert_eq!(m.log.lock().unwrap().len(), before);
+}

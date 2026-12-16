@@ -29,13 +29,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ROOT / "tests/fixtures/google/core-gke"
-PROJECT = dict(name="Example", projectId="example-project", projectNumber="42",
-               lifecycleState="ACTIVE", labels={"foo": "yes"})
+PROJECT = dict(name="測試部門", projectId="example-project", projectNumber="42",
+               lifecycleState="ACTIVE", labels={"foo": "yes", "live": "false", "count": "123"})
 SERVICE = dict(apiVersion="serving.knative.dev/v1", kind="Service",
                metadata=dict(name="demo", namespace="42",
+                             annotations={"serving.knative.dev/lastModifier": "robot@example.invalid"},
                              labels={"cloud.googleapis.com/location": "us-central1"}),
                spec=dict(template=dict(spec=dict(containers=[dict(image="test")]))),
-               status=dict(url="https://test.invalid"))
+               status=dict(url="https://test.invalid", conditions=[dict(type="Ready", status="True",
+                                                                     lastTransitionTime="2026-06-01T01:23:45.123456Z")]))
 MEDIA = b"ab\x00\xffcd\n"
 OBJECT = dict(kind="storage#object", name="example.txt", bucket="example-bucket",
               storageClass="STANDARD", etag="YWJj", size="7", generation="42",
@@ -54,7 +56,10 @@ ZONE = "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-
 INSTANCE = dict(selfLink=ZONE + "/instances/demo", name="demo", zone=ZONE, id="1234567890123456789",
                 kind="compute#instance", machineType=ZONE + "/machineTypes/e2-medium", status="RUNNING",
                 creationTimestamp="2026-12-12T03:04:05.123-07:00", labels={"env": "dev"},
-                networkInterfaces=[{"name": "nic0", "networkIP": "10.0.0.2"}])
+                scheduling={"preemptible": True},
+                networkInterfaces=[{"name": "nic0", "networkIP": "10.0.0.2",
+                                    "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT",
+                                                       "natIP": "192.0.2.1"}]}])
 BUILD = dict(id="11111111-2222-3333-4444-555555555555", projectId="example-project", status="SUCCESS",
              createTime="2026-12-16T08:15:30.123Z", steps=[{"name": "step1"}], tags=["example"])
 REPO = dict(name="projects/example-project/locations/us-central1/repositories/demo",
@@ -420,6 +425,49 @@ ERROR_CASES = [
 def cases():
     for cmd in [
         "gcloud config get-value project",
+        "gcloud projects list",
+        "gcloud projects list --limit=1",
+        "gcloud projects describe example-project",
+        "gcloud run services list",
+        "gcloud run services list --region=us-central1",
+        "gcloud container clusters describe demo --zone=us-central1-a",
+        "gcloud compute instances list",
+        "gcloud compute instances describe demo --zone=us-central1-a",
+        "gcloud iam service-accounts list",
+        "gcloud services list",
+        "gcloud services list --available",
+        "gcloud projects list --format=yaml",
+        "gcloud compute instances list --format=table(name,zone.basename(),status)",
+        "gcloud run services list --format=table(metadata.name,status.url)",
+        "gcloud projects list --sort-by=~projectId",
+        "gcloud projects list --limit=2 --sort-by=~name",
+        "gcloud projects list --format=table(name,projectId,projectNumber)",
+        "gcloud projects list --format=table(projectNumber,name)",
+        "gcloud projects list --format=table(unknown,name,foo)",
+        "gcloud projects list --format=table(name)",
+        "gcloud projects list --format=table[no-heading](name)",
+        "gcloud projects list --format=value(projectId,name)",
+        "gcloud projects list --format=table(labels.foo,name,projectId)",
+        "gcloud projects list --format=table(projectId) --limit=2",
+        "gcloud projects list --format=table(projectId,name) --sort-by=~projectId",
+        "gcloud projects describe example-project --format=table(projectId,name)",
+        "gcloud compute instances list --format=table(name,status) --filter=status=STOPPED",
+        "gcloud compute instances list --filter=status=STOPPED",
+        "gcloud compute instances list --format=table[no-heading](name,unknown,zone.basename(),status)",
+        "gcloud run services list --format=table(metadata.name,metadata.namespace,status.url)",
+        "gcloud services list --enabled",
+        "gcloud iam service-accounts list --format=table(displayName,email,disabled)",
+        "gcloud iam service-accounts list --filter=disabled=true",
+        "gcloud projects list --format=table(projectId:label=PROJECT,name:label=DISPLAY)",
+        "gcloud projects list --format=yaml(projectId,name)",
+        "gcloud run services list --format=yaml",
+        "gcloud run services describe demo --region=us-central1 --format=yaml",
+        "gcloud container clusters list --format=table(name,location,status)",
+        "gcloud services list --format=table(config.name,config.title)",
+        "gcloud run services list --filter=metadata.name=missing",
+        "gcloud compute instances list --format=yaml --filter=status=STOPPED",
+        "gcloud compute instances list --format=table(name,zone.basename(),networkInterfaces[0].networkIP)",
+        "gcloud run services list --project=example-project --format=table(metadata.name,status.url)",
         "gcloud projects list --format=value(projectId)",
         "gcloud projects list --format=value(projectId,name,labels.foo,none)",
         "gcloud projects list --format=json(projectId,name)",

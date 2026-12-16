@@ -305,6 +305,18 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             "status=external",
         ),
         (
+            "gcloud projects list",
+            "form=gcloud projects list\tstatus=daemon",
+        ),
+        (
+            "gcloud run services list",
+            "form=gcloud run services list\tstatus=daemon",
+        ),
+        (
+            "gcloud compute instances list",
+            "form=gcloud compute instances list\tstatus=daemon",
+        ),
+        (
             "gcloud projects list --format=json",
             "form=gcloud projects list --format\tstatus=daemon",
         ),

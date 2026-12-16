@@ -1,6 +1,8 @@
 //! Verified, non-executable projection subset. Filtering and sorting are
 //! local only for commands whose upstream implementations use those stages.
 //! Unsupported shapes are rejected before any stdout reaches the pipeline.
+mod table;
+mod yaml;
 use super::{reads, write_json_pretty};
 use crate::google::Args;
 use crate::ipc::{Json, RPC_LIMIT};
@@ -11,6 +13,8 @@ enum Style {
     Select,
     Value,
     Csv(bool),
+    Table(table::Spec),
+    Yaml,
 }
 
 pub(super) struct Display {
@@ -46,13 +50,26 @@ fn path(s: &str, index: bool) -> bool {
 
 impl Display {
     pub(super) fn parse(fmt: &str, words: &[&str], a: &mut Args<'_>) -> Option<Self> {
-        let (style, columns) = if fmt == "json" {
+        let (style, columns) = if fmt.is_empty() {
+            match words {
+                ["projects", "describe", _]
+                | ["container", "clusters", "describe", _]
+                | ["compute", "instances", "describe", _] => (Style::Yaml, Vec::new()),
+                _ => (Style::Table(table::Spec::implicit(words)?), Vec::new()),
+            }
+        } else if fmt == "yaml" {
+            (Style::Yaml, Vec::new())
+        } else if fmt == "json" {
             (Style::Json, Vec::new())
         } else {
             let (kind, fields) = fmt.strip_suffix(')')?.split_once('(')?;
             let style = match kind {
                 "value" => Style::Value,
                 "json" => Style::Select,
+                "yaml" => Style::Yaml,
+                "table" | "table[no-heading]" => {
+                    Style::Table(table::Spec::explicit(words, kind == "table"))
+                }
                 "csv" => Style::Csv(true),
                 "csv[no-heading]" => Style::Csv(false),
                 _ => return None,
@@ -61,7 +78,8 @@ impl Display {
             if fields.len() > 24
                 || !fields.iter().all(|f| match style {
                     Style::Value => path(f.strip_suffix(".basename()").unwrap_or(f), true),
-                    Style::Select => path(f, false),
+                    Style::Select | Style::Yaml => path(f, false),
+                    Style::Table(_) => table::column(f).is_some(),
                     Style::Csv(_) => simple(f),
                     _ => false,
                 })
@@ -119,6 +137,9 @@ impl Display {
         } else {
             None
         };
+        if flatten && matches!(style,Style::Table(spec) if spec.implicit) {
+            return None;
+        }
         Some(Self {
             style,
             columns,
@@ -127,6 +148,10 @@ impl Display {
             flatten,
             limit,
         })
+    }
+
+    pub(super) fn default_table(&self) -> bool {
+        matches!(self.style,Style::Table(spec) if spec.implicit)
     }
 
     pub(super) fn needed(&self) -> bool {
@@ -138,7 +163,7 @@ impl Display {
     }
 
     pub(super) fn render(&self, input: &[u8]) -> Option<Vec<u8>> {
-        let value = Json::parse(std::str::from_utf8(input).ok()?).ok()?;
+        let value = Json::parse_exact(std::str::from_utf8(input).ok()?).ok()?;
         let list = value.as_array().is_some();
         let mut rows = match value {
             Json::Array(v) => v,
@@ -185,8 +210,11 @@ impl Display {
         }
         let mut out = String::new();
         match self.style {
-            Style::Json | Style::Select => {
-                if self.style == Style::Select {
+            Style::Table(spec) => {
+                spec.render(&self.columns, &mut rows, self.sort.is_none(), &mut out)?
+            }
+            Style::Json | Style::Select | Style::Yaml => {
+                if !self.columns.is_empty() {
                     for row in &mut rows {
                         let mut selected = Json::Object(Vec::new());
                         for column in &self.columns {
@@ -196,6 +224,15 @@ impl Display {
                         }
                         *row = selected;
                     }
+                }
+                if self.style == Style::Yaml {
+                    for row in &rows {
+                        if list {
+                            out.push_str("---\n");
+                        }
+                        yaml::render(row, &mut out)?;
+                    }
+                    return (out.len() <= RPC_LIMIT).then(|| out.into_bytes());
                 }
                 // Daemon rows are already sorted. Selected object keys are
                 // maintained in order by insert().
@@ -433,7 +470,7 @@ mod tests {
     #[test]
     fn unsupported_shapes_and_transforms_are_not_guessed() {
         for fmt in [
-            "table(name)",
+            "table(name.len())",
             "json()",
             "value()",
             "value(field[-1])",
