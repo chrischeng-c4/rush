@@ -687,8 +687,9 @@ pub(crate) struct Index {
     /// is the function of Claude Code that rush knows (see `known_grep_function`).
     soft: String,
     path: Option<String>,
-    /// The programs that the function of Claude Code runs as ugrep, as `-x` gets them.
-    ugrep: [String; 2],
+    /// Verified Claude helpers share the same paths. No executable discovery
+    /// is needed on invocations that use neither grep nor find.
+    claude: Option<std::rc::Rc<crate::agent_find::Programs>>,
     /// Glob-only zsh options active in the snapshot (defer only when command uses globs).
     extended_glob: bool,
     nocase_glob: bool,
@@ -704,7 +705,7 @@ impl Index {
             funcs: String::from(" "),
             soft: String::from(" "),
             path: None,
-            ugrep: Default::default(),
+            claude: None,
             extended_glob: false,
             nocase_glob: false,
             numeric_glob_sort: false,
@@ -738,14 +739,17 @@ impl Index {
         self.soft("grep()")
     }
 
+    fn find_function(&self) -> bool {
+        self.soft.contains(" find() ")
+    }
+
     /// True if the function has a ugrep to run: `-x` is true for one of its programs.
     /// Without one it runs `command grep`, which prints other results than the grep of
     /// rush. The files can change while the snapshot does not, so this is not cached.
     fn ugrep_there(&self) -> bool {
-        self.ugrep.iter().any(|p| {
-            // a path from the root: the command can change the directory
-            p.starts_with('/') && unsafe { libc::access(sys::cstr(p).as_ptr(), libc::X_OK) } == 0
-        })
+        self.claude
+            .as_ref()
+            .is_some_and(|c| c.executable().is_some())
     }
 
     /// The alias of `grep` is in force for the calls of the function.
@@ -780,7 +784,7 @@ fn soft_alias(name: &str, value: &str) -> bool {
     }
 }
 
-fn unquote_value(v: &str) -> Option<String> {
+pub(crate) fn unquote_value(v: &str) -> Option<String> {
     if !v.starts_with('\'') {
         return if v
             .contains(|c: char| c.is_whitespace() || matches!(c, '"' | '$' | '`' | '\\' | ';'))
@@ -922,17 +926,30 @@ fn build_index(text: &str, home: &str) -> Index {
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let programs = known_grep_function(text, home)
+    let mut programs = known_grep_function(text, home)
         .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
-    if let Some(programs) = programs {
-        idx.ugrep = programs;
+    if programs.is_some() {
         idx.soft.push_str("grep() ");
         // Claude Code removes the alias before it defines the function
         if aliases == 1 && !removes_grep_alias(text) {
             idx.soft.push_str("grep-alias ");
         }
     }
+    if idx.has_func("find") && count("find") == 1 {
+        if let Some(paths) = crate::agent_find::programs(text, home) {
+            if programs.as_ref().is_none_or(|p| p == &paths) {
+                programs = Some(paths);
+                idx.soft.push_str("find() ");
+            }
+        }
+    }
+    idx.claude = programs.map(|paths| {
+        std::rc::Rc::new(crate::agent_find::Programs {
+            paths,
+            home: home.to_owned(),
+        })
+    });
     for name in soft {
         // not if the snapshot has the name a second time (a function, another alias)
         if !idx.soft(name) {
@@ -1015,8 +1032,8 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 8 {} {} {} {home}",
-        st.st_mtime, st.st_mtime_nsec, st.st_size
+        "rush-agent-index 9 {} {} {} {} {} {home}",
+        st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
     let cache = cache_dir().map(|d| format!("{d}/{base}.idx"));
@@ -1061,7 +1078,12 @@ fn load_index(snapshot: &str) -> Index {
                                 funcs: funcs.to_string(),
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
-                                ugrep: [first.to_string(), second.to_string()],
+                                claude: (!first.is_empty() || !second.is_empty()).then(|| {
+                                    std::rc::Rc::new(crate::agent_find::Programs {
+                                        paths: [first.to_string(), second.to_string()],
+                                        home,
+                                    })
+                                }),
                                 extended_glob: gb[0] == b'1',
                                 nocase_glob: gb[1] == b'1',
                                 numeric_glob_sort: gb[2] == b'1',
@@ -1094,8 +1116,8 @@ fn load_index(snapshot: &str) -> Index {
             if idx.ok { "ok" } else { "no" },
             idx.soft,
             idx.funcs,
-            idx.ugrep[0],
-            idx.ugrep[1],
+            idx.claude.as_ref().map_or("", |c| c.paths[0].as_str()),
+            idx.claude.as_ref().map_or("", |c| c.paths[1].as_str()),
             &idx.names[1..]
         );
         let tmp = format!("{cache}.{}", unsafe { libc::getpid() });
@@ -2838,6 +2860,8 @@ impl Check<'_> {
         }
         let soft = if from_var {
             false
+        } else if name == "find" && self.index.find_function() {
+            crate::agent_find::supported(sc, &args)
         } else if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
@@ -3404,6 +3428,9 @@ impl Check<'_> {
             Some("trap") => match args.first() {
                 Some(None) => self.pipefail.set(true),
                 Some(Some(a)) => {
+                    if self.index.find_function() && a.contains("find") {
+                        return Err("`find` in a trap".into());
+                    }
                     if self.index.grep_function() && a.contains("grep") {
                         return Err("`grep' in a trap".into());
                     }
@@ -3866,6 +3893,9 @@ pub(crate) fn execute_rush_prog(
         if let Some(ref snap) = parsed.snapshot {
             sh.opts.grep_fn = Some((zsh.to_string(), snap.clone(), index.grep_alias()));
         }
+    }
+    if index.find_function() {
+        sh.opts.find_fn = index.claude.clone();
     }
     let f = crate::form::classify_program(prog);
     sh.start_telem("rush_inproc", "", &f);

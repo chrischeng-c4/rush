@@ -69,6 +69,7 @@ pub struct Opts {
     /// path of zsh and of the snapshot, and true if the alias of `grep` is in force too.
     /// See `agent::grep_run`.
     pub grep_fn: Option<(String, String, bool)>,
+    pub find_fn: Option<Rc<crate::agent_find::Programs>>,
 }
 
 pub type Saved = Vec<(i32, i32)>;
@@ -584,7 +585,7 @@ impl Shell {
                 {
                     return Kind::Other;
                 }
-                if self.tool_usable(n) {
+                if (n == "find" && self.opts.find_fn.is_some()) || self.tool_usable(n) {
                     return Kind::Tool;
                 }
                 return Kind::External;
@@ -2366,6 +2367,24 @@ impl Shell {
             }
             Err(f) => return Err(f),
         };
+        if argv[0] == "find" {
+            if let Some(wrapper) = self.opts.find_fn.clone() {
+                // This stage runs in the current shell or a pipeline child.
+                // Wait here to preserve the function's signal/status mapping.
+                let launch = if let Some(path) = wrapper.executable() {
+                    let bfs = wrapper.bfs_argv(&argv[1..]);
+                    self.spawn_as(&bfs, &temp, Mode::Wait, Some(path))
+                } else {
+                    self.spawn_external(&argv, &temp, Mode::Wait)
+                };
+                self.restore(saved);
+                let status = match launch {
+                    Launch::Done(s) => s,
+                    Launch::Pid(p) => self.wait_pid(p),
+                };
+                return Ok(Launch::Done(if status > 127 { 2 } else { status }));
+            }
+        }
         let mut tool = temp.is_empty();
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
@@ -2734,6 +2753,16 @@ impl Shell {
         temp: &[(String, String)],
         mode: Mode,
     ) -> Launch {
+        self.spawn_as(argv, temp, mode, None)
+    }
+
+    fn spawn_as(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+        mode: Mode,
+        executable: Option<&str>,
+    ) -> Launch {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
                 crate::agent::blocked(&reason);
@@ -2761,10 +2790,12 @@ impl Shell {
         } else {
             mode
         };
-        let path = match eff_temp.iter().find(|(n, _)| n == "PATH") {
-            Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
-            _ => self.resolve(&argv[0]),
-        };
+        let path = executable.map(str::to_owned).or_else(|| {
+            match eff_temp.iter().find(|(n, _)| n == "PATH") {
+                Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
+                _ => self.resolve(&argv[0]),
+            }
+        });
         let path = match path {
             Some(p) => p,
             None => {
