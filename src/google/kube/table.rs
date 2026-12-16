@@ -1,16 +1,11 @@
 //! Kubernetes server-side printing. The server supplies the cell values
 //! (including age/status) and priorities, so kubectl can show new columns
 //! without baking in any particular cluster version.
-use crate::google::http::{self, encode, Api, Error, Response};
+use crate::google::http::{self, Api, Error, Response};
 use crate::ipc::{Json, RPC_LIMIT};
 use std::fmt::Write;
 
-pub(super) fn request(
-    api: &mut Api<'_>,
-    base: &str,
-    selector: &str,
-    single: bool,
-) -> Response<Json> {
+pub(super) fn request(api: &mut Api<'_>, base: &str, params: &str, single: bool) -> Response<Json> {
     api.accept_table();
     let mut columns = None;
     let mut rows = Vec::new();
@@ -19,7 +14,7 @@ pub(super) fn request(
         let url = if single {
             base.to_owned()
         } else {
-            format!("{base}?{cursor}{selector}limit=500")
+            super::daemon::list_url(base, &cursor, params)
         };
         let page = api.get(&url)?;
         if page.get_str("kind") != Some("Table")
@@ -50,7 +45,7 @@ pub(super) fn request(
             return Err(Error::invalid());
         }
         api.remember(next)?;
-        cursor = format!("continue={}&", encode(next));
+        cursor = next.to_owned();
     }
     Ok(Json::Object(vec![
         ("columns".into(), columns.ok_or_else(Error::invalid)?),
@@ -70,7 +65,7 @@ pub(super) fn render(response: &Json, req: &Json) -> Option<Json> {
         return None;
     }
     let wide = req.get_str("format") == Some("wide");
-    let namespaced = req.get_str("resource") != Some("namespaces");
+    let namespaced = super::resource(req.get_str("resource")?)?.namespaced;
     let ns = namespaced && req.get_str("namespace").is_none();
     let mut indexes = Vec::new();
     let mut header = Vec::new();

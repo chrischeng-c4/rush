@@ -848,6 +848,7 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             "--user",
             "--request-timeout",
             "--field-selector",
+            "--chunk-size",
         ],
         "gcloud" => &[
             "--format",
@@ -895,6 +896,7 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             | "-A"
             | "--all-namespaces"
             | "--no-headers"
+            | "--show-managed-fields"
             | "--raw"
             | "--enabled"
             | "--available"
@@ -1199,29 +1201,24 @@ fn is_known_subcmd(cmd: &str, word: &str) -> bool {
         "gh" => GH_SUBCMDS.contains(&word),
         "glab" => GLAB_SUBCMDS.contains(&word),
         "gcloud" => GCLOUD_SUBCMDS.contains(&word),
-        "kubectl" => matches!(
-            word,
-            "get"
-                | "config"
-                | "current-context"
-                | "get-contexts"
-                | "pods"
-                | "namespaces"
-                | "deployments"
-                | "services"
-                | "logs"
-                | "describe"
-                | "apply"
-                | "patch"
-                | "delete"
-                | "kustomize"
-                | "exec"
-                | "version"
-                | "svc"
-                | "po"
-                | "ns"
-                | "deploy"
-        ),
+        "kubectl" => {
+            crate::google::kube_word(word)
+                || matches!(
+                    word,
+                    "get"
+                        | "config"
+                        | "current-context"
+                        | "get-contexts"
+                        | "logs"
+                        | "describe"
+                        | "apply"
+                        | "patch"
+                        | "delete"
+                        | "kustomize"
+                        | "exec"
+                        | "version"
+                )
+        }
         "kustomize" => matches!(word, "build" | "edit" | "version"),
         "gsutil" => matches!(
             word,

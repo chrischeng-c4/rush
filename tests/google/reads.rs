@@ -68,6 +68,11 @@ fn answer(target: &str) -> (u16, String) {
         "/discovery/v1/apis/gmail/v1/rest"=>r#"{"name":"gmail","version":"v1","rootUrl":"https://gmail.googleapis.com/","baseUrl":"https://gmail.googleapis.com/","resources":{"users":{"resources":{"messages":{"methods":{"list":{"path":"gmail/v1/users/{userId}/messages","httpMethod":"GET"},"get":{"path":"gmail/v1/users/{userId}/messages/{id}","httpMethod":"GET"}}}}}}}"#.into(),
         "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","rootUrl":"https://www.googleapis.com/","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
         "/api/v1"=>r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"services","kind":"Service","namespaced":true,"verbs":["list"]},{"name":"namespaces","kind":"Namespace","namespaced":false,"verbs":["list"]}]}"#.into(),
+        "/apis/batch/v1"=>r#"{"groupVersion":"batch/v1","resources":[{"name":"cronjobs","kind":"CronJob","namespaced":true,"verbs":["get","list"]},{"name":"jobs","kind":"Job","namespaced":false,"verbs":["get","list"]}]}"#.into(),
+        "/apis/batch/v1/namespaces/team/cronjobs"=>r#"{"items":[{"metadata":{"name":"batch-demo"}}]}"#.into(),
+        "/apis/batch/v1/namespaces/team/cronjobs/wrong"=>r#"{"kind":"Job","metadata":{"name":"wrong"}}"#.into(),
+        "/apis/storage.k8s.io/v1"=>r#"{"groupVersion":"storage.k8s.io/v1","resources":[{"name":"storageclasses","kind":"StorageClass","namespaced":false,"verbs":["list"]}]}"#.into(),
+        "/apis/storage.k8s.io/v1/storageclasses"=>r#"{"items":[{"metadata":{"name":"standard","namespace":"bad"}}]}"#.into(),
         "/apis/apps/v1"=>r#"{"groupVersion":"apps/v1","resources":[{"name":"deployments","kind":"Deployment","namespaced":true,"verbs":["list","get"]}]}"#.into(),
         "/compute/v1/projects/demo-proj/aggregated/instances" if target.contains("pageToken=compute2")=>r#"{"items":{"zones/central-a":{"instances":[{"selfLink":"vm/A","name":"ignored-duplicate"},{"selfLink":"vm/B","name":"B"}]}}}"#.into(),
         "/compute/v1/projects/demo-proj/aggregated/instances"=>r#"{"items":{"zones/central-a":{"instances":[{"selfLink":"vm/A","name":"A"}]},"zones/east-b":{"warning":{"code":"NO_RESULTS_ON_PAGE"}}},"nextPageToken":"compute2"}"#.into(),
@@ -1331,4 +1336,52 @@ fn reflected_access_tokens_are_removed_before_formatting_errors() {
         m.success("CLOUDSDK_AUTH_ACCESS_TOKEN=opaque-fixture-token gcloud auth print-access-token"),
         "opaque-fixture-token\n"
     );
+}
+
+#[test]
+fn kubernetes_groups_scope_and_selectors_survive_pagination() {
+    let Some(m) = Mock::start("022-kube-groups") else {
+        return;
+    };
+    assert_eq!(
+        m.success("kubectl get cj -o name"),
+        "cronjob.batch/batch-demo\n"
+    );
+    assert_eq!(
+        m.success("kubectl get cronjobs.batch -o name"),
+        "cronjob.batch/batch-demo\n"
+    );
+    let cls = m.success("kubectl get sc -o json");
+    assert!(cls.contains(r#""kind": "StorageClass""#));
+    assert!(cls.contains("storage.k8s.io/v1"));
+    assert!(!cls.contains("namespace"));
+    assert_eq!(
+        m.success("kubectl get storageclass.storage.k8s.io -o name"),
+        "storageclass.storage.k8s.io/standard\n"
+    );
+    let page = m.success("kubectl get pods -n default --show-managed-fields -o json -l app=demo --field-selector=metadata.name=p1 --chunk-size=2");
+    assert!(page.contains("managedFields"));
+    let no_limit = m.success("kubectl get po -n default -o name --chunk-size=0");
+    assert_eq!(no_limit, "pod/p1\npod/p2\n");
+    let log = m.log.lock().unwrap().clone();
+    for req in [
+        "GET /api/v1/namespaces/default/pods?fieldSelector=metadata.name%3Dp1&labelSelector=app%3Ddemo&limit=2 ",
+        "GET /api/v1/namespaces/default/pods?continue=more%2B&fieldSelector=metadata.name%3Dp1&labelSelector=app%3Ddemo&limit=2 ",
+        "GET /api/v1/namespaces/default/pods ",
+        "GET /api/v1/namespaces/default/pods?continue=more%2B ",
+    ] {
+        assert!(log.iter().any(|r| r.starts_with(req)), "{req}");
+    }
+    for invalid in [
+        "kubectl get job --output=json",
+        "kubectl get cronjobs.batch/wrong -o json",
+        "kubectl get secret -o json",
+        "kubectl get .apps -o json",
+        "kubectl get pods.v1 -o json",
+        "kubectl get sc --chunk-size=01 -o json",
+        "kubectl get pods/demo --field-selector=foo=bar -o name",
+        "kubectl get po --show-managed-fields -o name",
+    ] {
+        assert_eq!(m.run(invalid).0, 125, "{invalid}");
+    }
 }

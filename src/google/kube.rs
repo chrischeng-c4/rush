@@ -22,6 +22,9 @@ enum Action<'a> {
         name: Option<&'a str>,
         all: bool,
         selector: Option<&'a str>,
+        field_selector: Option<&'a str>,
+        chunk: u32,
+        show_managed: bool,
         format: &'a str,
         no_headers: bool,
     },
@@ -44,49 +47,128 @@ impl Query<'_> {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Resource {
-    plural: &'static str,
-    singular: &'static str,
-    short: &'static str,
     kind: &'static str,
+    plural: &'static str,
+    short: &'static str,
     api: &'static str,
+    namespaced: bool,
 }
+
+impl Resource {
+    const fn new(
+        kind: &'static str,
+        plural: &'static str,
+        short: &'static str,
+        api: &'static str,
+        namespaced: bool,
+    ) -> Self {
+        Self {
+            kind,
+            plural,
+            short,
+            api,
+            namespaced,
+        }
+    }
+    fn group_version(&self) -> &str {
+        self.api.split_once('/').unwrap().1
+    }
+    fn group(&self) -> Option<&str> {
+        self.group_version().split_once('/').map(|(group, _)| group)
+    }
+}
+
+// Only server-advertised versions and the checked resource scopes below.
+// Deliberately no Secrets, arbitrary CRDs, or authentication subresources.
 const RESOURCES: &[Resource] = &[
-    Resource {
-        plural: "pods",
-        singular: "pod",
-        short: "po",
-        kind: "Pod",
-        api: "api/v1",
-    },
-    Resource {
-        plural: "services",
-        singular: "service",
-        short: "svc",
-        kind: "Service",
-        api: "api/v1",
-    },
-    Resource {
-        plural: "namespaces",
-        singular: "namespace",
-        short: "ns",
-        kind: "Namespace",
-        api: "api/v1",
-    },
-    Resource {
-        plural: "deployments",
-        singular: "deployment",
-        short: "deploy",
-        kind: "Deployment",
-        api: "apis/apps/v1",
-    },
+    Resource::new("Pod", "pods", "po", "api/v1", true),
+    Resource::new("Service", "services", "svc", "api/v1", true),
+    Resource::new("Namespace", "namespaces", "ns", "api/v1", false),
+    Resource::new("Deployment", "deployments", "deploy", "apis/apps/v1", true),
+    Resource::new("Node", "nodes", "no", "api/v1", false),
+    Resource::new("ConfigMap", "configmaps", "cm", "api/v1", true),
+    Resource::new(
+        "PersistentVolume",
+        "persistentvolumes",
+        "pv",
+        "api/v1",
+        false,
+    ),
+    Resource::new(
+        "PersistentVolumeClaim",
+        "persistentvolumeclaims",
+        "pvc",
+        "api/v1",
+        true,
+    ),
+    Resource::new("ServiceAccount", "serviceaccounts", "sa", "api/v1", true),
+    Resource::new("StatefulSet", "statefulsets", "sts", "apis/apps/v1", true),
+    Resource::new("DaemonSet", "daemonsets", "ds", "apis/apps/v1", true),
+    Resource::new("ReplicaSet", "replicasets", "rs", "apis/apps/v1", true),
+    Resource::new("Job", "jobs", "", "apis/batch/v1", true),
+    Resource::new("CronJob", "cronjobs", "cj", "apis/batch/v1", true),
+    Resource::new(
+        "Ingress",
+        "ingresses",
+        "ing",
+        "apis/networking.k8s.io/v1",
+        true,
+    ),
+    Resource::new(
+        "NetworkPolicy",
+        "networkpolicies",
+        "netpol",
+        "apis/networking.k8s.io/v1",
+        true,
+    ),
+    Resource::new(
+        "PodDisruptionBudget",
+        "poddisruptionbudgets",
+        "pdb",
+        "apis/policy/v1",
+        true,
+    ),
+    Resource::new(
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        "hpa",
+        "apis/autoscaling/v2",
+        true,
+    ),
+    Resource::new(
+        "StorageClass",
+        "storageclasses",
+        "sc",
+        "apis/storage.k8s.io/v1",
+        false,
+    ),
+    Resource::new("ResourceQuota", "resourcequotas", "quota", "api/v1", true),
+    Resource::new("LimitRange", "limitranges", "limits", "api/v1", true),
+    Resource::new(
+        "ReplicationController",
+        "replicationcontrollers",
+        "rc",
+        "api/v1",
+        true,
+    ),
 ];
 
 fn resource(s: &str) -> Option<&'static Resource> {
-    RESOURCES
-        .iter()
-        .find(|r| [r.plural, r.singular, r.short].contains(&s))
+    let (name, group) = s.split_once('.').map_or((s, None), |(n, g)| (n, Some(g)));
+    if name.is_empty() {
+        return None;
+    }
+    RESOURCES.iter().find(|r| {
+        (group.is_none() || group == r.group())
+            && (r.plural == name
+                || r.kind.eq_ignore_ascii_case(name)
+                || (group.is_none() && r.short == name))
+    })
+}
+
+pub(crate) fn known_resource(word: &str) -> bool {
+    resource(word).is_some() && word.bytes().all(|b| !b.is_ascii_uppercase())
 }
 
 fn dns(s: &str) -> bool {
@@ -113,9 +195,16 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
             "--output",
             "-o",
             "--selector",
+            "--field-selector",
+            "--chunk-size",
             "-l",
         ],
-        &["--all-namespaces", "-A", "--no-headers"],
+        &[
+            "--all-namespaces",
+            "-A",
+            "--no-headers",
+            "--show-managed-fields",
+        ],
     )?;
     let file = a.take(&["--kubeconfig"]);
     let context = a.take(&["--context"]);
@@ -156,7 +245,16 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
                 matches!(format, "table" | "wide") && a.take(&["--no-headers"]).is_some();
             let all = a.take(&["--all-namespaces", "-A"]).is_some();
             let selector = a.take(&["-l", "--selector"]);
-            if name.is_some_and(|s| !dns(s) || all || selector.is_some())
+            let field_selector = a.take(&["--field-selector"]);
+            let chunk = match a.take(&["--chunk-size"]) {
+                None => 500,
+                Some(s) if !s.starts_with(['+', '0']) || s == "0" => s.parse::<u32>().ok()?,
+                _ => return None,
+            };
+            let show_managed =
+                matches!(format, "json" | "yaml") && a.take(&["--show-managed-fields"]).is_some();
+            if name
+                .is_some_and(|s| !dns(s) || all || selector.is_some() || field_selector.is_some())
                 || namespace.is_some_and(|s| !dns(s) || all)
             {
                 return None;
@@ -166,6 +264,9 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
                 name,
                 all,
                 selector,
+                field_selector,
+                chunk,
+                show_managed,
                 format,
                 no_headers,
             }
@@ -344,6 +445,9 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             name,
             all,
             selector,
+            field_selector,
+            chunk,
+            show_managed,
             format,
             no_headers,
         } => {
@@ -376,7 +480,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
                 }
                 field(&mut fields, "ca", &pem);
             }
-            if !all && resource.plural != "namespaces" {
+            if !all && resource.namespaced {
                 let ns = query
                     .namespace
                     .or_else(|| context.get_str("namespace").filter(|s| !s.is_empty()))
@@ -391,6 +495,15 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             }
             if let Some(expr) = selector {
                 field(&mut fields, "selector", expr);
+            }
+            if let Some(expr) = field_selector {
+                field(&mut fields, "field_selector", expr);
+            }
+            if chunk != 500 {
+                fields.push(("chunk".into(), Json::Int(chunk.into())));
+            }
+            if show_managed {
+                fields.push(("show_managed".into(), Json::Bool(true)));
             }
             field(&mut fields, "format", format);
             if no_headers {
@@ -442,23 +555,35 @@ mod daemon {
         let Json::Object(ref mut fields) = item else {
             return Err(Error::invalid());
         };
-        let version = res
-            .api
-            .strip_prefix("api/")
-            .or_else(|| res.api.strip_prefix("apis/"))
-            .unwrap();
+        let version = res.group_version();
         for (k, v) in [("kind", res.kind), ("apiVersion", version)] {
-            if !fields.iter().any(|(key, _)| key == k) {
+            if let Some((_, current)) = fields.iter().find(|(key, _)| key == k) {
+                if current.as_str() != Some(v) {
+                    return Err(Error::invalid());
+                }
+            } else {
                 field(fields, k, v);
             }
         }
         if let Some((_, Json::Object(m))) = fields.iter_mut().find(|(key, _)| key == "metadata") {
             m.retain(|(k, _)| {
-                (keep_managed || k != "managedFields")
-                    && !(res.kind == "Namespace" && k == "namespace")
+                (keep_managed || k != "managedFields") && !(!res.namespaced && k == "namespace")
             });
         }
         Ok(item)
+    }
+
+    pub(super) fn list_url(base: &str, cursor: &str, params: &str) -> String {
+        let mut url = base.to_owned();
+        if !cursor.is_empty() {
+            url += "?continue=";
+            url += &encode(cursor);
+        }
+        if !params.is_empty() {
+            url.push(if cursor.is_empty() { '?' } else { '&' });
+            url += params;
+        }
+        url
     }
 
     fn read(api: &mut Api<'_>, req: &Json, res: &Resource, server: &str) -> Response<Json> {
@@ -466,7 +591,7 @@ mod daemon {
         // this cluster. No cached discovery across servers or identities.
         let mut url = format!("{server}/{}", res.api);
         let discovery = api.get(&url)?;
-        let expected = if res.api == "api/v1" { "v1" } else { "apps/v1" };
+        let expected = res.group_version();
         let verb = if req.get_str("name").is_some() {
             "get"
         } else {
@@ -480,7 +605,7 @@ mod daemon {
                     resources.iter().any(|r| {
                         r.get_str("name") == Some(res.plural)
                             && r.get_str("kind") == Some(res.kind)
-                            && r.get_bool("namespaced") == Some(res.kind != "Namespace")
+                            && r.get_bool("namespaced") == Some(res.namespaced)
                             && r.get("verbs")
                                 .and_then(Json::as_array)
                                 .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(verb)))
@@ -497,7 +622,8 @@ mod daemon {
         let table = matches!(req.get_str("format"), Some("table" | "wide"));
         let keep_managed = req
             .get_str("format")
-            .is_some_and(|s| s.starts_with("jsonpath"));
+            .is_some_and(|s| s.starts_with("jsonpath"))
+            || req.get_bool("show_managed") == Some(true);
         if let Some(name) = req.get_str("name") {
             if table {
                 return table::request(api, &format!("{url}/{name}"), "", true);
@@ -505,16 +631,26 @@ mod daemon {
             return prepare(api.get(&format!("{url}/{name}"))?, res, keep_managed);
         }
         let mut out = Vec::new();
-        let selector = req
-            .get_str("selector")
-            .map(|s| format!("labelSelector={}&", encode(s)))
-            .unwrap_or_default();
+        let mut params = Vec::new();
+        for (key, arg) in [
+            ("field_selector", "fieldSelector"),
+            ("selector", "labelSelector"),
+        ] {
+            if let Some(expr) = req.get_str(key) {
+                params.push(format!("{arg}={}", encode(expr).replace("%20", "+")));
+            }
+        }
+        let chunk = req.get_i64("chunk").unwrap_or(500);
+        if chunk > 0 {
+            params.push(format!("limit={chunk}"));
+        }
+        let params = params.join("&");
         if table {
-            return table::request(api, &url, &selector, false);
+            return table::request(api, &url, &params, false);
         }
         let mut cursor = String::new();
         loop {
-            let page = api.get(&format!("{url}?{cursor}{selector}limit=500"))?;
+            let page = api.get(&list_url(&url, &cursor, &params))?;
             for item in page
                 .get("items")
                 .and_then(Json::as_array)
@@ -530,7 +666,7 @@ mod daemon {
                 break;
             };
             api.remember(next)?;
-            cursor = format!("continue={}&", encode(next));
+            cursor = next.to_owned();
         }
         let mut list =
             Json::parse(r#"{"apiVersion":"v1","kind":"List","metadata":{"resourceVersion":""}}"#)
@@ -550,8 +686,11 @@ mod daemon {
             return None;
         }
         if req
-            .get_str("namespace")
-            .is_some_and(|n| !dns(n) || res.kind == "Namespace")
+            .get("chunk")
+            .is_some_and(|n| n.as_i64().is_none_or(|v| u32::try_from(v).is_err()))
+            || req
+                .get_str("namespace")
+                .is_some_and(|n| !dns(n) || !res.namespaced)
             || req.get_str("name").is_some_and(|n| !dns(n))
         {
             return None;
@@ -600,18 +739,18 @@ mod daemon {
             }
             yaml::render(&value, &mut out)?;
         } else if format == "name" {
-            let group = if res.api == "apis/apps/v1" {
-                ".apps"
-            } else {
-                ""
-            };
+            let mut kind = res.kind.to_ascii_lowercase();
+            if let Some(group) = res.group() {
+                kind.push('.');
+                kind.push_str(group);
+            }
             for item in value
                 .get("items")
                 .and_then(Json::as_array)
                 .unwrap_or(std::slice::from_ref(&value))
             {
                 let name = item.get("metadata")?.get_str("name")?;
-                out += &format!("{}{group}/{name}\n", res.singular);
+                out += &format!("{kind}/{name}\n");
             }
         } else if format == "json" {
             out = pretty(value);

@@ -66,8 +66,33 @@ ENTRY = dict(logName="projects/example-project/logs/example", timestamp="2026-12
              severity="INFO", textPayload="hello", insertId="demo",
              resource={"type": "global", "labels": {"project_id": "example-project"}})
 METHODS = json.loads((ROOT / "tests/fixtures/google/workspace/methods.json").read_text())
-RESOURCES = [("Pod", "pods"), ("Service", "services"), ("Namespace", "namespaces"),
-             ("Deployment", "deployments")]
+RESOURCES = [
+    ("Pod", "pods", "po", "v1", True),
+    ("Service", "services", "svc", "v1", True),
+    ("Namespace", "namespaces", "ns", "v1", False),
+    ("Deployment", "deployments", "deploy", "apps/v1", True),
+    ("Node", "nodes", "no", "v1", False),
+    ("ConfigMap", "configmaps", "cm", "v1", True),
+    ("PersistentVolume", "persistentvolumes", "pv", "v1", False),
+    ("PersistentVolumeClaim", "persistentvolumeclaims", "pvc", "v1", True),
+    ("ServiceAccount", "serviceaccounts", "sa", "v1", True),
+    ("StatefulSet", "statefulsets", "sts", "apps/v1", True),
+    ("DaemonSet", "daemonsets", "ds", "apps/v1", True),
+    ("ReplicaSet", "replicasets", "rs", "apps/v1", True),
+    ("Job", "jobs", "", "batch/v1", True),
+    ("CronJob", "cronjobs", "cj", "batch/v1", True),
+    ("Ingress", "ingresses", "ing", "networking.k8s.io/v1", True),
+    ("NetworkPolicy", "networkpolicies", "netpol", "networking.k8s.io/v1", True),
+    ("PodDisruptionBudget", "poddisruptionbudgets", "pdb", "policy/v1", True),
+    ("HorizontalPodAutoscaler", "horizontalpodautoscalers", "hpa", "autoscaling/v2", True),
+    ("StorageClass", "storageclasses", "sc", "storage.k8s.io/v1", False),
+    ("ResourceQuota", "resourcequotas", "quota", "v1", True),
+    ("LimitRange", "limitranges", "limits", "v1", True),
+    ("ReplicationController", "replicationcontrollers", "rc", "v1", True),
+]
+VERSIONS = sorted({r[3] for r in RESOURCES if r[3] != "v1"})
+KUBE_APIS = {"/api/v1": "v1", **{"/apis/" + v: v for v in VERSIONS}}
+
 
 
 RESOURCE = "projects/example-project"
@@ -99,22 +124,33 @@ def response(path):
     if path == "/api":
         return dict(kind="APIVersions", versions=["v1"], apiVersion="v1")
     if path == "/apis":
-        version = dict(groupVersion="apps/v1", version="v1")
-        group = dict(name="apps", versions=[version], preferredVersion=version)
-        return dict(kind="APIGroupList", groups=[group], apiVersion="v1")
-    if path in ("/api/v1", "/apis/apps/v1"):
-        group = "apps/v1" if path.startswith("/apis/") else "v1"
-        resources = [dict(name=p, kind=k, namespaced=k != "Namespace",
+        groups = []
+        for api in VERSIONS:
+            name, ver = api.split("/")
+            version = dict(groupVersion=api, version=ver)
+            groups.append(dict(name=name, versions=[version], preferredVersion=version))
+        return dict(kind="APIGroupList", groups=groups, apiVersion="v1")
+    if path in KUBE_APIS:
+        group = KUBE_APIS[path]
+        resources = [dict(name=p, kind=k, namespaced=ns, shortNames=[short] if short else [],
                           verbs=["get", "list"], singularName=k.lower())
-                     for k, p in RESOURCES if (k == "Deployment") == (group == "apps/v1")]
+                     for k, p, short, v, ns in RESOURCES if v == group]
         return dict(kind="APIResourceList", groupVersion=group, apiVersion="v1", resources=resources)
-    if path.startswith(("/api/v1/", "/apis/apps/v1/")):
-        kind = next(k for k, p in RESOURCES if path.endswith("/" + p))
-        version = "apps/v1" if kind == "Deployment" else "v1"
-        obj = dict(kind=kind, apiVersion=version,
-                   metadata=dict(name="demo", namespace="default", managedFields=[dict(manager="test")]))
+    if any(path.startswith(base + "/") for base in KUBE_APIS):
+        short_path = path.removesuffix("/demo")
+        kind, plural, _, version, namespaced = next(r for r in RESOURCES if short_path.endswith("/" + r[1]))
+        base = "/api/v1" if version == "v1" else "/apis/" + version
+        scope = "/namespaces/default" if namespaced and "/namespaces/default/" in path else ""
+        if short_path != base + scope + "/" + plural:
+            raise ValueError("invalid resource path")
+        meta = dict(name="demo", managedFields=[dict(manager="test")])
+        if namespaced:
+            meta["namespace"] = "default"
+        obj = dict(kind=kind, apiVersion=version, metadata=meta)
         if kind == "Pod":
             obj["spec"] = {"containers": [{"name": "web", "image": "nginx:demo"}]}
+        if short_path != path:
+            return obj
         return dict(kind=kind + "List", apiVersion=version,
                     metadata=dict(resourceVersion="222"), items=[obj])
     if path.startswith("/sql/v1beta4/projects/example-project/instances"):
@@ -203,7 +239,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
-        if path.startswith(("/api/", "/apis/apps/")) and self.headers.get("Authorization") != "Bearer kube-fixture":
+        if any(path == b or path.startswith(b + "/") for b in KUBE_APIS) and self.headers.get("Authorization") != "Bearer kube-fixture":
             self.send_error(403)
             return
         query = parse_qs(urlsplit(self.path).query)
@@ -263,9 +299,15 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class LocalServer(ThreadingHTTPServer):
+    # client-go discovers all API groups concurrently. The default five
+    # pending requests are insufficient while the TLS handshake is in flight.
+    request_queue_size = 128
+
+
 @contextlib.contextmanager
 def serve(home, secure=False):
-    with ThreadingHTTPServer(("127.0.0.1", 0), API) as server:
+    with LocalServer(("127.0.0.1", 0), API) as server:
         if secure:
             # gsutil requires a TLS endpoint even in its emulator configuration.
             cert, key = home / "cert.pem", home / "key.pem"
@@ -441,6 +483,19 @@ def cases():
     ]:
         yield cmd.split()
     yield ["kubectl", "get", "pods", "-o", r'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}']
+    for kind, plural, short, version, scope in RESOURCES[4:]:
+        yield ["kubectl", "get", short or plural, "-o", "name"]
+    for cmd in [
+        "kubectl get pod/demo -o json",
+        "kubectl get node demo -o json",
+        "kubectl get deployment.apps/demo -o name",
+        "kubectl get configmaps -A -o json",
+        "kubectl get pods --show-managed-fields -o json",
+        "kubectl get pods --field-selector=metadata.name=demo --chunk-size=10 -o json",
+        "kubectl get pods --field-selector=status.phase=Running -l app=demo -o wide",
+        "kubectl get pods --chunk-size=0 -o json",
+    ]:
+        yield cmd.split()
     for method in METHODS:
         yield ["gws", *method["command"].split("."), "--params", json.dumps(method["params"])]
     yield ["gws", "drive", "files", "list", "--params", '{"pageSize":2}', "--page-all", "--page-delay", "0"]
