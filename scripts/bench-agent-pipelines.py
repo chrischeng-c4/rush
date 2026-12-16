@@ -40,6 +40,7 @@ FUSION_CASES = [
     ("whole", "cat names | grep foo | wc -l", False, 96),
     ("early", "cat large | head -n 5", False, 72),
     ("large", "cat large | grep foo | wc -l", False, 48),
+    ("long-line", "cat one | grep foo | wc -c", False, 8),
     ("find+jq", FIND, False, 72),
     ("glob+jq", JQ, False, 72),
     ("find+jq/snapshot", FIND, True, 40),
@@ -53,6 +54,7 @@ def fusion_inputs(work):
     def row(i):
         return f"file-{i % 97:03}:row {i} " + ("foo\n" if i % 3 == 0 else "bar\n")
 
+    (work / "one").write_bytes(b"x" * (8 << 20) + b":foo\n")
     for name, size in (("names", 256), ("large", 30000)):
         (work / name).write_text("".join(map(row, range(size))))
 
@@ -138,6 +140,39 @@ def measure(binaries, env, invocation, count, rng, actions):
     return samples
 
 
+def measure_parallel(binaries, env, invocation, count, rng, actions, jobs):
+    """Run matched batches. Each slot gets its own output path for pwd."""
+    samples = [[], []]
+    for warmup, total in [(True, 4), (False, count)]:
+        for batch in range(0, total, jobs):
+            width = min(jobs, total - batch)
+            first = rng.randrange(2)
+            for i in (first, 1 - first):
+                pending = {}
+                results = []
+                begin = time.monotonic_ns()
+                try:
+                    for slot in range(width):
+                        argv = ["rush-agent", f"{invocation}.{slot}"]
+                        start = time.monotonic_ns()
+                        pid = os.posix_spawn(binaries[i], argv, env, file_actions=actions)
+                        pending[pid] = start
+                    while pending:
+                        pid, status, usage = os.wait4(-1, 0)
+                        wall = (time.monotonic_ns() - pending.pop(pid)) / 1e6
+                        if status != 0:
+                            raise RuntimeError(f"benchmark process failed with wait status {status}")
+                        results.append([(usage.ru_utime + usage.ru_stime) * 1000, wall])
+                finally:
+                    for pid in pending:
+                        os.waitpid(pid, 0)
+                # Throughput uses elapsed time per batch, not overlapping latencies.
+                per_call = (time.monotonic_ns() - begin) / 1e6 / width
+                if not warmup:
+                    samples[i].extend(row + [per_call] for row in results)
+    return samples
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
@@ -145,8 +180,11 @@ def main():
     parser.add_argument("--claude", type=Path, default=Path.home() / ".local/bin/claude")
     parser.add_argument("--verify", action="store_true", help="only check parity and routes")
     parser.add_argument("--fusion", action="store_true", help="measure whole and partial groups")
+    parser.add_argument("--jobs", type=int, default=1, help="requests per concurrent batch")
     parser.add_argument("--samples", type=Path, help="write raw paired samples to a new file")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if not args.claude.is_file():
         parser.error("pass --claude with a local Claude executable providing bfs and ugrep")
     original = Path.cwd()
@@ -182,7 +220,10 @@ def main():
                         results[label] = [[], []]
                         print(label, *routes)
                     if not args.verify:
-                        samples = measure(binaries, env, inv, n, rng, actions)
+                        if args.jobs == 1:
+                            samples = measure(binaries, env, inv, n, rng, actions)
+                        else:
+                            samples = measure_parallel(binaries, env, inv, n, rng, actions, args.jobs)
                         for rows, batch in zip(results[label], samples):
                             rows.extend(batch)
                 if args.verify:
@@ -193,10 +234,11 @@ def main():
     print("workload build n cpu_ms wall_ms p95_wall_ms calls/s")
     for label, sides in results.items():
         for build, rows in zip(("A", "B"), sides):
-            cpu, wall = zip(*rows)
+            cpu, wall, *elapsed = zip(*rows)
+            seconds = sum(elapsed[0] if elapsed else wall) / 1000
             p95 = sorted(wall)[math.ceil(len(wall) * 0.95) - 1]
             print(label, build, len(rows), f"{mean(cpu):.4f} {mean(wall):.4f} "
-                  f"{p95:.4f} {1000/mean(wall):.2f}")
+                  f"{p95:.4f} {len(rows)/seconds:.2f}")
     if args.samples:
         with args.samples.open("x") as handle:
             json.dump(results, handle)
