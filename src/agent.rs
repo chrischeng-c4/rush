@@ -4770,13 +4770,19 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
 /// Executes ZERO commands and spawns ZERO child processes. Never prints literal paths, tokens, or secrets.
 pub fn coverage(inv: &OsStr) -> i32 {
     let mut out = String::new();
-    let emit = |buf: &mut String, route: &str, reason: &str, prog: Option<&Program>| {
+    let mut emit = |route: &str, reason: &str, prog: Option<&Program>, index: Option<&Index>| {
+        let buf = &mut out;
         buf.push_str(&format!("route={route}\n"));
         buf.push_str(&format!("reason={reason}\n"));
         if let Some(p) = prog {
             buf.push_str(&format!("form={}\n", crate::form::classify_program(p)));
             buf.push_str(&format!("fusible={}\n", crate::form::is_fusible_program(p)));
-            for c in crate::form::classify_commands(p) {
+            for mut c in crate::form::classify_commands(p) {
+                // A verified find function always launches a native program
+                // (Claude bfs or PATH find), even on a Rush-owned pipeline.
+                if c.name == "find" && index.is_some_and(Index::find_function) {
+                    c.status = "external";
+                }
                 buf.push_str(&format!(
                     "cmd={}\tform={}\tstatus={}\n",
                     c.name, c.form, c.status
@@ -4789,13 +4795,13 @@ pub fn coverage(inv: &OsStr) -> i32 {
     };
 
     let Some(text) = inv.to_str() else {
-        emit(&mut out, "zsh", "non-utf8-invocation", None);
+        emit("zsh", "non-utf8-invocation", None, None);
         sys::write_all(1, out.as_bytes());
         return 0;
     };
     if !is_bash_invocation(text) {
         let prog = parser::parse(text).ok();
-        emit(&mut out, "sh", "not-bash-tool-invocation", prog.as_ref());
+        emit("sh", "not-bash-tool-invocation", prog.as_ref(), None);
         sys::write_all(1, out.as_bytes());
         return 0;
     }
@@ -4805,7 +4811,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         "zsh"
     };
     let Some(parsed) = parse_invocation(text) else {
-        emit(&mut out, target_shell, "unknown-invocation-form", None);
+        emit(target_shell, "unknown-invocation-form", None, None);
         sys::write_all(1, out.as_bytes());
         return 0;
     };
@@ -4822,9 +4828,9 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Ok(p) => p,
         Err(_) => {
             if guard::deny_text(&parsed.command).is_some() {
-                emit(&mut out, "blocked", "guard-deny-text", None);
+                emit("blocked", "guard-deny-text", None, None);
             } else {
-                emit(&mut out, target_shell, "parse-error", None);
+                emit(target_shell, "parse-error", None, None);
             }
             sys::write_all(1, out.as_bytes());
             return 0;
@@ -4832,7 +4838,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
     };
     let verdict = guard::check(&prog);
     if matches!(verdict, Verdict::Deny(_)) {
-        emit(&mut out, "blocked", "guard-deny", Some(&prog));
+        emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
         sys::write_all(1, out.as_bytes());
         return 0;
     }
@@ -4850,7 +4856,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
             let check = Check::new(&eff_index, &parsed.command);
             let err = check.whole(&prog).is_err();
             if check.guard_denied.into_inner().is_some() {
-                emit(&mut out, "blocked", "guard-deny", Some(&prog));
+                emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
                 sys::write_all(1, out.as_bytes());
                 return 0;
             }
@@ -4874,9 +4880,9 @@ pub fn coverage(inv: &OsStr) -> i32 {
         } else {
             reason
         };
-        emit(&mut out, route, final_reason, Some(&prog));
+        emit(route, final_reason, Some(&prog), Some(&eff_index));
     } else {
-        emit(&mut out, "rush", "ok", Some(&prog));
+        emit("rush", "ok", Some(&prog), Some(&eff_index));
     }
     sys::write_all(1, out.as_bytes());
     0
