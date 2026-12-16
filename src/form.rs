@@ -1296,7 +1296,7 @@ pub fn classify_program(prog: &Program) -> String {
 /// Structural estimate only. Reuse the argument parsers but do not expand
 /// globs, resolve PATH, inspect input files or run snapshot functions.
 pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, usize) {
-    let role = |cmd: &Command| -> Option<bool> {
+    let role = |cmd: &Command| -> Option<(bool, bool, bool)> {
         let Command::Simple(sc) = cmd else {
             return None;
         };
@@ -1307,7 +1307,6 @@ pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, u
             || !sc.redirs.is_empty()
             || !tools::can_produce(name)
             || (name == "find" && find_fn)
-            || (name == "grep" && grep_fn)
         {
             return None;
         }
@@ -1315,7 +1314,17 @@ pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, u
             .iter()
             .map(literal)
             .collect::<Option<Vec<_>>>()?;
-        tools::pipeline_input(name, &args)
+        let reads = tools::pipeline_input(name, &args)?;
+        let wrapped = grep_fn && name == "grep";
+        if wrapped {
+            let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+            crate::agent::GrepStdin::new(&words)?;
+        }
+        Some((
+            reads,
+            wrapped,
+            grep_fn && tools::snapshot_source(name, &args, true),
+        ))
     };
     let mut edges = 0;
     let mut whole = false;
@@ -1325,14 +1334,21 @@ pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, u
         for pl in chain.filter(|p| p.cmds.len() >= 2) {
             let before = edges;
             let mut run = 0;
+            let mut can_check_grep = false;
             for cmd in &pl.cmds {
                 match role(cmd) {
-                    Some(true) if run > 0 && run < tools::MAX_GROUP => {
+                    Some((true, wrapped, _))
+                        if run > 0 && run < tools::MAX_GROUP && (!wrapped || can_check_grep) =>
+                    {
                         edges += 1;
                         run += 1;
+                        can_check_grep &= !wrapped;
                     }
-                    Some(_) => run = 1,
-                    None => run = 0,
+                    Some((_, false, finite)) => {
+                        run = 1;
+                        can_check_grep = finite;
+                    }
+                    _ => run = 0,
                 }
             }
             whole |= edges - before == pl.cmds.len() - 1;

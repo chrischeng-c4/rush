@@ -60,6 +60,23 @@ pub fn pipeline_input(name: &str, args: &[String]) -> Option<bool> {
     }
 }
 
+/// Inputs suitable for validating the snapshot's grep after a complete
+/// transfer. The offline classifier must not inspect the host filesystem.
+pub fn snapshot_source(name: &str, args: &[String], dry_run: bool) -> bool {
+    match name {
+        "echo" | "printf" | "pwd" | "ls" | "find" => true,
+        "cat" => cat_args(args).is_some_and(|(_, files)| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| f != "-" && (dry_run || stat(f).is_some_and(|st| is_reg(&st))))
+        }),
+        "jq" => crate::jq::pipeline_input(args) == Some(false),
+        "xargs" => crate::awk_xargs::nul_jq(args),
+        _ => false,
+    }
+}
+
 pub const MAX_GROUP: usize = 32;
 
 /// Producers write only to Io. Commands with effects (including tee and

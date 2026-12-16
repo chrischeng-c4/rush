@@ -1555,7 +1555,7 @@ impl Shell {
         if saved1 >= 0 {
             self.internal_fds.push(saved1);
         }
-        let mut pids: Vec<(usize, i32)> = Vec::with_capacity(n);
+        let mut pids: Vec<(usize, i32, bool)> = Vec::with_capacity(n);
         let mut statuses: Vec<i32> = vec![0; n];
         let mut prev_read = -1;
         let mut flow: Option<Flow> = None;
@@ -1593,15 +1593,33 @@ impl Shell {
             } else {
                 sys::close(1);
             }
+            // A verified find function already has a native executable.
+            // Launch it directly, keeping its status conversion in the
+            // ordinary pipeline wait loop instead of forking a waiter.
+            let direct_find = match &cmds[start] {
+                Command::Simple(sc)
+                    if !last
+                        && self.opts.find_fn.is_some()
+                        && static_name(sc) == Some("find")
+                        && sc.assigns.is_empty()
+                        && sc.redirs.is_empty()
+                        && !self.funcs.contains_key("find") =>
+                {
+                    Some(sc)
+                }
+                _ => None,
+            };
             let launch = if let Some(g) = group.take() {
                 Ok(self.launch_group(g, &cmds[start..=i], last))
             } else if let Some(argv) = external_first.filter(|_| start == 0) {
                 Ok(self.spawn_external(argv, &[], Mode::NoWait))
+            } else if let Some(sc) = direct_find {
+                self.run_simple(sc, Mode::NoWait)
             } else {
                 self.launch_stage(&cmds[start], last)
             };
             match launch {
-                Ok(Launch::Pid(p)) => pids.push((i, p)),
+                Ok(Launch::Pid(p)) => pids.push((i, p, direct_find.is_some())),
                 Ok(Launch::Done(s)) => statuses[i] = s,
                 Err(Flow::Abort(s)) if !last => {
                     statuses[i] = s;
@@ -1630,8 +1648,13 @@ impl Shell {
         } else {
             sys::close(1);
         }
-        for (i, pid) in pids {
-            statuses[i] = self.wait_pid(pid);
+        for (i, pid, find) in pids {
+            let st = self.wait_pid(pid);
+            statuses[i] = if find {
+                crate::agent_find::status(st)
+            } else {
+                st
+            };
         }
         let mut stopped = false;
         if let Some(r) = self.last_stage.take() {
@@ -2212,8 +2235,8 @@ impl Shell {
         };
         if argv[0] == "find" {
             if let Some(wrapper) = self.opts.find_fn.clone() {
-                // This stage runs in the current shell or a pipeline child.
-                // Wait here to preserve the function's signal/status mapping.
+                // Even an exec-mode child must map the wrapper status.
+                // A directly launched pipeline stage is reaped by run_pipe_groups.
                 let launch = if let Some(path) = wrapper.executable() {
                     let bfs = wrapper.bfs_argv(&argv[1..]);
                     self.spawn_as(&bfs, &temp, Mode::Wait, Some(path))
@@ -2223,9 +2246,10 @@ impl Shell {
                 self.restore(saved);
                 let status = match launch {
                     Launch::Done(s) => s,
+                    Launch::Pid(_) if mode == Mode::NoWait => return Ok(launch),
                     Launch::Pid(p) => self.wait_pid(p),
                 };
-                return Ok(Launch::Done(if status > 127 { 2 } else { status }));
+                return Ok(Launch::Done(crate::agent_find::status(status)));
             }
         }
         let mut tool = temp.is_empty();

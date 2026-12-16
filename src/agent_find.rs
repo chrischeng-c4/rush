@@ -92,6 +92,15 @@ pub(crate) fn supported(sc: &SimpleCmd, args: &[Option<String>]) -> bool {
     true
 }
 
+/// The snapshot maps signals and exit codes above 127 to 2.
+pub(crate) fn status(code: i32) -> i32 {
+    if code > 127 {
+        2
+    } else {
+        code
+    }
+}
+
 /// Both Claude wrappers select from the same two paths. File permissions can
 /// change independently of the snapshot, so check them at execution time.
 pub(crate) struct Programs {

@@ -54,29 +54,6 @@ fn traced(mut filter: sys::Filter, names: &[&str]) -> sys::Filter {
     })
 }
 
-/// The recognized Claude function is equivalent to a native filter only
-/// on complete, validated text. Keep live stdin and unknown producers on
-/// the original poll-based path, where a slow writer can be interrupted.
-fn finite_source(argv: &[String]) -> bool {
-    match argv[0].as_str() {
-        "echo" | "printf" | "pwd" | "ls" | "find" => true,
-        "cat" => {
-            let files = if argv.get(1).is_some_and(|s| s == "-n") {
-                &argv[2..]
-            } else {
-                &argv[1..]
-            };
-            !files.is_empty()
-                && files
-                    .iter()
-                    .all(|f| f != "-" && tools::stat(f).is_some_and(|st| tools::is_reg(&st)))
-        }
-        "jq" => crate::jq::pipeline_input(&argv[1..]) == Some(false),
-        "xargs" => crate::awk_xargs::nul_jq(&argv[1..]),
-        _ => false,
-    }
-}
-
 impl Shell {
     fn snapshot_grep(
         &self,
@@ -195,7 +172,9 @@ impl Shell {
                 break;
             };
             if name == "grep" && self.opts.grep_fn.is_some() {
-                if snapshot.is_some() || !finite_source(&producer) {
+                if snapshot.is_some()
+                    || !tools::snapshot_source(&producer[0], &producer[1..], false)
+                {
                     break;
                 }
                 let args: Vec<_> = argv.into_iter().skip(1).collect();
