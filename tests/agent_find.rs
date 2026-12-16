@@ -62,6 +62,10 @@ impl FindEnv {
     }
 
     fn compare(&self, cmd: &str, expected: &str, locale: &str) {
+        self.compare_routes(cmd, &[expected], locale);
+    }
+
+    fn compare_routes(&self, cmd: &str, expected: &[&str], locale: &str) {
         let d = &self.fx.dir;
         let cwd = d.join("cwd");
         let trace = d.join("trace");
@@ -104,8 +108,8 @@ impl FindEnv {
             let got = run(&bin, flag);
             assert_eq!(got, want, "{locale}: {cmd}");
             let log = fs::read_to_string(&trace).unwrap();
-            assert_eq!(log.split('\t').next(), Some(expected), "{cmd}: {log}");
-            assert_eq!(log.lines().count(), 1, "unexpected nested fallback: {log}");
+            let routes: Vec<_> = log.lines().map(|l| l.split('\t').next().unwrap()).collect();
+            assert_eq!(routes, expected, "{cmd}: {log}");
         }
     }
 }
@@ -225,6 +229,65 @@ fn shared_claude_helpers_preserve_globs_and_json_pipelines_without_installed_cli
         f.compare("cd data && grep -l name **/*.json | sort", "rush", locale);
         f.compare("trap 'grep name data/Item2.JSON' EXIT; true", "zsh", locale);
     }
+}
+
+// Exercise shell routing even on a runner without Claude. The fixture helper
+// checks the wrapper flags and runs BSD grep. The ugrep differential suite
+// remains a separate check on machines with the real Claude binary.
+#[test]
+fn snapshot_grep_distinguishes_shared_input_and_pipeline_status() {
+    let f = with_both_wrappers("023-grep-barriers");
+    for cmd in [
+        "grep -q foo < f.txt && echo found",
+        "grep -m1 foo <<< foo",
+        "grep -q name < data/Item10.json; cat f.txt",
+        "cd data && grep -vq missing Item10.json",
+        "cd data && grep -cw name Item10.json",
+        "cd data && grep -vc name Item10.json",
+        "cd data && grep name Item10.json Item2.JSON > /dev/null",
+        "cd data && grep -l name Item10.json Item2.JSON | sort",
+        "cd data && find . -mindepth 1 -maxdepth 2 -type f -print0 | xargs -0 jq -r .name | sort",
+    ] {
+        f.compare(cmd, "rush", "C");
+    }
+    for cmd in [
+        "(grep -m1 foo; wc -l) < f.txt",
+        "grep -q foo; echo $?",
+        "set -o pipefail; cat f.txt | grep -q foo",
+        "cd data && grep '.+' Item10.json",
+        "cd data && grep '\\bname' Item10.json",
+        "cd data && grep -vq name Item10.json Item2.JSON",
+        "cd data && for i in 1 2; do grep name *.json; done",
+        "cd data\ngrep name *.json",
+    ] {
+        f.compare(cmd, "zsh", "C");
+    }
+}
+
+#[test]
+fn snapshot_grep_delegates_only_the_unverified_input() {
+    let f = with_both_wrappers("023-grep-handoff");
+    let d = f.fx.dir.join("data");
+    fs::write(d.join("crlf"), "foo\r\nbar\r\n").unwrap();
+    fs::write(d.join("unicode"), "中文foo\n").unwrap();
+    fs::write(d.join("dollar$"), "foo\n").unwrap();
+    for cmd in [
+        "cd data && x=$(grep -c foo < crlf); echo \"$x\"",
+        "cd data && grep -v foo crlf unicode > /dev/null",
+        "cd data && grep foo 'dollar$'",
+        "cd data && export EXAMPLE=1 && cat unicode | grep -i foo | wc -l",
+        "cd data && (echo foo; sleep 0.25; echo food) | grep -c foo",
+    ] {
+        f.compare_routes(cmd, &["rush", "grep"], "C");
+    }
+    // More than a pipe buffer in both directions. The consumer must receive
+    // the buffered prefix and the remaining bytes exactly once.
+    fs::write(d.join("large"), "foo\r\nbar\n".repeat(65536)).unwrap();
+    f.compare_routes(
+        "cd data && cat large | grep foo | wc -l",
+        &["rush", "grep"],
+        "C",
+    );
 }
 
 #[test]
