@@ -118,6 +118,7 @@ const GLAB_SUBCMDS: &[&str] = &[
 ];
 
 const GCLOUD_SUBCMDS: &[&str] = &[
+    "ai",
     "artifacts",
     "auth",
     "buckets",
@@ -133,6 +134,15 @@ const GCLOUD_SUBCMDS: &[&str] = &[
     "deploy",
     "describe",
     "functions",
+    "dns",
+    "managed-zones",
+    "scheduler",
+    "jobs",
+    "models",
+    "secrets",
+    "topics",
+    "subscriptions",
+    "versions",
     "get",
     "get-value",
     "iam",
@@ -141,6 +151,9 @@ const GCLOUD_SUBCMDS: &[&str] = &[
     "instances",
     "list",
     "logging",
+    "read",
+    "repositories",
+    "service-accounts",
     "login",
     "ls",
     "node-pools",
@@ -846,6 +859,10 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             "--zone",
             "--region",
             "--cluster",
+            "--zones",
+            "--regions",
+            "--freshness",
+            "--order",
             "--filter",
             "--sort-by",
             "--limit",
@@ -879,6 +896,9 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             | "--all-namespaces"
             | "--no-headers"
             | "--raw"
+            | "--enabled"
+            | "--available"
+            | "--v2"
             | "--page-all"
             | "--enable-helm"
             | "-l"

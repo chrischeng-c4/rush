@@ -218,7 +218,7 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
     }
 }
 
-type Fields = Vec<(String, Json)>;
+pub(crate) type Fields = Vec<(String, Json)>;
 
 pub(crate) fn field(fields: &mut Fields, key: &str, value: &str) {
     fields.push((key.to_string(), Json::Str(value.to_string())));

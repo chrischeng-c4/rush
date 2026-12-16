@@ -120,24 +120,32 @@ impl<'a> Api<'a> {
     }
 
     pub fn get(&mut self, url: &str) -> Response<Json> {
+        self.read(url, None)
+    }
+
+    pub fn logs(&mut self, base: &str, query: &Json) -> Response<Json> {
+        self.read(base, Some(query.to_json_string().as_bytes()))
+    }
+
+    fn read(&mut self, url: &str, logs: Option<&[u8]>) -> Response<Json> {
         if self.started.elapsed() >= Duration::from_secs(30) || self.remaining == 0 {
             return Err(Error::invalid());
         }
-        let response = self
-            .client
-            .api_get(
-                url,
-                &self.headers,
-                ApiOptions {
-                    max_bytes: self.remaining,
-                    timeout_ms: 30_000u32.saturating_sub(self.started.elapsed().as_millis() as u32),
-                    ca_pem: self.ca_pem,
-                },
-            )
-            .map_err(|_| Error {
-                status: 0,
-                body: Json::Str("network request failed".into()),
-            })?;
+        let options = ApiOptions {
+            max_bytes: self.remaining,
+            timeout_ms: 30_000u32.saturating_sub(self.started.elapsed().as_millis() as u32),
+            ca_pem: self.ca_pem,
+        };
+        let response = match logs {
+            Some(query) => self
+                .client
+                .list_log_entries(url, &self.headers, query, options),
+            None => self.client.api_get(url, &self.headers, options),
+        }
+        .map_err(|_| Error {
+            status: 0,
+            body: Json::Str("network request failed".into()),
+        })?;
         self.remaining -= response.body.len();
         let parsed = std::str::from_utf8(&response.body)
             .ok()
@@ -169,11 +177,23 @@ impl<'a> Api<'a> {
     /// Collect a Google list only after the last page, including empty pages
     /// with a continuation token. Never return a truncated success.
     pub fn list(&mut self, url: &str, key: &str) -> Response<Vec<Json>> {
+        self.list_up_to(url, key, usize::MAX)
+    }
+
+    pub fn list_up_to(&mut self, url: &str, key: &str, limit: usize) -> Response<Vec<Json>> {
         self.cursors.clear();
         let mut out = Vec::new();
         let mut next_url = url.to_owned();
         loop {
             let page = self.get(&next_url)?;
+            if page
+                .get("unreachable")
+                .and_then(Json::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                // The SDK has service-specific warnings for partial results.
+                return Err(Error::invalid());
+            }
             if let Some(items) = page.get(key) {
                 out.extend_from_slice(items.as_array().ok_or_else(Error::invalid)?);
             }
@@ -186,6 +206,10 @@ impl<'a> Api<'a> {
                         ));
                     }
                 }
+            }
+            if out.len() >= limit {
+                out.truncate(limit);
+                break;
             }
             let Some(token) = page
                 .get("nextPageToken")

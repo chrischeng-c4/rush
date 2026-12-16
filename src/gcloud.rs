@@ -27,6 +27,8 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+mod reads;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -578,6 +580,7 @@ enum Read<'a> {
         location: Option<&'a str>,
     },
     Storage(storage::Read<'a>),
+    Service(reads::Query<'a>),
 }
 
 fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
@@ -593,8 +596,13 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
             "--region",
             "--zone",
             "--cluster",
+            "--zones",
+            "--regions",
+            "--limit",
+            "--freshness",
+            "--order",
         ],
-        &["--quiet", "-q", "--raw"],
+        &["--quiet", "-q", "--raw", "--enabled", "--available", "--v2"],
     )?;
     let flags = GlobalFlags {
         project: a.take(&["--project"]).map(str::to_owned),
@@ -659,7 +667,10 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
                 ["run", "services", "describe", name] => {
                     ("service_describe", Some(*name), a.take(&["--region"]))
                 }
-                _ => return None,
+                _ => {
+                    let service = reads::parse(&words, &mut a)?;
+                    return a.done().then_some((flags, Read::Service(service)));
+                }
             };
             if name.into_iter().chain(location).any(|s| !identifier(s)) {
                 return None;
@@ -742,6 +753,7 @@ pub fn try_run_gcloud(
         _ if sys::isatty(1) || !cfg.standard_auth() => return None,
         Read::Token(_) => field(&mut fields, "kind", "auth_token"),
         Read::Storage(read) => read.fields(&mut fields),
+        Read::Service(q) => q.fields(&mut fields, &cfg)?,
         Read::Api {
             kind,
             name,
@@ -1149,7 +1161,8 @@ mod daemon_side {
                 | "services_list"
                 | "service_describe"
                 | "cluster_describe"
-        ) && storage::from_request(kind, req).is_none()
+        ) && !super::reads::known(kind)
+            && storage::from_request(kind, req).is_none()
         {
             return fallback_json();
         }
@@ -1508,6 +1521,7 @@ mod daemon_side {
         };
         let base = base.map(|b| b.trim_end_matches('/'));
         let crm = base.unwrap_or("https://cloudresourcemanager.googleapis.com");
+        let mut stderr = String::new();
         let (command, data) = match kind {
             "storage_buckets_list" | "storage_buckets_raw" => {
                 let url = format!(
@@ -1581,7 +1595,10 @@ mod daemon_side {
                     )
                 }
             }
-            _ => return None,
+            _ => (
+                kind,
+                super::reads::execute(kind, req, base, api, &mut stderr)?,
+            ),
         };
         Some(match data {
             Ok(mut v) => {
@@ -1598,7 +1615,7 @@ mod daemon_side {
                         }
                     }
                 }
-                ok_result(0, http::pretty(v), String::new())
+                ok_result(0, http::pretty(v), stderr)
             }
             Err(e) if e.status == 0 && e.body == Json::Null => return None,
             Err(e) if e.status == 0 => ok_result(

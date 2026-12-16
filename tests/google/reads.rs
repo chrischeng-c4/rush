@@ -64,6 +64,38 @@ fn answer(target: &str) -> (u16, String) {
         "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
         "/api/v1"=>r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"services","kind":"Service","namespaced":true,"verbs":["list"]},{"name":"namespaces","kind":"Namespace","namespaced":false,"verbs":["list"]}]}"#.into(),
         "/apis/apps/v1"=>r#"{"groupVersion":"apps/v1","resources":[{"name":"deployments","kind":"Deployment","namespaced":true,"verbs":["list","get"]}]}"#.into(),
+        "/compute/v1/projects/demo-proj/aggregated/instances" if target.contains("pageToken=compute2")=>r#"{"items":{"zones/central-a":{"instances":[{"selfLink":"vm/A","name":"ignored-duplicate"},{"selfLink":"vm/B","name":"B"}]}}}"#.into(),
+        "/compute/v1/projects/demo-proj/aggregated/instances"=>r#"{"items":{"zones/central-a":{"instances":[{"selfLink":"vm/A","name":"A"}]},"zones/east-b":{"warning":{"code":"NO_RESULTS_ON_PAGE"}}},"nextPageToken":"compute2"}"#.into(),
+        "/compute/v1/projects/demo-proj/zones/us-central1-a/instances"=>r#"{"items":[{"name":"one"}]}"#.into(),
+        "/compute/v1/projects/demo-proj/zones/us-central1-a/instances/one"=>r#"{"name":"one"}"#.into(),
+        "/v1/projects/demo-proj/locations/global/builds"=>{
+            let start=if target.contains("pageToken=page3"){40}else if target.contains("pageToken=page2"){20}else{0};
+            let items=(start..start+20).map(|n|format!(r#"{{"id":"b{n}"}}"#)).collect::<Vec<_>>().join(",");
+            format!(r#"{{"builds":[{items}],"nextPageToken":"page{}"}}"#,start/20+2)
+        }
+        "/v1/projects/demo-proj/locations/west/builds/b01"=>r#"{"id":"b01"}"#.into(),
+        "/v1/projects/demo-proj/serviceAccounts"=>r#"{"accounts":[{"name":"sa-one"},{"name":"sa-two"}]}"#.into(),
+        "/v1beta2/projects/demo-proj/locations"=>r#"{"locations":[{"locationId":"east"},{"locationId":"west"}]}"#.into(),
+        "/v1/projects/demo-proj/locations/east/repositories"=>r#"{"repositories":[{"name":"repo-east"}]}"#.into(),
+        "/v1/projects/demo-proj/locations/west/repositories"=>r#"{"repositories":[{"name":"repo-west"}]}"#.into(),
+        "/v2/entries:list" => r#"{"entries":[{"textPayload":"log first"}],"nextPageToken":"logs+next"}"#.into(),
+        "/sql/v1beta4/projects/demo-proj/instances"=>r#"{"items":[{"name":"db"}]}"#.into(),
+        "/v1/projects/demo-proj/topics"=>r#"{"topics":[{"name":"topic"}]}"#.into(),
+        "/v1/projects/demo-proj/subscriptions"=>r#"{"subscriptions":[{"name":"sub"}]}"#.into(),
+        "/v1/projects/demo-proj/secrets"=>r#"{"secrets":[{"name":"metadata"}]}"#.into(),
+        "/v1/projects/demo-proj/secrets/data/versions"=>r#"{"versions":[{"name":"data/versions/1"}]}"#.into(),
+        "/dns/v1/projects/demo-proj/managedZones"=>r#"{"managedZones":[{"name":"dev"}]}"#.into(),
+        "/v1/projects/demo-proj/locations/west/jobs"=>r#"{"jobs":[{"name":"job"}]}"#.into(),
+        "/v1/projects/demo-proj/locations/west/models"=>r#"{"models":[{"name":"model"}]}"#.into(),
+        "/v1/projects/demo-proj/services"=>r#"{"services":[{"name":"api"}]}"#.into(),
+        "/v1/projects/demo-proj/locations"=>r#"{"locations":[{"locationId":"west"}]}"#.into(),
+        "/v1/projects/demo-proj/locations/west/functions"|"/v1/projects/demo-proj/locations/-/functions"=>r#"{"functions":[{"name":"one"}]}"#.into(),
+        "/v2/projects/demo-proj/locations/west/functions"|"/v2/projects/demo-proj/locations/-/functions"=>r#"{"functions":[{"name":"two"}]}"#.into(),
+        "/v2/projects/demo-proj/locations/east/functions"=>r#"{"unreachable":["east"],"functions":[]}"#.into(),
+        "/v2/projects/demo-proj/locations/west/functions/one"=>r#"{"environment":"GEN_1"}"#.into(),
+        "/v2/projects/demo-proj/locations/west/functions/two"=>r#"{"environment":"GEN_2","name":"two"}"#.into(),
+        "/v1/projects/demo-proj/locations/west/functions/one"=>r#"{"name":"one"}"#.into(),
+        "/v1/projects/demo-proj/secrets/data"|"/dns/v1/projects/demo-proj/managedZones/data"|"/v1/projects/demo-proj/locations/west/jobs/data"|"/v1/projects/demo-proj/subscriptions/data"|"/v1/projects/demo-proj/topics/data"|"/sql/v1beta4/projects/demo-proj/instances/data"=>r#"{"name":"data"}"#.into(),
         "/v1/projects" => r#"{"projects":[{"projectId":"example","name":"Example"}]}"#.into(),
         "/v1/projects/demo-proj"=>r#"{"projectId":"demo-proj"}"#.into(),
         "/v1/projects/demo-proj/locations/-/services" |"/apis/serving.knative.dev/v1/namespaces/demo-proj/services"=>r#"{"items":[{"metadata":{"name":"z"}},{"metadata":{"name":"a"}}]}"#.into(),
@@ -166,10 +198,25 @@ impl Mock {
                     }
                     request.push_str(&line);
                 }
+                if let Some(len) = request.lines().find_map(|s| {
+                    s.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                }) {
+                    let mut data = vec![0; len];
+                    reader.read_exact(&mut data).unwrap();
+                    request.push_str(&String::from_utf8(data).unwrap());
+                }
                 let Some(target) = request.split_whitespace().nth(1) else {
                     continue;
                 };
-                let (status, body) = answer(target);
+                let (status, body) = if request.contains(r#""pageToken":"logs+next""#) {
+                    (200, r#"{"entries":[{"textPayload":"log second"}]}"#.into())
+                } else {
+                    answer(target)
+                };
                 records.lock().unwrap().push(request);
                 let redirect = if status == 302 {
                     "Location: /v1/projects/demo-proj\r\n"
@@ -899,4 +946,224 @@ fn oversized_pretty_print_is_not_a_truncated_success() {
         m.success("kubectl get pods -n default -o name"),
         "pod/p1\npod/p2\n"
     );
+}
+
+#[test]
+fn cloud_service_limits_filters_and_locations() {
+    let Some(m) = Mock::start("022-cloud-2") else {
+        return;
+    };
+    let count = |s: &str| {
+        m.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.contains(s))
+            .count()
+    };
+    let all = m.success("gcloud compute instances list --format=json");
+    assert!(all.contains("\"A\"") && all.contains("\"B\"") && !all.contains("ignored-duplicate"));
+    let one = m.success("gcloud compute instances list --limit 1 --format=json");
+    assert!(one.contains("\"A\"") && !one.contains("\"B\""));
+    assert_eq!(count("/aggregated/instances"), 3);
+    assert_eq!(count("maxResults=1"), 1);
+    assert!(m
+        .success("gcloud compute instances list --zones=us-central1-a --format=json")
+        .contains("one"));
+    assert!(m
+        .success("gcloud compute instances describe one --format=json")
+        .contains("one"));
+    let builds = m.success("gcloud builds list --format=json");
+    assert_eq!(builds.matches("\"id\"").count(), 50);
+    assert!(builds.contains("\"b49\"") && !builds.contains("\"b50\""));
+    assert_eq!(count("/global/builds?alt=json&pageSize=20"), 3);
+    let builds = m.success("gcloud builds list --format=json --limit 21");
+    assert_eq!(builds.matches("\"id\"").count(), 21);
+    assert_eq!(count("/global/builds?alt=json&pageSize=20"), 5);
+    assert!(m
+        .success("CLOUDSDK_BUILDS_REGION=west gcloud builds describe b01 --format=json")
+        .contains("b01"));
+    let (rc, out, err) = m.run("gcloud artifacts repositories list --format=json");
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        err,
+        "Listing items under project demo-proj, across all locations.\n\n"
+    );
+    assert!(out.find("repo-east").unwrap() < out.find("repo-west").unwrap());
+    let (rc, out, err) = m.run("gcloud artifacts repositories list --location=west --format=json");
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        err,
+        "Listing items under project demo-proj, location west.\n\n"
+    );
+    assert!(!out.contains("repo-east"));
+    let accounts = m.success("gcloud iam service-accounts list --limit=1 --format=json");
+    assert!(accounts.contains("sa-one") && !accounts.contains("sa-two"));
+    assert_eq!(count("/serviceAccounts?alt=json&pageSize=1"), 1);
+
+    let result = m.success(
+        "gcloud logging read 'textPayload:private-phrase' --freshness 2h --limit=2 --format=json",
+    );
+    assert!(result.contains("log first") && result.contains("log second"));
+    assert_eq!(count("POST /v2/entries:list?alt=json "), 2);
+    let records = m.log.lock().unwrap().clone();
+    let logs = records
+        .iter()
+        .filter(|s| s.starts_with("POST "))
+        .collect::<Vec<_>>();
+    for msg in &logs {
+        assert!(msg.contains("Content-Type: application/json"));
+        assert!(msg.contains("Authorization: Bearer ya29.fake_cloud"));
+        assert!(msg.contains(r#""resourceNames":["projects/demo-proj"]"#));
+        assert!(msg.contains(r#""orderBy":"timestamp desc""#));
+        assert!(msg.contains(" AND textPayload:private-phrase"));
+        assert!(!msg.lines().next().unwrap().contains("private-phrase"));
+    }
+    assert_eq!(
+        logs[0]
+            .split(r#""filter":"timestamp>="#)
+            .nth(1)
+            .unwrap()
+            .split(" AND ")
+            .next(),
+        logs[1]
+            .split(r#""filter":"timestamp>="#)
+            .nth(1)
+            .unwrap()
+            .split(" AND ")
+            .next()
+    );
+    assert!(logs[1].contains(r#""pageSize":1,"pageToken":"logs+next""#));
+    let result = m.success("gcloud logging read severity=INFO --order=asc --limit=1 --format=json");
+    assert!(!result.contains("log second"));
+    assert_eq!(
+        count(r#""filter":"severity=INFO","orderBy":"timestamp asc""#),
+        1
+    );
+    assert!(!m
+        .daemon
+        .as_ref()
+        .unwrap()
+        .rpc(r#"{"op":"status"}"#)
+        .contains("private-phrase"));
+    let before = m.log.lock().unwrap().len();
+    for bad in [
+        "compute instances list --zones=x,y",
+        "compute instances describe ../bad",
+        "compute instances delete one",
+        "builds list --limit=0",
+        "builds describe abc --limit=2",
+        "builds submit",
+        "logging read --freshness=weird",
+        "logging read --order=bad",
+        "logging read --limit=x",
+        "logging read a b",
+        "logging read --bucket=mylogs",
+        "logging write test hello",
+        "artifacts repositories delete one",
+        "iam service-accounts keys list",
+    ] {
+        assert_eq!(
+            m.run(&format!("gcloud {bad} --format=json")).0,
+            125,
+            "{bad}"
+        );
+    }
+    assert_eq!(m.log.lock().unwrap().len(), before);
+}
+
+#[test]
+fn metadata_catalog_routes_only_known_resources() {
+    let Some(m) = Mock::start("022-cloud-3") else {
+        return;
+    };
+    for (args, expected) in [
+        ("sql instances list", "db"),
+        ("pubsub topics list", "topic"),
+        ("pubsub subscriptions list", "sub"),
+        ("secrets list --limit=2", "metadata"),
+        ("secrets versions list data", "data/versions/1"),
+        ("dns managed-zones list", "dev"),
+        ("scheduler jobs list --location=west", "job"),
+        ("services list", "api"),
+        ("services list --enabled", "api"),
+        ("services list --available", "api"),
+        ("functions describe one --region=west", "one"),
+        ("functions describe two --region=west", "two"),
+    ] {
+        let output = m.success(&format!("gcloud {args} --format=json"));
+        assert!(output.contains(expected), "{args} {output}");
+    }
+    for resource in [
+        "sql instances",
+        "pubsub topics",
+        "pubsub subscriptions",
+        "secrets",
+        "dns managed-zones",
+        "scheduler jobs --location=west",
+    ] {
+        let cmd = format!("gcloud {resource} describe data --format=json");
+        assert!(m.success(&cmd).contains("data"), "{cmd}");
+    }
+    for flag in ["", "--regions=west"] {
+        let both = m.success(&format!("gcloud functions list {flag} --format=json"));
+        assert!(both.find("two").unwrap() < both.find("one").unwrap());
+    }
+    for flag in ["--v2", "--limit=1"] {
+        let second = m.success(&format!("gcloud functions list {flag} --format=json"));
+        assert!(second.contains("two") && !second.contains("one"));
+    }
+    let (rc, out, err) = m.run("CLOUDSDK_AI_REGION=west gcloud ai models list --format=json");
+    assert_eq!(rc, 0);
+    assert!(out.contains("model") && err.starts_with("Using endpoint [http://127.0.0.1:"));
+    let (rc, out, _) = m.run("gcloud functions list --regions=east --format=json");
+    assert_eq!(rc, 125);
+    assert!(
+        out.is_empty(),
+        "unreachable region must not be silently ignored"
+    );
+
+    let requests = m.log.lock().unwrap().clone();
+    assert!(requests
+        .iter()
+        .all(|s| s.starts_with("GET ") && !s.contains(":access")));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|s| s.contains("filter=state%3AENABLED"))
+            .count(),
+        2
+    );
+    assert!(requests
+        .iter()
+        .any(|s| s.contains("/secrets?alt=json&pageSize=2 ")));
+    for args in [
+        "secrets versions access latest --secret=data",
+        "secrets versions destroy latest --secret=data",
+        "secrets describe ../private",
+        "scheduler jobs list",
+        "functions list --regions=west,east",
+        "functions describe demo --region=../../west",
+        "ai models list --region=west.example.invalid",
+        "services list --available --enabled",
+        "services enable compute.googleapis.com",
+        "sql instances describe demo --limit=1",
+        "pubsub subscriptions pull my-sub",
+        "pubsub topics publish hello",
+        "dns managed-zones delete demo",
+    ] {
+        assert_eq!(
+            m.run(&format!("gcloud {args} --format=json")).0,
+            125,
+            "{args}"
+        );
+    }
+    for s in [
+        "CLOUDSDK_FUNCTIONS_GEN2=true gcloud functions list --format=json",
+        "CLOUDSDK_COMPUTE_ZONE='../outside' gcloud compute instances describe vm --format=json",
+        "CLOUDSDK_API_ENDPOINT_OVERRIDES_SQL=http://example.invalid gcloud sql instances list --format=json",
+    ]{
+        assert_eq!(m.run(s).0,125,"{s}");
+    }
+    assert_eq!(m.log.lock().unwrap().len(), requests.len());
 }

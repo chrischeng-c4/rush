@@ -284,6 +284,31 @@ impl CurlClient {
         self.transfer("GET", url, headers, None, Some(options))
     }
 
+    /// Cloud Logging's read operation is a POST with the filter in the
+    /// request body. Neither the action nor its target comes from RPC input.
+    pub fn list_log_entries(
+        &mut self,
+        base: &str,
+        headers: &[String],
+        body: &[u8],
+        options: ApiOptions<'_>,
+    ) -> Result<HttpResponse, String> {
+        if (base != "https://logging.googleapis.com" && !crate::google::http::loopback(base))
+            || headers.iter().any(|h| h.chars().any(char::is_control))
+        {
+            return Err("invalid Logging endpoint or header".into());
+        }
+        let mut headers = headers.to_vec();
+        headers.push("Content-Type: application/json".into());
+        self.transfer(
+            "POST",
+            &format!("{base}/v2/entries:list?alt=json"),
+            &headers,
+            Some(body),
+            Some(options),
+        )
+    }
+
     fn transfer(
         &mut self,
         method: &str,

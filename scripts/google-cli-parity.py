@@ -49,9 +49,47 @@ BUCKET = dict(name="example-bucket", location="US", locationType="multi-region",
                                 "publicAccessPrevention": "inherited"},
               versioning={"enabled": False}, softDeletePolicy={
                   "retentionDurationSeconds": "604800", "effectiveTime": OBJECT["updated"]})
+ZONE = "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a"
+INSTANCE = dict(selfLink=ZONE + "/instances/demo", name="demo", zone=ZONE, id="1234567890123456789",
+                kind="compute#instance", machineType=ZONE + "/machineTypes/e2-medium", status="RUNNING",
+                creationTimestamp="2026-12-12T03:04:05.123-07:00", labels={"env": "dev"},
+                networkInterfaces=[{"name": "nic0", "networkIP": "10.0.0.2"}])
+BUILD = dict(id="11111111-2222-3333-4444-555555555555", projectId="example-project", status="SUCCESS",
+             createTime="2026-12-16T08:15:30.123Z", steps=[{"name": "step1"}], tags=["example"])
+REPO = dict(name="projects/example-project/locations/us-central1/repositories/demo",
+            format="DOCKER", description="sample", createTime="2026-01-02T03:04:05.123Z", sizeBytes="3456")
+ACCOUNT = dict(name="projects/example-project/serviceAccounts/demo@example-project.iam.gserviceaccount.com",
+               projectId="example-project", uniqueId="12345", displayName="Demo", disabled=False,
+               email="demo@example-project.iam.gserviceaccount.com", oauth2ClientId="456")
+ENTRY = dict(logName="projects/example-project/logs/example", timestamp="2026-12-16T03:04:05.234Z",
+             severity="INFO", textPayload="hello", insertId="demo",
+             resource={"type": "global", "labels": {"project_id": "example-project"}})
 METHODS = json.loads((ROOT / "tests/fixtures/google/workspace/methods.json").read_text())
 RESOURCES = [("Pod", "pods"), ("Service", "services"), ("Namespace", "namespaces"),
              ("Deployment", "deployments")]
+
+
+RESOURCE = "projects/example-project"
+REGION = RESOURCE + "/locations/us-central1"
+METADATA = {
+    "subscriptions": dict(name=RESOURCE + "/subscriptions/demo", topic=RESOURCE + "/topics/demo",
+                          ackDeadlineSeconds=10),
+    "topics": dict(name=RESOURCE + "/topics/demo", labels={"team": "test"}),
+    "secrets": dict(name=RESOURCE + "/secrets/demo", createTime="2026-01-02T03:04:05.001Z",
+                    replication={"automatic": {}}),
+    "versions": dict(name=RESOURCE + "/secrets/demo/versions/1", state="ENABLED"),
+    "managedZones": dict(name="demo", dnsName="example.invalid.", id="42", description="Sample",
+                         visibility="public"),
+    "jobs": dict(name=REGION + "/jobs/demo", state="ENABLED", schedule="0 7 * * *", timeZone="Etc/UTC"),
+    "models": dict(name=REGION + "/models/42", displayName="Demo"),
+}
+SQL = dict(name="demo", project="example-project", region="us-central1", databaseVersion="POSTGRES_16",
+           state="RUNNABLE", settings={"tier": "db-f1-micro"})
+FUNCTION = dict(name=REGION + "/functions/demo", runtime="nodejs22", status="ACTIVE")
+FUNCTION_V2 = dict(name=REGION + "/functions/api", environment="GEN_2", state="ACTIVE",
+                   buildConfig={"runtime": "python311"}, serviceConfig={"uri": "https://example.invalid"})
+SERVICE_USAGE = dict(name="projects/42/services/compute.googleapis.com", state="ENABLED", parent="projects/42",
+                     config={"name": "compute.googleapis.com", "title": "Compute Engine API"})
 
 
 def response(path):
@@ -76,6 +114,41 @@ def response(path):
                    metadata=dict(name="demo", namespace="default", managedFields=[dict(manager="test")]))
         return dict(kind=kind + "List", apiVersion=version,
                     metadata=dict(resourceVersion="222"), items=[obj])
+    if path.startswith("/sql/v1beta4/projects/example-project/instances"):
+        return SQL if path.endswith("/demo") else {"items": [SQL]}
+    if path == "/v1/projects/example-project/services":
+        return {"services": [SERVICE_USAGE]}
+    if path == "/v1/projects/example-project/locations":
+        return {"locations": [{"locationId": "us-central1", "name": REGION}]}
+    if path.endswith("/functions"):
+        return {"functions": [FUNCTION_V2 if path.startswith("/v2/") else FUNCTION]}
+    if path.endswith("/functions/demo"):
+        return FUNCTION
+    for key, item in METADATA.items():
+        if path.endswith("/" + key):
+            return {key: [item]}
+        if path.endswith("/" + key + "/demo"):
+            return item
+    if path.endswith("/aggregated/instances"):
+        return {"kind": "compute#instanceAggregatedList", "items": {
+            "zones/us-central1-a": {"instances": [INSTANCE, dict(INSTANCE, name="abc", selfLink=ZONE + "/instances/abc")]},
+            "zones/us-west1-a": {"warning": {"code": "NO_RESULTS_ON_PAGE", "message": "none"}}
+        }}
+    if path.endswith("/instances"):
+        return {"kind": "compute#instanceList", "items": [INSTANCE]}
+    if path.endswith("/instances/demo"):
+        return INSTANCE
+    if path.endswith("/builds"):
+        return {"builds": [BUILD]}
+    if path.endswith("/builds/" + BUILD["id"]):
+        return BUILD
+    if path == "/v1beta2/projects/example-project/locations":
+        return {"locations": [{"name": "projects/example-project/locations/us-central1",
+                               "locationId": "us-central1", "displayName": "Iowa"}]}
+    if path.endswith("/repositories"):
+        return {"repositories": [REPO]}
+    if path.endswith("/serviceAccounts"):
+        return {"accounts": [ACCOUNT]}
     if path.endswith("/projects"):
         return dict(projects=[PROJECT])
     if path.endswith("/projects/example-project"):
@@ -105,6 +178,16 @@ class API(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_POST(self):
+        if urlsplit(self.path).path != "/v2/entries:list":
+            self.send_error(405)
+            return
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if data.get("resourceNames") != ["projects/example-project"] or data.get("pageSize") not in (10, 1000):
+            self.send_error(400)
+            return
+        self.respond(200, {"entries": [ENTRY]})
+
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         if path.startswith(("/api/", "/apis/apps/")) and self.headers.get("Authorization") != "Bearer kube-fixture":
@@ -132,6 +215,9 @@ class API(BaseHTTPRequestHandler):
         except (ValueError, StopIteration):
             self.send_error(404)
             return
+        self.respond(status, data)
+
+    def respond(self, status, data):
         body = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -207,6 +293,40 @@ def cases():
         "gcloud run services describe demo --region=us-central1 --format=json",
         "gcloud container clusters list --format=json",
         "gcloud container clusters describe demo --zone=us-central1-a --format=json",
+        "gcloud compute instances list --format=json",
+        "gcloud compute instances list --zones=us-central1-a --format=json",
+        "gcloud compute instances describe demo --zone=us-central1-a --format=json",
+        "gcloud builds list --format=json",
+        "gcloud builds list --region=us-central1 --format=json",
+        "gcloud builds describe 11111111-2222-3333-4444-555555555555 --format=json",
+        "gcloud artifacts repositories list --location=us-central1 --format=json",
+        "gcloud artifacts repositories list --format=json",
+        "gcloud iam service-accounts list --format=json",
+        "gcloud logging read severity=INFO --limit=10 --format=json",
+        "gcloud logging read timestamp>=2026-12-16T00:00:00Z --format=json",
+        "gcloud compute instances list --limit=1 --format=json",
+        "gcloud logging read severity=INFO --order=asc --format=json",
+        "gcloud sql instances list --format=json",
+        "gcloud sql instances describe demo --format=json",
+        "gcloud pubsub topics list --format=json",
+        "gcloud pubsub subscriptions list --format=json",
+        "gcloud pubsub topics describe demo --format=json",
+        "gcloud pubsub subscriptions describe demo --format=json",
+        "gcloud functions list --format=json",
+        "gcloud functions describe demo --region=us-central1 --format=json",
+        "gcloud secrets list --format=json",
+        "gcloud secrets describe demo --format=json",
+        "gcloud secrets versions list demo --format=json",
+        "gcloud dns managed-zones list --format=json",
+        "gcloud dns managed-zones describe demo --format=json",
+        "gcloud scheduler jobs list --location=us-central1 --format=json",
+        "gcloud scheduler jobs describe demo --location=us-central1 --format=json",
+        "gcloud ai models list --region=us-central1 --format=json",
+        "gcloud services list --enabled --format=json",
+        "gcloud services list --format=json",
+        "gcloud functions list --regions=us-central1 --format=json",
+        "gcloud functions list --v2 --format=json",
+        "gcloud services list --available --format=json",
         "gcloud storage buckets list --format=json",
         "gcloud storage buckets list --raw --format=json",
         "gcloud storage ls gs://example-bucket/",
@@ -279,7 +399,9 @@ def fixture(home, rush, need_tls):
                 else:
                     raise RuntimeError("test daemon unavailable")
                 reference = dict(env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(home / "reference"))
-                for service in ["RUN", "CLOUDRESOURCEMANAGER", "STORAGE", "CONTAINER", "SERVICEUSAGE", "COMPUTE"]:
+                for service in ["RUN", "CLOUDRESOURCEMANAGER", "STORAGE", "CONTAINER", "SERVICEUSAGE", "COMPUTE",
+                                "LOGGING", "CLOUDBUILD", "ARTIFACTREGISTRY", "IAM", "SQL", "PUBSUB",
+                                "CLOUDFUNCTIONS", "SECRETMANAGER", "DNS", "CLOUDSCHEDULER", "AIPLATFORM"]:
                     reference["CLOUDSDK_API_ENDPOINT_OVERRIDES_" + service] = base + "/"
                 # The official Cloud Run client prepends the region to the
                 # host. Send this request through our loopback proxy as well.
