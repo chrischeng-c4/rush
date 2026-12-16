@@ -67,29 +67,56 @@ fn plain_operands(files: &[String]) -> bool {
     })
 }
 
-/// Split complete records without copying. Keep the last record until
-/// EOF only for commands that address the last line, such as sed '$p'.
-pub fn each_line(
-    data: &mut Vec<u8>,
-    eof: bool,
-    lookahead: bool,
-    mut line: impl FnMut(&[u8], bool, bool) -> Option<i32>,
-) -> Option<i32> {
-    let mut at = 0;
-    while at < data.len() {
-        let next = data[at..].iter().position(|&b| b == b'\n').map(|p| at + p);
-        let end = next.unwrap_or(data.len());
-        let n = end + usize::from(next.is_some());
-        if !eof && (next.is_none() || (lookahead && n == data.len())) {
-            break;
-        }
-        if let Some(code) = line(&data[at..end], next.is_some(), eof && n == data.len()) {
-            return Some(code);
-        }
-        at = n;
+/// Number of bytes already searched in the partial line at the start
+/// of a buffer. Long records must not rescan their prefix on each read.
+#[derive(Default)]
+pub struct LineCursor(usize);
+
+impl LineCursor {
+    pub fn complete(&mut self, data: &[u8], eof: bool) -> usize {
+        let end = if eof {
+            data.len()
+        } else {
+            data[self.0..]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| self.0 + p + 1)
+        };
+        self.0 = data.len() - end;
+        end
     }
-    data.drain(..at);
-    None
+
+    /// Split complete records without copying. Keep a final newline for
+    /// commands such as sed '$p' until another byte or EOF rules out a tie.
+    pub fn each_line(
+        &mut self,
+        data: &mut Vec<u8>,
+        eof: bool,
+        lookahead: bool,
+        mut line: impl FnMut(&[u8], bool, bool) -> Option<i32>,
+    ) -> Option<i32> {
+        let mut at = 0;
+        let mut start = std::mem::take(&mut self.0);
+        while at < data.len() {
+            let next = data[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| start + p);
+            let end = next.unwrap_or(data.len());
+            let n = end + usize::from(next.is_some());
+            if !eof && (next.is_none() || (lookahead && n == data.len())) {
+                self.0 = end - at;
+                break;
+            }
+            if let Some(code) = line(&data[at..end], next.is_some(), eof && n == data.len()) {
+                return Some(code);
+            }
+            at = n;
+            start = n;
+        }
+        data.drain(..at);
+        None
+    }
 }
 
 /// Reads lines from the files in order, or from standard input.
@@ -132,8 +159,13 @@ impl<'a> Lines<'a> {
 
     /// The next line without its newline, and true if it had a newline.
     fn next(&mut self, io: &mut Io) -> Option<(Vec<u8>, bool)> {
+        let mut scanned = 0;
         loop {
-            if let Some(p) = self.buf[self.pos..].iter().position(|c| *c == b'\n') {
+            if let Some(p) = self.buf[self.pos + scanned..]
+                .iter()
+                .position(|c| *c == b'\n')
+            {
+                let p = scanned + p;
                 let line = self.buf[self.pos..self.pos + p].to_vec();
                 self.pos += p + 1;
                 return Some((line, true));
@@ -156,8 +188,10 @@ impl<'a> Lines<'a> {
                 let n = sys::read_fd(fd, &mut self.buf[len..]);
                 self.buf.truncate(len + n.max(0) as usize);
                 if n > 0 {
+                    scanned = len;
                     continue;
                 }
+                scanned = 0;
                 if n < 0 {
                     let e = sys::errno();
                     msg(
@@ -575,12 +609,13 @@ pub fn grep_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
     }
     let mut st = GrepFile::new("(standard input)");
     let mut first = true;
+    let mut cursor = LineCursor::default();
     Some(Box::new(move |data, eof, io| {
         if first {
             first = false;
             st.binary = !g.count && !g.quiet && !g.list && data.contains(&0);
         }
-        let end = crate::tools::complete_lines(data, eof);
+        let end = cursor.complete(data, eof);
         g.lines(&mut st, &data[..end], io);
         data.drain(..end);
         (eof || st.stop).then(|| {
@@ -693,7 +728,8 @@ fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
             st.binary = got.contains(&0) && !g.count && !g.quiet && !g.list;
         }
         buf.extend_from_slice(got);
-        if let Some(last) = buf.iter().rposition(|c| *c == b'\n') {
+        if let Some(p) = got.iter().rposition(|c| *c == b'\n') {
+            let last = buf.len() - got.len() + p;
             g.lines(&mut st, &buf[..=last], io);
             buf.drain(..=last);
         }
@@ -1102,12 +1138,14 @@ pub fn sed_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
     }
     let lookahead = script.items.iter().any(|it| matches!(it.addr, Addr::Last));
     let mut n = 0;
+    let mut cursor = LineCursor::default();
     Some(Box::new(move |data, eof, io| {
-        each_line(data, eof, lookahead, |line, nl, last| {
-            n += 1;
-            script.line(line.to_vec(), nl, last, n, io)
-        })
-        .or(eof.then_some(0))
+        cursor
+            .each_line(data, eof, lookahead, |line, nl, last| {
+                n += 1;
+                script.line(line.to_vec(), nl, last, n, io)
+            })
+            .or(eof.then_some(0))
     }))
 }
 
@@ -1550,17 +1588,19 @@ pub fn uniq_filter(args: &[String]) -> Option<sys::Filter> {
     let (mut uniq, []) = uniq_args(args)? else {
         return None;
     };
+    let mut cursor = LineCursor::default();
     Some(Box::new(move |data, eof, io| {
-        each_line(data, eof, false, |line, nl, _| {
-            uniq.line(line, nl, io);
-            io.failed.then_some(0)
-        })
-        .or_else(|| {
-            eof.then(|| {
-                uniq.flush(io);
-                0
+        cursor
+            .each_line(data, eof, false, |line, nl, _| {
+                uniq.line(line, nl, io);
+                io.failed.then_some(0)
             })
-        })
+            .or_else(|| {
+                eof.then(|| {
+                    uniq.flush(io);
+                    0
+                })
+            })
     }))
 }
 
@@ -1683,11 +1723,13 @@ pub fn cut_filter(args: &[String]) -> Option<sys::Filter> {
     let (cut, []) = cut_args(args)? else {
         return None;
     };
+    let mut cursor = LineCursor::default();
     Some(Box::new(move |data, eof, io| {
-        each_line(data, eof, false, |line, nl, _| {
-            cut.line(line, nl, "stdin", io)
-        })
-        .or(eof.then_some(0))
+        cursor
+            .each_line(data, eof, false, |line, nl, _| {
+                cut.line(line, nl, "stdin", io)
+            })
+            .or(eof.then_some(0))
     }))
 }
 

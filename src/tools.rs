@@ -182,12 +182,13 @@ pub fn stdin_filter(
                     return None;
                 }
                 let mut first = true;
+                let mut cursor = text::LineCursor::default();
                 Some(Box::new(move |data, eof, out| {
                     if first {
                         first = false;
                         g.binary = !g.count && !g.quiet && data.contains(&0);
                     }
-                    let end = complete_lines(data, eof);
+                    let end = cursor.complete(data, eof);
                     g.feed(&data[..end], out);
                     data.drain(..end);
                     (eof || g.stop).then(|| g.finish(out))
@@ -234,15 +235,6 @@ pub fn stdin_filter(
             }))
         }
         _ => None,
-    }
-}
-
-/// Byte end of the last complete line, leaving a partial line in place.
-pub fn complete_lines(data: &[u8], eof: bool) -> usize {
-    if eof {
-        data.len()
-    } else {
-        data.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
     }
 }
 
@@ -1369,7 +1361,8 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
             }
         }
         buf.extend_from_slice(got);
-        if let Some(last) = buf.iter().rposition(|c| *c == b'\n') {
+        if let Some(p) = got.iter().rposition(|c| *c == b'\n') {
+            let last = buf.len() - got.len() + p;
             g.feed(&buf[..=last], io);
             buf.drain(..=last);
         }

@@ -147,22 +147,24 @@ pub fn awk_filter(args: &[String]) -> Option<sys::Filter> {
     let (mut nr, mut matched) = (0, 0);
     let mut out = Vec::with_capacity(256);
     let mut fields = Vec::new();
+    let mut cursor = text::LineCursor::default();
     Some(Box::new(move |data, eof, io| {
-        text::each_line(data, eof, false, |line, _, _| {
-            awk_line(
-                line,
-                "",
-                &sep,
-                &prog,
-                &mut nr,
-                &mut matched,
-                &mut fields,
-                &mut out,
-                io,
-            )
-            .err()
-        })
-        .or_else(|| eof.then(|| awk_end(&prog, nr, matched, io)))
+        cursor
+            .each_line(data, eof, false, |line, _, _| {
+                awk_line(
+                    line,
+                    "",
+                    &sep,
+                    &prog,
+                    &mut nr,
+                    &mut matched,
+                    &mut fields,
+                    &mut out,
+                    io,
+                )
+                .err()
+            })
+            .or_else(|| eof.then(|| awk_end(&prog, nr, matched, io)))
     }))
 }
 
