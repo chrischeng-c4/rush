@@ -106,6 +106,14 @@ struct Lines<'a> {
     name: String,
 }
 
+impl Drop for Lines<'_> {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.filter(|&fd| fd > 0) {
+            sys::close(fd);
+        }
+    }
+}
+
 impl<'a> Lines<'a> {
     fn new(prog: &'static str, files: &'a [String]) -> Lines<'a> {
         Lines {
@@ -689,7 +697,8 @@ fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
             g.lines(&mut st, &buf[..=last], io);
             buf.drain(..=last);
         }
-        if st.stop || io.pipe_closed() {
+        // Keep the same block buffering as the plain grep producer.
+        if st.stop || io.failed {
             break;
         }
     }

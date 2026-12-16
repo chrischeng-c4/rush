@@ -76,9 +76,18 @@ pub fn stdin_filter(
     last: bool,
 ) -> Option<sys::Filter> {
     match name {
-        "cat" if args.is_empty() || matches!(args, [a] if a == "-") => {
-            Some(Box::new(|data, eof, out| {
-                out.write(data);
+        "cat" => {
+            let (number, files) = cat_args(args)?;
+            if files.iter().any(|f| f != "-") {
+                return None;
+            }
+            let mut lines = Numbering::default();
+            Some(Box::new(move |data, eof, out| {
+                if number {
+                    lines.write(data, out);
+                } else {
+                    out.write(data);
+                }
                 data.clear();
                 eof.then_some(0)
             }))
@@ -374,8 +383,7 @@ pub(crate) fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
 /// Copy a descriptor with a line number before each line (`cat -n`).
 fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     let mut buf = vec![0u8; 65536];
-    let mut line: u64 = 0;
-    let mut at_start = true;
+    let mut lines = Numbering::default();
     loop {
         if io.pipe_closed() {
             return Ok(());
@@ -387,34 +395,50 @@ fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
         if n == 0 {
             return Ok(());
         }
-        let mut rest = &buf[..n as usize];
+        lines.write(&buf[..n as usize], io);
+    }
+}
+
+#[derive(Default)]
+struct Numbering {
+    line: u64,
+    in_line: bool,
+}
+
+impl Numbering {
+    fn write(&mut self, mut rest: &[u8], io: &mut Io) {
         while !rest.is_empty() {
-            if at_start {
-                line += 1;
-                io.str(&format!("{line:>6}\t"));
+            if !self.in_line {
+                self.line += 1;
+                io.str(&format!("{:>6}\t", self.line));
             }
             match rest.iter().position(|c| *c == b'\n') {
                 Some(p) => {
                     io.write(&rest[..=p]);
                     rest = &rest[p + 1..];
-                    at_start = true;
+                    self.in_line = false;
                 }
                 None => {
                     io.write(rest);
                     rest = &[];
-                    at_start = false;
+                    self.in_line = true;
                 }
             }
         }
     }
 }
 
-fn cat(args: &[String], io: &mut Io) -> Option<i32> {
+fn cat_args(args: &[String]) -> Option<(bool, &[String])> {
     let number = args.first().is_some_and(|a| a == "-n");
     let args = if number { &args[1..] } else { args };
     if args.iter().any(|a| a.starts_with('-') && a != "-") {
         return None;
     }
+    Some((number, args))
+}
+
+fn cat(args: &[String], io: &mut Io) -> Option<i32> {
+    let (number, args) = cat_args(args)?;
     let copy_fd = if number { number_fd } else { copy_fd };
     if args.is_empty() {
         return Some(match copy_fd(0, io) {
@@ -1293,7 +1317,9 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
             g.feed(&buf[..=last], io);
             buf.drain(..=last);
         }
-        if g.stop || io.pipe_closed() {
+        // Preserve grep's block buffering on an actual pipe. Closing on the
+        // first short read can send SIGPIPE to a still-running xargs writer.
+        if g.stop || io.failed {
             break;
         }
     }

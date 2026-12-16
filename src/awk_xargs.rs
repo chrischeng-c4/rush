@@ -1474,6 +1474,37 @@ fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
     }
 }
 
+/// A child of xargs receives /dev/null, even if an in-memory input edge
+/// left the shell's fd 0 open. This also covers "-" and /dev/stdin passed
+/// as data and avoids guessing whether a particular argv will read it.
+struct NullStdin(i32);
+
+impl NullStdin {
+    fn enter() -> Option<Self> {
+        let saved = sys::dup_cloexec(0);
+        if saved < 0 {
+            return None;
+        }
+        let null = sys::open("/dev/null", libc::O_RDONLY | libc::O_CLOEXEC, 0);
+        let ok = null >= 0 && sys::dup2(null, 0);
+        if null >= 0 {
+            sys::close(null);
+        }
+        if !ok {
+            sys::close(saved);
+            return None;
+        }
+        Some(Self(saved))
+    }
+}
+
+impl Drop for NullStdin {
+    fn drop(&mut self) {
+        sys::dup2(self.0, 0);
+        sys::close(self.0);
+    }
+}
+
 fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<i32, i32> {
     // CRITICAL: Always check the constructed child argv with the agent guard before executing.
     match crate::guard::check_argv(argv) {
@@ -1494,8 +1525,10 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
     if cmd == "echo" {
         return Ok(run_bin_echo(child_args, io));
     }
-    if let Some(st) = tools::run_inproc_direct(cmd, child_args, io, guard_active) {
-        return Ok(st);
+    if let Some(_stdin) = NullStdin::enter() {
+        if let Some(st) = tools::run_inproc_direct(cmd, child_args, io, guard_active) {
+            return Ok(st);
+        }
     }
     run_external_child(argv, io)
 }
