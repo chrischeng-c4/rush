@@ -24,5 +24,7 @@
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/form_coverage.rs` 和 `tests/google_cli.rs` 涵蓋匿名旗標、值、同名 wrapper、帶有 alias 和 function 的 zsh 快照、agent prefix、zsh shim、`$(...)`、重導向與管線。空 PATH 並設 `RUSH_EXTERNAL=1` 時，直接及命令替換均為外部找不到指令的 127。
 - `45bfffd` 和 `4e6549d` 各 200 次交錯 release 啟動。`rush -c true` 的 CPU P50 為 2.17 和 2.16 ms，RSS 為 2.88 和 2.89 MiB。兩個版本的檔案分別為 3,203,968 和 2,723,744 bytes。新版本的輔助程式冷快取為 200 次啟動，熱快取為 0 次，強制執行外部替身 200 次。
+- 另以本機已安裝的 Homebrew 和 Cloud SDK 路徑測試。隔離 HOME、kubeconfig、Discovery 快取和 daemon，兩種語系各使用裸命令及絕對路徑，比對 `gcloud config get-value project`、`gsutil hash -m hash-test.bin`、`gws schema drive.files.list`、`kubectl config current-context` 和 `kustomize build` 加 core-gke 目錄。共 20 次輸出和狀態相符。獨立 daemon 的 `rush stats --json` 顯示 `rush_inproc_calls=20`、`rush_daemon_calls=0`、`rush_ext_calls=0`，三種 shell 回退均為 0。未對既有帳戶或設定檔操作。
+- 加入 API 錯誤處理與限流後，再以各 200 次交錯執行核對 `rush -c true`。原始版 CPU P50 為 2.08 ms，這版為 2.10 ms。wall P50 由 7.10 ms 到 7.07 ms，RSS 由 2.89 MiB 到 2.91 MiB。執行檔由 2,723,744 增至 3,402,432 bytes。冷取證 200 次、命中快取 0 次、明確外部執行 200 次。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 下一步依實際匿名統計辨識常用回退。

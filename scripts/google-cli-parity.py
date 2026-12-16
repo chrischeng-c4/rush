@@ -237,6 +237,13 @@ class API(BaseHTTPRequestHandler):
     scenario = None
     observed = None
 
+    def date_time_string(self, timestamp=None):
+        # Resource Manager includes the response date in a 429 diagnostic.
+        # Fix only the fixture clock, never normalize either CLI's output.
+        if self.scenario and self.scenario.mode == "quota":
+            return "Wed, 16 Dec 2026 10:11:12 GMT"
+        return super().date_time_string(timestamp)
+
     def log_message(self, *_):
         pass
 
@@ -776,10 +783,10 @@ def fixture(home, rush, need_tls):
                 daemon.terminate()
 
 
-def sample(cmd, env):
+def sample(cmd, env, timeout=40):
     start = time.perf_counter()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    result = subprocess.run(cmd, env=env, cwd=env["HOME"], capture_output=True, timeout=40)
+    result = subprocess.run(cmd, env=env, cwd=env["HOME"], capture_output=True, timeout=timeout)
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     wall = (time.perf_counter() - start) * 1000
     cpu = (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
@@ -834,11 +841,14 @@ CSV_HEADER = [
 ]
 
 
+def public_command(args):
+    return shlex.join([s.removeprefix(str(ROOT) + "/") for s in args])
+
+
 def append_metrics(path, args, samples, workers, daemon_cpu, daemon_rss, rss, rates):
     # Only synthetic command arguments belong in the report. The per-run
     # temporary HOME, socket names and the user's checkout path stay private.
-    public = [s.removeprefix(str(ROOT) + "/") for s in args]
-    values = [shlex.join(public), len(samples[0]), workers]
+    values = [public_command(args), len(samples[0]), workers]
     for sample_group in samples:
         for pair in distribution(sample_group):
             values.extend(pair)
@@ -985,12 +995,13 @@ def main():
     parser.add_argument("--schema-cache", type=Path, help="only compare offline schema output from public Discovery JSON files")
     parser.add_argument("--samples", type=int, default=0, help="pairs per case after correctness checks")
     parser.add_argument("--startup-before", type=Path, help="only compare shell startup and simulated auth with a baseline binary")
-    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud", "jsonpath", "errors"), default="all",
-                        help="run the full command matrix, a single batch, or separate API error scenarios")
+    parser.add_argument("--suite", choices=("all", "baseline", "kubernetes", "render", "cloud", "jsonpath", "errors", "quota"), default="all",
+                        help="run a command matrix, API errors, or slow SDK quota tests")
     parser.add_argument("--filter", default="", help="prefix of CLI command")
     parser.add_argument("--parallel", type=int, default=0, help="compare throughput with N concurrent clients")
     parser.add_argument("--calls-per-worker", type=int, default=3, help="calls per concurrent worker (default 3)")
     parser.add_argument("--csv", type=Path, help="save successful timing samples as CSV, one row per form")
+    parser.add_argument("--report", type=Path, help="only validate and summarize an existing timing CSV")
     parser.add_argument("--routes", action="store_true", help="also check ten shell routes against both locales")
     parser.add_argument("--require-all", action="store_true", help="fail if an original program is unavailable")
     options = parser.parse_args()
@@ -998,13 +1009,17 @@ def main():
         parser.error("--calls-per-worker requires parallel workers and a positive count")
     if options.samples < 0 or not 0 <= options.parallel <= 64:
         parser.error("samples must be nonnegative and parallelism 0 to 64")
-    rush = options.rush.resolve(strict=True)
+    if options.report and (options.routes or options.samples or options.parallel or options.csv or
+                           options.schema_cache or options.startup_before or options.suite in ("errors", "quota")):
+        parser.error("--report only accepts a command suite and optional filter")
+    rush = None if options.report else options.rush.resolve(strict=True)
     if options.routes and (options.samples or options.parallel or options.schema_cache or options.startup_before):
         parser.error("--routes runs separately from timing or schema-only checks")
     if options.csv and (not options.samples or options.schema_cache or options.startup_before):
         parser.error("--csv requires a per-command --samples run")
-    if options.suite == "errors" and (options.samples or options.parallel or options.schema_cache or options.startup_before):
-        parser.error("--suite errors runs separately from timing and schema checks")
+    diagnostics = options.suite in ("errors", "quota")
+    if diagnostics and (options.samples or options.parallel or options.schema_cache or options.startup_before):
+        parser.error("diagnostics run separately from timing and schema checks")
     if options.schema_cache:
         return cached_schemas(rush, options.schema_cache)
     if options.startup_before:
@@ -1036,10 +1051,17 @@ def main():
     if len(regular) + len(errors) != len({tuple(c) for c in regular} | {tuple(s.split()) for s in errors}):
         parser.error("duplicate command in the comparison matrix")
     selected = [(args, None) for args in regular if shlex.join(args).startswith(options.filter)]
+    if options.report:
+        from google_cli_report import report
+        try:
+            return report(options.report, CSV_HEADER, [public_command(a) for a, _ in selected])
+        except (OSError, ValueError, csv.Error) as error:
+            parser.error(str(error))
     selected += [(cmd.split(), None) for cmd in errors if cmd.startswith(options.filter)]
-    if options.suite == "errors":
+    if diagnostics:
         import google_cli_errors
-        selected = [(args, case) for args, case in google_cli_errors.cases()
+        scenarios = google_cli_errors.quota_cases if options.suite == "quota" else google_cli_errors.cases
+        selected = [(args, case) for args, case in scenarios()
                     if shlex.join(args).startswith(options.filter)]
         if len(selected) != len({(tuple(args), case.name) for args, case in selected}):
             parser.error("duplicate API error scenario")
@@ -1091,7 +1113,7 @@ def main():
                         API.observed = requests[i] if requests is not None else None
                         if scenario:
                             scenario.observed = requests[i]
-                        outputs[i], cost = sample(*pair[i])
+                        outputs[i], cost = sample(*pair[i], timeout=160 if options.suite == "quota" else 40)
                         API.observed = None
                         if iteration >= 2:
                             samples[i].append(cost)
@@ -1135,7 +1157,7 @@ def main():
                         append_metrics(options.csv, args, samples, options.parallel, daemon_cpu,
                                        daemon_rss, rss, rates)
                     print("PASS", description, *detail, flush=True)
-    if options.suite == "errors":
+    if diagnostics:
         print(f"{queries[0]} original and {queries[1]} native data requests, excluding OAuth, discovery and routes")
     print(f"{checked} comparisons, {skipped} skipped forms, {failed} mismatches")
     route_failures = routes.report() if routes else 0

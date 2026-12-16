@@ -441,6 +441,10 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ## Google CLI 022
 
+[最新相容性檢查](docs/issues/022k-verification.md#最後一輪建置與回歸) 包含 473 種指令形式、307 組 API 邊界情境及 4 組慢速限流。合計兩種語系 1,568 次原版對照和 15,680 次額外 shell 路徑檢查，無差異或跳過。兩套錯誤情境分開驗收，不納入計時。每一批次的 CSV 都可以用 `python3 -B scripts/google-cli-parity.py --suite <批次> --report <檔案>` 在離線環境驗證並重算比值。
+
+### 最初 317 種形式
+
 2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，release 程式碼 `45bfffd`。上游為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（Kustomize 5.8.1）與 kustomize 5.8.3。詳見 [022 驗收](docs/issues/022k-verification.md)、[原版差分腳本](scripts/google-cli-parity.py)與 [307 個成功案例的完整 CSV](docs/benchmarks/google-cli-022.csv)。
 
 ### 樣本與解讀方式

@@ -429,3 +429,48 @@ fn run_service_list_uses_the_sdk_single_response_even_with_cursor_fields() {
     }
     assert_eq!(m.log.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn rate_limited_projects_keep_the_printer_without_exposing_filters_and_page_tokens() {
+    let Some(m) = Mock::with_replies("022-error-quota", |target| {
+        if target.contains("labels.env%3Dinternal") && !target.contains("pageToken=") {
+            return (
+                200,
+                r#"{"projects":[{"name":"visible"}],"nextPageToken":"private-cursor"}"#.into(),
+            );
+        }
+        (
+            429,
+            r#"{"error":{"code":429,"message":"Quota reached","status":"RESOURCE_EXHAUSTED"}}"#
+                .into(),
+        )
+    }) else {
+        return;
+    };
+    // The mock also returns Connection: close, outside the header allowlist.
+    let diagnostic = "ERROR: (gcloud.projects.list) HTTPError 429: Quota reached\n";
+    assert_eq!(
+        m.run("gcloud projects list --format=json"),
+        (1, "[]\n".into(), diagnostic.into())
+    );
+    assert_eq!(
+        m.run("gcloud projects list --filter=labels.env=internal --format='value(name)'"),
+        (1, "visible\n".into(), diagnostic.into())
+    );
+    assert_eq!(
+        m.run("gcloud container clusters list --format=json"),
+        (1, String::new(), "ERROR: (gcloud.container.clusters.list) ResponseError: code=429, message=Quota reached\n".into())
+    );
+    assert_eq!(m.log.lock().unwrap().len(), 4);
+    let status = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
+    for hidden in [
+        "private-cursor",
+        "internal",
+        "labels.env",
+        "visible",
+        "ya29.",
+        "Quota reached",
+    ] {
+        assert!(!status.contains(hidden));
+    }
+}

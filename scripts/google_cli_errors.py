@@ -9,6 +9,18 @@ import shlex
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
+def quota_cases():
+    # The reference client performs five attempts with exponential backoff.
+    # Keep these slow probes independent from the routine error matrix.
+    for command in (
+        "gcloud projects list --format=json",
+        "gcloud projects list --format=value(name)",
+        "gcloud projects describe orig --format=json",
+        "gcloud container clusters list --format=json",
+    ):
+        yield shlex.split(command), Scenario("quota", 429, "gcloud")
+
+
 def cases():
     def group(mode, statuses, commands):
         for command in commands:
@@ -263,7 +275,7 @@ class Scenario:
             return False
         # Compare methods, paths and pagination. Ignore discovery cache
         # differences. Explicit expired tokens must not be replayed by Rush.
-        repeats = 1
+        repeats = 5 if self.mode == "quota" else 1
         if self.status == 401:
             repeats = {"gcloud": 2, "gsutil": 3}.get(self.cli, 1)
         if self.status == 404 and args[:3] == ["gcloud", "functions", "describe"] and "--v2" not in args:

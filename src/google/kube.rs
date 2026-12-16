@@ -568,24 +568,20 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
         if entries.len() != 1 || !server.starts_with("https://") {
             return None;
         }
-        if let Some(token) = auth.get_str("token").filter(|t| !t.is_empty()) {
-            field(&mut fields, "token", token);
-        } else {
-            #[cfg(not(target_os = "macos"))]
-            return None;
-            #[cfg(target_os = "macos")]
-            {
-                let dir = env.daemon_dir();
-                if !dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists() {
-                    return None;
-                }
-                let token = super::credentials::gke(auth.get("exec")?, cluster, env)?;
-                field(&mut fields, "token", &token);
-                let mut result = rpc(fields, env)?;
-                result.route = "rush_daemon_auth";
-                return Some(result);
+        #[cfg(target_os = "macos")]
+        if let Some(plugin) = auth.get("exec") {
+            let dir = env.daemon_dir();
+            if !dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists() {
+                return None;
             }
+            let token = super::credentials::gke(plugin, cluster, env)?;
+            field(&mut fields, "token", &token);
+            let mut result = rpc(fields, env)?;
+            result.route = "rush_daemon_auth";
+            return Some(result);
         }
+        let token = auth.get_str("token").filter(|t| !t.is_empty())?;
+        field(&mut fields, "token", token);
     }
     rpc(fields, env)
 }

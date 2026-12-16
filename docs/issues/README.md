@@ -42,7 +42,7 @@
 | [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
 | [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
 | [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |
-| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 本機驗收 473 種形式及 307 組 API 情境，尚未試行 | 貫穿各階段 |
+| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 本機驗收 473 種形式及 311 組 API 情境，尚未試行 | 貫穿各階段 |
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 | [018](018-glab.md) | P3 | `glab` | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） | 012、D5 |
 

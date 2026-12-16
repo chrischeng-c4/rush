@@ -25,5 +25,5 @@ macOS daemon 共用 HTTP/2 連線、分頁游標與錯誤處理。拒絕換行�
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/google/reads.rs` 和 `src/ipc.rs` 的測試驗證 401、403、429、回覆長度、FIFO 與失去回覆。`reflected_access_tokens_are_removed_before_formatting_errors` 驗證 API 回送無已知前綴的 token 時，Cloud、GKE、Storage 與 Workspace 的 message 和 reason 都會遮蔽。`tests/google/reads.rs` 另測 50 萬中文字的 Workspace 分頁與過大整數。`src/curl_ffi.rs` 以本地延遲回應驗證逾時、大小限制與連線恢復。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- [錯誤情境](../../scripts/google_cli_errors.py) 與 [Rust 回歸測試](../../tests/google/errors.rs) 使用本機 HTTPS、合成 OAuth 回應和不存在的帳戶。記憶體內只比對方法、路徑、游標和驗證是否符合預期。格式化前先遮蔽錯誤中嵌套的鍵、值和訊息，包含經 JSON Unicode 逸出的 token。Artifact Registry 的錯誤 JSON 僅從已辨識的欄位重新產生。未直接輸出原始內容與 HTTP 標頭。
+- [錯誤情境](../../scripts/google_cli_errors.py) 與 [Rust 回歸測試](../../tests/google/errors.rs) 使用本機 HTTPS、合成 OAuth 回應和不存在的帳戶。記憶體內只比對方法、路徑、游標和驗證是否符合預期。格式化前先遮蔽錯誤中嵌套的鍵、值和訊息，包含經 JSON Unicode 逸出的 token。Artifact Registry 的錯誤 JSON 僅從已辨識的欄位重新產生。原始回應與任意 HTTP 標頭不會直接輸出。Projects 遇 429 時另外檢查[診斷所需的公開標頭](022k-verification.md#429-限流)。
 - 下一步量測持續並行與連線重用，驗證更多代理設定。

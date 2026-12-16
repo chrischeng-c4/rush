@@ -1819,6 +1819,11 @@ mod daemon_side {
                 }
                 let lookup = kind == "cluster_describe" && e.status == 404;
                 let mut rows = api.take_failed_rows();
+                if e.status == 429 && matches!(command, "projects.list" | "projects.describe") {
+                    if let Some(result) = super::errors::quota(req, command, &e, api, rows.take()) {
+                        return Some(result);
+                    }
+                }
                 if matches!(kind, "storage_buckets_list" | "storage_buckets_raw") {
                     if let Some(items) = rows {
                         let Json::Array(converted) =

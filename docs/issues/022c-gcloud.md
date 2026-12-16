@@ -39,6 +39,7 @@ gcloud 594.0.1，沿用 [017](017-gcloud.md)。
 - 呼叫端明確提供 `CLOUDSDK_AUTH_ACCESS_TOKEN` 時，分命令處理 401、403、404、部分 429、ErrorInfo、資源名稱及驗證來源提示。其他登入來源保留原有錯誤處理與快取更新。未辨識的格式不得直接轉印未遮蔽的錯誤回應。
 - SDK 會在一部分清單出錯時輸出空陣列或先前的頁面，並以狀態 1 結束。指定排序時要等全部資料，失敗時不印出未排序的列。Compute 逐區查詢的已測失敗形式會在 stderr 列出警告，保留成功列並以狀態 0 結束。空資料、沒有符合篩選條件的資料和查詢失敗分開驗證。
 - GKE describe 的 404 會再列舉一次叢集，以第一個符合名稱的地區給建議。Artifact Registry 等待地區探索成功才顯示查詢範圍。Cloud SQL、Functions、Vertex AI、Logging 與 Storage 分別核對錯誤訊息。已測版本的重試和例外見 [022k](022k-verification.md#api-錯誤與空清單)。
+- Projects 429 的詳細訊息只允許已知公開標頭和固定查詢。含游標、使用者條件或其他標頭時會保留可列印資料並改用精簡訊息。GKE 以 `ResponseError` 顯示限流錯誤。參見 [429 限流](022k-verification.md#429-限流)。
 
 ## 驗收
 

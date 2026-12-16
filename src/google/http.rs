@@ -114,6 +114,58 @@ enum JsonLayout {
     Indented,
 }
 
+/// Only the public, reproducible parts of a 429 response. Never retain
+/// arbitrary headers, user filters or continuation tokens for diagnostics.
+pub(crate) struct RateLimit {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl RateLimit {
+    fn safe(url: &str, headers: Vec<(String, String)>, token: Option<&str>) -> Option<Self> {
+        let (_, query) = url.split_once('?')?;
+        let safe = |s: &str| {
+            !token.is_some_and(|t| !t.is_empty() && s.contains(t)) && ipc::redact_secrets(s) == s
+        };
+        if !query.split('&').all(|param| {
+            matches!(param, "alt=json" | "filter=lifecycleState%3AACTIVE")
+                || param
+                    .strip_prefix("pageSize=")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }) || !safe(url)
+            || headers.len() > 16
+        {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        for (name, value) in &headers {
+            if !matches!(
+                name.as_str(),
+                "date"
+                    | "server"
+                    | "content-length"
+                    | "content-type"
+                    | "cache-control"
+                    | "expires"
+                    | "pragma"
+                    | "retry-after"
+            ) || !seen.insert(name)
+                || value.len() > 256
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:/;.,= +".contains(&b))
+                || !safe(value)
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            url: url.to_owned(),
+            headers,
+        })
+    }
+}
+
 pub struct Api<'a> {
     client: &'a mut CurlClient,
     headers: Vec<String>,
@@ -123,6 +175,7 @@ pub struct Api<'a> {
     cursors: HashSet<String>,
     failed_page: Option<Json>,
     error_layout: Option<(JsonLayout, bool)>,
+    pub(crate) rate_limit: Option<RateLimit>,
 }
 impl<'a> Api<'a> {
     pub fn new(client: &'a mut CurlClient, headers: Vec<String>) -> Self {
@@ -135,6 +188,7 @@ impl<'a> Api<'a> {
             cursors: HashSet::new(),
             failed_page: None,
             error_layout: None,
+            rate_limit: None,
         }
     }
     pub fn with_ca(mut self, ca: Option<&'a str>) -> Self {
@@ -289,6 +343,7 @@ impl<'a> Api<'a> {
 
     fn transfer(&mut self, url: &str, logs: Option<&[u8]>) -> Response<Vec<u8>> {
         self.error_layout = None;
+        self.rate_limit = None;
         if self.started.elapsed() >= Duration::from_secs(30) || self.remaining == 0 {
             return Err(Error::invalid());
         }
@@ -327,6 +382,9 @@ impl<'a> Api<'a> {
                 .headers
                 .iter()
                 .find_map(|h| h.strip_prefix("Authorization: Bearer "));
+            if response.status == 429 {
+                self.rate_limit = RateLimit::safe(url, response.headers, token);
+            }
             return Err(Error::from_response(
                 response.status,
                 parsed.unwrap_or(Json::Null),
@@ -442,6 +500,54 @@ impl<'a> Api<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_diagnostics_accept_public_metadata_only() {
+        let base = "https://cloudresourcemanager.googleapis.com/v1/projects?alt=json";
+        let header = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let token = Some("opaque-secret");
+        assert!(RateLimit::safe(
+            &format!("{base}&filter=lifecycleState%3AACTIVE&pageSize=500"),
+            vec![
+                header("server", "ESF"),
+                header("date", "Wed, 16 Dec 2026 10:11:12 GMT"),
+                header("content-type", "application/json; charset=UTF-8"),
+                header("content-length", "123")
+            ],
+            token
+        )
+        .is_some());
+        for suffix in [
+            "&pageSize=-3",
+            "&pageSize=",
+            "&pageToken=opaque",
+            "&filter=id%3Ddemo",
+            "&q=hidden",
+            "&access_token=secret",
+            "&key=secret",
+        ] {
+            assert!(RateLimit::safe(&format!("{base}{suffix}"), vec![], token).is_none());
+        }
+        for fields in [
+            vec![header("authorization", "Bearer example")],
+            vec![header("set-cookie", "private")],
+            vec![header("server", "opaque-secret")],
+            vec![header("server", "ya29.value")],
+            vec![header("server", "value\ninjected")],
+            vec![header("server", "'value'")],
+            vec![header("server", "first"), header("server", "second")],
+            vec![header("server", &"x".repeat(257))],
+            vec![header("server", "x"); 17],
+        ] {
+            assert!(RateLimit::safe(base, fields, token).is_none());
+        }
+        assert!(RateLimit::safe(
+            "https://cloudresourcemanager.googleapis.com/v1/projects/opaque-secret?alt=json",
+            vec![],
+            token
+        )
+        .is_none());
+    }
+
     #[test]
     fn transport_and_protocol_limits_are_distinct() {
         assert_eq!(

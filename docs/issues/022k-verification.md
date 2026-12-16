@@ -21,12 +21,16 @@ cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95
 cargo build --release --locked
 python3 -B scripts/google-cli-parity.py --require-all --routes
 python3 -B scripts/google-cli-parity.py --suite errors --require-all --routes
+python3 -B scripts/google-cli-parity.py --suite quota --require-all --routes
 python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
+python3 -B scripts/google-cli-parity.py --report target/google-cli.csv
 ```
 
-預設 `--suite all` 涵蓋全部命令。`--suite baseline` 可重跑初始的 317 種，`--suite kubernetes` 只驗證後續新增的 Kubernetes 命令，`--suite render` 涵蓋額外五組 Kustomize 資料和兩個入口。`--suite jsonpath` 覆蓋進階 Kubernetes JSONPath。`--suite cloud` 比對多筆 Cloud SDK 清單的請求參數和輸出。兩種語系均檢查端點路徑、filter、pageSize、maxResults、pageToken 與 includeAllScopes 的順序和內容。僅在記憶體比對合成的查詢，不保留 HTTP 認證資料。CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
+預設 `--suite all` 涵蓋全部指令形式。額外的 API 錯誤與慢速限流情境分開執行。`--suite baseline` 可重跑初始的 317 種，`--suite kubernetes` 只驗證後續新增的 Kubernetes 命令，`--suite render` 涵蓋額外五組 Kustomize 資料和兩個入口。`--suite jsonpath` 覆蓋進階 Kubernetes JSONPath。`--suite cloud` 比對多筆 Cloud SDK 清單的請求參數和輸出。兩種語系均檢查端點路徑、filter、pageSize、maxResults、pageToken 與 includeAllScopes 的順序和內容。僅在記憶體比對合成的查詢，不保留 HTTP 認證資料。CSV 路徑必須尚未存在。可用 `--filter 'kubectl logs'` 只跑單一命令群組。若已備好 [16 份指定修訂的公開 Discovery 文件](../../tests/fixtures/google/workspace/SOURCE.md)，可用 `--schema-cache` 另測 166 組離線 schema。使用 `--startup-before` 指向同樣設定建置的基準版 Rush，搭配 `--samples 200` 量測一般啟動、設定讀取和輔助程序次數。
 
 `--routes` 會在 C 和 en_US.UTF-8 下檢查 agent prefix、zsh shim、pipefail、重導向、命令替換及暫時環境變數。命令替換去掉結尾換行，二進位 `gsutil cat` 先用 Base64 保留 NUL。另用合成的 PATH wrapper、`RUSH_EXTERNAL=1`、function、alias 確認四種優先順序。每一種都檢查 stdout、stderr 與退出碼。
+
+用 `--report` 從 CSV 驗證成功形式、樣本數、並行度和欄位，再按工具計算每種命令 P50、P95 和吞吐量比值的中位數。這項操作只讀本機檔案，不需要安裝 CLI。若 CSV 只包含單一批次或子集，需提供原有的 `--suite` 或 `--filter`。錯誤案例不計時。
 
 ## API 錯誤與空清單
 
@@ -35,7 +39,21 @@ python3 -B scripts/google-cli-parity.py --require-all --samples 20 --parallel 4 
 - 307 組包含 gcloud 200、gsutil 20、gws 17、kubectl 70。依設定的主要 HTTP 回應區分為 26 組 401、154 組 403、106 組 404、6 組 429 和 15 組正常回應下的邊界情況。包含 33 組後頁失敗。273 組預期退出 1，34 組預期退出 0，包括 Compute 僅發出警告的情況。
 - 兩種語系共 614 次直接對照、6,140 次 shell 檢查，0 差異、0 跳過。逐次核對 stdout、stderr、退出碼、HTTP 方法、路徑、頁面游標與驗證標頭是否正確。HTTP 查詢內容和憑證不寫入報告。
 - 不計 OAuth、discovery 及 shell 路由，直接比對中原版共 794 次資料請求，Rush 共 748 次。每個語系有 16 組 gcloud 401 由兩次改為一次，3 組 gsutil 401 由三次改為一次。另有一組未加 `--v2` 的 Functions describe 遇 404，原版兩次，Rush 一次。測試逐項檢查差額，不會為了比對次數重送失效 token。
-- [八組 Rust 測試](../../tests/google/errors.rs) 覆蓋權限、服務提示、錯誤內容遮蔽、空清單、後頁錯誤保留前頁、表格、受損回應和不重放。這批完成後 macOS 串行測試 394 項通過、0 失敗、2 項既有忽略，行覆蓋率 95.19%（60,502 / 63,562）。
+- `2e08ea3` 的[八組 Rust 測試](../../tests/google/errors.rs) 覆蓋權限、服務提示、錯誤內容遮蔽、空清單、後頁錯誤保留前頁、表格、受損回應和不重放。這批完成後 macOS 串行測試 394 項通過、0 失敗、2 項既有忽略，行覆蓋率 95.19%（60,502 / 63,562）。
+
+### 429 限流
+
+`--suite quota` 另測 Cloud SDK 的 Projects list JSON 和 value、Projects describe 與 GKE clusters list。測試伺服器固定 HTTP Date，兩個程式的輸出不做任何正規化。原版會等待退避，這批需數分鐘。兩種語系共 8 次直接比對、80 次 shell 路徑檢查，無差異和跳過。原版每組嘗試 5 次，Rush 只請求 1 次。兩者分別有 40 和 8 次資料請求。暫時限流後自行恢復的服務可能因此回傳不同結果。
+
+只有使用明確 token、固定查詢和已知錯誤格式時，Projects 才會按格式重建詳細診斷。出現自訂篩選條件、分頁游標、重複或未知標頭、回送憑證等情況時，改用精簡錯誤訊息。這部分不保證 stderr 與原版相同。先前已取得的列仍交由清單格式器處理。保護範圍由 `quota_diagnostics_accept_public_metadata_only` 和 `rate_limited_projects_keep_the_printer_without_exposing_filters_and_page_tokens` 測試。
+
+## 最後一輪建置與回歸
+
+- 最終 release 的三套命令驗收共 1,568 次原版對照、15,680 次 shell 路徑檢查，0 差異、0 跳過。計算方式為 473 種指令、307 組 API 錯誤與邊界情況及 4 組慢速限流，各跑兩種語系。每個直接對照都有十次額外的路徑驗證。這些數字不代表 784 種不同命令，也未計入另外的 schema、啟動或效能量測。
+- 以 `RUST_TEST_THREADS=1 TMPDIR=/private/tmp` 執行相同的 Cargo 覆蓋率檢查。macOS 共 33 個測試執行檔，396 項通過、0 失敗，60,624 / 63,692 行（95.18%）。兩項原本標記忽略的壓力測試 `search_matrix` 和 `many_random_commands` 未執行。沒有降低門檻、增加忽略或重設個人環境。
+- 離線報表已對照五批原有的 460 筆成功形式與 Kustomize 的 4 筆延長量測。另以暫存檔確認缺行、重複命令、NaN、無效百分位數、欄位變更及混合樣本數均報錯。可用 [報表模組](../../scripts/google_cli_report.py) 重算表中比值。
+- macOS `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通過。Linux `x86_64-unknown-linux-musl` 的 `cargo build --locked --all-targets` 和一般 Clippy 交叉檢查成功，未執行 Linux 測試。Linux 仍有既有的 libc 時間型別棄用、APFS 測試未使用匯入與函式、APFS 模組不必要轉型警告。沒有新增相依，`cargo tree --depth 1` 只有 `libc 0.2.191`。
+- 兩個 Kustomize 入口各核對 9 組 fixture，18 次均與版本庫內的預期 YAML 逐位元組一致。16 份完整公開 Discovery 的 166 次離線 schema 檢查都相符。實際安裝目錄的 [20 次本機命令檢查](022a-routing.md#證據與下一步) 全部走行程內路徑。
 
 ## 驗收
 

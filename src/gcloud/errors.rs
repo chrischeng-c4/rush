@@ -2,6 +2,7 @@
 //! Keep server data separate from CLI status and never print raw headers.
 use crate::google::http::{self, Api, Error};
 use crate::ipc::Json;
+use std::fmt::Write;
 
 pub(super) const EMPTY_ZONE: &str =
     "WARNING: The following filter keys were not present in any resource : zone\n";
@@ -26,7 +27,53 @@ fn inline_error<'a>(req: &Json, e: &'a Error) -> Option<&'a Json> {
 /// the known API error envelope from decoded and redacted fields, not a
 /// raw upstream response (which might be HTML, headers, or credentials).
 pub(super) fn repositories(req: &Json, e: &Error, api: &Api<'_>, banner: &str) -> Option<Json> {
-    let error = inline_error(req, e)?;
+    inline_error(req, e)?;
+    let text = envelope(e, api)?;
+    Some(http::result(
+        1,
+        String::new(),
+        format!("{banner}ERROR: (gcloud.artifacts.repositories.list) {text}\n"),
+    ))
+}
+
+/// Resource Manager's diagnostic includes an HTTP dump. Restrict the
+/// verbose form to public metadata and known Google error envelopes.
+pub(super) fn quota(
+    req: &Json,
+    command: &str,
+    error: &Error,
+    api: &Api<'_>,
+    rows: Option<Vec<Json>>,
+) -> Option<Json> {
+    inline_error(req, error)?;
+    let detail = if let (Some(limit), Some(body)) = (&api.rate_limit, envelope(error, api)) {
+        let mut fields = String::new();
+        for (name, value) in &limit.headers {
+            let _ = write!(fields, "'{name}': '{value}', ");
+        }
+        format!(
+            "HttpError accessing <{}>: response: <{{{fields}'status': 429}}>, content <{body}>\n\
+             This may be due to network connectivity issues. Please check your network settings, \
+             and the status of the service you are trying to reach.",
+            limit.url
+        )
+    } else {
+        format!("HTTPError 429: {}", error.message())
+    };
+    let output = if command == "projects.list" {
+        http::pretty(Json::Array(rows.unwrap_or_default()))
+    } else {
+        String::new()
+    };
+    Some(http::result(
+        1,
+        output,
+        format!("ERROR: (gcloud.{command}) {detail}\n"),
+    ))
+}
+
+fn envelope(e: &Error, api: &Api<'_>) -> Option<String> {
+    let error = e.body.get("error")?;
     error.get_str("message")?;
     if e.body.as_object()?.len() != 1
         || error.as_object()?.iter().any(|(k, v)| match k.as_str() {
@@ -48,12 +95,7 @@ pub(super) fn repositories(req: &Json, e: &Error, api: &Api<'_>, banner: &str) -
     {
         return None;
     }
-    let text = api.error_json(e)?;
-    Some(http::result(
-        1,
-        String::new(),
-        format!("{banner}ERROR: (gcloud.artifacts.repositories.list) {text}\n"),
-    ))
+    api.error_json(e)
 }
 
 fn valid_details(value: &Json) -> bool {

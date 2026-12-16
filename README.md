@@ -116,7 +116,7 @@ rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
 
 `kustomize build` 與 `kubectl kustomize` 使用相同的本機渲染器，涵蓋常見 overlay、patch、多行設定、ConfigMap 與 Secret 產生器。詳細限制和輸入範例見 [022g](docs/issues/022g-kustomize.md)。
 
-每次 daemon 回覆上限是 16 MiB。`gsutil cat` 以 1 MiB 分段驗證並輸出，`gws --page-all` 逐頁讀取。中斷後已輸出的片段會保留，Rush 不會自動從頭重跑。設定 `RUSH_EXTERNAL=1` 可要求執行原版 CLI。
+每次 daemon 回覆上限是 16 MiB。`gsutil cat` 以 1 MiB 分段驗證並輸出，`gws --page-all` 逐頁讀取。中斷後已輸出的片段會保留，Rush 不會自動從頭重跑。遇到限流時 Rush 直接回報，不會等待 Cloud SDK 的自動重試。詳細差異見 [022k](docs/issues/022k-verification.md#429-限流)。設定 `RUSH_EXTERNAL=1` 可要求執行原版 CLI。
 
 [支援矩陣與回退限制](docs/issues/022-google-cli.md) · [原版差分測試](scripts/google-cli-parity.py) · [效能量測](BENCHMARKS.md#google-cli-022)
 
