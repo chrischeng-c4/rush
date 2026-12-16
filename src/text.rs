@@ -87,7 +87,7 @@ impl LineCursor {
     }
 
     /// Split complete records without copying. Keep a final newline for
-    /// commands such as sed '$p' until another byte or EOF rules out a tie.
+    /// sed '$p' until another byte or EOF tells us this is the last line.
     pub fn each_line(
         &mut self,
         data: &mut Vec<u8>,
@@ -175,7 +175,7 @@ impl<'a> Lines<'a> {
                     self.buf.drain(..self.pos);
                     self.pos = 0;
                 }
-                if io.pipe_closed() {
+                if io.failed || (fd == 0 && io.pipe_closed()) {
                     if fd != 0 {
                         sys::close(fd);
                     }
@@ -678,7 +678,7 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut failed = false;
     for (p, data) in paths.iter().zip(&loaded) {
-        if io.pipe_closed() {
+        if io.failed {
             break;
         }
         match data {

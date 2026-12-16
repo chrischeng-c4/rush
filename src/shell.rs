@@ -1540,10 +1540,10 @@ impl Shell {
         self.run_pipe_groups(cmds, None, None)
     }
 
-    fn run_pipe_groups<'a>(
+    fn run_pipe_groups(
         &mut self,
-        cmds: &'a [Command],
-        mut group: Option<fusion::Group<'a>>,
+        cmds: &[Command],
+        mut group: Option<fusion::Group>,
         external_first: Option<&[String]>,
     ) -> R {
         let n = cmds.len();
