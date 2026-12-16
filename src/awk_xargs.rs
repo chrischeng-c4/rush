@@ -55,23 +55,34 @@ pub fn run_awk(args: &[String], io: &mut Io) -> Option<i32> {
     Some(exec_awk(&cfg, &prog, io))
 }
 
-/// Entry point for in-process `xargs` dispatch from `src/tools.rs`.
-pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
-    let cfg = parse_xargs_cli(args)?;
-    if cfg.nul && io.capture {
-        return None;
-    }
+fn read_only_child(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "echo" | "cat" | "grep" | "wc" | "jq" | "head" | "tail" | "basename" | "dirname"
+    )
+}
 
-    // Ensure child command resolves to the system binary (not a custom PATH wrapper).
+pub fn can_pipe_xargs(args: &[String]) -> bool {
+    parse_xargs_cli(args).is_some_and(|cfg| read_only_child(cfg.cmd))
+}
+
+fn initial_argv(cfg: &XargsCli<'_>) -> Option<Vec<String>> {
     if !child_resolves_to_system(cfg.cmd) {
         return None;
     }
+    let mut argv = Vec::with_capacity(1 + cfg.init_args.len());
+    argv.push(cfg.cmd.to_string());
+    argv.extend(cfg.init_args.iter().cloned());
+    Some(argv)
+}
 
-    // Static guard check on `[cmd, init_args...]` before consuming stdin.
-    let mut init_argv = Vec::with_capacity(1 + cfg.init_args.len());
-    init_argv.push(cfg.cmd.to_string());
-    init_argv.extend(cfg.init_args.iter().cloned());
-    if let Some(reason) = crate::guard::deny_argv(&init_argv) {
+pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32> {
+    let cfg = parse_xargs_cli(args)?;
+    if cfg.nul && io.capture && !io.is_pipe() {
+        return None;
+    }
+    let argv = initial_argv(&cfg)?;
+    if let Some(reason) = crate::guard::deny_argv(&argv) {
         if guard_active {
             crate::agent::blocked(&reason);
         }
@@ -79,15 +90,69 @@ pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32
     }
 
     if cfg.nul {
-        return Some(exec_nul_xargs(args, &cfg, init_argv, io, guard_active));
+        let mut batch = NulBatch::new(argv);
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = sys::read_fd(0, &mut buf);
+            if n < 0 {
+                msg(io, &format!("xargs: {}", sys::strerror(sys::errno())));
+                return Some(1);
+            }
+            data.extend_from_slice(&buf[..n as usize]);
+            if let Some(code) = batch.push(args, &mut data, n == 0, io, guard_active) {
+                return Some(code);
+            }
+        }
     }
-    Some(exec_xargs(&cfg, io, guard_active))
+    Some(exec_xargs(&cfg, &sys::read_all(0), io, guard_active))
 }
 
-/// Returns `true` if the `awk` CLI arguments specify at least one explicit file operand.
-/// Used by pipeline fusion to avoid consuming shell stdin when `awk` is stage 0.
-pub fn awk_has_files(args: &[String]) -> bool {
-    parse_awk_cli(args).is_some_and(|c| !c.files.is_empty())
+pub fn xargs_filter(args: &[String], guard: bool) -> Option<sys::Filter> {
+    let cfg = parse_xargs_cli(args)?;
+    let argv = initial_argv(&cfg)?;
+    if !read_only_child(cfg.cmd) || crate::guard::deny_argv(&argv).is_some() {
+        return None;
+    }
+    let args = args.to_vec();
+    if cfg.nul {
+        let mut batch = NulBatch::new(argv);
+        return Some(Box::new(move |data, eof, io| {
+            batch.push(&args, data, eof, io, guard)
+        }));
+    }
+    Some(Box::new(move |data, eof, io| {
+        eof.then(|| exec_xargs(&parse_xargs_cli(&args).unwrap(), data, io, guard))
+    }))
+}
+
+pub fn awk_filter(args: &[String]) -> Option<sys::Filter> {
+    let cfg = parse_awk_cli(args)?;
+    if !cfg.files.is_empty() {
+        return None;
+    }
+    let prog = parse_awk_program(cfg.program, true)?;
+    let sep = cfg.sep;
+    let (mut nr, mut matched) = (0, 0);
+    let mut out = Vec::with_capacity(256);
+    let mut fields = Vec::new();
+    Some(Box::new(move |data, eof, io| {
+        text::each_line(data, eof, false, |line, _, _| {
+            awk_line(
+                line,
+                "",
+                &sep,
+                &prog,
+                &mut nr,
+                &mut matched,
+                &mut fields,
+                &mut out,
+                io,
+            )
+            .err()
+        })
+        .or_else(|| eof.then(|| awk_end(&prog, nr, matched, io)))
+    }))
 }
 
 /// Static classifier helper for `src/form.rs`: returns `true` when `awk` arguments
@@ -1004,6 +1069,41 @@ fn emit_record(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn awk_line(
+    line: &[u8],
+    file_label: &str,
+    sep: &Sep,
+    prog: &AwkProgram,
+    nr: &mut u64,
+    match_count: &mut u64,
+    fields: &mut Vec<(usize, usize)>,
+    out_line: &mut Vec<u8>,
+    io: &mut Io,
+) -> Result<(), i32> {
+    *nr += 1;
+    match prog {
+        AwkProgram::EndPrintNr => Ok(()),
+        AwkProgram::MatchCount { matcher, .. } => {
+            if matcher.is_match(line) {
+                *match_count += 1;
+            }
+            Ok(())
+        }
+        AwkProgram::Record { filter, action } => {
+            let matched = match filter {
+                RuleFilter::All => true,
+                RuleFilter::Line(m) => m.is_match(line),
+                RuleFilter::Nr(p) => p.eval(*nr),
+            };
+            if matched {
+                emit_record(line, *nr, file_label, sep, action, fields, out_line, io)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_awk_fd(
     fd: i32,
     file_label: &str,
@@ -1018,45 +1118,25 @@ fn process_awk_fd(
     let mut pending: Vec<u8> = Vec::new();
     let mut fields: Vec<(usize, usize)> = Vec::new();
 
-    let mut handle_line = |line: &[u8],
-                           nr: &mut u64,
-                           match_count: &mut u64,
-                           out_line: &mut Vec<u8>,
-                           io: &mut Io|
-     -> Result<(), i32> {
-        *nr += 1;
-        match prog {
-            AwkProgram::EndPrintNr => Ok(()),
-            AwkProgram::MatchCount { matcher, .. } => {
-                if matcher.is_match(line) {
-                    *match_count += 1;
-                }
-                Ok(())
-            }
-            AwkProgram::Record { filter, action } => {
-                let matched = match filter {
-                    RuleFilter::All => true,
-                    RuleFilter::Line(m) => m.is_match(line),
-                    RuleFilter::Nr(p) => p.eval(*nr),
-                };
-                if matched {
-                    emit_record(
-                        line,
-                        *nr,
-                        file_label,
-                        sep,
-                        action,
-                        &mut fields,
-                        out_line,
-                        io,
-                    )?;
-                }
-                Ok(())
-            }
-        }
-    };
+    let mut handle_line =
+        |line: &[u8], nr: &mut u64, matched: &mut u64, out: &mut Vec<u8>, io: &mut Io| {
+            awk_line(
+                line,
+                file_label,
+                sep,
+                prog,
+                nr,
+                matched,
+                &mut fields,
+                out,
+                io,
+            )
+        };
 
     loop {
+        if io.pipe_closed() {
+            return Ok(());
+        }
         let n = sys::read_fd(fd, &mut read_buf);
         if n < 0 {
             let e = sys::errno();
@@ -1144,6 +1224,10 @@ fn exec_awk(cfg: &AwkCli<'_>, prog: &AwkProgram, io: &mut Io) -> i32 {
         }
     }
 
+    awk_end(prog, nr, match_count, io)
+}
+
+fn awk_end(prog: &AwkProgram, nr: u64, match_count: u64, io: &mut Io) -> i32 {
     match prog {
         AwkProgram::EndPrintNr => {
             io.str(&format!("{nr}\n"));
@@ -1201,13 +1285,7 @@ fn xargs_options<'a>(
     };
     // Only admit commands that cannot use input records to select another
     // program or mutate files. Leave all other -0 forms to the host xargs.
-    if !is_supported_xargs_cmd(cmd)
-        || (nul
-            && !matches!(
-                cmd,
-                "echo" | "cat" | "grep" | "wc" | "jq" | "head" | "tail" | "basename" | "dirname"
-            ))
-    {
+    if !is_supported_xargs_cmd(cmd) || (nul && !read_only_child(cmd)) {
         return None;
     }
     Some((i, no_run_if_empty, nul, cmd))
@@ -1422,99 +1500,180 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
     run_external_child(argv, io)
 }
 
-/// Admit a bounded single batch. xargs implementations pick different command
-/// line limits based on the host and environment. If the input is large or
-/// contains non-UTF-8 names, the host xargs must see the original byte stream
-/// exactly once, before any child runs.
-fn exec_nul_xargs(
-    args: &[String],
-    cfg: &XargsCli<'_>,
-    mut argv: Vec<String>,
-    io: &mut Io,
-    guard_active: bool,
-) -> i32 {
-    const MAX_BYTES: usize = 64 * 1024;
-    const MAX_ARGS: usize = 4096;
-    let base_size: usize = argv.iter().map(|s| s.len() + 1).sum();
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut fields = argv.len();
-    loop {
-        let n = sys::read_fd(0, &mut buf);
-        if n < 0 {
-            msg(io, &format!("xargs: {}", sys::strerror(sys::errno())));
-            return 1;
-        }
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n as usize];
-        fields += chunk.iter().filter(|&&b| b == 0).count();
-        data.extend_from_slice(chunk);
-        if data.len() + base_size >= MAX_BYTES || fields >= MAX_ARGS {
-            return forward_xargs(args, &data, io);
+/// Share one batch decision between an actual pipe and an in-memory edge.
+/// The host gets the unmodified prefix and all later chunks before any
+/// native batch has been executed.
+struct NulBatch {
+    argv: Vec<String>,
+    bytes: usize,
+    fields: usize,
+    scanned: usize,
+    host: Option<HostXargs>,
+}
+
+impl NulBatch {
+    fn new(argv: Vec<String>) -> Self {
+        let bytes = argv.iter().map(|s| s.len() + 1).sum();
+        Self {
+            bytes,
+            fields: argv.len(),
+            argv,
+            scanned: 0,
+            host: None,
         }
     }
-    let Ok(text) = std::str::from_utf8(&data) else {
-        return forward_xargs(args, &data, io);
-    };
-    let initial = argv.len();
-    argv.reserve(fields - initial);
-    // An unterminated final record is an argument too. BSD ignores empty
-    // records. GNU xargs keeps them and by default runs once on empty input.
-    for item in text.split_terminator('\0') {
-        if !cfg!(target_os = "macos") || !item.is_empty() {
-            argv.push(item.to_owned());
+
+    fn push(
+        &mut self,
+        args: &[String],
+        data: &mut Vec<u8>,
+        eof: bool,
+        io: &mut Io,
+        guard: bool,
+    ) -> Option<i32> {
+        if self.host.is_none() {
+            self.fields += data[self.scanned..].iter().filter(|&&b| b == 0).count();
+            self.scanned = data.len();
+            if data.len() + self.bytes < 64 * 1024 && self.fields < 4096 {
+                if !eof {
+                    return None;
+                }
+                if let Ok(text) = std::str::from_utf8(data) {
+                    let cfg = parse_xargs_cli(args).unwrap();
+                    let mut argv = std::mem::take(&mut self.argv);
+                    let initial = argv.len();
+                    argv.reserve(self.fields - initial);
+                    // BSD ignores empty records. A final unterminated record counts.
+                    for item in text.split_terminator('\0') {
+                        if !cfg!(target_os = "macos") || !item.is_empty() {
+                            argv.push(item.to_owned());
+                        }
+                    }
+                    if argv.len() == initial && (cfg!(target_os = "macos") || cfg.no_run_if_empty) {
+                        return Some(0);
+                    }
+                    return Some(match exec_xargs_batch(&argv, io, guard) {
+                        Ok(st) => {
+                            map_xargs_child_status(cfg.cmd, st, io).unwrap_or_else(|abort| abort)
+                        }
+                        Err(code) => code,
+                    });
+                }
+            }
+            if std::env::var_os("RUSH_TOOL_STRICT").is_some() {
+                msg(io, "rush: xargs: not an in-process form");
+                return Some(125);
+            }
+            match HostXargs::new(args, io.is_pipe()) {
+                Ok(host) => self.host = Some(host),
+                Err(e) => return Some(spawn_err_status("xargs", e, io)),
+            }
         }
-    }
-    if argv.len() == initial && (cfg!(target_os = "macos") || cfg.no_run_if_empty) {
-        return 0;
-    }
-    match exec_xargs_batch(&argv, io, guard_active) {
-        Ok(st) => map_xargs_child_status(cfg.cmd, st, io).unwrap_or_else(|abort| abort),
-        Err(code) => code,
+        let host = self.host.as_mut().unwrap();
+        let ok = host.send(data, io);
+        data.clear();
+        (eof || !ok).then(|| host.finish(io, ok))
     }
 }
 
-/// Only used for the fixed, read-only -0 command set. Stdout goes straight to
-/// the next pipeline stage, so the parent never has to buffer child output.
-fn forward_xargs(args: &[String], prefix: &[u8], io: &mut Io) -> i32 {
-    use std::io::Write;
-    debug_assert!(!io.capture);
-    if std::env::var_os("RUSH_TOOL_STRICT").is_some() {
-        msg(io, "rush: xargs: not an in-process form");
-        return 125;
-    }
-    io.flush();
-    let mut child = match ProcessCommand::new("/usr/bin/xargs")
-        .args(args)
-        .stdin(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => return spawn_err_status("xargs", err, io),
-    };
-    let mut input = child.stdin.take().expect("piped xargs stdin");
-    let mut buf = [0u8; 16384];
-    let mut ok = input.write_all(prefix).is_ok();
-    while ok {
-        let n = sys::read_fd(0, &mut buf);
-        if n <= 0 {
-            ok = n == 0;
-            break;
+/// Only a declined -0 batch needs this bridge. A fused consumer reads the
+/// host's stdout while sending stdin, so neither pipe can fill and deadlock.
+struct HostXargs(std::process::Child);
+
+impl HostXargs {
+    fn new(args: &[String], capture: bool) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let mut cmd = ProcessCommand::new("/usr/bin/xargs");
+        cmd.args(args).stdin(Stdio::piped());
+        if capture {
+            cmd.stdout(Stdio::piped());
         }
-        ok = input.write_all(&buf[..n as usize]).is_ok();
+        let mut host = Self(cmd.spawn()?);
+        let fd = host.0.stdin.as_mut().unwrap().as_raw_fd();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1);
+        }
+        if capture && unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(host)
     }
-    drop(input);
-    match child.wait() {
-        Ok(status) if ok || !status.success() => exit_status_code(status),
-        _ => 1,
+
+    fn send(&mut self, mut bytes: &[u8], io: &mut Io) -> bool {
+        use std::io::{ErrorKind, Write};
+        use std::os::fd::AsRawFd;
+        let stdin = self.0.stdin.as_mut().unwrap();
+        let Some(stdout) = &self.0.stdout else {
+            return stdin.write_all(bytes).is_ok();
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut buf = [0u8; 16384];
+        while !bytes.is_empty() {
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                if sys::errno() == libc::EINTR {
+                    continue;
+                }
+                return false;
+            }
+            if fds[1].revents != 0 {
+                let n = sys::read_fd(fds[1].fd, &mut buf);
+                if n <= 0 {
+                    return false;
+                }
+                io.write(&buf[..n as usize]);
+                if io.pipe_closed() {
+                    return false;
+                }
+            }
+            if fds[0].revents != 0 {
+                match stdin.write(bytes) {
+                    Ok(0) => return false,
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, io: &mut Io, mut ok: bool) -> i32 {
+        use std::os::fd::AsRawFd;
+        drop(self.0.stdin.take());
+        if let Some(stdout) = self.0.stdout.take() {
+            ok &= tools::copy_fd(stdout.as_raw_fd(), io).is_ok();
+        }
+        match self.0.wait() {
+            Ok(status) if ok || !status.success() => exit_status_code(status),
+            _ => 1,
+        }
     }
 }
 
-fn exec_xargs(cfg: &XargsCli<'_>, io: &mut Io, guard_active: bool) -> i32 {
-    let data = sys::read_all(0);
-    let tokens = match tokenize_xargs_input(&data) {
+impl Drop for HostXargs {
+    fn drop(&mut self) {
+        // Also reap on a read error or when downstream stopped early.
+        drop(self.0.stdin.take());
+        drop(self.0.stdout.take());
+        let _ = self.0.wait();
+    }
+}
+
+fn exec_xargs(cfg: &XargsCli<'_>, data: &[u8], io: &mut Io, guard_active: bool) -> i32 {
+    let tokens = match tokenize_xargs_input(data) {
         Ok(t) => t,
         Err(err_msg) => {
             msg(io, err_msg);

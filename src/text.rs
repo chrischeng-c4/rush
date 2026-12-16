@@ -67,6 +67,31 @@ fn plain_operands(files: &[String]) -> bool {
     })
 }
 
+/// Split complete records without copying. Keep the last record until
+/// EOF only for commands that address the last line, such as sed '$p'.
+pub fn each_line(
+    data: &mut Vec<u8>,
+    eof: bool,
+    lookahead: bool,
+    mut line: impl FnMut(&[u8], bool, bool) -> Option<i32>,
+) -> Option<i32> {
+    let mut at = 0;
+    while at < data.len() {
+        let next = data[at..].iter().position(|&b| b == b'\n').map(|p| at + p);
+        let end = next.unwrap_or(data.len());
+        let n = end + usize::from(next.is_some());
+        if !eof && (next.is_none() || (lookahead && n == data.len())) {
+            break;
+        }
+        if let Some(code) = line(&data[at..end], next.is_some(), eof && n == data.len()) {
+            return Some(code);
+        }
+        at = n;
+    }
+    data.drain(..at);
+    None
+}
+
 /// Reads lines from the files in order, or from standard input.
 struct Lines<'a> {
     prog: &'static str,
@@ -109,6 +134,13 @@ impl<'a> Lines<'a> {
                 if self.pos > 0 {
                     self.buf.drain(..self.pos);
                     self.pos = 0;
+                }
+                if io.pipe_closed() {
+                    if fd != 0 {
+                        sys::close(fd);
+                    }
+                    self.fd = None;
+                    return None;
                 }
                 // read into the free space at the end of the buffer
                 let len = self.buf.len();
@@ -355,7 +387,7 @@ impl Grep {
 
     fn lines(&mut self, st: &mut GrepFile, data: &[u8], io: &mut Io) {
         let mut pos = 0;
-        while pos < data.len() && !st.stop {
+        while pos < data.len() && !st.stop && !io.failed {
             let end = data[pos..]
                 .iter()
                 .position(|c| *c == b'\n')
@@ -395,7 +427,7 @@ fn grep_walk(dir: &str, out: &mut Vec<String>) -> Option<()> {
 }
 
 /// `grep` with regular expressions, more than one file, `-r`, `-l`, `-o` and context lines.
-pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
+fn grep_args(args: &[String]) -> Option<(Grep, &[String], bool)> {
     if std::env::var_os("GREP_OPTIONS").is_some() {
         return None;
     }
@@ -522,8 +554,38 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
         }
     }
 
+    g.show_name = !no_name && (with_name || recursive || files.len() > 1);
+    Some((g, files, recursive))
+}
+
+pub fn grep_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
+    let (mut g, [], false) = grep_args(args)? else {
+        return None;
+    };
+    if pipefail && (g.quiet || g.list) {
+        return None;
+    }
+    let mut st = GrepFile::new("(standard input)");
+    let mut first = true;
+    Some(Box::new(move |data, eof, io| {
+        if first {
+            first = false;
+            st.binary = !g.count && !g.quiet && !g.list && data.contains(&0);
+        }
+        let end = crate::tools::complete_lines(data, eof);
+        g.lines(&mut st, &data[..end], io);
+        data.drain(..end);
+        (eof || st.stop).then(|| {
+            g.finish(&st, io);
+            i32::from(!g.matched_any)
+        })
+    }))
+}
+
+pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut g, files, recursive) = grep_args(args)?;
+    let loc = locale("LC_CTYPE");
     if files.is_empty() && !recursive {
-        g.show_name = with_name;
         return Some(grep_stdin(&mut g, io));
     }
 
@@ -554,7 +616,6 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
             paths.push(f.clone());
         }
     }
-    g.show_name = !no_name && (with_name || recursive || files.len() > 1);
     let mut total: u64 = 0;
     let mut loaded: Vec<Result<Vec<u8>, i32>> = Vec::with_capacity(paths.len());
     for p in &paths {
@@ -574,6 +635,9 @@ pub fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut failed = false;
     for (p, data) in paths.iter().zip(&loaded) {
+        if io.pipe_closed() {
+            break;
+        }
         match data {
             Err(e) => {
                 msg(io, &format!("grep: {p}: {}", sys::strerror(*e)));
@@ -625,7 +689,7 @@ fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
             g.lines(&mut st, &buf[..=last], io);
             buf.drain(..=last);
         }
-        if st.stop {
+        if st.stop || io.pipe_closed() {
             break;
         }
     }
@@ -874,7 +938,13 @@ fn sed_parse(src: &str, ere: bool, utf8: bool, out: &mut Vec<SedItem>) -> Option
     Some(())
 }
 
-pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
+struct Sed {
+    quiet: bool,
+    check_utf8: bool,
+    items: Vec<SedItem>,
+}
+
+fn sed_args(args: &[String]) -> Option<(Sed, &[String])> {
     let loc = locale("LC_CTYPE");
     if loc == Locale::Other {
         return None;
@@ -919,25 +989,26 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
         .iter()
         .any(|it| matches!(it.addr, Addr::Re(_)) || matches!(it.cmd, SedCmd::Subst { .. }));
 
-    // the place in standard input after the lines that were used; -1: it has none (a pipe)
-    let mut place = if files.is_empty() {
-        unsafe { libc::lseek(0, 0, libc::SEEK_CUR) }
-    } else {
-        -1
-    };
-    let mut rd = Lines::new("sed", files);
-    let mut cur = rd.next(io);
-    let mut n: u64 = 0;
-    while let Some((mut line, nl)) = cur {
-        let next = rd.next(io);
-        let last = next.is_none();
-        // only the last line of the input can be without a newline
-        let had_nl = nl || !last;
-        n += 1;
-        if place >= 0 {
-            place += line.len() as libc::off_t + nl as libc::off_t;
-        }
-        if utf8 && uses_regex && std::str::from_utf8(&line).is_err() {
+    Some((
+        Sed {
+            quiet,
+            check_utf8: utf8 && uses_regex,
+            items,
+        },
+        files,
+    ))
+}
+
+impl Sed {
+    fn line(
+        &self,
+        mut line: Vec<u8>,
+        had_nl: bool,
+        last: bool,
+        n: u64,
+        io: &mut Io,
+    ) -> Option<i32> {
+        if self.check_utf8 && std::str::from_utf8(&line).is_err() {
             msg(io, "sed: RE error: illegal byte sequence");
             return Some(1);
         }
@@ -948,7 +1019,7 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
             }
         };
         let (mut deleted, mut quit) = (false, false);
-        for it in &items {
+        for it in &self.items {
             let on = match &it.addr {
                 Addr::Always => true,
                 Addr::Line(a) => n == *a,
@@ -1009,10 +1080,55 @@ pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
                 }
             }
         }
-        if !deleted && !quiet {
+        if !deleted && !self.quiet {
             out(io, &line);
         }
-        if quit {
+        (quit || io.failed).then_some(0)
+    }
+}
+
+pub fn sed_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
+    let (script, []) = sed_args(args)? else {
+        return None;
+    };
+    if pipefail && script.items.iter().any(|it| matches!(it.cmd, SedCmd::Quit)) {
+        return None;
+    }
+    let lookahead = script.items.iter().any(|it| matches!(it.addr, Addr::Last));
+    let mut n = 0;
+    Some(Box::new(move |data, eof, io| {
+        each_line(data, eof, lookahead, |line, nl, last| {
+            n += 1;
+            script.line(line.to_vec(), nl, last, n, io)
+        })
+        .or(eof.then_some(0))
+    }))
+}
+
+pub fn sed(args: &[String], io: &mut Io) -> Option<i32> {
+    let (script, files) = sed_args(args)?;
+    // the place in standard input after the lines that were used; -1: it has none (a pipe)
+    let mut place = if files.is_empty() {
+        unsafe { libc::lseek(0, 0, libc::SEEK_CUR) }
+    } else {
+        -1
+    };
+    let mut rd = Lines::new("sed", files);
+    let mut cur = rd.next(io);
+    let mut n: u64 = 0;
+    while let Some((line, nl)) = cur {
+        let next = rd.next(io);
+        let last = next.is_none();
+        // only the last line of the input can be without a newline
+        let had_nl = nl || !last;
+        n += 1;
+        if place >= 0 {
+            place += line.len() as libc::off_t + nl as libc::off_t;
+        }
+        if let Some(code) = script.line(line, had_nl, last, n, io) {
+            if code != 0 {
+                return Some(code);
+            }
             if place >= 0 {
                 // the next command that reads this file goes on after the last line
                 unsafe { libc::lseek(0, place, libc::SEEK_SET) };
@@ -1122,7 +1238,16 @@ fn system(program: &str, flags: &[String], data: &[u8], io: &mut Io) -> Option<i
     Some(out.status.code().unwrap_or(2))
 }
 
-pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
+#[derive(Clone, Copy)]
+struct Sort {
+    reverse: bool,
+    numeric: bool,
+    unique: bool,
+    grouped: bool,
+    loc: Locale,
+}
+
+fn sort_args(args: &[String]) -> Option<(Sort, &[String])> {
     let (mut reverse, mut numeric, mut unique) = (false, false, false);
     let mut i = 0;
     while i < args.len() {
@@ -1155,7 +1280,30 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     if grouped && files.is_empty() {
         return None;
     }
-    let sep = None;
+    Some((
+        Sort {
+            reverse,
+            numeric,
+            unique,
+            grouped,
+            loc,
+        },
+        files,
+    ))
+}
+
+pub fn sort_filter(args: &[String]) -> Option<sys::Filter> {
+    let (cfg, []) = sort_args(args)? else {
+        return None;
+    };
+    let flags = args.to_vec();
+    Some(Box::new(move |data, eof, io| {
+        eof.then(|| sort_data(cfg, &flags, true, data, io).unwrap_or(2))
+    }))
+}
+
+pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
+    let (cfg, files) = sort_args(args)?;
     if files
         .iter()
         .any(|f| f.starts_with('-') || !stat(f).is_some_and(|st| is_reg(&st)))
@@ -1177,19 +1325,37 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
             }
         }
     }
+    sort_data(
+        cfg,
+        &args[..args.len() - files.len()],
+        files.is_empty(),
+        &data,
+        io,
+    )
+}
+
+fn sort_data(cfg: Sort, flags: &[String], stdin: bool, data: &[u8], io: &mut Io) -> Option<i32> {
+    let Sort {
+        reverse,
+        numeric,
+        unique,
+        grouped,
+        loc,
+    } = cfg;
+    let sep = None;
     if grouped && data.contains(&b',') {
         return None;
     }
     let mut collate = loc == Locale::Utf8;
-    if collate && std::str::from_utf8(&data).is_err() {
-        if !files.is_empty() {
+    if collate && std::str::from_utf8(data).is_err() {
+        if !stdin {
             return None;
         }
         msg(io, "sort: Illegal byte sequence");
         return Some(2);
     }
     if collate && data.contains(&0) {
-        if !files.is_empty() {
+        if !stdin {
             return None;
         }
         collate = false;
@@ -1197,9 +1363,15 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
     // Names that are equal in the locale, such as CJK lines on macOS, come out of the
     // real `sort` in an order of its own
     if collate && !data.is_ascii() {
-        return system("/usr/bin/sort", &args[..i], &data, io);
+        return system("/usr/bin/sort", flags, data, io).or_else(|| {
+            // stdin has already been read. Never ask a second sort to read EOF.
+            stdin.then(|| {
+                msg(io, "rush: sort: cannot forward standard input");
+                2
+            })
+        });
     }
-    let lines = split_lines(&data);
+    let lines = split_lines(data);
     let nums: Vec<Num> = if numeric {
         lines.iter().map(|l| parse_num(l, sep)).collect()
     } else {
@@ -1256,6 +1428,9 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
         order.dedup_by(|b, a| key(*a, *b) == std::cmp::Ordering::Equal);
     }
     for k in order {
+        if io.failed {
+            break;
+        }
         io.write(lines[k]);
         io.write(b"\n");
     }
@@ -1264,7 +1439,15 @@ pub fn sort(args: &[String], io: &mut Io) -> Option<i32> {
 
 // ---------- uniq ----------
 
-pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
+struct Uniq {
+    count: bool,
+    dups: bool,
+    singles: bool,
+    collate: bool,
+    group: Option<(Vec<u8>, bool, u64)>,
+}
+
+fn uniq_args(args: &[String]) -> Option<(Uniq, &[String])> {
     let (mut count, mut dups, mut singles) = (false, false, false);
     let mut i = 0;
     while i < args.len() {
@@ -1286,26 +1469,55 @@ pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
     if files.len() > 1 || (dups && singles) || !plain_operands(files) {
         return None;
     }
-    // the real `uniq` compares as the locale does: two CJK lines can be equal
-    let collate = locale("LC_COLLATE") == Locale::Utf8;
-    if collate {
-        unsafe {
-            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-            libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
+    Some((
+        Uniq {
+            count,
+            dups,
+            singles,
+            collate: locale("LC_COLLATE") == Locale::Utf8,
+            group: None,
+        },
+        files,
+    ))
+}
+
+impl Uniq {
+    fn line(&mut self, line: &[u8], nl: bool, io: &mut Io) {
+        // the real `uniq` compares as the locale does: two CJK lines can be equal
+        let collate = self.collate;
+        if collate && self.group.is_none() {
+            unsafe {
+                libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+                libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
+            }
         }
+        let same = |a: &[u8], b: &[u8]| {
+            a == b
+                || collate
+                    && !(a.is_ascii() && b.is_ascii())
+                    && match (CString::new(a), CString::new(b)) {
+                        (Ok(a), Ok(b)) => unsafe { libc::strcoll(a.as_ptr(), b.as_ptr()) == 0 },
+                        _ => false,
+                    }
+        };
+        if let Some(g) = &mut self.group {
+            if same(&g.0, line) {
+                g.2 += 1;
+                return;
+            }
+            self.flush(io);
+        }
+        self.group = Some((line.to_vec(), nl, 1));
     }
-    let same = |a: &[u8], b: &[u8]| {
-        a == b
-            || collate
-                && !(a.is_ascii() && b.is_ascii())
-                && match (CString::new(a), CString::new(b)) {
-                    (Ok(a), Ok(b)) => unsafe { libc::strcoll(a.as_ptr(), b.as_ptr()) == 0 },
-                    _ => false,
-                }
-    };
-    let mut rd = Lines::new("uniq", files);
-    let mut group: Option<(Vec<u8>, bool, u64)> = None;
-    let flush = |io: &mut Io, g: &(Vec<u8>, bool, u64)| {
+
+    fn flush(&self, io: &mut Io) {
+        let Some(g) = &self.group else { return };
+        let Self {
+            count,
+            dups,
+            singles,
+            ..
+        } = *self;
         let show = if dups {
             g.2 > 1
         } else if singles {
@@ -1322,21 +1534,34 @@ pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
                 io.write(b"\n");
             }
         }
+    }
+}
+
+pub fn uniq_filter(args: &[String]) -> Option<sys::Filter> {
+    let (mut uniq, []) = uniq_args(args)? else {
+        return None;
     };
+    Some(Box::new(move |data, eof, io| {
+        each_line(data, eof, false, |line, nl, _| {
+            uniq.line(line, nl, io);
+            io.failed.then_some(0)
+        })
+        .or_else(|| {
+            eof.then(|| {
+                uniq.flush(io);
+                0
+            })
+        })
+    }))
+}
+
+pub fn uniq(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut uniq, files) = uniq_args(args)?;
+    let mut rd = Lines::new("uniq", files);
     while let Some((line, nl)) = rd.next(io) {
-        match &mut group {
-            Some(g) if same(&g.0, &line) => g.2 += 1,
-            _ => {
-                if let Some(g) = &group {
-                    flush(io, g);
-                }
-                group = Some((line, nl, 1));
-            }
-        }
+        uniq.line(&line, nl, io);
     }
-    if let Some(g) = &group {
-        flush(io, g);
-    }
+    uniq.flush(io);
     Some(if rd.failed { 1 } else { 0 })
 }
 
@@ -1373,7 +1598,15 @@ fn cut_list(s: &str) -> Option<Vec<(usize, usize)>> {
     Some(out)
 }
 
-pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
+struct Cut {
+    mode: u8,
+    list: Vec<(usize, usize)>,
+    delim: u8,
+    only_delimited: bool,
+    chars: bool,
+}
+
+fn cut_args(args: &[String]) -> Option<(Cut, &[String])> {
     let mut mode: Option<u8> = None;
     let mut list: Option<Vec<(usize, usize)>> = None;
     let mut delim = b'\t';
@@ -1422,7 +1655,33 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
         return None;
     }
     let chars = mode == b'c' && loc == Locale::Utf8;
-    if chars {
+    Some((
+        Cut {
+            mode,
+            list,
+            delim,
+            only_delimited,
+            chars,
+        },
+        files,
+    ))
+}
+
+pub fn cut_filter(args: &[String]) -> Option<sys::Filter> {
+    let (cut, []) = cut_args(args)? else {
+        return None;
+    };
+    Some(Box::new(move |data, eof, io| {
+        each_line(data, eof, false, |line, nl, _| {
+            cut.line(line, nl, "stdin", io)
+        })
+        .or(eof.then_some(0))
+    }))
+}
+
+pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
+    let (cut, files) = cut_args(args)?;
+    if cut.chars {
         let mut total = 0u64;
         for f in files {
             if let Ok(data) = std::fs::read(f) {
@@ -1433,18 +1692,34 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
             }
         }
     }
-    let sel = |k: usize| list.iter().any(|(a, b)| k >= *a && k <= *b);
     let mut rd = Lines::new("cut", files);
     while let Some((line, nl)) = rd.next(io) {
+        if let Some(code) = cut.line(&line, nl, &rd.name, io) {
+            return Some(code);
+        }
+    }
+    Some(if rd.failed { 1 } else { 0 })
+}
+
+impl Cut {
+    fn line(&self, line: &[u8], nl: bool, name: &str, io: &mut Io) -> Option<i32> {
+        let Self {
+            mode,
+            ref list,
+            delim,
+            only_delimited,
+            chars,
+        } = *self;
+        let sel = |k: usize| list.iter().any(|(a, b)| k >= *a && k <= *b);
         if mode == b'f' {
             if !line.contains(&delim) {
                 if !only_delimited {
-                    io.write(&line);
+                    io.write(line);
                     if nl {
                         io.write(b"\n");
                     }
                 }
-                continue;
+                return None;
             }
             let mut first = true;
             for (k, field) in line.split(|c| *c == delim).enumerate() {
@@ -1458,7 +1733,7 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
             }
             io.write(b"\n");
         } else if chars {
-            let (valid, bad) = match std::str::from_utf8(&line) {
+            let (valid, bad) = match std::str::from_utf8(line) {
                 Ok(s) => (s, false),
                 Err(e) => (
                     std::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or(""),
@@ -1471,7 +1746,7 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
                 }
             }
             if bad {
-                msg(io, &format!("cut: {}: Illegal byte sequence", rd.name));
+                msg(io, &format!("cut: {name}: Illegal byte sequence"));
                 return Some(1);
             }
             io.write(b"\n");
@@ -1483,8 +1758,8 @@ pub fn cut(args: &[String], io: &mut Io) -> Option<i32> {
             }
             io.write(b"\n");
         }
+        io.failed.then_some(0)
     }
-    Some(if rd.failed { 1 } else { 0 })
 }
 
 // ---------- tr ----------
@@ -1560,7 +1835,7 @@ fn tr_set(s: &str) -> Option<(Vec<u8>, SetKind)> {
     Some((out, kind))
 }
 
-pub fn tr(args: &[String], io: &mut Io) -> Option<i32> {
+pub fn tr_filter(args: &[String]) -> Option<sys::Filter> {
     let loc = locale("LC_CTYPE");
     if loc == Locale::Other {
         return None;
@@ -1611,23 +1886,13 @@ pub fn tr(args: &[String], io: &mut Io) -> Option<i32> {
             map[*c as usize] = set2[k.min(set2.len() - 1)];
         }
     }
-    let mut chunk = vec![0u8; 65536];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut last: Option<u8> = None;
-    let mut out: Vec<u8> = Vec::with_capacity(65536);
-    loop {
-        let n = sys::read_fd(0, &mut chunk);
-        if n < 0 {
-            msg(io, &format!("tr: stdin: {}", sys::strerror(sys::errno())));
-            return Some(1);
-        }
-        let eof = n == 0;
-        let mut data = std::mem::take(&mut pending);
-        data.extend_from_slice(&chunk[..n.max(0) as usize]);
+    let mut last = None;
+    let mut out = Vec::new();
+    Some(Box::new(move |data, eof, io| {
         let mut usable = data.len();
         let mut bad = false;
         if loc == Locale::Utf8 {
-            if let Err(e) = std::str::from_utf8(&data) {
+            if let Err(e) = std::str::from_utf8(data) {
                 usable = e.valid_up_to();
                 bad = e.error_len().is_some() || eof;
             }
@@ -1657,8 +1922,28 @@ pub fn tr(args: &[String], io: &mut Io) -> Option<i32> {
         if eof {
             return Some(0);
         }
-        pending = data[usable..].to_vec();
+        data.drain(..usable);
+        None
+    }))
+}
+
+pub fn tr(args: &[String], io: &mut Io) -> Option<i32> {
+    let mut filter = tr_filter(args)?;
+    let mut data = Vec::with_capacity(65540);
+    while !io.pipe_closed() {
+        let start = data.len();
+        data.resize(start + 65536, 0);
+        let n = sys::read_fd(0, &mut data[start..]);
+        if n < 0 {
+            msg(io, &format!("tr: stdin: {}", sys::strerror(sys::errno())));
+            return Some(1);
+        }
+        data.truncate(start + n as usize);
+        if let Some(code) = filter(&mut data, n == 0, io) {
+            return Some(code);
+        }
     }
+    Some(0)
 }
 
 // ---------- find ----------
@@ -1701,7 +1986,7 @@ impl Find {
                 io.write(&[self.terminator]);
             }
         }
-        if kind != b'd' || depth >= self.maxdepth {
+        if kind != b'd' || depth >= self.maxdepth || io.failed {
             return;
         }
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1719,6 +2004,9 @@ impl Find {
         };
         let base = path.strip_suffix(b"/").unwrap_or(path);
         for e in rd.flatten() {
+            if io.failed {
+                break;
+            }
             let name = e.file_name().into_vec();
             let mut child = base.to_vec();
             child.push(b'/');

@@ -133,11 +133,10 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         return run_file_batch(&cfg, &expr, opts, io);
     }
 
-    let mut had_output = false;
-    let mut last_truthy = false;
-    let mut out_buf = Vec::with_capacity(4096);
-
     if cfg.null_input {
+        let mut had_output = false;
+        let mut last_truthy = false;
+        let mut out_buf = Vec::with_capacity(4096);
         match eval(&expr, &Value::Null) {
             Ok(results) => {
                 for r in &results {
@@ -188,10 +187,43 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
             }
         }
     };
+    Some(run_stream(args, &cfg, &expr, opts, &data, source, io))
+}
+
+pub fn stdin_filter(args: &[String]) -> Option<sys::Filter> {
+    let cfg = parse_cli_args(args)?;
+    if cfg.null_input || !(cfg.files.is_empty() || matches!(cfg.files.as_slice(), [f] if f == "-"))
+    {
+        return None;
+    }
+    let expr = parse_filter(&cfg.filter)?;
+    let opts = FormatOpts {
+        raw: cfg.raw,
+        compact: cfg.compact,
+        sort_keys: cfg.sort_keys,
+    };
+    let args = args.to_vec();
+    Some(Box::new(move |data, eof, io| {
+        eof.then(|| run_stream(&args, &cfg, &expr, opts, data, "<stdin>", io))
+    }))
+}
+
+fn run_stream(
+    args: &[String],
+    cfg: &CliConfig,
+    expr: &Expr,
+    opts: FormatOpts,
+    data: &[u8],
+    source: &str,
+    io: &mut Io,
+) -> i32 {
+    let mut had_output = false;
+    let mut last_truthy = false;
+    let mut out_buf = Vec::with_capacity(4096);
     let status = process_stream(
-        &data,
+        data,
         source,
-        &expr,
+        expr,
         opts,
         io,
         &mut out_buf,
@@ -199,14 +231,10 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         &mut last_truthy,
     );
     if status == STREAM_FALLBACK {
-        return Some(run_external_jq(args, (file == "-").then_some(&data), io));
+        let stdin = cfg.files.first().is_none_or(|f| f == "-");
+        return run_external_jq(args, stdin.then_some(data), io);
     }
-    Some(exit_code_for(
-        cfg.exit_status,
-        had_output,
-        last_truthy,
-        status,
-    ))
+    exit_code_for(cfg.exit_status, had_output, last_truthy, status)
 }
 
 /// jq parses the input files as a single byte stream. Bound speculative
@@ -284,6 +312,9 @@ fn process_stream(
                         format_value(r, opts, out_buf);
                         out_buf.push(b'\n');
                         io.write(out_buf);
+                        if io.failed {
+                            return 0;
+                        }
                     }
                 }
                 Err(e) => {

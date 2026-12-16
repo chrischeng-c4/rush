@@ -153,31 +153,64 @@ pub fn read_all(fd: i32) -> Vec<u8> {
     out
 }
 
-/// Buffered output for builtins. In capture mode the bytes stay in `buf`.
+/// A pipeline consumer owns its parsing state. Leave only unconsumed bytes in
+/// the buffer and return the exit status at EOF (or earlier to stop upstream).
+pub(crate) type Filter = Box<dyn FnMut(&mut Vec<u8>, bool, &mut Io) -> Option<i32>>;
+
+struct Link {
+    filter: Filter,
+    out: Io,
+    status: Option<i32>,
+}
+
+/// Buffered output for builtins. Capture and pipeline destinations both
+/// count as non-terminal output, even when the shell itself has a tty.
 pub struct Io {
     pub buf: Vec<u8>,
     pub capture: bool,
     pub failed: bool,
+    flush_at: usize,
+    next: Option<Box<Link>>,
 }
 
 impl Io {
+    const BLOCK: usize = 65536;
+
     pub fn fd() -> Io {
         Io {
             buf: Vec::new(),
             capture: false,
             failed: false,
+            flush_at: Self::BLOCK,
+            next: None,
         }
     }
     pub fn capture() -> Io {
         Io {
-            buf: Vec::new(),
             capture: true,
-            failed: false,
+            flush_at: usize::MAX,
+            ..Io::fd()
         }
     }
+    pub fn pipe(filter: Filter, out: Io) -> Io {
+        Io {
+            capture: true,
+            next: Some(Box::new(Link {
+                filter,
+                out,
+                status: None,
+            })),
+            ..Io::fd()
+        }
+    }
+
+    pub fn is_pipe(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub fn write(&mut self, b: &[u8]) {
         self.buf.extend_from_slice(b);
-        if !self.capture && self.buf.len() >= 65536 {
+        if self.buf.len() >= self.flush_at {
             self.flush();
         }
     }
@@ -185,13 +218,63 @@ impl Io {
         self.write(s.as_bytes());
     }
     pub fn flush(&mut self) {
-        if self.capture || self.buf.is_empty() {
+        if self.buf.is_empty() {
             return;
         }
-        if !self.failed && !write_all(1, &self.buf) {
-            self.failed = true;
+        if self.next.is_some() {
+            self.push(false);
+        } else if !self.capture {
+            if !self.failed && !write_all(1, &self.buf) {
+                self.failed = true;
+            }
+            self.buf.clear();
         }
-        self.buf.clear();
+    }
+
+    // Flush a chunk before another possibly blocking read. A consumer such
+    // as head may have enough data without the writer ever reaching EOF.
+    pub fn pipe_closed(&mut self) -> bool {
+        if self.next.is_some() && !self.buf.is_empty() {
+            self.push(false);
+        }
+        self.failed
+    }
+
+    fn push(&mut self, eof: bool) {
+        let link = self.next.as_mut().unwrap();
+        if !self.failed {
+            link.status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (link.filter)(&mut self.buf, eof, &mut link.out)
+            })) {
+                Ok(status) => status,
+                Err(_) => {
+                    err("pipeline: internal error");
+                    Some(1)
+                }
+            };
+            self.failed = link.status.is_some() || (!eof && link.out.pipe_closed());
+        }
+        if self.failed {
+            self.buf.clear();
+        }
+        // A partial line, or the input of a tool like sort, stays here.
+        self.flush_at = self.buf.len().saturating_add(Self::BLOCK);
+    }
+
+    /// Deliver EOF in logical stage order. A closed consumer is never
+    /// called again, including when its upstream still had buffered bytes.
+    pub fn finish_pipe(mut self, mut status: i32, pipefail: bool) -> i32 {
+        while self.next.is_some() {
+            self.push(true);
+            let link = self.next.take().unwrap();
+            let code = link.status.unwrap_or(0);
+            if code != 0 || !pipefail {
+                status = code;
+            }
+            self = link.out;
+        }
+        self.flush();
+        status
     }
 }
 

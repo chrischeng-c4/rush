@@ -737,7 +737,7 @@ impl Shell {
 
     /// The words of a command whose expansion has no effect. `None`: a pattern has no
     /// match.
-    fn pure_argv(&mut self, sc: &SimpleCmd) -> Result<Option<Vec<String>>, Flow> {
+    pub(crate) fn pure_argv(&mut self, sc: &SimpleCmd) -> Result<Option<Vec<String>>, Flow> {
         let mut fields = Vec::with_capacity(sc.words.len());
         for w in &sc.words {
             self.fields(w, &mut fields)?;
