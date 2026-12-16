@@ -31,6 +31,8 @@ const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
 const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_PIPEWAIT: c_int = 237;
+const CURLOPT_CAINFO_BLOB: c_int = 40309;
+const CURL_BLOB_COPY: libc::c_uint = 1;
 
 const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 const CURL_HTTP_VERSION_2TLS: c_long = 4;
@@ -178,6 +180,24 @@ impl Drop for CurlClient {
     }
 }
 
+#[repr(C)]
+struct CurlBlob {
+    data: *const c_void,
+    len: usize,
+    flags: libc::c_uint,
+}
+
+pub(crate) struct ApiOptions<'a> {
+    pub max_bytes: usize,
+    pub timeout_ms: u32,
+    pub ca_pem: Option<&'a str>,
+}
+
+struct Body {
+    data: Vec<u8>,
+    limit: usize,
+}
+
 unsafe extern "C" fn write_cb(
     ptr: *const u8,
     size: libc::size_t,
@@ -188,7 +208,11 @@ unsafe extern "C" fn write_cb(
     if total == 0 || ptr.is_null() || userdata.is_null() {
         return total;
     }
-    let buf = &mut *(userdata as *mut Vec<u8>);
+    let body = &mut *(userdata as *mut Body);
+    let buf = &mut body.data;
+    if total > body.limit.saturating_sub(buf.len()) {
+        return 0;
+    }
     let slice = std::slice::from_raw_parts(ptr, total);
     buf.extend_from_slice(slice);
     total
@@ -243,17 +267,63 @@ impl CurlClient {
         req_headers: &[String],
         req_body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
+        self.transfer(method, url, req_headers, req_body, None)
+    }
+
+    /// Bounded read of a single API origin. Do not follow a redirect with
+    /// credentials or a caller-selected billing project.
+    pub fn api_get(
+        &mut self,
+        url: &str,
+        headers: &[String],
+        options: ApiOptions<'_>,
+    ) -> Result<HttpResponse, String> {
+        if headers.iter().any(|h| h.chars().any(char::is_control)) {
+            return Err("invalid API header".into());
+        }
+        self.transfer("GET", url, headers, None, Some(options))
+    }
+
+    fn transfer(
+        &mut self,
+        method: &str,
+        url: &str,
+        req_headers: &[String],
+        req_body: Option<&[u8]>,
+        api: Option<ApiOptions<'_>>,
+    ) -> Result<HttpResponse, String> {
         let c_url = CString::new(url).map_err(|_| "invalid url".to_string())?;
         let c_method = CString::new(method).map_err(|_| "invalid method".to_string())?;
         let c_ua = CString::new("rush-gh/0.1").unwrap();
         let c_enc = CString::new("").unwrap();
 
-        let mut body_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut body_buf = Body {
+            data: Vec::with_capacity(4096),
+            limit: api.as_ref().map_or(usize::MAX, |a| a.max_bytes),
+        };
         let mut resp_headers: Vec<(String, String)> = Vec::new();
         let mut errbuf = [0u8; 256];
 
         unsafe {
             (self.lib.easy_reset)(self.easy);
+            let redirects = api.is_none();
+            let timeout = api
+                .as_ref()
+                .map_or(30_000, |v| v.timeout_ms.clamp(1, 30000));
+            if let Some(ca) = api.and_then(|a| a.ca_pem) {
+                // libcurl copies the PEM at setopt. Never disable peer or
+                // hostname verification if the backend lacks blob support.
+                let blob = CurlBlob {
+                    data: ca.as_ptr().cast(),
+                    len: ca.len(),
+                    flags: CURL_BLOB_COPY,
+                };
+                if (self.lib.easy_setopt)(self.easy, CURLOPT_CAINFO_BLOB, &blob as *const CurlBlob)
+                    != 0
+                {
+                    return Err("custom CA is not supported by libcurl".into());
+                }
+            }
 
             (self.lib.easy_setopt)(self.easy, CURLOPT_URL, c_url.as_ptr());
             (self.lib.easy_setopt)(self.easy, CURLOPT_CUSTOMREQUEST, c_method.as_ptr());
@@ -261,12 +331,12 @@ impl CurlClient {
             (self.lib.easy_setopt)(self.easy, CURLOPT_ACCEPT_ENCODING, c_enc.as_ptr());
             (self.lib.easy_setopt)(self.easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
             (self.lib.easy_setopt)(self.easy, CURLOPT_PIPEWAIT, 1 as c_long);
-            (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, redirects as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_NOSIGNAL, 1 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
-            (self.lib.easy_setopt)(self.easy, CURLOPT_TIMEOUT_MS, 30_000 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_TIMEOUT_MS, timeout as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
 
             let write_fn: unsafe extern "C" fn(
@@ -286,7 +356,7 @@ impl CurlClient {
             (self.lib.easy_setopt)(
                 self.easy,
                 CURLOPT_WRITEDATA,
-                &mut body_buf as *mut Vec<u8> as *mut c_void,
+                &mut body_buf as *mut Body as *mut c_void,
             );
             (self.lib.easy_setopt)(self.easy, CURLOPT_HEADERFUNCTION, header_fn);
             (self.lib.easy_setopt)(
@@ -412,7 +482,7 @@ impl CurlClient {
             Ok(HttpResponse {
                 status: status_code.clamp(0, 999) as u16,
                 headers: resp_headers,
-                body: body_buf,
+                body: body_buf.data,
             })
         }
     }
@@ -441,6 +511,9 @@ mod tests {
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("/");
+                if path == "/delayed" {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
                 let resp = if path == "/redirect" {
                     format!(
                         "HTTP/1.1 302 Found\r\nX-Old: dropme\r\nLocation: http://127.0.0.1:{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -465,6 +538,49 @@ mod tests {
             }
         });
         (base, handle)
+    }
+
+    #[test]
+    fn credentialed_get_enforces_limits_and_resets_the_handle() {
+        let (base, server) = spawn_test_server(4);
+        let mut client = CurlClient::new().unwrap();
+        let opts = |max_bytes, timeout_ms| ApiOptions {
+            max_bytes,
+            timeout_ms,
+            ca_pem: None,
+        };
+        for header in [
+            "Authorization: Bearer bad\nvalue",
+            "X-Goog-User-Project: a\rb",
+            "Test: x\0",
+        ] {
+            assert_eq!(
+                client
+                    .api_get(&base, &[header.into()], opts(1, 1000))
+                    .err()
+                    .as_deref(),
+                Some("invalid API header")
+            );
+        }
+        let headers = ["Authorization: Bearer test".into()];
+        let r = client
+            .api_get(&format!("{base}/redirect"), &headers, opts(16, 3000))
+            .unwrap();
+        assert_eq!(r.status, 302);
+        assert!(r.body.is_empty());
+        assert!(client
+            .api_get(&format!("{base}/final"), &headers, opts(4, 3000))
+            .is_err());
+        let ok = client
+            .api_get(&format!("{base}/final"), &[], opts(5, 3000))
+            .unwrap();
+        assert_eq!(ok.body, b"final");
+        let err = client
+            .api_get(&format!("{base}/delayed"), &headers, opts(5, 100))
+            .err()
+            .unwrap();
+        assert!(!err.contains("Bearer test"));
+        server.join().unwrap();
     }
 
     #[test]

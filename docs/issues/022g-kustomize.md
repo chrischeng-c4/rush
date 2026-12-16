@@ -10,17 +10,18 @@ kustomize 5.8.3 及 kubectl kustomize 5.8.1 共用渲染引擎。
 
 ## 進度與限制
 
-目前只有 glab 的特定設定解析。兩個上游版本須分開比對。
+本機資源、巢狀 base、namespace、images 與多份 YAML 共用 Rust 渲染器。名稱改寫限同一 namespace 的已驗證資源，會同步更新本機 Service、ConfigMap、Secret、ServiceAccount、PVC 引用。限制 16 層子目錄、1024 份檔案與總計 8 MiB 輸入。特殊 YAML、未驗證的資源或轉換、遠端和外掛保留原版。
 
 ## 驗收
 
-- [ ] 第一批 resources、多文件 YAML、namespace、images，core 的 StatefulSet 與 Service 範例。
-- [ ] 第二批多層 base/overlay、namePrefix、nameSuffix、labels、annotations、replicas。
+- [x] 第一批 resources、多文件 YAML、namespace、images，core 的 StatefulSet 與 Service 範例。
+- [x] 第二批本機多層 base/overlay、namePrefix、nameSuffix、labels（含 includeSelectors、includeTemplates）、commonAnnotations 與 replicas。
 - [ ] 第三批 JSON 6902、Strategic Merge Patch、replacements、components。
 - [ ] 第四批 configMapGenerator、secretGenerator、名稱雜湊與引用更新。遠端載入、Helm、外掛、edit 及進階轉換另驗。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- 相容性證據待補，效能尚未量測。紀錄格式見 [共同驗收](022-google-cli.md#共同驗收)。
-- 下一步先匯入 core GKE overlay，比對多文件輸出、排序、縮排與引號。
+- [core 範例](../../tests/fixtures/google/core-gke/SOURCE.md) 已用兩版上游產生相同 golden。`tests/google_cli.rs` 另測本機 overlay、重導向與 5,000 筆管線。
+- 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- 下一步驗證 JSON 6902 patch 與其他資源引用。

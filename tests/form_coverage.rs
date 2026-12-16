@@ -93,6 +93,11 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "git commit -m 'leak ghp_SECRET123'",
         "grep -rn ghp_SECRET123 /Users/alice/secret_project/credentials.json | head -n 5",
         "gcloud compute instances list --project secret-proj-ghp_SECRET123",
+        r#"gws drive files list --params '{"q":"private-repo alice"}'"#,
+        "gws gmail users messages get --SECRET=credentials",
+        "gsutil ls gs://secret_project/credentials",
+        "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
+        "kustomize build /Users/alice/secret_project",
         "glab api -X POST projects/acme%2Fprivate-repo/issues -H 'PRIVATE-TOKEN: glpat-SECRET123'",
         "glab mr view 42 -R acme/private-repo",
     ];
@@ -279,11 +284,55 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
         ),
         (
             "gcloud container clusters list",
-            "cmd=gcloud\tform=gcloud container clusters list\tstatus=daemon",
+            "cmd=gcloud\tform=gcloud container clusters list\tstatus=external",
         ),
         (
             "gcloud auth print-access-token",
-            "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=external",
+            "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=daemon",
+        ),
+        (
+            "gcloud config get project",
+            "form=gcloud config get\tstatus=in-process",
+        ),
+        (
+            "gcloud container clusters list --format=json",
+            "form=gcloud container clusters list --format\tstatus=daemon",
+        ),
+        (
+            "gcloud storage buckets describe gs://bucket --format=json",
+            "status=external",
+        ),
+        (
+            "gcloud projects list --format=json",
+            "form=gcloud projects list --format\tstatus=daemon",
+        ),
+        (
+            "gsutil ls gs://example-bucket/",
+            "form=gsutil ls\tstatus=daemon",
+        ),
+        (
+            "gsutil rm gs://example-bucket/key",
+            "form=gsutil rm\tstatus=external",
+        ),
+        (
+            "kubectl -n demo get pods -o json",
+            "form=kubectl -n get pods -o\tstatus=daemon",
+        ),
+        (
+            "kubectl config current-context",
+            "form=kubectl config current-context\tstatus=in-process",
+        ),
+        (
+            "kubectl kustomize overlay",
+            "form=kubectl kustomize\tstatus=in-process",
+        ),
+        (
+            "kustomize build overlay",
+            "form=kustomize build\tstatus=in-process",
+        ),
+        (
+            "gws drive files list --params '{}'",
+            "form=gws drive files list --params\tstatus=daemon",
         ),
         // jq proven -> in-process, unsupported -> external
         (

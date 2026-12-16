@@ -1,0 +1,318 @@
+//! Read-only Google CLI adapters. Parsing is shared with --agent-coverage and
+//! never reads credentials, configuration or the network.
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::gcloud;
+use crate::ipc::{self, Json};
+use crate::shell::Var;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod credentials;
+#[cfg(target_os = "macos")]
+pub(crate) mod http;
+mod kube;
+mod kustomize;
+pub(crate) mod storage;
+mod workspace;
+mod yaml;
+
+pub fn is_cli(name: &str) -> bool {
+    matches!(name, "gcloud" | "gsutil" | "gws" | "kubectl" | "kustomize")
+}
+
+/// Never intercept a local wrapper, even when invoked by absolute path.
+/// An absent binary is fine for a bare name (including an empty test PATH).
+pub fn standard_path(resolved: Option<&str>, home: &str) -> bool {
+    let Some(path) = resolved else { return true };
+    let Some(dir) = Path::new(path).parent().and_then(Path::to_str) else {
+        return false;
+    };
+    matches!(
+        dir,
+        "/usr/bin"
+            | "/opt/homebrew/bin"
+            | "/usr/local/bin"
+            | "/opt/homebrew/share/google-cloud-sdk/bin"
+            | "/usr/local/share/google-cloud-sdk/bin"
+            | "/usr/lib/google-cloud-sdk/bin"
+            | "/opt/google-cloud-sdk/bin"
+    ) || (!home.is_empty() && dir.strip_prefix(home) == Some("/google-cloud-sdk/bin"))
+}
+
+pub(crate) struct Env<'a> {
+    pub vars: &'a HashMap<String, Var>,
+    pub temp: &'a [(String, String)],
+}
+
+impl Env<'_> {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.temp
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| {
+                self.vars
+                    .get(name)
+                    .filter(|v| v.exported)
+                    .map(|v| v.val.as_str())
+            })
+    }
+
+    pub fn nonempty(&self, name: &str) -> Option<&str> {
+        self.get(name).filter(|v| !v.is_empty())
+    }
+}
+
+/// A deliberately small option grammar. An unrecognized/duplicate flag or
+/// a missing value rejects the entire form before any side effect.
+#[derive(Default)]
+pub(crate) struct Args<'a> {
+    pub words: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Args<'a> {
+    pub fn parse(args: &'a [String], valued: &[&str], switches: &[&str]) -> Option<Self> {
+        let mut parsed = Self::default();
+        let mut iter = args.iter().map(String::as_str);
+        while let Some(word) = iter.next() {
+            if !word.starts_with('-') {
+                parsed.words.push(word);
+                continue;
+            }
+            let (key, inline) = word
+                .split_once('=')
+                .map_or((word, None), |(k, v)| (k, Some(v)));
+            let val = if valued.contains(&key) {
+                let s = inline.or_else(|| iter.next())?;
+                if s.is_empty() || s.starts_with('-') {
+                    return None;
+                }
+                s
+            } else if inline.is_none() && switches.contains(&key) {
+                "true"
+            } else {
+                return None;
+            };
+            if parsed.get(key).is_some() {
+                return None;
+            }
+            parsed.flags.push((key, val));
+        }
+        Some(parsed)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        self.flags.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+    }
+
+    /// Reject forms which set multiple spellings of an option.
+    pub fn take(&mut self, names: &[&str]) -> Option<&'a str> {
+        let i = self.flags.iter().position(|(k, _)| names.contains(k))?;
+        Some(self.flags.swap_remove(i).1)
+    }
+
+    pub fn done(&self) -> bool {
+        self.flags.is_empty()
+    }
+}
+
+pub struct CliOutput {
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub route: &'static str,
+}
+
+pub(crate) fn rpc(req_fields: Vec<(String, Json)>) -> Option<CliOutput> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let req = Json::Object(req_fields);
+    let dir = ipc::daemon_dir(None);
+    let mut sent = false;
+    let resp = match ipc::rpc_attempt(&dir, &req, 45_000, &mut sent) {
+        Ok(resp) => resp,
+        Err(_) if !sent => return None,
+        Err(_) => {
+            return Some(CliOutput {
+                status: 1,
+                stdout: Vec::new(),
+                stderr: b"rush: incomplete daemon reply\n".to_vec(),
+                route: "rush_daemon",
+            })
+        }
+    };
+    if resp.get_bool("ok") != Some(true) || resp.get_bool("fallback") == Some(true) {
+        return None;
+    }
+    let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
+    let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
+    let stderr = resp.get_str("stderr").unwrap_or("").as_bytes().to_vec();
+    Some(CliOutput {
+        status,
+        stdout,
+        stderr,
+        route: if resp.get_bool("auth_helper") == Some(true) {
+            "rush_daemon_auth"
+        } else {
+            "rush_daemon"
+        },
+    })
+}
+
+pub fn local(status: i32, stdout: String, stderr: String) -> CliOutput {
+    CliOutput {
+        status,
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        route: "rush_inproc",
+    }
+}
+
+pub(crate) fn read_text(file: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > limit {
+        return None;
+    }
+    let mut data = String::new();
+    f.take(limit + 1).read_to_string(&mut data).ok()?;
+    (data.len() as u64 <= limit && !data.contains('\0')).then_some(data)
+}
+
+pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
+    match name {
+        "gcloud" => gcloud::classify(args),
+        "gsutil" => storage::gsutil(args).map(|_| "daemon"),
+        "gws" => workspace::parse(args).map(|_| "daemon"),
+        "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
+            kube::parse(args).map(|q| q.status())
+        }
+        "kubectl" | "kustomize" => kustomize::directory(name, args).map(|_| "in-process"),
+        _ => None,
+    }
+}
+
+pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
+    let name = argv.first()?.rsplit('/').next()?;
+    let args = &argv[1..];
+    match name {
+        "gcloud" => gcloud::try_run_gcloud(argv, env.vars, env.temp),
+        "gsutil" => gcloud::run_gsutil(&argv[0], storage::gsutil(args)?, env),
+        "gws" => workspace::run(workspace::parse(args)?, env),
+        "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
+            kube::run(kube::parse(args)?, env)
+        }
+        "kubectl" | "kustomize" => kustomize::build(kustomize::directory(name, args)?),
+        _ => None,
+    }
+}
+
+type Fields = Vec<(String, Json)>;
+
+pub(crate) fn field(fields: &mut Fields, key: &str, value: &str) {
+    fields.push((key.to_string(), Json::Str(value.to_string())));
+}
+
+#[cfg(target_os = "macos")]
+pub fn handle_read(req: &Json, client: Option<&mut crate::curl_ffi::CurlClient>) -> Json {
+    let Some(c) = client else {
+        return http::fallback();
+    };
+    let result = match req.get_str("op") {
+        Some("gws_read") => workspace::request(req, c),
+        Some("kubectl_read") => kube::request(req, c),
+        _ => None,
+    };
+    result.unwrap_or_else(http::fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_flag_grammar_rejects_ambiguous_forms() {
+        for values in [
+            &["gcloud", "projects", "list", "--project", "--format=json"][..],
+            &[
+                "gcloud",
+                "run",
+                "services",
+                "list",
+                "--format=json",
+                "--region=../other",
+            ],
+            &[
+                "gcloud",
+                "container",
+                "clusters",
+                "list",
+                "--format=json",
+                "--zone=x",
+                "--region=y",
+            ],
+            &[
+                "gcloud",
+                "container",
+                "clusters",
+                "describe",
+                "..",
+                "--format=json",
+            ],
+            &["gcloud", "config", "list", "--format="],
+            &["gsutil", "ls", "gs://b", "gs://c"],
+            &["kubectl", "get", "pods", "--output", "json", "-o", "json"],
+            &[
+                "kubectl", "get", "pods", "--output", "json", "--output", "yaml",
+            ],
+            &["kubectl", "get", "pods/a", "b", "-o", "json"],
+            &["kubectl", "config", "get-contexts", "--output=json"],
+            &["kubectl", "get", "pods", "-o", "wide"],
+            &["gws", "calendar", "events", "list", "--params", "{}"],
+            &["other", "build"],
+        ] {
+            let words: Vec<_> = values.iter().map(|s| s.to_string()).collect();
+            assert_eq!(status(&words[0], &words[1..]), None, "{values:?}");
+        }
+        assert!(standard_path(
+            Some("/home/test/google-cloud-sdk/bin/gcloud"),
+            "/home/test"
+        ));
+        assert!(!standard_path(
+            Some("/other/google-cloud-sdk/bin/gcloud"),
+            "/home/test"
+        ));
+        assert!(!standard_path(Some("/"), ""));
+        assert_eq!(local(1, "out".into(), "err".into()).stderr, b"err");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rpc_does_not_accept_arbitrary_operations() {
+        let mut curl = crate::curl_ffi::CurlClient::new().unwrap();
+        for raw in [
+            r#"{"op":"other"}"#,
+            r#"{"op":"kubectl_read","server":"http://example.invalid","resource":"pods"}"#,
+            r#"{"op":"kubectl_read","server":"http://127.0.0.1:1","resource":"pods","token":"private"}"#,
+            r#"{"op":"gws_read","method":"drive.files.delete","token":"private"}"#,
+            r#"{"op":"gws_read","method":"drive.files.get","params":{},"token":"private"}"#,
+        ] {
+            let req = Json::parse(raw).unwrap();
+            assert_eq!(handle_read(&req, None).get_bool("fallback"), Some(true));
+            assert_eq!(
+                handle_read(&req, Some(&mut curl)).get_bool("fallback"),
+                Some(true)
+            );
+        }
+    }
+}

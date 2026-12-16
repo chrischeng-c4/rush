@@ -23,6 +23,7 @@ mod gcloud;
 mod gh;
 mod git;
 mod glab;
+mod google;
 mod guard;
 mod interactive;
 mod ipc;

@@ -1676,7 +1676,7 @@ fn base64_encode(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut quad = [0u8; 4];
     let mut qlen = 0usize;

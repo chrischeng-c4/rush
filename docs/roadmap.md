@@ -245,7 +245,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
-| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 文件完成，實作分批驗收 |
+| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 先行提交（`c1603b4`），五項首批已實作，後續分批驗收 |
 
 ### 5.3 階段 9 的決策（2026-12-16）
 

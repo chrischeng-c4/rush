@@ -272,16 +272,6 @@ fn takes_value_flag(cmd: &str, flag: &str) -> bool {
                 | "--hostname"
                 | "--input"
         ),
-        "gcloud" => matches!(
-            flag,
-            "--configuration"
-                | "--account"
-                | "--region"
-                | "--zone"
-                | "--cluster"
-                | "--location"
-                | "--filter"
-        ),
         "jq" => matches!(
             flag,
             "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--indent" | "-L" | "--from-file"
@@ -819,38 +809,87 @@ fn classify_glab_status(args: &[Word]) -> &'static str {
     }
 }
 
-fn classify_gcloud_status(args: &[Word]) -> &'static str {
-    let mut subcmds: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let Some(lit) = literal(&args[i]) else {
-            i += 1;
-            continue;
-        };
-        if lit == "--" {
-            break;
-        }
-        if matches!(lit.as_str(), "-h" | "--help" | "--version") {
-            return "external";
-        }
-        if takes_value_flag("gcloud", &lit) {
-            i += 2;
-            continue;
-        }
-        if !lit.starts_with('-') && subcmds.len() < 3 {
-            subcmds.push(lit);
-        }
-        i += 1;
+fn classify_google_status(name: &str, args: &[Word]) -> &'static str {
+    args.iter()
+        .map(literal)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|a| crate::google::status(name, &a))
+        .unwrap_or("external")
+}
+
+// Only retain known flags and command words, never free-form user input.
+fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
+    let valued: &[&str] = match cmd {
+        "kubectl" => &[
+            "--context",
+            "--kubeconfig",
+            "--namespace",
+            "-n",
+            "-o",
+            "--output",
+            "-l",
+            "--selector",
+            "--cluster",
+            "--token",
+            "--server",
+            "--user",
+            "--request-timeout",
+            "--field-selector",
+        ],
+        "gcloud" => &[
+            "--format",
+            "--project",
+            "--account",
+            "--configuration",
+            "--billing-project",
+            "--location",
+            "--zone",
+            "--region",
+            "--cluster",
+            "--filter",
+            "--sort-by",
+            "--limit",
+            "--flatten",
+        ],
+        "gws" => &[
+            "--params",
+            "--format",
+            "--api-version",
+            "--json",
+            "--page-limit",
+            "--page-delay",
+            "--output",
+            "--upload",
+            "--sanitize",
+        ],
+        "gsutil" => &["-o", "-u", "-h"],
+        "kustomize" => &["--load-restrictor", "--output", "-o"],
+        _ => return None,
+    };
+    if valued.contains(&flag) {
+        return Some(true);
     }
-    let s0 = subcmds.first().map(|s| s.as_str());
-    let s1 = subcmds.get(1).map(|s| s.as_str());
-    let s2 = subcmds.get(2).map(|s| s.as_str());
-    match (s0, s1, s2) {
-        (Some("config"), Some("get-value" | "list"), _) => "in-process",
-        (Some("container"), Some("clusters" | "node-pools"), Some("list" | "describe")) => "daemon",
-        (Some("storage"), Some("buckets"), Some("list" | "describe")) => "daemon",
-        _ => "external",
-    }
+    matches!(
+        flag,
+        "--version"
+            | "--help"
+            | "--quiet"
+            | "-q"
+            | "-A"
+            | "--all-namespaces"
+            | "--no-headers"
+            | "--raw"
+            | "--page-all"
+            | "--enable-helm"
+            | "-l"
+            | "-r"
+            | "-R"
+            | "-lr"
+            | "-rl"
+            | "-lh"
+            | "-m"
+    )
+    .then_some(false)
 }
 
 fn classify_jq_status(args: &[Word]) -> &'static str {
@@ -1117,7 +1156,7 @@ fn classify_status(name: &str, words: &[Word]) -> &'static str {
             "git" => classify_git_status(rest),
             "gh" => classify_gh_status(rest),
             "glab" => classify_glab_status(rest),
-            "gcloud" => classify_gcloud_status(rest),
+            n if crate::google::is_cli(n) => classify_google_status(n, rest),
             "jq" => classify_jq_status(rest),
             "awk" => classify_awk_status(rest),
             "xargs" => classify_xargs_status(rest),
@@ -1140,6 +1179,57 @@ fn is_known_subcmd(cmd: &str, word: &str) -> bool {
         "gh" => GH_SUBCMDS.contains(&word),
         "glab" => GLAB_SUBCMDS.contains(&word),
         "gcloud" => GCLOUD_SUBCMDS.contains(&word),
+        "kubectl" => matches!(
+            word,
+            "get"
+                | "config"
+                | "current-context"
+                | "get-contexts"
+                | "pods"
+                | "namespaces"
+                | "deployments"
+                | "services"
+                | "logs"
+                | "describe"
+                | "apply"
+                | "patch"
+                | "delete"
+                | "kustomize"
+                | "exec"
+                | "version"
+                | "svc"
+                | "po"
+                | "ns"
+                | "deploy"
+        ),
+        "kustomize" => matches!(word, "build" | "edit" | "version"),
+        "gsutil" => matches!(
+            word,
+            "ls" | "stat" | "cat" | "du" | "cp" | "mv" | "rsync" | "rm" | "hash"
+        ),
+        "gws" => matches!(
+            word,
+            "drive"
+                | "files"
+                | "sheets"
+                | "spreadsheets"
+                | "values"
+                | "gmail"
+                | "users"
+                | "messages"
+                | "calendar"
+                | "events"
+                | "get"
+                | "list"
+                | "docs"
+                | "documents"
+                | "schema"
+                | "auth"
+                | "send"
+                | "create"
+                | "delete"
+                | "update"
+        ),
         _ => false,
     }
 }
@@ -1172,6 +1262,9 @@ fn classify_simple(sc: &SimpleCmd) -> CommandForm {
         "git" => 1,
         "gh" | "glab" => 2,
         "gcloud" => 3,
+        "gws" => 4,
+        "kubectl" => 2,
+        "kustomize" | "gsutil" => 1,
         _ => 0,
     };
     let mut skip_next_val = false;
@@ -1187,7 +1280,15 @@ fn classify_simple(sc: &SimpleCmd) -> CommandForm {
             break;
         }
         if let Some(flag) = sanitize_flag(&lit) {
-            if takes_value_flag(&name, flag.as_str()) {
+            let takes_value = if crate::google::is_cli(&name) {
+                let Some(valued) = google_flag(&name, &flag) else {
+                    continue;
+                };
+                valued
+            } else {
+                takes_value_flag(&name, flag.as_str())
+            };
+            if takes_value && !lit.contains('=') {
                 skip_next_val = true;
             }
             if !tokens.contains(&flag) && tokens.len() < 6 {

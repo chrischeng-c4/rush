@@ -1,0 +1,261 @@
+//! Shared, bounded daemon transport for the Google and Kubernetes clients.
+use crate::curl_ffi::{ApiOptions, CurlClient};
+use crate::ipc::{self, Json};
+use std::collections::HashSet;
+use std::fmt::Write;
+use std::time::{Duration, Instant};
+
+pub const MAX_BYTES: usize = ipc::RPC_LIMIT;
+
+pub fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char)
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub fn fallback() -> Json {
+    Json::Object(vec![
+        ("ok".into(), Json::Bool(true)),
+        ("fallback".into(), Json::Bool(true)),
+    ])
+}
+
+pub fn result(code: i32, stdout: String, stderr: String) -> Json {
+    Json::Object(vec![
+        ("ok".into(), Json::Bool(true)),
+        ("fallback".into(), Json::Bool(false)),
+        ("exit_code".into(), Json::Int(code as i64)),
+        ("stdout".into(), Json::Str(stdout)),
+        ("stderr".into(), Json::Str(ipc::redact_secrets(&stderr))),
+    ])
+}
+
+pub fn sort_keys(v: &mut Json) {
+    match v {
+        Json::Object(m) => {
+            m.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, value) in m {
+                sort_keys(value);
+            }
+        }
+        Json::Array(a) => a.iter_mut().for_each(sort_keys),
+        _ => {}
+    }
+}
+
+pub fn pretty(mut v: Json) -> String {
+    sort_keys(&mut v);
+    let mut output = String::new();
+    crate::gcloud::write_json_pretty(&v, 0, &mut output);
+    output.push('\n');
+    output
+}
+
+pub fn loopback(base: &str) -> bool {
+    base.trim_end_matches('/')
+        .strip_prefix("http://")
+        .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|addr| addr.ip().is_loopback())
+}
+
+#[derive(Debug)]
+pub struct Error {
+    pub status: u16,
+    pub body: Json,
+}
+
+impl Error {
+    pub fn invalid() -> Self {
+        Self {
+            status: 0,
+            body: Json::Null,
+        }
+    }
+    pub fn message(&self) -> String {
+        self.body
+            .get("error")
+            .unwrap_or(&self.body)
+            .get_str("message")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if self.status == 0 {
+                    "invalid or incomplete API response".into()
+                } else {
+                    format!("HTTP {}", self.status)
+                }
+            })
+    }
+}
+
+pub type Response<T> = Result<T, Error>;
+
+pub struct Api<'a> {
+    client: &'a mut CurlClient,
+    headers: Vec<String>,
+    ca_pem: Option<&'a str>,
+    remaining: usize,
+    started: Instant,
+    cursors: HashSet<String>,
+}
+impl<'a> Api<'a> {
+    pub fn new(client: &'a mut CurlClient, headers: Vec<String>) -> Self {
+        Self {
+            client,
+            headers,
+            ca_pem: None,
+            remaining: MAX_BYTES,
+            started: Instant::now(),
+            cursors: HashSet::new(),
+        }
+    }
+    pub fn with_ca(mut self, ca: Option<&'a str>) -> Self {
+        self.ca_pem = ca;
+        self
+    }
+
+    pub fn get(&mut self, url: &str) -> Response<Json> {
+        if self.started.elapsed() >= Duration::from_secs(30) || self.remaining == 0 {
+            return Err(Error::invalid());
+        }
+        let response = self
+            .client
+            .api_get(
+                url,
+                &self.headers,
+                ApiOptions {
+                    max_bytes: self.remaining,
+                    timeout_ms: 30_000u32.saturating_sub(self.started.elapsed().as_millis() as u32),
+                    ca_pem: self.ca_pem,
+                },
+            )
+            .map_err(|_| Error {
+                status: 0,
+                body: Json::Str("network request failed".into()),
+            })?;
+        self.remaining -= response.body.len();
+        let parsed = std::str::from_utf8(&response.body)
+            .ok()
+            .and_then(|s| Json::parse(s).ok());
+        if !(200..300).contains(&response.status) {
+            return Err(Error {
+                status: response.status,
+                body: parsed.unwrap_or(Json::Null),
+            });
+        }
+        parsed
+            .filter(|v| v.as_object().is_some())
+            .ok_or_else(Error::invalid)
+    }
+
+    pub fn remember(&mut self, next: &str) -> Response<()> {
+        if self.cursors.insert(next.to_owned()) {
+            Ok(())
+        } else {
+            // A cursor cycle is an API failure, not an unrecognized CLI
+            // form. Another external invocation could loop forever.
+            Err(Error {
+                status: 0,
+                body: Json::Str("repeated page token".into()),
+            })
+        }
+    }
+
+    /// Collect a Google list only after the last page, including empty pages
+    /// with a continuation token. Never return a truncated success.
+    pub fn list(&mut self, url: &str, key: &str) -> Response<Vec<Json>> {
+        self.cursors.clear();
+        let mut out = Vec::new();
+        let mut next_url = url.to_owned();
+        loop {
+            let page = self.get(&next_url)?;
+            if let Some(items) = page.get(key) {
+                out.extend_from_slice(items.as_array().ok_or_else(Error::invalid)?);
+            }
+            // GCS returns prefixes alongside objects for a delimited listing.
+            if key == "items" {
+                if let Some(prefixes) = page.get("prefixes") {
+                    for p in prefixes.as_array().ok_or_else(Error::invalid)? {
+                        out.push(Json::Str(
+                            p.as_str().ok_or_else(Error::invalid)?.to_string(),
+                        ));
+                    }
+                }
+            }
+            let Some(token) = page
+                .get("nextPageToken")
+                .or_else(|| page.get("metadata")?.get("continue"))
+            else {
+                break;
+            };
+            let token = token.as_str().ok_or_else(Error::invalid)?;
+            if token.is_empty() {
+                break;
+            }
+            self.remember(token)?;
+            let param = if page.get("nextPageToken").is_some() {
+                "pageToken"
+            } else {
+                "continue"
+            };
+            next_url = format!(
+                "{url}{}{param}={}",
+                if url.contains('?') { '&' } else { '?' },
+                encode(token)
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transport_and_protocol_limits_are_distinct() {
+        assert_eq!(
+            encode("foo/試 #?a+=%"),
+            "foo%2F%E8%A9%A6%20%23%3Fa%2B%3D%25"
+        );
+        for base in ["http://127.0.0.1:8080", "http://[::1]:8123/"] {
+            assert!(loopback(base));
+        }
+        for base in [
+            "http://127.0.0.1@elsewhere:8080",
+            "http://127.0.0.1:8080/path",
+            "https://127.0.0.1:8080",
+            "http://localhost.invalid",
+        ] {
+            assert!(!loopback(base));
+        }
+        let mut c = CurlClient::new().unwrap();
+        let mut api = Api::new(&mut c, Vec::new());
+        api.remember("p1").unwrap();
+        api.remember("p2").unwrap();
+        assert!(api.remember("p1").is_err());
+        let url = "http://127.0.0.1:1/never";
+        api.remaining = 0;
+        let e = api.get(url).unwrap_err();
+        assert_eq!(e.message(), "invalid or incomplete API response");
+        api.remaining = MAX_BYTES;
+        api.started = Instant::now() - Duration::from_secs(31);
+        assert_eq!(api.list(url, "items").unwrap_err().body, Json::Null);
+        assert!(api.cursors.is_empty());
+        for (code, body, expected) in [
+            (401, r#"{"error":{"message":"rejected"}}"#, "rejected"),
+            (403, r#"{"message":"denied"}"#, "denied"),
+            (429, "{}", "HTTP 429"),
+        ] {
+            let error = Error {
+                status: code,
+                body: Json::parse(body).unwrap(),
+            };
+            assert_eq!(error.message(), expected);
+        }
+    }
+}

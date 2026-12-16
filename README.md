@@ -94,6 +94,21 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 
 內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest，搜尋時間與行長成線性（沒有行長上限）。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
 
+## Google CLI 與 Kubernetes
+
+非互動的 `rush -c`、agent prefix 和 zsh shim 可以直接執行部分 `gcloud`、`gsutil`、`gws`、`kubectl` 和 `kustomize` 查詢。照常使用原指令，例如
+
+```sh
+rush -c 'echo "$(gcloud config get-value project)"'
+rush -c 'kubectl config current-context'
+rush -c 'kustomize build overlays/dev'
+rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
+```
+
+本機設定和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用既有的 `GOOGLE_WORKSPACE_CLI_TOKEN`，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、使用不支援的登入方式或參數時會交回原 CLI。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。
+
+[支援矩陣與回退限制](docs/issues/022-google-cli.md) · [原版差分測試](scripts/google-cli-parity.py) · [效能量測](BENCHMARKS.md#google-cli-022)
+
 ## Agent prefix mode
 
 Claude Code 的每個 Bash tool call 會以 `zsh -c '<invocation>'` 執行；設了 `CLAUDE_CODE_SHELL_PREFIX=<prefix>` 之後改成 `<prefix> '<invocation>'`，hook 指令與 status line 也走同一條路。rush 可以當這個 prefix：

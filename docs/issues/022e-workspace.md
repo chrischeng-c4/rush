@@ -10,18 +10,20 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 ## 進度與限制
 
-現行 npm 入口會啟動 Node 與 gws，Discovery 和登入皆有自己的快取。
+第一批七種 GET 方法支援 `--params`、預設 JSON 與相同的 `--api-version`。只用呼叫端已有的 `GOOGLE_WORKSPACE_CLI_TOKEN`。沿用 24 小時 Discovery 檔，冷啟動向公開 Discovery 取回並在 daemon 記憶體快取。`--page-all` 用每頁一筆 NDJSON 輸出，預設上限 10 頁、延遲 100 ms。原生子集允許 `--page-limit` 1–1000 及 `--page-delay` 0–60000 ms。加密登入、清理設定、helper 和其他格式交回原 CLI。
 
 ## 驗收
 
-- [ ] 第一批 Drive files list/get、Sheets spreadsheets get/values get、Gmail users messages list/get、Calendar events list。
+- [x] 第一批 Drive files list/get、Sheets spreadsheets get/values get、Gmail users messages list/get、Calendar events list。
 - [ ] 第二批 Docs、Slides、Chat、Tasks、People、Drive permissions 唯讀操作。
 - [ ] 第三批 Forms、Meet、Keep、Classroom、Admin Reports、Script、Events、Model Armor。
-- [ ] 第四批 schema、--page-all、NDJSON、CSV、YAML、table、+helper、workflow。驗證 24 小時快取、頁數與延遲。
+- [x] 第四批中的 --page-all、NDJSON、頁數、延遲、重複游標與中途失敗。
+- [ ] 第四批 schema、CSV、YAML、table、+helper、workflow。
 - [ ] 寫入、寄信、分享及檔案傳輸交 022i、022j。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- 相容性證據待補，效能尚未量測。紀錄格式見 [共同驗收](022-google-cli.md#共同驗收)。
-- 下一步先驗證呼叫端 GOOGLE_WORKSPACE_CLI_TOKEN、單頁 JSON 與錯誤 JSON。
+- `tests/google/reads.rs` 驗證 Discovery、quota、路徑編碼、跨工具 token 和 JSON 錯誤。雙 locale 腳本比對七種原版輸出及分頁形式。
+- 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- 下一步擴充更多服務與分頁格式。

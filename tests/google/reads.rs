@@ -1,0 +1,902 @@
+//! Only the loopback server below receives fake tokens. The command client
+//! has no installed Google CLI on PATH. Requests and responses exercise both
+//! the real daemon RPC and the real system libcurl.
+use super::*;
+use std::fs;
+
+#[path = "entry.rs"]
+mod entry;
+
+const OBJECT: &str = r#"{"kind":"storage#object","name":"example.txt","bucket":"example-bucket","storageClass":"STANDARD","etag":"YWJj","timeCreated":"2026-01-02T03:04:05.000Z","updated":"2026-01-02T03:04:05.000Z","size":"7","generation":"42","metageneration":"1","contentType":"text/plain","crc32c":"abcd","md5Hash":"jn1r5p61iJnRHtwFHOHVvA=="}"#;
+const STAT: &str = "gs://example-bucket/example.txt:
+    Creation time:          Fri, 02 Jan 2026 03:04:05 GMT
+    Update time:            Fri, 02 Jan 2026 03:04:05 GMT
+    Storage class:          STANDARD
+    Content-Length:         7
+    Content-Type:           text/plain
+    Hash (crc32c):          abcd
+    Hash (md5):             jn1r5p61iJnRHtwFHOHVvA==
+    ETag:                   YWJj
+    Generation:             42
+    Metageneration:         1
+";
+const DESCRIBE: &str = r#"{
+  "bucket": "example-bucket",
+  "content_type": "text/plain",
+  "crc32c_hash": "abcd",
+  "creation_time": "2026-01-02T03:04:05+0000",
+  "etag": "YWJj",
+  "generation": "42",
+  "md5_hash": "jn1r5p61iJnRHtwFHOHVvA==",
+  "metageneration": 1,
+  "name": "example.txt",
+  "size": 7,
+  "storage_class": "STANDARD",
+  "storage_url": "gs://example-bucket/example.txt#42",
+  "update_time": "2026-01-02T03:04:05+0000"
+}
+"#;
+
+fn answer(target: &str) -> (u16, String) {
+    let path = target.split('?').next().unwrap();
+    if target.contains("denied") {
+        return (
+            403,
+            r#"{"error":{"code":403,"message":"not permitted","errors":[{"reason":"forbidden"}]}}"#
+                .into(),
+        );
+    }
+    if target.contains("missing") {
+        return (404, r#"{"message":"missing","reason":"NotFound"}"#.into());
+    }
+    if target.contains("busy") {
+        return (429, r#"{"error":{"message":"quota"}}"#.into());
+    }
+    if target.contains("invalid-token") {
+        return (401, r#"{"error":{"message":"login required"}}"#.into());
+    }
+    if target.contains("redirect") {
+        return (302, "{}".into());
+    }
+    let body=match path {
+        "/discovery/v1/apis/sheets/v4/rest"=>r#"{"name":"sheets","version":"v4","baseUrl":"https://sheets.googleapis.com/","resources":{"spreadsheets":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}","httpMethod":"GET","parameters":{"ranges":{"repeated":true}}}},"resources":{"values":{"methods":{"get":{"path":"v4/spreadsheets/{spreadsheetId}/values/{range}","httpMethod":"GET"}}}}}}}"#.into(),
+        "/discovery/v1/apis/gmail/v1/rest"=>r#"{"name":"gmail","version":"v1","baseUrl":"https://gmail.googleapis.com/","resources":{"users":{"resources":{"messages":{"methods":{"list":{"path":"gmail/v1/users/{userId}/messages","httpMethod":"GET"},"get":{"path":"gmail/v1/users/{userId}/messages/{id}","httpMethod":"GET"}}}}}}}"#.into(),
+        "/discovery/v1/apis/calendar/v3/rest"=>r#"{"name":"calendar","version":"v3","baseUrl":"https://www.googleapis.com/calendar/v3/","resources":{"events":{"methods":{"list":{"path":"calendars/{calendarId}/events","httpMethod":"GET"}}}}}"#.into(),
+        "/api/v1"=>r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"services","kind":"Service","namespaced":true,"verbs":["list"]},{"name":"namespaces","kind":"Namespace","namespaced":false,"verbs":["list"]}]}"#.into(),
+        "/apis/apps/v1"=>r#"{"groupVersion":"apps/v1","resources":[{"name":"deployments","kind":"Deployment","namespaced":true,"verbs":["list","get"]}]}"#.into(),
+        "/v1/projects" => r#"{"projects":[{"projectId":"example","name":"Example"}]}"#.into(),
+        "/v1/projects/demo-proj"=>r#"{"projectId":"demo-proj"}"#.into(),
+        "/v1/projects/demo-proj/locations/-/services" |"/apis/serving.knative.dev/v1/namespaces/demo-proj/services"=>r#"{"items":[{"metadata":{"name":"z"}},{"metadata":{"name":"a"}}]}"#.into(),
+        "/apis/serving.knative.dev/v1/namespaces/demo-proj/services/demo"=>r#"{"metadata":{"name":"demo"}}"#.into(),
+        "/v1/projects/demo-proj/locations/us-central1-a/clusters/demo"=>r#"{"name":"demo","status":"RUNNING"}"#.into(),
+        "/v1/projects/demo-proj/locations/-/clusters"=>r#"{"clusters":[{"name":"demo"}]}"#.into(),
+        "/storage/v1/b"=>{
+            if target.contains("project=cycle"){return (200,r#"{"nextPageToken":"repeat"}"#.into())}
+            let n=target.split("pageToken=").nth(1).and_then(|v|v.parse::<usize>().ok()).unwrap_or(1);
+            let token=if n<51{format!(",\"nextPageToken\":\"{}\"",n+1)}else{String::new()};
+            format!(r#"{{"items":[{{"name":"p{n}"}}]{token}}}"#)
+        }
+        "/storage/v1/b/example-bucket/o/abc"|"/storage/v1/b/example-bucket/o/abc%2F"|"/storage/v1/b/example-bucket/o/empty"|"/storage/v1/b/example-bucket/o/empty%2F"=>return (404,r#"{"error":{"code":404}}"#.into()),
+        "/storage/v1/b/example-bucket/o" if target.contains("prefix=empty")=>"{}".into(),
+        "/storage/v1/b/example-bucket/o" if target.contains("prefix=abc%2F")=>r#"{"items":[{"name":"abc/file"}]}"#.into(),
+        "/storage/v1/b/example-bucket/o" if target.contains("prefix=abc")=>r#"{"prefixes":["abc/"]}"#.into(),
+        "/storage/v1/b/example-bucket/o" if target.contains("prefix=demo%2F")=>format!(r#"{{"items":[{}]}}"#,OBJECT.replace("example.txt","demo/new")),
+        "/storage/v1/b/example-bucket/o" if target.contains("prefix=xyz%2F")=>format!(r#"{{"items":[{}]}}"#,OBJECT.replace("example.txt","xyz/new")),
+        "/storage/v1/b/example-bucket/o" if target.contains("pageToken=a%2Fb%3D")=>r#"{"prefixes":["demo/","xyz/"]}"#.into(),
+        "/storage/v1/b/example-bucket/o"=>format!(r#"{{"items":[{OBJECT}],"nextPageToken":"a/b="}}"#),
+        "/storage/v1/b/example-bucket/o/example.txt"=>OBJECT.into(),
+        "/storage/v1/b/example-bucket/o/a%2F%2Fhello%20world"=>r#"{"name":"a//hello world","generation":"11"}"#.into(),
+        "/drive/v3/files" if target.contains("pageSize=3")=>r#"{"files":[],"nextPageToken":"repeat"}"#.into(),
+        "/drive/v3/files" if target.contains("pageToken=abc%2B%2F%3D")=>r#"{"files":[{"id":"two"}]}"#.into(),
+        "/drive/v3/files" if target.contains("pageSize=2")=>r#"{"nextPageToken":"abc+/=","files":[{"id":"one"}]}"#.into(),
+        "/drive/v3/files" if target.contains("pageSize=4")=>r#"{"files":[],"nextPageToken":"denied"}"#.into(),
+        "/drive/v3/files" =>r#"{"files":[{"name":"報表","id":"1"}]}"#.into(),
+        "/drive/v3/files/1"=>r#"{"id":"1"}"#.into(),
+        "/v4/spreadsheets/ID"=>r#"{"spreadsheetId":"ID"}"#.into(),
+        "/v4/spreadsheets/ID/values/A1%3AB5"=>r#"{"values":[["a","b"]]}"#.into(),
+        "/gmail/v1/users/me/messages"=>r#"{"messages":[]}"#.into(),
+        "/gmail/v1/users/me/messages/msg"=>r#"{"id":"msg"}"#.into(),
+        "/calendar/v3/calendars/primary/events"=>r#"{"items":[]}"#.into(),
+        "/api/v1/namespaces/default/pods" if target.contains("continue=more%2B")=>r#"{"metadata":{},"items":[{"metadata":{"name":"p2"}}]}"#.into(),
+        "/api/v1/namespaces/default/pods"=>r#"{"metadata":{"continue":"more+"},"items":[{"metadata":{"name":"p1","managedFields":[{"manager":"remove_me"}]}}]}"#.into(),
+        "/api/v1/namespaces/default/pods/huge"=>format!(r#"{{"metadata":{{"name":"huge","annotations":{{"test":"{}"}}}}}}"#, "<".repeat(3*1024*1024)),
+        "/api/v1/namespaces/default/pods/p1"=>r#"{"metadata":{"name":"p1","labels":{"a":"<x>&"}}}"#.into(),
+        "/api/v1/namespaces"|"/api/v1/services"|"/apis/apps/v1/namespaces/team/deployments"=>r#"{"items":[]}"#.into(),
+        _=>return (418,format!(r#"{{"message":"unexpected {target}"}}"#))
+    };
+    (200, body)
+}
+
+struct Mock {
+    dir: PathBuf,
+    daemon: Option<DaemonGuard>,
+    log: Arc<Mutex<Vec<String>>>,
+    running: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(tag: &str) -> Option<Self> {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            eprintln!("SKIPPED (nothing was compared): loopback unavailable");
+            return None;
+        };
+        let addr = listener.local_addr().unwrap();
+        if std::net::TcpStream::connect(addr).is_err() {
+            eprintln!("SKIPPED: no loopback connection");
+            return None;
+        }
+        let _ = listener.accept();
+        let base = format!("http://{addr}");
+        let dir = create_test_gcloud_config(tag);
+        fs::write(dir.join("kube"),format!("apiVersion: v1\nkind: Config\ncurrent-context: test\ncontexts:\n- name: test\n  context:\n    cluster: demo\n    namespace: team\nclusters:\n- name: demo\n  cluster:\n    server: {base}\n")).unwrap();
+        let daemon = DaemonGuard::start(
+            &dir,
+            &[
+                ("RUSH_GCLOUD_API_BASE", &base),
+                ("RUSH_GWS_API_BASE", &base),
+                ("NO_PROXY", "127.0.0.1"),
+                ("no_proxy", "127.0.0.1"),
+                ("PATH", ""),
+            ],
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicBool::new(true));
+        let records = log.clone();
+        let serve = running.clone();
+        listener.set_nonblocking(true).unwrap();
+        let thread = thread::spawn(move || {
+            while serve.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                // Darwin may inherit O_NONBLOCK from the listening socket.
+                // A slow instrumented client can connect before writing.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                let Some(target) = request.split_whitespace().nth(1) else {
+                    continue;
+                };
+                let (status, body) = answer(target);
+                records.lock().unwrap().push(request);
+                let redirect = if status == 302 {
+                    "Location: /v1/projects/demo-proj\r\n"
+                } else {
+                    ""
+                };
+                let _=write!(stream,"HTTP/1.1 {status} Response\r\n{redirect}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            }
+        });
+        Some(Mock {
+            dir,
+            daemon: Some(daemon),
+            log,
+            running,
+            thread: Some(thread),
+        })
+    }
+
+    fn client(&self, bin: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut c = Command::new(bin);
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("RUSH_TOOL_STRICT", "1")
+            .env("HOME", &self.dir)
+            .env("CLOUDSDK_CONFIG", &self.dir)
+            .env("KUBECONFIG", self.dir.join("kube"))
+            .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.fake_cloud")
+            .env("GOOGLE_WORKSPACE_CLI_TOKEN", "fake_workspace")
+            .env("GOOGLE_WORKSPACE_PROJECT_ID", "quota-demo")
+            .env("RUSH_DAEMON_DIR", &self.dir);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            c.env("LLVM_PROFILE_FILE", profile);
+        }
+        c.current_dir(&self.dir);
+        c
+    }
+    fn run(&self, cmd: &str) -> (i32, String, String) {
+        let out = self.client(rush_bin()).args(["-c", cmd]).output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+    fn success(&self, cmd: &str) -> String {
+        let (code, out, err) = self.run(cmd);
+        assert_eq!(code, 0, "{cmd}: {err} {out}");
+        assert!(err.is_empty(), "{cmd}: {err}");
+        out
+    }
+}
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.daemon.take();
+        self.running.store(false, Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn cloud_json_storage_metadata_and_complete_pages() {
+    let Some(m) = Mock::start("022-cloud") else {
+        return;
+    };
+    assert_eq!(
+        m.success("gcloud projects list --format=json"),
+        "[\n  {\n    \"name\": \"Example\",\n    \"projectId\": \"example\"\n  }\n]\n"
+    );
+    assert!(m
+        .success("gcloud projects describe demo-proj --format json")
+        .contains("demo-proj"));
+    assert_eq!(
+        m.success("gcloud container clusters list --format=json | jq '.[].name'"),
+        "\"demo\"\n"
+    );
+    for cmd in [
+        "gcloud run services list --format=json",
+        "gcloud run services list --region=us-central1 --format=json",
+    ] {
+        let got = m.success(cmd);
+        assert!(got.find("\"a\"").unwrap() < got.find("\"z\"").unwrap());
+    }
+    assert!(m
+        .success("gcloud --format=json run services describe demo --region us-central1")
+        .contains("demo"));
+    assert!(m
+        .success("gcloud container clusters describe demo --format=json")
+        .contains("RUNNING"));
+    for cli in ["gsutil", "gcloud storage"] {
+        assert_eq!(m.success(&format!("{cli} ls gs://example-bucket/")),"gs://example-bucket/example.txt\ngs://example-bucket/demo/\ngs://example-bucket/xyz/\n");
+        assert_eq!(
+            m.success(&format!("{cli} ls gs://example-bucket/abc/")),
+            "gs://example-bucket/abc/file\n"
+        );
+    }
+    assert_eq!(
+        m.success("gsutil stat gs://example-bucket/example.txt"),
+        STAT
+    );
+    assert_eq!(
+        m.success("gcloud storage objects describe gs://example-bucket/example.txt --format=json"),
+        DESCRIBE
+    );
+    assert!(m.success("gcloud storage objects describe 'gs://example-bucket/a//hello world' --raw --format=json").contains("a//hello world"));
+    assert_eq!(
+        m.run("gsutil stat gs://example-bucket/missing"),
+        (
+            1,
+            String::new(),
+            "No URLs matched: gs://example-bucket/missing\n".into()
+        )
+    );
+    assert_eq!(m.run("gsutil stat gs://example-bucket/denied").0, 1);
+    for error in ["busy", "invalid-token", "denied"] {
+        assert_eq!(
+            m.run(&format!("gcloud projects describe {error} --format=json"))
+                .0,
+            1
+        );
+    }
+    let full = m.success("gcloud storage buckets list --format=json");
+    assert_eq!(full.matches("\"name\"").count(), 51);
+    assert!(full.contains("p51"));
+    let (code, out, _) = m.run("gcloud storage buckets list --project=cycle --format=json");
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    let records = m.log.lock().unwrap();
+    assert!(records.iter().all(|r| r.starts_with("GET ")
+        && r.contains("Bearer ya29.fake_cloud")
+        && !r.contains("fake_workspace")));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.contains("project=cycle"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn workspace_methods_parameters_and_identity() {
+    let Some(m) = Mock::start("022-workspace") else {
+        return;
+    };
+    let cache = m.dir.join(".config/gws/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let doc = r#"{"name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","servicePath":"drive/v3/","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files","parameters":{"pageSize":{"location":"query","type":"integer"}}},"get":{"httpMethod":"GET","path":"files/{fileId}"}}}}}"#;
+    fs::write(cache.join("drive_v3.json"), doc).unwrap();
+    let commands = [
+        (
+            r#"gws drive files list --params '{"pageSize":10,"q":"private search"}'"#,
+            "報表",
+        ),
+        (r#"gws drive files get --params '{"fileId":"1"}'"#, "\"id\""),
+        (
+            r#"gws sheets spreadsheets get --params '{"spreadsheetId":"ID","ranges":["A","B"]}'"#,
+            "spreadsheetId",
+        ),
+        (
+            r#"gws sheets spreadsheets values get --params '{"spreadsheetId":"ID","range":"A1:B5"}'"#,
+            "\"values\"",
+        ),
+        (
+            r#"gws gmail users messages list --params '{"userId":"me"}'"#,
+            "\"messages\"",
+        ),
+        (
+            r#"gws gmail users messages get --params '{"userId":"me","id":"msg"}'"#,
+            "\"msg\"",
+        ),
+        (
+            r#"gws calendar events list --params '{"calendarId":"primary"}'"#,
+            "\"items\"",
+        ),
+    ];
+    for (cmd, needle) in commands {
+        assert!(m.success(cmd).contains(needle), "{cmd}")
+    }
+    let (rc, out, err) = m.run(r#"gws drive files get --params '{"fileId":"denied"}'"#);
+    assert_eq!(rc, 1);
+    assert!(out.contains("\"reason\": \"forbidden\""));
+    assert!(err.is_empty());
+    let records = m.log.lock().unwrap().clone();
+    assert_eq!(records.len(), 11);
+    let (discovery, api): (Vec<_>, Vec<_>) = records
+        .iter()
+        .partition(|r| r.starts_with("GET /discovery/"));
+    assert_eq!(
+        discovery.len(),
+        3,
+        "one anonymous fetch per service, reuse cached Drive schema"
+    );
+    assert!(discovery
+        .iter()
+        .all(|r| !r.contains("Bearer ") && !r.contains("quota-demo")));
+    assert_eq!(api.len(), 8);
+    assert!(api[0].contains("pageSize=10&q=private+search"));
+    assert!(api[2].contains("ranges=A&ranges=B"));
+    assert!(api.iter().all(|r| r.starts_with("GET ")
+        && r.contains("Bearer fake_workspace")
+        && r.contains("X-Goog-User-Project: quota-demo")
+        && !r.contains("ya29.fake_cloud")));
+    for cmd in [
+        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws drive files list",
+        "GOOGLE_WORKSPACE_CLI_TOKEN='' gws drive files list",
+        "gws drive files get --params '{}'",
+        "gws drive files list --api-version=v2",
+        "gws drive files list --params '{\"alt\":\"media\"}'",
+        "gws drive files list --output response",
+        "gws drive files list --params '{\"pageSize\":10,\"pageSize\":1}'",
+        "gws drive files list --format=csv",
+        "gws drive files list --params '[]'",
+        "gws drive files get --params '{\"fileId\":\"..\"}'",
+        "gws drive files list --params '{}' --json '{}'",
+        "gws drive files delete --params '{\"fileId\":\"123\"}'",
+    ] {
+        assert_eq!(m.run(cmd).0, 125, "{cmd}")
+    }
+    for bad_doc in [
+        doc.replace("GET", "POST"),
+        doc.replace("www.googleapis.com", "example.invalid"),
+        doc.replace("v3", "v9"),
+    ] {
+        fs::write(cache.join("drive_v3.json"), bad_doc).unwrap();
+        assert_eq!(m.run("gws drive files list").0, 125);
+    }
+    assert_eq!(m.log.lock().unwrap().len(), records.len());
+    let stats = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
+    for secret in [
+        "fake_workspace",
+        "private search",
+        "ya29.fake_cloud",
+        "報表",
+    ] {
+        assert!(!stats.contains(secret))
+    }
+}
+
+#[test]
+fn kube_json_list_selector_and_pagination() {
+    let Some(m) = Mock::start("022-kube") else {
+        return;
+    };
+    let json = m.success("kubectl get pods -n default -o json");
+    assert!(json.contains("\"kind\": \"List\""));
+    assert!(json.contains("\"resourceVersion\": \"\""));
+    assert_eq!(json.matches("\"kind\": \"Pod\"").count(), 2);
+    assert!(!json.contains("managedFields"));
+    assert_eq!(
+        m.success("kubectl get pods -n default -o json | jq '.items[].metadata.name'"),
+        "\"p1\"\n\"p2\"\n"
+    );
+    assert_eq!(
+        m.success("kubectl --context test -n default get po -l app=demo -o name"),
+        "pod/p1\npod/p2\n"
+    );
+    assert_eq!(
+        m.success("kubectl get pod/p1 -n default -o name"),
+        "pod/p1\n"
+    );
+    assert!(m
+        .success("kubectl get pod p1 -n default -o json")
+        .contains(r#"\u003cx\u003e\u0026"#));
+    for cmd in [
+        "kubectl get svc -A -o json",
+        "kubectl get deployments --output=json",
+        "kubectl get namespaces -o json",
+    ] {
+        assert!(m.success(cmd).contains("\"items\": []"));
+    }
+    let (rc, _, err) = m.run("kubectl get pod missing -o json");
+    assert_eq!(rc, 1);
+    assert!(err.contains("NotFound"));
+    let requests = m.log.lock().unwrap().clone();
+    assert!(requests
+        .iter()
+        .any(|r| r.contains("labelSelector=app%3Ddemo")));
+    assert!(requests
+        .iter()
+        .all(|r| !r.to_ascii_lowercase().contains("authorization:")));
+    for cmd in [
+        "kubectl config set-context test",
+        "kubectl get pods --context=bad -o json",
+        "kubectl get pods -n team -A -o json",
+        "kubectl get pods/.. -o json",
+        "kubectl get pods --token abc -o json",
+        "kubectl get deployments -o json --insecure-skip-tls-verify",
+        "kubectl get pods -A -o json pod",
+        "BOTO_CONFIG=custom gsutil ls gs://example-bucket/",
+        "BOTO_PATH=a:b gsutil ls gs://example-bucket/",
+        "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=special gcloud projects list --format=json",
+    ] {
+        assert_eq!(m.run(cmd).0, 125, "{cmd}")
+    }
+    assert_eq!(m.log.lock().unwrap().len(), requests.len());
+}
+
+#[test]
+fn no_cross_origin_redirect_or_invalid_auth_replay() {
+    let Some(m) = Mock::start("022-auth") else {
+        return;
+    };
+    for cmd in [
+        "gsutil ls gs://busy/",
+        "gcloud storage objects describe gs://example-bucket/missing --format=json",
+        "gsutil stat gs://example-bucket/invalid-token",
+        "gcloud projects describe redirect --format=json",
+        "gcloud projects describe invalid-token --format=json",
+    ] {
+        let before = m.log.lock().unwrap().len();
+        let (rc, out, err) = m.run(cmd);
+        assert_eq!(rc, 1, "{cmd} {err}");
+        assert!(out.is_empty());
+        assert!(!err.contains("fake_cloud"));
+        assert_eq!(m.log.lock().unwrap().len(), before + 1);
+    }
+    let before = m.log.lock().unwrap().len();
+    let (rc, _, err) =
+        m.run("CLOUDSDK_AUTH_ACCESS_TOKEN='invalid\nheader' gcloud projects list --format=json");
+    assert_eq!(rc, 1);
+    assert!(!err.contains("invalid\nheader"));
+    assert_eq!(m.log.lock().unwrap().len(), before);
+    assert_eq!(
+        m.run("CLOUDSDK_CORE_PASS_CREDENTIALS_TO_GSUTIL=false gsutil ls gs://example-bucket/")
+            .0,
+        125
+    );
+    fs::write(m.dir.join(".boto"), "[Credentials]\n").unwrap();
+    assert_eq!(m.run("gsutil ls gs://example-bucket/").0, 125);
+    assert_eq!(m.log.lock().unwrap().len(), before);
+    let req = |s| m.daemon.as_ref().unwrap().rpc(s);
+    assert!(req(r#"{"op":"kubectl_read","server":"https://127.0.0.1:1","resource":"pods","ca":"invalid PEM"}"#).contains("\"fallback\":true"));
+    assert!(req(
+        r#"{"op":"kubectl_read","server":"https://127.0.0.1:1","resource":"pods","token":"fake"}"#
+    )
+    .contains("\"exit_code\":1"));
+    assert!(req(r#"{"op":"gcloud_read","kind":"service_describe","name":"demo","location":"..","project":"demo"}"#).contains("\"fallback\":true"));
+    assert!(req(
+        r#"{"op":"gcloud_read","kind":"services_list","location":"a.b","project":"demo"}"#
+    )
+    .contains("\"fallback\":true"));
+}
+
+#[test]
+fn gke_helper_and_static_credentials_never_downgrade_tls() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(m) = Mock::start("022-gke") else {
+        return;
+    };
+    let sdk = m.dir.join("google-cloud-sdk/bin");
+    fs::create_dir_all(&sdk).unwrap();
+    let helper = sdk.join("gke-gcloud-auth-plugin");
+    fs::write(&helper,r#"#!/bin/sh
+test -n "$KUBERNETES_EXEC_INFO" || exit 2
+echo x >> calls
+echo '{"kind":"ExecCredential","apiVersion":"client.authentication.k8s.io/v1beta1","status":{"token":"fake-plugin-only"}}'
+"#).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let exec=format!("exec:\n      command: {}\n      apiVersion: client.authentication.k8s.io/v1beta1\n      provideClusterInfo: true",helper.display());
+    let invalid_ca =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+    let file = m.dir.join("kube");
+    // No valid TLS server listens here. The invalid CA must never be
+    // bypassed and neither credential may appear in output or telemetry.
+    let server = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .find_map(|s| s.trim().strip_prefix("server: "))
+        .unwrap()
+        .replace("http:", "https:");
+    // Use a closed loopback port so failure is immediate and deterministic.
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let server = format!("{}:{port}", server.rsplit_once(':').unwrap().0);
+    for auth in [&exec[..], "token: fake-bearer"] {
+        fs::write(&file,format!("apiVersion: v1\nkind: Config\ncurrent-context: test\ncontexts:\n- name: test\n  context: {{cluster: dev, user: test}}\nclusters:\n- name: dev\n  cluster:\n    server: {server}\n    certificate-authority-data: {invalid_ca}\nusers:\n- name: test\n  user:\n    {auth}\n")).unwrap();
+        let (rc, out, err) = m.run("kubectl get pods -o json");
+        assert_eq!(rc, 1, "{err}");
+        assert!(out.is_empty());
+        assert!(!err.contains("fake-"));
+    }
+    assert_eq!(fs::read_to_string(m.dir.join("calls")).unwrap(), "x\n");
+    assert!(m.log.lock().unwrap().is_empty());
+    let status = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
+    assert!(!status.contains("fake-plugin-only") && !status.contains("fake-bearer"));
+}
+
+#[test]
+fn one_sdk_helper_per_profile_across_concurrent_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
+    let dir = create_test_gcloud_config("022-cold");
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let helper = bin.join("gcloud");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+test "$1 $2" = "auth print-access-token" || exit 2
+test -z "$CLOUDSDK_AUTH_ACCESS_TOKEN" || exit 3
+echo called >> "$CLOUDSDK_CONFIG/calls"
+/bin/sleep 0.06
+echo "token-$CLOUDSDK_CORE_ACCOUNT"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let daemon = DaemonGuard::start(
+        &dir,
+        &[
+            ("PATH", bin.to_str().unwrap()),
+            ("CLOUDSDK_AUTH_ACCESS_TOKEN", "daemon-identity"),
+        ],
+    );
+    let env = [
+        ("PATH", ""),
+        ("RUSH_TOOL_STRICT", "1"),
+        ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+    ];
+    let run = |cmd| run_rush_gcloud(cmd, &dir, &env);
+    let together = Barrier::new(8);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                together.wait();
+                let (rc, out, err) = run("gcloud auth print-access-token");
+                assert_eq!(
+                    (rc, out.as_str(), err.as_str()),
+                    (0, "token-alice@example.com\n", "")
+                );
+            });
+        }
+    });
+    let launches = || {
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(launches(), 1);
+    assert_eq!(
+        run("gcloud auth print-access-token second@example.com").1,
+        "token-second@example.com\n"
+    );
+    assert_eq!(launches(), 2);
+    assert_eq!(
+        run("CLOUDSDK_AUTH_ACCESS_TOKEN=one-off gcloud auth print-access-token").1,
+        "one-off\n"
+    );
+    assert_eq!(
+        run("gcloud auth print-access-token").1,
+        "token-alice@example.com\n"
+    );
+    assert_eq!(launches(), 2);
+    fs::write(dir.join("credentials.db"), "rotated").unwrap();
+    assert_eq!(
+        run("gcloud auth print-access-token").1,
+        "token-alice@example.com\n"
+    );
+    assert_eq!(launches(), 3);
+    let stats = daemon.rpc(r#"{"op":"status"}"#);
+    assert!(!stats.contains("example.com"));
+    assert!(!stats.contains("one-off"));
+    daemon.stop();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
+    let Some(m) = Mock::start("022-pages") else {
+        return;
+    };
+    drive_cache(&m.dir);
+    let call = r#"gws drive files list --params '{"pageSize":2}' --page-all --page-delay=0"#;
+    let first = "{\"files\":[{\"id\":\"one\"}],\"nextPageToken\":\"abc+/=\"}\n";
+    let expected = format!("{first}{{\"files\":[{{\"id\":\"two\"}}]}}\n");
+    assert_eq!(m.success(call), expected);
+    assert_eq!(m.success(&format!("{call} --page-limit 1")), first);
+    assert_eq!(
+        m.success(&format!("{call} | jq -r '.files[].id'")),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        m.success(&format!("printf '%s\\n' \"$({call})\"")),
+        expected
+    );
+    let bad = call.replace(":2", ":3");
+    let (rc, out, err) = m.run(&bad);
+    assert_eq!(rc, 1);
+    assert_eq!(out.lines().count(), 1);
+    assert!(err.contains("repeated Workspace page"));
+    let (rc, out, _) = m.run(&call.replace(":2", ":4"));
+    assert_eq!(rc, 1);
+    assert!(out.starts_with("{\"files\":[],\"nextPageToken\":\"denied\"}\n"));
+    assert!(out.contains("\"reason\": \"forbidden\""));
+    let records = m.log.lock().unwrap().clone();
+    assert_eq!(records.len(), 11);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.contains("pageToken=abc%2B%2F%3D"))
+            .count(),
+        3
+    );
+    for bad in [
+        "--page-limit 2",
+        "--page-all --page-limit 0",
+        "--page-all --page-delay 60001",
+        "--page-all --page-limit nope",
+        "--page-all --params '{\"pageToken\":\"start\"}'",
+    ] {
+        assert_eq!(m.run(&format!("gws drive files list {bad}")).0, 125);
+    }
+    assert_eq!(m.log.lock().unwrap().len(), records.len());
+}
+
+#[test]
+fn storage_listing_modes_and_generation_selection() {
+    let Some(m) = Mock::start("022-listing") else {
+        return;
+    };
+    let bucket = "gs://example-bucket";
+    let file = format!("{bucket}/example.txt");
+    let detailed = format!("         7  2026-01-02T03:04:05Z  {file}\n");
+    let listed = format!(
+        "{detailed}{:33}{bucket}/demo/\n{:33}{bucket}/xyz/\nTOTAL: 1 objects, 7 bytes (7 B)\n",
+        "", ""
+    );
+    assert_eq!(m.success(&format!("gsutil ls -l {bucket}/")), listed);
+    assert_eq!(
+        m.success(&format!("gsutil ls -h -l {bucket}")),
+        listed.replacen("         7 ", "       7 B ", 1)
+    );
+    assert_eq!(m.success(&format!("gsutil ls -lr {bucket}/")),format!("{detailed}{bucket}/demo/:\n         7  2026-01-02T03:04:05Z  {bucket}/demo/new\n\n{bucket}/xyz/:\n         7  2026-01-02T03:04:05Z  {bucket}/xyz/new\nTOTAL: 3 objects, 21 bytes (21 B)\n"));
+    assert_eq!(
+        m.success(&format!("gsutil ls -r {bucket}/")),
+        format!("{file}\n{bucket}/demo/:\n{bucket}/demo/new\n\n{bucket}/xyz/:\n{bucket}/xyz/new\n")
+    );
+    assert_eq!(m.success(&format!("gsutil du {bucket}/")),format!("7            {file}\n7            {bucket}/demo/new\n7            {bucket}/demo/\n7            {bucket}/xyz/new\n7            {bucket}/xyz/\n"));
+    assert_eq!(
+        m.success(&format!("gsutil stat '{file}#42'")),
+        STAT.replace("txt:", "txt#42:")
+    );
+    assert_eq!(
+        m.success(&format!(
+            "gcloud storage objects describe '{file}#42' --format=json"
+        )),
+        DESCRIBE
+    );
+    let raw = m.success(&format!(
+        "gcloud storage objects describe '{file}' --format=json --raw"
+    ));
+    assert!(raw.contains("2026-01-02T03:04:05+00:00"));
+    assert!(!raw.contains("storage_url"));
+    assert_eq!(
+        m.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("generation=42"))
+            .count(),
+        2
+    );
+    for (tool, error) in [
+        ("gsutil", "CommandException:"),
+        ("gcloud storage", "ERROR: (gcloud.storage.ls)"),
+    ] {
+        assert_eq!(m.success(&format!("{tool} ls {file}")), format!("{file}\n"));
+        assert_eq!(
+            m.run(&format!("{tool} ls {bucket}/empty/")),
+            (
+                1,
+                String::new(),
+                format!("{error} One or more URLs matched no objects.\n")
+            )
+        );
+    }
+    for bad in [
+        "gsutil ls -m",
+        "gsutil ls -l -l",
+        "gsutil ls -l --bad",
+        "gsutil du -h",
+        "gsutil ls -rx",
+        "gsutil stat -r",
+    ] {
+        assert_eq!(m.run(&format!("{bad} {bucket}/")).0, 125);
+    }
+}
+
+fn drive_cache(dir: &Path) {
+    let cache = dir.join(".config/gws/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("drive_v3.json"),r#"{"name":"drive","version":"v3","baseUrl":"https://www.googleapis.com/drive/v3/","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files"}}}}}"#).unwrap();
+}
+
+#[test]
+fn all_five_tools_via_agent_and_shim_do_not_log_arguments() {
+    use std::os::unix::fs::symlink;
+    let Some(mut m) = Mock::start("022-telemetry") else {
+        return;
+    };
+    drive_cache(&m.dir);
+    let shim = m.dir.join("zsh");
+    symlink(rush_bin(), &shim).unwrap();
+    let trace = m.dir.join("agent.trace");
+    let runtime = m.daemon.as_ref().unwrap();
+    assert!(runtime
+        .rpc(r#"{"op":"set_debug","session_id":"agent022","enabled":true}"#)
+        .contains("\"ok\":true"));
+    fs::write(m.dir.join("kustomization.yaml"), "resources: [file.yaml]").unwrap();
+    fs::write(
+        m.dir.join("file.yaml"),
+        "apiVersion: v1\nkind: Service\nmetadata: {name: never-log-resource}\n",
+    )
+    .unwrap();
+    for cmd in [
+        "gcloud projects list --format=json",
+        "gsutil ls gs://example-bucket/",
+        r#"gws drive files list --params '{"q":"account-private-query"}'"#,
+        "kubectl get pods -n default -o yaml",
+        "kustomize build .",
+    ] {
+        let expected = m.success(cmd);
+        assert!(!expected.is_empty());
+        let inv = entry::invocation(&m.dir, cmd);
+        for (bin, args) in [
+            (rush_bin(), ["--agent-prefix", inv.as_str()]),
+            (shim.to_str().unwrap(), ["-c", cmd]),
+        ] {
+            let out = m
+                .client(bin)
+                .env("RUSH_AGENT_TRACE", &trace)
+                .env("HANGAR_SESSION_ID", "agent022")
+                .env("RUSH_SHIM_DIR", &m.dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{bin}: {cmd}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "{bin}: {cmd}"
+            );
+            assert!(out.stderr.is_empty(), "{out:?}");
+        }
+    }
+    let status = runtime.rpc(r#"{"op":"status"}"#);
+    m.daemon.take().unwrap().stop();
+    let logs = [
+        status,
+        fs::read_to_string(trace).unwrap(),
+        fs::read_to_string(m.dir.join("debug-agent022.log")).unwrap(),
+        fs::read_to_string(m.dir.join("stats.json")).unwrap(),
+    ];
+    for text in logs {
+        assert!(!text.trim().is_empty());
+        for private in [
+            "fake_workspace",
+            "fake_cloud",
+            "account-private-query",
+            "example-bucket",
+            "報表",
+            "never-log-resource",
+            "quota-demo",
+        ] {
+            assert!(!text.contains(private), "leaked {private} into {text}");
+        }
+    }
+}
+
+#[test]
+fn interrupted_page_delay_stops_before_next_request() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(m) = Mock::start("022-int") else {
+        return;
+    };
+    drive_cache(&m.dir);
+    let cmd = r#"gws drive files list --params '{"pageSize":2}' --page-all --page-delay 60000"#;
+    let mut child = m
+        .client(rush_bin())
+        .args(["-c", cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("nextPageToken"), "{line}");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("gws ignored SIGINT");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        status.signal() == Some(libc::SIGINT) || status.code() == Some(130),
+        "{status}"
+    );
+    assert_eq!(m.log.lock().unwrap().len(), 1);
+    assert!(m
+        .success("gcloud projects list --format=json")
+        .contains("Example"));
+}
+
+#[test]
+fn oversized_pretty_print_is_not_a_truncated_success() {
+    let Some(m) = Mock::start("022-size") else {
+        return;
+    };
+    let (rc, out, err) = m.run("kubectl get pods huge -n default -o json");
+    assert_eq!(rc, 1, "{err}");
+    assert!(out.is_empty());
+    assert_eq!(err, "rush: API result exceeds daemon response limit\n");
+    assert_eq!(m.log.lock().unwrap().len(), 2);
+    assert_eq!(
+        m.success("kubectl get pods -n default -o name"),
+        "pod/p1\npod/p2\n"
+    );
+}

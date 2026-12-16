@@ -1,4 +1,4 @@
-//! Accelerated `gcloud` read-only subset (Issue 017).
+//! Accelerated `gcloud` read-only subset (Issues 017 and 022).
 //!
 //! Two execution tiers:
 //! 1. In-process fast path (`try_run_gcloud`):
@@ -19,11 +19,12 @@
 //!      never logged or persisted).
 //!    - `gcloud container clusters list --format=json`
 //!    - `gcloud container node-pools list --cluster <c> --format=json`
-//!    - `gcloud storage buckets list --format=json`
+//!    - projects, Run services, GKE cluster descriptions and Storage JSON
+//!    - Storage and gsutil listings, including text output and metadata
 //!
 //!    Supports `RUSH_GCLOUD_API_BASE` in the daemon for localhost mock-server testing.
 //!
-//! Any unrecognized flag, non-JSON format on API commands, TTY stdout, write command,
+//! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -33,28 +34,14 @@ use crate::ipc::{self, Json};
 use crate::shell::Var;
 use crate::sys;
 
-pub struct GcloudExecResult {
-    pub status: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub route: &'static str,
-}
+use crate::google::{field, rpc, storage, Args, CliOutput, Env};
 
 // ---------------------------------------------------------------------------
 // Environment & Config Resolution Helpers
 // ---------------------------------------------------------------------------
 
 fn env_lookup(vars: &HashMap<String, Var>, temp: &[(String, String)], key: &str) -> Option<String> {
-    if let Some((_, v)) = temp.iter().rev().find(|(k, _)| k == key) {
-        return Some(v.clone());
-    }
-    if let Some(v) = vars.get(key) {
-        if v.exported {
-            return Some(v.val.clone());
-        }
-        return None;
-    }
-    std::env::var(key).ok()
+    Env { vars, temp }.get(key).map(str::to_string)
 }
 
 fn collect_exported_env(
@@ -109,12 +96,12 @@ fn resolve_active_config_name(
 ) -> Option<String> {
     if let Some(c) = flag_configuration {
         if !c.is_empty() {
-            return Some(c.to_string());
+            return is_valid_config_name(c).then(|| c.to_string());
         }
     }
     if let Some(c) = env_lookup(vars, temp, "CLOUDSDK_ACTIVE_CONFIG_NAME") {
         if !c.is_empty() {
-            return Some(c);
+            return is_valid_config_name(&c).then_some(c);
         }
     }
     let active_path = config_dir.join("active_config");
@@ -407,7 +394,7 @@ fn load_effective_config(
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<LoadedConfig> {
-    let config_dir = resolve_config_dir(vars, temp)?;
+    let config_dir = std::path::absolute(resolve_config_dir(vars, temp)?).ok()?;
     let active_name =
         resolve_active_config_name(flags.configuration.as_deref(), vars, temp, &config_dir)?;
 
@@ -504,6 +491,7 @@ fn config_file_signature(config_dir: &Path, active_name: &str) -> String {
     let mut sig = String::new();
     for p in [
         config_dir.join("active_config"),
+        config_dir.join("credentials.db"),
         config_dir
             .join("configurations")
             .join(format!("config_{active_name}")),
@@ -580,116 +568,247 @@ pub fn write_json_pretty(val: &Json, indent: usize, out: &mut String) {
 // Client-side Entry Point & Parsing
 // ---------------------------------------------------------------------------
 
-/// Attempt to run a proven read-only `gcloud` command in-process or via `rush --daemon`.
-/// Returns `None` to fall back transparently to real `gcloud`.
+enum Read<'a> {
+    ConfigGet(String, String),
+    ConfigList(Option<&'a str>, ConfigListFormat),
+    Token(Option<&'a str>),
+    Api {
+        kind: &'static str,
+        name: Option<&'a str>,
+        location: Option<&'a str>,
+    },
+    Storage(storage::Read<'a>),
+}
+
+fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
+    let mut a = Args::parse(
+        args,
+        &[
+            "--project",
+            "--account",
+            "--configuration",
+            "--format",
+            "--billing-project",
+            "--location",
+            "--region",
+            "--zone",
+            "--cluster",
+        ],
+        &["--quiet", "-q", "--raw"],
+    )?;
+    let flags = GlobalFlags {
+        project: a.take(&["--project"]).map(str::to_owned),
+        account: a.take(&["--account"]).map(str::to_owned),
+        configuration: a.take(&["--configuration"]).map(str::to_owned),
+        billing_project: a.take(&["--billing-project"]).map(str::to_owned),
+        format: a.take(&["--format"]).map(str::to_owned),
+        quiet: a.take(&["--quiet", "-q"]).is_some(),
+    };
+    let fmt = flags.format.as_deref();
+    let words = std::mem::take(&mut a.words);
+    let op = match words.as_slice() {
+        ["config", "get-value" | "get", key] if matches!(fmt, None | Some("json")) => {
+            let (section, property) = parse_property_string(key)?;
+            Read::ConfigGet(section, property)
+        }
+        ["config", "list", rest @ ..] if rest.len() <= 1 => {
+            Read::ConfigList(rest.first().copied(), parse_config_list_format(fmt)?)
+        }
+        ["auth", "print-access-token", rest @ ..] if rest.len() <= 1 && fmt.is_none() => {
+            Read::Token(rest.first().copied())
+        }
+        ["storage", "ls", url] if fmt.is_none() => {
+            Read::Storage(storage::parse("storage_ls", url)?)
+        }
+        ["storage", "objects", "describe", url] if fmt == Some("json") => {
+            let kind = if a.take(&["--raw"]).is_some() {
+                "storage_object_raw"
+            } else {
+                "storage_object"
+            };
+            Read::Storage(storage::parse(kind, url)?)
+        }
+        _ if fmt == Some("json") => {
+            let (kind, name, location) = match words.as_slice() {
+                ["container", "clusters", "list"] => (
+                    "container_clusters_list",
+                    None,
+                    a.take(&["--location", "--region", "--zone"]),
+                ),
+                ["container", "node-pools", "list"] => (
+                    "container_node_pools_list",
+                    a.take(&["--cluster"]),
+                    a.take(&["--location", "--region", "--zone"]),
+                ),
+                ["container", "clusters", "describe", name] => (
+                    "cluster_describe",
+                    Some(*name),
+                    a.take(&["--location", "--region", "--zone"]),
+                ),
+                ["storage", "buckets", "list"] => {
+                    let kind = if a.take(&["--raw"]).is_some() {
+                        "storage_buckets_raw"
+                    } else {
+                        "storage_buckets_list"
+                    };
+                    (kind, None, None)
+                }
+                ["projects", "list"] => ("projects_list", None, None),
+                ["projects", "describe", id] => ("project_describe", Some(*id), None),
+                ["run", "services", "list"] => ("services_list", None, a.take(&["--region"])),
+                ["run", "services", "describe", name] => {
+                    ("service_describe", Some(*name), a.take(&["--region"]))
+                }
+                _ => return None,
+            };
+            if name.into_iter().chain(location).any(|s| !identifier(s)) {
+                return None;
+            }
+            Read::Api {
+                kind,
+                name,
+                location,
+            }
+        }
+        _ => return None,
+    };
+    a.done().then_some((flags, op))
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+pub fn classify(args: &[String]) -> Option<&'static str> {
+    Some(match parse(args)?.1 {
+        Read::ConfigGet(..) | Read::ConfigList(..) => "in-process",
+        _ => "daemon",
+    })
+}
+
+impl LoadedConfig {
+    fn property(&self, section: &str, key: &str) -> Option<&str> {
+        self.props
+            .get(section)?
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .map(String::as_str)
+    }
+
+    fn standard_auth(&self) -> bool {
+        let set = |s, k| {
+            self.property(s, k)
+                .is_some_and(|v| !matches!(v, "false" | "False" | "0"))
+        };
+        !set("auth", "impersonate_service_account")
+            && !set("auth", "credential_file_override")
+            && !set("auth", "access_token_file")
+            && !set("auth", "disable_credentials")
+            && !set("auth", "disable_ssl_validation")
+            && !set("core", "custom_ca_certs_file")
+            && !set("proxy", "address")
+            && !self.props.contains_key("api_endpoint_overrides")
+            && self
+                .property("core", "universe_domain")
+                .is_none_or(|v| v == "googleapis.com")
+    }
+}
+
 pub fn try_run_gcloud(
     argv: &[String],
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    if argv.len() < 2 {
+) -> Option<CliOutput> {
+    let prog = argv.first()?;
+    if prog.rsplit('/').next()? != "gcloud"
+        || env_lookup(vars, temp, "RUSH_EXTERNAL").as_deref() == Some("1")
+    {
         return None;
     }
-    let prog = argv[0].rsplit('/').next().unwrap_or("");
-    if prog != "gcloud" {
-        return None;
+    let (mut flags, op) = parse(&argv[1..])?;
+    if let Read::Token(Some(account)) = &op {
+        flags.account = Some((*account).to_owned());
     }
-    if env_lookup(vars, temp, "RUSH_EXTERNAL").as_deref() == Some("1") {
-        return None;
-    }
-
-    // Parse common global flags and collect remaining positional/command-specific args.
-    // Note: gcloud accepts global flags anywhere on the command line.
-    let mut flags = GlobalFlags::default();
-    let mut rest: Vec<String> = Vec::with_capacity(argv.len() - 1);
-    let mut i = 1;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "--project" => {
-                i += 1;
-                flags.project = Some(argv.get(i)?.clone());
-            }
-            "--account" => {
-                i += 1;
-                flags.account = Some(argv.get(i)?.clone());
-            }
-            "--billing-project" => {
-                i += 1;
-                flags.billing_project = Some(argv.get(i)?.clone());
-            }
-            "--configuration" => {
-                i += 1;
-                flags.configuration = Some(argv.get(i)?.clone());
-            }
-            "--format" => {
-                i += 1;
-                flags.format = Some(argv.get(i)?.clone());
-            }
-            "--quiet" | "-q" => {
-                flags.quiet = true;
-            }
-            s if s.starts_with("--project=") => {
-                flags.project = Some(s["--project=".len()..].to_string());
-            }
-            s if s.starts_with("--account=") => {
-                flags.account = Some(s["--account=".len()..].to_string());
-            }
-            s if s.starts_with("--billing-project=") => {
-                flags.billing_project = Some(s["--billing-project=".len()..].to_string());
-            }
-            s if s.starts_with("--configuration=") => {
-                flags.configuration = Some(s["--configuration=".len()..].to_string());
-            }
-            s if s.starts_with("--format=") => {
-                flags.format = Some(s["--format=".len()..].to_string());
-            }
-            _ => rest.push(argv[i].clone()),
+    let cfg = load_effective_config(prog, &flags, vars, temp)?;
+    let mut fields = Vec::new();
+    match op {
+        Read::ConfigGet(section, prop) => {
+            return run_config_get_value(&cfg, section, prop, flags.format.is_some())
         }
-        i += 1;
+        Read::ConfigList(key, fmt) => return run_config_list(&cfg, key, fmt),
+        _ if sys::isatty(1) || !cfg.standard_auth() => return None,
+        Read::Token(_) => field(&mut fields, "kind", "auth_token"),
+        Read::Storage(read) => read.fields(&mut fields),
+        Read::Api {
+            kind,
+            name,
+            location,
+        } => {
+            field(&mut fields, "kind", kind);
+            if !matches!(kind, "projects_list" | "project_describe") {
+                let project = cfg.property("core", "project").filter(|s| identifier(s))?;
+                field(&mut fields, "project", project);
+            }
+            let location = match kind {
+                "container_clusters_list" | "services_list" => Some(location.unwrap_or("-")),
+                "container_node_pools_list" | "cluster_describe" => Some(
+                    location
+                        .or_else(|| cfg.property("compute", "zone"))
+                        .or_else(|| cfg.property("compute", "region"))?,
+                ),
+                "service_describe" => Some(location.or_else(|| cfg.property("run", "region"))?),
+                _ => None,
+            };
+            if let Some(loc) = location {
+                if !identifier(loc) {
+                    return None;
+                }
+                field(&mut fields, "location", loc);
+            }
+            if kind == "container_node_pools_list" {
+                let cluster = name
+                    .or_else(|| cfg.property("container", "cluster"))
+                    .filter(|s| identifier(s))?;
+                field(&mut fields, "cluster", cluster);
+            } else if let Some(n) = name {
+                field(&mut fields, "name", n);
+            }
+        }
     }
+    push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
+    rpc(fields)
+}
 
-    if rest.is_empty() {
+pub(crate) fn run_gsutil(prog: &str, read: storage::Read<'_>, env: &Env<'_>) -> Option<CliOutput> {
+    // Only SDK credential passthrough is interchangeable with gcloud.
+    // A .boto file can change hosts, accounts, proxies or even providers.
+    if sys::isatty(1)
+        || env.nonempty("BOTO_CONFIG").is_some()
+        || env.nonempty("BOTO_PATH").is_some()
+        || Path::new("/etc/boto.cfg").try_exists().ok()?
+        || Path::new(env.nonempty("HOME")?)
+            .join(".boto")
+            .try_exists()
+            .ok()?
+    {
         return None;
     }
-
-    match rest[0].as_str() {
-        "config" => match rest.get(1).map(|s| s.as_str()) {
-            Some("get-value") | Some("get") => {
-                run_config_get_value(&argv[0], &rest[2..], &flags, vars, temp)
-            }
-            Some("list") => run_config_list(&argv[0], &rest[2..], &flags, vars, temp),
-            _ => None,
-        },
-        "auth" => match rest.get(1).map(|s| s.as_str()) {
-            Some("print-access-token") => {
-                run_auth_print_access_token(&argv[0], &rest[2..], &flags, vars, temp)
-            }
-            _ => None,
-        },
-        "container" => match (
-            rest.get(1).map(|s| s.as_str()),
-            rest.get(2).map(|s| s.as_str()),
-        ) {
-            (Some("clusters"), Some("list")) => {
-                run_container_clusters_list(&argv[0], &rest[3..], &flags, vars, temp)
-            }
-            (Some("node-pools"), Some("list")) => {
-                run_container_node_pools_list(&argv[0], &rest[3..], &flags, vars, temp)
-            }
-            _ => None,
-        },
-        "storage" => match (
-            rest.get(1).map(|s| s.as_str()),
-            rest.get(2).map(|s| s.as_str()),
-        ) {
-            (Some("buckets"), Some("list")) => {
-                run_storage_buckets_list(&argv[0], &rest[3..], &flags, vars, temp)
-            }
-            _ => None,
-        },
-        _ => None,
+    let flags = GlobalFlags::default();
+    let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
+    if !cfg.standard_auth()
+        || cfg
+            .property("core", "pass_credentials_to_gsutil")
+            .is_some_and(|s| !matches!(s, "true" | "True" | "1"))
+    {
+        return None;
     }
+    let mut fields = Vec::new();
+    read.fields(&mut fields);
+    push_common_api_fields(&mut fields, &cfg, &flags, env.vars, env.temp);
+    rpc(fields)
 }
 
 // ---------------------------------------------------------------------------
@@ -701,7 +820,7 @@ fn parse_property_string(raw: &str) -> Option<(String, String)> {
         return None;
     }
     if let Some((sec, prop)) = raw.split_once('/') {
-        if sec.is_empty() || prop.is_empty() {
+        if sec.is_empty() || prop.is_empty() || prop.contains('/') {
             return None;
         }
         Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()))
@@ -711,26 +830,11 @@ fn parse_property_string(raw: &str) -> Option<(String, String)> {
 }
 
 fn run_config_get_value(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    // Reject any remaining flags or != 1 positional argument
-    if rest.len() != 1 || rest[0].starts_with('-') {
-        return None;
-    }
-    // Supported formats for get-value: default (None) or "json"
-    let json_format = match flags.format.as_deref() {
-        None => false,
-        Some("json") => true,
-        Some(_) => return None,
-    };
-
-    let (section, prop) = parse_property_string(&rest[0])?;
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-
+    cfg: &LoadedConfig,
+    section: String,
+    prop: String,
+    json_format: bool,
+) -> Option<CliOutput> {
     let found_val = cfg
         .props
         .get(&section)
@@ -768,12 +872,7 @@ fn run_config_get_value(
         }
     }
 
-    Some(GcloudExecResult {
-        status: 0,
-        stdout: stdout.into_bytes(),
-        stderr: stderr.into_bytes(),
-        route: "rush_inproc",
-    })
+    Some(crate::google::local(0, stdout, stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -810,24 +909,15 @@ fn parse_config_list_format(fmt: Option<&str>) -> Option<ConfigListFormat> {
 }
 
 fn run_config_list(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    // Reject unrecognized flags (including `--all`) or >1 positional arg
-    if rest.len() > 1 || rest.iter().any(|a| a.starts_with('-')) {
-        return None;
-    }
-    let fmt = parse_config_list_format(flags.format.as_deref())?;
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-
+    cfg: &LoadedConfig,
+    key: Option<&str>,
+    fmt: ConfigListFormat,
+) -> Option<CliOutput> {
     // Build filtered display structure: BTreeMap<section, BTreeMap<prop, Option<val>>>
     // `None` value represents an explicitly requested unset property (`prop (unset)`).
     let mut display: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
 
-    if let Some(arg) = rest.first() {
+    if let Some(arg) = key {
         if let Some(sec_only) = arg.strip_suffix('/') {
             let sec = sec_only.to_ascii_lowercase();
             if sec.is_empty() || sec.contains('/') {
@@ -949,88 +1039,11 @@ fn run_config_list(
         }
     }
 
-    Some(GcloudExecResult {
-        status: 0,
-        stdout: stdout.into_bytes(),
-        stderr: stderr.into_bytes(),
-        route: "rush_inproc",
-    })
+    Some(crate::google::local(0, stdout, stderr))
 }
 
 // ---------------------------------------------------------------------------
-// 3. Daemon-Accelerated Path: `gcloud auth print-access-token`
-// ---------------------------------------------------------------------------
-
-fn send_gcloud_daemon_rpc(req_fields: Vec<(String, Json)>) -> Option<GcloudExecResult> {
-    let req = Json::Object(req_fields);
-    let dir = ipc::daemon_dir(None);
-    let resp = ipc::rpc_call(&dir, &req, 35_000).ok()?;
-    if resp.get_bool("ok") != Some(true) || resp.get_bool("fallback") == Some(true) {
-        return None;
-    }
-    let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
-    let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
-    let stderr = resp.get_str("stderr").unwrap_or("").as_bytes().to_vec();
-    Some(GcloudExecResult {
-        status,
-        stdout,
-        stderr,
-        route: "rush_daemon",
-    })
-}
-
-fn run_auth_print_access_token(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    if sys::isatty(1) {
-        return None;
-    }
-    // Reject --format or any extra flags (e.g. --lifetime, --scopes, --impersonate-service-account)
-    if flags.format.is_some() || rest.len() > 1 || rest.iter().any(|a| a.starts_with('-')) {
-        return None;
-    }
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-    let explicit_account = rest.first().cloned().or_else(|| flags.account.clone());
-    let effective_account = explicit_account
-        .clone()
-        .or_else(|| {
-            cfg.props
-                .get("core")
-                .and_then(|s| s.get("account"))
-                .cloned()
-        })
-        .unwrap_or_default();
-
-    let env_token = env_lookup(vars, temp, "CLOUDSDK_AUTH_ACCESS_TOKEN").filter(|s| !s.is_empty());
-
-    let sig = config_file_signature(&cfg.config_dir, &cfg.active_name);
-    let mut fields = vec![
-        ("op".into(), Json::Str("gcloud_read".into())),
-        ("kind".into(), Json::Str("auth_token".into())),
-        (
-            "config_dir".into(),
-            Json::Str(cfg.config_dir.to_string_lossy().into_owned()),
-        ),
-        ("config_name".into(), Json::Str(cfg.active_name)),
-        ("account".into(), Json::Str(effective_account)),
-        ("config_sig".into(), Json::Str(sig)),
-    ];
-    if let Some(acct) = explicit_account {
-        fields.push(("explicit_account".into(), Json::Str(acct)));
-    }
-    if let Some(tok) = env_token {
-        fields.push(("env_token".into(), Json::Str(tok)));
-    }
-
-    send_gcloud_daemon_rpc(fields)
-}
-
-// ---------------------------------------------------------------------------
-// 4. Daemon-Accelerated Read-Only API Commands (`--format=json`)
+// Authentication and project metadata for all Cloud SDK read RPCs.
 // ---------------------------------------------------------------------------
 
 fn push_common_api_fields(
@@ -1074,171 +1087,6 @@ fn push_common_api_fields(
     }
 }
 
-fn run_container_clusters_list(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    if sys::isatty(1) || flags.format.as_deref() != Some("json") {
-        return None;
-    }
-    let mut location: Option<String> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--location" | "--region" | "--zone" => {
-                i += 1;
-                location = Some(rest.get(i)?.clone());
-            }
-            s if s.starts_with("--location=") => {
-                location = Some(s["--location=".len()..].to_string());
-            }
-            s if s.starts_with("--region=") => {
-                location = Some(s["--region=".len()..].to_string());
-            }
-            s if s.starts_with("--zone=") => {
-                location = Some(s["--zone=".len()..].to_string());
-            }
-            _ => return None,
-        }
-        i += 1;
-    }
-
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-    let project = cfg
-        .props
-        .get("core")
-        .and_then(|s| s.get("project"))
-        .filter(|s| !s.is_empty())?
-        .clone();
-    let loc = location
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "-".to_string());
-
-    let mut fields = vec![
-        ("kind".into(), Json::Str("container_clusters_list".into())),
-        ("project".into(), Json::Str(project)),
-        ("location".into(), Json::Str(loc)),
-    ];
-    push_common_api_fields(&mut fields, &cfg, flags, vars, temp);
-    send_gcloud_daemon_rpc(fields)
-}
-
-fn run_container_node_pools_list(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    if sys::isatty(1) || flags.format.as_deref() != Some("json") {
-        return None;
-    }
-    let mut cluster: Option<String> = None;
-    let mut location: Option<String> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--cluster" => {
-                i += 1;
-                cluster = Some(rest.get(i)?.clone());
-            }
-            "--location" | "--region" | "--zone" => {
-                i += 1;
-                location = Some(rest.get(i)?.clone());
-            }
-            s if s.starts_with("--cluster=") => {
-                cluster = Some(s["--cluster=".len()..].to_string());
-            }
-            s if s.starts_with("--location=") => {
-                location = Some(s["--location=".len()..].to_string());
-            }
-            s if s.starts_with("--region=") => {
-                location = Some(s["--region=".len()..].to_string());
-            }
-            s if s.starts_with("--zone=") => {
-                location = Some(s["--zone=".len()..].to_string());
-            }
-            _ => return None,
-        }
-        i += 1;
-    }
-
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-    let project = cfg
-        .props
-        .get("core")
-        .and_then(|s| s.get("project"))
-        .filter(|s| !s.is_empty())?
-        .clone();
-    let cluster = cluster.filter(|s| !s.is_empty()).or_else(|| {
-        cfg.props
-            .get("container")
-            .and_then(|s| s.get("cluster"))
-            .filter(|s| !s.is_empty())
-            .cloned()
-    })?;
-    let location = location
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            cfg.props
-                .get("compute")
-                .and_then(|s| s.get("zone"))
-                .filter(|s| !s.is_empty())
-                .cloned()
-        })
-        .or_else(|| {
-            cfg.props
-                .get("compute")
-                .and_then(|s| s.get("region"))
-                .filter(|s| !s.is_empty())
-                .cloned()
-        })?;
-
-    let mut fields = vec![
-        ("kind".into(), Json::Str("container_node_pools_list".into())),
-        ("project".into(), Json::Str(project)),
-        ("location".into(), Json::Str(location)),
-        ("cluster".into(), Json::Str(cluster)),
-    ];
-    push_common_api_fields(&mut fields, &cfg, flags, vars, temp);
-    send_gcloud_daemon_rpc(fields)
-}
-
-fn run_storage_buckets_list(
-    argv0: &str,
-    rest: &[String],
-    flags: &GlobalFlags,
-    vars: &HashMap<String, Var>,
-    temp: &[(String, String)],
-) -> Option<GcloudExecResult> {
-    if sys::isatty(1) || flags.format.as_deref() != Some("json") {
-        return None;
-    }
-    // Only handle plain `gcloud storage buckets list --format=json` (optional `--raw`)
-    for a in rest {
-        if a != "--raw" {
-            return None;
-        }
-    }
-    let cfg = load_effective_config(argv0, flags, vars, temp)?;
-    let project = cfg
-        .props
-        .get("core")
-        .and_then(|s| s.get("project"))
-        .filter(|s| !s.is_empty())?
-        .clone();
-
-    let mut fields = vec![
-        ("kind".into(), Json::Str("storage_buckets_list".into())),
-        ("project".into(), Json::Str(project)),
-    ];
-    push_common_api_fields(&mut fields, &cfg, flags, vars, temp);
-    send_gcloud_daemon_rpc(fields)
-}
-
 // ---------------------------------------------------------------------------
 // Daemon-side Execution (RAM-only Token Cache + Pooled `libcurl` HTTP/2)
 // ---------------------------------------------------------------------------
@@ -1249,12 +1097,15 @@ pub use daemon_side::{handle_gcloud_read, GcloudTokenEntry};
 #[cfg(target_os = "macos")]
 mod daemon_side {
     use std::collections::HashMap;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use super::write_json_pretty;
     use crate::curl_ffi::CurlClient;
+    use crate::google::{
+        http::{self, encode as pct_encode, fallback as fallback_json, result as ok_result, Api},
+        storage,
+    };
     use crate::ipc::{self, Json};
 
     /// Conservative RAM-only token cache TTL (15 minutes; Google access tokens live 60 minutes).
@@ -1265,6 +1116,13 @@ mod daemon_side {
         fetched_at: Instant,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Source {
+        Inline,
+        Cached,
+        Helper,
+    }
+
     pub fn handle_gcloud_read(
         req: &Json,
         client: Option<&mut CurlClient>,
@@ -1272,7 +1130,28 @@ mod daemon_side {
     ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
         if kind == "auth_token" {
-            return exec_auth_token(req, token_cache);
+            return match resolve_request_token(req, token_cache, false, None) {
+                Some((value, source)) => finish_response(
+                    ok_result(0, format!("{value}\n"), String::new()),
+                    source == Source::Helper,
+                ),
+                None => fallback_json(),
+            };
+        }
+        if !matches!(
+            kind,
+            "container_clusters_list"
+                | "container_node_pools_list"
+                | "storage_buckets_list"
+                | "storage_buckets_raw"
+                | "projects_list"
+                | "project_describe"
+                | "services_list"
+                | "service_describe"
+                | "cluster_describe"
+        ) && storage::from_request(kind, req).is_none()
+        {
+            return fallback_json();
         }
 
         let Some(client) = client else {
@@ -1283,33 +1162,27 @@ mod daemon_side {
             .ok()
             .filter(|s| !s.is_empty());
 
-        let (token, from_cache) = resolve_request_token(req, token_cache, custom_base.is_some());
-        if token.is_none() && custom_base.is_none() {
+        if custom_base.as_deref().is_some_and(|s| !http::loopback(s)) {
             return fallback_json();
         }
-
-        let resp = dispatch_api_kind(kind, req, custom_base.as_deref(), token.as_deref(), client);
-
-        // If a cached token was rejected with HTTP 401, evict and retry once with a fresh token.
-        if from_cache && resp.get_bool("auth_retry") == Some(true) {
-            let key = cache_key(req);
-            if let Ok(mut guard) = token_cache.lock() {
-                guard.remove(&key);
-            }
-            let fresh = fetch_and_cache_token(req, token_cache);
-            if let Some(tok) = fresh {
-                return strip_internal_flags(dispatch_api_kind(
-                    kind,
-                    req,
-                    custom_base.as_deref(),
-                    Some(&tok),
-                    client,
-                ));
-            }
+        let mock = custom_base.is_some();
+        let auth = resolve_request_token(req, token_cache, mock, None);
+        if auth.is_none() && !mock {
             return fallback_json();
         }
+        let token = auth.as_ref().map(|(value, _)| value.as_str());
+        let mut resp = dispatch_api_kind(kind, req, custom_base.as_deref(), token, client);
+        let mut helper = matches!(auth, Some((_, Source::Helper)));
 
-        strip_internal_flags(resp)
+        // Never replace a caller token. Evict the specific rejected cached
+        // value, not a newer credential refreshed by a concurrent request.
+        if matches!(auth, Some((_, Source::Cached))) && resp.get_bool("auth_retry") == Some(true) {
+            if let Some((fresh, source)) = resolve_request_token(req, token_cache, mock, token) {
+                resp = dispatch_api_kind(kind, req, custom_base.as_deref(), Some(&fresh), client);
+                helper = source == Source::Helper;
+            }
+        }
+        finish_response(resp, helper)
     }
 
     fn dispatch_api_kind(
@@ -1326,21 +1199,24 @@ mod daemon_side {
             "container_node_pools_list" => {
                 exec_container_node_pools_list(req, custom_base, token, client)
             }
-            "storage_buckets_list" => exec_storage_buckets_list(req, custom_base, token, client),
-            _ => fallback_json(),
+            _ => {
+                let mut api = Api::new(client, api_headers(req, token));
+                if let Some(read) = storage::from_request(kind, req) {
+                    return storage::request(read, custom_base, &mut api);
+                }
+                cloud_read(kind, req, custom_base, &mut api).unwrap_or_else(fallback_json)
+            }
         }
     }
 
-    fn strip_internal_flags(resp: Json) -> Json {
-        match resp {
-            Json::Object(entries) => Json::Object(
-                entries
-                    .into_iter()
-                    .filter(|(k, _)| k != "auth_retry")
-                    .collect(),
-            ),
-            other => other,
+    fn finish_response(mut resp: Json, helper: bool) -> Json {
+        if let Json::Object(fields) = &mut resp {
+            fields.retain(|(key, _)| key != "auth_retry");
+            if helper {
+                fields.push(("auth_helper".into(), Json::Bool(true)));
+            }
         }
+        resp
     }
 
     fn cache_key(req: &Json) -> String {
@@ -1358,34 +1234,70 @@ mod daemon_side {
     fn resolve_request_token(
         req: &Json,
         cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
-        allow_anonymous_mock: bool,
-    ) -> (Option<String>, bool) {
-        if let Some(t) = req.get_str("env_token").filter(|s| !s.is_empty()) {
-            return (Some(t.to_string()), false);
+        mock: bool,
+        rejected: Option<&str>,
+    ) -> Option<(String, Source)> {
+        use std::hash::{Hash, Hasher};
+        if let Some(token) = req.get_str("env_token").filter(|v| !v.is_empty()) {
+            return Some((token.to_string(), Source::Inline));
         }
         let key = cache_key(req);
-        if let Ok(mut guard) = cache.lock() {
-            if let Some(entry) = guard.get(&key) {
-                if entry.fetched_at.elapsed() < TOKEN_CACHE_TTL {
-                    return (Some(entry.token.clone()), true);
+        // Coalesce cold starts without holding the cache lock over process
+        // I/O. A fixed number of locks bounds memory for arbitrary profiles.
+        static REFRESH: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hash);
+        let _refresh = REFRESH[hash.finish() as usize % REFRESH.len()]
+            .lock()
+            .ok()?;
+        {
+            let mut entries = cache.lock().ok()?;
+            if let Some(entry) = entries.get(&key) {
+                if entry.fetched_at.elapsed() < TOKEN_CACHE_TTL
+                    && rejected != Some(entry.token.as_str())
+                {
+                    return Some((entry.token.clone(), Source::Cached));
                 }
-                guard.remove(&key);
+                entries.remove(&key);
             }
         }
-        if allow_anonymous_mock {
-            // Localhost mock server tests don't require real GCP credentials
-            return (None, false);
+        // A mock origin must never initiate a real credential lookup.
+        if mock {
+            return None;
         }
-        (fetch_and_cache_token(req, cache), false)
+        let token = fetch_token(req)?;
+        let mut entries = cache.lock().ok()?;
+        entries.retain(|_, v| v.fetched_at.elapsed() < TOKEN_CACHE_TTL);
+        if entries.len() < 256 {
+            entries.insert(
+                key,
+                GcloudTokenEntry {
+                    token: token.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+        Some((token, Source::Helper))
     }
 
-    fn fetch_and_cache_token(
-        req: &Json,
-        cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
-    ) -> Option<String> {
+    fn fetch_token(req: &Json) -> Option<String> {
         let mut cmd = Command::new("gcloud");
+        // Never inherit a different caller's identity from the long-lived daemon.
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"CLOUDSDK_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env_remove("GOOGLE_APPLICATION_CREDENTIALS");
+        cmd.env("CLOUDSDK_CORE_DISABLE_PROMPTS", "true");
+        if let Some(account) = req.get_str("account").filter(|s| !s.is_empty()) {
+            cmd.env("CLOUDSDK_CORE_ACCOUNT", account);
+        }
         cmd.args(["auth", "print-access-token"]);
         if let Some(acct) = req.get_str("explicit_account").filter(|s| !s.is_empty()) {
+            if acct.starts_with('-') {
+                return None;
+            }
             cmd.arg(acct);
         }
         if let Some(dir) = req.get_str("config_dir").filter(|s| !s.is_empty()) {
@@ -1394,46 +1306,13 @@ mod daemon_side {
         if let Some(cfg) = req.get_str("config_name").filter(|s| !s.is_empty()) {
             cmd.env("CLOUDSDK_ACTIVE_CONFIG_NAME", cfg);
         }
-        cmd.stdin(Stdio::null()).stderr(Stdio::null());
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
+        let tok = crate::google::credentials::output(&mut cmd, Duration::from_secs(10))?
+            .trim()
+            .to_string();
+        if tok.is_empty() || tok.chars().any(char::is_whitespace) {
             return None;
-        }
-        let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if tok.is_empty() {
-            return None;
-        }
-        let key = cache_key(req);
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(
-                key,
-                GcloudTokenEntry {
-                    token: tok.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
         }
         Some(tok)
-    }
-
-    fn exec_auth_token(req: &Json, cache: &Mutex<HashMap<String, GcloudTokenEntry>>) -> Json {
-        // Respect CLOUDSDK_AUTH_ACCESS_TOKEN directly (never cached, logged, or persisted)
-        if let Some(t) = req.get_str("env_token").filter(|s| !s.is_empty()) {
-            return ok_result(0, format!("{t}\n"), String::new());
-        }
-        let key = cache_key(req);
-        if let Ok(mut guard) = cache.lock() {
-            if let Some(entry) = guard.get(&key) {
-                if entry.fetched_at.elapsed() < TOKEN_CACHE_TTL {
-                    return ok_result(0, format!("{}\n", entry.token), String::new());
-                }
-                guard.remove(&key);
-            }
-        }
-        match fetch_and_cache_token(req, cache) {
-            Some(tok) => ok_result(0, format!("{tok}\n"), String::new()),
-            None => fallback_json(),
-        }
     }
 
     fn api_headers(req: &Json, token: Option<&str>) -> Vec<String> {
@@ -1446,23 +1325,6 @@ mod daemon_side {
             h.push(format!("X-Goog-User-Project: {bp}"));
         }
         h
-    }
-
-    fn fallback_json() -> Json {
-        Json::Object(vec![
-            ("ok".into(), Json::Bool(true)),
-            ("fallback".into(), Json::Bool(true)),
-        ])
-    }
-
-    fn ok_result(exit_code: i32, stdout: String, stderr: String) -> Json {
-        Json::Object(vec![
-            ("ok".into(), Json::Bool(true)),
-            ("fallback".into(), Json::Bool(false)),
-            ("exit_code".into(), Json::Int(exit_code as i64)),
-            ("stdout".into(), Json::Str(stdout)),
-            ("stderr".into(), Json::Str(ipc::redact_secrets(&stderr))),
-        ])
     }
 
     fn http_error_result(cmd_name: &str, status: u16, body: &[u8]) -> Json {
@@ -1491,19 +1353,6 @@ mod daemon_side {
         Json::Object(entries)
     }
 
-    fn pct_encode(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(b as char);
-            } else {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-        out
-    }
-
     fn exec_container_clusters_list(
         req: &Json,
         custom_base: Option<&str>,
@@ -1524,7 +1373,15 @@ mod daemon_side {
             pct_encode(location)
         );
         let hdrs = api_headers(req, token);
-        let resp = match client.request("GET", &url, &hdrs, None) {
+        let resp = match client.api_get(
+            &url,
+            &hdrs,
+            crate::curl_ffi::ApiOptions {
+                max_bytes: http::MAX_BYTES,
+                timeout_ms: 30_000,
+                ca_pem: None,
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
                 return ok_result(
@@ -1534,7 +1391,7 @@ mod daemon_side {
                 )
             }
         };
-        if resp.status >= 400 {
+        if !(200..300).contains(&resp.status) {
             return http_error_result("container.clusters.list", resp.status, &resp.body);
         }
         let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
@@ -1571,10 +1428,21 @@ mod daemon_side {
             }
         }
 
-        let mut out = String::new();
-        write_json_pretty(&Json::Array(clusters), 0, &mut out);
-        out.push('\n');
-        ok_result(0, out, stderr)
+        for cluster in &mut clusters {
+            if cluster.get_bool("enableKubernetesAlpha") != Some(true)
+                && cluster
+                    .get("nodePools")
+                    .and_then(Json::as_array)
+                    .is_none_or(|pools| pools.is_empty())
+            {
+                // The SDK hides the API version for clusters without nodes.
+                if let Json::Object(m) = cluster {
+                    m.retain(|(key, _)| key != "currentNodeVersion");
+                    m.push(("currentNodeVersion".into(), Json::Str(String::new())));
+                }
+            }
+        }
+        ok_result(0, http::pretty(Json::Array(clusters)), stderr)
     }
 
     fn exec_container_node_pools_list(
@@ -1599,7 +1467,15 @@ mod daemon_side {
             pct_encode(cluster)
         );
         let hdrs = api_headers(req, token);
-        let resp = match client.request("GET", &url, &hdrs, None) {
+        let resp = match client.api_get(
+            &url,
+            &hdrs,
+            crate::curl_ffi::ApiOptions {
+                max_bytes: http::MAX_BYTES,
+                timeout_ms: 30_000,
+                ca_pem: None,
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
                 return ok_result(
@@ -1609,7 +1485,7 @@ mod daemon_side {
                 )
             }
         };
-        if resp.status >= 400 {
+        if !(200..300).contains(&resp.status) {
             return http_error_result("container.node-pools.list", resp.status, &resp.body);
         }
         let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
@@ -1621,68 +1497,117 @@ mod daemon_side {
             .map(|a| a.to_vec())
             .unwrap_or_default();
 
-        let mut out = String::new();
-        write_json_pretty(&Json::Array(pools), 0, &mut out);
-        out.push('\n');
-        ok_result(0, out, String::new())
+        ok_result(0, http::pretty(Json::Array(pools)), String::new())
     }
 
-    fn exec_storage_buckets_list(
-        req: &Json,
-        custom_base: Option<&str>,
-        token: Option<&str>,
-        client: &mut CurlClient,
-    ) -> Json {
-        let project = req.get_str("project").unwrap_or("");
-        if project.is_empty() {
-            return fallback_json();
-        }
-        let base = custom_base
-            .map(|b| b.trim_end_matches('/'))
-            .unwrap_or("https://storage.googleapis.com");
-        let hdrs = api_headers(req, token);
-
-        let mut all_items: Vec<Json> = Vec::new();
-        let mut page_token: Option<String> = None;
-
-        for _page in 0..50 {
-            let mut url = format!(
-                "{base}/storage/v1/b?project={}&projection=full",
-                pct_encode(project)
-            );
-            if let Some(ref pt) = page_token {
-                url.push_str("&pageToken=");
-                url.push_str(&pct_encode(pt));
+    fn cloud_read(kind: &str, req: &Json, base: Option<&str>, api: &mut Api<'_>) -> Option<Json> {
+        let part = |key| {
+            req.get_str(key)
+                .filter(|s| super::identifier(s))
+                .map(pct_encode)
+        };
+        let base = base.map(|b| b.trim_end_matches('/'));
+        let crm = base.unwrap_or("https://cloudresourcemanager.googleapis.com");
+        let (command, data) = match kind {
+            "storage_buckets_list" | "storage_buckets_raw" => {
+                let url = format!(
+                    "{}/storage/v1/b?project={}&projection=full",
+                    base.unwrap_or("https://storage.googleapis.com"),
+                    part("project")?
+                );
+                (
+                    "storage.buckets.list",
+                    api.list(&url, "items")
+                        .and_then(|items| storage::buckets(items, kind == "storage_buckets_raw")),
+                )
             }
-            let resp = match client.request("GET", &url, &hdrs, None) {
-                Ok(r) => r,
-                Err(e) => {
-                    return ok_result(
-                        1,
-                        String::new(),
-                        format!("ERROR: (gcloud.storage.buckets.list) {e}\n"),
+            "projects_list" => {
+                let url = format!(
+                    "{crm}/v1/projects?alt=json&filter=lifecycleState%3AACTIVE&pageSize=500"
+                );
+                ("projects.list", api.list(&url, "projects").map(Json::Array))
+            }
+            "project_describe" => (
+                "projects.describe",
+                api.get(&format!("{crm}/v1/projects/{}?alt=json", part("name")?)),
+            ),
+            "cluster_describe" => (
+                "container.clusters.describe",
+                api.get(&format!(
+                    "{}/v1/projects/{}/locations/{}/clusters/{}?alt=json",
+                    base.unwrap_or("https://container.googleapis.com"),
+                    part("project")?,
+                    part("location")?,
+                    part("name")?
+                )),
+            ),
+            "services_list" | "service_describe" => {
+                let project = part("project")?;
+                let region = part("location")?;
+                let url = if region == "-" {
+                    format!(
+                        "{}/v1/projects/{project}/locations/-/services",
+                        base.unwrap_or("https://run.googleapis.com")
+                    )
+                } else {
+                    if !region
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    {
+                        return None;
+                    }
+                    let host = base
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("https://{region}-run.googleapis.com"));
+                    format!("{host}/apis/serving.knative.dev/v1/namespaces/{project}/services")
+                };
+                if kind == "services_list" {
+                    (
+                        "run.services.list",
+                        api.list(&format!("{url}?alt=json"), "items")
+                            .map(|mut rows| {
+                                rows.sort_by(|a, b| {
+                                    a.get("metadata")
+                                        .and_then(|v| v.get_str("name"))
+                                        .cmp(&b.get("metadata").and_then(|v| v.get_str("name")))
+                                });
+                                Json::Array(rows)
+                            }),
+                    )
+                } else {
+                    (
+                        "run.services.describe",
+                        api.get(&format!("{url}/{}?alt=json", part("name")?)),
                     )
                 }
-            };
-            if resp.status >= 400 {
-                return http_error_result("storage.buckets.list", resp.status, &resp.body);
             }
-            let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
-                return fallback_json();
-            };
-            if let Some(items) = raw.get("items").and_then(|v| v.as_array()) {
-                all_items.extend(items.iter().cloned());
+            _ => return None,
+        };
+        Some(match data {
+            Ok(mut v) => {
+                // gcloud's Cloud Run describe formatter materializes an empty
+                // annotations map, while the list formatter leaves it absent.
+                if kind == "service_describe" {
+                    if let Json::Object(top) = &mut v {
+                        if let Some((_, Json::Object(meta))) =
+                            top.iter_mut().find(|(k, _)| k == "metadata")
+                        {
+                            if !meta.iter().any(|(k, _)| k == "annotations") {
+                                meta.push(("annotations".into(), Json::Object(Vec::new())));
+                            }
+                        }
+                    }
+                }
+                ok_result(0, http::pretty(v), String::new())
             }
-            match raw.get_str("nextPageToken").filter(|s| !s.is_empty()) {
-                Some(next) => page_token = Some(next.to_string()),
-                None => break,
-            }
-        }
-
-        let mut out = String::new();
-        write_json_pretty(&Json::Array(all_items), 0, &mut out);
-        out.push('\n');
-        ok_result(0, out, String::new())
+            Err(e) if e.status == 0 && e.body == Json::Null => return None,
+            Err(e) if e.status == 0 => ok_result(
+                1,
+                String::new(),
+                format!("ERROR: (gcloud.{command}) network request failed\n"),
+            ),
+            Err(e) => http_error_result(command, e.status, e.body.to_json_string().as_bytes()),
+        })
     }
 
     #[cfg(test)]
@@ -1732,6 +1657,142 @@ mod tests {
 
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn sdk_profiles_precedence_and_unsupported_identity_overrides() {
+        let home = std::env::temp_dir().join(format!("rush-gcloud-profile-{}", std::process::id()));
+        let root = home.join("google-cloud-sdk");
+        let bin = root.join("bin");
+        let config = home.join(".config/gcloud");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(config.join("configurations")).unwrap();
+        let cli = bin.join("gcloud");
+        std::fs::write(&cli, "").unwrap();
+        std::fs::write(
+            root.join("properties"),
+            "unscoped\n[core]\nproject: sdk\n; comment\nempty\n: ignored\n[compute]\nzone=local\n",
+        )
+        .unwrap();
+        std::fs::write(config.join("active_config"), "").unwrap();
+        let path = bin.display().to_string();
+        let vars = mk_vars(&[("HOME", home.to_str().unwrap()), ("PATH", &path)]);
+        let get = |args: &[&str], temp: &[(String, String)]| try_run_gcloud(&sv(args), &vars, temp);
+        let get_project = ["gcloud", "config", "get", "project"];
+        assert_eq!(get(&get_project, &[]).unwrap().stdout, b"sdk\n");
+        assert_eq!(
+            get(
+                &[cli.to_str().unwrap(), "config", "get-value", "project"],
+                &[]
+            )
+            .unwrap()
+            .stdout,
+            b"sdk\n"
+        );
+        assert_eq!(
+            get(
+                &[
+                    "gcloud",
+                    "config",
+                    "list",
+                    "--format=value(project,compute.zone)"
+                ],
+                &[]
+            )
+            .unwrap()
+            .stdout,
+            b"sdk\tlocal\n"
+        );
+        let active = config.join("configurations/config_default");
+        std::fs::write(&active,"[core]\nproject=override\naccount=a@example.invalid\n[auth]\ntoken_host=https://example.invalid\n").unwrap();
+        assert_eq!(get(&get_project, &[]).unwrap().stdout, b"override\n");
+        let s = config_file_signature(&config, "default");
+        std::fs::write(config.join("credentials.db"), b"changed").unwrap();
+        assert_ne!(s, config_file_signature(&config, "default"));
+        for invalid in ["../foo", "bad/name", "bad name", ".", "UPPER", "--account"] {
+            assert!(get(
+                &[
+                    "gcloud",
+                    "config",
+                    "get",
+                    "project",
+                    "--configuration",
+                    invalid
+                ],
+                &[]
+            )
+            .is_none());
+            assert!(get(
+                &get_project,
+                &[("CLOUDSDK_ACTIVE_CONFIG_NAME".into(), invalid.into())]
+            )
+            .is_none());
+        }
+        for key in ["project/", "/", "/name", "", "section/prop/extra"] {
+            assert!(get(&["gcloud", "config", "get-value", key], &[]).is_none());
+        }
+        for name in [
+            "auth/credential_file_override",
+            "proxy/address",
+            "core/log_http",
+        ] {
+            let o = get(&["gcloud", "config", "list", name, "--format=json"], &[]).unwrap();
+            assert!(String::from_utf8(o.stdout).unwrap().contains("null"));
+        }
+        for key in ["no_such_key", "no_such_section/", "/", "a/b/"] {
+            assert!(get(&["gcloud", "config", "list", key], &[]).is_none());
+        }
+        for fmt in ["value()", "value(a,b!)", "value(a,,b)", "json(f)"] {
+            assert!(get(&["gcloud", "config", "list", "--format", fmt], &[]).is_none());
+        }
+        assert!(get(
+            &get_project,
+            &[("CLOUDSDK_CORE_PROJECT".into(), String::new())]
+        )
+        .is_none());
+        std::fs::write(&active, "[core]\nproject=\n").unwrap();
+        assert!(get(&get_project, &[]).is_none());
+        std::fs::write(&active, "[core]\nproject=p\n").unwrap();
+        for (key, value) in [
+            ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "custom"),
+            ("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "custom"),
+            ("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", "other"),
+            ("CLOUDSDK_API_ENDPOINT_OVERRIDES_RUN", "http://localhost"),
+            ("CLOUDSDK_AUTH_DISABLE_CREDENTIALS", "true"),
+            ("CLOUDSDK_CORE_UNIVERSE_DOMAIN", "example.invalid"),
+            ("CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION", "1"),
+            ("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", "file"),
+            ("CLOUDSDK_PROXY_ADDRESS", "proxy.invalid"),
+        ] {
+            let cfg = load_effective_config(
+                "gcloud",
+                &GlobalFlags::default(),
+                &vars,
+                &[(key.into(), value.into())],
+            )
+            .unwrap();
+            assert!(!cfg.standard_auth(), "{key}");
+        }
+        let mut cfg = load_effective_config("gcloud", &GlobalFlags::default(), &vars, &[]).unwrap();
+        let mut fields = vec![];
+        cfg.props
+            .entry("billing".into())
+            .or_default()
+            .insert("quota_project".into(), "quota".into());
+        push_common_api_fields(
+            &mut fields,
+            &cfg,
+            &GlobalFlags {
+                account: Some("explicit".into()),
+                ..Default::default()
+            },
+            &vars,
+            &[],
+        );
+        let req = Json::Object(fields);
+        assert_eq!(req.get_str("billing_project"), Some("quota"));
+        assert_eq!(req.get_str("explicit_account"), Some("explicit"));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2157,31 +2218,29 @@ mod tests {
             &[],
         );
 
-        // Direct run_container_node_pools_list flag parsing + config fallback (region without zone)
-        let json_flags = GlobalFlags {
-            format: Some("json".into()),
-            ..Default::default()
-        };
-        let _ = run_container_node_pools_list(
-            "gcloud",
-            &sv(&[
-                "--cluster=c1",
-                "--location=us-central1",
-                "--region=us-east1",
-                "--zone=us-west1-a",
-            ]),
-            &json_flags,
-            &vars,
-            &[],
+        assert!(classify(&sv(&[
+            "container",
+            "node-pools",
+            "list",
+            "--cluster=c1",
+            "--zone=z",
+            "--location=l",
+            "--format=json"
+        ]))
+        .is_none());
+        assert_eq!(
+            classify(&sv(&[
+                "container",
+                "node-pools",
+                "list",
+                "--cluster",
+                "c1",
+                "--region",
+                "local",
+                "--format=json"
+            ])),
+            Some("daemon")
         );
-        let _ = run_container_node_pools_list(
-            "gcloud",
-            &sv(&["--cluster", "c1", "--region", "us-east1"]),
-            &json_flags,
-            &vars,
-            &[],
-        );
-        let _ = run_container_node_pools_list("gcloud", &[], &json_flags, &region_vars, &[]);
         // config list with value(core.project) display format
         let _ = try_run_gcloud(
             &sv(&["gcloud", "config", "list", "--format=value(core.project)"]),
@@ -2246,7 +2305,7 @@ mod tests {
             );
         }
 
-        // Exercise run_auth_print_access_token, run_container_clusters_list, run_storage_buckets_list, send_gcloud_daemon_rpc
+        // Exercise token, GKE and storage read RPCs.
         let tok_vars = mk_vars(&[
             ("CLOUDSDK_CONFIG", cfg_dir.to_str().unwrap()),
             ("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.env-tok"),

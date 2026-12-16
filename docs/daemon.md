@@ -66,3 +66,15 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
   - `--json <fields>` forms of `gh issue view`, `gh issue list` (filtering out PRs), `gh pr view`, `gh pr list`, `gh pr checks`, and `gh pr diff`.
   - Supports `RUSH_GH_API_BASE` in the daemon for localhost mock-server testing.
   - Any TTY stdout, unrecognized flag, write command, or `--jq`/`--template` returns `{"ok":true,"fallback":true}` so `rush` executes real `gh` transparently.
+
+## 6. Google CLI reads (Issues 017 and 022)
+
+The macOS pool accepts `gcloud_read` (including the Cloud SDK gsutil adapter), `gws_read` and `kubectl_read` over the socket and FIFO. Supported reads return the existing `ok`, `fallback`, `exit_code`, `stdout` and `stderr` fields. An old daemon can decline a new operation. An incomplete reply after dispatch is a failure. The client suppresses automatic replay in that case. Clients verify the macOS socket peer UID. The request and reply FIFO descriptors must be private pipes owned by the caller. Google requests larger than the FIFO's atomic write limit require the socket. Replies remain limited to 16 MiB.
+
+- Credentials stay out of statistics. `rush_daemon_auth` identifies reads that used a credential helper and contributes to the existing `rush_daemon_calls` aggregate. The ordinary cached and environment-token route is `rush_daemon`.
+- Cloud SDK tokens have a 15-minute RAM lifetime. Concurrent misses for a profile share the refresh. A rejected cached value may be refreshed once. Explicit caller tokens are never cached.
+- Workspace reads check the selected service, API version and GET template. Public Discovery lookups have no authorization header. The CLI disk cache and the daemon's private Discovery cache have a 24-hour lifetime. The client requests one page per RPC for `--page-all` and stops on interrupted output or repeated page tokens. Model Armor and unsupported credential settings use the original CLI.
+- Kubernetes uses the selected context. API discovery confirms the resource group, namespace scope and verb. Inline CA certificates use a private curl connection pool. A recognized noninteractive GKE exec credential can be obtained by the calling client. Other exec programs remain with kubectl.
+- The test-only daemon overrides `RUSH_GCLOUD_API_BASE` and `RUSH_GWS_API_BASE` accept HTTP loopback socket addresses. Tests supply fake tokens. Authenticated GETs disable redirects and keep certificate and hostname checks enabled.
+
+For exact supported CLI forms and the offline comparison tools see [022](issues/022-google-cli.md).

@@ -438,3 +438,47 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 - 上表對照組為裸 `/bin/zsh -f`（無 snapshot）；在實際 Claude Code agent 路徑上（zsh + snapshot 約 13–16 ms CPU），避免回退至 zsh 額外省下約 10–14 ms CPU。
 - `jq` 在 pipeline 中（`cat items.json | jq -r ... | head -5`）由單次冷啟動的 0.91× 提升至 **2.32× CPU**（8.91 ms → 3.85 ms）。
 - `pgrep` 在 macOS Seatbelt 沙盒內系統 `/usr/bin/pgrep` 會因 `sysmond` 受限報錯（exit 3），而 `rush` 原生 `pgrep`（`sysctl KERN_PROC_ALL`）可正常回傳結果（exit 0）。
+
+## Google CLI 022
+
+2026-12-16，macOS arm64，Rust 1.99.1 release。第一批的 [原版差分腳本](scripts/google-cli-parity.py) 使用隔離 HOME、假 token、本機 Discovery 文件、迴路 API、測試 CA 和假 GKE 取證外掛。沒有連線到真實專案或叢集。上游版本見 [022](docs/issues/022-google-cli.md#基準與移植來源)。
+
+```sh
+cargo build --release --locked
+python3 scripts/google-cli-parity.py --samples 20 --parallel 4
+```
+
+28 種形式每種先各跑一次 C 和 en_US.UTF-8，再以 C 交錯量測 20 次。共 616 組比對，stdout、stderr 與 exit code 全相同，未跳過任何形式。每項另以 4 個並行 client 執行 12 次，輸出也必須相符。Rush 端使用空 PATH 和 `RUSH_TOOL_STRICT=1`，原生形式未啟動目標 CLI。GKE 外掛案例會呼叫一次測試取證程式。另有 8 個並行 client 共用同一 gcloud 冷快取的測試，驗證只啟動一次取證。
+
+時間欄均為 **P50 / P95 毫秒**。CPU 含 client 及其子程序，以 getrusage 量測。daemon CPU 為整批 ps 累積時間增量除以樣本數，解析度 10 毫秒，顯示 0.00 可能是低於量測精度。daemon 在本輪的 RSS 峰值取樣為 14.45 MiB。最後兩欄依原版 / Rush 列出，RSS 為另一次 `/usr/bin/time -l` 的最大常駐集，吞吐量單位為每秒完成呼叫。這些數字包含程序啟動與本機 API 模擬成本。gsutil 原版的模擬端點需要 HTTPS，Rush 的 Storage 測試端點是 HTTP。Kubernetes 兩端都用 HTTPS。請勿推算成真實 WAN 加速倍率。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gcloud config get-value project` | 282.77/304.13 | 7.17/8.19 | 211.24/231.70 | 2.29/2.55 | 0.50 | 69.03 / 3.06 | 11.5 / 400.9 |
+| `gcloud projects list --format=json` | 326.82/478.15 | 7.00/13.83 | 253.84/381.19 | 2.45/3.92 | 0.50 | 73.53 / 3.11 | 9.7 / 315.5 |
+| `gcloud projects describe example-project --format=json` | 311.38/354.40 | 8.92/10.32 | 231.52/270.94 | 2.46/2.94 | 0.50 | 73.42 / 3.11 | 10.8 / 344.3 |
+| `gcloud run services list --format=json` | 405.19/440.14 | 8.56/11.77 | 325.20/350.65 | 2.46/3.77 | 0.50 | 97.03 / 3.11 | 8.0 / 296.8 |
+| `gcloud run services list --region=us-central1 --format=json` | 408.52/428.96 | 8.88/11.61 | 330.30/347.96 | 2.47/2.80 | 0.50 | 96.11 / 3.11 | 7.9 / 272.6 |
+| `gcloud run services describe demo --region=us-central1 --format=json` | 408.06/439.27 | 8.89/10.68 | 331.82/362.57 | 2.48/2.86 | 0.50 | 96.73 / 3.11 | 8.0 / 365.1 |
+| `gcloud container clusters list --format=json` | 411.39/430.47 | 10.00/14.65 | 333.22/355.88 | 2.63/3.13 | 0.50 | 110.05 / 3.11 | 8.4 / 325.4 |
+| `gcloud container clusters describe demo --zone=us-central1-a --format=json` | 390.37/423.96 | 9.62/11.51 | 315.46/346.69 | 2.55/3.06 | 0.50 | 108.14 / 3.11 | 7.3 / 276.1 |
+| `gcloud storage ls gs://example-bucket/` | 399.87/436.94 | 8.58/10.63 | 312.70/337.03 | 2.43/2.85 | 0.50 | 84.05 / 3.14 | 7.9 / 295.5 |
+| `gcloud storage objects describe gs://example-bucket/example.txt --format=json` | 410.44/460.52 | 9.32/17.67 | 320.76/364.46 | 2.43/3.07 | 0.50 | 83.77 / 3.14 | 7.5 / 367.1 |
+| `gsutil ls gs://example-bucket/` | 555.44/633.55 | 8.45/11.42 | 494.12/556.12 | 2.59/2.94 | 0.50 | 68.23 / 3.11 | 5.6 / 252.6 |
+| `gsutil stat gs://example-bucket/example.txt` | 538.20/673.50 | 8.51/11.63 | 470.60/599.60 | 2.42/2.75 | 0.50 | 68.19 / 3.11 | 6.1 / 409.4 |
+| `kubectl config current-context` | 25.45/29.23 | 6.92/8.87 | 29.54/31.46 | 2.29/2.47 | 0.00 | 44.88 / 3.08 | 119.7 / 244.2 |
+| `kubectl config get-contexts` | 26.19/36.05 | 7.94/11.11 | 29.38/33.53 | 2.52/3.11 | 0.00 | 44.02 / 3.06 | 118.7 / 199.5 |
+| `kubectl get pods -n default -o json` | 30.96/32.74 | 11.29/12.69 | 30.40/33.54 | 2.50/2.71 | 1.00 | 47.06 / 3.12 | 107.3 / 228.9 |
+| `kubectl get services -o json` | 29.75/31.67 | 10.27/13.10 | 31.79/34.66 | 2.45/2.85 | 1.00 | 46.17 / 3.12 | 94.4 / 300.3 |
+| `kubectl get deployments -o json` | 28.28/29.54 | 10.39/12.55 | 29.38/33.03 | 2.22/2.47 | 1.00 | 45.06 / 3.12 | 116.2 / 283.4 |
+| `kubectl get namespaces -o json` | 28.48/32.17 | 10.71/12.82 | 29.40/33.27 | 2.23/2.82 | 0.50 | 46.06 / 3.12 | 110.8 / 198.1 |
+| `gws drive files list --params …` | 171.12/230.79 | 8.43/10.78 | 130.11/171.26 | 2.42/4.13 | 0.00 | 42.77 / 3.09 | 14.5 / 330.5 |
+| `gws drive files get --params …` | 176.03/198.07 | 7.85/9.76 | 135.46/147.62 | 2.57/3.18 | 0.00 | 42.56 / 3.08 | 14.9 / 286.4 |
+| `gws sheets spreadsheets get --params …` | 176.38/204.82 | 8.03/11.89 | 130.29/146.16 | 2.38/2.94 | 0.50 | 42.25 / 3.09 | 15.6 / 277.9 |
+| `gws sheets spreadsheets values get --params …` | 168.18/182.27 | 9.16/10.49 | 127.42/134.10 | 2.29/2.92 | 0.50 | 42.41 / 3.09 | 14.4 / 419.4 |
+| `gws gmail users messages list --params …` | 169.41/187.72 | 9.23/10.76 | 126.32/144.10 | 2.63/2.82 | 0.50 | 42.30 / 3.06 | 15.8 / 269.2 |
+| `gws gmail users messages get --params …` | 164.16/183.92 | 8.28/12.02 | 125.11/136.21 | 2.24/2.38 | 0.00 | 42.28 / 3.08 | 16.7 / 348.8 |
+| `gws calendar events list --params …` | 168.58/175.17 | 8.38/13.09 | 126.96/134.44 | 2.33/2.55 | 0.00 | 42.23 / 3.09 | 15.9 / 410.7 |
+| `kubectl --kubeconfig=kube-plugin get pods -o json` | 42.94/47.21 | 24.11/28.16 | 36.59/44.68 | 5.39/5.86 | 1.00 | 46.33 / 3.30 | 80.4 / 145.8 |
+| `kustomize build core-gke` | 12.31/14.61 | 6.11/10.49 | 8.84/10.04 | 2.28/2.64 | 0.00 | 21.78 / 3.25 | 220.7 / 501.7 |
+| `kubectl kustomize core-gke` | 28.90/30.64 | 8.13/9.20 | 33.72/35.93 | 2.51/2.75 | 0.00 | 45.75 / 3.25 | 111.5 / 255.6 |

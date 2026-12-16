@@ -1,0 +1,519 @@
+//! Offline differential tests for 022a/f/g. Native commands run with no
+//! Google programs on PATH. Only the reference side may execute them.
+mod common;
+#[path = "google/entry.rs"]
+mod entry;
+use common::{Fixture, RUSH};
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Output};
+
+const CORE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/google/core-gke"
+);
+const GOLD: &[u8] = include_bytes!("fixtures/google/core-gke/expected.yaml");
+const CONFIG: &str = r#"apiVersion: v1
+kind: Config
+current-context: west
+contexts:
+- name: west
+  context:
+    user: example
+    cluster: test
+    namespace: team
+- name: east
+  context:
+    user: example
+    cluster: test
+clusters:
+- name: test
+  cluster:
+    server: https://example.invalid
+users:
+- name: example
+  user:
+    exec:
+      command: never-run-this
+      apiVersion: client.authentication.k8s.io/v1beta1
+"#;
+
+fn env(dir: &Path, bin: &str) -> Command {
+    let mut c = Command::new(bin);
+    c.env_clear()
+        .env("HOME", dir)
+        .env("PWD", dir)
+        .env("LC_ALL", "C")
+        .env("KUBECONFIG", dir.join("config"))
+        .env("CLOUDSDK_CONFIG", dir.join("sdk"))
+        .env("RUSH_DAEMON_DIR", dir.join("daemon"))
+        .current_dir(dir);
+    if let Some(prof) = std::env::var_os("LLVM_PROFILE_FILE") {
+        c.env("LLVM_PROFILE_FILE", prof);
+    }
+    c
+}
+fn native(dir: &Path) -> Command {
+    let mut c = env(dir, RUSH);
+    c.env("PATH", "").env("RUSH_TOOL_STRICT", "1");
+    c
+}
+
+fn assert_native(dir: &Path, cmd: &str, expected: &[u8]) {
+    let out = native(dir).args(["-c", cmd]).output().unwrap();
+    assert!(out.status.success(), "{cmd}: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(expected),
+        "{cmd}"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+fn parity(dir: &Path, cmd: &str) {
+    let mut args = cmd.split_ascii_whitespace();
+    let bin = args.next().unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        let mut real = env(dir, bin);
+        let result = real
+            .env("LC_ALL", locale)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args(args.clone())
+            .output();
+        let before = match result {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                common::skipped(&format!("{bin} is not installed"));
+                return;
+            }
+            Err(e) => panic!("reference {cmd}: {e}"),
+        };
+        let after = native(dir)
+            .env("LC_ALL", locale)
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert_ne!(after.status.code(), Some(125), "{cmd} fell back");
+        assert_eq!(after, before, "{locale} {cmd}");
+    }
+}
+
+#[test]
+fn contexts_and_substitution() {
+    let fx = Fixture::new("022-contexts");
+    let dir = &fx.dir;
+    fs::write(dir.join("config"), CONFIG).unwrap();
+    assert_native(dir, "kubectl config get-contexts -o name", b"east\nwest\n");
+    assert_native(dir, "echo \"$(kubectl config current-context)\"", b"west\n");
+    assert_native(
+        dir,
+        "kubectl config current-context > out; read ctx < out; echo \"$ctx\"",
+        b"west\n",
+    );
+    assert_native(
+        dir,
+        "echo \"$(gcloud config get-value project --project=inline)\"",
+        b"inline\n",
+    );
+    for cmd in [
+        "kubectl config current-context",
+        "kubectl config get-contexts",
+        "kubectl config get-contexts --no-headers",
+        "kubectl config get-contexts east",
+        "kubectl config get-contexts missing",
+        "kubectl --kubeconfig=config config get-contexts -o name",
+    ] {
+        parity(dir, cmd)
+    }
+    fs::write(dir.join("second"),r#"{"apiVersion":"v1","kind":"Config","current-context":"elsewhere","contexts":[{"name":"new","context":{"cluster":"x"}}]}"#).unwrap();
+    assert_native(
+        dir,
+        "KUBECONFIG=config:second kubectl config get-contexts --output=name",
+        b"east\nnew\nwest\n",
+    );
+    assert_native(
+        dir,
+        "KUBECONFIG=config:second kubectl config current-context",
+        b"west\n",
+    );
+    fs::write(dir.join("config"), "").unwrap();
+    parity(dir, "kubectl config current-context");
+    parity(dir, "kubectl config get-contexts");
+}
+
+#[test]
+fn render_core_and_local_overlay() {
+    for verb in ["kustomize build", "kubectl kustomize"] {
+        assert_native(Path::new(CORE), verb, GOLD);
+        parity(Path::new(CORE), &format!("{verb} ."));
+    }
+    let fx = Fixture::new("022-overlay");
+    let dir = &fx.dir;
+    fs::create_dir_all(dir.join("overlays/dev")).unwrap();
+    fs::create_dir(dir.join("base")).unwrap();
+    fs::write(
+        dir.join("base/kustomization.yaml"),
+        "resources: [objects.yaml]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("base/objects.yaml"),
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec:
+  template:
+    spec:
+      initContainers:
+      - image: setup:v1
+        name: init
+      containers:
+      - name: web
+        image: nginx:latest
+        args: ["--foo", "ok"]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flags
+data:
+  count: '42'
+  enabled: "true"
+  value: 'a: b'
+  msg: 'hello # world'  # comment
+  apostrophe: 'it''s fine'
+---
+kind: Namespace
+apiVersion: v1
+metadata: {name: original}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("overlays/dev/kustomization.yml"),
+        r#"resources:
+  - ../../base
+namespace: dev
+images:
+- name: nginx
+  newName: registry.local:5555/sample
+  newTag: "2.0"
+- name: setup
+  digest: sha256:abcdef
+"#,
+    )
+    .unwrap();
+    for verb in ["kustomize build", "kubectl kustomize"] {
+        parity(dir, &format!("{verb} overlays/dev"));
+    }
+    let out = native(dir)
+        .args(["-c", "kustomize build overlays/dev"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        s.contains("image: registry.local:5555/sample:2.0")
+            && s.contains("image: setup@sha256:abcdef")
+            && s.contains("namespace: dev"),
+        "{s}"
+    );
+}
+
+#[test]
+fn preserve_command_resolution_and_safe_fallbacks() {
+    let fx = Fixture::new("022-fallback");
+    let dir = &fx.dir;
+    fs::write(dir.join("config"), CONFIG).unwrap();
+    for name in ["kubectl", "kustomize", "gws", "gcloud", "gsutil"] {
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\nprintf 'wrapper %s\\n' \"$*\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for cmd in [
+        "gcloud config get project",
+        "kubectl config current-context",
+        "gws drive files list",
+        "gsutil ls gs://bucket/",
+        "kustomize build",
+    ] {
+        for call in [
+            format!("PATH=. {cmd}"),
+            format!("./{cmd}"),
+            format!("RUSH_EXTERNAL=1 PATH=. {cmd}"),
+        ] {
+            let out = native(dir).args(["-c", &call]).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("wrapper {}\n", cmd.split_once(' ').map_or("", |v| v.1)),
+                "{call}: {out:?}"
+            );
+        }
+    }
+    assert_native(
+        dir,
+        "kubectl() { echo func; }; kubectl config current-context",
+        b"func\n",
+    );
+    // An empty PATH element searches cwd, so move the wrappers out of it.
+    for name in ["kubectl", "kustomize", "gws", "gcloud", "gsutil"] {
+        fs::rename(dir.join(name), dir.join("sub").join(name)).unwrap();
+    }
+    for cmd in [
+        "kubectl apply -f private",
+        "kubectl get pods -o json",
+        "kubectl get secrets -o json",
+        "kubectl get pods -o json --watch",
+        "gcloud config set project new",
+        "gsutil cp a b",
+        "gws gmail users messages send",
+        "kustomize build --enable-helm",
+        "kustomize build https://example.invalid/repo",
+    ] {
+        let out = native(dir).args(["-c", cmd]).output().unwrap();
+        assert_eq!(out.status.code(), Some(125), "{cmd}: {out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    for data in [
+        "resources: [../f.txt]",
+        "resources: [./]",
+        "resources: [test.yaml]\npatches: []",
+        "resources: [link.yaml]",
+        "resources: &anchor []",
+        "resources: [a]\nresources: [b]",
+    ] {
+        fs::write(dir.join("sub/kustomization.yaml"), data).unwrap();
+        if !dir.join("sub/link.yaml").exists() {
+            symlink("../f.txt", dir.join("sub/link.yaml")).unwrap();
+        }
+        let Output { status, stdout, .. } = native(dir)
+            .args(["-c", "kustomize build sub"])
+            .output()
+            .unwrap();
+        assert_eq!(status.code(), Some(125), "{data}");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[test]
+fn agent_and_shim_routes() {
+    let fx = Fixture::new("022-entry");
+    let dir = &fx.dir;
+    fs::write(dir.join("config"), CONFIG).unwrap();
+    let shim = dir.join("zsh");
+    symlink(RUSH, &shim).unwrap();
+    for (cmd, expected) in [
+        ("kubectl config current-context", "west\n"),
+        ("gcloud config get project --project=cli", "cli\n"),
+    ] {
+        let inv = entry::invocation(dir, cmd);
+        for (binary, args) in [
+            (RUSH, ["--agent-prefix", inv.as_str()]),
+            (shim.to_str().unwrap(), ["-c", cmd]),
+        ] {
+            let out = env(dir, binary)
+                .env("PATH", "/usr/bin:/bin")
+                .env("RUSH_SHIM_DIR", dir)
+                .env("RUSH_TOOL_STRICT", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "{cmd} {binary} {out:?}"
+            );
+            assert!(out.status.success());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_daemon_falls_back_but_a_lost_reply_is_not_replayed() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    let fx = Fixture::new("022-rpc");
+    let dir = &fx.dir;
+    let daemon = dir.join("daemon");
+    fs::create_dir(&daemon).unwrap();
+    let ask = || {
+        native(dir)
+            .env_remove("RUSH_TOOL_STRICT")
+            .env("GOOGLE_WORKSPACE_CLI_TOKEN", "synthetic")
+            .args(["-c", "gws drive files list"])
+            .output()
+            .unwrap()
+    };
+    let out = ask();
+    assert_eq!(out.status.code(), Some(127));
+    let Ok(listener) = UnixListener::bind(daemon.join("rpc.sock")) else {
+        common::skipped("local sockets unavailable");
+        return;
+    };
+    let worker = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut req = String::new();
+        BufReader::new(socket).read_line(&mut req).unwrap();
+        assert!(req.contains("drive.files.list"));
+    });
+    let out = ask();
+    worker.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stderr, b"rush: incomplete daemon reply\n");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn large_render_redirect_and_early_pipe_close() {
+    let fx = Fixture::new("022-large");
+    let dir = &fx.dir;
+    fs::write(dir.join("Kustomization"), "resources: [large.yaml]").unwrap();
+    // Exceed both the kernel pipe capacity and the 32 KiB head read-ahead.
+    let docs = (0..5000)
+        .map(|i| format!("apiVersion: v1\nkind: Service\nmetadata:\n  name: item-{i:04}\n"))
+        .collect::<Vec<_>>()
+        .join("---\n");
+    fs::write(dir.join("large.yaml"), &docs).unwrap();
+    assert_native(dir, "kustomize build", docs.as_bytes());
+    let run = |s: &str| {
+        native(dir)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", s])
+            .output()
+            .unwrap()
+    };
+    let out = run("kustomize build | cat");
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(out.stdout.len(), docs.len());
+    assert_eq!(out.stdout, docs.as_bytes());
+    let out = run("kubectl kustomize | head -n 1");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"apiVersion: v1\n");
+    let out = run("set -o pipefail; kustomize build | head -n 1");
+    assert_eq!(out.status.code(), Some(141), "{out:?}");
+    let out = run("kubectl kustomize > built; echo done");
+    assert_eq!(out.stdout, b"done\n");
+    assert_eq!(fs::read(dir.join("built")).unwrap(), docs.as_bytes());
+    assert_native(
+        dir,
+        "result=$(kustomize build); printf '%s\\n' \"$result\"",
+        docs.as_bytes(),
+    );
+}
+
+// Resource names, workload selectors, annotations and references must move
+// together. Neither a dangling serviceName nor a stale secret is acceptable.
+#[test]
+fn overlay_names_labels_selectors_and_references() {
+    let fx = Fixture::new("022-transform");
+    let dir = &fx.dir;
+    fs::write(
+        dir.join("kustomization.yaml"),
+        r#"apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: demo
+namePrefix: stage-
+nameSuffix: -green
+resources:
+- resources.yaml
+replicas:
+- name: drill
+  count: 2
+labels:
+- pairs:
+    team: platform
+  includeSelectors: true
+- pairs:
+    category: example
+  includeTemplates: true
+- pairs:
+    revision: stable
+commonAnnotations:
+  ops: "yes"
+images:
+- name: core
+  newName: registry.invalid/new
+  newTag: v3
+"#,
+    )
+    .unwrap();
+    let cases = [
+        (
+            include_str!("fixtures/google/core-gke/resources.yaml"),
+            &[
+                "serviceName: stage-drill-headless-green",
+                "replicas: 2",
+                "image: registry.invalid/new:v3",
+            ][..],
+        ),
+        (
+            r#"apiVersion: v1
+kind: ConfigMap
+metadata: {name: cfg}
+data:
+  name: untouched
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: secret}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: app}
+imagePullSecrets: [{"name":"secret"}]
+secrets: [{"name":"secret"}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drill}
+spec:
+  template:
+    spec:
+      serviceAccountName: app
+      imagePullSecrets:
+      - name: secret
+      containers:
+      - name: web
+        image: core
+        envFrom:
+        - configMapRef: {name: cfg}
+        - secretRef: {name: secret}
+      volumes:
+      - name: v
+        secret: {secretName: secret}
+      - name: p
+        projected:
+          sources:
+          - secret: {name: secret}
+          - configMap: {name: cfg}
+"#,
+            &[
+                "secretName: stage-secret-green",
+                "name: stage-cfg-green",
+                "serviceAccountName: stage-app-green",
+                "name: untouched",
+            ][..],
+        ),
+    ];
+    for (docs, lines) in cases {
+        fs::write(dir.join("resources.yaml"), docs).unwrap();
+        let got = native(dir)
+            .args(["-c", "kustomize build"])
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{got:?}");
+        let text = String::from_utf8(got.stdout).unwrap();
+        for needle in lines {
+            assert!(text.contains(needle), "{needle} missing: {text}");
+        }
+        assert!(text.contains("namespace: demo"));
+        assert!(text.matches("team: platform").count() >= 4);
+        assert!(
+            text.matches("category: example").count() > text.matches("revision: stable").count()
+        );
+        parity(dir, "kustomize build .");
+        parity(dir, "kubectl kustomize .");
+    }
+}

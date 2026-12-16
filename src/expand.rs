@@ -844,6 +844,25 @@ impl Shell {
                 return Ok(Some(trim_newlines(io.buf)));
             }
         }
+        // The external shortcut below disables native tools. Capture the same
+        // validated Google reads as run_simple, preserving stderr and status.
+        if self.opts.tools && crate::google::is_cli(name.rsplit('/').next().unwrap_or(name)) {
+            if !plain || sys::isatty(1) {
+                return Ok(None);
+            }
+            let Some(argv) = self.pure_argv(sc)? else {
+                return Ok(None);
+            };
+            if name.rsplit('/').next() == Some("gws") && argv.iter().any(|v| v == "--page-all") {
+                // Stream into the command substitution pipe in its own child.
+                return Ok(None);
+            }
+            if let Some(result) = self.google_command(&argv, &[]) {
+                self.last_status = result.status;
+                sys::write_all(2, &result.stderr);
+                return Ok(Some(trim_newlines(result.stdout)));
+            }
+        }
         // one external command: start it directly, with no intermediate shell process
         let (r, w) = match sys::pipe_cloexec() {
             Some(p) => p,

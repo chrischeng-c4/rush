@@ -10,16 +10,18 @@ Cloud、Workspace、Kubernetes 的二進位與分頁串流。
 
 ## 進度與限制
 
-既有 RPC 是單行 UTF-8 JSON，讀取端約 16 MiB 上限。
+Workspace `--page-all` 每頁一次 RPC，呼叫端印完本頁才取下一頁。單頁與其他 RPC 都有 16 MiB 上限，超限會報錯。未支援的二進位下載及 watch 等留給上游。不可把大型管線測試當成任意串流支援。
 
 ## 驗收
 
-- [ ] 驗證大於 RPC 上限、二進位、空輸入、部分頁面失敗、SIGPIPE、Ctrl-C、逾時及檔案描述符回收。
-- [ ] 比對 NDJSON、CSV、YAML、table、JSONPath、gsutil cat、Range、下載。
+- [x] 測試超出 RPC 上限、空結果、NDJSON、部分頁面失敗、SIGPIPE、Ctrl-C 與逾時。
+- [ ] 二進位、持續串流和檔案描述符回收。
+- [ ] 比對 CSV、更多 YAML、table、JSONPath、gsutil cat、Range、下載。
 - [ ] 驗證 logs -f、watch 等長時間操作不阻塞其他 daemon 工作，不重發已輸出的頁面。
 
 ## 證據與下一步
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
-- 相容性證據待補，效能尚未量測。紀錄格式見 [共同驗收](022-google-cli.md#共同驗收)。
-- 下一步先量測大回應及下游提早停止的行為。
+- `tests/google_cli.rs` 驗證 `head` 提早關閉、pipefail、重導向與命令替換。`tests/google/reads.rs` 驗證 SIGINT 會阻止下一頁，單頁 JSON 展開超過上限時不輸出部分結果。
+- 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
+- 下一步設計可取消、支援背壓的資料傳輸。

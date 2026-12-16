@@ -472,7 +472,7 @@ impl Shell {
 
     // ---------- command lookup ----------
 
-    fn search_path(path: &str, name: &str) -> Option<String> {
+    pub(crate) fn search_path(path: &str, name: &str) -> Option<String> {
         for dir in path.split(':') {
             let full = if dir.is_empty() {
                 name.to_string()
@@ -1471,7 +1471,15 @@ impl Shell {
     fn launch_stage(&mut self, cmd: &Command, last: bool) -> Result<Launch, Flow> {
         let kind = self.classify(cmd);
         if let Command::Simple(sc) = cmd {
-            if kind == Kind::External {
+            // A paginated Workspace read writes before it returns. Run it
+            // in the ordinary pipeline child so the reader starts concurrently.
+            let may_stream = self.opts.tools
+                && static_name(sc).is_some_and(|n| n.rsplit('/').next() == Some("gws"))
+                && sc.words.iter().skip(1).any(|w| {
+                    crate::guard::literal(w)
+                        .is_none_or(|v| v == "--page-all" || pattern::word_has_glob(&v))
+                });
+            if kind == Kind::External && !may_stream {
                 return self.run_simple(sc, Mode::NoWait);
             }
             if kind == Kind::Tool && last {
@@ -2486,23 +2494,15 @@ impl Shell {
                 );
             }
         }
-        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gcloud") {
-            if self.opts.guard {
-                if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
-                }
-            }
-            if let Some(res) = crate::gcloud::try_run_gcloud(&argv, &self.vars, &temp) {
-                self.telem_route = res.route;
-                return self.finish_buffered_launch(
-                    &res.stdout,
-                    &res.stderr,
-                    res.status,
-                    mode,
-                    keep0,
-                    saved,
-                );
-            }
+        if let Some(res) = self.google_command(&argv, &temp) {
+            return self.finish_buffered_launch(
+                &res.stdout,
+                &res.stderr,
+                res.status,
+                mode,
+                keep0,
+                saved,
+            );
         }
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("glab") {
             if self.opts.guard {
@@ -2533,6 +2533,58 @@ impl Shell {
             (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
             (l, _) => Ok(l),
         }
+    }
+
+    pub(crate) fn google_command(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+    ) -> Option<crate::google::CliOutput> {
+        let arg0 = argv.first()?;
+        let name = arg0.rsplit('/').next()?;
+        if self.interactive
+            || !self.opts.tools
+            || !crate::google::is_cli(name)
+            || rush_external_enabled(&self.vars, temp)
+        {
+            return None;
+        }
+        let path = if let Some((_, p)) = temp
+            .iter()
+            .find(|(k, _)| k == "PATH" && !arg0.contains('/'))
+        {
+            Self::search_path(p, arg0)
+        } else {
+            self.resolve(arg0)
+        };
+        if !crate::google::standard_path(path.as_deref(), self.var_str("HOME")) {
+            return None;
+        }
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(argv) {
+                crate::agent::blocked(&reason);
+            }
+        }
+        let env = crate::google::Env {
+            vars: &self.vars,
+            temp,
+        };
+        let res = match std::panic::catch_unwind(|| crate::google::execute(argv, &env)) {
+            Ok(Some(result)) => result,
+            Ok(None) if env.get("RUSH_TOOL_STRICT") != Some("1") => return None,
+            Ok(None) => crate::google::local(
+                125,
+                String::new(),
+                format!("rush: {name}: not a native form\n"),
+            ),
+            Err(_) => crate::google::local(
+                1,
+                String::new(),
+                format!("rush: {name}: native tool failed\n"),
+            ),
+        };
+        self.telem_route = res.route;
+        Some(res)
     }
 
     fn finish_buffered_launch(

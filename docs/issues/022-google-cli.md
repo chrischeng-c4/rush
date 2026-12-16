@@ -6,21 +6,21 @@
 
 五個 P0 是 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。首批各支援常用唯讀操作或本機渲染。長期目標是覆蓋 agent 實際使用的全部形式。沿用原指令、設定及登入方式。依正確性、節省 CPU、使用覆蓋率的順序驗收。
 
-M0 完成，程式基準為 [017](017-gcloud.md)。本表列出各批目標，勾選狀態與證據以子議題為準。實作時同步更新本頁、子議題與量測，未證明相容的形式交回原版 CLI。
+M0 已於 `c1603b4` 先行提交。五個 CLI 的首批路徑已實作，程式基準為 [017](017-gcloud.md)。本表列出各批目標，勾選狀態與證據以子議題為準。實作時同步更新本頁、子議題與量測，未證明相容的形式交回原版 CLI。
 
-| 議題 | 優先級 | 範圍 | 初始狀態 | 依賴 |
+| 議題 | 優先級 | 範圍 | 進度 | 依賴 |
 |---|---|---|---|---|
-| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 未驗收 | 001、017 |
-| [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 未驗收 | 012、017、022a |
-| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 未驗收 | 022b |
-| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 未驗收 | 022b |
-| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 未驗收 | 022b |
-| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 未驗收 | 022a、022b |
-| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 未驗收 | 022a |
-| [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 未驗收 | 022b、022e、022f |
-| [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 未驗收 | 022c–022g |
-| [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 未驗收 | 022h、022i |
-| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 未驗收 | 貫穿各階段 |
+| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由已實作 | 001、017 |
+| [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
+| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 首批已實作 | 022b |
+| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 首批及部分第二批 | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 首批與 NDJSON 分頁 | 022b |
+| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 首批及部分第二批 | 022a、022b |
+| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 首批與本機 overlay 轉換 | 022a |
+| [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
+| [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
+| [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |
+| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 驗證中 | 貫穿各階段 |
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 
 ## 里程碑
@@ -36,6 +36,12 @@ M0 完成，程式基準為 [017](017-gcloud.md)。本表列出各批目標，�
 | M6 | 寫入與部署 | 每項通過 guard、一次性環境、授權及副作用驗證 |
 | M7 | 擴大生態系 | 首批 P0 驗收後，依頻率與 CPU 收益排 022l |
 
+### 本輪可驗證的範圍
+
+- M0–M2 已建立文件、路由、量測與共用 Rust 模組。M3 五個工具已涵蓋下方首批組合。對照版本、限制與未完成項目分別列在 022a–k。
+- M4 已驗證常用 shell 組合、明確 token、受限 GKE 外掛與 SDK 取證。Workspace 加密登入保留原版。M5 部分涵蓋 Storage 目錄與容量、Workspace 分頁、Kubernetes YAML 和本機 overlay。
+- M6 未接手寫入命令。M7 尚未啟用其他工具。沒有移除任何外部回退，也還沒有 14 天實際使用統計。
+
 ## 功能矩陣
 
 | 工具 | 首批 | 第二批 | 第三批 | 第四批與後續 |
@@ -50,7 +56,7 @@ M0 完成，程式基準為 [017](017-gcloud.md)。本表列出各批目標，�
 
 2026-12-16 本機版本為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（內含 Kustomize 5.8.1）、kustomize 5.8.3。gcloud 的 133 個頂層群組、gws 的 18 個服務入口分別歸於各自的 CLI。BigQuery `bq` 2.1.42 已移至 [022l](022l-ecosystem.md) 的 P1。
 
-Rush shell 在展開後檢查 PATH、guard 與形式。設定、JSON/YAML、本機渲染留在行程內。macOS 網路查詢交給[既有 daemon](../daemon.md)，共用 libcurl HTTP/2、IPC、分頁和記憶體快取。Linux 保留本機形式與網路回退。維持唯一 Rust 相依 `libc`。首批採呼叫端 token 及既有 gcloud 取證，GKE 外掛與 Workspace 加密登入未驗證前走原程式。
+Rush shell 在展開後檢查 PATH、guard 與形式。設定、JSON/YAML、本機渲染留在行程內。macOS 網路查詢交給[既有 daemon](../daemon.md)，共用 libcurl HTTP/2、IPC、分頁和記憶體快取。Linux 保留本機形式與網路回退。維持唯一 Rust 相依 `libc`。首批採呼叫端 token 及既有 gcloud 取證，GKE 已支援限定的 SDK 外掛，Workspace 加密登入與其他未驗證來源走原程式。
 
 以 [faberline/core 39a463a](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/) 為移植參考。保留 MIT 授權與出處。
 

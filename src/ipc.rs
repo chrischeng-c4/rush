@@ -631,6 +631,19 @@ pub fn connect_unix_stream(path: &Path, timeout_ms: i32) -> Result<i32, String> 
     Ok(fd)
 }
 
+pub(crate) const RPC_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Include the last (newline-terminated) chunk in the size bound as well.
+fn add_chunk(out: &mut Vec<u8>, chunk: &[u8]) -> Result<bool, String> {
+    let end = chunk.iter().position(|b| *b == b'\n');
+    let part = &chunk[..end.unwrap_or(chunk.len())];
+    if part.len() > RPC_LIMIT.saturating_sub(out.len()) {
+        return Err("rpc response too large".into());
+    }
+    out.extend_from_slice(part);
+    Ok(end.is_some())
+}
+
 pub fn read_line_fd(fd: i32) -> Result<String, String> {
     let mut out = Vec::with_capacity(256);
     let mut buf = [0u8; 4096];
@@ -642,22 +655,36 @@ pub fn read_line_fd(fd: i32) -> Result<String, String> {
         if n == 0 {
             break;
         }
-        let chunk = &buf[..n as usize];
-        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-            out.extend_from_slice(&chunk[..nl]);
+        if add_chunk(&mut out, &buf[..n as usize])? {
             break;
-        }
-        out.extend_from_slice(chunk);
-        if out.len() > 16 * 1024 * 1024 {
-            return Err("rpc response too large".into());
         }
     }
     String::from_utf8(out).map_err(|_| "invalid utf-8 in rpc response".to_string())
 }
 
 pub fn rpc_call(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String> {
+    rpc_attempt(dir, req, timeout_ms, &mut false)
+}
+
+/// A lost reply is different from an unavailable daemon. Readers that
+/// must not repeat a request use this flag to distinguish the two.
+pub(crate) fn rpc_attempt(
+    dir: &Path,
+    req: &Json,
+    timeout_ms: i32,
+    sent: &mut bool,
+) -> Result<Json, String> {
+    *sent = false;
     let sock_path = dir.join("rpc.sock");
     if let Ok(fd) = connect_unix_stream(&sock_path, timeout_ms) {
+        #[cfg(target_os = "macos")]
+        if google_request(req) {
+            let (mut uid, mut gid) = (0, 0);
+            if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) != 0 || uid != libc::geteuid() } {
+                sys::close(fd);
+                return Err("untrusted daemon peer".into());
+            }
+        }
         let mut payload = req.to_json_string();
         payload.push('\n');
         let ok = sys::write_all(fd, payload.as_bytes());
@@ -665,6 +692,7 @@ pub fn rpc_call(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String>
             sys::close(fd);
             return Err("write to rpc.sock failed".into());
         }
+        *sent = true;
         let line = read_line_fd(fd);
         sys::close(fd);
         let line = line?;
@@ -673,29 +701,73 @@ pub fn rpc_call(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String>
         }
         return Json::parse(&line);
     }
-    rpc_call_fifo(dir, req, timeout_ms)
+    rpc_fifo_attempt(dir, req, timeout_ms, sent)
 }
 
 /// Dual-transport v1.1 fallback: send JSON request over `<dir>/rpc.fifo` and
 /// receive single-line JSON reply via `<dir>/reply-<pid>-<seq>.fifo`.
 pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String> {
+    rpc_fifo_attempt(dir, req, timeout_ms, &mut false)
+}
+
+fn google_request(req: &Json) -> bool {
+    matches!(
+        req.get_str("op"),
+        Some("gcloud_read" | "gws_read" | "kubectl_read")
+    )
+}
+
+/// Request and reply FIFOs carry private values. Validate the opened
+/// descriptor before writing, including when another process replaced
+/// the pathname between the directory check and open.
+pub(crate) fn fifo_writer(path: &Path) -> std::io::Result<i32> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let fifo = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let m = fifo.metadata()?;
+    if !m.file_type().is_fifo() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(fifo.into_raw_fd())
+}
+
+fn rpc_fifo_attempt(
+    dir: &Path,
+    req: &Json,
+    timeout_ms: i32,
+    sent: &mut bool,
+) -> Result<Json, String> {
     let rpc_fifo = dir.join("rpc.fifo");
     if !rpc_fifo.exists() {
         return Err("rpc.fifo not found".into());
+    }
+    if google_request(req) {
+        use std::os::unix::fs::MetadataExt;
+        let dir_meta = dir
+            .symlink_metadata()
+            .map_err(|_| "unavailable daemon directory")?;
+        if !dir_meta.is_dir()
+            || dir_meta.uid() != unsafe { libc::geteuid() }
+            || dir_meta.mode() & 0o022 != 0
+        {
+            return Err("untrusted daemon directory".into());
+        }
     }
     let pid = unsafe { libc::getpid() } as u32;
     let seq = REPLY_SEQ.fetch_add(1, Ordering::Relaxed);
     let reply_name = format!("reply-{pid}-{seq}.fifo");
     let reply_path = dir.join(&reply_name);
     let reply_c = sys::cstr(&reply_path.to_string_lossy());
-    let _ = std::fs::remove_file(&reply_path);
     if unsafe { libc::mkfifo(reply_c.as_ptr(), 0o600) } != 0 {
         return Err(format!("mkfifo failed: {}", sys::strerror(sys::errno())));
     }
     // Open reply FIFO O_RDONLY | O_NONBLOCK *before* sending request so daemon's O_WRONLY succeeds!
     let rfd = sys::open(
         &reply_path.to_string_lossy(),
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         0,
     );
     if rfd < 0 {
@@ -716,18 +788,19 @@ pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, St
     let mut payload = req_with_reply.to_json_string();
     payload.push('\n');
 
-    let wfd = sys::open(
-        &rpc_fifo.to_string_lossy(),
-        libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
-    );
-    if wfd < 0 {
-        let e = sys::errno();
-        sys::close(rfd);
-        let _ = std::fs::remove_file(&reply_path);
-        return Err(format!("open rpc.fifo failed: {}", sys::strerror(e)));
-    }
-    let wrote = sys::write_all(wfd, payload.as_bytes());
+    let wfd = match fifo_writer(&rpc_fifo) {
+        Ok(fd) => fd,
+        Err(e) => {
+            sys::close(rfd);
+            let _ = std::fs::remove_file(&reply_path);
+            return Err(format!("open rpc.fifo failed: {e}"));
+        }
+    };
+    // The shared FIFO must not interleave credentials or request fragments
+    // from concurrent clients. Oversize Google requests require the socket.
+    let atomic = !google_request(req)
+        || payload.len() as i64 <= unsafe { libc::fpathconf(wfd, libc::_PC_PIPE_BUF) } as i64;
+    let wrote = atomic && sys::write_all(wfd, payload.as_bytes());
     sys::close(wfd);
     if !wrote {
         sys::close(rfd);
@@ -735,6 +808,7 @@ pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, St
         return Err("write to rpc.fifo failed".into());
     }
 
+    *sent = true;
     let line = read_line_fifo_poll(rfd, timeout_ms);
     sys::close(rfd);
     let _ = std::fs::remove_file(&reply_path);
@@ -758,14 +832,8 @@ fn read_line_fifo_poll(fd: i32, timeout_ms: i32) -> Result<String, String> {
     loop {
         let n = sys::read_fd(fd, &mut buf);
         if n > 0 {
-            let chunk = &buf[..n as usize];
-            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-                out.extend_from_slice(&chunk[..nl]);
+            if add_chunk(&mut out, &buf[..n as usize])? {
                 break;
-            }
-            out.extend_from_slice(chunk);
-            if out.len() > 16 * 1024 * 1024 {
-                return Err("fifo rpc response too large".into());
             }
             continue;
         }
@@ -1412,6 +1480,81 @@ mod tests {
         sys::close(fds[0]);
 
         assert!(read_line_fd(-1).is_err());
+    }
+
+    #[test]
+    fn rpc_response_limits_include_the_final_chunk() {
+        let mut exact = vec![b'x'; RPC_LIMIT - 2];
+        assert_eq!(add_chunk(&mut exact, b"xy\nignored"), Ok(true));
+        assert_eq!(exact.len(), RPC_LIMIT);
+        assert!(add_chunk(&mut exact, b"x\n").is_err());
+        assert!(add_chunk(&mut exact, b"z").is_err());
+        assert_eq!(add_chunk(&mut exact, b"\n"), Ok(true));
+        assert!(read_line_fifo_poll(-1, 10)
+            .unwrap_err()
+            .contains("read reply fifo failed"));
+        assert!(make_sockaddr_un(Path::new(&"x".repeat(512))).is_err());
+        assert!(make_sockaddr_un(Path::new("invalid\0socket")).is_err());
+        use std::os::unix::ffi::OsStrExt;
+        assert!(make_sockaddr_un(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))).is_err());
+    }
+
+    #[test]
+    fn fifo_never_interleaves_google_requests_and_marks_sent_calls() {
+        let dir = std::env::temp_dir().join(format!("rush-022-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rpc.fifo");
+        let p = path.to_str().unwrap();
+        assert_eq!(unsafe { libc::mkfifo(sys::cstr(p).as_ptr(), 0o600) }, 0);
+        let r = sys::open(p, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC, 0);
+        assert!(r >= 0);
+        let limit = unsafe { libc::fpathconf(r, libc::_PC_PIPE_BUF) };
+        assert!(limit > 0 && limit < 1_000_000);
+        let mut sent = false;
+        for op in ["gcloud_read", "kubectl_read", "gws_read"] {
+            let req = Json::Object(vec![
+                ("op".into(), Json::Str(op.into())),
+                ("params".into(), Json::Str("x".repeat(limit as usize))),
+            ]);
+            assert!(rpc_attempt(&dir, &req, 10, &mut sent).is_err());
+            assert!(!sent);
+            assert!(sys::read_fd(r, &mut [0u8; 8]) <= 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let req = Json::parse(r#"{"op":"gws_read","method":"drive.files.list"}"#).unwrap();
+        let err = rpc_attempt(&dir, &req, 25, &mut sent).unwrap_err();
+        assert!(sent);
+        assert!(err.contains("timeout"));
+        let raw = read_line_fd(r).unwrap();
+        assert!(raw.contains("drive.files.list") && raw.contains(".fifo"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        sys::close(r);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn credential_requests_never_write_to_regular_files_or_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = temp_dir("022-private-fifo");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("rpc.fifo");
+        let req = Json::parse(r#"{"op":"kubectl_read","token":"sensitive"}"#).unwrap();
+        let check = || {
+            let mut sent = true;
+            let err = rpc_attempt(&dir, &req, 50, &mut sent).unwrap_err();
+            assert!(!sent, "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+        };
+        std::fs::write(&path, "unchanged").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check();
+        let dest = dir.join("untouched");
+        std::fs::rename(&path, &dest).unwrap();
+        symlink(&dest, &path).unwrap();
+        check();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        check();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
