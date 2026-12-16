@@ -2,6 +2,7 @@
 mod generators;
 mod overlay;
 mod patches;
+mod replacements;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -144,7 +145,9 @@ const ORDER: &[&str] = &[
     "PodDisruptionBudget",
 ];
 
-fn identity(v: &Json) -> Option<(String, String, String, String)> {
+type Identity = (String, String, String, String);
+
+fn identity(v: &Json) -> Option<Identity> {
     let kind = v.get_str("kind")?;
     let group = v
         .get_str("apiVersion")?
@@ -311,6 +314,22 @@ impl Loader {
     }
 
     fn load(&mut self, dir: &Path, depth: usize) -> Option<(Vec<Json>, Vec<usize>)> {
+        let mut docs = Vec::new();
+        let mut generated = Vec::new();
+        self.accumulate(dir, depth, false, &mut docs, &mut generated)?;
+        Some((docs, generated))
+    }
+
+    /// Bases build an independent set. A Component reuses the caller's
+    /// resources, including any previously processed sibling components.
+    fn accumulate(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        component: bool,
+        docs: &mut Vec<Json>,
+        generated: &mut Vec<usize>,
+    ) -> Option<()> {
         if depth > 16 || !self.dirs.insert(dir.to_path_buf()) {
             return None;
         }
@@ -340,22 +359,25 @@ impl Loader {
                 "configMapGenerator",
                 "secretGenerator",
                 "generatorOptions",
+                "components",
+                "replacements",
             ],
         )?;
-        for (key, expected) in [
-            ("apiVersion", "kustomize.config.k8s.io/v1beta1"),
-            ("kind", "Kustomization"),
-        ] {
-            if config.get(key).is_some() && config.get_str(key) != Some(expected) {
+        let (version, kind) = if component {
+            ("kustomize.config.k8s.io/v1alpha1", "Component")
+        } else {
+            ("kustomize.config.k8s.io/v1beta1", "Kustomization")
+        };
+        for (key, expected) in [("apiVersion", version), ("kind", kind)] {
+            if (component || config.get(key).is_some()) && config.get_str(key) != Some(expected) {
                 return None;
             }
         }
-        let mut docs = Vec::new();
-        let mut generated = Vec::new();
         let resources = config
             .get("resources")
             .map_or(Some(&[][..]), Json::as_array)?;
-        if resources.is_empty()
+        if !component
+            && config.get("components").is_none()
             && config.get("resources").is_none()
             && config.get("configMapGenerator").is_none()
             && config.get("secretGenerator").is_none()
@@ -386,12 +408,31 @@ impl Loader {
                 }
             }
         }
-        generators::generate(self, dir, &config, &mut docs, &mut generated)?;
-        patches::run(self, dir, &config, &mut docs)?;
-        self.charge_transforms(&config, &docs)?;
-        transform(&config, &mut docs)?;
-        overlay::apply(&config, &mut docs)?;
-        Some((docs, generated))
+        generators::generate(self, dir, &config, docs, generated)?;
+        for item in config
+            .get("components")
+            .map_or(Some(&[][..]), Json::as_array)?
+        {
+            let raw = item.as_str()?;
+            if raw.is_empty() || Path::new(raw).is_absolute() || raw.contains([':', '?', '#']) {
+                return None;
+            }
+            let component_dir = dir.join(raw).canonicalize().ok()?;
+            if !component_dir.starts_with(dir) {
+                return None;
+            }
+            self.accumulate(&component_dir, depth + 1, true, docs, generated)?;
+        }
+        patches::run(self, dir, &config, docs)?;
+        self.charge_transforms(&config, docs)?;
+        let before = if config.get("replacements").is_some() {
+            docs.iter().map(identity).collect::<Option<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        transform(&config, docs)?;
+        overlay::apply(&config, docs)?;
+        replacements::run(self, dir, &config, docs, &before)
     }
 }
 

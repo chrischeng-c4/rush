@@ -930,3 +930,67 @@ fn sdk_reads_reject_invalid_profiles_without_selecting_a_different_account() {
         fs::remove_file(&file).unwrap();
     }
 }
+
+#[test]
+fn components_and_replacements_use_the_parent_and_reject_partial_results() {
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/google/components"
+    ));
+    let expected = include_bytes!("fixtures/google/components/expected.yaml");
+    for cmd in ["kustomize build .", "kubectl kustomize ."] {
+        assert_native(fixture, cmd, expected);
+        parity(fixture, cmd);
+    }
+    let fx = Fixture::new("022-component");
+    let dir = fx.dir.join("sub");
+    fs::create_dir_all(dir.join("settings")).unwrap();
+    for name in [
+        "workload.yaml",
+        "settings/settings.yaml",
+        "copy.yaml",
+        "settings/kustomization.yaml",
+    ] {
+        fs::copy(fixture.join(name), dir.join(name)).unwrap();
+    }
+    let base = include_str!("fixtures/google/components/kustomization.yaml");
+    let decline = |input: &str| {
+        fs::write(dir.join("kustomization.yaml"), input).unwrap();
+        let out = native(&dir)
+            .args(["-c", "kustomize build ."])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125), "{input}: {out:?}");
+        assert!(out.stdout.is_empty(), "{input}");
+    };
+    symlink("../f.txt", dir.join("outside")).unwrap();
+    for replacement in [
+        base.replace("copy.yaml", "outside"),
+        base.replace("copy.yaml", "../f.txt"),
+        base.replace("copy.yaml", "https://example.invalid/patch"),
+        base.replace("- settings\n", "- ..\n"),
+        base.replace("- settings\n", "- /tmp\n"),
+        base.replace("- settings\n", "- https://example.invalid/test\n"),
+        base.replace("- settings\n", "- settings\n- settings\n"),
+        base.replace("kind: Service", "kind: ServiceAccount"),
+        base.replace("metadata.annotations.backend", "metadata.name"),
+        base.replace("name=SERVICE", "name=.*"),
+        base.replace("name=SERVICE", "name=absent"),
+        base.replace("index: 1", "index: 5"),
+        base.replace("create: true", "create: false"),
+        base.replace("create: true", "create: true\n      encoding: base64"),
+        base.replace("spec.replicas", "spec.template.spec.containers"),
+        base.replace("spec.replicas", "spec.template.spec.containers.01.image"),
+        base.replace("spec.replicas", "spec.template.spec.containers.0.unknown"),
+    ] {
+        decline(&replacement);
+    }
+    for bad in [
+        "kind: Kustomization",
+        "kind: Component",
+        "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\ncomponents: ['.']",
+    ] {
+        fs::write(dir.join("settings/kustomization.yaml"), bad).unwrap();
+        decline(base);
+    }
+}

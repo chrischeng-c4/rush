@@ -531,7 +531,7 @@ def cases():
     yield ["kubectl", "--kubeconfig=kube-plugin", "get", "pods", "-o", "json"]
     yield ["kustomize", "build", str(OVERLAY)]
     yield ["kubectl", "kustomize", str(OVERLAY)]
-    for example in ("patches", "generators"):
+    for example in ("patches", "generators", "components"):
         yield ["kustomize", "build", str(OVERLAY.parent / example)]
         yield ["kubectl", "kustomize", str(OVERLAY.parent / example)]
 

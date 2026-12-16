@@ -1,0 +1,47 @@
+apiVersion: v1
+data:
+  region: us-central1
+  release: stable:5
+kind: ConfigMap
+metadata:
+  labels:
+    family: test
+  name: dev-settings
+  namespace: sample
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    family: test
+  name: dev-backend
+  namespace: sample
+spec:
+  ports:
+  - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    backend: dev-backend
+    example.invalid/release: stable
+  labels:
+    family: test
+  name: dev-frontend
+  namespace: sample
+spec:
+  replicas: 5
+  template:
+    spec:
+      containers:
+      - args:
+        - "5"
+        - "5"
+        env:
+        - name: SERVICE
+          value: dev-backend
+        - name: REGION
+          value: us-central1
+        image: web:stable
+        name: app
