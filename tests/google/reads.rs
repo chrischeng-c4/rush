@@ -141,6 +141,13 @@ fn answer(target: &str) -> (u16, String) {
         "/gmail/v1/users/me/messages"=>r#"{"messages":[]}"#.into(),
         "/gmail/v1/users/me/messages/msg"=>r#"{"id":"msg"}"#.into(),
         "/calendar/v3/calendars/primary/events"=>r#"{"items":[]}"#.into(),
+        "/api/v1/namespaces/team/pods/web" => r#"{"metadata":{"name":"web","namespace":"team"},"spec":{"containers":[{"name":"main"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/multi" => r#"{"metadata":{"name":"multi","namespace":"team"},"spec":{"containers":[{"name":"main"},{"name":"second"}],"initContainers":[{"name":"prep"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/chosen" => r#"{"metadata":{"name":"chosen","namespace":"team","annotations":{"kubectl.kubernetes.io/default-container":"second"}},"spec":{"containers":[{"name":"main"},{"name":"second"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/other" => r#"{"metadata":{"name":"other","namespace":"different"},"spec":{"containers":[{"name":"main"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/transient" => r#"{"metadata":{"name":"transient","namespace":"team"},"spec":{"containers":[{"name":"main"}],"ephemeralContainers":[{"name":"extra"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/bad" => r#"{"metadata":{"name":"bad","namespace":"team","annotations":{"kubectl.kubernetes.io/default-container":"absent"}},"spec":{"containers":[{"name":"main"}]}}"#.into(),
+        "/api/v1/namespaces/team/pods/web/log"|"/api/v1/namespaces/team/pods/multi/log"|"/api/v1/namespaces/team/pods/chosen/log" => "第一行\n\nlast".into(),
         "/api/v1/namespaces/default/pods" if target.contains("continue=more%2B")=>r#"{"metadata":{},"items":[{"metadata":{"name":"p2"}}]}"#.into(),
         "/api/v1/namespaces/default/pods"=>r#"{"metadata":{"continue":"more+"},"items":[{"metadata":{"name":"p1","managedFields":[{"manager":"remove_me"}]}}]}"#.into(),
         "/api/v1/namespaces/default/pods/huge"=>format!(r#"{{"metadata":{{"name":"huge","annotations":{{"test":"{}"}}}}}}"#, "<".repeat(3*1024*1024)),
@@ -1384,4 +1391,59 @@ fn kubernetes_groups_scope_and_selectors_survive_pagination() {
     ] {
         assert_eq!(m.run(invalid).0, 125, "{invalid}");
     }
+}
+
+#[test]
+fn kubernetes_logs_validate_container_and_namespace_before_reading_bytes() {
+    let Some(m) = Mock::start("022-log") else {
+        return;
+    };
+    let text = "第一行\n\nlast";
+    assert_eq!(m.success("kubectl logs web"), text);
+    assert_eq!(m.success("kubectl logs pods/web main -p --since=1h30m5s --tail 12 --limit-bytes=1024 --timestamps"),text);
+    assert_eq!(
+        m.success("kubectl logs pod/multi -c prep --prefix"),
+        "[pod/multi/prep] 第一行\n[pod/multi/prep] \n[pod/multi/prep] last"
+    );
+    assert_eq!(m.success("kubectl logs chosen --since=0s --tail=0"), text);
+    assert_eq!(
+        m.run("kubectl logs multi"),
+        (
+            0,
+            text.into(),
+            "Defaulted container \"main\" out of: main, second, prep (init)\n".into()
+        )
+    );
+    assert_eq!(m.run("kubectl logs multi --container invalid"),(1,String::new(),"error: container invalid is not valid for pod multi out of: main, second, prep (init)\n".into()));
+    for cmd in [
+        "kubectl logs transient",
+        "kubectl logs bad",
+        "kubectl logs other",
+        "kubectl logs -f web",
+        "kubectl logs web --tail=-1",
+        "kubectl logs web --all-containers",
+        "kubectl logs web -c x --container y",
+        "kubectl logs -l app=demo",
+    ] {
+        assert_eq!(m.run(cmd).0, 125, "{cmd}");
+    }
+    let records = m.log.lock().unwrap().clone();
+    let logs = records
+        .iter()
+        .filter_map(|r| {
+            r.split_whitespace()
+                .nth(1)?
+                .strip_prefix("/api/v1/namespaces/team/pods/")
+                .filter(|p| p.contains("/log?"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(logs, [
+        "web/log?container=main",
+        "web/log?container=main&limitBytes=1024&previous=true&sinceSeconds=5405&tailLines=12&timestamps=true",
+        "multi/log?container=prep",
+        "chosen/log?container=second&tailLines=0",
+        "multi/log?container=main",
+    ]);
+    let stats = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
+    assert!(!stats.contains("第一行"));
 }

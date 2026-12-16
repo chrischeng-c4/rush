@@ -29,7 +29,8 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - [x] 第二批常見別名、-n、-A、-l、--context、-o name/yaml、受限 GKE 登入與多檔合併。
 - [x] 第二批一般及 wide 表格，使用 Kubernetes Table 的優先級與欄名，支援 `--no-headers`。未提供可辨識 Table、欄位含控制字元或非 ASCII、YAML 含浮點數及多行字串時回退。
 - [x] 第三批 JSONPath 的欄位、索引、萬用陣列、單層 range 與 jsonpath-as-json 子集。
-- [ ] 第三批 describe、logs、top、api-resources、cluster-info、進階 JSONPath。第四批 watch、logs -f、wait、rollout status、diff。
+- [x] 第三批單一 Pod 的 `logs`，含 `-c`、`--previous`、`--tail`、`--limit-bytes`、整數 h/m/s 的 `--since`、`--timestamps`、`--prefix`。確認 Pod 的 namespace 和容器，尊重 default-container 註解。只處理可在 16 MiB RPC 內回傳的 UTF-8 日誌。
+- [ ] 第三批 describe、top、api-resources、cluster-info、進階 JSONPath。第四批 watch、logs -f、wait、rollout status、diff。
 - [ ] apply、patch、scale、delete、exec、port-forward 交 022j，各自驗證副作用和生命週期。
 
 ## 證據與下一步
@@ -37,4 +38,4 @@ kubectl v1.36.6-dispatcher、GKE 與一般 Kubernetes。
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - `tests/google_cli.rs`、`tests/google/reads.rs` 與差分腳本驗證 context 排序、namespace、分頁、TLS 與 selector。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
-- 51 種 kubectl 形式、102 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。
+- 59 種 kubectl 形式、118 組雙 locale 原版比對一致。包含本機 kustomize。`kubernetes_groups_scope_and_selectors_survive_pagination` 另驗證分頁後保留欄位篩選，拒絕 scope 或 kind 不符的資料。`kubernetes_logs_validate_container_and_namespace_before_reading_bytes` 檢查查詢字串，拒絕無效容器、錯誤 namespace、ephemeral container 和不支援的持續讀取。

@@ -848,6 +848,11 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             "--user",
             "--request-timeout",
             "--field-selector",
+            "--container",
+            "-c",
+            "--since",
+            "--tail",
+            "--limit-bytes",
             "--chunk-size",
         ],
         "gcloud" => &[
@@ -897,6 +902,10 @@ fn google_flag(cmd: &str, flag: &str) -> Option<bool> {
             | "--all-namespaces"
             | "--no-headers"
             | "--show-managed-fields"
+            | "--timestamps"
+            | "--prefix"
+            | "--previous"
+            | "-p"
             | "--raw"
             | "--enabled"
             | "--available"

@@ -97,6 +97,7 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "gws gmail users messages get --SECRET=credentials",
         "gsutil ls gs://secret_project/credentials",
         "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
+        "kubectl logs alice -c credentials --tail=10 --prefix",
         "kubectl get cj --field-selector metadata.name=alice --chunk-size=42 -o name",
         "kustomize build /Users/alice/secret_project",
         "glab api -X POST projects/acme%2Fprivate-repo/issues -H 'PRIVATE-TOKEN: glpat-SECRET123'",
@@ -319,6 +320,11 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
             "kubectl -n demo get pods -o json",
             "form=kubectl -n get pods -o\tstatus=daemon",
         ),
+        (
+            "kubectl logs example -c web --since 5m --prefix",
+            "form=kubectl logs -c --since --prefix\tstatus=daemon",
+        ),
+        ("kubectl logs -f example", "status=external"),
         (
             "kubectl get cronjobs.batch --chunk-size=10 -o json",
             "form=kubectl get cronjobs.batch --chunk-size -o\tstatus=daemon",

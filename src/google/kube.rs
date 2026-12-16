@@ -1,6 +1,7 @@
 //! Kubeconfig and read-only Kubernetes REST requests. The command examples
 //! are adapted from faberline/core 39a463a (cli-std and e2e-support).
 mod jsonpath;
+mod logs;
 #[cfg(target_os = "macos")]
 mod table;
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use crate::ipc::Json;
 
 enum Action<'a> {
     Current,
+    Logs(crate::google::Fields),
     Contexts {
         names: bool,
         headers: bool,
@@ -39,7 +41,7 @@ pub(super) struct Query<'a> {
 
 impl Query<'_> {
     pub fn status(&self) -> &'static str {
-        if matches!(self.action, Action::Get { .. }) {
+        if matches!(self.action, Action::Get { .. } | Action::Logs(_)) {
             "daemon"
         } else {
             "in-process"
@@ -197,6 +199,11 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
             "--selector",
             "--field-selector",
             "--chunk-size",
+            "-c",
+            "--container",
+            "--tail",
+            "--since",
+            "--limit-bytes",
             "-l",
         ],
         &[
@@ -204,6 +211,10 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
             "-A",
             "--no-headers",
             "--show-managed-fields",
+            "--prefix",
+            "--timestamps",
+            "-p",
+            "--previous",
         ],
     )?;
     let file = a.take(&["--kubeconfig"]);
@@ -211,6 +222,9 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
     let namespace = a.take(&["--namespace", "-n"]);
     let words = std::mem::take(&mut a.words);
     let action = match words.as_slice() {
+        ["logs", rest @ ..] if namespace.is_none_or(dns) => {
+            Action::Logs(logs::parse(rest, &mut a)?)
+        }
         ["config", "current-context"] => Action::Current,
         ["config", "get-contexts", rest @ ..] if rest.len() <= 1 => {
             let names = match a.take(&["--output", "-o"]) {
@@ -428,18 +442,21 @@ fn valid_server(url: &str) -> bool {
 
 pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
     let cfg = Config::load(query.file, env)?;
-    match query.action {
-        Action::Current if cfg.current.is_empty() => Some(local(
-            1,
-            String::new(),
-            "error: current-context is not set\n".into(),
-        )),
-        Action::Current => Some(local(0, format!("{}\n", cfg.current), String::new())),
+    let (resource, all, mut fields) = match query.action {
+        Action::Current if cfg.current.is_empty() => {
+            return Some(local(
+                1,
+                String::new(),
+                "error: current-context is not set\n".into(),
+            ))
+        }
+        Action::Current => return Some(local(0, format!("{}\n", cfg.current), String::new())),
         Action::Contexts {
             names,
             headers,
             filter,
-        } => Some(cfg.table(names, headers, filter)),
+        } => return Some(cfg.table(names, headers, filter)),
+        Action::Logs(fields) => (resource("pods")?, false, fields),
         Action::Get {
             resource,
             name,
@@ -451,45 +468,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             format,
             no_headers,
         } => {
-            if crate::sys::isatty(1) {
-                return None;
-            }
-            let context = cfg.contexts.get(query.context.unwrap_or(&cfg.current))?;
-            let cluster = cfg.clusters.get(context.get_str("cluster")?)?;
-            if cluster
-                .as_object()?
-                .iter()
-                .any(|(k, _)| !matches!(k.as_str(), "server" | "certificate-authority-data"))
-            {
-                return None;
-            }
-            let server = cluster.get_str("server")?.trim_end_matches('/');
-            if !valid_server(server) {
-                return None;
-            }
             let mut fields = Vec::new();
-            field(&mut fields, "op", "kubectl_read");
-            field(&mut fields, "server", server);
-            field(&mut fields, "resource", resource.plural);
-            if let Some(data) = cluster.get("certificate-authority-data") {
-                let pem =
-                    String::from_utf8(crate::tools::base64_decode(data.as_str()?.as_bytes())?)
-                        .ok()?;
-                if !server.starts_with("https://") || !valid_ca(&pem) {
-                    return None;
-                }
-                field(&mut fields, "ca", &pem);
-            }
-            if !all && resource.namespaced {
-                let ns = query
-                    .namespace
-                    .or_else(|| context.get_str("namespace").filter(|s| !s.is_empty()))
-                    .unwrap_or("default");
-                if !dns(ns) {
-                    return None;
-                }
-                field(&mut fields, "namespace", ns);
-            }
             if let Some(n) = name {
                 field(&mut fields, "name", n);
             }
@@ -509,37 +488,75 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             if no_headers {
                 fields.push(("no_headers".into(), Json::Bool(true)))
             }
-            if let Some(user) = context.get_str("user").filter(|u| !u.is_empty()) {
-                let auth = cfg.users.get(user)?;
-                let entries = auth.as_object()?;
-                if entries.is_empty() {
-                    return rpc(fields);
-                }
-                if entries.len() != 1 || !server.starts_with("https://") {
+            (resource, all, fields)
+        }
+    };
+    if crate::sys::isatty(1) {
+        return None;
+    }
+    let context = cfg.contexts.get(query.context.unwrap_or(&cfg.current))?;
+    let cluster = cfg.clusters.get(context.get_str("cluster")?)?;
+    if cluster
+        .as_object()?
+        .iter()
+        .any(|(k, _)| !matches!(k.as_str(), "server" | "certificate-authority-data"))
+    {
+        return None;
+    }
+    let server = cluster.get_str("server")?.trim_end_matches('/');
+    if !valid_server(server) {
+        return None;
+    }
+    field(&mut fields, "op", "kubectl_read");
+    field(&mut fields, "server", server);
+    field(&mut fields, "resource", resource.plural);
+    if let Some(data) = cluster.get("certificate-authority-data") {
+        let pem =
+            String::from_utf8(crate::tools::base64_decode(data.as_str()?.as_bytes())?).ok()?;
+        if !server.starts_with("https://") || !valid_ca(&pem) {
+            return None;
+        }
+        field(&mut fields, "ca", &pem);
+    }
+    if !all && resource.namespaced {
+        let ns = query
+            .namespace
+            .or_else(|| context.get_str("namespace").filter(|s| !s.is_empty()))
+            .unwrap_or("default");
+        if !dns(ns) {
+            return None;
+        }
+        field(&mut fields, "namespace", ns);
+    }
+    if let Some(user) = context.get_str("user").filter(|u| !u.is_empty()) {
+        let auth = cfg.users.get(user)?;
+        let entries = auth.as_object()?;
+        if entries.is_empty() {
+            return rpc(fields);
+        }
+        if entries.len() != 1 || !server.starts_with("https://") {
+            return None;
+        }
+        if let Some(token) = auth.get_str("token").filter(|t| !t.is_empty()) {
+            field(&mut fields, "token", token);
+        } else {
+            #[cfg(not(target_os = "macos"))]
+            return None;
+            #[cfg(target_os = "macos")]
+            {
+                let dir = crate::ipc::daemon_dir(None);
+                if !dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists() {
                     return None;
                 }
-                if let Some(token) = auth.get_str("token").filter(|t| !t.is_empty()) {
-                    field(&mut fields, "token", token);
-                } else {
-                    #[cfg(not(target_os = "macos"))]
-                    return None;
-                    #[cfg(target_os = "macos")]
-                    {
-                        let dir = crate::ipc::daemon_dir(None);
-                        if !dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists() {
-                            return None;
-                        }
-                        let token = super::credentials::gke(auth.get("exec")?, cluster, env)?;
-                        field(&mut fields, "token", &token);
-                        let mut result = rpc(fields)?;
-                        result.route = "rush_daemon_auth";
-                        return Some(result);
-                    }
-                }
+                let token = super::credentials::gke(auth.get("exec")?, cluster, env)?;
+                field(&mut fields, "token", &token);
+                let mut result = rpc(fields)?;
+                result.route = "rush_daemon_auth";
+                return Some(result);
             }
-            rpc(fields)
         }
     }
+    rpc(fields)
 }
 
 #[cfg(target_os = "macos")]
@@ -680,7 +697,14 @@ mod daemon {
     pub(in crate::google) fn request(req: &Json, client: &mut CurlClient) -> Option<Json> {
         let res = resource(req.get_str("resource")?)?;
         let format = req.get_str("format").unwrap_or("json");
-        if !matches!(format, "name" | "json" | "yaml" | "table" | "wide")
+        if format == "logs" {
+            if res.kind != "Pod"
+                || req.get_str("name").is_none()
+                || req.get_str("namespace").is_none()
+            {
+                return None;
+            }
+        } else if !matches!(format, "name" | "json" | "yaml" | "table" | "wide")
             && jsonpath::parse(format).is_none()
         {
             return None;
@@ -716,7 +740,15 @@ mod daemon {
             client
         };
         let mut api = Api::new(scoped_client, headers).with_ca(ca);
-        let value = match read(&mut api, req, res, server) {
+        let response = read(&mut api, req, res, server).and_then(|value| {
+            if format == "logs" {
+                logs::request(&mut api, req, server, &value)
+            } else {
+                Ok(value)
+            }
+        });
+        let value = match response {
+            Ok(v) if format == "logs" => return Some(v),
             Ok(v) => v,
             Err(e) if e.status == 0 && e.body == Json::Null => return None,
             Err(e) => {

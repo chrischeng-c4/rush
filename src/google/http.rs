@@ -205,7 +205,22 @@ impl<'a> Api<'a> {
         self.read(base, Some(query.to_json_string().as_bytes()))
     }
 
+    pub fn pod_logs(&mut self, url: &str) -> Response<String> {
+        self.headers.retain(|h| !h.starts_with("Accept:"));
+        self.headers.push("Accept: application/json, */*".into());
+        String::from_utf8(self.transfer(url, None)?).map_err(|_| Error::invalid())
+    }
+
     fn read(&mut self, url: &str, logs: Option<&[u8]>) -> Response<Json> {
+        let bytes = self.transfer(url, logs)?;
+        std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| Json::parse_exact(s).ok())
+            .filter(|v| v.as_object().is_some())
+            .ok_or_else(Error::invalid)
+    }
+
+    fn transfer(&mut self, url: &str, logs: Option<&[u8]>) -> Response<Vec<u8>> {
         if self.started.elapsed() >= Duration::from_secs(30) || self.remaining == 0 {
             return Err(Error::invalid());
         }
@@ -225,10 +240,10 @@ impl<'a> Api<'a> {
             body: Json::Str("network request failed".into()),
         })?;
         self.remaining -= response.body.len();
-        let parsed = std::str::from_utf8(&response.body)
-            .ok()
-            .and_then(|s| Json::parse_exact(s).ok());
         if !(200..300).contains(&response.status) {
+            let parsed = std::str::from_utf8(&response.body)
+                .ok()
+                .and_then(|s| Json::parse_exact(s).ok());
             let token = self
                 .headers
                 .iter()
@@ -239,9 +254,7 @@ impl<'a> Api<'a> {
                 token,
             ));
         }
-        parsed
-            .filter(|v| v.as_object().is_some())
-            .ok_or_else(Error::invalid)
+        Ok(response.body)
     }
 
     pub fn remember(&mut self, next: &str) -> Response<()> {

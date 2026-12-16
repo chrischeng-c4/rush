@@ -243,6 +243,14 @@ class API(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         query = parse_qs(urlsplit(self.path).query)
+        if path.startswith("/api/v1/namespaces/default/pods/") and path.endswith("/log"):
+            body = "first line\n\n測試記錄\nlast".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path.endswith("/o/example.txt") and query.get("alt") == ["media"]:
             header = self.headers.get("Range", "")
             if not header.startswith("bytes="):
@@ -261,7 +269,14 @@ class API(BaseHTTPRequestHandler):
             return
         status = 200
         try:
-            if path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
+            if path in ("/api/v1/namespaces/default/pods/multi", "/api/v1/namespaces/default/pods/selected"):
+                data = response("/api/v1/namespaces/default/pods/demo")
+                data["metadata"]["name"] = path.rsplit("/", 1)[-1]
+                data["spec"]["containers"].append({"name": "watch", "image": "observer:dev"})
+                data["spec"]["initContainers"] = [{"name": "init", "image": "setup"}]
+                if path.endswith("/selected"):
+                    data["metadata"]["annotations"] = {"kubectl.kubernetes.io/default-container": "watch"}
+            elif path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
                 data = pod_table(empty="labelSelector" in query)
             elif path.endswith("/o") and "prefix" in query:
                 prefix = query["prefix"][0]
@@ -361,6 +376,7 @@ ERROR_CASES = [
     "gcloud storage ls gs://example-bucket/empty/",
     "gcloud storage objects describe gs://example-bucket/missing --format=json",
     "kubectl config get-contexts missing",
+    "kubectl logs multi -c invalid",
 ]
 
 
@@ -494,6 +510,13 @@ def cases():
         "kubectl get pods --field-selector=metadata.name=demo --chunk-size=10 -o json",
         "kubectl get pods --field-selector=status.phase=Running -l app=demo -o wide",
         "kubectl get pods --chunk-size=0 -o json",
+        "kubectl logs demo",
+        "kubectl logs pod/demo -c web --timestamps --since=2h3m1s --previous",
+        "kubectl logs pods/demo web --tail=20 --limit-bytes=40",
+        "kubectl logs multi",
+        "kubectl logs multi -c init --prefix",
+        "kubectl logs multi --container watch -p --since=0s --tail=0",
+        "kubectl logs selected --prefix",
     ]:
         yield cmd.split()
     for method in METHODS:
