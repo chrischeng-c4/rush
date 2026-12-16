@@ -24,6 +24,7 @@
 | [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已在本機分支修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
 | [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 本機分支已驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
 | [022](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
+| [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 驗證整條、局部及多組合併 | 009、021 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
