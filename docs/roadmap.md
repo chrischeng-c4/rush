@@ -1,6 +1,8 @@
 # rush 路線圖：agent 的命令在 rush 內完成，最後 100% 替換
 
-狀態日期：2026-12-13。來源：`rush:console` 的量測（只有總數，沒有指令文字），以及 repo 內的 [README.md](../README.md) 與 [BENCHMARKS.md](../BENCHMARKS.md)。標示「2026-12-12」的數字來自 BENCHMARKS.md；標示「2026-12-13」的數字來自 rush:console；由其他數字推算的寫「粗估」；沒有量到的寫「未量測」。
+**2026-12-16 更新**　階段 9 優先實作 [022 Google 生態系](issues/022-google-cli.md)。舊數據保留原量測日期，歷史的零覆蓋率不代表目前支援狀態。
+
+原始狀態日期為 2026-12-13。來源：`rush:console` 的量測（只有總數，沒有指令文字），以及 repo 內的 [README.md](../README.md) 與 [BENCHMARKS.md](../BENCHMARKS.md)。標示「2026-12-12」的數字來自 BENCHMARKS.md；標示「2026-12-13」的數字來自 rush:console；由其他數字推算的寫「粗估」；沒有量到的寫「未量測」。
 
 ## 0. 目標（2026-12-13，使用者決定）
 
@@ -11,7 +13,7 @@ rush 要 **100%** 替換以下 agent 使用的命令：
 - `git`
 - `gh`
 - `glab`
-- `gcloud`
+- `gcloud`、`gws`、`gsutil`、`kubectl`、`kustomize`（階段 9，2026-12-16）
 
 不改寫：script 語言（`python3`、`perl`、`node` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 
@@ -56,7 +58,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 - 現況：**≥ 58.3%**（2026-12-13，6,000 筆 Bash call，只做路由、不執行，只算 zsh 路線）。這是下限：測試資料夾裡缺的檔案被算成「未接手」。bash 與 sh 的路線**未量測**（見 019）。
 - 由 rush 直接啟動的程式（`git`、`gh`、`cargo`、`python3` 等）不經 zsh，所以算在 M1 內。
 
-**M2：屬於 shell 語法、小工具、`git`、`gh`、`glab`、`gcloud` 的命令，在 rush 內執行的比例（按形式計算）。目標 100%。**
+**M2：屬於 shell 語法、小工具、`git`、`gh`、`glab`、`gcloud` 與階段 9 新增的四個 CLI 的命令，在 rush 內執行的比例（按形式計算）。目標 100%。**
 - 分母不含 script 語言與建置程式（見第 0 節）。
 - 現況（shell 語法與小工具，只按命令名稱計算，2026-12-13）：**94.6%**。
 - 按形式（實際使用的參數）計算的數字**未量測**，一定更低。[議題 001](issues/001-measure-coverage-by-form.md) 會量這個數字。
@@ -209,6 +211,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 6 寫入 | 015 `git` 寫入與網路（`add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push`）、016 `gh` 寫入（`pr create`、`issue comment`、`pr merge` 等） | 每個命令有自己對一次性 repo 的測試，並有使用者的決定 |
 | 7 其餘 | 017 `gcloud`（先 `config get-value`、`config list`，其餘依使用）、018 `glab`（14 天無使用，最後） | 依使用量 |
 | 8 更快 | 009 無 fork 的 pipeline | 依 009 |
+| 9 Google 生態系 | [022a–l](issues/022-google-cli.md)，依賴 001、010、012、017 | 首批五個 P0 唯讀或本機渲染逐項比對，後續擴大實際形式覆蓋 |
 
 階段 2 的出口是整個階段的出口，不是 008 步驟 1 的出口。
 
@@ -242,6 +245,13 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 已完成（`try_run_fused_pipe`，16 MiB 上限與 `pipefail` 一致） |
+| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 文件完成，實作分批驗收 |
+
+### 5.3 階段 9 的決策（2026-12-16）
+
+- P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
+- 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
+- 沿用 D4、D5 及唯一相依 `libc`。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
 
 為什麼是這個順序：
 
@@ -291,6 +301,8 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 - 測試用的 GitHub 帳號與一次性 repo（016 的測試）：由使用者提供或決定。
 
 ## 8. 索引
+
+- [022 Google CLI 與 022a–l](issues/022-google-cli.md)
 
 - 常駐服務與雙傳輸架構（Frozen Contract v1.1）：[daemon.md](daemon.md)
 - 議題索引：[issues/README.md](issues/README.md)

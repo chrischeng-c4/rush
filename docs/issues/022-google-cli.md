@@ -1,0 +1,87 @@
+# 022 Google 生態系原生支援
+
+**版本 1.0 · 2026-12-16 · P0**　[主路線圖階段 9](../roadmap.md#5-階段與順序) · [索引](README.md)
+
+## 決策與狀態
+
+五個 P0 是 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。首批各支援常用唯讀操作或本機渲染。長期目標是覆蓋 agent 實際使用的全部形式。沿用原指令、設定及登入方式。依正確性、節省 CPU、使用覆蓋率的順序驗收。
+
+M0 完成，程式基準為 [017](017-gcloud.md)。本表列出各批目標，勾選狀態與證據以子議題為準。實作時同步更新本頁、子議題與量測，未證明相容的形式交回原版 CLI。
+
+| 議題 | 優先級 | 範圍 | 初始狀態 | 依賴 |
+|---|---|---|---|---|
+| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 未驗收 | 001、017 |
+| [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 未驗收 | 012、017、022a |
+| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 未驗收 | 022b |
+| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 未驗收 | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 未驗收 | 022b |
+| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 未驗收 | 022a、022b |
+| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 未驗收 | 022a |
+| [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 未驗收 | 022b、022e、022f |
+| [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 未驗收 | 022c–022g |
+| [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 未驗收 | 022h、022i |
+| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 未驗收 | 貫穿各階段 |
+| [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
+
+## 里程碑
+
+| 順序 | 工作 | 出口 |
+|---|---|---|
+| M0 | 持久化決策 | 主文件、索引、022a–l 與驗收清單齊全 |
+| M1 | 路由及基準 | 五個名稱與形式分類、實際路由及外部基準可核對 |
+| M2 | 共用能力 | HTTP、驗證、分頁、JSON、YAML 與測試工具可重用 |
+| M3 | 五條 P0 工作線 | 下表五個首批及組合通過相容性驗收 |
+| M4 | 既有登入與日常組合 | GKE、Workspace、管線、命令替換與重導向通過 |
+| M5 | 進階唯讀與串流 | 第二至第四批讀取、格式、取消與完整性通過 |
+| M6 | 寫入與部署 | 每項通過 guard、一次性環境、授權及副作用驗證 |
+| M7 | 擴大生態系 | 首批 P0 驗收後，依頻率與 CPU 收益排 022l |
+
+## 功能矩陣
+
+| 工具 | 首批 | 第二批 | 第三批 | 第四批與後續 |
+|---|---|---|---|---|
+| gcloud | 保留 config、取證、GKE 與 buckets JSON 子集。擴充 projects、run services 的 list/describe，container clusters describe、storage ls | compute instances、logging、builds、artifacts、IAM 讀取 | SQL、Pub/Sub、Functions、Secrets 中繼資料、DNS、Scheduler、AI、Services | filter、format、flatten、sort、limit、project 組合與部署 |
+| gsutil / gcloud storage | ls、stat、objects describe | ls -l/-r、du、hash、前綴與萬用字元 | cat、Range、串流下載 | cp、mv、rsync、-m、rm、ACL、IAM、生命週期與版本 |
+| gws | Drive files list/get、Sheets spreadsheets get/values get、Gmail users messages list/get、Calendar events list | Docs、Slides、Chat、Tasks、People、Drive permissions | Forms、Meet、Keep、Classroom、Admin Reports、Script、Events、Model Armor | schema、page-all、NDJSON、CSV、YAML、table、helper、workflow，之後傳輸與寫入 |
+| kubectl | config current-context/get-contexts、get pods/deployments/services/namespaces -o json | 別名、-n、-A、-l、context、name/yaml/wide、GKE | describe、logs、top、api-resources、cluster-info、JSONPath | watch、logs -f、wait、rollout status、diff，之後 apply、patch、scale、delete、exec、port-forward |
+| kustomize build / kubectl kustomize | resources、多文件 YAML、namespace、images、core GKE | 多層 base/overlay、namePrefix/nameSuffix、labels、annotations、replicas | JSON 6902、Strategic Merge、replacements、components | generators、hash、引用、遠端、Helm、外掛、edit、轉換 |
+
+## 基準與移植來源
+
+2026-12-16 本機版本為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（內含 Kustomize 5.8.1）、kustomize 5.8.3。gcloud 的 133 個頂層群組、gws 的 18 個服務入口分別歸於各自的 CLI。BigQuery `bq` 2.1.42 已移至 [022l](022l-ecosystem.md) 的 P1。
+
+Rush shell 在展開後檢查 PATH、guard 與形式。設定、JSON/YAML、本機渲染留在行程內。macOS 網路查詢交給[既有 daemon](../daemon.md)，共用 libcurl HTTP/2、IPC、分頁和記憶體快取。Linux 保留本機形式與網路回退。維持唯一 Rust 相依 `libc`。首批採呼叫端 token 及既有 gcloud 取證，GKE 外掛與 Workspace 加密登入未驗證前走原程式。
+
+以 [faberline/core 39a463a](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/) 為移植參考。保留 MIT 授權與出處。
+
+- [storage-object](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/crates/storage-object/src/gcs.rs) 的物件、generation、分頁與 HTTP 錯誤邏輯移植到現有傳輸。物件名稱、排序與憑證優先序依原 CLI 處理。
+- [service-k8s](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/crates/service-k8s) 及 [service-auth](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/crates/service-auth) 提供資源、Workload Identity、憑證生命週期及快取失效參考。服務端驗證和本機登入分開。
+- [cli-std](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/crates/cli-std/src/infrastructure/connect.rs) 與 [e2e-support](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/crates/e2e-support/src/infrastructure/kube.rs) 啟動外部 kubectl，取其參數與測試案例。採用 [GKE overlay](https://github.com/faberline/core/tree/39a463a4c9f55e551a230e0f306d87d093481c50/k8s/overlays/gke-test) 比對本機渲染。
+
+## 首批組合
+
+在隔離環境以假帳戶與本機 API 比對這些形式。
+
+```sh
+gcloud config get-value project
+echo "$(gcloud config get-value project)"
+gcloud container clusters list --format=json | jq '.[].name'
+gcloud run services list --format=json
+gsutil ls gs://example-bucket/
+gsutil stat gs://example-bucket/example.txt
+gws drive files list --params '{"pageSize":10}'
+gws sheets spreadsheets values get --params '{"spreadsheetId":"ID","range":"A1:B5"}'
+kubectl config current-context
+kubectl get pods -n default -o json | jq '.items[].metadata.name'
+kustomize build overlays/dev
+kubectl kustomize overlays/dev
+```
+
+## 共同驗收
+
+[022k](022k-verification.md) 記錄每批驗收。每次同步更新支援與回退清單、上游版本、測試命令和結果、效能數據、已知限制與下一步。
+
+- 兩種 locale 比對 stdout、stderr、exit code 及副作用。直接、prefix、shim、管線、命令替換與重導向都要覆蓋。
+- 用假 API 驗證認證、錯誤與大型輸出。區別行程內、daemon、外部取證與外部回退。遙測僅存匿名形式，不存識別碼、內容或憑證。
+- 記錄 CPU、wall P50/P95、RSS、大小、啟動次數、冷熱與吞吐量。通過 fmt、Clippy、macOS 測試、95% 行覆蓋及 Linux 建置。
+- 未驗證形式先回退。寫入結果不明不重放。依路線圖規則，回退需 14 天未使用及使用者同意才可移除。
