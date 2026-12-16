@@ -9,9 +9,9 @@
 - `jq -r '.items[] | select(.active) | .name' config.json | grep '^a' | head -n 2`。區分 jq 過濾器內的管線與 shell 的管線。複雜過濾器可直接交給 jq。
 - `git --version | grep '^git version'`。允許內建與外部工具混用。原生 `git rm` 由 Git 管理 index 和工作區，與 Rush 的直接刪除規則分開。
 
-## 本機候選版的執行邊界
+## 量測版本的執行邊界
 
-`codex/agent-pipelines` 以 `4e6549d` 為基準。以下為分支驗證結果，安裝中的 Rush 可能是其他版本。先辨識 [Claude 的 prefix 與自測](020-claude-prefix-fallbacks.md)，再檢查整段命令。尚有外層 login zsh 時，內層成功不能算作整筆請求都避開了 shell。
+以下以 `4e6549d` 為基準，安裝中的 Rush 可能是其他版本。先辨識 [Claude 的 prefix 與自測](020-claude-prefix-fallbacks.md)，再檢查整段命令。尚有外層 login zsh 時，內層成功不能算作整筆請求都避開了 shell。
 
 | 環節 | 由 Rush 處理 | 交給原工具或 shell 的條件 |
 |---|---|---|
@@ -23,7 +23,7 @@
 
 Claude 的兩種 find 範本都使用 helper 內的 `bfs`。Rush 比對函式、路徑與參數後，依原順序檢查兩個執行檔，用 `argv[0]=bfs`、`-S dfs` 和 `-regextype findutils-default` 執行。保留原函式對 Containers、Group Containers 的排除條件和提示，包含 `-print0` 不加排除的例外。兩個 helper 都不可執行時，依 PATH 執行 find。原函式將大於 127 的狀態換成 2。未知定義或未驗證的參數在執行管線前依 guard 決定能否退回 zsh。
 
-`find … -print0 | xargs -0 jq …` 可以避免 shell 回退，這條管線仍會使用一般 pipe。xargs 不會重複啟動同一批子命令來嘗試合併。命令替換 `$(find ...)` 也要走相同的函式路由。不要用命令替換保存 NUL 分隔的檔名，請直接串接管線。
+本頁量測版本的 `find … -print0 | xargs -0 jq …` 可以避免 shell 回退，段間仍使用 pipe。後續的 [023](023-partial-pipeline-fusion.md) 在相容時可以整條合併。Claude 的原生 bfs 仍保留自己的程序與輸出 pipe。xargs 不會重複啟動同一批子命令來嘗試合併。命令替換 `$(find ...)` 也要走相同的函式路由。不要用命令替換保存 NUL 分隔的檔名，請直接串接管線。
 
 ## 路由驗證
 
@@ -54,7 +54,7 @@ Claude 的兩種 find 範本都使用 helper 內的 `bfs`。Rush 比對函式、
 | 版本 | 原始碼 | 受測執行檔 SHA-256 |
 |---|---|---|
 | 基準版 | `4e6549d` | `8aebba8e59d1a29d044f31b020f84a0b88c8897d83cab6025817146189d352a8` |
-| 候選版 | `62dd2e2`，後續提交未更動執行檔原始碼 | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
+| 候選版 | `62dd2e2`，與 `3a1952a` 的執行檔原始碼一致 | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
 
 使用獨立 HOME、工作區、暫存目錄與 C locale，沒有連接現用 daemon。合成快照有 Claude 的 find、grep 函式與上述 glob 選項。以本機 Claude 執行檔提供搜尋 helper。每輪每組預熱 4 次，單路隨機交錯，兩次各跑兩輪。前兩輪用原始量測腳本，後兩輪用整理後的腳本重新建立相同負載。對每個受測程序用 `wait4` 取得 user 加 system CPU，經過時間從 `posix_spawn` 到等候結束。每秒呼叫數由總樣本數除以總經過時間。配對數等於每版量測次數。
 
@@ -80,7 +80,7 @@ grep -l TODO src/**/*.rs | sort
 
 ## 重現與測試
 
-在候選分支的根目錄執行。使用兩份獨立的 release 執行檔。[量測腳本](../../scripts/bench-agent-pipelines.py)從測試資料建立合成快照，不需載入個人的 shell 設定。預設取用 `~/.local/bin/claude`，也可傳入 `--claude` 指定提供 bfs 與 ugrep 的本機執行檔。加上 `--verify` 只檢查路由、輸出和工作目錄。省略時會跑兩輪。
+在專案根目錄執行。使用兩份獨立的 release 執行檔。[量測腳本](../../scripts/bench-agent-pipelines.py)從測試資料建立合成快照，不需載入個人的 shell 設定。預設取用 `~/.local/bin/claude`，也可傳入 `--claude` 指定提供 bfs 與 ugrep 的本機執行檔。加上 `--verify` 只檢查路由、輸出和工作目錄。省略時會跑兩輪。
 
 ```sh
 python3 scripts/bench-agent-pipelines.py "$BASELINE_RUSH" "$CANDIDATE_RUSH" --verify

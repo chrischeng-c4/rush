@@ -4,6 +4,12 @@
 
 Zero external Rust crates are added (`Cargo.toml` depends only on `libc = "0.2"`). Normal `rush` invocations link only `/usr/lib/libSystem.B.dylib`.
 
+### Which process runs an agent command?
+
+A Hangar session can outlive the GUI. The `hangard` process owns the PTY and [injects Rush settings](https://github.com/faberline/hangar/blob/main/src/rush_bridge.rs) for eligible sessions. Each invocation of `rush-agent`, `rush --agent-prefix` or a non-interactive shell shim still starts a fresh process. Rush may [combine adjacent stages](issues/023-partial-pipeline-fusion.md) inside that invocation. A shell handoff can replace the process with `execve`.
+
+The telemetry channel reports activity. The RPC endpoints accept specific control operations and requests for `gh`, `gcloud` and `glab`. They have no general shell execution operation.
+
 ## 1. Runtime Directory & Lifecycle
 
 Default runtime directory: `RUSH_DAEMON_DIR` (falls back to `$TMPDIR/rush-<uid>` or `/tmp/rush-<uid>`, mode `0700`).

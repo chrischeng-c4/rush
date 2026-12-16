@@ -120,6 +120,8 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 也可以寫成 `rush --agent-prefix '<invocation>'`。這只影響設了這個環境變數的那一個 session；rush 不會修改任何設定檔。
 
+**每次呼叫 `rush-agent` 或 `rush --agent-prefix` 都會啟動新的程序。** 同一筆呼叫內可以共用 shell 和合併管線。若另經 login shell 或巢狀 shim，一筆請求可能啟動多個程序。Hangar 的 `hangard` 保存終端 session，[Rush daemon](docs/daemon.md) 收集遙測、管理重型命令的併發，並處理部分 CLI 的網路操作。一般 shell 命令仍在呼叫端執行。
+
 ### 搜尋與 JSON 管線
 
 以下案例用 zsh 方言的 agent prefix 或 zsh shim 驗證。
@@ -350,7 +352,18 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### 管線合併
 
-[`try_run_fused_pipe`](src/shell.rs) 可把部分純工具管線（如 `cat f | grep x | sort | uniq`）合併到同一程序。中間輸出用緩衝區傳遞，必要時使用 pipe 或匿名暫存檔。任一段不能安全合併時，用一般管線執行。`xargs` 只可作為合併管線的最後一段，避免重複啟動子命令。`find` 和 `jq` 可參與一般管線，現有合併清單未包含它們。見 [009](docs/issues/009-pipelines-without-fork.md)。
+**先嘗試整條合併，遇到需要獨立執行的指令就保留該邊界。** 原本的 `|` 寫法不變。Rush 會檢查每段的參數、`PATH`、函式和 guard，讓相鄰且相容的工具在同一程序內傳遞資料。
+
+| 指令 | 可以共用程序的段落 | 組間 pipe 數 |
+|---|---|---:|
+| `cat f \| grep foo \| wc -l` | 三段都在 Rush 內執行 | 0 |
+| `cat f \| grep foo \| /usr/bin/wc -l` | 前兩段合併，再交給外部 wc | 1 |
+| `/bin/cat f \| grep foo \| wc -l` | 外部 cat 後的兩段合併 | 1 |
+| `cat f \| grep foo \| /bin/cat \| sort \| uniq` | 外部 cat 前後各合併一組 | 2 |
+
+以上假設一般文字檔、系統工具和相容的選項。合併的段落以記憶體傳遞資料。`head` 可以提早停止，`sort` 仍需收齊輸入。遇到重導、未驗證的函式或 `pipefail` 需要觀察 SIGPIPE 的位置，保留一般管線。只有尚未執行的操作可以交給別的工具。已讀取的資料只交接一次。
+
+`--agent-coverage` 的 `fusible` 表示至少一條頂層管線可能整條合併，`fusible_edges` 估算可合併的相鄰連接總數。`RUSH_FUSE_TRACE` 可記錄實際連接的工具名稱。詳細限制、原生工具的使用和量測結果見 [023](docs/issues/023-partial-pipeline-fusion.md)。
 
 ## 支援的語法
 

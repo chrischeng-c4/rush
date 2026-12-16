@@ -6,6 +6,8 @@
 
 [021](021-agent-pipelines.md) 把 `find -print0` 和 `xargs -0` 列為可辨識的匿名形式。Claude 的 find 函式直接使用原生 helper 時，`route=rush` 配合 `status=external` 是預期結果。靜態分類不會執行工具或讀取管線資料，無法預知輸入大小、內容錯誤、實際分批或子命令是否需要外部執行。驗證時另讀 trace 和實測 CPU。
 
+[023](023-partial-pipeline-fusion.md) 保留 `fusible` 表示是否至少有一條頂層管線能整條合併，另以 `fusible_edges` 計算各頂層管線中相鄰段落可能共用程序的連接總數。例如 `cat f | grep x | /bin/cat | sort | uniq` 會得到 `false` 和 `2`。這是靜態候選值，不會展開 glob 或讀取輸入檔。實際 PATH、函式、TTY、選項和內容都會影響執行結果。
+
 ## 原始問題（2026-12-13）
 
 目前 M2（屬於 shell 語法或小工具的命令，在 rush 內執行的比例）只按命令名稱計算，是 **94.6%**（2026-12-13，rush:console）。這個數字沒有看參數。例如 `grep -r`、`sed -i`、`find -exec` 與 `sort -k` 的名稱都對，但形式不在 rush 內，實際的比例一定更低。在沒有真實數字之前，無法排定 003 到 010 的優先順序。

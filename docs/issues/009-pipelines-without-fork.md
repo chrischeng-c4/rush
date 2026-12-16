@@ -1,14 +1,13 @@
 # 009 無 fork 的 pipeline
 
-- 已實作 [`try_run_fused_pipe`](../../src/shell.rs)，驗證見[管線測試](../../tests/tools_group1_and_fusion.rs)及 [005](005-xargs-and-awk-subset.md)。
-- 優先級：P2
+- 優先級：P2，後續工作見 [023](023-partial-pipeline-fusion.md)。
 - 依賴：004、005、008、010
 
-## 目前邊界
+## 版本邊界
 
-合併適用於部分非互動、無重導和前置賦值的工具管線，例如 `cat f | grep foo | wc -l`。以緩衝區、pipe 或匿名暫存檔傳遞資料。中間輸出超過 16 MiB、使用 snapshot 的 grep 函式，或 `pipefail` 搭配下游 head 等情況，保留一般管線。16 MiB 是檢查中間結果的門檻，無法保證整個程序的記憶體上限。
+基準版 `3a1952a` 以 `try_run_fused_pipe` 嘗試整條合併，段間仍會使用 pipe 或匿名暫存檔。中間輸出超過 16 MiB 時會改走一般管線。先前的 [021](021-agent-pipelines.md) 限制 xargs 只能出現在尾端，以免重跑子程序。
 
-[021](021-agent-pipelines.md) 限制 xargs 只出現在合併管線的最後一段，避免因後段無法合併而重複啟動子程序。find 和 jq 仍用一般管線。下列初始設計與歷史估算供參考。
+[023](023-partial-pipeline-fusion.md) 改成先驗證接收資料的段落，在記憶體中分批傳遞。整條無法合併時仍可分組，保留必要的管線邊界。見[分組邏輯](../../src/shell/fusion.rs)和[實際管線測試](../../tests/partial_fusion.rs)。下文保留初始設計和歷史估算。
 
 ## 原始問題
 

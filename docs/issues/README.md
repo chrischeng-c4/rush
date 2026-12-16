@@ -21,16 +21,16 @@
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 回退） | 001、011 |
 | [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 已完成（`opts.zsh` 啟用 zsh `LASTPIPE`） | 001、011 |
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
-| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已在本機分支修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
-| [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 本機分支已驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
+| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
+| [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 已在本機驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
 | [022](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
-| [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 驗證整條、局部及多組合併 | 009、021 |
+| [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 已在本機驗證整條、局部及多組合併 | 009、021 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
 | [007](007-file-and-system-state-tools.md) | P2 | 檔案與系統狀態工具 | 已完成（`src/fs_tools.rs` 7 工具 + `ps`/`lsof` 可行性實證、`tests/fs_tools_parity.rs`） | 004、008、010 |
 | [008](008-trial-and-rollout.md) | P0 | 試行與推出（步驟 1 在階段 1 之後開始） | 已完成（`src/rollout.rs`、`RUSH_AGENT_COMPARE=1`、`scripts/check-claude-snapshot.sh`、`docs/trial-and-rollout.md`） | 001、002、011 |
-| [009](009-pipelines-without-fork.md) | P2 | 無 fork 的 pipeline | 已完成（`try_run_fused_pipe`） | 004、005、008、010 |
+| [009](009-pipelines-without-fork.md) | P2 | 無 fork 的 pipeline | 原始版本已完成。後續見 [023](023-partial-pipeline-fusion.md) | 004、005、008、010 |
 | [010](010-native-tool-safety.md) | P1 | 原生工具的安全 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） | 008 |
 | [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況（含 bash 呼叫交給 bash） | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） | — |
 | [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 + RAM token） | D4、D5、010（`--jq` 依 006） |

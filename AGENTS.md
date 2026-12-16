@@ -6,6 +6,8 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 
 - **先減少整條命令回退到 zsh、bash、sh。** Rush 負責 shell 語意。大型 CLI、複雜或低頻的形式可依 `PATH` 直接執行原程式。分開記錄外部工具執行與 shell 回退，勿為追求內建率重寫整套 CLI。
 - 優先支援能串接的 `find`、`grep`、glob、`xargs`、`jq`。測整條管線，涵蓋特殊檔名、空輸入、上游失敗、`pipefail`、下游提前結束及外部工具混用。核對 snapshot 函式與原始命令的差別。
+- **管線優先整條合併，保留必要的邊界。** 同一條管線可以有多組。下游不支援時保留已完成的結果，禁止重跑上游。測實際執行次數、串流、`pipefail`、SIGPIPE、zsh 最後一段和終端輸出。驗證見 [023](docs/issues/023-partial-pipeline-fusion.md)。
+- 量測涉及 [daemon](docs/daemon.md) 時，計入服務端 CPU，分開記錄遙測與實際執行工作的位置。
 - 維持原有的呼叫方式。對照目標 shell 或工具，檢查 stdout、stderr、結束狀態、工作目錄和副作用。保留 guard 與必要的 fallback。寫入、刪除或對外送出的操作不得為比對而重跑。
 - **錯誤訊息先保留可用的資訊。** 預設比對原始 stderr。可為 Rush 產生的錯誤另測[結構化格式](docs/issues/022-agent-diagnostics.md)，保留控制流程、狀態、重導、工具訊息與 guard。用首次修正成功率和額外呼叫數評估，不假定 JSON 一定比較好。
 - **唯一刻意改變刪除效果的例外是 [`rm` 移到垃圾桶](README.md#guard)。** 保留 agent guard 對工作區外直接刪除的既有規則（含 `rmdir`、`unlink`）。用暫存目錄、獨立的 `RUSH_TRASH_DIR` 與假程式驗證可還原性和執行次數。勿為了與系統 `rm` 一致而永久刪除。改 prefix 或 shim 時，分開測 [Claude 的無目標自測與真正的刪除請求](docs/issues/020-claude-prefix-fallbacks.md)。
@@ -21,7 +23,7 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 ## 依改動選擇驗證
 
 - 依 [GitHub #4](https://github.com/faberline/rush/issues/4) 的開發順序，先對應議題，再補測試，測試先於實作提交。核對議題的進度留言和已合併 PR。合併、發布與關閉議題依該議題的權限約定處理。
-- Agent 路由與 guard 可跑 `cargo test --locked --test agent_prefix --test multi_agent_shims --test agent_guard`。管線、snapshot 和訊息可跑 `cargo test --locked --test agent_pipelines --test agent_find --test claude_rm_probe --test agent_diagnostics`，再選對應工具的比對測試。
+- Agent 路由與 guard 可跑 `cargo test --locked --test agent_prefix --test multi_agent_shims --test agent_guard`。管線、snapshot 和訊息可跑 `cargo test --locked --test partial_fusion --test agent_pipelines --test agent_find --test claude_rm_probe --test agent_diagnostics`，再選對應工具的比對測試。
 - REPL 與終端整合可跑 `cargo test --locked --test editor_interactive --test osc133 --test features`。修改共用入口時，兩條路徑都驗證。
 - [macOS CI](.github/workflows/ci.yml) 以 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95` 檢查整體行覆蓋率。這項門檻和 agent 路由命中率分開計算。
 - 效能比較與案例見[效能與互動設計原則](docs/performance.md)。既有的相容性、回退和相依套件決策見[路線圖](docs/roadmap.md)。

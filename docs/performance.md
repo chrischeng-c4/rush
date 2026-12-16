@@ -25,6 +25,12 @@
 
 優先驗證能互相組合的工具。管線中有外部程式也可以達成目標。完整請求若還有外層 login zsh，則只消除了部分回退，見 [020](issues/020-claude-prefix-fallbacks.md)。另記錄工具直接執行、內建、daemon、拒絕各占多少，實際案例見 [021](issues/021-agent-pipelines.md)，詳見[計數方式](daemon.md#interpreting-cpu-and-route-counters)。
 
+## 單次呼叫的管線和程序成本
+
+[管線合併](issues/023-partial-pipeline-fusion.md)只影響同一筆呼叫。`a | b | c` 如果只有前兩段相容，就讓 a 和 b 共用程序，把結果透過一條 pipe 送給 c。中間有外部工具時，前後兩側仍可各自合併。判斷時要看參數和資料，不能只看命令名稱。上游一旦開始讀取或執行，就不得重跑整條管線。
+
+每次呼叫 `rush-agent` 仍會啟動程序。用實際 prefix、shim 和 login 路徑確認每筆請求啟動的程序數。計入 [daemon](daemon.md) 代為執行的工作，分開記錄遙測與 CLI 操作。
+
 ## Agent 遇到錯誤時
 
 原生工具的訊息常有檔名、行列位置和修正建議。保留這些資訊，不再多印一份摘要。Rush 自己的錯誤可選用[單行 JSON](issues/022-agent-diagnostics.md)，先驗證能否減少分類錯誤和無效重試。單一命令的錯誤不能取代整條管線的結束狀態。合併輸出時，錯誤文字可能是下一段的輸入，預設須維持相容。

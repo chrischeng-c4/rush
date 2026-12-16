@@ -6,7 +6,7 @@
 
 ## 2026-12-16 的更新
 
-[021](021-agent-pipelines.md) 加入 `find data -name '*.json' -print0 | xargs -0 jq -r '.name'`。小批次以 NUL 分隔，空白、換行、反斜線與引號均保留。大批次、非 UTF-8 與指定分批方式交給原生 xargs。工具超出內建範圍不必重啟 shell。含 xargs 的合併管線只允許它出現在最後，避免重複啟動子命令。
+[021](021-agent-pipelines.md) 加入 `find data -name '*.json' -print0 | xargs -0 jq -r '.name'`。小批次以 NUL 分隔，空白、換行、反斜線與引號均保留。大批次、非 UTF-8 與指定分批方式交給原生 xargs。工具超出內建範圍不必重啟 shell。[023](023-partial-pipeline-fusion.md) 讓唯讀子命令的 xargs 也可以在合併區段中間。每批組好參數後仍要檢查 guard，子命令讀取空的標準輸入。下游無法合併時不得重跑任何批次。
 
 ## 原始問題
 

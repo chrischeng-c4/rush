@@ -43,7 +43,7 @@ RUSH_AGENT_ERRORS=json rush --agent-prefix "eval 'jq -r .name data/*.json' < /de
 
 **目前維持文字預設。** JSON 提供固定欄位，這三個 shell 錯誤都變長，CPU 差異小且方向不一。位元組數與模型 token 數不同。本測試未呼叫模型，沒有量到 agent 重試次數或修正成功率。僅換輸出格式不會減少這幾類錯誤的 zsh 啟動次數。
 
-在候選分支的根目錄執行[錯誤格式量測腳本](../../scripts/bench-agent-errors.py)。可加上 `--verify` 各跑一次，只檢查格式和狀態。
+在專案根目錄執行[錯誤格式量測腳本](../../scripts/bench-agent-errors.py)。可加上 `--verify` 各跑一次，只檢查格式和狀態。
 
 ```sh
 python3 scripts/bench-agent-errors.py "$CANDIDATE_RUSH"
