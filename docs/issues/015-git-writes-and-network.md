@@ -26,12 +26,13 @@
 
 1. 在一次性測試 repo（由測試建立，放在暫存目錄）中測試。
 2. 使用者對該命令的決定，才在 rush 內執行。
-3. 不能接手的形式（例如有 hooks、有簽章、有非字面參數）交給 `git`（回退）。
+3. 不能接手的形式（例如有 hooks、有簽章、有非字面參數）直接交給 `git`，無須為此回到 zsh 或 bash。
 
 命令的順序：`add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push`。
 
 ## 不在範圍
 
+- `git rm` 由原生 Git 執行。一般形式同時移除工作區檔案與 index 項目，`--cached` 保留工作區檔案。`-f` 可能捨棄未提交的修改。這些形式不套用 [Rush 對直接 `rm` 的垃圾桶規則](../../README.md#guard)。
 - 不會寫入的命令（那是 014）。
 - 遠端的權限與 credential helper 的設定（由 `git` 與使用者的設定決定；rush 不重新實作）。
 

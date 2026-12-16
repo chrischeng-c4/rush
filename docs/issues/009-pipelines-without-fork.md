@@ -1,16 +1,22 @@
 # 009 無 fork 的 pipeline
 
-- 狀態：未開始
+- 已實作 [`try_run_fused_pipe`](../../src/shell.rs)，驗證見[管線測試](../../tests/tools_group1_and_fusion.rs)及 [005](005-xargs-and-awk-subset.md)。
 - 優先級：P2
 - 依賴：004、005、008、010
 
-## 問題
+## 目前邊界
 
-pipeline 的每一段目前各自執行。in-process 的工具在 fork 出來的子 process 裡執行，所以每段都有一次 fork 與 pipe。省下的是**每個屬於工具的段一次 fork**，不是每個 pipeline 一次。每次約 1 ms（2026-12-12 的 BENCHMARKS.md 量到的 in-process 與外部程式差值是 1.1–1.9 ms，兩者成本相近）。
+合併適用於部分非互動、無重導和前置賦值的工具管線，例如 `cat f | grep foo | wc -l`。以緩衝區、pipe 或匿名暫存檔傳遞資料。中間輸出超過 16 MiB、使用 snapshot 的 grep 函式，或 `pipefail` 搭配下游 head 等情況，保留一般管線。16 MiB 是檢查中間結果的門檻，無法保證整個程序的記憶體上限。
+
+[021](021-agent-pipelines.md) 限制 xargs 只出現在合併管線的最後一段，避免因後段無法合併而重複啟動子程序。find 和 jq 仍用一般管線。下列初始設計與歷史估算供參考。
+
+## 原始問題
+
+早期由 pipeline 的每一段各自執行。in-process 的工具在 fork 出來的子 process 裡執行，所以每段都有一次 fork 與 pipe。省下的是**每個屬於工具的段一次 fork**，不是每個 pipeline 一次。每次約 1 ms（2026-12-12 的 BENCHMARKS.md 量到的 in-process 與外部程式差值是 1.1–1.9 ms，兩者成本相近）。
 
 2026-12-13 的數字（rush:console）：51,335 個 call 含 pipeline；45.5% 的 pipeline 每一段 rush 都有，94.9% 除第一段外每一段都有。也就是說大部分 pipeline 都是 in-process 段的串接，可以在一個 process 中完成。
 
-cap 的做法可以參考：cap 把約 200 種固定的 pipeline 合成一次執行（見 README.md 的「後續：pipeline fusion」；那是 cap 的做法，rush 尚未實作）。
+早期設計參考 cap 的固定組合。Rush 的執行判斷見 [README](../../README.md#管線合併)。
 
 ## 範圍
 

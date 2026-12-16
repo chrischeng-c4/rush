@@ -1,14 +1,18 @@
 # rush 議題索引
 
-目標與順序見 [路線圖](../roadmap.md)。數字的來源與量測日期寫在各議題內。順序由 `rush:console` 排定。
+目標與歷史排程見[路線圖](../roadmap.md)。各議題保留當時的優先級、量測日期與資料來源。
 
-目標（2026-12-13）：rush 100% 替換 agent 的 zsh、bash、sh、小工具、`git`、`gh`、`glab`、`gcloud`；script 語言與建置程式不改寫。100% 是終點；在形式被證明之前，原來的程式執行它（回退）；回退只在 trace 顯示 14 天沒有使用、且使用者同意時移除。
+**產品優先級**　Agent 執行是 P0，人類 REPL 是 P1。Agent 路徑優先保證相容性與安全，再降低每次呼叫和整機的 CPU 成本。REPL 以操作體驗為主，介面工作只在互動時發生。
 
-優先級：P0 必須先做；P1 重要；P2 之後做；P3 有空再做。
+**新議題如何排序**　先確認依賴和正確性。效能議題用同一期間的受影響呼叫次數乘上每次平均可省的 CPU time，並列出共用路徑新增的成本。REPL 議題則描述人要完成的操作與驗收方式。詳見[效能與互動設計原則](../performance.md)。
+
+**目前的 P0（2026-12-16）**　先減少整段回退到 zsh、bash、sh。優先驗證 [`find`、`grep`、glob、`xargs`、`jq` 的組合](021-agent-pipelines.md)。大型或實作維護成本過高的 CLI 可由 Rush 直接執行。各工具舊議題中的「回退到原程式」指直接啟動該工具，與交回 shell 分開統計。
+
+下表的 P0 至 P3 是個別議題的排程優先級。即使 Agent 是最高產品優先級，使用量低的單一工具仍可排在較後面。
 
 | 編號 | 優先級 | 標題 | 狀態 | 依賴 |
 |---|---|---|---|---|
-| [001](001-measure-coverage-by-form.md) | P0 | 依形式量測覆蓋率 | 已完成（`src/form.rs`、`--agent-coverage`、`rush stats`） | — |
+| [001](001-measure-coverage-by-form.md) | P0 | 依形式量測覆蓋率 | 已有分類器、`--agent-coverage` 與 `rush stats`，離線彙整待核對 | — |
 | [002](002-grep-many-files.md) | P0 | `grep` 多個檔案與資料夾 | 已完成（`LazyWalk` D1 固定順序 + 立即 flush） | D1（已決定） |
 | [003](003-fewer-zsh-fallbacks.md) | P0 | 替換 zsh 的其他原因（總表） | 已完成（003a 至 003e 全部完成，`tests/zsh_fallbacks_parity.rs`） | 001、011 |
 | [003a](003a-zsh-syntax.md) | P0 | zsh 語法 | 已完成（`parser::parse_zsh`、修飾子/`:offset`、`[[ ... ]]`、brace、`**/`; MULTIOS/process-sub/陣列回退） | 001、011 |
@@ -17,6 +21,9 @@
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 回退） | 001、011 |
 | [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 已完成（`opts.zsh` 啟用 zsh `LASTPIPE`） | 001、011 |
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
+| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已在本機分支修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
+| [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 本機分支已驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
+| [022](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
@@ -33,8 +40,8 @@
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
 | [018](018-glab.md) | P3 | `glab` | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） | 012、D5 |
 
-**011 完成之前，任何 agent 都不得使用 rush**（008 依賴 011）。
+文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/faberline/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
 
 回退的規則見[路線圖第 4 節規則 9](../roadmap.md#4-每個內建命令與回退的規則)。寫入命令的規則見規則 11。
 
-待使用者決定的事項見[路線圖第 7 節](../roadmap.md#7-待使用者決定)：D1 已決定；D2、D3、D4（HTTPS）、D5（登入）未決定。
+決策見[路線圖第 7 節](../roadmap.md#7-待使用者決定)。D1、D4 和 D5 的 gh 登入方式已有決定。D2 的議題正本位置和 D3 的全面啟用時間仍待決定。

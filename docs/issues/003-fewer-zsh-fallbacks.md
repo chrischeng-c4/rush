@@ -8,7 +8,7 @@
 
 使用者決定（2026-12-13）：rush 要 100% 替換 agent 的 zsh。本 issue 是「其他原因」的總表；`grep` 的 function 由 [002](002-grep-many-files.md) 處理。
 
-每個子 issue 要小到一個 session 可以完成。子 issue 之間的順序由 `rush:console` 排定。
+每個子 issue 要小到一個 session 可以完成。原始順序由 `rush:console` 排定。後續回退優化用實際次數和每次可省的 CPU 時間估算[整機效益](../performance.md)，並保留無法證明相容的回退。
 
 ## 問題
 

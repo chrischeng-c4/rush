@@ -33,8 +33,18 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 
 - `rush` emits anonymized command shapes from `src/form.rs` (never raw arguments, paths, or tokens) tagged with `HANGAR_SESSION_ID` (default `"0"`), route (`rush_inproc`, `rush_daemon`, `rush_ext`, `fallback_zsh`, `fallback_bash`, `fallback_sh`, `blocked`), and monotonic timestamps (`CLOCK_UPTIME_RAW`).
 - In-process and `wait_pid` executions emit `Start` + `End` (including `getrusage(RUSAGE_SELF)` + `RUSAGE_CHILDREN` CPU microseconds).
-- `execve` handoffs (shell fallbacks and tail-`execve` external commands) set `exec: true` (or send an `exec` upgrade event). `rush --daemon` registers `kqueue(EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT)` on the PID (handling `ESRCH` races immediately) and records exact wall time and `proc_pid_rusage` CPU on exit with zero wrapper process overhead.
+- For `execve` handoffs, the client sets `exec: true` or sends an `exec` upgrade event. The daemon watches the PID with `EVFILT_PROC` / `NOTE_EXIT` and samples `proc_pid_rusage` on exit. This avoids keeping a wrapper process alive. If the process exits before registration or the usage query fails, the recorded CPU value can be zero.
 - All log and telemetry strings pass through `ipc::redact_secrets`, redacting `TOKEN=`, `Bearer `, `ghp_`, `github_pat_`, `glpat-`, and `ya29.`.
+
+### Interpreting CPU and route counters
+
+Use these counters to find work worth measuring under the [P0 agent performance policy](performance.md). Compare deltas over the same interval and check for daemon restarts or counter resets.
+
+- `total_calls` counts finalized Rush invocations. If another start arrives for the same PID, `record_start` finalizes the previous entry with zero CPU. A [single Claude request](issues/020-claude-prefix-fallbacks.md) can therefore produce three fallback entries while executing its command once. Session counters advance at start, so their sum can include calls still in progress.
+- `total_cpu_us` can include work done by child processes or the program that replaced Rush. It cannot isolate shell overhead. `total_wall_us` sums overlapping durations and can exceed the elapsed observation time.
+- `estimated_saved_cpu_us` uses fixed allowances per route in [`finalize_cmd`](../src/daemon.rs). Validate savings by measuring the same workload before and after a change. Include daemon CPU when work moves into the service.
+- Both daemon coverage percentages use `total_calls` as the denominator. M1 includes `rush_inproc`, `rush_daemon`, `rush_ext` and `blocked`. M2 includes `rush_inproc` and `rush_daemon`. The [roadmap](roadmap.md) also reports coverage over eligible command forms, which excludes some external tools.
+- Prioritize shell fallbacks. A direct call to Git or jq is a valid outcome. A `rush_ext` entry alone cannot identify every stage or child in a pipeline. Check the outer request, nested shims and blocked calls separately before reporting how many requests completed without a shell fallback.
 
 ### RPC Schema (`rpc.sock` / `rpc.fifo`)
 
