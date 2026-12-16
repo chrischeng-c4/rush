@@ -139,10 +139,9 @@ fn probe_does_not_replace_the_trash_policy() {
             assert_eq!(c.read("probes").lines().count(), 1);
             assert_eq!(c.read("handoffs"), "");
             assert!(String::from_utf8_lossy(&out.stderr).contains("rush: trash: moved"));
-            assert_eq!(
-                c.read("cwd").trim(),
-                c.fx.dir.join("repo").to_str().unwrap()
-            );
+            // The invocation records pwd -P, even when TMPDIR starts with a symlink.
+            let physical = fs::canonicalize(c.fx.dir.join("repo")).unwrap();
+            assert_eq!(c.read("cwd"), format!("{}\n", physical.display()));
         }
     }
 }
