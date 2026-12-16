@@ -1,5 +1,8 @@
 //! Kubeconfig and read-only Kubernetes REST requests. The command examples
 //! are adapted from faberline/core 39a463a (cli-std and e2e-support).
+mod jsonpath;
+#[cfg(target_os = "macos")]
+mod table;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +23,7 @@ enum Action<'a> {
         all: bool,
         selector: Option<&'a str>,
         format: &'a str,
+        no_headers: bool,
     },
 }
 
@@ -138,10 +142,18 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
                 _ => return None,
             };
             let res = resource(kind)?;
-            let format = a.take(&["-o", "--output"])?;
-            if !matches!(format, "name" | "json" | "yaml") {
-                return None;
-            }
+            let format = match a.take(&["-o", "--output"]) {
+                None => "table",
+                Some(f)
+                    if matches!(f, "wide" | "name" | "json" | "yaml")
+                        || jsonpath::parse(f).is_some() =>
+                {
+                    f
+                }
+                _ => return None,
+            };
+            let no_headers =
+                matches!(format, "table" | "wide") && a.take(&["--no-headers"]).is_some();
             let all = a.take(&["--all-namespaces", "-A"]).is_some();
             let selector = a.take(&["-l", "--selector"]);
             if name.is_some_and(|s| !dns(s) || all || selector.is_some())
@@ -155,6 +167,7 @@ pub(super) fn parse(args: &[String]) -> Option<Query<'_>> {
                 all,
                 selector,
                 format,
+                no_headers,
             }
         }
         _ => return None,
@@ -332,6 +345,7 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
             all,
             selector,
             format,
+            no_headers,
         } => {
             if crate::sys::isatty(1) {
                 return None;
@@ -379,6 +393,9 @@ pub(super) fn run(query: Query<'_>, env: &Env<'_>) -> Option<CliOutput> {
                 field(&mut fields, "selector", expr);
             }
             field(&mut fields, "format", format);
+            if no_headers {
+                fields.push(("no_headers".into(), Json::Bool(true)))
+            }
             if let Some(user) = context.get_str("user").filter(|u| !u.is_empty()) {
                 let auth = cfg.users.get(user)?;
                 let entries = auth.as_object()?;
@@ -421,7 +438,7 @@ mod daemon {
     use crate::curl_ffi::CurlClient;
     use crate::google::http::{self, encode, Api, Error, Response};
 
-    fn prepare(mut item: Json, res: &Resource) -> Response<Json> {
+    fn prepare(mut item: Json, res: &Resource, keep_managed: bool) -> Response<Json> {
         let Json::Object(ref mut fields) = item else {
             return Err(Error::invalid());
         };
@@ -437,7 +454,8 @@ mod daemon {
         }
         if let Some((_, Json::Object(m))) = fields.iter_mut().find(|(key, _)| key == "metadata") {
             m.retain(|(k, _)| {
-                k != "managedFields" && !(res.kind == "Namespace" && k == "namespace")
+                (keep_managed || k != "managedFields")
+                    && !(res.kind == "Namespace" && k == "namespace")
             });
         }
         Ok(item)
@@ -472,24 +490,28 @@ mod daemon {
             return Err(Error::invalid());
         }
         if let Some(ns) = req.get_str("namespace") {
-            if !dns(ns) {
-                return Err(Error::invalid());
-            }
             url += &format!("/namespaces/{ns}");
         }
         url.push('/');
         url += res.plural;
+        let table = matches!(req.get_str("format"), Some("table" | "wide"));
+        let keep_managed = req
+            .get_str("format")
+            .is_some_and(|s| s.starts_with("jsonpath"));
         if let Some(name) = req.get_str("name") {
-            if !dns(name) {
-                return Err(Error::invalid());
+            if table {
+                return table::request(api, &format!("{url}/{name}"), "", true);
             }
-            return prepare(api.get(&format!("{url}/{name}"))?, res);
+            return prepare(api.get(&format!("{url}/{name}"))?, res, keep_managed);
         }
         let mut out = Vec::new();
         let selector = req
             .get_str("selector")
             .map(|s| format!("labelSelector={}&", encode(s)))
             .unwrap_or_default();
+        if table {
+            return table::request(api, &url, &selector, false);
+        }
         let mut cursor = String::new();
         loop {
             let page = api.get(&format!("{url}?{cursor}{selector}limit=500"))?;
@@ -498,7 +520,7 @@ mod daemon {
                 .and_then(Json::as_array)
                 .ok_or_else(Error::invalid)?
             {
-                out.push(prepare(item.clone(), res)?);
+                out.push(prepare(item.clone(), res, keep_managed)?);
             }
             let Some(next) = page
                 .get("metadata")
@@ -521,6 +543,19 @@ mod daemon {
 
     pub(in crate::google) fn request(req: &Json, client: &mut CurlClient) -> Option<Json> {
         let res = resource(req.get_str("resource")?)?;
+        let format = req.get_str("format").unwrap_or("json");
+        if !matches!(format, "name" | "json" | "yaml" | "table" | "wide")
+            && jsonpath::parse(format).is_none()
+        {
+            return None;
+        }
+        if req
+            .get_str("namespace")
+            .is_some_and(|n| !dns(n) || res.kind == "Namespace")
+            || req.get_str("name").is_some_and(|n| !dns(n))
+        {
+            return None;
+        }
         let server = req.get_str("server").filter(|s| valid_server(s))?;
         let mut headers = vec!["Accept: application/json".into()];
         if let Some(token) = req.get_str("token") {
@@ -556,7 +591,9 @@ mod daemon {
             }
         };
         let mut out = String::new();
-        let format = req.get_str("format").unwrap_or("json");
+        if matches!(format, "table" | "wide") {
+            return table::render(&value, req);
+        }
         if format == "yaml" {
             if !yaml::printable(&value) {
                 return None;
@@ -577,22 +614,29 @@ mod daemon {
                 out += &format!("{}{group}/{name}\n", res.singular);
             }
         } else if format == "json" {
-            // kubectl uses Go encoding/json with four spaces and HTML escaping.
-            for line in http::pretty(value).lines() {
-                out.push_str(&line[..line.len() - line.trim_start().len()]);
-                out.push_str(line);
-                out.push('\n');
-            }
-            out = out
-                .replace('&', "\\u0026")
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029");
+            out = pretty(value);
         } else {
-            return None;
+            out = jsonpath::parse(format)?.render(&value)?;
         }
         Some(http::result(0, out, String::new()))
+    }
+
+    pub(super) fn pretty(value: Json) -> String {
+        let mut out = String::new();
+        // kubectl uses Go encoding/json with four spaces and HTML escaping.
+        for line in http::pretty(value).lines() {
+            out.push_str(&line[..line.len() - line.trim_start().len()]);
+            out.push_str(line);
+            out.push('\n');
+        }
+        out = out
+            .replace('&', "\\u0026")
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+
+        out
     }
 }
 

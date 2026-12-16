@@ -285,7 +285,7 @@ mod tests {
             ],
             &["kubectl", "get", "pods/a", "b", "-o", "json"],
             &["kubectl", "config", "get-contexts", "--output=json"],
-            &["kubectl", "get", "pods", "-o", "wide"],
+            &["kubectl", "get", "pods", "-o", "custom-columns"],
             &["gws", "calendar", "events", "list", "--params", "{}"],
             &["other", "build"],
         ] {

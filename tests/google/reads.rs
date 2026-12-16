@@ -214,7 +214,22 @@ impl Mock {
                 let Some(target) = request.split_whitespace().nth(1) else {
                     continue;
                 };
-                let (status, body) = if request.contains(r#""pageToken":"logs+next""#) {
+                let (status, body) = if request.contains("as=Table;v=v1")
+                    && target.contains("/pods")
+                {
+                    let first = r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","metadata":{"continue":"next+"},"columnDefinitions":[{"name":"Name"},{"name":"Count"},{"name":"Node","priority":1}],"rows":[{"cells":["web",2,"node-a"],"object":{"metadata":{"namespace":"dev"}}}]}"#;
+                    let last = r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","metadata":{},"columnDefinitions":null,"rows":[{"cells":["worker",1,"node-b"],"object":{"metadata":{"namespace":"prod"}}}]}"#;
+                    let data = if target.contains("empty") {
+                        r#"{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[]}"#.to_string()
+                    } else if target.contains("continue=next%2B") {
+                        last.into()
+                    } else if target.contains("/pods/web") {
+                        first.replace(r#""continue":"next+""#, "")
+                    } else {
+                        first.into()
+                    };
+                    (200, data)
+                } else if request.contains(r#""pageToken":"logs+next""#) {
                     (200, r#"{"entries":[{"textPayload":"log second"}]}"#.into())
                 } else {
                     answer(target)
@@ -1206,4 +1221,62 @@ fn workspace_large_utf8_pages_and_lossless_fallback() {
     assert_eq!(rc, 125);
     assert!(out.is_empty());
     assert_eq!(m.log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn server_tables_and_jsonpath_across_continue_tokens() {
+    let Some(m) = Mock::start("022-table") else {
+        return;
+    };
+    assert_eq!(
+        m.success("kubectl get pods"),
+        "NAME     COUNT\nweb      2\nworker   1\n"
+    );
+    assert_eq!(
+        m.success("kubectl get pod/web -o wide"),
+        "NAME   COUNT   NODE\nweb    2       node-a\n"
+    );
+    assert_eq!(
+        m.success("kubectl get po -A --no-headers -o wide"),
+        "dev    web      2     node-a\nprod   worker   1     node-b\n"
+    );
+    assert_eq!(
+        m.run("kubectl get pods -l empty"),
+        (
+            0,
+            String::new(),
+            "No resources found in team namespace.\n".into()
+        )
+    );
+    assert_eq!(
+        m.run("kubectl get pods -A -l empty"),
+        (0, String::new(), "No resources found\n".into())
+    );
+    assert_eq!(
+        m.success("kubectl get pods -n default -o 'jsonpath={.items[*].metadata.name}'"),
+        "p1 p2"
+    );
+    let cmd =
+        r#"kubectl get pods -n default -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}'"#;
+    assert_eq!(m.success(cmd), "p1\np2\n");
+    assert_eq!(
+        m.success("kubectl get pods -n default -o 'jsonpath-as-json={.items[*].metadata.name}'"),
+        "[\n    \"p1\",\n    \"p2\"\n]\n"
+    );
+    let count = m.log.lock().unwrap().len();
+    for bad in [
+        "-o table",
+        "-o jsonpath={..name}",
+        "--output=go-template",
+        "-o wide --watch",
+        "--no-headers -o json",
+    ] {
+        assert_eq!(m.run(&format!("kubectl get pods {bad}")).0, 125, "{bad}");
+    }
+    let logs = m.log.lock().unwrap();
+    assert_eq!(logs.len(), count);
+    assert_eq!(logs.iter().filter(|r| r.contains("as=Table")).count(), 7);
+    assert!(!logs
+        .iter()
+        .any(|r| r.starts_with("GET /api/v1 ") && r.contains("as=Table")));
 }

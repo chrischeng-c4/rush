@@ -112,6 +112,8 @@ def response(path):
         version = "apps/v1" if kind == "Deployment" else "v1"
         obj = dict(kind=kind, apiVersion=version,
                    metadata=dict(name="demo", namespace="default", managedFields=[dict(manager="test")]))
+        if kind == "Pod":
+            obj["spec"] = {"containers": [{"name": "web", "image": "nginx:demo"}]}
         return dict(kind=kind + "List", apiVersion=version,
                     metadata=dict(resourceVersion="222"), items=[obj])
     if path.startswith("/sql/v1beta4/projects/example-project/instances"):
@@ -174,6 +176,16 @@ def response(path):
     raise ValueError(path)
 
 
+def pod_table(empty=False):
+    columns = [dict(name=name, type="string", format="name" if not i else "", priority=int(i >= 5))
+               for i, name in enumerate(["Name", "Ready", "Status", "Restarts", "Age", "IP", "Node"])]
+    rows = [dict(cells=[name, "1/1", "Running", "0", "1m", ip, "node-a"],
+                 object=dict(kind="Pod", apiVersion="v1", metadata=dict(name=name, namespace="default")))
+            for name, ip in [("first", "192.0.2.3"), ("secondpod", "192.0.2.4")]]
+    return dict(kind="Table", apiVersion="meta.k8s.io/v1", metadata={"resourceVersion": "2"},
+                columnDefinitions=columns, rows=[] if empty else rows)
+
+
 class API(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -196,7 +208,9 @@ class API(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query)
         status = 200
         try:
-            if path.endswith("/o") and "prefix" in query:
+            if path.endswith("/pods") and "as=Table" in self.headers.get("Accept", ""):
+                data = pod_table(empty="labelSelector" in query)
+            elif path.endswith("/o") and "prefix" in query:
                 prefix = query["prefix"][0]
                 if prefix in ("demo", "xyz"):
                     data = {"prefixes": [prefix + "/"]}
@@ -376,6 +390,15 @@ def cases():
         "kubectl config current-context",
         "kubectl config get-contexts",
         "kubectl get pods -n default -o json",
+        "kubectl get pods",
+        "kubectl get pods -o wide",
+        "kubectl get pods -A -o wide",
+        "kubectl get pods -l app=absent",
+        "kubectl get pods -l app=absent -A",
+        "kubectl get pods -o wide --no-headers",
+        "kubectl get pods -o jsonpath={.items[*].metadata.name}",
+        "kubectl get pods -o jsonpath={.items[*].spec.containers[*].image}",
+        "kubectl get pods -o jsonpath-as-json={.items[*].metadata.name}",
         "kubectl get pods -o yaml",
         "kubectl get pods -l app=demo -o name",
         "kubectl get deployments -o name",
@@ -385,6 +408,7 @@ def cases():
         "kubectl get namespaces -o json",
     ]:
         yield cmd.split()
+    yield ["kubectl", "get", "pods", "-o", r'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}']
     for method in METHODS:
         yield ["gws", *method["command"].split("."), "--params", json.dumps(method["params"])]
     yield ["gws", "drive", "files", "list", "--params", '{"pageSize":2}', "--page-all", "--page-delay", "0"]

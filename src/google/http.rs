@@ -119,6 +119,11 @@ impl<'a> Api<'a> {
         self
     }
 
+    pub fn accept_table(&mut self) {
+        self.headers.retain(|h| !h.starts_with("Accept:"));
+        self.headers.push("Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json".into());
+    }
+
     pub fn get(&mut self, url: &str) -> Response<Json> {
         self.read(url, None)
     }
