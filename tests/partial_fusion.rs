@@ -136,15 +136,22 @@ fn fully_fused_stream_does_not_need_a_scratch_file_or_spare_pipe() {
     use std::os::unix::process::CommandExt;
     let p = Pipes::new("023-pure-memory");
     let mut cmd = p.cmd(RUSH);
-    cmd.args(["-c", "cat big.txt | grep line | wc -l"])
+    // dyld can need several descriptors before Rush enters main. Give it
+    // room to start, then leave exactly one slot for the source or trace.
+    const LIMIT: libc::rlim_t = 16;
+    let occupied = (3..LIMIT - 1)
+        .map(|fd| format!("{fd}<&0"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!("exec {occupied} && cat big.txt | grep line | wc -l");
+    cmd.args(["-c", &script])
         .env("TMPDIR", p.0.dir.join("missing"))
         .env("RUSH_TOOL_STRICT", "1");
-    // 0, 1 and 2 plus one source file or the trace. No descriptor pair.
     unsafe {
         cmd.pre_exec(|| {
             let lim = libc::rlimit {
-                rlim_cur: 4,
-                rlim_max: 4,
+                rlim_cur: LIMIT,
+                rlim_max: LIMIT,
             };
             if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == -1 {
                 return Err(std::io::Error::last_os_error());
