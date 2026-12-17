@@ -121,4 +121,75 @@ mod service {
         std::thread::sleep(Duration::from_millis(100));
         assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
     }
+
+    #[test]
+    fn recover_checkpoint_and_reject_newer_schema() {
+        let mut t = Test::new("crash");
+        t.start();
+        t.sample();
+        let state = t.0.join("store/state.json");
+        for _ in 0..80 {
+            if fs::read_to_string(&state)
+                .unwrap_or_default()
+                .contains("\"total_cpu_us\":37")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50))
+        }
+        t.1.as_mut().unwrap().kill().unwrap();
+        t.stop();
+        t.start();
+        assert!(t.rpc(r#"{"op":"status"}"#).contains("\"total_cpu_us\":37"));
+        t.stop();
+        fs::write(&state, "{").unwrap();
+        t.start();
+        assert!(t.rpc(r#"{"op":"status"}"#).contains("\"total_cpu_us\":37"));
+        t.stop();
+        let future = r#"{"schema":999}"#;
+        fs::write(&state, future).unwrap();
+        let result = Command::new(BIN)
+            .args(["--daemon", "--dir"])
+            .arg(&t.0)
+            .arg("--state-dir")
+            .arg(t.0.join("store"))
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(fs::read_to_string(state).unwrap(), future);
+    }
+    #[test]
+    fn upgrade_admission() {
+        let mut t = Test::new("idle");
+        t.start();
+        std::thread::sleep(Duration::from_millis(10100));
+        assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
+        assert!(t.rpc(r#"{"op":"gate_acquire"}"#).contains("upgrading"));
+        assert!(t.rpc(r#"{"op":"cancel_upgrade"}"#).contains("\"ok\":true"));
+        assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
+        let pid = t.1.as_ref().unwrap().id();
+        assert!(t
+            .rpc(&format!(r#"{{"op":"shutdown_for_upgrade","pid":{pid}}}"#))
+            .contains("\"ok\":true"));
+        for _ in 0..100 {
+            if t.1.as_mut().unwrap().try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20))
+        }
+        assert!(t.1.as_mut().unwrap().try_wait().unwrap().is_some());
+        t.start();
+        assert!(!t.0.join("upgrading").exists());
+    }
+    #[test]
+    fn clears_only_history() {
+        let mut t = Test::new("clear");
+        t.start();
+        t.sample();
+        assert!(t.rpc(r#"{"op":"clear_history"}"#).contains("\"ok\":true"));
+        t.stop();
+        t.start();
+        assert!(t.rpc(r#"{"op":"history"}"#).contains("\"calls\":0"));
+        assert!(t.rpc(r#"{"op":"status"}"#).contains("\"total_cpu_us\":37"));
+    }
 }
