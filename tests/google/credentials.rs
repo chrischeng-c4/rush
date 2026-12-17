@@ -269,6 +269,50 @@ fn refreshed_user_tokens_are_cached_encrypted() {
 }
 
 #[test]
+fn a_token_refresh_adds_no_plaintext_credential_file() {
+    let Some(account) = Account::new("038-no-plaintext") else {
+        return;
+    };
+    let sa = service_account(&account.mock.dir, &format!("{}/token", account.base()));
+    let with_sa = format!(
+        "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE={} {LIST}",
+        sa.display()
+    );
+    account.put("credentials.json", user("plain-refresh"));
+    let existing = |dir: &Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(existing(&account.config()), ["cache", "credentials.json"]);
+    success(account.command(LIST).output().unwrap());
+    success(account.command(&with_sa).output().unwrap());
+    assert_eq!(
+        existing(&account.config()),
+        [
+            ".encryption_key",
+            "cache",
+            "credentials.json",
+            "sa_token_cache.json",
+            "token_cache.json"
+        ]
+    );
+    assert_eq!(existing(&account.config().join("cache")), ["drive_v3.json"]);
+    for name in [".encryption_key", "sa_token_cache.json", "token_cache.json"] {
+        let path = account.config().join(name);
+        assert_eq!(mode(&path), 0o600, "{name}");
+        let data = fs::read(path).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        for secret in ["minted-token", "plain-refresh", "PRIVATE KEY"] {
+            assert!(!text.contains(secret), "{name} holds {secret}");
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_token_cache_is_reported_and_kept() {
     let Some(account) = Account::new("038-bad-cache") else {
         return;

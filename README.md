@@ -127,7 +127,7 @@ rush -c 'kustomize build overlays/dev'
 rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
 ```
 
-本機設定、快取內的 `gws schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用既有的 `GOOGLE_WORKSPACE_CLI_TOKEN`，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。
+本機設定、快取內的 `gws schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用 `GOOGLE_WORKSPACE_CLI_TOKEN`，macOS 上也能沿用 `gws` 的登入與服務帳戶憑證，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。原版 `gws` 遇到解不開的憑證時可能把它刪掉。
 
 `kustomize build` 與 `kubectl kustomize` 使用相同的本機渲染器，涵蓋常見 overlay、patch、多行設定、ConfigMap 與 Secret 產生器。詳細限制和輸入範例見 [022g](docs/issues/022g-kustomize.md)。
 

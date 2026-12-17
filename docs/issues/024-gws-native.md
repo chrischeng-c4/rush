@@ -8,7 +8,9 @@
 
 這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
 
-本文件是設計與計畫，尚未實作。目前支援範圍仍以 [022e](022e-workspace.md) 為準。
+本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)）已完成（[PR #72](https://github.com/faberline/rush/pull/72)）；階段 b 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
+
+寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/faberline/rush/issues/41)）。
 
 ## 階段
 

@@ -5,6 +5,7 @@
 mod common;
 use common::RUSH;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -615,6 +616,68 @@ fn matches_the_original_side_by_side() {
             });
             let ours = run(&|| home.run(&format!("gws {args}")));
             assert_eq!(ours, original, "state {i}: gws {args}");
+        }
+    }
+}
+
+/// Every entry below `dir`: the mode and, for a file, its bytes.
+fn tree(dir: &std::path::Path, out: &mut BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>) {
+    for entry in fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let mode = meta.permissions().mode() & 0o777;
+        let data = meta.is_file().then(|| fs::read(&path).unwrap());
+        if meta.is_dir() {
+            tree(&path, out);
+        }
+        out.insert(path, (mode, data));
+    }
+}
+
+#[test]
+fn auth_commands_add_no_plaintext_credential_file() {
+    const SECRETS: &[&str] = &["fake-refresh-token", "fakesecretvalue", "fake-access"];
+    let (base, _) = oauth_fake((200, r#"{"access_token":"fake-access","expires_in":3599}"#));
+    for (i, encrypted) in [false, true].into_iter().enumerate() {
+        for args in [
+            "gws auth status",
+            "gws auth export",
+            "gws auth export --unmasked",
+            "gws auth logout",
+        ] {
+            let home = Home::new(&format!("no-plaintext-{i}"));
+            if encrypted {
+                home.put("credentials.enc", encrypt(USER.as_bytes()));
+                home.put(".encryption_key", KEY_B64);
+            } else {
+                home.put("credentials.json", USER);
+            }
+            let mut before = BTreeMap::new();
+            tree(&home.0, &mut before);
+            let out = home
+                .command(args)
+                .env("RUSH_GWS_OAUTH_BASE", &base)
+                .output()
+                .unwrap();
+            assert_ne!(out.status.code(), Some(125), "{args}: {out:?}");
+            let mut after = BTreeMap::new();
+            tree(&home.0, &mut after);
+            for (path, entry) in &after {
+                if before.get(path) == Some(entry) {
+                    continue;
+                }
+                let (mode, data) = entry;
+                let path = path.display();
+                let Some(data) = data else {
+                    assert_eq!(*mode, 0o700, "{args}: {path}");
+                    continue;
+                };
+                assert_eq!(*mode, 0o600, "{args}: {path}");
+                let text = String::from_utf8_lossy(data);
+                for secret in SECRETS {
+                    assert!(!text.contains(secret), "{args}: {path} holds {secret}");
+                }
+            }
         }
     }
 }
