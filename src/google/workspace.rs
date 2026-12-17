@@ -23,6 +23,7 @@ mod skills;
 mod store;
 mod surface;
 mod value;
+mod writes;
 
 use discovery::Loading;
 use execute::Stop;
@@ -98,11 +99,84 @@ fn service_words(words: &[String], service: &str) -> Vec<String> {
     out
 }
 
+/// Whether an original gws could be run in place of this one.
+fn original_installed(env: &Env<'_>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    env.get("PATH").is_some_and(|path| {
+        path.split(':').any(|dir| {
+            std::path::Path::new(dir)
+                .join("gws")
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
+/// Screening responses is not done here yet.
+fn screening(env: &Env<'_>) -> bool {
+    [
+        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
+        "GWS_SANITIZE_TEMPLATE",
+        "GOOGLE_WORKSPACE_CLI_SANITIZE_MODE",
+    ]
+    .iter()
+    .any(|name| env.get(name).is_some())
+}
+
+/// The words which name resources and a method: those which are neither a
+/// flag nor the value of one.
+fn method_words(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(flag) = arg.strip_prefix("--") {
+            if !flag.contains('=') && !matches!(flag, "dry-run" | "page-all") {
+                args.next();
+            }
+        } else if arg.len() == 2 && arg.starts_with('-') {
+            args.next();
+        } else if !arg.starts_with('-') {
+            out.push(arg.as_str());
+        }
+    }
+    out
+}
+
+/// Whether the words alone show that the original will run this command, so
+/// that no Discovery document has to be read or fetched for it.
+fn surely_original(api: &str, args: &[String]) -> bool {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return false;
+    }
+    let given = |flag: &str| {
+        args.iter()
+            .any(|a| a.split_once('=').map_or(a.as_str(), |f| f.0) == flag)
+    };
+    if ["--json", "--upload", "--sanitize"].into_iter().any(given) {
+        return true;
+    }
+    let words = method_words(args);
+    // `help` asks about the words after it.
+    if words.contains(&"help") {
+        return false;
+    }
+    if words.first().is_some_and(|w| w.starts_with('+')) {
+        return !(api == "sheets" && words[0] == "+read");
+    }
+    let Some((_, methods)) = writes::WRITES.iter().find(|(name, _)| *name == api) else {
+        return false;
+    };
+    (2..=words.len()).any(|n| {
+        let path = words[..n].join(".");
+        methods.split(' ').any(|m| m == path)
+    })
+}
+
 /// Help text, or a usage error as gws reports it.
 fn declined(error: cli::Error) -> Result<CliOutput, Stop> {
     match error {
-        cli::Error::Help(text) => Ok(super::local(0, text, String::new())),
-        cli::Error::Usage(text) => Err(Failure::Validation(text).into()),
+        cli::Error::Help(text) => Ok(super::local(0, execute::shown(text), String::new())),
+        cli::Error::Usage(text) => Err(Failure::Validation(execute::shown(text)).into()),
     }
 }
 
@@ -146,6 +220,13 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
     };
     let service = surface::service(name).map_err(Failure::Validation)?;
     let version = version.or(suffix).unwrap_or(service.version);
+    let args = service_words(words, first);
+    // With no original to run it, usage errors are still reported here.
+    let handed_over = surely_original(service.api, &args)
+        || (screening(env) && !args.iter().any(|a| a == "-h" || a == "--help"));
+    if handed_over && original_installed(env) {
+        return Err(Stop::Original);
+    }
     let dir = account::config_dir(env).ok_or(Stop::Original)?;
     let doc = if service.api == "workflow" {
         Value::object([
@@ -159,7 +240,7 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
         discovery::load(env, &dir, service.api, version)?
     };
     let tree = surface::tree(&doc);
-    let mut matches = match cli::parse(&tree, &service_words(words, first)) {
+    let mut matches = match cli::parse(&tree, &args) {
         Ok(matches) => matches,
         Err(error) => return declined(error),
     };
@@ -174,13 +255,7 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
             Format::Json
         }),
     };
-    // Screening responses is not done here yet.
-    let screening = [
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
-        "GWS_SANITIZE_TEMPLATE",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_MODE",
-    ];
-    if matches.flag("sanitize") || screening.iter().any(|name| env.get(name).is_some()) {
+    if matches.flag("sanitize") || screening(env) {
         return Err(Stop::Original);
     }
     if matches.path.first().is_some_and(|p| p.starts_with('+')) {
@@ -311,6 +386,33 @@ mod tests {
         assert_eq!(command_word(&args), Some("drive"));
         assert_eq!(service_words(&args, "drive"), words("files get drive"));
         assert_eq!(command_word(&words("--api-version v3")), None);
+    }
+
+    #[test]
+    fn the_index_agrees_with_the_recorded_documents() {
+        fn walk(node: &Value, prefix: String, api: &str, seen: &mut usize) {
+            for (name, method) in node.entries("methods") {
+                let args = words(&format!("{prefix}{name}").replace('.', " "));
+                let write = method.str_at("httpMethod") != Some("GET");
+                assert_eq!(surely_original(api, &args), write, "{api} {prefix}{name}");
+                *seen += 1;
+            }
+            for (name, resource) in node.entries("resources") {
+                walk(resource, format!("{prefix}{name}."), api, seen);
+            }
+        }
+        let docs = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/google/gws-cli/docs"
+        );
+        let mut seen = 0;
+        for entry in std::fs::read_dir(docs).unwrap() {
+            let path = entry.unwrap().path();
+            let doc = value::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let api = doc.str_at("name").unwrap().to_string();
+            walk(&doc, String::new(), &api, &mut seen);
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     #[test]

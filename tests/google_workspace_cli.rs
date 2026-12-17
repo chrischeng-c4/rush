@@ -6,8 +6,10 @@ mod common;
 use common::RUSH;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -183,7 +185,14 @@ impl Home {
         common::isolated(&mut c)
             .env("HOME", &self.0)
             .env("USER", "probe")
-            .env("PATH", self.work().join("bin"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.0.join("google-cloud-sdk/bin").display(),
+                    self.work().join("bin").display()
+                ),
+            )
             .env("LC_ALL", "C")
             .env("RUSH_TOOL_STRICT", "1")
             .env("RUSH_DAEMON_DIR", self.0.join("daemon"))
@@ -808,4 +817,216 @@ fn an_unknown_version_is_exit_4_as_gws_reports_it() {
         String::from_utf8_lossy(&out.stderr),
         format!("error[discovery]: {message}\n")
     );
+}
+
+impl Home {
+    /// An original gws where an install puts one; only there does Rush answer
+    /// in its place. It is never run under `RUSH_TOOL_STRICT`.
+    fn with_original(self) -> Home {
+        let path = self.0.join("google-cloud-sdk/bin/gws");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        self
+    }
+}
+
+#[test]
+fn what_the_original_will_run_needs_no_document() {
+    let Some(server) = Server::new(|_| None) else {
+        return;
+    };
+    let home = Home::bare().with_original();
+    for command in [
+        r#"gws drive files delete --params '{"fileId":"1"}'"#,
+        r#"gws drive files delete --params '{"fileId":"1"}' --dry-run"#,
+        "gws --api-version v3 drive --format json files create",
+        "gws gmail users messages send --params '{}'",
+        "gws drive +upload file.txt",
+        "gws gmail +triage",
+        "gws workflow +standup-report",
+        "gws drive files list --json '{}'",
+        "gws drive files list --upload=x",
+        "gws drive files list --sanitize t",
+        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
+    ] {
+        let out = home.run(command, &server.base);
+        assert_eq!(out.status.code(), Some(125), "{command}: {out:?}");
+    }
+    assert_eq!(server.take(), "");
+    assert!(!home.cache().exists());
+
+    // Reads and help are still answered here.
+    let home = Home::new().with_original();
+    for command in [
+        "gws drive files list",
+        "gws drive files delete --help",
+        "gws drive +upload -h",
+    ] {
+        let out = home.run(command, &server.base);
+        assert_eq!(out.status.code(), Some(0), "{command}: {out:?}");
+    }
+}
+
+/// Runs `command` with a terminal as stdout, and returns what reached it.
+fn on_terminal(mut command: Command) -> Vec<u8> {
+    let (mut master, mut slave) = (0, 0);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty fills the two descriptors, which are owned below.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            null,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    // SAFETY: both were just returned by openpty.
+    let (mut master, slave) = unsafe {
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    let mut child = command.stdout(slave).spawn().unwrap();
+    // The command holds the slave until it is dropped.
+    drop(command);
+    let mut out = Vec::new();
+    // Reading ends with an error once the last writer is gone.
+    let _ = master.read_to_end(&mut out);
+    child.wait().unwrap();
+    out
+}
+
+#[test]
+fn help_on_a_terminal_carries_no_control_characters() {
+    let home = Home::new();
+    let doc = r#"{"name":"drive","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files","description":"one\u001b]0;title\u0007 two\r\u009b31m three\u202e"}}}}}"#;
+    fs::write(home.cache().join("drive_v3.json"), doc).unwrap();
+    for script in ["gws drive files --help", "gws drive files list --help"] {
+        let out = on_terminal(home.command(script, "refused"));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("three"), "{script}: {text:?}");
+        for c in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!text.contains(c), "{script}: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn the_cache_is_private() {
+    let doc = drive_doc();
+    let Some(server) = Server::new(move |t| t.contains("discovery").then(|| discovery(&doc)))
+    else {
+        return;
+    };
+    let home = Home::bare();
+    let out = home.run("gws drive files list", &server.base);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&home.cache()), 0o700);
+    assert_eq!(mode(&home.cache().join("drive_v3.json")), 0o600);
+    assert_eq!(fs::read_dir(home.cache()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_download_over_a_file_leaves_it_private() {
+    let Some(server) = Server::new(|t| {
+        t.contains("/files").then(|| {
+            (
+                200,
+                "application/pdf".into(),
+                String::new(),
+                b"new".to_vec(),
+            )
+        })
+    }) else {
+        return;
+    };
+    let home = Home::new();
+    let file = home.work().join("f");
+    fs::write(&file, "a much longer old text").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let get = r#"gws drive files get --params '{"fileId":"a","alt":"media"}' --output"#;
+    let out = home.run(&format!("{get} f"), &server.base);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Neither a pipe nor a directory is written to.
+    let fifo = std::ffi::CString::new(home.work().join("p").to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    for target in ["p", "sub"] {
+        let out = home.run(&format!("{get} {target}"), &server.base);
+        assert_ne!(out.status.code(), Some(0), "{target}: {out:?}");
+    }
+    fs::remove_file(home.work().join("p")).unwrap();
+}
+
+#[test]
+fn a_generated_skill_replaces_the_file_and_does_not_write_into_it() {
+    let home = Home::new();
+    let victim = home.0.join("victim");
+    fs::write(&victim, "kept").unwrap();
+    let skill = home.work().join("s/gws-shared");
+    fs::create_dir_all(&skill).unwrap();
+    fs::hard_link(&victim, skill.join("SKILL.md")).unwrap();
+    let out = home.run(
+        "gws generate-skills --filter shared --output-dir s",
+        "refused",
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+    assert!(fs::read_to_string(skill.join("SKILL.md"))
+        .unwrap()
+        .starts_with("---\nname: gws-shared"));
+    assert_eq!(fs::read_dir(&skill).unwrap().count(), 1);
+}
+
+/// Every helper here which starts rush must say where gws requests may go, so
+/// that a test which forgets cannot reach Google.
+#[test]
+fn no_gws_test_can_leave_this_machine() {
+    let mut probe = Command::new(RUSH);
+    common::isolated(&mut probe);
+    assert!(probe
+        .get_envs()
+        .any(|(name, value)| { name == "RUSH_GWS_API_BASE" && value == Some("refused".as_ref()) }));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files = vec![];
+    for dir in [root.clone(), root.join("google"), root.join("common")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let mut unguarded = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path).unwrap();
+        if !text.contains("\"gws ") && !path.ends_with("common/mod.rs") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let starts = [
+                "(RUSH)",
+                "(rush_bin())",
+                "Command::new(bin)",
+                "Command::new(shell)",
+            ]
+            .iter()
+            .any(|s| line.contains(s) && line.contains("Command::new"));
+            let near = lines[at..lines.len().min(at + 30)].join("\n");
+            let guarded = near.contains("RUSH_GWS_API_BASE") || near.contains("isolated(");
+            if starts && !guarded {
+                unguarded.push(format!("{}:{}", path.display(), at + 1));
+            }
+        }
+    }
+    assert!(unguarded.is_empty(), "{unguarded:#?}");
 }

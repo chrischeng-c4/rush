@@ -98,7 +98,7 @@ impl Writer<'_> {
         })?;
         let path = dir.join("SKILL.md");
         not_a_link(&path)?;
-        std::fs::write(&path, content).map_err(|e| write_failed(&path, e))?;
+        discovery::replace(&path, content.as_bytes(), 0o666).map_err(|e| write_failed(&path, e))?;
         self.index.push(Entry {
             name,
             description,
@@ -156,7 +156,7 @@ impl Writer<'_> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Failure::Validation(format!("Failed to create docs dir: {e}")))?;
         }
-        std::fs::write(&path, out)
+        discovery::replace(&path, out.as_bytes(), 0o666)
             .map_err(|e| Failure::Validation(format!("Failed to write skills index: {e}")))?;
         self.log
             .push_str("Skills index written to docs/skills.md\n");

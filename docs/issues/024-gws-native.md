@@ -165,6 +165,8 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 - **Discovery。** 快取 `cache/<api>_<版本>.json`，24 小時。過期或沒有時，先取 `https://www.googleapis.com/discovery/v1/apis/<api>/<版本>/rest`，失敗再取 `https://<api>.googleapis.com/$discovery/rest?version=<版本>`，寫回同一個檔案。抓取在用戶端行程，不帶任何憑證。
 - **主機。** 組好的最終網址必須是 `https://` 加上 `*.googleapis.com`，沒有使用者資訊與埠號；否則在取得 token 前停止（exit 4）。daemon 收到請求後再檢查一次。帶 `Authorization` 的請求不跟隨重新導向。
 - **執行位置。** 解析與輸出格式在用戶端行程；一般讀取經 daemon 發送（沿用連線池），daemon 不可用或回應不是文字時改由用戶端行程直接讀取。讀取可安全重試。
+- **不必讀文件就能交回。** `PATH` 上有原版時，下列指令在讀取或抓取 Discovery 之前就交回原版（help 除外）：內建索引（`writes.rs`，由 `scripts/gws-writes-index.py` 從公開 Discovery 產生）列為非 `GET` 的方法、`sheets +read` 以外的 helper、帶 `--json`、`--upload`、`--sanitize` 或清理設定的指令。它們的參數錯誤也由原版回報。索引沒有的方法照一般路徑判斷。
+- **寫檔。** Discovery 快取與 skills 先寫名稱不可預測、以 `O_EXCL` 建立的暫存檔再改名；快取檔 0600，Rush 建立的目錄 0700。
 - **仍交回原版。** 非 `GET` 方法的執行（含其 `--dry-run`）、`--json`、`--upload`、`--sanitize` 與對應環境變數、`sheets +read` 以外的 helper 與 workflow（階段 d、e）；help 與參數錯誤除外。另有代理或自訂 CA（需要連網時）、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`。
 - **測試。** `tests/google_workspace_cli.rs` 重放由 gws 0.22.5 錄下的輸出（`tests/fixtures/google/gws-cli/`，用 `scripts/gws-cli-golden.py` 重錄），對象是本機假服務與裁剪過的公開 Discovery 文件。
 
@@ -179,9 +181,9 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 | 回應 3xx | 跟隨（同主機帶著 token） | 不跟隨，回報 API 錯誤 |
 | 網路或 Discovery 連線失敗 | 訊息含 Rust HTTP 函式庫的錯誤鏈 | exit code 相同，訊息是 Rush 的文字 |
 | Discovery 指向非 Google 主機 | 照送 | 停止（exit 4） |
-| stdout 是終端機 | 原樣輸出控制字元與雙向控制符號 | 移除 |
+| stdout 是終端機（資料、`schema`、help） | 原樣輸出控制字元與雙向控制符號 | 移除 |
 | `--output`／預設下載檔 | 整個檔案串流，沒有大小與時間上限 | 先讀進記憶體，上限 256 MiB、30 秒（`curl_ffi` 目前的限制）；超過交回原版 |
-| 下載的新檔權限 | 依 `umask` | 0600 |
+| 下載檔權限 | 新檔依 `umask`，既有檔案不變 | 一律 0600；目的地不是一般檔案時拒絕 |
 | 下載目的地是符號連結 | 寫到連結目標 | 拒絕（exit 3） |
 | `generate-skills` 的 skill 目錄、`SKILL.md` 或索引是符號連結，或名稱含路徑分隔 | 照寫，可能落在目前目錄外 | 拒絕（exit 3） |
 | `--page-all` 第二頁以後大到無法轉成表格或 CSV | 照轉 | 保留前幾頁，回報錯誤（exit 5） |

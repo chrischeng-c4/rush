@@ -48,6 +48,7 @@ impl Home {
     fn command(&self, args: &str) -> Command {
         let mut c = Command::new(RUSH);
         c.env_clear()
+            .env("RUSH_GWS_API_BASE", "refused")
             .env("HOME", &self.0)
             .env("USER", "probe")
             .env("PATH", "")

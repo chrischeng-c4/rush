@@ -5,6 +5,7 @@ use super::value::{self, Value};
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::{http, read_text, Env};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -124,16 +125,38 @@ fn get(client: &mut CurlClient, url: &str) -> Result<(u16, Vec<u8>), Loading> {
         .map_err(|e| Failure::Discovery(format!("Failed to fetch Discovery Document: {e}")).into())
 }
 
-fn store(file: &Path, body: &[u8]) {
-    let Some(dir) = file.parent() else { return };
-    let temp = file.with_extension(format!("tmp{}", std::process::id()));
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::File::create(&temp))
-        .and_then(|mut f| f.write_all(body))
+/// Puts a new file in place of `file`: a temporary one beside it, with a name
+/// nobody can guess, renamed over it. A link there is replaced, not followed.
+pub(super) fn replace(file: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    let mut noise = [0u8; 8];
+    // SAFETY: the buffer is as long as the length given.
+    if unsafe { libc::getentropy(noise.as_mut_ptr().cast(), noise.len()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let temp = file.with_file_name(format!(".rush-{:016x}.tmp", u64::from_ne_bytes(noise)));
+    let mut new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let written = new
+        .write_all(body)
         .and_then(|()| std::fs::rename(&temp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(temp);
     }
+    written
+}
+
+/// Keeps a document; the next call fetches it again if this fails.
+fn store(file: &Path, body: &[u8]) {
+    let Some(dir) = file.parent() else { return };
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    let _ = made.and_then(|()| replace(file, body, 0o600));
 }
 
 /// The document for `api` and `version`, cached for a day.

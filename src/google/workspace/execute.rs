@@ -13,7 +13,7 @@ use crate::google::{rpc, CliOutput, Env};
 use crate::ipc::{Json, RPC_LIMIT};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -492,22 +492,34 @@ fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
         message: format!("Failed to create output file: {e}"),
         short: "Failed to create output file".into(),
     };
-    let link = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_symlink());
-    if link(&path) {
-        return Err(invalid(format!(
+    let link = || {
+        invalid(format!(
             "Refusing to write through the symbolic link '{}'",
             path.display()
-        )));
-    }
+        ))
+    };
+    // Every check is made on what was opened, so nothing can change between.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => link(),
+            _ => failed(e),
+        })?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(invalid(format!(
+            "Refusing to write to '{}', which is not a regular file",
+            path.display()
+        )));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.set_len(0))
+        .and_then(|()| file.write_all(&reply.body))
         .map_err(failed)?;
-    file.write_all(&reply.body).map_err(failed)?;
     Ok(Value::object([
         ("bytes", Value::Unsigned(reply.body.len() as u64)),
         ("mimeType", Value::str(reply.content_type.as_str())),

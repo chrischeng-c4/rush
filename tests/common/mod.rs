@@ -11,6 +11,8 @@ pub const RUSH: &str = env!("CARGO_BIN_EXE_rush");
 /// the fixture so they neither affect globbing nor disappear on cleanup.
 pub fn isolated(cmd: &mut Command) -> &mut Command {
     cmd.env_clear();
+    // Not a loopback address, so no gws request can leave the test.
+    cmd.env("RUSH_GWS_API_BASE", "refused");
     if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", file);
     }
@@ -84,6 +86,7 @@ pub fn run_in(
         .env("HOME", dir)
         .env("PWD", dir)
         .env("LC_ALL", "C")
+        .env("RUSH_GWS_API_BASE", "refused")
         .env_remove("RUSH_EXTERNAL")
         .env_remove("ENV")
         .env_remove("BASH_ENV")
