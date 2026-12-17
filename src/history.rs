@@ -19,6 +19,17 @@ fn minute() -> u64 {
         .as_secs()
         / 60
 }
+fn is_history_file(s: &str) -> bool {
+    s.len() == 16
+        && s.ends_with(".jsonl")
+        && s.bytes().take(10).enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
 fn day(m: u64) -> String {
     let secs = (m * 60) as libc::time_t;
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
@@ -177,7 +188,7 @@ impl History {
         for f in fs::read_dir(&self.path)? {
             let f = f?;
             let name = f.file_name().to_string_lossy().into_owned();
-            if name.len() != 16 || !name.ends_with(".jsonl") || !f.file_type()?.is_file() {
+            if !is_history_file(&name) || !f.file_type()?.is_file() {
                 continue;
             }
             if name < day(now.saturating_sub(WEEK - 1)) {
@@ -192,6 +203,7 @@ impl History {
     }
     fn save(&mut self, now: u64) -> io::Result<Json> {
         self.touch(now);
+        self.buckets.retain(|m, _| *m <= now);
         let cutoff = now.saturating_sub(WEEK - 1);
         let expired: Vec<_> = self.buckets.range(..cutoff).map(|(&m, _)| m).collect();
         let mut days = std::collections::BTreeSet::new();
@@ -223,6 +235,9 @@ impl History {
         Ok(self.encode(now))
     }
     fn window(&self, end: u64, len: u64) -> Json {
+        self.filtered_window(end, len, false)
+    }
+    fn filtered_window(&self, end: u64, len: u64, current_build: bool) -> Json {
         let start = end.saturating_sub(len);
         let mut sum = Counts::default();
         let mut versions = BTreeMap::<(String, String), Counts>::new();
@@ -238,6 +253,9 @@ impl History {
             for (_, lanes) in self.buckets.range(a..b) {
                 count += 1;
                 for (key, c) in lanes {
+                    if current_build && key.1 != env!("RUSH_BUILD_ID") {
+                        continue;
+                    }
                     if key.0.is_empty() {
                         changed |= previous_daemon.is_some_and(|id| id != key.1);
                         previous_daemon = Some(&key.1);
@@ -294,7 +312,10 @@ impl History {
         let end = now + 1;
         Json::Object(vec![
             ("ok".into(), Json::Bool(true)),
-            ("current".into(), self.window(end, len)),
+            (
+                "current".into(),
+                self.filtered_window(end, len, req.get_u64("minutes") == Some(0)),
+            ),
             ("previous".into(), self.window(end.saturating_sub(len), len)),
         ])
     }
@@ -315,7 +336,9 @@ impl DaemonState {
                 let cleared = (|| -> io::Result<()> {
                     for item in fs::read_dir(&path)? {
                         let p = item?.path();
-                        if p.extension().is_some_and(|x| x == "jsonl") {
+                        if p.file_name()
+                            .is_some_and(|n| is_history_file(&n.to_string_lossy()))
+                        {
                             fs::remove_file(p)?;
                         }
                     }
@@ -368,4 +391,30 @@ fn time_windows() {
     assert_eq!(h.window(14371, 30).get_u64("calls"), Some(1));
     assert_eq!(h.window(14401, WEEK).get_u64("covered"), Some(4));
     assert_ne!(day(14399), day(14400));
+}
+
+#[cfg(test)]
+#[test]
+fn rollover_retention_and_replay() {
+    let path = std::env::temp_dir().join(format!("rush-history-test-{}", std::process::id()));
+    let mut h = History::default();
+    h.load(path.clone(), 14399).unwrap();
+    h.touch(14399);
+    h.save(14399).unwrap();
+    h.touch(14400);
+    let open = h.save(14400).unwrap();
+    assert!(path.join(day(14399)).is_file());
+    let mut restored = History::default();
+    restored.load(path.clone(), 14400).unwrap();
+    restored.decode(&open, 14400).unwrap();
+    restored.decode(&open, 14400).unwrap();
+    assert_eq!(restored.buckets.len(), 2);
+    restored.save(14399 + WEEK).unwrap();
+    assert!(!path.join(day(14399)).exists());
+    assert!(path.join(day(14400)).exists());
+    assert_eq!(
+        restored.window(14400 + WEEK, WEEK).get_u64("covered"),
+        Some(2)
+    );
+    fs::remove_dir_all(path).unwrap();
 }

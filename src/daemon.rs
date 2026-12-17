@@ -530,7 +530,9 @@ mod imp {
                 build: msg
                     .get_str("build")
                     .filter(|b| {
-                        b.len() <= 64 && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        !b.is_empty()
+                            && b.len() <= 64
+                            && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                     })
                     .unwrap_or("unknown")
                     .into(),
@@ -599,6 +601,9 @@ mod imp {
         }
 
         fn release_fifo_gate(&mut self, pid: u32) {
+            if self.fifo_gate_holders.contains(&pid) {
+                self.activity();
+            }
             let mut changed = false;
             if self.fifo_gate_holders.remove(&pid) {
                 self.gate_active = self.gate_active.saturating_sub(1);
@@ -788,6 +793,7 @@ mod imp {
                     false
                 }
                 "reset_stats" => {
+                    self.legacy = false;
                     self.total_calls = 0;
                     self.rush_inproc_calls = 0;
                     self.rush_daemon_calls = 0;
@@ -906,6 +912,7 @@ mod imp {
                     let _ = write_fifo_reply(&self.dir, reply_name, b"{\"ok\":true}\n");
                 }
                 "reset_stats" => {
+                    self.legacy = false;
                     self.total_calls = 0;
                     self.rush_inproc_calls = 0;
                     self.rush_daemon_calls = 0;

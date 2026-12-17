@@ -192,4 +192,44 @@ mod service {
         assert!(t.rpc(r#"{"op":"history"}"#).contains("\"calls\":0"));
         assert!(t.rpc(r#"{"op":"status"}"#).contains("\"total_cpu_us\":37"));
     }
+
+    #[test]
+    fn legacy_and_mixed_clients() {
+        let mut t = Test::new("legacy");
+        t.start();
+        t.sample();
+        t.stop();
+        fs::rename(t.0.join("store"), t.0.join("first")).unwrap();
+        t.start();
+        let s = t.rpc(r#"{"op":"status"}"#);
+        assert!(s.contains("\"legacy\":true") && s.contains("\"total_cpu_us\":37"));
+        assert!(t.rpc(r#"{"op":"history"}"#).contains("\"calls\":0"));
+        t.sample();
+        t.send(r#"{"ev":"start","pid":12345,"route":"fallback_zsh","reason":"old"}"#);
+        t.send(r#"{"ev":"end","pid":12345}"#);
+        std::thread::sleep(Duration::from_millis(100));
+        for args in [
+            ["--since", "30m"],
+            ["--compare", "30m"],
+            ["--since", "1h"],
+            ["--since", "24h"],
+            ["--since", "7d"],
+            ["--since-upgrade", "--by-version"],
+        ] {
+            let out = Command::new(BIN)
+                .args(["stats", "--dir"])
+                .arg(&t.0)
+                .args(args)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                out.status.success()
+                    && text.contains("M1 50.0%")
+                    && text.contains("unknown")
+                    && text.contains("abc"),
+                "{text}"
+            );
+        }
+    }
 }

@@ -1281,8 +1281,15 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
         if reset || (clear && (window.is_some() || versions)) {
             return 2;
         }
+        let hangar = PathBuf::from(format!("/tmp/hangar-rush-{}", unsafe { libc::geteuid() }));
+        let use_hangar = !clear
+            && dir_override.is_none()
+            && std::env::var_os("RUSH_DAEMON_DIR").is_none()
+            && !dir.join("rpc.sock").exists()
+            && !dir.join("rpc.fifo").exists()
+            && hangar.join("rpc.sock").exists();
         return history_cli(
-            &dir,
+            if use_hangar { &hangar } else { &dir },
             window.unwrap_or(30),
             compare,
             versions,
@@ -1293,10 +1300,10 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
     if reset {
         let req = Json::Object(vec![("op".into(), Json::Str("reset_stats".into()))]);
         match rpc_call(&dir, &req, 3000) {
-            Ok(_) => {}
-            Err(_) => {
-                // If daemon is not running, remove stats.json if present.
-                let _ = std::fs::remove_file(dir.join("stats.json"));
+            Ok(reply) if reply.get_bool("ok") == Some(true) => {}
+            _ => {
+                sys::err("stats: reset requires a running daemon");
+                return 1;
             }
         }
     }
