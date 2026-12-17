@@ -8,7 +8,7 @@
 
 這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
 
-本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)，[PR #72](https://github.com/faberline/rush/pull/72)）與階段 b（[#39](https://github.com/faberline/rush/issues/39)，[PR #79](https://github.com/faberline/rush/pull/79)）已完成；階段 c 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
+本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)，[PR #72](https://github.com/faberline/rush/pull/72)）與階段 b（[#39](https://github.com/faberline/rush/issues/39)，[PR #79](https://github.com/faberline/rush/pull/79)）已完成；階段 c（[#40](https://github.com/faberline/rush/issues/40)）的範圍見下方；階段 d 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
 
 寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/faberline/rush/issues/41)）。
 
@@ -156,6 +156,35 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 | 互動畫面（stdin 是終端機） | 全螢幕選單 | `PATH` 有原版時交回原版；沒有時用逐行提示。scope 只列固定清單 |
 
 交回原版的情況與階段 a 相同：help 與參數錯誤、代理或自訂 CA、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`。
+
+## 階段 c 的實作（#40）
+
+指令樹、help、參數錯誤、Discovery、所有 `GET` 方法、`schema`、`generate-skills` 由 Rush 處理。取代原本編譯期的方法表。
+
+- **指令樹。** 從 Discovery 文件產生，加上固定的 helper 定義（help 需要）。解析與 help 排版照 gws 使用的 `clap` 4.6 行為自行實作，不加相依。
+- **Discovery。** 快取 `cache/<api>_<版本>.json`，24 小時。過期或沒有時，先取 `https://www.googleapis.com/discovery/v1/apis/<api>/<版本>/rest`，失敗再取 `https://<api>.googleapis.com/$discovery/rest?version=<版本>`，寫回同一個檔案。抓取在用戶端行程，不帶任何憑證。
+- **主機。** 組好的最終網址必須是 `https://` 加上 `*.googleapis.com`，沒有使用者資訊與埠號；否則在取得 token 前停止（exit 4）。daemon 收到請求後再檢查一次。帶 `Authorization` 的請求不跟隨重新導向。
+- **執行位置。** 解析與輸出格式在用戶端行程；一般讀取經 daemon 發送（沿用連線池），daemon 不可用或回應不是文字時改由用戶端行程直接讀取。讀取可安全重試。
+- **仍交回原版。** 非 `GET` 方法的執行（含其 `--dry-run`）、`--json`、`--upload`、`--sanitize` 與對應環境變數、`sheets +read` 以外的 helper 與 workflow（階段 d、e）；help 與參數錯誤除外。另有代理或自訂 CA（需要連網時）、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`。
+- **測試。** `tests/google_workspace_cli.rs` 重放由 gws 0.22.5 錄下的輸出（`tests/fixtures/google/gws-cli/`，用 `scripts/gws-cli-golden.py` 重錄），對象是本機假服務與裁剪過的公開 Discovery 文件。
+
+### 與原版不同、待使用者決定
+
+下列是做不到逐字相符，或刻意不同的項目。
+
+| 情況 | 原版 | Rush |
+|---|---|---|
+| 訊息中列出 Discovery 名稱（`schema` 找不到型別、資源或方法） | 順序每次不同 | 依字母排序 |
+| 缺少多個必要的查詢參數 | 回報哪一個不固定 | 路徑參數依 `parameterOrder`，其餘回報字母序第一個 |
+| 回應 3xx | 跟隨（同主機帶著 token） | 不跟隨，回報 API 錯誤 |
+| 網路或 Discovery 連線失敗 | 訊息含 Rust HTTP 函式庫的錯誤鏈 | exit code 相同，訊息是 Rush 的文字 |
+| Discovery 指向非 Google 主機 | 照送 | 停止（exit 4） |
+| stdout 是終端機 | 原樣輸出控制字元與雙向控制符號 | 移除 |
+| `--output`／預設下載檔 | 整個檔案串流，沒有大小與時間上限 | 先讀進記憶體，上限 256 MiB、30 秒（`curl_ffi` 目前的限制）；超過交回原版 |
+| 下載的新檔權限 | 依 `umask` | 0600 |
+| 下載目的地是符號連結 | 寫到連結目標 | 拒絕（exit 3） |
+| `generate-skills` 的 skill 目錄、`SKILL.md` 或索引是符號連結，或名稱含路徑分隔 | 照寫，可能落在目前目錄外 | 拒絕（exit 3） |
+| `--page-all` 第二頁以後大到無法轉成表格或 CSV | 照轉 | 保留前幾頁，回報錯誤（exit 5） |
 
 ## 威脅模型（概要）
 

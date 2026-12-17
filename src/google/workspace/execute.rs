@@ -1,0 +1,786 @@
+//! Running a `GET` method as gws 0.22.5 does. Ported in part from gws
+//! (Apache-2.0, Copyright 2026 Google LLC):
+//! crates/google-workspace-cli/src/executor.rs and
+//! crates/google-workspace/src/validate.rs.
+use super::cli::Matches;
+use super::discovery::{self, Mock};
+use super::output::Format;
+use super::report::{dangerous, printable, Failure};
+use super::value::{self, Value};
+use super::{account, auth};
+use crate::curl_ffi::{ApiOptions, CurlClient};
+use crate::google::{rpc, CliOutput, Env};
+use crate::ipc::{Json, RPC_LIMIT};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// The largest download held in memory; a larger one is left to the original.
+const DOWNLOAD: usize = 256 * 1024 * 1024;
+
+pub(super) enum Stop {
+    /// Leave the command to the original. Only before anything was printed.
+    Original,
+    Failed(Failure),
+    /// Already a complete result.
+    Done(CliOutput),
+}
+
+impl From<Failure> for Stop {
+    fn from(failure: Failure) -> Stop {
+        Stop::Failed(failure)
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Failure {
+    Failure::Validation(message.into())
+}
+
+/// Zero-width, direction and control characters are not allowed in a path.
+fn safe_text(text: &str, flag: &str) -> Result<(), Failure> {
+    for c in text.chars() {
+        if c.is_control() {
+            return Err(invalid(format!(
+                "{flag} contains invalid control characters"
+            )));
+        }
+        if dangerous(c) {
+            return Err(invalid(format!(
+                "{flag} contains invalid Unicode characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The canonical form of a path which must stay under the current directory.
+pub(super) fn inside_cwd(text: &str, flag: &str) -> Result<PathBuf, Failure> {
+    safe_text(text, flag)?;
+    let failed = |what: &str, e: std::io::Error| invalid(format!("{what}: {e}"));
+    let cwd =
+        std::env::current_dir().map_err(|e| failed("Failed to determine current directory", e))?;
+    let resolved = cwd.join(text);
+    let canonical = if resolved.exists() {
+        resolved
+            .canonicalize()
+            .map_err(|e| failed(&format!("Failed to resolve {flag} '{text}'"), e))?
+    } else {
+        let mut at = resolved.as_path();
+        let mut rest = Vec::new();
+        while !at.exists() {
+            let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else {
+                return Err(invalid(format!(
+                    "Cannot resolve path '{}'",
+                    resolved.display()
+                )));
+            };
+            rest.push(name);
+            at = parent;
+        }
+        let mut out = at
+            .canonicalize()
+            .map_err(|e| failed("Failed to canonicalize path", e))?;
+        out.extend(rest.into_iter().rev());
+        let mut plain = PathBuf::new();
+        for part in out.components() {
+            match part {
+                Component::ParentDir => {
+                    plain.pop();
+                }
+                Component::CurDir => {}
+                other => plain.push(other),
+            }
+        }
+        plain
+    };
+    let root = cwd
+        .canonicalize()
+        .map_err(|e| failed("Failed to canonicalize current directory", e))?;
+    if !canonical.starts_with(root) {
+        return Err(invalid(format!(
+            "{flag} '{text}' resolves to '{}' which is outside the current directory",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn encode(text: &str, out: &mut String, keep: &[u8], space: Option<char>) {
+    use std::fmt::Write;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || keep.contains(&b) {
+            out.push(b as char);
+        } else if let (b' ', Some(plus)) = (b, space) {
+            out.push(plus);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+fn as_text(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.compact(), str::to_string)
+}
+
+/// A `{+name}` value may span path segments, but not escape them.
+fn resource_name(text: &str) -> Result<(), Failure> {
+    let rule = if text.is_empty() {
+        return Err(invalid("Resource name must not be empty"));
+    } else if text.split('/').any(|s| s == "..") {
+        "must not contain path traversal ('..') segments"
+    } else if text.chars().any(|c| c.is_control() || dangerous(c)) {
+        "contains invalid characters"
+    } else if text.contains(['?', '#']) {
+        "must not contain '?' or '#'"
+    } else if text.contains('%') {
+        "must not contain '%' (URL encoding bypass attempt)"
+    } else {
+        return Ok(());
+    };
+    Err(invalid(format!("Resource name {rule}: {text}")))
+}
+
+/// The `{name}` and `{+name}` markers of a template, with their spans.
+fn markers(template: &str) -> Vec<(usize, usize, bool, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = template[at..].find('{').map(|i| i + at) {
+        let Some(close) = template[open..].find('}').map(|i| i + open) else {
+            break;
+        };
+        let inner = &template[open + 1..close];
+        let name = inner.strip_prefix('+');
+        found.push((open, close + 1, name.is_some(), name.unwrap_or(inner)));
+        at = close + 1;
+    }
+    found
+}
+
+#[derive(Debug)]
+struct Request {
+    /// Without the query.
+    url: String,
+    query: Vec<(String, String)>,
+}
+
+impl Request {
+    /// The URL sent, with the token of a following page.
+    fn full(&self, page: Option<&str>) -> String {
+        let mut out = self.url.clone();
+        let extra = page.map(|p| ("pageToken".to_string(), p.to_string()));
+        for (i, (key, value)) in self.query.iter().chain(extra.as_ref()).enumerate() {
+            out.push(if i == 0 && !out.contains('?') {
+                '?'
+            } else {
+                '&'
+            });
+            encode(key, &mut out, b"*-._", Some('+'));
+            out.push('=');
+            encode(value, &mut out, b"*-._", Some('+'));
+        }
+        out
+    }
+}
+
+/// Where the document sends this method, before any parameter is read.
+fn base(doc: &Value) -> String {
+    doc.str_at("baseUrl").map_or_else(
+        || {
+            let root = doc.str_at("rootUrl").unwrap_or_default();
+            format!("{root}{}", doc.str_at("servicePath").unwrap_or_default())
+        },
+        str::to_string,
+    )
+}
+
+fn template(method: &Value) -> &str {
+    let path = method.str_at("path").unwrap_or_default();
+    let Some(flat) = method.str_at("flatPath") else {
+        return path;
+    };
+    let names: Vec<&str> = markers(flat).iter().map(|m| m.3).collect();
+    let all = method
+        .entries("parameters")
+        .filter(|(_, p)| p.str_at("location") == Some("path"))
+        .all(|(name, _)| names.contains(&name.as_str()));
+    if all {
+        flat
+    } else {
+        path
+    }
+}
+
+fn request(
+    doc: &Value,
+    method: &Value,
+    params: &BTreeMap<String, Value>,
+    warnings: &mut String,
+) -> Result<Request, Failure> {
+    let definitions: BTreeMap<&str, &Value> = method
+        .entries("parameters")
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let is_path =
+        |name: &str| definitions.get(name).and_then(|d| d.str_at("location")) == Some("path");
+    let required = |name: &str| definitions.get(name).is_some_and(|d| d.flag("required"));
+    for name in method
+        .get("parameterOrder")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = name.as_str().unwrap_or_default();
+        if required(name) && is_path(name) && !params.contains_key(name) {
+            return Err(invalid(format!(
+                "Required path parameter {name} is missing. Provide it via --params"
+            )));
+        }
+    }
+    if let Some(name) = definitions
+        .keys()
+        .find(|name| required(name) && !params.contains_key(**name))
+    {
+        return Err(invalid(format!(
+            "Required parameter '{name}' is missing. Provide it via --params"
+        )));
+    }
+    let template = template(method);
+    let found = markers(template);
+    let mut query = Vec::new();
+    for (key, value) in params {
+        if found.iter().any(|m| m.3 == key) {
+            continue;
+        }
+        if is_path(key) {
+            return Err(invalid(format!(
+                "Path parameter '{key}' was provided but is not present in URL template '{template}'"
+            )));
+        }
+        let repeated = definitions
+            .get(key.as_str())
+            .is_some_and(|d| d.flag("repeated"));
+        match value.as_array() {
+            Some(items) if repeated => {
+                query.extend(items.iter().map(|v| (key.clone(), as_text(v))));
+                continue;
+            }
+            Some(_) => warnings.push_str(&format!(
+                "Warning: parameter '{key}' is not marked as repeated; array value will be stringified. Use `gws schema` to check which parameters accept arrays.\n"
+            )),
+            None => {}
+        }
+        query.push((key.clone(), as_text(value)));
+    }
+    let mut url = base(doc);
+    let mut at = 0;
+    for (start, end, reserved, name) in found {
+        url.push_str(&template[at..start]);
+        at = end;
+        let Some(value) = params.get(name) else {
+            url.push_str(&template[start..end]);
+            continue;
+        };
+        let text = as_text(value);
+        if reserved {
+            resource_name(&text)?;
+            encode(&text, &mut url, b"/", None);
+        } else {
+            encode(&text, &mut url, b"", None);
+        }
+    }
+    url.push_str(&template[at..]);
+    Ok(Request { url, query })
+}
+
+/// Why there is no reply.
+enum Unsent {
+    /// The daemon took the request and its answer was lost; it is not repeated.
+    Lost(CliOutput),
+    Failed(String),
+}
+
+impl From<String> for Unsent {
+    fn from(error: String) -> Unsent {
+        Unsent::Failed(error)
+    }
+}
+
+struct Reply {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+struct Credentials {
+    token: Option<String>,
+    quota: Option<String>,
+}
+
+impl Credentials {
+    fn headers(&self) -> Vec<String> {
+        headers(self.token.as_deref(), self.quota.as_deref())
+    }
+}
+
+fn headers(token: Option<&str>, quota: Option<&str>) -> Vec<String> {
+    let mut out = vec![
+        "Accept: */*".to_string(),
+        "x-goog-api-client: gl-rust/google-workspace-0.22.5".to_string(),
+    ];
+    out.extend(discovery::HEADERS.map(str::to_string));
+    out.extend(token.map(|t| format!("Authorization: Bearer {t}")));
+    out.extend(quota.map(|q| format!("x-goog-user-project: {q}")));
+    out
+}
+
+fn get(
+    client: &mut CurlClient,
+    url: &str,
+    headers: &[String],
+    limit: usize,
+) -> Result<Reply, String> {
+    let options = ApiOptions {
+        max_bytes: limit,
+        timeout_ms: 30_000,
+        ca_pem: None,
+    };
+    let response = client.api_get(url, headers, options)?;
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or_else(String::new, |(_, v)| v.trim().to_string());
+    Ok(Reply {
+        status: response.status,
+        content_type,
+        body: response.body,
+    })
+}
+
+fn textual(content_type: &str) -> bool {
+    content_type.is_empty()
+        || content_type.contains("application/json")
+        || content_type.contains("text/json")
+}
+
+/// The daemon's half: one GET to a Google API host. A body which is not text
+/// stays with the client, which asks again itself.
+pub(in crate::google) fn serve(req: &Json, client: &mut CurlClient) -> Option<Json> {
+    let mock = std::env::var("RUSH_GWS_API_BASE").ok();
+    let url = Mock::from(mock.as_deref()).route(req.get_str("url")?)?;
+    let headers = headers(req.get_str("token"), req.get_str("quota"));
+    let reply = get(client, &url, &headers, RPC_LIMIT / 2).ok()?;
+    let body = String::from_utf8(reply.body).ok()?;
+    if (200..300).contains(&reply.status) && !textual(&reply.content_type) {
+        return None;
+    }
+    Some(crate::google::http::result(
+        i32::from(reply.status),
+        body,
+        reply.content_type,
+    ))
+}
+
+struct Sender<'a, 'e> {
+    env: &'a Env<'e>,
+    credentials: Credentials,
+    mock: Mock,
+    /// A download is not worth fetching twice to find out it is not text.
+    download: bool,
+    client: Option<CurlClient>,
+}
+
+impl Sender<'_, '_> {
+    fn send(&mut self, url: &str) -> Result<Reply, Unsent> {
+        if !self.download {
+            let mut fields = Vec::new();
+            crate::google::field(&mut fields, "op", "gws_read");
+            crate::google::field(&mut fields, "url", url);
+            if let Some(token) = &self.credentials.token {
+                crate::google::field(&mut fields, "token", token);
+            }
+            if let Some(quota) = &self.credentials.quota {
+                crate::google::field(&mut fields, "quota", quota);
+            }
+            if let Some(out) = rpc(fields, self.env) {
+                if out.status < 100 {
+                    return Err(Unsent::Lost(out));
+                }
+                return Ok(Reply {
+                    status: out.status as u16,
+                    content_type: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    body: out.stdout,
+                });
+            }
+        }
+        let url = self
+            .mock
+            .route(url)
+            .ok_or("no permitted route".to_string())?;
+        if self.client.is_none() {
+            self.client = Some(CurlClient::new()?);
+        }
+        let client = self.client.as_mut().ok_or("no HTTP client".to_string())?;
+        Ok(get(client, &url, &self.credentials.headers(), DOWNLOAD)?)
+    }
+}
+
+/// Server diagnostics can quote a credential back; it is never shown.
+fn redact(text: &str, token: Option<&str>) -> String {
+    let text = match token {
+        Some(token) => text.replace(token, "[REDACTED]"),
+        None => text.to_string(),
+    };
+    crate::ipc::redact_secrets(&text)
+}
+
+fn error_reply(reply: &Reply, token: Option<&str>) -> Failure {
+    let status = reply.status;
+    if matches!(status, 401 | 403) && token.is_none() {
+        return Failure::Auth("Access denied. No credentials provided. Run `gws auth login` or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE to an OAuth credentials JSON file.".into());
+    }
+    let text = String::from_utf8_lossy(&reply.body);
+    let json = value::parse(&text).ok();
+    let Some(error) = json.as_ref().and_then(|j| j.get("error")) else {
+        return Failure::Api {
+            code: status.into(),
+            message: redact(&text, token),
+            reason: "httpError".into(),
+        };
+    };
+    let code = match error.get("code") {
+        Some(Value::Unsigned(n)) => u64::from(*n as u16),
+        _ => status.into(),
+    };
+    let reason = error
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(<[Value]>::first)
+        .and_then(|v| v.str_at("reason"))
+        .or_else(|| error.str_at("reason"))
+        .unwrap_or("unknown");
+    Failure::Api {
+        code,
+        message: redact(error.str_at("message").unwrap_or("Unknown error"), token),
+        reason: redact(reason, token),
+    }
+}
+
+/// What is shown, with nothing in it which could drive a terminal.
+pub(super) fn shown(text: String) -> String {
+    if crate::sys::isatty(1) {
+        printable(&text)
+    } else {
+        text
+    }
+}
+
+fn render(format: Format, page: &Value, first: Option<bool>) -> Result<String, Stop> {
+    format.render(page, first).map(shown).ok_or(Stop::Original)
+}
+
+fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
+    let path = match output {
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(format!("download.{}", extension(&reply.content_type))),
+    };
+    let failed = |e: std::io::Error| Failure::Internal {
+        message: format!("Failed to create output file: {e}"),
+        short: "Failed to create output file".into(),
+    };
+    let link = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_symlink());
+    if link(&path) {
+        return Err(invalid(format!(
+            "Refusing to write through the symbolic link '{}'",
+            path.display()
+        )));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(failed)?;
+    file.write_all(&reply.body).map_err(failed)?;
+    Ok(Value::object([
+        ("bytes", Value::Unsigned(reply.body.len() as u64)),
+        ("mimeType", Value::str(reply.content_type.as_str())),
+        ("saved_file", Value::str(path.display().to_string())),
+        ("status", Value::str("success")),
+    ]))
+}
+
+fn extension(mime: &str) -> &'static str {
+    const KNOWN: &[(&str, &str)] = &[
+        ("pdf", "pdf"),
+        ("png", "png"),
+        ("jpeg", "jpg"),
+        ("jpg", "jpg"),
+        ("gif", "gif"),
+        ("csv", "csv"),
+        ("zip", "zip"),
+        ("xml", "xml"),
+        ("html", "html"),
+        ("plain", "txt"),
+        ("octet-stream", "bin"),
+        ("spreadsheet", "xlsx"),
+        ("xlsx", "xlsx"),
+        ("document", "docx"),
+        ("docx", "docx"),
+        ("presentation", "pptx"),
+        ("pptx", "pptx"),
+        ("script", "json"),
+    ];
+    KNOWN
+        .iter()
+        .find(|(part, _)| mime.contains(part))
+        .map_or("bin", |(_, extension)| extension)
+}
+
+/// The project billed for a request.
+fn quota(env: &Env<'_>, dir: &Path) -> Option<String> {
+    let read = |file: &Path| value::parse(&crate::google::read_text(file, 1024 * 1024)?).ok();
+    if let Some(id) = env.nonempty("GOOGLE_WORKSPACE_PROJECT_ID") {
+        return Some(id.to_string());
+    }
+    let client = read(&dir.join("client_secret.json"));
+    let project = client
+        .as_ref()
+        .and_then(|c| c.get("installed")?.str_at("project_id"));
+    if let Some(id) = project.filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    let adc = env.get("GOOGLE_APPLICATION_CREDENTIALS").map(PathBuf::from);
+    let adc = adc.or_else(|| {
+        let home = Path::new(env.get("HOME")?);
+        Some(home.join(".config/gcloud/application_default_credentials.json"))
+    })?;
+    read(&adc)?.str_at("quota_project_id").map(str::to_string)
+}
+
+/// Runs the `GET` method the command line named.
+pub(super) fn run(
+    env: &Env<'_>,
+    dir: &Path,
+    doc: &Value,
+    method: &Value,
+    matches: &Matches,
+    format: Format,
+    mut printed: String,
+) -> Result<CliOutput, Stop> {
+    let dry_run = matches.flag("dry-run");
+    let output = matches
+        .get("output")
+        .map(|p| inside_cwd(p, "--output"))
+        .transpose()?;
+    if !dry_run && !env.standard_transport() {
+        return Err(Stop::Original);
+    }
+    // The destination is fixed by the document: check it before any token.
+    if !discovery::allowed(&format!("{}{}", base(doc), template(method))) {
+        return Err(Failure::Discovery(
+            "The Discovery Document sends this method outside https://*.googleapis.com".into(),
+        )
+        .into());
+    }
+    let mock = Mock::from(env.get("RUSH_GWS_API_BASE"));
+    if matches!(mock, Mock::Refused) {
+        return Err(Stop::Original);
+    }
+    let scope = method
+        .get("scopes")
+        .and_then(Value::as_array)
+        .and_then(<[Value]>::first)
+        .and_then(Value::as_str);
+    let token = match account::access_token(env, scope) {
+        Ok((token, notice)) => {
+            printed.push_str(&notice);
+            Some(token)
+        }
+        Err(account::Failure::Missing) => None,
+        Err(account::Failure::Fallback) => return Err(Stop::Original),
+        Err(account::Failure::Undecryptable(before, message)) => {
+            return Err(Stop::Done(auth::failure(env, before, 401, &message)))
+        }
+    };
+    let params = match matches.get("params") {
+        Some(text) => {
+            value::parse_object(text).map_err(|e| invalid(format!("Invalid --params JSON: {e}")))?
+        }
+        None => BTreeMap::new(),
+    };
+    let request = request(doc, method, &params, &mut printed)?;
+    // A parameter must not have moved the request to another host.
+    if !discovery::allowed(&request.url) {
+        return Err(
+            Failure::Discovery("The request would leave https://*.googleapis.com".into()).into(),
+        );
+    }
+    let finish =
+        |status, stdout: String, stderr: String| Ok(crate::google::local(status, stdout, stderr));
+    if dry_run {
+        let query = request
+            .query
+            .iter()
+            .map(|(k, v)| Value::Array(vec![Value::str(k.as_str()), Value::str(v.as_str())]));
+        let info = Value::object([
+            ("body", Value::Null),
+            ("dry_run", Value::Bool(true)),
+            ("is_multipart_upload", Value::Bool(false)),
+            ("method", Value::str("GET")),
+            ("query_params", Value::Array(query.collect())),
+            ("url", Value::str(request.url.as_str())),
+        ]);
+        return finish(0, render(format, &info, None)?, printed);
+    }
+    let paging = matches.flag("page-all");
+    let number = |id: &str, default: u64| {
+        matches
+            .get(id)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (limit, delay) = (number("page-limit", 10), number("page-delay", 100));
+    let mut sender = Sender {
+        env,
+        credentials: Credentials {
+            token,
+            quota: quota(env, dir),
+        },
+        mock,
+        download: method.flag("supportsMediaDownload")
+            && (output.is_some() || params.get("alt").and_then(Value::as_str) == Some("media")),
+        client: None,
+    };
+    let mut page: Option<String> = None;
+    let mut fetched = 0u64;
+    loop {
+        let first = fetched == 0;
+        let reply = match sender.send(&request.full(page.as_deref())) {
+            Ok(reply) => reply,
+            Err(Unsent::Lost(out)) => return Err(Stop::Done(out)),
+            // Too large or too slow for this client; nothing is printed yet.
+            Err(Unsent::Failed(e))
+                if first && (e.contains("curl error 23") || e.contains("curl error 28")) =>
+            {
+                return Err(Stop::Original)
+            }
+            Err(Unsent::Failed(e)) => {
+                return Err(Failure::Internal {
+                    message: format!("HTTP request failed: {e}"),
+                    short: "HTTP request failed".into(),
+                }
+                .into())
+            }
+        };
+        if !(200..300).contains(&reply.status) {
+            let token = sender.credentials.token.as_deref();
+            let mut out = error_reply(&reply, token).output(env);
+            out.stderr.splice(0..0, printed.into_bytes());
+            return Err(Stop::Done(out));
+        }
+        if !textual(&reply.content_type) {
+            let saved = save(&reply, output.as_deref())?;
+            return finish(0, render(format, &saved, None)?, printed);
+        }
+        let text = String::from_utf8_lossy(&reply.body);
+        let Ok(json) = value::parse(&text) else {
+            let body = if text.is_empty() {
+                String::new()
+            } else {
+                shown(format!("{text}\n"))
+            };
+            return finish(0, body, printed);
+        };
+        fetched += 1;
+        let out = match render(format, &json, paging.then_some(fetched == 1)) {
+            Ok(out) => out,
+            // Earlier pages are printed: the original would print them again.
+            Err(Stop::Original) if fetched > 1 => {
+                let message = "A page is too large to format";
+                return Err(Failure::Internal {
+                    message: message.into(),
+                    short: message.into(),
+                }
+                .into());
+            }
+            Err(stop) => return Err(stop),
+        };
+        let next = json
+            .str_at("nextPageToken")
+            .filter(|_| paging && fetched < limit);
+        let Some(next) = next else {
+            return finish(0, out, printed);
+        };
+        if !crate::sys::write_all(2, printed.as_bytes())
+            || !crate::sys::write_all(1, out.as_bytes())
+        {
+            return finish(1, String::new(), "gws: write error\n".into());
+        }
+        printed.clear();
+        page = Some(next.to_string());
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_names_and_templates_stay_in_place() {
+        for (text, ok) in [
+            ("spaces/a.b_c", true),
+            ("", false),
+            ("a/../b", false),
+            ("a\u{202e}", false),
+            ("a%2e", false),
+            ("a?b", false),
+        ] {
+            assert_eq!(resource_name(text).is_ok(), ok, "{text:?}");
+        }
+        assert_eq!(markers("a/{x}/{+y}/{").len(), 2);
+        assert!(safe_text("a\nb", "--f").is_err() && safe_text("a\u{200b}", "--f").is_err());
+        assert_eq!(extension("image/jpeg"), "jpg");
+        assert_eq!(extension("font/woff"), "bin");
+    }
+
+    #[test]
+    fn templates_fall_back_to_path_and_unmatched_parameters_fail() {
+        let method = value::parse(
+            r#"{"path":"v1/{+name}","flatPath":"v1/a/{aId}","parameters":{"name":{"location":"path"},"q":{"required":true},"b":{"required":true}},"parameterOrder":["name"]}"#,
+        )
+        .unwrap();
+        assert_eq!(template(&method), "v1/{+name}");
+        let doc =
+            value::parse(r#"{"rootUrl":"https://a.googleapis.com/","servicePath":"s/"}"#).unwrap();
+        assert_eq!(base(&doc), "https://a.googleapis.com/s/");
+        let mut warnings = String::new();
+        let params = value::parse_object("{}").unwrap();
+        assert_eq!(
+            request(&doc, &method, &params, &mut warnings).unwrap_err(),
+            invalid("Required parameter 'b' is missing. Provide it via --params")
+        );
+        let flat =
+            value::parse(r#"{"path":"v1/x","parameters":{"p":{"location":"path"}}}"#).unwrap();
+        let params = value::parse_object(r#"{"p":1}"#).unwrap();
+        assert_eq!(
+            request(&doc, &flat, &params, &mut warnings).unwrap_err(),
+            invalid("Path parameter 'p' was provided but is not present in URL template 'v1/x'")
+        );
+        let open = value::parse(r#"{"path":"v1/{x}"}"#).unwrap();
+        let params = value::parse_object(r#"{"a":[1]}"#).unwrap();
+        let out = request(&doc, &open, &params, &mut warnings).unwrap();
+        assert_eq!(
+            out.full(None),
+            "https://a.googleapis.com/s/v1/{x}?a=%5B1%5D"
+        );
+        assert!(warnings.starts_with("Warning: parameter 'a'"));
+    }
+}

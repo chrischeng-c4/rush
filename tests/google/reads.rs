@@ -195,6 +195,7 @@ fn answer(target: &str) -> (u16, String) {
 
 struct Mock {
     dir: PathBuf,
+    base: String,
     daemon: Option<DaemonGuard>,
     log: Arc<Mutex<Vec<String>>>,
     running: Arc<AtomicBool>,
@@ -307,6 +308,7 @@ impl Mock {
         });
         Some(Mock {
             dir,
+            base,
             daemon: Some(daemon),
             log,
             running,
@@ -326,7 +328,9 @@ impl Mock {
             .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.fake_cloud")
             .env("GOOGLE_WORKSPACE_CLI_TOKEN", "fake_workspace")
             .env("GOOGLE_WORKSPACE_PROJECT_ID", "quota-demo")
-            .env("RUSH_DAEMON_DIR", &self.dir);
+            .env("RUSH_DAEMON_DIR", &self.dir)
+            // Discovery is fetched by the client, not the daemon.
+            .env("RUSH_GWS_API_BASE", &self.base);
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             c.env("LLVM_PROFILE_FILE", profile);
         }
@@ -507,39 +511,35 @@ fn workspace_methods_parameters_and_identity() {
         .all(|r| r.starts_with("GET /v4/spreadsheets/ID/values/A1%3AB5")));
     assert!(api[0].contains("pageSize=10&q=private+search"));
     assert!(api[2].contains("ranges=A&ranges=B"));
+    // gws sends lowercase header names.
     assert!(api.iter().all(|r| r.starts_with("GET ")
         && r.contains("Bearer fake_workspace")
-        && r.contains("X-Goog-User-Project: quota-demo")
+        && r.to_ascii_lowercase()
+            .contains("x-goog-user-project: quota-demo")
         && !r.contains("ya29.fake_cloud")));
     for cmd in [
-        "gws sheets +read --spreadsheet ID",
-        "gws sheets +read --spreadsheet ID --range 'A1' --dry-run",
-        "gws sheets +read --spreadsheet ID --range A1 extra",
-        "gws sheets +read --spreadsheet .. --range A1",
-        "gws sheets +append --spreadsheet ID --range A1",
+        "gws sheets +append --spreadsheet ID --values a,b",
         "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws sheets +read --spreadsheet ID --range A1",
         "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws drive files list",
-        "GOOGLE_WORKSPACE_CLI_TOKEN='' gws drive files list",
-        "gws drive files get --params '{}'",
-        "gws drive files list --api-version=v2",
-        "gws drive files list --params '{\"alt\":\"media\"}'",
-        "gws drive files list --output response",
-        "gws drive files list --params '{\"pageSize\":10,\"pageSize\":1}'",
-        "gws drive files list --format=xml",
-        "gws drive files list --params '[]'",
-        "gws drive files get --params '{\"fileId\":\"..\"}'",
         "gws drive files list --params '{}' --json '{}'",
         "gws drive files delete --params '{\"fileId\":\"123\"}'",
     ] {
-        assert_eq!(m.run(cmd).0, 125, "{cmd}")
+        // Writes and screening stay with the original; this cached document
+        // has no delete method, so that one is a usage error.
+        let expected = if cmd.contains("delete") || cmd.contains("--json") {
+            3
+        } else {
+            125
+        };
+        assert_eq!(m.run(cmd).0, expected, "{cmd}")
     }
-    for bad_doc in [
-        doc.replace("GET", "POST"),
-        doc.replace("www.googleapis.com", "example.invalid"),
-        doc.replace("v3", "v9"),
+    // A document which names another host, or no GET, sends nothing.
+    for (bad_doc, expected) in [
+        (doc.replace("GET", "POST"), 125),
+        (doc.replace("www.googleapis.com", "example.invalid"), 4),
     ] {
         fs::write(cache.join("drive_v3.json"), bad_doc).unwrap();
-        assert_eq!(m.run("gws drive files list").0, 125);
+        assert_eq!(m.run("gws drive files list").0, expected);
     }
     assert_eq!(m.log.lock().unwrap().len(), records.len());
     let stats = m.daemon.as_ref().unwrap().rpc(r#"{"op":"status"}"#);
@@ -810,18 +810,16 @@ fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
         m.success(&format!("printf '%s\\n' \"$({call})\"")),
         expected
     );
-    let bad = call.replace(":2", ":3");
-    let (rc, out, err) = m.run(&bad);
-    assert_eq!(rc, 1);
-    assert_eq!(out.lines().count(), 1);
-    assert!(err.contains("repeated Workspace page"));
+    // As gws does, a repeated page token is followed up to the page limit.
+    let repeated = m.success(&call.replace(":2", ":3"));
+    assert_eq!(repeated.lines().count(), 10);
     let (rc, out, err) = m.run(&call.replace(":2", ":4"));
     assert_eq!(rc, 1);
     assert_eq!(err, "error[api]: not permitted\n");
     assert!(out.starts_with("{\"files\":[],\"nextPageToken\":\"denied\"}\n"));
     assert!(out.contains("\"reason\": \"forbidden\""));
     let records = m.log.lock().unwrap().clone();
-    assert_eq!(records.len(), 14);
+    assert_eq!(records.len(), 22);
     assert_eq!(
         records
             .iter()
@@ -829,14 +827,8 @@ fn workspace_ndjson_pipes_limits_errors_and_substitutions() {
             .count(),
         4
     );
-    for bad in [
-        "--page-limit 2",
-        "--page-all --page-limit 0",
-        "--page-all --page-delay 60001",
-        "--page-all --page-limit nope",
-        "--page-all --params '{\"pageToken\":\"start\"}'",
-    ] {
-        assert_eq!(m.run(&format!("gws drive files list {bad}")).0, 125);
+    for bad in ["--page-limit nope", "--page-delay -1"] {
+        assert_eq!(m.run(&format!("gws drive files list {bad}")).0, 3, "{bad}");
     }
     assert_eq!(m.log.lock().unwrap().len(), records.len());
 }
@@ -1306,9 +1298,9 @@ fn workspace_large_utf8_pages_and_lossless_fallback() {
         name.len() + "{\"files\":[{\"name\":\"\"}]}\n".len()
     );
     assert!(result.contains(&name));
-    let (rc, out, _) = m.run(r#"gws drive files list --params '{"pageSize":9}'"#);
-    assert_eq!(rc, 125);
-    assert!(out.is_empty());
+    // An integer too large for 64 bits prints as gws prints it.
+    let out = m.success(r#"gws drive files list --params '{"pageSize":9}'"#);
+    assert!(out.contains("1.8446744073709552e+19"), "{out}");
     assert_eq!(m.log.lock().unwrap().len(), 2);
 }
 

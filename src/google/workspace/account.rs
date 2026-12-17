@@ -142,6 +142,8 @@ fn parse_file(path: &Path) -> Option<Credential> {
 pub(super) enum Failure {
     /// The original can handle this call.
     Fallback,
+    /// No credential of any kind is configured.
+    Missing,
     /// The stored login cannot be decrypted. The original would delete it, so
     /// this is reported instead: what was printed so far, and the message.
     Undecryptable(String, String),
@@ -167,6 +169,21 @@ fn load(env: &Env<'_>, store: &Store<'_>) -> Option<Loaded> {
         };
     }
     unencrypted(env, store).map(Loaded::Credential)
+}
+
+/// Whether any source of credentials is present, usable or not.
+fn configured(env: &Env<'_>, dir: &Path) -> bool {
+    let named = [
+        "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ];
+    let adc = env
+        .get("HOME")
+        .map(|home| Path::new(home).join(".config/gcloud/application_default_credentials.json"));
+    named.iter().any(|name| env.get(name).is_some())
+        || dir.join("credentials.enc").exists()
+        || dir.join("credentials.json").exists()
+        || adc.is_some_and(|path| path.exists())
 }
 
 fn unencrypted(env: &Env<'_>, store: &Store<'_>) -> Option<Credential> {
@@ -345,7 +362,14 @@ pub(super) fn access_token(
     let mut warnings = String::new();
     let backend = backend(env, &mut warnings);
     let store = store(env, &dir, backend);
-    match load(env, &store).ok_or(Failure::Fallback)? {
+    let loaded = load(env, &store).ok_or_else(|| {
+        if configured(env, &dir) {
+            Failure::Fallback
+        } else {
+            Failure::Missing
+        }
+    })?;
+    match loaded {
         Loaded::Undecryptable(detail) => Err(Failure::Undecryptable(
             warnings + &store.notice(),
             format!("Failed to decrypt credentials: {detail}. May have been created on a different machine."),

@@ -475,7 +475,10 @@ fn unusable_credentials_are_kept() {
         assert_eq!(out.status.code(), Some(125), "{cmd}: {out:?}");
         assert!(account.requests().iter().all(|r| !r.contains("Bearer")));
     };
-    fail(LIST);
+    // With no credential at all, gws sends the read without one.
+    let out = account.command(LIST).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(account.requests().iter().all(|r| !r.contains("Bearer")));
     account.put("credentials.json", user("fallback"));
     fail(&format!(
         "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/nonexistent {LIST}"

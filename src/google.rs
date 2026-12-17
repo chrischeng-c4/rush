@@ -15,10 +15,16 @@ mod kube;
 pub(crate) use kube::known_resource as kube_word;
 mod kustomize;
 pub(crate) mod storage;
+#[cfg(target_os = "macos")]
 mod workspace;
-pub(crate) use workspace::known_word as workspace_word;
 mod yaml;
 pub(crate) use yaml::render_with as render_yaml_with;
+
+/// The gws words which may appear in telemetry.
+pub(crate) fn workspace_word(word: &str) -> bool {
+    const WORDS: &str = "activities admin-reports auth calendar chat classroom conferenceRecords connections courses create customerUsageReports delete docs documents drive events export files forms get getContent gmail keep list logout meet messages modelarmor notes pages people permissions presentations projects reports responses schema script send sheets slides spaces spreadsheets status subscriptions tasklists tasks update users values versions workspaceevents +read";
+    WORDS.split(' ').any(|w| w == word)
+}
 
 pub(crate) fn stream_marker(name: &str) -> Option<&'static str> {
     match name.rsplit('/').next()? {
@@ -235,6 +241,7 @@ pub fn local(status: i32, stdout: String, stderr: String) -> CliOutput {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sort_keys(v: &mut Json) {
     match v {
         Json::Object(m) => {
@@ -248,6 +255,7 @@ fn sort_keys(v: &mut Json) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn pretty(mut v: Json) -> String {
     sort_keys(&mut v);
     let mut output = String::new();
@@ -296,10 +304,8 @@ pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
         "gsutil" if storage::hash::parse(args).is_some() => Some("in-process"),
         "gsutil" if storage::cat::command(args).is_some() => Some("daemon"),
         "gsutil" => storage::gsutil(args).map(|_| "daemon"),
-        "gws" if workspace::schema::supported(args) => Some("in-process"),
         #[cfg(target_os = "macos")]
-        "gws" if workspace::auth::parse(args).is_some() => Some("in-process"),
-        "gws" => workspace::parse(args).map(|_| "daemon"),
+        "gws" => workspace::status(args),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::parse(args).map(|q| q.status())
         }
@@ -332,12 +338,8 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
             }
             gcloud::run_gsutil(&argv[0], args, env)
         }
-        "gws" if workspace::schema::supported(args) => workspace::schema::run(args, env),
         #[cfg(target_os = "macos")]
-        "gws" if workspace::auth::parse(args).is_some() => {
-            workspace::auth::run(workspace::auth::parse(args)?, env)
-        }
-        "gws" => workspace::run(workspace::parse(args)?, env),
+        "gws" => workspace::execute(args, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::run(kube::parse(args)?, env)
         }
@@ -358,7 +360,7 @@ pub fn handle_read(req: &Json, client: Option<&mut crate::curl_ffi::CurlClient>)
         return http::fallback();
     };
     let result = match req.get_str("op") {
-        Some("gws_read") => workspace::request(req, c),
+        Some("gws_read") => workspace::serve(req, c),
         Some("kubectl_read") => kube::request(req, c),
         _ => None,
     };
@@ -407,7 +409,6 @@ mod tests {
             &["kubectl", "get", "pods/a", "b", "-o", "json"],
             &["kubectl", "config", "get-contexts", "--output=json"],
             &["kubectl", "get", "pods", "-o", "custom-columns"],
-            &["gws", "calendar", "events", "list", "--params", "{}"],
             &["other", "build"],
         ] {
             let words: Vec<_> = values.iter().map(|s| s.to_string()).collect();

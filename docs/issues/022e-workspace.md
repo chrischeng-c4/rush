@@ -10,11 +10,11 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 ## 進度與限制
 
-目前 16 個服務、39 個 GET 方法支援 `--params`、預設 JSON 與相同的 `--api-version`。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth status`、`export`、`logout` 由 Rush 原生處理。沿用 24 小時 Discovery 檔，冷啟動向公開 Discovery 取回並在 daemon 記憶體快取。`--page-all` 用每頁一筆 NDJSON 輸出，預設上限 10 頁、延遲 100 ms。原生子集允許 `--page-limit` 1–1000 及 `--page-delay` 0–60000 ms。`--format` 可用 json、csv、yaml、table。`gws schema <服務.資源.方法>` 和 `gws schema <服務.型別>` 只接受未過期且符合服務、版本、來源和方法的 Discovery 檔，不需要 token。`--resolve-refs` 支援本機無循環參照，展開深度限 48 層、額外複製預算 4 MiB。`auth login`、`auth setup` 也由 Rush 原生處理（[024 階段 b](024-gws-native.md)）。清理設定、其他 helper 和 workflow 交回原 CLI。
+所有服務與別名的指令樹由 Discovery 文件產生；所有 `GET` 方法、help、參數錯誤、`--params`、四種 `--format`、`--page-all`、`--output` 下載、`gws schema`、`gws generate-skills` 與 `sheets +read` 由 Rush 原生處理（[024 階段 c](024-gws-native.md#階段-c-的實作40)，與原版的差異也列在那裡）。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth` 的各子指令也由 Rush 處理。非 `GET` 方法、`--json`、`--upload`、清理設定、其他 helper 和 workflow 交回原 CLI。
 
 寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。
 
-原版 0.22.5 啟動時會載入從目前目錄往上找到的第一個 `.env`。Rush 不解析它：若內容出現 `GOOGLE_`、`GWS_`、proxy 或 CA／TLS 變數名稱（不分大小寫），或檔案無法讀取、不是一般檔案、超過 1 MiB，native 讀取與 `schema` 交回原 CLI。
+原版 0.22.5 啟動時會載入從目前目錄往上找到的第一個 `.env`。Rush 不解析它：若內容出現 `GOOGLE_`、`GWS_`、proxy 或 CA／TLS 變數名稱（不分大小寫），或檔案無法讀取、不是一般檔案、超過 1 MiB，整個 `gws` 指令交回原 CLI。
 
 ## 驗收
 
@@ -34,6 +34,7 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 - 參照版本見 [022 基準](022-google-cli.md#基準與移植來源)。尚未實測的版本與形式不計入已支援範圍。
 - [方法及參數明細](../../tests/fixtures/google/workspace/methods.json) 記錄可用命令、版本、實際主機、Discovery 修訂版、第一個 OAuth scope 與假參數。[來源說明](../../tests/fixtures/google/workspace/SOURCE.md) 說明重現步驟。呼叫端既有 token 沿用其原始授權，Rush 不自動要求額外 scope。
+- `tests/google_workspace_cli.rs` 重放 gws 0.22.5 錄下的 help、錯誤、請求、輸出、`schema` 與 skills。
 - `tests/google/reads.rs` 驗證 Discovery、quota、路徑編碼、跨工具 token 和 JSON 錯誤。`tests/google_cli.rs` 覆蓋無登入的 schema、快取過期及來源變更。雙 locale 實測 57 種 GET、分頁、格式、schema 與 +read 共 114 組相符。另以完整公開 Discovery 快取比對 39 個方法、39 個型別及 5 個參照展開案例，兩種 locale 共 166 組全部相符。
 - 效能與版本紀錄見 [BENCHMARKS.md](../../BENCHMARKS.md)。
 - 0.22.5 的 `gmail +read`、`gmail +triage`、`calendar +agenda` 與 `workflow +meeting-prep` 實測繞過 Discovery 快取內的測試端點。測試代理已在本機拒絕對外連線，沒有用實際帳戶驗證，保留外部執行。`+triage` 與 `+agenda` 即使提供 `--dry-run` 仍嘗試發出讀取，不能當作離線路徑。

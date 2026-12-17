@@ -1,0 +1,2514 @@
+@@case 92
+gws drive files list --params '{"q":"a b+c/é","pageSize":2,"corpora":"user","spaces":null}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 172
+GET /drive/v3/files?corpora=user&pageSize=2&q=a+b%2Bc%2F%C3%A9&spaces=null
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 69
+gws drive files list --params '{"fields":["a","b"],"pageSize":[1,2]}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 294
+Warning: parameter 'fields' is not marked as repeated; array value will be stringified. Use `gws schema` to check which parameters accept arrays.
+Warning: parameter 'pageSize' is not marked as repeated; array value will be stringified. Use `gws schema` to check which parameters accept arrays.
+
+@@files 0
+
+@@requests 169
+GET /drive/v3/files?fields=%5B%22a%22%2C%22b%22%5D&pageSize=%5B1%2C2%5D
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 82
+gws drive files list --params '{"unknown":{"k":[1,"x"]},"pageToken":"t","q":true}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 178
+GET /drive/v3/files?pageToken=t&q=true&unknown=%7B%22k%22%3A%5B1%2C%22x%22%5D%7D
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 84
+gws drive files get --params '{"fileId":"a/b c?#%é.~_-","supportsAllDrives":false}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 178
+GET /drive/v3/files/a%2Fb%20c%3F%23%25%C3%A9%2E%7E%5F%2D?supportsAllDrives=false
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 43
+gws drive files get --params '{"fileId":7}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 119
+GET /drive/v3/files/7
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 88
+gws sheets spreadsheets values get --params '{"spreadsheetId":"ID","range":"S 1!A1:B2"}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 144
+GET /v4/spreadsheets/ID/values/S%201%21A1%3AB2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 80
+gws sheets spreadsheets get --params '{"spreadsheetId":"ID","ranges":["A","B"]}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 139
+GET /v4/spreadsheets/ID?ranges=A&ranges=B
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 51
+gws sheets +read --spreadsheet ID --range 'S!A1:B5'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 140
+GET /v4/spreadsheets/ID/values/S%21A1%3AB5
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 56
+gws sheets +read --spreadsheet ID --range A --format csv
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 130
+GET /v4/spreadsheets/ID/values/A
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 77
+gws gmail users messages list --params '{"userId":"me","labelIds":["A","B"]}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 151
+GET /gmail/v1/users/me/messages?labelIds=A&labelIds=B
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws slides presentations get --params '{"presentationId":"p/1"}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 123
+GET /v1/presentations/p/1
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 52
+gws chat spaces get --params '{"name":"spaces/abc"}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 116
+GET /v1/spaces/abc
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 53
+gws chat spaces get --params '{"name":"spaces/../x"}'
+@@exit 1
+3
+@@stdout 163
+{
+  "error": {
+    "code": 400,
+    "message": "Resource name must not contain path traversal ('..') segments: spaces/../x",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 94
+error[validation]: Resource name must not contain path traversal ('..') segments: spaces/../x
+
+@@files 0
+
+@@requests 0
+
+@@case 52
+gws chat spaces get --params '{"name":"spaces/a?b"}'
+@@exit 1
+3
+@@stdout 142
+{
+  "error": {
+    "code": 400,
+    "message": "Resource name must not contain '?' or '#': spaces/a?b",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 73
+error[validation]: Resource name must not contain '?' or '#': spaces/a?b
+
+@@files 0
+
+@@requests 0
+
+@@case 84
+gws people people get --params '{"resourceName":"people/me","personFields":"names"}'
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 134
+GET /v1/people/me?personFields=names
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 37
+gws drive --api-version v3 files list
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 117
+GET /drive/v3/files
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 23
+gws drive:v3 files list
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 117
+GET /drive/v3/files
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 37
+gws --api-version=v3 drive files list
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 117
+GET /drive/v3/files
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+GOOGLE_WORKSPACE_PROJECT_ID=my-project gws drive files list
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 149
+GET /drive/v3/files
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+x-goog-user-project: my-project
+
+
+@@case 63
+gws drive files list --params '{"q":"records"}' --format 'json'
+@@exit 1
+0
+@@stdout 383
+{
+  "files": [
+    {
+      "id": "1",
+      "name": "測試, 一",
+      "ok": true,
+      "size": 10
+    },
+    {
+      "id": "22",
+      "meta": {
+        "a": {
+          "b": "x"
+        }
+      },
+      "more": null,
+      "note": "line\nbreak \"quoted\" \\ back",
+      "tags": [
+        "p",
+        "q"
+      ]
+    }
+  ],
+  "kind": "drive#fileList",
+  "nextPageToken": "t"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"rows"}' --format 'json'
+@@exit 1
+0
+@@stdout 196
+{
+  "range": "A1:B2",
+  "values": [
+    [
+      "abc",
+      "a\"b",
+      5,
+      null
+    ],
+    [
+      "line\nbreak",
+      false,
+      1.5,
+      [
+        1,
+        2
+      ]
+    ]
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"plain"}' --format 'json'
+@@exit 1
+0
+@@stdout 253
+{
+  "a": "é",
+  "arr": [],
+  "b": 1,
+  "big": 12345678901234567890,
+  "ctl": "\u0007\u001b[31m",
+  "e": 1000.0,
+  "f": 1.5,
+  "huge": 1.2345678901234568e+29,
+  "large": 1e+300,
+  "neg": -0.0,
+  "nil": null,
+  "o": {},
+  "small": 1e-7,
+  "tiny": 1e-6
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"nested"}' --format 'json'
+@@exit 1
+0
+@@stdout 219
+{
+  "a": {
+    "b": {
+      "c": [
+        {
+          "d": 1
+        },
+        {
+          "d": 2,
+          "e": "m\nn"
+        }
+      ],
+      "f": {}
+    }
+  },
+  "g": [
+    [
+      1,
+      2
+    ],
+    []
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files list --params '{"q":"scalars"}' --format 'json'
+@@exit 1
+0
+@@stdout 33
+[
+  1,
+  "two",
+  true,
+  null
+]
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 65
+gws drive files list --params '{"q":"emptylist"}' --format 'json'
+@@exit 1
+0
+@@stdout 48
+{
+  "files": [],
+  "items": [],
+  "kind": "x"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"records"}' --format 'table'
+@@exit 1
+0
+@@stdout 409
+id  name   ok    size  meta.a.b  more  note                        tags
+──  ─────  ────  ────  ────────  ────  ──────────────────────────  ────
+1   測試, 一  true  10                                                    
+22                     x               line
+break "quoted" \ back  p, q
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"rows"}' --format 'table'
+@@exit 1
+0
+@@stdout 173
+                            
+────────────────────────────
+abc, a"b, 5,                
+line
+break, false, 1.5, 1, 2
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"plain"}' --format 'table'
+@@exit 1
+0
+@@stdout 183
+a      é
+arr    
+b      1
+big    12345678901234567890
+ctl    [31m
+e      1000.0
+f      1.5
+huge   1.2345678901234568e+29
+large  1e+300
+neg    -0.0
+nil    
+small  1e-7
+tiny   1e-6
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files list --params '{"q":"nested"}' --format 'table'
+@@exit 1
+0
+@@stdout 29
+    
+────
+1, 2
+    
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"scalars"}' --format 'table'
+@@exit 1
+0
+@@stdout 39
+    
+────
+1   
+two 
+true
+    
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 66
+gws drive files list --params '{"q":"emptylist"}' --format 'table'
+@@exit 1
+0
+@@stdout 26
+files  
+items  
+kind   x
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files list --params '{"q":"records"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 269
+
+files:
+  - 
+    id: "1"
+    name: "測試, 一"
+    ok: true
+    size: 10
+  - 
+    id: "22"
+    meta:
+      a:
+        b: "x"
+    more: null
+    note: |
+      line
+      break "quoted" \ back
+    tags:
+      - "p"
+      - "q"
+kind: "drive#fileList"
+nextPageToken: "t"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"rows"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 162
+
+range: "A1:B2"
+values:
+  - 
+    - "abc"
+    - "a\"b"
+    - 5
+    - null
+  - 
+    - |
+        line
+        break
+    - false
+    - 1.5
+    - 
+      - 1
+      - 2
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"plain"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 169
+
+a: "é"
+arr:[]
+b: 1
+big: 12345678901234567890
+ctl: "[31m"
+e: 1000.0
+f: 1.5
+huge: 1.2345678901234568e+29
+large: 1e+300
+neg: -0.0
+nil: null
+o:{}
+small: 1e-7
+tiny: 1e-6
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"nested"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 137
+
+a:
+  b:
+    c:
+      - 
+        d: 1
+      - 
+        d: 2
+        e: |
+          m
+          n
+    f:{}
+g:
+  - 
+    - 1
+    - 2
+  - []
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files list --params '{"q":"scalars"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 27
+
+- 1
+- "two"
+- true
+- null
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 65
+gws drive files list --params '{"q":"emptylist"}' --format 'yaml'
+@@exit 1
+0
+@@stdout 29
+
+files:[]
+items:[]
+kind: "x"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"records"}' --format 'yml'
+@@exit 1
+0
+@@stdout 269
+
+files:
+  - 
+    id: "1"
+    name: "測試, 一"
+    ok: true
+    size: 10
+  - 
+    id: "22"
+    meta:
+      a:
+        b: "x"
+    more: null
+    note: |
+      line
+      break "quoted" \ back
+    tags:
+      - "p"
+      - "q"
+kind: "drive#fileList"
+nextPageToken: "t"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+gws drive files list --params '{"q":"rows"}' --format 'yml'
+@@exit 1
+0
+@@stdout 162
+
+range: "A1:B2"
+values:
+  - 
+    - "abc"
+    - "a\"b"
+    - 5
+    - null
+  - 
+    - |
+        line
+        break
+    - false
+    - 1.5
+    - 
+      - 1
+      - 2
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"plain"}' --format 'yml'
+@@exit 1
+0
+@@stdout 169
+
+a: "é"
+arr:[]
+b: 1
+big: 12345678901234567890
+ctl: "[31m"
+e: 1000.0
+f: 1.5
+huge: 1.2345678901234568e+29
+large: 1e+300
+neg: -0.0
+nil: null
+o:{}
+small: 1e-7
+tiny: 1e-6
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"nested"}' --format 'yml'
+@@exit 1
+0
+@@stdout 137
+
+a:
+  b:
+    c:
+      - 
+        d: 1
+      - 
+        d: 2
+        e: |
+          m
+          n
+    f:{}
+g:
+  - 
+    - 1
+    - 2
+  - []
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"scalars"}' --format 'yml'
+@@exit 1
+0
+@@stdout 27
+
+- 1
+- "two"
+- true
+- null
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"emptylist"}' --format 'yml'
+@@exit 1
+0
+@@stdout 29
+
+files:[]
+items:[]
+kind: "x"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"records"}' --format 'csv'
+@@exit 1
+0
+@@stdout 134
+id,name,ok,size,meta,more,note,tags
+1,"測試, 一",true,10,,,,
+22,,,,"{""a"":{""b"":""x""}}",,"line
+break ""quoted"" \ back","p, q"
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+gws drive files list --params '{"q":"rows"}' --format 'csv'
+@@exit 1
+0
+@@stdout 45
+abc,"a""b",5,
+"line
+break",false,1.5,"1, 2"
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"plain"}' --format 'csv'
+@@exit 1
+0
+@@stdout 196
+{"a":"é","arr":[],"b":1,"big":12345678901234567890,"ctl":"\u0007\u001b[31m","e":1000.0,"f":1.5,"huge":1.2345678901234568e+29,"large":1e+300,"neg":-0.0,"nil":null,"o":{},"small":1e-7,"tiny":1e-6}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"nested"}' --format 'csv'
+@@exit 1
+0
+@@stdout 6
+1,2
+
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"scalars"}' --format 'csv'
+@@exit 1
+0
+@@stdout 13
+1
+two
+true
+
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"emptylist"}' --format 'csv'
+@@exit 1
+0
+@@stdout 35
+{"files":[],"items":[],"kind":"x"}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"records"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 409
+id  name   ok    size  meta.a.b  more  note                        tags
+──  ─────  ────  ────  ────────  ────  ──────────────────────────  ────
+1   測試, 一  true  10                                                    
+22                     x               line
+break "quoted" \ back  p, q
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"rows"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 173
+                            
+────────────────────────────
+abc, a"b, 5,                
+line
+break, false, 1.5, 1, 2
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"plain"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 183
+a      é
+arr    
+b      1
+big    12345678901234567890
+ctl    [31m
+e      1000.0
+f      1.5
+huge   1.2345678901234568e+29
+large  1e+300
+neg    -0.0
+nil    
+small  1e-7
+tiny   1e-6
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files list --params '{"q":"nested"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 29
+    
+────
+1, 2
+    
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"scalars"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 39
+    
+────
+1   
+two 
+true
+    
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 66
+gws drive files list --params '{"q":"emptylist"}' --format 'TABLE'
+@@exit 1
+0
+@@stdout 26
+files  
+items  
+kind   x
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"records"}' --format 'xml'
+@@exit 1
+0
+@@stdout 383
+{
+  "files": [
+    {
+      "id": "1",
+      "name": "測試, 一",
+      "ok": true,
+      "size": 10
+    },
+    {
+      "id": "22",
+      "meta": {
+        "a": {
+          "b": "x"
+        }
+      },
+      "more": null,
+      "note": "line\nbreak \"quoted\" \\ back",
+      "tags": [
+        "p",
+        "q"
+      ]
+    }
+  ],
+  "kind": "drive#fileList",
+  "nextPageToken": "t"
+}
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+gws drive files list --params '{"q":"rows"}' --format 'xml'
+@@exit 1
+0
+@@stdout 196
+{
+  "range": "A1:B2",
+  "values": [
+    [
+      "abc",
+      "a\"b",
+      5,
+      null
+    ],
+    [
+      "line\nbreak",
+      false,
+      1.5,
+      [
+        1,
+        2
+      ]
+    ]
+  ]
+}
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"plain"}' --format 'xml'
+@@exit 1
+0
+@@stdout 253
+{
+  "a": "é",
+  "arr": [],
+  "b": 1,
+  "big": 12345678901234567890,
+  "ctl": "\u0007\u001b[31m",
+  "e": 1000.0,
+  "f": 1.5,
+  "huge": 1.2345678901234568e+29,
+  "large": 1e+300,
+  "neg": -0.0,
+  "nil": null,
+  "o": {},
+  "small": 1e-7,
+  "tiny": 1e-6
+}
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"nested"}' --format 'xml'
+@@exit 1
+0
+@@stdout 219
+{
+  "a": {
+    "b": {
+      "c": [
+        {
+          "d": 1
+        },
+        {
+          "d": 2,
+          "e": "m\nn"
+        }
+      ],
+      "f": {}
+    }
+  },
+  "g": [
+    [
+      1,
+      2
+    ],
+    []
+  ]
+}
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 62
+gws drive files list --params '{"q":"scalars"}' --format 'xml'
+@@exit 1
+0
+@@stdout 33
+[
+  1,
+  "two",
+  true,
+  null
+]
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files list --params '{"q":"emptylist"}' --format 'xml'
+@@exit 1
+0
+@@stdout 48
+{
+  "files": [],
+  "items": [],
+  "kind": "x"
+}
+
+@@stderr 99
+warning: unknown output format 'xml'; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+gws drive files list --params '{"q":"records"}' --format ''
+@@exit 1
+0
+@@stdout 383
+{
+  "files": [
+    {
+      "id": "1",
+      "name": "測試, 一",
+      "ok": true,
+      "size": 10
+    },
+    {
+      "id": "22",
+      "meta": {
+        "a": {
+          "b": "x"
+        }
+      },
+      "more": null,
+      "note": "line\nbreak \"quoted\" \\ back",
+      "tags": [
+        "p",
+        "q"
+      ]
+    }
+  ],
+  "kind": "drive#fileList",
+  "nextPageToken": "t"
+}
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=records
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 56
+gws drive files list --params '{"q":"rows"}' --format ''
+@@exit 1
+0
+@@stdout 196
+{
+  "range": "A1:B2",
+  "values": [
+    [
+      "abc",
+      "a\"b",
+      5,
+      null
+    ],
+    [
+      "line\nbreak",
+      false,
+      1.5,
+      [
+        1,
+        2
+      ]
+    ]
+  ]
+}
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files?q=rows
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 57
+gws drive files list --params '{"q":"plain"}' --format ''
+@@exit 1
+0
+@@stdout 253
+{
+  "a": "é",
+  "arr": [],
+  "b": 1,
+  "big": 12345678901234567890,
+  "ctl": "\u0007\u001b[31m",
+  "e": 1000.0,
+  "f": 1.5,
+  "huge": 1.2345678901234568e+29,
+  "large": 1e+300,
+  "neg": -0.0,
+  "nil": null,
+  "o": {},
+  "small": 1e-7,
+  "tiny": 1e-6
+}
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=plain
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 58
+gws drive files list --params '{"q":"nested"}' --format ''
+@@exit 1
+0
+@@stdout 219
+{
+  "a": {
+    "b": {
+      "c": [
+        {
+          "d": 1
+        },
+        {
+          "d": 2,
+          "e": "m\nn"
+        }
+      ],
+      "f": {}
+    }
+  },
+  "g": [
+    [
+      1,
+      2
+    ],
+    []
+  ]
+}
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files?q=nested
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 59
+gws drive files list --params '{"q":"scalars"}' --format ''
+@@exit 1
+0
+@@stdout 33
+[
+  1,
+  "two",
+  true,
+  null
+]
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files?q=scalars
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files list --params '{"q":"emptylist"}' --format ''
+@@exit 1
+0
+@@stdout 48
+{
+  "files": [],
+  "items": [],
+  "kind": "x"
+}
+
+@@stderr 96
+warning: unknown output format ''; falling back to json (valid options: json, table, yaml, csv)
+
+@@files 0
+
+@@requests 129
+GET /drive/v3/files?q=emptylist
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 85
+gws drive files list --params '{"q":"paged"}' --page-all --page-delay 0 --format json
+@@exit 1
+0
+@@stdout 130
+{"files":[{"id":"1","n":{"a":1},"t":["x","y"]}],"kind":"x","nextPageToken":"t2"}
+{"files":[{"id":"2","n":{"a":1},"t":["x","y"]}]}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 263
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+GET /drive/v3/files?q=paged&pageToken=t2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 86
+gws drive files list --params '{"q":"paged"}' --page-all --page-delay 0 --format table
+@@exit 1
+0
+@@stdout 76
+id  n.a  t   
+──  ───  ────
+1   1    x, y
+
+2   1    x, y
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 263
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+GET /drive/v3/files?q=paged&pageToken=t2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 85
+gws drive files list --params '{"q":"paged"}' --page-all --page-delay 0 --format yaml
+@@exit 1
+0
+@@stdout 186
+---
+
+files:
+  - 
+    id: "1"
+    n:
+      a: 1
+    t:
+      - "x"
+      - "y"
+kind: "x"
+nextPageToken: "t2"
+---
+
+files:
+  - 
+    id: "2"
+    n:
+      a: 1
+    t:
+      - "x"
+      - "y"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 263
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+GET /drive/v3/files?q=paged&pageToken=t2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 84
+gws drive files list --params '{"q":"paged"}' --page-all --page-delay 0 --format csv
+@@exit 1
+0
+@@stdout 51
+id,n,t
+1,"{""a"":1}","x, y"
+
+2,"{""a"":1}","x, y"
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 263
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+GET /drive/v3/files?q=paged&pageToken=t2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 71
+gws drive files list --params '{"q":"paged"}' --page-all --page-limit 1
+@@exit 1
+0
+@@stdout 81
+{"files":[{"id":"1","n":{"a":1},"t":["x","y"]}],"kind":"x","nextPageToken":"t2"}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 71
+gws drive files list --params '{"q":"paged"}' --page-all --page-limit 0
+@@exit 1
+0
+@@stdout 81
+{"files":[{"id":"1","n":{"a":1},"t":["x","y"]}],"kind":"x","nextPageToken":"t2"}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+gws drive files list --params '{"q":"paged"}' --page-limit 5
+@@exit 1
+0
+@@stdout 173
+{
+  "files": [
+    {
+      "id": "1",
+      "n": {
+        "a": 1
+      },
+      "t": [
+        "x",
+        "y"
+      ]
+    }
+  ],
+  "kind": "x",
+  "nextPageToken": "t2"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files?q=paged
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 73
+gws drive files list --params '{"q":"lasterr"}' --page-all --page-delay 0
+@@exit 1
+1
+@@stdout 131
+{"files":[{"id":"1"}],"nextPageToken":"t2"}
+{
+  "error": {
+    "code": 500,
+    "message": "boom",
+    "reason": "httpError"
+  }
+}
+
+@@stderr 17
+error[api]: boom
+
+@@files 0
+
+@@requests 267
+GET /drive/v3/files?q=lasterr
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+GET /drive/v3/files?q=lasterr&pageToken=t2
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 51
+gws drive files get --params '{"fileId":"notjson"}'
+@@exit 1
+0
+@@stdout 12
+oops <html>
+
+@@stderr 0
+
+@@files 0
+
+@@requests 125
+GET /drive/v3/files/notjson
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 53
+gws drive files get --params '{"fileId":"emptybody"}'
+@@exit 1
+0
+@@stdout 0
+
+@@stderr 0
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files/emptybody
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 50
+gws drive files get --params '{"fileId":"err500"}'
+@@exit 1
+1
+@@stdout 96
+{
+  "error": {
+    "code": 500,
+    "message": "boom\u001b[0m",
+    "reason": "httpError"
+  }
+}
+
+@@stderr 20
+error[api]: boom[0m
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files/err500
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 50
+gws drive files get --params '{"fileId":"err403"}'
+@@exit 1
+1
+@@stdout 96
+{
+  "error": {
+    "code": 403,
+    "message": "not permitted",
+    "reason": "forbidden"
+  }
+}
+
+@@stderr 26
+error[api]: not permitted
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files/err403
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 50
+gws drive files get --params '{"fileId":"err404"}'
+@@exit 1
+1
+@@stdout 89
+{
+  "error": {
+    "code": 404,
+    "message": "missing",
+    "reason": "notFound"
+  }
+}
+
+@@stderr 20
+error[api]: missing
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files/err404
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 52
+gws drive files get --params '{"fileId":"disabled"}'
+@@exit 1
+1
+@@stdout 231
+{
+  "error": {
+    "code": 403,
+    "enable_url": "https://example.invalid/a?b=1",
+    "message": "API has not been used. Enable it by visiting https://example.invalid/a?b=1. then retry.",
+    "reason": "accessNotConfigured"
+  }
+}
+
+@@stderr 172
+
+error[api]: hint: API not enabled for your GCP project.
+      Enable it at: https://example.invalid/a?b=1
+      After enabling, wait a few seconds and retry your command.
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files/disabled
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 52
+gws drive files get --params '{"fileId":"noreason"}'
+@@exit 1
+1
+@@stdout 94
+{
+  "error": {
+    "code": 418,
+    "message": "Unknown error",
+    "reason": "unknown"
+  }
+}
+
+@@stderr 26
+error[api]: Unknown error
+
+@@files 0
+
+@@requests 126
+GET /drive/v3/files/noreason
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 53
+gws drive files get --params '{"fileId":"stringerr"}'
+@@exit 1
+1
+@@stdout 116
+{
+  "error": {
+    "code": 400,
+    "message": "{\"message\":\"no error object\"}",
+    "reason": "httpError"
+  }
+}
+
+@@stderr 42
+error[api]: {"message":"no error object"}
+
+@@files 0
+
+@@requests 127
+GET /drive/v3/files/stringerr
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 50
+gws drive files get --params '{"fileId":"err401"}'
+@@exit 1
+1
+@@stdout 95
+{
+  "error": {
+    "code": 401,
+    "message": "login required",
+    "reason": "unknown"
+  }
+}
+
+@@stderr 27
+error[api]: login required
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files/err401
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 50
+gws drive files get --params '{"fileId":"notype"}'
+@@exit 1
+0
+@@stdout 14
+{
+  "ok": 1
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 124
+GET /drive/v3/files/notype
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 61
+gws drive files get --params '{"fileId":"pdf","alt":"media"}'
+@@exit 1
+0
+@@stdout 105
+{
+  "bytes": 7,
+  "mimeType": "application/pdf",
+  "saved_file": "download.pdf",
+  "status": "success"
+}
+
+@@stderr 0
+
+@@files 21
+download.pdf:%PDF �
+
+@@requests 131
+GET /drive/v3/files/pdf?alt=media
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 66
+gws drive files get --params '{"fileId":"textfile","alt":"media"}'
+@@exit 1
+0
+@@stdout 115
+{
+  "bytes": 6,
+  "mimeType": "text/plain; charset=UTF-8",
+  "saved_file": "download.txt",
+  "status": "success"
+}
+
+@@stderr 0
+
+@@files 20
+download.txt:hello
+
+
+@@requests 136
+GET /drive/v3/files/textfile?alt=media
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 63
+gws drive files get --params '{"fileId":"octet","alt":"media"}'
+@@exit 1
+0
+@@stdout 114
+{
+  "bytes": 2,
+  "mimeType": "application/octet-stream",
+  "saved_file": "download.bin",
+  "status": "success"
+}
+
+@@stderr 0
+
+@@files 16
+download.bin: 
+
+@@requests 133
+GET /drive/v3/files/octet?alt=media
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 67
+gws drive files get --params '{"fileId":"sheetfile","alt":"media"}'
+@@exit 1
+0
+@@stdout 155
+{
+  "bytes": 4,
+  "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "saved_file": "download.xml",
+  "status": "success"
+}
+
+@@stderr 0
+
+@@files 18
+download.xml:PK
+
+@@requests 137
+GET /drive/v3/files/sheetfile?alt=media
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 58
+gws drive files get --params '{"fileId":"pdf"}' -o out.bin
+@@exit 1
+0
+@@stdout 105
+{
+  "bytes": 7,
+  "mimeType": "application/pdf",
+  "saved_file": "WORK/out.bin",
+  "status": "success"
+}
+
+@@stderr 0
+
+@@files 16
+out.bin:%PDF �
+
+@@requests 121
+GET /drive/v3/files/pdf
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 86
+gws drive files get --params '{"fileId":"pdf"}' --output=sub/../out.pdf --format table
+@@exit 1
+0
+@@stdout 88
+bytes       7
+mimeType    application/pdf
+saved_file  WORK/out.pdf
+status      success
+
+
+@@stderr 0
+
+@@files 16
+out.pdf:%PDF �
+
+@@requests 121
+GET /drive/v3/files/pdf
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 64
+gws drive files get --params '{"fileId":"pdf"}' -o missing/dir/x
+@@exit 1
+5
+@@stdout 155
+{
+  "error": {
+    "code": 500,
+    "message": "Failed to create output file: No such file or directory (os error 2)",
+    "reason": "internalError"
+  }
+}
+
+@@stderr 36
+error: Failed to create output file
+
+@@files 0
+
+@@requests 121
+GET /drive/v3/files/pdf
+accept: */*
+authorization: Bearer fake-token
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 30
+gws drive files list --dry-run
+@@exit 1
+0
+@@stdout 150
+{
+  "body": null,
+  "dry_run": true,
+  "is_multipart_upload": false,
+  "method": "GET",
+  "query_params": [],
+  "url": "http://HOST/drive/v3/files"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 85
+gws drive files get --params '{"fileId":"a b","fields":"id"}' --dry-run --format yaml
+@@exit 1
+0
+@@stdout 152
+
+body: null
+dry_run: true
+is_multipart_upload: false
+method: "GET"
+query_params:
+  - 
+    - "fields"
+    - "id"
+url: "http://HOST/drive/v3/files/a%20b"
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 56
+gws drive files list --page-all --dry-run --format table
+@@exit 1
+0
+@@stdout 171
+body                 
+dry_run              true
+is_multipart_upload  false
+method               GET
+query_params         
+url                  http://HOST/drive/v3/files
+
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 60
+NOTOKEN=1 gws drive files get --params '{"fileId":"err401"}'
+@@exit 1
+2
+@@stdout 223
+{
+  "error": {
+    "code": 401,
+    "message": "Access denied. No credentials provided. Run `gws auth login` or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE to an OAuth credentials JSON file.",
+    "reason": "authError"
+  }
+}
+
+@@stderr 154
+error[auth]: Access denied. No credentials provided. Run `gws auth login` or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE to an OAuth credentials JSON file.
+
+@@files 0
+
+@@requests 91
+GET /drive/v3/files/err401
+accept: */*
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 60
+NOTOKEN=1 gws drive files get --params '{"fileId":"err403"}'
+@@exit 1
+2
+@@stdout 223
+{
+  "error": {
+    "code": 401,
+    "message": "Access denied. No credentials provided. Run `gws auth login` or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE to an OAuth credentials JSON file.",
+    "reason": "authError"
+  }
+}
+
+@@stderr 154
+error[auth]: Access denied. No credentials provided. Run `gws auth login` or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE to an OAuth credentials JSON file.
+
+@@files 0
+
+@@requests 91
+GET /drive/v3/files/err403
+accept: */*
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+
+@@case 30
+NOTOKEN=1 gws drive files list
+@@exit 1
+0
+@@stdout 17
+{
+  "ok": true
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 84
+GET /drive/v3/files
+accept: */*
+x-goog-api-client: gl-rust/google-workspace-0.22.5
+
+

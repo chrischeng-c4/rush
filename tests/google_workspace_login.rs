@@ -751,22 +751,10 @@ fn the_url_is_shown_while_login_waits_in_pipelines_and_substitutions() {
 #[test]
 fn unsupported_forms_are_left_to_the_original() {
     let home = Home::new();
+    // Help and usage errors are answered here, as gws does; see
+    // tests/google_workspace_cli.rs.
     for script in [
-        "gws auth login --bogus",
-        "gws auth login --readonly --full",
-        "gws auth login --scopes a --readonly",
-        "gws auth login --full --full",
-        "gws auth login --scopes",
-        "gws auth login -s",
-        "gws auth login extra",
-        "gws auth login --help",
-        "gws auth setup --bogus",
-        "gws auth setup --project",
-        "gws auth setup --dry-run --dry-run",
-        "gws auth setup -h",
         "gws auth setup --project=-x",
-        "gws auth setup --project -x",
-        "gws auth setup extra",
         "HTTPS_PROXY=http://127.0.0.1:1 gws auth login",
         "HTTPS_PROXY=http://127.0.0.1:1 gws auth setup --dry-run",
         "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws auth login",

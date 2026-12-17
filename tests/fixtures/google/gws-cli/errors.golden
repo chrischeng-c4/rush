@@ -1,0 +1,2619 @@
+@@case 28
+gws drive files list --bogus
+@@exit 1
+3
+@@stdout 207
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 133
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 26
+gws drive files list --pag
+@@exit 1
+3
+@@stdout 256
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--pag' found\n\n  tip: a similar argument exists: '--page-all'\n\nUsage: gws files list --page-all\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 180
+error[validation]: error: unexpected argument '--pag' found
+
+  tip: a similar argument exists: '--page-all'
+
+Usage: gws files list --page-all
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 29
+gws drive files list --params
+@@exit 1
+3
+@@stdout 200
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--params <JSON>' but none was supplied\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 128
+error[validation]: error: a value is required for '--params <JSON>' but none was supplied
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws drive files list --page-limit x
+@@exit 1
+3
+@@stdout 208
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value 'x' for '--page-limit <N>': invalid digit found in string\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 136
+error[validation]: error: invalid value 'x' for '--page-limit <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 36
+gws drive files list --page-limit -1
+@@exit 1
+3
+@@stdout 202
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '-1' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 128
+error[validation]: error: unexpected argument '-1' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 44
+gws drive files list --page-limit 4294967296
+@@exit 1
+3
+@@stdout 223
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value '4294967296' for '--page-limit <N>': 4294967296 is not in 0..=4294967295\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 151
+error[validation]: error: invalid value '4294967296' for '--page-limit <N>': 4294967296 is not in 0..=4294967295
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws drive files list --page-limit=
+@@exit 1
+3
+@@stdout 216
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value '' for '--page-limit <N>': cannot parse integer from empty string\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 144
+error[validation]: error: invalid value '' for '--page-limit <N>': cannot parse integer from empty string
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws drive files list --page-delay x
+@@exit 1
+3
+@@stdout 209
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value 'x' for '--page-delay <MS>': invalid digit found in string\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 137
+error[validation]: error: invalid value 'x' for '--page-delay <MS>': invalid digit found in string
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --page-all=1
+@@exit 1
+3
+@@stdout 239
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected value '1' for '--page-all' found; no more were expected\n\nUsage: gws files list --page-all\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 165
+error[validation]: error: unexpected value '1' for '--page-all' found; no more were expected
+
+Usage: gws files list --page-all
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 48
+gws drive files list --params '{}' --params '{}'
+@@exit 1
+3
+@@stdout 232
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--params <JSON>' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 158
+error[validation]: error: the argument '--params <JSON>' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws drive files list --page-all --page-all
+@@exit 1
+3
+@@stdout 227
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--page-all' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 153
+error[validation]: error: the argument '--page-all' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 47
+gws drive files list --format json --format csv
+@@exit 1
+3
+@@stdout 234
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--format <FORMAT>' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 160
+error[validation]: error: the argument '--format <FORMAT>' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 26
+gws drive files list extra
+@@exit 1
+3
+@@stdout 205
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument 'extra' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 131
+error[validation]: error: unexpected argument 'extra' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws drive files list -x
+@@exit 1
+3
+@@stdout 202
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '-x' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 128
+error[validation]: error: unexpected argument '-x' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws drive files list -o
+@@exit 1
+3
+@@stdout 200
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--output <PATH>' but none was supplied\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 128
+error[validation]: error: a value is required for '--output <PATH>' but none was supplied
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws drive files list --json '{}'
+@@exit 1
+3
+@@stdout 206
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--json' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 132
+error[validation]: error: unexpected argument '--json' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws drive files list --upload f
+@@exit 1
+3
+@@stdout 208
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--upload' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 134
+error[validation]: error: unexpected argument '--upload' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --forma json
+@@exit 1
+3
+@@stdout 263
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--forma' found\n\n  tip: a similar argument exists: '--format'\n\nUsage: gws files list --format <FORMAT>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 187
+error[validation]: error: unexpected argument '--forma' found
+
+  tip: a similar argument exists: '--format'
+
+Usage: gws files list --format <FORMAT>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --parms '{}'
+@@exit 1
+3
+@@stdout 261
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--parms' found\n\n  tip: a similar argument exists: '--params'\n\nUsage: gws files list --params <JSON>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 185
+error[validation]: error: unexpected argument '--parms' found
+
+  tip: a similar argument exists: '--params'
+
+Usage: gws files list --params <JSON>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 29
+gws drive files list -- extra
+@@exit 1
+3
+@@stdout 205
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument 'extra' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 131
+error[validation]: error: unexpected argument 'extra' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws drive files list - 
+@@exit 1
+3
+@@stdout 201
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '-' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 127
+error[validation]: error: unexpected argument '-' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 40
+gws drive files list --dry-run --dry-run
+@@exit 1
+3
+@@stdout 226
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--dry-run' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 152
+error[validation]: error: the argument '--dry-run' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws drive files list --page-limt 2
+@@exit 1
+3
+@@stdout 270
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--page-limt' found\n\n  tip: a similar argument exists: '--page-limit'\n\nUsage: gws files list --page-limit <N>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 194
+error[validation]: error: unexpected argument '--page-limt' found
+
+  tip: a similar argument exists: '--page-limit'
+
+Usage: gws files list --page-limit <N>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --sanitise x
+@@exit 1
+3
+@@stdout 272
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--sanitise' found\n\n  tip: a similar argument exists: '--sanitize'\n\nUsage: gws files list --sanitize <TEMPLATE>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 196
+error[validation]: error: unexpected argument '--sanitise' found
+
+  tip: a similar argument exists: '--sanitize'
+
+Usage: gws files list --sanitize <TEMPLATE>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws drive files list --output a --output b
+@@exit 1
+3
+@@stdout 232
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--output <PATH>' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 158
+error[validation]: error: the argument '--output <PATH>' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 28
+gws drive files list -oa -ob
+@@exit 1
+3
+@@stdout 232
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--output <PATH>' cannot be used multiple times\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 158
+error[validation]: error: the argument '--output <PATH>' cannot be used multiple times
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 28
+gws drive files list --helpp
+@@exit 1
+3
+@@stdout 250
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--helpp' found\n\n  tip: a similar argument exists: '--help'\n\nUsage: gws files list --help\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 174
+error[validation]: error: unexpected argument '--helpp' found
+
+  tip: a similar argument exists: '--help'
+
+Usage: gws files list --help
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 30
+gws drive files list --version
+@@exit 1
+3
+@@stdout 209
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--version' found\n\nUsage: gws files list [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 135
+error[validation]: error: unexpected argument '--version' found
+
+Usage: gws files list [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 24
+gws drive files list -hx
+@@exit 1
+0
+@@stdout 1073
+Lists the user's files. For more information, see Search for files and folders. This method accepts the `q` parameter, which is a search query combining one or more search terms.
+
+Usage: gws files list [OPTIONS]
+
+Options:
+      --params <JSON>        JSON string for URL/Query parameters
+      --sanitize <TEMPLATE>  Sanitize API responses through a Model Armor template. Requires cloud-platform scope. Format: projects/PROJECT/locations/LOCATION/templates/TEMPLATE. Also reads GWS_SANITIZE_TEMPLATE env var.
+      --dry-run              Validate the request locally without sending it to the API
+  -o, --output <PATH>        Output file path for binary responses
+      --format <FORMAT>      Output format: json (default), table, yaml, csv
+      --page-all             Auto-paginate through all results, outputting one JSON line per page (NDJSON)
+      --page-limit <N>       Maximum number of pages to fetch when using --page-all (default: 10)
+      --page-delay <MS>      Delay in milliseconds between page fetches (default: 100)
+  -h, --help                 Print help
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws drive files list --params x
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: expected value at line 1 column 1",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: expected value at line 1 column 1
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --params '{'
+@@exit 1
+3
+@@stdout 158
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: EOF while parsing an object at line 1 column 1",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 89
+error[validation]: Invalid --params JSON: EOF while parsing an object at line 1 column 1
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws drive files list --params '[1]'
+@@exit 1
+3
+@@stdout 169
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: sequence, expected a map at line 1 column 0",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 100
+error[validation]: Invalid --params JSON: invalid type: sequence, expected a map at line 1 column 0
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws drive files list --params '"a"'
+@@exit 1
+3
+@@stdout 173
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: string \"a\", expected a map at line 1 column 3",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 102
+error[validation]: Invalid --params JSON: invalid type: string "a", expected a map at line 1 column 3
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws drive files list --params 1
+@@exit 1
+3
+@@stdout 172
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: integer `1`, expected a map at line 1 column 1",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 103
+error[validation]: Invalid --params JSON: invalid type: integer `1`, expected a map at line 1 column 1
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list --params 1.5
+@@exit 1
+3
+@@stdout 181
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: floating point `1.5`, expected a map at line 1 column 3",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 112
+error[validation]: Invalid --params JSON: invalid type: floating point `1.5`, expected a map at line 1 column 3
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws drive files list --params true
+@@exit 1
+3
+@@stdout 175
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: boolean `true`, expected a map at line 1 column 4",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 106
+error[validation]: Invalid --params JSON: invalid type: boolean `true`, expected a map at line 1 column 4
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws drive files list --params null
+@@exit 1
+3
+@@stdout 165
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid type: null, expected a map at line 1 column 4",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 96
+error[validation]: Invalid --params JSON: invalid type: null, expected a map at line 1 column 4
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws drive files list --params ''
+@@exit 1
+3
+@@stdout 156
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: EOF while parsing a value at line 1 column 0",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 87
+error[validation]: Invalid --params JSON: EOF while parsing a value at line 1 column 0
+
+@@files 0
+
+@@requests 0
+
+@@case 40
+gws drive files list --params '{"a":1,}'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: trailing comma at line 1 column 8",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: trailing comma at line 1 column 8
+
+@@files 0
+
+@@requests 0
+
+@@case 39
+gws drive files list --params '{"a" 1}'
+@@exit 1
+3
+@@stdout 143
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: expected `:` at line 1 column 6",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 74
+error[validation]: Invalid --params JSON: expected `:` at line 1 column 6
+
+@@files 0
+
+@@requests 0
+
+@@case 37
+gws drive files list --params '{a:1}'
+@@exit 1
+3
+@@stdout 151
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: key must be a string at line 1 column 2",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 82
+error[validation]: Invalid --params JSON: key must be a string at line 1 column 2
+
+@@files 0
+
+@@requests 0
+
+@@case 40
+gws drive files list --params '{"a":01}'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid number at line 1 column 7",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: invalid number at line 1 column 7
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws drive files list --params '{"a":"\q"}'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: invalid escape at line 1 column 8",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: invalid escape at line 1 column 8
+
+@@files 0
+
+@@requests 0
+
+@@case 41
+gws drive files list --params '{"a":tru}'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: expected ident at line 1 column 9",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: expected ident at line 1 column 9
+
+@@files 0
+
+@@requests 0
+
+@@case 36
+gws drive files list --params '{} x'
+@@exit 1
+3
+@@stdout 150
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: trailing characters at line 1 column 4",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 81
+error[validation]: Invalid --params JSON: trailing characters at line 1 column 4
+
+@@files 0
+
+@@requests 0
+
+@@case 40
+gws drive files list --params '{
+"a": }'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: expected value at line 2 column 6",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: expected value at line 2 column 6
+
+@@files 0
+
+@@requests 0
+
+@@case 39
+gws drive files list --params '{"é":}'
+@@exit 1
+3
+@@stdout 145
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid --params JSON: expected value at line 1 column 7",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 76
+error[validation]: Invalid --params JSON: expected value at line 1 column 7
+
+@@files 0
+
+@@requests 0
+
+@@case 33
+gws drive files list -o ../escape
+@@exit 1
+3
+@@stdout 174
+{
+  "error": {
+    "code": 400,
+    "message": "--output '../escape' resolves to 'TEMP/escape' which is outside the current directory",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 105
+error[validation]: --output '../escape' resolves to 'TEMP/escape' which is outside the current directory
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws drive files list -o /etc/escape
+@@exit 1
+3
+@@stdout 184
+{
+  "error": {
+    "code": 400,
+    "message": "--output '/etc/escape' resolves to '/private/etc/escape' which is outside the current directory",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 115
+error[validation]: --output '/etc/escape' resolves to '/private/etc/escape' which is outside the current directory
+
+@@files 0
+
+@@requests 0
+
+@@case 19
+gws drive files lst
+@@exit 1
+3
+@@stdout 269
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'lst'\n\n  tip: some similar subcommands exist: 'listLabels', 'list'\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 193
+error[validation]: error: unrecognized subcommand 'lst'
+
+  tip: some similar subcommands exist: 'listLabels', 'list'
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 14
+gws drive file
+@@exit 1
+3
+@@stdout 248
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'file'\n\n  tip: a similar subcommand exists: 'files'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 172
+error[validation]: error: unrecognized subcommand 'file'
+
+  tip: a similar subcommand exists: 'files'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 20
+gws drive filez list
+@@exit 1
+3
+@@stdout 249
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'filez'\n\n  tip: a similar subcommand exists: 'files'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 173
+error[validation]: error: unrecognized subcommand 'filez'
+
+  tip: a similar subcommand exists: 'files'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 20
+gws drive files nope
+@@exit 1
+3
+@@stdout 207
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'nope'\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 133
+error[validation]: error: unrecognized subcommand 'nope'
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 13
+gws drive zzz
+@@exit 1
+3
+@@stdout 200
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'zzz'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 126
+error[validation]: error: unrecognized subcommand 'zzz'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 15
+gws drive files
+@@exit 1
+3
+@@stdout 2681
+{
+  "error": {
+    "code": 400,
+    "message": "Operations on the 'files' resource\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nCommands:\n  copy              Creates a copy of a file and applies any requested updates with patch semantics. For more information, see Create and manage files.\n  create            Creates a file. For more information, see Create and manage files.\n  delete            Permanently deletes a file owned by the user without moving it to the trash. For more information, see Trash or delete files and folders.\n  download          Downloads the content of a file. For more information, see Download and export files. Operations are valid for 24 hours from the time of creation.\n  emptyTrash        Permanently deletes all of the user's trashed files. For more information, see Trash or delete files and folders.\n  export            Exports a Google Workspace document to the requested MIME type and returns exported byte content. For more information, see Download and export files.\n  generateCseToken  Generates a CSE token which can be used to create or update CSE files.\n  generateIds       Generates a set of file IDs which can be provided in create or copy requests. For more information, see Create and manage files.\n  get               Gets a file's metadata or content by ID. For more information, see Search for files and folders.\n  list              Lists the user's files. For more information, see Search for files and folders. This method accepts the `q` parameter, which is a search query combining one or more search terms.\n  listLabels        Lists the labels on a file. For more information, see List labels on a file.\n  modifyLabels      Modifies the set of labels applied to a file. For more information, see Set a label field on a file. Returns a list of the labels that were added or modified.\n  update            Updates a file's metadata, content, or both. When calling this method, only populate fields in the request that you want to modify.\n  watch             Subscribes to changes to a file. For more information, see Notifications for resource changes.\n  help              Print this message or the help of the given subcommand(s)\n\nOptions:\n      --sanitize <TEMPLATE>  Sanitize API responses through a Model Armor template. Requires cloud-platform scope. Format: projects/PROJECT/locations/LOCATION/templates/TEMPLATE. Also reads GWS_SANITIZE_TEMPLATE env var.\n      --dry-run              Validate the request locally without sending it to the API\n      --format <FORMAT>      Output format: json (default), table, yaml, csv\n  -h, --help                 Print help\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 2586
+error[validation]: Operations on the 'files' resource
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+Commands:
+  copy              Creates a copy of a file and applies any requested updates with patch semantics. For more information, see Create and manage files.
+  create            Creates a file. For more information, see Create and manage files.
+  delete            Permanently deletes a file owned by the user without moving it to the trash. For more information, see Trash or delete files and folders.
+  download          Downloads the content of a file. For more information, see Download and export files. Operations are valid for 24 hours from the time of creation.
+  emptyTrash        Permanently deletes all of the user's trashed files. For more information, see Trash or delete files and folders.
+  export            Exports a Google Workspace document to the requested MIME type and returns exported byte content. For more information, see Download and export files.
+  generateCseToken  Generates a CSE token which can be used to create or update CSE files.
+  generateIds       Generates a set of file IDs which can be provided in create or copy requests. For more information, see Create and manage files.
+  get               Gets a file's metadata or content by ID. For more information, see Search for files and folders.
+  list              Lists the user's files. For more information, see Search for files and folders. This method accepts the `q` parameter, which is a search query combining one or more search terms.
+  listLabels        Lists the labels on a file. For more information, see List labels on a file.
+  modifyLabels      Modifies the set of labels applied to a file. For more information, see Set a label field on a file. Returns a list of the labels that were added or modified.
+  update            Updates a file's metadata, content, or both. When calling this method, only populate fields in the request that you want to modify.
+  watch             Subscribes to changes to a file. For more information, see Notifications for resource changes.
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+      --sanitize <TEMPLATE>  Sanitize API responses through a Model Armor template. Requires cloud-platform scope. Format: projects/PROJECT/locations/LOCATION/templates/TEMPLATE. Also reads GWS_SANITIZE_TEMPLATE env var.
+      --dry-run              Validate the request locally without sending it to the API
+      --format <FORMAT>      Output format: json (default), table, yaml, csv
+  -h, --help                 Print help
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws drive --format json
+@@exit 1
+3
+@@stdout 397
+{
+  "error": {
+    "code": 400,
+    "message": "error: 'gws' requires a subcommand but one was not provided\n  [subcommands: +upload, about, accessproposals, approvals, apps, changes, channels, comments, drives, files, operations, permissions, replies, revisions, teamdrives, help]\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 322
+error[validation]: error: 'gws' requires a subcommand but one was not provided
+  [subcommands: +upload, about, accessproposals, approvals, apps, changes, channels, comments, drives, files, operations, permissions, replies, revisions, teamdrives, help]
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws drive files --dry-run
+@@exit 1
+3
+@@stdout 393
+{
+  "error": {
+    "code": 400,
+    "message": "error: 'gws files' requires a subcommand but one was not provided\n  [subcommands: copy, create, delete, download, emptyTrash, export, generateCseToken, generateIds, get, list, listLabels, modifyLabels, update, watch, help]\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 318
+error[validation]: error: 'gws files' requires a subcommand but one was not provided
+  [subcommands: copy, create, delete, download, emptyTrash, export, generateCseToken, generateIds, get, list, listLabels, modifyLabels, update, watch, help]
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 19
+gws drive --version
+@@exit 1
+3
+@@stdout 208
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--version' found\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 134
+error[validation]: error: unexpected argument '--version' found
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 28
+gws drive --bogus files list
+@@exit 1
+3
+@@stdout 206
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 132
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws drive files --page-all list
+@@exit 1
+3
+@@stdout 250
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--page-all' found\n\n  tip: 'list --page-all' exists\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 174
+error[validation]: error: unexpected argument '--page-all' found
+
+  tip: 'list --page-all' exists
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws drive files --params '{}' list
+@@exit 1
+3
+@@stdout 246
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--params' found\n\n  tip: 'list --params' exists\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 170
+error[validation]: error: unexpected argument '--params' found
+
+  tip: 'list --params' exists
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws drive help files nope
+@@exit 1
+3
+@@stdout 207
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'nope'\n\nUsage: gws files [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 133
+error[validation]: error: unrecognized subcommand 'nope'
+
+Usage: gws files [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 19
+gws drive help nope
+@@exit 1
+3
+@@stdout 201
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'nope'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 127
+error[validation]: error: unrecognized subcommand 'nope'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 18
+gws drive +uplod x
+@@exit 1
+3
+@@stdout 252
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand '+uplod'\n\n  tip: a similar subcommand exists: '+upload'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 176
+error[validation]: error: unrecognized subcommand '+uplod'
+
+  tip: a similar subcommand exists: '+upload'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 17
+gws drive +upload
+@@exit 1
+3
+@@stdout 227
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  <file>\n\nUsage: gws +upload <file>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 152
+error[validation]: error: the following required arguments were not provided:
+  <file>
+
+Usage: gws +upload <file>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 21
+gws drive +upload a b
+@@exit 1
+3
+@@stdout 205
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument 'b' found\n\nUsage: gws +upload [OPTIONS] <file>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 131
+error[validation]: error: unexpected argument 'b' found
+
+Usage: gws +upload [OPTIONS] <file>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 29
+gws drive +upload --parnt x a
+@@exit 1
+3
+@@stdout 263
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--parnt' found\n\n  tip: a similar argument exists: '--parent'\n\nUsage: gws +upload --parent <ID> <file>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 187
+error[validation]: error: unexpected argument '--parnt' found
+
+  tip: a similar argument exists: '--parent'
+
+Usage: gws +upload --parent <ID> <file>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 16
+gws sheets +read
+@@exit 1
+3
+@@stdout 284
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --spreadsheet <ID>\n  --range <RANGE>\n\nUsage: gws +read --spreadsheet <ID> --range <RANGE>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 208
+error[validation]: error: the following required arguments were not provided:
+  --spreadsheet <ID>
+  --range <RANGE>
+
+Usage: gws +read --spreadsheet <ID> --range <RANGE>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws sheets +read --spreadsheet x
+@@exit 1
+3
+@@stdout 262
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --range <RANGE>\n\nUsage: gws +read --spreadsheet <ID> --range <RANGE>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 187
+error[validation]: error: the following required arguments were not provided:
+  --range <RANGE>
+
+Usage: gws +read --spreadsheet <ID> --range <RANGE>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 26
+gws sheets +read --range x
+@@exit 1
+3
+@@stdout 265
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --spreadsheet <ID>\n\nUsage: gws +read --spreadsheet <ID> --range <RANGE>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 190
+error[validation]: error: the following required arguments were not provided:
+  --spreadsheet <ID>
+
+Usage: gws +read --spreadsheet <ID> --range <RANGE>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 20
+gws calendar +insert
+@@exit 1
+3
+@@stdout 309
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --summary <TEXT>\n  --start <TIME>\n  --end <TIME>\n\nUsage: gws +insert --summary <TEXT> --start <TIME> --end <TIME>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 232
+error[validation]: error: the following required arguments were not provided:
+  --summary <TEXT>
+  --start <TIME>
+  --end <TIME>
+
+Usage: gws +insert --summary <TEXT> --start <TIME> --end <TIME>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws calendar +insert --summary a
+@@exit 1
+3
+@@stdout 289
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --start <TIME>\n  --end <TIME>\n\nUsage: gws +insert --summary <TEXT> --start <TIME> --end <TIME>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 213
+error[validation]: error: the following required arguments were not provided:
+  --start <TIME>
+  --end <TIME>
+
+Usage: gws +insert --summary <TEXT> --start <TIME> --end <TIME>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 28
+gws calendar +agenda --bogus
+@@exit 1
+3
+@@stdout 204
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: gws +agenda [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 130
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: gws +agenda [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 14
+gws chat +send
+@@exit 1
+3
+@@stdout 272
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --space <NAME>\n  --text <TEXT>\n\nUsage: gws +send --space <NAME> --text <TEXT>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 196
+error[validation]: error: the following required arguments were not provided:
+  --space <NAME>
+  --text <TEXT>
+
+Usage: gws +send --space <NAME> --text <TEXT>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 15
+gws gmail +send
+@@exit 1
+3
+@@stdout 313
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --to <EMAILS>\n  --subject <SUBJECT>\n  --body <TEXT>\n\nUsage: gws +send --to <EMAILS> --subject <SUBJECT> --body <TEXT>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 236
+error[validation]: error: the following required arguments were not provided:
+  --to <EMAILS>
+  --subject <SUBJECT>
+  --body <TEXT>
+
+Usage: gws +send --to <EMAILS> --subject <SUBJECT> --body <TEXT>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws gmail +send --to a --subject b
+@@exit 1
+3
+@@stdout 273
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --body <TEXT>\n\nUsage: gws +send --to <EMAILS> --subject <SUBJECT> --body <TEXT>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 198
+error[validation]: error: the following required arguments were not provided:
+  --body <TEXT>
+
+Usage: gws +send --to <EMAILS> --subject <SUBJECT> --body <TEXT>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws gmail +read --id a --format xml
+@@exit 1
+3
+@@stdout 213
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value 'xml' for '--format <format>'\n  [possible values: text, json]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 140
+error[validation]: error: invalid value 'xml' for '--format <format>'
+  [possible values: text, json]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws gmail +read --id a --format ''
+@@exit 1
+3
+@@stdout 235
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--format <format>' but none was supplied\n  [possible values: text, json]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 162
+error[validation]: error: a value is required for '--format <format>' but none was supplied
+  [possible values: text, json]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws gmail +watch --msg-format x
+@@exit 1
+3
+@@stdout 233
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value 'x' for '--msg-format <FORMAT>'\n  [possible values: full, metadata, minimal, raw]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 160
+error[validation]: error: invalid value 'x' for '--msg-format <FORMAT>'
+  [possible values: full, metadata, minimal, raw]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws gmail +reply --body x
+@@exit 1
+3
+@@stdout 262
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --message-id <ID>\n\nUsage: gws +reply --message-id <ID> --body <TEXT>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 187
+error[validation]: error: the following required arguments were not provided:
+  --message-id <ID>
+
+Usage: gws +reply --message-id <ID> --body <TEXT>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 15
+gws gmail +read
+@@exit 1
+3
+@@stdout 231
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --id <ID>\n\nUsage: gws +read --id <ID>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 156
+error[validation]: error: the following required arguments were not provided:
+  --id <ID>
+
+Usage: gws +read --id <ID>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws modelarmor +create-template --preset x
+@@exit 1
+3
+@@stdout 210
+{
+  "error": {
+    "code": 400,
+    "message": "error: invalid value 'x' for '--preset <PRESET>'\n  [possible values: jailbreak]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 137
+error[validation]: error: invalid value 'x' for '--preset <PRESET>'
+  [possible values: jailbreak]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 31
+gws modelarmor +sanitize-prompt
+@@exit 1
+3
+@@stdout 258
+{
+  "error": {
+    "code": 400,
+    "message": "error: the following required arguments were not provided:\n  --template <NAME>\n\nUsage: gws +sanitize-prompt --template <NAME>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 183
+error[validation]: error: the following required arguments were not provided:
+  --template <NAME>
+
+Usage: gws +sanitize-prompt --template <NAME>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws events +renew --bogus
+@@exit 1
+3
+@@stdout 203
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: gws +renew [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 129
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: gws +renew [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 34
+gws workflow +meeting-prep --bogus
+@@exit 1
+3
+@@stdout 210
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: gws +meeting-prep [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 136
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: gws +meeting-prep [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 17
+gws workflow nope
+@@exit 1
+3
+@@stdout 201
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'nope'\n\nUsage: gws [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 127
+error[validation]: error: unrecognized subcommand 'nope'
+
+Usage: gws [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 19
+gws drive files get
+@@exit 1
+3
+@@stdout 155
+{
+  "error": {
+    "code": 400,
+    "message": "Required path parameter fileId is missing. Provide it via --params",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 86
+error[validation]: Required path parameter fileId is missing. Provide it via --params
+
+@@files 0
+
+@@requests 0
+
+@@case 51
+gws drive permissions get --params '{"fileId":"a"}'
+@@exit 1
+3
+@@stdout 161
+{
+  "error": {
+    "code": 400,
+    "message": "Required path parameter permissionId is missing. Provide it via --params",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 92
+error[validation]: Required path parameter permissionId is missing. Provide it via --params
+
+@@files 0
+
+@@requests 0
+
+@@case 50
+gws gmail users messages get --params '{"id":"a"}'
+@@exit 1
+3
+@@stdout 155
+{
+  "error": {
+    "code": 400,
+    "message": "Required path parameter userId is missing. Provide it via --params",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 86
+error[validation]: Required path parameter userId is missing. Provide it via --params
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws drive files get --params '{"other":1}'
+@@exit 1
+3
+@@stdout 155
+{
+  "error": {
+    "code": 400,
+    "message": "Required path parameter fileId is missing. Provide it via --params",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 86
+error[validation]: Required path parameter fileId is missing. Provide it via --params
+
+@@files 0
+
+@@requests 0
+
+@@case 14
+gws auth bogus
+@@exit 1
+3
+@@stdout 241
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'bogus'\n\n  tip: a similar subcommand exists: 'logout'\n\nUsage: auth [COMMAND]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 165
+error[validation]: error: unrecognized subcommand 'bogus'
+
+  tip: a similar subcommand exists: 'logout'
+
+Usage: auth [COMMAND]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 13
+gws auth logn
+@@exit 1
+3
+@@stdout 252
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'logn'\n\n  tip: some similar subcommands exist: 'logout', 'login'\n\nUsage: auth [COMMAND]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 176
+error[validation]: error: unrecognized subcommand 'logn'
+
+  tip: some similar subcommands exist: 'logout', 'login'
+
+Usage: auth [COMMAND]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 16
+gws auth --bogus
+@@exit 1
+3
+@@stdout 197
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: auth [COMMAND]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 123
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: auth [COMMAND]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 22
+gws auth login --bogus
+@@exit 1
+3
+@@stdout 203
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: auth login [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 129
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: auth login [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws auth login --readonly --full
+@@exit 1
+3
+@@stdout 223
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--readonly' cannot be used with '--full'\n\nUsage: auth login --readonly\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 149
+error[validation]: error: the argument '--readonly' cannot be used with '--full'
+
+Usage: auth login --readonly
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 36
+gws auth login --scopes a --readonly
+@@exit 1
+3
+@@stdout 241
+{
+  "error": {
+    "code": 400,
+    "message": "error: the argument '--scopes <scopes>' cannot be used with '--readonly'\n\nUsage: auth login --scopes <scopes>\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 167
+error[validation]: error: the argument '--scopes <scopes>' cannot be used with '--readonly'
+
+Usage: auth login --scopes <scopes>
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws auth login --scopes
+@@exit 1
+3
+@@stdout 202
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--scopes <scopes>' but none was supplied\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 130
+error[validation]: error: a value is required for '--scopes <scopes>' but none was supplied
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 23
+gws auth status --bogus
+@@exit 1
+3
+@@stdout 194
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: auth status\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 120
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: auth status
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 21
+gws auth status extra
+@@exit 1
+3
+@@stdout 192
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument 'extra' found\n\nUsage: auth status\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 118
+error[validation]: error: unexpected argument 'extra' found
+
+Usage: auth status
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws auth export --unmaskd
+@@exit 1
+3
+@@stdout 257
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--unmaskd' found\n\n  tip: a similar argument exists: '--unmasked'\n\nUsage: auth export --unmasked\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 181
+error[validation]: error: unexpected argument '--unmaskd' found
+
+  tip: a similar argument exists: '--unmasked'
+
+Usage: auth export --unmasked
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 17
+gws auth login -s
+@@exit 1
+3
+@@stdout 206
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--services <services>' but none was supplied\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 134
+error[validation]: error: a value is required for '--services <services>' but none was supplied
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 19
+gws auth help bogus
+@@exit 1
+3
+@@stdout 193
+{
+  "error": {
+    "code": 400,
+    "message": "error: unrecognized subcommand 'bogus'\n\nUsage: auth [COMMAND]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 119
+error[validation]: error: unrecognized subcommand 'bogus'
+
+Usage: auth [COMMAND]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 22
+gws auth setup --bogus
+@@exit 1
+3
+@@stdout 198
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument '--bogus' found\n\nUsage: setup [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 124
+error[validation]: error: unexpected argument '--bogus' found
+
+Usage: setup [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 24
+gws auth setup --project
+@@exit 1
+3
+@@stdout 199
+{
+  "error": {
+    "code": 400,
+    "message": "error: a value is required for '--project <id>' but none was supplied\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 127
+error[validation]: error: a value is required for '--project <id>' but none was supplied
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 20
+gws auth setup extra
+@@exit 1
+3
+@@stdout 196
+{
+  "error": {
+    "code": 400,
+    "message": "error: unexpected argument 'extra' found\n\nUsage: setup [OPTIONS]\n\nFor more information, try '--help'.\n",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 122
+error[validation]: error: unexpected argument 'extra' found
+
+Usage: setup [OPTIONS]
+
+For more information, try '--help'.
+
+
+@@files 0
+
+@@requests 0
+
+@@case 10
+gws schema
+@@exit 1
+3
+@@stdout 185
+{
+  "error": {
+    "code": 400,
+    "message": "Usage: gws schema <service.resource.method> (e.g., gws schema drive.files.list) [--resolve-refs]",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 116
+error[validation]: Usage: gws schema <service.resource.method> (e.g., gws schema drive.files.list) [--resolve-refs]
+
+@@files 0
+
+@@requests 0
+
+@@case 16
+gws schema drive
+@@exit 1
+3
+@@stdout 177
+{
+  "error": {
+    "code": 400,
+    "message": "Schema path must be at least 'service.Message' or 'service.resource.method', got 'drive'",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 108
+error[validation]: Schema path must be at least 'service.Message' or 'service.resource.method', got 'drive'
+
+@@files 0
+
+@@requests 0
+
+@@case 26
+gws schema nope.files.list
+@@exit 1
+3
+@@stdout 339
+{
+  "error": {
+    "code": 400,
+    "message": "Unknown service 'nope'. Known services: drive, sheets, gmail, calendar, admin-reports, reports, docs, slides, tasks, people, chat, classroom, forms, keep, meet, events, modelarmor, workflow, wf, script. Use '<api>:<version>' syntax for unlisted APIs.",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 270
+error[validation]: Unknown service 'nope'. Known services: drive, sheets, gmail, calendar, admin-reports, reports, docs, slides, tasks, people, chat, classroom, forms, keep, meet, events, modelarmor, workflow, wf, script. Use '<api>:<version>' syntax for unlisted APIs.
+
+@@files 0
+
+@@requests 0
+

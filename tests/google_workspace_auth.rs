@@ -406,11 +406,6 @@ fn other_forms_are_left_to_the_original() {
     let home = Home::new("unsupported");
     home.put("credentials.json", USER);
     for cmd in [
-        "gws auth",
-        "gws auth status --bogus",
-        "gws auth export --unmasked x",
-        "gws auth export --unmasked --unmasked",
-        "gws auth logout extra",
         "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws auth status",
         "HTTPS_PROXY=http://127.0.0.1:1 gws auth status",
     ] {

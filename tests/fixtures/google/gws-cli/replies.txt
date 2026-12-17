@@ -1,0 +1,25 @@
+# marker in the request target|status|content type|extra header|body (\n and \xNN escapes)
+q=records|200|application/json; charset=UTF-8||{"kind":"drive#fileList","files":[{"id":"1","name":"\xe6\xb8\xac\xe8\xa9\xa6, \xe4\xb8\x80","size":10,"ok":true},{"id":"22","more":null,"meta":{"a":{"b":"x"}},"tags":["p","q"],"note":"line\\nbreak \\"quoted\\" \\\\ back"}],"nextPageToken":"t"}
+q=rows|200|application/json||{"range":"A1:B2","values":[["abc","a\\"b",5,null],["line\\nbreak",false,1.5,[1,2]]]}
+q=plain|200|application/json||{"b":1,"a":"\xc3\xa9","f":1.50,"big":12345678901234567890,"huge":123456789012345678901234567890,"e":1e3,"tiny":0.000001,"small":1e-7,"neg":-0.0,"large":1e300,"nil":null,"arr":[],"o":{},"ctl":"\\u0007\\u001b[31m"}
+q=nested|200|application/json||{"a":{"b":{"c":[{"d":1},{"d":2,"e":"m\\nn"}],"f":{}}},"g":[[1,2],[]]}
+q=scalars|200|application/json||[1,"two",true,null]
+q=emptylist|200|application/json||{"kind":"x","items":[],"files":[]}
+q=paged&pageToken=t2|200|application/json||{"files":[{"id":"2","n":{"a":1},"t":["x","y"]}]}
+q=paged|200|application/json||{"kind":"x","files":[{"id":"1","n":{"a":1},"t":["x","y"]}],"nextPageToken":"t2"}
+q=lasterr&pageToken=t2|500|text/plain||boom
+q=lasterr|200|application/json||{"files":[{"id":"1"}],"nextPageToken":"t2"}
+/files/notjson|200|application/json||oops <html>
+/files/emptybody|200|application/json||
+/files/notype|200|||{"ok":1}
+/files/err500|500|text/plain||boom\x1b[0m
+/files/err403|403|application/json||{"error":{"code":403,"message":"not permitted","errors":[{"reason":"forbidden"}]}}
+/files/err404|404|application/json||{"error":{"message":"missing","reason":"notFound"}}
+/files/disabled|403|application/json||{"error":{"code":403,"message":"API has not been used. Enable it by visiting https://example.invalid/a?b=1. then retry.","errors":[{"reason":"accessNotConfigured"}]}}
+/files/noreason|418|application/json||{"error":{}}
+/files/stringerr|400|application/json||{"message":"no error object"}
+/files/err401|401|application/json||{"error":{"code":401,"message":"login required"}}
+/files/pdf|200|application/pdf||%PDF\x00\x01\xff
+/files/textfile|200|text/plain; charset=UTF-8||hello\n
+/files/octet|200|application/octet-stream||\x00\x01
+/files/sheetfile|200|application/vnd.openxmlformats-officedocument.spreadsheetml.sheet||PK\x03\x04
