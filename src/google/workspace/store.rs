@@ -2,8 +2,8 @@
 //! tag. The key is 32 bytes in base64, in the keychain or `.encryption_key`.
 //!
 //! Unlike the original, nothing here destroys a login it cannot read: an
-//! existing key is never replaced, no keychain item is ever made, and the key
-//! file goes only when it merely repeats the keychain's key.
+//! existing key is never replaced, only `auth login` makes a keychain item, and
+//! reading removes the key file only when it repeats the keychain's key.
 use super::encoding::{base64, base64_decode};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 pub(super) trait Keyring {
     /// `Ok(None)`: there is no item. `Err`: it cannot be read now.
     fn get(&self) -> Result<Option<Vec<u8>>, ()>;
+    /// Make the item. `Err` if it exists or cannot be written.
+    fn add(&self, value: &[u8]) -> Result<(), ()>;
 }
+
+const NO_KEYRING: &str = "OS keyring failed: the gws-cli item cannot be read or written. Set GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file to use file storage.";
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Error {
@@ -141,8 +145,7 @@ impl Store<'_> {
         if self.keyring.is_some() || self.key_file().symlink_metadata().is_ok() {
             return None;
         }
-        let mut key = [0; 32];
-        SystemRandom::new().fill(&mut key).ok()?;
+        let key = new_key()?;
         self.directory()?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -157,14 +160,67 @@ impl Store<'_> {
 
     pub fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
         let key = self.key_for_writing()?;
+        self.seal(&key, plain)
+    }
+
+    fn seal(&self, key: &Key, plain: &[u8]) -> Option<Vec<u8>> {
         self.used.set(true);
         let mut nonce = [0; 12];
         SystemRandom::new().fill(&mut nonce).ok()?;
         let mut data = plain.to_vec();
-        cipher(&key)?
+        cipher(key)?
             .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
             .ok()?;
         Some([&nonce[..], &data].concat())
+    }
+
+    /// Whether a login could be saved, asked before the user is sent to Google.
+    pub fn login_possible(&self) -> Result<(), String> {
+        match &self.keyring {
+            Some(ring) => match ring.get() {
+                Ok(Some(value)) if decode_key(&value).is_none() => Err(NO_KEYRING.into()),
+                Ok(_) => Ok(()),
+                Err(()) => Err(NO_KEYRING.into()),
+            },
+            None => Ok(()),
+        }
+    }
+
+    /// The key a new login is encrypted with, as the original chooses it: the
+    /// keychain item, else one made from the key file or from nothing.
+    fn login_key(&self) -> Result<Key, String> {
+        let Some(ring) = &self.keyring else {
+            return self
+                .key_for_writing()
+                .ok_or_else(|| "key file exists but is corrupt".into());
+        };
+        self.login_possible()?;
+        if let Ok(Some(key)) = self.keyring_key() {
+            return Ok(key);
+        }
+        let key = self.file_key().or_else(new_key).ok_or(NO_KEYRING)?;
+        match ring.add(base64(&key).as_bytes()) {
+            Ok(()) => Ok(key),
+            // Someone else made the item meanwhile.
+            Err(()) => self
+                .keyring_key()
+                .ok()
+                .flatten()
+                .ok_or_else(|| NO_KEYRING.into()),
+        }
+    }
+
+    /// Write `credentials.enc` for a completed login.
+    pub fn save_login(&self, plain: &[u8]) -> Result<(), String> {
+        let key = self.login_key()?;
+        self.seal(&key, plain)
+            .and_then(|data| self.write("credentials.enc", &data))
+            .ok_or("the file cannot be written")?;
+        // With the key in the keychain, a key file has nothing left to open.
+        if self.keyring.is_some() {
+            let _ = std::fs::remove_file(self.key_file());
+        }
+        Ok(())
     }
 
     fn directory(&self) -> Option<()> {
@@ -193,6 +249,12 @@ impl Store<'_> {
         }
         written.ok()
     }
+}
+
+fn new_key() -> Option<Key> {
+    let mut key = [0; 32];
+    SystemRandom::new().fill(&mut key).ok()?;
+    Some(key)
 }
 
 fn cipher(key: &Key) -> Option<LessSafeKey> {
@@ -224,6 +286,17 @@ mod tests {
     impl Keyring for Fake {
         fn get(&self) -> Result<Option<Vec<u8>>, ()> {
             self.0.borrow().clone()
+        }
+
+        fn add(&self, value: &[u8]) -> Result<(), ()> {
+            let mut item = self.0.borrow_mut();
+            match *item {
+                Ok(None) => {
+                    *item = Ok(Some(value.to_vec()));
+                    Ok(())
+                }
+                _ => Err(()),
+            }
         }
     }
 
@@ -321,6 +394,47 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("token_cache.json")).unwrap(), b"two");
         assert_eq!(file.write("missing/name", b"x"), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_login_makes_the_keyring_item_the_original_reads() {
+        let dir = std::env::temp_dir().join(format!("rush-gws39-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key_file = dir.join(".encryption_key");
+        let item = |ring: &Fake| ring.get().unwrap().map(|v| decode_key(&v).unwrap());
+
+        // An empty keyring and no key file: a new key becomes the item.
+        let ring = Fake(Rc::new(RefCell::new(Ok(None))));
+        let s = store(&dir, Some(&ring));
+        s.save_login(b"login").unwrap();
+        assert!(item(&ring).is_some() && !key_file.exists());
+        let data = std::fs::read(dir.join("credentials.enc")).unwrap();
+        assert_eq!(s.decrypt(&data).unwrap(), b"login");
+
+        // An existing item is used and left as it is.
+        let before = item(&ring);
+        store(&dir, Some(&ring)).save_login(b"again").unwrap();
+        assert_eq!(item(&ring), before);
+
+        // A key file alone moves into the keyring and goes.
+        std::fs::write(&key_file, base64(&[3; 32])).unwrap();
+        let ring = Fake(Rc::new(RefCell::new(Ok(None))));
+        store(&dir, Some(&ring)).save_login(b"moved").unwrap();
+        assert_eq!(item(&ring), Some([3; 32]));
+        assert!(!key_file.exists());
+
+        // A locked keyring or an item that is no key stops the login, and
+        // nothing is replaced.
+        std::fs::write(&key_file, base64(&[4; 32])).unwrap();
+        let saved = std::fs::read(dir.join("credentials.enc")).unwrap();
+        for state in [Err(()), Ok(Some(b"junk".to_vec()))] {
+            let ring = Fake(Rc::new(RefCell::new(state.clone())));
+            assert!(store(&dir, Some(&ring)).save_login(b"x").is_err());
+            assert!(*ring.0.borrow() == state);
+        }
+        assert!(key_file.exists());
+        assert_eq!(std::fs::read(dir.join("credentials.enc")).unwrap(), saved);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -23,8 +23,14 @@ pub(crate) mod auth;
 mod encoding;
 #[cfg(target_os = "macos")]
 mod keychain;
+#[cfg(target_os = "macos")]
+mod login;
 mod methods;
 mod output;
+#[cfg(target_os = "macos")]
+mod prompt;
+#[cfg(target_os = "macos")]
+mod setup;
 #[cfg(target_os = "macos")]
 mod store;
 use output::Format;

@@ -1,27 +1,28 @@
-//! `gws auth status|export|logout`, printing what gws 0.22.5 prints.
+//! `gws auth`: status, export and logout here, `login` and `setup` in their own
+//! modules. Printing what gws 0.22.5 prints.
 //! Ported in part from gws (Apache-2.0, Copyright 2026 Google LLC):
 //! crates/google-workspace-cli/src/auth_commands.rs.
-use super::account;
 use super::encoding::form;
 use super::store::{Error, Store};
+use super::{account, login, setup};
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::{local, pretty, read_text, CliOutput, Env};
 use crate::ipc::Json;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const STATUS_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URI: &str = "https://www.googleapis.com/oauth2/v1/userinfo";
 const TOKENINFO_URI: &str = "https://oauth2.googleapis.com/tokeninfo";
 
-#[derive(Clone, Copy)]
 pub(crate) enum Action {
     Status,
     Export { unmasked: bool },
     Logout,
+    Login(login::Options),
+    Setup(setup::Options),
 }
 
-/// Help, usage errors, setup and login stay with the original.
+/// Help and usage errors stay with the original.
 pub(crate) fn parse(args: &[String]) -> Option<Action> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Some(match words[..] {
@@ -29,6 +30,8 @@ pub(crate) fn parse(args: &[String]) -> Option<Action> {
         ["auth", "export"] => Action::Export { unmasked: false },
         ["auth", "export", "--unmasked"] => Action::Export { unmasked: true },
         ["auth", "logout"] => Action::Logout,
+        ["auth", "login", ..] => Action::Login(login::parse(&words[2..])?),
+        ["auth", "setup", ..] => Action::Setup(setup::parse(&words[2..])?),
         _ => return None,
     })
 }
@@ -43,6 +46,11 @@ pub(crate) fn run(action: Action, env: &Env<'_>) -> Option<CliOutput> {
         Action::Status => status(env, &dir),
         Action::Export { unmasked } => export(env, &dir, unmasked),
         Action::Logout => Some(logout(env, &dir)),
+        // These send the user, a code or a token to Google; a proxy or
+        // private trust store is still the original's job.
+        _ if !env.standard_transport() => None,
+        Action::Login(options) => login::run(env, &dir, &options),
+        Action::Setup(options) => setup::run(env, &dir, &options),
     }
 }
 
@@ -173,20 +181,22 @@ fn logout(env: &Env<'_>, dir: &Path) -> CliOutput {
     local(0, pretty(Json::Object(fields)), String::new())
 }
 
-struct ClientConfig {
-    client_id: String,
-    project_id: String,
+pub(super) struct ClientConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub project_id: String,
 }
 
 /// The fields the original requires of `client_secret.json`.
-fn client_config(path: &Path) -> Option<ClientConfig> {
+pub(super) fn client_config(path: &Path) -> Option<ClientConfig> {
     let json = Json::parse_exact(&read_text(path, 1024 * 1024)?).ok()?;
     let installed = json.get("installed")?;
-    for key in ["client_secret", "auth_uri", "token_uri"] {
+    for key in ["auth_uri", "token_uri"] {
         installed.get_str(key)?;
     }
     Some(ClientConfig {
         client_id: installed.get_str("client_id")?.to_string(),
+        client_secret: installed.get_str("client_secret")?.to_string(),
         project_id: installed.get_str("project_id")?.to_string(),
     })
 }
@@ -231,36 +241,6 @@ fn check_token(env: &Env<'_>, body: &str, out: &mut Vec<(String, Json)>) -> Opti
         out.push(("scopes".into(), Json::Array(scopes)));
     }
     Some(())
-}
-
-/// The APIs enabled in the project, as far as `gcloud` can tell.
-fn enabled_apis(env: &Env<'_>, project: &str) -> Vec<Json> {
-    let Some(gcloud) = env
-        .nonempty("PATH")
-        .and_then(|path| crate::shell::Shell::search_path(path, "gcloud"))
-    else {
-        return Vec::new();
-    };
-    let mut cmd = Command::new(gcloud);
-    cmd.env_clear();
-    for (k, v) in env.vars.iter().filter(|(_, v)| v.exported) {
-        cmd.env(k, &v.val);
-    }
-    cmd.envs(env.temp.iter().map(|(k, v)| (k, v)));
-    cmd.args(["services", "list", "--enabled", "--project", project]);
-    let Ok(output) = cmd.arg("--format=json").output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let parsed = Json::parse_exact(&String::from_utf8_lossy(&output.stdout)).ok();
-    let services = parsed.as_ref().and_then(Json::as_array).unwrap_or_default();
-    services
-        .iter()
-        .filter_map(|s| s.get("config")?.get_str("name"))
-        .map(|name| Json::Str(name.into()))
-        .collect()
 }
 
 fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
@@ -382,7 +362,8 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
         }
     }
     if let Some(config) = &config {
-        let apis = enabled_apis(env, &config.project_id);
+        let apis = setup::enabled_apis(env, &config.project_id);
+        let apis: Vec<Json> = apis.into_iter().map(Json::Str).collect();
         if !apis.is_empty() {
             out.push(("enabled_api_count".into(), Json::Int(apis.len() as i64)));
             out.push(("enabled_apis".into(), Json::Array(apis)));

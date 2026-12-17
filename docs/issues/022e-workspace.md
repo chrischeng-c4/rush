@@ -10,7 +10,7 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 ## 進度與限制
 
-目前 16 個服務、39 個 GET 方法支援 `--params`、預設 JSON 與相同的 `--api-version`。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth status`、`export`、`logout` 由 Rush 原生處理。沿用 24 小時 Discovery 檔，冷啟動向公開 Discovery 取回並在 daemon 記憶體快取。`--page-all` 用每頁一筆 NDJSON 輸出，預設上限 10 頁、延遲 100 ms。原生子集允許 `--page-limit` 1–1000 及 `--page-delay` 0–60000 ms。`--format` 可用 json、csv、yaml、table。`gws schema <服務.資源.方法>` 和 `gws schema <服務.型別>` 只接受未過期且符合服務、版本、來源和方法的 Discovery 檔，不需要 token。`--resolve-refs` 支援本機無循環參照，展開深度限 48 層、額外複製預算 4 MiB。`auth login`、`auth setup`、清理設定、其他 helper 和 workflow 交回原 CLI。
+目前 16 個服務、39 個 GET 方法支援 `--params`、預設 JSON 與相同的 `--api-version`。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth status`、`export`、`logout` 由 Rush 原生處理。沿用 24 小時 Discovery 檔，冷啟動向公開 Discovery 取回並在 daemon 記憶體快取。`--page-all` 用每頁一筆 NDJSON 輸出，預設上限 10 頁、延遲 100 ms。原生子集允許 `--page-limit` 1–1000 及 `--page-delay` 0–60000 ms。`--format` 可用 json、csv、yaml、table。`gws schema <服務.資源.方法>` 和 `gws schema <服務.型別>` 只接受未過期且符合服務、版本、來源和方法的 Discovery 檔，不需要 token。`--resolve-refs` 支援本機無循環參照，展開深度限 48 層、額外複製預算 4 MiB。`auth login`、`auth setup` 也由 Rush 原生處理（[024 階段 b](024-gws-native.md)）。清理設定、其他 helper 和 workflow 交回原 CLI。
 
 寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。
 

@@ -281,6 +281,15 @@ fn read_bytes(file: &Path, limit: u64) -> Option<Vec<u8>> {
     (data.len() as u64 <= limit).then_some(data)
 }
 
+/// `gws auth login` and `setup` write while they wait for the user, so a
+/// pipeline or command substitution must give them a process of their own.
+pub(crate) fn streams(argv: &[String]) -> bool {
+    matches!(argv, [name, auth, verb, ..]
+        if name.rsplit('/').next() == Some("gws")
+            && auth == "auth"
+            && matches!(verb.as_str(), "login" | "setup"))
+}
+
 pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
     match name {
         "gcloud" => gcloud::classify(args),

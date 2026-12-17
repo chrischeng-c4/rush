@@ -20,6 +20,16 @@ struct Security {
         *mut Ref,
     ) -> Status,
     free: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Status,
+    add: unsafe extern "C" fn(
+        Ref,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        u32,
+        *const c_void,
+        *mut Ref,
+    ) -> Status,
 }
 
 unsafe fn symbol<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -40,6 +50,7 @@ fn security() -> Option<Security> {
             allow_interaction: symbol(lib, c"SecKeychainSetUserInteractionAllowed")?,
             find: symbol(lib, c"SecKeychainFindGenericPassword")?,
             free: symbol(lib, c"SecKeychainItemFreeContent")?,
+            add: symbol(lib, c"SecKeychainAddGenericPassword")?,
         })
     }
 }
@@ -82,6 +93,25 @@ impl super::store::Keyring for Keychain {
             }
         }
     }
+
+    /// A new item only: an existing one is an error, never replaced.
+    fn add(&self, value: &[u8]) -> Result<(), ()> {
+        let api = security().ok_or(())?;
+        let status = unsafe {
+            (api.allow_interaction)(u8::from(self.interactive));
+            (api.add)(
+                self.keychain,
+                self.service.len() as u32,
+                self.service.as_ptr().cast(),
+                self.account.len() as u32,
+                self.account.as_ptr().cast(),
+                value.len() as u32,
+                value.as_ptr().cast(),
+                null_mut(),
+            )
+        };
+        (status == 0).then_some(()).ok_or(())
+    }
 }
 
 #[cfg(test)]
@@ -97,7 +127,7 @@ mod tests {
     }
 
     impl Temporary {
-        fn new() -> Self {
+        fn new(tag: &str) -> Self {
             type Create = unsafe extern "C" fn(
                 *const c_char,
                 u32,
@@ -106,7 +136,8 @@ mod tests {
                 Ref,
                 *mut Ref,
             ) -> Status;
-            let dir = std::env::temp_dir().join(format!("rush-gws38-kc-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("rush-gws38-kc-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = std::ffi::CString::new(dir.join("t.keychain").to_str().unwrap()).unwrap();
@@ -151,7 +182,7 @@ mod tests {
 
     #[test]
     fn items_are_read_and_never_prompt_a_non_interactive_caller() {
-        let temp = Temporary::new();
+        let temp = Temporary::new("read");
         assert_eq!(temp.item("probe").get(), Ok(None));
         // One item any program may read, one that only another program may,
         // as an item written by gws is: that lookup must fail at once
@@ -174,5 +205,15 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(temp.item("other-app").get(), Err(()));
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_new_item_is_added_once() {
+        let temp = Temporary::new("add");
+        let item = temp.item("new");
+        assert_eq!(item.add(b"first"), Ok(()));
+        assert_eq!(item.get(), Ok(Some(b"first".to_vec())));
+        assert_eq!(item.add(b"second"), Err(()));
+        assert_eq!(item.get(), Ok(Some(b"first".to_vec())));
     }
 }

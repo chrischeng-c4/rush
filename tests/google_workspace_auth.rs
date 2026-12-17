@@ -407,7 +407,6 @@ fn other_forms_are_left_to_the_original() {
     home.put("credentials.json", USER);
     for cmd in [
         "gws auth",
-        "gws auth login",
         "gws auth status --bogus",
         "gws auth export --unmasked x",
         "gws auth export --unmasked --unmasked",

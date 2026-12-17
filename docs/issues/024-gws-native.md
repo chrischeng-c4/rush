@@ -8,7 +8,7 @@
 
 這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
 
-本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)）已完成（[PR #72](https://github.com/faberline/rush/pull/72)）；階段 b 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
+本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)，[PR #72](https://github.com/faberline/rush/pull/72)）與階段 b（[#39](https://github.com/faberline/rush/issues/39)，[PR #79](https://github.com/faberline/rush/pull/79)）已完成；階段 c 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
 
 寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/faberline/rush/issues/41)）。
 
@@ -129,7 +129,33 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 | keychain 沒有金鑰、檔案有 | 產生新金鑰 | 使用檔案金鑰 |
 | token 快取解不開 | 警告，之後覆寫 | 警告，不覆寫 |
 
-下列情況不由原生處理，交回原版（沒有原版時回報非原生形式，階段 f 再定案）：非上列的 `auth` 形式（含 help 與參數錯誤）、代理或自訂 CA（僅需要連網時）、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`、解析不了的 `client_secret.json`（原版訊息含 Rust 函式庫的行列位置）。
+下列情況不由原生處理，交回原版（沒有原版時回報非原生形式，階段 f 再定案）：階段 a、b 以外的 `auth` 形式（含 help 與參數錯誤）、代理或自訂 CA（僅需要連網時）、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`、解析不了的 `client_secret.json`（原版訊息含 Rust 函式庫的行列位置）。
+
+## 階段 b 的實作（#39）
+
+支援 `gws auth login [--readonly|--full|--scopes <清單>] [-s|--services <清單>]` 與 `gws auth setup [--project <id>] [--login] [--dry-run]`。只在 macOS。
+
+- **執行位置。** 在用戶端行程，輸出邊執行邊寫出（授權網址要在等待回呼前印出）。放在管線或 `$(…)` 時另開子行程。
+- **回呼。** 只綁 `127.0.0.1` 與 `::1`（同一個埠號），`redirect_uri` 是 `http://localhost:<埠號>`。只接受 `GET /?…` 且 `state` 相符的請求；其他請求回 400 並繼續等。
+- **寫出的檔案。** 與原版相同：`client_secret.json`（不存在時）、`credentials.enc`。Rush 不建立 `credentials.tmp`，換到 token 之前不寫任何憑證。
+- **金鑰。** `keyring` 後端沿用既有 keychain 項目；沒有項目時用有效的 `.encryption_key`，再沒有才產生，並建立 keychain 項目（service `gws-cli`）。寫完憑證後刪除 `.encryption_key`（同原版）。keychain 讀不到時（例如項目由原版建立而呼叫端不能回應授權視窗），在印出網址前就停止；有原版則交回原版。
+- **keychain 項目由兩個程式共用。** 項目只信任建立它的程式。Rush 建立的項目，原版第一次讀取時 macOS 會詢問一次；無法回應視窗的呼叫會失敗。反向亦同。重新建置 Rush 後也可能再次詢問。
+- **`setup` 的 `gcloud` 呼叫** 順序與參數同原版；啟用 API 最多同時 5 個。
+
+與原版刻意不同之處：
+
+| 情況 | 原版 | Rush |
+|---|---|---|
+| 授權網址 | 沒有 `state`、PKCE | 加上 `state`、`code_challenge`、`code_challenge_method=S256` |
+| 等待回呼 | 沒有逾時 | 5 分鐘後停止（exit 2） |
+| 回呼帶 `error=` 且 `state` 相符 | 繼續等 | 停止並報出該錯誤（exit 2） |
+| token 端點回錯誤 | 函式庫的錯誤文字 | `Token exchange failed with status <狀態>: <內容>` |
+| 登入成功 | 保留舊的 token 快取 | 刪除兩個 token 快取，避免沿用前一個帳戶的 access token |
+| 逐行提示的 scope 清單按 `q` | 用預設 scope 繼續（全螢幕選單按 Esc） | 取消登入（exit 3） |
+| keychain 項目內容不是有效金鑰 | 覆寫 | 保留並報錯 |
+| 互動畫面（stdin 是終端機） | 全螢幕選單 | `PATH` 有原版時交回原版；沒有時用逐行提示。scope 只列固定清單 |
+
+交回原版的情況與階段 a 相同：help 與參數錯誤、代理或自訂 CA、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`。
 
 ## 威脅模型（概要）
 
