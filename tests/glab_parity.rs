@@ -572,6 +572,8 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     std::fs::create_dir_all(&home_empty).unwrap();
 
     let base_env = [
+        // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
+        ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
         ("HANGAR_SESSION_ID", "glab-dbg"),
         ("PATH", path_env.as_str()),
@@ -826,6 +828,8 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
 
     // 14. Token discovery via `GLAB_TOKEN`, `config.yml`, and RAM-cached `glab auth status`
     let env_glab_tok = [
+        // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
+        ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
         ("PATH", path_env.as_str()),
         ("HOME", home_empty.to_str().unwrap()),
@@ -864,6 +868,8 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     let empty_cfg = dir.join("glab-empty-cfg");
     std::fs::create_dir_all(&empty_cfg).unwrap();
     let env_auth_fallback = [
+        // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
+        ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
         ("PATH", path_env.as_str()),
         ("GLAB_CONFIG_DIR", empty_cfg.to_str().unwrap()),

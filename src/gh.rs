@@ -91,23 +91,26 @@ pub fn try_run_gh_via_daemon(
 
     let mut parsed = parse_gh_args(&argv[1..], cwd, vars, temp)?;
 
-    let host = parsed
-        .host_override
-        .filter(|s| !s.is_empty())
-        .or_else(|| env_lookup(vars, temp, "GH_HOST").filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "github.com".to_string());
+    let host = match parsed.host_override.take().filter(|s| !s.is_empty()) {
+        Some(h) => normalize_gh_host(&h)?,
+        None => default_gh_host(vars, temp)?,
+    };
+    // GHE.com tenancy and local dev hosts use another API layout.
+    if host.ends_with(".ghe.com") || host == "github.localhost" {
+        return None;
+    }
+    // As gh does: `GH_TOKEN` / `GITHUB_TOKEN` are for github.com only; an
+    // enterprise host uses only its own variables or the stored login.
+    let pick = |names: [&str; 2]| {
+        names
+            .iter()
+            .find_map(|n| env_lookup(vars, temp, n).filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+    };
     let token = if host == "github.com" {
-        env_lookup(vars, temp, "GH_TOKEN")
-            .filter(|s| !s.is_empty())
-            .or_else(|| env_lookup(vars, temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
-            .unwrap_or_default()
+        pick(["GH_TOKEN", "GITHUB_TOKEN"])
     } else {
-        env_lookup(vars, temp, "GH_ENTERPRISE_TOKEN")
-            .filter(|s| !s.is_empty())
-            .or_else(|| env_lookup(vars, temp, "GITHUB_ENTERPRISE_TOKEN").filter(|s| !s.is_empty()))
-            .or_else(|| env_lookup(vars, temp, "GH_TOKEN").filter(|s| !s.is_empty()))
-            .or_else(|| env_lookup(vars, temp, "GITHUB_TOKEN").filter(|s| !s.is_empty()))
-            .unwrap_or_default()
+        pick(["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
     };
 
     parsed
@@ -116,6 +119,15 @@ pub fn try_run_gh_via_daemon(
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
+    } else if let Some(dir) = gh_config_dir(vars, temp) {
+        // gh reads a relative config dir from the caller's cwd.
+        let dir = if Path::new(&dir).is_absolute() {
+            dir
+        } else {
+            Path::new(cwd).join(dir).to_string_lossy().into_owned()
+        };
+        // The daemon asks `gh auth token` with the caller's login, not its own.
+        parsed.fields.push(("config_dir".into(), Json::Str(dir)));
     }
 
     let req = Json::Object(parsed.fields);
@@ -1595,22 +1607,84 @@ fn parse_pr_merge(
     Some(out)
 }
 
+/// gh's host name rules: lower case, and any `*.github.com` is github.com.
+/// `None` for a value that is not a plain host name.
+fn normalize_gh_host(raw: &str) -> Option<String> {
+    let h = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.contains(['/', '@', ' ', '\t']) {
+        return None;
+    }
+    if h.ends_with(".github.com") {
+        return Some("github.com".into());
+    }
+    Some(h)
+}
+
+/// The host gh uses without a repository context: `GH_HOST`, else github.com.
+fn default_gh_host(vars: &HashMap<String, Var>, temp: &[(String, String)]) -> Option<String> {
+    match env_lookup(vars, temp, "GH_HOST").filter(|s| !s.is_empty()) {
+        Some(h) => normalize_gh_host(&h),
+        None => Some("github.com".into()),
+    }
+}
+
+/// gh's config directory: `GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `~/.config/gh`.
+fn gh_config_dir(vars: &HashMap<String, Var>, temp: &[(String, String)]) -> Option<String> {
+    let get = |k: &str| env_lookup(vars, temp, k).filter(|s| !s.is_empty());
+    get("GH_CONFIG_DIR")
+        .or_else(|| get("XDG_CONFIG_HOME").map(|x| format!("{}/gh", x.trim_end_matches('/'))))
+        .or_else(|| get("HOME").map(|h| format!("{}/.config/gh", h.trim_end_matches('/'))))
+}
+
+/// Host named by a repository spec or remote URL, without user and port.
+/// `Some(None)` for a plain `OWNER/REPO`; `None` for a form gh would reject.
+fn repo_spec_host(spec: &str) -> Option<Option<String>> {
+    let s = spec.trim();
+    let authority = if let Some(rest) = s.strip_prefix("git@") {
+        rest.split_once(':')?.0
+    } else if let Some((_, rest)) = s.split_once("://") {
+        rest.split('/').next()?
+    } else {
+        let parts: Vec<&str> = s
+            .trim_end_matches(".git")
+            .trim_matches('/')
+            .split('/')
+            .collect();
+        return match parts.len() {
+            2 => Some(None),
+            3 => Some(Some(normalize_gh_host(parts[0])?)),
+            _ => None,
+        };
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split(':').next().unwrap_or("");
+    Some(Some(normalize_gh_host(host)?))
+}
+
 /// Resolve `owner/repo` from explicit flag, `GH_REPO`, or `.git/config` origin URL.
+/// A repository on another host than the one rush would call is left to gh.
 fn resolve_repo(
     explicit: Option<&str>,
     cwd: &str,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<String> {
-    if let Some(r) = explicit {
-        return normalize_repo_slug(r);
-    }
-    if let Some(r) = env_lookup(vars, temp, "GH_REPO") {
-        if !r.is_empty() {
-            return normalize_repo_slug(&r);
+    let named = explicit
+        .map(str::to_string)
+        .or_else(|| env_lookup(vars, temp, "GH_REPO").filter(|s| !s.is_empty()));
+    let spec = match &named {
+        Some(r) => r.clone(),
+        None => detect_origin_url(Path::new(cwd))?,
+    };
+    if let Some(host) = repo_spec_host(&spec)? {
+        if Some(host) != default_gh_host(vars, temp) {
+            return None;
         }
     }
-    detect_repo_from_git(Path::new(cwd))
+    match named {
+        Some(_) => normalize_repo_slug(&spec),
+        None => parse_git_remote_url(&spec),
+    }
 }
 
 fn normalize_repo_slug(s: &str) -> Option<String> {
@@ -1626,7 +1700,8 @@ fn normalize_repo_slug(s: &str) -> Option<String> {
     }
 }
 
-fn detect_repo_from_git(start: &Path) -> Option<String> {
+/// The `url` of `remote "origin"` in the repository at or above `start`.
+fn detect_origin_url(start: &Path) -> Option<String> {
     let mut cur = start.to_path_buf();
     for _ in 0..16 {
         let dot_git = cur.join(".git");
@@ -1670,7 +1745,7 @@ fn detect_repo_from_git(start: &Path) -> Option<String> {
             if in_origin {
                 if let Some(url) = l.strip_prefix("url") {
                     let url = url.trim_start().strip_prefix('=')?.trim();
-                    return parse_git_remote_url(url);
+                    return Some(url.to_string());
                 }
             }
         }
@@ -1743,6 +1818,8 @@ fn parse_git_remote_url(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
+pub(crate) use daemon_side::{cache_get, cache_put, file_stamp, now_secs};
+#[cfg(target_os = "macos")]
 pub use daemon_side::{handle_gh_read, handle_gh_write};
 
 #[cfg(target_os = "macos")]
@@ -1752,7 +1829,7 @@ mod daemon_side {
     use std::sync::Mutex;
 
     use super::{is_confirmed_graphql_mutation, is_confirmed_graphql_query, pct_encode};
-    use crate::curl_ffi::CurlClient;
+    use crate::curl_ffi::{same_origin, CurlClient};
     use crate::ipc::{self, Json};
 
     fn resolve_api_context(
@@ -1776,10 +1853,13 @@ mod daemon_side {
         };
 
         // Auth (D5): caller token -> in-memory cache -> `gh auth token --hostname <host>`
+        // run with the caller's gh config dir.
         let token = if let Some(t) = req.get_str("token").filter(|s| !s.is_empty()) {
             Some(t.to_string())
         } else {
-            resolve_cached_token(&host, token_cache)
+            req.get_str("config_dir")
+                .filter(|s| std::path::Path::new(s).is_absolute())
+                .and_then(|dir| resolve_cached_token(&host, dir, token_cache))
         };
 
         // If no token and talking to real GitHub, fall back to real `gh`
@@ -1858,14 +1938,81 @@ mod daemon_side {
         }
     }
 
-    fn resolve_cached_token(host: &str, cache: &Mutex<HashMap<String, String>>) -> Option<String> {
-        if let Ok(guard) = cache.lock() {
-            if let Some(t) = guard.get(host) {
-                return Some(t.clone());
+    /// Entries kept by the stored-token cache, and how long one is used.
+    pub(super) const TOKEN_CACHE_MAX: usize = 32;
+    pub(super) const TOKEN_CACHE_TTL_SECS: u64 = 600;
+
+    /// Modification time of a file in nanoseconds, `None` when it is missing.
+    pub(crate) fn file_stamp(path: &std::path::Path) -> Option<u128> {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+    }
+
+    pub(crate) fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// Cache values are `<fetched at, epoch seconds>\n<token>`.
+    pub(crate) fn cache_get(
+        cache: &Mutex<HashMap<String, String>>,
+        key: &str,
+        now: u64,
+    ) -> Option<String> {
+        let guard = cache.lock().ok()?;
+        let (at, tok) = guard.get(key)?.split_once('\n')?;
+        let at: u64 = at.parse().ok()?;
+        (now < at.saturating_add(TOKEN_CACHE_TTL_SECS)).then(|| tok.to_string())
+    }
+
+    pub(crate) fn cache_put(
+        cache: &Mutex<HashMap<String, String>>,
+        key: &str,
+        tok: &str,
+        now: u64,
+    ) {
+        let Ok(mut guard) = cache.lock() else { return };
+        if guard.len() >= TOKEN_CACHE_MAX && !guard.contains_key(key) {
+            guard.retain(|_, v| {
+                v.split_once('\n')
+                    .and_then(|(at, _)| at.parse::<u64>().ok())
+                    .is_some_and(|at| now < at.saturating_add(TOKEN_CACHE_TTL_SECS))
+            });
+            if guard.len() >= TOKEN_CACHE_MAX {
+                guard.clear();
             }
+        }
+        guard.insert(key.to_string(), format!("{now}\n{tok}"));
+    }
+
+    /// The token `gh auth token` gives the caller: its config dir, none of
+    /// the daemon's token variables. `gh auth login` / `switch` rewrite
+    /// `hosts.yml`, so its modification time is part of the cache key.
+    fn resolve_cached_token(
+        host: &str,
+        config_dir: &str,
+        cache: &Mutex<HashMap<String, String>>,
+    ) -> Option<String> {
+        // No hosts.yml: nothing tells a new login from the old one, so the
+        // token is not cached.
+        let key = file_stamp(&std::path::Path::new(config_dir).join("hosts.yml"))
+            .map(|stamp| format!("{config_dir}\0{host}\0{stamp}"));
+        let now = now_secs();
+        if let Some(t) = key.as_deref().and_then(|k| cache_get(cache, k, now)) {
+            return Some(t);
         }
         let out = Command::new("gh")
             .args(["auth", "token", "--hostname", host])
+            .env("GH_CONFIG_DIR", config_dir)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN")
+            .env_remove("GH_HOST")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -1874,11 +2021,11 @@ mod daemon_side {
             return None;
         }
         let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if tok.is_empty() {
+        if tok.is_empty() || tok.contains('\n') {
             return None;
         }
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(host.to_string(), tok.clone());
+        if let Some(k) = key {
+            cache_put(cache, &k, &tok, now);
         }
         Some(tok)
     }
@@ -1978,6 +2125,15 @@ mod daemon_side {
         Json::Object(payload).to_json_string()
     }
 
+    /// A failed request. A write turned away by a redirect to another host
+    /// was not sent; when nothing else was written yet, real gh runs it.
+    fn send_err(e: String, nothing_written: bool) -> Json {
+        if nothing_written && e == crate::curl_ffi::WRITE_NOT_SENT {
+            return fallback_json();
+        }
+        ok_result(1, String::new(), format!("gh: {e}\n"))
+    }
+
     fn fallback_json() -> Json {
         Json::Object(vec![
             ("ok".into(), Json::Bool(true)),
@@ -2012,6 +2168,15 @@ mod daemon_side {
         ok_result(1, String::new(), err)
     }
 
+    /// The request URL for an endpoint. An absolute URL is used only on the
+    /// API origin; elsewhere gh picks the credential (usually none).
+    fn api_url(api_base: &str, ep: &str) -> Option<String> {
+        if ep.starts_with("http://") || ep.starts_with("https://") {
+            return same_origin(ep, api_base).then(|| ep.to_string());
+        }
+        Some(format!("{}/{}", api_base, ep.trim_start_matches('/')))
+    }
+
     fn extract_next_link(headers: &[(String, String)]) -> Option<String> {
         for (k, v) in headers {
             if k == "link" {
@@ -2037,10 +2202,8 @@ mod daemon_side {
         let silent = req.get_bool("silent").unwrap_or(false);
         let extra = collect_str_array(req, "headers");
 
-        let mut url = if ep.starts_with("http://") || ep.starts_with("https://") {
-            ep.to_string()
-        } else {
-            format!("{}/{}", api_base, ep.trim_start_matches('/'))
+        let Some(mut url) = api_url(api_base, ep) else {
+            return fallback_json();
         };
 
         let hdrs = base_headers(token, "application/vnd.github+json", &extra);
@@ -2065,6 +2228,8 @@ mod daemon_side {
                 break;
             }
             match extract_next_link(&resp.headers) {
+                // Another origin: gh decides which credential goes there.
+                Some(next) if !same_origin(&next, api_base) => return fallback_json(),
                 Some(next) => url = next,
                 None => break,
             }
@@ -2092,7 +2257,7 @@ mod daemon_side {
         let url = format!("{api_base}/graphql");
         let resp = match client.request("POST", &url, &hdrs, Some(body.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2125,7 +2290,7 @@ mod daemon_side {
 
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2175,7 +2340,7 @@ mod daemon_side {
 
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2210,6 +2375,7 @@ mod daemon_side {
         let write_hdrs = base_write_headers(token, &[]);
         let plain_hdrs = base_headers(token, "application/vnd.github+json", &[]);
         let mut issue_url: Option<String> = None;
+        let mut wrote = false;
 
         if title.is_some() || body.is_some() {
             let mut entries = Vec::new();
@@ -2223,8 +2389,9 @@ mod daemon_side {
             let payload = Json::Object(entries).to_json_string();
             let resp = match client.request("PATCH", &url, &write_hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, !wrote),
             };
+            wrote = true;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -2244,8 +2411,9 @@ mod daemon_side {
             .to_json_string();
             let resp = match client.request("POST", &url, &write_hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, !wrote),
             };
+            wrote = true;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -2258,8 +2426,9 @@ mod daemon_side {
             );
             let resp = match client.request("DELETE", &url, &plain_hdrs, None) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, !wrote),
             };
+            wrote = true;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -2274,8 +2443,9 @@ mod daemon_side {
             .to_json_string();
             let resp = match client.request("POST", &url, &write_hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, !wrote),
             };
+            wrote = true;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -2297,7 +2467,7 @@ mod daemon_side {
             .to_json_string();
             let resp = match client.request("DELETE", &url, &write_hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, !wrote),
             };
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2328,14 +2498,16 @@ mod daemon_side {
         }
         let hdrs = base_write_headers(token, &[]);
 
+        let mut wrote = false;
         if let Some(comment) = req.get_str("comment").filter(|c| !c.is_empty()) {
             let url = format!("{api_base}/repos/{repo}/issues/{num}/comments");
             let payload = Json::Object(vec![("body".into(), Json::Str(comment.to_string()))])
                 .to_json_string();
             let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, true),
             };
+            wrote = true;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -2349,7 +2521,7 @@ mod daemon_side {
         let payload = Json::Object(entries).to_json_string();
         let resp = match client.request("PATCH", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, !wrote),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2408,7 +2580,7 @@ mod daemon_side {
         let payload = Json::Object(entries).to_json_string();
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2491,7 +2663,7 @@ mod daemon_side {
             let resp = match client.request("POST", &gql_url, &write_hdrs, Some(payload.as_bytes()))
             {
                 Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                Err(e) => return send_err(e, true),
             };
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2548,7 +2720,7 @@ mod daemon_side {
         let payload = Json::Object(merge_entries).to_json_string();
         let resp = match client.request("PUT", &merge_url, &write_hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2595,10 +2767,8 @@ mod daemon_side {
         let raw_body = req.get_str("raw_body").unwrap_or("");
         let extra = collect_str_array(req, "headers");
 
-        let url = if ep.starts_with("http://") || ep.starts_with("https://") {
-            ep.to_string()
-        } else {
-            format!("{}/{}", api_base, ep.trim_start_matches('/'))
+        let Some(url) = api_url(api_base, ep) else {
+            return fallback_json();
         };
 
         let (hdrs, body_opt) = if has_body {
@@ -2614,7 +2784,7 @@ mod daemon_side {
 
         let resp = match client.request(method, &url, &hdrs, body_opt) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2642,7 +2812,7 @@ mod daemon_side {
         let url = format!("{api_base}/graphql");
         let resp = match client.request("POST", &url, &hdrs, Some(body.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -4919,5 +5089,62 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn host_and_repo_spec_rules() {
+        assert_eq!(
+            normalize_gh_host(" GitHub.com. ").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_gh_host("ssh.github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(normalize_gh_host("ghe.local").as_deref(), Some("ghe.local"));
+        for bad in ["", "https://ghe.local", "u@h", "a b"] {
+            assert_eq!(normalize_gh_host(bad), None, "{bad}");
+        }
+        assert_eq!(repo_spec_host("o/r"), Some(None));
+        assert_eq!(
+            repo_spec_host("h.example/o/r"),
+            Some(Some("h.example".into()))
+        );
+        assert_eq!(repo_spec_host("a/b/c/d"), None);
+        assert_eq!(
+            repo_spec_host("ssh://git@GHE.example:22/o/r.git"),
+            Some(Some("ghe.example".into()))
+        );
+        assert_eq!(
+            repo_spec_host("git@github.com:o/r.git"),
+            Some(Some("github.com".into()))
+        );
+        let none = mk_vars(&[]);
+        let bad_host = mk_vars(&[("GH_HOST", "https://x")]);
+        assert_eq!(default_gh_host(&none, &[]).as_deref(), Some("github.com"));
+        assert_eq!(default_gh_host(&bad_host, &[]), None);
+        let xdg = mk_vars(&[("XDG_CONFIG_HOME", "/x/"), ("HOME", "/h")]);
+        assert_eq!(gh_config_dir(&xdg, &[]).as_deref(), Some("/x/gh"));
+        let home = mk_vars(&[("HOME", "/h/")]);
+        assert_eq!(gh_config_dir(&home, &[]).as_deref(), Some("/h/.config/gh"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stored_token_cache_is_bounded_and_expires() {
+        use super::daemon_side::{cache_get, cache_put, TOKEN_CACHE_MAX, TOKEN_CACHE_TTL_SECS};
+        let cache = Mutex::new(HashMap::new());
+        for i in 0..(TOKEN_CACHE_MAX * 4) {
+            cache_put(&cache, &format!("cfg-{i}\0github.com"), "gho_x", 1_000);
+            assert!(cache.lock().unwrap().len() <= TOKEN_CACHE_MAX);
+        }
+        cache_put(&cache, "k", "gho_fresh", 1_000);
+        assert_eq!(cache_get(&cache, "k", 1_000).as_deref(), Some("gho_fresh"));
+        assert_eq!(
+            cache_get(&cache, "k", 1_000 + TOKEN_CACHE_TTL_SECS - 1).as_deref(),
+            Some("gho_fresh")
+        );
+        assert_eq!(cache_get(&cache, "k", 1_000 + TOKEN_CACHE_TTL_SECS), None);
+        assert_eq!(cache_get(&cache, "missing", 1_000), None);
     }
 }

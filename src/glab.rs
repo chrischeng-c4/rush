@@ -72,6 +72,59 @@ fn normalize_host(raw: &str) -> String {
     no_scheme.split('/').next().unwrap_or("").trim().to_string()
 }
 
+/// Whether `hosts:` in `<dir>/config.yml` has an entry for `host`.
+fn config_lists_host(dir: &Path, host: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(dir.join("config.yml")) else {
+        return false;
+    };
+    let mut hosts_indent: Option<usize> = None;
+    let mut key_indent: Option<usize> = None;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let Some(hi) = hosts_indent else {
+            if t == "hosts:" {
+                hosts_indent = Some(indent);
+            }
+            continue;
+        };
+        if indent <= hi {
+            break;
+        }
+        if *key_indent.get_or_insert(indent) == indent {
+            let key = t
+                .strip_suffix(':')
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\'']);
+            if key.eq_ignore_ascii_case(host) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A host name from `GITLAB_HOST` or `--hostname`, lower case. `None` when it
+/// is not a plain host name.
+fn host_name(raw: &str) -> Option<String> {
+    let h = normalize_host(raw).to_ascii_lowercase();
+    let h = h.trim_end_matches('.');
+    (!h.is_empty() && !h.contains(['@', '?', '#', ' ', '\t', '\\'])).then(|| h.to_string())
+}
+
+/// A config directory as the caller's tools see it: relative to its cwd.
+fn absolute_in(cwd: &str, dir: &str) -> String {
+    if Path::new(dir).is_absolute() {
+        dir.to_string()
+    } else {
+        Path::new(cwd).join(dir).to_string_lossy().into_owned()
+    }
+}
+
 struct GlabParsed {
     op: &'static str,
     fields: Vec<(String, Json)>,
@@ -121,16 +174,30 @@ pub fn try_run_glab_via_daemon(
 
     let mut parsed = parse_glab_args(&argv[1..], cwd, vars, temp)?;
 
-    let host = parsed
-        .host_override
-        .map(|h| normalize_host(&h))
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            env_lookup(vars, temp, "GITLAB_HOST")
-                .map(|h| normalize_host(&h))
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "gitlab.com".to_string());
+    let env_host = match env_lookup(vars, temp, "GITLAB_HOST").filter(|s| !s.is_empty()) {
+        Some(h) => Some(host_name(&h)?),
+        None => None,
+    };
+    let host = match parsed.host_override.take().filter(|s| !s.is_empty()) {
+        Some(h) => host_name(&h)?,
+        None => env_host.clone().unwrap_or_else(|| "gitlab.com".to_string()),
+    };
+    let cfg_dir = resolve_config_dir(vars, temp).map(|d| absolute_in(cwd, &d));
+    // glab talks only to a known host. With `GITLAB_HOST` set, only that
+    // host; otherwise gitlab.com or a host in its config. Leave any other
+    // host to glab, which refuses it.
+    let known = match &env_host {
+        Some(e) => *e == host,
+        None => {
+            host == "gitlab.com"
+                || cfg_dir
+                    .as_deref()
+                    .is_some_and(|d| config_lists_host(Path::new(d), &host))
+        }
+    };
+    if !known {
+        return None;
+    }
 
     let token = env_lookup(vars, temp, "GITLAB_TOKEN")
         .filter(|s| !s.is_empty())
@@ -144,7 +211,7 @@ pub fn try_run_glab_via_daemon(
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
     }
-    if let Some(cfg_dir) = resolve_config_dir(vars, temp) {
+    if let Some(cfg_dir) = cfg_dir {
         parsed
             .fields
             .push(("config_dir".into(), Json::Str(cfg_dir)));
@@ -1354,7 +1421,7 @@ mod daemon_side {
     use std::sync::Mutex;
 
     use super::pct_encode;
-    use crate::curl_ffi::CurlClient;
+    use crate::curl_ffi::{same_origin, CurlClient};
     use crate::ipc::{self, Json};
 
     fn resolve_api_context(
@@ -1432,36 +1499,21 @@ mod daemon_side {
         config_dir: Option<&str>,
         cache: &Mutex<HashMap<String, String>>,
     ) -> Option<String> {
-        let cache_key = format!("{}\0{host}", config_dir.unwrap_or(""));
-        if let Ok(guard) = cache.lock() {
-            if let Some(t) = guard.get(&cache_key) {
-                return Some(t.clone());
-            }
+        // Only the caller's own config dir, never the daemon's.
+        let config_dir = config_dir.filter(|d| Path::new(d).is_absolute())?;
+        let cfg_path = PathBuf::from(config_dir).join("config.yml");
+        // `glab auth login` rewrites config.yml, so its modification time is
+        // part of the key; same lifetime and size limits as the gh cache.
+        let stamp = crate::gh::file_stamp(&cfg_path).map_or("-".to_string(), |n| n.to_string());
+        let cache_key = format!("{config_dir}\0{host}\0{stamp}");
+        let now = crate::gh::now_secs();
+        if let Some(t) = crate::gh::cache_get(cache, &cache_key, now) {
+            return Some(t);
         }
-
-        // 1. Read `~/.config/glab-cli/config.yml` (or caller's GLAB_CONFIG_DIR)
-        let cfg_path = config_dir
-            .filter(|s| !s.is_empty())
-            .map(|d| PathBuf::from(d).join("config.yml"))
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|h| {
-                        PathBuf::from(h)
-                            .join(".config")
-                            .join("glab-cli")
-                            .join("config.yml")
-                    })
-            });
-        let tok = cfg_path
-            .as_deref()
-            .and_then(|p| read_token_from_config_yml(p, host))
-            .or_else(|| fetch_token_via_glab_auth_status(host, config_dir))?;
-
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(cache_key, tok.clone());
-        }
+        let tok = read_token_from_config_yml(&cfg_path, host)
+            .or_else(|| fetch_token_via_glab_auth_status(host, config_dir))
+            .filter(|t| !t.contains('\n'))?;
+        crate::gh::cache_put(cache, &cache_key, &tok, now);
         Some(tok)
     }
 
@@ -1531,12 +1583,20 @@ mod daemon_side {
         no_comment.to_string()
     }
 
-    fn fetch_token_via_glab_auth_status(host: &str, config_dir: Option<&str>) -> Option<String> {
+    fn fetch_token_via_glab_auth_status(host: &str, config_dir: &str) -> Option<String> {
         let mut cmd = Command::new("glab");
         cmd.args(["auth", "status", "--hostname", host, "--show-token"])
-            .stdin(Stdio::null());
-        if let Some(d) = config_dir.filter(|s| !s.is_empty()) {
-            cmd.env("GLAB_CONFIG_DIR", d);
+            .stdin(Stdio::null())
+            .env("GLAB_CONFIG_DIR", config_dir);
+        // The daemon's own token variables would override the caller's login.
+        for v in [
+            "GITLAB_TOKEN",
+            "GLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+            "GITLAB_HOST",
+        ] {
+            cmd.env_remove(v);
         }
         let out = cmd.output().ok()?;
         if !out.status.success() {
@@ -1596,6 +1656,15 @@ mod daemon_side {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// A failed request. A write turned away by a redirect to another host
+    /// was not sent; real glab runs it.
+    fn send_err(e: String, nothing_written: bool) -> Json {
+        if nothing_written && e == crate::curl_ffi::WRITE_NOT_SENT {
+            return fallback_json();
+        }
+        ok_result(1, String::new(), format!("glab: {e}\n"))
     }
 
     fn fallback_json() -> Json {
@@ -1658,9 +1727,11 @@ mod daemon_side {
         out
     }
 
-    fn build_api_url(api_base: &str, ep: &str) -> String {
+    /// The request URL for an endpoint. An absolute URL is used only on the
+    /// API origin; elsewhere glab picks the credential.
+    fn build_api_url(api_base: &str, ep: &str) -> Option<String> {
         if ep.starts_with("http://") || ep.starts_with("https://") {
-            return ep.to_string();
+            return same_origin(ep, api_base).then(|| ep.to_string());
         }
         let mut trimmed = ep.trim_start_matches('/');
         if api_base.ends_with("/api/v4") {
@@ -1668,7 +1739,7 @@ mod daemon_side {
                 trimmed = rest;
             }
         }
-        format!("{api_base}/{trimmed}")
+        Some(format!("{api_base}/{trimmed}"))
     }
 
     fn extract_next_link(headers: &[(String, String)]) -> Option<String> {
@@ -1735,7 +1806,9 @@ mod daemon_side {
         let silent = req.get_bool("silent").unwrap_or(false);
         let extra = collect_str_array(req, "headers");
 
-        let mut url = build_api_url(api_base, ep);
+        let Some(mut url) = build_api_url(api_base, ep) else {
+            return fallback_json();
+        };
         let hdrs = base_headers(token, &extra);
         let mut combined_out = String::new();
 
@@ -1758,6 +1831,9 @@ mod daemon_side {
                 break;
             }
             if let Some(next_url) = extract_next_link(&resp.headers) {
+                if !same_origin(&next_url, api_base) {
+                    return fallback_json();
+                }
                 url = next_url;
             } else if let Some(next_page) = extract_x_next_page(&resp.headers) {
                 url = set_query_param(&url, "page", &next_page);
@@ -2045,7 +2121,9 @@ mod daemon_side {
         let raw_body = req.get_str("raw_body").unwrap_or("");
         let extra = collect_str_array(req, "headers");
 
-        let url = build_api_url(api_base, ep);
+        let Some(url) = build_api_url(api_base, ep) else {
+            return fallback_json();
+        };
         let (hdrs, body_opt) = if has_body {
             (base_write_headers(token, &extra), Some(raw_body.as_bytes()))
         } else if matches!(method, "POST" | "PUT" | "PATCH") {
@@ -2056,7 +2134,7 @@ mod daemon_side {
 
         let resp = match client.request(method, &url, &hdrs, body_opt) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2139,7 +2217,7 @@ mod daemon_side {
         let payload = Json::Object(entries).to_json_string();
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2187,7 +2265,7 @@ mod daemon_side {
         let payload = Json::Object(entries).to_json_string();
         let resp = match client.request("PUT", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2225,7 +2303,7 @@ mod daemon_side {
         let payload = Json::Object(entries).to_json_string();
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2255,7 +2333,7 @@ mod daemon_side {
             Json::Object(vec![("state_event".into(), Json::Str("close".into()))]).to_json_string();
         let resp = match client.request("PUT", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2290,7 +2368,7 @@ mod daemon_side {
             Json::Object(vec![("body".into(), Json::Str(body_text.to_string()))]).to_json_string();
         let resp = match client.request("POST", &url, &hdrs, Some(payload.as_bytes())) {
             Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+            Err(e) => return send_err(e, true),
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
@@ -2337,6 +2415,23 @@ mod tests {
             );
         }
         m
+    }
+
+    #[test]
+    fn config_host_list() {
+        let dir = std::env::temp_dir().join(format!("rush-glab-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!config_lists_host(&dir, "a.example"));
+        std::fs::write(
+            dir.join("config.yml"),
+            "# glab\nhosts:\n\n    # comment\n    \"A.example\":\n        token: x\n        b.example:\n    'c.example':\nother:\n    d.example:\n",
+        )
+        .unwrap();
+        assert!(config_lists_host(&dir, "a.example"));
+        assert!(config_lists_host(&dir, "c.example"));
+        assert!(!config_lists_host(&dir, "b.example"));
+        assert!(!config_lists_host(&dir, "d.example"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
