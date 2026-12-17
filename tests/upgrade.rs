@@ -104,7 +104,11 @@ mod service {
         t.rpc(r#"{"op":"reset_stats"}"#);
         t.stop();
         t.start();
-        let cli=Command::new(BIN).args(["stats","--since","30m","--json","--dir"]).arg(&t.0).output().unwrap();
+        let cli = Command::new(BIN)
+            .args(["stats", "--since", "30m", "--json", "--dir"])
+            .arg(&t.0)
+            .output()
+            .unwrap();
         assert!(String::from_utf8_lossy(&cli.stdout).contains("\"current\""));
         let s = t.rpc(r#"{"op":"history","minutes":30}"#);
         assert!(s.contains("\"rush_ext\":1") && s.contains("abc"), "{s}");

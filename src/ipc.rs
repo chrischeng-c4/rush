@@ -1261,6 +1261,19 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
 
     let dir = daemon_dir(dir_override.as_deref());
 
+    if window.is_some() || versions || clear {
+        if reset || (clear && (window.is_some() || versions)) {
+            return 2;
+        }
+        return history_cli(
+            &dir,
+            window.unwrap_or(30),
+            compare,
+            versions,
+            clear,
+            json_mode,
+        );
+    }
     if reset {
         let req = Json::Object(vec![("op".into(), Json::Str("reset_stats".into()))]);
         match rpc_call(&dir, &req, 3000) {
