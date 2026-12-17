@@ -1,0 +1,161 @@
+# 024 gws 原生支援（含登入）
+
+**版本 1.0 · 2026-12-17 · P0**　GitHub [#37](https://github.com/faberline/rush/issues/37) · [022 總表](022-google-cli.md) · [索引](README.md)
+
+## 決定
+
+2026-12-17 使用者決定：Rush 完整原生支援 [gws 0.22.5](https://github.com/googleworkspace/cli/tree/v0.22.5)，沒有安裝原版的機器也能使用。範圍含 OAuth 設定與登入、相同的憑證與設定檔、全部 Discovery API 方法（讀寫）、helpers 與 workflows。stdout、stderr、結束狀態和副作用比照原版。
+
+這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
+
+本文件是設計與計畫，尚未實作。目前支援範圍仍以 [022e](022e-workspace.md) 為準。
+
+## 階段
+
+| 階段 | GitHub | 內容 | 依賴 |
+|---|---|---|---|
+| a | [#38](https://github.com/faberline/rush/issues/38) | 憑證、設定、token 更新、`auth status/logout/export` | 下文決定 1、2 |
+| b | [#39](https://github.com/faberline/rush/issues/39) | `auth setup/login` | a |
+| c | [#40](https://github.com/faberline/rush/issues/40) | 全部讀取方法、指令樹、help、Discovery、格式、`schema`、`generate-skills` | a |
+| d | [#41](https://github.com/faberline/rush/issues/41) | 寫入、上傳下載、`--dry-run`、Model Armor | c |
+| e | [#42](https://github.com/faberline/rush/issues/42) | helpers 與 workflows | d |
+| f | [#43](https://github.com/faberline/rush/issues/43) | 移除對原版的依賴、回退規則 | a–e |
+
+順序是 a → b、c → d → e → f。b 與 c 可以並行。f 全部完成前，不宣稱可以不裝原版。
+
+## 原版行為摘要
+
+以下來自 0.22.5 原始碼，實作時以差分測試確認。
+
+### 指令
+
+- `gws <服務>[:版本] <資源…> <方法>`。指令樹由 Discovery 文件產生。
+- 服務：`drive`、`sheets`、`gmail`、`calendar`、`admin-reports`/`reports`、`docs`、`slides`、`tasks`、`people`、`chat`、`classroom`、`forms`、`keep`、`meet`、`events`、`modelarmor`、`script`、`workflow`/`wf`。
+- 其他入口：`auth login|setup|status|export|logout`、`schema`、`generate-skills`、`--help`、`--version`。
+- 全域旗標：`--format json|table|yaml|csv`、`--dry-run`、`--sanitize`、`--api-version`。
+- 方法旗標：`--params`、`--json`、`--upload`、`--upload-content-type`、`-o/--output`、`--page-all`、`--page-limit`、`--page-delay`。
+
+### helpers 與 workflows
+
+| 服務 | 命令 |
+|---|---|
+| gmail | `+send`、`+reply`、`+reply-all`、`+forward`、`+read`、`+triage`、`+watch` |
+| sheets | `+append`、`+read` |
+| docs | `+write` |
+| chat | `+send` |
+| drive | `+upload` |
+| script | `+push` |
+| calendar | `+insert`、`+agenda` |
+| events | `+subscribe`、`+renew` |
+| modelarmor | `+sanitize-prompt`、`+sanitize-response`、`+create-template` |
+| workflow | `+standup-report`、`+meeting-prep`、`+email-to-task`、`+weekly-digest`、`+file-announce` |
+
+多數 helper 直接呼叫固定主機，不使用 Discovery 的 `rootUrl`。
+
+### 結束狀態
+
+| code | 意義 |
+|---:|---|
+| 0 | 成功 |
+| 1 | API 錯誤 |
+| 2 | 驗證或憑證錯誤 |
+| 3 | 參數錯誤 |
+| 4 | Discovery 失敗 |
+| 5 | 其他 |
+
+錯誤在 stdout 輸出 JSON，在 stderr 輸出 `error[類別]:`。
+
+### 登入與 OAuth client
+
+gws 沒有內建 OAuth client。使用者自己在 Google Cloud Console 建立 Desktop client，存成 `client_secret.json`，或用 `GOOGLE_WORKSPACE_CLI_CLIENT_ID` 與 `GOOGLE_WORKSPACE_CLI_CLIENT_SECRET`。`auth setup` 需要 `gcloud` 來選專案和啟用 API。Rush 沿用這個做法，不發放 client。
+
+## 架構
+
+```
+rush（形式判斷、路由、guard）
+ └─ src/google/workspace/
+     ├─ config       設定目錄、環境變數
+     ├─ credentials  憑證來源、加密、keyring、token 更新
+     ├─ auth         setup、login、status、export、logout
+     ├─ discovery    取得、快取、指令樹、help
+     ├─ execute      請求組裝、分頁、上傳下載、輸出
+     └─ helpers      helpers 與 workflows
+```
+
+- **方法來源。** 通用執行器讀 Discovery 文件，取代目前編譯期的 39 筆方法表。文件只決定路徑與參數。主機另行限制為 HTTPS 的 `*.googleapis.com`，加上固定的 OAuth 端點。帶 `Authorization` 的請求不跟隨重新導向。
+- **執行位置。** 一般讀寫沿用 [daemon](../daemon.md) 的連線池。寫入使用獨立的 RPC 類型，不重試。登入、上傳下載與長時間命令在用戶端行程執行，需要時才 `dlopen` 系統 `libcurl`。這是對[路線圖 D4](../roadmap.md#7-待使用者決定)「只在 daemon 載入」的局部調整。其他命令的啟動成本不得增加。
+- **自訂代理與 CA。** 現在遇到這些設定會交回原版。沒有原版時，用戶端行程必須自己支援。
+- **授權。** 原版是 Apache-2.0。移植邏輯或文字時保留出處與授權聲明。
+
+## 憑證格式
+
+| 檔案（預設在 `~/.config/gws`） | 內容 |
+|---|---|
+| `client_secret.json` | OAuth client（`installed` 物件） |
+| `credentials.enc` | 12 byte nonce，接 AES-256-GCM 密文與 tag。明文是 `authorized_user` JSON |
+| `credentials.json` | 明文憑證。只讀取，Rush 不建立 |
+| `token_cache.json`、`sa_token_cache.json` | 同樣加密的 token 快取 |
+| `.encryption_key` | base64 金鑰。`file` 後端使用 |
+| `cache/<api>_<版本>.json` | Discovery 快取，24 小時 |
+
+金鑰預設放在 keyring（service `gws-cli`，account 為 `$USER`）。`GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file` 改用檔案。在 macOS 上，原版取得 keyring 金鑰後會刪除 `.encryption_key`。
+
+憑證來源依序為：`GOOGLE_WORKSPACE_CLI_TOKEN`、`GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE`、`credentials.enc`、`credentials.json`、`GOOGLE_APPLICATION_CREDENTIALS`、gcloud ADC。
+
+token 快取的 JSON 序列化格式（尤其到期時間）由原版依賴的函式庫決定。要用原版產生的樣本確認，不能只看欄位名稱推定。
+
+## 威脅模型（概要）
+
+| 保護對象 | 要求 |
+|---|---|
+| refresh token、client secret、私鑰 | 只在需要時解密。不寫入 log、trace、stats 或錯誤訊息。RPC 只傳短效 access token |
+| access token | 只送往允許的主機。不跨帳戶、設定或工具快取 |
+| 不受信任的 Discovery、API 回應 | 不能指定主機或任意本機路徑。輸出到終端前清理控制字元 |
+| loopback 回呼 | 只綁本機位址，驗證 `state`，使用 PKCE，有逾時 |
+| 寫入 | guard 看得到。結果不明不重放 |
+| 本機檔案 | 上傳、附件、輸出沿用原版的路徑限制。新檔 0600、目錄 0700、原子寫入 |
+
+不在範圍內：已能以同一使用者身分執行任意程式的攻擊者。
+
+## 測試
+
+- 假 OAuth 服務與假 Google API 都在 loopback，用暫存 CA。
+- 暫存 `HOME` 與 `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`、假帳戶、假 token。keyring 用暫存 keychain 或 `file` 後端，不碰使用者的 keychain。
+- `gcloud`、瀏覽器用替身程式。
+- 不用真實帳戶，不對真實服務寫入。
+- TDD：每個階段先提交失敗的測試。
+
+## 與原版的比對方法
+
+固定 gws 0.22.5。原版與 Rush 分別用乾淨的暫存目錄執行，C 和 en_US.UTF-8 各一次。比較 stdout、stderr、exit code、HTTP 請求序列，以及執行前後的檔案清單、內容和權限。寫入由兩邊各自對自己的假服務送出，不為比對重跑同一筆操作。
+
+下列欄位本來就不固定，比較前正規化，清單寫在測試程式裡：
+
+- multipart boundary、MIME boundary、`Date`、`Message-ID`
+- 加密 nonce 與密文（改比解密後內容）、暫存檔名、OAuth 的 `state`、PKCE、埠號
+- `+watch`、`+subscribe` 產生的資源後綴與檔名時間
+- 原版因 hash map 或並行而順序不定的清單
+
+難點是原版 `clap` 的 help 與參數錯誤文字，以及嵌在訊息裡的 Rust 函式庫錯誤文字。先逐字比對。做不到的項目逐條列出，交使用者決定。
+
+## 安裝原版時的行為
+
+提議如下，階段 f 定案：
+
+| 情況 | 行為 |
+|---|---|
+| 支援的形式 | 走原生，不論有沒有原版 |
+| 不支援的形式，有原版 | 交回原版 |
+| 不支援的形式，沒有原版 | stderr 指出不支援的部分，exit 3 |
+| 有原版，但 Rush 無法非互動讀取憑證 | 交回原版 |
+| `RUSH_EXTERNAL=1` | 一律原版 |
+
+寫入一旦送出，任何情況都不再交回原版重做。
+
+## 待使用者決定
+
+1. **加密相依。** 路線圖限定唯一相依 `libc`。據目前所知，macOS 沒有公開的 C API 可做 AES-256-GCM，階段 a 要先確認。選項：(A) 為 gws 加入經審查的 Rust 加密 crate（建議）；(B) `dlopen` 系統加密函式庫；(C) 自行實作（不建議）。
+2. **keychain 存取。** 原版建立的 keychain 項目，另一個執行檔讀取時 macOS 可能跳出授權提示，重新建置後可能再問一次。非互動的 agent 無法回應。選項：由使用者授權一次；或改用 `file` 後端讓兩邊共用。階段 a 先用暫存 keychain 實測。
+3. **解不開的憑證。** 原版會刪除 `credentials.enc` 和兩個 token 快取。Rush 若照做，自身的解密缺陷可能刪掉使用者的登入。建議 Rush 保留檔案並報錯，作為刻意的差異。
+4. **Linux。** 目前 Linux 只有本機操作。建議先完成 macOS，Linux 另開議題。
+5. **非 Rush shell 的入口。** 其他程式直接啟動 `gws` 時，需要一個名為 `gws` 的入口。建議只放在 Rush 的 shim 目錄，不蓋掉原版。

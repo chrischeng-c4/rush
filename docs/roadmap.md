@@ -253,6 +253,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 
 - P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
 - 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
+- 2026-12-17 使用者決定 `gws` 完整原生支援，含登入與寫入，不需安裝原版。見 [024](issues/024-gws-native.md)。是否為加密放寬「唯一相依 `libc`」仍待決定。
 - 沿用 D4、D5 及唯一相依 `libc`。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
 
 原始排程的理由如下，數字沿用當時的量測。
@@ -271,7 +272,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 - 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。
+- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）。
 
 ## 7. 待使用者決定
 
@@ -305,6 +306,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - [021 搜尋、檔名和 JSON 管線](issues/021-agent-pipelines.md)
 - [022 Agent 錯誤格式實驗](issues/022-agent-diagnostics.md)
 - [023 整條與局部管線合併](issues/023-partial-pipeline-fusion.md)
+- [024 gws 原生支援（含登入）](issues/024-gws-native.md)
 
 - [效能與互動設計原則](performance.md)
 - [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)
