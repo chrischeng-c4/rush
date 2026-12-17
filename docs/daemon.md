@@ -14,6 +14,8 @@ The telemetry channel reports activity. The RPC endpoints accept specific contro
 
 Default runtime directory: `RUSH_DAEMON_DIR` (falls back to `$TMPDIR/rush-<uid>` or `/tmp/rush-<uid>`, mode `0700`).
 
+The directory must be a real directory (not a symlink) owned by the effective user, with no group or other write permission. The daemon creates a missing directory with mode `0700` and refuses to start in any other directory. Clients check the same before they send a request, telemetry or a log line, and they accept a socket peer only when it runs as the same user. Otherwise the command runs through the original program, as when no daemon is running.
+
 | File | Mode | Purpose |
 |---|---:|---|
 | `daemon.lock` | `0600` | Exclusive non-blocking `flock`; a second `rush --daemon` on the same dir exits `0` cleanly. |
@@ -40,7 +42,7 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 - `rush` emits anonymized command shapes from `src/form.rs` (never raw arguments, paths, or tokens) tagged with `HANGAR_SESSION_ID` (default `"0"`), route (`rush_inproc`, `rush_daemon`, `rush_ext`, `fallback_zsh`, `fallback_bash`, `fallback_sh`, `blocked`), and monotonic timestamps (`CLOCK_UPTIME_RAW`).
 - In-process and `wait_pid` executions emit `Start` + `End` (including `getrusage(RUSAGE_SELF)` + `RUSAGE_CHILDREN` CPU microseconds).
 - For `execve` handoffs, the client sets `exec: true` or sends an `exec` upgrade event. The daemon watches the PID with `EVFILT_PROC` / `NOTE_EXIT` and samples `proc_pid_rusage` on exit. This avoids keeping a wrapper process alive. If the process exits before registration or the usage query fails, the recorded CPU value can be zero.
-- All log and telemetry strings pass through `ipc::redact_secrets`, redacting `TOKEN=`, `Bearer `, `ghp_`, `github_pat_`, `glpat-`, and `ya29.`.
+- All log and telemetry strings pass through `ipc::redact_secrets`, redacting `TOKEN=`, `Bearer `, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, and `ya29.`.
 
 ### Interpreting CPU and route counters
 
@@ -85,7 +87,7 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
 
 ## 6. Google CLI reads (Issues 017 and 022)
 
-The macOS pool accepts `gcloud_read` (including the Cloud SDK gsutil adapter), `gws_read` and `kubectl_read` over the socket and FIFO. Supported reads return the existing `ok`, `fallback`, `exit_code`, `stdout` and `stderr` fields. An old daemon can decline a new operation. An incomplete reply after dispatch is a failure. The client suppresses automatic replay in that case. Clients verify the macOS socket peer UID. The request and reply FIFO descriptors must be private pipes owned by the caller. Google requests larger than the FIFO's atomic write limit require the socket. Replies remain limited to 16 MiB. Filtered project queries use the distinct `projects_filtered` operation, so a prior daemon cannot silently discard the filter. Resource Manager and IAM page sizes follow the remaining limit. Compute keeps the requested page size separate from its match limit. The gsutil adapter requests metadata before fetching binary media in blocks of at most 1 MiB. It pins the generation, verifies each range, and checks the full-object CRC32C before releasing the last block. A slow consumer blocks the client between RPCs.
+The macOS pool accepts `gcloud_read` (including the Cloud SDK gsutil adapter), `gws_read` and `kubectl_read` over the socket and FIFO. Supported reads return the existing `ok`, `fallback`, `exit_code`, `stdout` and `stderr` fields. An old daemon can decline a new operation. An incomplete reply after dispatch is a failure. The client suppresses automatic replay in that case. Clients verify the socket peer UID for every request. The request and reply FIFO descriptors must be private pipes owned by the caller. Google requests larger than the FIFO's atomic write limit require the socket. Replies remain limited to 16 MiB. Filtered project queries use the distinct `projects_filtered` operation, so a prior daemon cannot silently discard the filter. Resource Manager and IAM page sizes follow the remaining limit. Compute keeps the requested page size separate from its match limit. The gsutil adapter requests metadata before fetching binary media in blocks of at most 1 MiB. It pins the generation, verifies each range, and checks the full-object CRC32C before releasing the last block. A slow consumer blocks the client between RPCs.
 
 - The Google adapters use each invocation’s `RUSH_DAEMON_DIR` and `TMPDIR` overrides. When either the caller or daemon configures HTTP proxies or custom certificate stores through the environment, network operations stay with the original CLI.
 - Credentials stay out of statistics. `rush_daemon_auth` identifies reads that used a credential helper and contributes to the existing `rush_daemon_calls` aggregate. The ordinary cached and environment-token route is `rush_daemon`.
