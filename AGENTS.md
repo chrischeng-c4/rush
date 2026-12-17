@@ -2,6 +2,13 @@
 
 Rush 優先服務高併發的 coding agent，也供人直接操作。修改共用程式碼時，先檢查對 agent 每次呼叫的影響。
 
+## 每次改動的順序
+
+1. **先開 gh issue。** 先找有沒有已開的議題涵蓋這項工作；沒有才開新的，寫清目標、範圍和可以測試的驗收條件。
+2. **更新 `docs/*`。** 架構、規格、用法和重要決定的理由。程式改動讓文件變錯時，同一個 PR 修正。
+3. **更新 Stitch。** 使用者看得到的改動（例如 REPL 提示列、配色、補全畫面），專案名稱 `Rush Design`。沒有可見效果的改動可略過，但要在 PR 說明。
+4. **走 TDD。** 先寫測試，執行確認它因為行為缺少而失敗，提交測試，再寫程式讓測試通過。不得為了通過而削弱或刪除測試。
+
 ## P0 · Agent 執行
 
 - **先減少整條命令回退到 zsh、bash、sh。** Rush 負責 shell 語意。大型 CLI、複雜或低頻的形式可依 `PATH` 直接執行原程式。分開記錄外部工具執行與 shell 回退，勿為追求內建率重寫整套 CLI。
@@ -22,7 +29,7 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 
 ## 依改動選擇驗證
 
-- 依 [GitHub #4](https://github.com/faberline/rush/issues/4) 的開發順序，先對應議題，再補測試，測試先於實作提交。核對議題的進度留言和已合併 PR。合併、發布與關閉議題依該議題的權限約定處理。
+- 工作的先後次序見 [GitHub #4](https://github.com/faberline/rush/issues/4)，每次改動的步驟見上文「每次改動的順序」。核對議題的進度留言和已合併 PR。合併、發布與關閉議題依該議題的權限約定處理。
 - Agent 路由與 guard 可跑 `cargo test --locked --test agent_prefix --test multi_agent_shims --test agent_guard`。管線、snapshot 和訊息可跑 `cargo test --locked --test partial_fusion --test agent_pipelines --test agent_find --test claude_rm_probe --test agent_diagnostics`，再選對應工具的比對測試。
 - REPL 與終端整合可跑 `cargo test --locked --test editor_interactive --test osc133 --test features`。修改共用入口時，兩條路徑都驗證。
 - [macOS CI](.github/workflows/ci.yml) 以 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95` 檢查整體行覆蓋率。這項門檻和 agent 路由命中率分開計算。
