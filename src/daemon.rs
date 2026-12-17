@@ -96,6 +96,7 @@ mod imp {
     // ---------------------------------------------------------------------------
 
     struct ActiveCmd {
+        build: String,
         pid: u32,
         session_id: String,
         start_mono_ns: u64,
@@ -387,6 +388,7 @@ mod imp {
 
             Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
+                ("build".into(), ipc::identity()),
                 ("daemon_pid".into(), Json::Int(self.pid as i64)),
                 ("uptime_secs".into(), Json::Int(uptime_secs as i64)),
                 ("total_calls".into(), Json::Int(self.total_calls as i64)),
@@ -490,6 +492,13 @@ mod imp {
             }
 
             let cmd = ActiveCmd {
+                build: msg
+                    .get_str("build")
+                    .filter(|b| {
+                        b.len() <= 64 && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                    .unwrap_or("unknown")
+                    .into(),
                 pid,
                 session_id: sid,
                 start_mono_ns: ts,

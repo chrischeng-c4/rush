@@ -152,6 +152,13 @@ fn real_main() {
             break;
         }
         if a == "--version" {
+            if args.get(i + 1).is_some_and(|a| a == "--json") {
+                sys::write_all(
+                    1,
+                    format!("{}\n", ipc::identity().to_json_string()).as_bytes(),
+                );
+                return;
+            }
             sys::write_all(
                 1,
                 format!("rush {}\n", env!("CARGO_PKG_VERSION")).as_bytes(),

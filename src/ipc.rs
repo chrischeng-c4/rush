@@ -927,13 +927,27 @@ fn read_line_fifo_poll(fd: i32, timeout_ms: i32) -> Result<String, String> {
 // Zero-Blocking Telemetry Client (`telem.sock`)
 // ---------------------------------------------------------------------------
 
+pub fn identity() -> Json {
+    Json::Object(vec![
+        (
+            "version".into(),
+            Json::Str(env!("CARGO_PKG_VERSION").into()),
+        ),
+        ("git_sha".into(), Json::Str(env!("RUSH_SHA").into())),
+        ("build_id".into(), Json::Str(env!("RUSH_BUILD_ID").into())),
+        ("dirty".into(), Json::Bool(env!("RUSH_DIRTY") == "true")),
+        ("protocol_version".into(), Json::Int(2)),
+        ("state_schema_version".into(), Json::Int(1)),
+    ])
+}
 pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: bool) -> u64 {
     let ts = mono_ns();
     let dir = daemon_dir(None);
     let sock_path = dir.join("telem.sock");
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
-    let msg = Json::Object(vec![
+    let mut msg = Json::Object(vec![
+        ("build".into(), Json::Str(env!("RUSH_BUILD_ID").into())),
         ("ev".into(), Json::Str("start".into())),
         ("pid".into(), Json::Int(pid as i64)),
         ("sid".into(), Json::Str(sid)),
@@ -943,7 +957,19 @@ pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: boo
         ("form".into(), Json::Str(redact_secrets(form))),
         ("exec".into(), Json::Bool(exec_handoff)),
     ]);
-    send_dgram_nonblock(&sock_path, msg.to_json_string().as_bytes());
+    let mut wire = msg.to_json_string();
+    for key in ["form", "reason", "sid"] {
+        if wire.len() < 512 {
+            break;
+        }
+        if let Json::Object(fields) = &mut msg {
+            if let Some((_, Json::Str(v))) = fields.iter_mut().find(|(k, _)| k == key) {
+                v.truncate(v.floor_char_boundary(v.len().saturating_sub(wire.len() - 511)));
+            }
+        }
+        wire = msg.to_json_string();
+    }
+    send_dgram_nonblock(&sock_path, wire.as_bytes());
     ts
 }
 
