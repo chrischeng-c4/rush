@@ -295,6 +295,9 @@ impl History {
 }
 impl DaemonState {
     fn extra_rpc(&mut self, op: &str, req: &Json) -> Option<String> {
+        if let Some(r) = self.control(op, req) {
+            return Some(r);
+        }
         let mut response = match op {
             "history" => self.history.query(req, minute()),
             "clear_history" => {

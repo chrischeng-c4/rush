@@ -1,0 +1,74 @@
+// The event loop owns admission. Preparing never tears down a live request.
+impl DaemonState {
+    fn busy(&self) -> bool {
+        !self.active_cmds.is_empty()
+            || self.gate_active != 0
+            || !self.gate_queue.is_empty()
+            || !self.fifo_gate_queue.is_empty()
+            || self.gh_pool.pending.load(Ordering::SeqCst) != 0
+    }
+    fn activity(&mut self) {
+        self.idle_since = ipc::mono_ns();
+        self.cancel();
+    }
+    fn cancel(&mut self) {
+        if self.prepared.take().is_some() {
+            let _ = fs::remove_file(self.dir.join("upgrading"));
+        }
+    }
+    fn control(&mut self, op: &str, req: &Json) -> Option<String> {
+        let now = ipc::mono_ns();
+        if self
+            .prepared
+            .is_some_and(|t| now.saturating_sub(t) > 10_000_000_000)
+        {
+            self.cancel()
+        }
+        let fail = |why: &str| format!("{{\"ok\":false,\"error\":\"{why}\"}}\n");
+        if self.prepared.is_some()
+            && !matches!(
+                op,
+                "status" | "cancel_upgrade" | "shutdown_for_upgrade" | "history" | "gate_release"
+            )
+        {
+            return Some(fail("upgrading"));
+        }
+        match op {
+            "prepare_upgrade" => {
+                if self.busy() || now.saturating_sub(self.idle_since) < 10_000_000_000 {
+                    return Some(fail("busy"));
+                }
+                if req.get_u64("pid").is_some_and(|p| p != self.pid as u64) {
+                    return Some(fail("stale"));
+                }
+                self.flush_stats_atomic();
+                if !self.state_ok || atomic(&self.dir.join("upgrading"), b"1").is_err() {
+                    return Some(fail("checkpoint"));
+                }
+                self.prepared = Some(now);
+            }
+            "cancel_upgrade" => self.cancel(),
+            "shutdown_for_upgrade" => {
+                if self.prepared.is_none()
+                    || self.busy()
+                    || req.get_u64("pid") != Some(self.pid as u64)
+                {
+                    return Some(fail("busy"));
+                }
+                self.flush_stats_atomic();
+                if !self.state_ok {
+                    self.cancel();
+                    return Some(fail("checkpoint"));
+                }
+                SHUTDOWN.store(true, Ordering::SeqCst);
+            }
+            "gate_acquire" | "gh_read" | "gh_write" | "glab_read" | "glab_write"
+            | "gcloud_read" | "gws_read" | "kubectl_read" => {
+                self.activity();
+                return None;
+            }
+            _ => return None,
+        }
+        Some("{\"ok\":true}\n".into())
+    }
+}

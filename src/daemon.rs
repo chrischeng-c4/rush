@@ -136,6 +136,7 @@ mod imp {
     }
 
     struct GhPool {
+        pending: std::sync::atomic::AtomicUsize,
         queue: Mutex<VecDeque<(ReplyTarget, Json)>>,
         cv: Condvar,
         shutdown: AtomicBool,
@@ -148,6 +149,7 @@ mod imp {
     impl GhPool {
         fn new() -> Arc<Self> {
             Arc::new(GhPool {
+                pending: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
@@ -236,6 +238,7 @@ mod imp {
                                     write_fifo_path(&path, line.as_bytes());
                                 }
                             }
+                            pool.pending.fetch_sub(1, Ordering::SeqCst);
                         }
                     });
             }
@@ -244,6 +247,7 @@ mod imp {
         fn submit(self: &Arc<Self>, target: ReplyTarget, req: Json) {
             self.ensure_started();
             if let Ok(mut q) = self.queue.lock() {
+                self.pending.fetch_add(1, Ordering::SeqCst);
                 q.push_back((target, req));
                 self.cv.notify_one();
             } else if let ReplyTarget::Fd(fd) = target {
@@ -259,7 +263,10 @@ mod imp {
 
     include!("checkpoint.rs");
     include!("history.rs");
+    include!("upgrade.rs");
     struct DaemonState {
+        idle_since: u64,
+        prepared: Option<u64>,
         history: History,
         store: PathBuf,
         state_lock: Option<fs::File>,
@@ -300,6 +307,8 @@ mod imp {
             DaemonState {
                 dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
+                idle_since: ipc::mono_ns(),
+                prepared: None,
                 history: History::default(),
                 store: dir.join("state"),
                 state_lock: None,
@@ -408,6 +417,15 @@ mod imp {
                 ("build".into(), ipc::identity()),
                 ("legacy".into(), Json::Bool(self.legacy)),
                 ("state_ok".into(), Json::Bool(self.state_ok)),
+                (
+                    "active_commands".into(),
+                    number(self.active_cmds.len() as u64),
+                ),
+                (
+                    "http_pending".into(),
+                    number(self.gh_pool.pending.load(Ordering::SeqCst) as u64),
+                ),
+                ("upgrading".into(), Json::Bool(self.prepared.is_some())),
                 ("daemon_pid".into(), Json::Int(self.pid as i64)),
                 ("uptime_secs".into(), Json::Int(uptime_secs as i64)),
                 ("total_calls".into(), Json::Int(self.total_calls as i64)),
@@ -504,6 +522,7 @@ mod imp {
             );
             }
 
+            self.activity();
             let cmd = ActiveCmd {
                 build: msg
                     .get_str("build")
@@ -594,6 +613,7 @@ mod imp {
         }
 
         fn finalize_cmd(&mut self, cmd: ActiveCmd, end_ts: u64, cpu_us: u64, gate_wait_us: u64) {
+            self.activity();
             let wall_us = end_ts.saturating_sub(cmd.start_mono_ns) / 1000;
             self.history
                 .record(minute(), &cmd, cpu_us, wall_us, gate_wait_us);
@@ -1263,6 +1283,7 @@ mod imp {
         const TIMER_IDENT: usize = 1;
         kq_add_timer(kq, TIMER_IDENT, 2000);
 
+        let _ = fs::remove_file(dir.join("upgrading"));
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
@@ -1273,6 +1294,15 @@ mod imp {
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
 
         while !SHUTDOWN.load(Ordering::SeqCst) {
+            if state.busy() {
+                state.idle_since = ipc::mono_ns();
+            }
+            if state
+                .prepared
+                .is_some_and(|t| ipc::mono_ns().saturating_sub(t) > 10_000_000_000)
+            {
+                state.cancel()
+            }
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 250_000_000,

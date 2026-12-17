@@ -1149,6 +1149,22 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
         return None;
     }
+    let start = std::time::Instant::now();
+    loop {
+        let result = try_gate(tool);
+        if result.is_some()
+            || start.elapsed() >= std::time::Duration::from_secs(6)
+            || !daemon_dir(None).join("upgrading").exists()
+        {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+fn try_gate(tool: &str) -> Option<GateGuard> {
+    if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
+        return None;
+    }
     let dir = daemon_dir(None);
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
