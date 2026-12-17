@@ -1183,7 +1183,7 @@ mod imp {
         let mut state = DaemonState::new(dir.clone(), gate_limit);
         let store = storage.unwrap_or_else(|| {
             let hangar =
-                dir == PathBuf::from(format!("/tmp/hangar-rush-{}", unsafe { libc::getuid() }));
+                dir == Path::new(&format!("/tmp/hangar-rush-{}", unsafe { libc::getuid() }));
             if hangar || (dir_override.is_none() && std::env::var_os("RUSH_DAEMON_DIR").is_none()) {
                 if let Some(home) = std::env::var_os("HOME") {
                     return PathBuf::from(home)
