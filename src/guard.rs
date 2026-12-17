@@ -353,7 +353,7 @@ impl Guard {
                     if a == "--" {
                         break;
                     }
-                    if a == "--hard" {
+                    if git_long(a, "hard") {
                         return Verdict::Deny(
                             "`git reset --hard' discards changes of the work tree".into(),
                         );
@@ -367,7 +367,7 @@ impl Guard {
                     if a == "--" {
                         break;
                     }
-                    if a == "--force"
+                    if git_long(a, "force")
                         || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
                     {
                         return Verdict::Deny(
@@ -407,15 +407,14 @@ impl Guard {
                     j += 2;
                     continue;
                 }
-                if a == "--mirror" || a == "--prune" {
+                if git_long(a, "mirror") || git_long(a, "prune") {
                     return Verdict::Deny(format!(
                         "`git push {a}' can rewrite or remove remote refs"
                     ));
                 }
-                if a == "--force"
-                    || a == "--force-with-lease"
-                    || a.starts_with("--force-with-lease=")
-                    || a == "--delete"
+                if git_long(a, "force")
+                    || git_long(a, "force-with-lease")
+                    || git_long(a, "delete")
                     || (a.starts_with('-')
                         && !a.starts_with("--")
                         && (a.contains('f') || a.contains('d')))
@@ -478,9 +477,9 @@ impl Guard {
                 if a.contains('f') {
                     has_force = true;
                 }
-            } else if a == "--delete" {
+            } else if git_long(a, "delete") {
                 has_delete = true;
-            } else if a == "--force" {
+            } else if git_long(a, "force") {
                 has_force = true;
             }
             j += 1;
@@ -508,7 +507,7 @@ impl Guard {
                 j += 2;
                 continue;
             }
-            if a == "--force" {
+            if git_long(a, "force") {
                 return Verdict::Deny(
                     "`git checkout --force' discards working tree changes".into(),
                 );
@@ -548,8 +547,8 @@ impl Guard {
                 j += 2;
                 continue;
             }
-            if a == "--discard-changes"
-                || a == "--force"
+            if git_long(a, "discard-changes")
+                || git_long(a, "force")
                 || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
             {
                 return Verdict::Deny(
@@ -578,7 +577,9 @@ impl Guard {
                 }
                 continue;
             }
-            if a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')) {
+            if git_long(a, "force")
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+            {
                 return Verdict::Deny(
                     "`git worktree remove --force' removes a worktree with uncommitted changes"
                         .into(),
@@ -1087,6 +1088,19 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     result
 }
 
+/// Whether `arg` names the git long option `--name` the way git's option parser reads it:
+/// the full name or any prefix of it, with or without `=value`. A prefix that fits more
+/// than one option makes git fail, so matching it too is harmless.
+fn git_long(arg: &str, name: &str) -> bool {
+    match arg.strip_prefix("--") {
+        Some(body) => {
+            let body = body.split('=').next().unwrap_or("");
+            !body.is_empty() && name.starts_with(body)
+        }
+        None => false,
+    }
+}
+
 /// The rule for a command that rush cannot read: block it if a guarded word is in it.
 /// This is how cap reads every command with shell syntax.
 pub fn deny_text(text: &str) -> Option<String> {
@@ -1095,6 +1109,7 @@ pub fn deny_text(text: &str) -> Option<String> {
         .filter(|w| !w.is_empty())
         .collect();
     let has = |w: &str| words.contains(&w);
+    let long = |name: &str| words.iter().any(|w| git_long(w, name));
     let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
         .iter()
         .find(|w| has(w))
@@ -1114,24 +1129,23 @@ pub fn deny_text(text: &str) -> Option<String> {
         })
         .or_else(|| {
             (has("git")
-                && (has("--hard")
+                && (long("hard")
                     || has("clean")
                     || (has("push")
-                        && (has("--force")
+                        && (long("force")
                             || has("-f")
-                            || has("--force-with-lease")
-                            || has("--delete")
+                            || long("force-with-lease")
+                            || long("delete")
                             || has("-d")
-                            || has("--mirror")
-                            || has("--prune")
+                            || long("mirror")
+                            || long("prune")
                             || text
                                 .split_whitespace()
                                 .any(|w| w.trim_start_matches(['\'', '"']).starts_with('+'))))
-                    || (has("checkout") && (has("-f") || has("--force")))
+                    || (has("checkout") && (has("-f") || long("force")))
                     || (has("branch") && has("-D"))
-                    || (has("switch")
-                        && (has("--discard-changes") || has("-f") || has("--force")))
-                    || (has("worktree") && has("remove") && (has("-f") || has("--force")))))
+                    || (has("switch") && (long("discard-changes") || has("-f") || long("force")))
+                    || (has("worktree") && has("remove") && (has("-f") || long("force")))))
             .then(|| "destructive git command".to_string())
         })
         .or_else(|| {
@@ -1590,5 +1604,75 @@ mod tests {
             Verdict::Allow
         ));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_through_a_link_with_a_trailing_dot() {
+        let tmp = remove_layout("dot");
+        let repo = tmp.join("repo");
+        std::os::unix::fs::symlink(tmp.join("outside"), repo.join("out")).unwrap();
+        for argv in [
+            &["rm", "-r", "out/."][..],
+            &["rm", "-rf", "out/./"][..],
+            &["rmdir", "out/."][..],
+            &["rm", "-r", "out//."][..],
+        ] {
+            let v = remove_verdict(&repo, argv);
+            assert!(!matches!(v, Verdict::Allow), "{argv:?}: {v:?}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// git accepts a unique prefix of a long option (`--mirr` for `--mirror`).
+    #[test]
+    fn git_long_option_abbreviations() {
+        let chk = |s: &str| check(&parse(s).unwrap());
+        for denied in [
+            "git push --mirr origin",
+            "git push origin --del feat",
+            "git push --force-with-l origin main",
+            "git push --force-with-l=main:abc origin main",
+            "git push --forc origin main",
+            "git push --pru origin",
+            "git checkout --forc main",
+            "git checkout --fo main",
+            "git switch --discard-ch main",
+            "git switch --discard main",
+            "git branch --del --forc feat",
+            "git branch --forc --del feat",
+            "git worktree remove --forc ../wt",
+            "git reset --ha HEAD~1",
+            "git clean --forc",
+            "git clean --fo -d",
+        ] {
+            assert!(
+                matches!(chk(denied), Verdict::Deny(_)),
+                "expected Deny for {denied}"
+            );
+        }
+        for allowed in [
+            "git push --dry-run origin main",
+            "git push --follow-tags origin main",
+            "git push --no-verify origin main",
+            "git push --tags origin",
+            "git checkout --quiet main",
+            "git switch --detach main",
+            "git branch --del feat",
+            "git reset --so HEAD~1",
+            "git clean --dry-run",
+        ] {
+            assert!(
+                matches!(chk(allowed), Verdict::Allow),
+                "expected Allow for {allowed}"
+            );
+        }
+        for text in [
+            "git push --mirr $(x",
+            "git push --del feat $(x",
+            "git reset --ha $(x",
+            "git checkout --forc main $(x",
+        ] {
+            assert!(deny_text(text).is_some(), "expected deny_text for {text}");
+        }
     }
 }
