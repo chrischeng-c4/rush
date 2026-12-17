@@ -12,6 +12,8 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 目前 16 個服務、39 個 GET 方法支援 `--params`、預設 JSON 與相同的 `--api-version`。只用呼叫端已有的 `GOOGLE_WORKSPACE_CLI_TOKEN`。沿用 24 小時 Discovery 檔，冷啟動向公開 Discovery 取回並在 daemon 記憶體快取。`--page-all` 用每頁一筆 NDJSON 輸出，預設上限 10 頁、延遲 100 ms。原生子集允許 `--page-limit` 1–1000 及 `--page-delay` 0–60000 ms。`--format` 可用 json、csv、yaml、table。`gws schema <服務.資源.方法>` 和 `gws schema <服務.型別>` 只接受未過期且符合服務、版本、來源和方法的 Discovery 檔，不需要 token。`--resolve-refs` 支援本機無循環參照，展開深度限 48 層、額外複製預算 4 MiB。加密登入、清理設定、其他 helper 和 workflow 交回原 CLI。
 
+原版 0.22.5 啟動時會載入從目前目錄往上找到的第一個 `.env`。Rush 不解析它：若內容出現 `GOOGLE_`、`GWS_`、proxy 或 CA／TLS 變數名稱（不分大小寫），或檔案無法讀取、不是一般檔案、超過 1 MiB，native 讀取與 `schema` 交回原 CLI。
+
 ## 驗收
 
 - [x] 第一批 Drive files list/get、Sheets spreadsheets get/values get、Gmail users messages list/get、Calendar events list。
@@ -22,6 +24,7 @@ gws 0.22.5 的 Discovery API 與 helper。
 - [x] 第四批方法 schema、CSV、YAML、table 及多頁標題。表格與 CSV 每頁最多 256 欄、100 萬格。
 - [x] `schema` 方法、型別及受限的 `--resolve-refs`。`gws sheets +read --spreadsheet ID --range A1:B5` 共用 values.get。0.22.5 的 +read 會忽略 `--format csv` 或 `table` 並輸出 JSON，已比對。
 - [x] API 失敗時在 stdout 輸出包含 code、message、reason 的 JSON，stderr 另有 `error[api]` 診斷。已測 `--page-all` 的後頁失敗會保留前頁，退出碼為 1。錯誤欄位與訊息先遮蔽呼叫端 token。
+- [x] 會影響 gws 的 `.env`（目前目錄或上層）交回原 CLI；無關的 `.env` 維持 native。測試在 `tests/google/dotenv.rs`。
 - [ ] 其他 helper 與 workflow。
 - [ ] 寫入、寄信、分享及檔案傳輸交 022i、022j。
 

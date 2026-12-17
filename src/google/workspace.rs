@@ -1,6 +1,6 @@
 //! Workspace reads are selected by Discovery method, not by suffix alone.
 //! Neither the cached document nor an RPC can supply an arbitrary API origin.
-use super::{field, read_text, Args, Env};
+use super::{field, read_bytes, read_text, Args, Env, TRANSPORT};
 use super::{rpc, CliOutput};
 use crate::ipc::Json;
 use std::path::{Path, PathBuf};
@@ -359,6 +359,33 @@ fn custom_output(env: &Env<'_>) -> bool {
         ]
         .iter()
         .any(|s| env.get(s).is_some())
+        || dotenv_may_apply()
+}
+
+/// gws 0.22.5 loads the first `.env` file found from its current directory
+/// upwards. Rush does not parse it: a file which may configure gws, or which
+/// cannot be checked, stays with the original command.
+fn dotenv_may_apply() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    for dir in cwd.ancestors() {
+        let file = dir.join(".env");
+        match file.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return read_bytes(&file, 1024 * 1024).is_none_or(|d| names_gws_setting(&d)),
+        }
+    }
+    false
+}
+
+/// A deliberately coarse text check, so comments and values also match.
+fn names_gws_setting(data: &[u8]) -> bool {
+    let text = data.to_ascii_lowercase();
+    ["GOOGLE_", "GWS_"].iter().chain(TRANSPORT).any(|name| {
+        let name = name.to_ascii_lowercase();
+        text.windows(name.len()).any(|w| w == name.as_bytes())
+    })
 }
 
 pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {

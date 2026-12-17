@@ -6,6 +6,8 @@ use std::fs;
 
 #[path = "cloud_filter.rs"]
 mod cloud_filter;
+#[path = "dotenv.rs"]
+mod dotenv;
 #[path = "entry.rs"]
 mod entry;
 #[path = "errors.rs"]
