@@ -1071,7 +1071,9 @@ exit 9
         "gsutil cp private-fixture gs://private-fixture/key",
         "gsutil -m rsync -r private-fixture gs://private-fixture/",
         "gsutil rm gs://private-fixture/key",
-        "gws drive files list",
+        // A write: a read would report the unreadable credentials itself and
+        // keep them, instead of starting the original (issue #38).
+        "gws drive files delete --params private-fixture",
         "gws gmail users messages send --json private-fixture",
         "gws sheets spreadsheets values update --json private-fixture",
         "gws drive permissions create --json private-fixture",

@@ -15,8 +15,18 @@ struct Method {
     shape: &'static str,
 }
 
+#[cfg(target_os = "macos")]
+mod account;
+#[cfg(target_os = "macos")]
+pub(crate) mod auth;
+#[cfg(target_os = "macos")]
+mod encoding;
+#[cfg(target_os = "macos")]
+mod keychain;
 mod methods;
 mod output;
+#[cfg(target_os = "macos")]
+mod store;
 use output::Format;
 pub(crate) mod schema;
 use methods::METHODS;
@@ -30,6 +40,9 @@ pub(crate) fn known_word(word: &str) -> bool {
             | "schema"
             | "+read"
             | "auth"
+            | "status"
+            | "export"
+            | "logout"
             | "send"
             | "create"
             | "delete"
@@ -142,6 +155,12 @@ impl Method {
             return None;
         }
         Some(method)
+    }
+
+    /// The scope gws requests a token for: the method's first one.
+    fn scope(&self, doc: &Json) -> Option<String> {
+        let scopes = self.definition(doc)?.get("scopes")?.as_array()?;
+        scopes.first()?.as_str().map(str::to_string)
     }
 
     fn matches(&self, doc: &Json, params: &Json) -> Option<()> {
@@ -392,35 +411,60 @@ pub(super) fn run(read: Read, env: &Env<'_>) -> Option<CliOutput> {
     if custom_output(env) {
         return None;
     }
-    let token = env.nonempty("GOOGLE_WORKSPACE_CLI_TOKEN")?;
     let dir = config_dir(env)?;
     let m = read.method;
     let cached = m.cached(&dir)?;
     let fresh = cached.is_some();
+    let mut scope = None;
     if let Some(doc) = cached {
-        m.matches(&doc, &read.params)?
+        m.matches(&doc, &read.params)?;
+        scope = m.scope(&doc);
     }
+    let (token, notice) = match token(env, scope.as_deref()) {
+        Ok(found) => found,
+        Err(reported) => return reported,
+    };
     let mut fields = vec![
         ("params".into(), read.params),
         ("discovered".into(), Json::Bool(fresh)),
     ];
     field(&mut fields, "op", "gws_read");
     field(&mut fields, "method", m.id);
-    field(&mut fields, "token", token);
+    field(&mut fields, "token", &token);
     if let Some(project) = quota(env, &dir) {
         field(&mut fields, "quota", &project)
     }
-    match read.paging {
-        Some(paging) => pages(fields, paging, read.format, env),
+    let mut output = match read.paging {
+        Some(paging) => pages(fields, paging, read.format, env)?,
         None => {
             let mut output = rpc(fields, env)?;
             if output.status == 0 && read.format != Format::Json {
                 let page = Json::parse_exact(std::str::from_utf8(&output.stdout).ok()?).ok()?;
                 output.stdout = read.format.render(&page, None)?;
             }
-            Some(output)
+            output
         }
-    }
+    };
+    output.stderr.splice(0..0, notice.into_bytes());
+    Some(output)
+}
+
+/// The access token for a read, and what obtaining it printed. `Err` is the
+/// outcome of the read: an error to report, or nothing to leave it to gws.
+#[cfg(target_os = "macos")]
+fn token(env: &Env<'_>, scope: Option<&str>) -> Result<(String, String), Option<CliOutput>> {
+    account::access_token(env, scope).map_err(|failure| match failure {
+        account::Failure::Fallback => None,
+        account::Failure::Undecryptable(before, message) => {
+            Some(auth::failure(env, before, 401, &message))
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn token(env: &Env<'_>, _: Option<&str>) -> Result<(String, String), Option<CliOutput>> {
+    let token = env.nonempty("GOOGLE_WORKSPACE_CLI_TOKEN").ok_or(None)?;
+    Ok((token.to_string(), String::new()))
 }
 
 /// Use one RPC per page. A slow consumer applies backpressure to this

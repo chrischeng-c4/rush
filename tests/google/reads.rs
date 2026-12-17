@@ -6,6 +6,9 @@ use std::fs;
 
 #[path = "cloud_filter.rs"]
 mod cloud_filter;
+#[cfg(target_os = "macos")]
+#[path = "credentials.rs"]
+mod credentials;
 #[path = "dotenv.rs"]
 mod dotenv;
 #[path = "entry.rs"]

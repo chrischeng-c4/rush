@@ -288,6 +288,8 @@ pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
         "gsutil" if storage::cat::command(args).is_some() => Some("daemon"),
         "gsutil" => storage::gsutil(args).map(|_| "daemon"),
         "gws" if workspace::schema::supported(args) => Some("in-process"),
+        #[cfg(target_os = "macos")]
+        "gws" if workspace::auth::parse(args).is_some() => Some("in-process"),
         "gws" => workspace::parse(args).map(|_| "daemon"),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::parse(args).map(|q| q.status())
@@ -322,6 +324,10 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
             gcloud::run_gsutil(&argv[0], args, env)
         }
         "gws" if workspace::schema::supported(args) => workspace::schema::run(args, env),
+        #[cfg(target_os = "macos")]
+        "gws" if workspace::auth::parse(args).is_some() => {
+            workspace::auth::run(workspace::auth::parse(args)?, env)
+        }
         "gws" => workspace::run(workspace::parse(args)?, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::run(kube::parse(args)?, env)

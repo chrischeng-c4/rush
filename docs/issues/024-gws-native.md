@@ -104,6 +104,31 @@ rush（形式判斷、路由、guard）
 
 token 快取的 JSON 序列化格式（尤其到期時間）由原版依賴的函式庫決定。要用原版產生的樣本確認，不能只看欄位名稱推定。
 
+token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-auth/`）：外層是 `scope 排序後以空白連接 → token` 的物件，欄位為 `access_token`、`refresh_token`、`expires_at`、`id_token`；`expires_at` 是 `[年, 年內第幾天, 時, 分, 秒, 奈秒, 時差時, 時差分, 時差秒]`。
+
+## 階段 a 的實作（#38）
+
+支援 `gws auth status`、`gws auth export [--unmasked]`、`gws auth logout`，以及既有原生讀取在沒有 `GOOGLE_WORKSPACE_CLI_TOKEN` 時自行取得 access token。只在 macOS。
+
+- **加密與簽章** 用 `ring`（AES-256-GCM，以及服務帳戶 JWT 的 RS256），一個相依即可涵蓋兩者。keychain 以 `dlopen` 載入 Security.framework，其他命令不受影響。
+- **token 請求的重新導向。** 與原版一樣會跟隨（`curl_ffi` 目前沒有不跟隨的 POST）。端點限於 Google 主機；之後應改為不跟隨。
+- **keychain 提示。** 只有 stdin 與 stderr 都是終端時才允許系統跳出授權視窗。否則讀取失敗，交回原版。
+- **token 更新** 在用戶端行程，經系統 `libcurl`。端點只允許 Google 的固定主機；服務帳戶的 `token_uri` 只允許 `accounts.google.com` 與 `*.googleapis.com` 的 HTTPS。
+
+與原版刻意不同之處（依「已決定 3：不破壞使用者的登入」）：
+
+| 情況 | 原版 | Rush |
+|---|---|---|
+| `credentials.enc` 解不開 | 刪除它與 token 快取，改試下一個來源 | 保留，停止並報錯（exit 2，原生讀取也不交回原版） |
+| 解密時沒有任何金鑰 | 產生新金鑰 | 不產生 |
+| 寫 token 快取時沒有任何金鑰 | 產生新金鑰 | `file` 後端產生 `.encryption_key`；keyring 後端不快取。Rush 建立的 keychain 項目可能讓原版讀不到（階段 b 登入時再處理） |
+| 寫 token 快取用哪把金鑰 | keyring 的 | 解開憑證的那把 |
+| keychain 有金鑰 | 立即刪除 `.encryption_key` | 用該金鑰解密成功，且檔案內是同一把金鑰才刪除 |
+| keychain 沒有金鑰、檔案有 | 產生新金鑰 | 使用檔案金鑰 |
+| token 快取解不開 | 警告，之後覆寫 | 警告，不覆寫 |
+
+下列情況不由原生處理，交回原版（沒有原版時回報非原生形式，階段 f 再定案）：非上列的 `auth` 形式（含 help 與參數錯誤）、代理或自訂 CA（僅需要連網時）、可能生效的 `.env`、`GOOGLE_WORKSPACE_CLI_LOG*`、解析不了的 `client_secret.json`（原版訊息含 Rust 函式庫的行列位置）。
+
 ## 威脅模型（概要）
 
 | 保護對象 | 要求 |
