@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: example.invalid/server:dev
+        envFrom:
+        - configMapRef:
+            name: settings
+        - secretRef:
+            name: example

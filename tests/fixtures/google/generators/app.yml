@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  template:
+    spec:
+      containers:
+      - name: first
+        image: test-image
+        envFrom:
+        - configMapRef:
+            name: env
+        - secretRef:
+            name: bucket

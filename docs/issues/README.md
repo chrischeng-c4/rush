@@ -23,7 +23,7 @@
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
 | [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
 | [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 已在本機驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
-| [022](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
+| [022 Agent](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
 | [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 已在本機驗證整條、局部及多組合併 | 009、021 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
@@ -39,10 +39,23 @@
 | [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
 | [016](016-gh-writes.md) | P1 | `gh` 寫入 | 已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護） | 012、013 |
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
+| [022 Google](022-google-cli.md) | P0 | Google 生態系原生支援 | 五個 CLI 首批已通過本機驗收，後續分批擴充 | 001、010、012、017 |
+| [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由與啟動基準已驗證 | 001、017 |
+| [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |
+| [022c](022c-gcloud.md) | P0 | gcloud 擴充 | 前三批、表格、YAML、投影與跨頁多欄排序和篩選 | 022b |
+| [022d](022d-storage.md) | P0 | Cloud Storage 與 gsutil | 目錄、萬用字元、容量、MD5 與分段 cat | 022b |
+| [022e](022e-workspace.md) | P0 | Google Workspace CLI | 16 服務、39 個 GET、schema、Sheets +read、分頁與四種格式 | 022b |
+| [022f](022f-kubectl.md) | P0 | Kubernetes 設定與 API | 22 種資源、表格、logs、JSONPath、探索、top、describe 與單次 wait 子集 | 022a、022b |
+| [022g](022g-kustomize.md) | P0 | YAML 子集與 Kustomize 渲染 | 本機 overlay、patch、component、replacement、多行 YAML 與 generator 子集 | 022a |
+| [022h](022h-credentials.md) | P0 | 既有登入、GKE 外掛與憑證相容 | 取證與 GKE 部分完成 | 022b、022e、022f |
+| [022i](022i-streaming.md) | P0 後續 | 串流、大型資料與進階格式 | 分頁、取消與大型管線已驗證 | 022c–022g |
+| [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |
+| [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 本機驗收 473 種形式及 311 組 API 情境，尚未試行 | 貫穿各階段 |
+| [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 | [018](018-glab.md) | P3 | `glab` | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） | 012、D5 |
 
 文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/faberline/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
 
 回退的規則見[路線圖第 4 節規則 9](../roadmap.md#4-每個內建命令與回退的規則)。寫入命令的規則見規則 11。
 
-決策見[路線圖第 7 節](../roadmap.md#7-待使用者決定)。D1、D4 和 D5 的 gh 登入方式已有決定。D2 的議題正本位置和 D3 的全面啟用時間仍待決定。
+決策見[路線圖第 7 節](../roadmap.md#7-待使用者決定)。D1、D4 和 D5 的 gh 登入方式已有決定。D2 的議題正本位置和 D3 的全面啟用時間仍待決定。階段 9 的決策見 [022 Google CLI](022-google-cli.md)。

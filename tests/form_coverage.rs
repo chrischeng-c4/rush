@@ -93,6 +93,21 @@ fn agent_coverage_never_leaks_secrets_tokens_or_paths() {
         "git commit -m 'leak ghp_SECRET123'",
         "grep -rn ghp_SECRET123 /Users/alice/secret_project/credentials.json | head -n 5",
         "gcloud compute instances list --project secret-proj-ghp_SECRET123",
+        "gcloud projects list --filter='projectId=private-repo OR labels.credentials=alice' --format=json",
+        "gcloud iam service-accounts list --filter=email=alice@acme.invalid --sort-by=displayName,email --format=json",
+        r#"gws drive files list --params '{"q":"private-repo alice"}'"#,
+        "gws gmail users messages get --SECRET=credentials",
+        "gws sheets +read --spreadsheet secret_project --range credentials",
+        "gsutil ls gs://secret_project/credentials",
+        "kubectl --kubeconfig secret_project/credentials --token=SECRET -n alice get pods -o json",
+        "kubectl logs alice -c credentials --tail=10 --prefix",
+        "kubectl top pods --sort-by=cpu -l app=alice -n credentials",
+        r#"kubectl get pods -o 'jsonpath={.items[?(@.metadata.name=="alice")].metadata.labels.credentials}'"#,
+        "kubectl wait --for=condition=credentials pod/alice --timeout=0s",
+        "kubectl api-resources --api-group=private-repo.acme --categories=credentials",
+        "kubectl describe cm/credentials -n alice --show-events=false",
+        "kubectl get cj --field-selector metadata.name=alice --chunk-size=42 -o name",
+        "kustomize build /Users/alice/secret_project",
         "glab api -X POST projects/acme%2Fprivate-repo/issues -H 'PRIVATE-TOKEN: glpat-SECRET123'",
         "glab mr view 42 -R acme/private-repo",
     ];
@@ -362,11 +377,101 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
         ),
         (
             "gcloud container clusters list",
-            "cmd=gcloud\tform=gcloud container clusters list\tstatus=daemon",
+            "cmd=gcloud\tform=gcloud container clusters list\tstatus=external",
         ),
         (
             "gcloud auth print-access-token",
-            "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=external",
+            "cmd=gcloud\tform=gcloud auth print-access-token\tstatus=daemon",
+        ),
+        (
+            "gcloud config get project",
+            "form=gcloud config get\tstatus=in-process",
+        ),
+        (
+            "gcloud container clusters list --format=json",
+            "form=gcloud container clusters list --format\tstatus=daemon",
+        ),
+        (
+            "gcloud storage buckets describe gs://bucket --format=json",
+            "status=external",
+        ),
+        (
+            "gcloud projects list",
+            "form=gcloud projects list\tstatus=daemon",
+        ),
+        (
+            "gcloud run services list",
+            "form=gcloud run services list\tstatus=daemon",
+        ),
+        (
+            "gcloud compute instances list",
+            "form=gcloud compute instances list\tstatus=daemon",
+        ),
+        (
+            "gcloud projects list --format=json",
+            "form=gcloud projects list --format\tstatus=daemon",
+        ),
+        (
+            "gsutil ls gs://example-bucket/",
+            "form=gsutil ls\tstatus=daemon",
+        ),
+        (
+            "gsutil rm gs://example-bucket/key",
+            "form=gsutil rm\tstatus=external",
+        ),
+        (
+            "kubectl -n demo get pods -o json",
+            "form=kubectl -n get pods -o\tstatus=daemon",
+        ),
+        (
+            "kubectl logs example -c web --since 5m --prefix",
+            "form=kubectl logs -c --since --prefix\tstatus=daemon",
+        ),
+        ("kubectl logs -f example", "status=external"),
+        (
+            "kubectl api-resources --namespaced=false --api-group=apps -o wide",
+            "form=kubectl api-resources --namespaced --api-group -o\tstatus=daemon",
+        ),
+        (
+            "kubectl top pods --containers -A --sort-by=cpu",
+            "form=kubectl top pods --containers -A --sort-by\tstatus=daemon",
+        ),
+        (
+            "kubectl wait --for=condition=Ready pod/demo --timeout=0s",
+            "form=kubectl wait --for --timeout\tstatus=daemon",
+        ),
+        (
+            "kubectl describe cm/demo --show-events=false",
+            "form=kubectl describe --show-events\tstatus=daemon",
+        ),
+        (
+            "kubectl cluster-info",
+            "form=kubectl cluster-info\tstatus=daemon",
+        ),
+        (
+            "kubectl wait --for=condition=Ready pod/demo --timeout=30s",
+            "status=external",
+        ),
+        ("kubectl describe secret/demo", "status=external"),
+        (
+            "kubectl get cronjobs.batch --chunk-size=10 -o json",
+            "form=kubectl get cronjobs.batch --chunk-size -o\tstatus=daemon",
+        ),
+        (
+            "kubectl config current-context",
+            "form=kubectl config current-context\tstatus=in-process",
+        ),
+        (
+            "kubectl kustomize overlay",
+            "form=kubectl kustomize\tstatus=in-process",
+        ),
+        (
+            "kustomize build overlay",
+            "form=kustomize build\tstatus=in-process",
+        ),
+        (
+            "gws drive files list --params '{}'",
+            "form=gws drive files list --params\tstatus=daemon",
         ),
         // jq proven -> in-process, unsupported -> external
         (

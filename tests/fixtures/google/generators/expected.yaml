@@ -1,0 +1,54 @@
+apiVersion: v1
+data:
+  CONF: one=two
+  COUNT: "3"
+  EMPTY: ""
+  ENABLED: "true"
+  EXTRA: 台灣測試
+  MATCH: a&b
+  MODE: dev
+  PORT: "8080"
+  SAMPLE: demo
+  TAG: "off"
+  greeting.txt: |
+    hello
+    world
+kind: ConfigMap
+metadata:
+  annotations:
+    generated: local
+  labels:
+    stage: test
+  name: demo-env-trial-4t22ggh4hd
+  namespace: local
+---
+apiVersion: v1
+data:
+  NOTE: ZmFrZQ==
+  TEST: ZXhhbXBsZQ==
+kind: Secret
+metadata:
+  annotations:
+    generated: local
+  labels:
+    stage: test
+  name: demo-bucket-trial-95t6t4g44d
+  namespace: local
+type: Opaque
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app-trial
+  namespace: local
+spec:
+  template:
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: demo-env-trial-4t22ggh4hd
+        - secretRef:
+            name: demo-bucket-trial-95t6t4g44d
+        image: test-image
+        name: first

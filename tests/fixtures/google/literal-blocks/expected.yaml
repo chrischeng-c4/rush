@@ -1,0 +1,46 @@
+apiVersion: v1
+data:
+  app.conf: |
+    # this is configuration data
+    訊息: "first"
+    ---
+    service:
+      endpoint: https://example.invalid/api
+
+    message: hello # retained
+  config1: '---'
+  config2: ?query
+  config3: "1_000"
+  config10: "12:30"
+  config11: '...'
+  description: |
+    line
+  keep.conf: |+
+    keep the next blank line
+
+  script: |-
+    echo "the first line"
+    echo "the second line"
+kind: ConfigMap
+metadata:
+  name: settings
+  namespace: tools
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: worker
+  namespace: tools
+spec:
+  containers:
+  - args:
+    - |-
+      echo "first line"
+      echo second
+    - |
+      echo third
+    command:
+    - sh
+    - -c
+    image: example.invalid/worker:edge
+    name: cli

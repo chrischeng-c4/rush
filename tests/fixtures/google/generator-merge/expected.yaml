@@ -1,0 +1,51 @@
+apiVersion: v1
+data:
+  LOGGING: info
+  MODE: overlay
+  REGION: local
+kind: ConfigMap
+metadata:
+  annotations:
+    note: sample
+    stage: example
+  labels:
+    common: overlay
+    env: sample
+    original: value
+  name: dev-settings-m7ggg56bhk
+  namespace: demo
+---
+apiVersion: v1
+data:
+  COMMON: ZXhhbXBsZQ==
+  MORE: c3ludGhldGlj
+  TEST: cGxhY2Vob2xkZXI=
+kind: Secret
+metadata:
+  annotations:
+    note: sample
+    stage: example
+  labels:
+    common: overlay
+    env: sample
+    original: value
+  name: dev-example-978542k9tt
+  namespace: demo
+type: Opaque
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dev-demo
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: dev-settings-m7ggg56bhk
+        - secretRef:
+            name: dev-example-978542k9tt
+        image: example.invalid/server:dev
+        name: app

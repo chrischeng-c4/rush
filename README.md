@@ -109,6 +109,32 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 
 內建的 regex 引擎（`src/regex.rs`）支援：一般字元、`.`、`[...]`（範圍、`[:class:]`、否定）、`^`、`$`、`*`，ERE 另有 `+ ? {n,m} |` 與群組；匹配採 POSIX 的 leftmost-longest，搜尋時間與行長成線性（沒有行長上限）。樣式含有其他語法（back reference、`\w`、`\b`、BRE 的 `\(\)` 與 `\{\}`、非 ASCII 字元）時，工具會交給外部程式。沒有採用 `regex` crate，量測見 `BENCHMARKS.md` 的「Agent path」一節。
 
+## Google CLI 與 Kubernetes
+
+非互動的 `rush -c`、agent prefix 和 zsh shim 可以直接執行部分 `gcloud`、`gsutil`、`gws`、`kubectl` 和 `kustomize` 查詢。照常使用原指令，例如
+
+```sh
+rush -c 'echo "$(gcloud config get-value project)"'
+rush -c 'gcloud run services list --format=json'
+rush -c 'gcloud projects list --filter=labels.env=dev --sort-by=name,projectId --format=json'
+rush -c 'gsutil ls "gs://example-bucket/logs/**/*.txt"'
+rush -c 'gws schema drive.files.list'
+rush -c 'gws sheets +read --spreadsheet ID --range A1:B5'
+rush -c 'kubectl config current-context'
+rush -c 'kubectl top pods --sort-by=memory'
+rush -c 'kubectl api-resources --api-group=apps -o name'
+rush -c 'kustomize build overlays/dev'
+rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
+```
+
+本機設定、快取內的 `gws schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用既有的 `GOOGLE_WORKSPACE_CLI_TOKEN`，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。
+
+`kustomize build` 與 `kubectl kustomize` 使用相同的本機渲染器，涵蓋常見 overlay、patch、多行設定、ConfigMap 與 Secret 產生器。詳細限制和輸入範例見 [022g](docs/issues/022g-kustomize.md)。
+
+每次 daemon 回覆上限是 16 MiB。`gsutil cat` 以 1 MiB 分段驗證並輸出，`gws --page-all` 逐頁讀取。中斷後已輸出的片段會保留，Rush 不會自動從頭重跑。遇到限流時 Rush 直接回報，不會等待 Cloud SDK 的自動重試。詳細差異見 [022k](docs/issues/022k-verification.md#429-限流)。設定 `RUSH_EXTERNAL=1` 可要求執行原版 CLI。
+
+[支援矩陣與回退限制](docs/issues/022-google-cli.md) · [原版差分測試](scripts/google-cli-parity.py) · [效能量測](BENCHMARKS.md#google-cli-022)
+
 ## Agent prefix mode
 
 Claude Code 的每個 Bash tool call 會以 `zsh -c '<invocation>'` 執行；設了 `CLAUDE_CODE_SHELL_PREFIX=<prefix>` 之後改成 `<prefix> '<invocation>'`，hook 指令與 status line 也走同一條路。rush 可以當這個 prefix：
@@ -448,6 +474,8 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 | `src/tools.rs`、`src/text.rs`、`src/regex.rs` | 在 process 內執行的小工具、文字工具、regex 引擎 |
 | `src/captools.rs` | 從 cap 搬來的小指令：`seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which` |
 | `src/agent.rs`、`src/guard.rs` | Agent prefix mode 的路由與 guard |
+| `src/google.rs`、`src/google/`、`src/gcloud.rs`、`src/gcloud/` | Google CLI、Kubernetes 與本機 Kustomize |
+| `tests/google_cli.rs`、`tests/gcloud_parity.rs`、`tests/google/`、`scripts/google-cli-parity.py` | 隔離的原版比對、模擬 API、路由及量測 |
 | `src/env_boot.rs` | 零子行程 login／GUI `PATH` 與 locale 啟動初始化 |
 | `src/editor.rs`、`src/complete.rs`、`src/interactive.rs` | 互動行編輯器（bracketed paste、`Ctrl-R`、幽靈建議、`Shift+Enter`）、零子行程補全與互動迴圈 |
 | `tests/parity.rs` | 與 `/bin/dash`、`/bin/bash` 比對輸出與結束狀態 |

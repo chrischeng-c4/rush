@@ -1,0 +1,5 @@
+command,pairs,workers,original_wall_p50_ms,original_wall_p95_ms,original_cpu_p50_ms,original_cpu_p95_ms,rush_wall_p50_ms,rush_wall_p95_ms,rush_cpu_p50_ms,rush_cpu_p95_ms,daemon_cpu_mean_ms,daemon_sample_rss_mib,original_peak_rss_mib,rush_peak_rss_mib,original_calls_per_second,rush_calls_per_second
+kustomize build tests/fixtures/google/core-gke,100,4,13.60,16.25,8.82,9.49,7.77,9.37,2.29,2.58,0.10,2.88,22.20,3.31,277.8,470.3
+kustomize build tests/fixtures/google/patches,100,4,21.61,23.40,27.85,30.52,7.56,9.85,2.29,2.53,0.00,2.89,31.56,3.31,151.5,542.9
+kustomize build tests/fixtures/google/generators,100,4,13.28,15.86,9.04,9.91,7.40,10.80,2.24,2.45,0.00,2.92,22.42,3.28,261.8,409.1
+kustomize build tests/fixtures/google/components,100,4,14.07,16.82,10.12,11.78,7.56,9.53,2.36,2.64,0.00,2.92,22.11,3.38,249.0,529.7

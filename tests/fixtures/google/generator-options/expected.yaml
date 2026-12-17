@@ -1,0 +1,39 @@
+apiVersion: v1
+data:
+  TEST: value
+kind: ConfigMap
+metadata:
+  annotations:
+    note: shared
+  labels:
+    common: global
+    stage: dev
+  name: normal
+---
+apiVersion: v1
+data:
+  MODE: demo
+immutable: true
+kind: ConfigMap
+metadata:
+  annotations:
+    more: extra
+    note: shared
+  labels:
+    common: local
+    stage: dev
+  name: settings-924b4t5g7c
+---
+apiVersion: v1
+data:
+  TEST: ZmFrZQ==
+immutable: true
+kind: Secret
+metadata:
+  annotations:
+    note: shared
+  labels:
+    common: test
+    stage: dev
+  name: example
+type: example.invalid/sample

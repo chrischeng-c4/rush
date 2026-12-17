@@ -1,0 +1,10 @@
+source:
+  kind: ConfigMap
+  name: settings
+  fieldPath: data.region
+targets:
+- select:
+    kind: Deployment
+    name: frontend
+  fieldPaths:
+  - spec.template.spec.containers.0.env.1.value

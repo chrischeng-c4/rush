@@ -184,7 +184,13 @@ mod imp {
                                 curl_client = CurlClient::new().ok();
                             }
                             let op = req.get_str("op").unwrap_or("");
-                            let resp = if op == "gcloud_read" {
+                            let resp = if matches!(op, "gws_read" | "kubectl_read" | "gcloud_read")
+                                && !crate::google::daemon_transport_supported()
+                            {
+                                crate::google::http::fallback()
+                            } else if matches!(op, "gws_read" | "kubectl_read") {
+                                crate::google::handle_read(&req, curl_client.as_mut())
+                            } else if op == "gcloud_read" {
                                 gcloud::handle_gcloud_read(
                                     &req,
                                     curl_client.as_mut(),
@@ -209,6 +215,16 @@ mod imp {
                                 }
                             };
                             let mut line = resp.to_json_string();
+                            if line.len() > ipc::RPC_LIMIT
+                                && matches!(op, "gcloud_read" | "kubectl_read" | "gws_read")
+                            {
+                                line = crate::google::http::result(
+                                    1,
+                                    String::new(),
+                                    "rush: API result exceeds daemon response limit\n".into(),
+                                )
+                                .to_json_string();
+                            }
                             line.push('\n');
                             match target {
                                 ReplyTarget::Fd(fd) => {
@@ -578,7 +594,7 @@ mod imp {
                     // Estimated CPU saved vs spawning zsh + external tool (~8 ms)
                     self.estimated_saved_cpu_us = self.estimated_saved_cpu_us.saturating_add(8_000);
                 }
-                "rush_daemon" => {
+                "rush_daemon" | "rush_daemon_auth" => {
                     self.rush_daemon_calls += 1;
                     // Estimated CPU saved vs spawning `gh` Go binary (~54 ms)
                     self.estimated_saved_cpu_us =
@@ -762,7 +778,8 @@ mod imp {
                     }
                     false
                 }
-                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write" => {
+                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
+                | "kubectl_read" | "gws_read" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -896,7 +913,8 @@ mod imp {
                         self.dirty = true;
                     }
                 }
-                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write" => {
+                "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
+                | "kubectl_read" | "gws_read" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }
@@ -1435,14 +1453,9 @@ mod imp {
     }
 
     fn write_fifo_path(path: &Path, data: &[u8]) -> bool {
-        let fd = sys::open(
-            &path.to_string_lossy(),
-            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            0,
-        );
-        if fd < 0 {
+        let Ok(fd) = ipc::fifo_writer(path) else {
             return false;
-        }
+        };
         // Clear O_NONBLOCK after non-blocking open succeeded so large replies write completely
         unsafe {
             let fl = libc::fcntl(fd, libc::F_GETFL);

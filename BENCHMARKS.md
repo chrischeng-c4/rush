@@ -440,3 +440,238 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 - 上表對照組為裸 `/bin/zsh -f`（無 snapshot）；在實際 Claude Code agent 路徑上（zsh + snapshot 約 13–16 ms CPU），避免回退至 zsh 額外省下約 10–14 ms CPU。
 - `jq` 在 pipeline 中（`cat items.json | jq -r ... | head -5`）由單次冷啟動的 0.91× 提升至 **2.32× CPU**（8.91 ms → 3.85 ms）。
 - `pgrep` 在 macOS Seatbelt 沙盒內系統 `/usr/bin/pgrep` 會因 `sysmond` 受限報錯（exit 3），而 `rush` 原生 `pgrep`（`sysctl KERN_PROC_ALL`）可正常回傳結果（exit 0）。
+
+## Google CLI 022
+
+[最新相容性檢查](docs/issues/022k-verification.md#最後一輪建置與回歸) 包含 473 種指令形式、307 組 API 邊界情境及 4 組慢速限流。合計兩種語系 1,568 次原版對照和 15,680 次額外 shell 路徑檢查，無差異或跳過。兩套錯誤情境分開驗收，不納入計時。每一批次的 CSV 都可以用 `python3 -B scripts/google-cli-parity.py --suite <批次> --report <檔案>` 在離線環境驗證並重算比值。
+
+### 五個 CLI 同版複測
+
+2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，Rush release `9705daa`。使用 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（內含 Kustomize 5.8.1）和 kustomize 5.8.3。[完整 460 筆 CSV](docs/benchmarks/google-cli-022-release.csv) 涵蓋下列五批成功形式，原本各批的測量保留於後文。
+
+- 每一種命令先在 C、en_US.UTF-8 各比對一次。460 種成功形式再各交錯量測 20 對。加上 13 種預期失敗的雙語系比對，共 10,146 對輸出與退出碼相符。四路並行每個 worker 各執行 3 次，兩端各 5,520 次另行核對，沒有跳過。
+- 使用本機 API、合成資料和測試身分。原版 gsutil 測試端點使用 HTTPS，Rush 的測試端點使用 HTTP，kubectl 兩端皆為 HTTPS。用戶端 CPU 包括已結束的子程序。常駐 daemon CPU 另計，模擬 API 的 CPU 未納入。這些結果不包含真實網路延遲、OAuth 登入與實際資料量的影響。
+- 先算每種命令的原版時間除以 Rush 時間，再按工具取中位數。吞吐量使用 Rush 除以原版。每種命令的權重相同，沒有依實際使用量加權。
+
+| CLI | 成功形式 | 耗時 P50 | 耗時 P95 | CPU P50 | CPU P95 | 四路吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|
+| `gcloud` | 190 | 36.95× | 32.28× | 104.24× | 94.85× | 35.86× |
+| `gsutil` | 43 | 56.90× | 49.90× | 181.13× | 172.01× | 49.70× |
+| `gws` | 57 | 19.90× | 17.84× | 56.08× | 53.81× | 19.91× |
+| `kubectl` | 161 | 2.94× | 2.68× | 15.59× | 15.39× | 2.46× |
+| `kustomize` | 9 | 1.81× | 1.95× | 3.94× | 3.90× | 1.77× |
+
+以下時間均為 P50 / P95 毫秒。daemon 平均 CPU 取 `ps` 增量除以 20，解析度為 10 ms，0.00 表示可能低於取樣精度。daemon RSS 取樣最高 15.53 MiB。最後兩欄分別為原版 / Rush 的用戶端峰值 RSS 和每秒呼叫數。
+
+| 形式 | 原版耗時 | Rush 耗時 | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gcloud config get-value project` | 272.45/286.40 | 7.67/8.62 | 193.27/204.77 | 2.32/2.81 | 0.50 | 67.61 / 3.14 | 12.4 / 460.0 |
+| `gcloud run services list --format=json` | 365.74/374.13 | 7.31/11.30 | 293.52/300.78 | 2.34/2.83 | 0.00 | 95.73 / 3.16 | 8.7 / 323.2 |
+| `gsutil ls gs://example-bucket/` | 489.36/500.96 | 7.98/9.63 | 421.24/429.51 | 2.27/2.53 | 0.00 | 68.72 / 3.19 | 6.4 / 314.0 |
+| `gsutil stat gs://example-bucket/example.txt` | 495.85/525.39 | 8.32/9.53 | 427.60/460.01 | 2.41/2.54 | 0.00 | 68.25 / 3.19 | 6.0 / 342.9 |
+| `gws drive files list --params …` | 161.08/163.44 | 7.94/8.42 | 120.79/123.23 | 2.12/2.29 | 0.50 | 42.31 / 3.28 | 15.9 / 426.0 |
+| `gws sheets spreadsheets values get --params …` | 161.50/167.13 | 8.22/9.05 | 121.48/125.20 | 2.14/2.36 | 0.50 | 42.31 / 3.22 | 16.8 / 299.3 |
+| `kubectl config current-context` | 23.90/26.25 | 6.89/8.30 | 26.84/29.19 | 2.09/2.54 | 0.00 | 44.27 / 3.17 | 131.1 / 260.6 |
+| `kubectl get pods -n default -o json` | 28.38/30.76 | 9.49/10.92 | 33.70/36.17 | 2.14/2.33 | 0.50 | 46.80 / 3.17 | 114.7 / 252.4 |
+| `kubectl kustomize core-gke` | 27.07/28.96 | 6.56/9.51 | 33.53/35.35 | 2.35/2.44 | 0.50 | 46.61 / 3.39 | 117.2 / 310.4 |
+| `kustomize build core-gke` | 12.57/14.64 | 5.98/7.36 | 9.04/9.53 | 2.35/2.47 | 0.00 | 21.61 / 3.34 | 242.7 / 385.5 |
+
+### 並行複測
+
+460 種命令的耗時與用戶端 CPU 在 P50、P95 都降低。四路並行的初次樣本中，459 種吞吐量較高。唯一例外是 `kustomize build tests/fixtures/google/generator-binary`，原版為每秒 255.1 次，Rush 為 185.0 次。
+
+[加長的 10 筆渲染量測](docs/benchmarks/google-cli-022-release-render.csv) 沿用同一個執行檔，對全部五組渲染 fixture 的兩個入口各量測 100 對。四個 worker 每個各跑 50 次，每端每種共 200 次。上述案例變成原版每秒 272.1 次、Rush 415.4 次。這輪十種吞吐量均高於原版，1,020 對比對及每端 2,000 次並行結果都相符。兩輪樣本數不同，沒有用後一輪取代原始數據。
+
+### 同版啟動與程序次數
+
+與原始版 `4e6549d` 使用相同建置設定。執行檔由 2,723,744 增至 3,402,432 bytes，增加 678,688 bytes（24.92%）。`cargo tree --depth 1` 僅有 `libc 0.2.191`，`otool -L` 只列 libSystem。網路傳輸由 daemon 動態載入系統 libcurl。
+
+完整計時前後各一次。兩個 release 各暖機 2 次，再各交錯執行 200 次。兩輪一般 `true` 的用戶端 CPU P50 均增加 0.02 ms，耗時 P50 差異在 0.1 ms 內。
+
+| 指令和輪次 | 原始版耗時 | 新版耗時 | 原始版 CPU | 新版 CPU | 原始版 / 新版 RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| `true` 前 | 7.10/8.25 | 7.07/8.60 | 2.08/2.44 | 2.10/2.58 | 2.89 / 2.91 |
+| `true` 後 | 6.96/8.39 | 6.89/8.12 | 2.05/2.40 | 2.07/2.38 | 2.89 / 2.91 |
+| `gcloud config get-value project` 前 | 7.94/9.65 | 7.98/10.01 | 2.29/2.72 | 2.33/2.79 | 2.97 / 3.16 |
+| `gcloud config get-value project` 後 | 7.08/8.62 | 7.04/8.74 | 2.09/2.52 | 2.12/2.60 | 2.97 / 3.16 |
+
+每輪使用 200 個合成帳戶，依序檢查 daemon 首次取證、相同帳戶快取命中及強制外部執行。兩輪均以替身記錄實際啟動次數。呼叫端直接提供測試 token 時不啟動輔助程式。
+
+| 路徑 | 前輪耗時 | 後輪耗時 | 前輪 CPU | 後輪 CPU | 每輪外部啟動 |
+|---|---:|---:|---:|---:|---:|
+| 冷快取取證 | 21.53/26.02 | 20.95/26.23 | 2.88/3.55 | 2.82/3.23 | 200 |
+| 熱快取命中 | 8.54/10.71 | 8.14/10.14 | 2.87/3.51 | 2.78/3.18 | 0 |
+| `RUSH_EXTERNAL=1` | 19.88/26.21 | 19.05/23.90 | 6.09/7.42 | 5.93/6.94 | 200 |
+
+### 最初 317 種形式
+
+2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，release 程式碼 `45bfffd`。上游為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（Kustomize 5.8.1）與 kustomize 5.8.3。詳見 [022 驗收](docs/issues/022k-verification.md)、[原版差分腳本](scripts/google-cli-parity.py)與 [307 個成功案例的完整 CSV](docs/benchmarks/google-cli-022.csv)。
+
+### 樣本與解讀方式
+
+- 317 種形式先在 C 和 en_US.UTF-8 下各比對一次。307 種成功形式再用 C 交替執行 20 對，10 種預期錯誤只驗收輸出和狀態。合計 6,774 對，stdout、stderr、exit code 全部相符，未跳過任何形式。另以 4 個 worker 每端各跑 12 次，逐次核對輸出。
+- 以暫存 HOME、假身分、本機 Discovery 檔、迴路 API、測試 CA 和 GKE 外掛替身隔離實際帳戶。Rush 使用空 PATH 及 `RUSH_TOOL_STRICT=1`，不會啟動原版 CLI。唯有 GKE 外掛案例須啟動指定的輔助程式。原版 gsutil 的模擬端點用 HTTPS，Rush 的 Storage 測試端點用 HTTP，Kubernetes 兩端均用 HTTPS。一般網路延遲、OAuth 更新與真實資料規模會改變結果。
+- 各形式的 CPU 與 wall time 中位數均下降。下表先對每種形式計算原版 P50 除以 Rush P50，再取同一工具的中位數。吞吐量為 Rush 除以原版。每種形式權重相同，未依實際用量加權。執行期間共用主機負載有波動，保留所有樣本。
+
+| CLI | 成功形式 | wall time 比值 | 用戶端 CPU 比值 | 四路並行吞吐量比值 |
+|---|---:|---:|---:|---:|
+| `gcloud` | 145 | 41.54× | 112.86× | 35.16× |
+| `gsutil` | 43 | 56.78× | 179.59× | 52.03× |
+| `gws` | 57 | 18.76× | 54.73× | 19.41× |
+| `kubectl` | 58 | 2.85× | 14.22× | 2.32× |
+| `kustomize` | 4 | 1.85× | 4.15× | 1.39× |
+
+### 代表性命令
+
+時間為 **P50 / P95 毫秒**。CPU 用 `getrusage` 計算用戶端與其已結束的子程序。獨立列出常駐 daemon 的整批 `ps` CPU 增量除以 20，解析度為 10 毫秒，0.00 可能低於量測精度。模擬伺服器的 CPU 未計入。daemon 的 RSS 取樣最高為 13.84 MiB。最後兩欄依原版 / Rush 排列，用戶端最大 RSS 由另一次 `/usr/bin/time -l` 取得，吞吐量單位為每秒呼叫次數。完整引數和 fixture 相對路徑可查 CSV。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gcloud config get-value project` | 301.26/422.08 | 7.02/21.98 | 231.66/265.62 | 2.93/3.88 | 0.50 | 67.62 / 3.09 | 9.0 / 185.3 |
+| `gcloud container clusters list --format=json` | 380.28/411.83 | 8.84/11.19 | 301.54/329.81 | 2.41/2.79 | 0.00 | 108.23 / 3.14 | 6.8 / 315.2 |
+| `gcloud run services list --format=json` | 504.15/592.59 | 15.02/23.93 | 383.08/426.13 | 3.25/3.82 | 0.50 | 98.30 / 3.14 | 5.0 / 170.3 |
+| `gcloud projects list` | 327.97/437.31 | 8.90/36.45 | 241.91/255.99 | 2.76/3.13 | 0.50 | 74.11 / 3.28 | 9.1 / 203.9 |
+| `gsutil ls gs://example-bucket/` | 497.12/519.86 | 8.33/10.75 | 425.82/445.88 | 2.39/2.69 | 0.00 | 68.20 / 3.14 | 6.4 / 292.9 |
+| `gsutil stat gs://example-bucket/example.txt` | 569.15/702.57 | 8.58/14.57 | 491.47/599.64 | 2.63/3.41 | 0.50 | 68.20 / 3.14 | 6.3 / 352.8 |
+| `gsutil cat gs://example-bucket/example.txt` | 498.59/526.41 | 9.10/11.75 | 429.08/449.81 | 2.43/3.06 | 0.50 | 68.83 / 3.17 | 6.4 / 261.0 |
+| `gws drive files list --params …` | 160.84/165.03 | 8.45/9.22 | 120.98/122.89 | 2.18/2.50 | 0.50 | 42.28 / 3.17 | 16.0 / 351.0 |
+| `gws sheets spreadsheets values get --params …` | 161.06/167.26 | 8.21/11.41 | 120.71/122.67 | 2.16/2.37 | 0.50 | 42.23 / 3.14 | 16.1 / 281.9 |
+| `gws schema drive.files.list` | 89.21/93.34 | 7.61/10.41 | 78.04/80.91 | 2.09/2.34 | 0.00 | 42.27 / 3.16 | 36.4 / 449.3 |
+| `kubectl config current-context` | 26.93/32.19 | 6.11/9.61 | 30.93/34.86 | 2.39/4.58 | 0.00 | 44.77 / 3.09 | 118.1 / 360.9 |
+| `kubectl get pods -n default -o json` | 33.44/35.41 | 10.60/13.96 | 39.71/42.92 | 2.83/3.37 | 1.00 | 46.72 / 3.16 | 108.7 / 228.1 |
+| `kubectl --kubeconfig=kube-plugin get pods -o json` | 44.75/48.13 | 23.44/26.15 | 43.06/45.75 | 5.25/5.57 | 1.00 | 47.44 / 3.34 | 73.4 / 153.2 |
+| `kubectl logs demo` | 29.46/31.46 | 10.68/13.05 | 34.51/36.10 | 2.13/2.31 | 1.00 | 46.66 / 3.14 | 97.4 / 248.6 |
+| `kustomize build core-gke` | 13.77/15.60 | 7.73/8.36 | 9.00/9.84 | 2.27/2.54 | 0.00 | 22.11 / 3.30 | 235.1 / 356.5 |
+| `kubectl kustomize core-gke` | 26.27/27.28 | 7.87/9.58 | 32.34/33.33 | 2.27/2.56 | 0.00 | 46.30 / 3.33 | 117.8 / 322.1 |
+
+### Kustomize 加長複測
+
+主量測中，`components` 的四路吞吐量為原版每秒 236.3 次、Rush 175.3 次。另有 `patches` 的 wall time P95 分別為 35.97 ms 和 35.99 ms。共用主機負載波動，四種本機 fixture 再各測 100 對，每端 4 個 worker 各執行 50 次。第二輪兩項差異都未重現，408 對及並行輸出全部相符。原始數值保留在主 CSV，另附[加長複測的完整數據](docs/benchmarks/google-cli-022-kustomize.csv)。
+
+| 範例 | 原版 wall P50 / P95 ms | Rush wall P50 / P95 ms | 每秒呼叫原版 / Rush |
+|---|---:|---:|---:|
+| core-gke | 13.60/16.25 | 7.77/9.37 | 277.8 / 470.3 |
+| patches | 21.61/23.40 | 7.56/9.85 | 151.5 / 542.9 |
+| generators | 13.28/15.86 | 7.40/10.80 | 261.8 / 409.1 |
+| components | 14.07/16.82 | 7.56/9.53 | 249.0 / 529.7 |
+
+### 啟動成本和輔助程序
+
+同一台機器與建置設定，`4e6549d` 為 2,723,744 bytes，`45bfffd` 為 3,203,968 bytes，增加 480,224 bytes（17.63%）。兩版 Rust 直接相依都只有 `libc`，`otool -L` 在新版只列出 libSystem。網路請求使用 daemon 動態載入的系統 libcurl。
+
+以兩個 release 交錯執行，各先暖機 2 次，再各 200 次。主量測前後各跑一輪。第一輪設定讀取期間延遲波動較大，兩次結果一併列出。
+
+| 指令和輪次 | 基準 wall | 新版 wall | 基準 CPU | 新版 CPU | 基準 / 新版 RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| `true` 前 | 6.72/9.51 | 6.61/8.94 | 2.16/2.58 | 2.17/2.67 | 2.89 / 2.88 |
+| `true` 後 | 7.43/9.25 | 7.22/8.86 | 2.10/2.40 | 2.14/2.41 | 2.89 / 2.88 |
+| `gcloud config get-value project` 前 | 10.93/196.58 | 11.07/128.50 | 3.29/5.34 | 3.56/5.46 | 2.97 / 3.11 |
+| `gcloud config get-value project` 後 | 7.60/9.63 | 7.40/9.41 | 2.13/2.43 | 2.16/2.49 | 2.97 / 3.11 |
+
+第二輪以 200 個合成帳戶交替做一次冷取證和一次快取命中。只計算替身實際記錄的目標程序。daemon 取證輔助程式的 CPU 不在用戶端 CPU 內。另一次行程內提供 token 的呼叫沒有啟動替身。8 個並行請求共用一個未快取的 SDK profile 時只取證一次，見 [022h](docs/issues/022h-credentials.md)。
+
+| 路徑 | wall P50 / P95 ms | 用戶端 CPU P50 / P95 ms | 200 次內啟動替身 |
+|---|---:|---:|---:|
+| `gcloud auth print-access-token` 冷快取 | 21.87/28.57 | 2.86/3.30 | 200 次取證 |
+| 同帳戶快取命中 | 8.62/11.21 | 2.83/3.36 | 0 |
+| `RUSH_EXTERNAL=1 gcloud projects list --format=json` | 20.34/24.45 | 6.04/7.09 | 200 次外部指令 |
+
+### Kubernetes 進階唯讀操作
+
+`a009cf1` 的 [42 筆量測](docs/benchmarks/google-cli-022-kubernetes.csv) 與前述 317 種形式分開記錄。42 種成功操作各交替量測 20 對，另有 3 種條件未達成的 `wait`。含雙語系比對共 930 對，0 差異、0 跳過。全套 362 種形式另通過 724 次直接比對和 7,240 次 shell 檢查。
+
+同樣使用本機 HTTPS 測試叢集與暫存 CA。依各命令的 P50 比值取中位數，原版 wall time 為 Rush 的 2.88 倍，用戶端 CPU 為 14.30 倍。四路吞吐量為原版的 2.34 倍。daemon RSS 取樣最高為 14.86 MiB。每欄單位與前表相同。原版和 Rush 的 discovery 請求次數、快取策略與 API 回應格式可能不同，遠端叢集的結果需另外量測。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `kubectl api-resources` | 39.11/42.43 | 16.77/19.24 | 47.85/49.36 | 2.21/2.93 | 3.50 | 49.75 / 3.17 | 68.4 / 120.1 |
+| `kubectl cluster-info` | 30.90/32.82 | 10.44/10.99 | 35.12/36.78 | 2.50/2.66 | 0.50 | 46.44 / 3.14 | 103.8 / 273.0 |
+| `kubectl top pods --sum` | 29.33/30.41 | 9.75/13.94 | 29.13/32.72 | 2.17/2.34 | 1.00 | 47.02 / 3.17 | 104.5 / 279.3 |
+| `kubectl top nodes` | 30.83/33.61 | 10.55/12.16 | 30.28/33.36 | 2.20/2.32 | 1.00 | 47.38 / 3.16 | 99.3 / 247.6 |
+| `kubectl describe configmap demo` | 30.73/33.74 | 10.49/12.43 | 35.20/36.43 | 2.14/2.22 | 1.00 | 47.52 / 3.16 | 99.8 / 233.5 |
+| `kubectl wait --for=condition=ready pod/demo --timeout=0s` | 32.02/33.01 | 11.48/11.96 | 34.29/35.87 | 2.51/2.69 | 1.00 | 45.92 / 3.17 | 95.7 / 223.4 |
+
+此版 release 為 3,319,744 bytes，比 `4e6549d` 增加 596,000 bytes（21.88%），仍只直接相依 libc 且僅連結 libSystem。另重跑各 200 次啟動與替身取證。
+
+| 指令 | 基準 wall | 新版 wall | 基準 CPU | 新版 CPU | 基準 / 新版 RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| `true` | 7.51/9.24 | 7.14/9.13 | 2.07/2.33 | 2.09/2.30 | 2.89 / 2.89 |
+| `gcloud config get-value project` | 7.55/9.48 | 7.23/9.17 | 2.11/2.49 | 2.15/2.45 | 2.97 / 3.11 |
+
+| 路徑 | wall P50 / P95 ms | 用戶端 CPU P50 / P95 ms | 200 次內啟動替身 |
+|---|---:|---:|---:|
+| SDK 冷取證 | 21.87/25.87 | 2.88/3.42 | 200 |
+| 同帳戶快取命中 | 8.55/11.55 | 2.83/3.49 | 0 |
+| 強制外部執行 | 20.04/24.91 | 6.05/7.43 | 200 |
+
+### Kustomize 多行文件與產生器
+
+[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release `22f41b4` 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `4e6549d` 增加 23.10%。
+
+以下耗時及 CPU 依序列出 P50 / P95 毫秒，RSS（MiB）與每秒呼叫次數為原版 / Rush。各形式用戶端 CPU P50 比值的中位數，`kustomize build` 為 3.92 倍，`kubectl kustomize` 為 14.29 倍。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|
+| `kustomize build literal-blocks` | 13.41/16.19 | 7.62/9.65 | 8.75/9.34 | 2.24/2.52 | 21.83 / 3.34 | 278.3 / 447.3 |
+| `kustomize build generator-binary` | 13.41/15.49 | 7.68/10.33 | 8.92/9.66 | 2.36/2.62 | 22.25 / 3.44 | 255.5 / 513.0 |
+| `kustomize build generator-merge` | 13.52/18.68 | 7.37/9.40 | 9.26/10.34 | 2.27/2.53 | 22.89 / 3.47 | 258.0 / 424.6 |
+| `kustomize build generator-replace` | 14.07/17.56 | 7.67/9.29 | 9.36/10.26 | 2.35/2.80 | 22.38 / 3.45 | 257.9 / 544.1 |
+| `kustomize build generator-options` | 13.47/15.13 | 7.65/9.38 | 8.85/9.49 | 2.26/2.68 | 21.95 / 3.36 | 260.0 / 532.4 |
+| `kubectl kustomize literal-blocks` | 27.70/29.81 | 8.35/10.72 | 32.65/34.16 | 2.42/2.73 | 45.50 / 3.36 | 119.4 / 452.1 |
+| `kubectl kustomize generator-binary` | 27.96/31.14 | 8.42/10.53 | 33.04/35.05 | 2.50/2.82 | 46.09 / 3.44 | 116.9 / 478.1 |
+| `kubectl kustomize generator-merge` | 27.52/29.92 | 7.82/9.73 | 33.58/35.19 | 2.35/2.62 | 45.89 / 3.48 | 115.8 / 359.2 |
+| `kubectl kustomize generator-replace` | 27.07/29.69 | 7.81/10.59 | 33.29/34.77 | 2.31/2.73 | 45.67 / 3.47 | 98.9 / 370.5 |
+| `kubectl kustomize generator-options` | 26.40/28.58 | 7.75/10.12 | 32.22/34.00 | 2.22/2.46 | 46.06 / 3.36 | 120.6 / 385.0 |
+
+### Cloud SDK 多筆清單
+
+[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release `b634834` 執行檔為 3,352,832 bytes。
+
+按各形式的 P50 比值取中位數，原版 wall time 為 Rush 的 35.23 倍，用戶端 CPU 為 94.78 倍。四路吞吐量為原版的 33.91 倍。daemon RSS 取樣最高為 13.92 MiB。以下單位與代表性命令相同。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' --limit=3 --sort-by=name,projectId` | 291.70/298.50 | 8.27/10.86 | 212.82/218.48 | 2.22/2.47 | 0.50 | 73.09 / 3.25 | 11.2 / 374.5 |
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' '--filter=projectId:c-*'` | 289.17/296.86 | 8.51/10.25 | 211.03/218.11 | 2.25/2.46 | 0.50 | 73.72 / 3.23 | 11.3 / 227.0 |
+| `gcloud projects list '--format=value(projectId,name,projectNumber)' '--filter=name=Alpha AND labels.env=dev'` | 290.92/302.20 | 9.23/14.58 | 212.75/219.73 | 2.41/2.73 | 0.50 | 73.02 / 3.25 | 11.2 / 417.8 |
+| `gcloud compute instances list '--format=value(name,status)' --sort-by=name --limit=1` | 366.98/381.99 | 9.29/10.69 | 288.52/293.52 | 2.34/2.47 | 0.50 | 105.59 / 3.31 | 8.6 / 254.0 |
+| `gcloud compute instances list '--format=value(name,status)' --limit=1 --zones=us-central1-a` | 367.59/392.68 | 9.46/10.53 | 285.81/292.67 | 2.34/2.64 | 0.50 | 105.80 / 3.22 | 8.7 / 298.7 |
+| `gcloud compute instances list '--format=value(name,status)' --filter=labels.env=DEV --limit=1` | 364.56/389.46 | 9.84/17.06 | 286.08/302.46 | 2.44/2.75 | 0.50 | 105.83 / 3.27 | 8.8 / 268.2 |
+| `gcloud iam service-accounts list '--format=value(email,displayName)' --filter=disabled=true --limit=1` | 290.18/300.86 | 9.36/10.52 | 209.38/215.97 | 2.36/2.72 | 0.00 | 72.56 / 3.25 | 11.3 / 419.1 |
+| `gcloud iam service-accounts list '--format=value(email,displayName)' --limit=2 --sort-by=email --filter=displayName=Two` | 286.80/293.97 | 7.95/9.81 | 208.24/215.15 | 2.24/2.39 | 0.00 | 72.53 / 3.27 | 11.3 / 367.4 |
+| `gcloud run services list '--format=value(metadata.name,metadata.labels.env)' '--filter=metadata.name=aa OR metadata.name=bb' '--sort-by=~metadata.name'` | 375.31/390.03 | 9.27/11.25 | 297.30/304.29 | 2.36/2.65 | 0.50 | 95.75 / 3.34 | 8.1 / 306.8 |
+
+### Kubernetes JSONPath
+
+[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release `e0d8afa` 執行檔為 3,369,360 bytes。
+
+各形式的原版 / Rush P50 中位數比值為 wall time 2.85 倍、用戶端 CPU 14.85 倍。Rush 的吞吐量為原版的 2.33 倍。daemon RSS 取樣最高為 14.66 MiB。
+
+| 形式 | 原版 wall | Rush wall | 原版 CPU | Rush CPU | daemon 平均 CPU | RSS MiB | 吞吐量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `kubectl get pods -o 'jsonpath={.items[-2:].metadata.name}'` | 28.46/29.94 | 9.56/10.65 | 32.50/35.80 | 2.16/2.35 | 1.00 | 46.56 / 3.19 | 112.3 / 275.0 |
+| `kubectl get pods -o 'jsonpath={.items[*].metadata.labels.app\.kubernetes\.io/name}'` | 29.95/33.03 | 11.19/12.33 | 34.25/36.62 | 2.46/2.74 | 1.00 | 46.64 / 3.19 | 107.4 / 233.5 |
+| `kubectl get pods -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'` | 30.23/36.43 | 10.97/11.65 | 34.17/36.84 | 2.44/2.66 | 0.50 | 46.61 / 3.19 | 103.2 / 218.8 |
+| `kubectl get pods -o 'jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'` | 29.47/31.41 | 11.11/12.05 | 32.31/35.82 | 2.47/2.61 | 0.50 | 47.20 / 3.19 | 105.8 / 225.5 |
+| `kubectl get pod/api-0 -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'` | 28.47/38.54 | 10.82/13.98 | 32.09/36.09 | 2.26/2.37 | 0.50 | 47.00 / 3.19 | 111.1 / 285.5 |
+| `kubectl get pods -o 'jsonpath={.items[*].status.containerStatuses[?(@.restartCount>0)].restartCount}'` | 27.77/28.79 | 9.77/12.37 | 31.82/34.42 | 2.14/2.32 | 1.00 | 45.80 / 3.19 | 114.7 / 263.1 |
+| `kubectl get pods -o 'jsonpath={.items[::2].metadata.name}'` | 28.54/30.29 | 9.48/11.29 | 32.89/35.56 | 2.13/2.48 | 1.00 | 47.03 / 3.19 | 112.6 / 281.5 |
+| `kubectl get pods -o 'jsonpath={.items[0].metadata.annotations}'` | 28.05/29.38 | 9.66/13.73 | 32.01/35.31 | 2.15/2.38 | 1.00 | 47.11 / 3.19 | 115.8 / 274.8 |
+
+### 重現
+
+```sh
+cargo build --release --locked
+python3 -B scripts/google-cli-parity.py --suite all --require-all --samples 20 --parallel 4 --csv target/google-cli-release.csv
+python3 -B scripts/google-cli-parity.py --report target/google-cli-release.csv
+python3 -B scripts/google-cli-parity.py --suite render --report docs/benchmarks/google-cli-022-release-render.csv
+python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 20 --parallel 4 --csv target/google-cli.csv
+python3 -B scripts/google-cli-parity.py --suite kubernetes --require-all --samples 20 --parallel 4 --csv target/google-cli-kubernetes.csv
+python3 -B scripts/google-cli-parity.py --suite jsonpath --require-all --samples 20 --parallel 4 --csv target/google-cli-jsonpath.csv
+python3 -B scripts/google-cli-parity.py --suite cloud --require-all --samples 20 --parallel 4 --csv target/google-cli-cloud-rows.csv
+python3 -B scripts/google-cli-parity.py --suite render --require-all --samples 100 --parallel 4 --calls-per-worker 50 --csv target/google-cli-render.csv
+python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
+python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-4e6549d --samples 200
+```
+
+CSV 需指定尚未存在的檔案。基準版需以相同 Rust 版本及 release 選項建置。兩個版本的設定讀取都是行程內操作。若要連同 alias、function、agent prefix 和重導向驗收，請另跑 [022k 的步驟](docs/issues/022k-verification.md)。

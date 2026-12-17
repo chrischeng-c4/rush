@@ -2,6 +2,8 @@
 
 **產品優先順序（2026-12-16）**　Agent 執行是 P0，人類 REPL 是 P1。新工作依[效能與互動設計原則](performance.md)評估。第 3 節保留原始量測，第 5 節保留各階段的依賴與排程紀錄。
 
+**2026-12-16 更新**　階段 9 優先實作 [022 Google 生態系](issues/022-google-cli.md)。舊數據保留原量測日期，歷史的零覆蓋率不代表目前支援狀態。
+
 資料來源為 [README.md](../README.md)、[BENCHMARKS.md](../BENCHMARKS.md)（2026-12-12）與 `rush:console` 的匿名統計（2026-12-13）。推算值標為「粗估」，沒有量到的項目標為「未量測」。
 
 ## 0. 目標（2026-12-16）
@@ -195,7 +197,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 
 ## 5. 階段與順序
 
-### 5.1 原始階段（2026-12-13）
+### 5.1 原始階段（2026-12-13）與階段 9（2026-12-16）
 
 下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。
 
@@ -209,6 +211,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 | 6 寫入 | 015 `git` 寫入與網路（`add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push`）、016 `gh` 寫入（`pr create`、`issue comment`、`pr merge` 等） | 每個命令有自己對一次性 repo 的測試，並有使用者的決定 |
 | 7 其餘 | 017 `gcloud`（先 `config get-value`、`config list`，其餘依使用）、018 `glab`（14 天無使用，最後） | 依使用量 |
 | 8 更快 | 009 無 fork 的 pipeline | 依 009 |
+| 9 Google 生態系 | [022a–l](issues/022-google-cli.md)，依賴 001、010、012、017 | 首批五個 P0 唯讀或本機渲染逐項比對，後續擴大實際形式覆蓋 |
 
 階段 2 的出口是整個階段的出口，不是 008 步驟 1 的出口。
 
@@ -242,6 +245,15 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 原始版本已完成。局部合併與實測見 [023](issues/023-partial-pipeline-fusion.md) |
+| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 先行提交（`c1603b4`），五項首批已通過本機驗收，M4 與 M5 部分完成 |
+
+### 5.3 階段 9 的決策（2026-12-16）
+
+- 本機差分驗收涵蓋五個 CLI 共 473 種形式，兩種語系的 946 組原版對照與 9,460 次 shell 路由檢查皆相符。另外驗證 307 組 API 錯誤與空清單、4 組 SDK 限流，未重複計入指令覆蓋。`9705daa` 的 [460 筆同版量測](benchmarks/google-cli-022-release.csv) 和雙語系檢查共 10,146 對相符。見 [022k](issues/022k-verification.md) 與[逐項效能紀錄](../BENCHMARKS.md#google-cli-022)。尚未移除回退或更動使用者的 agent 設定。
+
+- P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
+- 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
+- 沿用 D4、D5 及唯一相依 `libc`。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
 
 原始排程的理由如下，數字沿用當時的量測。
 
@@ -282,7 +294,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 **D5：rush 如何讀取 `gh`、`glab`、`gcloud` 的登入。已決定並實作（2026-12-14，`gh`）。**
 - 優先使用呼叫端環境變數 `GH_TOKEN` / `GITHUB_TOKEN`；未提供時於 `rush --daemon` 內執行一次 `gh auth token --hostname <host>` 並僅快取於 daemon RAM 中。
 - 嚴格遵守規則 10：token 絕不寫入磁碟（`stats.json`、`debug-*.log`）、trace 或錯誤訊息（並套用 `TOKEN=`、`Bearer `、`ghp_`、`github_pat_`、`glpat-`、`ya29.` 遮罩）。
-- `gcloud auth print-access-token` 留待議題 017 決定。
+- `gcloud auth print-access-token` 已由 [017](issues/017-gcloud.md) 實作。僅在使用者明確執行時輸出 token，其他讀取由 [022h](issues/022h-credentials.md) 的 RAM 快取與 SDK 取證處理。
 
 **其他待確認（未編號）**
 - 寫入命令的 guard 規則（見規則 5）：要擴充哪些 guard 規則，由 015 與 016 的決定帶出。
@@ -296,6 +308,8 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 
 - [效能與互動設計原則](performance.md)
 - [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)
+- [022 Google CLI 與 022a–l](issues/022-google-cli.md)
+
 - 常駐服務與雙傳輸架構（Frozen Contract v1.1）：[daemon.md](daemon.md)
 - 議題索引：[issues/README.md](issues/README.md)
 - 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)

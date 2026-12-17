@@ -1,0 +1,32 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [deployment.yaml]
+namespace: stage
+namePrefix: test-
+images:
+- name: image
+  newTag: v2
+patches:
+- target: {kind: Deployment, name: web}
+  patch: |-
+    - op: add
+      path: /metadata/annotations/team~1app
+      value: web
+    - op: replace
+      path: /spec/replicas
+      value: 3
+    - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value: {name: SPECIAL, value: "1"}
+    - op: remove
+      path: /spec/template/spec/containers/0/args/0
+    - op: replace
+      path: /spec/template/spec/containers/0/image
+      value: image:patched
+- path: deployment-patch.yaml
+- path: labels.json
+  target:
+    kind: Deployment
+    name: web
+    group: apps
+    version: v1

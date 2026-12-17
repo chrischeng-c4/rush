@@ -128,7 +128,28 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_limited(dir, extra_env, None)
+    }
+
+    fn start_limited(dir: &Path, extra_env: &[(&str, &str)], limit: Option<libc::rlim_t>) -> Self {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(rush_bin());
+        if let Some(max) = limit {
+            // Only the child daemon is constrained, never the test runner.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let value = libc::rlimit {
+                        rlim_cur: max,
+                        rlim_max: max,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &value) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+        }
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -722,7 +743,7 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
     );
     assert_eq!(rc, 1);
     assert!(
-        err.contains("HTTPError 403") && err.contains("[REDACTED]"),
+        err.contains("ResponseError: code=403") && err.contains("[REDACTED]"),
         "expected redacted 403 error, got: {err}"
     );
     assert!(
@@ -834,8 +855,10 @@ fn auth_token_ram_cache_invalidation_and_transparent_fallbacks() {
     let daemon = DaemonGuard::start(&dir, &[("PATH", &path_env)]);
     let _ = daemon.rpc("{\"op\":\"set_debug\",\"session_id\":\"cache-dbg\",\"enabled\":true}");
 
-    let run_env = [
-        ("PATH", path_env.as_str()),
+    // Only the daemon gets the fake token provider. An actual PATH shadow
+    // in the client must take precedence over native dispatch.
+    let mut run_env = [
+        ("PATH", ""),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
         ("HANGAR_SESSION_ID", "cache-dbg"),
     ];
@@ -874,6 +897,7 @@ fn auth_token_ram_cache_invalidation_and_transparent_fallbacks() {
     assert_eq!(rc4, 0);
     assert_eq!(out4, "ya29.CACHED_TOKEN_default_3\n");
 
+    run_env[0].1 = path_env.as_str();
     // Transparent fallbacks hit our fake `gcloud` sentinel:
     // 1. Non-JSON format on container clusters list
     let (rc_fb1, out_fb1, _) = run_rush_gcloud("gcloud container clusters list", &cfg, &run_env);
@@ -911,6 +935,15 @@ fn auth_token_ram_cache_invalidation_and_transparent_fallbacks() {
     let st = daemon.rpc("{\"op\":\"status\"}");
     daemon.stop();
 
+    assert!(
+        st.contains("\"route\":\"rush_daemon_auth\""),
+        "helper missing: {st}"
+    );
+    assert!(
+        st.contains("\"route\":\"rush_daemon\""),
+        "cache hit missing: {st}"
+    );
+
     // Cached tokens must NEVER leak to disk or status JSON
     assert_no_token_leak(&dir, &st, "ya29.CACHED_TOKEN_default_1");
     assert_no_token_leak(&dir, &st, "ya29.CACHED_TOKEN_staging_2");
@@ -919,3 +952,8 @@ fn auth_token_ram_cache_invalidation_and_transparent_fallbacks() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+// Share the isolated daemon and FIFO test harness with Issue 022.
+#[cfg(target_os = "macos")]
+#[path = "google/reads.rs"]
+mod reads;

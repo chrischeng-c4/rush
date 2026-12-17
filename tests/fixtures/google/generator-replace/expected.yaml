@@ -1,0 +1,49 @@
+apiVersion: v1
+data:
+  LOGGING: info
+  MODE: overlay
+kind: ConfigMap
+metadata:
+  annotations:
+    note: sample
+    stage: example
+  labels:
+    common: overlay
+    env: sample
+    original: value
+  name: prod-settings-dg784cmgbk
+  namespace: demo
+---
+apiVersion: v1
+data:
+  MORE: c3ludGhldGlj
+  TEST: cGxhY2Vob2xkZXI=
+kind: Secret
+metadata:
+  annotations:
+    note: sample
+    stage: example
+  labels:
+    common: overlay
+    env: sample
+    original: value
+  name: prod-example-t2mfh79h92
+  namespace: demo
+type: Opaque
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prod-demo
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: prod-settings-dg784cmgbk
+        - secretRef:
+            name: prod-example-t2mfh79h92
+        image: example.invalid/server:dev
+        name: app

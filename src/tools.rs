@@ -1933,7 +1933,7 @@ fn b64_dec_val(b: u8) -> Option<u8> {
     }
 }
 
-fn base64_encode(input: &[u8]) -> Vec<u8> {
+pub(crate) fn base64_encode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4 + 1);
     let mut i = 0;
     while i + 3 <= input.len() {
@@ -1965,7 +1965,7 @@ fn base64_encode(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut quad = [0u8; 4];
     let mut qlen = 0usize;
@@ -2370,6 +2370,13 @@ impl Sha256 {
             self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7]
         )
     }
+}
+
+/// SHA-256 text used by local Kustomize name suffixes.
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(input);
+    digest.finish()
 }
 
 enum Digest {
