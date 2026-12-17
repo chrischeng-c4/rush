@@ -14,7 +14,7 @@
 
 | 階段 | GitHub | 內容 | 依賴 |
 |---|---|---|---|
-| a | [#38](https://github.com/faberline/rush/issues/38) | 憑證、設定、token 更新、`auth status/logout/export` | 下文決定 1、2 |
+| a | [#38](https://github.com/faberline/rush/issues/38) | 憑證、設定、token 更新、`auth status/logout/export` | — |
 | b | [#39](https://github.com/faberline/rush/issues/39) | `auth setup/login` | a |
 | c | [#40](https://github.com/faberline/rush/issues/40) | 全部讀取方法、指令樹、help、Discovery、格式、`schema`、`generate-skills` | a |
 | d | [#41](https://github.com/faberline/rush/issues/41) | 寫入、上傳下載、`--dry-run`、Model Armor | c |
@@ -152,10 +152,15 @@ token 快取的 JSON 序列化格式（尤其到期時間）由原版依賴的�
 
 寫入一旦送出，任何情況都不再交回原版重做。
 
+## 已決定
+
+2026-12-18 使用者決定：
+
+1. **加密相依。** 為 `gws` 加入經審查的 Rust 加密 crate，放寬「唯一相依 `libc`」。理由：macOS 據目前所知沒有公開的 C API 可做 AES-256-GCM，不自行實作加密。
+2. **keychain 存取。** 與原版一樣讀 keychain，使用者授權一次。重新建置後可能再次詢問，階段 a 先用暫存 keychain 實測。
+3. **解不開的憑證。** Rush 保留檔案並報錯，不照原版刪除。理由：避免 Rush 自身的解密缺陷刪掉使用者的登入。這是刻意的差異。
+
 ## 待使用者決定
 
-1. **加密相依。** 路線圖限定唯一相依 `libc`。據目前所知，macOS 沒有公開的 C API 可做 AES-256-GCM，階段 a 要先確認。選項：(A) 為 gws 加入經審查的 Rust 加密 crate（建議）；(B) `dlopen` 系統加密函式庫；(C) 自行實作（不建議）。
-2. **keychain 存取。** 原版建立的 keychain 項目，另一個執行檔讀取時 macOS 可能跳出授權提示，重新建置後可能再問一次。非互動的 agent 無法回應。選項：由使用者授權一次；或改用 `file` 後端讓兩邊共用。階段 a 先用暫存 keychain 實測。
-3. **解不開的憑證。** 原版會刪除 `credentials.enc` 和兩個 token 快取。Rush 若照做，自身的解密缺陷可能刪掉使用者的登入。建議 Rush 保留檔案並報錯，作為刻意的差異。
-4. **Linux。** 目前 Linux 只有本機操作。建議先完成 macOS，Linux 另開議題。
-5. **非 Rush shell 的入口。** 其他程式直接啟動 `gws` 時，需要一個名為 `gws` 的入口。建議只放在 Rush 的 shim 目錄，不蓋掉原版。
+1. **Linux。** 目前 Linux 只有本機操作。建議先完成 macOS，Linux 另開議題。
+2. **非 Rush shell 的入口。** 其他程式直接啟動 `gws` 時，需要一個名為 `gws` 的入口。建議只放在 Rush 的 shim 目錄，不蓋掉原版。
