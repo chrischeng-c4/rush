@@ -34,6 +34,210 @@ pub fn is_tool(name: &str) -> bool {
     (2..=8).contains(&n) && TOOLS.contains(&name)
 }
 
+/// Returns whether this supported form reads stdin. Used only by the
+/// dry-run classifier, without checking the working directory or PATH.
+pub fn pipeline_input(name: &str, args: &[String]) -> Option<bool> {
+    match name {
+        "cat" => Some(cat_args(args)?.1.iter().all(|f| f == "-")),
+        "wc" => Some(wc_args(args)?.1.is_empty()),
+        "head" | "tail" => {
+            let (count, files) = line_args(args, name == "tail")?;
+            if name == "head" && matches!(count, Count::N(0)) {
+                return None;
+            }
+            Some(files.is_empty())
+        }
+        "base64" => Some(base64_args(args)?.1.is_none_or(|file| file == "-")),
+        "shasum" => Some(shasum_args(args)?.1.is_empty()),
+        "xargs" => crate::awk_xargs::can_pipe_xargs(args).then_some(true),
+        "awk" => crate::awk_xargs::awk_input(args),
+        "jq" => crate::jq::pipeline_input(args),
+        "ls" => Some(false),
+        n if crate::builtins::is_builtin(n) => {
+            (!crate::builtins::needs_zsh(n, args)).then_some(false)
+        }
+        _ => text::pipeline_input(name, args),
+    }
+}
+
+/// Inputs suitable for validating the snapshot's grep after a complete
+/// transfer. The offline classifier must not inspect the host filesystem.
+pub fn snapshot_source(name: &str, args: &[String], dry_run: bool) -> bool {
+    match name {
+        "echo" | "printf" | "pwd" | "ls" | "find" => true,
+        "cat" => cat_args(args).is_some_and(|(_, files)| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| f != "-" && (dry_run || stat(f).is_some_and(|st| is_reg(&st))))
+        }),
+        "jq" => crate::jq::pipeline_input(args) == Some(false),
+        "xargs" => crate::awk_xargs::nul_jq(args),
+        _ => false,
+    }
+}
+
+pub const MAX_GROUP: usize = 32;
+
+/// Producers write only to Io. Commands with effects (including tee and
+/// arbitrary xargs children) must keep their ordinary execution path.
+pub fn can_produce(name: &str) -> bool {
+    can_consume(name)
+        || matches!(
+            name,
+            "find" | "ls" | "echo" | "printf" | "pwd" | "true" | "false" | ":"
+        )
+}
+
+pub fn can_consume(name: &str) -> bool {
+    matches!(
+        name,
+        "cat"
+            | "grep"
+            | "head"
+            | "tail"
+            | "wc"
+            | "cut"
+            | "sed"
+            | "sort"
+            | "uniq"
+            | "tr"
+            | "awk"
+            | "base64"
+            | "shasum"
+            | "jq"
+            | "xargs"
+    )
+}
+
+/// Consumers must commit to their stdin form before any upstream command
+/// runs. A file operand, unsupported flag or early close under pipefail
+/// leaves a real pipe at that particular edge.
+pub fn stdin_filter(
+    name: &str,
+    args: &[String],
+    pipefail: bool,
+    guard: bool,
+    output: Option<i32>,
+) -> Option<sys::Filter> {
+    match name {
+        "cat" => {
+            let (number, files) = cat_args(args)?;
+            if files.iter().any(|f| f != "-") {
+                return None;
+            }
+            let mut lines = Numbering::default();
+            Some(Box::new(move |data, eof, out| {
+                if number {
+                    lines.write(data, out);
+                } else {
+                    out.write(data);
+                }
+                data.clear();
+                eof.then_some(0)
+            }))
+        }
+        "head" if !pipefail => {
+            let (Count::N(mut left), []) = line_args(args, false)? else {
+                return None;
+            };
+            if left == 0 {
+                return None;
+            }
+            Some(Box::new(move |data, eof, out| {
+                let end = head_end(data, &mut left);
+                out.write(&data[..end]);
+                data.clear();
+                (left == 0 || eof).then_some(0)
+            }))
+        }
+        "tail" => {
+            let (count, []) = line_args(args, true)? else {
+                return None;
+            };
+            Some(Box::new(move |data, eof, out| {
+                eof.then(|| {
+                    out.write(&data[tail_start(data, &count)..]);
+                    0
+                })
+            }))
+        }
+        "wc" => {
+            let (flags, []) = wc_args(args)? else {
+                return None;
+            };
+            let mut total = Counts::default();
+            Some(Box::new(move |data, eof, out| {
+                total.add(&flags, data);
+                data.clear();
+                eof.then(|| {
+                    total.emit(&flags, out, None);
+                    0
+                })
+            }))
+        }
+        "grep" => {
+            if let Some((mut g, None)) = grep_args(args) {
+                if pipefail && g.quiet {
+                    return None;
+                }
+                let mut first = true;
+                let mut cursor = text::LineCursor::default();
+                Some(Box::new(move |data, eof, out| {
+                    if first {
+                        first = false;
+                        g.binary = !g.count && !g.quiet && data.contains(&0);
+                    }
+                    let end = cursor.complete(data, eof);
+                    g.feed(&data[..end], out);
+                    data.drain(..end);
+                    (eof || g.stop).then(|| g.finish(out))
+                }))
+            } else {
+                text::grep_filter(args, pipefail)
+            }
+        }
+        "cut" => text::cut_filter(args),
+        "sed" => text::sed_filter(args, pipefail),
+        "sort" => text::sort_filter(args),
+        "uniq" => text::uniq_filter(args),
+        "tr" => text::tr_filter(args),
+        "awk" => crate::awk_xargs::awk_filter(args),
+        "xargs" => crate::awk_xargs::xargs_filter(args, guard),
+        "jq" if !output.is_some_and(sys::isatty) => crate::jq::stdin_filter(args),
+        "base64" => {
+            let (decode, file) = base64_args(args)?;
+            if file.is_some_and(|f| f != "-") {
+                return None;
+            }
+            Some(Box::new(move |data, eof, out| {
+                if data.len() as u64 > MAX_B64 {
+                    return Some(1);
+                }
+                eof.then(|| base64_data(data, decode, out))
+            }))
+        }
+        "shasum" => {
+            let (sha256, []) = shasum_args(args)? else {
+                return None;
+            };
+            let mut h = Digest::new(sha256);
+            Some(Box::new(move |data, eof, out| {
+                h.update(data);
+                data.clear();
+                eof.then(|| {
+                    out.str(&format!(
+                        "{}  -\n",
+                        std::mem::replace(&mut h, Digest::new(sha256)).finish()
+                    ));
+                    0
+                })
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// True if the program of the system writes an error before output that comes first
 /// here. It holds its output back, and writes the errors at once: when the two go to
 /// one place, as in Claude Code, the order of the lines is its own.
@@ -53,7 +257,7 @@ fn late_error(name: &str, args: &[String]) -> bool {
 }
 
 /// True if standard output and standard error are one file or pipe, not a terminal.
-fn one_place() -> bool {
+pub(crate) fn one_place() -> bool {
     let id = |fd| fstat(fd).map(|s| (s.st_dev, s.st_ino));
     unsafe { libc::isatty(1) == 0 && id(1) == id(2) }
 }
@@ -93,7 +297,7 @@ pub fn run_inproc_direct(
     })) {
         Ok(res) => res,
         Err(_) => {
-            if !had_output && io.buf.is_empty() && !io.failed {
+            if !had_output && io.buf.is_empty() && !io.failed && !io.is_pipe() {
                 None
             } else {
                 msg(io, &format!("rush: {name}: internal error"));
@@ -195,10 +399,24 @@ pub fn is_reg(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+/// Keep short regular files in the same block, including across operands.
+/// Flushing the first file too soon can suppress diagnostics for later
+/// operands (cat f missing | head). Pipes must flush before a blocking read.
+fn copy_stopped(fd: i32, io: &mut Io) -> bool {
+    io.failed
+        || (io.is_pipe()
+            && !io.buf.is_empty()
+            && (fd == 0 || !fstat(fd).is_some_and(|st| is_reg(&st)))
+            && io.pipe_closed())
+}
+
 /// Copy a descriptor to the output. Returns the errno of a failed read.
-fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
+pub(crate) fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     let mut buf = vec![0u8; 65536];
     loop {
+        if copy_stopped(fd, io) {
+            return Ok(());
+        }
         let n = sys::read_fd(fd, &mut buf);
         if n < 0 {
             return Err(sys::errno());
@@ -213,9 +431,11 @@ fn copy_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
 /// Copy a descriptor with a line number before each line (`cat -n`).
 fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
     let mut buf = vec![0u8; 65536];
-    let mut line: u64 = 0;
-    let mut at_start = true;
+    let mut lines = Numbering::default();
     loop {
+        if copy_stopped(fd, io) {
+            return Ok(());
+        }
         let n = sys::read_fd(fd, &mut buf);
         if n < 0 {
             return Err(sys::errno());
@@ -223,34 +443,50 @@ fn number_fd(fd: i32, io: &mut Io) -> Result<(), i32> {
         if n == 0 {
             return Ok(());
         }
-        let mut rest = &buf[..n as usize];
+        lines.write(&buf[..n as usize], io);
+    }
+}
+
+#[derive(Default)]
+struct Numbering {
+    line: u64,
+    in_line: bool,
+}
+
+impl Numbering {
+    fn write(&mut self, mut rest: &[u8], io: &mut Io) {
         while !rest.is_empty() {
-            if at_start {
-                line += 1;
-                io.str(&format!("{line:>6}\t"));
+            if !self.in_line {
+                self.line += 1;
+                io.str(&format!("{:>6}\t", self.line));
             }
             match rest.iter().position(|c| *c == b'\n') {
                 Some(p) => {
                     io.write(&rest[..=p]);
                     rest = &rest[p + 1..];
-                    at_start = true;
+                    self.in_line = false;
                 }
                 None => {
                     io.write(rest);
                     rest = &[];
-                    at_start = false;
+                    self.in_line = true;
                 }
             }
         }
     }
 }
 
-fn cat(args: &[String], io: &mut Io) -> Option<i32> {
+fn cat_args(args: &[String]) -> Option<(bool, &[String])> {
     let number = args.first().is_some_and(|a| a == "-n");
     let args = if number { &args[1..] } else { args };
     if args.iter().any(|a| a.starts_with('-') && a != "-") {
         return None;
     }
+    Some((number, args))
+}
+
+fn cat(args: &[String], io: &mut Io) -> Option<i32> {
+    let (number, args) = cat_args(args)?;
     let copy_fd = if number { number_fd } else { copy_fd };
     if args.is_empty() {
         return Some(match copy_fd(0, io) {
@@ -263,6 +499,9 @@ fn cat(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut st = 0;
     for a in args {
+        if io.failed {
+            break;
+        }
         let r = if a == "-" {
             copy_fd(0, io)
         } else {
@@ -287,7 +526,64 @@ fn count_lines(b: &[u8]) -> u64 {
     b.iter().filter(|c| **c == b'\n').count() as u64
 }
 
-fn wc(args: &[String], io: &mut Io) -> Option<i32> {
+struct Wc {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+    ascii_only: bool,
+}
+
+#[derive(Default)]
+struct Counts {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    in_word: bool,
+    not_ascii: bool,
+}
+
+impl Counts {
+    fn add(&mut self, flags: &Wc, data: &[u8]) {
+        self.bytes += data.len() as u64;
+        if flags.lines {
+            self.lines += count_lines(data);
+        }
+        if flags.words {
+            for b in data {
+                if matches!(b, b' ' | 9..=13) {
+                    self.in_word = false;
+                } else {
+                    if !self.in_word {
+                        self.words += 1;
+                    }
+                    self.in_word = true;
+                    self.not_ascii |= *b >= 0x80;
+                }
+            }
+        }
+    }
+
+    fn emit(&self, flags: &Wc, io: &mut Io, name: Option<&str>) {
+        let mut s = String::new();
+        for (show, n) in [
+            (flags.lines, self.lines),
+            (flags.words, self.words),
+            (flags.bytes, self.bytes),
+        ] {
+            if show {
+                s.push_str(&format!(" {n:>7}"));
+            }
+        }
+        if let Some(n) = name {
+            s.push(' ');
+            s.push_str(n);
+        }
+        s.push('\n');
+        io.str(&s);
+    }
+}
+
+fn wc_args(args: &[String]) -> Option<(Wc, &[String])> {
     let mut lines = false;
     let mut bytes = false;
     let mut words = false;
@@ -320,69 +616,45 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
     if ascii_only && files.is_empty() {
         return None;
     }
-    let mut not_ascii = false;
-    let mut count = |fd: i32| -> Result<(u64, u64, u64), i32> {
-        if !lines && !words {
+    Some((
+        Wc {
+            lines,
+            words,
+            bytes,
+            ascii_only,
+        },
+        files,
+    ))
+}
+
+fn wc(args: &[String], io: &mut Io) -> Option<i32> {
+    let (flags, files) = wc_args(args)?;
+    let count = |fd: i32| -> Result<Counts, i32> {
+        let mut total = Counts::default();
+        if !flags.lines && !flags.words {
             if let Some(st) = fstat(fd) {
                 if is_reg(&st) {
-                    return Ok((0, 0, st.st_size as u64));
+                    total.bytes = st.st_size as u64;
+                    return Ok(total);
                 }
             }
         }
         let mut buf = vec![0u8; 65536];
-        let (mut l, mut w, mut c) = (0u64, 0u64, 0u64);
-        let mut in_word = false;
         loop {
             let n = sys::read_fd(fd, &mut buf);
             if n < 0 {
                 return Err(sys::errno());
             }
             if n == 0 {
-                return Ok((l, w, c));
+                return Ok(total);
             }
-            c += n as u64;
-            if lines {
-                l += count_lines(&buf[..n as usize]);
-            }
-            if words {
-                for b in &buf[..n as usize] {
-                    if matches!(b, b' ' | 9..=13) {
-                        in_word = false;
-                    } else {
-                        if !in_word {
-                            w += 1;
-                        }
-                        in_word = true;
-                        if *b >= 0x80 {
-                            not_ascii = true;
-                        }
-                    }
-                }
-            }
+            total.add(&flags, &buf[..n as usize]);
         }
-    };
-    let emit = |io: &mut Io, l: u64, w: u64, c: u64, name: Option<&str>| {
-        let mut s = String::new();
-        if lines {
-            s.push_str(&format!(" {l:>7}"));
-        }
-        if words {
-            s.push_str(&format!(" {w:>7}"));
-        }
-        if bytes {
-            s.push_str(&format!(" {c:>7}"));
-        }
-        if let Some(n) = name {
-            s.push(' ');
-            s.push_str(n);
-        }
-        s.push('\n');
-        io.str(&s);
     };
     if files.is_empty() {
         return Some(match count(0) {
-            Ok((l, w, c)) => {
-                emit(io, l, w, c, None);
+            Ok(n) => {
+                n.emit(&flags, io, None);
                 0
             }
             Err(e) => {
@@ -392,7 +664,7 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
         });
     }
     let mut st = 0;
-    let (mut tl, mut tw, mut tc) = (0u64, 0u64, 0u64);
+    let mut total = Counts::default();
     let mut results = Vec::with_capacity(files.len());
     for f in files {
         results.push(match open_read(f) {
@@ -404,16 +676,16 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
             Err(e) => Err((e, "open")),
         });
     }
-    if ascii_only && not_ascii {
+    if flags.ascii_only && results.iter().flatten().any(|n| n.not_ascii) {
         return None;
     }
     for (f, r) in files.iter().zip(results) {
         match r {
-            Ok((l, w, c)) => {
-                tl += l;
-                tw += w;
-                tc += c;
-                emit(io, l, w, c, Some(f));
+            Ok(n) => {
+                total.lines += n.lines;
+                total.words += n.words;
+                total.bytes += n.bytes;
+                n.emit(&flags, io, Some(f));
             }
             Err((e, what)) => {
                 msg(io, &format!("wc: {f}: {what}: {}", sys::strerror(e)));
@@ -422,7 +694,7 @@ fn wc(args: &[String], io: &mut Io) -> Option<i32> {
         }
     }
     if files.len() > 1 {
-        emit(io, tl, tw, tc, Some("total"));
+        total.emit(&flags, io, Some("total"));
     }
     Some(st)
 }
@@ -522,11 +794,23 @@ fn head(args: &[String], io: &mut Io) -> Option<i32> {
     Some(head_fd(fd, file, n, io))
 }
 
+fn head_end(chunk: &[u8], left: &mut u64) -> usize {
+    let mut start = 0;
+    while let Some(p) = chunk[start..].iter().position(|&c| c == b'\n') {
+        start += p + 1;
+        *left -= 1;
+        if *left == 0 {
+            return start;
+        }
+    }
+    chunk.len()
+}
+
 fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
     let mut buf = vec![0u8; 32768];
     let mut left = n;
     let mut st = 0;
-    'outer: loop {
+    while !io.pipe_closed() {
         let got = sys::read_fd(fd, &mut buf);
         if got < 0 {
             let name = file.map(|s| s.as_str()).unwrap_or("stdin");
@@ -541,23 +825,14 @@ fn head_fd(fd: i32, file: Option<&String>, n: u64, io: &mut Io) -> i32 {
             break;
         }
         let chunk = &buf[..got as usize];
-        let mut start = 0;
-        while let Some(p) = chunk[start..].iter().position(|c| *c == b'\n') {
-            start += p + 1;
-            left -= 1;
-            if left == 0 {
-                io.write(&chunk[..start]);
-                if fd == 0 && start < chunk.len() {
-                    // the next command that reads this file goes on after the last line
-                    // (a pipe has no position: no effect)
-                    unsafe {
-                        libc::lseek(0, -((chunk.len() - start) as libc::off_t), libc::SEEK_CUR)
-                    };
-                }
-                break 'outer;
+        let end = head_end(chunk, &mut left);
+        io.write(&chunk[..end]);
+        if left == 0 {
+            if fd == 0 && end < chunk.len() {
+                unsafe { libc::lseek(0, -((chunk.len() - end) as libc::off_t), libc::SEEK_CUR) };
             }
+            break;
         }
-        io.write(chunk);
     }
     if fd != 0 {
         sys::close(fd);
@@ -971,7 +1246,7 @@ impl Grep {
     }
 }
 
-fn grep(args: &[String], io: &mut Io) -> Option<i32> {
+fn grep_args(args: &[String]) -> Option<(Grep, Option<&String>)> {
     if std::env::var_os("GREP_OPTIONS").is_some() {
         return None;
     }
@@ -1033,6 +1308,11 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
         // the full form checks that the file is in the character set of the locale
         return None;
     }
+    Some((g, file))
+}
+
+fn grep(args: &[String], io: &mut Io) -> Option<i32> {
+    let (mut g, file) = grep_args(args)?;
     let fd = match file {
         None => 0,
         Some(f) => {
@@ -1081,11 +1361,14 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
             }
         }
         buf.extend_from_slice(got);
-        if let Some(last) = buf.iter().rposition(|c| *c == b'\n') {
+        if let Some(p) = got.iter().rposition(|c| *c == b'\n') {
+            let last = buf.len() - got.len() + p;
             g.feed(&buf[..=last], io);
             buf.drain(..=last);
         }
-        if g.stop {
+        // Preserve grep's block buffering on an actual pipe. Closing on the
+        // first short read can send SIGPIPE to a still-running xargs writer.
+        if g.stop || io.failed {
             break;
         }
     }
@@ -1095,12 +1378,18 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
     if fd != 0 {
         sys::close(fd);
     }
-    if g.binary && g.matched > 0 {
-        io.str("Binary file (standard input) matches\n");
-    } else if g.count {
-        io.str(&format!("{}\n", g.matched));
+    Some(g.finish(io))
+}
+
+impl Grep {
+    fn finish(&self, io: &mut Io) -> i32 {
+        if self.binary && self.matched > 0 {
+            io.str("Binary file (standard input) matches\n");
+        } else if self.count {
+            io.str(&format!("{}\n", self.matched));
+        }
+        i32::from(self.matched == 0)
     }
-    Some(if g.matched > 0 { 0 } else { 1 })
 }
 
 // ---------- ls ----------
@@ -1718,7 +2007,9 @@ pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn base64_tool(args: &[String], io: &mut Io) -> Option<i32> {
+const MAX_B64: u64 = 16 << 20;
+
+fn base64_args(args: &[String]) -> Option<(bool, Option<&str>)> {
     let mut decode = false;
     let mut input_file: Option<&str> = None;
     let mut i = 0;
@@ -1739,7 +2030,11 @@ fn base64_tool(args: &[String], io: &mut Io) -> Option<i32> {
             _ => return None,
         }
     }
-    const MAX_B64: u64 = 16 << 20;
+    Some((decode, input_file))
+}
+
+fn base64_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    let (decode, input_file) = base64_args(args)?;
     let data = match input_file {
         Some(f) if f != "-" => {
             let st = stat(f)?;
@@ -1767,19 +2062,19 @@ fn base64_tool(args: &[String], io: &mut Io) -> Option<i32> {
             out
         }
     };
+    Some(base64_data(&data, decode, io))
+}
+
+fn base64_data(data: &[u8], decode: bool, io: &mut Io) -> i32 {
     if decode {
-        match base64_decode(&data) {
-            Some(decoded) => {
-                io.write(&decoded);
-                Some(0)
-            }
-            None => Some(1),
-        }
+        let Some(decoded) = base64_decode(data) else {
+            return 1;
+        };
+        io.write(&decoded);
     } else {
-        let encoded = base64_encode(&data);
-        io.write(&encoded);
-        Some(0)
+        io.write(&base64_encode(data));
     }
+    0
 }
 
 fn tee_tool(args: &[String], io: &mut Io) -> Option<i32> {
@@ -2084,36 +2379,51 @@ pub(crate) fn sha256_hex(input: &[u8]) -> String {
     digest.finish()
 }
 
-fn hash_fd(fd: i32, sha256: bool) -> Result<String, i32> {
-    let mut buf = vec![0u8; 65536];
-    if sha256 {
-        let mut h = Sha256::new();
-        loop {
-            let n = sys::read_fd(fd, &mut buf);
-            if n < 0 {
-                return Err(sys::errno());
-            }
-            if n == 0 {
-                return Ok(h.finish());
-            }
-            h.update(&buf[..n as usize]);
+enum Digest {
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl Digest {
+    fn new(sha256: bool) -> Self {
+        if sha256 {
+            Self::Sha256(Sha256::new())
+        } else {
+            Self::Sha1(Sha1::new())
         }
-    } else {
-        let mut h = Sha1::new();
-        loop {
-            let n = sys::read_fd(fd, &mut buf);
-            if n < 0 {
-                return Err(sys::errno());
-            }
-            if n == 0 {
-                return Ok(h.finish());
-            }
-            h.update(&buf[..n as usize]);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha1(h) => h.update(data),
+            Self::Sha256(h) => h.update(data),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Sha1(h) => h.finish(),
+            Self::Sha256(h) => h.finish(),
         }
     }
 }
 
-fn shasum_tool(args: &[String], io: &mut Io) -> Option<i32> {
+fn hash_fd(fd: i32, sha256: bool) -> Result<String, i32> {
+    let mut h = Digest::new(sha256);
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = sys::read_fd(fd, &mut buf);
+        if n < 0 {
+            return Err(sys::errno());
+        }
+        if n == 0 {
+            return Ok(h.finish());
+        }
+        h.update(&buf[..n as usize]);
+    }
+}
+
+fn shasum_args(args: &[String]) -> Option<(bool, &[String])> {
     let mut sha256 = false;
     let mut i = 0;
     while i < args.len() {
@@ -2143,6 +2453,11 @@ fn shasum_tool(args: &[String], io: &mut Io) -> Option<i32> {
     if files.iter().any(|f| f.starts_with('-')) {
         return None;
     }
+    Some((sha256, files))
+}
+
+fn shasum_tool(args: &[String], io: &mut Io) -> Option<i32> {
+    let (sha256, files) = shasum_args(args)?;
     if files.is_empty() {
         return match hash_fd(0, sha256) {
             Ok(hex) => {

@@ -1,6 +1,19 @@
 # rush
 
-`rush` 是用 Rust 寫的 shell，目標是讓 coding agent（Claude Code、Codex 這類工具）每次執行 `<shell> -c '<指令>'` 的開銷盡量小，同時提供一個精簡的互動模式。
+`rush` 是用 Rust 寫的 shell，優先支援 Claude Code、Codex 等 coding agent 在同一台主機上並行工作，也讓人能在終端機裡順手地編輯和執行指令。
+
+| 產品優先級 | 使用情境 | 設計取捨 |
+|---|---|---|
+| **P0 · Agent 執行** | `rush -c`、`rush-agent` / `--agent-prefix`、shell shim | 先確保結果、副作用與安全檢查正確，再降低每條指令的 CPU time，提高併發吞吐量。 |
+| **P1 · 人類互動（REPL）** | 在終端機直接使用 `rush` 或 `rush -i` | 以好用為主。提示列要易讀，輸入要流暢，補全和歷史搜尋要容易選擇與取消。 |
+
+**先讓 Rush 自己跑完整條命令，減少回退到 zsh、bash、sh。** Rush 處理引號、變數、glob、管線、重導和結束狀態。優先支援常串在一起的 `find`、`grep`、`xargs`、`jq`。大型 CLI 或維護成本高的操作可以直接啟動原程式。例如 `git rm` 交給 Git 更新 index 和工作區，Rush 不需要為它啟動另一個 shell。
+
+挑選值得內建的形式時，先估**同一期間受影響的呼叫次數 × 每次平均可省的 CPU 時間**，再考量實作、驗證與維護成本。若 40 萬次呼叫各省 1 ms，整台主機就省下 400 CPU 秒。行編輯器、提示列的 Git 分支查詢和 Tab 補全只在 REPL 啟用。
+
+詳見[效能與互動設計原則](docs/performance.md)、[路線圖](docs/roadmap.md)、[管線驗收](docs/issues/021-agent-pipelines.md)與[錯誤訊息實驗](docs/issues/022-agent-diagnostics.md)。
+
+## 基本特性
 
 - 語法：POSIX sh 的常用子集，加上少數幾個常見的 bash 寫法。
 - 不支援的語法會明確報錯（結束狀態 2），不會默默做錯。
@@ -50,23 +63,23 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 
 ## 為什麼快
 
-1. **不讀設定檔、啟動工作少**：非互動模式沒有 rc 檔；跳過 Rust runtime 的啟動程序；不連結用不到的動態函式庫。
+1. **減少啟動工作。** 一般 `rush -c` 不讀 shell 設定檔，也不初始化 REPL。Rush 跳過 Rust runtime 的啟動程序，避免連結用不到的動態函式庫。
 2. **最後一個指令直接 `exec`**：`rush -c 'git status'` 不會多留一個 shell process 等它。
 3. **外部程式用 `posix_spawn`**，不用 `fork`；環境變數沒改過時直接沿用原本的 `environ`；`PATH` 查找結果有快取。
-4. **常用小工具在 process 內執行**：`cat`、`wc`、`head`、`tail`、`grep`、`sed`、`ls`（非終端機輸出）、`find`、`sort`、`uniq`、`cut`、`tr`、`basename`、`dirname`、`mkdir`、`touch`，以及從 cap 搬來的 `seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which`，各自只接受下表的形式。省掉一次 process 建立（這台機器上約 1–2 ms）。
+4. **在程序內執行常見形式。** `find`、`grep`、`xargs`、`jq` 等工具只內建已驗證的子集。直接執行外部程式也能避免整條命令退回 shell。
 5. **`$(...)` 的快速路徑**：`$(< file)`、純 builtin、內建工具都不 fork；單一外部程式直接 spawn，不多 fork 一層 subshell。
-6. **pipeline 的各段**：外部程式直接 spawn；最後一段是內建工具時在 shell 內執行。
+6. **依管線選擇執行方式。** 可安全合併的形式在同一程序執行。其他管線保留分段、重導和等候子程序的語意。
 
 ### 內建工具的安全規則
 
-內建工具只接受一小組參數。參數超出範圍時，在做任何 I/O 之前就交給真正的外部程式，所以行為不會悄悄不同。另外：
+參數超出支援範圍時，Rush 優先直接執行原工具。若讀到資料後才能判斷，必須保留已讀內容，避免重複輸出或再做一次有副作用的操作。
 
-- 只有當指令名稱經 `PATH` 解析到 `/bin/<name>` 或 `/usr/bin/<name>` 時才使用內建版本。`PATH` 前面有別的同名程式（例如 GNU coreutils）時，執行的是那個程式。
+- 通常只有 `PATH` 指向 `/bin/<name>` 或 `/usr/bin/<name>` 時才使用內建工具。`jq` 也接受 `/opt/homebrew/bin/jq` 和 `/usr/local/bin/jq`。使用者的同名包裝程式仍由 `PATH` 決定。
 - 設 `RUSH_EXTERNAL=1` 可完全關閉內建工具。
-- 互動模式一律不用內建工具：每個指令都是獨立的 process，才能用 Ctrl-C 中斷、用 Ctrl-Z 暫停。
+- REPL 把 `grep`、`ls` 等外部工具放在獨立程序執行，保留 Ctrl-C 中斷與 Ctrl-Z 暫停。像 `cd` 這類改變 shell 狀態的 builtin 仍在 shell 內執行。
 - 內建工具讀的是 process 的 locale。script 裡改過 `LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_NUMERIC`、`LC_TIME`、`LANG`、`TZ` 等變數，或指令前面有暫時的變數指定（`LC_ALL=C sort f`）時，一律執行外部程式。
 - `env`、`printenv`、`which`、`uname` 讀的是 process 的環境。shell 的環境與啟動時不完全相同（`export`、`unset`、改過 `PATH`、`cd` 之後的 `PWD`，或啟動時 `PWD` 不是目前目錄）時，一律執行外部程式。Agent prefix 模式會套用 snapshot 的 `PATH`，所以這四個在那條路徑上是外部程式。
-- 設 `RUSH_TOOL_STRICT=1` 時，內建工具不處理的形式不會交給外部程式，而是印出 `rush: <name>: not an in-process form` 並回傳 125。這是給測試用的，用來確認某個形式確實在 process 內執行。
+- `RUSH_TOOL_STRICT=1` 供測試工具的內建範圍。工具不接手時通常回傳 125。這個設定不能證明整條命令沒有啟動外部工具，例如 `xargs` 仍可能直接啟動它的子命令。
 - 測試 `tests/tools.rs`（190 個案例，另有 30 個形式確認在 process 內或不在 process 內）與 `tests/text_tools.rs`（C locale 182 個、`en_US.UTF-8` 69 個）逐一比對內建工具與系統程式的 stdout、stderr、結束狀態，含錯誤情況；後者另外確認其中 209 個形式確實在 process 內執行。
 
 | 工具 | 內建版本接受的形式 | 其餘情況 |
@@ -78,7 +91,9 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 | `grep` | 選項為 `-i -v -c -n -q -F -E -l -o -h -H -r -R`、`-e 樣式`（可多個）、`-A/-B/-C N` 的組合；BRE 與 ERE（見下方 regex 的範圍）；stdin、多個檔案、`-r` 加目錄 | `-w -x -m -L -f`、長選項、`\{n\}`（BRE）、back reference、binary 檔、沒有 `-r` 的目錄、`-r` 遇到 symlink 或特殊檔、UTF-8 locale 下內容不是合法 UTF-8 的檔案、設了 `GREP_OPTIONS`、總大小超過 64 MiB：交給 `/usr/bin/grep` |
 | `sed` | 選項 `-n -E -e`；位址 `N`、`N,M`、`N,$`、`$`、`/regex/`；指令 `p d q`、`s/re/替換/[g][p]`（替換字串可用 `&`、`\&`、`\\`），以 `;` 或多個 `-e` 連接 | `-i -f`、`{}`、`!`、`0` 位址、`\1`、替換字串裡的 `\n`、數字旗標、可匹配空字串的 `s` 樣式、其他指令：交給 `/usr/bin/sed` |
 | `ls` | 輸出不是終端機；選項為 `-1 -a -A -l` 的組合；最多一個目錄 | 檔案運算元加 `-l`、其他選項、裝置檔、設了 `BLOCKSIZE`、`LC_TIME` 不是 C 或 `en_*`、終端機輸出：交給 `/bin/ls` |
-| `find` | 一個以上的起點；`-name`、`-iname`、`-type f/d/l`、`-maxdepth N`、`-mindepth N`、結尾的 `-print` | 其他任何運算式（`-exec`、`-delete`、`-o`、`!`、`-newer`、`-size`…）、沒有起點：交給 `/usr/bin/find` |
+| `find` | 需有起點。支援 `-name`、`-iname`、`-type f/d/l`、`-maxdepth N`、`-mindepth N` 和結尾的 `-print` 或 `-print0` | 其他形式可執行原生 find。agent 的 `-delete` 受 guard 限制。Claude 函式另見下文 |
+| `xargs` | `xargs echo`、`xargs wc -l`、小批次 `xargs -0 jq -r .name` | `-P`、`-n`、`-I` 等直接執行原程式。見 [005](docs/issues/005-xargs-and-awk-subset.md) |
+| `jq` | 欄位、陣列、`select`、`map` 和 `-r`、`-c`、`-e` 等常用選項 | `--arg`、`--slurp`、`reduce` 等直接執行原程式。見 [006](docs/issues/006-jq-subset.md) |
 | `sort` | 選項 `-r -n -u` 的組合；stdin 或一般檔案。UTF-8 locale 用 `strcoll` 排序 | `-k -t -f` 等、檔案不存在或不是一般檔、`-n` 在非 C locale 遇到 `,` 或讀 stdin：交給 `/usr/bin/sort` |
 | `uniq` | 選項 `-c -d -u`；stdin 或一個檔案 | `-i -f -s`、輸出檔運算元：交給外部程式 |
 | `cut` | `-d X -f LIST [-s]`、`-c LIST`、`-b LIST`；stdin 或檔案 | 多位元組分隔字元、`--` 長選項、UTF-8 locale 下 `-c` 遇到不合法 UTF-8 的檔案：交給外部程式 |
@@ -131,17 +146,34 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 也可以寫成 `rush --agent-prefix '<invocation>'`。這只影響設了這個環境變數的那一個 session；rush 不會修改任何設定檔。
 
+**每次呼叫 `rush-agent` 或 `rush --agent-prefix` 都會啟動新的程序。** 同一筆呼叫內可以共用 shell 和合併管線。若另經 login shell 或巢狀 shim，一筆請求可能啟動多個程序。Hangar 的 `hangard` 保存終端 session，[Rush daemon](docs/daemon.md) 收集遙測、管理重型命令的併發，並處理部分 CLI 的網路操作。一般 shell 命令仍在呼叫端執行。
+
+### 搜尋與 JSON 管線
+
+以下案例用 zsh 方言的 agent prefix 或 zsh shim 驗證。
+
+```sh
+grep -l TODO src/**/*.rs | sort
+jq -r '.items[] | select(.active) | .name' config.json | grep '^a' | head -n 2
+find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | sort
+```
+
+`src/**/*.rs` 由 shell 展開。引號內的 `'*.json'` 由 find 解讀。用 NUL 分隔檔名，含空格、引號或換行的路徑都能完整傳給 jq。只列出路徑時也要考慮輸出的分隔符，例如 `grep -l` 輸出的換行不能保證保留檔名邊界。
+
+`route=rush` 表示 Rush 控制這次呼叫，單一工具仍可能是 `status=external`。`--agent-coverage` 只做靜態判斷。實際啟動情況還要檢查外層 login shell、各段工具和執行中的 `grep` 回退。
+
 ### 路由
 
 | 情況 | 由誰執行 | trace 的 route |
 |---|---|---|
-| Bash tool call 的 invocation，而且指令在 rush 與 zsh 意義相同 | rush 自己執行；zsh 不啟動，snapshot 不載入 | `rush` |
-| invocation 的形式 rush 不認得 | 原樣交給 `zsh -c` | `zsh` |
-| 指令 rush 無法解析（zsh 專用語法）、用到 snapshot 裡的 alias 或 function、或 zsh 與 rush 解讀不同 | 原樣交給 `zsh -c` | `zsh` |
-| 不是 Bash tool call（hook、status line、MCP server） | 原樣交給 `/bin/sh -c` | `sh` |
-| guard 不允許 | 不執行，印出 `guard: not run: <原因>`，狀態 126 | `blocked` |
+| Rush 能正確處理 Bash tool call 的 shell 語意 | Rush 控制整條命令，各段可用內建工具或直接執行外部程式 | `rush` |
+| invocation 的形式 Rush 不認得 | 原樣交給目標 shell | `zsh` 或 `bash` |
+| 指令有 Rush 尚未支援的語法、snapshot 定義或執行語意 | guard 允許時交給相符的 shell | `zsh` 或 `bash` |
+| 直接指令（例如 hook、status line），rush 能以 sh 語意執行 | rush 自己執行 | `rush` |
+| 直接指令需要回退到 sh | 交給 `/bin/sh -c` | `sh` |
+| guard 不允許 | 拒絕執行並說明原因，狀態 126 | `blocked` |
 
-設 `RUSH_AGENT_TRACE=<檔案>` 時，每次呼叫會附加一行 `route<TAB>原因`。
+`RUSH_AGENT_TRACE=<檔案>` 會記錄路由及原因。一次工具請求可以包括外層 login shell、prefix 與 shim，因此一筆 trace 不等於一次獨立請求。見 [020 的調查與驗證](docs/issues/020-claude-prefix-fallbacks.md)。
 
 **只加上無害旗標的 alias。** snapshot 裡的 alias 通常讓指令走 zsh。例外是 alias 的值為「同一個指令加上對這次呼叫沒有作用的旗標」，這時 rush 不經 alias 直接執行，結果與 zsh 相同：
 
@@ -256,16 +288,16 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 這條規則綁在 Claude Code 產生的 function 上：
 
-- 比對的版本是 **Claude Code 2.1.346**。`src/agent.rs` 的 `GREP_FUNCTION_HASH` 是那一版 function 內容的雜湊（不含 home 目錄與 `claude` 執行檔的路徑）。snapshot 裡的 function 雜湊不同時，rush 不接手任何 `grep`，全部照舊走 zsh，所以 Claude Code 改版後結果仍然正確，只是變回原來的速度。
+- [`KNOWN_GREP_VERSIONS`](src/agent.rs) 保存已驗證的 Claude `grep` 定義。比對時會排除 home 目錄和執行檔路徑。未知定義交給 zsh。
 - 兩個執行檔都不能執行時（例如 Claude Code 更新後舊路徑消失），function 改執行 `command grep`。rush 在指令裡第一個 `grep` 時檢查這兩個路徑（不快取），不成立就把整條指令交給 zsh。沒有 `grep` 的指令不檢查。
 - 檢查目前的 snapshot：`rush --agent-grep-hash ~/.claude/shell-snapshots/<最新的 snapshot>`，會印出雜湊與 `known` 或 `not known`。
-- Claude Code 改版後如果是 `not known`：把新的 function 放進 `tests/fixtures/claude_grep_function.txt`（路徑換成 `@HOME@`、`@BASE@`、`@PARENT@`、`@CLAUDE1@`、`@CLAUDE2@`），把 `GREP_FUNCTION_HASH` 改成新值，然後重跑 `cargo test --test agent_prefix grep_function_of_claude_code`。這個測試把每個接手的形式與 zsh 經 snapshot 的 function（用這台機器的 `~/.local/bin/claude` 當 ugrep）比對 stdout、stderr、結束狀態，在 `C` 與 `en_US.UTF-8` 兩種 locale 下各一次，也確認不符合條件的形式確實退回 zsh。測試通過才提交新的雜湊。
+- 新版若顯示 `not known`，先將去除個人路徑的版本加進 `tests/fixtures/`，比對兩種 locale 下的輸出、狀態與回退，再擴充版本表。可用 `cargo test --locked --test agent_prefix grep_function_of_claude_code` 核對本機的 ugrep。
 - 即使雜湊沒變，`claude` 執行檔裡的 ugrep 也可能隨版本改變行為；升級 Claude Code 後重跑同一個測試即可確認。
-- `find` 也是 Claude Code 產生的 function，rush 沒有接手，一律走 zsh。
+- Claude 的 `find` 對已驗證的兩種函式和唯讀參數，直接啟動該函式會選的 `bfs`，保留深度優先順序、排除目錄與狀態轉換。兩個 helper 都不可執行時依 `PATH` 選用原生 find。其他定義仍交給 zsh。詳見 [021](docs/issues/021-agent-pipelines.md)。
 
-invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選項的那一段寫成 `{ \builtin shopt -u … || \builtin setopt …; } >/dev/null 2>&1 || true`；沒有 prefix 時是 `\builtin setopt … 2>/dev/null || true`。rush 兩種都認得（記錄檔見 `tests/fixtures/claude_invocations/`）。Claude Code 改了這個形式時，rush 會把所有呼叫交給 zsh：行為仍然正確，只是不會變快，trace 會寫 `the form of the invocation is not known`。
+Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範例見 [Claude 呼叫測試資料](tests/fixtures/claude_invocations/)。遇到未知形式時，trace 會記下 `the form of the invocation is not known`。
 
-注意：除了上面的例外，snapshot 裡定義的 alias 與 function 一律走 zsh。在這台機器上 `find` 是 snapshot 的 function，所以直接寫 `find` 不會用到內建工具；`grep` 只有上面列出的形式由 rush 執行，其他形式走 zsh。
+若快照啟用 `nocaseglob` 或 `numericglobsort`，Rush 可處理 `grep`、`jq` 等讀取命令的普通檔名樣式。仍在作用的 `extendedglob`、動態樣式和未驗證的命令依原規則處理。
 
 - **無 snapshot 與 Claude Code `! <cmd>` 原生支援**：
   - `parse_invocation` 允許沒有 `source <snapshot>` 的 Bash tool invocation，不需載入 snapshot 也能加速路由。
@@ -276,10 +308,10 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 
 ### 和 zsh 的結果
 
-目標是 stdout、stderr、結束狀態與副作用都和 zsh 相同。做不到完全相同的形式，rush 在任何指令執行**之前**把整個呼叫交給 zsh。清單與細節見 [docs/issues/011](docs/issues/011-agent-mode-differs-from-zsh.md)。
+預設比對 stdout、stderr、結束狀態、工作目錄和副作用。唯一刻意改變刪除效果的例外是 [agent guard 的垃圾桶規則](#guard)。若無法確認相容，先確認 guard 允許回退，再把呼叫交給原 shell。詳見 [011](docs/issues/011-agent-mode-differs-from-zsh.md)。
 
 - glob 沒有符合：外部指令只有那一個指令失敗（狀態 1），後面照常執行；builtin、function 與 `exec` 停掉整串。
-- 錯誤訊息的文字與行號照 zsh（`(eval):N:`）。
+- 預設由 Rush 產生的 zsh 錯誤保留 `(eval):N:` 等原始位置資訊。
 - glob、`ls`、`sort`、`uniq` 的順序照 zsh 與系統程式，包括中日文名稱在 macOS 定序裡彼此「相等」的情況。
 - `set -e` 在 zsh 的呼叫裡沒有作用（`EXIT` trap 裡除外），rush 相同。
 - stdout 與 stderr 是同一個檔案或 pipe 時（Claude Code 就是如此），`wc`、`head`、`grep`、`cut`、`sed`、`cat -n` 遇到可讀檔案之後的缺檔，改用系統程式，行的順序才會相同。
@@ -290,15 +322,35 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 
 **已知限制：** 同時執行的 process 寫出訊息的先後不保證相同。
 
+### Agent 錯誤訊息
+
+呼叫端可對單次 agent 呼叫設定 `RUSH_AGENT_ERRORS=json`。Rush 的檔名無匹配、命令不存在、無法執行及 guard 拒絕可各用一行 JSON 表達。例如下列模式沒有匹配檔案時，jq 尚未執行。
+
+```json
+{"source":"rush","error":"glob_no_match","line":1,"pattern":"data/*.json"}
+```
+
+單一錯誤不代表整條命令失敗。`jq -r .name data/*.json || echo recovered` 最後可以成功。工具本身的訊息、合併輸出的管線與影子比對保留原格式，不能把整份 stderr 當成 JSON。詳見 [022](docs/issues/022-agent-diagnostics.md)。
+
 ### Guard
 
-規則與 cap 的 agent guard 相同：`sudo`、`doas`、`dd`、`diskutil`、`mkfs*`；目標不在目前目錄的 Git root 之下的 `rm`、`rmdir`、`unlink`；`find -delete`；`git reset --hard`、`git clean -f`。
+**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
 
-差別在於 rush 有語法樹：執行前先檢查每個指令的字面參數；參數要展開後才知道的（`rm "$file"`），在 rush 啟動該程式之前再檢查一次。guard 會看進 `env`、`command`、`nice`、`nohup`、`time`、`exec`、`timeout`、`xargs`、`find -exec`、`sh -c`、`eval`。
+| 執行範圍 | 目前行為 |
+|---|---|
+| agent 直接刪除，所有目標都在 Git 工作區內且允許刪除 | 沿用一般刪除語意，檔案可能永久移除。 |
+| agent 直接刪除，同一條指令混合工作區內外的可移動目標 | 一次判斷整組參數，整組走垃圾桶處理。 |
+| agent 嘗試刪除受保護的目標，例如 Git 根目錄本身、家目錄本身或垃圾桶內容 | guard 拒絕，狀態 126。 |
+| `git rm` 和 `git rm --cached` | 原生 Git 處理 index。通常 `git rm` 也移除工作區檔案，`--cached` 只取消追蹤。兩者均不經 Rush 垃圾桶。 |
+| 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 不能依賴 Rush 的垃圾桶保護。 |
 
-限制：guard 看不進 script 檔，也看不進會再啟動其他程式的程式；指令交給 zsh 執行時，只能在執行前做文字層級的檢查。它用來防止意外，不是 sandbox。
+[Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。Guard 無法檢查任意腳本或其他程式內部的行為。
+
+[Claude Code 2.1.348 的無目標自測](docs/issues/020-claude-prefix-fallbacks.md)與真正的刪除分開執行。已辨識的自測只執行一次。`$(rm ...)` 也會遵守垃圾桶判斷。未知包裝、外部程式與腳本仍須分別確認。
 
 ### 驗證
+
+`cargo test --locked --test agent_pipelines --test agent_find --test agent_diagnostics --test claude_rm_probe` 可檢查上述組合、選用訊息與 guard。
 
 - `tests/agent_prefix.rs`、`tests/agent_guard.rs`：以 `tests/fixtures/claude_invocations/` 裡記錄的真實 invocation 測試路由、fallback 與 guard。
 - `tests/agent_grep.rs`：多檔與遞迴搜尋和 zsh 裡的 function 比對（需要 `~/.local/bin/claude`）。因為 zsh 的檔案順序不固定，輸出按檔案分組比對。矩陣包含隨機產生的 `.gitignore` 樹。沒有 `claude` 時比對不會執行，測試輸出 `SKIPPED`。
@@ -315,21 +367,29 @@ invocation 的形式有兩種：有 prefix 時，Claude Code 把設定 shell 選
 - **已搬的程式**：`src/captools.rs` 的 `seq`、`id`、`whoami`、`uname`、`hostname`、`env`、`printenv`、`which` 來自 cap 的 `command_planner.rs`（讀取身分、kernel 名稱、`PATH` 的部分是 cap 的程式；輸出改寫到 rush 的 `Io`，不用 `anyhow`）。與 cap 不同的地方，都是為了與系統程式完全相同：`seq 5 1` 會倒數（cap 印出空的結果）、7 位數以上與錯誤情況交給 `/usr/bin/seq`；`which` 用 `access(2)` 判斷可否執行；`env` 照 `environ` 的原樣印出。
 - **沒有新的相依套件**：rush 仍然只依賴 `libc`。cap 的 planner 只用標準函式庫與 `anyhow`；之後搬程式進來時不需要 `anyhow`。
 
-### 後續：cap 有、rush 還沒有在 process 內執行的指令
+### 其他可直接執行的工具
 
-下列指令在 rush 上結果正確（由外部程式執行，上述測試涵蓋），只是每次要啟動一個程式：
+`awk`、`xargs` 和 `du` 已有內建子集。以下工具由原程式處理，後續按工作量和 CPU 效益決定是否內建。
 
 | cap 的指令 | cap 支援的形式 |
 |---|---|
 | `nl`、`rev`、`paste`、`expand`、`unexpand`、`fold`、`comm`、`join` | 檔案 1 MB 以上的常用形式 |
-| `awk` | 四種固定形式：計算含某字串的行數、計算行數、印第一欄、印兩欄 |
-| `xargs` | `xargs echo`、`xargs wc -l` |
-| `du` | `du -sk <路徑>` |
 | `yes` | 只有 `yes \| head -n N` |
 
-### 後續：pipeline fusion
+### 管線合併
 
-cap 把約 200 種固定的 pipeline 合成一次執行，不建立 pipe 也不啟動程式，例如 `cat f | grep x | sort | uniq`、`find … | xargs wc -l`、`ls | grep x | wc -l`、`printf … | sort | uniq`。rush 目前的做法是：pipeline 的每一段各自執行，in-process 的工具在 fork 出來的子 process 裡執行，所以沒有 `exec`，但仍有 fork 與 pipe。把常見的組合合成一次執行是後續項目；`tests/cap_parity.rs` 已經有這些組合的案例可以直接驗證。
+**先嘗試整條合併，遇到需要獨立執行的指令就保留該邊界。** 原本的 `|` 寫法不變。Rush 會檢查每段的參數、`PATH`、函式和 guard，讓相鄰且相容的工具在同一程序內傳遞資料。
+
+| 指令 | 可以共用程序的段落 | 組間 pipe 數 |
+|---|---|---:|
+| `cat f \| grep foo \| wc -l` | 三段都在 Rush 內執行 | 0 |
+| `cat f \| grep foo \| /usr/bin/wc -l` | 前兩段合併，再交給外部 wc | 1 |
+| `/bin/cat f \| grep foo \| wc -l` | 外部 cat 後的兩段合併 | 1 |
+| `cat f \| grep foo \| /bin/cat \| sort \| uniq` | 外部 cat 前後各合併一組 | 2 |
+
+以上假設一般文字檔、系統工具和相容的選項。合併的段落以記憶體傳遞資料。`head` 可以提早停止，`sort` 仍需收齊輸入。遇到重導、未驗證的函式或 `pipefail` 需要觀察 SIGPIPE 的位置，保留一般管線。只有尚未執行的操作可以交給別的工具。已讀取的資料只交接一次。
+
+`--agent-coverage` 的 `fusible` 表示至少一條頂層管線可能整條合併，`fusible_edges` 估算可合併的相鄰連接總數。`RUSH_FUSE_TRACE` 可記錄實際連接的工具名稱。詳細限制、原生工具的使用和量測結果見 [023](docs/issues/023-partial-pipeline-fusion.md)。
 
 ## 支援的語法
 
@@ -362,7 +422,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - `$(...)` 與 `read` 遇到非 UTF-8 的 bytes 時會以 U+FFFD 取代。
 - pipeline 中外部程式那幾段的展開在 shell 本身執行，不在 subshell（例如 `x=1 | cmd $((x+=1))` 這類寫法的副作用會留在 shell）。
 - 內建 `grep -i` 只處理 ASCII 樣式；其他情況交給 `/usr/bin/grep`。
-- Agent prefix 模式下，單行指令的 glob 無符合錯誤以 `(eval):1: no matches found: ...` 印出（與 zsh 一致）；多行指令則以 `rush: no matches found: ...` 印出，結束狀態與繼續／中止行為皆與 zsh 相同。
+- Agent prefix 的錯誤格式與合併輸出的限制見 [022](docs/issues/022-agent-diagnostics.md)。
 
 ## 互動模式與行編輯器
 

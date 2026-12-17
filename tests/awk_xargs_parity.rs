@@ -206,6 +206,11 @@ fn xargs_proven_shapes_parity_c_and_utf8() {
         ("xargs echo", Some("-n hello\n")),
         ("xargs -r echo hi", Some("")),
         ("xargs -r echo hi", Some("a b\n")),
+        ("xargs -0 echo", Some("a\0b\0")),
+        ("xargs -0 echo", Some("a b\0a\\b\0a'b\0one\ntwo\0last")),
+        ("xargs -0 echo", Some("a\0\0b\0")),
+        ("xargs -0 -r echo prefix", Some("")),
+        ("xargs -0 cat", Some("g.txt\0a.b\0")),
         // xargs with rush in-process tools
         ("xargs wc -l", Some("f.txt g.txt\n")),
         ("xargs cat", Some("g.txt a.b\n")),
@@ -280,7 +285,7 @@ fn xargs_unsupported_forms_strict_and_fallback() {
     let unsupported = [
         ("xargs -P 2 echo", Some("a b\n")),
         ("xargs -I {} echo [{}]", Some("a\nb\n")),
-        ("xargs -0 echo", Some("a\0b\0")),
+        ("xargs -0 -n 1 echo", Some("a\0b\0")),
         ("xargs -n 1 echo", Some("a b c\n")),
         ("xargs -s 64 echo", Some("a b c\n")),
         ("xargs printf '[%s]\\n'", Some("a b\n")),
@@ -474,6 +479,11 @@ fn agent_coverage_classifies_awk_and_xargs_without_leaking_text() {
             "cmd=awk\tform=awk\tstatus=external",
         ),
         ("xargs wc -l", "cmd=xargs\tform=xargs -l\tstatus=in-process"),
+        (
+            "xargs -0 echo",
+            "cmd=xargs\tform=xargs -0\tstatus=in-process",
+        ),
+        ("xargs -0 -n 1 echo", "status=external"),
         ("xargs", "cmd=xargs\tform=xargs\tstatus=in-process"),
         (
             "xargs -P 4 wc -l",

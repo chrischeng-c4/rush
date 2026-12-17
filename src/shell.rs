@@ -1,5 +1,7 @@
 //! Shell state and command execution.
 
+mod fusion;
+
 use crate::ast::*;
 use crate::builtins;
 use crate::parser;
@@ -60,6 +62,9 @@ pub struct Opts {
     /// is one word and not a pattern; a pattern with no match is an error; `echo`
     /// reads backslash escapes.
     pub zsh: bool,
+    /// Snapshot options used only while expanding pathnames.
+    pub nocase_glob: bool,
+    pub numeric_glob_sort: bool,
     /// Match macOS `/bin/sh` builtin `echo` (POSIX/XSI mode: no `-n`/`-e`/`-E` flag
     /// parsing, interprets `\a \b \c \f \n \r \t \v \\ \0NNN \xHH`).
     pub sh_echo: bool,
@@ -69,6 +74,7 @@ pub struct Opts {
     /// path of zsh and of the snapshot, and true if the alias of `grep` is in force too.
     /// See `agent::grep_run`.
     pub grep_fn: Option<(String, String, bool)>,
+    pub find_fn: Option<Rc<crate::agent_find::Programs>>,
 }
 
 pub type Saved = Vec<(i32, i32)>;
@@ -584,7 +590,7 @@ impl Shell {
                 {
                     return Kind::Other;
                 }
-                if self.tool_usable(n) {
+                if (n == "find" && self.opts.find_fn.is_some()) || self.tool_usable(n) {
                     return Kind::Tool;
                 }
                 return Kind::External;
@@ -1534,200 +1540,23 @@ impl Shell {
         Ok(Launch::Pid(pid))
     }
 
-    fn is_fusible_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "awk"
-                | "grep"
-                | "cat"
-                | "head"
-                | "tail"
-                | "cut"
-                | "wc"
-                | "ls"
-                | "sort"
-                | "uniq"
-                | "tr"
-                | "sed"
-                | "base64"
-                | "shasum"
-                | "xargs"
-        )
-    }
-
-    fn buf_to_fd(&mut self, data: &[u8]) -> Option<i32> {
-        if data.len() <= 8192 {
-            let (r, w) = sys::pipe_cloexec()?;
-            let ok = sys::write_all(w, data);
-            sys::close(w);
-            if ok {
-                return Some(r);
-            }
-            sys::close(r);
-            return None;
-        }
-        self.heredoc_seq += 1;
-        let dir = self.get_var("TMPDIR").unwrap_or_else(|| "/tmp".into());
-        let path = format!(
-            "{}/rush-fuse-{}-{}",
-            dir.trim_end_matches('/'),
-            self.pid,
-            self.heredoc_seq
-        );
-        let fd = sys::open(
-            &path,
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o600,
-        );
-        if fd < 0 {
-            return None;
-        }
-        let c = sys::cstr(&path);
-        unsafe {
-            libc::unlink(c.as_ptr());
-        }
-        if !sys::write_all(fd, data) || unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
-            sys::close(fd);
-            return None;
-        }
-        Some(fd)
-    }
-
-    /// Issue 009: Run an eligible multi-stage in-process tool pipeline without forking.
-    /// Returns `None` (before writing to real stdout) if any stage cannot be fused so the
-    /// caller can fall back to the normal forked pipeline.
-    fn try_run_fused_pipe(&mut self, cmds: &[Command]) -> Option<R> {
-        const FUSE_MAX: usize = 16 << 20;
-        if self.interactive || !self.opts.tools || cmds.len() < 2 {
-            return None;
-        }
-        // Validate every stage is a plain simple command with an eligible in-process tool.
-        for cmd in cmds {
-            let Command::Simple(sc) = cmd else {
-                return None;
-            };
-            if !sc.assigns.is_empty() || !sc.redirs.is_empty() {
-                return None;
-            }
-            if self.classify(cmd) != Kind::Tool {
-                return None;
-            }
-            let name = static_name(sc)?;
-            if !Self::is_fusible_tool(name) {
-                return None;
-            }
-            if name == "grep" && self.opts.grep_fn.is_some() {
-                return None;
-            }
-        }
-        // Expand all stages upfront using side-effect-free fields + glob_fields so
-        // returning `None` never duplicates stderr (e.g. zsh glob nomatch) or side effects.
-        let mut stages: Vec<Vec<String>> = Vec::with_capacity(cmds.len());
-        for cmd in cmds {
-            let Command::Simple(sc) = cmd else {
-                return None;
-            };
-            let mut fields = Vec::with_capacity(sc.words.len());
-            for w in &sc.words {
-                if !crate::expand::is_pure_word(w) {
-                    return None;
-                }
-                if self.fields(w, &mut fields).is_err() {
-                    return None;
-                }
-            }
-            let Ok(argv) = self.glob_fields(fields) else {
-                return None;
-            };
-            if argv.is_empty() || !Self::is_fusible_tool(&argv[0]) || !self.tool_usable(&argv[0]) {
-                return None;
-            }
-            if self.opts.guard && crate::guard::check_argv(&argv) != crate::guard::ArgvAction::Allow
-            {
-                return None;
-            }
-            stages.push(argv);
-        }
-        // Under pipefail with downstream `head`, let real kernel pipes decide exact SIGPIPE (141) status.
-        if self.opts.pipefail && stages[1..].iter().any(|a| a[0] == "head") {
-            return None;
-        }
-        // Do not consume shell's own stdin in stage 0 if stage 0 reads stdin.
-        if stages[0][0] == "xargs"
-            || (stages[0][0] == "awk" && !crate::awk_xargs::awk_has_files(&stages[0][1..]))
-            || (stages[0][0] != "ls" && stages[0].len() == 1)
-        {
-            return None;
-        }
-        let n = stages.len();
-        let mut saved0 = -1;
-        let restore0 = |sh: &mut Shell, s0: i32| {
-            if s0 >= 0 {
-                sys::dup2(s0, 0);
-                sh.close_internal(s0);
-            }
-        };
-        let mut statuses: Vec<i32> = Vec::with_capacity(n);
-        let mut prev_buf: Vec<u8> = Vec::new();
-        for (i, argv) in stages.iter().enumerate() {
-            let last = i + 1 == n;
-            if i > 0 {
-                if saved0 < 0 {
-                    saved0 = sys::dup_cloexec(0);
-                    if saved0 >= 0 {
-                        self.internal_fds.push(saved0);
-                    }
-                }
-                let Some(in_fd) = self.buf_to_fd(&prev_buf) else {
-                    restore0(self, saved0);
-                    return None;
-                };
-                sys::dup2(in_fd, 0);
-                sys::close(in_fd);
-            }
-            let mut io = if last { Io::fd() } else { Io::capture() };
-            let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
-            else {
-                restore0(self, saved0);
-                return None;
-            };
-            if last {
-                io.flush();
-            } else {
-                if io.buf.len() > FUSE_MAX {
-                    restore0(self, saved0);
-                    return None;
-                }
-                prev_buf = io.buf;
-            }
-            statuses.push(st);
-        }
-        restore0(self, saved0);
-        if let Ok(trace_path) = std::env::var("RUSH_FUSE_TRACE") {
-            let fd = sys::open(
-                &trace_path,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
-                0o600,
-            );
-            if fd >= 0 {
-                let shape: Vec<&str> = stages.iter().map(|a| a[0].as_str()).collect();
-                sys::write_all(fd, format!("fused\t{}\n", shape.join("|")).as_bytes());
-                sys::close(fd);
-            }
-        }
-        let mut st = statuses[n - 1];
-        if self.opts.pipefail {
-            if let Some(s) = statuses.iter().rev().find(|s| **s != 0) {
-                st = *s;
-            }
-        }
-        Some(Ok(st))
-    }
-
     fn run_pipe(&mut self, cmds: &[Command]) -> R {
-        if let Some(res) = self.try_run_fused_pipe(cmds) {
-            return res;
+        let first = self.plan_group(cmds, 1);
+        if let Some(group) = first {
+            if group.len() == cmds.len() {
+                return Ok(self.run_group(group, cmds));
+            }
+            return self.run_pipe_groups(cmds, Some(group), None);
         }
+        self.run_pipe_groups(cmds, None, None)
+    }
+
+    fn run_pipe_groups(
+        &mut self,
+        cmds: &[Command],
+        mut group: Option<fusion::Group>,
+        external_first: Option<&[String]>,
+    ) -> R {
         let n = cmds.len();
         let saved0 = sys::dup_cloexec(0);
         let saved1 = sys::dup_cloexec(1);
@@ -1737,11 +1566,18 @@ impl Shell {
         if saved1 >= 0 {
             self.internal_fds.push(saved1);
         }
-        let mut pids: Vec<(usize, i32)> = Vec::with_capacity(n);
+        let mut pids: Vec<(usize, i32, bool)> = Vec::with_capacity(n);
         let mut statuses: Vec<i32> = vec![0; n];
         let mut prev_read = -1;
         let mut flow: Option<Flow> = None;
-        for (i, cmd) in cmds.iter().enumerate() {
+        let mut start = 0;
+        while start < n {
+            if start != 0 {
+                group = self.plan_group(&cmds[start..], saved1);
+            }
+            // Keep indices in the original pipeline for pipefail and zsh
+            // LASTPIPE, including a trailing assignment after a group.
+            let i = start + group.as_ref().map_or(1, fusion::Group::len) - 1;
             let last = i + 1 == n;
             let mut next_read = -1;
             if prev_read >= 0 {
@@ -1768,8 +1604,33 @@ impl Shell {
             } else {
                 sys::close(1);
             }
-            match self.launch_stage(cmd, last) {
-                Ok(Launch::Pid(p)) => pids.push((i, p)),
+            // A verified find function already has a native executable.
+            // Launch it directly, keeping its status conversion in the
+            // ordinary pipeline wait loop instead of forking a waiter.
+            let direct_find = match &cmds[start] {
+                Command::Simple(sc)
+                    if !last
+                        && self.opts.find_fn.is_some()
+                        && static_name(sc) == Some("find")
+                        && sc.assigns.is_empty()
+                        && sc.redirs.is_empty()
+                        && !self.funcs.contains_key("find") =>
+                {
+                    Some(sc)
+                }
+                _ => None,
+            };
+            let launch = if let Some(g) = group.take() {
+                Ok(self.launch_group(g, &cmds[start..=i], last))
+            } else if let Some(argv) = external_first.filter(|_| start == 0) {
+                Ok(self.spawn_external(argv, &[], Mode::NoWait))
+            } else if let Some(sc) = direct_find {
+                self.run_simple(sc, Mode::NoWait)
+            } else {
+                self.launch_stage(&cmds[start], last)
+            };
+            match launch {
+                Ok(Launch::Pid(p)) => pids.push((i, p, direct_find.is_some())),
                 Ok(Launch::Done(s)) => statuses[i] = s,
                 Err(Flow::Abort(s)) if !last => {
                     statuses[i] = s;
@@ -1781,6 +1642,7 @@ impl Shell {
                 }
             }
             prev_read = next_read;
+            start = i + 1;
         }
         if prev_read >= 0 {
             self.close_internal(prev_read);
@@ -1797,8 +1659,13 @@ impl Shell {
         } else {
             sys::close(1);
         }
-        for (i, pid) in pids {
-            statuses[i] = self.wait_pid(pid);
+        for (i, pid, find) in pids {
+            let st = self.wait_pid(pid);
+            statuses[i] = if find {
+                crate::agent_find::status(st)
+            } else {
+                st
+            };
         }
         let mut stopped = false;
         if let Some(r) = self.last_stage.take() {
@@ -2377,6 +2244,25 @@ impl Shell {
             }
             Err(f) => return Err(f),
         };
+        if argv[0] == "find" {
+            if let Some(wrapper) = self.opts.find_fn.clone() {
+                // Even an exec-mode child must map the wrapper status.
+                // A directly launched pipeline stage is reaped by run_pipe_groups.
+                let launch = if let Some(path) = wrapper.executable() {
+                    let bfs = wrapper.bfs_argv(&argv[1..]);
+                    self.spawn_as(&bfs, &temp, Mode::Wait, Some(path))
+                } else {
+                    self.spawn_external(&argv, &temp, Mode::Wait)
+                };
+                self.restore(saved);
+                let status = match launch {
+                    Launch::Done(s) => s,
+                    Launch::Pid(_) if mode == Mode::NoWait => return Ok(launch),
+                    Launch::Pid(p) => self.wait_pid(p),
+                };
+                return Ok(Launch::Done(crate::agent_find::status(status)));
+            }
+        }
         let mut tool = temp.is_empty();
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
@@ -2793,6 +2679,16 @@ impl Shell {
         temp: &[(String, String)],
         mode: Mode,
     ) -> Launch {
+        self.spawn_as(argv, temp, mode, None)
+    }
+
+    fn spawn_as(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+        mode: Mode,
+        executable: Option<&str>,
+    ) -> Launch {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
                 crate::agent::blocked(&reason);
@@ -2820,10 +2716,12 @@ impl Shell {
         } else {
             mode
         };
-        let path = match eff_temp.iter().find(|(n, _)| n == "PATH") {
-            Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
-            _ => self.resolve(&argv[0]),
-        };
+        let path = executable.map(str::to_owned).or_else(|| {
+            match eff_temp.iter().find(|(n, _)| n == "PATH") {
+                Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
+                _ => self.resolve(&argv[0]),
+            }
+        });
         let path = match path {
             Some(p) => p,
             None => {
@@ -2838,12 +2736,23 @@ impl Shell {
                     && path.split(':').any(|d| {
                         std::fs::metadata(format!("{d}/{}", argv[0])).is_ok_and(|m| m.is_file())
                     });
-                let (zsh, status) = if argv[0].is_empty() || denied {
-                    (format!("permission denied: {}", argv[0]), 126)
+                use crate::agent::Diagnostic;
+                let (message, status, diagnostic) = if argv[0].is_empty() || denied {
+                    (
+                        "permission denied",
+                        126,
+                        Diagnostic::PermissionDenied(&argv[0]),
+                    )
                 } else {
-                    (format!("command not found: {}", argv[0]), 127)
+                    ("command not found", 127, Diagnostic::NotFound(&argv[0]))
                 };
-                zsh::err(None, &zsh, &format!("{}: command not found", argv[0]));
+                if !self.opts.guard || !diagnostic.emit() {
+                    zsh::err(
+                        None,
+                        &format!("{message}: {}", argv[0]),
+                        &format!("{}: command not found", argv[0]),
+                    );
+                }
                 return Launch::Done(status);
             }
         };

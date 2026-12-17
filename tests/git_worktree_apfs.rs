@@ -3,6 +3,7 @@
 
 mod common;
 
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -119,16 +120,10 @@ fn base_env<'a>(strict: bool, external: bool) -> Vec<(&'a str, &'a str)> {
 /// to the index entry (avoiding racy-git fallback without sleeping).
 fn set_file_mtime(path: &Path, sec: i64, usec: i32) {
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    let tv = [
-        libc::timeval {
-            tv_sec: sec as libc::time_t,
-            tv_usec: usec as libc::suseconds_t,
-        },
-        libc::timeval {
-            tv_sec: sec as libc::time_t,
-            tv_usec: usec as libc::suseconds_t,
-        },
-    ];
+    let tv = [libc::timeval {
+        tv_sec: sec as _,
+        tv_usec: usec as _,
+    }; 2];
     let rc = unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) };
     assert_eq!(
         rc,
@@ -155,6 +150,7 @@ fn set_cloexec(fd: RawFd) {
     assert_eq!(rc, 0, "fcntl(F_SETFD, FD_CLOEXEC) failed");
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraceLine {
     cloned: usize,
@@ -163,6 +159,7 @@ struct TraceLine {
     fallback: String,
 }
 
+#[cfg(target_os = "macos")]
 fn read_last_trace(path: &Path) -> TraceLine {
     let content = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read trace file {}: {e}", path.display()));
@@ -195,6 +192,7 @@ fn read_last_trace(path: &Path) -> TraceLine {
 }
 
 /// Parse a Git index v2/v3 file and return `path -> (ino, mode, file_size)`.
+#[cfg(target_os = "macos")]
 fn parse_index_stat_map(index_path: &Path) -> BTreeMap<String, (u32, u32, u32)> {
     let data =
         fs::read(index_path).unwrap_or_else(|e| panic!("read index {}: {e}", index_path.display()));
@@ -260,6 +258,7 @@ fn parse_index_stat_map(index_path: &Path) -> BTreeMap<String, (u32, u32, u32)> 
 }
 
 /// Resolve the gitdir (`.git/worktrees/<name>`) for a linked worktree from its `.git` file.
+#[cfg(target_os = "macos")]
 fn linked_worktree_gitdir(wt: &Path) -> PathBuf {
     let dotgit = fs::read_to_string(wt.join(".git")).expect("read worktree .git");
     let raw = dotgit
@@ -463,6 +462,16 @@ fn worktree_add_all_cli_forms_parity() {
             na_err, nb_err,
             "[{label}] stderr mismatch\n  inproc: {na_err:?}\n  ext:    {nb_err:?}"
         );
+
+        // File modes must match Git both after a clone and after object decoding.
+        for rel in ["README.md", "scripts/run.sh"] {
+            let executable = |root: &Path| fs::metadata(root.join(rel)).unwrap().mode() & 0o100;
+            assert_eq!(
+                executable(&wta),
+                executable(&wtb),
+                "[{label}] owner execute bit for {rel}"
+            );
+        }
 
         // Verify git status, ls-files --stage, HEAD, and symbolic-ref parity in each new worktree
         for args in [

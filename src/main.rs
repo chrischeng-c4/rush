@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), no_main)]
 
 mod agent;
+mod agent_find;
 mod agent_grep;
 mod agent_ignore;
 mod arith;
@@ -18,6 +19,7 @@ mod editor;
 mod env_boot;
 mod expand;
 pub mod form;
+mod forward;
 mod fs_tools;
 mod gcloud;
 mod gh;

@@ -42,4 +42,4 @@
 
 - `catch_unwind` 會增加大小與速度成本。BENCHMARKS.md 已記錄 rush 的大小與 CPU 優勢，要先量。
 - 把 panic 改成錯誤碼會改變錯誤訊息，要與系統程式比對。
-- 這個 issue 排在 004 之前，因為 004 之後的工具會在 shell process 內執行更多工作。見[路線圖第 5 節](../roadmap.md#5-順序)。
+- 這個 issue 排在 004 之前，因為 004 之後的工具會在 shell process 內執行更多工作。見[路線圖第 5 節](../roadmap.md#5-階段與順序)。

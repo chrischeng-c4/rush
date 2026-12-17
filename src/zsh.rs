@@ -3,6 +3,7 @@
 
 use crate::sys;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
 
 /// Where the shell is, as a message of zsh names it.
@@ -442,26 +443,62 @@ pub fn c_ctype(get: &dyn Fn(&str) -> Option<String>) -> bool {
     matches!(locale(get, "LC_CTYPE").as_str(), "C" | "POSIX")
 }
 
-/// Sort the names of a glob as zsh does: `strcoll` with no second key. zsh sorts from
+/// NUMERIC_GLOB_SORT compares the digit runs at the first byte difference.
+/// An equal numeric value (e.g. 002 and 2) keeps the original collation.
+/// Compare lengths and then significant digits, without a machine integer limit.
+fn numeric_order(a: &[u8], b: &[u8]) -> Ordering {
+    let mut i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if !a.get(i).is_some_and(u8::is_ascii_digit) && !b.get(i).is_some_and(u8::is_ascii_digit) {
+        return Ordering::Equal;
+    }
+    while i > 0 && a[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if !a.get(i).is_some_and(u8::is_ascii_digit) || !b.get(i).is_some_and(u8::is_ascii_digit) {
+        return Ordering::Equal;
+    }
+    fn significant(digits: &[u8]) -> &[u8] {
+        let start = digits.iter().take_while(|&&d| d == b'0').count();
+        let rest = &digits[start..];
+        &rest[..rest.iter().take_while(|d| d.is_ascii_digit()).count()]
+    }
+    let (x, y) = (significant(&a[i..]), significant(&b[i..]));
+    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+}
+
+/// Sort the names of a glob as zsh does, using `strcoll` except when
+/// NUMERIC_GLOB_SORT orders a pair by its digits. zsh sorts from
 /// the largest to the smallest and then takes the list from its end; names that are
 /// equal in the locale stay in the order that this gives, so rush does the same.
-pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>) {
+pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>, numeric: bool) {
     if names.len() < 2 {
         return;
     }
     let collate = locale(get, "LC_COLLATE");
     if matches!(collate.as_str(), "C" | "POSIX") {
-        names.sort();
+        if numeric {
+            names.sort_by(|a, b| numeric_order(a.as_bytes(), b.as_bytes()).then_with(|| a.cmp(b)));
+        } else {
+            names.sort();
+        }
         return;
     }
     let ctype = locale(get, "LC_CTYPE");
-    extern "C" fn descending(a: *const libc::c_void, b: *const libc::c_void) -> libc::c_int {
+    extern "C" fn descending<const NUMERIC: bool>(
+        a: *const libc::c_void,
+        b: *const libc::c_void,
+    ) -> libc::c_int {
         // each element is a pointer to a string that ends with NUL
         unsafe {
-            libc::strcoll(
-                *(b as *const *const libc::c_char),
-                *(a as *const *const libc::c_char),
-            )
+            let a = *(a as *const *const libc::c_char);
+            let b = *(b as *const *const libc::c_char);
+            if NUMERIC {
+                let ord = numeric_order(CStr::from_ptr(b).to_bytes(), CStr::from_ptr(a).to_bytes());
+                if ord != Ordering::Equal {
+                    return ord as libc::c_int;
+                }
+            }
+            libc::strcoll(b, a)
         }
     }
     let owned: Vec<CString> = names
@@ -487,7 +524,11 @@ pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>) 
             keys.as_mut_ptr() as *mut libc::c_void,
             keys.len(),
             std::mem::size_of::<*const libc::c_char>(),
-            Some(descending),
+            Some(if numeric {
+                descending::<true>
+            } else {
+                descending::<false>
+            }),
         );
         for (category, old) in [(libc::LC_CTYPE, old_ctype), (libc::LC_COLLATE, old_collate)] {
             if let Some(old) = old {

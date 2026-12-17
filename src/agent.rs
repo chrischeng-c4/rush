@@ -40,6 +40,8 @@ use std::os::unix::fs::MetadataExt;
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
     pub(crate) preamble: Vec<String>,
+    // An external guard self-test must never be run again by shadow comparison.
+    has_rm_probe: bool,
     pub(crate) command: String,
     pub(crate) stdin_null: bool,
     pub(crate) no_extended_glob: bool,
@@ -374,8 +376,9 @@ fn strip_multiline_export_preamble(s: &str) -> Option<(Vec<String>, &str)> {
 
 /// Strip Claude Code's nested `rm-guard` conditional `PATH` wrapper:
 /// `{ { \builtin test -x <dir>/rm && \builtin test -r <dir>/rm && \builtin test -x /bin/sh && \builtin export PATH=<dir>"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; } && `
-/// and normalize it to a zsh/rush-compatible conditional `PATH` prepend.
-fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
+/// Claude Code 2.1.348 replaces the readable check with an executable self-test.
+/// Keep it in the preamble so classification never runs the probe.
+fn strip_rm_guard_preamble(s: &str) -> Option<(String, bool, &str)> {
     let after_outer = s.strip_prefix("{ ")?;
     let inner_start = after_outer.strip_prefix("{ ")?;
     let inner_close = inner_start.find("; }")?;
@@ -398,11 +401,27 @@ fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
     if !rem0.is_empty() {
         return None;
     }
-    let p1 = strip_bi(parts[1]).strip_prefix("test -r ")?.trim();
-    let (rm_bin2, rem1) = take_word(p1)?;
-    if !rem1.is_empty() || rm_bin2 != rm_bin {
-        return None;
-    }
+    let probe = if let Some(p1) = strip_bi(parts[1]).strip_prefix("test -r ") {
+        let (rm_bin2, rem1) = take_word(p1.trim())?;
+        if !rem1.is_empty() || rm_bin2 != rm_bin {
+            return None;
+        }
+        false
+    } else {
+        let target = parts[1]
+            .strip_prefix(r#"PATH="/bin:${PATH-}" "#)?
+            .strip_suffix(" -f >/dev/null")?;
+        // Admit a single literal absolute executable and exactly one option.
+        // Reject shell expansions, substitutions, and additional arguments.
+        if target != rm_bin
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+        {
+            return None;
+        }
+        true
+    };
     if strip_bi(parts[2]) != "test -x /bin/sh" {
         return None;
     }
@@ -422,10 +441,22 @@ fn strip_rm_guard_preamble(s: &str) -> Option<(String, &str)> {
     if rm_bin != format!("{}/rm", dir.trim_end_matches('/')) {
         return None;
     }
+    if probe {
+        // Limit executable probes to the observed rm-guard/<id>/rm layout.
+        let (_, id) = dir.rsplit_once("/rm-guard/")?;
+        if id.is_empty() || id.contains('/') || dir.split('/').any(|s| matches!(s, "." | "..")) {
+            return None;
+        }
+        let stmt = format!(
+            r#"{{ {{ test -x '{rm_bin}' && PATH="/bin:${{PATH-}}" '{rm_bin}' -f >/dev/null && test -x /bin/sh && export PATH='{dir}'"${{PATH:+:$PATH}}"; }} 2>/dev/null || :; }}"#
+        );
+        return Some((stmt, true, rest));
+    }
     Some((
         format!(
             "{{ test -x '{rm_bin}' && test -r '{rm_bin}' && test -x /bin/sh && export PATH='{dir}'\"${{PATH:+:$PATH}}\" || :; }}"
         ),
+        false,
         rest,
     ))
 }
@@ -483,6 +514,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     let mut rest = trimmed;
     let mut snapshot = None;
     let mut preamble = Vec::new();
+    let mut has_rm_probe = false;
     let mut no_extended_glob = false;
 
     // Optional leading BASH_VERSINFO version guard before snapshot sourcing
@@ -541,7 +573,8 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
             rest = strip_sep(after_ok)?;
         } else if let Some(r) = strip_bash_versinfo_guard(rest) {
             rest = r;
-        } else if let Some((stmt, r)) = strip_rm_guard_preamble(rest) {
+        } else if let Some((stmt, probe, r)) = strip_rm_guard_preamble(rest) {
+            has_rm_probe |= probe;
             preamble.push(stmt);
             rest = r;
         } else if let Some((disables_extglob, r)) = strip_option_brace_preamble(rest) {
@@ -624,6 +657,7 @@ fn parse_invocation(s: &str) -> Option<Invocation> {
     Some(Invocation {
         snapshot,
         preamble,
+        has_rm_probe,
         command,
         stdin_null,
         no_extended_glob,
@@ -653,9 +687,11 @@ pub(crate) struct Index {
     /// is the function of Claude Code that rush knows (see `known_grep_function`).
     soft: String,
     path: Option<String>,
-    /// The programs that the function of Claude Code runs as ugrep, as `-x` gets them.
-    ugrep: [String; 2],
-    /// Glob-only zsh options active in the snapshot (defer only when command uses globs).
+    /// Verified Claude helpers share the same paths. No executable discovery
+    /// is needed on invocations that use neither grep nor find.
+    claude: Option<std::rc::Rc<crate::agent_find::Programs>>,
+    /// Effective zsh filename generation options. Other kinds of patterns
+    /// (case, [[ ... ]], parameter substitutions) keep their own semantics.
     extended_glob: bool,
     nocase_glob: bool,
     numeric_glob_sort: bool,
@@ -670,7 +706,7 @@ impl Index {
             funcs: String::from(" "),
             soft: String::from(" "),
             path: None,
-            ugrep: Default::default(),
+            claude: None,
             extended_glob: false,
             nocase_glob: false,
             numeric_glob_sort: false,
@@ -704,14 +740,17 @@ impl Index {
         self.soft("grep()")
     }
 
+    fn find_function(&self) -> bool {
+        self.soft.contains(" find() ")
+    }
+
     /// True if the function has a ugrep to run: `-x` is true for one of its programs.
     /// Without one it runs `command grep`, which prints other results than the grep of
     /// rush. The files can change while the snapshot does not, so this is not cached.
     fn ugrep_there(&self) -> bool {
-        self.ugrep.iter().any(|p| {
-            // a path from the root: the command can change the directory
-            p.starts_with('/') && unsafe { libc::access(sys::cstr(p).as_ptr(), libc::X_OK) } == 0
-        })
+        self.claude
+            .as_ref()
+            .is_some_and(|c| c.executable().is_some())
     }
 
     /// The alias of `grep` is in force for the calls of the function.
@@ -746,7 +785,7 @@ fn soft_alias(name: &str, value: &str) -> bool {
     }
 }
 
-fn unquote_value(v: &str) -> Option<String> {
+pub(crate) fn unquote_value(v: &str) -> Option<String> {
     if !v.starts_with('\'') {
         return if v
             .contains(|c: char| c.is_whitespace() || matches!(c, '"' | '$' | '`' | '\\' | ';'))
@@ -888,17 +927,30 @@ fn build_index(text: &str, home: &str) -> Index {
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let programs = known_grep_function(text, home)
+    let mut programs = known_grep_function(text, home)
         .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
-    if let Some(programs) = programs {
-        idx.ugrep = programs;
+    if programs.is_some() {
         idx.soft.push_str("grep() ");
         // Claude Code removes the alias before it defines the function
         if aliases == 1 && !removes_grep_alias(text) {
             idx.soft.push_str("grep-alias ");
         }
     }
+    if idx.has_func("find") && count("find") == 1 {
+        if let Some(paths) = crate::agent_find::programs(text, home) {
+            if programs.as_ref().is_none_or(|p| p == &paths) {
+                programs = Some(paths);
+                idx.soft.push_str("find() ");
+            }
+        }
+    }
+    idx.claude = programs.map(|paths| {
+        std::rc::Rc::new(crate::agent_find::Programs {
+            paths,
+            home: home.to_owned(),
+        })
+    });
     for name in soft {
         // not if the snapshot has the name a second time (a function, another alias)
         if !idx.soft(name) {
@@ -981,8 +1033,8 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 8 {} {} {} {home}",
-        st.st_mtime, st.st_mtime_nsec, st.st_size
+        "rush-agent-index 9 {} {} {} {} {} {home}",
+        st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
     let cache = cache_dir().map(|d| format!("{d}/{base}.idx"));
@@ -1027,7 +1079,12 @@ fn load_index(snapshot: &str) -> Index {
                                 funcs: funcs.to_string(),
                                 soft: soft.to_string(),
                                 path: path.strip_prefix('P').map(|p| p.to_string()),
-                                ugrep: [first.to_string(), second.to_string()],
+                                claude: (!first.is_empty() || !second.is_empty()).then(|| {
+                                    std::rc::Rc::new(crate::agent_find::Programs {
+                                        paths: [first.to_string(), second.to_string()],
+                                        home,
+                                    })
+                                }),
                                 extended_glob: gb[0] == b'1',
                                 nocase_glob: gb[1] == b'1',
                                 numeric_glob_sort: gb[2] == b'1',
@@ -1060,8 +1117,8 @@ fn load_index(snapshot: &str) -> Index {
             if idx.ok { "ok" } else { "no" },
             idx.soft,
             idx.funcs,
-            idx.ugrep[0],
-            idx.ugrep[1],
+            idx.claude.as_ref().map_or("", |c| c.paths[0].as_str()),
+            idx.claude.as_ref().map_or("", |c| c.paths[1].as_str()),
             &idx.names[1..]
         );
         let tmp = format!("{cache}.{}", unsafe { libc::getpid() });
@@ -1741,19 +1798,52 @@ fn grep_one_file(args: &[&str]) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// `grep [flags] pattern`: a search of standard input. Only the arguments are known
-/// here; `grep_stdin` looks at the input when the command runs.
-fn grep_stdin_form(args: &[Option<String>]) -> bool {
-    match literal_args(args).and_then(|a| grep_form(&a)) {
-        // `-c` with `-q`: ugrep prints no number
-        Some(f) => {
-            f.file.is_none()
-                && !(f.has('c') && f.has('q'))
-                && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern)
-                && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E'))
+/// A verified stdin form still has to accept the actual bytes. Both a
+/// descriptor and an in-memory pipeline use these same rules.
+pub(crate) struct GrepStdin {
+    non_ascii: bool,
+}
+
+impl GrepStdin {
+    pub(crate) fn new(words: &[&str]) -> Option<Self> {
+        let form = grep_form(words)?;
+        if form.file.is_some()
+            || (form.has('c') && form.has('q'))
+            || word_of_many_lengths(form.has('w'), form.has('F'), form.pattern)
+            || !grep_pattern_ok(form.pattern, form.has('F'), false, form.has('E'))
+        {
+            return None;
         }
-        None => false,
+        Some(Self {
+            non_ascii: !form.has('i')
+                && !form.has('w')
+                && !form.has('x')
+                && grep_pattern_ok(form.pattern, form.has('F'), true, form.has('E')),
+        })
     }
+
+    pub(crate) fn fallback(&self, buf: &[u8], complete: bool) -> Option<&'static str> {
+        if !complete {
+            return Some("the input is long or slow");
+        }
+        match text_bytes(buf) {
+            None => Some("the input is not UTF-8 text"),
+            Some(_) if buf.last().is_some_and(|c| *c != b'\n') => {
+                Some("no newline at the end of the input")
+            }
+            Some(_) if buf.starts_with(b"\xef\xbb\xbf") => {
+                Some("the input starts with a byte order mark")
+            }
+            Some(false) if !self.non_ascii => Some("the input has other characters than ASCII"),
+            _ => None,
+        }
+    }
+}
+
+fn grep_stdin_form(args: &[Option<String>]) -> bool {
+    literal_args(args)
+        .and_then(|a| GrepStdin::new(&a))
+        .is_some()
 }
 
 /// What the shell does with a `grep` that has no alias and no function in rush.
@@ -1772,8 +1862,8 @@ pub enum GrepRun {
 
 /// The most input that rush keeps, and the longest time that it waits for the end of
 /// the input. After that the function of the snapshot reads the input, as before.
-const GREP_STDIN_MAX: usize = 16 << 20;
-const GREP_STDIN_WAIT_MS: u64 = 100;
+pub(crate) const GREP_STDIN_MAX: usize = 16 << 20;
+pub(crate) const GREP_STDIN_WAIT_MS: u64 = 100;
 
 /// A file with no name, for reading and writing.
 pub(crate) fn temp_file() -> Option<i32> {
@@ -1790,7 +1880,7 @@ pub(crate) fn temp_file() -> Option<i32> {
 }
 
 /// A file with these bytes, open to read at its start. It has no name.
-fn input_fd(data: &[u8]) -> Option<i32> {
+pub(crate) fn input_fd(data: &[u8]) -> Option<i32> {
     if data.len() <= 8192 {
         // a pipe holds this much with no reader
         let (r, w) = sys::pipe_cloexec()?;
@@ -1888,19 +1978,9 @@ fn null_output() -> bool {
 /// A search of standard input: rush reads the input first, because the two programs
 /// print the same only for text. For other input zsh runs the function.
 fn grep_stdin(words: &[&str]) -> GrepRun {
-    let form = match grep_form(words) {
-        Some(f)
-            if f.file.is_none()
-                && !(f.has('c') && f.has('q'))
-                && !word_of_many_lengths(f.has('w'), f.has('F'), f.pattern)
-                && grep_pattern_ok(f.pattern, f.has('F'), false, f.has('E')) =>
-        {
-            f
-        }
-        _ => {
-            trace("grep", "zsh: a form that rush does not take");
-            return GrepRun::Zsh(None);
-        }
+    let Some(form) = GrepStdin::new(words) else {
+        trace("grep", "zsh: a form that rush does not take");
+        return GrepRun::Zsh(None);
     };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(0, &mut st) } != 0 || sys::isatty(0) {
@@ -1949,29 +2029,7 @@ fn grep_stdin(words: &[&str]) -> GrepRun {
         }
         buf.extend_from_slice(&chunk[..n as usize]);
     };
-    let why = if !end {
-        Some("the input is long or slow")
-    } else {
-        match text_bytes(&buf) {
-            None => Some("the input is not UTF-8 text"),
-            Some(_) if buf.last().is_some_and(|c| *c != b'\n') => {
-                Some("no newline at the end of the input")
-            }
-            // ugrep removes the mark
-            Some(_) if buf.starts_with(b"\xef\xbb\xbf") => {
-                Some("the input starts with a byte order mark")
-            }
-            Some(false)
-                if form.has('i')
-                    || form.has('w')
-                    || form.has('x')
-                    || !grep_pattern_ok(form.pattern, form.has('F'), true, form.has('E')) =>
-            {
-                Some("the input has other characters than ASCII")
-            }
-            Some(_) => None,
-        }
-    };
+    let why = form.fallback(&buf, end);
     if let Some(why) = why {
         trace("grep", &format!("zsh: {why}"));
     }
@@ -2804,6 +2862,8 @@ impl Check<'_> {
         }
         let soft = if from_var {
             false
+        } else if name == "find" && self.index.find_function() {
+            crate::agent_find::supported(sc, &args)
         } else if self.index.soft(&name) {
             self.soft_ok(&name, &args)
         } else {
@@ -2839,11 +2899,12 @@ impl Check<'_> {
         }
         // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
         let declares = matches!(name.as_str(), "export" | "local" | "typeset");
+        let arg_of = (!defined && !from_var).then_some(name.as_str());
         for w in &sc.words[1..] {
             if declares && literal(w).is_some_and(|s| s.contains(":~")) {
                 return Err("zsh expands `~' after `:' in this argument".into());
             }
-            self.word(w, declares && assigned(w).is_some())?;
+            self.word_for(w, declares && assigned(w).is_some(), arg_of)?;
         }
         // Keep `lit_vars` sound across commands that mutate variables or invoke functions.
         if defined {
@@ -3370,6 +3431,9 @@ impl Check<'_> {
             Some("trap") => match args.first() {
                 Some(None) => self.pipefail.set(true),
                 Some(Some(a)) => {
+                    if self.index.find_function() && a.contains("find") {
+                        return Err("`find` in a trap".into());
+                    }
                     if self.index.grep_function() && a.contains("grep") {
                         return Err("`grep' in a trap".into());
                     }
@@ -3447,6 +3511,10 @@ impl Check<'_> {
 
     /// `no_glob`: the word is not expanded to file names (an assignment, a here-document).
     fn word(&self, w: &Word, no_glob: bool) -> Reason {
+        self.word_for(w, no_glob, None)
+    }
+
+    fn word_for(&self, w: &Word, no_glob: bool, arg_of: Option<&str>) -> Reason {
         if matches!(w.as_slice(), [Part::Lit(s)] if s == "[" || s == "]") {
             return Ok(());
         }
@@ -3466,6 +3534,23 @@ impl Check<'_> {
             }
         }
         if !no_glob {
+            // Only opt in ordinary, literal pathname patterns on known consumers.
+            // Preserve the old decision for command names, removal targets,
+            // generated patterns and unverified syntax.
+            if (self.index.nocase_glob || self.index.numeric_glob_sort)
+                && w.iter()
+                    .any(|p| matches!(p, Part::Lit(s) if pattern::has_glob(s)))
+                && (!matches!(
+                    arg_of,
+                    Some("echo" | "printf" | "cat" | "grep" | "head" | "tail" | "wc" | "ls" | "jq")
+                ) || w.iter().any(|p| match p {
+                    Part::Lit(s) => s.contains(['{', '}']) || s.contains("//"),
+                    Part::Quoted(_) => false,
+                    _ => true,
+                }))
+            {
+                return Err("snapshot glob option affects this pattern".into());
+            }
             crate::expand::brace_check(w)?;
         }
         self.parts(w, no_glob)
@@ -3481,11 +3566,6 @@ impl Check<'_> {
             }
             match p {
                 Part::Lit(s) if !quoted => {
-                    if (self.index.nocase_glob || self.index.numeric_glob_sort)
-                        && pattern::has_glob(s)
-                    {
-                        return Err("snapshot glob option affects this pattern".into());
-                    }
                     if self.index.extended_glob
                         && (pattern::has_glob(s) || s.contains(['^', '~', '#', '(', '|']))
                     {
@@ -3627,12 +3707,52 @@ pub(crate) fn trace(route: &str, reason: &str) {
     }
 }
 
+/// Only errors raised by Rush itself. Never parse or rewrite a tool's stderr.
+pub(crate) enum Diagnostic<'a> {
+    NoMatch(&'a str),
+    NotFound(&'a str),
+    PermissionDenied(&'a str),
+    GuardDenied(&'a str),
+}
+
+impl Diagnostic<'_> {
+    /// True if this replaces the normal message. Keep all formatting and
+    /// opt-in checks off successful calls, even when the option is enabled.
+    #[cold]
+    pub(crate) fn emit(self) -> bool {
+        if std::env::var_os("RUSH_AGENT_ERRORS").as_deref() != Some(OsStr::new("json"))
+            || std::env::var_os("RUSH_AGENT_COMPARE").as_deref() == Some(OsStr::new("1"))
+            || crate::tools::one_place()
+        {
+            return false;
+        }
+        let (code, field, value) = match self {
+            Self::NoMatch(s) => ("glob_no_match", "pattern", s),
+            Self::NotFound(s) => ("command_not_found", "command", s),
+            Self::PermissionDenied(s) => ("permission_denied", "command", s),
+            Self::GuardDenied(s) => ("guard_denied", "reason", s),
+        };
+        use std::fmt::Write;
+        let mut out = format!(r#"{{"source":"rush","error":"{code}""#);
+        if let Some(place) = zsh::get() {
+            let _ = write!(out, ",\"line\":{}", place.line);
+        }
+        let _ = write!(out, ",\"{field}\":");
+        crate::ipc::write_json_str(&crate::ipc::redact_secrets(value), &mut out);
+        out.push_str("}\n");
+        sys::write_all(2, out.as_bytes());
+        true
+    }
+}
+
 /// The guard does not let the command run. Status 126: the command cannot run.
 pub fn blocked(reason: &str) -> ! {
     trace("blocked", reason);
     crate::ipc::send_telem_start("blocked", reason, "", false);
     crate::ipc::send_telem_end(Some("blocked"), 0, 126);
-    sys::err(&format!("guard: not run: {reason}"));
+    if !Diagnostic::GuardDenied(reason).emit() {
+        sys::err(&format!("guard: not run: {reason}"));
+    }
     sys::exit_process(126)
 }
 
@@ -3819,6 +3939,8 @@ pub(crate) fn execute_rush_prog(
     }
     let mut sh = Shell::new();
     sh.opts.zsh = true;
+    sh.opts.nocase_glob = index.nocase_glob;
+    sh.opts.numeric_glob_sort = index.numeric_glob_sort;
     sh.opts.shell = zsh.to_string();
     sh.opts.guard = true;
     zsh::start();
@@ -3832,6 +3954,9 @@ pub(crate) fn execute_rush_prog(
         if let Some(ref snap) = parsed.snapshot {
             sh.opts.grep_fn = Some((zsh.to_string(), snap.clone(), index.grep_alias()));
         }
+    }
+    if index.find_function() {
+        sh.opts.find_fn = index.claude.clone();
     }
     let f = crate::form::classify_program(prog);
     sh.start_telem("rush_inproc", "", &f);
@@ -3939,7 +4064,9 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, &reason);
     }
     trace("rush", "");
-    crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    if !parsed.has_rm_probe {
+        crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
+    }
     let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh);
     sys::exit_process(st & 0xff)
 }
@@ -4684,13 +4811,24 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
 /// Executes ZERO commands and spawns ZERO child processes. Never prints literal paths, tokens, or secrets.
 pub fn coverage(inv: &OsStr) -> i32 {
     let mut out = String::new();
-    let emit = |buf: &mut String, route: &str, reason: &str, prog: Option<&Program>| {
+    let mut emit = |route: &str, reason: &str, prog: Option<&Program>, index: Option<&Index>| {
+        let buf = &mut out;
         buf.push_str(&format!("route={route}\n"));
         buf.push_str(&format!("reason={reason}\n"));
         if let Some(p) = prog {
             buf.push_str(&format!("form={}\n", crate::form::classify_program(p)));
-            buf.push_str(&format!("fusible={}\n", crate::form::is_fusible_program(p)));
-            for c in crate::form::classify_commands(p) {
+            let (whole, edges) = crate::form::fusion_coverage(
+                p,
+                index.is_some_and(Index::find_function),
+                index.is_some_and(Index::grep_function),
+            );
+            buf.push_str(&format!("fusible={whole}\nfusible_edges={edges}\n"));
+            for mut c in crate::form::classify_commands(p) {
+                // A verified find function always launches a native program
+                // (Claude bfs or PATH find), even on a Rush-owned pipeline.
+                if c.name == "find" && index.is_some_and(Index::find_function) {
+                    c.status = "external";
+                }
                 buf.push_str(&format!(
                     "cmd={}\tform={}\tstatus={}\n",
                     c.name, c.form, c.status
@@ -4698,18 +4836,18 @@ pub fn coverage(inv: &OsStr) -> i32 {
             }
         } else {
             buf.push_str("form=<unparsed>\n");
-            buf.push_str("fusible=false\n");
+            buf.push_str("fusible=false\nfusible_edges=0\n");
         }
     };
 
     let Some(text) = inv.to_str() else {
-        emit(&mut out, "zsh", "non-utf8-invocation", None);
+        emit("zsh", "non-utf8-invocation", None, None);
         sys::write_all(1, out.as_bytes());
         return 0;
     };
     if !is_bash_invocation(text) {
         let prog = parser::parse(text).ok();
-        emit(&mut out, "sh", "not-bash-tool-invocation", prog.as_ref());
+        emit("sh", "not-bash-tool-invocation", prog.as_ref(), None);
         sys::write_all(1, out.as_bytes());
         return 0;
     }
@@ -4719,7 +4857,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         "zsh"
     };
     let Some(parsed) = parse_invocation(text) else {
-        emit(&mut out, target_shell, "unknown-invocation-form", None);
+        emit(target_shell, "unknown-invocation-form", None, None);
         sys::write_all(1, out.as_bytes());
         return 0;
     };
@@ -4736,9 +4874,9 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Ok(p) => p,
         Err(_) => {
             if guard::deny_text(&parsed.command).is_some() {
-                emit(&mut out, "blocked", "guard-deny-text", None);
+                emit("blocked", "guard-deny-text", None, None);
             } else {
-                emit(&mut out, target_shell, "parse-error", None);
+                emit(target_shell, "parse-error", None, None);
             }
             sys::write_all(1, out.as_bytes());
             return 0;
@@ -4746,7 +4884,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
     };
     let verdict = guard::check(&prog);
     if matches!(verdict, Verdict::Deny(_)) {
-        emit(&mut out, "blocked", "guard-deny", Some(&prog));
+        emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
         sys::write_all(1, out.as_bytes());
         return 0;
     }
@@ -4764,7 +4902,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
             let check = Check::new(&eff_index, &parsed.command);
             let err = check.whole(&prog).is_err();
             if check.guard_denied.into_inner().is_some() {
-                emit(&mut out, "blocked", "guard-deny", Some(&prog));
+                emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
                 sys::write_all(1, out.as_bytes());
                 return 0;
             }
@@ -4788,9 +4926,9 @@ pub fn coverage(inv: &OsStr) -> i32 {
         } else {
             reason
         };
-        emit(&mut out, route, final_reason, Some(&prog));
+        emit(route, final_reason, Some(&prog), Some(&eff_index));
     } else {
-        emit(&mut out, "rush", "ok", Some(&prog));
+        emit("rush", "ok", Some(&prog), Some(&eff_index));
     }
     sys::write_all(1, out.as_bytes());
     0

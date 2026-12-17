@@ -392,7 +392,7 @@ fn try_clone_from_pool(
                     }
 
                     // Ensure exec bit matches target mode; if adjusted, re-stat so ctime is exact.
-                    let dst_exec = ((dst_st.st_mode as u32) & 0o111) != 0;
+                    let dst_exec = (dst_st.st_mode & 0o111) != 0;
                     if dst_exec != expected_exec {
                         let dst_full = target_wt.join(OsStr::from_bytes(path));
                         let perm = if expected_exec { 0o755 } else { 0o644 };
@@ -544,7 +544,7 @@ fn stat_matches_clean_source(
             return false;
         }
     }
-    let perm = (st.st_mode as u32) & 0o777;
+    let perm = st.st_mode & 0o777;
     let has_exec = (perm & 0o111) != 0;
     if has_exec != expected_exec {
         return false;

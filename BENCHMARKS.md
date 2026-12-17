@@ -1,5 +1,7 @@
 # rush 量測結果
 
+2026-12-16 的本機量測分開報告 [agent 管線的 shell 路由](docs/issues/021-agent-pipelines.md)、[錯誤格式](docs/issues/022-agent-diagnostics.md)和[整條與局部管線合併](docs/issues/023-partial-pipeline-fusion.md)。以下保留 12 月 12 日的原始環境及量測。
+
 量測日期：2026-12-12。量測程式：`examples/bench.rs`（只用 `libc`，以 `posix_spawn` 啟動每個 shell，用 `wait4` 取得 CPU 時間與記憶體用量）。
 
 ## 重現方式
