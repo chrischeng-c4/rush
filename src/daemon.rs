@@ -266,6 +266,7 @@ mod imp {
     include!("upgrade.rs");
     struct DaemonState {
         idle_since: u64,
+        candidate: bool,
         prepared: Option<u64>,
         history: History,
         store: PathBuf,
@@ -308,6 +309,7 @@ mod imp {
                 dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
                 idle_since: ipc::mono_ns(),
+                candidate: false,
                 prepared: None,
                 history: History::default(),
                 store: dir.join("state"),
@@ -426,6 +428,7 @@ mod imp {
                     number(self.gh_pool.pending.load(Ordering::SeqCst) as u64),
                 ),
                 ("upgrading".into(), Json::Bool(self.prepared.is_some())),
+                ("candidate".into(), Json::Bool(self.candidate)),
                 ("daemon_pid".into(), Json::Int(self.pid as i64)),
                 ("uptime_secs".into(), Json::Int(uptime_secs as i64)),
                 ("total_calls".into(), Json::Int(self.total_calls as i64)),
@@ -1111,6 +1114,7 @@ mod imp {
                         return 2;
                     }
                 }
+                "--candidate" => {}
                 "--state-dir" => {
                     i += 1;
                     let Some(path) = args.get(i) else { return 2 };
@@ -1283,7 +1287,10 @@ mod imp {
         const TIMER_IDENT: usize = 1;
         kq_add_timer(kq, TIMER_IDENT, 2000);
 
-        let _ = fs::remove_file(dir.join("upgrading"));
+        state.candidate = args.iter().any(|a| a == "--candidate");
+        if !state.candidate {
+            let _ = fs::remove_file(dir.join("upgrading"));
+        }
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
@@ -1294,6 +1301,11 @@ mod imp {
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
 
         while !SHUTDOWN.load(Ordering::SeqCst) {
+            if state.candidate
+                && ipc::mono_ns().saturating_sub(state.start_mono_ns) > 10_000_000_000
+            {
+                break;
+            }
             if state.busy() {
                 state.idle_since = ipc::mono_ns();
             }
@@ -1325,6 +1337,9 @@ mod imp {
             }
 
             for ev in &events[..n as usize] {
+                if SHUTDOWN.load(Ordering::SeqCst) {
+                    break;
+                }
                 if ev.filter == libc::EVFILT_TIMER {
                     // Reap any active_cmds whose process was SIGKILLed without sending End
                     let dead_pids: Vec<u32> = state

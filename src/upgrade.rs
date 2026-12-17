@@ -25,6 +25,20 @@ impl DaemonState {
             self.cancel()
         }
         let fail = |why: &str| format!("{{\"ok\":false,\"error\":\"{why}\"}}\n");
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            return Some(fail("upgrading"));
+        }
+        if self.candidate {
+            match op {
+                "status" => return None,
+                "activate" if self.state_ok && req.get_u64("pid") == Some(self.pid as u64) => {
+                    self.candidate = false;
+                    let _ = fs::remove_file(self.dir.join("upgrading"));
+                    return Some("{\"ok\":true}\n".into());
+                }
+                _ => return Some(fail("upgrading")),
+            }
+        }
         if self.prepared.is_some()
             && !matches!(
                 op,

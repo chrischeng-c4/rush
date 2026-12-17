@@ -105,7 +105,10 @@ impl DaemonState {
                 continue;
             }
             if let Some(current) = j.get("current") {
-                self.history.decode(current, minute())?;
+                if self.history.decode(current, minute()).is_err() {
+                    damaged = true;
+                    continue;
+                }
                 if j.get("build").and_then(|b| b.get_str("build_id")) == Some(env!("RUSH_BUILD_ID"))
                 {
                     self.history.upgrade = j.get_u64("upgrade").unwrap_or_else(minute);
@@ -173,6 +176,7 @@ impl DaemonState {
                     | "active_commands"
                     | "http_pending"
                     | "upgrading"
+                    | "candidate"
             )
         });
         fields.push(("current".into(), self.history.save(minute())?));

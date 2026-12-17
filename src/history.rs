@@ -155,7 +155,7 @@ impl History {
             return Ok(());
         }
         let mut lanes = BTreeMap::new();
-        for row in rows(j, "lanes") {
+        for row in j.get("lanes").and_then(Json::as_array).ok_or_else(bad)? {
             let [c, d, v] = row.as_array().ok_or_else(bad)? else {
                 return Err(bad());
             };
@@ -229,13 +229,19 @@ impl History {
         let width = len.div_ceil(30).max(1);
         let mut series = Vec::new();
         let mut covered = 0;
+        let mut previous_daemon: Option<&str> = None;
         for a in (start..end).step_by(width as usize) {
             let mut bucket = Counts::default();
             let b = (a + width).min(end);
             let mut count = 0;
+            let mut changed = false;
             for (_, lanes) in self.buckets.range(a..b) {
                 count += 1;
                 for (key, c) in lanes {
+                    if key.0.is_empty() {
+                        changed |= previous_daemon.is_some_and(|id| id != key.1);
+                        previous_daemon = Some(&key.1);
+                    }
                     if !key.0.is_empty() {
                         bucket.add(c);
                         versions.entry(key.clone()).or_default().add(c)
@@ -250,7 +256,7 @@ impl History {
                 bucket.pct(2),
                 number(count),
                 number(b - a),
-                Json::Bool((a..b).contains(&self.upgrade)),
+                Json::Bool(changed || (a..b).contains(&self.upgrade)),
             ]));
         }
         let Json::Object(mut fields) = sum.json() else {
@@ -299,7 +305,11 @@ impl DaemonState {
             return Some(r);
         }
         let mut response = match op {
-            "history" => self.history.query(req, minute()),
+            "history" => {
+                let now = minute();
+                self.history.touch(now);
+                self.history.query(req, now)
+            }
             "clear_history" => {
                 let path = self.history.path.clone();
                 let cleared = (|| -> io::Result<()> {
