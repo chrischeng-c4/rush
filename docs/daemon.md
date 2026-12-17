@@ -23,7 +23,7 @@ rush stats --since-upgrade
 rush stats --compare 30m
 ```
 
-History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take precedence. Read-only window queries can discover the default Hangar runtime when standalone sockets are absent. Use `--dir "/tmp/hangar-rush-$(id -u)"` explicitly for Hangar administrative commands. `--reset` resets cumulative counters only. `--clear-history` erases the window history and starts a fresh interval.
+History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take precedence. Read-only window queries can discover the default Hangar runtime when standalone sockets are absent. Use `--dir "/tmp/hangar-rush-$(id -u)"` explicitly for Hangar administrative commands. `--reset` requires a live daemon and resets cumulative counters only. Offline resets fail without deleting the last snapshot. `--clear-history` erases the window history and starts a fresh interval.
 
 The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
 

@@ -1833,6 +1833,10 @@ mod tests {
         assert_eq!(run_stats_cli(&["--help".into()]), 0);
         assert_eq!(run_stats_cli(&["--dir".into()]), 2);
         assert_eq!(run_stats_cli(&["--bogus".into()]), 2);
+        // An offline reset cannot clear the persistent daemon checkpoint.
+        // Never unlink its last readable snapshot or report a false success.
+        let snapshot = dir.join("stats.json");
+        std::fs::write(&snapshot, r#"{"total_calls":42}"#).unwrap();
         assert_eq!(
             run_stats_cli(&[
                 "--dir".into(),
@@ -1840,7 +1844,11 @@ mod tests {
                 "--json".into(),
                 "--reset".into()
             ]),
-            0
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&snapshot).unwrap(),
+            r#"{"total_calls":42}"#
         );
         let rich = Json::Object(vec![
             ("ok".into(), Json::Bool(true)),
