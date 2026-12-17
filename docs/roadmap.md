@@ -307,6 +307,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - [022 Agent 錯誤格式實驗](issues/022-agent-diagnostics.md)
 - [023 整條與局部管線合併](issues/023-partial-pipeline-fusion.md)
 - [024 gws 原生支援（含登入）](issues/024-gws-native.md)
+- [025 文件類 CLI：CSV 與 XLSX 讀取](issues/025-document-clis.md)
 
 - [效能與互動設計原則](performance.md)
 - [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)
