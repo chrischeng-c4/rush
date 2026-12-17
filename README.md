@@ -45,6 +45,8 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 選項：-e -u -x -f、-o errexit|nounset|xtrace|noglob|pipefail、-s、-l
 ```
 
+在 Hangar 裡，互動式 Rush 啟動時會收下 Hangar 提供的 `HANGAR_AGENT_BRIEF`，不把這段文字匯出給一般子程序。直接啟動 `claude`（含 `--name`、`--continue` 和 `--resume`）時以 `--append-system-prompt` 傳入。可用 `HANGAR_AGENT_CONTEXT=0 claude` 略過。指定自訂提示、帶任務文字、`-p`、管理子命令及不認識的選項都維持原樣。新版 Hangar 的 `hangar help agent` 提供操作範例。
+
 非互動模式（無 `-l`）不讀任何設定檔。Login shell（`-l` 或 `argv[0]` 以 `-` 開頭）依序執行零子行程環境探索並讀取 `~/.rush_profile`（可選）；互動模式另讀取 `~/.rushrc`（設 `RUSH_NO_RC=1` 可略過兩者）。
 
 ## 零設定 Login Shell（`rush -l` / `-rush`）

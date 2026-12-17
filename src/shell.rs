@@ -1,6 +1,7 @@
 //! Shell state and command execution.
 
 mod fusion;
+mod hangar;
 
 use crate::ast::*;
 use crate::builtins;
@@ -155,6 +156,7 @@ pub struct Shell {
     pub jobs: Vec<i32>,
     pub opts: Opts,
     pub interactive: bool,
+    hangar_brief: Option<String>,
     pub noerrexit: u32,
     pub path_cache: HashMap<String, String>,
     env_cache: Option<Vec<CString>>,
@@ -253,6 +255,7 @@ impl Shell {
                 ..Default::default()
             },
             interactive: false,
+            hangar_brief: None,
             noerrexit: 0,
             path_cache: HashMap::new(),
             env_cache: None,
@@ -2757,7 +2760,10 @@ impl Shell {
             }
         };
         let cpath = sys::cstr(&path);
-        let cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
+        let mut cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
+        if self.interactive && argv[0] == "claude" {
+            hangar::append_context(self, &argv[1..], temp, &mut cargs);
+        }
         let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let reset_sigs = self.reset_sigs;
