@@ -1204,7 +1204,12 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
 // `rush stats` CLI
 // ---------------------------------------------------------------------------
 
+include!("history_cli.rs");
 pub fn run_stats_cli(args: &[String]) -> i32 {
+    let mut window = None;
+    let mut compare = false;
+    let mut versions = false;
+    let mut clear = false;
     let mut dir_override: Option<String> = None;
     let mut json_mode = false;
     let mut reset = false;
@@ -1220,10 +1225,30 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+            "--since" | "--compare" => {
+                if window.is_some() {
+                    return 2;
+                }
+                compare = args[i] == "--compare";
+                i += 1;
+                let Some(n) = args.get(i).and_then(|s| duration_minutes(s)) else {
+                    sys::err("expected 1m..7d");
+                    return 2;
+                };
+                window = Some(n);
+            }
+            "--since-upgrade" => {
+                if window.is_some() {
+                    return 2;
+                }
+                window = Some(0);
+            }
+            "--by-version" => versions = true,
+            "--clear-history" => clear = true,
             "--json" => json_mode = true,
             "--reset" => reset = true,
             "--help" | "-h" => {
-                sys::write_all(1, b"usage: rush stats [--dir <path>] [--json] [--reset]\n");
+                sys::write_all(1, b"usage: rush stats [--dir <path>] [--json] [--reset | --clear-history | --since 30m | --compare 30m | --since-upgrade] [--by-version]\n");
                 return 0;
             }
             other => {

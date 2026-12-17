@@ -258,7 +258,9 @@ mod imp {
     }
 
     include!("checkpoint.rs");
+    include!("history.rs");
     struct DaemonState {
+        history: History,
         store: PathBuf,
         state_lock: Option<fs::File>,
         primary_valid: bool,
@@ -298,6 +300,7 @@ mod imp {
             DaemonState {
                 dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
+                history: History::default(),
                 store: dir.join("state"),
                 state_lock: None,
                 primary_valid: false,
@@ -592,6 +595,8 @@ mod imp {
 
         fn finalize_cmd(&mut self, cmd: ActiveCmd, end_ts: u64, cpu_us: u64, gate_wait_us: u64) {
             let wall_us = end_ts.saturating_sub(cmd.start_mono_ns) / 1000;
+            self.history
+                .record(minute(), &cmd, cpu_us, wall_us, gate_wait_us);
             if let Some(sess) = self.sessions.get_mut(&cmd.session_id) {
                 sess.active_cmds = sess.active_cmds.saturating_sub(1);
                 if sess.debug_trace {
@@ -728,6 +733,10 @@ mod imp {
                 return false;
             };
             let op = req.get_str("op").unwrap_or("");
+            if let Some(line) = self.extra_rpc(op, &req) {
+                let _ = sys::write_all(fd, line.as_bytes());
+                return false;
+            }
             match op {
                 "status" => {
                     let mut resp = self.status_json().to_json_string();
@@ -839,6 +848,10 @@ mod imp {
             }
             let reply_name = req.get_str("reply").unwrap_or("");
             if reply_name.is_empty() || reply_name.contains('/') || reply_name.contains("..") {
+                return;
+            }
+            if let Some(line) = self.extra_rpc(op, &req) {
+                let _ = write_fifo_reply(&self.dir, reply_name, line.as_bytes());
                 return;
             }
             match op {
@@ -1296,7 +1309,7 @@ mod imp {
                     for pid in dead_pids {
                         state.record_proc_exit(pid);
                     }
-                    if state.dirty {
+                    if state.dirty || state.history.last_saved != minute() {
                         state.flush_stats_atomic();
                     }
                     continue;

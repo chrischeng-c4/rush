@@ -1,0 +1,358 @@
+use std::collections::BTreeMap;
+const WEEK: u64 = 10080;
+const KEYS: [&str; 10] = [
+    "rush_inproc",
+    "rush_daemon",
+    "rush_ext",
+    "blocked",
+    "fallback_zsh",
+    "fallback_bash",
+    "fallback_sh",
+    "cpu_us",
+    "wall_us",
+    "gate_wait_us",
+];
+fn minute() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 60
+}
+fn day(m: u64) -> String {
+    let secs = (m * 60) as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    unsafe {
+        libc::gmtime_r(&secs, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02}.jsonl",
+        1900 + tm.tm_year,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    )
+}
+fn number(n: u64) -> Json {
+    Json::Int(n.min(i64::MAX as u64) as i64)
+}
+#[derive(Default, Clone)]
+struct Counts {
+    n: [u64; 10],
+    reasons: BTreeMap<String, u64>,
+}
+impl Counts {
+    fn add(&mut self, c: &Self) {
+        for (a, b) in self.n.iter_mut().zip(c.n) {
+            *a = a.saturating_add(b)
+        }
+        for (k, v) in &c.reasons {
+            *self.reasons.entry(k.clone()).or_default() += v
+        }
+    }
+    fn calls(&self) -> u64 {
+        self.n[..7].iter().sum()
+    }
+    fn pct(&self, end: usize) -> Json {
+        if self.calls() == 0 {
+            Json::Null
+        } else {
+            Json::Float(
+                (1000. * self.n[..end].iter().sum::<u64>() as f64 / self.calls() as f64).round()
+                    / 10.,
+            )
+        }
+    }
+    fn json(&self) -> Json {
+        let mut fields: Vec<_> = KEYS
+            .iter()
+            .zip(self.n)
+            .map(|(k, n)| ((*k).into(), number(n)))
+            .collect();
+        let mut reasons: Vec<_> = self.reasons.iter().collect();
+        reasons.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        fields.extend([
+            ("calls".into(), number(self.calls())),
+            ("m1".into(), self.pct(4)),
+            ("m2".into(), self.pct(2)),
+            ("fallbacks".into(), number(self.n[4..7].iter().sum())),
+            (
+                "reasons".into(),
+                Json::Object(
+                    reasons
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), number(*v)))
+                        .collect(),
+                ),
+            ),
+        ]);
+        Json::Object(fields)
+    }
+    fn read(j: &Json) -> Self {
+        let mut c = Self::default();
+        for (k, n) in KEYS.iter().zip(&mut c.n) {
+            *n = j.get_u64(k).unwrap_or(0)
+        }
+        if let Some(rs) = j.get("reasons").and_then(Json::as_object) {
+            for (k, v) in rs {
+                c.reasons.insert(k.clone(), v.as_u64().unwrap_or(0));
+            }
+        }
+        c
+    }
+}
+#[derive(Default)]
+struct History {
+    // A minute can contain multiple clients and a daemon upgrade.
+    buckets: BTreeMap<u64, BTreeMap<(String, String), Counts>>,
+    upgrade: u64,
+    last_saved: u64,
+    path: PathBuf,
+}
+impl History {
+    fn touch(&mut self, m: u64) {
+        self.buckets
+            .entry(m)
+            .or_default()
+            .entry(("".into(), env!("RUSH_BUILD_ID").into()))
+            .or_default();
+    }
+    fn record(&mut self, m: u64, cmd: &ActiveCmd, cpu: u64, wall: u64, wait: u64) {
+        let c = self
+            .buckets
+            .entry(m)
+            .or_default()
+            .entry((cmd.build.clone(), env!("RUSH_BUILD_ID").into()))
+            .or_default();
+        let idx = KEYS[..7].iter().position(|r| *r == cmd.route).unwrap_or(2);
+        c.n[idx] += 1;
+        c.n[7] += cpu;
+        c.n[8] += wall;
+        c.n[9] += wait;
+        if idx >= 4 && !cmd.reason.is_empty() {
+            *c.reasons.entry(cmd.reason.clone()).or_default() += 1
+        }
+    }
+    fn encode(&self, m: u64) -> Json {
+        Json::Object(vec![
+            ("minute".into(), number(m)),
+            (
+                "lanes".into(),
+                Json::Array(
+                    self.buckets[&m]
+                        .iter()
+                        .map(|((c, d), v)| {
+                            Json::Array(vec![Json::Str(c.clone()), Json::Str(d.clone()), v.json()])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+    fn decode(&mut self, j: &Json, now: u64) -> io::Result<()> {
+        let bad = || io::Error::other("invalid history");
+        let m = j.get_u64("minute").ok_or_else(bad)?;
+        if m > now || now - m >= WEEK {
+            return Ok(());
+        }
+        let mut lanes = BTreeMap::new();
+        for row in rows(j, "lanes") {
+            let [c, d, v] = row.as_array().ok_or_else(bad)? else {
+                return Err(bad());
+            };
+            lanes.insert(
+                (
+                    c.as_str().ok_or_else(bad)?.into(),
+                    d.as_str().ok_or_else(bad)?.into(),
+                ),
+                Counts::read(v),
+            );
+        }
+        self.buckets.insert(m, lanes);
+        Ok(())
+    }
+    fn load(&mut self, path: PathBuf, now: u64) -> io::Result<()> {
+        self.path = path;
+        private_dir(&self.path)?;
+        self.upgrade = now;
+        for f in fs::read_dir(&self.path)? {
+            let f = f?;
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.len() != 16 || !name.ends_with(".jsonl") || !f.file_type()?.is_file() {
+                continue;
+            }
+            if name < day(now.saturating_sub(WEEK - 1)) {
+                fs::remove_file(f.path())?;
+                continue;
+            }
+            for line in fs::read_to_string(f.path())?.lines() {
+                self.decode(&Json::parse(line).map_err(io::Error::other)?, now)?;
+            }
+        }
+        Ok(())
+    }
+    fn save(&mut self, now: u64) -> io::Result<Json> {
+        self.touch(now);
+        let cutoff = now.saturating_sub(WEEK - 1);
+        let expired: Vec<_> = self.buckets.range(..cutoff).map(|(&m, _)| m).collect();
+        let mut days = std::collections::BTreeSet::new();
+        for m in expired {
+            self.buckets.remove(&m);
+            days.insert(m / 1440);
+        }
+        if now != self.last_saved {
+            for (&m, _) in self.buckets.range(self.last_saved.min(now)..now) {
+                days.insert(m / 1440);
+            }
+        }
+        for d in days {
+            let path = self.path.join(day(d * 1440));
+            let mut data = String::new();
+            for (&m, _) in self.buckets.range(d * 1440..((d + 1) * 1440).min(now)) {
+                data.push_str(&self.encode(m).to_json_string());
+                data.push('\n');
+            }
+            if data.is_empty() {
+                if path.exists() {
+                    fs::remove_file(path)?
+                }
+            } else {
+                atomic(&path, data.as_bytes())?;
+            }
+        }
+        self.last_saved = now;
+        Ok(self.encode(now))
+    }
+    fn window(&self, end: u64, len: u64) -> Json {
+        let start = end.saturating_sub(len);
+        let mut sum = Counts::default();
+        let mut versions = BTreeMap::<(String, String), Counts>::new();
+        let width = len.div_ceil(30).max(1);
+        let mut series = Vec::new();
+        let mut covered = 0;
+        for a in (start..end).step_by(width as usize) {
+            let mut bucket = Counts::default();
+            let b = (a + width).min(end);
+            let mut count = 0;
+            for (_, lanes) in self.buckets.range(a..b) {
+                count += 1;
+                for (key, c) in lanes {
+                    if !key.0.is_empty() {
+                        bucket.add(c);
+                        versions.entry(key.clone()).or_default().add(c)
+                    }
+                }
+            }
+            sum.add(&bucket);
+            covered += count;
+            series.push(Json::Array(vec![
+                number(a),
+                bucket.pct(4),
+                bucket.pct(2),
+                number(count),
+                number(b - a),
+                Json::Bool((a..b).contains(&self.upgrade)),
+            ]));
+        }
+        let Json::Object(mut fields) = sum.json() else {
+            unreachable!()
+        };
+        fields.extend([
+            ("start_minute".into(), number(start)),
+            ("end_minute".into(), number(end)),
+            ("minutes".into(), number(len)),
+            ("covered".into(), number(covered)),
+            ("series".into(), Json::Array(series)),
+            (
+                "versions".into(),
+                Json::Array(
+                    versions
+                        .into_iter()
+                        .map(|((client, daemon), v)| {
+                            Json::Object(vec![
+                                ("client".into(), Json::Str(client)),
+                                ("daemon".into(), Json::Str(daemon)),
+                                ("stats".into(), v.json()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        Json::Object(fields)
+    }
+    fn query(&self, req: &Json, now: u64) -> Json {
+        let len = match req.get_u64("minutes").unwrap_or(30) {
+            0 => (now.saturating_sub(self.upgrade) + 1).min(WEEK),
+            n => n.min(WEEK),
+        };
+        let end = now + 1;
+        Json::Object(vec![
+            ("ok".into(), Json::Bool(true)),
+            ("current".into(), self.window(end, len)),
+            ("previous".into(), self.window(end.saturating_sub(len), len)),
+        ])
+    }
+}
+impl DaemonState {
+    fn extra_rpc(&mut self, op: &str, req: &Json) -> Option<String> {
+        let mut response = match op {
+            "history" => self.history.query(req, minute()),
+            "clear_history" => {
+                let path = self.history.path.clone();
+                let cleared = (|| -> io::Result<()> {
+                    for item in fs::read_dir(&path)? {
+                        let p = item?.path();
+                        if p.extension().is_some_and(|x| x == "jsonl") {
+                            fs::remove_file(p)?;
+                        }
+                    }
+                    self.history = History {
+                        path,
+                        upgrade: minute(),
+                        ..History::default()
+                    };
+                    self.checkpoint()?;
+                    self.checkpoint()
+                })();
+                Json::Object(vec![("ok".into(), Json::Bool(cleared.is_ok()))])
+            }
+            _ => return None,
+        }
+        .to_json_string();
+        response.push('\n');
+        Some(response)
+    }
+}
+#[cfg(test)]
+#[test]
+fn time_windows() {
+    let mut h = History {
+        upgrade: 14400,
+        ..Default::default()
+    };
+    for m in [1, 14369, 14370, 14399, 14400] {
+        h.touch(m);
+    }
+    let mut c = ActiveCmd {
+        pid: 0,
+        session_id: String::new(),
+        start_mono_ns: 0,
+        route: "rush_ext".into(),
+        build: "a".into(),
+        reason: String::new(),
+        form: String::new(),
+        exec_handoff: false,
+    };
+    h.record(14370, &c, 1, 1, 0);
+    h.record(14399, &c, 1, 1, 0);
+    c.build = "b".into();
+    c.route = "fallback_zsh".into();
+    h.record(14400, &c, 1, 1, 0);
+    let w = h.window(14401, 30);
+    assert_eq!(w.get_u64("calls"), Some(2));
+    assert_eq!(w.get_f64("m1"), Some(50.));
+    assert_eq!(rows(&w, "versions").len(), 2);
+    assert_eq!(h.window(14371, 30).get_u64("calls"), Some(1));
+    assert_eq!(h.window(14401, WEEK).get_u64("covered"), Some(4));
+    assert_ne!(day(14399), day(14400));
+}

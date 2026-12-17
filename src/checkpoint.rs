@@ -71,6 +71,7 @@ impl DaemonState {
         }
         self.state_lock = Some(lock);
         self.store = path;
+        self.history.load(self.store.join("history"), minute())?;
         let mut damaged = false;
         for name in [
             "state.json",
@@ -102,6 +103,13 @@ impl DaemonState {
             if !valid_summary(&j) || (!legacy && j.get_u64("schema") != Some(1)) {
                 damaged = true;
                 continue;
+            }
+            if let Some(current) = j.get("current") {
+                self.history.decode(current, minute())?;
+                if j.get("build").and_then(|b| b.get_str("build_id")) == Some(env!("RUSH_BUILD_ID"))
+                {
+                    self.history.upgrade = j.get_u64("upgrade").unwrap_or_else(minute);
+                }
             }
             self.primary_valid = name == "state.json";
             self.legacy = legacy || j.get_bool("legacy") == Some(true);
@@ -167,6 +175,8 @@ impl DaemonState {
                     | "upgrading"
             )
         });
+        fields.push(("current".into(), self.history.save(minute())?));
+        fields.push(("upgrade".into(), number(self.history.upgrade)));
         fields.push(("schema".into(), Json::Int(1)));
         let primary = self.store.join("state.json");
         if self.primary_valid {
