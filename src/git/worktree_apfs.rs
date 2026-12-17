@@ -227,11 +227,11 @@ pub fn populate_worktree(
         let (rel_dir, file_name) = split_safe_repo_path(path)?;
 
         // Ensure destination parent directory exists (cached to avoid redundant syscalls).
+        // Each component must be a real directory: on a case- or normalization-insensitive
+        // volume an earlier link of the tree can take the name of a later directory.
         if !rel_dir.is_empty() && rel_dir != last_created_dir.as_slice() {
             if !created_dirs.contains(rel_dir) {
-                let dst_dir = target_wt.join(OsStr::from_bytes(rel_dir));
-                std::fs::create_dir_all(&dst_dir).ok()?;
-                created_dirs.insert(rel_dir.to_vec());
+                create_real_dirs(target_wt, rel_dir, &mut created_dirs)?;
             }
             last_created_dir.clear();
             last_created_dir.extend_from_slice(rel_dir);
@@ -456,9 +456,16 @@ fn decode_regular_file(
         return None;
     }
     let dst_full = target_wt.join(OsStr::from_bytes(path));
-    std::fs::write(&dst_full, &obj.data).ok()?;
+    // `create_new' (`O_EXCL'): never write through a link or over an earlier entry.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst_full)
+        .ok()?;
+    file.write_all(&obj.data).ok()?;
     let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-    std::fs::set_permissions(&dst_full, Permissions::from_mode(perm)).ok()?;
+    file.set_permissions(Permissions::from_mode(perm)).ok()?;
+    drop(file);
     let meta = std::fs::symlink_metadata(&dst_full).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -466,12 +473,41 @@ fn decode_regular_file(
     Some(index_entry_from_metadata(path.to_vec(), &meta, mode, oid))
 }
 
+/// Create each missing component of `rel_dir` below `base` and require that every one of
+/// them is a real directory (not a link), the way real git checks leading paths.
+fn create_real_dirs(base: &Path, rel_dir: &[u8], created: &mut HashSet<Vec<u8>>) -> Option<()> {
+    let mut end = 0;
+    while end < rel_dir.len() {
+        end = match rel_dir[end..].iter().position(|&b| b == b'/') {
+            Some(i) => end + i,
+            None => rel_dir.len(),
+        };
+        let prefix = &rel_dir[..end];
+        if !created.contains(prefix) {
+            let dir = base.join(OsStr::from_bytes(prefix));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            let meta = std::fs::symlink_metadata(&dir).ok()?;
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+            created.insert(prefix.to_vec());
+        }
+        end += 1;
+    }
+    Some(())
+}
+
 fn split_safe_repo_path(path: &[u8]) -> Option<(&[u8], &[u8])> {
     if path.is_empty() || path.starts_with(b"/") || path.contains(&0) {
         return None;
     }
     for comp in path.split(|&b| b == b'/') {
-        if comp.is_empty() || comp == b"." || comp == b".." {
+        // `.git' in any case: real git refuses such a tree entry.
+        if comp.is_empty() || comp == b"." || comp == b".." || comp.eq_ignore_ascii_case(b".git") {
             return None;
         }
     }

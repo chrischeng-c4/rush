@@ -329,7 +329,7 @@ fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<
         "diff" => read::cmd_diff(&repo, args),
         "log" => read::cmd_log(&repo, args),
         "grep" => read::cmd_grep(&repo, args, env),
-        "add" => write::cmd_add(&repo, args),
+        "add" => write::cmd_add(&repo, args, env),
         "commit" => write::cmd_commit(&repo, args, env),
         "switch" => write::cmd_switch(&repo, args, env),
         "checkout" => write::cmd_checkout(&repo, args, env),
@@ -430,6 +430,11 @@ mod tests {
         let temp_env = vec![
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            // no global excludes file of the machine that runs the test
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.join("no-xdg").to_string_lossy().into_owned(),
+            ),
         ];
 
         // 1. Discover edge cases: non-repo, inside .git, subdirectory prefix
@@ -863,6 +868,16 @@ mod tests {
         );
         // Push new branch + fetch + up-to-date push
         assert_eq!(run_clean(&["push", "origin", "main"]).unwrap().status, 0);
+        // A push without a refspec goes to the upstream of the branch, as in real git.
+        for (k, v) in [
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+        ] {
+            let _ = std::process::Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&clean_repo)
+                .output();
+        }
         assert_eq!(run_clean(&["push", "origin"]).unwrap().status, 0);
         assert_eq!(run_clean(&["fetch", "origin"]).unwrap().status, 0);
         // Modify 150 lines (triggers scale_linear in emit_diff_stat!), delete delme.txt, create f2.txt, chmod f1.txt

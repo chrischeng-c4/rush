@@ -334,7 +334,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### Guard
 
-**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
+**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。判斷位置時，最後一層若是 symlink，看的是連結本身所在的位置（結尾有 `/` 時才看連結指向的位置）；第一個運算元之後以 `-` 開頭的字，和 BSD `rm` 一樣當成路徑。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
 
 | 執行範圍 | 目前行為 |
 |---|---|

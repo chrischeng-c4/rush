@@ -314,7 +314,7 @@ fn prune_empty_parents(mut dir: &Path, stop_at: &Path) {
 // 1. `git add <files...>`
 // ===========================================================================
 
-pub fn cmd_add(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo) {
         return None;
     }
@@ -352,6 +352,10 @@ pub fn cmd_add(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             return None;
         }
         let full = wt.join(&norm);
+        // A path beyond a symbolic link: real git refuses it.
+        if !leading_dirs_are_real(wt, &norm) {
+            return None;
+        }
         let meta = std::fs::symlink_metadata(&full).ok()?;
         if !meta.file_type().is_file() {
             // Directory, symlink, or missing file -> fallback to real git.
@@ -389,27 +393,17 @@ pub fn cmd_add(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         if repo.config.has_excludes_file {
             return None;
         }
-        // If root `.gitignore` or any ancestor `.gitignore` or `info/exclude` exists, check if
-        // any new file might be ignored (conservative fallback if `.gitignore` exists in ancestor).
-        if repo.common_dir.join("info/exclude").is_file() {
-            if let Ok(text) = std::fs::read_to_string(repo.common_dir.join("info/exclude")) {
-                if text
-                    .lines()
-                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-                {
-                    return None;
-                }
-            }
-        }
-        if wt.join(".gitignore").is_file() {
-            // Check via GitIgnoreStack whether any new target is ignored; if uncertain, fallback.
-            let mut stack = GitIgnoreStack::load_root(&repo.common_dir).ok()?;
-            // Reuse a quick probe: if any ancestor dir has `.gitignore`, check via walk/fallback.
-            let _ = &mut stack;
-            for (p, _) in &targets {
-                if !tracked_set.contains(p.as_bytes()) && is_path_possibly_ignored(wt, p)? {
-                    return None;
-                }
+        // Every new target is checked against every ignore source of git: the global
+        // excludes file, `info/exclude` and each `.gitignore` on the way to it. Real git
+        // refuses an ignored path without `-f`; it also decides every rule this check
+        // cannot read exactly.
+        let global = default_excludes_file(env);
+        for (p, _) in &targets {
+            if !tracked_set.contains(p.as_bytes())
+                && is_path_possibly_ignored(wt, &repo.common_dir, global.as_deref(), p)
+                    != Some(false)
+            {
+                return None;
             }
         }
     }
@@ -441,45 +435,92 @@ pub fn cmd_add(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     ok_res(Vec::new(), Vec::new())
 }
 
-fn is_path_possibly_ignored(wt: &Path, repo_path: &str) -> Option<bool> {
-    // Check root and intermediate `.gitignore` files; if any pattern exists, check simple match
-    // or conservatively return `None` (fallback to git) when a nested `.gitignore` is present.
-    let mut cur = wt.to_path_buf();
-    let parts: Vec<&str> = repo_path.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        let gi = cur.join(".gitignore");
-        if gi.is_file() {
-            let text = std::fs::read_to_string(&gi).ok()?;
-            for raw in text.lines() {
-                let l = raw.trim();
-                if l.is_empty() || l.starts_with('#') {
+/// Git's default global excludes file: `$XDG_CONFIG_HOME/git/ignore`, or
+/// `$HOME/.config/git/ignore` when `XDG_CONFIG_HOME` is unset or empty.
+fn default_excludes_file(env: &EnvView) -> Option<PathBuf> {
+    if let Some(x) = env.get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(x).join("git/ignore"));
+    }
+    env.get("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/git/ignore"))
+}
+
+/// Whether git may ignore the untracked `repo_path`. `Some(false)` only when every rule of
+/// every source is a form this check reads exactly and none matches: a plain name, `*` with
+/// a plain suffix, either one with a leading `/` or a trailing `/`. Negations are skipped,
+/// which can only make the answer "ignored". Matching ignores case, as git does with
+/// `core.ignorecase` on macOS. `None`: a rule this check cannot read.
+fn is_path_possibly_ignored(
+    wt: &Path,
+    common_dir: &Path,
+    global: Option<&Path>,
+    repo_path: &str,
+) -> Option<bool> {
+    let parts: Vec<String> = repo_path.split('/').map(|p| p.to_lowercase()).collect();
+    let mut sources: Vec<(usize, PathBuf)> = Vec::new();
+    if let Some(g) = global {
+        sources.push((0, g.to_path_buf()));
+    }
+    sources.push((0, common_dir.join("info/exclude")));
+    let mut dir = wt.to_path_buf();
+    for (i, part) in repo_path.split('/').enumerate() {
+        sources.push((i, dir.join(".gitignore")));
+        dir.push(part);
+    }
+    let last = parts.len() - 1;
+    for (depth, file) in &sources {
+        let text = match std::fs::read(file) {
+            Ok(b) => String::from_utf8(b).ok()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for raw in text.lines() {
+            if raw.contains('\\') {
+                return None;
+            }
+            let line = raw.trim_end_matches(' ');
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            if line.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let (line, dir_only) = match line.strip_suffix('/') {
+                Some(l) => (l, true),
+                None => (line, false),
+            };
+            let (pat, anchored) = match line.strip_prefix('/') {
+                Some(l) => (l, true),
+                None => (line, false),
+            };
+            if pat.is_empty() || pat.contains('/') {
+                return None;
+            }
+            let pat = pat.to_lowercase();
+            let suffix = pat.strip_prefix('*');
+            let plain = |t: &str| !t.contains(['*', '?', '[']);
+            let matches = |c: &str| match suffix {
+                Some(rest) => c.ends_with(rest),
+                None => c == pat,
+            };
+            if !plain(suffix.unwrap_or(&pat)) {
+                return None;
+            }
+            let end = if anchored { *depth + 1 } else { parts.len() };
+            for (k, c) in parts
+                .iter()
+                .enumerate()
+                .take(end.min(parts.len()))
+                .skip(*depth)
+            {
+                if dir_only && k == last {
                     continue;
                 }
-                // Conservative: if any non-comment rule could match, check exact/ext or fallback.
-                if l.contains('*') || l.contains('?') || l.contains('[') || l.contains('/') {
-                    if let Some(ext) = l.strip_prefix("*.") {
-                        if parts
-                            .last()
-                            .is_some_and(|f| f.ends_with(&format!(".{ext}")))
-                        {
-                            return Some(true);
-                        }
-                        if i + 1 < parts.len() {
-                            continue;
-                        }
-                    } else {
-                        let dir = l.strip_suffix('/')?;
-                        if parts[..parts.len() - 1].contains(&dir) {
-                            return Some(true);
-                        }
-                    }
-                } else if l == *part || parts.contains(&l) {
+                if matches(c) {
                     return Some(true);
                 }
             }
-        }
-        if i + 1 < parts.len() {
-            cur.push(part);
         }
     }
     Some(false)
@@ -1102,6 +1143,38 @@ fn create_and_switch_branch(
     ok_res(Vec::new(), stderr)
 }
 
+/// Whether `rel` has no `.git` component and no leading component below `wt` is a symbolic
+/// link or a non-directory, so that a write or a removal at `rel` stays inside `wt`.
+/// Missing components are fine.
+fn leading_dirs_are_real(wt: &Path, rel: &str) -> bool {
+    let mut cur = wt.to_path_buf();
+    let comps: Vec<&str> = rel.split('/').collect();
+    // `.git' in any case: real git refuses such a path.
+    if comps.iter().any(|c| c.eq_ignore_ascii_case(".git")) {
+        return false;
+    }
+    for c in &comps[..comps.len().saturating_sub(1)] {
+        if c.is_empty() || *c == "." || *c == ".." {
+            return false;
+        }
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `path` is a regular file (not a link) or does not exist.
+fn is_regular_or_absent(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn switch_existing_branch(
     repo: &GitRepo,
     target_branch: &str,
@@ -1184,11 +1257,31 @@ fn switch_existing_branch(
             }
         }
 
-        // Verify no untracked file on disk collides with a newly appearing file in target_tree.
-        for path in target_tree.keys() {
-            if !cur_tree.contains_key(path) {
+        // Every path that this switch writes or removes must stay inside the work tree:
+        // no leading component may be a symbolic link, and nothing on disk (not even a
+        // dangling link) may sit where a new file goes. Otherwise real git decides.
+        for (path, &entry) in target_tree.iter() {
+            let rel = std::str::from_utf8(path).ok()?;
+            match cur_tree.get(path) {
+                Some(&cur) if cur == entry => {}
+                Some(_) => {
+                    if !leading_dirs_are_real(wt, rel) || !is_regular_or_absent(&wt.join(rel)) {
+                        return None;
+                    }
+                }
+                None => {
+                    if !leading_dirs_are_real(wt, rel)
+                        || std::fs::symlink_metadata(wt.join(rel)).is_ok()
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        for path in cur_tree.keys() {
+            if !target_tree.contains_key(path) {
                 let rel = std::str::from_utf8(path).ok()?;
-                if wt.join(rel).exists() {
+                if !leading_dirs_are_real(wt, rel) || !is_regular_or_absent(&wt.join(rel)) {
                     return None;
                 }
             }
@@ -2240,6 +2333,56 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
     ok_res(Vec::new(), stderr)
 }
 
+/// Whether the remote, the URL and the refs of this push are the ones this path computes.
+/// Real git also reads `pushurl`, `pushRemote`, `remote.pushDefault`, `insteadOf`,
+/// `pushInsteadOf`, `remote.<name>.push`, more than one URL, `push.*` and the upstream of
+/// the branch; any of these goes to real git.
+fn push_target_is_plain(
+    repo: &GitRepo,
+    remote_name: &str,
+    cur_branch: Option<&str>,
+    positional: &[&str],
+) -> bool {
+    let cfg = &repo.config;
+    let remote_prefix = format!("remote.{remote_name}.");
+    for (key, value) in &cfg.entries {
+        if key.starts_with("url.")
+            && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+        {
+            return false;
+        }
+        if key.starts_with("push.") && !(key == "push.default" && value == "simple") {
+            return false;
+        }
+        if key == "remote.pushdefault"
+            || (key.starts_with("branch.") && key.ends_with(".pushremote"))
+        {
+            return false;
+        }
+        if let Some(rest) = key.strip_prefix(&remote_prefix) {
+            if rest != "url" && rest != "fetch" {
+                return false;
+            }
+        }
+    }
+    if cfg.repeated.contains(&format!("{remote_prefix}url")) {
+        return false;
+    }
+    if positional.len() < 2 {
+        // No refspec: with `push.default=simple' git pushes the branch to its upstream of
+        // the same name on the same remote, and refuses a branch without one.
+        let Some(b) = cur_branch else {
+            return false;
+        };
+        if cfg.get(&format!("branch.{b}.remote")) != Some(remote_name)
+            || cfg.get(&format!("branch.{b}.merge")) != Some(format!("refs/heads/{b}").as_str())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if repo.config.has_hooks_path
         || repo.config.has_core_abbrev
@@ -2277,6 +2420,9 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     } else {
         return None;
     };
+    if !push_target_is_plain(repo, &remote_name, cur_branch.as_deref(), &positional) {
+        return None;
+    }
 
     let (src_branch, dst_branch) = if let Some(&refspec) = positional.get(1) {
         if refspec.starts_with('+') || refspec.starts_with(':') {
@@ -2435,11 +2581,75 @@ mod tests {
         )
         .unwrap();
         std::fs::write(wt.join("sub/.gitignore"), "local_ign\n").unwrap();
-        assert_eq!(is_path_possibly_ignored(&wt, "a.log"), Some(true));
-        assert_eq!(is_path_possibly_ignored(&wt, "build/out.o"), Some(true));
-        assert_eq!(is_path_possibly_ignored(&wt, "secret.txt"), Some(true));
-        assert_eq!(is_path_possibly_ignored(&wt, "sub/local_ign"), Some(true));
-        assert_eq!(is_path_possibly_ignored(&wt, "sub/clean.rs"), Some(false));
+        let gd = tmp.join("gitdir");
+        let ign = |p: &str| is_path_possibly_ignored(&wt, &gd, None, p);
+        assert_eq!(ign("a.log"), Some(true));
+        assert_eq!(ign("build/out.o"), Some(true));
+        assert_eq!(ign("secret.txt"), Some(true));
+        assert_eq!(ign("sub/local_ign"), Some(true));
+        assert_eq!(ign("sub/clean.rs"), Some(false));
+        // a trailing `/' matches directories only; a leading `/' only at its own level
+        assert_eq!(ign("build"), Some(false));
+        std::fs::write(wt.join("sub/.gitignore"), "/top\n").unwrap();
+        assert_eq!(ign("sub/top"), Some(true));
+        assert_eq!(ign("sub/dir/top"), Some(false));
+        assert_eq!(ign("top"), Some(false));
+        // case, the global file, `info/exclude', forms this check does not read
+        assert_eq!(ign("SECRET.TXT"), Some(true));
+        std::fs::create_dir_all(gd.join("info")).unwrap();
+        std::fs::write(gd.join("info/exclude"), "*.tmp\n").unwrap();
+        assert_eq!(ign("sub/x.tmp"), Some(true));
+        let global = tmp.join("global-ignore");
+        std::fs::write(&global, ".env\n").unwrap();
+        assert_eq!(
+            is_path_possibly_ignored(&wt, &gd, Some(&global), "sub/.env"),
+            Some(true)
+        );
+        for rule in ["*.py[cod]\n", "a/b\n", "\\#x\n", " lead\n", "x?\n"] {
+            std::fs::write(&global, rule).unwrap();
+            assert_eq!(
+                is_path_possibly_ignored(&wt, &gd, Some(&global), "q.rs"),
+                None,
+                "{rule}"
+            );
+        }
+        std::fs::write(&global, [0xffu8]).unwrap();
+        assert_eq!(
+            is_path_possibly_ignored(&wt, &gd, Some(&global), "q.rs"),
+            None
+        );
+        assert_eq!(
+            is_path_possibly_ignored(&wt, &gd, Some(&tmp), "q.rs"),
+            None,
+            "an unreadable source"
+        );
+        let env_pairs = [("HOME".to_string(), "/h".to_string())];
+        let env = EnvView {
+            exported: &env_pairs,
+            temp: &[],
+        };
+        assert_eq!(
+            default_excludes_file(&env),
+            Some(PathBuf::from("/h/.config/git/ignore"))
+        );
+        let xdg = [("XDG_CONFIG_HOME".to_string(), "/x".to_string())];
+        let env = EnvView {
+            exported: &env_pairs,
+            temp: &xdg,
+        };
+        assert_eq!(
+            default_excludes_file(&env),
+            Some(PathBuf::from("/x/git/ignore"))
+        );
+        let empty = [
+            ("HOME".to_string(), String::new()),
+            ("XDG_CONFIG_HOME".to_string(), String::new()),
+        ];
+        let env = EnvView {
+            exported: &empty,
+            temp: &[],
+        };
+        assert_eq!(default_excludes_file(&env), None);
 
         // Pass 15: is_valid_branch_name, current_unix_and_tz, prune_empty_parents
         assert!(is_valid_branch_name("main"));
