@@ -257,7 +257,13 @@ mod imp {
         }
     }
 
+    include!("checkpoint.rs");
     struct DaemonState {
+        store: PathBuf,
+        state_lock: Option<fs::File>,
+        primary_valid: bool,
+        legacy: bool,
+        state_ok: bool,
         dir: PathBuf,
         pid: u32,
         start_mono_ns: u64,
@@ -290,8 +296,13 @@ mod imp {
     impl DaemonState {
         fn new(dir: PathBuf, gate_limit: usize) -> Self {
             DaemonState {
-                dir,
+                dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
+                store: dir.join("state"),
+                state_lock: None,
+                primary_valid: false,
+                legacy: false,
+                state_ok: true,
                 start_mono_ns: ipc::mono_ns(),
                 total_calls: 0,
                 rush_inproc_calls: 0,
@@ -321,6 +332,9 @@ mod imp {
         }
 
         fn status_json(&self) -> Json {
+            self.summary(50)
+        }
+        fn summary(&self, limit: usize) -> Json {
             let now = ipc::mono_ns();
             let uptime_secs = now.saturating_sub(self.start_mono_ns) / 1_000_000_000;
             let non_fallback = self
@@ -360,7 +374,7 @@ mod imp {
             form_list.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
             let top_forms_json = form_list
                 .into_iter()
-                .take(50)
+                .take(limit)
                 .map(|((form, _), st)| {
                     Json::Object(vec![
                         ("form".into(), Json::Str(form.clone())),
@@ -377,7 +391,7 @@ mod imp {
             fb_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
             let top_fallbacks_json = fb_list
                 .into_iter()
-                .take(50)
+                .take(limit)
                 .map(|(reason, &count)| {
                     Json::Object(vec![
                         ("reason".into(), Json::Str(reason.clone())),
@@ -389,6 +403,8 @@ mod imp {
             Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
                 ("build".into(), ipc::identity()),
+                ("legacy".into(), Json::Bool(self.legacy)),
+                ("state_ok".into(), Json::Bool(self.state_ok)),
                 ("daemon_pid".into(), Json::Int(self.pid as i64)),
                 ("uptime_secs".into(), Json::Int(uptime_secs as i64)),
                 ("total_calls".into(), Json::Int(self.total_calls as i64)),
@@ -442,23 +458,17 @@ mod imp {
         }
 
         fn flush_stats_atomic(&mut self) {
-            let mut content = self.status_json().to_json_string();
-            content.push('\n');
-            let tmp_path = self.dir.join(format!("stats.json.tmp.{}", self.pid));
-            let final_path = self.dir.join("stats.json");
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)
-            {
-                if f.write_all(content.as_bytes()).is_ok() {
-                    drop(f);
-                    let _ = std::fs::rename(&tmp_path, &final_path);
-                    self.dirty = false;
-                }
-            }
+            self.state_ok = self.state_lock.is_none()
+                || self
+                    .checkpoint()
+                    .map_err(|e| sys::err(&format!("rush checkpoint: {e}")))
+                    .is_ok();
+            self.dirty = !self.state_ok
+                || atomic(
+                    &self.dir.join("stats.json"),
+                    format!("{}\n", self.status_json().to_json_string()).as_bytes(),
+                )
+                .is_err();
         }
 
         fn record_start(&mut self, kq: i32, msg: &Json) {
@@ -1050,6 +1060,7 @@ mod imp {
 
     pub fn run_daemon(args: &[String]) -> i32 {
         let mut dir_override: Option<String> = None;
+        let mut storage = None;
         let ncpu = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -1066,6 +1077,11 @@ mod imp {
                         sys::err("--daemon: --dir requires a path");
                         return 2;
                     }
+                }
+                "--state-dir" => {
+                    i += 1;
+                    let Some(path) = args.get(i) else { return 2 };
+                    storage = Some(PathBuf::from(path));
                 }
                 "--gate-limit" => {
                     i += 1;
@@ -1120,6 +1136,27 @@ mod imp {
             return 1;
         }
 
+        let mut state = DaemonState::new(dir.clone(), gate_limit);
+        let store = storage.unwrap_or_else(|| {
+            let hangar =
+                dir == PathBuf::from(format!("/tmp/hangar-rush-{}", unsafe { libc::getuid() }));
+            if hangar || (dir_override.is_none() && std::env::var_os("RUSH_DAEMON_DIR").is_none()) {
+                if let Some(home) = std::env::var_os("HOME") {
+                    return PathBuf::from(home)
+                        .join("Library/Application Support/Rush")
+                        .join(if hangar { "hangar" } else { "standalone" });
+                }
+            }
+            dir.join("state")
+        });
+        if let Err(e) = state.restore(store) {
+            sys::err(&format!("rush restore: {e}"));
+            sys::close(lock_fd);
+            return 1;
+        }
+        if args.iter().any(|a| a == "--gate-limit") {
+            state.gate_limit = gate_limit;
+        }
         // Write daemon.pid
         let pid = unsafe { libc::getpid() } as u32;
         let pid_path = dir.join("daemon.pid");
@@ -1213,7 +1250,6 @@ mod imp {
         const TIMER_IDENT: usize = 1;
         kq_add_timer(kq, TIMER_IDENT, 2000);
 
-        let mut state = DaemonState::new(dir.clone(), gate_limit);
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
