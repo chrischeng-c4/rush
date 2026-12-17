@@ -770,3 +770,168 @@ fn multiline_paste_and_ghost_cursor_positioning() {
     p.send("exit 0\r");
     assert_eq!(p.wait(), 0);
 }
+
+fn claude_recorder(tag: &str) -> TempDir {
+    let d = TempDir::new(tag);
+    d.write(
+        "claude",
+        r#"#!/bin/sh
+printf '<%s>' "$@" >> calls
+echo >> calls
+"#,
+    );
+    std::fs::set_permissions(
+        d.path.join("claude"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    d
+}
+
+fn run_hangar_shell(d: &TempDir, env: &[(&str, &str)], lines: &[&str]) {
+    let mut p = Pty::spawn(&d.path, 120, env);
+    for line in lines {
+        p.send(&format!("{line}\r"));
+        p.expect("\x1b[?2004h");
+    }
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn hangar_context_cannot_be_enabled_late_from_an_unrelated_shell() {
+    let d = claude_recorder("outside-hangar");
+    run_hangar_shell(
+        &d,
+        &[
+            ("PATH", d.path.to_str().unwrap()),
+            ("HANGAR_SESSION_ID", ""),
+            ("HANGAR_SOCKET", ""),
+            ("HANGAR_AGENT_CONTEXT", "1"),
+            ("HANGAR_AGENT_BRIEF", "preserve-outside-hangar"),
+        ],
+        &[
+            "export HANGAR_SOCKET=/tmp/test.sock HANGAR_SESSION_ID=1",
+            "claude --name local",
+            r#"/bin/sh -c 'echo "$HANGAR_AGENT_BRIEF" > child'"#,
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("calls")).unwrap(),
+        "<--name><local>\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("child")).unwrap(),
+        "preserve-outside-hangar\n"
+    );
+}
+
+#[test]
+fn hangar_brief_is_consumed_once_and_forwarded_literally_on_named_launches() {
+    let d = claude_recorder("hangar-brief");
+    let brief = "Use hangar help agent.\nLiteral $HANGAR_WORKSPACE $(echo bad > expanded)";
+    run_hangar_shell(
+        &d,
+        &[
+            ("PATH", d.path.to_str().unwrap()),
+            ("HANGAR_SESSION_ID", "0"),
+            ("HANGAR_SOCKET", "/tmp/test.sock"),
+            ("HANGAR_WORKSPACE", "never-inject-this"),
+            ("HANGAR_AGENT_CONTEXT", "1"),
+            ("HANGAR_AGENT_BRIEF", brief),
+        ],
+        &[
+            "/bin/sh -c 'echo \"$HANGAR_AGENT_BRIEF\" > child'",
+            "claude --name '程式 review'",
+            "claude -n api --model sonnet",
+            "claude --name=api --continue",
+            "claude --name task --system-prompt custom",
+            "claude --name task --append-system-prompt-file file",
+            "claude --name task -p job",
+            "claude --name",
+            "claude --name --help",
+            "claude --name task positional",
+            "HANGAR_AGENT_CONTEXT=0 claude -n skip",
+            "HANGAR_AGENT_BRIEF=untrusted claude --resume abc",
+            "export HANGAR_AGENT_BRIEF=untrusted",
+            "claude",
+            "unset HANGAR_SOCKET",
+            "claude --name plain",
+        ],
+    );
+    let prefix = format!("<--append-system-prompt><{brief}>");
+    let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
+    let expected = [
+        format!("{prefix}<--name><程式 review>"),
+        format!("{prefix}<-n><api><--model><sonnet>"),
+        format!("{prefix}<--name=api><--continue>"),
+        "<--name><task><--system-prompt><custom>".into(),
+        "<--name><task><--append-system-prompt-file><file>".into(),
+        "<--name><task><-p><job>".into(),
+        "<--name>".into(),
+        "<--name><--help>".into(),
+        "<--name><task><positional>".into(),
+        "<-n><skip>".into(),
+        format!("{prefix}<--resume><abc>"),
+        prefix,
+        "<--name><plain>".into(),
+    ];
+    assert_eq!(calls, expected.join("\n") + "\n");
+    assert_eq!(std::fs::read(d.path.join("child")).unwrap(), b"\n");
+    assert!(!d.path.join("expanded").exists());
+}
+
+#[test]
+fn hangar_claude_context_is_interactive_and_preserves_explicit_prompts() {
+    let d = claude_recorder("hangar");
+    let path = d.path.to_str().unwrap();
+    let env = [
+        ("PATH", path),
+        ("HANGAR_AGENT_CONTEXT", "1"),
+        ("HANGAR_SESSION_ID", "42"),
+        ("HANGAR_SOCKET", "/tmp/test.sock"),
+    ];
+    run_hangar_shell(
+        &d,
+        &env,
+        &[
+            "claude",
+            "claude --resume abc",
+            "claude --continue",
+            "claude task",
+            "claude --append-system-prompt custom",
+            "claude --system-prompt=custom",
+            "claude -p task",
+            "claude mcp list",
+            "HANGAR_AGENT_CONTEXT=0 claude",
+            "unset HANGAR_SESSION_ID",
+            "claude",
+        ],
+    );
+    assert!(Command::new(RUSH)
+        .args(["-c", "claude"])
+        .current_dir(&d.path)
+        .envs(env)
+        .status()
+        .unwrap()
+        .success());
+    let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
+    let lines: Vec<_> = calls.lines().collect();
+    assert!(lines[0].starts_with("<--append-system-prompt><"));
+    assert!(lines[0].contains("hangar tab list"));
+    assert_eq!(lines[1], format!("{}<--resume><abc>", lines[0]));
+    assert_eq!(lines[2], format!("{}<--continue>", lines[0]));
+    assert_eq!(
+        &lines[3..],
+        &[
+            "<task>",
+            "<--append-system-prompt><custom>",
+            "<--system-prompt=custom>",
+            "<-p><task>",
+            "<mcp><list>",
+            "<>",
+            "<>",
+            "<>"
+        ]
+    );
+}
