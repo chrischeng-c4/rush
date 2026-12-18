@@ -115,6 +115,7 @@ impl Counts {
 struct History {
     // A minute can contain multiple clients and a daemon upgrade.
     buckets: BTreeMap<u64, BTreeMap<(String, String), Counts>>,
+    skipped: u64,
     upgrade: u64,
     last_saved: u64,
     path: PathBuf,
@@ -134,7 +135,11 @@ impl History {
             .or_default()
             .entry((cmd.build.clone(), env!("RUSH_BUILD_ID").into()))
             .or_default();
-        let idx = KEYS[..7].iter().position(|r| *r == cmd.route).unwrap_or(2);
+        let route = match cmd.route.as_str() {
+            "rush_daemon_auth" => "rush_daemon",
+            route => route,
+        };
+        let idx = KEYS[..7].iter().position(|r| *r == route).unwrap_or(2);
         c.n[idx] += 1;
         c.n[7] += cpu;
         c.n[8] += wall;
@@ -195,8 +200,17 @@ impl History {
                 fs::remove_file(f.path())?;
                 continue;
             }
-            for line in fs::read_to_string(f.path())?.lines() {
-                self.decode(&Json::parse(line).map_err(io::Error::other)?, now)?;
+            // A damaged line, including invalid UTF-8, is a gap, not a
+            // reason to drop other minutes or take the Gate offline.
+            let bytes = fs::read(f.path())?;
+            for raw in bytes.split(|c| *c == b'\n').filter(|raw| !raw.is_empty()) {
+                let valid = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|line| Json::parse(line).ok())
+                    .is_some_and(|row| self.decode(&row, now).is_ok());
+                if !valid {
+                    self.skipped += 1;
+                }
             }
         }
         Ok(())

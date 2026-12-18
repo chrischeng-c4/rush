@@ -1211,26 +1211,29 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
         return None;
     }
+    let dir = daemon_dir(None);
+    if !trusted_daemon_dir(&dir) {
+        return None;
+    }
     let start = std::time::Instant::now();
     loop {
-        let result = try_gate(tool);
+        let result = try_gate(tool, &dir);
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !daemon_dir(None).join("upgrading").exists()
+            || !dir.join("upgrading").symlink_metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .ok()
+                        .and_then(|stamp| stamp.elapsed().ok())
+                        .is_some_and(|age| age < std::time::Duration::from_secs(10))
+            })
         {
             return result;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
-fn try_gate(tool: &str) -> Option<GateGuard> {
-    if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
-        return None;
-    }
-    let dir = daemon_dir(None);
-    if !trusted_daemon_dir(&dir) {
-        return None;
-    }
+fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
     let req = Json::Object(vec![
@@ -1274,13 +1277,16 @@ fn try_gate(tool: &str) -> Option<GateGuard> {
     }
 
     // 2. Fallback to POSIX FIFO transport (`rpc.fifo`, Seatbelt-safe!)
-    let resp = rpc_call_fifo(&dir, &req, 0).ok()?;
+    let resp = rpc_call_fifo(dir, &req, 0).ok()?;
     if resp.get_bool("ok") != Some(true) {
         return None;
     }
     let wait_us = resp.get_u64("wait_us").unwrap_or(0);
     Some(GateGuard {
-        transport: GateTransport::Fifo { dir, pid },
+        transport: GateTransport::Fifo {
+            dir: dir.to_owned(),
+            pid,
+        },
         wait_us,
     })
 }

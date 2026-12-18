@@ -419,6 +419,7 @@ mod imp {
                 ("build".into(), ipc::identity()),
                 ("legacy".into(), Json::Bool(self.legacy)),
                 ("state_ok".into(), Json::Bool(self.state_ok)),
+                ("history_skipped".into(), number(self.history.skipped)),
                 (
                     "active_commands".into(),
                     number(self.active_cmds.len() as u64),
@@ -1182,9 +1183,18 @@ mod imp {
                 dir == Path::new(&format!("/tmp/hangar-rush-{}", unsafe { libc::getuid() }));
             if hangar || (dir_override.is_none() && std::env::var_os("RUSH_DAEMON_DIR").is_none()) {
                 if let Some(home) = std::env::var_os("HOME") {
-                    return PathBuf::from(home)
-                        .join("Library/Application Support/Rush")
-                        .join(if hangar { "hangar" } else { "standalone" });
+                    let root = PathBuf::from(home).join("Library/Application Support/Rush");
+                    if hangar {
+                        return root.join("hangar");
+                    }
+                    // Multiple sandboxed TMPDIRs can share a HOME. Use a stable
+                    // path key, including for differently spelled symlinks.
+                    use std::os::unix::ffi::OsStrExt;
+                    let runtime = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    let digest =
+                        ring::digest::digest(&ring::digest::SHA256, runtime.as_os_str().as_bytes());
+                    let id: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                    return root.join("standalone").join(id);
                 }
             }
             dir.join("state")
@@ -1510,6 +1520,10 @@ mod imp {
             }
         }
 
+        // An unactivated candidate has no successor to clear its marker.
+        if state.candidate {
+            let _ = fs::remove_file(state.dir.join("upgrading"));
+        }
         // Clean shutdown
         state.gh_pool.stop();
         state.flush_stats_atomic();

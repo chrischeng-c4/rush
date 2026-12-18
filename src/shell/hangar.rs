@@ -32,6 +32,11 @@ pub(super) fn append_context(
     temp: &[(String, String)],
     cargs: &mut Vec<CString>,
 ) {
+    // Check the descriptors after the shell has installed pipeline and
+    // redirection fds. An interactive parent can launch a headless child.
+    if !sys::isatty(0) || !sys::isatty(1) {
+        return;
+    }
     let Some(brief) = shell
         .hangar_brief
         .as_deref()

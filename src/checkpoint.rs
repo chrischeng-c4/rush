@@ -173,6 +173,7 @@ impl DaemonState {
                     | "gate_active"
                     | "gate_queued"
                     | "state_ok"
+                    | "history_skipped"
                     | "active_commands"
                     | "http_pending"
                     | "upgrading"

@@ -960,6 +960,6 @@ fn hangar_brief_requires_terminal_stdin_and_stdout() {
     );
     assert_eq!(
         std::fs::read_to_string(d.path.join("calls")).unwrap(),
-        "\n\n\n\n\n<--append-system-prompt><hangar-only>\n"
+        "<>\n<>\n<>\n<>\n<>\n<--append-system-prompt><hangar-only>\n"
     );
 }
