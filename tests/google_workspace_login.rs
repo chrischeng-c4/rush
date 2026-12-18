@@ -57,7 +57,7 @@ impl Home {
     }
 
     fn command(&self, script: &str, base: &str) -> Command {
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         common::isolated(&mut c)
             .env("HOME", &self.0)
             .env("USER", "probe")
@@ -442,7 +442,7 @@ fn the_original_reads_the_login() {
     let login = Login::start(with_client(&home, "gws auth login", &base));
     login.approve();
     assert_eq!(login.finish().0, 0);
-    let out = Command::new(gws)
+    let out = common::command(gws)
         .env_clear()
         .env("HOME", &home.0)
         .env("PATH", "")
@@ -594,7 +594,7 @@ fn the_listener_is_local_only_and_waits_for_the_right_state() {
     let home = Home::new();
     let (base, log) = fake(google);
     let login = Login::start(with_client(&home, "gws auth login", &base));
-    let lsof = Command::new("/usr/sbin/lsof")
+    let lsof = common::command("/usr/sbin/lsof")
         .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-p"])
         .arg(login.child.id().to_string())
         .output()

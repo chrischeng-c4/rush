@@ -145,7 +145,7 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn openssl(args: &[&str]) -> Vec<u8> {
-    let out = Command::new("/usr/bin/openssl")
+    let out = crate::common::command("/usr/bin/openssl")
         .args(args)
         .output()
         .unwrap();
@@ -427,7 +427,7 @@ fn original_reuses_the_token(account: &Account, sa: &Path) {
     let doc = doc.replace("https://www.googleapis.com/\"", &format!("{base}/\""));
     account.put("cache/drive_v3.json", doc);
     account.requests();
-    let out = Command::new(gws)
+    let out = crate::common::command(gws)
         .env_clear()
         .env("HOME", &account.mock.dir)
         .env("GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND", "file")

@@ -7,12 +7,13 @@
 //! the machine.
 #![cfg(target_os = "macos")]
 
+mod common;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -179,7 +180,7 @@ struct Daemon {
 
 impl Daemon {
     fn start(dir: &Path, env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(rush_bin());
+        let mut cmd = common::command(rush_bin());
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -291,7 +292,7 @@ impl Env {
     }
 
     fn run(&self, cwd: &Path, cmd: &str, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut c = Command::new(rush_bin());
+        let mut c = common::command(rush_bin());
         c.args(["-c", cmd]).current_dir(cwd);
         for k in [
             "GH_TOKEN",

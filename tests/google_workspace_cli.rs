@@ -181,7 +181,7 @@ impl Home {
             Some(rest) => (rest, false),
             None => (script, true),
         };
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         common::isolated(&mut c)
             .env("HOME", &self.0)
             .env("USER", "probe")
@@ -253,7 +253,7 @@ struct Daemon(Child);
 impl Daemon {
     fn start(home: &Home, base: &str) -> Daemon {
         let dir = home.0.join("daemon");
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         common::isolated(&mut c)
             .env("HOME", &home.0)
             .env("PATH", "")
@@ -990,7 +990,7 @@ fn a_generated_skill_replaces_the_file_and_does_not_write_into_it() {
 /// that a test which forgets cannot reach Google.
 #[test]
 fn no_gws_test_can_leave_this_machine() {
-    let mut probe = Command::new(RUSH);
+    let mut probe = common::command(RUSH);
     common::isolated(&mut probe);
     assert!(probe
         .get_envs()
