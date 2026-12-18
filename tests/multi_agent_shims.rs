@@ -7,7 +7,7 @@
 //! - Guard blocks destructive commands even through shims.
 
 mod common;
-use common::{run_in, Fixture, Out, RUSH};
+use common::{run_in, Fixture, Out, StandIns, DANGEROUS, RUSH};
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
@@ -156,13 +156,20 @@ fn bypass_env_and_non_c_scripts_pass_through_cleanly() {
 #[test]
 fn shim_runs_guard_on_destructive_commands() {
     let e = ShimEnv::new("019-guard");
-    let (r, trace) = e.run_shim("bash", &["-c", "sudo rm -rf /"], &[]);
+    let stand = StandIns::install(&e.fx.dir.join("stand-ins"), DANGEROUS);
+    let victim = e.fx.dir.join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    let path = format!("{}:{}", e.shim_dir.display(), stand.path());
+    let script = format!("sudo rm -rf {}", victim.display());
+    let (r, trace) = e.run_shim("bash", &["-c", &script], &[("PATH", &path)]);
     assert_eq!(
         r.code, 126,
-        "guard must block sudo rm -rf /: stderr={:?}",
+        "guard must block sudo rm: stderr={:?}",
         r.stderr
     );
     assert_eq!(trace.split('\t').next().unwrap_or(""), "blocked");
+    stand.assert_not_run();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 }
 
 #[test]
@@ -316,13 +323,13 @@ fn shim_safe_literal_source_runs_in_rush_and_unsafe_falls_back() {
 /// invocation pipeline while preserving guard checks and non-recursive `exec_real_shell` fallback.
 #[test]
 fn zsh_shim_routes_claude_code_invocations_through_agent_pipeline() {
-    use std::os::unix::fs::PermissionsExt;
-
     let e = ShimEnv::new("024-zsh-shim-claude");
     let home_str = e.fx.dir.to_str().unwrap().to_string();
     let snaps_dir = e.fx.dir.join("shell-snapshots");
     std::fs::create_dir_all(&snaps_dir).unwrap();
 
+    // The snapshot puts the stand-ins first, for the destructive case below.
+    let stand = StandIns::install(&e.fx.dir.join("stand-ins"), DANGEROUS);
     // >100 KB zsh snapshot with `extendedglob`, `nocaseglob`, `numericglobsort`.
     let big_snap = snaps_dir.join("snapshot-zsh-big.sh");
     let mut snap_body = String::from(
@@ -331,7 +338,7 @@ fn zsh_shim_routes_claude_code_invocations_through_agent_pipeline() {
          setopt extendedglob\n\
          setopt nocaseglob\n\
          setopt numericglobsort\n\
-         export PATH='/usr/bin:/bin'\n",
+         export PATH='{}'\n",
     );
     for i in 0..2200 {
         snap_body.push_str(&format!(
@@ -343,10 +350,7 @@ fn zsh_shim_routes_claude_code_invocations_through_agent_pipeline() {
 
     // Executable rm-guard directory.
     let rm_dir = e.fx.dir.join("rm-guard-024");
-    std::fs::create_dir_all(&rm_dir).unwrap();
-    let rm_bin = rm_dir.join("rm");
-    std::fs::write(&rm_bin, "#!/bin/sh\nexec /bin/rm \"$@\"\n").unwrap();
-    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = StandIns::install(&rm_dir, &["rm"]);
 
     let cwd_file = e.fx.dir.join("cwd-024");
     let cwd_str = cwd_file.display().to_string();
@@ -447,12 +451,20 @@ fn zsh_shim_routes_claude_code_invocations_through_agent_pipeline() {
     assert_eq!(r.stdout, "second\n");
 
     // 4. Destructive command inside Claude Code wrapper through `shims/zsh` is still blocked.
+    let victim = e.fx.dir.join("victim-024");
+    std::fs::write(&victim, "keep").unwrap();
+    let victim = victim.display().to_string();
     let evil_inv = format!(
-        "source {snap_str} 2>/dev/null || true && eval 'sudo rm -rf /' < /dev/null && pwd -P >| {cwd_str}"
+        "source {snap_str} 2>/dev/null || true && eval 'sudo rm -rf {victim}' < /dev/null && pwd -P >| {cwd_str}"
     );
-    let (r, trace) = e.run_shim("zsh", &["-c", &evil_inv], &clean_home);
+    let path = format!("{}:{}", e.shim_dir.display(), stand.path());
+    let env = [("HOME", home_str.as_str()), ("PATH", path.as_str())];
+    let (r, trace) = e.run_shim("zsh", &["-c", &evil_inv], &env);
     assert_eq!(trace.split('\t').next().unwrap_or(""), "blocked");
     assert_eq!(r.code, 126);
+    stand.assert_not_run();
+    wrapper.assert_not_run();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 }
 
 /// Issue #24: safe `\builtin <cmd>` runs in-process in zsh/bash shims, while unsafe

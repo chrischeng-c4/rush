@@ -14,11 +14,15 @@
 //!     secret leakage of `ya29.TEST_SECRET_TOKEN` into `stats.json` or `debug-*.log`)
 //!   - Transparent fallback on unrecognized flags, non-JSON formats, write commands, `RUSH_EXTERNAL=1`
 
+mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
+// only the macOS module `reads` uses this
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -58,7 +62,7 @@ fn create_test_gcloud_config(tag: &str) -> PathBuf {
 }
 
 fn real_gcloud_available() -> bool {
-    Command::new("gcloud")
+    common::command("gcloud")
         .arg("--version")
         .env("CLOUDSDK_CONFIG", "/tmp/rgc-probe-none")
         .stdin(Stdio::null())
@@ -73,7 +77,7 @@ fn run_rush_gcloud(
     cfg_dir: &Path,
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let mut cmd = Command::new(rush_bin());
+    let mut cmd = common::command(rush_bin());
     cmd.args(["-c", cmd_str])
         .env("CLOUDSDK_CONFIG", cfg_dir)
         .env_remove("CLOUDSDK_ACTIVE_CONFIG_NAME")
@@ -100,7 +104,7 @@ fn run_real_gcloud(
     cfg_dir: &Path,
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let mut cmd = Command::new("gcloud");
+    let mut cmd = common::command("gcloud");
     cmd.args(args)
         .env("CLOUDSDK_CONFIG", cfg_dir)
         .env_remove("CLOUDSDK_ACTIVE_CONFIG_NAME")
@@ -133,7 +137,7 @@ impl DaemonGuard {
 
     fn start_limited(dir: &Path, extra_env: &[(&str, &str)], limit: Option<libc::rlim_t>) -> Self {
         use std::os::unix::process::CommandExt;
-        let mut cmd = Command::new(rush_bin());
+        let mut cmd = common::command(rush_bin());
         if let Some(max) = limit {
             // Only the child daemon is constrained, never the test runner.
             unsafe {

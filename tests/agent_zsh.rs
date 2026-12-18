@@ -112,10 +112,7 @@ fn a_call_of_bash_goes_to_bash() {
     let shells = ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"];
     let mut bad = Vec::new();
     for bash in shells.iter().filter(|b| Path::new(b).exists()) {
-        let version = std::process::Command::new(bash)
-            .arg("--version")
-            .output()
-            .unwrap();
+        let version = common::command(bash).arg("--version").output().unwrap();
         let version = String::from_utf8_lossy(&version.stdout);
         println!("{bash}: {}", version.lines().next().unwrap_or(""));
         for command in [

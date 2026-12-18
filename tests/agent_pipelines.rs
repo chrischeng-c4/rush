@@ -5,7 +5,7 @@ mod common;
 use common::{Fixture, RUSH};
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct Pipes {
     fx: Fixture,
@@ -63,9 +63,9 @@ impl Pipes {
             let _ = fs::remove_file(&trace);
             let _ = fs::remove_file(&cwd);
             let mut p = match entry {
-                "zsh" => Command::new("/bin/zsh"),
-                "prefix" => Command::new(RUSH),
-                _ => Command::new(d.join("zsh")),
+                "zsh" => common::command("/bin/zsh"),
+                "prefix" => common::command(RUSH),
+                _ => common::command(d.join("zsh")),
             };
             common::isolated(&mut p)
                 .current_dir(d)
@@ -363,7 +363,7 @@ fn jq_can_delegate_a_large_stdin_without_blocking_on_its_output() {
     );
     let run = |exe: &str, flag: &str| {
         let out = d.join("out");
-        let mut child = common::isolated(&mut Command::new(exe))
+        let mut child = common::isolated(&mut common::command(exe))
             .current_dir(d)
             .args([flag, &inv])
             .env("HOME", d)

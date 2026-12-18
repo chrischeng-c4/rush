@@ -12,7 +12,6 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{run_in, RUSH};
@@ -41,7 +40,7 @@ impl Drop for TempDir {
 }
 
 fn real_git(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new("/usr/bin/git")
+    let out = common::command("/usr/bin/git")
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -408,7 +407,7 @@ fn git_fetch_and_push_local_file_remote_parity() {
     for dir in [&local_a, &local_b] {
         fs::write(dir.join("a.txt"), "v2\n").unwrap();
         real_git_ok(dir, &["add", "a.txt"]);
-        let out = Command::new("/usr/bin/git")
+        let out = common::command("/usr/bin/git")
             .args(["commit", "-q", "-m", "c2"])
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -439,7 +438,7 @@ fn git_fetch_and_push_local_file_remote_parity() {
         );
         fs::write(peer.join("peer.txt"), "from peer\n").unwrap();
         real_git_ok(peer, &["add", "peer.txt"]);
-        let out = Command::new("/usr/bin/git")
+        let out = common::command("/usr/bin/git")
             .args(["commit", "-q", "-m", "peer commit"])
             .current_dir(peer)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -462,7 +461,7 @@ fn git_fetch_and_push_local_file_remote_parity() {
     for dir in [&local_a, &local_b] {
         fs::write(dir.join("diverge.txt"), "diverging\n").unwrap();
         real_git_ok(dir, &["add", "diverge.txt"]);
-        let out = Command::new("/usr/bin/git")
+        let out = common::command("/usr/bin/git")
             .args(["commit", "-q", "-m", "diverging commit"])
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -643,7 +642,8 @@ fn guard_blocks_destructive_git_write_commands_before_dispatch() {
     let snap_dir = tmp.path.join("shell-snapshots");
     fs::create_dir_all(&snap_dir).unwrap();
     let snapshot = snap_dir.join("snapshot-zsh-1-guard.sh");
-    fs::write(&snapshot, "export PATH='/usr/bin:/bin'\n").unwrap();
+    let stand = common::StandIns::install(&tmp.path.join("stand-ins"), &["git"]);
+    fs::write(&snapshot, format!("export PATH='{}'\n", stand.path())).unwrap();
     let cwd_file = tmp.path.join("cwd-out");
 
     for dangerous in [
@@ -654,7 +654,7 @@ fn guard_blocks_destructive_git_write_commands_before_dispatch() {
         "git branch -D main",
         "git checkout -- keep.txt",
         "git switch --discard-changes main",
-        "git worktree remove --force /tmp/some-wt",
+        "git worktree remove --force ../rush-no-such-wt",
     ] {
         // Agent prefix mode enables the safety guard (`self.opts.guard = true`).
         let invocation = format!(
@@ -687,4 +687,5 @@ fn guard_blocks_destructive_git_write_commands_before_dispatch() {
             out.stderr
         );
     }
+    stand.assert_not_run();
 }

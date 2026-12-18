@@ -6,7 +6,7 @@ use common::{Fixture, RUSH};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const WRAPPER: &str = include_str!("fixtures/claude_find_function.txt");
 const JOBS: &str = r" ! \builtin jobs -Z \_ 2>/dev/null;";
@@ -79,7 +79,7 @@ impl FindEnv {
         let run = |program: &Path, flag: &str| {
             let _ = fs::remove_file(&cwd);
             let _ = fs::remove_file(&trace);
-            let out = common::isolated(&mut Command::new(program))
+            let out = common::isolated(&mut common::command(program))
                 .args([flag, &inv])
                 .current_dir(d)
                 .env("PATH", "/usr/bin:/bin")
@@ -403,7 +403,7 @@ fn known_grep_accepts_finite_text_and_preserves_its_native_fallback() {
         let trace = dir.join("trace");
         let fused = dir.join("fused");
         let run = |exe, flag| {
-            let mut c = Command::new(exe);
+            let mut c = common::command(exe);
             common::isolated(&mut c)
                 .args([flag, inv.as_str()])
                 .current_dir(dir)
@@ -459,7 +459,7 @@ fn pipeline_launches_one_native_bfs_directly_and_maps_its_status() {
         ),
     ] {
         let inv = format!("source {}/shell-snapshots/snapshot-zsh-find.sh 2>/dev/null || true && eval '{cmd}' < /dev/null && pwd -P >| {}/cwd",d.display(), d.display());
-        let child = common::isolated(&mut Command::new(RUSH))
+        let child = common::isolated(&mut common::command(RUSH))
             .args(["--agent-prefix", &inv])
             .current_dir(d)
             .env("PATH", "/usr/bin:/bin")

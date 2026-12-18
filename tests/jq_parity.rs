@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -520,7 +520,7 @@ const PARITY_CASES: &[JqCase] = &[
 ];
 
 fn has_real_jq() -> bool {
-    Command::new("jq")
+    common::command("jq")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -735,7 +735,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(RUSH);
+        let mut cmd = common::command(RUSH);
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -958,7 +958,7 @@ fn gh_json_jq_integration_against_mock_server() {
     );
 
     let run_gh = |cmd: &str| {
-        Command::new(RUSH)
+        common::command(RUSH)
             .args(["-c", cmd])
             .env("RUSH_DAEMON_DIR", &dir)
             .env("GH_TOKEN", "ghp_MOCKTOKEN_JQ")

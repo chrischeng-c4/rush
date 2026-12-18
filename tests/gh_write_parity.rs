@@ -11,12 +11,13 @@
 //! - Transparent fallback to external `gh` for interactive/missing-arg/ambiguous forms & `RUSH_EXTERNAL=1`
 //! - HTTP error propagation & zero token leakage in `stats.json`, `debug-<sid>.log`, and stderr
 
+mod common;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -256,7 +257,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(rush_bin());
+        let mut cmd = common::command(rush_bin());
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -399,7 +400,7 @@ fn run_rush_gh(
     token: &str,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut c = Command::new(rush_bin());
+    let mut c = common::command(rush_bin());
     c.args(["-c", cmd])
         .current_dir(cwd)
         .env("PATH", path_env)

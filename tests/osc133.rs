@@ -1,8 +1,9 @@
 //! PTY and non-interactive tests for OSC 133 shell integration marks (Issue #5).
 
+mod common;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl Pty {
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         unsafe {
             c.pre_exec(move || {
                 if libc::login_tty(slave) != 0 {
@@ -535,7 +536,7 @@ fn osc133_never_emitted_in_out_of_scope_modes() {
     std::fs::write(&script, "echo from_script\n").unwrap();
 
     // 1. -c mode
-    let out = Command::new(RUSH)
+    let out = common::command(RUSH)
         .args(["-c", "echo from_c"])
         .current_dir(&d.path)
         .env("HOME", &d.path)
@@ -547,7 +548,7 @@ fn osc133_never_emitted_in_out_of_scope_modes() {
     assert!(extract_osc133(&out.stderr).is_empty(), "stderr had OSC 133");
 
     // 2. Script file mode
-    let out = Command::new(RUSH)
+    let out = common::command(RUSH)
         .arg(&script)
         .current_dir(&d.path)
         .env("HOME", &d.path)
@@ -559,7 +560,7 @@ fn osc133_never_emitted_in_out_of_scope_modes() {
     assert!(extract_osc133(&out.stderr).is_empty());
 
     // 3. Non-TTY stdin/stdout stream mode
-    let mut child = Command::new(RUSH)
+    let mut child = common::command(RUSH)
         .current_dir(&d.path)
         .env("HOME", &d.path)
         .env("RUSH_NO_RC", "1")
@@ -581,7 +582,7 @@ fn osc133_never_emitted_in_out_of_scope_modes() {
     assert!(extract_osc133(&out.stderr).is_empty());
 
     // 4. Explicit -i with non-TTY (piped) stdout
-    let mut child = Command::new(RUSH)
+    let mut child = common::command(RUSH)
         .arg("-i")
         .current_dir(&d.path)
         .env("HOME", &d.path)
@@ -608,7 +609,7 @@ fn osc133_never_emitted_in_out_of_scope_modes() {
     assert!(extract_osc133(&out.stderr).is_empty());
 
     // 5. --agent-prefix mode
-    let out = Command::new(RUSH)
+    let out = common::command(RUSH)
         .args(["--agent-prefix", "echo from_agent_prefix"])
         .current_dir(&d.path)
         .env("HOME", &d.path)

@@ -15,12 +15,13 @@
 //!   - Guard blocking `glab api -X DELETE` / `--method DELETE` / `-XDELETE`
 //!   - Zero `glpat-TEST_SECRET` leakage in `stats.json`, `debug-<sid>.log`, RPC status, and stderr
 
+mod common;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -321,7 +322,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(rush_bin());
+        let mut cmd = common::command(rush_bin());
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -464,7 +465,7 @@ fn create_fake_git_repo(dir: &Path, remote_url: &str, branch: &str) {
 }
 
 fn run_rush(cwd: &Path, script: &str, env: &[(&str, &str)]) -> (i32, String, String) {
-    let mut cmd = Command::new(rush_bin());
+    let mut cmd = common::command(rush_bin());
     cmd.args(["-c", script])
         .current_dir(cwd)
         .env_remove("RUSH_EXTERNAL")
@@ -1055,7 +1056,7 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
             cmd.replace('\'', "'\"'\"'"),
             cwd_out.display()
         );
-        let out = Command::new(rush_bin())
+        let out = common::command(rush_bin())
             .args(["--agent-prefix", &inv])
             .current_dir(&repo_dir)
             .env("GUARD_LOG", &log_file)

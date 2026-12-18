@@ -5,7 +5,7 @@
 mod common;
 use common::{Fixture, RUSH};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// Far more than a linear search needs on a busy machine, and far less than a search
@@ -15,7 +15,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// The output and the status, or `None` if the command does not end in time.
 fn run(dir: &Path, shell: &str, script: &str) -> Option<(Vec<u8>, i32)> {
     let out = dir.join("out");
-    let mut child = Command::new(shell)
+    let mut child = common::command(shell)
         .args(["-c", script])
         .current_dir(dir)
         .env("LC_ALL", "C")

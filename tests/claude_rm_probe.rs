@@ -4,7 +4,7 @@ mod common;
 use common::{Fixture, RUSH};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::process::{Command, Output};
+use std::process::Output;
 
 struct Case {
     fx: Fixture,
@@ -64,22 +64,22 @@ exit 93
         let d = &self.fx.dir;
         let mut p = match route {
             "coverage" => {
-                let mut p = Command::new(RUSH);
+                let mut p = common::command(RUSH);
                 p.args(["--agent-coverage", inv]);
                 p
             }
             "prefix" | "compare" => {
-                let mut p = Command::new(d.join("shims/rush-agent"));
+                let mut p = common::command(d.join("shims/rush-agent"));
                 p.arg(inv);
                 p
             }
             "shim" => {
-                let mut p = Command::new(d.join("shims/zsh"));
+                let mut p = common::command(d.join("shims/zsh"));
                 p.args(["-c", inv]);
                 p
             }
             "outer" => {
-                let mut p = Command::new(d.join("shims/zsh"));
+                let mut p = common::command(d.join("shims/zsh"));
                 let cmd = format!(
                     r#"\builtin [ "$PWD" = "${{__CLAUDE_CC_RETURN_TO-}}" ] || \builtin [ ! -d "${{__CLAUDE_CC_RETURN_TO-}}" ] || \builtin cd -P -- "$__CLAUDE_CC_RETURN_TO" >/dev/null || \builtin exit 126; \builtin unset -v __CLAUDE_CC_RETURN_TO; {}/shims/rush-agent '{}'"#,
                     d.display(),
@@ -89,7 +89,7 @@ exit 93
                 p
             }
             "zsh" => {
-                let mut p = Command::new("/bin/zsh");
+                let mut p = common::command("/bin/zsh");
                 p.args(["-c", inv]);
                 p
             }
@@ -164,7 +164,7 @@ fn command_substitution_honors_trash_even_with_a_builtin_rm() {
             "out=$(rm ../marker)"
         };
         let invocation = format!("eval '{cmd}' < /dev/null && pwd -P >| {}/cwd", d.display());
-        let result = common::isolated(&mut Command::new(RUSH))
+        let result = common::isolated(&mut common::command(RUSH))
             .args(["--agent-prefix", &invocation])
             .current_dir(&repo)
             .env("PWD", &repo)

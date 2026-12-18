@@ -2,6 +2,7 @@
 //! user may change its entries. Otherwise the client does not use the
 //! daemon and the daemon does not start.
 
+mod common;
 use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -27,7 +28,7 @@ fn unique_dir(tag: &str) -> PathBuf {
 }
 
 fn rush(dir: &Path, bin: &Path) -> Command {
-    let mut cmd = Command::new(rush_bin());
+    let mut cmd = common::command(rush_bin());
     for k in [
         "RUSH_SHIM_BYPASS",
         "RUSH_SHIM_DIR",
@@ -164,7 +165,7 @@ fn client_uses_a_private_directory() {
 /// Start `rush --daemon` and return its exit status, or `None` (after
 /// stopping it) when it is still running after the deadline.
 fn daemon_exit(dir: &Path) -> (Option<i32>, String) {
-    let mut child = Command::new(rush_bin())
+    let mut child = common::command(rush_bin())
         .args(["--daemon", "--dir"])
         .arg(dir)
         .env_remove("RUSH_DAEMON_DIR")
@@ -219,7 +220,7 @@ fn daemon_refuses_a_symlinked_directory() {
 fn daemon_creates_a_missing_directory_private() {
     let root = unique_dir("dnew");
     let dir = root.join("d");
-    let mut child = Command::new(rush_bin())
+    let mut child = common::command(rush_bin())
         .args(["--daemon", "--dir"])
         .arg(&dir)
         .env_remove("RUSH_DAEMON_DIR")
@@ -274,7 +275,7 @@ fn stats_ignore_files_in_a_directory_that_other_users_can_change() {
     let stats = |extra: &[&str]| {
         let mut args = vec!["stats", "--json", "--dir", dir.to_str().unwrap()];
         args.extend_from_slice(extra);
-        Command::new(rush_bin())
+        common::command(rush_bin())
             .args(&args)
             .env_remove("RUSH_DAEMON_DIR")
             .output()

@@ -16,7 +16,7 @@ impl Pipes {
 
     fn cmd(&self, program: &str) -> Command {
         let dir = &self.0.dir;
-        let mut p = Command::new(program);
+        let mut p = common::command(program);
         isolated(&mut p)
             .current_dir(dir)
             .env("HOME", dir)

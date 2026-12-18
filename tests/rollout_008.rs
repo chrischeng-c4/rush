@@ -6,7 +6,7 @@ mod common;
 use common::{run_in, RUSH};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct TempHome {
     dir: PathBuf,
@@ -202,7 +202,7 @@ fn check_claude_snapshot_script_known_and_not_known() {
     let fixture = repo_root().join("tests/fixtures/claude_grep_function.txt");
 
     // 1. Direct fixture path -> known (exit 0)
-    let o1 = Command::new(&script)
+    let o1 = common::command(&script)
         .arg(&fixture)
         .env("RUSH", RUSH)
         .env("HOME", &th.dir)
@@ -223,7 +223,7 @@ fn check_claude_snapshot_script_known_and_not_known() {
     let snap_file = snap_dir.join("snapshot-zsh-12345-test.sh");
     std::fs::write(&snap_file, instantiated_snapshot(&th.dir)).unwrap();
 
-    let o2 = Command::new(&script)
+    let o2 = common::command(&script)
         .env("RUSH", RUSH)
         .env("HOME", &th.dir)
         .output()
@@ -243,7 +243,7 @@ fn check_claude_snapshot_script_known_and_not_known() {
         .replace("--encoding=UTF-8", "--encoding=UTF-8 --new-claude-flag");
     std::fs::write(&fake_snap, modified).unwrap();
 
-    let o3 = Command::new(&script)
+    let o3 = common::command(&script)
         .arg(&fake_snap)
         .env("RUSH", RUSH)
         .env("HOME", &th.dir)
@@ -275,26 +275,26 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
     std::fs::write(&snap, instantiated_snapshot(&th.dir)).unwrap();
 
     // Init a tiny git repo for read-only git vs mutating git checks
-    let git_ok = Command::new("git")
+    let git_ok = common::command("git")
         .args(["init", "-q"])
         .current_dir(&work)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .status()
         .is_ok_and(|s| s.success());
     if git_ok {
-        let _ = Command::new("git")
+        let _ = common::command("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(&work)
             .status();
-        let _ = Command::new("git")
+        let _ = common::command("git")
             .args(["config", "user.name", "Test"])
             .current_dir(&work)
             .status();
-        let _ = Command::new("git")
+        let _ = common::command("git")
             .args(["add", "sample.txt"])
             .current_dir(&work)
             .status();
-        let _ = Command::new("git")
+        let _ = common::command("git")
             .args(["commit", "-q", "-m", "init"])
             .current_dir(&work)
             .status();
@@ -327,7 +327,7 @@ fn shadow_compare_runs_readonly_once_in_zsh_and_never_reruns_writes() {
     let run_prefix = |cmd: &str, shell_env: &Path| {
         let _ = std::fs::remove_file(&cwd_file);
         let inv = make_inv(cmd);
-        let o = Command::new(RUSH)
+        let o = common::command(RUSH)
             .args(["--agent-prefix", &inv])
             .current_dir(&work)
             .env("HOME", &th.dir)

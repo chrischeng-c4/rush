@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{run_in, RUSH};
@@ -46,7 +46,7 @@ fn real_git(dir: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 fn real_git_with_date(dir: &Path, args: &[&str], date: &str) -> (i32, String, String) {
-    let out = Command::new("/usr/bin/git")
+    let out = common::command("/usr/bin/git")
         .args(args)
         .current_dir(dir)
         .env("LC_ALL", "C")
@@ -1116,7 +1116,7 @@ fn worktree_add_in_pty_takes_inproc_apfs_path() {
     set_cloexec(slave_out);
     set_cloexec(slave_err);
 
-    let mut cmd = Command::new(RUSH);
+    let mut cmd = common::command(RUSH);
     cmd.args([
         "-c",
         &format!("git worktree add -b wt_pty {}", wt.display()),

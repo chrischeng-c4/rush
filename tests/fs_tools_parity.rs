@@ -5,7 +5,7 @@ mod common;
 use common::{run_in, Fixture, Out, RUSH};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 fn restore_tree_perms(dir: &Path) {
     fn walk(p: &Path) {
@@ -361,7 +361,7 @@ impl Drop for ChildGuard {
 #[test]
 fn pgrep_inproc_and_parity() {
     let child = ChildGuard(
-        Command::new("/bin/sleep")
+        common::command("/bin/sleep")
             .arg("60")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

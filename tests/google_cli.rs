@@ -40,7 +40,7 @@ users:
 "#;
 
 fn env(dir: &Path, bin: &str) -> Command {
-    let mut c = Command::new(bin);
+    let mut c = common::command(bin);
     c.env_clear()
         .env("HOME", dir)
         .env("PWD", dir)
@@ -80,7 +80,11 @@ fn parity(dir: &Path, cmd: &str) {
         let mut real = env(dir, bin);
         let result = real
             .env("LC_ALL", locale)
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", {
+                let path = std::env::var("PATH").unwrap_or_default();
+                let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
+                common::without(&path, &common::shim_dirs(&path, shim_dir.as_deref()))
+            })
             .args(args.clone())
             .output();
         let before = match result {

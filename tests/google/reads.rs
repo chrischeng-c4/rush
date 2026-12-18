@@ -317,7 +317,7 @@ impl Mock {
     }
 
     fn client(&self, bin: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut c = Command::new(bin);
+        let mut c = crate::common::command(bin);
         c.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")

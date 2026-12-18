@@ -205,7 +205,7 @@ fn large_data_does_not_block() {
 /// runner gives every step four of them.
 fn rush_with_standard_streams_only(dir: &std::path::Path, script: &str) -> common::Out {
     use std::os::unix::process::CommandExt;
-    let mut c = std::process::Command::new(RUSH);
+    let mut c = common::command(RUSH);
     c.args(["-c", script])
         .current_dir(dir)
         .env("HOME", dir)
@@ -430,7 +430,7 @@ impl Pty {
     /// Starts rush on a terminal `cols` wide. `ps1` sets the prompt when it is given.
     fn spawn_sized(dir: &std::path::Path, cols: u16, ps1: Option<&str>) -> Pty {
         use std::os::unix::process::CommandExt;
-        use std::process::Command;
+
         let (mut master, mut slave) = (0, 0);
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_col = cols;
@@ -450,7 +450,7 @@ impl Pty {
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         unsafe {
             // makes the slave the controlling terminal and the standard streams of the child
             c.pre_exec(move || {
@@ -1099,7 +1099,7 @@ fn completion_list_below_a_wide_prompt() {
 #[test]
 fn env_boot_login_hydrates_minimal_gui_path_and_pins_shim_dir() {
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let f = Fixture::new("env-boot-login");
     let local_bin = f.dir.join(".local/bin");
@@ -1162,7 +1162,7 @@ fn env_boot_login_hydrates_minimal_gui_path_and_pins_shim_dir() {
     );
 
     // argv[0] starting with '-' also triggers login bootstrap, and missing locale/USER/LOGNAME are populated
-    let out = Command::new(RUSH)
+    let out = common::command(RUSH)
         .arg0("-rush")
         .args([
             "-c",
@@ -1287,7 +1287,6 @@ fn env_boot_login_sources_rush_profile_and_repins_shim_dir() {
 #[test]
 fn env_boot_interactive_minimal_path_and_osc_133_a() {
     use std::os::unix::process::CommandExt;
-    use std::process::Command;
 
     let f = Fixture::new("env-boot-pty");
     let local_bin = f.dir.join(".local/bin");
@@ -1320,7 +1319,7 @@ fn env_boot_interactive_minimal_path_and_osc_133_a() {
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
     }
-    let mut c = Command::new(RUSH);
+    let mut c = common::command(RUSH);
     unsafe {
         c.pre_exec(move || {
             if libc::login_tty(slave) != 0 {
