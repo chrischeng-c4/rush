@@ -82,11 +82,11 @@ fn build_cap_frontend(bin_dir: &Path) -> Result<PathBuf> {
 /// arguments as one command (`cap <argv>`) or with the text of the command (`cap run`).
 fn command(program: &Path, args: &[&str]) -> Command {
     if program.file_name().and_then(|n| n.to_str()) != Some("cap") {
-        let mut c = Command::new(program);
+        let mut c = common::command(program);
         c.args(args);
         return c;
     }
-    let mut c = Command::new(RUSH);
+    let mut c = common::command(RUSH);
     if args.first() == Some(&"run") {
         c.arg("-c").arg(args[1]);
     } else {
@@ -164,7 +164,7 @@ fn assert_success_parity_in_c_locale(
     original_args: &[&str],
 ) -> Result<()> {
     let cap_out = command(cap, cap_args).env("LC_ALL", "C").output()?;
-    let original_out = Command::new(original_program)
+    let original_out = common::command(original_program)
         .args(original_args)
         .env("LC_ALL", "C")
         .output()?;

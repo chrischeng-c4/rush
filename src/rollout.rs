@@ -1096,8 +1096,10 @@ fn log_compare_event(mismatch: bool, kind: &str, details: &str, form_str: &str) 
             }
         }
         if !wrote_custom {
-            let fallback = ipc::daemon_dir(None).join("compare-mismatch.log");
-            append_log_line(&fallback, &line);
+            let dir = ipc::daemon_dir(None);
+            if ipc::trusted_daemon_dir(&dir) {
+                append_log_line(&dir.join("compare-mismatch.log"), &line);
+            }
         }
     }
 }

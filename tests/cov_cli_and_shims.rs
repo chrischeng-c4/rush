@@ -1,11 +1,12 @@
 //! Behavioral integration tests for rush CLI modes, shims, builtins (`read`, `local`),
 //! rollout snapshot status/shadow comparison, and piped text tools.
 
+mod common;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -25,7 +26,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[test]
 fn cli_flags_read_local_and_piped_tools() {
     // `--help` and unknown flag handling
-    let help = Command::new(rush_bin()).arg("--help").output().unwrap();
+    let help = common::command(rush_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
 
     // `read` builtin with backslash escapes, line continuation, default `REPLY`, trailing IFS trim,
@@ -48,7 +49,7 @@ f() {
 }
 f
 "#;
-    let out = Command::new(rush_bin())
+    let out = common::command(rush_bin())
         .args(["-c", script])
         .output()
         .unwrap();
@@ -72,7 +73,7 @@ f
          printf 'abc' | shasum -a 256 -",
         tee_out.display()
     );
-    let out = Command::new(rush_bin())
+    let out = common::command(rush_bin())
         .args(["-c", &pipe_script])
         .output()
         .unwrap();
@@ -99,7 +100,7 @@ fn rollout_status_snapshots_and_shadow_compare_mismatches() {
     // 1. Snapshot with no recognized grep function
     let snap1 = snap_dir.join("snapshot-zsh-1.sh");
     std::fs::write(&snap1, "# empty snapshot\n").unwrap();
-    let out1 = Command::new(rush_bin())
+    let out1 = common::command(rush_bin())
         .args(["agent", "status", "--settings"])
         .arg(&settings)
         .env("HOME", &dir)
@@ -112,7 +113,7 @@ fn rollout_status_snapshots_and_shadow_compare_mismatches() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     let snap2 = snap_dir.join("snapshot-zsh-2.sh");
     std::fs::write(&snap2, "function grep {\n  custom_grep \"$@\"\n}\n").unwrap();
-    let out2 = Command::new(rush_bin())
+    let out2 = common::command(rush_bin())
         .args(["agent", "status", "--settings"])
         .arg(&settings)
         .env("HOME", &dir)
@@ -128,7 +129,7 @@ fn rollout_status_snapshots_and_shadow_compare_mismatches() {
         "eval 'echo hi 1>&2; false' < /dev/null && pwd -P >| {}",
         cwd_file.display()
     );
-    let out3 = Command::new(rush_bin())
+    let out3 = common::command(rush_bin())
         .args(["--agent-prefix", &inv])
         .env("HOME", &dir)
         .env("SHELL", "/no/such/dir/zsh")
@@ -143,7 +144,7 @@ fn rollout_status_snapshots_and_shadow_compare_mismatches() {
     // 4. Shadow compare mismatch fallback to daemon dir when RUSH_AGENT_COMPARE_LOG unset
     let daemon_dir = dir.join("d");
     std::fs::create_dir_all(&daemon_dir).unwrap();
-    let out4 = Command::new(rush_bin())
+    let out4 = common::command(rush_bin())
         .args(["--agent-prefix", &inv])
         .env("HOME", &dir)
         .env("SHELL", "/no/such/dir/zsh")
@@ -169,8 +170,11 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     symlink(rush_bin(), &bash_link).unwrap();
     symlink(rush_bin(), &zsh_link).unwrap();
 
+    let sandbox = common::Sandbox::new(&dir);
+    let victim = sandbox.victim.clone();
+
     // `sh -c -- 'echo $0 $1 $2' myname arg1 arg2`
-    let out = Command::new(&sh_link)
+    let out = common::command(&sh_link)
         .args(["-c", "--", "echo $0 $1 $2", "myname", "arg1", "arg2"])
         .output()
         .unwrap();
@@ -181,33 +185,41 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     );
 
     // Direct sh guard blocks: parse-error deny_text, direct deny, runtime deny
-    let out_deny = Command::new(&sh_link)
-        .args(["-c", "rm -rf /"])
+    let out_deny = sandbox
+        .command(&sh_link)
+        .args(["-c", &format!("rm -rf {victim}")])
         .output()
         .unwrap();
     assert_eq!(out_deny.status.code(), Some(126));
 
-    let out_parse_deny = Command::new(&sh_link)
-        .args(["-c", "rm -rf / && ("])
+    let out_parse_deny = sandbox
+        .command(&sh_link)
+        .args(["-c", &format!("rm -rf {victim} && (")])
         .output()
         .unwrap();
     assert_eq!(out_parse_deny.status.code(), Some(126));
 
-    let out_rt_deny = Command::new(&bash_link)
+    let out_rt_deny = sandbox
+        .command(&bash_link)
         .args(["-c", "rm -rf \"$TARGET\" && [[ a =~ b ]]"])
         .output()
         .unwrap();
     assert_eq!(out_rt_deny.status.code(), Some(126));
 
     // `--agent-prefix "/bin/sh -c ..."` direct sh parse error & guard deny
-    let out_ap_deny = Command::new(rush_bin())
-        .args(["--agent-prefix", "/bin/sh -c 'rm -rf /'"])
+    let out_ap_deny = sandbox
+        .command(rush_bin())
+        .args(["--agent-prefix", &format!("/bin/sh -c 'rm -rf {victim}'")])
         .output()
         .unwrap();
     assert_eq!(out_ap_deny.status.code(), Some(126));
 
-    let out_ap_parse = Command::new(rush_bin())
-        .args(["--agent-prefix", "/bin/sh -c 'rm -rf / && ('"])
+    let out_ap_parse = sandbox
+        .command(rush_bin())
+        .args([
+            "--agent-prefix",
+            &format!("/bin/sh -c 'rm -rf {victim} && ('"),
+        ])
         .output()
         .unwrap();
     assert_eq!(out_ap_parse.status.code(), Some(126));
@@ -215,10 +227,11 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     // `zsh` shim with Claude wrapper + guard deny + runtime deny + unsupported flag fallback
     let cwd_file = dir.join("cwd.txt");
     let inv_deny = format!(
-        "eval 'rm -rf /' < /dev/null && pwd -P >| '{}'",
+        "eval 'rm -rf {victim}' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
-    let out_z_deny = Command::new(&zsh_link)
+    let out_z_deny = sandbox
+        .command(&zsh_link)
         .args(["-c", &inv_deny])
         .output()
         .unwrap();
@@ -228,7 +241,8 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
         "eval 'rm -rf \"$TARGET\" && [[ a =~ b ]]' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
-    let out_z_rt = Command::new(&zsh_link)
+    let out_z_rt = sandbox
+        .command(&zsh_link)
         .args(["-c", &inv_rt])
         .output()
         .unwrap();
@@ -236,13 +250,14 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
 
     // Non-UTF-8 arg to shim triggers fallback to real shell
     let non_utf8 = OsStr::from_bytes(b"echo \xff");
-    let out_nu = Command::new(&sh_link)
+    let out_nu = common::command(&sh_link)
         .arg("-c")
         .arg(non_utf8)
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(out_nu.status.success());
+    sandbox.assert_untouched();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -253,6 +268,8 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("extra");
+    let sandbox = common::Sandbox::new(&dir);
+    let victim = sandbox.victim.clone();
 
     // 1. `rollout::cmd_status` with known Claude grep snapshot hash from fixture
     let snap_dir = dir.join(".claude").join("shell-snapshots");
@@ -279,7 +296,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     .replace("@CLAUDE2@", &claude_s);
     let known_snap = snap_dir.join("snapshot-zsh-known.sh");
     std::fs::write(&known_snap, format!("# snap\n{grep_fn}\n")).unwrap();
-    let st_out = Command::new(rush_bin())
+    let st_out = common::command(rush_bin())
         .args(["agent", "status", "--settings"])
         .arg(&settings)
         .env("HOME", &dir)
@@ -306,7 +323,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         "eval 'echo rush_out' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
-    let cmp_out = Command::new(rush_bin())
+    let cmp_out = common::command(rush_bin())
         .args(["--agent-prefix", &inv])
         .env("HOME", &dir)
         .env("SHELL", &fake_zsh)
@@ -324,7 +341,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     let no_shebang = dir.join("no_shebang_cmd");
     std::fs::write(&no_shebang, "echo from_enoexec_sh\n").unwrap();
     std::fs::set_permissions(&no_shebang, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sh_out = Command::new(rush_bin())
+    let sh_out = common::command(rush_bin())
         .args([
             "-c",
             &format!(
@@ -339,7 +356,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     assert!(sh_txt.contains("pf=1"));
 
     // 4. `read -r`, trailing backslash at EOF, and multi-var IFS trimming
-    let rd_out = Command::new(rush_bin())
+    let rd_out = common::command(rush_bin())
         .args([
             "-c",
             "read -r a b <<'EOF'\n  foo\\bar  baz  qux  \nEOF\nprintf '%s|%s\\n' \"$a\" \"$b\"\nprintf 'end\\\\' | { read x; printf 'E=%s\\n' \"$x\"; }",
@@ -365,7 +382,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         b"\xef\xbb\xbfbom hit\n",
         "café HIT\n".as_bytes(),
     ] {
-        let mut child = Command::new(rush_bin())
+        let mut child = common::command(rush_bin())
             .args(["--agent-prefix", &grep_inv])
             .env("HOME", &dir)
             .env("SHELL", "/bin/zsh")
@@ -388,7 +405,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     std::fs::write(work_sub.join("u16.txt"), b"\xff\xfe\x00\xd8\n").unwrap();
     // Large piped stdin (> GREP_STDIN_MAX = 256KiB) to cover `grep_stdin` long-input + `shell::feed()` loop
     {
-        let mut child = Command::new(rush_bin())
+        let mut child = common::command(rush_bin())
             .args(["--agent-prefix", &grep_inv])
             .env("HOME", &dir)
             .env("SHELL", "/bin/zsh")
@@ -428,7 +445,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
             cmd_str.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let mut c = Command::new(rush_bin());
+        let mut c = common::command(rush_bin());
         c.args(["--agent-prefix", &inv_g])
             .current_dir(&work_sub)
             .env("HOME", &dir)
@@ -445,7 +462,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     // - `local` bare + repeated inside function
     // - sourced script with guard deny & runtime verdict (both `--agent-prefix` & `bash -c`)
     let deny_src = dir.join("deny_src.sh");
-    std::fs::write(&deny_src, "rm -rf /\n").unwrap();
+    std::fs::write(&deny_src, format!("rm -rf {victim}\n")).unwrap();
     let rt_src = dir.join("rt_src.sh");
     std::fs::write(&rt_src, "rm -rf \"$TARGET\"\nfalse\n").unwrap();
     let if_snap_inv = format!(
@@ -453,7 +470,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         s = known_snap.display(),
         c = cwd_file.display()
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["--agent-prefix", &if_snap_inv])
         .env("HOME", &dir)
         .output()
@@ -466,9 +483,9 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
             p = src_path.display(),
             c = cwd_file.display()
         );
-        let out_s = Command::new(rush_bin())
+        let out_s = sandbox
+            .command(rush_bin())
             .args(["--agent-prefix", &inv_s])
-            .env("HOME", &dir)
             .env_remove("TARGET")
             .output()
             .unwrap();
@@ -478,9 +495,9 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
             assert!(!out_s.status.success());
         }
         let bash_cmd = format!("source \"{p}\"; source \"{p}\"", p = src_path.display());
-        let out_b = Command::new(&bash_link)
+        let out_b = sandbox
+            .command(&bash_link)
             .args(["-c", &bash_cmd])
-            .env("HOME", &dir)
             .env_remove("TARGET")
             .output()
             .unwrap();
@@ -491,10 +508,11 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         }
     }
     let parse_deny_inv = format!(
-        "eval 'rm -rf / && (' < /dev/null && pwd -P >| '{}'",
+        "eval 'rm -rf {victim} && (' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
-    let out_pd = Command::new(rush_bin())
+    let out_pd = sandbox
+        .command(rush_bin())
         .args(["--agent-prefix", &parse_deny_inv])
         .env("HOME", &dir)
         .output()
@@ -553,7 +571,7 @@ df -- . >/dev/null 2>&1 || true
 pgrep -- nonexistent_proc_xyz_999 >/dev/null 2>&1 || true
 echo [a-z]* [!0-9]* []a]*
 "#;
-    let out_bin = Command::new(rush_bin())
+    let out_bin = common::command(rush_bin())
         .args(["-c", jq_script])
         .current_dir(&dir)
         .output()
@@ -564,18 +582,22 @@ echo [a-z]* [!0-9]* []a]*
     // 8. `run_direct_sh` (`--agent-prefix` plain command parse-error/guard-deny/runtime-deny/opaque-deny),
     // `bash -c ... arg0 arg1` (without `--`), `zsh` shim parse-error deny, runtime guard block on expanded var.
     for (inv_arg, want_code) in [
-        ("rm -rf / && (", 126),
-        ("rm -rf \"$TARGET\" && set -o pipefail", 126),
-        ("eval \"$X\" && set -o pipefail # rm -rf /", 126),
+        (format!("rm -rf {victim} && ("), 126),
+        ("rm -rf \"$TARGET\" && set -o pipefail".to_string(), 126),
+        (
+            format!("eval \"$X\" && set -o pipefail # rm -rf {victim}"),
+            126,
+        ),
     ] {
-        let out_d = Command::new(rush_bin())
-            .args(["--agent-prefix", inv_arg])
+        let out_d = sandbox
+            .command(rush_bin())
+            .args(["--agent-prefix", &inv_arg])
             .env("HOME", &dir)
             .output()
             .unwrap();
         assert_eq!(out_d.status.code(), Some(want_code), "inv={inv_arg}");
     }
-    let out_b_arg0 = Command::new(&bash_link)
+    let out_b_arg0 = common::command(&bash_link)
         .args(["-c", "echo $0 $1", "mybash0", "argone"])
         .output()
         .unwrap();
@@ -588,11 +610,12 @@ echo [a-z]* [!0-9]* []a]*
     std::fs::create_dir_all(&zsh_dir).unwrap();
     let zsh_link = zsh_dir.join("zsh");
     symlink(rush_bin(), &zsh_link).unwrap();
-    let out_z_pd = Command::new(&zsh_link)
+    let out_z_pd = sandbox
+        .command(&zsh_link)
         .args([
             "-c",
             &format!(
-                "eval 'rm -rf / && (' < /dev/null && pwd -P >| '{}'",
+                "eval 'rm -rf {victim} && (' < /dev/null && pwd -P >| '{}'",
                 cwd_file.display()
             ),
         ])
@@ -600,11 +623,12 @@ echo [a-z]* [!0-9]* []a]*
         .output()
         .unwrap();
     assert_eq!(out_z_pd.status.code(), Some(126));
-    let out_rt_guard = Command::new(rush_bin())
+    let out_rt_guard = sandbox
+        .command(rush_bin())
         .args([
             "--agent-prefix",
             &format!(
-                "eval 'CMD=rm; $CMD -rf /' < /dev/null && pwd -P >| '{}'",
+                "eval 'CMD=rm; $CMD -rf {victim}' < /dev/null && pwd -P >| '{}'",
                 cwd_file.display()
             ),
         ])
@@ -612,12 +636,17 @@ echo [a-z]* [!0-9]* []a]*
         .output()
         .unwrap();
     assert_eq!(out_rt_guard.status.code(), Some(126));
+    // The only removal that can run is `rm -rf ""`, from the sourced file when `TARGET`
+    // is not set: it names nothing.
+    let ran = sandbox.stand_ins.log();
+    assert!(ran.lines().all(|l| l == "RAN rm -rf "), "{ran}");
+    sandbox.assert_victim_kept();
 
     // 9. Live daemon subprocess integration (`rush --daemon`, `rush stats`, UDS `acquire_gate`, `rush_daemon` route)
     let d_dir = PathBuf::from(format!("/tmp/rd-it-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d_dir);
     std::fs::create_dir_all(&d_dir).unwrap();
-    let mut daemon_child = Command::new(rush_bin())
+    let mut daemon_child = common::command(rush_bin())
         .args([
             "--daemon",
             "--dir",
@@ -636,12 +665,12 @@ echo [a-z]* [!0-9]* []a]*
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let stats_txt = Command::new(rush_bin())
+    let stats_txt = common::command(rush_bin())
         .args(["stats", "--dir", &d_dir.to_string_lossy()])
         .output()
         .unwrap();
     assert!(stats_txt.status.success());
-    let stats_json = Command::new(rush_bin())
+    let stats_json = common::command(rush_bin())
         .args(["stats", "--dir", &d_dir.to_string_lossy(), "--json"])
         .output()
         .unwrap();
@@ -651,7 +680,7 @@ echo [a-z]* [!0-9]* []a]*
         "eval 'cargo --version >/dev/null 2>&1 || true; echo ok' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
-    let out_gate = Command::new(rush_bin())
+    let out_gate = common::command(rush_bin())
         .args(["--agent-prefix", &inv_gate])
         .env("HOME", &dir)
         .env("RUSH_DAEMON_DIR", &d_dir)
@@ -659,7 +688,7 @@ echo [a-z]* [!0-9]* []a]*
         .output()
         .unwrap();
     assert!(out_gate.status.success());
-    let stats_reset = Command::new(rush_bin())
+    let stats_reset = common::command(rush_bin())
         .args(["stats", "--dir", &d_dir.to_string_lossy(), "--reset"])
         .output()
         .unwrap();
@@ -672,17 +701,17 @@ echo [a-z]* [!0-9]* []a]*
 
     // 10. Wave L: `run_shim` / `run_shim_claude_zsh` / `grep_stdin` regular-file & unsupported form /
     // `execute_rush_prog` exit flow / `shell` fused & temp-var redir error / `jq` index errors
-    let _ = Command::new(&bash_link)
+    let _ = common::command(&bash_link)
         .args(["-x", "-c", "echo hi"])
         .output()
         .unwrap();
-    let _ = Command::new(&zsh_link)
+    let _ = common::command(&zsh_link)
         .args(["-c", "echo plain_zsh"])
         .output()
         .unwrap();
     let bash_snap = dir.join("snapshot-bash-1.sh");
     std::fs::write(&bash_snap, "# bash\n").unwrap();
-    let _ = Command::new(&zsh_link)
+    let _ = common::command(&zsh_link)
         .args([
             "-c",
             &format!(
@@ -694,7 +723,7 @@ echo [a-z]* [!0-9]* []a]*
         .env("HOME", &dir)
         .output()
         .unwrap();
-    let out_exit7 = Command::new(rush_bin())
+    let out_exit7 = common::command(rush_bin())
         .args([
             "--agent-prefix",
             &format!(
@@ -721,7 +750,7 @@ echo [a-z]* [!0-9]* []a]*
             gcmd.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_gl])
             .current_dir(&work_sub)
             .env("HOME", &dir)
@@ -739,7 +768,7 @@ printf '42' | jq '.["a"]' 2>/dev/null || true
 printf '42' | jq '.a?, .[0]?'
 printf 'null' | jq '.[0:1], .["a"]'
 "#;
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", extra_sh])
         .current_dir(&dir)
         .output()
@@ -747,13 +776,13 @@ printf 'null' | jq '.[0:1], .["a"]'
 
     // 11. Wave M `BIN`-winning closures: `env_boot` missing HOME/USER & skip, `fs_tools` symlink rm / bad flags,
     // `guard` gh/glab/git_push/git_switch, `expand` param/cmdsub/braces, `parser` errors, `pattern` globstar/bracket, `tools` ls/grep
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", "echo $HOME $USER"])
         .env_remove("HOME")
         .env_remove("USER")
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", "echo skip"])
         .env("RUSH_SKIP_ENV_BOOT", "1")
         .output()
@@ -778,19 +807,19 @@ grep foo /no/such/file_xyz_rush 2>/dev/null || true
 "#,
         sym = sym_rm.display()
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &m_script])
         .current_dir(&dir)
         .output()
         .unwrap();
     for bad_parse in ["echo ${", "echo ${a@}", "$x() { :; }"] {
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["-c", bad_parse])
             .output()
             .unwrap();
     }
     // `pattern::glob_rec` + `bracket` in `BIN` (zsh globstar & escaped bracket range)
-    let _ = Command::new(&zsh_link)
+    let _ = common::command(&zsh_link)
         .args([
             "-c",
             &format!(
@@ -816,9 +845,9 @@ grep foo /no/such/file_xyz_rush 2>/dev/null || true
             g_cmd,
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = sandbox
+            .command(rush_bin())
             .args(["--agent-prefix", &inv_guard])
-            .env("HOME", &dir)
             .output()
             .unwrap();
     }
@@ -848,7 +877,7 @@ pushd a b >/dev/null 2>&1 || true
         big = big_pipe_f.display(),
         tee_app = tee_app_f.display()
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &n_script])
         .current_dir(&dir)
         .output()
@@ -873,14 +902,14 @@ pushd a b >/dev/null 2>&1 || true
             ap_cmd.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_n])
             .env("HOME", &dir)
             .output()
             .unwrap();
     }
     // Wave O: `run_direct_sh` parse error handover, `head`/`grep` on directory, `jq` EOF array & map error, `read` trailing ws
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["--agent-prefix", "if true; then"])
         .env("HOME", &dir)
         .output()
@@ -894,7 +923,7 @@ IFS=' :' read a b <<'EOF'
 foo : bar   
 EOF
 "#;
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", o_script])
         .current_dir(&dir)
         .output()
@@ -993,13 +1022,13 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
         dir = dir.display(),
         ro = ro_rm.display(),
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &p2_script])
         .current_dir(&dir)
         .output()
         .unwrap();
     for bad_braced in ["echo ${a", "echo ${a:-", "echo ${1x}", "echo ${!}"] {
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["-c", bad_braced])
             .output()
             .unwrap();
@@ -1008,12 +1037,13 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
     // (b) `agent.rs` `BIN`-winning paths: `run_shim` (non-UTF-8 arg, Runtime guard block),
     // `execute_rush_prog` (`exit 7` flow), `Check::builtin` (`typeset`, `setopt`, bad flags),
     // `collect_modified_cmd` (`while`, non-literal `export`/`read`), `grep_stdin` (closed/pipe forms)
-    let _ = Command::new(&bash_link)
+    let _ = common::command(&bash_link)
         .arg("-c")
         .arg(OsStr::from_bytes(b"echo \xff"))
         .output()
         .unwrap();
-    let _ = Command::new(&bash_link)
+    let _ = sandbox
+        .command(&bash_link)
         .args(["-c", "rm -rf \"$TARGET\" && set -o pipefail"])
         .output()
         .unwrap();
@@ -1033,14 +1063,14 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
             ap_p2.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_p2])
             .env("HOME", &dir)
             .output()
             .unwrap();
     }
     // `agent::grep_stdin` with piped stdin through Claude grep wrapper
-    let mut grep_stdin_child = Command::new(rush_bin())
+    let mut grep_stdin_child = common::command(rush_bin())
         .args([
             "--agent-prefix",
             &format!(
@@ -1065,7 +1095,7 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
     let locked_g = dir.join("g_locked");
     std::fs::create_dir_all(&locked_g).unwrap();
     std::fs::set_permissions(&locked_g, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let _ = Command::new(&zsh_link)
+    let _ = common::command(&zsh_link)
         .args([
             "-c",
             &format!(
@@ -1085,27 +1115,30 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
     // `fs_tools::df --`, `guard::git_push`, `shell::splice_alias` & `run_simple_non_func`
     // (a) `main.rs` CLI flags (`--version`, `--agent-prefix` bad arity, `--agent-coverage` bad arity,
     //     `--agent-grep-hash`, `--`, `-s` stdin)
-    let _ = Command::new(rush_bin()).arg("--version").output().unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let _ = common::command(rush_bin())
         .args(["--agent-prefix"])
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["--agent-coverage"])
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args([
             "--agent-grep-hash",
             &dir.join("snap_grep.sh").to_string_lossy(),
         ])
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["--", "-c", "echo dashdash"])
         .output()
         .unwrap();
-    let mut stdin_sh = Command::new(rush_bin())
+    let mut stdin_sh = common::command(rush_bin())
         .args(["-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1121,13 +1154,13 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
     // (b) `rollout::cmd_status` with corrupt settings.json & non-object JSON
     let bad_st = dir.join("bad_status.json");
     std::fs::write(&bad_st, "{not valid").unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["agent", "status", "--settings", &bad_st.to_string_lossy()])
         .output()
         .unwrap();
     let arr_st = dir.join("arr_status.json");
     std::fs::write(&arr_st, "[1,2]").unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["agent", "status", "--settings", &arr_st.to_string_lossy()])
         .output()
         .unwrap();
@@ -1177,7 +1210,7 @@ printf '%s %s %s %s %s\n' "${V/foo/baz}" "${V//foo/baz}" "${V/#foo/baz}" "${V/%f
 X=$(printf 'cmdsub_val')
 printf '%s\n' "$X" >/dev/null
 "#;
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", q2_script])
         .current_dir(&dir)
         .output()
@@ -1198,9 +1231,9 @@ printf '%s\n' "$X" >/dev/null
             ap_q2.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = sandbox
+            .command(rush_bin())
             .args(["--agent-prefix", &inv_q2])
-            .env("HOME", &dir)
             .output()
             .unwrap();
     }
@@ -1208,20 +1241,25 @@ printf '%s\n' "$X" >/dev/null
     // (e) `agent::run_shim` (non-`c|l` flag after `-c`, Runtime & Opaque guard blocks on dialect fallback,
     // `sh.arg0`+`positional` with plain command) & `agent::run_shim_claude_zsh` (unknown form, unsupported snap,
     // source guard-deny, opaque deny-text) & `agent::write_cwd` open error
-    let _ = Command::new(&bash_link)
+    let _ = common::command(&bash_link)
         .args(["-c", "-z"])
         .output()
         .unwrap();
-    let _ = Command::new(&bash_link)
+    let _ = common::command(&bash_link)
         .args(["-c", "echo ok", "custom0", "arg1", "arg2"])
         .output()
         .unwrap();
-    let _ = Command::new(&bash_link)
+    let _ = sandbox
+        .command(&bash_link)
         .args(["-c", "rm -rf \"$TARGET\" && shopt -s globstar"])
         .output()
         .unwrap();
-    let _ = Command::new(&bash_link)
-        .args(["-c", "eval \"$X\" && shopt -s globstar # rm -rf /"])
+    let _ = sandbox
+        .command(&bash_link)
+        .args([
+            "-c",
+            &format!("eval \"$X\" && shopt -s globstar # rm -rf {victim}"),
+        ])
         .output()
         .unwrap();
     let bad_snap = dir.join("bad_snap.sh");
@@ -1229,7 +1267,7 @@ printf '%s\n' "$X" >/dev/null
     let good_snap = dir.join("good_snap.sh");
     std::fs::write(&good_snap, "# clean snapshot\n").unwrap();
     let deny_src = dir.join("deny_src.sh");
-    std::fs::write(&deny_src, "rm -rf / && (\n").unwrap();
+    std::fs::write(&deny_src, format!("rm -rf {victim} && (\n")).unwrap();
     for z_inv in [
         "source '/tmp/shell-snapshots/snapshot-zsh-1.sh' && echo weird".to_string(),
         format!(
@@ -1244,18 +1282,18 @@ printf '%s\n' "$X" >/dev/null
             cwd_file.display()
         ),
         format!(
-            "source '{}' 2>/dev/null || true && eval 'eval \"$X\" # rm -rf /' < /dev/null && pwd -P >| '{}'",
+            "source '{}' 2>/dev/null || true && eval 'eval \"$X\" # rm -rf {victim}' < /dev/null && pwd -P >| '{}'",
             bad_snap.display(),
             cwd_file.display()
         ),
     ] {
-        let _ = Command::new(&zsh_link)
+        let _ = sandbox
+            .command(&zsh_link)
             .args(["-c", &z_inv])
-            .env("HOME", &dir)
             .output()
             .unwrap();
     }
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args([
             "--agent-prefix",
             "eval 'echo hi' < /dev/null && pwd -P >| '/dev/null/no_such_cwd'",
@@ -1289,12 +1327,19 @@ printf '%s\n' "$X" >/dev/null
             ap_r.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = sandbox
+            .command(rush_bin())
             .args(["--agent-prefix", &inv_r])
-            .env("HOME", &dir)
             .output()
             .unwrap();
     }
+    // no forced push, no API deletion and no removal reached a program
+    let ran = sandbox.stand_ins.log();
+    // (`gh api -- -X DELETE` is allowed: after `--` the words are not options)
+    for forbidden in ["git push", "RAN gh api -X DELETE", "victim"] {
+        assert!(!ran.contains(forbidden), "{forbidden}: {ran}");
+    }
+    sandbox.assert_victim_kept();
     let fuse_trace = dir.join("fuse.trace");
     let r_script = format!(
         r#"
@@ -1309,7 +1354,7 @@ LC_TIME=fr_FR.UTF-8 ls -l . >/dev/null 2>&1 || true
 "#,
         ft = fuse_trace.display()
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &r_script])
         .current_dir(&dir)
         .output()
@@ -1319,20 +1364,20 @@ LC_TIME=fr_FR.UTF-8 ls -l . >/dev/null 2>&1 || true
     std::fs::create_dir_all(&ls_dir).unwrap();
     let ls_f = ls_dir.join("plain.txt");
     std::fs::write(&ls_f, "ok\n").unwrap();
-    let _ = Command::new("/usr/bin/xattr")
+    let _ = common::command("/usr/bin/xattr")
         .args(["-c", &ls_f.to_string_lossy()])
         .output();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &format!("ls -l '{}'", ls_dir.display())])
         .env_remove("LC_ALL")
         .env_remove("LC_TIME")
         .env_remove("LANG")
         .output()
         .unwrap();
-    let _ = Command::new("/bin/chmod")
+    let _ = common::command("/bin/chmod")
         .args(["+a", "everyone allow read", &ls_f.to_string_lossy()])
         .output();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &format!("ls -l '{}'", ls_dir.display())])
         .output()
         .unwrap();
@@ -1343,7 +1388,7 @@ LC_TIME=fr_FR.UTF-8 ls -l . >/dev/null 2>&1 || true
     let grepo = dir.join("git_bin_repo");
     std::fs::create_dir_all(grepo.join("sub")).unwrap();
     let g_run = |args: &[&str], cwd: &std::path::Path| {
-        Command::new("/usr/bin/git")
+        common::command("/usr/bin/git")
             .args(args)
             .current_dir(cwd)
             .env("GIT_AUTHOR_NAME", "Rush")
@@ -1448,7 +1493,7 @@ FOO=1 f_s < /no/such/rush_func_xyz 2>/dev/null || true
         root = root_sha,
         wt = gwt.display(),
     );
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", &git_bin_script])
         .current_dir(&grepo)
         .output()
@@ -1463,7 +1508,7 @@ FOO=1 f_s < /no/such/rush_func_xyz 2>/dev/null || true
             z_s,
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_s])
             .env("HOME", &dir)
             .output()
@@ -1486,7 +1531,7 @@ FOO=1 f_s < /no/such/rush_func_xyz 2>/dev/null || true
             g_t,
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_gt])
             .current_dir(&dir)
             .env("HOME", &dir)
@@ -1521,7 +1566,7 @@ timeout notanum /usr/bin/true >/dev/null 2>&1 || true
 [[ 1 -eq 1 && 1 -ne 2 && 1 -lt 2 && 1 -le 1 && 2 -gt 1 && 2 -ge 2 ]]
 [[ a < b && b > a && a == a && a != b && abc =~ ^a.*c$ && -n a && ! -z a ]]
 "#;
-    let _ = Command::new(&zsh_link)
+    let _ = common::command(&zsh_link)
         .args([
             "-c",
             &format!(
@@ -1534,7 +1579,7 @@ timeout notanum /usr/bin/true >/dev/null 2>&1 || true
         .env("HOME", &dir)
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", t_script])
         .current_dir(&dir)
         .output()
@@ -1558,7 +1603,7 @@ printf '1\\n' | jq '.[0]' - >/dev/null 2>&1 || true
 printf '[1' | jq '.' - >/dev/null 2>&1 || true
 printf 'hi\\n' | (exit 3) || true
 ";
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", u_script])
         .current_dir(&dir)
         .output()
@@ -1577,7 +1622,7 @@ printf 'hi\\n' | (exit 3) || true
             gs_cmd.replace('\'', "'\"'\"'"),
             cwd_file.display()
         );
-        let _ = Command::new(rush_bin())
+        let _ = common::command(rush_bin())
             .args(["--agent-prefix", &inv_gs])
             .current_dir(&dir)
             .env("HOME", &dir)
@@ -1622,7 +1667,7 @@ printf 'hi\\n' | (exit 3) || true
             }
         });
         for _ in 0..3 {
-            let _ = Command::new(rush_bin())
+            let _ = common::command(rush_bin())
                 .args(["-c", "cargo --version >/dev/null 2>&1 || true"])
                 .env("RUSH_DAEMON_DIR", &gate_err_dir)
                 .stdin(Stdio::null())
@@ -1648,7 +1693,7 @@ id -Z >/dev/null 2>&1 || true
 id -u extra_arg >/dev/null 2>&1 || true
 echo a//b* /no/such/rush_glob_dir_xyz/* >/dev/null 2>&1 || true
 "#;
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-c", v_script])
         .current_dir(&dir)
         .output()
@@ -1657,25 +1702,25 @@ echo a//b* /no/such/rush_glob_dir_xyz/* >/dev/null 2>&1 || true
     let boot_home = dir.join("boot_home");
     std::fs::create_dir_all(&boot_home).unwrap();
     std::fs::write(boot_home.join(".profile"), "if true; then\n").unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-l", "-c", "echo boot_ok"])
         .env("HOME", &boot_home)
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-l", "-c", "echo boot_skip"])
         .env("HOME", &boot_home)
         .env("RUSH_SKIP_ENV_BOOT", "1")
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args(["-l", "-c", "echo $HOME $USER"])
         .env_remove("HOME")
         .env_remove("USER")
         .output()
         .unwrap();
     // `agent::execute_rush_prog` (`return 2` non-Exit flow) + `load_index` missing snapshot + `zsh::visible`
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args([
             "--agent-prefix",
             &format!(
@@ -1686,7 +1731,7 @@ echo a//b* /no/such/rush_glob_dir_xyz/* >/dev/null 2>&1 || true
         .env("HOME", &dir)
         .output()
         .unwrap();
-    let _ = Command::new(rush_bin())
+    let _ = common::command(rush_bin())
         .args([
             "--agent-prefix",
             &format!(

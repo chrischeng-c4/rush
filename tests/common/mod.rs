@@ -7,10 +7,172 @@ use std::process::{Command, Stdio};
 
 pub const RUSH: &str = env!("CARGO_BIN_EXE_rush");
 
+/// Variables of rush that a test run can inherit from a rush session.
+pub const RUSH_VARS: &[&str] = &[
+    "RUSH_AGENT_COMPARE",
+    "RUSH_AGENT_COMPARE_LOG",
+    "RUSH_AGENT_ERRORS",
+    "RUSH_AGENT_TRACE",
+    "RUSH_DAEMON_DIR",
+    "RUSH_EXTERNAL",
+    "RUSH_FUSE_TRACE",
+    "RUSH_GATE_HELD",
+    "RUSH_GCLOUD_API_BASE",
+    "RUSH_GH_API_BASE",
+    "RUSH_GLAB_API_BASE",
+    "RUSH_GUARD_TRASH",
+    "RUSH_GWS_API_BASE",
+    "RUSH_HISTFILE",
+    "RUSH_LOGIN_SHELL",
+    "RUSH_NO_RC",
+    "RUSH_SHIM_BYPASS",
+    "RUSH_SHIM_DIR",
+    "RUSH_SKIP_ENV_BOOT",
+    "RUSH_TOOL_STRICT",
+    "RUSH_TRASH_DIR",
+    "RUSH_WORKTREE_APFS",
+    "RUSH_WORKTREE_APFS_TRACE",
+];
+
+/// The only way a test starts a process: it inherits no variable of rush, whatever the
+/// session that runs the tests has set. A test sets the values it needs.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for name in RUSH_VARS {
+        cmd.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("RUSH_") {
+            cmd.env_remove(name);
+        }
+    }
+    // A shim of the session that runs the tests must not take part in them.
+    let path = std::env::var("PATH").unwrap_or_default();
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
+    let mut dirs = shim_dirs(&path, shim_dir.as_deref());
+    if let Some(parent) = Path::new(&shell).parent() {
+        if parent.join("rush-agent").exists() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if !dirs.is_empty() {
+        cmd.env("PATH", without(&path, &dirs));
+        if !shell.is_empty() {
+            cmd.env("SHELL", real_shell(&shell, &dirs));
+        }
+    }
+    cmd
+}
+
+/// The programs that a guard case can name.
+pub const DANGEROUS: &[&str] = &[
+    "rm",
+    "rmdir",
+    "unlink",
+    "sudo",
+    "doas",
+    "dd",
+    "diskutil",
+    "mkfs.ext4",
+    "git",
+    "gh",
+    "glab",
+];
+
+/// Stand-ins for dangerous programs, to put first in `PATH`. Each one only writes its
+/// name and arguments to a log, so a command that the guard lets through does nothing.
+pub struct StandIns {
+    bin: PathBuf,
+}
+
+impl StandIns {
+    pub fn install(bin: &Path, programs: &[&str]) -> StandIns {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin).unwrap();
+        for name in programs {
+            let p = bin.join(name);
+            std::fs::write(
+                &p,
+                "#!/bin/sh\necho \"RAN ${0##*/} $*\" >> \"${0%/*}/ran.log\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        StandIns {
+            bin: bin.to_path_buf(),
+        }
+    }
+
+    /// A `PATH` value with the stand-ins before the system programs.
+    pub fn path(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.bin.display())
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.bin.join("ran.log")).unwrap_or_default()
+    }
+
+    pub fn assert_not_run(&self) {
+        assert_eq!(self.log(), "", "a stand-in ran");
+    }
+}
+
+/// Where a test runs commands that the guard must deny: a Git workspace, a file outside
+/// it as the target, and stand-ins for the dangerous programs.
+pub struct Sandbox {
+    pub home: PathBuf,
+    pub work: PathBuf,
+    pub victim: String,
+    pub stand_ins: StandIns,
+}
+
+impl Sandbox {
+    /// `dir` is a temporary directory of the test.
+    pub fn new(dir: &Path) -> Sandbox {
+        let root = dir.join("sandbox");
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        let victim = root.join("outside/victim");
+        std::fs::write(&victim, "keep").unwrap();
+        Sandbox {
+            stand_ins: StandIns::install(&root.join("stand-ins"), DANGEROUS),
+            home: dir.to_path_buf(),
+            work,
+            victim: victim.display().to_string(),
+        }
+    }
+
+    /// Strict mode, so that the guard denies a target outside the workspace and does
+    /// not move it to the Trash. `TARGET` is the victim and `X` is not set.
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = command(program);
+        cmd.current_dir(&self.work)
+            .env("HOME", &self.home)
+            .env("PATH", self.stand_ins.path())
+            .env("RUSH_GUARD_TRASH", "0")
+            .env("TARGET", &self.victim)
+            .env_remove("X");
+        cmd
+    }
+
+    pub fn assert_victim_kept(&self) {
+        assert_eq!(std::fs::read_to_string(&self.victim).unwrap(), "keep");
+    }
+
+    pub fn assert_untouched(&self) {
+        self.stand_ins.assert_not_run();
+        self.assert_victim_kept();
+    }
+}
+
 /// Isolate commands from user shell settings. Keep coverage counters outside
 /// the fixture so they neither affect globbing nor disappear on cleanup.
 pub fn isolated(cmd: &mut Command) -> &mut Command {
     cmd.env_clear();
+    // Not a loopback address, so no gws request can leave the test.
+    cmd.env("RUSH_GWS_API_BASE", "refused");
     if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", file);
     }
@@ -78,12 +240,13 @@ pub fn run_in(
     stdin: Option<&str>,
     env: &[(&str, &str)],
 ) -> Out {
-    let mut c = Command::new(shell);
+    let mut c = command(shell);
     c.args(args)
         .current_dir(dir)
         .env("HOME", dir)
         .env("PWD", dir)
         .env("LC_ALL", "C")
+        .env("RUSH_GWS_API_BASE", "refused")
         .env_remove("RUSH_EXTERNAL")
         .env_remove("ENV")
         .env_remove("BASH_ENV")
@@ -138,4 +301,33 @@ pub fn parity(name: &str, reference: &str, scripts: &[&str]) {
         scripts.len(),
         failures.join("\n")
     );
+}
+
+/// The directories of `PATH` that hold shims of a rush or Hangar session: the one of
+/// `RUSH_SHIM_DIR`, and each one that has `rush-agent` in it.
+pub fn shim_dirs(path: &str, shim_dir: Option<&str>) -> Vec<PathBuf> {
+    let named = shim_dir.filter(|d| !d.is_empty()).map(Path::new);
+    std::env::split_paths(path)
+        .filter(|d| Some(d.as_path()) == named || d.join("rush-agent").exists())
+        .collect()
+}
+
+/// `path` without `dirs`.
+pub fn without(path: &str, dirs: &[PathBuf]) -> String {
+    let kept: Vec<&str> = path
+        .split(':')
+        .filter(|entry| !dirs.iter().any(|d| d == Path::new(entry)))
+        .collect();
+    kept.join(":")
+}
+
+/// The system shell of the same name in place of a shim.
+pub fn real_shell(shell: &str, dirs: &[PathBuf]) -> String {
+    let path = Path::new(shell);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if dirs.iter().any(|d| d == parent) => {
+            format!("/bin/{}", name.to_string_lossy())
+        }
+        _ => shell.to_string(),
+    }
 }

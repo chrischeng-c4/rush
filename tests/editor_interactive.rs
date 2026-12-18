@@ -1,10 +1,11 @@
 //! Real PTY integration tests for Rush's upgraded line editor (`src/editor.rs`)
 //! and zero-subprocess Tab completion engine (`src/complete.rs`).
 
+mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -76,7 +77,7 @@ impl Pty {
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         unsafe {
             c.pre_exec(move || {
                 if libc::login_tty(slave) != 0 {

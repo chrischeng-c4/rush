@@ -308,7 +308,7 @@ fn cap_tools_run_in_process() {
     ];
     let f = Fixture::new("cap-tools");
     let strict = |s: &str| {
-        let mut c = std::process::Command::new(RUSH);
+        let mut c = common::command(RUSH);
         c.args(["-c", s])
             .current_dir(&f.dir)
             .env("PWD", &f.dir)

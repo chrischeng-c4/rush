@@ -6,11 +6,12 @@
 //! - `dlopen` `libcurl` HTTP/2 pooled `gh` read subset against a localhost mock HTTP server
 //! - Zero static `libcurl` linkage in `rush` (`otool -L`)
 
+mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -36,7 +37,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, gate_limit: usize, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(rush_bin());
+        let mut cmd = common::command(rush_bin());
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", &gate_limit.to_string()])
@@ -172,7 +173,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
     let daemon = DaemonGuard::start(&dir, 4, &[]);
 
     // Second `rush --daemon` on same dir must exit 0 cleanly via flock!
-    let dup = Command::new(rush_bin())
+    let dup = common::command(rush_bin())
         .args(["--daemon", "--dir"])
         .arg(&dir)
         .output()
@@ -185,7 +186,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
 
     // Run a few in-proc and external commands with telemetry pointing at `dir`
     for _ in 0..3 {
-        let out = Command::new(rush_bin())
+        let out = common::command(rush_bin())
             .args(["-c", "echo hello | wc -c"])
             .env("RUSH_DAEMON_DIR", &dir)
             .env("HANGAR_SESSION_ID", "sess-42")
@@ -194,7 +195,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
         assert!(out.status.success());
     }
     // External tail-execve command (EVFILT_PROC path)
-    let ext = Command::new(rush_bin())
+    let ext = common::command(rush_bin())
         .args(["-c", "/usr/bin/true"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("HANGAR_SESSION_ID", "sess-42")
@@ -205,7 +206,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
     thread::sleep(Duration::from_millis(120));
 
     // Query via `rush stats --dir <dir> --json`
-    let st = Command::new(rush_bin())
+    let st = common::command(rush_bin())
         .args(["stats", "--dir"])
         .arg(&dir)
         .arg("--json")
@@ -248,7 +249,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
     }
 
     // Human-readable `rush stats`
-    let human = Command::new(rush_bin())
+    let human = common::command(rush_bin())
         .args(["stats", "--dir"])
         .arg(&dir)
         .output()
@@ -266,7 +267,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
     assert!(sg.contains("\"gate_limit\":7"), "set_gate failed: {sg}");
 
     // `rush stats --reset --json`
-    let rst = Command::new(rush_bin())
+    let rst = common::command(rush_bin())
         .args(["stats", "--dir"])
         .arg(&dir)
         .args(["--reset", "--json"])
@@ -281,7 +282,7 @@ fn daemon_lock_idempotent_and_stats_schema_contract() {
 
     // Stop daemon and verify offline fallback to stats.json still works!
     daemon.stop();
-    let offline = Command::new(rush_bin())
+    let offline = common::command(rush_bin())
         .args(["stats", "--dir"])
         .arg(&dir)
         .arg("--json")
@@ -317,7 +318,7 @@ fn concurrency_gate_serializes_heavy_cmds_and_recovers_from_sigkill() {
 
     // Launch 2 concurrent `cargo` commands with gate_limit = 1
     let t0 = Instant::now();
-    let c1 = Command::new(rush_bin())
+    let c1 = common::command(rush_bin())
         .args(["-c", "cargo build"])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", &dir)
@@ -325,7 +326,7 @@ fn concurrency_gate_serializes_heavy_cmds_and_recovers_from_sigkill() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let c2 = Command::new(rush_bin())
+    let c2 = common::command(rush_bin())
         .args(["-c", "cargo test"])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", &dir)
@@ -349,7 +350,7 @@ fn concurrency_gate_serializes_heavy_cmds_and_recovers_from_sigkill() {
     );
 
     // Nested RUSH_GATE_HELD=1 must bypass gate immediately without deadlocking!
-    let nested = Command::new(rush_bin())
+    let nested = common::command(rush_bin())
         .args(["-c", "cargo --version"])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", &dir)
@@ -366,7 +367,7 @@ fn concurrency_gate_serializes_heavy_cmds_and_recovers_from_sigkill() {
         let c = std::ffi::CString::new(long_cargo.to_str().unwrap()).unwrap();
         libc::chmod(c.as_ptr(), 0o755);
     }
-    let mut victim = Command::new(rush_bin())
+    let mut victim = common::command(rush_bin())
         .args(["-c", "rustc main.rs"])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", &dir)
@@ -407,7 +408,7 @@ fn concurrency_gate_serializes_heavy_cmds_and_recovers_from_sigkill() {
     assert!(released, "gate_active did not return to 0 after SIGKILL");
 
     // Next heavy command must succeed immediately
-    let after = Command::new(rush_bin())
+    let after = common::command(rush_bin())
         .args(["-c", "cargo check"])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", &dir)
@@ -429,7 +430,7 @@ fn secret_redaction_and_opt_in_debug_log() {
     assert!(resp.contains("\"ok\":true"));
 
     // Run commands with fake secrets in env and args
-    let out = Command::new(rush_bin())
+    let out = common::command(rush_bin())
         .args(["-c", "echo ghp_INLINE_SECRET_888 Bearer secret_tok_777"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("HANGAR_SESSION_ID", "dbg1")
@@ -439,7 +440,7 @@ fn secret_redaction_and_opt_in_debug_log() {
     assert!(out.status.success());
 
     // Run another session without debug enabled
-    let out2 = Command::new(rush_bin())
+    let out2 = common::command(rush_bin())
         .args(["-c", "echo github_pat_SHOULD_NOT_LEAK"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("HANGAR_SESSION_ID", "nodbg")
@@ -620,7 +621,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 1. `gh issue view 42 --repo acme/demo --json number,title,state`
-    let r1 = Command::new(rush_bin())
+    let r1 = common::command(rush_bin())
         .args([
             "-c",
             "gh issue view 42 --repo acme/demo --json number,title,state",
@@ -643,7 +644,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 2. `gh issue list --repo acme/demo --json number,title` (filters out PR item #2!)
-    let r2 = Command::new(rush_bin())
+    let r2 = common::command(rush_bin())
         .args(["-c", "gh issue list --repo acme/demo --json number,title"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
@@ -657,7 +658,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 3. `gh pr list --repo acme/demo --json number,title,headRefName`
-    let r3 = Command::new(rush_bin())
+    let r3 = common::command(rush_bin())
         .args([
             "-c",
             "gh pr list --repo acme/demo --json number,title,headRefName",
@@ -671,7 +672,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert!(s3.contains("\"headRefName\":\"feat\""), "got: {s3}");
 
     // 4. `gh pr checks 7 --repo acme/demo --json name,bucket,state`
-    let r4 = Command::new(rush_bin())
+    let r4 = common::command(rush_bin())
         .args([
             "-c",
             "gh pr checks 7 --repo acme/demo --json name,bucket,state",
@@ -688,7 +689,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 5. `gh pr diff 7 --repo acme/demo`
-    let r5 = Command::new(rush_bin())
+    let r5 = common::command(rush_bin())
         .args(["-c", "gh pr diff 7 --repo acme/demo"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
@@ -705,7 +706,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert!(s5.contains("+fn fast() {}"), "got: {s5}");
 
     // 6. `gh api /page1 --paginate`
-    let r6 = Command::new(rush_bin())
+    let r6 = common::command(rush_bin())
         .args(["-c", "gh api /page1 --paginate"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
@@ -715,7 +716,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert_eq!(String::from_utf8(r6.stdout).unwrap(), "[1][2]");
 
     // 7. `gh api graphql -f query='query { viewer { login } }'` (read-only query allowed)
-    let r7 = Command::new(rush_bin())
+    let r7 = common::command(rush_bin())
         .args(["-c", "gh api graphql -f query='query { viewer { login } }'"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
@@ -756,7 +757,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
 #[cfg(target_os = "macos")]
 #[test]
 fn rush_binary_does_not_statically_link_libcurl() {
-    let out = Command::new("otool")
+    let out = common::command("otool")
         .args(["-L", rush_bin()])
         .output()
         .unwrap();

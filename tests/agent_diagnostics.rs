@@ -5,7 +5,7 @@ mod common;
 use common::{isolated, Fixture, RUSH};
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Debug, PartialEq)]
 struct Seen {
@@ -25,9 +25,9 @@ fn run(fx: &Fixture, mode: &str, script: &str, format: &str) -> Seen {
         cwd.display()
     );
     let mut cmd = match mode {
-        "shim" => Command::new(dir.join("zsh")),
-        "zsh" => Command::new("/bin/zsh"),
-        _ => Command::new(RUSH),
+        "shim" => common::command(dir.join("zsh")),
+        "zsh" => common::command("/bin/zsh"),
+        _ => common::command(RUSH),
     };
     isolated(&mut cmd)
         .current_dir(dir)
@@ -106,7 +106,9 @@ fn json_is_one_line_and_does_not_copy_arguments_or_known_token_prefixes() {
     let o = run(&fx, "prefix", "ghp_not_a_real_token secret-arg", "json");
     assert!(o.stderr.contains("\"command\":\"[REDACTED]\""));
     assert!(!o.stderr.contains("secret-arg"));
+    let stand = common::StandIns::install(&fx.dir, &["sudo"]);
     let o = run(&fx, "prefix", "sudo true", "json");
+    stand.assert_not_run();
     assert_eq!(o.code, Some(126));
     assert!(o.stdout.is_empty() && o.cwd.is_none());
     assert!(o

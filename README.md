@@ -129,7 +129,7 @@ rush -c 'kustomize build overlays/dev'
 rush -c 'kubectl get pods -n default -o json | jq ".items[].metadata.name"'
 ```
 
-本機設定、快取內的 `gws schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用既有的 `GOOGLE_WORKSPACE_CLI_TOKEN`，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。
+本機設定、`gws` 的 help 與 `schema`、`gsutil hash -m` 和受支援的 YAML 渲染由 Rust 在行程內完成。網路讀取使用 macOS 的 `rush --daemon`。Google Cloud 沿用 SDK 登入，Workspace 的原生路徑使用 `GOOGLE_WORKSPACE_CLI_TOKEN`，macOS 上也能沿用 `gws` 的登入與服務帳戶憑證，Kubernetes 從 kubeconfig 取得叢集和身分。缺少 daemon、自訂代理或使用不支援的登入方式或參數時會交回原 CLI。Linux 目前提供本機操作，網路命令交回原版。寫入和部署仍會執行原程式，請依原有的授權和安全流程操作。原版 `gws` 遇到解不開的憑證時可能把它刪掉。
 
 `kustomize build` 與 `kubectl kustomize` 使用相同的本機渲染器，涵蓋常見 overlay、patch、多行設定、ConfigMap 與 Secret 產生器。詳細限制和輸入範例見 [022g](docs/issues/022g-kustomize.md)。
 
@@ -336,7 +336,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### Guard
 
-**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
+**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。判斷位置時，最後一層若是 symlink，看的是連結本身所在的位置（結尾有 `/` 時才看連結指向的位置）；第一個運算元之後以 `-` 開頭的字，和 BSD `rm` 一樣當成路徑。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
 
 | 執行範圍 | 目前行為 |
 |---|---|

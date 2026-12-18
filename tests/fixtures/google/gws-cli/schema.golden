@@ -1,0 +1,2287 @@
+@@case 27
+gws schema drive.files.list
+@@exit 1
+0
+@@stdout 7868
+{
+  "description": " Lists the user's files. For more information, see [Search for files and folders](https://developers.google.com/workspace/drive/api/guides/search-files). This method accepts the `q` parameter, which is a search query combining one or more search terms. This method returns *all* files by default, including trashed files. If you don't want trashed files to appear in the list, use the `trashed=false` query parameter to remove trashed files from the results.",
+  "httpMethod": "GET",
+  "parameters": {
+    "corpora": {
+      "description": "Specifies a collection of items (files or documents) to which the query applies. Supported items include: * `user` * `domain` * `drive` * `allDrives` Prefer `user` or `drive` to `allDrives` for efficiency. By default, corpora is set to `user`. However, this can change depending on the filter set through the `q` parameter. For more information, see [File organization](https://developers.google.com/workspace/drive/api/guides/about-files#file-organization).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "corpus": {
+      "deprecated": true,
+      "description": "Deprecated: The source of files to list. Use `corpora` instead.",
+      "enum": [
+        "domain",
+        "user"
+      ],
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "driveId": {
+      "description": "ID of the shared drive to search.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includeItemsFromAllDrives": {
+      "default": "false",
+      "description": "Whether both My Drive and shared drive items should be included in results.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "includeLabels": {
+      "description": "A comma-separated list of IDs of labels to include in the `labelInfo` part of the response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includePermissionsForView": {
+      "description": "Specifies which additional view's permissions to include in the response. Only `published` is supported.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includeTeamDriveItems": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `includeItemsFromAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "orderBy": {
+      "description": "A comma-separated list of sort keys. Valid keys are: * `createdTime`: When the file was created. Avoid using this key for queries on large item collections as it might result in timeouts or other issues. For time-related sorting on large item collections, use `modifiedTime desc` instead. * `folder`: The folder ID. This field is sorted using alphabetical ordering. * `modifiedByMeTime`: The last time the file was modified by the user. * `modifiedTime`: The last time the file was modified by anyone. * `name`: The name of the file. This field is sorted using alphabetical ordering, so 1, 12, 2, 22. * `name_natural`: The name of the file. This field is sorted using natural sort ordering, so 1, 2, 12, 22. * `quotaBytesUsed`: The number of storage quota bytes used by the file. * `recency`: The most recent timestamp from the file's date-time fields. * `sharedWithMeTime`: When the file was shared with the user, if applicable. * `starred`: Whether the user has starred the file. * `viewedByMeTime`: The last time the file was viewed by the user. Each key sorts ascending by default, but can be reversed with the `desc` modifier. Example usage: `?orderBy=folder,modifiedTime desc,name`.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "pageSize": {
+      "default": "100",
+      "description": "The maximum number of files to return. The service may return fewer than this value. If unspecified, at most 100 files will be returned for shared drives, and the entire list of files for non-shared drives. The maximum value is 1000; values above 1000 will be coerced to 1000.",
+      "format": "int32",
+      "location": "query",
+      "required": false,
+      "type": "integer"
+    },
+    "pageToken": {
+      "description": "The token for continuing a previous list request on the next page. This should be set to the value of `nextPageToken` from the previous response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "q": {
+      "description": "A query for filtering the file results. For supported syntax, see [Search for files and folders](/workspace/drive/api/guides/search-files).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "spaces": {
+      "default": "drive",
+      "description": "A comma-separated list of spaces to query within the corpora. Supported values are `drive` and `appDataFolder`. For more information, see [File organization](https://developers.google.com/workspace/drive/api/guides/about-files#file-organization).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "teamDriveId": {
+      "deprecated": true,
+      "description": "Deprecated: Use `driveId` instead.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    }
+  },
+  "path": "files",
+  "response": {
+    "schema": {
+      "description": "A list of files.",
+      "properties": {
+        "files": {
+          "description": "The list of files. If `nextPageToken` is populated, then this list may be incomplete and an additional page of results should be fetched.",
+          "items": {
+            "$ref": "File"
+          },
+          "type": "array"
+        },
+        "incompleteSearch": {
+          "description": "Whether the search process was incomplete. If true, then some search results might be missing, since all documents were not searched. This can occur when searching multiple drives with the `allDrives` corpora, but all corpora couldn't be searched. When this happens, it's suggested that clients narrow their query by choosing a different corpus such as `user` or `drive`.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Identifies what kind of resource this is. Value: the fixed string `\"drive#fileList\"`.",
+          "type": "string"
+        },
+        "nextPageToken": {
+          "description": "The page token for the next page of files. This will be absent if the end of the files list has been reached. If the token is rejected for any reason, it should be discarded, and pagination should be restarted from the first page of results. The page token is typically valid for several hours. However, if new items are added or removed, your expected results might differ.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "FileList"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.appdata",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.meet.readonly",
+    "https://www.googleapis.com/auth/drive.metadata",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+    "https://www.googleapis.com/auth/drive.photos.readonly",
+    "https://www.googleapis.com/auth/drive.readonly"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 26
+gws schema drive.files.get
+@@exit 1
+0
+@@stdout 5465
+{
+  "description": " Gets a file's metadata or content by ID. For more information, see [Search for files and folders](https://developers.google.com/workspace/drive/api/guides/search-files). If you provide the URL parameter `alt=media`, then the response includes the file contents in the response body. Downloading content with `alt=media` only works if the file is stored in Drive. To download Google Docs, Sheets, and Slides use [`files.export`](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export) instead. For more information, see [Download and export files](https://developers.google.com/workspace/drive/api/guides/manage-downloads).",
+  "httpMethod": "GET",
+  "parameterOrder": [
+    "fileId"
+  ],
+  "parameters": {
+    "acknowledgeAbuse": {
+      "default": "false",
+      "description": "Whether the user is acknowledging the risk of downloading known malware or other abusive files. This is only applicable when the `alt` parameter is set to `media` and the user is the owner of the file or an organizer of the shared drive in which the file resides.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "fileId": {
+      "description": "The ID of the file.",
+      "location": "path",
+      "required": true,
+      "type": "string"
+    },
+    "includeLabels": {
+      "description": "A comma-separated list of IDs of labels to include in the `labelInfo` part of the response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includePermissionsForView": {
+      "description": "Specifies which additional view's permissions to include in the response. Only `published` is supported.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    }
+  },
+  "path": "files/{fileId}",
+  "response": {
+    "schema": {
+      "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+      "properties": {
+        "contentRestrictions": {
+          "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+          "items": {
+            "$ref": "ContentRestriction"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The ID of the file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+          "items": {
+            "$ref": "User"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+          "items": {
+            "$ref": "Permission"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+          "type": "object"
+        },
+        "trashed": {
+          "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "File"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.appdata",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.meet.readonly",
+    "https://www.googleapis.com/auth/drive.metadata",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+    "https://www.googleapis.com/auth/drive.photos.readonly",
+    "https://www.googleapis.com/auth/drive.readonly"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 29
+gws schema drive.files.create
+@@exit 1
+0
+@@stdout 9693
+{
+  "description": " Creates a file. For more information, see [Create and manage files](https://developers.google.com/workspace/drive/api/guides/create-file). This method supports an */upload* URI and accepts uploaded media with the following characteristics: - *Maximum file size:* 5,120 GB - *Accepted Media MIME types:* `*/*` (Specify a valid MIME type, rather than the literal `*/*` value. The literal `*/*` is only used to indicate that any valid MIME type can be uploaded. For more information, see [Google Workspace and Google Drive supported MIME types](https://developers.google.com/workspace/drive/api/guides/mime-types).) For more information on uploading files, see [Upload file data](https://developers.google.com/workspace/drive/api/guides/manage-uploads). Apps creating shortcuts with the `create` method must specify the MIME type `application/vnd.google-apps.shortcut`. Apps should specify a file extension in the `name` property when inserting files with the API. For example, an operation to insert a JPEG file should specify something like `\"name\": \"cat.jpg\"` in the metadata. Subsequent `GET` requests include the read-only `fileExtension` property populated with the extension originally specified in the `name` property. When a Google Drive user requests to download a file, or when the file is downloaded through the sync client, Drive builds a full filename (with extension) based on the name. In cases where the extension is missing, Drive attempts to determine the extension based on the file's MIME type.",
+  "httpMethod": "POST",
+  "parameters": {
+    "enforceSingleParent": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Creating files in multiple folders is no longer supported.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "ignoreDefaultVisibility": {
+      "default": "false",
+      "description": "Whether to ignore the domain's default visibility settings for the created file. Domain administrators can choose to make all uploaded files visible to the domain by default; this parameter bypasses that behavior for the request. Permissions are still inherited from parent folders.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "includeLabels": {
+      "description": "A comma-separated list of IDs of labels to include in the `labelInfo` part of the response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includePermissionsForView": {
+      "description": "Specifies which additional view's permissions to include in the response. Only `published` is supported.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "keepRevisionForever": {
+      "default": "false",
+      "description": "Whether to set the `keepForever` field in the new head revision. This is only applicable to files with binary content in Google Drive. Only 200 revisions for the file can be kept forever. If the limit is reached, try deleting pinned revisions.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "ocrLanguage": {
+      "description": "A language hint for OCR processing during image import (ISO 639-1 code).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "useContentAsIndexableText": {
+      "default": "false",
+      "description": "Whether to use the uploaded content as indexable text.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    }
+  },
+  "path": "files",
+  "requestBody": {
+    "schema": {
+      "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+      "properties": {
+        "contentRestrictions": {
+          "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+          "items": {
+            "$ref": "ContentRestriction"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The ID of the file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+          "items": {
+            "$ref": "User"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+          "items": {
+            "$ref": "Permission"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+          "type": "object"
+        },
+        "trashed": {
+          "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "File"
+  },
+  "response": {
+    "schema": {
+      "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+      "properties": {
+        "contentRestrictions": {
+          "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+          "items": {
+            "$ref": "ContentRestriction"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The ID of the file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+          "items": {
+            "$ref": "User"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+          "items": {
+            "$ref": "Permission"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+          "type": "object"
+        },
+        "trashed": {
+          "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "File"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.appdata",
+    "https://www.googleapis.com/auth/drive.file"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 35
+gws schema drive.permissions.create
+@@exit 1
+0
+@@stdout 15069
+{
+  "description": "Creates a permission for a file or shared drive. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). **Warning:** Concurrent permission modifications (such as update or delete) on the same file, folder, or shared drive aren't supported across any users or clients; only the last update is applied.",
+  "httpMethod": "POST",
+  "parameterOrder": [
+    "fileId"
+  ],
+  "parameters": {
+    "emailMessage": {
+      "description": "A plain text custom message to include in the notification email.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "enforceExpansiveAccess": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: All requests use the expansive access rules.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "enforceSingleParent": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: See `moveToNewOwnersRoot` for details.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "fileId": {
+      "description": "The ID of the file or shared drive.",
+      "location": "path",
+      "required": true,
+      "type": "string"
+    },
+    "moveToNewOwnersRoot": {
+      "default": "false",
+      "description": "This parameter only takes effect if the item isn't in a shared drive and the request is attempting to transfer the ownership of the item. If set to `true`, the item is moved to the new owner's My Drive root folder and all prior parents removed. If set to `false`, parents aren't changed.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "sendNotificationEmail": {
+      "description": "Whether to send a notification email when sharing to users or groups. This defaults to `true` for users and groups, and is not allowed for other requests. It must not be disabled for ownership transfers.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "transferOwnership": {
+      "default": "false",
+      "description": "Whether to transfer ownership to the specified user and downgrade the current owner to a writer. This parameter is required as an acknowledgement of the side effect. For more information, see [Transfer file ownership](https://developers.google.com/workspace/drive/api/guides/transfer-file).",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "useDomainAdminAccess": {
+      "default": "false",
+      "description": "Issue the request as a domain administrator. If set to `true`, and if the following additional conditions are met, the requester is granted access: 1. The file ID parameter refers to a shared drive. 2. The requester is an administrator of the domain to which the shared drive belongs. For more information, see [Manage shared drives as domain administrators](https://developers.google.com/workspace/drive/api/guides/manage-shareddrives#manage-administrators).",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    }
+  },
+  "path": "files/{fileId}/permissions",
+  "requestBody": {
+    "schema": {
+      "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+      "properties": {
+        "allowFileDiscovery": {
+          "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+          "type": "boolean"
+        },
+        "deleted": {
+          "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+          "type": "boolean"
+        },
+        "displayName": {
+          "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+          "type": "string"
+        },
+        "domain": {
+          "description": "Output only. The domain to which this permission refers.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "emailAddress": {
+          "description": "Output only. The email address of the user or group to which this permission refers.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "expirationTime": {
+          "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+          "type": "string"
+        },
+        "inheritedPermissionsDisabled": {
+          "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+          "type": "string"
+        },
+        "pendingOwner": {
+          "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+          "type": "boolean"
+        },
+        "permissionDetails": {
+          "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+          "items": {
+            "type": "object"
+          },
+          "readOnly": true,
+          "type": "array"
+        },
+        "photoLink": {
+          "description": "Output only. A link to the user's profile photo, if available.",
+          "type": "string"
+        },
+        "role": {
+          "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+          "type": "string"
+        },
+        "teamDrivePermissionDetails": {
+          "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+          "items": {
+            "type": "object"
+          },
+          "readOnly": true,
+          "type": "array"
+        },
+        "type": {
+          "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+          "type": "string"
+        },
+        "view": {
+          "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "Permission"
+  },
+  "response": {
+    "schema": {
+      "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+      "properties": {
+        "allowFileDiscovery": {
+          "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+          "type": "boolean"
+        },
+        "deleted": {
+          "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+          "type": "boolean"
+        },
+        "displayName": {
+          "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+          "type": "string"
+        },
+        "domain": {
+          "description": "Output only. The domain to which this permission refers.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "emailAddress": {
+          "description": "Output only. The email address of the user or group to which this permission refers.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "expirationTime": {
+          "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+          "type": "string"
+        },
+        "inheritedPermissionsDisabled": {
+          "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+          "type": "string"
+        },
+        "pendingOwner": {
+          "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+          "type": "boolean"
+        },
+        "permissionDetails": {
+          "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+          "items": {
+            "type": "object"
+          },
+          "readOnly": true,
+          "type": "array"
+        },
+        "photoLink": {
+          "description": "Output only. A link to the user's profile photo, if available.",
+          "type": "string"
+        },
+        "role": {
+          "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+          "type": "string"
+        },
+        "teamDrivePermissionDetails": {
+          "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+          "items": {
+            "type": "object"
+          },
+          "readOnly": true,
+          "type": "array"
+        },
+        "type": {
+          "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+          "type": "string"
+        },
+        "view": {
+          "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "Permission"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.file"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 21
+gws schema drive.File
+@@exit 1
+0
+@@stdout 2466
+{
+  "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+  "properties": {
+    "contentRestrictions": {
+      "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+      "items": {
+        "$ref": "ContentRestriction"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "The ID of the file.",
+      "type": "string"
+    },
+    "name": {
+      "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+      "type": "string"
+    },
+    "owners": {
+      "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+      "items": {
+        "$ref": "User"
+      },
+      "type": "array"
+    },
+    "parents": {
+      "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "permissions": {
+      "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+      "items": {
+        "$ref": "Permission"
+      },
+      "type": "array"
+    },
+    "properties": {
+      "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+      "type": "object"
+    },
+    "trashed": {
+      "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+      "type": "boolean"
+    }
+  },
+  "type": "object"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 25
+gws schema drive.FileList
+@@exit 1
+0
+@@stdout 1398
+{
+  "description": "A list of files.",
+  "properties": {
+    "files": {
+      "description": "The list of files. If `nextPageToken` is populated, then this list may be incomplete and an additional page of results should be fetched.",
+      "items": {
+        "$ref": "File"
+      },
+      "type": "array"
+    },
+    "incompleteSearch": {
+      "description": "Whether the search process was incomplete. If true, then some search results might be missing, since all documents were not searched. This can occur when searching multiple drives with the `allDrives` corpora, but all corpora couldn't be searched. When this happens, it's suggested that clients narrow their query by choosing a different corpus such as `user` or `drive`.",
+      "type": "boolean"
+    },
+    "kind": {
+      "description": "Identifies what kind of resource this is. Value: the fixed string `\"drive#fileList\"`.",
+      "type": "string"
+    },
+    "nextPageToken": {
+      "description": "The page token for the next page of files. This will be absent if the end of the files list has been reached. If the token is rejected for any reason, it should be discarded, and pagination should be restarted from the first page of results. The page token is typically valid for several hours. However, if new items are added or removed, your expected results might differ.",
+      "type": "string"
+    }
+  },
+  "type": "object"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 40
+gws schema drive.FileList --resolve-refs
+@@exit 1
+0
+@@stdout 15638
+{
+  "description": "A list of files.",
+  "properties": {
+    "files": {
+      "description": "The list of files. If `nextPageToken` is populated, then this list may be incomplete and an additional page of results should be fetched.",
+      "items": {
+        "$ref": "File",
+        "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+        "properties": {
+          "contentRestrictions": {
+            "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+            "items": {
+              "$ref": "ContentRestriction",
+              "description": "A restriction for accessing the content of the file.",
+              "properties": {
+                "ownerRestricted": {
+                  "description": "Whether the content restriction can only be modified or removed by a user who owns the file. For files in shared drives, any user with `organizer` capabilities can modify or remove this content restriction.",
+                  "type": "boolean"
+                },
+                "readOnly": {
+                  "description": "Whether the content of the file is read-only. If a file is read-only, a new revision of the file may not be added, comments may not be added or modified, and the title of the file may not be modified.",
+                  "type": "boolean"
+                },
+                "reason": {
+                  "description": "Reason for why the content of the file is restricted. This is only mutable on requests that also set `readOnly=true`.",
+                  "type": "string"
+                },
+                "restrictingUser": {
+                  "$ref": "User",
+                  "description": "Output only. The user who set the content restriction. Only populated if `readOnly=true`.",
+                  "properties": {
+                    "displayName": {
+                      "description": "Output only. A plain text displayable name for this user.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "emailAddress": {
+                      "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "kind": {
+                      "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "me": {
+                      "description": "Output only. Whether this user is the requesting user.",
+                      "readOnly": true,
+                      "type": "boolean"
+                    },
+                    "permissionId": {
+                      "description": "Output only. The user's ID as visible in Permission resources.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "photoLink": {
+                      "description": "Output only. A link to the user's profile photo, if available.",
+                      "readOnly": true,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "restrictionTime": {
+                  "description": "The time at which the content restriction was set (formatted RFC 3339 timestamp). Only populated if readOnly is true.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "systemRestricted": {
+                  "description": "Output only. Whether the content restriction was applied by the system, for example due to an esignature. Users cannot modify or remove system restricted content restrictions.",
+                  "type": "boolean"
+                },
+                "type": {
+                  "description": "Output only. The type of the content restriction. Currently the only possible value is `globalContentRestriction`.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "The ID of the file.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+            "type": "string"
+          },
+          "owners": {
+            "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+            "items": {
+              "$ref": "User",
+              "description": "Information about a Drive user.",
+              "properties": {
+                "displayName": {
+                  "description": "Output only. A plain text displayable name for this user.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "emailAddress": {
+                  "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "me": {
+                  "description": "Output only. Whether this user is the requesting user.",
+                  "readOnly": true,
+                  "type": "boolean"
+                },
+                "permissionId": {
+                  "description": "Output only. The user's ID as visible in Permission resources.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "photoLink": {
+                  "description": "Output only. A link to the user's profile photo, if available.",
+                  "readOnly": true,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "parents": {
+            "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "permissions": {
+            "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+            "items": {
+              "$ref": "Permission",
+              "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+              "properties": {
+                "allowFileDiscovery": {
+                  "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+                  "type": "boolean"
+                },
+                "deleted": {
+                  "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+                  "type": "boolean"
+                },
+                "displayName": {
+                  "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+                  "type": "string"
+                },
+                "domain": {
+                  "description": "Output only. The domain to which this permission refers.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "emailAddress": {
+                  "description": "Output only. The email address of the user or group to which this permission refers.",
+                  "readOnly": true,
+                  "type": "string"
+                },
+                "expirationTime": {
+                  "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "id": {
+                  "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+                  "type": "string"
+                },
+                "inheritedPermissionsDisabled": {
+                  "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+                  "type": "string"
+                },
+                "pendingOwner": {
+                  "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+                  "type": "boolean"
+                },
+                "permissionDetails": {
+                  "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+                  "items": {
+                    "type": "object"
+                  },
+                  "readOnly": true,
+                  "type": "array"
+                },
+                "photoLink": {
+                  "description": "Output only. A link to the user's profile photo, if available.",
+                  "type": "string"
+                },
+                "role": {
+                  "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+                  "type": "string"
+                },
+                "teamDrivePermissionDetails": {
+                  "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+                  "items": {
+                    "type": "object"
+                  },
+                  "readOnly": true,
+                  "type": "array"
+                },
+                "type": {
+                  "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+                  "type": "string"
+                },
+                "view": {
+                  "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "properties": {
+            "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+            "type": "object"
+          },
+          "trashed": {
+            "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "incompleteSearch": {
+      "description": "Whether the search process was incomplete. If true, then some search results might be missing, since all documents were not searched. This can occur when searching multiple drives with the `allDrives` corpora, but all corpora couldn't be searched. When this happens, it's suggested that clients narrow their query by choosing a different corpus such as `user` or `drive`.",
+      "type": "boolean"
+    },
+    "kind": {
+      "description": "Identifies what kind of resource this is. Value: the fixed string `\"drive#fileList\"`.",
+      "type": "string"
+    },
+    "nextPageToken": {
+      "description": "The page token for the next page of files. This will be absent if the end of the files list has been reached. If the token is rejected for any reason, it should be discarded, and pagination should be restarted from the first page of results. The page token is typically valid for several hours. However, if new items are added or removed, your expected results might differ.",
+      "type": "string"
+    }
+  },
+  "type": "object"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 42
+gws schema drive.files.list --resolve-refs
+@@exit 1
+0
+@@stdout 23016
+{
+  "description": " Lists the user's files. For more information, see [Search for files and folders](https://developers.google.com/workspace/drive/api/guides/search-files). This method accepts the `q` parameter, which is a search query combining one or more search terms. This method returns *all* files by default, including trashed files. If you don't want trashed files to appear in the list, use the `trashed=false` query parameter to remove trashed files from the results.",
+  "httpMethod": "GET",
+  "parameters": {
+    "corpora": {
+      "description": "Specifies a collection of items (files or documents) to which the query applies. Supported items include: * `user` * `domain` * `drive` * `allDrives` Prefer `user` or `drive` to `allDrives` for efficiency. By default, corpora is set to `user`. However, this can change depending on the filter set through the `q` parameter. For more information, see [File organization](https://developers.google.com/workspace/drive/api/guides/about-files#file-organization).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "corpus": {
+      "deprecated": true,
+      "description": "Deprecated: The source of files to list. Use `corpora` instead.",
+      "enum": [
+        "domain",
+        "user"
+      ],
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "driveId": {
+      "description": "ID of the shared drive to search.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includeItemsFromAllDrives": {
+      "default": "false",
+      "description": "Whether both My Drive and shared drive items should be included in results.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "includeLabels": {
+      "description": "A comma-separated list of IDs of labels to include in the `labelInfo` part of the response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includePermissionsForView": {
+      "description": "Specifies which additional view's permissions to include in the response. Only `published` is supported.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includeTeamDriveItems": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `includeItemsFromAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "orderBy": {
+      "description": "A comma-separated list of sort keys. Valid keys are: * `createdTime`: When the file was created. Avoid using this key for queries on large item collections as it might result in timeouts or other issues. For time-related sorting on large item collections, use `modifiedTime desc` instead. * `folder`: The folder ID. This field is sorted using alphabetical ordering. * `modifiedByMeTime`: The last time the file was modified by the user. * `modifiedTime`: The last time the file was modified by anyone. * `name`: The name of the file. This field is sorted using alphabetical ordering, so 1, 12, 2, 22. * `name_natural`: The name of the file. This field is sorted using natural sort ordering, so 1, 2, 12, 22. * `quotaBytesUsed`: The number of storage quota bytes used by the file. * `recency`: The most recent timestamp from the file's date-time fields. * `sharedWithMeTime`: When the file was shared with the user, if applicable. * `starred`: Whether the user has starred the file. * `viewedByMeTime`: The last time the file was viewed by the user. Each key sorts ascending by default, but can be reversed with the `desc` modifier. Example usage: `?orderBy=folder,modifiedTime desc,name`.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "pageSize": {
+      "default": "100",
+      "description": "The maximum number of files to return. The service may return fewer than this value. If unspecified, at most 100 files will be returned for shared drives, and the entire list of files for non-shared drives. The maximum value is 1000; values above 1000 will be coerced to 1000.",
+      "format": "int32",
+      "location": "query",
+      "required": false,
+      "type": "integer"
+    },
+    "pageToken": {
+      "description": "The token for continuing a previous list request on the next page. This should be set to the value of `nextPageToken` from the previous response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "q": {
+      "description": "A query for filtering the file results. For supported syntax, see [Search for files and folders](/workspace/drive/api/guides/search-files).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "spaces": {
+      "default": "drive",
+      "description": "A comma-separated list of spaces to query within the corpora. Supported values are `drive` and `appDataFolder`. For more information, see [File organization](https://developers.google.com/workspace/drive/api/guides/about-files#file-organization).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "teamDriveId": {
+      "deprecated": true,
+      "description": "Deprecated: Use `driveId` instead.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    }
+  },
+  "path": "files",
+  "response": {
+    "schema": {
+      "description": "A list of files.",
+      "properties": {
+        "files": {
+          "description": "The list of files. If `nextPageToken` is populated, then this list may be incomplete and an additional page of results should be fetched.",
+          "items": {
+            "$ref": "File",
+            "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+            "properties": {
+              "contentRestrictions": {
+                "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+                "items": {
+                  "$ref": "ContentRestriction",
+                  "description": "A restriction for accessing the content of the file.",
+                  "properties": {
+                    "ownerRestricted": {
+                      "description": "Whether the content restriction can only be modified or removed by a user who owns the file. For files in shared drives, any user with `organizer` capabilities can modify or remove this content restriction.",
+                      "type": "boolean"
+                    },
+                    "readOnly": {
+                      "description": "Whether the content of the file is read-only. If a file is read-only, a new revision of the file may not be added, comments may not be added or modified, and the title of the file may not be modified.",
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "description": "Reason for why the content of the file is restricted. This is only mutable on requests that also set `readOnly=true`.",
+                      "type": "string"
+                    },
+                    "restrictingUser": {
+                      "$ref": "User",
+                      "description": "Output only. The user who set the content restriction. Only populated if `readOnly=true`.",
+                      "properties": {
+                        "displayName": {
+                          "description": "Output only. A plain text displayable name for this user.",
+                          "readOnly": true,
+                          "type": "string"
+                        },
+                        "emailAddress": {
+                          "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                          "readOnly": true,
+                          "type": "string"
+                        },
+                        "kind": {
+                          "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                          "readOnly": true,
+                          "type": "string"
+                        },
+                        "me": {
+                          "description": "Output only. Whether this user is the requesting user.",
+                          "readOnly": true,
+                          "type": "boolean"
+                        },
+                        "permissionId": {
+                          "description": "Output only. The user's ID as visible in Permission resources.",
+                          "readOnly": true,
+                          "type": "string"
+                        },
+                        "photoLink": {
+                          "description": "Output only. A link to the user's profile photo, if available.",
+                          "readOnly": true,
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "restrictionTime": {
+                      "description": "The time at which the content restriction was set (formatted RFC 3339 timestamp). Only populated if readOnly is true.",
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "systemRestricted": {
+                      "description": "Output only. Whether the content restriction was applied by the system, for example due to an esignature. Users cannot modify or remove system restricted content restrictions.",
+                      "type": "boolean"
+                    },
+                    "type": {
+                      "description": "Output only. The type of the content restriction. Currently the only possible value is `globalContentRestriction`.",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "id": {
+                "description": "The ID of the file.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+                "type": "string"
+              },
+              "owners": {
+                "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+                "items": {
+                  "$ref": "User",
+                  "description": "Information about a Drive user.",
+                  "properties": {
+                    "displayName": {
+                      "description": "Output only. A plain text displayable name for this user.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "emailAddress": {
+                      "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "kind": {
+                      "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "me": {
+                      "description": "Output only. Whether this user is the requesting user.",
+                      "readOnly": true,
+                      "type": "boolean"
+                    },
+                    "permissionId": {
+                      "description": "Output only. The user's ID as visible in Permission resources.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "photoLink": {
+                      "description": "Output only. A link to the user's profile photo, if available.",
+                      "readOnly": true,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "parents": {
+                "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions": {
+                "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+                "items": {
+                  "$ref": "Permission",
+                  "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+                  "properties": {
+                    "allowFileDiscovery": {
+                      "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+                      "type": "boolean"
+                    },
+                    "deleted": {
+                      "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+                      "type": "boolean"
+                    },
+                    "displayName": {
+                      "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+                      "type": "string"
+                    },
+                    "domain": {
+                      "description": "Output only. The domain to which this permission refers.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "emailAddress": {
+                      "description": "Output only. The email address of the user or group to which this permission refers.",
+                      "readOnly": true,
+                      "type": "string"
+                    },
+                    "expirationTime": {
+                      "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "id": {
+                      "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+                      "type": "string"
+                    },
+                    "inheritedPermissionsDisabled": {
+                      "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+                      "type": "string"
+                    },
+                    "pendingOwner": {
+                      "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+                      "type": "boolean"
+                    },
+                    "permissionDetails": {
+                      "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+                      "items": {
+                        "type": "object"
+                      },
+                      "readOnly": true,
+                      "type": "array"
+                    },
+                    "photoLink": {
+                      "description": "Output only. A link to the user's profile photo, if available.",
+                      "type": "string"
+                    },
+                    "role": {
+                      "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+                      "type": "string"
+                    },
+                    "teamDrivePermissionDetails": {
+                      "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+                      "items": {
+                        "type": "object"
+                      },
+                      "readOnly": true,
+                      "type": "array"
+                    },
+                    "type": {
+                      "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+                      "type": "string"
+                    },
+                    "view": {
+                      "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "properties": {
+                "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+                "type": "object"
+              },
+              "trashed": {
+                "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "incompleteSearch": {
+          "description": "Whether the search process was incomplete. If true, then some search results might be missing, since all documents were not searched. This can occur when searching multiple drives with the `allDrives` corpora, but all corpora couldn't be searched. When this happens, it's suggested that clients narrow their query by choosing a different corpus such as `user` or `drive`.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Identifies what kind of resource this is. Value: the fixed string `\"drive#fileList\"`.",
+          "type": "string"
+        },
+        "nextPageToken": {
+          "description": "The page token for the next page of files. This will be absent if the end of the files list has been reached. If the token is rejected for any reason, it should be discarded, and pagination should be restarted from the first page of results. The page token is typically valid for several hours. However, if new items are added or removed, your expected results might differ.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "FileList"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.appdata",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.meet.readonly",
+    "https://www.googleapis.com/auth/drive.metadata",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+    "https://www.googleapis.com/auth/drive.photos.readonly",
+    "https://www.googleapis.com/auth/drive.readonly"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 44
+gws schema drive.files.create --resolve-refs
+@@exit 1
+0
+@@stdout 31955
+{
+  "description": " Creates a file. For more information, see [Create and manage files](https://developers.google.com/workspace/drive/api/guides/create-file). This method supports an */upload* URI and accepts uploaded media with the following characteristics: - *Maximum file size:* 5,120 GB - *Accepted Media MIME types:* `*/*` (Specify a valid MIME type, rather than the literal `*/*` value. The literal `*/*` is only used to indicate that any valid MIME type can be uploaded. For more information, see [Google Workspace and Google Drive supported MIME types](https://developers.google.com/workspace/drive/api/guides/mime-types).) For more information on uploading files, see [Upload file data](https://developers.google.com/workspace/drive/api/guides/manage-uploads). Apps creating shortcuts with the `create` method must specify the MIME type `application/vnd.google-apps.shortcut`. Apps should specify a file extension in the `name` property when inserting files with the API. For example, an operation to insert a JPEG file should specify something like `\"name\": \"cat.jpg\"` in the metadata. Subsequent `GET` requests include the read-only `fileExtension` property populated with the extension originally specified in the `name` property. When a Google Drive user requests to download a file, or when the file is downloaded through the sync client, Drive builds a full filename (with extension) based on the name. In cases where the extension is missing, Drive attempts to determine the extension based on the file's MIME type.",
+  "httpMethod": "POST",
+  "parameters": {
+    "enforceSingleParent": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Creating files in multiple folders is no longer supported.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "ignoreDefaultVisibility": {
+      "default": "false",
+      "description": "Whether to ignore the domain's default visibility settings for the created file. Domain administrators can choose to make all uploaded files visible to the domain by default; this parameter bypasses that behavior for the request. Permissions are still inherited from parent folders.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "includeLabels": {
+      "description": "A comma-separated list of IDs of labels to include in the `labelInfo` part of the response.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "includePermissionsForView": {
+      "description": "Specifies which additional view's permissions to include in the response. Only `published` is supported.",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "keepRevisionForever": {
+      "default": "false",
+      "description": "Whether to set the `keepForever` field in the new head revision. This is only applicable to files with binary content in Google Drive. Only 200 revisions for the file can be kept forever. If the limit is reached, try deleting pinned revisions.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "ocrLanguage": {
+      "description": "A language hint for OCR processing during image import (ISO 639-1 code).",
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "supportsAllDrives": {
+      "default": "false",
+      "description": "Whether the requesting application supports both My Drives and shared drives.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "supportsTeamDrives": {
+      "default": "false",
+      "deprecated": true,
+      "description": "Deprecated: Use `supportsAllDrives` instead.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    },
+    "useContentAsIndexableText": {
+      "default": "false",
+      "description": "Whether to use the uploaded content as indexable text.",
+      "location": "query",
+      "required": false,
+      "type": "boolean"
+    }
+  },
+  "path": "files",
+  "requestBody": {
+    "schema": {
+      "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+      "properties": {
+        "contentRestrictions": {
+          "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+          "items": {
+            "$ref": "ContentRestriction",
+            "description": "A restriction for accessing the content of the file.",
+            "properties": {
+              "ownerRestricted": {
+                "description": "Whether the content restriction can only be modified or removed by a user who owns the file. For files in shared drives, any user with `organizer` capabilities can modify or remove this content restriction.",
+                "type": "boolean"
+              },
+              "readOnly": {
+                "description": "Whether the content of the file is read-only. If a file is read-only, a new revision of the file may not be added, comments may not be added or modified, and the title of the file may not be modified.",
+                "type": "boolean"
+              },
+              "reason": {
+                "description": "Reason for why the content of the file is restricted. This is only mutable on requests that also set `readOnly=true`.",
+                "type": "string"
+              },
+              "restrictingUser": {
+                "$ref": "User",
+                "description": "Output only. The user who set the content restriction. Only populated if `readOnly=true`.",
+                "properties": {
+                  "displayName": {
+                    "description": "Output only. A plain text displayable name for this user.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "emailAddress": {
+                    "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "me": {
+                    "description": "Output only. Whether this user is the requesting user.",
+                    "readOnly": true,
+                    "type": "boolean"
+                  },
+                  "permissionId": {
+                    "description": "Output only. The user's ID as visible in Permission resources.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "photoLink": {
+                    "description": "Output only. A link to the user's profile photo, if available.",
+                    "readOnly": true,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "restrictionTime": {
+                "description": "The time at which the content restriction was set (formatted RFC 3339 timestamp). Only populated if readOnly is true.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "systemRestricted": {
+                "description": "Output only. Whether the content restriction was applied by the system, for example due to an esignature. Users cannot modify or remove system restricted content restrictions.",
+                "type": "boolean"
+              },
+              "type": {
+                "description": "Output only. The type of the content restriction. Currently the only possible value is `globalContentRestriction`.",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The ID of the file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+          "items": {
+            "$ref": "User",
+            "description": "Information about a Drive user.",
+            "properties": {
+              "displayName": {
+                "description": "Output only. A plain text displayable name for this user.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "emailAddress": {
+                "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "kind": {
+                "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "me": {
+                "description": "Output only. Whether this user is the requesting user.",
+                "readOnly": true,
+                "type": "boolean"
+              },
+              "permissionId": {
+                "description": "Output only. The user's ID as visible in Permission resources.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "photoLink": {
+                "description": "Output only. A link to the user's profile photo, if available.",
+                "readOnly": true,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+          "items": {
+            "$ref": "Permission",
+            "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+            "properties": {
+              "allowFileDiscovery": {
+                "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+                "type": "boolean"
+              },
+              "deleted": {
+                "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+                "type": "boolean"
+              },
+              "displayName": {
+                "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+                "type": "string"
+              },
+              "domain": {
+                "description": "Output only. The domain to which this permission refers.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "emailAddress": {
+                "description": "Output only. The email address of the user or group to which this permission refers.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "expirationTime": {
+                "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+                "type": "string"
+              },
+              "inheritedPermissionsDisabled": {
+                "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+                "type": "string"
+              },
+              "pendingOwner": {
+                "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+                "type": "boolean"
+              },
+              "permissionDetails": {
+                "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+                "items": {
+                  "type": "object"
+                },
+                "readOnly": true,
+                "type": "array"
+              },
+              "photoLink": {
+                "description": "Output only. A link to the user's profile photo, if available.",
+                "type": "string"
+              },
+              "role": {
+                "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+                "type": "string"
+              },
+              "teamDrivePermissionDetails": {
+                "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+                "items": {
+                  "type": "object"
+                },
+                "readOnly": true,
+                "type": "array"
+              },
+              "type": {
+                "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+                "type": "string"
+              },
+              "view": {
+                "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+          "type": "object"
+        },
+        "trashed": {
+          "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "File"
+  },
+  "response": {
+    "schema": {
+      "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+      "properties": {
+        "contentRestrictions": {
+          "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+          "items": {
+            "$ref": "ContentRestriction",
+            "description": "A restriction for accessing the content of the file.",
+            "properties": {
+              "ownerRestricted": {
+                "description": "Whether the content restriction can only be modified or removed by a user who owns the file. For files in shared drives, any user with `organizer` capabilities can modify or remove this content restriction.",
+                "type": "boolean"
+              },
+              "readOnly": {
+                "description": "Whether the content of the file is read-only. If a file is read-only, a new revision of the file may not be added, comments may not be added or modified, and the title of the file may not be modified.",
+                "type": "boolean"
+              },
+              "reason": {
+                "description": "Reason for why the content of the file is restricted. This is only mutable on requests that also set `readOnly=true`.",
+                "type": "string"
+              },
+              "restrictingUser": {
+                "$ref": "User",
+                "description": "Output only. The user who set the content restriction. Only populated if `readOnly=true`.",
+                "properties": {
+                  "displayName": {
+                    "description": "Output only. A plain text displayable name for this user.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "emailAddress": {
+                    "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "me": {
+                    "description": "Output only. Whether this user is the requesting user.",
+                    "readOnly": true,
+                    "type": "boolean"
+                  },
+                  "permissionId": {
+                    "description": "Output only. The user's ID as visible in Permission resources.",
+                    "readOnly": true,
+                    "type": "string"
+                  },
+                  "photoLink": {
+                    "description": "Output only. A link to the user's profile photo, if available.",
+                    "readOnly": true,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "restrictionTime": {
+                "description": "The time at which the content restriction was set (formatted RFC 3339 timestamp). Only populated if readOnly is true.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "systemRestricted": {
+                "description": "Output only. Whether the content restriction was applied by the system, for example due to an esignature. Users cannot modify or remove system restricted content restrictions.",
+                "type": "boolean"
+              },
+              "type": {
+                "description": "Output only. The type of the content restriction. Currently the only possible value is `globalContentRestriction`.",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The ID of the file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+          "items": {
+            "$ref": "User",
+            "description": "Information about a Drive user.",
+            "properties": {
+              "displayName": {
+                "description": "Output only. A plain text displayable name for this user.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "emailAddress": {
+                "description": "Output only. The email address of the user. This may not be present in certain contexts if the user has not made their email address visible to the requester.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "kind": {
+                "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `drive#user`.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "me": {
+                "description": "Output only. Whether this user is the requesting user.",
+                "readOnly": true,
+                "type": "boolean"
+              },
+              "permissionId": {
+                "description": "Output only. The user's ID as visible in Permission resources.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "photoLink": {
+                "description": "Output only. A link to the user's profile photo, if available.",
+                "readOnly": true,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+          "items": {
+            "$ref": "Permission",
+            "description": "A permission for a file. A permission grants a user, group, domain, or the world access to a file or a folder hierarchy. For more information, see [Share files, folders, and drives](https://developers.google.com/workspace/drive/api/guides/manage-sharing). By default, permission requests only return a subset of fields. Permission `kind`, `ID`, `type`, and `role` are always returned. To retrieve specific fields, see [Return specific fields](https://developers.google.com/workspace/drive/api/guides/fields-parameter). Some resource methods (such as `permissions.update`) require a `permissionId`. Use the `permissions.list` method to retrieve the ID for a file, folder, or shared drive.",
+            "properties": {
+              "allowFileDiscovery": {
+                "description": "Whether the permission allows the file to be discovered through search. This is only applicable for permissions of type `domain` or `anyone`.",
+                "type": "boolean"
+              },
+              "deleted": {
+                "description": "Output only. Whether the account associated with this permission has been deleted. This field only pertains to permissions of type `user` or `group`.",
+                "type": "boolean"
+              },
+              "displayName": {
+                "description": "Output only. The \"pretty\" name of the value of the permission. The following is a list of examples for each type of permission: * `user` - User's full name, as defined for their Google Account, such as \"Dana A.\" * `group` - Name of the Google Group, such as \"The Company Administrators.\" * `domain` - String domain name, such as \"cymbalgroup.com.\" * `anyone` - No `displayName` is present.",
+                "type": "string"
+              },
+              "domain": {
+                "description": "Output only. The domain to which this permission refers.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "emailAddress": {
+                "description": "Output only. The email address of the user or group to which this permission refers.",
+                "readOnly": true,
+                "type": "string"
+              },
+              "expirationTime": {
+                "description": "The time at which this permission will expire (RFC 3339 date-time). Expiration times have the following restrictions: - They can only be set on user and group permissions - The time must be in the future - The time cannot be more than a year in the future",
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "description": "Output only. The ID of this permission. This is a unique identifier for the grantee, and is published in the [User resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/User) as `permissionId`. IDs should be treated as opaque values.",
+                "type": "string"
+              },
+              "inheritedPermissionsDisabled": {
+                "description": "When `true`, only organizers, owners, and users with permissions added directly on the item can access it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "description": "Output only. Identifies what kind of resource this is. Value: the fixed string `\"drive#permission\"`.",
+                "type": "string"
+              },
+              "pendingOwner": {
+                "description": "Whether the account associated with this permission is a pending owner. Only populated for permissions of type `user` for files that aren't in a shared drive.",
+                "type": "boolean"
+              },
+              "permissionDetails": {
+                "description": "Output only. Details of whether the permissions on this item are inherited or are directly on this item.",
+                "items": {
+                  "type": "object"
+                },
+                "readOnly": true,
+                "type": "array"
+              },
+              "photoLink": {
+                "description": "Output only. A link to the user's profile photo, if available.",
+                "type": "string"
+              },
+              "role": {
+                "description": "The role granted by this permission. Supported values include: * `owner` * `organizer` * `fileOrganizer` * `writer` * `commenter` * `reader` For more information, see [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles).",
+                "type": "string"
+              },
+              "teamDrivePermissionDetails": {
+                "description": "Output only. Deprecated: Output only. Use `permissionDetails` instead.",
+                "items": {
+                  "type": "object"
+                },
+                "readOnly": true,
+                "type": "array"
+              },
+              "type": {
+                "description": "The type of the grantee. Supported values include: * `user` * `group` * `domain` * `anyone` When creating a permission, if `type` is `user` or `group`, you must provide an `emailAddress` for the user or group. If `type` is `domain`, you must provide a `domain`. If `type` is `anyone`, no extra information is required.",
+                "type": "string"
+              },
+              "view": {
+                "description": "Indicates the view for this permission. Only populated for permissions that belong to a view. The only supported values are `published` and `metadata`: * `published`: The permission's role is `publishedReader`. * `metadata`: The item is only visible to the `metadata` view because the item has limited access and the scope has at least read access to the parent. The `metadata` view is only supported on folders. For more information, see [Views](https://developers.google.com/workspace/drive/api/guides/ref-roles#views).",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+          "type": "object"
+        },
+        "trashed": {
+          "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "schemaRef": "File"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.appdata",
+    "https://www.googleapis.com/auth/drive.file"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 36
+gws schema --resolve-refs drive.File
+@@exit 1
+3
+@@stdout 186
+{
+  "error": {
+    "code": 400,
+    "message": "Schema path must be at least 'service.Message' or 'service.resource.method', got '--resolve-refs'",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 117
+error[validation]: Schema path must be at least 'service.Message' or 'service.resource.method', got '--resolve-refs'
+
+@@files 0
+
+@@requests 0
+
+@@case 29
+gws schema drive.File --bogus
+@@exit 1
+0
+@@stdout 2466
+{
+  "description": "The metadata for a file. Some resource methods (such as `files.update`) require a `fileId`. Use the `files.list` method to retrieve the ID for a file.",
+  "properties": {
+    "contentRestrictions": {
+      "description": "Restrictions for accessing the content of the file. Only populated if such a restriction exists.",
+      "items": {
+        "$ref": "ContentRestriction"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "The ID of the file.",
+      "type": "string"
+    },
+    "name": {
+      "description": "The name of the file. This isn't necessarily unique within a folder. Note that for immutable items such as the top-level folders of shared drives, the My Drive root folder, and the Application Data folder, the name is constant.",
+      "type": "string"
+    },
+    "owners": {
+      "description": "Output only. The owner of this file. Only certain legacy files may have more than one owner. This field isn't populated for items in shared drives.",
+      "items": {
+        "$ref": "User"
+      },
+      "type": "array"
+    },
+    "parents": {
+      "description": "The ID of the parent folder containing the file. A file can only have one parent folder; specifying multiple parents isn't supported. If not specified as part of a create request, the file is placed directly in the user's My Drive folder. If not specified as part of a copy request, the file inherits any discoverable parent of the source file. Update requests must use the `addParents` and `removeParents` parameters to modify the parents list.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "permissions": {
+      "description": "Output only. The full list of permissions for the file. This is only available if the requesting user can share the file. Not populated for items in shared drives.",
+      "items": {
+        "$ref": "Permission"
+      },
+      "type": "array"
+    },
+    "properties": {
+      "description": "A collection of arbitrary key-value pairs which are visible to all apps.\nEntries with null values are cleared in update and copy requests.",
+      "type": "object"
+    },
+    "trashed": {
+      "description": "Whether the file has been trashed, either explicitly or from a trashed parent folder. Only the owner may trash a file, but other users can still access the file in the owner's trash until it's permanently deleted.",
+      "type": "boolean"
+    }
+  },
+  "type": "object"
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 41
+gws schema sheets.spreadsheets.values.get
+@@exit 1
+0
+@@stdout 2293
+{
+  "description": "Returns a range of values from a spreadsheet. The caller must specify the spreadsheet ID and a range.",
+  "httpMethod": "GET",
+  "parameterOrder": [
+    "spreadsheetId",
+    "range"
+  ],
+  "parameters": {
+    "dateTimeRenderOption": {
+      "description": "How dates, times, and durations should be represented in the output. This is ignored if value_render_option is FORMATTED_VALUE. The default dateTime render option is SERIAL_NUMBER.",
+      "enum": [
+        "SERIAL_NUMBER",
+        "FORMATTED_STRING"
+      ],
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "majorDimension": {
+      "description": "The major dimension that results should use. For example, if the spreadsheet data in Sheet1 is: `A1=1,B1=2,A2=3,B2=4`, then requesting `range=Sheet1!A1:B2?majorDimension=ROWS` returns `[[1,2],[3,4]]`, whereas requesting `range=Sheet1!A1:B2?majorDimension=COLUMNS` returns `[[1,3],[2,4]]`.",
+      "enum": [
+        "DIMENSION_UNSPECIFIED",
+        "ROWS",
+        "COLUMNS"
+      ],
+      "location": "query",
+      "required": false,
+      "type": "string"
+    },
+    "range": {
+      "description": "The [A1 notation or R1C1 notation](https://developers.google.com/workspace/sheets/api/guides/concepts#cell) of the range to retrieve values from.",
+      "location": "path",
+      "required": true,
+      "type": "string"
+    },
+    "spreadsheetId": {
+      "description": "The ID of the spreadsheet to retrieve data from.",
+      "location": "path",
+      "required": true,
+      "type": "string"
+    },
+    "valueRenderOption": {
+      "description": "How values should be represented in the output. The default render option is FORMATTED_VALUE.",
+      "enum": [
+        "FORMATTED_VALUE",
+        "UNFORMATTED_VALUE",
+        "FORMULA"
+      ],
+      "location": "query",
+      "required": false,
+      "type": "string"
+    }
+  },
+  "path": "v4/spreadsheets/{spreadsheetId}/values/{range}",
+  "response": {
+    "schemaRef": "ValueRange"
+  },
+  "scopes": [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/spreadsheets.readonly"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 36
+gws schema gmail.users.messages.send
+@@exit 1
+0
+@@stdout 1044
+{
+  "description": "Sends the specified message to the recipients in the `To`, `Cc`, and `Bcc` headers. For more information, see [Create and send email messages](https://developers.google.com/workspace/gmail/api/guides/sending).",
+  "httpMethod": "POST",
+  "parameterOrder": [
+    "userId"
+  ],
+  "parameters": {
+    "userId": {
+      "default": "me",
+      "description": "The user's email address. The special value `me` can be used to indicate the authenticated user.",
+      "location": "path",
+      "required": true,
+      "type": "string"
+    }
+  },
+  "path": "gmail/v1/users/{userId}/messages/send",
+  "requestBody": {
+    "schemaRef": "Message"
+  },
+  "response": {
+    "schemaRef": "Message"
+  },
+  "scopes": [
+    "https://mail.google.com/",
+    "https://www.googleapis.com/auth/gmail.addons.current.action.compose",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.send.self"
+  ]
+}
+
+@@stderr 0
+
+@@files 0
+
+@@requests 0
+
+@@case 22
+gws schema drive.files
+@@exit 1
+3
+@@stdout 236
+{
+  "error": {
+    "code": 400,
+    "message": "'files' is a resource. To see its methods, try 'gws schema drive.files.list' (or similar). To see a type definition, try 'gws schema drive.<Type>'.",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 167
+error[validation]: 'files' is a resource. To see its methods, try 'gws schema drive.files.list' (or similar). To see a type definition, try 'gws schema drive.<Type>'.
+
+@@files 0
+
+@@requests 0
+
+@@case 32
+gws schema drive.files.list.more
+@@exit 1
+3
+@@stdout 133
+{
+  "error": {
+    "code": 400,
+    "message": "Sub-resource 'list' not found. Available: []",
+    "reason": "validationError"
+  }
+}
+
+@@stderr 64
+error[validation]: Sub-resource 'list' not found. Available: []
+
+@@files 0
+
+@@requests 0
+

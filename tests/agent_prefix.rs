@@ -3,7 +3,7 @@
 //! sure that it reads the command as zsh does.
 
 mod common;
-use common::{run_in, skipped, Fixture, Out, RUSH};
+use common::{run_in, skipped, Fixture, Out, StandIns, DANGEROUS, RUSH};
 use std::path::{Path, PathBuf};
 
 const ZSH: &str = "/bin/zsh";
@@ -58,6 +58,41 @@ impl Env {
             if stdin_null { " < /dev/null" } else { "" },
             self.cwd_file().display()
         )
+    }
+
+    /// Stand-ins in the first directory of the `PATH` of the snapshot.
+    fn stand_ins(&self) -> StandIns {
+        StandIns::install(&self.fx.dir.join("snapbin"), DANGEROUS)
+    }
+
+    /// A file that a destructive case names, so that nothing of value is at risk.
+    fn victim(&self) -> String {
+        let p = self.fx.dir.join("victim");
+        std::fs::write(&p, "keep").unwrap();
+        p.display().to_string()
+    }
+
+    /// `rush_inv` for a command that the guard must deny: strict mode, and the
+    /// stand-ins also in the `PATH` that rush inherits.
+    fn rush_guarded(&self, inv: &str) -> (Out, String) {
+        let stand = self.stand_ins();
+        let path = stand.path();
+        let trace = self.trace_file();
+        let _ = std::fs::remove_file(&trace);
+        let o = run_in(
+            &self.fx.dir,
+            RUSH,
+            &["--agent-prefix", inv],
+            None,
+            &[
+                ("RUSH_AGENT_TRACE", trace.to_str().unwrap()),
+                ("RUSH_GUARD_TRASH", "0"),
+                ("PATH", path.as_str()),
+            ],
+        );
+        stand.assert_not_run();
+        let trace = std::fs::read_to_string(&trace).unwrap_or_default();
+        (o, trace.trim_end().to_string())
     }
 
     fn cwd_file(&self) -> PathBuf {
@@ -675,7 +710,8 @@ fn snapshotless_and_direct_bang_commands_run_natively_in_rush_agent() {
     }
 
     // 4. Destructive direct `! <cmd>` is still blocked by the guard
-    let (r, _, _) = env.rush_inv("! sudo rm -rf /", None);
+    let victim = env.victim();
+    let (r, _) = env.rush_guarded(&format!("! sudo rm -rf {victim}"));
     assert_eq!(r.code, 126, "guard must block destructive bang command");
 }
 
@@ -1555,11 +1591,12 @@ fn claude_v21_invocation_forms_match_zsh_and_keep_guards() {
     );
 
     // Guard must still block destructive commands inside v2.1+ invocation wrappers.
+    let victim = env.victim();
     let guarded_inv = format!(
-        "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \\builtin export GIT_TERMINAL_PROMPT=0 && eval 'sudo rm -rf /' </dev/null && pwd -P >| {}",
+        "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \\builtin export GIT_TERMINAL_PROMPT=0 && eval 'sudo rm -rf {victim}' </dev/null && pwd -P >| {}",
         cwd_str
     );
-    let (o, _, tr) = env.rush_inv(&guarded_inv, None);
+    let (o, tr) = env.rush_guarded(&guarded_inv);
     assert_eq!(route(&tr), "blocked", "guard must block v2.1+ form: {tr}");
     assert_eq!(o.code, 126);
 
@@ -1647,7 +1684,8 @@ fn safe_literal_source_scripts_run_in_process_and_unsafe_defer_or_block() {
     std::fs::write(dir.join("sub/.env"), "SUB_VAR=from_sub\n").unwrap();
 
     // 7. Destructive command inside sourced file -> must be blocked by guard
-    std::fs::write(dir.join("evil.sh"), "sudo rm -rf /\n").unwrap();
+    let victim = env.victim();
+    std::fs::write(dir.join("evil.sh"), format!("sudo rm -rf {victim}\n")).unwrap();
 
     let abs_helper = dir.join("helper.sh").display().to_string();
 
@@ -1708,7 +1746,7 @@ fn safe_literal_source_scripts_run_in_process_and_unsafe_defer_or_block() {
 
     // Destructive command inside sourced file MUST be blocked (exit 126)
     let evil_inv = env.inv("source ./evil.sh", true);
-    let (o, _, tr) = env.rush_inv(&evil_inv, None);
+    let (o, tr) = env.rush_guarded(&evil_inv);
     assert_eq!(
         route(&tr),
         "blocked",
@@ -1730,8 +1768,7 @@ fn claude_v21_env_rm_guard_and_bash_versinfo_preambles() {
     let rm_dir = env.fx.dir.join("rm-guard-dir");
     std::fs::create_dir_all(&rm_dir).unwrap();
     let rm_bin = rm_dir.join("rm");
-    std::fs::write(&rm_bin, "#!/bin/sh\nexec /bin/rm \"$@\"\n").unwrap();
-    std::fs::set_permissions(&rm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = StandIns::install(&rm_dir, &["rm"]);
     let rm_dir_str = rm_dir.display().to_string();
 
     let hydrate = |name: &str, old_cwd: &str| {
@@ -1845,17 +1882,19 @@ fn claude_v21_env_rm_guard_and_bash_versinfo_preambles() {
         "tampered rm-guard must defer: {tr:?}"
     );
 
-    // `guard.rs` must still block destructive `rm -rf /` even with `rm-guard` PATH wrapper!
+    // `guard.rs` must still block a destructive `rm` even with the `rm-guard` PATH wrapper.
+    let victim = env.victim();
     let guarded_rm_inv = format!(
-        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'rm -rf /' < /dev/null && pwd -P >| {cwd_str}"
+        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'rm -rf {victim}' < /dev/null && pwd -P >| {cwd_str}"
     );
-    let (o, _, tr) = env.rush_inv(&guarded_rm_inv, None);
+    let (o, tr) = env.rush_guarded(&guarded_rm_inv);
     assert_eq!(
         route(&tr),
         "blocked",
-        "guard must block rm -rf / under rm-guard: {tr:?}"
+        "guard must block rm under rm-guard: {tr:?}"
     );
     assert_eq!(o.code, 126);
+    wrapper.assert_not_run();
 
     // 4. `BASH_VERSINFO` set in process environment -> fall back to zsh for 100% parity.
     let combo_inv = hydrate("v21-bash-versinfo-guard.inv", "/tmp/claude-v21-combo-cwd");

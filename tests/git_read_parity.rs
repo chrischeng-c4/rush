@@ -10,7 +10,6 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{run_in, RUSH};
@@ -39,7 +38,7 @@ impl Drop for TempDir {
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) {
-    let out = Command::new("/usr/bin/git")
+    let out = common::command("/usr/bin/git")
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -63,7 +62,7 @@ fn git_cmd(dir: &Path, args: &[&str]) {
 }
 
 fn git_cmd_with_date(dir: &Path, args: &[&str], date: &str) {
-    let out = Command::new("/usr/bin/git")
+    let out = common::command("/usr/bin/git")
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -705,7 +704,7 @@ fn git_fallbacks_for_attributes_config_binary_crlf_rename_signature() {
 #[cfg(target_os = "macos")]
 #[test]
 fn rush_binary_links_only_libsystem_no_static_libz() {
-    let out = Command::new("otool")
+    let out = common::command("otool")
         .args(["-L", RUSH])
         .output()
         .expect("run otool -L");

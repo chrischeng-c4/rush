@@ -866,8 +866,9 @@ impl Shell {
             let Some(argv) = self.pure_argv(sc)? else {
                 return Ok(None);
             };
-            if crate::google::stream_marker(name)
-                .is_some_and(|marker| argv.iter().skip(1).any(|v| v == marker))
+            if crate::google::streams(&argv)
+                || crate::google::stream_marker(name)
+                    .is_some_and(|marker| argv.iter().skip(1).any(|v| v == marker))
             {
                 // Stream into the command substitution pipe in its own child.
                 return Ok(None);

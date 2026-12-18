@@ -8,6 +8,10 @@ license = "MIT"
 [dependencies]
 libc = "0.2"
 
+# gws 憑證（024，目前只有 macOS）：AES-256-GCM 與服務帳戶的 RS256。不自行實作加密。
+[target.'cfg(target_os = "macos")'.dependencies]
+ring = "0.17"
+
 [profile.release]
 opt-level = 3
 lto = true

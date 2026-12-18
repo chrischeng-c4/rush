@@ -1145,13 +1145,9 @@ mod imp {
         }
 
         let dir = ipc::daemon_dir(dir_override.as_deref());
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            sys::err(&format!("--daemon: cannot create {}: {e}", dir.display()));
+        if let Err(e) = prepare_private_dir(&dir) {
+            sys::err(&format!("--daemon: cannot use {}: {e}", dir.display()));
             return 1;
-        }
-        let dir_c = sys::cstr(&dir.to_string_lossy());
-        unsafe {
-            libc::chmod(dir_c.as_ptr(), 0o700);
         }
 
         // Exclusive flock on daemon.lock — if another live daemon holds it, exit 0 cleanly!
@@ -1448,6 +1444,10 @@ mod imp {
                             if cfd < 0 {
                                 break;
                             }
+                            if !ipc::peer_is_self(ipc::peer_uid(cfd), unsafe { libc::geteuid() }) {
+                                sys::close(cfd);
+                                continue;
+                            }
                             ipc::set_nonblock(cfd);
                             sys::set_cloexec(cfd);
                             kq_add_read(kq, cfd);
@@ -1533,6 +1533,30 @@ mod imp {
         let _ = std::fs::remove_file(&pid_path);
         sys::close(lock_fd);
         0
+    }
+
+    /// Create the runtime directory with mode 0700, or accept an existing
+    /// one only when it is a real directory that this user owns and no
+    /// other user can write to. Files that another user could have placed
+    /// there are never trusted.
+    fn prepare_private_dir(dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if !ipc::trusted_daemon_dir(dir) {
+            return Err("not a private directory owned by this user".into());
+        }
+        let dir_c = sys::cstr(&dir.to_string_lossy());
+        unsafe {
+            libc::chmod(dir_c.as_ptr(), 0o700);
+        }
+        Ok(())
     }
 
     fn open_fifo_rdwr(path: &Path) -> Result<i32, String> {

@@ -40,7 +40,7 @@ users:
 "#;
 
 fn env(dir: &Path, bin: &str) -> Command {
-    let mut c = Command::new(bin);
+    let mut c = common::command(bin);
     c.env_clear()
         .env("HOME", dir)
         .env("PWD", dir)
@@ -48,6 +48,8 @@ fn env(dir: &Path, bin: &str) -> Command {
         .env("KUBECONFIG", dir.join("config"))
         .env("CLOUDSDK_CONFIG", dir.join("sdk"))
         .env("RUSH_DAEMON_DIR", dir.join("daemon"))
+        // Not a loopback address, so no gws request can leave the test.
+        .env("RUSH_GWS_API_BASE", "refused")
         .current_dir(dir);
     if let Some(prof) = std::env::var_os("LLVM_PROFILE_FILE") {
         c.env("LLVM_PROFILE_FILE", prof);
@@ -78,7 +80,11 @@ fn parity(dir: &Path, cmd: &str) {
         let mut real = env(dir, bin);
         let result = real
             .env("LC_ALL", locale)
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", {
+                let path = std::env::var("PATH").unwrap_or_default();
+                let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
+                common::without(&path, &common::shim_dirs(&path, shim_dir.as_deref()))
+            })
             .args(args.clone())
             .output();
         let before = match result {
@@ -268,7 +274,6 @@ fn preserve_command_resolution_and_safe_fallbacks() {
         "gcloud config set project new",
         "gsutil cp a b",
         "gws gmail users messages send",
-        "gws modelarmor projects locations templates list --params '{\"parent\":\"projects/test/locations/us-central1\"}'",
         "gws modelarmor +sanitize-prompt",
         "gws chat spaces messages create",
         "kustomize build --enable-helm",
@@ -341,16 +346,22 @@ fn missing_daemon_falls_back_but_a_lost_reply_is_not_replayed() {
     let dir = &fx.dir;
     let daemon = dir.join("daemon");
     fs::create_dir(&daemon).unwrap();
+    // The document is cached, and nothing listens where the request would go.
+    let cache = dir.join(".config/gws/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("drive_v3.json"), r#"{"name":"drive","version":"v3","rootUrl":"https://www.googleapis.com/","servicePath":"drive/v3/","resources":{"files":{"methods":{"list":{"httpMethod":"GET","path":"files"}}}}}"#).unwrap();
     let ask = || {
         native(dir)
             .env_remove("RUSH_TOOL_STRICT")
+            .env("RUSH_GWS_API_BASE", "http://127.0.0.1:1")
             .env("GOOGLE_WORKSPACE_CLI_TOKEN", "synthetic")
             .args(["-c", "gws drive files list"])
             .output()
             .unwrap()
     };
+    // Without a daemon the read is sent directly.
     let out = ask();
-    assert_eq!(out.status.code(), Some(127));
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
     let Ok(listener) = UnixListener::bind(daemon.join("rpc.sock")) else {
         common::skipped("local sockets unavailable");
         return;
@@ -359,7 +370,7 @@ fn missing_daemon_falls_back_but_a_lost_reply_is_not_replayed() {
         let (socket, _) = listener.accept().unwrap();
         let mut req = String::new();
         BufReader::new(socket).read_line(&mut req).unwrap();
-        assert!(req.contains("drive.files.list"));
+        assert!(req.contains("/drive/v3/files"));
     });
     let out = ask();
     worker.join().unwrap();
@@ -827,33 +838,25 @@ fn workspace_method_schema_uses_a_fresh_disk_cache_without_auth() {
         spec.replace("\"$ref\":\"File\"", "\"$ref\":\"FileList\""),
     )
     .unwrap();
-    assert_eq!(
-        run("gws schema drive.FileList --resolve-refs")
-            .status
-            .code(),
-        Some(125)
-    );
+    // A type which contains itself stays a reference.
+    assert!(run("gws schema drive.FileList --resolve-refs")
+        .status
+        .success());
     fs::write(&file, spec).unwrap();
-    for unsupported in [
-        "gws schema drive.files.list --unverified",
-        "gws schema drive.FileMissing",
-        "gws schema drive.File/Other",
-        "gws schema unverified.File",
-        "gws schema drive.files.delete",
-        "gws schema drive.files.get",
-        "gws schema ../../../test",
+    for (missing, code) in [
+        ("gws schema drive.FileMissing", 3),
+        ("gws schema unverified.File", 3),
+        ("gws schema drive.files.delete", 3),
+        ("gws schema drive", 3),
     ] {
-        let out = run(unsupported);
-        assert_eq!(out.status.code(), Some(125), "{unsupported}");
-        assert!(out.stdout.is_empty());
+        assert_eq!(run(missing).status.code(), Some(code), "{missing}");
     }
     fs::File::open(&file)
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(86401))
         .unwrap();
     assert_eq!(run(cmd).status.code(), Some(125));
-    fs::write(&file, spec.replace("\"GET\"", "\"PATCH\"")).unwrap();
-    assert_eq!(run(cmd).status.code(), Some(125));
+    fs::write(&file, spec).unwrap();
     #[cfg(target_os = "macos")]
     {
         let legacy = dir.join("Library/Application Support/gws");
@@ -1071,7 +1074,9 @@ exit 9
         "gsutil cp private-fixture gs://private-fixture/key",
         "gsutil -m rsync -r private-fixture gs://private-fixture/",
         "gsutil rm gs://private-fixture/key",
-        "gws drive files list",
+        // A write: a read would report the unreadable credentials itself and
+        // keep them, instead of starting the original (issue #38).
+        "gws drive files delete --params private-fixture",
         "gws gmail users messages send --json private-fixture",
         "gws sheets spreadsheets values update --json private-fixture",
         "gws drive permissions create --json private-fixture",

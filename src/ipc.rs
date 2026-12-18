@@ -475,13 +475,18 @@ impl<'a> JsonParser<'a> {
 // Secret Redaction
 // ---------------------------------------------------------------------------
 
-/// Redact sensitive tokens (`TOKEN=`, `Bearer `, `ghp_`, `github_pat_`,
-/// `glpat-`, `ya29.`) from logs, error messages, and debug traces.
+/// Redact sensitive tokens (`TOKEN=`, `Bearer `, the GitHub prefixes
+/// `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, `ya29.`)
+/// from logs, error messages, and debug traces.
 pub fn redact_secrets(input: &str) -> String {
     const PREFIXES: &[&str] = &[
         "TOKEN=",
         "Bearer ",
         "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "glpat-",
         "ya29.",
@@ -550,6 +555,67 @@ pub(crate) fn runtime_dir(tmp: Option<&str>) -> PathBuf {
         .unwrap_or("/tmp")
         .trim_end_matches('/');
     PathBuf::from(format!("{trimmed}/rush-{uid}"))
+}
+
+/// The daemon directory is trusted when it is a real directory (not a
+/// symlink) owned by `euid` that no other user can write to.
+pub(crate) fn private_dir_meta(is_dir: bool, uid: u32, mode: u32, euid: u32) -> bool {
+    is_dir && uid == euid && mode & 0o022 == 0
+}
+
+/// Requests, telemetry and logs go to the daemon directory only when this
+/// user owns it and only this user can change its entries.
+pub(crate) fn trusted_daemon_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    dir.symlink_metadata()
+        .is_ok_and(|m| private_dir_meta(m.is_dir(), m.uid(), m.mode(), euid))
+}
+
+/// The effective uid of the process at the other end of a Unix socket.
+pub(crate) fn peer_uid(fd: i32) -> Option<u32> {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0 {
+            return Some(uid);
+        }
+        None
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut libc::ucred as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            return Some(cred.uid);
+        }
+        None
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// Only a peer that runs as this user may send or receive daemon messages.
+pub(crate) fn peer_is_self(peer: Option<u32>, euid: u32) -> bool {
+    peer == Some(euid)
 }
 
 pub fn session_id() -> String {
@@ -723,15 +789,14 @@ pub(crate) fn rpc_attempt(
     sent: &mut bool,
 ) -> Result<Json, String> {
     *sent = false;
+    if !trusted_daemon_dir(dir) {
+        return Err("untrusted daemon directory".into());
+    }
     let sock_path = dir.join("rpc.sock");
     if let Ok(fd) = connect_unix_stream(&sock_path, timeout_ms) {
-        #[cfg(target_os = "macos")]
-        if google_request(req) {
-            let (mut uid, mut gid) = (0, 0);
-            if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) != 0 || uid != libc::geteuid() } {
-                sys::close(fd);
-                return Err("untrusted daemon peer".into());
-            }
+        if !peer_is_self(peer_uid(fd), unsafe { libc::geteuid() }) {
+            sys::close(fd);
+            return Err("untrusted daemon peer".into());
         }
         let mut payload = req.to_json_string();
         payload.push('\n');
@@ -792,17 +857,8 @@ fn rpc_fifo_attempt(
     if !rpc_fifo.exists() {
         return Err("rpc.fifo not found".into());
     }
-    if google_request(req) {
-        use std::os::unix::fs::MetadataExt;
-        let dir_meta = dir
-            .symlink_metadata()
-            .map_err(|_| "unavailable daemon directory")?;
-        if !dir_meta.is_dir()
-            || dir_meta.uid() != unsafe { libc::geteuid() }
-            || dir_meta.mode() & 0o022 != 0
-        {
-            return Err("untrusted daemon directory".into());
-        }
+    if !trusted_daemon_dir(dir) {
+        return Err("untrusted daemon directory".into());
     }
     let pid = unsafe { libc::getpid() } as u32;
     let seq = REPLY_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1007,6 +1063,9 @@ pub fn send_telem_end(route: Option<&str>, gate_wait_us: u64, exit_code: i32) {
 }
 
 fn send_dgram_nonblock(path: &Path, payload: &[u8]) {
+    if !path.parent().is_some_and(trusted_daemon_dir) {
+        return;
+    }
     let mut sent = false;
     if let Ok((addr, len)) = make_sockaddr_un(path) {
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
@@ -1124,6 +1183,9 @@ impl Drop for GateGuard {
                 }
             }
             GateTransport::Fifo { dir, pid } => {
+                if !trusted_daemon_dir(dir) {
+                    return;
+                }
                 let fifo = dir.join("rpc.fifo");
                 let fd = sys::open(
                     &fifo.to_string_lossy(),
@@ -1166,6 +1228,9 @@ fn try_gate(tool: &str) -> Option<GateGuard> {
         return None;
     }
     let dir = daemon_dir(None);
+    if !trusted_daemon_dir(&dir) {
+        return None;
+    }
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
     let req = Json::Object(vec![
@@ -1179,6 +1244,10 @@ fn try_gate(tool: &str) -> Option<GateGuard> {
     // 1. Try UDS primary transport
     let sock_path = dir.join("rpc.sock");
     if let Ok(fd) = connect_unix_stream(&sock_path, 0) {
+        if !peer_is_self(peer_uid(fd), unsafe { libc::geteuid() }) {
+            sys::close(fd);
+            return None;
+        }
         let mut payload = req.to_json_string();
         payload.push('\n');
         if !sys::write_all(fd, payload.as_bytes()) {
@@ -1276,6 +1345,8 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
     }
 
     let dir = daemon_dir(dir_override.as_deref());
+    // Files in a directory that another user can change are not read or removed.
+    let trusted = trusted_daemon_dir(&dir);
 
     if window.is_some() || versions || clear {
         if reset || (clear && (window.is_some() || versions)) {
@@ -1285,8 +1356,8 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
         let use_hangar = !clear
             && dir_override.is_none()
             && std::env::var_os("RUSH_DAEMON_DIR").is_none()
-            && !dir.join("rpc.sock").exists()
-            && !dir.join("rpc.fifo").exists()
+            && (!trusted || (!dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists()))
+            && trusted_daemon_dir(&hangar)
             && hangar.join("rpc.sock").exists();
         return history_cli(
             if use_hangar { &hangar } else { &dir },
@@ -1297,7 +1368,7 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
             json_mode,
         );
     }
-    if reset {
+    if reset && trusted {
         let req = Json::Object(vec![("op".into(), Json::Str("reset_stats".into()))]);
         match rpc_call(&dir, &req, 3000) {
             Ok(reply) if reply.get_bool("ok") == Some(true) => {}
@@ -1311,6 +1382,7 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
     let req = Json::Object(vec![("op".into(), Json::Str("status".into()))]);
     let status = match rpc_call(&dir, &req, 3000) {
         Ok(v) => v,
+        Err(_) if !trusted => empty_status_json(),
         Err(_) => {
             // Fall back to <dir>/stats.json if daemon not running
             let stats_path = dir.join("stats.json");
@@ -1959,5 +2031,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sock_dir);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redaction_covers_every_github_token_prefix() {
+        let red = redact_secrets("a gho_AAA1 b ghu_BBB2 c ghs_CCC3 d ghr_DDD4 e");
+        for leak in [
+            "gho_", "ghu_", "ghs_", "ghr_", "AAA1", "BBB2", "CCC3", "DDD4",
+        ] {
+            assert!(!red.contains(leak), "{leak} in {red}");
+        }
+        assert!(red.starts_with("a [REDACTED] b"), "{red}");
+        assert!(red.ends_with(" e"), "{red}");
+        // Words that only look like a prefix stay.
+        assert_eq!(redact_secrets("ghost gh_x"), "ghost gh_x");
+    }
+
+    #[test]
+    fn telemetry_skips_a_directory_that_other_users_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixDatagram;
+        let dir = PathBuf::from(format!("/tmp/rui-{}-tl", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let sock = dir.join("telem.sock");
+        let rx = UnixDatagram::bind(&sock).unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 512];
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        send_dgram_nonblock(&sock, b"{\"ev\":\"end\"}");
+        assert!(rx.recv(&mut buf).is_err(), "sent to a shared directory");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        send_dgram_nonblock(&sock, b"{\"ev\":\"end\"}");
+        assert!(rx.recv(&mut buf).is_ok(), "private directory must work");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_skips_a_directory_that_other_users_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let dir = PathBuf::from(format!("/tmp/rui-{}-rp", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        for op in ["gh_read", "gh_write", "glab_read", "status", "gate_acquire"] {
+            let req = Json::Object(vec![("op".into(), Json::Str(op.into()))]);
+            let d = dir.clone();
+            let r = req.clone();
+            let call = std::thread::spawn(move || {
+                let mut sent = true;
+                let res = rpc_attempt(&d, &r, 50, &mut sent);
+                (res.is_err(), sent)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // Closing an accepted connection also ends a client that waits.
+            let connected = listener.accept().is_ok();
+            let (failed, sent) = call.join().unwrap();
+            assert!(!connected, "{op} connected");
+            assert!(failed && !sent, "{op}");
+        }
+        // A request FIFO in the same directory is not used either.
+        let fifo = sys::cstr(&dir.join("rpc.fifo").to_string_lossy());
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let err = rpc_call_fifo(&dir, &Json::Object(vec![]), 50).unwrap_err();
+        assert!(err.contains("untrusted"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_peer_and_directory_owner_must_be_this_user() {
+        // Another user cannot be created in a test; check the decisions.
+        assert!(private_dir_meta(true, 501, 0o40700, 501));
+        assert!(private_dir_meta(true, 501, 0o40755, 501));
+        assert!(!private_dir_meta(true, 502, 0o40700, 501));
+        assert!(!private_dir_meta(true, 501, 0o40770, 501));
+        assert!(!private_dir_meta(true, 501, 0o40777, 501));
+        assert!(!private_dir_meta(false, 501, 0o120700, 501));
+        assert!(peer_is_self(Some(501), 501));
+        assert!(!peer_is_self(Some(0), 501));
+        assert!(!peer_is_self(None, 501));
+        assert!(!trusted_daemon_dir(Path::new("/nonexistent/rush-dir")));
+
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(peer_uid(fds[0]), Some(unsafe { libc::geteuid() }));
+        sys::close(fds[0]);
+        sys::close(fds[1]);
+        assert_eq!(peer_uid(-1), None);
     }
 }

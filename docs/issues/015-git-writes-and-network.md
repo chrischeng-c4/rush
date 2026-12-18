@@ -44,7 +44,7 @@
 - [x] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。
 - [x] 有簽章設定（`commit.gpgsign`、`tag.gpgsign`、`-S`/`--gpg-sign`）時：不接手，交給 `git`；測試驗證。
 - [x] `index.lock` 存在時：與 `git` 相同的錯誤與結束狀態（exit 128）；測試驗證。
-- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git checkout -- <路徑>`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。
+- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git push --mirror` / `--prune` / `+refspec`、`git checkout -- <路徑>` / `-f` / `--force`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。長選項的縮寫（git 接受唯一的前綴，例如 `--mirr`、`--del`）視同完整的選項。
 - [x] 實作形式與範圍記錄於本 issue（見下）。
 - [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
 
@@ -55,6 +55,9 @@
 - `switch` / `checkout`：明確無歧義形式（`switch <branch>`、`switch -c <new>`、`checkout -b <new>`），先驗證 index 與 worktree 乾淨且無 untracked 衝突。
 - `worktree`：`worktree list`、`worktree add <path> <branch>`、`worktree add -b <new> <path>`、`worktree remove <path>`（無 `--force`）。
 - `fetch` / `push`：本機 `file://` / bare repo 路徑之 object 複製、fast-forward 檢查（非 fast-forward 傳回相同錯誤與 exit 1）、`FETCH_HEAD` 與原子 ref 更新。
+- 寫入與刪除只在工作目錄內：`switch`、`worktree add`、`add` 經過的每一層都必須是真的目錄（不是 symlink），新檔案的位置不能已有任何項目（包括懸空的連結）；路徑含 `.git`（不分大小寫）時也交給 `git`。
+- `add`：新檔案依 git 的所有 ignore 來源判斷（全域 excludes 檔、`info/exclude`、每一層 `.gitignore`），不分大小寫。只讀簡單的規則（名稱、`*` 加後綴、開頭或結尾的 `/`）；其他規則交給 `git`。
+- `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
 - 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
 ## 風險

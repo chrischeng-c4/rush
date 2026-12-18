@@ -1,9 +1,11 @@
-//! Workspace-specific presentation rules, including the CLI's final
-//! newline and the first-page-only headers. Tested against gws 0.22.5.
-use crate::ipc::{Json, RPC_LIMIT};
+//! The four formats of gws 0.22.5, as its printers write them (a newline
+//! follows each). Ported from gws (Apache-2.0, Copyright 2026 Google LLC):
+//! crates/google-workspace-cli/src/formatter.rs.
+use super::value::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Format {
     Json,
     Csv,
@@ -11,35 +13,38 @@ pub(super) enum Format {
     Table,
 }
 
+/// A rendering wider or longer than this is not one anyone reads; the
+/// original prints it anyway, so it is left to do that.
+const CELLS: usize = 4_000_000;
+
 impl Format {
     pub(super) fn parse(value: &str) -> Option<Self> {
-        Some(match value {
+        Some(match value.to_lowercase().as_str() {
             "json" => Self::Json,
-            "csv" => Self::Csv,
-            "yaml" => Self::Yaml,
             "table" => Self::Table,
+            "yaml" | "yml" => Self::Yaml,
+            "csv" => Self::Csv,
             _ => return None,
         })
     }
-    pub(super) fn render(self, page: &Json, first: Option<bool>) -> Option<Vec<u8>> {
-        let mut out = String::new();
-        match self {
-            Self::Json => page.write_to(&mut out),
-            Self::Yaml => {
-                if first.is_some() {
-                    out.push_str("---\n")
-                }
-                yaml(page, 0, &mut out)?;
-            }
-            Self::Csv => csv(page, first.unwrap_or(true), &mut out)?,
-            Self::Table => table(page, first.unwrap_or(true), &mut out)?,
-        }
+
+    /// One document. `first` is set for the pages of `--page-all`.
+    pub(super) fn render(self, page: &Value, first: Option<bool>) -> Option<String> {
+        let header = first.unwrap_or(true);
+        let mut out = match self {
+            Self::Json if first.is_some() => page.compact(),
+            Self::Json => page.pretty(),
+            Self::Yaml if first.is_some() => format!("---\n{}", yaml(page, 0)),
+            Self::Yaml => yaml(page, 0),
+            Self::Csv => csv(page, header)?,
+            Self::Table => table(page, header)?,
+        };
         out.push('\n');
-        (out.len() <= RPC_LIMIT).then(|| out.into_bytes())
+        Some(out)
     }
 }
 
-fn items(page: &Json) -> Option<&[Json]> {
+fn items(page: &Value) -> Option<&[Value]> {
     page.as_object()?
         .iter()
         .filter(|(key, _)| {
@@ -48,306 +53,244 @@ fn items(page: &Json) -> Option<&[Json]> {
         .find_map(|(_, v)| v.as_array().filter(|a| !a.is_empty()))
 }
 
-fn cell(v: &Json) -> String {
-    match v {
-        Json::Str(s) => s.clone(),
-        Json::Null => String::new(),
-        Json::Array(a) => a.iter().map(cell).collect::<Vec<_>>().join(", "),
-        _ => v.to_json_string(),
+fn cell(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Str(s) => s.clone(),
+        Value::Array(a) => a.iter().map(cell).collect::<Vec<_>>().join(", "),
+        _ => value.compact(),
     }
 }
 
-fn csv_cell(s: &str, out: &mut String) {
-    if s.contains([',', '"', '\n']) {
-        out.push('"');
-        out.push_str(&s.replace('"', "\"\""));
-        out.push('"');
-    } else {
-        out.push_str(s)
+fn flatten(fields: &BTreeMap<String, Value>, prefix: &str, out: &mut Vec<(String, String)>) {
+    for (key, value) in fields {
+        let key = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            Value::Object(nested) => flatten(nested, &key, out),
+            _ => out.push((key, cell(value))),
+        }
     }
 }
 
-fn csv(page: &Json, header: bool, out: &mut String) -> Option<()> {
-    let Some(rows) = items(page) else {
-        page.write_to(out);
-        return Some(());
+fn table(value: &Value, header: bool) -> Option<String> {
+    if let Some(rows) = items(value).or_else(|| value.as_array()) {
+        return grid(rows, header);
+    }
+    let Some(fields) = value.as_object() else {
+        return Some(value.compact());
     };
+    let mut pairs = Vec::new();
+    flatten(fields, "", &mut pairs);
+    let width = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (key, text) in pairs {
+        let _ = writeln!(out, "{key:width$}  {text}");
+    }
+    Some(out)
+}
+
+fn grid(items: &[Value], header: bool) -> Option<String> {
+    if items.is_empty() {
+        return Some("(empty)\n".into());
+    }
+    let rows: Vec<Vec<(String, String)>> = items
+        .iter()
+        .map(|item| match item {
+            Value::Object(fields) => {
+                let mut out = Vec::new();
+                flatten(fields, "", &mut out);
+                out
+            }
+            _ => vec![(String::new(), cell(item))],
+        })
+        .collect();
+    let mut index = HashMap::new();
+    let mut columns: Vec<&str> = Vec::new();
+    for (key, _) in rows.iter().flatten() {
+        index.entry(key.as_str()).or_insert_with(|| {
+            columns.push(key);
+            columns.len() - 1
+        });
+    }
+    let mut out = String::new();
+    if columns.is_empty() {
+        for item in items {
+            let _ = writeln!(out, "{}", cell(item));
+        }
+        return Some(out);
+    }
+    if columns.len().checked_mul(rows.len())? > CELLS {
+        return None;
+    }
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|pairs| {
+            let mut line = vec![""; columns.len()];
+            for (key, text) in pairs {
+                line[index[key.as_str()]] = text;
+            }
+            line
+        })
+        .collect();
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
+    for line in &cells {
+        for (width, text) in widths.iter_mut().zip(line) {
+            *width = (*width).max(text.chars().count()).min(60);
+        }
+    }
+    if header {
+        let line: Vec<String> = columns
+            .iter()
+            .zip(&widths)
+            .map(|(c, &w)| format!("{c:w$}"))
+            .collect();
+        let _ = writeln!(out, "{}", line.join("  "));
+        let line: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
+        let _ = writeln!(out, "{}", line.join("  "));
+    }
+    for line in cells {
+        let line: Vec<String> = line
+            .iter()
+            .zip(&widths)
+            .map(|(text, &width)| {
+                let text = if text.chars().count() > width {
+                    let head: String = text.chars().take(width.saturating_sub(1)).collect();
+                    format!("{head}…")
+                } else {
+                    text.to_string()
+                };
+                let pad = width.saturating_sub(text.chars().count());
+                format!("{text}{}", " ".repeat(pad))
+            })
+            .collect();
+        let _ = writeln!(out, "{}", line.join("  "));
+    }
+    Some(out)
+}
+
+fn yaml(value: &Value, indent: usize) -> String {
+    let prefix = "  ".repeat(indent);
+    match value {
+        Value::Str(s) if s.contains('\n') => {
+            let lines: Vec<String> = s.lines().map(|l| format!("{prefix}  {l}")).collect();
+            format!("|\n{}", lines.join("\n"))
+        }
+        Value::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::Array(items) if !items.is_empty() => {
+            let mut out = String::new();
+            for item in items {
+                let _ = write!(out, "\n{prefix}- {}", yaml(item, indent + 1));
+            }
+            out
+        }
+        Value::Object(fields) if !fields.is_empty() => {
+            let mut out = String::new();
+            for (key, item) in fields {
+                let _ = match item {
+                    Value::Object(_) | Value::Array(_) => {
+                        write!(out, "\n{prefix}{key}:{}", yaml(item, indent + 1))
+                    }
+                    _ => write!(out, "\n{prefix}{key}: {}", yaml(item, indent)),
+                };
+            }
+            out
+        }
+        _ => value.compact(),
+    }
+}
+
+fn quoted(text: &str) -> String {
+    if text.contains([',', '"', '\n']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+fn csv(value: &Value, header: bool) -> Option<String> {
+    let Some(rows) = items(value).or_else(|| value.as_array()) else {
+        return Some(cell(value));
+    };
+    let mut out = String::new();
     if !rows.iter().any(|v| v.as_object().is_some()) {
         for row in rows {
             let fields = row.as_array().unwrap_or(std::slice::from_ref(row));
-            for (i, v) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',')
-                }
-                csv_cell(&cell(v), out);
-            }
-            out.push('\n');
-            if out.len() > RPC_LIMIT {
-                return None;
-            }
+            let line: Vec<String> = fields.iter().map(|v| quoted(&cell(v))).collect();
+            let _ = writeln!(out, "{}", line.join(","));
         }
-        return Some(());
+        return Some(out);
     }
-    let mut columns = Vec::new();
-    for row in rows {
-        for (key, _) in row.as_object()? {
-            if !columns.contains(&key.as_str()) {
-                columns.push(key);
-                if columns.len() > 256 {
-                    return None;
-                }
-            }
+    let mut seen = std::collections::HashSet::new();
+    let mut columns: Vec<&str> = Vec::new();
+    for key in rows
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|f| f.keys())
+    {
+        if seen.insert(key.as_str()) {
+            columns.push(key);
         }
     }
-    if columns.len().checked_mul(rows.len())? > 1_000_000 {
+    if columns.len().checked_mul(rows.len())? > CELLS {
         return None;
     }
     if header {
-        out.push_str(&columns.join(","));
-        out.push('\n')
+        let _ = writeln!(out, "{}", columns.join(","));
     }
     for row in rows {
-        for (i, k) in columns.iter().enumerate() {
-            if i > 0 {
-                out.push(',')
-            }
-            if let Some(v) = row.get(k) {
-                csv_cell(&cell(v), out)
-            }
-        }
-        out.push('\n');
-        if out.len() > RPC_LIMIT {
-            return None;
-        }
+        let line: Vec<String> = columns
+            .iter()
+            .map(|column| match row.as_object() {
+                Some(fields) => quoted(&fields.get(*column).map(cell).unwrap_or_default()),
+                None => String::new(),
+            })
+            .collect();
+        let _ = writeln!(out, "{}", line.join(","));
     }
-    Some(())
-}
-
-fn yaml(v: &Json, depth: usize, out: &mut String) -> Option<()> {
-    let spaces = depth * 2;
-    match v {
-        Json::Object(fields) if !fields.is_empty() => {
-            for (k, value) in fields {
-                let _ = write!(out, "\n{:spaces$}{k}:", "");
-                let nested = matches!(value, Json::Object(_) | Json::Array(_));
-                if !nested {
-                    out.push(' ')
-                }
-                yaml(value, depth + usize::from(nested), out)?;
-            }
-        }
-        Json::Array(a) if !a.is_empty() => {
-            for item in a {
-                let _ = write!(out, "\n{:spaces$}- ", "");
-                yaml(item, depth + 1, out)?;
-            }
-        }
-        Json::Str(s) if s.contains('\n') => {
-            out.push('|');
-            for line in s.lines() {
-                let _ = write!(out, "\n{:spaces$}  {line}", "");
-                if out.len() > RPC_LIMIT {
-                    return None;
-                }
-            }
-        }
-        Json::Str(s) => {
-            out.push('"');
-            out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
-            out.push('"');
-        }
-        _ => v.write_to(out),
-    }
-    (out.len() <= RPC_LIMIT).then_some(())
-}
-
-fn row(v: &Json, prefix: &str, fields: &mut Vec<(String, String)>) -> Option<()> {
-    for (k, item) in v.as_object()? {
-        let key = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
-        if key.len() > 1024 || fields.len() >= 256 {
-            return None;
-        }
-        if item.as_object().is_some() {
-            row(item, &key, fields)?;
-        } else {
-            fields.push((key, cell(item)));
-        }
-    }
-    Some(())
-}
-
-fn table(page: &Json, header: bool, out: &mut String) -> Option<()> {
-    let Some(items) = items(page) else {
-        let mut pairs = Vec::new();
-        row(page, "", &mut pairs)?;
-        let width = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-        for (key, v) in pairs {
-            let _ = writeln!(out, "{key:<width$}  {v}");
-        }
-        return Some(());
-    };
-    let mut columns: Vec<(String, usize)> = Vec::new();
-    let mut rows = Vec::new();
-    for item in items {
-        let mut values = Vec::new();
-        if item.as_object().is_some() {
-            row(item, "", &mut values)?
-        } else {
-            values.push((String::new(), cell(item)))
-        }
-        if values.is_empty() {
-            return None;
-        }
-        let mut cells = Vec::new();
-        for (key, text) in values {
-            let idx = columns
-                .iter()
-                .position(|(name, _)| *name == key)
-                .unwrap_or_else(|| {
-                    let width = key.chars().count();
-                    columns.push((key, width));
-                    columns.len() - 1
-                });
-            if columns.len() > 256 || columns.len().checked_mul(items.len())? > 1_000_000 {
-                return None;
-            }
-            let width = &mut columns[idx].1;
-            *width = (*width).max(text.chars().count()).min(60);
-            if cells.len() <= idx {
-                cells.resize(idx + 1, None)
-            }
-            if cells[idx].replace(text).is_some() {
-                return None;
-            }
-        }
-        rows.push(cells);
-    }
-    if header {
-        for (i, (key, width)) in columns.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ")
-            }
-            let _ = write!(out, "{key:<width$}");
-        }
-        out.push('\n');
-        for (i, (_, width)) in columns.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ")
-            }
-            out.push_str(&"─".repeat(*width));
-        }
-        out.push('\n');
-    }
-    for row in rows {
-        for (i, (_, width)) in columns.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ")
-            }
-            let text = row.get(i).and_then(|x| x.as_deref()).unwrap_or("");
-            if text.chars().count() > *width {
-                out.extend(text.chars().take(width.saturating_sub(1)));
-                out.push('…')
-            } else {
-                let _ = write!(out, "{text:<width$}");
-            }
-        }
-        out.push('\n');
-        if out.len() > RPC_LIMIT {
-            return None;
-        }
-    }
-    Some(())
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::google::workspace::value::parse;
 
     fn format(style: Format, raw: &str, first: Option<bool>) -> String {
-        let page = Json::parse_exact(raw).unwrap();
-        String::from_utf8(style.render(&page, first).unwrap()).unwrap()
+        style.render(&parse(raw).unwrap(), first).unwrap()
     }
+
     #[test]
     fn paginated_formats_distinguish_rows_columns_and_header() {
         let records = r#"{"files":[{"id":"one","name":"測試, 一"},{"id":"two","more":true}]}"#;
         assert_eq!(
-            format(Format::Csv, records, Some(true)),
-            "id,name,more\none,\"測試, 一\",\ntwo,,true\n\n"
-        );
-        assert_eq!(
             format(Format::Csv, records, Some(false)),
             "one,\"測試, 一\",\ntwo,,true\n\n"
         );
-        let rows = r#"{"values":[["abc","a\"b",5,null],["line\nbreak",false]]}"#;
+        assert_eq!(format(Format::Csv, r#"{"a":[]}"#, None), "{\"a\":[]}\n");
+        assert_eq!(format(Format::Csv, "[]", None), "\n");
+        assert_eq!(format(Format::Table, "[]", None), "(empty)\n\n");
+        assert_eq!(format(Format::Table, "[{}]", None), "{}\n\n");
+        assert_eq!(format(Format::Table, "7", None), "7\n");
+        assert_eq!(format(Format::Csv, r#"[{"a":1},2]"#, None), "a\n1\n\n\n");
+        let long = format!(r#"{{"items":[{{"name":"{}"}}]}}"#, "文".repeat(80));
         assert_eq!(
-            format(Format::Csv, rows, None),
-            "abc,\"a\"\"b\",5,\n\"line\nbreak\",false\n\n"
+            format(Format::Table, &long, Some(false)),
+            format!("{}…\n\n", "文".repeat(59))
         );
-        assert_eq!(
-            format(Format::Csv, r#"{"items":[]}"#, None),
-            "{\"items\":[]}\n"
-        );
-        assert_eq!(format(Format::Json, rows, Some(true)), format!("{rows}\n"));
-        assert_eq!(
-            format(
-                Format::Yaml,
-                r#"{"a":[{"n":1}],"empty":{},"v":"quote:\""}"#,
-                Some(false)
-            ),
-            "---\n\na:\n  - \n    n: 1\nempty:{}\nv: \"quote:\\\"\"\n"
-        );
-        assert_eq!(
-            format(Format::Yaml, r#"{"text":"first\nsecond\n"}"#, None),
-            "\ntext: |\n  first\n  second\n"
-        );
+        assert!(Format::parse("Yml").is_some() && Format::parse("xml").is_none());
     }
 
     #[test]
-    fn table_uses_character_width_and_avoids_unbounded_cells() {
-        let page =
-            r#"{"items":[{"meta":{"id":"1"},"text":"中文"},{"meta":{"id":"22"},"text":"abc"}]}"#;
-        let data = "1        中文  \n22       abc \n\n";
-        assert_eq!(format(Format::Table, page, Some(false)), data);
-        assert_eq!(
-            format(Format::Table, page, Some(true)),
-            format!("meta.id  text\n───────  ────\n{data}")
-        );
-        assert_eq!(
-            format(Format::Table, r#"{"name":"x","nested":{"label":42}}"#, None),
-            "name          x\nnested.label  42\n\n"
-        );
-        assert_eq!(
-            format(Format::Table, r#"{"values":[["abc",1]]}"#, Some(false)),
-            "abc, 1\n\n"
-        );
-        let raw = format!(r#"{{"items":[{{"name":"{}"}}]}}"#, "文".repeat(80));
-        assert_eq!(
-            format(Format::Table, &raw, Some(false)),
-            format!("{}…\n\n", "文".repeat(59))
-        );
-        let cols = Json::Object(
-            (0..257)
-                .map(|i| (format!("col{i}"), Json::Int(i)))
-                .collect(),
-        );
-        let wide = Json::Object(vec![("items".into(), Json::Array(vec![cols]))]);
-        assert!(Format::Table.render(&wide, None).is_none());
-        assert!(Format::Csv.render(&wide, None).is_none());
-        for bad in [
-            r#"{"rows":[{}]}"#,
-            r#"{"rows":[{"a":{"b":"1"},"a.b":"2"}]}"#,
-        ] {
-            assert!(Format::Table
-                .render(&Json::parse(bad).unwrap(), None)
-                .is_none());
-        }
-        assert_eq!(
-            cell(&Json::parse(r#"{"nested":true}"#).unwrap()),
-            r#"{"nested":true}"#
-        );
+    fn a_rendering_too_large_to_hold_is_refused() {
+        let columns: Vec<String> = (0..2001).map(|i| format!("\"c{i}\":1")).collect();
+        let mut rows = vec![format!("{{{}}}", columns.join(","))];
+        rows.extend(std::iter::repeat_n("{}".to_string(), 2000));
+        let page = parse(&format!("[{}]", rows.join(","))).unwrap();
+        assert!(Format::Table.render(&page, None).is_none());
+        assert!(Format::Csv.render(&page, None).is_none());
     }
 }

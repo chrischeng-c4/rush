@@ -6,7 +6,7 @@
 //! `log.showSignature=true`, `core.quotePath=false`, unknown `GIT_*` env vars,
 //! risky `.gitattributes`, etc.).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Environment lookup view over process env + shell exported vars + per-command temp vars.
@@ -84,6 +84,8 @@ impl<'a> EnvView<'a> {
 pub struct GitConfig {
     /// Flattened keys: `section.key` or `section.subsection.key` (section & key lowercase).
     pub entries: HashMap<String, String>,
+    /// Keys that are set more than once (multi-valued); `entries` keeps the last value.
+    pub repeated: HashSet<String>,
     /// Immediate-fallback flags for global hazards.
     pub has_include: bool,
     pub has_fsmonitor: bool,
@@ -317,7 +319,9 @@ impl GitConfig {
                 Some(sub) => format!("{section}.{sub}.{key}"),
                 None => format!("{section}.{key}"),
             };
-            self.entries.insert(full_key, val);
+            if self.entries.insert(full_key.clone(), val).is_some() {
+                self.repeated.insert(full_key);
+            }
         }
 
         Some(())

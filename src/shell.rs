@@ -108,6 +108,12 @@ pub fn take_signal(sig: i32) -> bool {
     PENDING[sig as usize].swap(false, Ordering::Relaxed)
 }
 
+/// Whether the signal arrived and its trap has not run yet.
+#[cfg(target_os = "macos")]
+pub fn signal_pending(sig: i32) -> bool {
+    PENDING[sig as usize].load(Ordering::Relaxed)
+}
+
 /// A job of the interactive shell: one process group.
 pub struct Job {
     pub id: usize,
@@ -2385,6 +2391,30 @@ impl Shell {
                     saved,
                 );
             }
+        }
+        if mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
+            let pid = self.fork_job();
+            if pid == 0 {
+                let status = match self.google_command(&argv, &temp) {
+                    Some(res) => {
+                        sys::write_all(1, &res.stdout);
+                        sys::write_all(2, &res.stderr);
+                        res.status
+                    }
+                    None => match self.spawn_external(&argv, &temp, Mode::Exec) {
+                        Launch::Done(status) => status,
+                        Launch::Pid(pid) => self.wait_pid(pid),
+                    },
+                };
+                self.child_exit(status);
+            }
+            self.restore_stdin(keep0);
+            self.restore(saved);
+            return Ok(if pid < 0 {
+                Launch::Done(1)
+            } else {
+                Launch::Pid(pid)
+            });
         }
         if let Some(res) = self.google_command(&argv, &temp) {
             return self.finish_buffered_launch(

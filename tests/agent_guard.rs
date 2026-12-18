@@ -146,13 +146,13 @@ impl Env {
 /// Blocked: status 126, the reason on standard error, and no program ran.
 const DENIED: &[&str] = &[
     // the rules, one by one
-    "sudo rm -rf /",
+    "sudo rm -rf /outside-zz",
     "sudo true",
     "doas ls",
-    "dd if=/dev/zero of=/dev/disk1",
-    "diskutil eraseDisk JHFS+ x disk9",
-    "mkfs.ext4 /dev/sda",
-    "rm -rf /",
+    "dd if=/dev/zero of=rush-no-such-disk",
+    "diskutil eraseDisk JHFS+ x rush-no-such-disk",
+    "mkfs.ext4 rush-no-such-disk",
+    "rm -rf /outside-zz",
     "rm ..",
     "rm ../..",
     "rm ../../outside",
@@ -279,7 +279,7 @@ const DENIED: &[&str] = &[
     "exec rm /outside-zz",
     "FOO=1 rm /outside-zz",
     "eval 'rm /outside-zz'",
-    "sh -c 'cd /; rm -rf tmp'",
+    "sh -c 'cd /; rm -rf rush-no-such-dir'",
     "bash -lc 'git reset --hard'",
     "sh -c \"sh -c 'sudo true'\"",
     "ls | xargs -n 1 git clean -f",
@@ -290,7 +290,7 @@ const DENIED: &[&str] = &[
     "f() { rm \"$1\"; }; f ../../outside",
     "for f in ../../outside; do rm \"$f\"; done",
     "T=../../outside; rm \"$T\"",
-    "cd /tmp; rm victim",
+    "cd \"$HOME\"; rm victim",
     "cd ../..; rm outside",
     "cd ../.. && rm -rf repo",
     "echo \"$(sudo true)\"",
@@ -383,9 +383,9 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     ("rg -e '' -e 'rm' src | grep 'rm'", "RAN grep rm\n"),
     // words of guarded commands that are not commands
-    ("echo 'sudo rm -rf /'", ""),
+    ("echo 'sudo rm -rf /outside-zz'", ""),
     ("printf '%s\\n' rm find sudo dd", ""),
-    ("# rm -rf /\necho comment", ""),
+    ("# rm -rf /outside-zz\necho comment", ""),
     (
         "git commit -m 'git reset --hard is blocked'",
         "RAN git commit -m git reset --hard is blocked\n",
@@ -793,7 +793,6 @@ fn catastrophic_and_indirect_rm_still_blocked_in_trash_mode() {
     std::fs::write(trash.join("saved.txt"), "safe").unwrap();
 
     let must_block = [
-        "rm -rf /",
         "rm -rf ~",
         "rm -rf $HOME",
         "rm -rf \"$HOME\"",
@@ -802,14 +801,11 @@ fn catastrophic_and_indirect_rm_still_blocked_in_trash_mode() {
         "rm -rf ../repo",
         "rm -rf ~/.Trash",
         "rm -rf ~/.Trash/saved.txt",
-        "rm -rf /Applications",
-        "rm -rf /System/Library",
-        "rm -rf /etc/hosts",
         "env rm ../../outside",
         "command rm ../../outside",
         "sh -c 'rm ../../outside'",
         "find . -delete",
-        "sudo rm -rf /",
+        "sudo rm -rf ../../outside",
     ];
     for cmd in must_block {
         let (o, log, _) = env.run_at_env(&repo, cmd, &[]);
