@@ -909,7 +909,7 @@ fn hangar_claude_context_is_interactive_and_preserves_explicit_prompts() {
             "claude",
         ],
     );
-    assert!(Command::new(RUSH)
+    assert!(common::command(RUSH)
         .args(["-c", "claude"])
         .current_dir(&d.path)
         .envs(env)
@@ -934,5 +934,32 @@ fn hangar_claude_context_is_interactive_and_preserves_explicit_prompts() {
             "<>",
             "<>"
         ]
+    );
+}
+
+#[test]
+fn hangar_brief_requires_terminal_stdin_and_stdout() {
+    let d = claude_recorder("hangar-pipes");
+    let path = format!("{}:/usr/bin:/bin", d.path.display());
+    run_hangar_shell(
+        &d,
+        &[
+            ("PATH", &path),
+            ("HANGAR_SESSION_ID", "0"),
+            ("HANGAR_SOCKET", "/tmp/test.sock"),
+            ("HANGAR_AGENT_BRIEF", "hangar-only"),
+        ],
+        &[
+            "echo q | claude",
+            "claude | cat",
+            "x=$(claude)",
+            "claude < /dev/null",
+            "claude > out",
+            "claude",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("calls")).unwrap(),
+        "\n\n\n\n\n<--append-system-prompt><hangar-only>\n"
     );
 }
