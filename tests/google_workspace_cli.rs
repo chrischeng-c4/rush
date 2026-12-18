@@ -1013,14 +1013,14 @@ fn no_gws_test_can_leave_this_machine() {
         }
         let lines: Vec<&str> = text.lines().collect();
         for (at, line) in lines.iter().enumerate() {
-            let starts = [
-                "(RUSH)",
-                "(rush_bin())",
-                "Command::new(bin)",
-                "Command::new(shell)",
-            ]
-            .iter()
-            .any(|s| line.contains(s) && line.contains("Command::new"));
+            let starts =
+                [concat!("Command::", "new"), "common::command"]
+                    .iter()
+                    .any(|constructor| {
+                        ["RUSH", "rush_bin()", "bin", "shell"]
+                            .iter()
+                            .any(|arg| line.contains(&format!("{constructor}({arg})")))
+                    });
             let near = lines[at..lines.len().min(at + 30)].join("\n");
             let guarded = near.contains("RUSH_GWS_API_BASE") || near.contains("isolated(");
             if starts && !guarded {

@@ -203,6 +203,8 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 
 ## 測試
 
+測試和輔助程式一律用 common::command 建立子程序，隔離繼承的 Rush 設定（#70）。GWS 測試同時使用 common::isolated 或明確設定 RUSH_GWS_API_BASE，讓流量留在本機。
+
 - 假 OAuth 服務與假 Google API 都在 loopback，用暫存 CA。
 - 暫存 `HOME` 與 `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`、假帳戶、假 token。keyring 用暫存 keychain 或 `file` 後端，不碰使用者的 keychain。
 - `gcloud`、瀏覽器用替身程式。
