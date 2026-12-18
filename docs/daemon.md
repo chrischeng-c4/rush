@@ -133,3 +133,12 @@ The macOS pool accepts `gcloud_read` (including the Cloud SDK gsutil adapter), `
 An HTTP failure can carry completed rows in the same RPC. The command-specific printer decides how to display them, including whether to suppress unfinished totals or sorted output. Transport failures and invalid pages do not qualify. Error handling sanitizes nested keys and values before formatting. An explicit token is never resent after a 401. The daemon can refresh a rejected cached SDK token once for the same identity. A rate-limited read returns immediately. The Resource Manager diagnostic uses a fixed set of public headers and query parameters. Unknown headers, filters and page tokens cause a shorter message.
 
 For exact supported CLI forms and the offline comparison tools see [022](issues/022-google-cli.md).
+
+### Paired release compatibility
+
+- The server resumes partially written status and history replies when the socket becomes writable. A slow dashboard must not delay Gate admission for another client (#58).
+- Authenticated daemon calls use the same daemon bucket in both cumulative and minute counters (#60).
+- A handoff marker only affects the short live upgrade window. Abandoned or expired markers must not delay later heavy commands (#61).
+- Each standalone runtime has its own persistent directory below the standalone root. Hangar keeps its dedicated store. An explicit state directory still selects one exclusive writer (#62).
+- Skip damaged history records independently. Report the number skipped on startup and keep adjacent valid minutes. Unsupported checkpoint schemas still stop startup (#63).
+- Claude prompt injection requires an interactive shell with terminal stdin and stdout. Leave pipes, file redirection and command substitutions alone (#64).
