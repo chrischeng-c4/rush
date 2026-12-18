@@ -32,5 +32,5 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 - 工作的先後次序見 [GitHub #4](https://github.com/faberline/rush/issues/4)，每次改動的步驟見上文「每次改動的順序」。核對議題的進度留言和已合併 PR。合併、發布與關閉議題依該議題的權限約定處理。
 - Agent 路由與 guard 可跑 `cargo test --locked --test agent_prefix --test multi_agent_shims --test agent_guard`。管線、snapshot 和訊息可跑 `cargo test --locked --test partial_fusion --test agent_pipelines --test agent_find --test claude_rm_probe --test agent_diagnostics`，再選對應工具的比對測試。
 - REPL 與終端整合可跑 `cargo test --locked --test editor_interactive --test osc133 --test features`。修改共用入口時，兩條路徑都驗證。
-- [macOS CI](.github/workflows/ci.yml) 以 `cargo llvm-cov --locked --no-fail-fast --fail-under-lines 95` 檢查整體行覆蓋率。這項門檻和 agent 路由命中率分開計算。
+- [macOS CI](.github/workflows/ci.yml) 以 `cargo test --locked --no-fail-fast` 執行全部測試。CI 不檢查行覆蓋率門檻（維護者決定，2026-12-19，見 [#84](https://github.com/chrischeng-c4/rush/issues/84)）。agent 路由命中率另行計算。
 - 效能比較與案例見[效能與互動設計原則](docs/performance.md)。既有的相容性、回退和相依套件決策見[路線圖](docs/roadmap.md)。
