@@ -123,6 +123,12 @@ mod imp {
         max_wall_us: u64,
     }
 
+    struct PendingReply {
+        line: String,
+        offset: usize,
+        deadline: std::time::Instant,
+    }
+
     struct RpcClient {
         read_buf: Vec<u8>,
         holding_gate: bool,
@@ -299,6 +305,7 @@ mod imp {
         fallbacks: HashMap<String, u64>,             // reason -> count
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
+        replies: HashMap<i32, PendingReply>,
         dirty: bool,
         gh_pool: Arc<GhPool>,
     }
@@ -340,6 +347,7 @@ mod imp {
                 fallbacks: HashMap::new(),
                 active_cmds: HashMap::new(),
                 clients: HashMap::new(),
+                replies: HashMap::new(),
                 dirty: false,
                 gh_pool: GhPool::new(),
             }
@@ -740,6 +748,7 @@ mod imp {
         }
 
         fn close_client(&mut self, kq: i32, fd: i32) {
+            self.replies.remove(&fd);
             kq_del_read(kq, fd);
             if let Some(c) = self.clients.remove(&fd) {
                 if c.holding_gate {
@@ -755,23 +764,83 @@ mod imp {
             self.drain_gate_queue();
         }
 
+        // Pause this client only. A stalled reader must never hold up
+        // telemetry or gate releases. Keep pipelined replies in request order.
+        fn send_reply(&mut self, kq: i32, fd: i32, line: String) -> bool {
+            let reply = PendingReply {
+                line,
+                offset: 0,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            };
+            self.flush_reply(kq, fd, reply)
+        }
+
+        // True means this client has been closed or is waiting for EVFILT_WRITE.
+        fn flush_reply(&mut self, kq: i32, fd: i32, mut reply: PendingReply) -> bool {
+            let bytes = reply.line.as_bytes();
+            while reply.offset < bytes.len() {
+                let part = &bytes[reply.offset..];
+                let n = unsafe { libc::write(fd, part.as_ptr().cast(), part.len()) };
+                if n > 0 {
+                    reply.offset += n as usize;
+                    continue;
+                }
+                if n < 0 && sys::errno() == libc::EINTR {
+                    continue;
+                }
+                if n < 0 && sys::errno() == libc::EAGAIN {
+                    kq_del_read(kq, fd);
+                    let event = libc::kevent {
+                        ident: fd as libc::uintptr_t,
+                        filter: libc::EVFILT_WRITE,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    if unsafe {
+                        libc::kevent(kq, &event, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                    } >= 0
+                    {
+                        self.replies.insert(fd, reply);
+                        return true;
+                    }
+                }
+                self.close_client(kq, fd);
+                return true;
+            }
+            false
+        }
+
+        fn dispatch_lines(&mut self, kq: i32, fd: i32) -> bool {
+            loop {
+                let line = self.clients.get_mut(&fd).and_then(|c| {
+                    let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
+                    let bytes: Vec<_> = c.read_buf.drain(..=pos).collect();
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                });
+                let Some(line) = line else { return false };
+                if !line.trim().is_empty() && self.handle_rpc_line(kq, fd, line.trim()) {
+                    return true;
+                }
+            }
+        }
+
         fn handle_rpc_line(&mut self, kq: i32, fd: i32, line: &str) -> bool {
-            // Returns true if fd was detached (handed off to gh worker pool) or closed.
+            // Stop consuming requests when the fd is paused, detached or closed.
             let Ok(req) = Json::parse(line) else {
                 let _ = sys::write_all(fd, b"{\"ok\":false,\"error\":\"invalid json\"}\n");
                 return false;
             };
             let op = req.get_str("op").unwrap_or("");
             if let Some(line) = self.extra_rpc(op, &req) {
-                let _ = sys::write_all(fd, line.as_bytes());
-                return false;
+                return self.send_reply(kq, fd, line);
             }
             match op {
                 "status" => {
                     let mut resp = self.status_json().to_json_string();
                     resp.push('\n');
-                    let _ = sys::write_all(fd, resp.as_bytes());
-                    false
+                    self.send_reply(kq, fd, resp)
                 }
                 "set_gate" => {
                     if let Some(lim) = req.get_u64("limit") {
@@ -1353,7 +1422,31 @@ mod imp {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
                 }
+                if ev.filter == libc::EVFILT_WRITE {
+                    let fd = ev.ident as i32;
+                    if let Some(reply) = state.replies.remove(&fd) {
+                        if state.flush_reply(kq, fd, reply) {
+                            continue;
+                        }
+                        if !kq_add_read(kq, fd) {
+                            state.close_client(kq, fd);
+                            continue;
+                        }
+                        state.dispatch_lines(kq, fd);
+                    }
+                    continue;
+                }
                 if ev.filter == libc::EVFILT_TIMER {
+                    let now = std::time::Instant::now();
+                    let expired: Vec<_> = state
+                        .replies
+                        .iter()
+                        .filter_map(|(&fd, r)| (now >= r.deadline).then_some(fd))
+                        .collect();
+                    for fd in expired {
+                        state.close_client(kq, fd);
+                    }
+
                     // Reap any active_cmds whose process was SIGKILLed without sending End
                     let dead_pids: Vec<u32> = state
                         .active_cmds
@@ -1474,7 +1567,9 @@ mod imp {
                     } else {
                         // Existing RPC client fd
                         let mut closed = false;
-                        let mut detached = false;
+                        if state.replies.contains_key(&fd) {
+                            continue;
+                        }
                         loop {
                             let r = sys::read_fd(fd, &mut read_buf);
                             if r > 0 {
@@ -1494,24 +1589,7 @@ mod imp {
                             }
                         }
 
-                        // Process any complete lines
-                        loop {
-                            let line_opt = state.clients.get_mut(&fd).and_then(|c| {
-                                let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
-                                let line_bytes: Vec<u8> = c.read_buf.drain(..=pos).collect();
-                                Some(
-                                    String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1])
-                                        .into_owned(),
-                                )
-                            });
-                            let Some(line) = line_opt else { break };
-                            if !line.trim().is_empty() && state.handle_rpc_line(kq, fd, line.trim())
-                            {
-                                detached = true;
-                                break;
-                            }
-                        }
-
+                        let detached = state.dispatch_lines(kq, fd);
                         if !detached && (closed || (ev.flags & libc::EV_EOF) != 0) {
                             state.close_client(kq, fd);
                         }
