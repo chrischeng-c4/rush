@@ -10,7 +10,6 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{run_in, Out, RUSH};
@@ -63,7 +62,7 @@ fn git_env(root: &Path) -> Vec<(String, String)> {
 /// Run a setup script with `/bin/sh` and real git in `root`.
 fn setup(root: &Path, script: &str) {
     fs::create_dir_all(root.join("home")).unwrap();
-    let out = Command::new("/bin/sh")
+    let out = common::command("/bin/sh")
         .args(["-ec", script])
         .current_dir(root)
         .env_remove("RUSH_EXTERNAL")
@@ -142,7 +141,7 @@ fn repo_state(root: &Path) -> Vec<String> {
     for r in repos {
         let rel = r.strip_prefix(root).unwrap().to_string_lossy().into_owned();
         for args in [&["for-each-ref"][..], &["ls-files", "--stage"][..]] {
-            let o = Command::new("/usr/bin/git")
+            let o = common::command("/usr/bin/git")
                 .args(args)
                 .current_dir(&r)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

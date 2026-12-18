@@ -96,6 +96,7 @@ mod imp {
     // ---------------------------------------------------------------------------
 
     struct ActiveCmd {
+        build: String,
         pid: u32,
         session_id: String,
         start_mono_ns: u64,
@@ -122,6 +123,12 @@ mod imp {
         max_wall_us: u64,
     }
 
+    struct PendingReply {
+        line: String,
+        offset: usize,
+        deadline: std::time::Instant,
+    }
+
     struct RpcClient {
         read_buf: Vec<u8>,
         holding_gate: bool,
@@ -135,6 +142,7 @@ mod imp {
     }
 
     struct GhPool {
+        pending: std::sync::atomic::AtomicUsize,
         queue: Mutex<VecDeque<(ReplyTarget, Json)>>,
         cv: Condvar,
         shutdown: AtomicBool,
@@ -147,6 +155,7 @@ mod imp {
     impl GhPool {
         fn new() -> Arc<Self> {
             Arc::new(GhPool {
+                pending: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
@@ -235,6 +244,7 @@ mod imp {
                                     write_fifo_path(&path, line.as_bytes());
                                 }
                             }
+                            pool.pending.fetch_sub(1, Ordering::SeqCst);
                         }
                     });
             }
@@ -243,6 +253,7 @@ mod imp {
         fn submit(self: &Arc<Self>, target: ReplyTarget, req: Json) {
             self.ensure_started();
             if let Ok(mut q) = self.queue.lock() {
+                self.pending.fetch_add(1, Ordering::SeqCst);
                 q.push_back((target, req));
                 self.cv.notify_one();
             } else if let ReplyTarget::Fd(fd) = target {
@@ -256,7 +267,19 @@ mod imp {
         }
     }
 
+    include!("checkpoint.rs");
+    include!("history.rs");
+    include!("upgrade.rs");
     struct DaemonState {
+        idle_since: u64,
+        candidate: bool,
+        prepared: Option<u64>,
+        history: History,
+        store: PathBuf,
+        state_lock: Option<fs::File>,
+        primary_valid: bool,
+        legacy: bool,
+        state_ok: bool,
         dir: PathBuf,
         pid: u32,
         start_mono_ns: u64,
@@ -282,6 +305,7 @@ mod imp {
         fallbacks: HashMap<String, u64>,             // reason -> count
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
+        replies: HashMap<i32, PendingReply>,
         dirty: bool,
         gh_pool: Arc<GhPool>,
     }
@@ -289,8 +313,17 @@ mod imp {
     impl DaemonState {
         fn new(dir: PathBuf, gate_limit: usize) -> Self {
             DaemonState {
-                dir,
+                dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
+                idle_since: ipc::mono_ns(),
+                candidate: false,
+                prepared: None,
+                history: History::default(),
+                store: dir.join("state"),
+                state_lock: None,
+                primary_valid: false,
+                legacy: false,
+                state_ok: true,
                 start_mono_ns: ipc::mono_ns(),
                 total_calls: 0,
                 rush_inproc_calls: 0,
@@ -314,12 +347,16 @@ mod imp {
                 fallbacks: HashMap::new(),
                 active_cmds: HashMap::new(),
                 clients: HashMap::new(),
+                replies: HashMap::new(),
                 dirty: false,
                 gh_pool: GhPool::new(),
             }
         }
 
         fn status_json(&self) -> Json {
+            self.summary(50)
+        }
+        fn summary(&self, limit: usize) -> Json {
             let now = ipc::mono_ns();
             let uptime_secs = now.saturating_sub(self.start_mono_ns) / 1_000_000_000;
             let non_fallback = self
@@ -359,7 +396,7 @@ mod imp {
             form_list.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
             let top_forms_json = form_list
                 .into_iter()
-                .take(50)
+                .take(limit)
                 .map(|((form, _), st)| {
                     Json::Object(vec![
                         ("form".into(), Json::Str(form.clone())),
@@ -376,7 +413,7 @@ mod imp {
             fb_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
             let top_fallbacks_json = fb_list
                 .into_iter()
-                .take(50)
+                .take(limit)
                 .map(|(reason, &count)| {
                     Json::Object(vec![
                         ("reason".into(), Json::Str(reason.clone())),
@@ -387,6 +424,20 @@ mod imp {
 
             Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
+                ("build".into(), ipc::identity()),
+                ("legacy".into(), Json::Bool(self.legacy)),
+                ("state_ok".into(), Json::Bool(self.state_ok)),
+                ("history_skipped".into(), number(self.history.skipped)),
+                (
+                    "active_commands".into(),
+                    number(self.active_cmds.len() as u64),
+                ),
+                (
+                    "http_pending".into(),
+                    number(self.gh_pool.pending.load(Ordering::SeqCst) as u64),
+                ),
+                ("upgrading".into(), Json::Bool(self.prepared.is_some())),
+                ("candidate".into(), Json::Bool(self.candidate)),
                 ("daemon_pid".into(), Json::Int(self.pid as i64)),
                 ("uptime_secs".into(), Json::Int(uptime_secs as i64)),
                 ("total_calls".into(), Json::Int(self.total_calls as i64)),
@@ -440,23 +491,17 @@ mod imp {
         }
 
         fn flush_stats_atomic(&mut self) {
-            let mut content = self.status_json().to_json_string();
-            content.push('\n');
-            let tmp_path = self.dir.join(format!("stats.json.tmp.{}", self.pid));
-            let final_path = self.dir.join("stats.json");
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)
-            {
-                if f.write_all(content.as_bytes()).is_ok() {
-                    drop(f);
-                    let _ = std::fs::rename(&tmp_path, &final_path);
-                    self.dirty = false;
-                }
-            }
+            self.state_ok = self.state_lock.is_none()
+                || self
+                    .checkpoint()
+                    .map_err(|e| sys::err(&format!("rush checkpoint: {e}")))
+                    .is_ok();
+            self.dirty = !self.state_ok
+                || atomic(
+                    &self.dir.join("stats.json"),
+                    format!("{}\n", self.status_json().to_json_string()).as_bytes(),
+                )
+                .is_err();
         }
 
         fn record_start(&mut self, kq: i32, msg: &Json) {
@@ -489,7 +534,17 @@ mod imp {
             );
             }
 
+            self.activity();
             let cmd = ActiveCmd {
+                build: msg
+                    .get_str("build")
+                    .filter(|b| {
+                        !b.is_empty()
+                            && b.len() <= 64
+                            && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                    .unwrap_or("unknown")
+                    .into(),
                 pid,
                 session_id: sid,
                 start_mono_ns: ts,
@@ -555,6 +610,9 @@ mod imp {
         }
 
         fn release_fifo_gate(&mut self, pid: u32) {
+            if self.fifo_gate_holders.contains(&pid) {
+                self.activity();
+            }
             let mut changed = false;
             if self.fifo_gate_holders.remove(&pid) {
                 self.gate_active = self.gate_active.saturating_sub(1);
@@ -572,7 +630,10 @@ mod imp {
         }
 
         fn finalize_cmd(&mut self, cmd: ActiveCmd, end_ts: u64, cpu_us: u64, gate_wait_us: u64) {
+            self.activity();
             let wall_us = end_ts.saturating_sub(cmd.start_mono_ns) / 1000;
+            self.history
+                .record(minute(), &cmd, cpu_us, wall_us, gate_wait_us);
             if let Some(sess) = self.sessions.get_mut(&cmd.session_id) {
                 sess.active_cmds = sess.active_cmds.saturating_sub(1);
                 if sess.debug_trace {
@@ -687,6 +748,7 @@ mod imp {
         }
 
         fn close_client(&mut self, kq: i32, fd: i32) {
+            self.replies.remove(&fd);
             kq_del_read(kq, fd);
             if let Some(c) = self.clients.remove(&fd) {
                 if c.holding_gate {
@@ -702,19 +764,83 @@ mod imp {
             self.drain_gate_queue();
         }
 
+        // Pause this client only. A stalled reader must never hold up
+        // telemetry or gate releases. Keep pipelined replies in request order.
+        fn send_reply(&mut self, kq: i32, fd: i32, line: String) -> bool {
+            let reply = PendingReply {
+                line,
+                offset: 0,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            };
+            self.flush_reply(kq, fd, reply)
+        }
+
+        // True means this client has been closed or is waiting for EVFILT_WRITE.
+        fn flush_reply(&mut self, kq: i32, fd: i32, mut reply: PendingReply) -> bool {
+            let bytes = reply.line.as_bytes();
+            while reply.offset < bytes.len() {
+                let part = &bytes[reply.offset..];
+                let n = unsafe { libc::write(fd, part.as_ptr().cast(), part.len()) };
+                if n > 0 {
+                    reply.offset += n as usize;
+                    continue;
+                }
+                if n < 0 && sys::errno() == libc::EINTR {
+                    continue;
+                }
+                if n < 0 && sys::errno() == libc::EAGAIN {
+                    kq_del_read(kq, fd);
+                    let event = libc::kevent {
+                        ident: fd as libc::uintptr_t,
+                        filter: libc::EVFILT_WRITE,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    if unsafe {
+                        libc::kevent(kq, &event, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                    } >= 0
+                    {
+                        self.replies.insert(fd, reply);
+                        return true;
+                    }
+                }
+                self.close_client(kq, fd);
+                return true;
+            }
+            false
+        }
+
+        fn dispatch_lines(&mut self, kq: i32, fd: i32) -> bool {
+            loop {
+                let line = self.clients.get_mut(&fd).and_then(|c| {
+                    let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
+                    let bytes: Vec<_> = c.read_buf.drain(..=pos).collect();
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                });
+                let Some(line) = line else { return false };
+                if !line.trim().is_empty() && self.handle_rpc_line(kq, fd, line.trim()) {
+                    return true;
+                }
+            }
+        }
+
         fn handle_rpc_line(&mut self, kq: i32, fd: i32, line: &str) -> bool {
-            // Returns true if fd was detached (handed off to gh worker pool) or closed.
+            // Stop consuming requests when the fd is paused, detached or closed.
             let Ok(req) = Json::parse(line) else {
                 let _ = sys::write_all(fd, b"{\"ok\":false,\"error\":\"invalid json\"}\n");
                 return false;
             };
             let op = req.get_str("op").unwrap_or("");
+            if let Some(line) = self.extra_rpc(op, &req) {
+                return self.send_reply(kq, fd, line);
+            }
             match op {
                 "status" => {
                     let mut resp = self.status_json().to_json_string();
                     resp.push('\n');
-                    let _ = sys::write_all(fd, resp.as_bytes());
-                    false
+                    self.send_reply(kq, fd, resp)
                 }
                 "set_gate" => {
                     if let Some(lim) = req.get_u64("limit") {
@@ -737,6 +863,7 @@ mod imp {
                     false
                 }
                 "reset_stats" => {
+                    self.legacy = false;
                     self.total_calls = 0;
                     self.rush_inproc_calls = 0;
                     self.rush_daemon_calls = 0;
@@ -822,6 +949,10 @@ mod imp {
             if reply_name.is_empty() || reply_name.contains('/') || reply_name.contains("..") {
                 return;
             }
+            if let Some(line) = self.extra_rpc(op, &req) {
+                let _ = write_fifo_reply(&self.dir, reply_name, line.as_bytes());
+                return;
+            }
             match op {
                 "status" => {
                     let mut resp = self.status_json().to_json_string();
@@ -851,6 +982,7 @@ mod imp {
                     let _ = write_fifo_reply(&self.dir, reply_name, b"{\"ok\":true}\n");
                 }
                 "reset_stats" => {
+                    self.legacy = false;
                     self.total_calls = 0;
                     self.rush_inproc_calls = 0;
                     self.rush_daemon_calls = 0;
@@ -1041,6 +1173,7 @@ mod imp {
 
     pub fn run_daemon(args: &[String]) -> i32 {
         let mut dir_override: Option<String> = None;
+        let mut storage = None;
         let ncpu = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -1057,6 +1190,12 @@ mod imp {
                         sys::err("--daemon: --dir requires a path");
                         return 2;
                     }
+                }
+                "--candidate" => {}
+                "--state-dir" => {
+                    i += 1;
+                    let Some(path) = args.get(i) else { return 2 };
+                    storage = Some(PathBuf::from(path));
                 }
                 "--gate-limit" => {
                     i += 1;
@@ -1107,6 +1246,36 @@ mod imp {
             return 1;
         }
 
+        let mut state = DaemonState::new(dir.clone(), gate_limit);
+        let store = storage.unwrap_or_else(|| {
+            let hangar =
+                dir == Path::new(&format!("/tmp/hangar-rush-{}", unsafe { libc::getuid() }));
+            if hangar || (dir_override.is_none() && std::env::var_os("RUSH_DAEMON_DIR").is_none()) {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let root = PathBuf::from(home).join("Library/Application Support/Rush");
+                    if hangar {
+                        return root.join("hangar");
+                    }
+                    // Multiple sandboxed TMPDIRs can share a HOME. Use a stable
+                    // path key, including for differently spelled symlinks.
+                    use std::os::unix::ffi::OsStrExt;
+                    let runtime = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    let digest =
+                        ring::digest::digest(&ring::digest::SHA256, runtime.as_os_str().as_bytes());
+                    let id: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                    return root.join("standalone").join(id);
+                }
+            }
+            dir.join("state")
+        });
+        if let Err(e) = state.restore(store) {
+            sys::err(&format!("rush restore: {e}"));
+            sys::close(lock_fd);
+            return 1;
+        }
+        if args.iter().any(|a| a == "--gate-limit") {
+            state.gate_limit = gate_limit;
+        }
         // Write daemon.pid
         let pid = unsafe { libc::getpid() } as u32;
         let pid_path = dir.join("daemon.pid");
@@ -1200,7 +1369,10 @@ mod imp {
         const TIMER_IDENT: usize = 1;
         kq_add_timer(kq, TIMER_IDENT, 2000);
 
-        let mut state = DaemonState::new(dir.clone(), gate_limit);
+        state.candidate = args.iter().any(|a| a == "--candidate");
+        if !state.candidate {
+            let _ = fs::remove_file(dir.join("upgrading"));
+        }
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
@@ -1211,6 +1383,20 @@ mod imp {
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
 
         while !SHUTDOWN.load(Ordering::SeqCst) {
+            if state.candidate
+                && ipc::mono_ns().saturating_sub(state.start_mono_ns) > 10_000_000_000
+            {
+                break;
+            }
+            if state.busy() {
+                state.idle_since = ipc::mono_ns();
+            }
+            if state
+                .prepared
+                .is_some_and(|t| ipc::mono_ns().saturating_sub(t) > 10_000_000_000)
+            {
+                state.cancel()
+            }
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 250_000_000,
@@ -1233,7 +1419,34 @@ mod imp {
             }
 
             for ev in &events[..n as usize] {
+                if SHUTDOWN.load(Ordering::SeqCst) {
+                    break;
+                }
+                if ev.filter == libc::EVFILT_WRITE {
+                    let fd = ev.ident as i32;
+                    if let Some(reply) = state.replies.remove(&fd) {
+                        if state.flush_reply(kq, fd, reply) {
+                            continue;
+                        }
+                        if !kq_add_read(kq, fd) {
+                            state.close_client(kq, fd);
+                            continue;
+                        }
+                        state.dispatch_lines(kq, fd);
+                    }
+                    continue;
+                }
                 if ev.filter == libc::EVFILT_TIMER {
+                    let now = std::time::Instant::now();
+                    let expired: Vec<_> = state
+                        .replies
+                        .iter()
+                        .filter_map(|(&fd, r)| (now >= r.deadline).then_some(fd))
+                        .collect();
+                    for fd in expired {
+                        state.close_client(kq, fd);
+                    }
+
                     // Reap any active_cmds whose process was SIGKILLed without sending End
                     let dead_pids: Vec<u32> = state
                         .active_cmds
@@ -1247,7 +1460,7 @@ mod imp {
                     for pid in dead_pids {
                         state.record_proc_exit(pid);
                     }
-                    if state.dirty {
+                    if state.dirty || state.history.last_saved != minute() {
                         state.flush_stats_atomic();
                     }
                     continue;
@@ -1354,7 +1567,9 @@ mod imp {
                     } else {
                         // Existing RPC client fd
                         let mut closed = false;
-                        let mut detached = false;
+                        if state.replies.contains_key(&fd) {
+                            continue;
+                        }
                         loop {
                             let r = sys::read_fd(fd, &mut read_buf);
                             if r > 0 {
@@ -1374,24 +1589,7 @@ mod imp {
                             }
                         }
 
-                        // Process any complete lines
-                        loop {
-                            let line_opt = state.clients.get_mut(&fd).and_then(|c| {
-                                let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
-                                let line_bytes: Vec<u8> = c.read_buf.drain(..=pos).collect();
-                                Some(
-                                    String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1])
-                                        .into_owned(),
-                                )
-                            });
-                            let Some(line) = line_opt else { break };
-                            if !line.trim().is_empty() && state.handle_rpc_line(kq, fd, line.trim())
-                            {
-                                detached = true;
-                                break;
-                            }
-                        }
-
+                        let detached = state.dispatch_lines(kq, fd);
                         if !detached && (closed || (ev.flags & libc::EV_EOF) != 0) {
                             state.close_client(kq, fd);
                         }
@@ -1400,6 +1598,10 @@ mod imp {
             }
         }
 
+        // An unactivated candidate has no successor to clear its marker.
+        if state.candidate {
+            let _ = fs::remove_file(state.dir.join("upgrading"));
+        }
         // Clean shutdown
         state.gh_pool.stop();
         state.flush_stats_atomic();

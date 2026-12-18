@@ -983,13 +983,27 @@ fn read_line_fifo_poll(fd: i32, timeout_ms: i32) -> Result<String, String> {
 // Zero-Blocking Telemetry Client (`telem.sock`)
 // ---------------------------------------------------------------------------
 
+pub fn identity() -> Json {
+    Json::Object(vec![
+        (
+            "version".into(),
+            Json::Str(env!("CARGO_PKG_VERSION").into()),
+        ),
+        ("git_sha".into(), Json::Str(env!("RUSH_SHA").into())),
+        ("build_id".into(), Json::Str(env!("RUSH_BUILD_ID").into())),
+        ("dirty".into(), Json::Bool(env!("RUSH_DIRTY") == "true")),
+        ("protocol_version".into(), Json::Int(2)),
+        ("state_schema_version".into(), Json::Int(1)),
+    ])
+}
 pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: bool) -> u64 {
     let ts = mono_ns();
     let dir = daemon_dir(None);
     let sock_path = dir.join("telem.sock");
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
-    let msg = Json::Object(vec![
+    let mut msg = Json::Object(vec![
+        ("build".into(), Json::Str(env!("RUSH_BUILD_ID").into())),
         ("ev".into(), Json::Str("start".into())),
         ("pid".into(), Json::Int(pid as i64)),
         ("sid".into(), Json::Str(sid)),
@@ -999,7 +1013,19 @@ pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: boo
         ("form".into(), Json::Str(redact_secrets(form))),
         ("exec".into(), Json::Bool(exec_handoff)),
     ]);
-    send_dgram_nonblock(&sock_path, msg.to_json_string().as_bytes());
+    let mut wire = msg.to_json_string();
+    for key in ["form", "reason", "sid"] {
+        if wire.len() < 512 {
+            break;
+        }
+        if let Json::Object(fields) = &mut msg {
+            if let Some((_, Json::Str(v))) = fields.iter_mut().find(|(k, _)| k == key) {
+                v.truncate(v.floor_char_boundary(v.len().saturating_sub(wire.len() - 511)));
+            }
+        }
+        wire = msg.to_json_string();
+    }
+    send_dgram_nonblock(&sock_path, wire.as_bytes());
     ts
 }
 
@@ -1189,6 +1215,25 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     if !trusted_daemon_dir(&dir) {
         return None;
     }
+    let start = std::time::Instant::now();
+    loop {
+        let result = try_gate(tool, &dir);
+        if result.is_some()
+            || start.elapsed() >= std::time::Duration::from_secs(6)
+            || !dir.join("upgrading").symlink_metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .ok()
+                        .and_then(|stamp| stamp.elapsed().ok())
+                        .is_some_and(|age| age < std::time::Duration::from_secs(10))
+            })
+        {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
     let req = Json::Object(vec![
@@ -1232,13 +1277,16 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     }
 
     // 2. Fallback to POSIX FIFO transport (`rpc.fifo`, Seatbelt-safe!)
-    let resp = rpc_call_fifo(&dir, &req, 0).ok()?;
+    let resp = rpc_call_fifo(dir, &req, 0).ok()?;
     if resp.get_bool("ok") != Some(true) {
         return None;
     }
     let wait_us = resp.get_u64("wait_us").unwrap_or(0);
     Some(GateGuard {
-        transport: GateTransport::Fifo { dir, pid },
+        transport: GateTransport::Fifo {
+            dir: dir.to_owned(),
+            pid,
+        },
         wait_us,
     })
 }
@@ -1247,7 +1295,12 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
 // `rush stats` CLI
 // ---------------------------------------------------------------------------
 
+include!("history_cli.rs");
 pub fn run_stats_cli(args: &[String]) -> i32 {
+    let mut window = None;
+    let mut compare = false;
+    let mut versions = false;
+    let mut clear = false;
     let mut dir_override: Option<String> = None;
     let mut json_mode = false;
     let mut reset = false;
@@ -1263,10 +1316,30 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+            "--since" | "--compare" => {
+                if window.is_some() {
+                    return 2;
+                }
+                compare = args[i] == "--compare";
+                i += 1;
+                let Some(n) = args.get(i).and_then(|s| duration_minutes(s)) else {
+                    sys::err("expected 1m..7d");
+                    return 2;
+                };
+                window = Some(n);
+            }
+            "--since-upgrade" => {
+                if window.is_some() {
+                    return 2;
+                }
+                window = Some(0);
+            }
+            "--by-version" => versions = true,
+            "--clear-history" => clear = true,
             "--json" => json_mode = true,
             "--reset" => reset = true,
             "--help" | "-h" => {
-                sys::write_all(1, b"usage: rush stats [--dir <path>] [--json] [--reset]\n");
+                sys::write_all(1, b"usage: rush stats [--dir <path>] [--json] [--reset | --clear-history | --since 30m | --compare 30m | --since-upgrade] [--by-version]\n");
                 return 0;
             }
             other => {
@@ -1281,13 +1354,33 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
     // Files in a directory that another user can change are not read or removed.
     let trusted = trusted_daemon_dir(&dir);
 
+    if window.is_some() || versions || clear {
+        if reset || (clear && (window.is_some() || versions)) {
+            return 2;
+        }
+        let hangar = PathBuf::from(format!("/tmp/hangar-rush-{}", unsafe { libc::geteuid() }));
+        let use_hangar = !clear
+            && dir_override.is_none()
+            && std::env::var_os("RUSH_DAEMON_DIR").is_none()
+            && (!trusted || (!dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists()))
+            && trusted_daemon_dir(&hangar)
+            && hangar.join("rpc.sock").exists();
+        return history_cli(
+            if use_hangar { &hangar } else { &dir },
+            window.unwrap_or(30),
+            compare,
+            versions,
+            clear,
+            json_mode,
+        );
+    }
     if reset && trusted {
         let req = Json::Object(vec![("op".into(), Json::Str("reset_stats".into()))]);
         match rpc_call(&dir, &req, 3000) {
-            Ok(_) => {}
-            Err(_) => {
-                // If daemon is not running, remove stats.json if present.
-                let _ = std::fs::remove_file(dir.join("stats.json"));
+            Ok(reply) if reply.get_bool("ok") == Some(true) => {}
+            _ => {
+                sys::err("stats: reset requires a running daemon");
+                return 1;
             }
         }
     }
@@ -1818,6 +1911,10 @@ mod tests {
         assert_eq!(run_stats_cli(&["--help".into()]), 0);
         assert_eq!(run_stats_cli(&["--dir".into()]), 2);
         assert_eq!(run_stats_cli(&["--bogus".into()]), 2);
+        // An offline reset cannot clear the persistent daemon checkpoint.
+        // Never unlink its last readable snapshot or report a false success.
+        let snapshot = dir.join("stats.json");
+        std::fs::write(&snapshot, r#"{"total_calls":42}"#).unwrap();
         assert_eq!(
             run_stats_cli(&[
                 "--dir".into(),
@@ -1825,7 +1922,11 @@ mod tests {
                 "--json".into(),
                 "--reset".into()
             ]),
-            0
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&snapshot).unwrap(),
+            r#"{"total_calls":42}"#
         );
         let rich = Json::Object(vec![
             ("ok".into(), Json::Bool(true)),

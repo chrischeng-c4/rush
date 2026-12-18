@@ -46,7 +46,7 @@ impl Home {
     }
 
     fn command(&self, args: &str) -> Command {
-        let mut c = Command::new(RUSH);
+        let mut c = common::command(RUSH);
         c.env_clear()
             .env("RUSH_GWS_API_BASE", "refused")
             .env("HOME", &self.0)
@@ -597,7 +597,7 @@ fn matches_the_original_side_by_side() {
                 (out, left)
             };
             let original = run(&|| {
-                Command::new(&gws)
+                common::command(&gws)
                     .env_clear()
                     .env("HOME", &home.0)
                     .env("PATH", "")

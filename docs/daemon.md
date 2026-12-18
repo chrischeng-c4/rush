@@ -1,4 +1,4 @@
-# `rush --daemon` Architecture (Frozen Contract v1.1)
+# `rush --daemon` Architecture (protocol 2, compatible with v1.1)
 
 `rush --daemon` is a single-process, `kqueue`-driven background service that powers zero-blocking telemetry, deadlock-free heavy-command concurrency gating, and HTTP/2 connection-pooled `gh` read acceleration across hundreds of concurrent coding agents.
 
@@ -9,6 +9,38 @@ Zero external Rust crates are added (`Cargo.toml` depends only on `libc = "0.2"`
 A Hangar session can outlive the GUI. The `hangard` process owns the PTY and [injects Rush settings](https://github.com/faberline/hangar/blob/main/src/rush_bridge.rs) for eligible sessions. Each invocation of `rush-agent`, `rush --agent-prefix` or a non-interactive shell shim still starts a fresh process. Rush may [combine adjacent stages](issues/023-partial-pipeline-fusion.md) inside that invocation. A shell handoff can replace the process with `execve`.
 
 The telemetry channel reports activity. The RPC endpoints accept specific control operations and requests for `gh`, `gcloud` and `glab`. They have no general shell execution operation.
+
+## Build identity, service upgrades and history
+
+Use `rush --version --json` to inspect the executable. Compare its full `build_id` with `build.build_id` from live daemon status. A dirty suffix marks local changes. Old clients without identity appear as `unknown`. A clean release requires a Git checkout.
+
+```sh
+rush stats --since 30m
+rush stats --since 1h
+rush stats --since 24h --json
+rush stats --since 7d --by-version
+rush stats --since-upgrade
+rush stats --compare 30m
+```
+
+History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take precedence. Read-only window queries can discover the default Hangar runtime when standalone sockets are absent. Use `--dir "/tmp/hangar-rush-$(id -u)"` explicitly for Hangar administrative commands. `--reset` requires a live daemon and resets cumulative counters only. Offline resets fail without deleting the last snapshot. `--clear-history` erases the window history and starts a fresh interval.
+
+The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
+
+On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
+
+Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
+
+### Reproduce the CPU comparison
+
+Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. On the development Mac, comparing 2709975 (/tmp/rv1-old/release/rush) with 9ee34b0 (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
+
+| Revision | Client CPU s | Daemon CPU s | Combined CPU s | Calls/s | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 2709975 | 2.4384 | 0.0252 | 2.4634 | 126.94 | 7.74 | 9.65 |
+| 9ee34b0 | 2.3529 | 0.0331 | 2.3861 | 140.87 | 6.47 | 9.35 |
+
+Combined CPU was within the 2% overhead target for this short workload. Daemon CPU rose about 8 ms per batch. Host load varies. This test does not measure a full week of history or concurrent dashboard reads.
 
 ## 1. Runtime Directory & Lifecycle
 
@@ -56,7 +88,7 @@ Use these counters to find work worth measuring under the [P0 agent performance 
 
 ### RPC Schema (`rpc.sock` / `rpc.fifo`)
 
-- `{"op":"status"}` returns single-line JSON with 23 top-level keys:
+- `{"op":"status"}` returns single-line JSON. The original fields are listed below. Protocol 2 adds build, state_ok, legacy, candidate, upgrading, active_commands and http_pending.
   `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`).
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.
@@ -101,3 +133,12 @@ The macOS pool accepts `gcloud_read` (including the Cloud SDK gsutil adapter), `
 An HTTP failure can carry completed rows in the same RPC. The command-specific printer decides how to display them, including whether to suppress unfinished totals or sorted output. Transport failures and invalid pages do not qualify. Error handling sanitizes nested keys and values before formatting. An explicit token is never resent after a 401. The daemon can refresh a rejected cached SDK token once for the same identity. A rate-limited read returns immediately. The Resource Manager diagnostic uses a fixed set of public headers and query parameters. Unknown headers, filters and page tokens cause a shorter message.
 
 For exact supported CLI forms and the offline comparison tools see [022](issues/022-google-cli.md).
+
+### Paired release compatibility
+
+- The server resumes partially written status and history replies when the socket becomes writable. A slow dashboard must not delay Gate admission for another client (#58).
+- Authenticated daemon calls use the same daemon bucket in both cumulative and minute counters (#60).
+- A handoff marker only affects the short live upgrade window. Abandoned or expired markers must not delay later heavy commands (#61).
+- Each standalone runtime has its own persistent directory below the standalone root. Hangar keeps its dedicated store. An explicit state directory still selects one exclusive writer (#62).
+- Skip damaged history records independently. Report the number skipped on startup and keep adjacent valid minutes. Unsupported checkpoint schemas still stop startup (#63).
+- Claude prompt injection requires an interactive shell with terminal stdin and stdout. Leave pipes, file redirection and command substitutions alone (#64).
