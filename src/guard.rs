@@ -355,7 +355,7 @@ impl Guard {
                     }
                     if git_long(a, "hard") {
                         return Verdict::Deny(
-                            "`git reset --hard' discards changes of the work tree".into(),
+                            "`git reset --hard' discards changes of the work tree; `git reset --keep' stops instead of overwriting uncommitted changes (the branch still moves)".into(),
                         );
                     }
                 }
@@ -371,7 +371,7 @@ impl Guard {
                         || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
                     {
                         return Verdict::Deny(
-                            "`git clean -f' removes files that Git does not track".into(),
+                            "`git clean -f' removes files that Git does not track; `git clean -n' only lists them".into(),
                         );
                     }
                 }
@@ -762,7 +762,10 @@ impl Guard {
         }
         let prog = match parser::parse(text) {
             Ok(p) => p,
-            Err(_) => return deny_text(text).map_or(Verdict::Allow, Verdict::Deny),
+            Err(e) => {
+                return deny_unread(text, Unread::Syntax(&e.msg))
+                    .map_or(Verdict::Allow, Verdict::Deny)
+            }
         };
         let inner = Guard {
             cwd: self.cwd.clone(),
@@ -774,7 +777,9 @@ impl Guard {
             Verdict::Runtime(what) => Verdict::Deny(format!(
                 "{what} (in a command string; the guard cannot check it when it runs)"
             )),
-            Verdict::Opaque => deny_text(text).map_or(Verdict::Allow, Verdict::Deny),
+            Verdict::Opaque => {
+                deny_unread(text, Unread::Name).map_or(Verdict::Allow, Verdict::Deny)
+            }
             v => v,
         }
     }
@@ -1101,9 +1106,62 @@ fn git_long(arg: &str, name: &str) -> bool {
     }
 }
 
+/// Why the guard cannot look at the commands of a text one by one.
+#[derive(Debug, Clone, Copy)]
+pub enum Unread<'a> {
+    /// The parser stopped with this message.
+    Syntax(&'a str),
+    /// A command name or a command string is known only when it runs, and rush does
+    /// not run the command itself.
+    Name,
+}
+
+/// The message of the parser without the parts that it copies from the command.
+fn syntax_reason(msg: &str) -> &str {
+    if msg.starts_with("syntax error near unexpected token") {
+        "syntax error"
+    } else if msg.starts_with("here-document delimiter `") {
+        "a here-document has no end"
+    } else {
+        msg
+    }
+}
+
+/// The denial of [`deny_text`] with its cause. The message has fixed words only:
+/// nothing of the command is printed back.
+pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
+    let found = guarded_words(text)?;
+    let (last, first) = found.split_last()?;
+    let mut list = String::new();
+    for (k, w) in first.iter().enumerate() {
+        if k > 0 {
+            list.push_str(", ");
+        }
+        list.push_str(&format!("`{w}'"));
+    }
+    if !list.is_empty() {
+        list.push_str(" and ");
+    }
+    list.push_str(&format!("`{last}'"));
+    Some(match why {
+        Unread::Syntax(msg) => format!(
+            "the command has {list} in it and syntax that rush cannot read ({}), so the guard cannot check it; run it as separate, simpler commands",
+            syntax_reason(msg)
+        ),
+        Unread::Name => format!(
+            "the command has {list} in it and a command name or command string that is not literal (such as `\"$cmd\"'), so the guard cannot check it; write it literally, or run the parts as separate commands"
+        ),
+    })
+}
+
 /// The rule for a command that rush cannot read: block it if a guarded word is in it.
 /// This is how cap reads every command with shell syntax.
 pub fn deny_text(text: &str) -> Option<String> {
+    deny_unread(text, Unread::Name)
+}
+
+/// The words for which [`deny_text`] blocks `text`.
+fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
     let words: Vec<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|w| !w.is_empty())
@@ -1113,19 +1171,18 @@ pub fn deny_text(text: &str) -> Option<String> {
     let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
         .iter()
         .find(|w| has(w))
-        .map(|w| w.to_string())
+        .map(|w| vec![*w])
         .or_else(|| {
             words
                 .iter()
-                .find(|w| w.starts_with("mkfs"))
-                .map(|w| w.to_string())
+                .any(|w| w.starts_with("mkfs"))
+                .then(|| vec!["mkfs*"])
         })
         .or_else(|| {
-            (has("find")
-                && ["-delete", "-exec", "-execdir", "-ok", "-okdir"]
-                    .iter()
-                    .any(|w| has(w)))
-            .then(|| "find -delete or -exec".to_string())
+            let action = ["-delete", "-exec", "-execdir", "-ok", "-okdir"]
+                .into_iter()
+                .find(|w| has(w))?;
+            has("find").then(|| vec!["find", action])
         })
         .or_else(|| {
             (has("git")
@@ -1146,14 +1203,14 @@ pub fn deny_text(text: &str) -> Option<String> {
                     || (has("branch") && has("-D"))
                     || (has("switch") && (long("discard-changes") || has("-f") || long("force")))
                     || (has("worktree") && has("remove") && (has("-f") || long("force")))))
-            .then(|| "destructive git command".to_string())
+            .then(|| git_words(&has, &long))
         })
         .or_else(|| {
             (has("gh")
                 && has("api")
                 && has("DELETE")
                 && (has("-X") || has("-XDELETE") || has("--method")))
-            .then(|| "gh api -X DELETE".to_string())
+            .then(|| vec!["gh", "api", "DELETE"])
         })
         .or_else(|| {
             (has("glab")
@@ -1164,9 +1221,39 @@ pub fn deny_text(text: &str) -> Option<String> {
                 && (has("-X")
                     || has("--method")
                     || words.iter().any(|w| w.eq_ignore_ascii_case("-XDELETE"))))
-            .then(|| "glab api -X DELETE".to_string())
-        })?;
-    Some(format!("the command has `{found}' in it and syntax that rush cannot read, so the guard cannot check it"))
+            .then(|| vec!["glab", "api", "DELETE"])
+        });
+    found
+}
+
+/// Which words made a `git` text destructive. It only names them: the decision is made
+/// in [`guarded_words`].
+fn git_words(has: &dyn Fn(&str) -> bool, long: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    if long("hard") {
+        return vec!["git", "--hard"];
+    }
+    if has("clean") {
+        return vec!["git", "clean"];
+    }
+    let flag = [
+        ("--force", long("force")),
+        ("-f", has("-f")),
+        ("--force-with-lease", long("force-with-lease")),
+        ("--delete", long("delete")),
+        ("-d", has("-d")),
+        ("-D", has("-D")),
+        ("--discard-changes", long("discard-changes")),
+        ("--mirror", long("mirror")),
+        ("--prune", long("prune")),
+    ]
+    .into_iter()
+    .find_map(|(name, there)| there.then_some(name))
+    // what is left of the rule: a word that starts with `+'
+    .unwrap_or("+refspec");
+    let sub = ["push", "checkout", "branch", "switch", "worktree"]
+        .into_iter()
+        .find(|w| has(w));
+    ["git"].into_iter().chain(sub).chain([flag]).collect()
 }
 
 /// The check before anything runs.

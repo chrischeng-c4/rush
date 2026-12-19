@@ -350,6 +350,13 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 [Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。Guard 無法檢查任意腳本或其他程式內部的行為。
 
+拒絕訊息是單行，有較安全的做法時會一併寫出：
+
+- `git reset --hard`：可改用 `git reset --keep`。未提交的修改會被覆蓋時它會停下。它仍會移動目前的 branch，不保護 commit。
+- `git clean -f`：可先用 `git clean -n` 列出檔案。`-f` 仍會被拒絕。
+
+guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執行時才知道），只要文字裡有受管制的字就拒絕，`echo` 的字串和 here-document 的內容也算。訊息會列出觸發的字和原因。請拆成較簡單的命令，命令名稱直接寫出來。
+
 [Claude Code 2.1.348 的無目標自測](docs/issues/020-claude-prefix-fallbacks.md)與真正的刪除分開執行。已辨識的自測只執行一次。`$(rm ...)` 也會遵守垃圾桶判斷。未知包裝、外部程式與腳本仍須分別確認。
 
 ### 驗證
