@@ -23,7 +23,7 @@ Claude 的 `rm -f` 自測沒有檔案參數。真正的刪除請求在後面的 
 
 ## 為何會有三筆
 
-[GitHub #23](https://github.com/faberline/rush/issues/23) 的 [PR #26](https://github.com/faberline/rush/pull/26) 支援多行 export、舊版 rm-guard 和版本檢查。[#24](https://github.com/faberline/rush/issues/24) 的 [PR #28](https://github.com/faberline/rush/pull/28) 讓 zsh shim 也使用 Claude 的解析器。兩項均[已合併](https://github.com/faberline/rush/issues/4#issuecomment-7740059854)。下列兩層包裝需要分開測試。
+[GitHub #23](https://github.com/chrischeng-c4/rush/issues/23) 的 [PR #26](https://github.com/chrischeng-c4/rush/pull/26) 支援多行 export、舊版 rm-guard 和版本檢查。[#24](https://github.com/chrischeng-c4/rush/issues/24) 的 [PR #28](https://github.com/chrischeng-c4/rush/pull/28) 讓 zsh shim 也使用 Claude 的解析器。兩項均[已合併](https://github.com/chrischeng-c4/rush/issues/4#issuecomment-7740059854)。下列兩層包裝需要分開測試。
 
 | 順序 | [路由](../../src/agent.rs) | 為何回退 |
 |---|---|---|

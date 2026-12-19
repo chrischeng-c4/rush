@@ -33,12 +33,12 @@ Only the supervisor coordinates replacement. It sends prepare_upgrade with the d
 
 ### Reproduce the CPU comparison
 
-Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. On the development Mac, comparing 2709975 (/tmp/rv1-old/release/rush) with 9ee34b0 (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
+Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. On the development Mac, comparing f6f95ba (/tmp/rv1-old/release/rush) with 1ea186d (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
 
 | Revision | Client CPU s | Daemon CPU s | Combined CPU s | Calls/s | p50 ms | p95 ms |
 |---|---:|---:|---:|---:|---:|---:|
-| 2709975 | 2.4384 | 0.0252 | 2.4634 | 126.94 | 7.74 | 9.65 |
-| 9ee34b0 | 2.3529 | 0.0331 | 2.3861 | 140.87 | 6.47 | 9.35 |
+| f6f95ba | 2.4384 | 0.0252 | 2.4634 | 126.94 | 7.74 | 9.65 |
+| 1ea186d | 2.3529 | 0.0331 | 2.3861 | 140.87 | 6.47 | 9.35 |
 
 Combined CPU was within the 2% overhead target for this short workload. Daemon CPU rose about 8 ms per batch. Host load varies. This test does not measure a full week of history or concurrent dashboard reads.
 

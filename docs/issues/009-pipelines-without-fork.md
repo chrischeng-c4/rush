@@ -5,7 +5,7 @@
 
 ## 版本邊界
 
-基準版 `3a1952a` 以 `try_run_fused_pipe` 嘗試整條合併，段間仍會使用 pipe 或匿名暫存檔。中間輸出超過 16 MiB 時會改走一般管線。先前的 [021](021-agent-pipelines.md) 限制 xargs 只能出現在尾端，以免重跑子程序。
+基準版 `2474c31` 以 `try_run_fused_pipe` 嘗試整條合併，段間仍會使用 pipe 或匿名暫存檔。中間輸出超過 16 MiB 時會改走一般管線。先前的 [021](021-agent-pipelines.md) 限制 xargs 只能出現在尾端，以免重跑子程序。
 
 [023](023-partial-pipeline-fusion.md) 改成先驗證接收資料的段落，在記憶體中分批傳遞。整條無法合併時仍可分組，保留必要的管線邊界。見[分組邏輯](../../src/shell/fusion.rs)和[實際管線測試](../../tests/partial_fusion.rs)。下文保留初始設計和歷史估算。
 

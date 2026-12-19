@@ -447,7 +447,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### 五個 CLI 同版複測
 
-2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，Rush release `9705daa`。使用 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（內含 Kustomize 5.8.1）和 kustomize 5.8.3。[完整 460 筆 CSV](docs/benchmarks/google-cli-022-release.csv) 涵蓋下列五批成功形式，原本各批的測量保留於後文。
+2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，Rush release `cc7886a`。使用 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（內含 Kustomize 5.8.1）和 kustomize 5.8.3。[完整 460 筆 CSV](docs/benchmarks/google-cli-022-release.csv) 涵蓋下列五批成功形式，原本各批的測量保留於後文。
 
 - 每一種命令先在 C、en_US.UTF-8 各比對一次。460 種成功形式再各交錯量測 20 對。加上 13 種預期失敗的雙語系比對，共 10,146 對輸出與退出碼相符。四路並行每個 worker 各執行 3 次，兩端各 5,520 次另行核對，沒有跳過。
 - 使用本機 API、合成資料和測試身分。原版 gsutil 測試端點使用 HTTPS，Rush 的測試端點使用 HTTP，kubectl 兩端皆為 HTTPS。用戶端 CPU 包括已結束的子程序。常駐 daemon CPU 另計，模擬 API 的 CPU 未納入。這些結果不包含真實網路延遲、OAuth 登入與實際資料量的影響。
@@ -484,7 +484,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### 同版啟動與程序次數
 
-與原始版 `4e6549d` 使用相同建置設定。執行檔由 2,723,744 增至 3,402,432 bytes，增加 678,688 bytes（24.92%）。`cargo tree --depth 1` 僅有 `libc 0.2.191`，`otool -L` 只列 libSystem。網路傳輸由 daemon 動態載入系統 libcurl。
+與原始版 `ff4e3f8` 使用相同建置設定。執行檔由 2,723,744 增至 3,402,432 bytes，增加 678,688 bytes（24.92%）。`cargo tree --depth 1` 僅有 `libc 0.2.191`，`otool -L` 只列 libSystem。網路傳輸由 daemon 動態載入系統 libcurl。
 
 完整計時前後各一次。兩個 release 各暖機 2 次，再各交錯執行 200 次。兩輪一般 `true` 的用戶端 CPU P50 均增加 0.02 ms，耗時 P50 差異在 0.1 ms 內。
 
@@ -505,7 +505,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### 最初 317 種形式
 
-2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，release 程式碼 `45bfffd`。上游為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（Kustomize 5.8.1）與 kustomize 5.8.3。詳見 [022 驗收](docs/issues/022k-verification.md)、[原版差分腳本](scripts/google-cli-parity.py)與 [307 個成功案例的完整 CSV](docs/benchmarks/google-cli-022.csv)。
+2026-12-16，macOS 27.2.1 arm64，Rust 1.99.1，release 程式碼 `b0de79e`。上游為 gcloud 594.0.1、gsutil 5.38、gws 0.22.5、kubectl v1.36.6-dispatcher（Kustomize 5.8.1）與 kustomize 5.8.3。詳見 [022 驗收](docs/issues/022k-verification.md)、[原版差分腳本](scripts/google-cli-parity.py)與 [307 個成功案例的完整 CSV](docs/benchmarks/google-cli-022.csv)。
 
 ### 樣本與解讀方式
 
@@ -557,7 +557,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### 啟動成本和輔助程序
 
-同一台機器與建置設定，`4e6549d` 為 2,723,744 bytes，`45bfffd` 為 3,203,968 bytes，增加 480,224 bytes（17.63%）。兩版 Rust 直接相依都只有 `libc`，`otool -L` 在新版只列出 libSystem。網路請求使用 daemon 動態載入的系統 libcurl。
+同一台機器與建置設定，`ff4e3f8` 為 2,723,744 bytes，`b0de79e` 為 3,203,968 bytes，增加 480,224 bytes（17.63%）。兩版 Rust 直接相依都只有 `libc`，`otool -L` 在新版只列出 libSystem。網路請求使用 daemon 動態載入的系統 libcurl。
 
 以兩個 release 交錯執行，各先暖機 2 次，再各 200 次。主量測前後各跑一輪。第一輪設定讀取期間延遲波動較大，兩次結果一併列出。
 
@@ -578,7 +578,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Kubernetes 進階唯讀操作
 
-`a009cf1` 的 [42 筆量測](docs/benchmarks/google-cli-022-kubernetes.csv) 與前述 317 種形式分開記錄。42 種成功操作各交替量測 20 對，另有 3 種條件未達成的 `wait`。含雙語系比對共 930 對，0 差異、0 跳過。全套 362 種形式另通過 724 次直接比對和 7,240 次 shell 檢查。
+`36a8d01` 的 [42 筆量測](docs/benchmarks/google-cli-022-kubernetes.csv) 與前述 317 種形式分開記錄。42 種成功操作各交替量測 20 對，另有 3 種條件未達成的 `wait`。含雙語系比對共 930 對，0 差異、0 跳過。全套 362 種形式另通過 724 次直接比對和 7,240 次 shell 檢查。
 
 同樣使用本機 HTTPS 測試叢集與暫存 CA。依各命令的 P50 比值取中位數，原版 wall time 為 Rush 的 2.88 倍，用戶端 CPU 為 14.30 倍。四路吞吐量為原版的 2.34 倍。daemon RSS 取樣最高為 14.86 MiB。每欄單位與前表相同。原版和 Rush 的 discovery 請求次數、快取策略與 API 回應格式可能不同，遠端叢集的結果需另外量測。
 
@@ -591,7 +591,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 | `kubectl describe configmap demo` | 30.73/33.74 | 10.49/12.43 | 35.20/36.43 | 2.14/2.22 | 1.00 | 47.52 / 3.16 | 99.8 / 233.5 |
 | `kubectl wait --for=condition=ready pod/demo --timeout=0s` | 32.02/33.01 | 11.48/11.96 | 34.29/35.87 | 2.51/2.69 | 1.00 | 45.92 / 3.17 | 95.7 / 223.4 |
 
-此版 release 為 3,319,744 bytes，比 `4e6549d` 增加 596,000 bytes（21.88%），仍只直接相依 libc 且僅連結 libSystem。另重跑各 200 次啟動與替身取證。
+此版 release 為 3,319,744 bytes，比 `ff4e3f8` 增加 596,000 bytes（21.88%），仍只直接相依 libc 且僅連結 libSystem。另重跑各 200 次啟動與替身取證。
 
 | 指令 | 基準 wall | 新版 wall | 基準 CPU | 新版 CPU | 基準 / 新版 RSS MiB |
 |---|---:|---:|---:|---:|---:|
@@ -606,7 +606,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Kustomize 多行文件與產生器
 
-[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release `22f41b4` 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `4e6549d` 增加 23.10%。
+[五組 fixture 和兩個入口的量測](docs/benchmarks/google-cli-022-render.csv) 在 macOS arm64 release `49d647e` 執行。每種形式交替執行 100 對，另比對兩種語系，共 1,020 對無差異。4 個 worker 各執行 50 次，每個入口的原版及 Rush 每個 fixture 各 200 次，並行結果一致。本機渲染沒有 RPC 或外部取證。二進位檔為 3,352,816 bytes，較初始的 `ff4e3f8` 增加 23.10%。
 
 以下耗時及 CPU 依序列出 P50 / P95 毫秒，RSS（MiB）與每秒呼叫次數為原版 / Rush。各形式用戶端 CPU P50 比值的中位數，`kustomize build` 為 3.92 倍，`kubectl kustomize` 為 14.29 倍。
 
@@ -625,7 +625,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Cloud SDK 多筆清單
 
-[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release `b634834` 執行檔為 3,352,832 bytes。
+[45 種多筆清單的完整量測](docs/benchmarks/google-cli-022-cloud-rows.csv) 分成 `projects` 16 種、`compute` 14 種、`iam` 10 種及 `run` 5 種。兩種語系分別比對程式輸出、狀態及 HTTP 請求順序，包含端點、篩選、各頁大小與 pageToken。每種再交替量測 20 對，合計 990 對相符。並行每端 4 個 worker 各執行 3 次，逐次比對輸出。這批 release `e4e0e5b` 執行檔為 3,352,832 bytes。
 
 按各形式的 P50 比值取中位數，原版 wall time 為 Rush 的 35.23 倍，用戶端 CPU 為 94.78 倍。四路吞吐量為原版的 33.91 倍。daemon RSS 取樣最高為 13.92 MiB。以下單位與代表性命令相同。
 
@@ -643,7 +643,7 @@ Agent path 上同樣的指令（CPU 時間 ms，40 次的平均；invocation 與
 
 ### Kubernetes JSONPath
 
-[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release `e0d8afa` 執行檔為 3,369,360 bytes。
+[56 種進階 JSONPath 量測](docs/benchmarks/google-cli-022-jsonpath.csv) 以三筆測試 Pod 模擬存在和缺少欄位、不同狀態、多個容器及帶有點號的標籤。兩種語系及每種各 20 對交錯計時共 1,232 對，無差異。每端四路並行各執行 12 次，輸出全部相符。這批 release `f1d8364` 執行檔為 3,369,360 bytes。
 
 各形式的原版 / Rush P50 中位數比值為 wall time 2.85 倍、用戶端 CPU 14.85 倍。Rush 的吞吐量為原版的 2.33 倍。daemon RSS 取樣最高為 14.66 MiB。
 
@@ -671,7 +671,7 @@ python3 -B scripts/google-cli-parity.py --suite jsonpath --require-all --samples
 python3 -B scripts/google-cli-parity.py --suite cloud --require-all --samples 20 --parallel 4 --csv target/google-cli-cloud-rows.csv
 python3 -B scripts/google-cli-parity.py --suite render --require-all --samples 100 --parallel 4 --calls-per-worker 50 --csv target/google-cli-render.csv
 python3 -B scripts/google-cli-parity.py --suite baseline --require-all --samples 100 --parallel 4 --calls-per-worker 50 --filter "kustomize build" --csv target/kustomize.csv
-python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-4e6549d --samples 200
+python3 -B scripts/google-cli-parity.py --startup-before /path/to/rush-at-ff4e3f8 --samples 200
 ```
 
 CSV 需指定尚未存在的檔案。基準版需以相同 Rust 版本及 release 選項建置。兩個版本的設定讀取都是行程內操作。若要連同 alias、function、agent prefix 和重導向驗收，請另跑 [022k 的步驟](docs/issues/022k-verification.md)。

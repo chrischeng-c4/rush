@@ -245,11 +245,11 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
 | 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 原始版本已完成。局部合併與實測見 [023](issues/023-partial-pipeline-fusion.md) |
-| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 先行提交（`c1603b4`），五項首批已通過本機驗收，M4 與 M5 部分完成 |
+| 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 先行提交（`3cfad15`），五項首批已通過本機驗收，M4 與 M5 部分完成 |
 
 ### 5.3 階段 9 的決策（2026-12-16）
 
-- 本機差分驗收涵蓋五個 CLI 共 473 種形式，兩種語系的 946 組原版對照與 9,460 次 shell 路由檢查皆相符。另外驗證 307 組 API 錯誤與空清單、4 組 SDK 限流，未重複計入指令覆蓋。`9705daa` 的 [460 筆同版量測](benchmarks/google-cli-022-release.csv) 和雙語系檢查共 10,146 對相符。見 [022k](issues/022k-verification.md) 與[逐項效能紀錄](../BENCHMARKS.md#google-cli-022)。尚未移除回退或更動使用者的 agent 設定。
+- 本機差分驗收涵蓋五個 CLI 共 473 種形式，兩種語系的 946 組原版對照與 9,460 次 shell 路由檢查皆相符。另外驗證 307 組 API 錯誤與空清單、4 組 SDK 限流，未重複計入指令覆蓋。`cc7886a` 的 [460 筆同版量測](benchmarks/google-cli-022-release.csv) 和雙語系檢查共 10,146 對相符。見 [022k](issues/022k-verification.md) 與[逐項效能紀錄](../BENCHMARKS.md#google-cli-022)。尚未移除回退或更動使用者的 agent 設定。
 
 - P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
 - 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
@@ -283,7 +283,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 分支 `claude/grep-many-files-990d5a` 的選項 B 實作不採用（見 [002](issues/002-grep-many-files.md)）。
 
 **D2：議題的存放位置（未決定）。**
-- [GitHub #4](https://github.com/faberline/rush/issues/4) 記錄工作順序與合併進度。決定是否搬遷之前，以 [docs/issues/](issues/README.md) 為正本。文件與 GitHub 編號各自獨立。
+- [GitHub #4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序與合併進度。決定是否搬遷之前，以 [docs/issues/](issues/README.md) 為正本。文件與 GitHub 編號各自獨立。
 
 **D3：何時對所有 agent 開啟 `CLAUDE_CODE_SHELL_PREFIX`（未決定）。**
 - 011 已完成，008 已提供[試行與回復流程](trial-and-rollout.md)。[Hangar 的取樣](issues/020-claude-prefix-fallbacks.md)確認部分 Claude Code 呼叫已經過 Rush。全面啟用仍由使用者決定。

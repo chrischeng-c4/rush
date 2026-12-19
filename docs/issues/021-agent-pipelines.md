@@ -11,7 +11,7 @@
 
 ## 量測版本的執行邊界
 
-以下以 `4e6549d` 為基準，安裝中的 Rush 可能是其他版本。先辨識 [Claude 的 prefix 與自測](020-claude-prefix-fallbacks.md)，再檢查整段命令。尚有外層 login zsh 時，內層成功不能算作整筆請求都避開了 shell。
+以下以 `ff4e3f8` 為基準，安裝中的 Rush 可能是其他版本。先辨識 [Claude 的 prefix 與自測](020-claude-prefix-fallbacks.md)，再檢查整段命令。尚有外層 login zsh 時，內層成功不能算作整筆請求都避開了 shell。
 
 | 環節 | 由 Rush 處理 | 交給原工具或 shell 的條件 |
 |---|---|---|
@@ -53,8 +53,8 @@ Claude 的兩種 find 範本都使用 helper 內的 `bfs`。Rush 比對函式、
 
 | 版本 | 原始碼 | 受測執行檔 SHA-256 |
 |---|---|---|
-| 基準版 | `4e6549d` | `8aebba8e59d1a29d044f31b020f84a0b88c8897d83cab6025817146189d352a8` |
-| 候選版 | `62dd2e2`，與 `3a1952a` 的執行檔原始碼一致 | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
+| 基準版 | `ff4e3f8` | `8aebba8e59d1a29d044f31b020f84a0b88c8897d83cab6025817146189d352a8` |
+| 候選版 | `e5c982c`，與 `2474c31` 的執行檔原始碼一致 | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
 
 使用獨立 HOME、工作區、暫存目錄與 C locale，沒有連接現用 daemon。合成快照有 Claude 的 find、grep 函式與上述 glob 選項。以本機 Claude 執行檔提供搜尋 helper。每輪每組預熱 4 次，單路隨機交錯，兩次各跑兩輪。前兩輪用原始量測腳本，後兩輪用整理後的腳本重新建立相同負載。對每個受測程序用 `wait4` 取得 user 加 system CPU，經過時間從 `posix_spawn` 到等候結束。每秒呼叫數由總樣本數除以總經過時間。配對數等於每版量測次數。
 
