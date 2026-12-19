@@ -420,5 +420,10 @@ fn pipelines_and_lists_see_the_status() {
         &with("failed\n"),
         ONE_ERR,
     );
-    rig.check(&format!("x=$({QUERY}); echo $?"), 0, "1\n", ONE_ERR);
+    rig.check(
+        &format!("{{ {QUERY}; }} 2>&1; echo $?"),
+        0,
+        &with(&format!("{ONE_ERR}1\n")),
+        "",
+    );
 }

@@ -487,6 +487,9 @@ fn parse_gh_api(
             if let Some(jq) = jq_filter {
                 req_fields.push(("jq".into(), Json::Str(jq)));
             }
+            if ep != "graphql" {
+                req_fields.push(("slash_endpoint".into(), Json::Bool(true)));
+            }
             return Some(GhParsed {
                 op,
                 fields: req_fields,
@@ -535,6 +538,9 @@ fn parse_gh_api(
         }
         if let Some(jq) = jq_filter {
             req_fields.push(("jq".into(), Json::Str(jq)));
+        }
+        if ep != "graphql" {
+            req_fields.push(("slash_endpoint".into(), Json::Bool(true)));
         }
         return Some(GhParsed {
             op,
@@ -1896,7 +1902,7 @@ mod daemon_side {
     use std::sync::Mutex;
 
     use super::{is_confirmed_graphql_mutation, is_confirmed_graphql_query, pct_encode};
-    use crate::curl_ffi::{same_origin, CurlClient};
+    use crate::curl_ffi::{same_origin, CurlClient, HttpResponse};
     use crate::ipc::{self, Json};
 
     fn resolve_api_context(
@@ -2359,6 +2365,193 @@ mod daemon_side {
         fallback_json()
     }
 
+    /// The reply to a GraphQL request that the API answered. `errors` in the
+    /// body fails the command as `gh api graphql` does; the body is still
+    /// printed, and nothing is sent again.
+    fn graphql_result(req: &Json, resp: &HttpResponse, include: bool, silent: bool) -> Json {
+        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
+        // gh checks only the endpoint spelled `graphql`, and only JSON.
+        let checked = !req.get_bool("slash_endpoint").unwrap_or(false)
+            && resp.status != 204
+            && resp
+                .headers
+                .iter()
+                .find(|(k, _)| k == "content-type")
+                .is_some_and(|(_, v)| is_json_content_type(v));
+        if !checked {
+            return ok_result(0, out, String::new());
+        }
+        match graphql_error(&resp.body, resp.status) {
+            Ok(None) => ok_result(0, out, String::new()),
+            Ok(Some(msg)) => ok_result(1, out, format!("gh: {msg}\n")),
+            // gh prints no body that it cannot read.
+            Err(e) => ok_result(
+                1,
+                String::new(),
+                format!("rush: cannot read the GraphQL response: {e}\n"),
+            ),
+        }
+    }
+
+    /// gh's `[/+]json(;|$)`.
+    fn is_json_content_type(value: &str) -> bool {
+        value.match_indices("json").any(|(i, _)| {
+            matches!(value[..i].bytes().last(), Some(b'/' | b'+'))
+                && matches!(value[i + 4..].bytes().next(), None | Some(b';'))
+        })
+    }
+
+    /// The message `gh` reports for a response body (`parseErrorResponse`),
+    /// `None` for a successful one. Only the top-level `message` and `errors`
+    /// count; the rest is skipped without building it.
+    fn graphql_error(body: &[u8], status: u16) -> Result<Option<String>, String> {
+        let (message, errors) = top_level_fields(body)?;
+        let message = match message {
+            Some(raw) => string_field(&json_value(raw)?)?.unwrap_or_default(),
+            None => String::new(),
+        };
+        let errors = match errors {
+            Some(raw) if matches!(raw.first(), Some(b'"' | b'[')) => json_value(raw)?,
+            _ => Json::Null,
+        };
+        if let Some(text) = errors.as_str().filter(|s| !s.is_empty()) {
+            return Ok(Some(if message.is_empty() {
+                text.to_string()
+            } else {
+                format!("{text} ({message})")
+            }));
+        }
+        if !message.is_empty() {
+            return Ok(Some(format!("{message} (HTTP {status})")));
+        }
+        let mut lines = Vec::new();
+        // gh decodes every object into one value, so an object without a
+        // message repeats the one before it.
+        let mut last = String::new();
+        for item in errors.as_array().unwrap_or_default() {
+            match item {
+                Json::Object(entries) => {
+                    for (key, value) in entries {
+                        if key.eq_ignore_ascii_case("message") {
+                            if let Some(text) = string_field(value)? {
+                                last = text;
+                            }
+                        }
+                    }
+                    lines.push(last.clone());
+                }
+                Json::Str(text) => lines.push(text.clone()),
+                _ => {}
+            }
+        }
+        Ok(Some(lines.join("\n")).filter(|s| !s.is_empty()))
+    }
+
+    fn json_value(raw: &[u8]) -> Result<Json, String> {
+        Json::parse(std::str::from_utf8(raw).map_err(|_| "invalid utf-8")?)
+    }
+
+    /// A string, or `None` for `null`, which leaves a Go string as it was.
+    fn string_field(value: &Json) -> Result<Option<String>, String> {
+        match value {
+            Json::Str(s) => Ok(Some(s.clone())),
+            Json::Null => Ok(None),
+            _ => Err("`message` is not a string".into()),
+        }
+    }
+
+    type RawFields<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+    /// The raw `message` and `errors` values of a JSON object. Keys match
+    /// without case and the last one wins, as in Go. No depth limit: values
+    /// are skipped by counting brackets.
+    fn top_level_fields(body: &[u8]) -> Result<RawFields<'_>, String> {
+        fn skip_ws(b: &[u8], mut i: usize) -> usize {
+            while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+                i += 1;
+            }
+            i
+        }
+        fn string_end(b: &[u8], mut i: usize) -> Option<usize> {
+            i += 1;
+            loop {
+                match b.get(i)? {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i += 2,
+                    _ => i += 1,
+                }
+            }
+        }
+        fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
+            let start = i;
+            let mut depth = 0usize;
+            loop {
+                match b.get(i)? {
+                    b'"' => i = string_end(b, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                        continue;
+                    }
+                    b'}' | b']' if depth > 0 => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    b',' | b'}' | b']' if depth == 0 => return (i > start).then_some(i),
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+
+        const BAD: &str = "not a JSON object";
+        let (mut message, mut errors) = (None, None);
+        let mut i = skip_ws(body, 0);
+        if body.trim_ascii() == b"null" {
+            return Ok((message, errors));
+        }
+        if body.get(i) != Some(&b'{') {
+            return Err(BAD.into());
+        }
+        i = skip_ws(body, i + 1);
+        if body.get(i) != Some(&b'}') {
+            loop {
+                if body.get(i) != Some(&b'"') {
+                    return Err(BAD.into());
+                }
+                let key_end = string_end(body, i).ok_or(BAD)?;
+                let key = json_value(&body[i..key_end])?;
+                i = skip_ws(body, key_end);
+                if body.get(i) != Some(&b':') {
+                    return Err(BAD.into());
+                }
+                i = skip_ws(body, i + 1);
+                let end = value_end(body, i).ok_or(BAD)?;
+                let value = body[i..end].trim_ascii_end();
+                match key.as_str() {
+                    Some(k) if k.eq_ignore_ascii_case("message") => message = Some(value),
+                    Some(k) if k.eq_ignore_ascii_case("errors") => errors = Some(value),
+                    _ => {}
+                }
+                i = skip_ws(body, end);
+                match body.get(i) {
+                    Some(b',') => i = skip_ws(body, i + 1),
+                    Some(b'}') => break,
+                    _ => return Err(BAD.into()),
+                }
+            }
+        }
+        if skip_ws(body, i + 1) != body.len() {
+            return Err(BAD.into());
+        }
+        Ok((message, errors))
+    }
+
     fn exec_api_graphql(
         req: &Json,
         api_base: &str,
@@ -2383,8 +2576,7 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
-        ok_result(0, out, String::new())
+        graphql_result(req, &resp, include, silent)
     }
 
     // ---------------------------------------------------------------------------
@@ -2939,8 +3131,7 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let out = format_api_output(resp.status, &resp.headers, &resp.body, include, silent);
-        ok_result(0, out, String::new())
+        graphql_result(req, &resp, include, silent)
     }
 
     fn exec_issue_view(
