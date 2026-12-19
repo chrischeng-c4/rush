@@ -282,8 +282,10 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 量測（2026-12-13）：用 zsh 執行 `grep -rn`、`grep -rln`、`grep -n` 對多個檔案，30 次執行出現 30 種不同的檔案順序。排序後的行相同；加上 `| head -5` 後，連內容都會不同。所以 rush 的固定順序不必符合 zsh 的順序，比對時要先依檔案排序。
 - 分支 `claude/grep-many-files-990d5a` 的選項 B 實作不採用（見 [002](issues/002-grep-many-files.md)）。
 
-**D2：議題的存放位置（未決定）。**
-- [GitHub #4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序與合併進度。決定是否搬遷之前，以 [docs/issues/](issues/README.md) 為正本。文件與 GitHub 編號各自獨立。
+**D2：議題的存放位置。已決定（2026-12-19）。**
+- 決定：工作項目、驗收條件和進度以 GitHub issues 為準。每次迭代有自己的 epic，整體先後次序見 [#4](https://github.com/chrischeng-c4/rush/issues/4)，錯誤修正歸到 [epic #101](https://github.com/chrischeng-c4/rush/issues/101)。[docs/issues/](issues/README.md) 的檔案留在原位，作為規格、設計和歷史紀錄；它們不再是工作項目的正本。不搬移、不改名、不刪除，也不逐一開成 issue。
+- 理由：同一項工作只能有一個正本。接手的 agent 只能從 GitHub 看到進度，所以進度要留在 GitHub。
+- 相關議題：[#106](https://github.com/chrischeng-c4/rush/issues/106)。[#4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序與合併進度。文件與 GitHub 編號各自獨立。
 
 **D3：何時對所有 agent 開啟 `CLAUDE_CODE_SHELL_PREFIX`（未決定）。**
 - 011 已完成，008 已提供[試行與回復流程](trial-and-rollout.md)。[Hangar 的取樣](issues/020-claude-prefix-fallbacks.md)確認部分 Claude Code 呼叫已經過 Rush。全面啟用仍由使用者決定。
