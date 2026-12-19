@@ -2976,7 +2976,7 @@ impl Check<'_> {
         let prog = match parser::parse_zsh(&src) {
             Ok(p) => p,
             Err(e) => {
-                if let Some(r) = guard::deny_text(&src) {
+                if let Some(r) = guard::deny_unread(&src, guard::Unread::Syntax(&e.msg)) {
                     *self.guard_denied.borrow_mut() = Some(r.clone());
                     self.source_cache
                         .borrow_mut()
@@ -3006,7 +3006,7 @@ impl Check<'_> {
                 return Err(msg);
             }
             Verdict::Opaque => {
-                if let Some(r) = guard::deny_text(&src) {
+                if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                     *self.guard_denied.borrow_mut() = Some(r.clone());
                     self.source_cache
                         .borrow_mut()
@@ -3853,7 +3853,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     let prog = match parser::parse(cmd_str) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_text(cmd_str) {
+            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
                 blocked(&reason);
             }
             hand_over(
@@ -3877,7 +3877,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
                 "{what}, and sh runs this command ({reason}), so the guard cannot check it then"
             )),
             Verdict::Opaque => {
-                if let Some(r) = guard::deny_text(cmd_str) {
+                if let Some(r) = guard::deny_unread(cmd_str, guard::Unread::Name) {
                     blocked(&r);
                 }
             }
@@ -4014,7 +4014,8 @@ pub fn run(inv: &OsStr) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_text(&parsed.command) {
+            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
+            {
                 blocked(&reason);
             }
             hand_over(
@@ -4055,7 +4056,7 @@ pub fn run(inv: &OsStr) -> ! {
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
             Verdict::Opaque => {
-                if let Some(r) = guard::deny_text(&parsed.command) {
+                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
                     blocked(&r);
                 }
             }
@@ -4261,7 +4262,7 @@ fn check_dialect_source(
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(r) = guard::deny_text(&src) {
+            if let Some(r) = guard::deny_unread(&src, guard::Unread::Syntax(&e.msg)) {
                 state.guard_denied = Some(r.clone());
                 state
                     .source_cache
@@ -4295,7 +4296,7 @@ fn check_dialect_source(
             return Err(msg);
         }
         Verdict::Opaque => {
-            if let Some(r) = guard::deny_text(&src) {
+            if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                 state.guard_denied = Some(r.clone());
                 state
                     .source_cache
@@ -4655,7 +4656,8 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
     let prog = match parser::parse_zsh(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_text(&parsed.command) {
+            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
+            {
                 blocked(&reason);
             }
             exec_real_shell(
@@ -4693,7 +4695,7 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
             Verdict::Opaque => {
-                if let Some(r) = guard::deny_text(&parsed.command) {
+                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
                     blocked(&r);
                 }
             }
@@ -4756,7 +4758,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_text(cmd_str) {
+            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
                 blocked(&reason);
             }
             exec_real_shell(dialect, raw, &format!("parse error: {}", e.msg));
@@ -4777,7 +4779,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
                 dialect.name()
             )),
             Verdict::Opaque => {
-                if let Some(r) = guard::deny_text(cmd_str) {
+                if let Some(r) = guard::deny_unread(cmd_str, guard::Unread::Name) {
                     blocked(&r);
                 }
             }
