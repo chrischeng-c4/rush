@@ -146,11 +146,11 @@ fn command_strings_and_wrappers() {
         "env --split-string='git clean -f'",
         "=git reset --hard",
         "command =git reset --hard",
-        "g?t reset --hard",
-        "g[i]t reset --hard",
-        "g{i,}t reset --hard",
+        "sh -c 'g?t reset --hard'",
+        "sh -c 'g[i]t reset --hard'",
+        "sh -c 'g{i,}t reset --hard'",
         "{git,reset,--hard}",
-        "command g*t reset --hard",
+        "sh -c 'command g*t reset --hard'",
     ]
     .map(String::from)
     .to_vec();
