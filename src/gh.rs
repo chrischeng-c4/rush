@@ -2608,11 +2608,7 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
-            .ok()
-            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
-            .unwrap_or_default();
-        ok_result(0, stdout, String::new())
+        created_url(&resp)
     }
 
     fn exec_issue_create(
@@ -2658,11 +2654,7 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
-            .ok()
-            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
-            .unwrap_or_default();
-        ok_result(0, stdout, String::new())
+        created_url(&resp)
     }
 
     fn exec_issue_edit(
@@ -2898,11 +2890,86 @@ mod daemon_side {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let stdout = Json::parse(&String::from_utf8_lossy(&resp.body))
+        created_url(&resp)
+    }
+
+    /// The reply to `enablePullRequestAutoMerge`. Status 0 only when it says
+    /// that auto-merge is on; `errors` are reported as `gh pr merge` does.
+    fn auto_merge_result(resp: &HttpResponse) -> Json {
+        let fail = |stderr: String| ok_result(1, String::new(), stderr);
+        let not_confirmed =
+            |why: &str| fail(format!("rush: auto-merge was not confirmed: {why}\n"));
+        if resp.status != 200 {
+            return not_confirmed(&format!("HTTP {}", resp.status));
+        }
+        match auto_merge_reply(&resp.body) {
+            Ok((Some(errors), _)) => fail(format!("GraphQL: {errors}\n")),
+            Ok((None, true)) => ok_result(0, String::new(), String::new()),
+            Ok((None, false)) => not_confirmed("no result in the reply"),
+            Err(e) => fail(format!("rush: cannot read the GraphQL response: {e}\n")),
+        }
+    }
+
+    /// The `errors` of the reply as one line, and whether it has the result.
+    fn auto_merge_reply(body: &[u8]) -> Result<(Option<String>, bool), String> {
+        let reply = json_value(body)?;
+        let (_, errors) = top_level_fields(body)?;
+        let errors = match errors.map(json_value).transpose()? {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Array(items)) => items,
+            Some(_) => return Err("`errors` is not an array".into()),
+        };
+        let mut messages = Vec::new();
+        for item in &errors {
+            if !matches!(item, Json::Object(_) | Json::Null) {
+                return Err("an entry of `errors` is not an object".into());
+            }
+            let mut message = match item.get("message") {
+                Some(value) => string_field(value)?.unwrap_or_default(),
+                None => String::new(),
+            };
+            let path: Vec<String> = item
+                .get("path")
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .map(|part| match part.as_str() {
+                    Some(name) => name.to_string(),
+                    None => part.to_json_string(),
+                })
+                .collect();
+            if !path.is_empty() {
+                message = format!("{message} ({})", path.join("."));
+            }
+            messages.push(message);
+        }
+        let confirmed = reply
+            .get("data")
+            .and_then(|d| d.get("enablePullRequestAutoMerge"))
+            .and_then(|m| m.get("pullRequest"))
+            .and_then(|p| p.get_i64("number"))
+            .is_some();
+        Ok((
+            (!messages.is_empty()).then(|| messages.join(", ")),
+            confirmed,
+        ))
+    }
+
+    /// A write whose reply does not say that it was done.
+    fn unconfirmed(status: u16, field: &str) -> Json {
+        let err = format!("rush: the write was not confirmed: HTTP {status} without `{field}`\n");
+        ok_result(1, String::new(), err)
+    }
+
+    /// The URL of what a write created, from its reply.
+    fn created_url(resp: &HttpResponse) -> Json {
+        Json::parse(&String::from_utf8_lossy(&resp.body))
             .ok()
-            .and_then(|j| j.get_str("html_url").map(|u| format!("{u}\n")))
-            .unwrap_or_default();
-        ok_result(0, stdout, String::new())
+            .as_ref()
+            .and_then(|j| j.get_str("html_url"))
+            .filter(|url| !url.is_empty())
+            .map(|url| ok_result(0, format!("{url}\n"), String::new()))
+            .unwrap_or_else(|| unconfirmed(resp.status, "html_url"))
     }
 
     fn exec_pr_merge(
@@ -2981,18 +3048,7 @@ mod daemon_side {
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
-            if let Ok(j) = Json::parse(&String::from_utf8_lossy(&resp.body)) {
-                if let Some(errs) = j.get("errors").and_then(|v| v.as_array()) {
-                    if !errs.is_empty() {
-                        let msg = errs[0]
-                            .get_str("message")
-                            .unwrap_or("GraphQL error enabling auto-merge");
-                        client.begin_write();
-                        return ok_result(1, String::new(), format!("gh: {msg}\n"));
-                    }
-                }
-            }
-            return ok_result(0, String::new(), String::new());
+            return auto_merge_result(&resp);
         }
 
         // Capture head branch info before merge if `--delete-branch` is requested.
@@ -3038,6 +3094,13 @@ mod daemon_side {
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+
+        let merged = Json::parse(&String::from_utf8_lossy(&resp.body))
+            .ok()
+            .and_then(|j| j.get_bool("merged"));
+        if merged != Some(true) {
+            return unconfirmed(resp.status, "merged");
         }
 
         if let Some((head_repo, head_ref)) = head_delete_target {
