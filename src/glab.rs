@@ -1822,6 +1822,9 @@ mod daemon_side {
     // Read Executors
     // -----------------------------------------------------------------------
 
+    /// Pages one `glab api --paginate` reads before real glab takes over.
+    const MAX_API_PAGES: usize = 50;
+
     fn exec_api(req: &Json, api_base: &str, token: Option<&str>, client: &mut CurlClient) -> Json {
         let ep = req.get_str("endpoint").unwrap_or("");
         let paginate = req.get_bool("paginate").unwrap_or(false);
@@ -1835,7 +1838,7 @@ mod daemon_side {
         let hdrs = base_headers(token, &extra);
         let mut combined_out = String::new();
 
-        for _page in 0..50 {
+        for _page in 0..MAX_API_PAGES {
             let resp = match client.request("GET", &url, &hdrs, None) {
                 Ok(r) => r,
                 Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
@@ -1850,8 +1853,12 @@ mod daemon_side {
                 include,
                 silent,
             ));
+            // More than one reply can carry: real glab streams it.
+            if combined_out.len() > ipc::RPC_LIMIT {
+                return fallback_json();
+            }
             if !paginate {
-                break;
+                return ok_result(0, combined_out, String::new());
             }
             if let Some(next_url) = extract_next_link(&resp.headers) {
                 if !same_origin(&next_url, api_base) {
@@ -1861,11 +1868,12 @@ mod daemon_side {
             } else if let Some(next_page) = extract_x_next_page(&resp.headers) {
                 url = set_query_param(&url, "page", &next_page);
             } else {
-                break;
+                return ok_result(0, combined_out, String::new());
             }
         }
 
-        ok_result(0, combined_out, String::new())
+        // Pages are left.
+        fallback_json()
     }
 
     fn json_body_with_newline(body: &[u8]) -> String {

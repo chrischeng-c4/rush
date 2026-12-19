@@ -125,6 +125,25 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
   - Supports `RUSH_GH_API_BASE` in the daemon for localhost mock-server testing.
   - TTY stdout, an unrecognized flag or `--template` stays with real `gh`. A GraphQL document with a `mutation` definition is not a read, whatever definition comes first.
 
+### A native read is complete or it is not answered
+
+A `gh` / `glab` read that `rush` answers with status 0 holds everything the command asked for. Otherwise `rush` runs the original program (nothing was printed yet, and a read may run again), or the command fails with a nonzero status when a request failed.
+
+| Command | Native read | Left to the original program |
+|---|---|---|
+| `gh api`, `glab api` | One page as it is. `--paginate` follows every page. | More than 50 pages, output over 16 MiB, a next page on another origin |
+| `gh issue list` | Pages of 100 until `--limit` items that are not pull requests, or the last page | More than 20 pages, `--limit` below 1 |
+| `gh pr list` | Pages until `--limit` items; `--state merged` skips closed pull requests | More than 20 pages, `--limit` below 1, `--json additions,deletions,changedFiles` |
+| `gh pr checks` | Check runs and commit statuses, every page (20 at most each) | No checks, two check runs with one name, fewer entries than `total_count`, 403 on the commit status, fields `event` / `workflow` |
+| `gh issue view`, `gh pr view` | One object | Fields that rush does not project, among them `comments`, `files` and `reviews` |
+| `gh pr diff` | The diff GitHub returns; GitHub refuses one that is too large with an error | |
+| `glab mr list`, `glab issue list` | One page, at most 100 items, as `glab` reads it (GitLab caps `per_page`) | |
+| `glab mr view`, `glab issue view` | One object | |
+
+Every reply over 16 MiB is replaced by the fallback. A page that fails after the first one fails the command and prints no partial list. The client waits 35 s; after that it runs the original program, also while the daemon is still reading pages, which stops at the page limits above.
+
+`gh pr checks --json` exits 0 for failed and pending checks, as `gh` does; the result is in `bucket` (`pass`, `fail`, `pending`, `skipping`, `cancel`). `gh` keeps one check run per name, workflow and event. The REST API names neither the workflow nor the event, so equal names go to `gh`.
+
 ### A `gh` / `glab` write runs at most once
 
 The write operations are `gh_write` (`gh issue comment|create|edit|close`, `gh pr create|merge`, `gh api` with a method other than `GET`, also when `-f`, `-F` or `--input` implies `POST`, and GraphQL mutations) and `glab_write` (`glab mr create|merge`, `glab issue create|close|note`, `glab api` with a method other than `GET`, also when implied).
