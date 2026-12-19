@@ -7,6 +7,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -220,6 +221,28 @@ fn fake_daemon(dir: &Path, reply: &'static str) {
     });
 }
 
+/// The socket file of a daemon that is gone: bound, never listening, so that
+/// `connect` is always refused. Closing a listener is not enough: a child that
+/// another test is starting can hold it for a moment, and then `connect` works.
+fn dead_socket(path: &Path) {
+    // SAFETY: `addr` is zeroed, the path fits with its final NUL, and the
+    // descriptor is used only while it is open.
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        assert!(bytes.len() < addr.sun_path.len(), "{path:?}");
+        for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+            *to = *from as libc::c_char;
+        }
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        assert_eq!(libc::bind(fd, std::ptr::addr_of!(addr).cast(), len), 0);
+        libc::close(fd);
+    }
+}
+
 struct Client {
     dir: Dir,
     stand_ins: common::StandIns,
@@ -411,7 +434,8 @@ fn a_write_the_daemon_declines_runs_the_original_program_once() {
             let client = Client::new();
             fake_daemon(&client.dir.0, reply);
             let out = client.run(script);
-            assert_eq!(out.status.code(), Some(0), "{script} {reply}");
+            let err = stderr(&out);
+            assert_eq!(out.status.code(), Some(0), "{script} {reply}: {err}");
             assert_eq!(client.runs(), 1, "{script} {reply}");
         }
     }
@@ -422,17 +446,19 @@ fn a_write_that_cannot_be_sent_runs_the_original_program_once() {
     for script in [GH_WRITES[0], GLAB_WRITES[5]] {
         // No daemon at all.
         let client = Client::new();
-        assert_eq!(client.run(script).status.code(), Some(0));
+        let out = client.run(script);
+        assert_eq!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
         assert_eq!(client.runs(), 1, "{script}");
         // Files of a daemon that is gone.
         let client = Client::new();
-        drop(UnixListener::bind(client.dir.0.join("rpc.sock")).unwrap());
+        dead_socket(&client.dir.0.join("rpc.sock"));
         let fifo = common::command("/usr/bin/mkfifo")
             .arg(client.dir.0.join("rpc.fifo"))
             .status()
             .unwrap();
         assert!(fifo.success());
-        assert_eq!(client.run(script).status.code(), Some(0));
+        let out = client.run(script);
+        assert_eq!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
         assert_eq!(client.runs(), 1, "{script}");
     }
 }
