@@ -123,7 +123,24 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
   - `gh api <path>` (GET only; `--paginate` via `Link: rel="next"`; rejects `-f`/`-F`/`--input`/non-GET `-X`; allows `graphql` only when confirmed read-only `query`, rejecting `mutation`/`subscription`).
   - `--json <fields>` forms of `gh issue view`, `gh issue list` (filtering out PRs), `gh pr view`, `gh pr list`, `gh pr checks`, and `gh pr diff`.
   - Supports `RUSH_GH_API_BASE` in the daemon for localhost mock-server testing.
-  - Any TTY stdout, unrecognized flag, write command, or `--jq`/`--template` returns `{"ok":true,"fallback":true}` so `rush` executes real `gh` transparently.
+  - TTY stdout, an unrecognized flag or `--template` stays with real `gh`. A GraphQL document with a `mutation` definition is not a read, whatever definition comes first.
+
+### A `gh` / `glab` write runs at most once
+
+The write operations are `gh_write` (`gh issue comment|create|edit|close`, `gh pr create|merge`, `gh api` with a method other than `GET`, also when `-f`, `-F` or `--input` implies `POST`, and GraphQL mutations) and `glab_write` (`glab mr create|merge`, `glab issue create|close|note`, `glab api` with a method other than `GET`, also when implied).
+
+`rush` runs the original program only when the write was certainly not sent: it cannot reach the daemon, the request is not written in full, or the daemon answers that it did not run it (`fallback`, or `ok:false` from an old, busy or upgrading daemon). Reads keep falling back after any daemon failure.
+
+After the request left, a timeout (35 s), an empty, incomplete or unrecognized reply is an error with exit status 1:
+
+```text
+rush: no complete reply from rush --daemon (<reason>)
+rush: the write may already have happened; check the result before you retry
+```
+
+In the daemon, the second line is added to the error of a write command when one of its writes may have taken effect: the request failed after it started, the API answered 2xx, 303 or 5xx to one of the writes, then the command failed. A first write refused with a 4xx carries no such line. A request other than `GET` of a write command uses a new connection, because libcurl sends a request again when a reused connection closes without an answer. The daemon does not retry a write.
+
+The line is cautious. It also appears when the daemon could not connect to the API at all.
 
 ## 6. Google CLI reads (Issues 017 and 022)
 

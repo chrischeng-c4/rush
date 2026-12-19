@@ -817,6 +817,44 @@ pub(crate) fn rpc_attempt(
     rpc_fifo_attempt(dir, req, timeout_ms, sent)
 }
 
+/// The answer to a request that the caller must not run twice.
+///
+/// `None`: the daemon did not run it (nothing was sent, or the daemon said so),
+/// so the original program may run. `Some(Err)`: the request left and no usable
+/// reply came back, so it may have run.
+pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
+    let mut sent = false;
+    let resp = match rpc_attempt(dir, req, timeout_ms, &mut sent) {
+        Ok(resp) => resp,
+        Err(e) => return sent.then_some(Err(e)),
+    };
+    if resp.get_bool("ok") == Some(false) || resp.get_bool("fallback") == Some(true) {
+        return None;
+    }
+    if resp.get_bool("ok") != Some(true) {
+        return Some(Err("unrecognized daemon reply".into()));
+    }
+    Some(Ok(resp))
+}
+
+/// How long a `gh` / `glab` request waits for its reply. Tests of a debug
+/// build shorten it; a release build does not read the variable.
+pub(crate) fn forge_timeout_ms() -> i32 {
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("RUSH_TEST_RPC_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return ms;
+        }
+    }
+    35_000
+}
+
+/// Added to an error when a write of `gh` / `glab` may have taken effect.
+pub(crate) const WRITE_MAY_HAVE_HAPPENED: &str =
+    "rush: the write may already have happened; check the result before you retry\n";
+
 /// Dual-transport v1.1 fallback: send JSON request over `<dir>/rpc.fifo` and
 /// receive single-line JSON reply via `<dir>/reply-<pid>-<seq>.fifo`.
 pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, String> {

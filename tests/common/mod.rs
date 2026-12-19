@@ -28,6 +28,7 @@ pub const RUSH_VARS: &[&str] = &[
     "RUSH_SHIM_BYPASS",
     "RUSH_SHIM_DIR",
     "RUSH_SKIP_ENV_BOOT",
+    "RUSH_TEST_RPC_TIMEOUT_MS",
     "RUSH_TOOL_STRICT",
     "RUSH_TRASH_DIR",
     "RUSH_WORKTREE_APFS",

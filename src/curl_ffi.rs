@@ -21,6 +21,7 @@ const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_HEADERDATA: c_int = 10029;
 const CURLOPT_CUSTOMREQUEST: c_int = 10036;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
+const CURLOPT_FRESH_CONNECT: c_int = 74;
 const CURLOPT_POSTFIELDSIZE: c_int = 60;
 const CURLOPT_SSL_VERIFYPEER: c_int = 64;
 const CURLOPT_HEADERFUNCTION: c_int = 20079;
@@ -216,6 +217,10 @@ pub struct CurlClient {
     lib: &'static CurlLib,
     multi: *mut c_void,
     easy: *mut c_void,
+    /// Set while a `gh` / `glab` write command runs.
+    writing: bool,
+    /// A write of that command may have taken effect.
+    may_have_written: bool,
 }
 
 impl Drop for CurlClient {
@@ -309,8 +314,28 @@ impl CurlClient {
                 (lib.multi_cleanup)(multi);
                 return Err("curl_easy_init failed".into());
             }
-            Ok(CurlClient { lib, multi, easy })
+            Ok(CurlClient {
+                lib,
+                multi,
+                easy,
+                writing: false,
+                may_have_written: false,
+            })
         }
+    }
+
+    /// Start a write command: until [`Self::end_write`], a request other than
+    /// `GET` / `HEAD` uses a new connection, because libcurl sends a request
+    /// again when a reused connection closes without an answer.
+    pub fn begin_write(&mut self) {
+        self.writing = true;
+        self.may_have_written = false;
+    }
+
+    /// End a write command. True when one of its writes may have taken effect.
+    pub fn end_write(&mut self) -> bool {
+        self.writing = false;
+        std::mem::take(&mut self.may_have_written)
     }
 
     pub fn request(
@@ -331,7 +356,16 @@ impl CurlClient {
         let mut headers = req_headers.to_vec();
         let mut body = req_body;
         for _ in 0..=MAX_REDIRECTS {
-            let (resp, next) = self.transfer_raw(&method, &url, &headers, body, None)?;
+            let write = self.writing && method != "GET" && method != "HEAD";
+            let result = self.transfer_raw(&method, &url, &headers, body, None);
+            // A client error or a redirect says that nothing was applied.
+            if write {
+                self.may_have_written |= match &result {
+                    Ok((resp, _)) => matches!(resp.status, 200..=299 | 303 | 500..),
+                    Err(_) => true,
+                };
+            }
+            let (resp, next) = result?;
             let Some(next) = next.filter(|_| matches!(resp.status, 301 | 302 | 303 | 307 | 308))
             else {
                 return Ok(resp);
@@ -457,6 +491,9 @@ impl CurlClient {
             (self.lib.easy_setopt)(self.easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
             (self.lib.easy_setopt)(self.easy, CURLOPT_PIPEWAIT, 1 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, 0 as c_long);
+            if self.writing && method != "GET" && method != "HEAD" {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_FRESH_CONNECT, 1 as c_long);
+            }
             (self.lib.easy_setopt)(self.easy, CURLOPT_NOSIGNAL, 1 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
             (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);

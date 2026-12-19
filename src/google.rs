@@ -201,10 +201,8 @@ pub(crate) fn rpc(req_fields: Vec<(String, Json)>, env: &Env<'_>) -> Option<CliO
     }
     let req = Json::Object(req_fields);
     let dir = env.daemon_dir();
-    let mut sent = false;
-    let resp = match ipc::rpc_attempt(&dir, &req, 45_000, &mut sent) {
+    let resp = match ipc::rpc_once(&dir, &req, 45_000)? {
         Ok(resp) => resp,
-        Err(_) if !sent => return None,
         Err(_) => {
             return Some(CliOutput {
                 status: 1,
@@ -214,9 +212,6 @@ pub(crate) fn rpc(req_fields: Vec<(String, Json)>, env: &Env<'_>) -> Option<CliO
             })
         }
     };
-    if resp.get_bool("ok") != Some(true) || resp.get_bool("fallback") == Some(true) {
-        return None;
-    }
     let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
     let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
     let stderr = resp.get_str("stderr").unwrap_or("").as_bytes().to_vec();

@@ -29,6 +29,8 @@
 3. `pr merge`：最嚴格。合併的方法（merge、squash、rebase）、分支的刪除、自動合併都要對照 `gh` 的行為。
 4. 寫入的 `api`（`-X POST`、`PATCH`、`PUT`、`DELETE`，與 GraphQL mutation）：方法與路徑都要確認後才接手；無法確認的，交給 `gh`（回退）。
 
+寫入可能已經送達後，任何失敗都回報錯誤，不再交給 `gh` 或 `glab`（[#54](https://github.com/chrischeng-c4/rush/issues/54)，規則見 [daemon](../daemon.md#a-gh--glab-write-runs-at-most-once)）。
+
 不能在 rush 內執行的形式交給 `gh`（回退）：沒有 `--title`、`--body` 等參數時會開啟編輯器（互動）；`--body-file -` 等從 stdin 讀入的形式，除非測試證明相同。
 
 ## 不在範圍
