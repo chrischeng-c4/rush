@@ -1257,7 +1257,11 @@ mod folder_that_rush_cannot_take {
     /// trigger.
     fn tree(env: &Env, name: &str, trigger: Trigger, at: &str) {
         let top = env.fx.dir.join("main").join(name);
-        write(&top, "0big", "needle in a long list\n".repeat(3000).as_bytes());
+        write(
+            &top,
+            "0big",
+            "needle in a long list\n".repeat(3000).as_bytes(),
+        );
         for folder in ["a", "m", "z"] {
             write(&top, &format!("{folder}/f.txt"), b"needle here\n");
             write(&top, &format!("{folder}/g.md"), b"needle there\n");
@@ -1280,7 +1284,9 @@ mod folder_that_rush_cannot_take {
                 "grep -r needle T",
                 "grep -rn needle T | wc -l",
                 "grep -r needle T | head -1",
-                "set -o pipefail; grep -r needle T | head -1; echo st=$?",
+                // `pipefail` with a `grep' is for zsh before anything runs. With
+                // `head` too its warnings differ from run to run, so there is no
+                // such case here.
                 "set -o pipefail; grep -r needle T | wc -l; echo st=$?",
                 "grep -rl needle T; echo st=$?",
                 "grep -rc needle T; echo st=$?",
@@ -1292,7 +1298,12 @@ mod folder_that_rush_cannot_take {
                     tree: "main",
                     cmd: cmd.replace('T', &name),
                 };
-                failures.extend(compare(&env, &case, "C").err());
+                // see `compare_with_a_racing_zsh`
+                failures.extend(if cmd.contains("-rq") {
+                    compare_with_a_racing_zsh(&env, &case)
+                } else {
+                    compare(&env, &case, "C").err()
+                });
             }
         }
         for at in ["a", "m", "z"] {
@@ -1374,7 +1385,11 @@ fn a_large_output_is_a_stream() {
     let env = Env::new("rerun-stream", &claude, false);
     let top = env.fx.dir.join("main/min");
     for i in 0..20 {
-        write(&top, &format!("d/f{i:02}"), "needle early\n".repeat(5000).as_bytes());
+        write(
+            &top,
+            &format!("d/f{i:02}"),
+            "needle early\n".repeat(5000).as_bytes(),
+        );
     }
     write(&top, "d/z-last", b"needle before\n");
     let inv = format!(
