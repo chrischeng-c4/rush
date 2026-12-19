@@ -15,10 +15,12 @@ mod service {
     use std::{
         fs,
         io::{BufRead, BufReader, Write},
+        os::unix::fs::OpenOptionsExt,
         os::unix::net::{UnixDatagram, UnixStream},
         path::PathBuf,
         process::Child,
-        time::Duration,
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
     };
     struct Test(PathBuf, Option<Child>);
     impl Test {
@@ -39,6 +41,9 @@ mod service {
             );
             for _ in 0..200 {
                 if UnixStream::connect(self.0.join("rpc.sock")).is_ok() {
+                    // The socket listens before the event loop runs. A reply shows
+                    // that startup is complete.
+                    assert!(self.rpc(r#"{"op":"status"}"#).contains("\"ok\":true"));
                     return;
                 }
                 assert!(self.1.as_mut().unwrap().try_wait().unwrap().is_none());
@@ -55,6 +60,36 @@ mod service {
                     c.wait().unwrap();
                 }
             }
+        }
+        fn signal(&self, signal: libc::c_int) {
+            let pid = self.1.as_ref().unwrap().id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        }
+        /// Waits for the daemon that got SIGTERM to exit, for a limited time.
+        fn wait_exit(&mut self) {
+            let until = Instant::now() + Duration::from_secs(5);
+            let child = self.1.as_mut().unwrap();
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "the daemon did not stop");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.1 = None;
+        }
+        /// Delivers what `send` writes while the daemon is suspended, then asks it
+        /// to stop, so that it has read none of it when SIGTERM arrives.
+        fn stop_with_queued(&mut self, send: impl FnOnce(&Self)) {
+            self.signal(libc::SIGSTOP);
+            let pid = self.1.as_ref().unwrap().id() as libc::pid_t;
+            let mut state = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut state, libc::WUNTRACED) },
+                pid
+            );
+            assert!(libc::WIFSTOPPED(state));
+            send(self);
+            self.signal(libc::SIGTERM);
+            self.signal(libc::SIGCONT);
+            self.wait_exit();
         }
         fn rpc(&self, s: &str) -> String {
             let mut fd = UnixStream::connect(self.0.join("rpc.sock")).unwrap();
@@ -113,6 +148,82 @@ mod service {
         let s = t.rpc(r#"{"op":"history","minutes":30}"#);
         assert!(s.contains("\"rush_ext\":1") && s.contains("abc"), "{s}");
     }
+    #[test]
+    fn graceful_stop_keeps_delivered_samples() {
+        let mut t = Test::new("queued");
+        t.start();
+        t.stop_with_queued(|t| {
+            t.send(r#"{"ev":"start","pid":12345,"route":"rush_ext","build":"abc"}"#);
+            t.send(r#"{"ev":"end","pid":12345,"cpu_us":37}"#);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(t.0.join("telem.fifo"))
+                .unwrap()
+                .write_all(
+                    concat!(
+                        r#"{"ev":"start","pid":12346,"route":"rush_ext"}"#,
+                        "\n",
+                        r#"{"ev":"end","pid":12346,"cpu_us":5}"#,
+                        "\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        t.start();
+        let s = t.rpc(r#"{"op":"status"}"#);
+        assert!(
+            s.contains("\"total_calls\":2") && s.contains("\"total_cpu_us\":42"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn graceful_stop_ends_while_clients_keep_sending() {
+        let mut t = Test::new("flood");
+        t.start();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let socket = UnixDatagram::unbound().unwrap();
+                socket.connect(t.0.join("telem.sock")).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut fifo = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(t.0.join("telem.fifo"))
+                    .unwrap();
+                let done = &done;
+                scope.spawn(move || {
+                    let line = "{\"ev\":\"end\",\"pid\":12345}\n";
+                    // A full queue and a stopped daemon are both expected here.
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = socket.send(line.as_bytes());
+                        let _ = fifo.write(line.as_bytes());
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            t.signal(libc::SIGTERM);
+            let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.wait_exit()));
+            done.store(true, Ordering::Relaxed);
+            if exit.is_err() {
+                t.signal(libc::SIGKILL);
+                panic!("the daemon did not stop");
+            }
+        });
+    }
+
+    #[test]
+    fn samples_read_at_stop_keep_the_upgrade_marker() {
+        let mut t = Test::new("marker");
+        t.start();
+        std::thread::sleep(Duration::from_millis(10100));
+        assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
+        t.stop_with_queued(|t| t.send(r#"{"ev":"start","pid":12345,"route":"rush_ext"}"#));
+        assert!(t.0.join("upgrading").exists());
+    }
+
     #[test]
     fn busy() {
         let mut t = Test::new("busy");
