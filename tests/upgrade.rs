@@ -108,7 +108,20 @@ mod service {
         fn sample(&self) {
             self.send(r#"{"ev":"start","pid":12345,"route":"rush_ext","build":"abc"}"#);
             self.send(r#"{"ev":"end","pid":12345,"cpu_us":37}"#);
-            std::thread::sleep(Duration::from_millis(100));
+        }
+        /// Telemetry has no reply, and an RPC can overtake it. Waits until the
+        /// daemon has counted `calls` finished commands.
+        fn wait_calls(&self, calls: u64) {
+            let wanted = format!("\"total_calls\":{calls},");
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = self.rpc(r#"{"op":"status"}"#);
+                if status.contains(&wanted) {
+                    return;
+                }
+                assert!(Instant::now() < until, "no {wanted} in {status}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
     impl Drop for Test {
@@ -136,6 +149,7 @@ mod service {
         let mut t = Test::new("history");
         t.start();
         t.sample();
+        t.wait_calls(1);
         t.rpc(r#"{"op":"reset_stats"}"#);
         t.stop();
         t.start();
@@ -229,7 +243,14 @@ mod service {
         let mut t = Test::new("busy");
         t.start();
         t.send(r#"{"ev":"start","pid":12345,"route":"rush_ext"}"#);
-        std::thread::sleep(Duration::from_millis(100));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !t
+            .rpc(r#"{"op":"status"}"#)
+            .contains("\"active_commands\":1")
+        {
+            assert!(Instant::now() < until, "the start was not read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
     }
 
@@ -297,6 +318,7 @@ mod service {
         let mut t = Test::new("clear");
         t.start();
         t.sample();
+        t.wait_calls(1);
         assert!(t.rpc(r#"{"op":"clear_history"}"#).contains("\"ok\":true"));
         t.stop();
         t.start();
@@ -318,7 +340,8 @@ mod service {
         t.sample();
         t.send(r#"{"ev":"start","pid":12345,"route":"fallback_zsh","reason":"old"}"#);
         t.send(r#"{"ev":"end","pid":12345}"#);
-        std::thread::sleep(Duration::from_millis(100));
+        // One call from the legacy snapshot and two from here.
+        t.wait_calls(3);
         for args in [
             ["--since", "30m"],
             ["--compare", "30m"],
@@ -354,7 +377,7 @@ mod service {
             ));
             t.send(r#"{"ev":"end","pid":12345}"#);
         }
-        std::thread::sleep(Duration::from_millis(120));
+        t.wait_calls(3);
         assert!(t
             .rpc(r#"{"op":"status"}"#)
             .contains("\"rush_daemon_calls\":3"));
@@ -376,7 +399,7 @@ mod service {
                 std::thread::sleep(Duration::from_millis(4));
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        t.wait_calls(240);
         let mut slow = UnixStream::connect(t.0.join("rpc.sock")).unwrap();
         slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         slow.write_all(b"{\"op\":\"status\"}\n{\"op\":\"history\",\"minutes\":30}\n")
