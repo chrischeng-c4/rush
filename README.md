@@ -243,11 +243,13 @@ find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | 
 
 只讀走訪到的資料夾裡的 `.gitignore`；指令上直接列出的檔案永遠會搜尋。支援 `*`、`?`、`[...]`、`**`（整段）。**rush 不讀的寫法，整個搜尋交給 zsh**：`\`（開頭的 `\#`、`\!` 除外）、`{ }`、不是整段的 `**`（`a**`、`**.log`）、`.` 或 `..` 段、`[[...]]`、沒有結束的 `[`；`.gitignore` 是 symlink、超過 1 MB 或不是 UTF-8 時也是。
 
-**整個搜尋交給 zsh 的其他情況**（在輸出任何東西之前決定）：上面的 `.gitignore` 寫法；資料夾深度超過 100 層（ugrep 到此停止並警告）；`-R` 遇到 symlink（要照做 ugrep 跟隨 symlink 與偵測迴圈的行為，還沒有比對）；指令上的參數是 FIFO、其他裝置（`/dev/null` 除外）；參數路徑含 `//` 或換行，或是空字串；版本控制資料夾當參數；home 與其上層目錄（function 在這些地方多給 ugrep 參數）；沒有給檔案而 stdin 不是 `/dev/null`；檔名不是 UTF-8 或含換行；檔名以 `-` 開頭或含 `$`、`^`，而且該檔案需要交給 function；輸出已關閉；`GREP_OPTIONS`；`C` 與 UTF-8 以外的 locale；snapshot 裡 `grep` 的 alias 還有效，而且是 `-r`、`-R`（alias 排除資料夾；Claude Code 產生的 snapshot 會 `unalias grep`）。
+**何時決定。** rush 先列完指令上所有資料夾（檔名與 `.gitignore`，不讀被搜尋的檔案），才輸出第一個 byte。所以資料夾裡遇到的任何理由，不論在樹的哪個位置，都在輸出之前把整個搜尋交給 zsh；輸出開始之後不會整個重跑（[#44](https://github.com/chrischeng-c4/rush/issues/44)）。之後只有上面的單一檔案情況。輸出開始之後 rush 內部發生 panic 時，印 `rush: grep: internal error, the result is incomplete`，狀態 2，不重跑。
+
+**整個搜尋交給 zsh 的其他情況**（在輸出任何東西之前決定）：上面的 `.gitignore` 寫法；`.gitignore` 是 symlink、讀不到、不是 UTF-8 或達 1 MB；資料夾因權限以外的原因讀不到；資料夾深度超過 100 層（ugrep 到此停止並警告）；`-R` 遇到 symlink（要照做 ugrep 跟隨 symlink 與偵測迴圈的行為，還沒有比對）；指令上的參數是 FIFO、其他裝置（`/dev/null` 除外）；參數路徑含 `//` 或換行，或是空字串；版本控制資料夾當參數；home 與其上層目錄（function 在這些地方多給 ugrep 參數）；沒有給檔案而 stdin 不是 `/dev/null`；檔名不是 UTF-8 或含換行；檔名以 `-` 開頭或含 `$`、`^`，而且該檔案需要交給 function；輸出已關閉；`GREP_OPTIONS`；`C` 與 UTF-8 以外的 locale；snapshot 裡 `grep` 的 alias 還有效，而且是 `-r`、`-R`（alias 排除資料夾；Claude Code 產生的 snapshot 會 `unalias grep`）。
 
 **何時交給 zsh。** 判斷在執行到這個 `grep` 時進行，不符合就只有這個 `grep` 交給 zsh（trace 多一行 `grep<TAB>zsh: <原因>`）。迴圈或函式裡的 `grep`，除非是單一、現在就存在的文字檔，整條指令仍交給 zsh：萬一每一圈都退回，啟動很多次 zsh 比整條交給 zsh 更貴。
 
-**量測**在 [BENCHMARKS.md](BENCHMARKS.md) 的「多檔與遞迴的 `grep`」。檔案多時 CPU 時間約是 zsh 的一半；rush 只用一個執行緒，經過時間可能比 ugrep 長。比 zsh 慢的情況：rush 執行到一半才發現要交給 zsh 時，已經讀過的部分是多出來的成本；很大的樹接 `| head` 時，rush 會先列出全部檔案才開始搜尋。
+**量測**在 [BENCHMARKS.md](BENCHMARKS.md) 的「多檔與遞迴的 `grep`」。檔案多時 CPU 時間約是 zsh 的一半；rush 只用一個執行緒，經過時間可能比 ugrep 長。比 zsh 慢的情況：rush 執行到一半才發現要交給 zsh 時，已經讀過的部分是多出來的成本；很大的樹接 `| head` 時，rush 會先列出全部檔案才開始搜尋（量測見 [BENCHMARKS.md](BENCHMARKS.md)）。
 
 **已知差異：**
 
