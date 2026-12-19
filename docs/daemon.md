@@ -144,6 +144,21 @@ Every reply over 16 MiB is replaced by the fallback. A page that fails after the
 
 `gh pr checks --json` exits 0 for failed and pending checks, as `gh` does; the result is in `bucket` (`pass`, `fail`, `pending`, `skipping`, `cancel`). `gh` keeps one check run per name, workflow and event. The REST API names neither the workflow nor the event, so equal names go to `gh`.
 
+### GraphQL errors in a successful response
+
+As `gh api` does (checked against `gh` 2.72.0, `pkg/cmd/api/api.go`), `rush` reads the body of a successful response when the endpoint argument is exactly `graphql` and the `Content-Type` is JSON. Only the top-level `message` and `errors` count:
+
+| Body | Result |
+|---|---|
+| `errors` is a non-empty string | `gh: <errors>`, or `gh: <errors> (<message>)`; status 1 |
+| `message` is a non-empty string | `gh: <message> (HTTP <status>)`; status 1 |
+| `errors` is an array | The `message` of each object and each string element, one per line, after `gh: `; status 1 when that text is not empty. An object without `message` repeats the one before it, as `gh` does |
+| Anything else (`[]`, `null`, an object, `errors` only inside `data` or a string) | Status 0 |
+
+With status 1 the body is still written to stdout as received (not with `--silent`), and `--jq` is not applied. Queries and mutations follow the same rule, and neither is sent again or handed to the external `gh`. For a mutation the daemon adds the `the write may already have happened` line (see below): GraphQL can apply a part of a mutation and report an error for the rest. `gh` prints no such line. `rush` does not use the absence of `data` to prove that nothing was written.
+
+A body that `rush` cannot read (not JSON, not an object or `null`, a `message` that is not a string) gives status 1 and no stdout, as `gh` does; the error text is from `rush`. The endpoint `/graphql` is not checked, as in `gh`: status 0 also with `errors`. REST responses are not read. The check is one scan of the body in the daemon; the client does no extra work.
+
 ### A `gh` / `glab` write runs at most once
 
 The write operations are `gh_write` (`gh issue comment|create|edit|close`, `gh pr create|merge`, `gh api` with a method other than `GET`, also when `-f`, `-F` or `--input` implies `POST`, and GraphQL mutations) and `glab_write` (`glab mr create|merge`, `glab issue create|close|note`, `glab api` with a method other than `GET`, also when implied).
