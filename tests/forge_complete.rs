@@ -574,7 +574,11 @@ fn checks(
     move |path, base| {
         let page = page_of(path);
         let (list, key, at) = if path.contains("/check-runs") {
-            (&runs, "check_runs", "/repos/acme/demo/commits/abc/check-runs")
+            (
+                &runs,
+                "check_runs",
+                "/repos/acme/demo/commits/abc/check-runs",
+            )
         } else if path.contains("/status") {
             (&statuses, "statuses", "/repos/acme/demo/commits/abc/status")
         } else {
@@ -622,7 +626,10 @@ fn checks_have_the_buckets_of_gh() {
             check("a", "cancelled"),
             r#"{"name":"b","status":"in_progress","conclusion":null}"#.into(),
         ]],
-        vec![vec![commit_status("c", "error"), commit_status("d", "pending")]],
+        vec![vec![
+            commit_status("c", "error"),
+            commit_status("d", "pending"),
+        ]],
     ));
     let out = rig.run(CHECKS);
     assert_native(&rig, &out, 3);

@@ -236,6 +236,11 @@ mod imp {
                                 )
                                 .to_json_string();
                             }
+                            // The client cannot take it; a read may run again.
+                            if line.len() > ipc::RPC_LIMIT && matches!(op, "gh_read" | "glab_read")
+                            {
+                                line = r#"{"ok":true,"fallback":true}"#.into();
+                            }
                             line.push('\n');
                             match target {
                                 ReplyTarget::Fd(fd) => {

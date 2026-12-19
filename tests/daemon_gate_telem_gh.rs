@@ -566,7 +566,12 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
                             "Content-Type: application/json\r\n".to_string(),
                             r#"[{"number":7,"title":"Fast PR","state":"open","draft":false,"html_url":"https://github.com/acme/demo/pull/7","user":{"login":"carol"},"base":{"ref":"main"},"head":{"ref":"feat","sha":"deadbeef"},"labels":[]}]"#.to_string(),
                         ),
-                        ("GET", "/repos/acme/demo/commits/deadbeef/check-runs") => (
+                        ("GET", "/repos/acme/demo/commits/deadbeef/status?per_page=100") => (
+                            "200 OK",
+                            "Content-Type: application/json\r\n".to_string(),
+                            r#"{"total_count":0,"statuses":[]}"#.to_string(),
+                        ),
+                        ("GET", "/repos/acme/demo/commits/deadbeef/check-runs?per_page=100") => (
                             "200 OK",
                             "Content-Type: application/json\r\n".to_string(),
                             r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success","html_url":"https://ci/1"}]}"#.to_string(),

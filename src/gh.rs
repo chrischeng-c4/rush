@@ -847,6 +847,9 @@ fn parse_issue_list(
             return None;
         }
     }
+    if limit < 1 {
+        return None;
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let fields = fields?;
     let mut out = vec![
@@ -854,7 +857,7 @@ fn parse_issue_list(
         ("repo".into(), Json::Str(repo)),
         ("json_fields".into(), Json::Str(fields)),
         ("state".into(), Json::Str(state)),
-        ("limit".into(), Json::Int(limit.clamp(1, 100))),
+        ("limit".into(), Json::Int(limit)),
     ];
     if let Some(l) = label {
         out.push(("label".into(), Json::Str(l)));
@@ -988,6 +991,9 @@ fn parse_pr_list(
             return None;
         }
     }
+    if limit < 1 {
+        return None;
+    }
     let repo = resolve_repo(repo.as_deref(), cwd, vars, temp)?;
     let fields = fields?;
     let mut out = vec![
@@ -995,7 +1001,7 @@ fn parse_pr_list(
         ("repo".into(), Json::Str(repo)),
         ("json_fields".into(), Json::Str(fields)),
         ("state".into(), Json::Str(state)),
-        ("limit".into(), Json::Int(limit.clamp(1, 100))),
+        ("limit".into(), Json::Int(limit)),
     ];
     if let Some(b) = base {
         out.push(("base".into(), Json::Str(b)));
@@ -2268,6 +2274,43 @@ mod daemon_side {
         None
     }
 
+    /// Pages one `gh api --paginate` reads before real gh takes over.
+    const MAX_API_PAGES: usize = 50;
+    /// Pages of 100 one list reads before real gh takes over.
+    const MAX_LIST_PAGES: usize = 20;
+
+    /// Give `page` the body of each page from `url` until it returns true or
+    /// no next page is left. `Err` is the reply to send instead of the items:
+    /// the failure of a request, or the fallback when the pages cannot all be
+    /// read here.
+    fn each_page(
+        client: &mut CurlClient,
+        mut url: String,
+        hdrs: &[String],
+        api_base: &str,
+        mut page: impl FnMut(&Json) -> Result<bool, Json>,
+    ) -> Result<(), Json> {
+        for _ in 0..MAX_LIST_PAGES {
+            let resp = client
+                .request("GET", &url, hdrs, None)
+                .map_err(|e| ok_result(1, String::new(), format!("gh: {e}\n")))?;
+            if resp.status >= 400 {
+                return Err(http_error_result(resp.status, &resp.body, &resp.headers));
+            }
+            let json =
+                Json::parse(&String::from_utf8_lossy(&resp.body)).map_err(|_| fallback_json())?;
+            if page(&json)? {
+                return Ok(());
+            }
+            match extract_next_link(&resp.headers) {
+                None => return Ok(()),
+                Some(next) if same_origin(&next, api_base) => url = next,
+                Some(_) => return Err(fallback_json()),
+            }
+        }
+        Err(fallback_json())
+    }
+
     fn exec_api(req: &Json, api_base: &str, token: Option<&str>, client: &mut CurlClient) -> Json {
         let ep = req.get_str("endpoint").unwrap_or("");
         let paginate = req.get_bool("paginate").unwrap_or(false);
@@ -2282,7 +2325,7 @@ mod daemon_side {
         let hdrs = base_headers(token, "application/vnd.github+json", &extra);
         let mut combined_out = String::new();
 
-        for _page in 0..50 {
+        for _page in 0..MAX_API_PAGES {
             let resp = match client.request("GET", &url, &hdrs, None) {
                 Ok(r) => r,
                 Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
@@ -2297,18 +2340,23 @@ mod daemon_side {
                 include,
                 silent,
             ));
+            // More than one reply can carry: real gh streams it.
+            if combined_out.len() > ipc::RPC_LIMIT {
+                return fallback_json();
+            }
             if !paginate {
-                break;
+                return ok_result(0, combined_out, String::new());
             }
             match extract_next_link(&resp.headers) {
                 // Another origin: gh decides which credential goes there.
                 Some(next) if !same_origin(&next, api_base) => return fallback_json(),
                 Some(next) => url = next,
-                None => break,
+                None => return ok_result(0, combined_out, String::new()),
             }
         }
 
-        ok_result(0, combined_out, String::new())
+        // Pages are left.
+        fallback_json()
     }
 
     fn exec_api_graphql(
@@ -2934,7 +2982,8 @@ mod daemon_side {
         let fields = split_fields(req.get_str("json_fields").unwrap_or(""));
         let state = req.get_str("state").unwrap_or("open");
         let limit = req.get_u64("limit").unwrap_or(30) as usize;
-        let mut url = format!("{api_base}/repos/{repo}/issues?state={state}&per_page={limit}");
+        // Full pages: the endpoint mixes in pull requests, which are skipped.
+        let mut url = format!("{api_base}/repos/{repo}/issues?state={state}&per_page=100");
         if let Some(l) = req.get_str("label") {
             url.push_str(&format!("&labels={}", pct_encode(l)));
         }
@@ -2942,32 +2991,22 @@ mod daemon_side {
             url.push_str(&format!("&assignee={}", pct_encode(a)));
         }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
-        let resp = match client.request("GET", &url, &hdrs, None) {
-            Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
-        };
-        if resp.status >= 400 {
-            return http_error_result(resp.status, &resp.body, &resp.headers);
-        }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
-            return fallback_json();
-        };
-        let Some(arr) = raw.as_array() else {
-            return fallback_json();
-        };
         let mut items = Vec::new();
-        for item in arr {
-            // GitHub /issues endpoint also returns PRs; skip items with `pull_request` key
-            if item.get("pull_request").is_some() {
-                continue;
+        let read = each_page(client, url, &hdrs, api_base, |page| {
+            for item in page.as_array().ok_or_else(fallback_json)? {
+                // GitHub /issues endpoint also returns PRs; skip items with `pull_request` key
+                if item.get("pull_request").is_some() {
+                    continue;
+                }
+                items.push(project_issue(item, &fields).ok_or_else(fallback_json)?);
+                if items.len() >= limit {
+                    return Ok(true);
+                }
             }
-            let Some(p) = project_issue(item, &fields) else {
-                return fallback_json();
-            };
-            items.push(p);
-            if items.len() >= limit {
-                break;
-            }
+            Ok(false)
+        });
+        if let Err(reply) = read {
+            return reply;
         }
         let mut out = Json::Array(items).to_json_string();
         out.push('\n');
@@ -3011,10 +3050,24 @@ mod daemon_side {
     ) -> Json {
         let repo = req.get_str("repo").unwrap_or("");
         let fields = split_fields(req.get_str("json_fields").unwrap_or(""));
+        // Only a single pull request carries these; gh reads them for a list.
+        if fields
+            .iter()
+            .any(|f| matches!(*f, "additions" | "deletions" | "changedFiles"))
+        {
+            return fallback_json();
+        }
         let state = req.get_str("state").unwrap_or("open");
         let api_state = if state == "merged" { "closed" } else { state };
         let limit = req.get_u64("limit").unwrap_or(30) as usize;
-        let mut url = format!("{api_base}/repos/{repo}/pulls?state={api_state}&per_page={limit}");
+        // `merged` skips closed pull requests, so it reads full pages.
+        let per_page = if state == "merged" {
+            100
+        } else {
+            limit.min(100)
+        };
+        let mut url =
+            format!("{api_base}/repos/{repo}/pulls?state={api_state}&per_page={per_page}");
         if let Some(b) = req.get_str("base") {
             url.push_str(&format!("&base={}", pct_encode(b)));
         }
@@ -3022,40 +3075,53 @@ mod daemon_side {
             url.push_str(&format!("&head={}", pct_encode(h)));
         }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
-        let resp = match client.request("GET", &url, &hdrs, None) {
-            Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
-        };
-        if resp.status >= 400 {
-            return http_error_result(resp.status, &resp.body, &resp.headers);
-        }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
-            return fallback_json();
-        };
-        let Some(arr) = raw.as_array() else {
-            return fallback_json();
-        };
         let mut items = Vec::new();
-        for item in arr {
-            if state == "merged"
-                && item
-                    .get("merged_at")
-                    .map(|v| *v == Json::Null)
-                    .unwrap_or(true)
-            {
-                continue;
+        let read = each_page(client, url, &hdrs, api_base, |page| {
+            for item in page.as_array().ok_or_else(fallback_json)? {
+                if state == "merged"
+                    && item
+                        .get("merged_at")
+                        .map(|v| *v == Json::Null)
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
+                items.push(project_pr(item, &fields).ok_or_else(fallback_json)?);
+                if items.len() >= limit {
+                    return Ok(true);
+                }
             }
-            let Some(p) = project_pr(item, &fields) else {
-                return fallback_json();
-            };
-            items.push(p);
-            if items.len() >= limit {
-                break;
-            }
+            Ok(false)
+        });
+        if let Err(reply) = read {
+            return reply;
         }
         let mut out = Json::Array(items).to_json_string();
         out.push('\n');
         ok_result(0, out, String::new())
+    }
+
+    /// Every entry of `key` in a paged object. The fallback when the API
+    /// counts more entries than its pages held.
+    fn all_entries(
+        client: &mut CurlClient,
+        url: String,
+        hdrs: &[String],
+        api_base: &str,
+        key: &str,
+    ) -> Result<Vec<Json>, Json> {
+        let mut all = Vec::new();
+        let mut total = 0;
+        each_page(client, url, hdrs, api_base, |page| {
+            let entries = page.get(key).and_then(|v| v.as_array());
+            all.extend_from_slice(entries.ok_or_else(fallback_json)?);
+            total = total.max(page.get_u64("total_count").unwrap_or(0));
+            Ok(false)
+        })?;
+        if total > all.len() as u64 {
+            return Err(fallback_json());
+        }
+        Ok(all)
     }
 
     fn exec_pr_checks(
@@ -3067,6 +3133,10 @@ mod daemon_side {
         let repo = req.get_str("repo").unwrap_or("");
         let num = req.get_str("number").unwrap_or("");
         let fields = split_fields(req.get_str("json_fields").unwrap_or(""));
+        // Among others, `event` and `workflow` are not in the REST replies.
+        if !fields.iter().all(|f| CHECK_FIELDS.contains(f)) {
+            return fallback_json();
+        }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
 
         let pr_url = format!("{api_base}/repos/{repo}/pulls/{num}");
@@ -3084,27 +3154,46 @@ mod daemon_side {
             return fallback_json();
         };
 
-        let chk_url = format!("{api_base}/repos/{repo}/commits/{sha}/check-runs");
-        let chk_resp = match client.request("GET", &chk_url, &hdrs, None) {
-            Ok(r) => r,
-            Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+        // gh shows both kinds: check runs and commit statuses.
+        let commit = format!("{api_base}/repos/{repo}/commits/{sha}");
+        let url = format!("{commit}/check-runs?per_page=100");
+        let runs = match all_entries(client, url, &hdrs, api_base, "check_runs") {
+            Ok(runs) => runs,
+            Err(reply) => return reply,
         };
-        if chk_resp.status >= 400 {
-            return http_error_result(chk_resp.status, &chk_resp.body, &chk_resp.headers);
-        }
-        let Ok(chk_json) = Json::parse(&String::from_utf8_lossy(&chk_resp.body)) else {
+        // gh keeps the latest run per name, workflow and event. Without the
+        // last two, rush cannot tell which of two equal names counts.
+        let mut names = std::collections::HashSet::new();
+        if !runs
+            .iter()
+            .all(|r| names.insert(r.get_str("name").unwrap_or("")))
+        {
             return fallback_json();
-        };
-        let Some(runs) = chk_json.get("check_runs").and_then(|v| v.as_array()) else {
-            return fallback_json();
-        };
-        let mut items = Vec::new();
-        for run in runs {
-            let Some(p) = project_check_run(run, &fields) else {
-                return fallback_json();
-            };
-            items.push(p);
         }
+        // The combined status holds the latest status of each context.
+        let url = format!("{commit}/status?per_page=100");
+        let statuses = match all_entries(client, url, &hdrs, api_base, "statuses") {
+            Ok(statuses) => statuses,
+            // A token may lack this permission where gh's query has it.
+            Err(reply)
+                if reply
+                    .get_str("stderr")
+                    .is_some_and(|e| e.contains("(HTTP 403)")) =>
+            {
+                return fallback_json()
+            }
+            Err(reply) => return reply,
+        };
+        // gh reports "no checks" as an error.
+        if runs.is_empty() && statuses.is_empty() {
+            return fallback_json();
+        }
+
+        let items: Vec<Json> = runs
+            .iter()
+            .map(|run| project_check_run(run, &fields))
+            .chain(statuses.iter().map(|s| project_status(s, &fields)))
+            .collect();
         let mut out = Json::Array(items).to_json_string();
         out.push('\n');
         ok_result(0, out, String::new())
@@ -3263,43 +3352,68 @@ mod daemon_side {
         Some(Json::Object(entries))
     }
 
-    fn project_check_run(run: &Json, fields: &[&str]) -> Option<Json> {
-        let status = run.get_str("status").unwrap_or("");
-        let conclusion = run.get_str("conclusion").unwrap_or("");
-        let bucket = match (status, conclusion) {
-            (_, "success") => "pass",
-            (_, "failure" | "timed_out" | "action_required") => "fail",
-            (_, "cancelled" | "skipped" | "neutral") => "skipping",
-            _ => "pending",
-        };
-        let state = if !conclusion.is_empty() {
-            conclusion.to_ascii_uppercase()
-        } else {
-            status.to_ascii_uppercase()
-        };
+    const CHECK_FIELDS: [&str; 7] = [
+        "name",
+        "state",
+        "bucket",
+        "startedAt",
+        "completedAt",
+        "link",
+        "description",
+    ];
 
-        let mut entries = Vec::with_capacity(fields.len());
-        for &f in fields {
-            let val = match f {
-                "name" => run.get("name").cloned().unwrap_or(Json::Str(String::new())),
-                "state" => Json::Str(state.clone()),
-                "bucket" => Json::Str(bucket.to_string()),
-                "startedAt" => run.get("started_at").cloned().unwrap_or(Json::Null),
-                "completedAt" => run.get("completed_at").cloned().unwrap_or(Json::Null),
-                "link" => run
-                    .get("html_url")
-                    .cloned()
-                    .unwrap_or(Json::Str(String::new())),
-                "description" => run
-                    .get("output")
-                    .and_then(|o| o.get("summary"))
-                    .cloned()
-                    .unwrap_or(Json::Str(String::new())),
-                _ => return None,
-            };
-            entries.push((f.to_string(), val));
+    /// gh's buckets, by the upper case state of a check run or commit status.
+    fn check_bucket(state: &str) -> &'static str {
+        match state {
+            "SUCCESS" => "pass",
+            "SKIPPED" | "NEUTRAL" => "skipping",
+            "ERROR" | "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" => "fail",
+            "CANCELLED" => "cancel",
+            _ => "pending",
         }
-        Some(Json::Object(entries))
+    }
+
+    /// `fields` holds only names of [`CHECK_FIELDS`].
+    fn project_check_run(run: &Json, fields: &[&str]) -> Json {
+        let state = run
+            .get_str("conclusion")
+            .filter(|s| !s.is_empty())
+            .or_else(|| run.get_str("status"))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let entry = |f: &str| match f {
+            "name" => run.get("name").cloned().unwrap_or(Json::Str(String::new())),
+            "state" => Json::Str(state.clone()),
+            "bucket" => Json::Str(check_bucket(&state).into()),
+            "startedAt" => run.get("started_at").cloned().unwrap_or(Json::Null),
+            "completedAt" => run.get("completed_at").cloned().unwrap_or(Json::Null),
+            "link" => run
+                .get("html_url")
+                .cloned()
+                .unwrap_or(Json::Str(String::new())),
+            _ => run
+                .get("output")
+                .and_then(|o| o.get("summary"))
+                .cloned()
+                .unwrap_or(Json::Str(String::new())),
+        };
+        Json::Object(fields.iter().map(|&f| (f.to_string(), entry(f))).collect())
+    }
+
+    /// A commit status as gh lists it among the checks.
+    fn project_status(status: &Json, fields: &[&str]) -> Json {
+        let state = status.get_str("state").unwrap_or("").to_ascii_uppercase();
+        let text = |key: &str| Json::Str(status.get_str(key).unwrap_or("").into());
+        let entry = |f: &str| match f {
+            "name" => text("context"),
+            "state" => Json::Str(state.clone()),
+            "bucket" => Json::Str(check_bucket(&state).into()),
+            // gh has no times for a commit status.
+            "startedAt" | "completedAt" => Json::Str("0001-01-01T00:00:00Z".into()),
+            "link" => text("target_url"),
+            _ => text("description"),
+        };
+        Json::Object(fields.iter().map(|&f| (f.to_string(), entry(f))).collect())
     }
 }
 
@@ -4349,6 +4463,11 @@ mod tests {
                         "200 OK",
                         "application/json",
                         r#"[{"number":7,"title":"Add feat","state":"closed","merged_at":"2026-01-03T00:00:00Z","html_url":"https://github.com/org/repo/pull/7","head":{"ref":"feat-x"},"base":{"ref":"main"},"user":{"login":"alice"},"labels":[],"assignees":[]}]"#,
+                    ),
+                    ("GET", p) if p.starts_with("/repos/org/repo/commits/abc123/status") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"total_count":0,"statuses":[]}"#,
                     ),
                     ("GET", p) if p.starts_with("/repos/org/repo/commits/abc123/check-runs") => (
                         "200 OK",
