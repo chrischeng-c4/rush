@@ -76,6 +76,12 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 - For `execve` handoffs, the client sets `exec: true` or sends an `exec` upgrade event. The daemon watches the PID with `EVFILT_PROC` / `NOTE_EXIT` and samples `proc_pid_rusage` on exit. This avoids keeping a wrapper process alive. If the process exits before registration or the usage query fails, the recorded CPU value can be zero.
 - All log and telemetry strings pass through `ipc::redact_secrets`, redacting `TOKEN=`, `Bearer `, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, and `ya29.`.
 
+### Telemetry at shutdown
+
+A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and unsaved samples, and a command that is still running is not counted. The clients do not wait for a reply.
+
+A telemetry datagram has no acknowledgement, and an RPC on another descriptor can be handled first. A test that needs a sample in `status` polls for it.
+
 ### Interpreting CPU and route counters
 
 Use these counters to find work worth measuring under the [P0 agent performance policy](performance.md). Compare deltas over the same interval and check for daemon restarts or counter resets.
