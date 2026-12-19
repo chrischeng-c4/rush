@@ -2990,7 +2990,7 @@ impl Check<'_> {
                 return Err(msg);
             }
         };
-        match guard::check(&prog) {
+        match guard::check_source(&prog) {
             Verdict::Deny(r) => {
                 *self.guard_denied.borrow_mut() = Some(r.clone());
                 self.source_cache
@@ -4280,7 +4280,7 @@ fn check_dialect_source(
             return Err(msg);
         }
     };
-    match guard::check(&prog) {
+    match guard::check_source(&prog) {
         Verdict::Deny(r) => {
             state.guard_denied = Some(r.clone());
             state

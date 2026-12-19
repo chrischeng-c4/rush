@@ -191,3 +191,78 @@ fn long_input_is_fast() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     env.sb.assert_untouched();
 }
+
+/// Words with a variable between text, and the command that a shell then runs.
+const SPLICED: &[(&str, &str)] = &[
+    ("rm -rf ./$x/", "rm -rf ./build/"),
+    ("rm -rf \"./${x}/\"", "rm -rf ./build/"),
+    ("rm -rf ./$(echo build)/", "rm -rf ./build/"),
+    ("rm -rf \"./$@/build\"", "rm -rf .//build"),
+    (
+        "git push origin \"refs/heads/${x}:refs/heads/${x}\"",
+        "git push origin refs/heads/build:refs/heads/build",
+    ),
+    (
+        "git push origin \"$@:refs/heads/main\" HEAD",
+        "git push origin :refs/heads/main HEAD",
+    ),
+];
+
+/// rush runs these itself, and then looks at the expanded words.
+#[test]
+fn a_variable_between_text_runs_when_rush_runs_it() {
+    for (k, (cmd, _)) in SPLICED.iter().enumerate().take(3) {
+        for form in FORMS {
+            let env = Env::new(&format!("words-spliced-{k}"));
+            let (code, err) = env.run(form, &format!("x=build; {cmd}"));
+            assert_eq!(code, 0, "{form:?} {cmd:?}: {err:?}");
+            let log = env.sb.stand_ins.log();
+            assert!(log.starts_with("RAN rm -rf ./build/"), "{cmd:?}: {log:?}");
+        }
+    }
+    for form in FORMS {
+        let env = Env::new("words-spliced-push");
+        let (cmd, ran) = SPLICED[4];
+        let (code, err) = env.run(form, &format!("x=build; {cmd}"));
+        assert_eq!(code, 0, "{form:?} {cmd:?}: {err:?}");
+        assert!(env.sb.stand_ins.log().contains(ran), "{cmd:?}");
+    }
+}
+
+#[test]
+fn an_empty_variable_between_text_is_still_denied() {
+    let env = Env::new("words-spliced-empty");
+    let cmds: Vec<String> = [
+        "x=; rm -rf ./$x/",
+        "x=; rm -rf \"./${x}/\"",
+        "rm -rf ./$x/",
+        "rm -rf ./$(true)/",
+        "rm -rf ./$(printf '')/",
+        "x=; git push origin \"${x}:refs/heads/main\"",
+        "x=; git reset --ha${x}rd",
+        "x=; eval \"git reset --ha${x}rd\"",
+        "x=; sh -c \"rm -rf ./$x/\"",
+    ]
+    .map(String::from)
+    .to_vec();
+    env.all_denied(&cmds);
+}
+
+/// Another shell runs the command, so the expanded words are never seen.
+#[test]
+fn a_variable_between_text_is_denied_when_another_shell_runs_it() {
+    let env = Env::new("words-spliced-handover");
+    std::fs::write(env.sb.work.join("s.sh"), "git res$()et --hard\n").unwrap();
+    std::fs::write(env.sb.work.join("r.sh"), "x=; rm -rf ./$x/\n").unwrap();
+    // the refspec with the variable in the middle deletes nothing when it is empty
+    for (k, (cmd, _)) in SPLICED.iter().enumerate() {
+        if k == 4 {
+            continue;
+        }
+        let cmd = format!("x=build; {cmd}; zmodload zsh/datetime");
+        let (code, err) = env.run(Form::Bash, &cmd);
+        assert_eq!(code, 126, "{cmd:?}: {err:?}");
+        assert!(err.contains("runs this command"), "{cmd:?}: {err:?}");
+    }
+    env.all_denied(&[". ./s.sh".to_string(), ". ./r.sh".to_string()]);
+}

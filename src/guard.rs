@@ -167,8 +167,9 @@ pub fn literal(w: &Word) -> Option<String> {
 
 /// `literal` as `bash` and `sh` read the word, or with the expansions that can be
 /// empty taken out. `None` if there is nothing besides what [`literal`] gives.
-/// The guard only adds denials from it.
-fn other_literal(w: &[Part]) -> Option<String> {
+/// The guard only adds denials from it. `respelled` is set when the text differs for
+/// another reason than an empty expansion.
+fn other_literal(w: &[Part], respelled: &mut bool) -> Option<String> {
     fn sure_empty(p: &Part) -> bool {
         match p {
             Part::Param(pe) => {
@@ -192,13 +193,16 @@ fn other_literal(w: &[Part]) -> Option<String> {
         }
     }
     /// An expansion between literal text is taken as empty (`--ha${x}rd`).
-    fn walk(parts: &[Part], out: &mut String, open: &mut bool) -> Option<()> {
+    fn walk(parts: &[Part], out: &mut String, open: &mut bool, respelled: &mut bool) -> Option<()> {
         for (k, p) in parts.iter().enumerate() {
             match p {
                 Part::Lit(t) => {
                     // `$"..."` is the string alone in bash
-                    let t = match parts.get(k + 1) {
-                        Some(Part::DQ(_)) => t.strip_suffix('$').unwrap_or(t),
+                    let t = match (parts.get(k + 1), t.strip_suffix('$')) {
+                        (Some(Part::DQ(_)), Some(rest)) => {
+                            *respelled = true;
+                            rest
+                        }
                         _ => t,
                     };
                     *open &= t.is_empty();
@@ -206,9 +210,11 @@ fn other_literal(w: &[Part]) -> Option<String> {
                 }
                 Part::Quoted(t) => {
                     *open &= t.is_empty();
+                    let start = out.len();
                     push_as_bash(t, out);
+                    *respelled |= out[start..] != **t;
                 }
-                Part::DQ(inner) => walk(inner, out, open)?,
+                Part::DQ(inner) => walk(inner, out, open, respelled)?,
                 p if sure_empty(p) => {}
                 Part::Param(_) | Part::CmdSub(_) if !out.is_empty() => *open = true,
                 _ => return None,
@@ -218,7 +224,7 @@ fn other_literal(w: &[Part]) -> Option<String> {
     }
     let mut out = String::new();
     let mut open = false;
-    walk(w, &mut out, &mut open)?;
+    walk(w, &mut out, &mut open, respelled)?;
     // an expansion at the end of the word is not between literal text
     (!open && !out.is_empty()).then_some(out)
 }
@@ -281,6 +287,9 @@ struct Guard {
     /// The command list can change the current directory before a command runs.
     moves: bool,
     depth: u32,
+    /// Rush runs none of these commands itself, so no check of the expanded words
+    /// follows this one.
+    unrun: bool,
 }
 
 type Words<'a> = &'a [Option<String>];
@@ -959,6 +968,7 @@ impl Guard {
             runtime: false,
             moves: changes_dir(&prog),
             depth: self.depth + 1,
+            unrun: true,
         };
         match inner.program(&prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
@@ -1180,20 +1190,31 @@ impl Guard {
         if !relevant {
             return v;
         }
+        let mut respelled = false;
         let other: Vec<Option<String>> = source
             .iter()
             .zip(words)
             .map(|(w, lit)| {
-                let other = other_literal(w).or_else(|| lit.clone());
+                let other = other_literal(w, &mut respelled).or_else(|| lit.clone());
                 // zsh: `=git` is the path of `git`
                 other.map(|o| match o.strip_prefix('=') {
-                    Some(rest) if !rest.is_empty() => rest.to_string(),
+                    Some(rest) if !rest.is_empty() => {
+                        respelled = true;
+                        rest.to_string()
+                    }
                     _ => o,
                 })
             })
             .collect();
         if other != words {
-            v = v.join(self.words(&other, false));
+            v = v.join(match self.words(&other, false) {
+                // only an expansion taken as empty: the words are checked again
+                // when rush runs the command, and another shell does not get it
+                Verdict::Deny(why) if !respelled && !self.unrun => {
+                    Verdict::Runtime(format!("if an expansion is empty, {why}"))
+                }
+                v => v,
+            });
         }
         v
     }
@@ -1634,7 +1655,18 @@ fn git_words(has: &dyn Fn(&str) -> bool, long: &dyn Fn(&str) -> bool) -> Vec<&'s
 
 /// The check before anything runs.
 pub fn check(prog: &Program) -> Verdict {
+    check_as(prog, false)
+}
+
+/// The check of a sourced file: it goes to another shell as a whole when rush does not
+/// run it, and nothing looks at its words again.
+pub fn check_source(prog: &Program) -> Verdict {
+    check_as(prog, true)
+}
+
+fn check_as(prog: &Program, unrun: bool) -> Verdict {
     let g = Guard {
+        unrun,
         cwd: std::env::current_dir().ok(),
         runtime: false,
         moves: changes_dir(prog),
@@ -1761,6 +1793,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         runtime: true,
         moves: false,
         depth: 0,
+        unrun: true,
     };
     match g.words(&words, false) {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
@@ -2012,6 +2045,7 @@ mod tests {
             runtime: true,
             moves: false,
             depth: 0,
+            unrun: true,
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
