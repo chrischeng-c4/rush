@@ -159,6 +159,24 @@ With status 1 the body is still written to stdout as received (not with `--silen
 
 A body that `rush` cannot read (not JSON, not an object or `null`, a `message` that is not a string) gives status 1 and no stdout, as `gh` does; the error text is from `rush`. The endpoint `/graphql` is not checked, as in `gh`: status 0 also with `errors`. REST responses are not read. The check is one scan of the body in the daemon; the client does no extra work.
 
+### A write is successful only when the reply confirms it
+
+`gh pr merge --auto` sends the `enablePullRequestAutoMerge` mutation. It exits 0 only for HTTP 200 with no `errors` and with `data.enablePullRequestAutoMerge.pullRequest.number`. Checked against `gh` 2.72.0 (`pkg/cmd/pr/merge/http.go`, `cli/shurcooL-graphql` v0.0.4):
+
+| Reply | `gh` stderr, status | `rush` stderr, status |
+|---|---|---|
+| Confirmed | empty, 0 | the same |
+| `errors` with one or more entries, with or without `data` | `GraphQL: m1 (a.0.b), m2`, 1 | the same line (the path in brackets when there is one) |
+| Empty, cut off, not JSON, `errors` of another shape | a Go decode error, 1 | `rush: cannot read the GraphQL response: …`, 1 |
+| `null`, `{}`, no or `null` result, text after the JSON | empty, **0** | `rush: auto-merge was not confirmed …`, 1 |
+| Another 2xx or 3xx status | `non-200 OK status code: …`, 1 | `rush: auto-merge was not confirmed: HTTP <status>`, 1 |
+
+stdout is empty in every row. `rush` differs on purpose for a reply without a result: status 0 must mean that auto-merge is on. After a 2xx reply, each failure also has the `the write may already have happened` line.
+
+The same rule covers the other writes whose output comes from the reply. `gh issue comment`, `gh issue create` and `gh pr create` need `html_url`; a direct `gh pr merge` needs `"merged": true`, and without it the head branch is not deleted. The status is then 1 and stderr is `rush: the write was not confirmed …`.
+
+Known differences from `gh pr merge --auto`: for a pull request that can be merged now (`CLEAN`, `HAS_HOOKS`, `UNSTABLE`), `gh` merges it directly and `-d` deletes the branch; `rush` still asks for auto-merge. `gh` also sends nothing for a merged pull request, and has its own path for a merge queue.
+
 ### A `gh` / `glab` write runs at most once
 
 The write operations are `gh_write` (`gh issue comment|create|edit|close`, `gh pr create|merge`, `gh api` with a method other than `GET`, also when `-f`, `-F` or `--input` implies `POST`, and GraphQL mutations) and `glab_write` (`glab mr create|merge`, `glab issue create|close|note`, `glab api` with a method other than `GET`, also when implied).
