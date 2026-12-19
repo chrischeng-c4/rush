@@ -32,6 +32,8 @@ mod imp {
     use crate::sys;
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    /// The longest a stopping daemon spends on queued telemetry.
+    const STOP_READ_NS: u64 = 500_000_000;
 
     extern "C" fn handle_signal(_sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -502,6 +504,50 @@ mod imp {
                     format!("{}\n", self.status_json().to_json_string()).as_bytes(),
                 )
                 .is_err();
+        }
+
+        /// Reads the telemetry socket and FIFO in turn until both are empty or
+        /// `stop` says so. A sender can fill them as fast as they are read.
+        fn read_telemetry(
+            &mut self,
+            kq: i32,
+            [sock, fifo]: [i32; 2],
+            lines: &mut Vec<u8>,
+            stop: impl Fn() -> bool,
+        ) {
+            let mut buf = [0u8; 8192];
+            loop {
+                // `sock` is -1 when the sandbox denied the bind.
+                let datagram = unsafe {
+                    libc::recv(sock, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+                };
+                if datagram > 0 {
+                    self.record_telemetry(kq, &buf[..datagram as usize]);
+                }
+                let chunk = sys::read_fd(fifo, &mut buf);
+                if chunk > 0 {
+                    lines.extend_from_slice(&buf[..chunk as usize]);
+                    while let Some(pos) = lines.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = lines.drain(..=pos).collect();
+                        self.record_telemetry(kq, &line);
+                    }
+                }
+                if (datagram <= 0 && chunk <= 0) || stop() {
+                    return;
+                }
+            }
+        }
+
+        fn record_telemetry(&mut self, kq: i32, data: &[u8]) {
+            let Ok(msg) = Json::parse(String::from_utf8_lossy(data).trim()) else {
+                return;
+            };
+            match msg.get_str("ev") {
+                Some("start") => self.record_start(kq, &msg),
+                Some("exec") => self.record_exec_upgrade(kq, &msg),
+                Some("end") => self.record_end(&msg),
+                _ => {}
+            }
         }
 
         fn record_start(&mut self, kq: i32, msg: &Json) {
@@ -1377,7 +1423,6 @@ mod imp {
         state.flush_stats_atomic();
 
         let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
-        let mut dgram_buf = [0u8; 8192];
         let mut read_buf = [0u8; 4096];
         let mut telem_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
@@ -1474,54 +1519,13 @@ mod imp {
 
                 if ev.filter == libc::EVFILT_READ {
                     let fd = ev.ident as i32;
-                    if telem_fd >= 0 && fd == telem_fd {
-                        // Drain all queued telemetry datagrams
-                        loop {
-                            let r = unsafe {
-                                libc::recvfrom(
-                                    telem_fd,
-                                    dgram_buf.as_mut_ptr() as *mut libc::c_void,
-                                    dgram_buf.len(),
-                                    libc::MSG_DONTWAIT,
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                )
-                            };
-                            if r <= 0 {
-                                break;
-                            }
-                            if let Ok(s) = std::str::from_utf8(&dgram_buf[..r as usize]) {
-                                if let Ok(msg) = Json::parse(s.trim()) {
-                                    match msg.get_str("ev") {
-                                        Some("start") => state.record_start(kq, &msg),
-                                        Some("exec") => state.record_exec_upgrade(kq, &msg),
-                                        Some("end") => state.record_end(&msg),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    } else if fd == telem_fifo_fd {
-                        loop {
-                            let r = sys::read_fd(telem_fifo_fd, &mut read_buf);
-                            if r > 0 {
-                                telem_fifo_buf.extend_from_slice(&read_buf[..r as usize]);
-                            } else {
-                                break;
-                            }
-                        }
-                        while let Some(pos) = telem_fifo_buf.iter().position(|&b| b == b'\n') {
-                            let line_bytes: Vec<u8> = telem_fifo_buf.drain(..=pos).collect();
-                            let s = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
-                            if let Ok(msg) = Json::parse(s.trim()) {
-                                match msg.get_str("ev") {
-                                    Some("start") => state.record_start(kq, &msg),
-                                    Some("exec") => state.record_exec_upgrade(kq, &msg),
-                                    Some("end") => state.record_end(&msg),
-                                    _ => {}
-                                }
-                            }
-                        }
+                    if (telem_fd >= 0 && fd == telem_fd) || fd == telem_fifo_fd {
+                        state.read_telemetry(
+                            kq,
+                            [telem_fd, telem_fifo_fd],
+                            &mut telem_fifo_buf,
+                            || SHUTDOWN.load(Ordering::SeqCst),
+                        );
                     } else if fd == rpc_fifo_fd {
                         loop {
                             let r = sys::read_fd(rpc_fifo_fd, &mut read_buf);
@@ -1598,6 +1602,16 @@ mod imp {
             }
         }
 
+        // Read what clients delivered before the stop. Removing the paths first
+        // keeps new senders out, and the time limit covers those already connected.
+        let _ = std::fs::remove_file(&telem_path);
+        let _ = std::fs::remove_file(&telem_fifo_path);
+        // These samples are not new work, so they must not cancel a handoff.
+        state.prepared = None;
+        let until = ipc::mono_ns() + STOP_READ_NS;
+        state.read_telemetry(kq, [telem_fd, telem_fifo_fd], &mut telem_fifo_buf, || {
+            ipc::mono_ns() >= until
+        });
         // An unactivated candidate has no successor to clear its marker.
         if state.candidate {
             let _ = fs::remove_file(state.dir.join("upgrading"));
@@ -1619,9 +1633,7 @@ mod imp {
             sys::close(telem_fd);
         }
         let _ = std::fs::remove_file(&rpc_fifo_path);
-        let _ = std::fs::remove_file(&telem_fifo_path);
         let _ = std::fs::remove_file(&rpc_path);
-        let _ = std::fs::remove_file(&telem_path);
         let _ = std::fs::remove_file(&pid_path);
         sys::close(lock_fd);
         0
