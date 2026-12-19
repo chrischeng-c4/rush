@@ -483,7 +483,10 @@ fn a_later_step_that_is_lost_is_sent_once() {
             if method != "GET" && path.ends_with(lost) {
                 Answer::Close
             } else {
-                Answer::Reply(200, r#"{"head":{"ref":"feat"},"node_id":"N1"}"#)
+                Answer::Reply(
+                    200,
+                    r#"{"head":{"ref":"feat"},"node_id":"N1","merged":true}"#,
+                )
             }
         });
         let _daemon = Daemon::start(&client.dir.0, &api, &client.stand_ins.path());
