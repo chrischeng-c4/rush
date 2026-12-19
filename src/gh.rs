@@ -132,11 +132,22 @@ pub fn try_run_gh_via_daemon(
 
     let req = Json::Object(parsed.fields);
     let dir = ipc::daemon_dir(None);
-    let resp = ipc::rpc_call(&dir, &req, 35_000).ok()?;
-
-    if resp.get_bool("ok") != Some(true) || resp.get_bool("fallback") == Some(true) {
-        return None;
-    }
+    let resp = match ipc::rpc_once(&dir, &req, ipc::forge_timeout_ms())? {
+        Ok(resp) => resp,
+        // A read may run again. A write may already have happened.
+        Err(_) if parsed.op == "gh_read" => return None,
+        Err(e) => {
+            let stderr = format!(
+                "rush: no complete reply from rush --daemon ({e})\n{}",
+                ipc::WRITE_MAY_HAVE_HAPPENED
+            );
+            return Some(GhExecResult {
+                status: 1,
+                stdout: Vec::new(),
+                stderr: stderr.into_bytes(),
+            });
+        }
+    };
 
     let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
     let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
@@ -631,12 +642,62 @@ pub fn is_confirmed_graphql_query(q: &str) -> bool {
         }
         break;
     }
+    if has_top_level_mutation(s) {
+        return false;
+    }
     if s.starts_with('{') {
         return true;
     }
     if let Some(rest) = s.strip_prefix("query") {
         return rest.is_empty()
             || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '{' || c == '(');
+    }
+    false
+}
+
+/// True when a definition of the document, outside every selection set, is
+/// named `mutation`. Strings and comments do not count.
+fn has_top_level_mutation(doc: &str) -> bool {
+    let b = doc.as_bytes();
+    let (mut i, mut depth) = (0, 0i32);
+    while i < b.len() {
+        match b[i] {
+            b'#' => {
+                while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'"' if b[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                while i < b.len() && !b[i..].starts_with(b"\"\"\"") {
+                    i += if b[i..].starts_with(b"\\\"\"\"") {
+                        4
+                    } else {
+                        1
+                    };
+                }
+                i += 2;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth -= 1,
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i + 1 < b.len() && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && &b[start..=i] == b"mutation" {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     false
 }
@@ -1923,7 +1984,8 @@ mod daemon_side {
             return fallback_json();
         };
 
-        match kind {
+        client.begin_write();
+        let res = match kind {
             "issue_comment" => exec_issue_comment(req, &api_base, token.as_deref(), client),
             "issue_create" => exec_issue_create(req, &api_base, token.as_deref(), client),
             "issue_edit" => exec_issue_edit(req, &host, &api_base, token.as_deref(), client),
@@ -1935,7 +1997,8 @@ mod daemon_side {
                 exec_api_graphql_mutation(req, &api_base, token.as_deref(), client)
             }
             _ => fallback_json(),
-        }
+        };
+        warn_if_applied(res, client.end_write())
     }
 
     /// Entries kept by the stored-token cache, and how long one is used.
@@ -2132,6 +2195,16 @@ mod daemon_side {
             return fallback_json();
         }
         ok_result(1, String::new(), format!("gh: {e}\n"))
+    }
+
+    /// A failed command whose write may have taken effect says so.
+    fn warn_if_applied(mut res: Json, may_have_written: bool) -> Json {
+        if may_have_written && res.get_i64("exit_code").is_some_and(|code| code != 0) {
+            if let Some(stderr) = res.get_str_mut("stderr") {
+                stderr.push_str(ipc::WRITE_MAY_HAVE_HAPPENED);
+            }
+        }
+        res
     }
 
     fn fallback_json() -> Json {
@@ -2674,6 +2747,7 @@ mod daemon_side {
                         let msg = errs[0]
                             .get_str("message")
                             .unwrap_or("GraphQL error enabling auto-merge");
+                        client.begin_write();
                         return ok_result(1, String::new(), format!("gh: {msg}\n"));
                     }
                 }

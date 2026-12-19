@@ -219,11 +219,22 @@ pub fn try_run_glab_via_daemon(
 
     let req = Json::Object(parsed.fields);
     let dir = ipc::daemon_dir(None);
-    let resp = ipc::rpc_call(&dir, &req, 35_000).ok()?;
-
-    if resp.get_bool("ok") != Some(true) || resp.get_bool("fallback") == Some(true) {
-        return None;
-    }
+    let resp = match ipc::rpc_once(&dir, &req, ipc::forge_timeout_ms())? {
+        Ok(resp) => resp,
+        // A read may run again. A write may already have happened.
+        Err(_) if parsed.op == "glab_read" => return None,
+        Err(e) => {
+            let stderr = format!(
+                "rush: no complete reply from rush --daemon ({e})\n{}",
+                ipc::WRITE_MAY_HAVE_HAPPENED
+            );
+            return Some(GlabExecResult {
+                status: 1,
+                stdout: Vec::new(),
+                stderr: stderr.into_bytes(),
+            });
+        }
+    };
 
     let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
     let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
@@ -1483,7 +1494,8 @@ mod daemon_side {
             return fallback_json();
         };
 
-        match kind {
+        client.begin_write();
+        let res = match kind {
             "api_write" => exec_api_write(req, &api_base, token.as_deref(), client),
             "mr_create" => exec_mr_create(req, &api_base, token.as_deref(), client),
             "mr_merge" => exec_mr_merge(req, &api_base, token.as_deref(), client),
@@ -1491,7 +1503,8 @@ mod daemon_side {
             "issue_close" => exec_issue_close(req, &api_base, token.as_deref(), client),
             "issue_note" => exec_issue_note(req, &host, &api_base, token.as_deref(), client),
             _ => fallback_json(),
-        }
+        };
+        warn_if_applied(res, client.end_write())
     }
 
     fn resolve_cached_token(
@@ -1665,6 +1678,16 @@ mod daemon_side {
             return fallback_json();
         }
         ok_result(1, String::new(), format!("glab: {e}\n"))
+    }
+
+    /// A failed command whose write may have taken effect says so.
+    fn warn_if_applied(mut res: Json, may_have_written: bool) -> Json {
+        if may_have_written && res.get_i64("exit_code").is_some_and(|code| code != 0) {
+            if let Some(stderr) = res.get_str_mut("stderr") {
+                stderr.push_str(ipc::WRITE_MAY_HAVE_HAPPENED);
+            }
+        }
+        res
     }
 
     fn fallback_json() -> Json {
