@@ -165,6 +165,121 @@ pub fn literal(w: &Word) -> Option<String> {
     Some(out)
 }
 
+/// `literal` as `bash` and `sh` read the word, or with the expansions that can be
+/// empty taken out. `None` if there is nothing besides what [`literal`] gives.
+/// The guard only adds denials from it. `respelled` is set when the text differs for
+/// another reason than an empty expansion.
+fn other_literal(w: &[Part], respelled: &mut bool) -> Option<String> {
+    fn sure_empty(p: &Part) -> bool {
+        match p {
+            Part::Param(pe) => {
+                matches!(pe.op, ParamOp::Plain) && matches!(pe.name.as_str(), "@" | "*")
+            }
+            Part::CmdSub(prog) => match prog.items.as_slice() {
+                [] => true,
+                [item] if item.andor.rest.is_empty() => matches!(
+                    item.andor.first.cmds.as_slice(),
+                    [Command::Simple(sc)] if sc.redirs.is_empty()
+                        && sc.assigns.is_empty()
+                        && matches!(
+                            sc.words.iter().map(literal).collect::<Vec<_>>().as_slice(),
+                            [] | [Some(_)]
+                        )
+                        && sc.words.first().and_then(literal).is_none_or(|n| n == "true" || n == ":")
+                ),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    /// An expansion between literal text is taken as empty (`--ha${x}rd`).
+    fn walk(parts: &[Part], out: &mut String, open: &mut bool, respelled: &mut bool) -> Option<()> {
+        for (k, p) in parts.iter().enumerate() {
+            match p {
+                Part::Lit(t) => {
+                    // `$"..."` is the string alone in bash
+                    let t = match (parts.get(k + 1), t.strip_suffix('$')) {
+                        (Some(Part::DQ(_)), Some(rest)) => {
+                            *respelled = true;
+                            rest
+                        }
+                        _ => t,
+                    };
+                    *open &= t.is_empty();
+                    out.push_str(t);
+                }
+                Part::Quoted(t) => {
+                    *open &= t.is_empty();
+                    let start = out.len();
+                    push_as_bash(t, out);
+                    *respelled |= out[start..] != **t;
+                }
+                Part::DQ(inner) => walk(inner, out, open, respelled)?,
+                p if sure_empty(p) => {}
+                Part::Param(_) | Part::CmdSub(_) if !out.is_empty() => *open = true,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut out = String::new();
+    let mut open = false;
+    walk(w, &mut out, &mut open, respelled)?;
+    // an expansion at the end of the word is not between literal text
+    (!open && !out.is_empty()).then_some(out)
+}
+
+/// A `$'...'` string as `bash` reads it: it ends at a NUL, and `\x{hh}` is one
+/// character (rush and zsh give a NUL and then `{hh}`).
+fn push_as_bash(text: &str, out: &mut String) {
+    let mut rest = text;
+    while let Some(at) = rest.find('\0') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let hex = tail.strip_prefix('{').and_then(|t| {
+            let end = t.bytes().take(9).position(|b| b == b'}')?;
+            let c = char::from_u32(u32::from_str_radix(&t[..end], 16).ok()?)?;
+            Some((c, &t[end + 1..]))
+        });
+        match hex {
+            Some((c, after)) if c != '\0' => {
+                out.push(c);
+                rest = after;
+            }
+            _ => return,
+        }
+    }
+    out.push_str(rest);
+}
+
+/// The command name as written is a pattern or a brace: another shell can make a
+/// different name from it.
+fn pattern_name(words: &[Word]) -> bool {
+    let mut wrapped = false;
+    for w in words {
+        let Some(name) = literal(w) else {
+            return false;
+        };
+        if is_assignment(&name) || (wrapped && name.starts_with('-')) {
+            continue;
+        }
+        if WRAPPERS.contains(&base(&name)) {
+            wrapped = true;
+            continue;
+        }
+        if matches!(name.as_str(), "[" | "[[" | "{") {
+            return false;
+        }
+        return w.iter().any(|p| {
+            // a glob only in the last part of a path leaves the program unknown
+            matches!(p, Part::Lit(t) if base(t).contains(['*', '?'])
+                || (base(t).contains('[') && base(t).contains(']'))
+                || (t.contains('{') && t.contains('}') && (t.contains(',') || t.contains(".."))))
+        });
+    }
+    false
+}
+
 struct Guard {
     cwd: Option<PathBuf>,
     /// The words are final (after expansion) and the current directory is the real one.
@@ -172,12 +287,59 @@ struct Guard {
     /// The command list can change the current directory before a command runs.
     moves: bool,
     depth: u32,
+    /// Rush runs none of these commands itself, so no check of the expanded words
+    /// follows this one.
+    unrun: bool,
 }
 
 type Words<'a> = &'a [Option<String>];
 
 impl Guard {
     fn words(&self, words: Words, indirect: bool) -> Verdict {
+        self.program_words(words, indirect)
+            .join(self.env_split(words))
+    }
+
+    /// `env -S 'a b'`: the string is split into the command and its arguments.
+    fn env_split(&self, words: Words) -> Verdict {
+        let mut words = words.iter().map(|w| w.as_deref());
+        if !words.any(|w| w.is_some_and(|w| base(w) == "env")) {
+            return Verdict::Allow;
+        }
+        while let Some(Some(opt)) = words.next() {
+            let value = if let Some(v) = opt.strip_prefix("--split-string") {
+                v.strip_prefix('=')
+            } else if opt.starts_with('-') && !opt.starts_with("--") {
+                match opt.split_once('S') {
+                    Some((_, v)) => Some(v).filter(|v| !v.is_empty()),
+                    None => {
+                        if matches!(opt, "-u" | "-C" | "-P") {
+                            words.next();
+                        }
+                        continue;
+                    }
+                }
+            } else if opt.starts_with("--") || is_assignment(opt) {
+                continue;
+            } else {
+                break;
+            };
+            let Some(mut text) = value
+                .map(str::to_string)
+                .or_else(|| words.next().flatten().map(str::to_string))
+            else {
+                break;
+            };
+            for w in words.by_ref() {
+                text.push(' ');
+                text.push_str(w.unwrap_or("\"$x\""));
+            }
+            return self.nested(&text);
+        }
+        Verdict::Allow
+    }
+
+    fn program_words(&self, words: Words, indirect: bool) -> Verdict {
         let mut i = 0;
         let mut wrapped = false;
         let program = loop {
@@ -723,6 +885,40 @@ impl Guard {
     }
 
     fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
+        self.first_script(program, args, indirect)
+            .join(self.operand_script(args))
+    }
+
+    /// With `-c`, the command string is the first operand: more options can be
+    /// between the two (`sh -c -e -- 'a'`, `bash -O extglob -c 'a'`).
+    fn operand_script(&self, args: Words) -> Verdict {
+        let mut i = 0;
+        let mut command = false;
+        while let Some(Some(a)) = args.get(i) {
+            if a == "--" || a == "-" {
+                i += 1;
+                break;
+            }
+            if a.starts_with("--") {
+                i += if matches!(a.as_str(), "--rcfile" | "--init-file") {
+                    2
+                } else {
+                    1
+                };
+            } else if a.len() > 1 && a.starts_with(['-', '+']) {
+                command |= a.starts_with('-') && a.contains('c');
+                i += if a.ends_with(['o', 'O']) { 2 } else { 1 };
+            } else {
+                break;
+            }
+        }
+        match args.get(i) {
+            Some(Some(script)) if command => self.nested(script),
+            _ => Verdict::Allow,
+        }
+    }
+
+    fn first_script(&self, program: &str, args: Words, indirect: bool) -> Verdict {
         let mut i = 0;
         while let Some(a) = args.get(i) {
             let a = match a {
@@ -772,6 +968,7 @@ impl Guard {
             runtime: false,
             moves: changes_dir(&prog),
             depth: self.depth + 1,
+            unrun: true,
         };
         match inner.program(&prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
@@ -926,7 +1123,8 @@ impl Guard {
                         }
                     }
                 }
-                v.join(self.words(&words, false))
+                v = v.join(self.words(&words, false));
+                v.join(self.other_words(&sc.words, &words))
             }
             Command::FuncDef(_, body, _) => self.command(body, false),
             Command::Compound(comp, redirs) => {
@@ -967,6 +1165,58 @@ impl Guard {
                 })
             }
         }
+    }
+
+    /// What only another shell than rush would make of the words.
+    fn other_words(&self, source: &[Word], words: Words) -> Verdict {
+        let mut v = Verdict::Allow;
+        if !self.runtime && pattern_name(source) {
+            v = Verdict::Runtime("the command name is a pattern".into());
+        }
+        // most programs: no more work than this
+        let relevant = match words.first() {
+            Some(Some(n)) => {
+                let n = base(n);
+                is_guarded(n)
+                    || WRAPPERS.contains(&n)
+                    || RUNNERS.contains(&n)
+                    || matches!(n, "find" | "gfind" | "bfs" | "rg" | "sort" | "eval")
+                    || n.starts_with(['=', '$'])
+                    || n.contains('\0')
+                    || is_assignment(n)
+            }
+            _ => true,
+        };
+        if !relevant {
+            return v;
+        }
+        let mut respelled = false;
+        let other: Vec<Option<String>> = source
+            .iter()
+            .zip(words)
+            .map(|(w, lit)| {
+                let other = other_literal(w, &mut respelled).or_else(|| lit.clone());
+                // zsh: `=git` is the path of `git`
+                other.map(|o| match o.strip_prefix('=') {
+                    Some(rest) if !rest.is_empty() => {
+                        respelled = true;
+                        rest.to_string()
+                    }
+                    _ => o,
+                })
+            })
+            .collect();
+        if other != words {
+            v = v.join(match self.words(&other, false) {
+                // only an expansion taken as empty: the words are checked again
+                // when rush runs the command, and another shell does not get it
+                Verdict::Deny(why) if !respelled && !self.unrun => {
+                    Verdict::Runtime(format!("if an expansion is empty, {why}"))
+                }
+                v => v,
+            });
+        }
+        v
     }
 
     fn cond_expr(&self, expr: &CondExpr) -> Verdict {
@@ -1160,8 +1410,155 @@ pub fn deny_text(text: &str) -> Option<String> {
     deny_unread(text, Unread::Name)
 }
 
-/// The words for which [`deny_text`] blocks `text`.
+/// The words for which [`deny_text`] blocks `text`: those of the text as written, or
+/// of the text with the quoting of a shell taken out. Each step only adds denials.
 fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
+    guarded_in(text).or_else(|| {
+        if !text.contains(['\\', '\'', '"', '$', '`']) {
+            return None;
+        }
+        let joined = text.replace("\\\n", "");
+        [Decode::None, Decode::Strings, Decode::All]
+            .into_iter()
+            .flat_map(|d| [(d, false), (d, true)])
+            .find_map(|(decode, empty)| guarded_in(&unquoted(&joined, decode, empty)))
+    })
+}
+
+/// Which backslash escapes [`unquoted`] turns into their characters.
+#[derive(Clone, Copy, PartialEq)]
+enum Decode {
+    None,
+    /// Those in a `$'...'` string.
+    Strings,
+    /// All, for a string whose start cannot be told (`sh -c "\$'...'"`).
+    All,
+}
+
+/// `text` without quotes and backslashes, and with `empty` without expansions, as if
+/// each one gave nothing. One pass: the time is linear.
+fn unquoted(text: &str, decode: Decode, empty: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    // open `${`, `$(`, `(` and backtick: the closer, and where to cut the output
+    let mut open: Vec<(char, Option<usize>)> = Vec::new();
+    let mut string = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if decode == Decode::All || (decode == Decode::Strings && string) {
+                    match escape(&mut chars) {
+                        // bash ends the string at a NUL
+                        Some('\0') if string => {
+                            while let Some(c) = chars.next() {
+                                match c {
+                                    '\\' => {
+                                        chars.next();
+                                    }
+                                    '\'' => break,
+                                    _ => {}
+                                }
+                            }
+                            string = false;
+                        }
+                        Some('\0') | None => {}
+                        Some(c) => out.push(c),
+                    }
+                }
+            }
+            '\'' => string = false,
+            '"' => {}
+            '$' => match chars.peek() {
+                Some('\'') => {
+                    chars.next();
+                    string = true;
+                }
+                Some('"') => {}
+                Some(&n @ ('(' | '{')) if empty => {
+                    chars.next();
+                    let close = if n == '(' { ')' } else { '}' };
+                    open.push((close, Some(out.len())));
+                }
+                Some(&n) if empty && (n.is_ascii_alphabetic() || n == '_') => {
+                    while chars
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        chars.next();
+                    }
+                }
+                Some(&n) if empty && (n.is_ascii_digit() || "@*#?!$-".contains(n)) => {
+                    chars.next();
+                }
+                _ => out.push('$'),
+            },
+            '`' if empty => match open.last() {
+                Some(&('`', at)) => {
+                    open.pop();
+                    out.truncate(at.unwrap_or(out.len()));
+                }
+                _ => open.push(('`', Some(out.len()))),
+            },
+            '(' if empty && !open.is_empty() => {
+                open.push((')', None));
+                out.push(c);
+            }
+            ')' | '}' if empty && open.last().is_some_and(|o| o.0 == c) => {
+                match open.pop().and_then(|o| o.1) {
+                    Some(at) => out.truncate(at),
+                    None => out.push(c),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The character of the escape after a backslash in a `$'...'` string.
+fn escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<char> {
+    fn number(
+        chars: &mut std::iter::Peekable<std::str::Chars>,
+        radix: u32,
+        mut value: u32,
+        max: usize,
+    ) -> Option<char> {
+        for _ in 0..max {
+            let Some(d) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            chars.next();
+            value = value.wrapping_mul(radix).wrapping_add(d);
+        }
+        char::from_u32(value)
+    }
+    match chars.next()? {
+        'x' => {
+            let braced = chars.next_if_eq(&'{').is_some();
+            let c = number(chars, 16, 0, if braced { 8 } else { 2 });
+            if braced {
+                chars.next_if_eq(&'}');
+            }
+            c
+        }
+        'u' => number(chars, 16, 0, 4),
+        'U' => number(chars, 16, 0, 8),
+        d @ '0'..='7' => number(chars, 8, d as u32 - '0' as u32, 2),
+        'c' => {
+            // `\c@` is a NUL; other control characters are not part of a word
+            match chars.next()? {
+                '@' => Some('\0'),
+                _ => Some(' '),
+            }
+        }
+        'n' | 't' | 'r' | 'a' | 'b' | 'e' | 'E' | 'f' | 'v' => Some(' '),
+        // a letter that is no escape stays
+        other => Some(other),
+    }
+}
+
+/// The rules for one reading of a text.
+fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
     let words: Vec<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|w| !w.is_empty())
@@ -1258,7 +1655,18 @@ fn git_words(has: &dyn Fn(&str) -> bool, long: &dyn Fn(&str) -> bool) -> Vec<&'s
 
 /// The check before anything runs.
 pub fn check(prog: &Program) -> Verdict {
+    check_as(prog, false)
+}
+
+/// The check of a sourced file: it goes to another shell as a whole when rush does not
+/// run it, and nothing looks at its words again.
+pub fn check_source(prog: &Program) -> Verdict {
+    check_as(prog, true)
+}
+
+fn check_as(prog: &Program, unrun: bool) -> Verdict {
     let g = Guard {
+        unrun,
         cwd: std::env::current_dir().ok(),
         runtime: false,
         moves: changes_dir(prog),
@@ -1385,6 +1793,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         runtime: true,
         moves: false,
         depth: 0,
+        unrun: true,
     };
     match g.words(&words, false) {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
@@ -1636,6 +2045,7 @@ mod tests {
             runtime: true,
             moves: false,
             depth: 0,
+            unrun: true,
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
