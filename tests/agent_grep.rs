@@ -1217,6 +1217,192 @@ fn search_with_a_file_that_cannot_be_read() {
     );
 }
 
+/// A reason to give the search to zsh that rush meets in a folder, after files that
+/// give more output than one piece, must not run the search twice (#44).
+mod folder_that_rush_cannot_take {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        SymlinkRules,
+        NewlineName,
+        RulesNotUtf8,
+        RulesUnreadable,
+        RulesUnreadForm,
+        TooDeep,
+    }
+
+    fn plant(dir: &Path, trigger: Trigger) {
+        match trigger {
+            Trigger::SymlinkRules => {
+                write(dir, "rules", b"*.skip\n");
+                symlink("rules", dir.join(".gitignore")).unwrap();
+            }
+            Trigger::NewlineName => write(dir, "bad\nname", b"needle newline\n"),
+            Trigger::RulesNotUtf8 => write(dir, ".gitignore", b"\xff\n*.skip\n"),
+            Trigger::RulesUnreadable => {
+                write(dir, ".gitignore", b"*.skip\n");
+                std::fs::set_permissions(
+                    dir.join(".gitignore"),
+                    std::fs::Permissions::from_mode(0o0),
+                )
+                .unwrap();
+            }
+            Trigger::RulesUnreadForm => write(dir, ".gitignore", b"a{b,c}\n"),
+            Trigger::TooDeep => write(dir, &("d/".repeat(105) + "f"), b"needle\n"),
+        }
+    }
+
+    /// A tree with a large file, then the folders `a`, `m` and `z`, one of them with the
+    /// trigger.
+    fn tree(env: &Env, name: &str, trigger: Trigger, at: &str) {
+        let top = env.fx.dir.join("main").join(name);
+        write(&top, "0big", "needle in a long list\n".repeat(3000).as_bytes());
+        for folder in ["a", "m", "z"] {
+            write(&top, &format!("{folder}/f.txt"), b"needle here\n");
+            write(&top, &format!("{folder}/g.md"), b"needle there\n");
+        }
+        plant(&top.join(at), trigger);
+    }
+
+    fn check(tag: &str, trigger: Trigger) {
+        let claude = match claude() {
+            Some(c) => c,
+            None => return,
+        };
+        let env = Env::new(tag, &claude, false);
+        let mut failures = Vec::new();
+        for at in ["a", "m", "z"] {
+            let name = format!("t-{at}");
+            tree(&env, &name, trigger, at);
+            for cmd in [
+                "grep -r needle T | wc -l",
+                "grep -r needle T",
+                "grep -rn needle T | wc -l",
+                "grep -r needle T | head -1",
+                "set -o pipefail; grep -r needle T | head -1; echo st=$?",
+                "set -o pipefail; grep -r needle T | wc -l; echo st=$?",
+                "grep -rl needle T; echo st=$?",
+                "grep -rc needle T; echo st=$?",
+                "grep -rq needle T; echo st=$?",
+                "grep -r --include=*.txt needle T; echo st=$?",
+                "grep -r needle T 2>&1 | wc -l",
+            ] {
+                let case = Case {
+                    tree: "main",
+                    cmd: cmd.replace('T', &name),
+                };
+                failures.extend(compare(&env, &case, "C").err());
+            }
+        }
+        for at in ["a", "m", "z"] {
+            let rules = env.fx.dir.join(format!("main/t-{at}/{at}/.gitignore"));
+            let _ = std::fs::set_permissions(rules, std::fs::Permissions::from_mode(0o644));
+        }
+        assert!(
+            failures.is_empty(),
+            "{} differences\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_as_gitignore() {
+        check("rerun-link", Trigger::SymlinkRules);
+    }
+
+    #[test]
+    fn a_file_name_with_a_newline() {
+        check("rerun-newline", Trigger::NewlineName);
+    }
+
+    #[test]
+    fn a_gitignore_that_is_not_utf8() {
+        check("rerun-latin", Trigger::RulesNotUtf8);
+    }
+
+    #[test]
+    fn a_gitignore_that_cannot_be_read() {
+        check("rerun-closed", Trigger::RulesUnreadable);
+    }
+
+    #[test]
+    fn a_gitignore_line_that_rush_does_not_read() {
+        check("rerun-form", Trigger::RulesUnreadForm);
+    }
+
+    #[test]
+    fn a_tree_that_is_too_deep() {
+        check("rerun-deep", Trigger::TooDeep);
+    }
+}
+
+/// The status of a search with `-q` counts what is after the match, and a folder that
+/// rush cannot take is not left out of that (#45).
+#[test]
+fn quiet_search_with_a_name_with_a_newline_and_a_closed_file() {
+    let claude = match claude() {
+        Some(c) => c,
+        None => return,
+    };
+    let env = Env::new("rerun-quiet", &claude, false);
+    let top = env.fx.dir.join("main/min");
+    write(&top, "a/f", b"needle\n");
+    write(&top, "z/bad\nname", b"x\n");
+    write(&top, "z/closed", b"needle\n");
+    std::fs::set_permissions(top.join("z/closed"), std::fs::Permissions::from_mode(0o0)).unwrap();
+    let case = Case {
+        tree: "main",
+        cmd: "grep -rq needle min; echo st=$?".to_string(),
+    };
+    let difference = compare_with_a_racing_zsh(&env, &case);
+    std::fs::set_permissions(top.join("z/closed"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(difference.is_none(), "{}", difference.unwrap());
+}
+
+/// rush writes while it reads the files: the output is not kept until the end. The
+/// reader takes one line and then changes the last file. The output is far larger than
+/// the pipe, so rush waits for the reader and has not read that file yet.
+#[test]
+fn a_large_output_is_a_stream() {
+    use std::io::{BufRead, BufReader, Read};
+    let claude = match claude() {
+        Some(c) => c,
+        None => return,
+    };
+    let env = Env::new("rerun-stream", &claude, false);
+    let top = env.fx.dir.join("main/min");
+    for i in 0..20 {
+        write(&top, &format!("d/f{i:02}"), "needle early\n".repeat(5000).as_bytes());
+    }
+    write(&top, "d/z-last", b"needle before\n");
+    let inv = format!(
+        "source {} 2>/dev/null || true && eval 'grep -r needle min' < /dev/null && pwd -P >| {}",
+        env.snapshot.display(),
+        env.fx.dir.join("cwd-out").display()
+    );
+    let mut child = common::command(RUSH)
+        .args(["--agent-prefix", &inv])
+        .current_dir(env.fx.dir.join("main"))
+        .env("HOME", &env.fx.dir)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(first, "min/d/f00:needle early\n");
+    write(&top, "d/z-last", b"needle after\n");
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(rest.ends_with("min/d/z-last:needle after\n"));
+    assert_eq!(rest.lines().count(), 20 * 5000);
+}
+
 // ---------- the matrix ----------
 
 struct Random(u64);
