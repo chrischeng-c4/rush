@@ -54,8 +54,8 @@ Rush 會先嘗試把 `a | b | c` 整條合併。當 a 與 b 可以合併、c 是
 
 | 版本 | 原始碼 | 受測執行檔 SHA-256 |
 |---|---|---|
-| 基準版 | `3a1952a` | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
-| 候選版 | `24e9ee8`，與 `06d88f3` 的執行檔原始碼一致 | `9a3ec45b0e48bb64fe4db9a826f85b47d30893e2cd23aa62647e7cd660cfa15a` |
+| 基準版 | `2474c31` | `feddf88b5ed39be76f2480d06761491f6d3bda0aa8148041ef3bafd64d9d549f` |
+| 候選版 | `24e9ee8`，與 `421dbfd` 的執行檔原始碼一致 | `9a3ec45b0e48bb64fe4db9a826f85b47d30893e2cd23aa62647e7cd660cfa15a` |
 
 使用隔離 HOME、C locale、停用中的 daemon 路徑和合成輸入。前、中、尾與兩組案例使用 256 行文字，與上方驗收案例形式相同。大檔為 30,000 行。另有 8 MiB 的單行加上 `:foo` 和換行。JSON 負載使用 13 份含空格、中文及換行檔名的檔案。Claude 快照包含已知的 find 與 grep 函式和 glob 選項，helper 指向本機 Claude。
 

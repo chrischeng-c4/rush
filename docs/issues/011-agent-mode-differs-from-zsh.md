@@ -1,16 +1,16 @@
 # 011 agent 模式：目前與 zsh 結果不同的情況
 
-- 已完成（2026-12-14）。[PR #8](https://github.com/faberline/rush/pull/8) 與 [PR #18](https://github.com/faberline/rush/pull/18) 已合併，後者取代草稿 #9，見[進度紀錄](https://github.com/faberline/rush/issues/4#issuecomment-7704452977)。
+- 已完成（2026-12-14）。[PR #8](https://github.com/chrischeng-c4/rush/pull/8) 與 [PR #18](https://github.com/chrischeng-c4/rush/pull/18) 已合併，後者取代草稿 #9，見[進度紀錄](https://github.com/chrischeng-c4/rush/issues/4#issuecomment-7704452977)。
 - 優先級：P0
 - 依賴：無。**008（試行與推出）依賴本 issue：本 issue 完成之前，任何 agent 都不得使用 rush。**
 
 ## 錯誤文字與執行語意（2026-12-16）
 
-預設延續 [GitHub #3](https://github.com/faberline/rush/issues/3) 的相容行為。另以 [022](022-agent-diagnostics.md) 實驗可選的結構化訊息。允許改變錯誤文字的呈現，不改動 stdout、程式結束狀態、後續命令是否執行、工作目錄和副作用。原生工具的診斷保留。當錯誤也作為下一段輸入時，須維持相容。
+預設延續 [GitHub #3](https://github.com/chrischeng-c4/rush/issues/3) 的相容行為。另以 [022](022-agent-diagnostics.md) 實驗可選的結構化訊息。允許改變錯誤文字的呈現，不改動 stdout、程式結束狀態、後續命令是否執行、工作目錄和副作用。原生工具的診斷保留。當錯誤也作為下一段輸入時，須維持相容。
 
 ## 問題
 
-2026-12-13，rush:console 用安裝的 rush 7787d57，比對 zsh（使用真實的 snapshot）與 `rush --agent-prefix`，找到以下與 zsh 不同的結果：
+2026-12-13，rush:console 用安裝的 rush ab0f056，比對 zsh（使用真實的 snapshot）與 `rush --agent-prefix`，找到以下與 zsh 不同的結果：
 
 1. **外部命令的 glob 沒有符合的檔案時，rush 停止整條命令。**
    - `ls *.zzz; echo after`：zsh 印出 `(eval):1: no matches found: *.zzz`，繼續執行，印出 `after`，結束狀態 0。

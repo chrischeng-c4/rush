@@ -1,6 +1,6 @@
 # 025 文件類 CLI：CSV 與 XLSX 讀取
 
-**版本 1.0 · 2026-12-18**　GitHub [#66](https://github.com/faberline/rush/issues/66)、[#67](https://github.com/faberline/rush/issues/67) · [索引](README.md)
+**版本 1.0 · 2026-12-18**　GitHub [#66](https://github.com/chrischeng-c4/rush/issues/66)、[#67](https://github.com/chrischeng-c4/rush/issues/67) · [索引](README.md)
 
 ## 決定
 
@@ -16,8 +16,8 @@
 
 | 階段 | 議題 | 範圍 | 相依 |
 |---|---|---|---|
-| 1 | [#66](https://github.com/faberline/rush/issues/66) | `csvcut`、`csvgrep`、`csvsort`、`csvlook`、`csvjson`、`csvstat` 的常用形式 | 無新相依 |
-| 2 | [#67](https://github.com/faberline/rush/issues/67) | `in2csv` 讀 XLSX | 系統 `libz` |
+| 1 | [#66](https://github.com/chrischeng-c4/rush/issues/66) | `csvcut`、`csvgrep`、`csvsort`、`csvlook`、`csvjson`、`csvstat` 的常用形式 | 無新相依 |
+| 2 | [#67](https://github.com/chrischeng-c4/rush/issues/67) | `in2csv` 讀 XLSX | 系統 `libz` |
 
 不含寫入或修改 XLSX。不支援的形式有原版就交回原版，沒有就報錯。
 

@@ -1,6 +1,6 @@
 # 022 讓 agent 分辨 Shell 錯誤
 
-**2026-12-16 · 可選實驗**　延續 [GitHub #3](https://github.com/faberline/rush/issues/3) 及 [011](011-agent-mode-differs-from-zsh.md)。先驗證結構化錯誤能否減少無效重試。預設保留原始訊息。錯誤顯示可以另選格式，結束狀態、後續命令是否執行、工作目錄、重導與 guard 均維持原語意。
+**2026-12-16 · 可選實驗**　延續 [GitHub #3](https://github.com/chrischeng-c4/rush/issues/3) 及 [011](011-agent-mode-differs-from-zsh.md)。先驗證結構化錯誤能否減少無效重試。預設保留原始訊息。錯誤顯示可以另選格式，結束狀態、後續命令是否執行、工作目錄、重導與 guard 均維持原語意。
 
 ## 實驗範圍
 

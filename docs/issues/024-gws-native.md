@@ -1,6 +1,6 @@
 # 024 gws 原生支援（含登入）
 
-**版本 1.0 · 2026-12-17 · P0**　GitHub [#37](https://github.com/faberline/rush/issues/37) · [022 總表](022-google-cli.md) · [索引](README.md)
+**版本 1.0 · 2026-12-17 · P0**　GitHub [#37](https://github.com/chrischeng-c4/rush/issues/37) · [022 總表](022-google-cli.md) · [索引](README.md)
 
 ## 決定
 
@@ -8,20 +8,20 @@
 
 這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
 
-本文件是設計與計畫。階段 a（[#38](https://github.com/faberline/rush/issues/38)，[PR #72](https://github.com/faberline/rush/pull/72)）與階段 b（[#39](https://github.com/faberline/rush/issues/39)，[PR #79](https://github.com/faberline/rush/pull/79)）已完成；階段 c（[#40](https://github.com/faberline/rush/issues/40)）的範圍見下方；階段 d 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
+本文件是設計與計畫。階段 a（[#38](https://github.com/chrischeng-c4/rush/issues/38)，[PR #72](https://github.com/chrischeng-c4/rush/pull/72)）與階段 b（[#39](https://github.com/chrischeng-c4/rush/issues/39)，[PR #79](https://github.com/chrischeng-c4/rush/pull/79)）已完成；階段 c（[#40](https://github.com/chrischeng-c4/rush/issues/40)）的範圍見下方；階段 d 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
 
-寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/faberline/rush/issues/41)）。
+寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/chrischeng-c4/rush/issues/41)）。
 
 ## 階段
 
 | 階段 | GitHub | 內容 | 依賴 |
 |---|---|---|---|
-| a | [#38](https://github.com/faberline/rush/issues/38) | 憑證、設定、token 更新、`auth status/logout/export` | — |
-| b | [#39](https://github.com/faberline/rush/issues/39) | `auth setup/login` | a |
-| c | [#40](https://github.com/faberline/rush/issues/40) | 全部讀取方法、指令樹、help、Discovery、格式、`schema`、`generate-skills` | a |
-| d | [#41](https://github.com/faberline/rush/issues/41) | 寫入、上傳下載、`--dry-run`、Model Armor | c |
-| e | [#42](https://github.com/faberline/rush/issues/42) | helpers 與 workflows | d |
-| f | [#43](https://github.com/faberline/rush/issues/43) | 移除對原版的依賴、回退規則 | a–e |
+| a | [#38](https://github.com/chrischeng-c4/rush/issues/38) | 憑證、設定、token 更新、`auth status/logout/export` | — |
+| b | [#39](https://github.com/chrischeng-c4/rush/issues/39) | `auth setup/login` | a |
+| c | [#40](https://github.com/chrischeng-c4/rush/issues/40) | 全部讀取方法、指令樹、help、Discovery、格式、`schema`、`generate-skills` | a |
+| d | [#41](https://github.com/chrischeng-c4/rush/issues/41) | 寫入、上傳下載、`--dry-run`、Model Armor | c |
+| e | [#42](https://github.com/chrischeng-c4/rush/issues/42) | helpers 與 workflows | d |
+| f | [#43](https://github.com/chrischeng-c4/rush/issues/43) | 移除對原版的依賴、回退規則 | a–e |
 
 順序是 a → b、c → d → e → f。b 與 c 可以並行。f 全部完成前，不宣稱可以不裝原版。
 

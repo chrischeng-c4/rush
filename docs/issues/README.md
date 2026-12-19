@@ -21,12 +21,12 @@
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 回退） | 001、011 |
 | [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 已完成（`opts.zsh` 啟用 zsh `LASTPIPE`） | 001、011 |
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
-| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/faberline/rush/issues/23)、[#24](https://github.com/faberline/rush/issues/24) | 001、007、019 |
+| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留。延續 GitHub [#23](https://github.com/chrischeng-c4/rush/issues/23)、[#24](https://github.com/chrischeng-c4/rush/issues/24) | 001、007、019 |
 | [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 已在本機驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
 | [022 Agent](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
 | [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 已在本機驗證整條、局部及多組合併 | 009、021 |
-| [024](024-gws-native.md) | P0 | gws 原生支援（含登入），不需原版 | 階段 a 已完成，其餘尚未實作（GitHub [#37](https://github.com/faberline/rush/issues/37)） | 022a、022b、022e、022h |
-| [025](025-document-clis.md) | P0 後續 | 文件類 CLI：CSV 與 XLSX 讀取 | 規劃完成，尚未實作（GitHub [#66](https://github.com/faberline/rush/issues/66)、[#67](https://github.com/faberline/rush/issues/67)） | 010 |
+| [024](024-gws-native.md) | P0 | gws 原生支援（含登入），不需原版 | 階段 a 已完成，其餘尚未實作（GitHub [#37](https://github.com/chrischeng-c4/rush/issues/37)） | 022a、022b、022e、022h |
+| [025](025-document-clis.md) | P0 後續 | 文件類 CLI：CSV 與 XLSX 讀取 | 規劃完成，尚未實作（GitHub [#66](https://github.com/chrischeng-c4/rush/issues/66)、[#67](https://github.com/chrischeng-c4/rush/issues/67)） | 010 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
@@ -56,7 +56,7 @@
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 | [018](018-glab.md) | P3 | `glab` | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） | 012、D5 |
 
-文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/faberline/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
+文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
 
 回退的規則見[路線圖第 4 節規則 9](../roadmap.md#4-每個內建命令與回退的規則)。寫入命令的規則見規則 11。
 
