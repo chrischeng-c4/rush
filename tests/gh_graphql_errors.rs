@@ -131,6 +131,7 @@ impl Rig {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("RUSH_DAEMON_DIR", self.dir.join("d"))
+            .env("RUSH_TEST_NATIVE_STUB_DIR", self.dir.join("bin"))
             .env("GH_TOKEN", "fake-token")
             .env_remove("GH_HOST")
             .env_remove("GH_REPO")

@@ -317,6 +317,7 @@ impl Env {
             c.env_remove(k);
         }
         c.env("PATH", &self.path)
+            .env("RUSH_TEST_NATIVE_STUB_DIR", self.dir.join("fakebin"))
             .env("HOME", &self.home)
             .env("RUSH_DAEMON_DIR", &self.dir);
         for (k, v) in env {

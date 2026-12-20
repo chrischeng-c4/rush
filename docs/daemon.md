@@ -120,6 +120,19 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
 - **Auth (D5)**: Follows gh's token rules. github.com uses the caller's `GH_TOKEN`/`GITHUB_TOKEN`; any other host uses only `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`. Without an environment token the client sends its gh config directory (`GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` or `~/.config/gh`, made absolute against the caller's working directory), and the daemon runs `gh auth token --hostname <host>` with that directory and without token variables of its own. The token is cached strictly in daemon RAM (never disk, logs, traces, or errors), keyed by config directory, host and the modification time of `hosts.yml` (not cached when `hosts.yml` is missing), for at most 10 minutes and 32 entries. glab tokens from the caller's `config.yml` or `glab auth status` (run with the caller's `GLAB_CONFIG_DIR` and without the daemon's token variables) use the same limits, keyed by the modification time of `config.yml`.
 - **Hosts**: The repository host from `-R`, `GH_REPO` or the `origin` remote must equal `GH_HOST` (default github.com); otherwise, and for GHE.com tenancy hosts, the command goes to real `gh`. `glab` likewise runs natively only for a known host: with `GITLAB_HOST` set, only that host; otherwise gitlab.com or a host listed in the glab `config.yml`.
 - **Origins and redirects**: An absolute URL endpoint or a `Link: rel="next"` URL is used only on the API origin (scheme, host, port); otherwise the command goes to the real tool. libcurl does not follow redirects; rush follows up to 10 with Go's method rules, sends no credentials or caller headers to another origin, and never sends a write to another origin; such a write goes to the real tool when nothing was written yet.
+- **Which `gh` / `glab` runs**: `rush` answers a command itself only when the caller's `PATH` gives a file in a standard directory that is not a `#!` script, or when no directory of `PATH` has the name. The `PATH` is the one of the command: a value changed or exported in the shell, or a temporary `PATH=... gh` (of two, the last one). Otherwise `rush` starts the resolved program, before it sends a request, asks the daemon or reads a token.
+
+  | Case | Who runs |
+  |---|---|
+  | The name resolves to a file in a standard directory (the list of the Google CLIs: `/usr/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the Cloud SDK `bin` directories) that does not start with `#!` | `rush` |
+  | A bare name that no directory of `PATH` has | `rush` |
+  | The name resolves to a file in another directory (also through `PATH=... gh` or `hash`) | That file |
+  | A path with `/` to a file in a standard directory that does not start with `#!` | `rush` |
+  | A path with `/` to any other file, or to no file | That path |
+  | A file in a standard directory that starts with `#!` (a wrapper script) | That file |
+  | A shell function or alias with the name | As before: before the lookup |
+
+  `rush` does not know whether a file is the program of GitHub or GitLab: a compiled wrapper in a standard directory looks the same, and `rush` answers in its place. The guard checks the command before this decision, with the same result for both. When the program is in a standard directory, `rush` reads its first two bytes, also for a form that it then leaves to the program; not when stdout is a terminal or with `RUSH_EXTERNAL=1`. The daemon itself runs `gh auth token` and `glab auth status` with the `PATH` of the daemon.
 - **Proven Non-TTY Read Subset (`src/gh.rs`)**:
   - `gh api <path>` (GET only; `--paginate` via `Link: rel="next"`; rejects `-f`/`-F`/`--input`/non-GET `-X`; allows `graphql` only when confirmed read-only `query`, rejecting `mutation`/`subscription`).
   - `--json <fields>` forms of `gh issue view`, `gh issue list` (filtering out PRs), `gh pr view`, `gh pr list`, `gh pr checks`, and `gh pr diff`.

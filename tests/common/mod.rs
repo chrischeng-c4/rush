@@ -28,7 +28,9 @@ pub const RUSH_VARS: &[&str] = &[
     "RUSH_SHIM_BYPASS",
     "RUSH_SHIM_DIR",
     "RUSH_SKIP_ENV_BOOT",
+    "RUSH_TEST_NATIVE_STUB_DIR",
     "RUSH_TEST_RPC_TIMEOUT_MS",
+    "RUSH_TEST_STANDARD_DIR",
     "RUSH_TOOL_STRICT",
     "RUSH_TRASH_DIR",
     "RUSH_WORKTREE_APFS",
@@ -88,6 +90,10 @@ pub struct StandIns {
 }
 
 impl StandIns {
+    pub fn dir(&self) -> &Path {
+        &self.bin
+    }
+
     pub fn install(bin: &Path, programs: &[&str]) -> StandIns {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(bin).unwrap();

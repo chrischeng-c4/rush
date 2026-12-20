@@ -45,6 +45,7 @@ fn rush(dir: &Path, bin: &Path) -> Command {
     cmd.env("RUSH_DAEMON_DIR", dir)
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("GH_TOKEN", "FAKE-test-token-0001")
+        .env("RUSH_TEST_NATIVE_STUB_DIR", bin)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
