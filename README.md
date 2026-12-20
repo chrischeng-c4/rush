@@ -350,6 +350,13 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 [Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。Guard 無法檢查任意腳本或其他程式內部的行為。
 
+**遠端刪除。** 除了 `gh api` 與 `glab api` 的 `DELETE` 方法，下列形式也會被拒絕，要執行的話由使用者自己執行：
+
+- `gh repo delete`、`glab repo delete`（含 `glab project delete`）帶跳過確認的旗標（`--yes`、`-y`、`--confirm`）。
+- `gh api graphql`、`glab api graphql` 會執行的 mutation 中，頂層欄位是刪除操作。GitHub 指名稱以 `delete` 開頭；GitLab 指名稱含 `delete` 或 `destroy`（不移除資料的除外），以及少數不含這兩個字但會永久移除資料的操作（例如 `projectBlobsRemove`）。比對實際欄位名稱，不分大小寫。
+
+guard 只判斷執行前看得到的內容，看不到時放行。Rush 自己執行命令時，會再用展開後的參數檢查一次。
+
 拒絕訊息是單行，有較安全的做法時會一併寫出：
 
 - `git reset --hard`：可改用 `git reset --keep`。未提交的修改會被覆蓋時它會停下。它仍會移動目前的 branch，不保護 commit。

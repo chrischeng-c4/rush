@@ -8,6 +8,8 @@
 //!   current directory (the root itself is not below it)
 //! - `find -delete`
 //! - `git reset --hard`, `git clean -f`
+//! - `gh`/`glab`: an `api` `DELETE`, `repo delete` without a confirmation, and a delete
+//!   mutation of `api graphql` ([`remote`])
 //!
 //! cap reads the command as text. If the text has shell syntax, cap cannot read it and
 //! blocks it when a word such as `rm` or `find` is anywhere in it. rush has the syntax
@@ -21,8 +23,12 @@
 //! `xargs`, `find -exec`, `sh -c` and `eval`. It cannot look into a script file or into a
 //! program that starts other programs. It prevents accidents; it is not a sandbox.
 
+mod remote;
+
 use crate::ast::*;
 use crate::parser;
+use remote::Host;
+use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +147,15 @@ fn is_guarded(program: &str) -> bool {
         || program == "gh"
         || program == "glab"
         || SHELLS.contains(&program)
+}
+
+/// An option of `env` whose value is the next word: `-u NAME`, `--argv0 NAME`, or a
+/// group that ends in such a letter (`-iu NAME`).
+fn env_value_follows(opt: &str) -> bool {
+    matches!(opt, "--chdir" | "--unset" | "--argv0")
+        || (!opt.starts_with("--")
+            && opt.starts_with('-')
+            && opt.find(['C', 'u', 'P', 'S', 'a']) == Some(opt.len() - 1))
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -290,18 +305,29 @@ struct Guard {
     /// Rush runs none of these commands itself, so no check of the expanded words
     /// follows this one.
     unrun: bool,
+    /// A `gh`/`glab` command has a GraphQL document that its words do not show.
+    unverified: Cell<Option<Host>>,
+    /// Where relative file names start when that is not `cwd` (`env -C`); `None`
+    /// inside if it is not known. Only for the files that `gh`/`glab` read.
+    files: RefCell<Option<Option<PathBuf>>>,
 }
 
 type Words<'a> = &'a [Option<String>];
 
 impl Guard {
     fn words(&self, words: Words, indirect: bool) -> Verdict {
-        self.program_words(words, indirect)
-            .join(self.env_split(words))
+        let mut v = self.program_words(words, indirect, false);
+        // `env` has options whose value the first reading takes for the program. A
+        // second reading knows them; both count, so that neither hides a command.
+        if words.iter().flatten().any(|w| base(w) == "env") {
+            v = v.join(self.program_words(words, indirect, true));
+        }
+        v.join(self.env_split(words))
     }
 
     /// `env -S 'a b'`: the string is split into the command and its arguments.
     fn env_split(&self, words: Words) -> Verdict {
+        let all = words;
         let mut words = words.iter().map(|w| w.as_deref());
         if !words.any(|w| w.is_some_and(|w| base(w) == "env")) {
             return Verdict::Allow;
@@ -313,12 +339,15 @@ impl Guard {
                 match opt.split_once('S') {
                     Some((_, v)) => Some(v).filter(|v| !v.is_empty()),
                     None => {
-                        if matches!(opt, "-u" | "-C" | "-P") {
+                        if env_value_follows(opt) {
                             words.next();
                         }
                         continue;
                     }
                 }
+            } else if env_value_follows(opt) {
+                words.next();
+                continue;
             } else if opt.starts_with("--") || is_assignment(opt) {
                 continue;
             } else {
@@ -334,12 +363,14 @@ impl Guard {
                 text.push(' ');
                 text.push_str(w.unwrap_or("\"$x\""));
             }
-            return self.nested(&text);
+            // `env -C dir -S '...'`: the files of the string are below `dir`
+            let before = all.iter().position(|w| w.as_deref() == Some(opt));
+            return self.after_wrappers(&all[..before.unwrap_or(0)], || self.nested(&text));
         }
         Verdict::Allow
     }
 
-    fn program_words(&self, words: Words, indirect: bool) -> Verdict {
+    fn program_words(&self, words: Words, indirect: bool, all_env: bool) -> Verdict {
         let mut i = 0;
         let mut wrapped = false;
         let program = loop {
@@ -378,7 +409,7 @@ impl Guard {
                         | ("caffeinate", "-t" | "-w")
                         | ("stdbuf", "-i" | "-o" | "-e")
                         | ("arch", "-arch" | "-e" | "-d")
-                );
+                ) || (all_env && name == "env" && env_value_follows(opt));
                 if takes_value {
                     i += 1;
                 }
@@ -391,6 +422,12 @@ impl Guard {
             }
         };
         let args = &words[i..];
+        self.after_wrappers(&words[..i], || {
+            self.one_program(program, args, wrapped, indirect)
+        })
+    }
+
+    fn one_program(&self, program: &str, args: Words, wrapped: bool, indirect: bool) -> Verdict {
         if let Some(reason) = always_denied(program) {
             return Verdict::Deny(reason);
         }
@@ -404,8 +441,8 @@ impl Guard {
             }
             "find" | "gfind" | "bfs" => self.find(args),
             "git" => self.git(args),
-            "gh" => self.gh(args),
-            "glab" => self.glab(args),
+            "gh" => self.gh(args).join(self.remote(Host::GitHub, args)),
+            "glab" => self.glab(args).join(self.remote(Host::GitLab, args)),
             "eval" => {
                 let mut text = String::new();
                 for a in args {
@@ -455,7 +492,7 @@ impl Guard {
         for (k, a) in args.iter().enumerate() {
             if let Some(a) = a {
                 if is_guarded(base(a)) {
-                    v = v.join(self.words(&args[k..], true));
+                    v = v.join(self.after_wrappers(args, || self.words(&args[k..], true)));
                 }
             }
         }
@@ -477,7 +514,14 @@ impl Guard {
                         .iter()
                         .position(|w| matches!(w.as_deref(), Some(";" | "+")))
                         .unwrap_or(rest.len());
-                    v = v.join(match self.words(&rest[..end], true) {
+                    // `-execdir` runs in the directory of each file
+                    let run = || self.words(&rest[..end], true);
+                    let judged = if matches!(args[k].as_deref(), Some("-execdir" | "-okdir")) {
+                        self.with_files(None, run)
+                    } else {
+                        run()
+                    };
+                    v = v.join(match judged {
                         Verdict::Opaque => Verdict::Allow,
                         other => other,
                     });
@@ -751,6 +795,55 @@ impl Guard {
         Verdict::Allow
     }
 
+    /// `repo delete` and the delete mutations of `api graphql`.
+    fn remote(&self, host: Host, args: Words) -> Verdict {
+        let judged = remote::judge(host, args, self.file_dir().as_deref());
+        if judged.unverified {
+            self.unverified.set(Some(host));
+        }
+        judged.verdict
+    }
+
+    /// Where a relative file name of a command starts, if that is known.
+    fn file_dir(&self) -> Option<PathBuf> {
+        let dir = match &*self.files.borrow() {
+            Some(dir) => dir.clone(),
+            None => self.cwd.clone(),
+        };
+        dir.filter(|_| self.runtime || !self.moves)
+    }
+
+    /// Judge with other places for the files that `gh`/`glab` read.
+    fn with_files(&self, dir: Option<PathBuf>, judge: impl FnOnce() -> Verdict) -> Verdict {
+        let saved = self.files.replace(Some(dir));
+        let verdict = judge();
+        self.files.replace(saved);
+        verdict
+    }
+
+    /// `judge` the words, in the directory that `env -C` in `wrappers` gives.
+    fn after_wrappers(&self, wrappers: Words, judge: impl FnOnce() -> Verdict) -> Verdict {
+        match remote::env_chdir(wrappers) {
+            Some(to) => {
+                let dir = match (to, self.file_dir()) {
+                    (Some(to), Some(dir)) => Some(dir.join(to)),
+                    (to, _) => to.map(PathBuf::from).filter(|to| to.is_absolute()),
+                };
+                self.with_files(dir, judge)
+            }
+            None => judge(),
+        }
+    }
+
+    /// The whole command list, with what only the list as a whole can show.
+    fn whole(&self, prog: &Program) -> Verdict {
+        let v = self.program(prog);
+        match self.unverified.get() {
+            Some(host) => v.join(remote::written_in(host, prog, self.file_dir().as_deref())),
+            None => v,
+        }
+    }
+
     fn gh(&self, args: Words) -> Verdict {
         let mut i = 0;
         let sub = loop {
@@ -969,8 +1062,14 @@ impl Guard {
             moves: changes_dir(&prog),
             depth: self.depth + 1,
             unrun: true,
+            unverified: Cell::new(None),
+            // `cd x && sh -c ...`: the string runs in another directory
+            files: RefCell::new(match self.file_dir() {
+                Some(_) if self.files.borrow().is_none() => None,
+                dir => Some(dir),
+            }),
         };
-        match inner.program(&prog) {
+        match inner.whole(&prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
                 "{what} (in a command string; the guard cannot check it when it runs)"
             )),
@@ -1619,6 +1718,21 @@ fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
                     || has("--method")
                     || words.iter().any(|w| w.eq_ignore_ascii_case("-XDELETE"))))
             .then(|| vec!["glab", "api", "DELETE"])
+        })
+        .or_else(|| {
+            [(Host::GitHub, "gh"), (Host::GitLab, "glab")]
+                .into_iter()
+                .filter(|(_, cli)| has(cli))
+                .find_map(|(host, cli)| {
+                    if (has("repo") || (host == Host::GitLab && has("project")))
+                        && has("delete")
+                        && (has("--yes") || has("-y") || has("--confirm"))
+                    {
+                        return Some(vec![cli, "repo", "delete"]);
+                    }
+                    (has("graphql") && has("mutation") && words.iter().any(|w| host.deletes(w)))
+                        .then(|| vec![cli, "api", "graphql"])
+                })
         });
     found
 }
@@ -1665,14 +1779,17 @@ pub fn check_source(prog: &Program) -> Verdict {
 }
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
+    remote::new_judgement();
     let g = Guard {
         unrun,
         cwd: std::env::current_dir().ok(),
         runtime: false,
         moves: changes_dir(prog),
         depth: 0,
+        unverified: Cell::new(None),
+        files: RefCell::new(None),
     };
-    g.program(prog)
+    g.whole(prog)
 }
 
 /// Targets that must ALWAYS be blocked (never even moved to Trash).
@@ -1775,6 +1892,7 @@ fn is_catastrophic_target(
 
 /// The check of one program that rush is about to start, with its final arguments.
 pub fn check_argv(argv: &[String]) -> ArgvAction {
+    remote::new_judgement();
     let Some(first_arg) = argv.first() else {
         return ArgvAction::Allow;
     };
@@ -1794,6 +1912,8 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         moves: false,
         depth: 0,
         unrun: true,
+        unverified: Cell::new(None),
+        files: RefCell::new(None),
     };
     match g.words(&words, false) {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
@@ -2046,6 +2166,8 @@ mod tests {
             moves: false,
             depth: 0,
             unrun: true,
+            unverified: Cell::new(None),
+            files: RefCell::new(None),
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
@@ -2173,3 +2295,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod remote_tests;
