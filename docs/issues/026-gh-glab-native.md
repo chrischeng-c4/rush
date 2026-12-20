@@ -174,11 +174,46 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 
 ## 6. 測試方法
 
-- **覆蓋表**（[#124](https://github.com/chrischeng-c4/rush/issues/124)）：由固定版本的指令說明產生，列出指令、別名、參數、隱藏指令；每項標示「原生／部分／交給原版」。漏項時測試失敗。
-- **假伺服器**：localhost，記錄方法、路徑、標頭與內文，回放固定回應；含分頁、錯誤、速率限制、中斷。假 token、暫存 `HOME` 與設定目錄、暫存 keychain。`git`、`ssh`、瀏覽器、編輯器用替身程式。
-- **與原版對照**：同一案例分別執行，比較 stdout、stderr、結束狀態、請求序列、檔案內容與權限。C 與 en_US.UTF-8 各一次，終端機（PTY）與非終端機各一次。原版需要能把 API 指到本機假伺服器的方法，由 #124 決定並記錄。
-- **CI 沒有固定版本的原版**：用指令錄下的原版結果提交到 `tests/fixtures/`，CI 只比對固定結果；重錄腳本先檢查原版版本。作法同 024 的 golden 測試。fixture 不含真實 repo、帳號或 token。
-- 子程序一律用 `common::command` 建立，清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）。
+### 6.1 覆蓋表
+
+資料都在 [`tests/forge/`](../../tests/forge/)，一個指令群組（指令的第一個字）一個檔案：
+
+| 目錄 | 內容 | 怎麼產生 |
+|---|---|---|
+| `help/<tool>/` | 固定版本原版的 `--help` 原文 | 產生器 |
+| `supplement_<tool>.tsv` | `--help` 不顯示的項目（隱藏指令、隱藏與棄用參數、`glab` 的別名），各列註明原始碼檔案 | 對照版本 tag 的原始碼手寫，產生器向原版逐項確認 |
+| `inventory/<tool>/` | 指令、別名、參數、help topic，含參數是否取值與預設值 | 產生器，不手改 |
+| `status/<tool>/` | 原生與部分原生的項目，各指向一個比對案例。沒有列出的就是交給原版 | 手寫，由測試驗證 |
+
+`tests/forge_coverage.rs` 在下列情況失敗：清單和 `help/` 與 `supplement` 重新推出的結果不同；`status/` 指向不存在的項目或案例；案例的參數沒有用到它宣稱的指令或參數；「原生」的案例有已知差異。`tests/forge_compare.rs` 另外對每個宣稱原生形式的指令逐一試它的其他參數，rush 自己處理而覆蓋表沒有列出的參數也會失敗。
+
+- **原生**：非終端機下，該參數由 rush 處理，案例的 stdout、stderr、結束狀態、請求與檔案和原版相同。
+- **部分**：rush 只處理某些值或組合，或處理了但和原版有差異。
+- **交給原版**：rush 不處理。
+- 指令本身目前最多是「部分」，因為終端機輸出仍交給原版。
+
+印出目前覆蓋率（不需要原版）：
+
+```sh
+cargo run --example forge_coverage
+```
+
+重新產生 `help/` 與 `inventory/`（需要 `gh` 2.72.0 與 `glab` 1.106.0，版本不符就停止）：
+
+```sh
+cargo run --example forge_coverage -- generate
+```
+
+### 6.2 與原版對照
+
+- 案例定義在 [`tests/forge/cases/`](../../tests/forge/cases/)：參數、輸入檔案、假伺服器的回應、rush 的預期（相同、哪些欄位不同、或交給原版）。
+- 假伺服器只聽 localhost（[`tests/common/mock.rs`](../../tests/common/mock.rs)，和其他 `gh`／`glab` 測試共用），記錄方法、路徑、標頭與內文。`HOME`、設定目錄是暫存目錄，token 是 `fake-token-not-real`，代理指向關閉的連接埠。
+- 原版指到假伺服器的方法：`gh` 用設定 `http_unix_socket`（經 Unix socket 送出明文 HTTP，主機仍是 `api.github.com`）；`glab` 在 `config.yml` 對 `GITLAB_HOST` 設 `api_protocol: http`。rush 用 `RUSH_GH_API_BASE`、`RUSH_GLAB_API_BASE`。
+- 比較 stdout、stderr、結束狀態、請求順序與內容、工作目錄與設定目錄的檔案和權限。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
+- 不比較的部分：連接埠與暫存目錄換成固定文字；JSON 內文忽略鍵的順序；標頭只比較 `Accept`、`Authorization` 的 token（不比 `token`／`Bearer` 寫法）、`Content-Type`（有內文時）、`Private-Token`、`X-GitHub-Api-Version` 和案例自己加的 `X-` 標頭。
+- 原版的結果提交在 [`tests/forge/expected/`](../../tests/forge/expected/)。CI 沒有固定版本的原版，只用固定結果比對 rush。
+- 重錄固定結果（會先檢查原版版本）：`FORGE_RECORD=1 cargo test --locked --test forge_compare`。確認固定結果仍和本機原版一致：`FORGE_LIVE=1 cargo test --locked --test forge_compare`。重錄後檢查 diff 不含本機路徑、使用者名稱或 token。
+- 子程序的環境先清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）；原版另外清掉整個環境。
 - TDD：每個 issue 先提交失敗的測試。
 
 ## 7. 成本上限
@@ -226,7 +261,7 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 | `gh` 2.72.0 | MIT，Copyright (c) 2019 GitHub Inc. | [LICENSE](https://github.com/cli/cli/blob/v2.72.0/LICENSE) |
 | `glab` 1.106.0 | MIT，Copyright (c) 2022-present GitLab Inc.、Copyright (c) 2019 GitHub Inc. | [LICENSE](https://gitlab.com/gitlab-org/cli/-/blob/v1.106.0/LICENSE) |
 
-rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在檔頭註明來源檔案、版本與原著作權行，並把兩份授權全文放進 repo（例如 `THIRD_PARTY_NOTICES`，由第一個移植的 PR 建立），隨原始碼與發行檔散布。原版相依函式庫（`gojq`、`go-gh` 等）的授權各不相同，移植它們的內容前逐一查證。名稱與商標的使用限制未查證。
+rush 也是 MIT。`tests/forge/help/` 與 `tests/forge/expected/` 收錄原版的說明文字和輸出，兩份授權全文放在 [`tests/forge/LICENSES.md`](../../tests/forge/LICENSES.md)。移植程式、說明文字、訊息或測試資料時：在檔頭註明來源檔案、版本與原著作權行，並把兩份授權全文放進 repo（例如 `THIRD_PARTY_NOTICES`，由第一個移植的 PR 建立），隨原始碼與發行檔散布。原版相依函式庫（`gojq`、`go-gh` 等）的授權各不相同，移植它們的內容前逐一查證。名稱與商標的使用限制未查證。
 
 ## 10. 刻意的差異
 
