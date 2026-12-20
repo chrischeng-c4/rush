@@ -15,7 +15,7 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 
 ## P0 · Agent 執行
 
-- **先減少整條命令回退到 zsh、bash、sh。** Rush 負責 shell 語意。大型 CLI、複雜或低頻的形式可依 `PATH` 直接執行原程式。分開記錄外部工具執行與 shell 回退，勿為追求內建率重寫整套 CLI。例外是使用者指定完整原生支援的 CLI，目前只有 `gws`（含登入與寫入，見 [024](docs/issues/024-gws-native.md)）。
+- **先減少整條命令回退到 zsh、bash、sh。** Rush 負責 shell 語意。大型 CLI、複雜或低頻的形式可依 `PATH` 直接執行原程式。分開記錄外部工具執行與 shell 回退，勿為追求內建率重寫整套 CLI。例外是使用者指定完整原生支援的 CLI（含登入與寫入）：`gws`（見 [024](docs/issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20 決定，沒有安裝原版也能使用，見 [026](docs/issues/026-gh-glab-native.md)）。
 - 優先支援能串接的 `find`、`grep`、glob、`xargs`、`jq`。測整條管線，涵蓋特殊檔名、空輸入、上游失敗、`pipefail`、下游提前結束及外部工具混用。核對 snapshot 函式與原始命令的差別。
 - **管線優先整條合併，保留必要的邊界。** 同一條管線可以有多組。下游不支援時保留已完成的結果，禁止重跑上游。測實際執行次數、串流、`pipefail`、SIGPIPE、zsh 最後一段和終端輸出。驗證見 [023](docs/issues/023-partial-pipeline-fusion.md)。
 - 量測涉及 [daemon](docs/daemon.md) 時，計入服務端 CPU，分開記錄遙測與實際執行工作的位置。

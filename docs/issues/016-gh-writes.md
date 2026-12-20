@@ -1,6 +1,8 @@
 # 016 `gh` 寫入
 
-- 狀態：已完成（`src/gh.rs`、`src/daemon.rs`、`src/curl_ffi.rs`、`src/guard.rs`、`tests/gh_write_parity.rs`）
+**2026-12-20**　維護者決定 `gh` 100% 原生支援。本文件是第一批實作的紀錄；完整範圍見 [026](026-gh-glab-native.md)，進度見 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
+- 狀態：下列形式已完成（`src/gh.rs`、`src/daemon.rs`、`src/curl_ffi.rs`、`src/guard.rs`、`tests/gh_write_parity.rs`）
 - 優先級：P1
 - 依賴：[012](012-gh-foundation.md)、[013](013-gh-read-commands.md)、路線圖規則 11（寫入的測試與使用者決定）
 
@@ -36,7 +38,7 @@
 ## 不在範圍
 
 - 讀取命令（那是 013）。
-- `gh` 的其他子命令（`repo delete`、`release delete` 等）：只要會刪除，預設維持回退，不在本議題內接手，除非使用者另外決定。
+- `gh` 的其他子命令（`repo delete`、`release delete` 等）：只要會刪除，預設維持回退，不在本議題內接手，除非使用者另外決定。2026-12-20 的決定讓它們進入 [026](026-gh-glab-native.md) 的範圍，guard 判斷不得變鬆。
 
 ## 驗收條件
 

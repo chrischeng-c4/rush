@@ -235,6 +235,7 @@ impl Rig {
             .current_dir(&self.dir.0)
             .env("HOME", &self.dir.0)
             .env("PATH", self.stand_ins.path())
+            .env("RUSH_TEST_NATIVE_STUB_DIR", self.stand_ins.dir())
             .env("RUSH_DAEMON_DIR", &self.dir.0)
             .env("GH_TOKEN", "fake-token")
             .env("GITLAB_TOKEN", "fake-token")

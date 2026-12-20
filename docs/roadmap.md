@@ -4,6 +4,8 @@
 
 **2026-12-16 更新**　階段 9 優先實作 [022 Google 生態系](issues/022-google-cli.md)。舊數據保留原量測日期，歷史的零覆蓋率不代表目前支援狀態。
 
+**2026-12-20 更新**　維護者決定 `gh` 與 `glab` 100% 由 rush 原生支援，沒有安裝原版也能使用。見 [026](issues/026-gh-glab-native.md) 與 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
 資料來源為 [README.md](../README.md)、[BENCHMARKS.md](../BENCHMARKS.md)（2026-12-12）與 `rush:console` 的匿名統計（2026-12-13）。推算值標為「粗估」，沒有量到的項目標為「未量測」。
 
 ## 0. 目標（2026-12-16）
@@ -11,7 +13,7 @@
 **先做到 agent 的命令不必退回 zsh、bash 或 sh。** Rush 處理 shell 語意與管線，外部程式可以直接執行。只要相容性與 guard 允許，單一工具超出內建範圍時只交出那一段。使用者明確指定的 shell 與腳本解譯器仍須保留原本語意。
 
 1. **先支援組合。** 優先讓 `find`、`grep`、glob、`xargs` 和 `jq` 能和其他命令串接。測真正常用的整條管線，包含特殊檔名、引用、錯誤、空輸入和提前結束。見[管線驗收與量測](issues/021-agent-pipelines.md)。
-2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。
+2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)）：目標是不安裝原版也能使用。
 3. **保留必要的相容路徑。** 若 Rush 無法保留方言、函式、alias 或 login 初始化，依 guard 決定是否在執行前交回相應 shell。移除既有回退仍需 trace 顯示 **14 天**沒有使用且使用者同意。受保護的刪除遵守第 4 節規則 5。
 4. **合併同一筆呼叫的相容段落。** 優先整條合併，遇到外部工具保留必要的 pipe。相容的前段和尾段仍可分別合併。見 [023](issues/023-partial-pipeline-fusion.md)。
 
@@ -187,19 +189,19 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 3. **尊重 `PATH`**：`PATH` 前面有同名程式時，執行那個程式。
 4. **`RUSH_EXTERNAL=1` 保留**，只供測試與找錯（見設計原則 3），不是一般使用的開關。
 5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。唯一刻意改變刪除效果的例外是 [`rm` 的垃圾桶規則](../README.md#guard)。Rush 的 agent guard 對工作區外的直接刪除預設移到垃圾桶，`rmdir` 和 `unlink` 共用此規則。受保護目標仍拒絕。回退不得使可還原的操作變成永久刪除。已知缺口與驗證進度見 [020](issues/020-claude-prefix-fallbacks.md)，其餘限制見 [guard 實作](../src/guard.rs)與[測試](../tests/agent_guard.rs)。
-6. **不新增 crate，除非使用者決定**（見 D4）。
+6. **不新增 crate，除非使用者決定**（見 D4）。2026-12-20 決定：`gh secret set` 可加入 `crypto_box`（加入前確認審查狀態、授權和執行檔大小）；`gh`／`glab` 的其他相依研究後再決定，見 [026](issues/026-gh-glab-native.md#11-決定與待決定事項)。
 7. **互動模式保留工作控制。** 互動執行外部工具時，保留前景程序群組與 Ctrl-C、Ctrl-Z 的行為。`cd` 等改變 shell 狀態的 builtin 仍由 shell 自己執行。
 8. **agent 模式與目標 shell 的結果必須相同**。[011](issues/011-agent-mode-differs-from-zsh.md) 已處理 glob、排序與 BOM 等已知差異。Claude Code 的呼叫格式更新後，分別驗證外層 login shell 和內層 prefix，見 [020](issues/020-claude-prefix-fallbacks.md)。
 9. **分清楚直接執行與 shell 回退。** 工具的選項或格式超出內建範圍時，優先直接執行該工具。若 shell 語意無法保證，依第 0 節保留必要回退。不得因管線某一段失敗就重跑整條命令。
-10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。
-11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。
+10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。2026-12-20 起 `gh`、`glab` 例外：完整原生支援包含登入，rush 依原版的規則讀寫共用的設定與 keychain，只在使用者明確要求時印出 token（[026](issues/026-gh-glab-native.md#4-登入與憑證)）。
+11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。`gh`、`glab` 例外：維護者 2026-12-20 的整批決定取代逐命令決定，測試只用本機假伺服器，不寫真實的 repo（[026](issues/026-gh-glab-native.md#5-寫入規則)、[#122](https://github.com/chrischeng-c4/rush/issues/122)）。
 12. **script 語言與建置程式不改寫**：rush 直接啟動 `python3`、`perl`、`node`、`cargo`、`uv`、`docker` 等。
 
 ## 5. 階段與順序
 
 ### 5.1 原始階段（2026-12-13）與階段 9（2026-12-16）
 
-下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。
+下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。`gh` 與 `glab` 自 2026-12-20 起依 [026](issues/026-gh-glab-native.md) 與 [#122](https://github.com/chrischeng-c4/rush/issues/122) 的順序進行，取代下表階段 4、6、7 中它們的範圍。
 
 | 階段 | 內容 | 出口條件 |
 |---|---|---|
@@ -237,13 +239,13 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 | 14 | 3 | [005 xargs 與 awk 子集](issues/005-xargs-and-awk-subset.md) | `xargs` 與常見 `awk` 程式不再啟動程式 | 中 | 004、008、010 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） |
 | 15 | 3 | [006 jq 子集](issues/006-jq-subset.md) | 常見 `jq` 形式不再啟動程式 | 大 | 008、010 | 已完成（`src/jq.rs` + `gh --jq` 整合、`tests/jq_parity.rs`） |
 | 16 | 3 | [007 檔案與系統狀態](issues/007-file-and-system-state-tools.md) | `rm`、`mv`、`chmod`、`diff`、`du`、`df`、`pgrep`；`ps`、`lsof` 先證明 | 中 | 004、008、010 | 已完成（`src/fs_tools.rs` 7 工具 + `ps`/`lsof` 可行性實證、`tests/fs_tools_parity.rs`） |
-| 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 連線池 + D5 RAM token 快取） |
-| 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 已完成（`api` GET/`--paginate`/read-only GraphQL、`issue`/`pr` `--json` 與 `pr diff`，其餘透明回退） |
+| 17 | 4 | [012 gh 基礎](issues/012-gh-foundation.md) | HTTPS、登入、JSON 輸出，`--json`、`--jq`、`--template` | 大 | D4、D5、010；`--jq` 依 006 或另決定 | 基礎已完成，完整範圍見 [026](issues/026-gh-glab-native.md)（`rush --daemon` `dlopen` `libcurl` HTTP/2 連線池 + D5 RAM token 快取） |
+| 18 | 4 | [013 gh 讀取命令](issues/013-gh-read-commands.md) | `issue view`、`api`（讀）、`pr view`、`pr checks`、`issue list` 等 | 大 | 012 | 部分形式已完成（`api` GET/`--paginate`/read-only GraphQL、`issue`/`pr` `--json` 與 `pr diff`，其餘透明回退） |
 | 19 | 5 | [014 git 讀取命令](issues/014-git-read-commands.md) | `rev-parse`、`ls-files`、`ls-tree`、`branch`、`status`、`show`、`diff`、`log`、`grep` | 大 | 008、010 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`、`tests/git_read_parity.rs`） |
 | 20 | 6 | [015 git 寫入與網路](issues/015-git-writes-and-network.md) | `add`、`commit`、`switch`、`checkout`、`worktree`、`fetch`、`push` | 大 | 014、008、010 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護、`tests/git_write_parity.rs`） |
-| 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 已完成（`rush --daemon` `gh_write` 連線池 + `gh api -X DELETE` 防護、`tests/gh_write_parity.rs`） |
+| 21 | 6 | [016 gh 寫入](issues/016-gh-writes.md) | `pr create`、`issue comment`、`pr merge`、`issue create`、`issue edit`、`issue close`、寫入的 `api` | 大 | 012、013 | 部分形式已完成（`rush --daemon` `gh_write` 連線池 + `gh api -X DELETE` 防護、`tests/gh_write_parity.rs`） |
 | 22 | 7 | [017 gcloud](issues/017-gcloud.md) | `config get-value`、`config list`，其餘依使用 | 中 | D5、008、010 | 已完成（`src/gcloud.rs` in-process `config` + `rush --daemon` `auth`/`container`/`storage`、`tests/gcloud_parity.rs`） |
-| 23 | 7 | [018 glab](issues/018-glab.md) | 14 天無使用，依使用再開始 | 中 | 012、D5 | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
+| 23 | 7 | [018 glab](issues/018-glab.md) | 部分形式原生；全部指令在 [026](issues/026-gh-glab-native.md) 的範圍 | 中 | 012、D5 | 部分形式已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） |
 | 24 | 8 | [009 無 fork 的 pipeline](issues/009-pipelines-without-fork.md) | 每個屬於工具的段少一次 fork，約 1 ms | 大 | 004、005、008、010 | 原始版本已完成。局部合併與實測見 [023](issues/023-partial-pipeline-fusion.md) |
 | 25 | 9 | [022 Google CLI](issues/022-google-cli.md) | 五個 P0 共用 daemon 與相容性驗收 | 大（拆分） | 001、010、012、017 | M0 先行提交（`3cfad15`），五項首批已通過本機驗收，M4 與 M5 部分完成 |
 
@@ -254,7 +256,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
 - 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
 - 2026-12-17 使用者決定 `gws` 完整原生支援，含登入與寫入，不需安裝原版。見 [024](issues/024-gws-native.md)。2026-12-18 決定：`gws` 的憑證加密可加入經審查的 Rust crate，其他部分仍只相依 `libc`。
-- 沿用 D4、D5 及唯一相依 `libc`。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
+- 沿用 D4、D5；相依除 `libc` 外是 `gws` 的加密 crate，以及 2026-12-20 同意的 `crypto_box`（只用於 `gh secret set`，尚未加入）。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
 
 原始排程的理由如下，數字沿用當時的量測。
 
@@ -272,7 +274,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 - 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）。
+- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)）。
 
 ## 7. 待使用者決定
 
@@ -293,10 +295,12 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 **D4：rush 如何發出 HTTPS 請求。已決定並實作（2026-12-14）。**
 - 採用選項 A 的動態載入版本：不新增任何 Rust crate（仍僅依賴 `libc = "0.2"`）；一般 `rush` 二進位檔**不連結** `libcurl`（`otool -L` 僅見 `/usr/lib/libSystem.B.dylib`，二進位大小 1.3M，冷啟動零額外負擔）。
 - 僅在常駐的 `rush --daemon` 內透過 `dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY)` 載入系統 `libcurl`，並以 `curl_multi` + `CURL_HTTP_VERSION_2TLS` + `CURLPIPE_MULTIPLEX` 維持 HTTP/2 TLS 連線池，沿用系統憑證與代理設定。
+- 調整：原生 `gws`（[024](issues/024-gws-native.md#架構)）以及 `gh`、`glab`（2026-12-20，[026](issues/026-gh-glab-native.md#34-daemon-與用戶端行程)）在登入、上傳下載、長時間命令或 daemon 不可用時，也在用戶端行程 `dlopen` 系統 `libcurl`。「僅依賴 `libc`」之後已有例外：macOS 上的 `ring`（2026-12-18，`gws`）。
 
 **D5：rush 如何讀取 `gh`、`glab`、`gcloud` 的登入。已決定並實作（2026-12-14，`gh`）。**
 - 依照 gh 的規則選 token：github.com 用呼叫端的 `GH_TOKEN` / `GITHUB_TOKEN`，其他主機只用 `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN`。沒有環境 token 時，`rush --daemon` 以呼叫端的 gh 設定目錄執行 `gh auth token --hostname <host>`，token 只快取於 daemon RAM，最多 10 分鐘、32 筆，`hosts.yml` 改變即失效。細節見 [daemon](daemon.md)。
 - 嚴格遵守規則 10：token 絕不寫入磁碟（`stats.json`、`debug-*.log`）、trace 或錯誤訊息（並套用 `TOKEN=`、`Bearer `、`ghp_`、`github_pat_`、`glpat-`、`ya29.` 遮罩）。
+- 例外（2026-12-20）：上述 daemon 快取仍只在記憶體。原生 `gh`、`glab` 在登入、登出、切換與 OAuth 更新時，寫入與原版共用的憑證位置（設定檔或 keychain），見 [026](issues/026-gh-glab-native.md#42-更新)。
 - `gcloud auth print-access-token` 已由 [017](issues/017-gcloud.md) 實作。僅在使用者明確執行時輸出 token，其他讀取由 [022h](issues/022h-credentials.md) 的 RAM 快取與 SDK 取證處理。
 
 **其他待確認（未編號）**
@@ -310,6 +314,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - [023 整條與局部管線合併](issues/023-partial-pipeline-fusion.md)
 - [024 gws 原生支援（含登入）](issues/024-gws-native.md)
 - [025 文件類 CLI：CSV 與 XLSX 讀取](issues/025-document-clis.md)
+- [026 gh 與 glab 完整原生支援](issues/026-gh-glab-native.md)
 
 - [效能與互動設計原則](performance.md)
 - [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)

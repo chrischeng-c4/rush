@@ -404,6 +404,10 @@ fn run_rush_gh(
     c.args(["-c", cmd])
         .current_dir(cwd)
         .env("PATH", path_env)
+        .env(
+            "RUSH_TEST_NATIVE_STUB_DIR",
+            path_env.split(':').next().unwrap(),
+        )
         .env("RUSH_DAEMON_DIR", daemon_dir)
         .env("GH_TOKEN", token)
         .env("HANGAR_SESSION_ID", "gh-write-sess");

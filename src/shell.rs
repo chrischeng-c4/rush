@@ -470,8 +470,11 @@ impl Shell {
             }
             ptrs.push(c.as_ptr());
         }
-        for (n, v) in temp {
-            own.push(sys::cstr(&format!("{n}={v}")));
+        for (i, (n, v)) in temp.iter().enumerate() {
+            // of two assignments to one name, the last one counts
+            if temp[i + 1..].iter().all(|(later, _)| later != n) {
+                own.push(sys::cstr(&format!("{n}={v}")));
+            }
         }
         for c in &own {
             ptrs.push(c.as_ptr());
@@ -523,6 +526,48 @@ impl Shell {
         let found = Self::search_path(path, name)?;
         self.path_cache.insert(name.to_string(), found.clone());
         Some(found)
+    }
+
+    /// The program that an external command starts: a temporary `PATH` of the
+    /// command comes before the one of the shell.
+    fn command_path(&mut self, arg0: &str, temp: &[(String, String)]) -> Option<String> {
+        match temp.iter().rev().find(|(k, _)| k == "PATH") {
+            Some((_, p)) if !arg0.contains('/') => Self::search_path(p, arg0),
+            _ => self.resolve(arg0),
+        }
+    }
+
+    /// `rush` answers `gh` / `glab` itself only for the original program in a
+    /// standard directory, or for a bare name that `PATH` does not have.
+    fn forge_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+        // Neither case is answered natively: no lookup and no read for them.
+        if rush_external_enabled(&self.vars, temp) || sys::isatty(1) {
+            return false;
+        }
+        let Some(path) = self.command_path(arg0, temp) else {
+            return true;
+        };
+        // Test programs stand in for the original; no effect in a release build.
+        #[cfg(debug_assertions)]
+        let in_test_dir = |var: &str| {
+            std::env::var_os(var).is_some_and(|d| {
+                std::path::Path::new(&path).parent() == Some(std::path::Path::new(&d))
+            })
+        };
+        #[cfg(debug_assertions)]
+        if in_test_dir("RUSH_TEST_NATIVE_STUB_DIR") {
+            return true;
+        }
+        let standard = crate::google::standard_path(Some(&path), self.var_str("HOME"));
+        #[cfg(debug_assertions)]
+        let standard = standard || in_test_dir("RUSH_TEST_STANDARD_DIR");
+        // A script there is a wrapper. A file that cannot be read is not answered.
+        standard && {
+            let mut head = [0u8; 2];
+            std::fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                .is_ok_and(|()| &head != b"#!")
+        }
     }
 
     /// An in-process tool stands in for the system program only when the name
@@ -1937,6 +1982,9 @@ impl Shell {
         };
         if let Some(scope) = self.locals.pop() {
             for (name, old) in scope.into_iter().rev() {
+                if name == "PATH" {
+                    self.path_cache.clear();
+                }
                 match old {
                     Some(v) => {
                         self.vars.insert(name, v);
@@ -2377,10 +2425,16 @@ impl Shell {
                     crate::agent::blocked(&reason);
                 }
             }
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".to_string());
-            if let Some(res) = crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp) {
+            if let Some(res) = self
+                .forge_usable(&argv[0], &temp)
+                .then(|| {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| ".".to_string());
+                    crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp)
+                })
+                .flatten()
+            {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
                     &res.stdout,
@@ -2432,10 +2486,15 @@ impl Shell {
                     crate::agent::blocked(&reason);
                 }
             }
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".to_string());
-            if let Some(res) = crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
+            if let Some(res) = self
+                .forge_usable(&argv[0], &temp)
+                .then(|| {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| ".".to_string());
+                    crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
+                })
+                .flatten()
             {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
@@ -2471,15 +2530,7 @@ impl Shell {
         {
             return None;
         }
-        let path = if let Some((_, p)) = temp
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "PATH" && !arg0.contains('/'))
-        {
-            Self::search_path(p, arg0)
-        } else {
-            self.resolve(arg0)
-        };
+        let path = self.command_path(arg0, temp);
         if !crate::google::standard_path(path.as_deref(), self.var_str("HOME")) {
             return None;
         }
@@ -2749,18 +2800,16 @@ impl Shell {
         } else {
             mode
         };
-        let path = executable.map(str::to_owned).or_else(|| {
-            match eff_temp.iter().find(|(n, _)| n == "PATH") {
-                Some((_, p)) if !argv[0].contains('/') => Self::search_path(p, &argv[0]),
-                _ => self.resolve(&argv[0]),
-            }
-        });
+        let path = executable
+            .map(str::to_owned)
+            .or_else(|| self.command_path(&argv[0], eff_temp));
         let path = match path {
             Some(p) => p,
             None => {
                 // zsh says more about a file of this name that cannot run
                 let path = temp
                     .iter()
+                    .rev()
                     .find(|(n, _)| n == "PATH")
                     .map(|(_, p)| p.as_str());
                 let path = path.unwrap_or_else(|| self.var_str("PATH"));

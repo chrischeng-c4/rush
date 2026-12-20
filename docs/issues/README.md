@@ -29,6 +29,7 @@
 | [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 已在本機驗證整條、局部及多組合併 | 009、021 |
 | [024](024-gws-native.md) | P0 | gws 原生支援（含登入），不需原版 | 階段 a 已完成，其餘尚未實作（GitHub [#37](https://github.com/chrischeng-c4/rush/issues/37)） | 022a、022b、022e、022h |
 | [025](025-document-clis.md) | P0 後續 | 文件類 CLI：CSV 與 XLSX 讀取 | 規劃完成，尚未實作（GitHub [#66](https://github.com/chrischeng-c4/rush/issues/66)、[#67](https://github.com/chrischeng-c4/rush/issues/67)） | 010 |
+| [026](026-gh-glab-native.md) | P0 | gh 與 glab 100% 原生支援（含登入），不需原版 | 規格，進度見 GitHub [#122](https://github.com/chrischeng-c4/rush/issues/122) | 012、013、016、018 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
@@ -38,10 +39,10 @@
 | [010](010-native-tool-safety.md) | P1 | 原生工具的安全 | 已完成（`panic = "unwind"` + `catch_unwind` + guard） | 008 |
 | [011](011-agent-mode-differs-from-zsh.md) | P0 | agent 模式：與 zsh 結果不同的情況（含 bash 呼叫交給 bash） | 已完成（`Flow::NoMatch`、`strcoll`、BOM、`snapshot-bash-`） | — |
 | [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 + RAM token） | D4、D5、010（`--jq` 依 006） |
-| [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 已完成（`api` GET/GraphQL query、`issue`/`pr` `--json`、`pr diff`） | 012 |
+| [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 部分形式已完成（`api` GET/GraphQL query、`issue`/`pr` `--json`、`pr diff`），完整範圍見 [026](026-gh-glab-native.md) | 012 |
 | [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`） | 008、010 |
 | [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
-| [016](016-gh-writes.md) | P1 | `gh` 寫入 | 已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護） | 012、013 |
+| [016](016-gh-writes.md) | P1 | `gh` 寫入 | 部分形式已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護），完整範圍見 [026](026-gh-glab-native.md) | 012、013 |
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
 | [022 Google](022-google-cli.md) | P0 | Google 生態系原生支援 | 五個 CLI 首批已通過本機驗收，後續分批擴充 | 001、010、012、017 |
 | [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由與啟動基準已驗證 | 001、017 |
@@ -56,7 +57,7 @@
 | [022j](022j-writes.md) | P0 後續 | 寫入、部署與 guard | 保留外部執行 | 022h、022i |
 | [022k](022k-verification.md) | P0 | 相容性驗證、效能及推出 | 本機驗收 473 種形式及 311 組 API 情境，尚未試行 | 貫穿各階段 |
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
-| [018](018-glab.md) | P3 | `glab` | 已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`） | 012、D5 |
+| [018](018-glab.md) | P3 | `glab` | 部分形式已完成（`src/glab.rs` + daemon + guard），完整範圍見 [026](026-gh-glab-native.md) | 012、D5 |
 
 文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
 
