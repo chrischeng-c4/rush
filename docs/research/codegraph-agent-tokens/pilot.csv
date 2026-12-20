@@ -1,0 +1,7 @@
+question,repo,type,group,rep,status,precision,recall,f1,correct,input,cache_write,cache_read,output,total,cost_usd,turns,duration_s,tool_calls,kinds,cg_calls,search_after_cg,denials,mcp
+a4,ra,流程,A,0,ok,1.0,1.0,1.0,1,8,6833,33289,1011,41141,0.04079,4,8.6,3,Bash=1 Grep=2,0,,1,
+a4,ra,流程,B,0,ok,1.0,1.0,1.0,1,6,13984,31066,681,45737,0.06586,3,11.0,2,codegraph=2,2,1,0,
+a4,ra,流程,C,0,ok,1.0,1.0,1.0,1,6,24454,35815,782,61057,0.10923,3,7.1,2,codegraph=2,2,0,0,codegraph:connected
+r2,rush,呼叫者,A,0,ok,1.0,1.0,1.0,1,8,9939,31770,1536,43253,0.05831,5,11.5,4,Bash=1 Grep=3,0,,1,
+r2,rush,呼叫者,B,0,ok,1.0,1.0,1.0,1,4,5163,12691,708,18566,0.02901,3,12.7,2,Grep=1 codegraph=1,1,1,0,
+r2,rush,呼叫者,C,0,ok,1.0,1.0,1.0,1,4,12595,10008,723,23330,0.05862,3,5.7,2,Grep=1 codegraph=1,1,1,0,codegraph:connected

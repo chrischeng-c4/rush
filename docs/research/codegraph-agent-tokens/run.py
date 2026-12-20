@@ -11,7 +11,7 @@ CAP_USD, TIMEOUT_S, PARALLEL = 30.0, 600, 3
 spec = json.load(open(HERE / "questions.json"))
 
 READONLY = ["grep", "rg", "find", "ls", "cat", "head", "tail", "wc", "sed -n", "sort", "uniq", "cut", "tr",
-            "git grep", "git ls-files", "git log", "pwd", "file", "which", "echo"]
+            "git grep", "git ls-files", "git log", "pwd", "file", "which", "echo", "cd", "awk", "nl"]
 CODEGRAPH = ["explore", "node", "query", "callers", "callees", "impact", "implementations", "files", "status", "--help"]
 DIRS = {("rush", False): "r-a", ("rush", True): "r-b", ("ra", False): "a-a", ("ra", True): "a-b"}
 
