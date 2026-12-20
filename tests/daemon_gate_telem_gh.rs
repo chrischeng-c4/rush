@@ -43,7 +43,9 @@ impl DaemonGuard {
             .args(["--gate-limit", &gate_limit.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // no `gh` on PATH: the daemon and the client never start the real one
+            .env("PATH", "/usr/bin:/bin");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -632,6 +634,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
             "gh issue view 42 --repo acme/demo --json number,title,state",
         ])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -652,6 +655,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     let r2 = common::command(rush_bin())
         .args(["-c", "gh issue list --repo acme/demo --json number,title"])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -669,6 +673,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
             "gh pr list --repo acme/demo --json number,title,headRefName",
         ])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -683,6 +688,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
             "gh pr checks 7 --repo acme/demo --json name,bucket,state",
         ])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -697,6 +703,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     let r5 = common::command(rush_bin())
         .args(["-c", "gh pr diff 7 --repo acme/demo"])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -714,6 +721,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     let r6 = common::command(rush_bin())
         .args(["-c", "gh api /page1 --paginate"])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();
@@ -724,6 +732,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     let r7 = common::command(rush_bin())
         .args(["-c", "gh api graphql -f query='query { viewer { login } }'"])
         .env("RUSH_DAEMON_DIR", &dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("GH_TOKEN", "ghp_MOCKTOKEN_12345")
         .output()
         .unwrap();

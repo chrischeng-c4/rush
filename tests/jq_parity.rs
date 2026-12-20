@@ -741,7 +741,9 @@ impl DaemonGuard {
             .args(["--gate-limit", "4"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // no `gh` on PATH: the daemon and the client never start the real one
+            .env("PATH", "/usr/bin:/bin");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -961,6 +963,7 @@ fn gh_json_jq_integration_against_mock_server() {
         common::command(RUSH)
             .args(["-c", cmd])
             .env("RUSH_DAEMON_DIR", &dir)
+            .env("PATH", "/usr/bin:/bin")
             .env("GH_TOKEN", "ghp_MOCKTOKEN_JQ")
             .output()
             .unwrap()

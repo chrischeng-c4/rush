@@ -218,7 +218,12 @@ pub fn try_run_glab_via_daemon(
     }
 
     let req = Json::Object(parsed.fields);
-    let dir = ipc::daemon_dir(None);
+    // A unit test never reaches a daemon, so nothing leaves the machine.
+    let dir = if cfg!(test) {
+        std::path::PathBuf::from("/nonexistent/rush-unit-test")
+    } else {
+        ipc::daemon_dir(None)
+    };
     let resp = match ipc::rpc_once(&dir, &req, ipc::forge_timeout_ms())? {
         Ok(resp) => resp,
         // A read may run again. A write may already have happened.
