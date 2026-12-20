@@ -267,12 +267,15 @@ fn expect_empty(t: &Temp, source: &Path, result: &str) {
     new.stop();
 }
 
-fn said_once(t: &Temp) {
+/// The whole stderr of the daemon is one line about `source`.
+fn said_once(t: &Temp, source: &Path, result: &str) {
     let stderr = fs::read_to_string(t.path("new.err")).unwrap();
-    assert_eq!(
-        stderr.lines().filter(|l| l.contains("import")).count(),
-        1,
-        "{stderr}"
+    let start = format!("rush: import of {}: {result} (", source.display());
+    assert!(
+        stderr.starts_with(&start)
+            && stderr.ends_with("); starting with an empty state\n")
+            && stderr.lines().count() == 1,
+        "{stderr:?}"
     );
 }
 
@@ -291,7 +294,7 @@ fn import_of_a_running_daemon_is_locked_and_final() {
         std::thread::sleep(Duration::from_millis(50));
     }
     expect_empty(&t, &source, "locked");
-    said_once(&t);
+    said_once(&t, &source, "locked");
     drop(old);
     expect_empty(&t, &source, "none");
 }
@@ -386,8 +389,37 @@ fn import_rejects_a_source_it_cannot_trust() {
             "{name}: {status}"
         );
         new.stop();
-        said_once(&t);
+        said_once(&t, &source, "invalid");
         assert_eq!(snapshot(&state), before, "{name}");
+    }
+}
+
+#[test]
+fn import_rejects_a_file_over_the_size_limit() {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let old = minute() - 1500;
+    let history = format!("history/{}.jsonl", date_of(old));
+    for (name, file) in [
+        ("big-state", "state.json"),
+        ("big-history", history.as_str()),
+    ] {
+        let t = Temp::new(name);
+        let source = t.path("old");
+        private_folder(&source.join("history"));
+        fs::write(source.join("state.json"), checkpoint(1, 2, "")).unwrap();
+        // A sparse file of one byte more than the limit.
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(source.join(file))
+            .unwrap()
+            .set_len(LIMIT + 1)
+            .unwrap();
+        expect_empty(&t, &source, "invalid");
+        said_once(&t, &source, "invalid");
+        let stderr = fs::read_to_string(t.path("new.err")).unwrap();
+        assert!(stderr.contains("too large"), "{name}: {stderr}");
     }
 }
 
@@ -410,7 +442,7 @@ fn import_uses_the_previous_checkpoint_of_a_damaged_source() {
 fn import_without_anything_to_read_is_none() {
     let t = Temp::new("none");
     expect_empty(&t, &t.path("missing"), "none");
-    said_once(&t);
+    said_once(&t, &t.path("missing"), "none");
     assert!(!t.path("missing").exists());
     fs::remove_dir_all(t.path("new")).unwrap();
     private_folder(&t.path("empty"));

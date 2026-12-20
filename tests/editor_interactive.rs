@@ -1064,6 +1064,20 @@ fn rusterm_selects_one_set_of_names_for_the_brief() {
                 &BRIEFS,
             ]
             .concat(),
+            // The new set is selected: both briefs are taken, but no text.
+            plain.clone(),
+            consumed,
+        ),
+        (
+            "old-session-not-a-number",
+            [
+                &[
+                    ("HANGAR_SESSION_ID", "x"),
+                    ("HANGAR_SOCKET", "/tmp/old.sock"),
+                ][..],
+                &BRIEFS,
+            ]
+            .concat(),
             plain.clone(),
             kept,
         ),
