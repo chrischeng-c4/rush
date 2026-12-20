@@ -453,6 +453,7 @@ fn import_after_an_interruption_counts_once() {
     fs::write(source.join("state.json"), checkpoint(1, 2, build)).unwrap();
     // What an interrupted import leaves: a mark, a cut history file, one file
     // that the source no longer has, and no state.json.
+    private_folder(&t.path("new/state"));
     let partial = t.path("new/state/history");
     private_folder(&partial);
     fs::write(t.path("new/state/importing"), "").unwrap();

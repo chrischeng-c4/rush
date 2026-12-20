@@ -618,8 +618,42 @@ pub(crate) fn peer_is_self(peer: Option<u32>, euid: u32) -> bool {
     peer == Some(euid)
 }
 
+/// The variables that the terminal app sets in a tab. Hangar is renamed to
+/// Rusterm; tabs of an old installation keep the old names.
+pub(crate) struct HostNames {
+    pub session: &'static str,
+    pub socket: &'static str,
+    pub brief: &'static str,
+    pub context: &'static str,
+}
+
+pub(crate) const RUSTERM: HostNames = HostNames {
+    session: "RUSTERM_SESSION_ID",
+    socket: "RUSTERM_SOCKET",
+    brief: "RUSTERM_AGENT_BRIEF",
+    context: "RUSTERM_AGENT_CONTEXT",
+};
+
+pub(crate) const HANGAR: HostNames = HostNames {
+    session: "HANGAR_SESSION_ID",
+    socket: "HANGAR_SOCKET",
+    brief: "HANGAR_AGENT_BRIEF",
+    context: "HANGAR_AGENT_CONTEXT",
+};
+
+/// The one set that rush reads: the new one when its session and socket are both
+/// set and not empty, otherwise the old one. `is_set` reads one variable.
+pub(crate) fn host_names(is_set: impl Fn(&str) -> bool) -> &'static HostNames {
+    if is_set(RUSTERM.session) && is_set(RUSTERM.socket) {
+        &RUSTERM
+    } else {
+        &HANGAR
+    }
+}
+
 pub fn session_id() -> String {
-    std::env::var("HANGAR_SESSION_ID")
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    std::env::var(host_names(set).session)
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "0".to_string())
@@ -1334,6 +1368,26 @@ fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
 // ---------------------------------------------------------------------------
 
 include!("history_cli.rs");
+/// Where a history query without `--dir` looks for a daemon, in this order.
+fn history_folders(own: PathBuf, home: Option<PathBuf>, uid: u32) -> Vec<PathBuf> {
+    let mut folders = vec![own];
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        folders.push(home.join("Library/Application Support/rusterm/rush"));
+        folders.push(home.join(".rusterm/rush"));
+    }
+    folders.push(PathBuf::from(format!("/tmp/hangar-rush-{uid}")));
+    folders
+}
+
+/// The first of `folders` whose daemon answers. A crash can leave a socket
+/// behind, so the file alone does not show a running daemon.
+fn first_running(folders: Vec<PathBuf>) -> Option<PathBuf> {
+    let status = Json::Object(vec![("op".into(), Json::Str("status".into()))]);
+    folders
+        .into_iter()
+        .find(|d| trusted_daemon_dir(d) && rpc_call(d, &status, 1000).is_ok())
+}
+
 pub fn run_stats_cli(args: &[String]) -> i32 {
     let mut window = None;
     let mut compare = false;
@@ -1396,15 +1450,18 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
         if reset || (clear && (window.is_some() || versions)) {
             return 2;
         }
-        let hangar = PathBuf::from(format!("/tmp/hangar-rush-{}", unsafe { libc::geteuid() }));
-        let use_hangar = !clear
+        let search = !clear
             && dir_override.is_none()
-            && std::env::var_os("RUSH_DAEMON_DIR").is_none()
-            && (!trusted || (!dir.join("rpc.sock").exists() && !dir.join("rpc.fifo").exists()))
-            && trusted_daemon_dir(&hangar)
-            && hangar.join("rpc.sock").exists();
+            && std::env::var_os("RUSH_DAEMON_DIR").is_none_or(|v| v.is_empty());
+        let found = if search {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let folders = history_folders(dir.clone(), home, unsafe { libc::geteuid() });
+            first_running(folders)
+        } else {
+            None
+        };
         return history_cli(
-            if use_hangar { &hangar } else { &dir },
+            found.as_deref().unwrap_or(&dir),
             window.unwrap_or(30),
             compare,
             versions,
@@ -1842,6 +1899,25 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         check();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_lookup_order_and_name_selection() {
+        let folders = history_folders(PathBuf::from("/own"), Some("/h".into()), 501);
+        assert_eq!(
+            folders,
+            [
+                "/own",
+                "/h/Library/Application Support/rusterm/rush",
+                "/h/.rusterm/rush",
+                "/tmp/hangar-rush-501"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(history_folders("/own".into(), None, 7).len(), 2);
+        assert_eq!(first_running(vec!["/nonexistent-rush".into()]), None);
+        assert_eq!(host_names(|_| true).session, RUSTERM.session);
+        assert_eq!(host_names(|n| n != RUSTERM.socket).session, HANGAR.session);
     }
 
     #[test]

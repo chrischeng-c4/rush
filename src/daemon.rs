@@ -275,6 +275,7 @@ mod imp {
     }
 
     include!("checkpoint.rs");
+    include!("import.rs");
     include!("history.rs");
     include!("upgrade.rs");
     struct DaemonState {
@@ -287,6 +288,9 @@ mod imp {
         primary_valid: bool,
         legacy: bool,
         state_ok: bool,
+        /// The folder of `--import-state` until it is read, then the result.
+        import_source: Option<PathBuf>,
+        import: Option<&'static str>,
         dir: PathBuf,
         pid: u32,
         start_mono_ns: u64,
@@ -331,6 +335,8 @@ mod imp {
                 primary_valid: false,
                 legacy: false,
                 state_ok: true,
+                import_source: None,
+                import: None,
                 start_mono_ns: ipc::mono_ns(),
                 total_calls: 0,
                 rush_inproc_calls: 0,
@@ -429,7 +435,7 @@ mod imp {
                 })
                 .collect();
 
-            Json::Object(vec![
+            let mut summary = Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
                 ("build".into(), ipc::identity()),
                 ("legacy".into(), Json::Bool(self.legacy)),
@@ -494,7 +500,11 @@ mod imp {
                 ("sessions".into(), Json::Array(sessions_json)),
                 ("top_forms".into(), Json::Array(top_forms_json)),
                 ("top_fallbacks".into(), Json::Array(top_fallbacks_json)),
-            ])
+            ]);
+            if let (Json::Object(fields), Some(result)) = (&mut summary, self.import) {
+                fields.push(("import".into(), Json::Str(result.into())));
+            }
+            summary
         }
 
         fn flush_stats_atomic(&mut self) {
@@ -1219,12 +1229,13 @@ mod imp {
     }
 
     // ---------------------------------------------------------------------------
-    // Entry Point: `rush --daemon [--dir <path>] [--gate-limit <N>]`
+    // Entry Point: `rush --daemon [--dir <path>] [--gate-limit <N>] [--import-state <folder>]`
     // ---------------------------------------------------------------------------
 
     pub fn run_daemon(args: &[String]) -> i32 {
         let mut dir_override: Option<String> = None;
         let mut storage = None;
+        let mut import = None;
         let ncpu = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -1243,6 +1254,15 @@ mod imp {
                     }
                 }
                 "--candidate" => {}
+                "--import-state" => {
+                    i += 1;
+                    let path = args.get(i).filter(|p| !p.is_empty());
+                    let Some(path) = path.filter(|_| import.is_none()) else {
+                        sys::err("--daemon: --import-state takes one folder, once");
+                        return 2;
+                    };
+                    import = Some(PathBuf::from(path));
+                }
                 "--state-dir" => {
                     i += 1;
                     let Some(path) = args.get(i) else { return 2 };
@@ -1319,6 +1339,7 @@ mod imp {
             }
             dir.join("state")
         });
+        state.import_source = import;
         if let Err(e) = state.restore(store) {
             sys::err(&format!("rush restore: {e}"));
             sys::close(lock_fd);

@@ -990,14 +990,16 @@ const BRIEFS: [(&str, &str); 2] = [
     ("HANGAR_AGENT_BRIEF", "old-brief"),
 ];
 
+/// Name, variables, expected call, expected environment of a child.
+type BriefCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, String, &'a str);
+
 #[test]
 fn rusterm_selects_one_set_of_names_for_the_brief() {
     let injected = |brief: &str| format!("<--append-system-prompt><{brief}>\n");
     let plain = "<>\n".to_string();
     let consumed = "|\n";
     let kept = "new-brief|old-brief\n";
-    // (name, variables, expected call, expected environment of a child)
-    let cases: Vec<(&str, Vec<(&str, &str)>, String, &str)> = vec![
+    let cases: Vec<BriefCase> = vec![
         (
             "both",
             [&NEW_TAB[..], &OLD_TAB, &BRIEFS].concat(),
