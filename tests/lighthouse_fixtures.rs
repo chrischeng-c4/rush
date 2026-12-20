@@ -162,7 +162,7 @@ fn every_scenario_of_the_spec_must_show_in_the_official_result() {
 
     // The result of the clean page cannot stand in for any other scenario.
     let runs = dir.join("official/runs");
-    for name in ["full", "redirect", "notfound", "insecure"] {
+    for name in ["full", "devtools", "redirect", "notfound", "insecure"] {
         let report = runs.join(name).join("report.json.gz");
         let keep = std::fs::read(&report).unwrap();
         std::fs::copy(runs.join("good/report.json.gz"), &report).unwrap();

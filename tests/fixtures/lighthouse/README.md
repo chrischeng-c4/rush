@@ -15,11 +15,14 @@
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
 
+固定資料約 1.0 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。
+
 ## 情境
 
 | 情境 | 涵蓋（規格第 10 節） |
 |---|---|
 | `full` | render-blocking CSS／JS、長任務、版面位移、大圖、無障礙錯誤、SEO 缺項、iframe |
+| `devtools` | `full` 的頁面，`--throttling-method=devtools --preset=desktop` |
 | `good` | 通過的對照頁 |
 | `redirect` | 302 重導 |
 | `notfound` | HTTP 404（`runtimeError`，exit 1） |
@@ -37,7 +40,7 @@ cargo test --locked --test lighthouse_fixtures
 ## 比對
 
 - A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數與 `runtimeError`。忽略時間戳與耗時。可讀 `.gz`。
-- B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。
+- B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。要在閒置的機器上跑：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
 ## 重錄
 
