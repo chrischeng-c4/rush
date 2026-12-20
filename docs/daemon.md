@@ -2,7 +2,7 @@
 
 `rush --daemon` is a single-process, `kqueue`-driven background service that powers zero-blocking telemetry, deadlock-free heavy-command concurrency gating, and HTTP/2 connection-pooled `gh` read acceleration across hundreds of concurrent coding agents.
 
-Zero external Rust crates are added (`Cargo.toml` depends only on `libc = "0.2"`). Normal `rush` invocations link only `/usr/lib/libSystem.B.dylib`.
+The service adds no Rust crates beyond `libc = "0.2"`; on macOS the package also depends on `ring` for `gws` credentials. Normal `rush` invocations link only `/usr/lib/libSystem.B.dylib`.
 
 ### Which process runs an agent command?
 
@@ -115,6 +115,7 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
 
 ## 5. `dlopen` `libcurl` HTTP/2 Pooled `gh` Read Subset (Issues 012 & 013)
 
+- **Planned change for native `gh` / `glab`** ([026](issues/026-gh-glab-native.md)): the client process will also load `libcurl` for login, transfers, long-running commands or when the daemon is unavailable, and login and OAuth refresh will write the credential stores shared with the original tools. The daemon's token cache stays in RAM only.
 - **Dynamic Loading (D4)**: `src/curl_ffi.rs` loads `/usr/lib/libcurl.4.dylib` via `libc::dlopen(..., RTLD_LAZY | RTLD_LOCAL)` strictly inside `rush --daemon`'s 4-worker `GhPool`. Each worker maintains a persistent `curl_multi` handle (`CURLMOPT_PIPELINING = CURLPIPE_MULTIPLEX`, `CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS`, `CURLOPT_PIPEWAIT = 1`) inheriting macOS system CA certificates and proxy settings.
 - **Auth (D5)**: Follows gh's token rules. github.com uses the caller's `GH_TOKEN`/`GITHUB_TOKEN`; any other host uses only `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`. Without an environment token the client sends its gh config directory (`GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` or `~/.config/gh`, made absolute against the caller's working directory), and the daemon runs `gh auth token --hostname <host>` with that directory and without token variables of its own. The token is cached strictly in daemon RAM (never disk, logs, traces, or errors), keyed by config directory, host and the modification time of `hosts.yml` (not cached when `hosts.yml` is missing), for at most 10 minutes and 32 entries. glab tokens from the caller's `config.yml` or `glab auth status` (run with the caller's `GLAB_CONFIG_DIR` and without the daemon's token variables) use the same limits, keyed by the modification time of `config.yml`.
 - **Hosts**: The repository host from `-R`, `GH_REPO` or the `origin` remote must equal `GH_HOST` (default github.com); otherwise, and for GHE.com tenancy hosts, the command goes to real `gh`. `glab` likewise runs natively only for a known host: with `GITLAB_HOST` set, only that host; otherwise gitlab.com or a host listed in the glab `config.yml`.

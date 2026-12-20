@@ -1,6 +1,6 @@
 # 012 `gh` 基礎：HTTPS、登入、JSON 輸出
 
-- 狀態：未開始
+- 狀態：基礎已完成（`rush --daemon` 的 HTTPS、既有登入、`--json` 與 `--jq` 子集；`--template` 未實作）。完整範圍見 [026](026-gh-glab-native.md)，進度見 [#122](https://github.com/chrischeng-c4/rush/issues/122)
 - 優先級：P1
 - 依賴：D4（HTTPS 做法）、D5（登入來源）、010（in-process 的安全）。`--jq` 依賴 [006](006-jq-subset.md) 的 jq 子集，或另由使用者決定。
 
