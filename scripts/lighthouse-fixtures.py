@@ -352,7 +352,7 @@ def record_run(name, lighthouse, env, work, port, out):
             write_gz(out / "artifacts" / (path.name + ".gz"), scrub(path.read_bytes(), lighthouse))
     write_gz(out / "report.json.gz", scrub(report.read_bytes(), lighthouse))
     if name == "full":
-        (out / "report.csv").write_bytes(scrub((work / "out.report.csv").read_bytes(), lighthouse))
+        write_gz(out / "report.csv.gz", scrub((work / "out.report.csv").read_bytes(), lighthouse))
         write_gz(out / "report.html.gz", scrub((work / "out.report.html").read_bytes(), lighthouse))
     about = {
         "url": url,
