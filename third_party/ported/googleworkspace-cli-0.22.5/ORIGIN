@@ -1,0 +1,21 @@
+project: Google Workspace CLI (gws) 0.22.5
+version: 0.22.5
+source: https://github.com/googleworkspace/cli, tag v0.22.5
+commit: 705fb0ecac6f4249679958f6325b809b63fdde17
+copyright: Copyright 2026 Google LLC
+license: Apache-2.0
+notice-file: none (the tag has no NOTICE file; its only license file is LICENSE)
+modifications: Adapted for rush: these files are part of rush's own binary and differ from the upstream files. Each file header names the upstream files it follows ("Ported in part" or "Generated from"). shared.md is skills/gws-shared/SKILL.md of the tag with its version field replaced by __VERSION__. Line-by-line differences are not listed; compare with the tag.
+files:
+src/google/workspace/account.rs
+src/google/workspace/auth.rs
+src/google/workspace/execute.rs
+src/google/workspace/helpers.rs
+src/google/workspace/login.rs
+src/google/workspace/output.rs
+src/google/workspace/registry.rs
+src/google/workspace/schema.rs
+src/google/workspace/setup.rs
+src/google/workspace/skills.rs
+src/google/workspace/shared.md
+src/google/workspace/surface.rs
