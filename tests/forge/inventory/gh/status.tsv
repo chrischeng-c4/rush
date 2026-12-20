@@ -1,0 +1,3 @@
+command	status					public
+flag	status	--exclude	-e	value		public
+flag	status	--org	-o	value		public

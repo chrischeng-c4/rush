@@ -1,0 +1,4 @@
+alias	org list	org ls				public
+command	org					public
+command	org list					public
+flag	org list	--limit	-L	value	30	public

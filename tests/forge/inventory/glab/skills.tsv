@@ -1,0 +1,8 @@
+command	skills					public
+command	skills install					public
+command	skills list					public
+command	skills update					public
+flag	skills install	--force	-f	bool		public
+flag	skills install	--global	-g	bool		public
+flag	skills install	--path		value		public
+flag	skills update	--all		bool		public

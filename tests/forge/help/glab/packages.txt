@@ -1,0 +1,190 @@
+#version glab 1.106.0
+=== glab packages
+
+  Upload, download, list, and delete packages in a project's package
+  registry, using your existing `glab` authentication.
+
+  `list` and `delete` operate on packages of any type. `upload` and `download`
+  are limited to generic packages, which let you store and retrieve
+  arbitrary files identified by a package name, version, and file name.
+
+
+  USAGE
+
+    glab packages <command> [command] [--flags]
+
+  COMMANDS
+
+    delete <id> [--flags]                                                      Delete a package from a project's package registry.
+    download --name <package> --version <version> --filename <file> [--flags]  Download a file from a project's package registry.
+    list [--flags]                                                             List packages in a project's package registry.
+    upload <file> --name <package> --version <version> [--flags]               Upload a file to a project's package registry.
+
+  FLAGS
+
+    -h --help                                                                  Show help for this command.
+    -R --repo                                                                  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab packages delete
+
+  Packages are identified by their numeric ID. Use `glab packages list`
+  to find the ID.
+
+  The command asks for confirmation before deleting; use `-y` to skip
+  the prompt in scripts.
+
+  By default, the package is removed from the current project. Use `--repo`
+  to target another project.
+
+
+  USAGE
+
+    glab packages delete <id> [--flags]
+
+  EXAMPLES
+
+    # Delete a package by ID
+    glab packages delete 1
+
+    # Skip the confirmation prompt
+    glab packages delete 1 -y
+
+    # Use the 'rm' alias
+    glab packages rm 1
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -y --yes   Skip the confirmation prompt.
+=== glab packages download
+
+  Download a generic package file, identified by its package name, version,
+  and file name.
+
+  Use `--path` to choose where the file is saved. If it names a directory
+  (it ends with a separator or already exists as one), the file is saved
+  there under its original name. Otherwise it is saved as that exact path,
+  letting you rename the file. By default the file is saved in the current
+  directory under its original name.
+
+  By default, the downloaded file is verified against the checksum stored in
+  the registry. This requires extra API calls to look up the file's metadata.
+  Use `--no-verify` to skip verification. This can allow corrupted or
+  tampered files; use with caution.
+
+  If the target file already exists, the download fails. Use `--force` to
+  overwrite it.
+
+  By default, files are downloaded from the current project. Use `--repo`
+  to target another project.
+
+
+  USAGE
+
+    glab packages download --name <package> --version <version> --filename <file> [--flags]
+
+  EXAMPLES
+
+    # Download a package file to the current directory
+    glab packages download --name my-package --version 1.0.0 --filename app.zip
+
+    # Download into a directory, keeping the original file name
+    glab packages download -n my-package --version 1.0.0 --filename app.zip --path ./downloads/
+
+    # Download to an exact path, renaming the file
+    glab packages download -n my-package --version 1.0.0 --filename app.zip --path ./downloads/renamed.zip
+
+    # Download without verifying the checksum
+    glab packages download -n my-package --version 1.0.0 --filename app.zip --no-verify
+
+    # Overwrite an existing file
+    glab packages download -n my-package --version 1.0.0 --filename app.zip --force
+
+    # Use the 'dl' alias and target another project
+    glab packages dl -n my-package --version 1.0.0 --filename app.zip -R owner/repo
+
+  FLAGS
+
+    --filename   Name of the file within the package to download.
+    --force      Overwrite the target file if it already exists.
+    -h --help    Show help for this command.
+    -n --name    Name of the package.
+    --no-verify  Do not verify the checksum of the downloaded file. Warning: when enabled, this setting allows the download of files that are corrupt or tampered with.
+    -p --path    Directory to save the file in (keeps its original name) or a full file path to rename it. Defaults to the original name in the current directory.
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --version    Version of the package.
+=== glab packages list
+
+  Packages of all types (generic, npm, maven, etc.) are returned. Use
+  `--package-type` to filter by type and `--name` to filter by name. Use
+  `--page` and `--per-page` to paginate the result.
+
+  By default, packages are listed for the current project. Use `--repo`
+  to target another project.
+
+
+  USAGE
+
+    glab packages list [--flags]
+
+  EXAMPLES
+
+    # List all packages in the current project
+    glab packages list
+
+    # Use the 'ls' alias
+    glab packages ls
+
+    # Filter by package name
+    glab packages list --name my-package
+
+    # List a specific page with a custom page size
+    glab packages list --page 2 --per-page 10
+
+    # List packages from another project
+    glab packages list -R owner/repo
+
+  FLAGS
+
+    -h --help       Show help for this command.
+    --jq            Filter JSON output with a jq expression.
+    -n --name       Filter packages by name (substring match).
+    --package-type  Filter packages by type. One of: composer, conan, debian, generic, golang, helm, maven, npm, nuget, pypi, terraform_module.
+    -p --page       Page number. (1)
+    -P --per-page   Number of items to list per page. (30)
+    -R --repo       Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab packages upload
+
+  Uploaded files are stored as generic packages: arbitrary files identified
+  by a package name, version, and file name.
+
+  The file is stored under the given package name and version. By default
+  it keeps its original file name; use `--filename` to store it under a
+  different name.
+
+  By default, the file is uploaded to the current project. Use `--repo`
+  to target another project.
+
+
+  USAGE
+
+    glab packages upload <file> --name <package> --version <version> [--flags]
+
+  EXAMPLES
+
+    # Upload a file as version 1.0.0 of package 'my-package'
+    glab packages upload ./build/app.zip --name my-package --version 1.0.0
+
+    # Store the file under a different name
+    glab packages upload ./build/app.zip --name my-package --version 1.0.0 --filename release.zip
+
+    # Use the 'ul' alias and upload to another project
+    glab packages ul ./build/app.zip -n my-package --version 1.0.0 -R owner/repo
+
+  FLAGS
+
+    --filename    Name to store the file under. Defaults to the local file name.
+    -h --help     Show help for this command.
+    -n --name     Name of the package.
+    -R --repo     Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -v --version  Version of the package.

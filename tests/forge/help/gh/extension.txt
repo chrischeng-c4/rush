@@ -1,0 +1,299 @@
+#version gh 2.72.0
+=== gh extension
+GitHub CLI extensions are repositories that provide additional gh commands.
+
+The name of the extension repository must start with `gh-` and it must contain an
+executable of the same name. All arguments passed to the `gh <extname>` invocation
+will be forwarded to the `gh-<extname>` executable of the extension.
+
+An extension cannot override any of the core gh commands. If an extension name conflicts
+with a core gh command, you can use `gh extension exec <extname>`.
+
+When an extension is executed, gh will check for new versions once every 24 hours and display
+an upgrade notice. See `gh help environment` for information on disabling extension notices.
+
+For the list of available extensions, see <https://github.com/topics/gh-extension>.
+
+
+USAGE
+  gh extension [flags]
+
+ALIASES
+  gh extensions, gh ext
+
+AVAILABLE COMMANDS
+  browse:        Enter a UI for browsing, adding, and removing extensions
+  create:        Create a new extension
+  exec:          Execute an installed extension
+  install:       Install a gh extension from a repository
+  list:          List installed extension commands
+  remove:        Remove an installed extension
+  search:        Search extensions to the GitHub CLI
+  upgrade:       Upgrade installed extensions
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension browse
+This command will take over your terminal and run a fully interactive
+interface for browsing, adding, and removing gh extensions. A terminal
+width greater than 100 columns is recommended.
+
+To learn how to control this interface, press `?` after running to see
+the help text.
+
+Press `q` to quit.
+
+Running this command with `--single-column` should make this command
+more intelligible for users who rely on assistive technology like screen
+readers or high zoom.
+
+For a more traditional way to discover extensions, see:
+
+	gh ext search
+
+along with `gh ext install`, `gh ext remove`, and `gh repo view`.
+
+
+USAGE
+  gh extension browse [flags]
+
+FLAGS
+      --debug           Log to /tmp/extBrowse-*
+  -s, --single-column   Render TUI with only one column of text
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension create
+Create a new extension
+
+USAGE
+  gh extension create [<name>] [flags]
+
+FLAGS
+  --precompiled string   Create a precompiled extension. Possible values: go, other
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Use interactively
+  $ gh extension create
+
+  # Create a script-based extension
+  $ gh extension create foobar
+
+  # Create a Go extension
+  $ gh extension create --precompiled=go foobar
+
+  # Create a non-Go precompiled extension
+  $ gh extension create --precompiled=other foobar
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension exec
+To get started with GitHub CLI, please run:  gh auth login
+Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.
+=== gh extension install
+Install a GitHub CLI extension from a GitHub or local repository.
+
+For GitHub repositories, the repository argument can be specified in
+`OWNER/REPO` format or as a full repository URL.
+The URL format is useful when the repository is not hosted on <github.com>.
+
+For remote repositories, the GitHub CLI first looks for the release artifacts assuming
+that it's a binary extension i.e. prebuilt binaries provided as part of the release.
+In the absence of a release, the repository itself is cloned assuming that it's a
+script extension i.e. prebuilt executable or script exists on its root.
+
+The `--pin` flag may be used to specify a tag or commit for binary and script
+extensions respectively, the latest version is used otherwise.
+
+For local repositories, often used while developing extensions, use `.` as the
+value of the repository argument. Note the following:
+
+- After installing an extension from a locally cloned repository, the GitHub CLI will
+manage this extension as a symbolic link (or equivalent mechanism on Windows) pointing
+to an executable file with the same name as the repository in the repository's root.
+For example, if the repository is named `gh-foobar`, the symbolic link will point
+to `gh-foobar` in the extension repository's root.
+- When executing the extension, the GitHub CLI will run the executable file found
+by following the symbolic link. If no executable file is found, the extension
+will fail to execute.
+- If the extension is precompiled, the executable file must be built manually and placed
+in the repository's root.
+
+For the list of available extensions, see <https://github.com/topics/gh-extension>.
+
+
+USAGE
+  gh extension install <repository> [flags]
+
+FLAGS
+  --force        Force upgrade extension, or ignore if latest already installed
+  --pin string   Pin extension to a release tag or commit ref
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Install an extension from a remote repository hosted on GitHub
+  $ gh extension install owner/gh-extension
+
+  # Install an extension from a remote repository via full URL
+  $ gh extension install https://my.ghes.com/owner/gh-extension
+
+  # Install an extension from a local repository in the current working directory
+  $ gh extension install .
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension list
+List installed extension commands
+
+USAGE
+  gh extension list [flags]
+
+ALIASES
+  gh ext ls, gh extension ls, gh extensions ls
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension remove
+Remove an installed extension
+
+USAGE
+  gh extension remove <name> [flags]
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension search
+Search for gh extensions.
+
+With no arguments, this command prints out the first 30 extensions
+available to install sorted by number of stars. More extensions can
+be fetched by specifying a higher limit with the `--limit` flag.
+
+When connected to a terminal, this command prints out three columns.
+The first has a ✓ if the extension is already installed locally. The
+second is the full name of the extension repository in `OWNER/REPO`
+format. The third is the extension's description.
+
+When not connected to a terminal, the ✓ character is rendered as the
+word "installed" but otherwise the order and content of the columns
+are the same.
+
+This command behaves similarly to `gh search repos` but does not
+support as many search qualifiers. For a finer grained search of
+extensions, try using:
+
+	gh search repos --topic "gh-extension"
+
+and adding qualifiers as needed. See `gh help search repos` to learn
+more about repository search.
+
+For listing just the extensions that are already installed locally,
+see:
+
+	gh ext list
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh extension search [<query>] [flags]
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+      --license strings   Filter based on license type
+  -L, --limit int         Maximum number of extensions to fetch (default 30)
+      --order string      Order of repositories returned, ignored unless '--sort' flag is specified: {asc|desc} (default "desc")
+      --owner strings     Filter on owner
+      --sort string       Sort fetched repositories: {forks|help-wanted-issues|stars|updated} (default "best-match")
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open the search query in the web browser
+
+INHERITED FLAGS
+  --help   Show help for command
+
+JSON FIELDS
+  createdAt, defaultBranch, description, forksCount, fullName, hasDownloads,
+  hasIssues, hasPages, hasProjects, hasWiki, homepage, id, isArchived, isDisabled,
+  isFork, isPrivate, language, license, name, openIssuesCount, owner, pushedAt,
+  size, stargazersCount, updatedAt, url, visibility, watchersCount
+
+EXAMPLES
+  # List the first 30 extensions sorted by star count, descending
+  $ gh ext search
+
+  # List more extensions
+  $ gh ext search --limit 300
+
+  # List extensions matching the term "branch"
+  $ gh ext search branch
+
+  # List extensions owned by organization "github"
+  $ gh ext search --owner github
+
+  # List extensions, sorting by recently updated, ascending
+  $ gh ext search --sort updated --order asc
+
+  # List extensions, filtering by license
+  $ gh ext search --license MIT
+
+  # Open search results in the browser
+  $ gh ext search -w
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh extension upgrade
+Upgrade installed extensions
+
+USAGE
+  gh extension upgrade {<name> | --all} [flags]
+
+FLAGS
+  --all       Upgrade all extensions
+  --dry-run   Only display upgrades
+  --force     Force upgrade extension
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

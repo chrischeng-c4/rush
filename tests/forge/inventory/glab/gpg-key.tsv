@@ -1,0 +1,15 @@
+command	gpg-key					public
+command	gpg-key add					public
+command	gpg-key delete					public
+command	gpg-key get					public
+command	gpg-key list					public
+flag	gpg-key	--repo	-R	value		public
+flag	gpg-key add	--repo	-R	value		public
+flag	gpg-key delete	--repo	-R	value		public
+flag	gpg-key get	--jq		value		public
+flag	gpg-key get	--output	-F	value	text	public
+flag	gpg-key get	--repo	-R	value		public
+flag	gpg-key list	--jq		value		public
+flag	gpg-key list	--output	-F	value	text	public
+flag	gpg-key list	--repo	-R	value		public
+flag	gpg-key list	--show-id		bool		public

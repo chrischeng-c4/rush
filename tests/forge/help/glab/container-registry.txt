@@ -1,0 +1,251 @@
+#version glab 1.106.0
+=== glab container-registry
+
+  List and manage GitLab container registry repositories and tags.
+
+
+  USAGE
+
+    glab container-registry <command> [command] [--flags]
+
+  EXAMPLES
+
+    # List container registry repositories for the current project
+    glab container-registry repository list
+
+    # List tags for a container registry repository
+    glab container-registry tag list 123
+
+    # Delete a container registry tag
+    glab container-registry tag delete 123 latest
+
+  COMMANDS
+
+    repository <command> [command] [--flags]  Manage container registry repositories.
+    tag <command> [command] [--flags]         Manage container registry tags.
+
+  FLAGS
+
+    -h --help                                 Show help for this command.
+    -R --repo                                 Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry repository
+
+  List, view, and delete GitLab container registry repositories.
+
+
+  USAGE
+
+    glab container-registry repository <command> [command] [--flags]
+
+  COMMANDS
+
+    delete <repository-id> [--flags]  Delete a container registry repository.
+    list [--flags]                    List container registry repositories.
+    view <repository-id> [--flags]    View a container registry repository.
+
+  FLAGS
+
+    -h --help                         Show help for this command.
+    -R --repo                         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry repository delete
+
+  This action permanently deletes the repository and all images and tags
+  published to it.
+
+
+  USAGE
+
+    glab container-registry repository delete <repository-id> [--flags]
+
+  EXAMPLES
+
+    # Delete a container registry repository with a confirmation prompt
+    glab container-registry repository delete 123
+
+    # Skip the confirmation prompt
+    glab container-registry repository delete 123 --yes
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -y --yes   Skip the confirmation prompt.
+=== glab container-registry repository list
+
+  By default, repositories are listed for the current project. Use `--repo`
+  to target another project, or `--group` to list repositories for a group.
+
+
+  USAGE
+
+    glab container-registry repository list [--flags]
+
+  EXAMPLES
+
+    # List container registry repositories for the current project
+    glab container-registry repository list
+
+    # List container registry repositories for another project
+    glab container-registry repository list -R gitlab-org/cli
+
+    # List container registry repositories for a group
+    glab container-registry repository list --group gitlab-org
+
+  FLAGS
+
+    -g --group             List container registry repositories for a group.
+    -h --help              Show help for this command.
+    --include-tag-details  Fetch digest, size, and creation time for included tags. Makes one API call per tag. Project JSON output only. Implies --include-tags.
+    --include-tags         Include tags in the response. Project repositories only.
+    --include-tags-count   Include the number of tags in the response. Project repositories only. (true)
+    --jq                   Filter JSON output with a jq expression.
+    -F --output            Format output as: text, json. (text)
+    -p --page              Page number. (1)
+    -P --per-page          Number of items to list per page. (30)
+    -R --repo              Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry repository view
+
+  Returns the container registry repository's details. Use `--include-tags` to include its
+  tags in the output.
+
+
+  USAGE
+
+    glab container-registry repository view <repository-id> [--flags]
+
+  EXAMPLES
+
+    # View a container registry repository
+    glab container-registry repository view 123
+
+    # Include tag details
+    glab container-registry repository view 123 --include-tags
+
+  FLAGS
+
+    -h --help             Show help for this command.
+    --include-tags        Include tags in the response.
+    --include-tags-count  Include the number of tags in the response. (true)
+    --jq                  Filter JSON output with a jq expression.
+    -F --output           Format output as: text, json. (text)
+    -R --repo             Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry tag
+
+  List, view, and delete GitLab container registry tags.
+
+
+  USAGE
+
+    glab container-registry tag <command> [command] [--flags]
+
+  COMMANDS
+
+    delete <repository-id> [<tag-name>] [--flags]  Delete container registry tags.
+    list <repository-id> [--flags]                 List container registry repository tags.
+    view <repository-id> <tag-name> [--flags]      View a container registry tag.
+
+  FLAGS
+
+    -h --help                                      Show help for this command.
+    -R --repo                                      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry tag delete
+
+  Delete one container registry tag by name, or delete matching tags in
+  bulk by filter.
+
+  Deleting a single tag is synchronous. Bulk deletion is scheduled
+  asynchronously by GitLab; matching tags may remain visible until the
+  background deletion job has completed.
+
+  To bulk delete tags, omit <tag-name> and provide at least one bulk
+  deletion flag: --name-regex-delete, --name-regex-keep, --keep-n, or
+  --older-than.
+
+  The repository ID must belong to the selected project. Use -R/--repo
+  to specify the owning project when running this command outside that
+  project's Git checkout.
+
+
+  USAGE
+
+    glab container-registry tag delete <repository-id> [<tag-name>] [--flags]
+
+  EXAMPLES
+
+    # Delete a container registry tag with a confirmation prompt
+    glab container-registry tag delete 123 latest
+
+    # Skip the confirmation prompt
+    glab container-registry tag delete 123 latest --yes
+
+    # Schedule tags matching a regular expression for deletion
+    glab container-registry tag delete 123 --name-regex-delete '^release-.*' --yes
+
+    # Schedule old tags for deletion, but keep the 10 most recent matching tags
+    glab container-registry tag delete 123 --name-regex-delete '.*' --keep-n 10 --older-than 30d --yes
+
+    # Delete a container registry tag in another project
+    glab container-registry tag delete 123 latest -R gitlab-org/cli
+
+  FLAGS
+
+    -h --help            Show help for this command.
+    --keep-n             Keep the latest N matching tags. Bulk deletion only; scheduled asynchronously.
+    --name-regex-delete  Regular expression for tag names to delete. Bulk deletion only; scheduled asynchronously.
+    --name-regex-keep    Regular expression for tag names to keep. Bulk deletion only; scheduled asynchronously.
+    --older-than         Delete tags older than the given duration, such as 7d or 1month. Bulk deletion only; scheduled asynchronously.
+    -R --repo            Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -y --yes             Skip the confirmation prompt.
+=== glab container-registry tag list
+
+  The repository ID must belong to the selected project. Use -R/--repo
+  to specify the owning project when running this command outside that
+  project's Git checkout.
+
+
+  USAGE
+
+    glab container-registry tag list <repository-id> [--flags]
+
+  EXAMPLES
+
+    # List tags for a container registry repository
+    glab container-registry tag list 123
+
+    # List tags for a container registry repository in another project
+    glab container-registry tag list 123 -R gitlab-org/cli
+
+  FLAGS
+
+    --details      Fetch digest, size, and creation time for each tag. Makes one API call per tag.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab container-registry tag view
+
+  The repository ID must belong to the selected project. Use -R/--repo
+  to specify the owning project when running this command outside that
+  project's Git checkout.
+
+
+  USAGE
+
+    glab container-registry tag view <repository-id> <tag-name> [--flags]
+
+  EXAMPLES
+
+    # View a container registry tag
+    glab container-registry tag view 123 latest
+
+    # View a container registry tag in another project
+    glab container-registry tag view 123 latest -R gitlab-org/cli
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.

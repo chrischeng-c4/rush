@@ -1,0 +1,3 @@
+alias	accessibility	a11y				public
+command	accessibility					hidden
+flag	accessibility	--web	-w	bool		public

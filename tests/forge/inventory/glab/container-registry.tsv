@@ -1,0 +1,51 @@
+alias	container-registry	cr				public
+alias	container-registry repository delete	container-registry repository del				public
+alias	container-registry repository list	container-registry repository ls				public
+alias	container-registry repository view	container-registry repository show				public
+alias	container-registry tag	container-registry tags				public
+alias	container-registry tag delete	container-registry tag del				public
+alias	container-registry tag list	container-registry tag ls				public
+alias	container-registry tag view	container-registry tag show				public
+command	container-registry					public
+command	container-registry repository					public
+command	container-registry repository delete					public
+command	container-registry repository list					public
+command	container-registry repository view					public
+command	container-registry tag					public
+command	container-registry tag delete					public
+command	container-registry tag list					public
+command	container-registry tag view					public
+flag	container-registry	--repo	-R	value		public
+flag	container-registry repository	--repo	-R	value		public
+flag	container-registry repository delete	--repo	-R	value		public
+flag	container-registry repository delete	--yes	-y	bool		public
+flag	container-registry repository list	--group	-g	value		public
+flag	container-registry repository list	--include-tag-details		bool		public
+flag	container-registry repository list	--include-tags		bool		public
+flag	container-registry repository list	--include-tags-count		bool	true	public
+flag	container-registry repository list	--jq		value		public
+flag	container-registry repository list	--output	-F	value	text	public
+flag	container-registry repository list	--page	-p	value	1	public
+flag	container-registry repository list	--per-page	-P	value	30	public
+flag	container-registry repository list	--repo	-R	value		public
+flag	container-registry repository view	--include-tags		bool		public
+flag	container-registry repository view	--include-tags-count		bool	true	public
+flag	container-registry repository view	--jq		value		public
+flag	container-registry repository view	--output	-F	value	text	public
+flag	container-registry repository view	--repo	-R	value		public
+flag	container-registry tag	--repo	-R	value		public
+flag	container-registry tag delete	--keep-n		value		public
+flag	container-registry tag delete	--name-regex-delete		value		public
+flag	container-registry tag delete	--name-regex-keep		value		public
+flag	container-registry tag delete	--older-than		value		public
+flag	container-registry tag delete	--repo	-R	value		public
+flag	container-registry tag delete	--yes	-y	bool		public
+flag	container-registry tag list	--details		bool		public
+flag	container-registry tag list	--jq		value		public
+flag	container-registry tag list	--output	-F	value	text	public
+flag	container-registry tag list	--page	-p	value	1	public
+flag	container-registry tag list	--per-page	-P	value	30	public
+flag	container-registry tag list	--repo	-R	value		public
+flag	container-registry tag view	--jq		value		public
+flag	container-registry tag view	--output	-F	value	text	public
+flag	container-registry tag view	--repo	-R	value		public

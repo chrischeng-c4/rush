@@ -1,0 +1,7 @@
+command	user					public
+command	user events					public
+flag	user events	--all	-a	bool		public
+flag	user events	--jq		value		public
+flag	user events	--output	-F	value	text	public
+flag	user events	--page	-p	value	1	public
+flag	user events	--per-page	-P	value	30	public

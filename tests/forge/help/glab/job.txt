@@ -1,0 +1,51 @@
+#version glab 1.106.0
+=== glab job
+
+  Inspect CI/CD jobs from a pipeline. Download the artifacts a job
+  produced with `job artifact`.
+
+  Use `--repo` to target a project other than the current one.
+
+
+  USAGE
+
+    glab job <command> [command] [--flags]
+
+  COMMANDS
+
+    artifact <refName> <jobName> [--flags]  Download all artifacts from the most recent pipeline.
+
+  FLAGS
+
+    -h --help                               Show help for this command.
+    -R --repo                               Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab job artifact
+
+  Downloads all artifacts from the most recent successful pipeline.
+
+  `<refName>` is a branch name, tag, or merge request reference. For a branch
+  or tag, use the name directly. For a merge request pipeline, replace `<iid>`
+  with the merge request IID and use the format that matches the pipeline type:
+
+  - `refs/merge-requests/<iid>/head`: Pipeline on the latest commit of the source branch.
+  - `refs/merge-requests/<iid>/merge`: Pipeline on the merged result (pipelines for merged results).
+
+
+  USAGE
+
+    glab job artifact <refName> <jobName> [--flags]
+
+  EXAMPLES
+
+    glab job artifact main build
+    glab job artifact main deploy --path="artifacts/"
+    glab job artifact main deploy --list-paths
+    glab job artifact refs/merge-requests/123/head build
+    glab job artifact refs/merge-requests/123/merge build
+
+  FLAGS
+
+    -h --help        Show help for this command.
+    -l --list-paths  Print the paths of downloaded artifacts.
+    -p --path        Path to download the artifact files. (./)
+    -R --repo        Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.

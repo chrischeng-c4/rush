@@ -1,0 +1,115 @@
+#version glab 1.106.0
+=== glab gpg-key
+
+  Add, list, get, and delete the GPG keys associated with your account.
+
+  GitLab uses GPG keys to verify the signatures on signed commits and tags.
+
+
+  USAGE
+
+    glab gpg-key <command> [command] [--flags]
+
+  COMMANDS
+
+    add [key-file]          Add a GPG key to your GitLab account.
+    delete <key-id>         Deletes a single GPG key specified by the ID.
+    get <key-id> [--flags]  Returns a single GPG key specified by the ID.
+    list [--flags]          Get a list of GPG keys for the currently authenticated user.
+
+  FLAGS
+
+    -h --help               Show help for this command.
+    -R --repo               Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab gpg-key add
+
+  Creates a new GPG key owned by the currently authenticated user.
+
+
+  USAGE
+
+    glab gpg-key add [key-file] [--flags]
+
+  EXAMPLES
+
+    # Read GPG key from stdin and upload.
+    glab gpg-key add
+
+    # Read GPG key from specified key file and upload.
+    glab gpg-key add ~/.gnupg/pubkey.asc
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab gpg-key delete
+
+  Pass the ID of the key to delete as an argument. Find key IDs by
+  running `glab gpg-key list --show-id`.
+
+  This action is permanent and cannot be undone.
+
+
+  USAGE
+
+    glab gpg-key delete <key-id> [--flags]
+
+  EXAMPLES
+
+    # Delete GPG key with ID as argument
+    glab gpg-key delete 7750633
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab gpg-key get
+
+  Pass the ID of the key to return as an argument. Find key IDs by
+  running `glab gpg-key list --show-id`.
+
+  By default, the command prints the key's ID, public key, and creation date.
+  Use `--output json` to return the full key object.
+
+
+  USAGE
+
+    glab gpg-key get <key-id> [--flags]
+
+  EXAMPLES
+
+    # Get GPG key with ID as argument
+    glab gpg-key get 7750633
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab gpg-key list
+
+  Each row shows the key and its creation date. Pass `--show-id` to
+  also display the key ID, which the `get` and `delete` commands accept
+  as an argument.
+
+
+  USAGE
+
+    glab gpg-key list [--flags]
+
+  EXAMPLES
+
+    # List your GPG keys
+    glab gpg-key list
+
+    # Include the key ID in the output
+    glab gpg-key list --show-id
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --show-id    Shows IDs of GPG keys.

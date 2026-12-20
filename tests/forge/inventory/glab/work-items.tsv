@@ -1,0 +1,37 @@
+alias	work-items list	work-items ls				public
+command	work-items					public
+command	work-items create					public
+command	work-items delete					public
+command	work-items list					public
+command	work-items update					public
+flag	work-items create	--confidential	-c	bool		public
+flag	work-items create	--description	-d	value		public
+flag	work-items create	--group	-g	value		public
+flag	work-items create	--jq		value		public
+flag	work-items create	--output	-F	value	text	public
+flag	work-items create	--repo	-R	value		public
+flag	work-items create	--title	-t	value		public
+flag	work-items create	--type	-T	value		public
+flag	work-items delete	--group	-g	value		public
+flag	work-items delete	--jq		value		public
+flag	work-items delete	--output	-F	value	text	public
+flag	work-items delete	--repo	-R	value		public
+flag	work-items list	--after		value		public
+flag	work-items list	--group	-g	value		public
+flag	work-items list	--jq		value		public
+flag	work-items list	--output	-F	value	text	public
+flag	work-items list	--per-page	-P	value	20	public
+flag	work-items list	--repo	-R	value		public
+flag	work-items list	--state		value	opened	public
+flag	work-items list	--type	-t	value		public
+flag	work-items update	--assignee	-a	value		public
+flag	work-items update	--description	-d	value		public
+flag	work-items update	--duedate		value		public
+flag	work-items update	--group	-g	value		public
+flag	work-items update	--jq		value		public
+flag	work-items update	--milestone	-m	value		public
+flag	work-items update	--output	-F	value	text	public
+flag	work-items update	--repo	-R	value		public
+flag	work-items update	--startdate		value		public
+flag	work-items update	--title	-t	value		public
+flag	work-items update	--weight	-w	value		public

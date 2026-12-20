@@ -1,0 +1,64 @@
+alias	release create	release new				public
+alias	release list	release ls				public
+command	release					public
+command	release create					public
+command	release delete					public
+command	release delete-asset					public
+command	release download					public
+command	release edit					public
+command	release list					public
+command	release upload					public
+command	release view					public
+flag	release	--repo	-R	value		public
+flag	release create	--discussion-category		value		public
+flag	release create	--draft	-d	bool		public
+flag	release create	--fail-on-no-commits		bool		public
+flag	release create	--generate-notes		bool		public
+flag	release create	--latest		bool		public
+flag	release create	--notes	-n	value		public
+flag	release create	--notes-file	-F	value		public
+flag	release create	--notes-from-tag		bool		public
+flag	release create	--notes-start-tag		value		public
+flag	release create	--prerelease	-p	bool		public
+flag	release create	--repo	-R	value		public
+flag	release create	--target		value	[main branch]	public
+flag	release create	--title	-t	value		public
+flag	release create	--verify-tag		bool		public
+flag	release delete	--cleanup-tag		bool		public
+flag	release delete	--repo	-R	value		public
+flag	release delete	--yes	-y	bool		public
+flag	release delete-asset	--repo	-R	value		public
+flag	release delete-asset	--yes	-y	bool		public
+flag	release download	--archive	-A	value		public
+flag	release download	--clobber		bool		public
+flag	release download	--dir	-D	value	.	public
+flag	release download	--output	-O	value		public
+flag	release download	--pattern	-p	value		public
+flag	release download	--repo	-R	value		public
+flag	release download	--skip-existing		bool		public
+flag	release edit	--discussion-category		value		public
+flag	release edit	--draft		bool		public
+flag	release edit	--latest		bool		public
+flag	release edit	--notes	-n	value		public
+flag	release edit	--notes-file	-F	value		public
+flag	release edit	--prerelease		bool		public
+flag	release edit	--repo	-R	value		public
+flag	release edit	--tag		value		public
+flag	release edit	--target		value	[main branch]	public
+flag	release edit	--title	-t	value		public
+flag	release edit	--verify-tag		bool		public
+flag	release list	--exclude-drafts		bool		public
+flag	release list	--exclude-pre-releases		bool		public
+flag	release list	--jq	-q	value		public
+flag	release list	--json		value		public
+flag	release list	--limit	-L	value	30	public
+flag	release list	--order	-O	value	desc	public
+flag	release list	--repo	-R	value		public
+flag	release list	--template	-t	value		public
+flag	release upload	--clobber		bool		public
+flag	release upload	--repo	-R	value		public
+flag	release view	--jq	-q	value		public
+flag	release view	--json		value		public
+flag	release view	--repo	-R	value		public
+flag	release view	--template	-t	value		public
+flag	release view	--web	-w	bool		public

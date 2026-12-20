@@ -1,0 +1,123 @@
+alias	ci	pipe				public
+alias	ci	pipeline				public
+alias	ci artifact	ci push				public
+alias	ci get	ci stats				public
+alias	ci run	ci create				public
+command	ci					public
+command	ci artifact					hidden
+command	ci cancel					public
+command	ci cancel job					public
+command	ci cancel pipeline					public
+command	ci ci					hidden
+command	ci ci lint					public
+command	ci ci trace					public
+command	ci ci view					public
+command	ci config					public
+command	ci config compile					public
+command	ci delete					public
+command	ci get					public
+command	ci lint					public
+command	ci list					public
+command	ci retry					public
+command	ci run					public
+command	ci run-trig					public
+command	ci status					public
+command	ci trace					public
+command	ci trigger					public
+command	ci view					public
+flag	ci	--repo	-R	value		public
+flag	ci artifact	--path	-p	value	./	public
+flag	ci artifact	--repo	-R	value		public
+flag	ci cancel	--repo	-R	value		public
+flag	ci cancel job	--dry-run		bool		public
+flag	ci cancel job	--force	-f	bool		public
+flag	ci cancel job	--repo	-R	value		public
+flag	ci cancel pipeline	--dry-run		bool		public
+flag	ci cancel pipeline	--repo	-R	value		public
+flag	ci ci	--repo	-R	value		public
+flag	ci ci lint	--dry-run		bool		public
+flag	ci ci lint	--include-jobs		bool		public
+flag	ci ci lint	--ref		value		public
+flag	ci ci lint	--repo	-R	value		public
+flag	ci ci trace	--branch	-b	value		public
+flag	ci ci trace	--pipeline-id	-p	value		public
+flag	ci ci trace	--repo	-R	value		public
+flag	ci ci view	--branch	-b	value		public
+flag	ci ci view	--pipelineid	-p	value		public
+flag	ci ci view	--repo	-R	value		public
+flag	ci ci view	--web	-w	bool		public
+flag	ci config	--repo	-R	value		public
+flag	ci config compile	--repo	-R	value		hidden
+flag	ci delete	--dry-run		bool		public
+flag	ci delete	--older-than		value	0s	public
+flag	ci delete	--page		value		public
+flag	ci delete	--paginate		bool		public
+flag	ci delete	--per-page		value		public
+flag	ci delete	--repo	-R	value		public
+flag	ci delete	--source		value		public
+flag	ci delete	--status	-s	value		public
+flag	ci get	--branch	-b	value		public
+flag	ci get	--jq		value		public
+flag	ci get	--merge-request		value		public
+flag	ci get	--output	-F	value	text	public
+flag	ci get	--output-format	-o	value	text	deprecated
+flag	ci get	--pipeline-id	-p	value		public
+flag	ci get	--repo	-R	value		public
+flag	ci get	--status	-s	value		public
+flag	ci get	--with-job-details	-d	bool		public
+flag	ci get	--with-variables		bool		public
+flag	ci lint	--dry-run		bool		public
+flag	ci lint	--include-jobs		bool		public
+flag	ci lint	--ref		value		public
+flag	ci lint	--repo	-R	value		public
+flag	ci list	--jq		value		public
+flag	ci list	--name	-n	value		public
+flag	ci list	--order	-o	value	id	public
+flag	ci list	--orderBy		value	id	deprecated
+flag	ci list	--output	-F	value	text	public
+flag	ci list	--page	-p	value	1	public
+flag	ci list	--per-page	-P	value		public
+flag	ci list	--ref	-r	value		public
+flag	ci list	--repo	-R	value		public
+flag	ci list	--scope		value		public
+flag	ci list	--sha		value		public
+flag	ci list	--sort		value	desc	public
+flag	ci list	--source		value		public
+flag	ci list	--status	-s	value		public
+flag	ci list	--updated-after	-a	value		public
+flag	ci list	--updated-before	-b	value		public
+flag	ci list	--username	-u	value		public
+flag	ci list	--yaml-errors	-y	bool		public
+flag	ci retry	--branch	-b	value		public
+flag	ci retry	--pipeline-id	-p	value		public
+flag	ci retry	--repo	-R	value		public
+flag	ci run	--branch	-b	value		public
+flag	ci run	--input	-i	value		public
+flag	ci run	--mr		bool		public
+flag	ci run	--repo	-R	value		public
+flag	ci run	--variables		value		public
+flag	ci run	--variables-env		value		public
+flag	ci run	--variables-file		value		public
+flag	ci run	--variables-from	-f	value		public
+flag	ci run	--web	-w	bool		public
+flag	ci run-trig	--branch	-b	value		public
+flag	ci run-trig	--input	-i	value		public
+flag	ci run-trig	--repo	-R	value		public
+flag	ci run-trig	--token	-t	value		public
+flag	ci run-trig	--variables		value		public
+flag	ci status	--branch	-b	value		public
+flag	ci status	--compact	-c	bool		public
+flag	ci status	--jq		value		public
+flag	ci status	--live	-l	bool		public
+flag	ci status	--output	-F	value	text	public
+flag	ci status	--repo	-R	value		public
+flag	ci trace	--branch	-b	value		public
+flag	ci trace	--pipeline-id	-p	value		public
+flag	ci trace	--repo	-R	value		public
+flag	ci trigger	--branch	-b	value		public
+flag	ci trigger	--pipeline-id	-p	value		public
+flag	ci trigger	--repo	-R	value		public
+flag	ci view	--branch	-b	value		public
+flag	ci view	--pipelineid	-p	value		public
+flag	ci view	--repo	-R	value		public
+flag	ci view	--web	-w	bool		public

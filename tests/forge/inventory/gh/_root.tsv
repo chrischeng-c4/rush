@@ -1,0 +1,2 @@
+flag		--help		bool		public
+flag		--version		bool		public

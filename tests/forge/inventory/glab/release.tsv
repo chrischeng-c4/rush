@@ -1,0 +1,44 @@
+alias	release list	release ls				public
+command	release					public
+command	release create					public
+command	release delete					public
+command	release download					public
+command	release list					public
+command	release upload					public
+command	release view					public
+flag	release	--repo	-R	value		public
+flag	release create	--assets-links	-a	value		public
+flag	release create	--experimental-notes-text-or-file		value		hidden
+flag	release create	--milestone	-m	value		public
+flag	release create	--name	-n	value		public
+flag	release create	--no-close-milestone		bool		public
+flag	release create	--no-update		bool		public
+flag	release create	--notes	-N	value		public
+flag	release create	--notes-file	-F	value		public
+flag	release create	--package-name		value	release-assets	public
+flag	release create	--publish-to-catalog		bool		public
+flag	release create	--ref	-r	value		public
+flag	release create	--released-at	-D	value		public
+flag	release create	--repo	-R	value		public
+flag	release create	--tag-message	-T	value		public
+flag	release create	--use-package-registry		bool		public
+flag	release delete	--repo	-R	value		public
+flag	release delete	--with-tag	-t	bool		public
+flag	release delete	--yes	-y	bool		public
+flag	release download	--asset-name	-n	value		public
+flag	release download	--dir	-D	value	.	public
+flag	release download	--repo	-R	value		public
+flag	release list	--jq		value		public
+flag	release list	--output	-F	value	text	public
+flag	release list	--page	-p	value	1	public
+flag	release list	--per-page	-P	value	30	public
+flag	release list	--repo	-R	value		public
+flag	release list	--tag	-t	value		deprecated
+flag	release upload	--assets-links	-a	value		public
+flag	release upload	--package-name		value	release-assets	public
+flag	release upload	--repo	-R	value		public
+flag	release upload	--use-package-registry		bool		public
+flag	release view	--jq		value		public
+flag	release view	--output	-F	value	text	public
+flag	release view	--repo	-R	value		public
+flag	release view	--web	-w	bool		public

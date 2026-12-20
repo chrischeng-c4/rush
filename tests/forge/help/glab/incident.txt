@@ -1,0 +1,198 @@
+#version glab 1.106.0
+=== glab incident
+
+  Incidents track service disruptions and their resolution. List and
+  view incidents, comment on them, and subscribe, close, or reopen
+  them.
+
+  Use `--repo` to target a project other than the current one.
+
+
+  USAGE
+
+    glab incident [command] [--flags]
+
+  EXAMPLES
+
+    glab incident list
+
+  COMMANDS
+
+    close [<id> | <url>] [--flags]   Close an incident.
+    list [--flags]                   List project incidents.
+    note <incident-id> [--flags]     Comment on an incident in GitLab.
+    reopen [<id> | <url>] [--flags]  Reopen a resolved incident.
+    subscribe <id>                   Subscribe to an incident.
+    unsubscribe <id>                 Unsubscribe from an incident.
+    view <id> [--flags]              Display the title, body, and other information about an incident.
+
+  FLAGS
+
+    -h --help                        Show help for this command.
+    -R --repo                        Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident close
+
+  You can use a full GitLab URL instead of an ID.
+
+
+  USAGE
+
+    glab incident close [<id> | <url>] [--flags]
+
+  EXAMPLES
+
+    glab incident close 123
+    glab incident close https://gitlab.com/NAMESPACE/REPO/-/issues/incident/123
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident list
+
+  Defaults to open items. Use `--group` to list for a group
+  instead of the current project.
+
+
+  USAGE
+
+    glab incident list [--flags]
+
+  EXAMPLES
+
+    glab incident list --all
+    glab incident ls --all
+    glab incident list --assignee=@me
+    glab incident list --milestone release-2.0.0 --opened
+
+  FLAGS
+
+    -A --all            Get all incidents.
+    -a --assignee       Filter incident by assignee <username>.
+    --author            Filter incident by author <username>.
+    -c --closed         Get only closed incidents.
+    -C --confidential   Filter by confidential incidents.
+    -e --epic           List issues belonging to a given epic (requires --group, no pagination support).
+    -g --group          Select a group or subgroup. Ignored if a repo argument is set.
+    -h --help           Show help for this command.
+    --in                Search in: title, description. (title,description)
+    --jq                Filter JSON output with a jq expression.
+    -l --label          Filter incident by label <name>. Multiple labels can be comma-separated or specified by repeating the flag.
+    -m --milestone      Filter incident by milestone <id>.
+    --not-assignee      Filter incident by not being assigned to <username>.
+    --not-author        Filter incident by not being by author(s) <username>.
+    --not-label         Filter incident by lack of label <name>. Multiple labels can be comma-separated or specified by repeating the flag.
+    --order             Order incident by <field>. Order options: created_at, updated_at, priority, due_date, relative_position, label_priority, milestone_due, popularity, weight. (created_at)
+    -O --output         Options: 'text' or 'json'. (text)
+    -F --output-format  Options: 'details', 'ids', 'urls'. (details)
+    -p --page           Page number. (1)
+    -P --per-page       Number of items to list per page. (30)
+    -R --repo           Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --search            Search <string> in the fields defined by '--in'.
+    -s --sort           Sort direction for --order field: asc or desc. (desc)
+=== glab incident note
+
+  Opens an editor for the comment if you don't use `--message`.
+
+
+  USAGE
+
+    glab incident note <incident-id> [--flags]
+
+  EXAMPLES
+
+    glab incident note 123 --message "Looking into this now."
+    glab incident note 123
+
+  FLAGS
+
+    -h --help     Show help for this command.
+    -m --message  Message text.
+    -R --repo     Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident reopen
+
+  You can use a full GitLab URL instead of an ID.
+
+
+  USAGE
+
+    glab incident reopen [<id> | <url>] [--flags]
+
+  EXAMPLES
+
+    glab incident reopen 123
+    glab incident open 123
+    glab incident reopen https://gitlab.com/NAMESPACE/REPO/-/issues/incident/123
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident subscribe
+
+  You receive notifications when the incident is updated, commented on,
+  or has its state changed.
+
+
+  USAGE
+
+    glab incident subscribe <id> [--flags]
+
+  EXAMPLES
+
+    glab incident subscribe 123
+    glab incident sub 123
+    glab incident subscribe https://gitlab.com/OWNER/REPO/-/issues/incident/123
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident unsubscribe
+
+  You no longer receive notifications about updates to the incident.
+
+
+  USAGE
+
+    glab incident unsubscribe <id> [--flags]
+
+  EXAMPLES
+
+    glab incident unsubscribe 123
+    glab incident unsub 123
+    glab incident unsubscribe https://gitlab.com/OWNER/REPO/-/issues/incident/123
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab incident view
+
+  You can use a full GitLab URL instead of an ID. Use `--web`
+  to open in a browser.
+
+
+  USAGE
+
+    glab incident view <id> [--flags]
+
+  EXAMPLES
+
+    glab incident view 123
+    glab incident show 123
+    glab incident view --web 123
+    glab incident view --comments 123
+    glab incident view https://gitlab.com/NAMESPACE/REPO/-/issues/incident/123
+
+  FLAGS
+
+    -c --comments     Show incident comments and activities.
+    -h --help         Show help for this command.
+    --jq              Filter JSON output with a jq expression.
+    -F --output       Format output as: text, json. (text)
+    -p --page         Page number. (1)
+    -P --per-page     Number of items to list per page. (20)
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -s --system-logs  Show system activities and logs.
+    -w --web          Open incident in a browser. Uses the default browser, or the browser specified in the $BROWSER variable.

@@ -1,0 +1,10 @@
+alias	alias list	alias ls				public
+command	alias					public
+command	alias delete					public
+command	alias import					public
+command	alias list					public
+command	alias set					public
+flag	alias delete	--all		bool		public
+flag	alias import	--clobber		bool		public
+flag	alias set	--clobber		bool		public
+flag	alias set	--shell	-s	bool		public

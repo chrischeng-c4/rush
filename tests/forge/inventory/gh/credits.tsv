@@ -1,0 +1,2 @@
+command	credits					hidden
+flag	credits	--static	-s	bool		public

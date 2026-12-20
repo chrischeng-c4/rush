@@ -1,0 +1,141 @@
+alias	pr checkout	co				public
+alias	pr create	pr new				public
+alias	pr list	pr ls				public
+command	pr					public
+command	pr checkout					public
+command	pr checks					public
+command	pr close					public
+command	pr comment					public
+command	pr create					public
+command	pr diff					public
+command	pr edit					public
+command	pr list					public
+command	pr lock					public
+command	pr merge					public
+command	pr ready					public
+command	pr reopen					public
+command	pr review					public
+command	pr status					public
+command	pr unlock					public
+command	pr update-branch					public
+command	pr view					public
+flag	pr	--repo	-R	value		public
+flag	pr checkout	--branch	-b	value	[the name of the head branch]	public
+flag	pr checkout	--detach		bool		public
+flag	pr checkout	--force	-f	bool		public
+flag	pr checkout	--recurse-submodules		bool		public
+flag	pr checkout	--repo	-R	value		public
+flag	pr checks	--fail-fast		bool		public
+flag	pr checks	--jq	-q	value		public
+flag	pr checks	--json		value		public
+flag	pr checks	--repo	-R	value		public
+flag	pr checks	--required		bool		public
+flag	pr checks	--template	-t	value		public
+flag	pr checks	--watch		bool		public
+flag	pr checks	--watch	-i	bool	10	public
+flag	pr checks	--web	-w	bool		public
+flag	pr close	--comment	-c	value		public
+flag	pr close	--delete-branch	-d	bool		public
+flag	pr close	--repo	-R	value		public
+flag	pr comment	--body	-b	value		public
+flag	pr comment	--body-file	-F	value		public
+flag	pr comment	--create-if-none		bool		public
+flag	pr comment	--edit-last		bool		public
+flag	pr comment	--editor	-e	bool		public
+flag	pr comment	--repo	-R	value		public
+flag	pr comment	--web	-w	bool		public
+flag	pr create	--assignee	-a	value		public
+flag	pr create	--base	-B	value		public
+flag	pr create	--body	-b	value		public
+flag	pr create	--body-file	-F	value		public
+flag	pr create	--draft	-d	bool		public
+flag	pr create	--dry-run		bool		public
+flag	pr create	--editor	-e	bool		public
+flag	pr create	--fill	-f	bool		public
+flag	pr create	--fill-first		bool		public
+flag	pr create	--fill-verbose		bool		public
+flag	pr create	--head	-H	value	[current branch]	public
+flag	pr create	--label	-l	value		public
+flag	pr create	--milestone	-m	value		public
+flag	pr create	--no-maintainer-edit		bool		public
+flag	pr create	--project	-p	value		public
+flag	pr create	--recover		value		public
+flag	pr create	--repo	-R	value		public
+flag	pr create	--reviewer	-r	value		public
+flag	pr create	--template	-T	value		public
+flag	pr create	--title	-t	value		public
+flag	pr create	--web	-w	bool		public
+flag	pr diff	--color		value	auto	public
+flag	pr diff	--name-only		bool		public
+flag	pr diff	--patch		bool		public
+flag	pr diff	--repo	-R	value		public
+flag	pr diff	--web	-w	bool		public
+flag	pr edit	--add-assignee		value		public
+flag	pr edit	--add-label		value		public
+flag	pr edit	--add-project		value		public
+flag	pr edit	--add-reviewer		value		public
+flag	pr edit	--base	-B	value		public
+flag	pr edit	--body	-b	value		public
+flag	pr edit	--body-file	-F	value		public
+flag	pr edit	--milestone	-m	value		public
+flag	pr edit	--remove-assignee		value		public
+flag	pr edit	--remove-label		value		public
+flag	pr edit	--remove-milestone		bool		public
+flag	pr edit	--remove-project		value		public
+flag	pr edit	--remove-reviewer		value		public
+flag	pr edit	--repo	-R	value		public
+flag	pr edit	--title	-t	value		public
+flag	pr list	--app		value		public
+flag	pr list	--assignee	-a	value		public
+flag	pr list	--author	-A	value		public
+flag	pr list	--base	-B	value		public
+flag	pr list	--draft	-d	bool		public
+flag	pr list	--head	-H	value		public
+flag	pr list	--jq	-q	value		public
+flag	pr list	--json		value		public
+flag	pr list	--label	-l	value		public
+flag	pr list	--limit	-L	value	30	public
+flag	pr list	--repo	-R	value		public
+flag	pr list	--search	-S	value		public
+flag	pr list	--state	-s	value	open	public
+flag	pr list	--template	-t	value		public
+flag	pr list	--web	-w	bool		public
+flag	pr lock	--reason	-r	value		public
+flag	pr lock	--repo	-R	value		public
+flag	pr merge	--admin		bool		public
+flag	pr merge	--author-email	-A	value		public
+flag	pr merge	--auto		bool		public
+flag	pr merge	--body	-b	value		public
+flag	pr merge	--body-file	-F	value		public
+flag	pr merge	--delete-branch	-d	bool		public
+flag	pr merge	--disable-auto		bool		public
+flag	pr merge	--match-head-commit		value		public
+flag	pr merge	--merge	-m	bool		public
+flag	pr merge	--rebase	-r	bool		public
+flag	pr merge	--repo	-R	value		public
+flag	pr merge	--squash	-s	bool		public
+flag	pr merge	--subject	-t	value		public
+flag	pr ready	--repo	-R	value		public
+flag	pr ready	--undo		bool		public
+flag	pr reopen	--comment	-c	value		public
+flag	pr reopen	--repo	-R	value		public
+flag	pr review	--approve	-a	bool		public
+flag	pr review	--body	-b	value		public
+flag	pr review	--body-file	-F	value		public
+flag	pr review	--comment	-c	bool		public
+flag	pr review	--repo	-R	value		public
+flag	pr review	--request-changes	-r	bool		public
+flag	pr status	--conflict-status	-c	bool		public
+flag	pr status	--jq	-q	value		public
+flag	pr status	--json		value		public
+flag	pr status	--repo	-R	value		public
+flag	pr status	--template	-t	value		public
+flag	pr unlock	--repo	-R	value		public
+flag	pr update-branch	--rebase		bool		public
+flag	pr update-branch	--repo	-R	value		public
+flag	pr view	--comments	-c	bool		public
+flag	pr view	--jq	-q	value		public
+flag	pr view	--json		value		public
+flag	pr view	--repo	-R	value		public
+flag	pr view	--template	-t	value		public
+flag	pr view	--web	-w	bool		public

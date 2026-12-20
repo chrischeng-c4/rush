@@ -1,0 +1,603 @@
+#version gh 2.72.0
+=== gh project
+Work with GitHub Projects.
+
+The minimum required scope for the token is: `project`.
+You can verify your token scope by running `gh auth status` and
+add the `project` scope by running `gh auth refresh -s project`.
+
+
+USAGE
+  gh project <command> [flags]
+
+AVAILABLE COMMANDS
+  close:         Close a project
+  copy:          Copy a project
+  create:        Create a project
+  delete:        Delete a project
+  edit:          Edit a project
+  field-create:  Create a field in a project
+  field-delete:  Delete a field in a project
+  field-list:    List the fields in a project
+  item-add:      Add a pull request or an issue to a project
+  item-archive:  Archive an item in a project
+  item-create:   Create a draft issue item in a project
+  item-delete:   Delete an item from a project by ID
+  item-edit:     Edit an item in a project
+  item-list:     List the items in a project
+  link:          Link a project to a repository or a team
+  list:          List the projects for an owner
+  mark-template: Mark a project as a template
+  unlink:        Unlink a project from a repository or a team
+  view:          View a project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  $ gh project create --owner monalisa --title "Roadmap"
+  $ gh project view 1 --owner cli --web
+  $ gh project field-list 1 --owner cli
+  $ gh project item-list 1 --owner cli
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project close
+Close a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project close [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --undo              Reopen a closed project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Close project "1" owned by monalisa
+  $ gh project close 1 --owner monalisa
+
+  # Reopen closed project "1" owned by github
+  $ gh project close 1 --owner github --undo
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project copy
+Copy a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project copy [<number>] [flags]
+
+FLAGS
+      --drafts                Include draft issues when copying
+      --format string         Output format: {json}
+  -q, --jq expression         Filter JSON output using a jq expression
+      --source-owner string   Login of the source owner. Use "@me" for the current user.
+      --target-owner string   Login of the target owner. Use "@me" for the current user.
+  -t, --template string       Format JSON output using a Go template; see "gh help formatting"
+      --title string          Title for the new project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Copy project "1" owned by monalisa to github
+  $ gh project copy 1 --source-owner monalisa --target-owner github --title "a new project"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project create
+Create a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project create [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --title string      Title for the project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Create a new project owned by login monalisa
+  $ gh project create --owner monalisa --title "a new project"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project delete
+Delete a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project delete [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Delete the current user's project "1"
+  $ gh project delete 1 --owner "@me"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project edit
+Edit a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project edit [<number>] [flags]
+
+FLAGS
+  -d, --description string   New description of the project
+      --format string        Output format: {json}
+  -q, --jq expression        Filter JSON output using a jq expression
+      --owner string         Login of the owner. Use "@me" for the current user.
+      --readme string        New readme for the project
+  -t, --template string      Format JSON output using a Go template; see "gh help formatting"
+      --title string         New title for the project
+      --visibility string    Change project visibility: {PUBLIC|PRIVATE}
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Edit the title of monalisa's project "1"
+  $ gh project edit 1 --owner monalisa --title "New title"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project field-create
+Create a field in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project field-create [<number>] [flags]
+
+FLAGS
+      --data-type string                DataType of the new field.: {TEXT|SINGLE_SELECT|DATE|NUMBER}
+      --format string                   Output format: {json}
+  -q, --jq expression                   Filter JSON output using a jq expression
+      --name string                     Name of the new field
+      --owner string                    Login of the owner. Use "@me" for the current user.
+      --single-select-options strings   Options for SINGLE_SELECT data type
+  -t, --template string                 Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Create a field in the current user's project "1"
+  $ gh project field-create 1 --owner "@me" --name "new field" --data-type "text"
+
+  # Create a field with three options to select from for owner monalisa
+  $ gh project field-create 1 --owner monalisa --name "new field" --data-type "SINGLE_SELECT" --single-select-options "one,two,three"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project field-delete
+Delete a field in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project field-delete [flags]
+
+FLAGS
+      --format string     Output format: {json}
+      --id string         ID of the field to delete
+  -q, --jq expression     Filter JSON output using a jq expression
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project field-list
+List the fields in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project field-list [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+  -L, --limit int         Maximum number of fields to fetch (default 30)
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # List fields in the current user's project "1"
+  $ gh project field-list 1 --owner "@me"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-add
+Add a pull request or an issue to a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-add [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --url string        URL of the issue or pull request to add to the project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Add an item to monalisa's project "1"
+  $ gh project item-add 1 --owner monalisa --url https://github.com/monalisa/myproject/issues/23
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-archive
+Archive an item in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-archive [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+      --id string         ID of the item to archive
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --undo              Unarchive an item
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Archive an item in the current user's project "1"
+  $ gh project item-archive 1 --owner "@me" --id <item-ID>
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-create
+Create a draft issue item in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-create [<number>] [flags]
+
+FLAGS
+      --body string       Body for the draft issue
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --title string      Title for the draft issue
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Create a draft issue in the current user's project "1"
+  $ gh project item-create 1 --owner "@me" --title "new item" --body "new item body"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-delete
+Delete an item from a project by ID
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-delete [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+      --id string         ID of the item to delete
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Delete an item in the current user's project "1"
+  $ gh project item-delete 1 --owner "@me" --id <item-id>
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-edit
+Edit either a draft issue or a project item. Both usages require the ID of the item to edit.
+
+For non-draft issues, the ID of the project is also required, and only a single field value can be updated per invocation.
+
+Remove project item field value using `--clear` flag.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-edit [flags]
+
+FLAGS
+      --body string                      Body of the draft issue item
+      --clear                            Remove field value
+      --date string                      Date value for the field (YYYY-MM-DD)
+      --field-id string                  ID of the field to update
+      --format string                    Output format: {json}
+      --id string                        ID of the item to edit
+      --iteration-id string              ID of the iteration value to set on the field
+  -q, --jq expression                    Filter JSON output using a jq expression
+      --number float                     Number value for the field
+      --project-id string                ID of the project to which the field belongs to
+      --single-select-option-id string   ID of the single select option value to set on the field
+  -t, --template string                  Format JSON output using a Go template; see "gh help formatting"
+      --text string                      Text value for the field
+      --title string                     Title of the draft issue item
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Edit an item's text field value
+  $ gh project item-edit --id <item-id> --field-id <field-id> --project-id <project-id> --text "new text"
+
+  # Clear an item's field value
+  $ gh project item-edit --id <item-id> --field-id <field-id> --project-id <project-id> --clear
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project item-list
+List the items in a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project item-list [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+  -L, --limit int         Maximum number of items to fetch (default 30)
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # List the items in the current users's project "1"
+  $ gh project item-list 1 --owner "@me"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project link
+Link a project to a repository or a team
+
+USAGE
+  gh project link [<number>] [flags]
+
+FLAGS
+      --owner string   Login of the owner. Use "@me" for the current user.
+  -R, --repo string    The repository to be linked to this project
+  -T, --team string    The team to be linked to this project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Link monalisa's project 1 to her repository "my_repo"
+  $ gh project link 1 --owner monalisa --repo my_repo
+
+  # Link monalisa's organization's project 1 to her team "my_team"
+  $ gh project link 1 --owner my_organization --team my_team
+
+  # Link monalisa's project 1 to the repository of current directory if neither --repo nor --team is specified
+  $ gh project link 1
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project list
+List the projects for an owner
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project list [flags]
+
+ALIASES
+  gh project ls
+
+FLAGS
+      --closed            Include closed projects
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+  -L, --limit int         Maximum number of projects to fetch (default 30)
+      --owner string      Login of the owner
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open projects list in the browser
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # List the current user's projects
+  $ gh project list
+
+  # List the projects for org github including closed projects
+  $ gh project list --owner github --closed
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project mark-template
+Mark a project as a template
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project mark-template [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the org owner.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+      --undo              Unmark the project as a template.
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Mark the github org's project "1" as a template
+  $ gh project mark-template 1 --owner "github"
+
+  # Unmark the github org's project "1" as a template
+  $ gh project mark-template 1 --owner "github" --undo
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project unlink
+Unlink a project from a repository or a team
+
+USAGE
+  gh project unlink [<number>] [flags]
+
+FLAGS
+      --owner string   Login of the owner. Use "@me" for the current user.
+  -R, --repo string    The repository to be unlinked from this project
+  -T, --team string    The team to be unlinked from this project
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Unlink monalisa's project 1 from her repository "my_repo"
+  $ gh project unlink 1 --owner monalisa --repo my_repo
+
+  # Unlink monalisa's organization's project 1 from her team "my_team"
+  $ gh project unlink 1 --owner my_organization --team my_team
+
+  # Unlink monalisa's project 1 from the repository of current directory if neither --repo nor --team is specified
+  $ gh project unlink 1
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh project view
+View a project
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh project view [<number>] [flags]
+
+FLAGS
+      --format string     Output format: {json}
+  -q, --jq expression     Filter JSON output using a jq expression
+      --owner string      Login of the owner. Use "@me" for the current user.
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open a project in the browser
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # View the current user's project "1"
+  $ gh project view 1
+
+  # Open user monalisa's project "1" in the browser
+  $ gh project view 1 --owner monalisa --web
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

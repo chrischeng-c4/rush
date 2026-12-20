@@ -1,0 +1,38 @@
+alias	token create	token new				public
+alias	token list	token ls				public
+alias	token revoke	token rm				public
+alias	token rotate	token rot				public
+command	token					public
+command	token create					public
+command	token list					public
+command	token revoke					public
+command	token rotate					public
+flag	token	--repo	-R	value		public
+flag	token create	--access-level	-A	value	no	public
+flag	token create	--description		value		public
+flag	token create	--duration	-D	value	30d	public
+flag	token create	--expires-at	-E	value	0001-01-01	public
+flag	token create	--group	-g	value		public
+flag	token create	--jq		value		public
+flag	token create	--output	-F	value	text	public
+flag	token create	--repo	-R	value		public
+flag	token create	--scope	-S	value	[read_repository]	public
+flag	token create	--user	-U	value		public
+flag	token list	--active	-a	bool		public
+flag	token list	--group	-g	value		public
+flag	token list	--jq		value		public
+flag	token list	--output	-F	value	text	public
+flag	token list	--repo	-R	value		public
+flag	token list	--user	-U	value		public
+flag	token revoke	--group	-g	value		public
+flag	token revoke	--jq		value		public
+flag	token revoke	--output	-F	value	text	public
+flag	token revoke	--repo	-R	value		public
+flag	token revoke	--user	-U	value		public
+flag	token rotate	--duration	-D	value	30d	public
+flag	token rotate	--expires-at	-E	value	0001-01-01	public
+flag	token rotate	--group	-g	value		public
+flag	token rotate	--jq		value		public
+flag	token rotate	--output	-F	value	text	public
+flag	token rotate	--repo	-R	value		public
+flag	token rotate	--user	-U	value		public

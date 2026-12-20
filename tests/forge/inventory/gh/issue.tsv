@@ -1,0 +1,95 @@
+alias	issue create	issue new				public
+alias	issue list	issue ls				public
+command	issue					public
+command	issue close					public
+command	issue comment					public
+command	issue create					public
+command	issue delete					public
+command	issue develop					public
+command	issue edit					public
+command	issue list					public
+command	issue lock					public
+command	issue pin					public
+command	issue reopen					public
+command	issue status					public
+command	issue transfer					public
+command	issue unlock					public
+command	issue unpin					public
+command	issue view					public
+flag	issue	--repo	-R	value		public
+flag	issue close	--comment	-c	value		public
+flag	issue close	--reason	-r	value		public
+flag	issue close	--repo	-R	value		public
+flag	issue comment	--body	-b	value		public
+flag	issue comment	--body-file	-F	value		public
+flag	issue comment	--create-if-none		bool		public
+flag	issue comment	--edit-last		bool		public
+flag	issue comment	--editor	-e	bool		public
+flag	issue comment	--repo	-R	value		public
+flag	issue comment	--web	-w	bool		public
+flag	issue create	--assignee	-a	value		public
+flag	issue create	--body	-b	value		public
+flag	issue create	--body-file	-F	value		public
+flag	issue create	--editor	-e	bool		public
+flag	issue create	--label	-l	value		public
+flag	issue create	--milestone	-m	value		public
+flag	issue create	--project	-p	value		public
+flag	issue create	--recover		value		public
+flag	issue create	--repo	-R	value		public
+flag	issue create	--template	-T	value		public
+flag	issue create	--title	-t	value		public
+flag	issue create	--web	-w	bool		public
+flag	issue delete	--confirm		bool	false	deprecated
+flag	issue delete	--repo	-R	value		public
+flag	issue delete	--yes		bool		public
+flag	issue develop	--base	-b	value		public
+flag	issue develop	--branch-repo		value		public
+flag	issue develop	--checkout	-c	bool		public
+flag	issue develop	--issue-repo	-i	value		deprecated
+flag	issue develop	--list	-l	bool		public
+flag	issue develop	--name	-n	value		public
+flag	issue develop	--repo	-R	value		public
+flag	issue edit	--add-assignee		value		public
+flag	issue edit	--add-label		value		public
+flag	issue edit	--add-project		value		public
+flag	issue edit	--body	-b	value		public
+flag	issue edit	--body-file	-F	value		public
+flag	issue edit	--milestone	-m	value		public
+flag	issue edit	--remove-assignee		value		public
+flag	issue edit	--remove-label		value		public
+flag	issue edit	--remove-milestone		bool		public
+flag	issue edit	--remove-project		value		public
+flag	issue edit	--repo	-R	value		public
+flag	issue edit	--title	-t	value		public
+flag	issue list	--app		value		public
+flag	issue list	--assignee	-a	value		public
+flag	issue list	--author	-A	value		public
+flag	issue list	--jq	-q	value		public
+flag	issue list	--json		value		public
+flag	issue list	--label	-l	value		public
+flag	issue list	--limit	-L	value	30	public
+flag	issue list	--mention		value		public
+flag	issue list	--milestone	-m	value		public
+flag	issue list	--repo	-R	value		public
+flag	issue list	--search	-S	value		public
+flag	issue list	--state	-s	value	open	public
+flag	issue list	--template	-t	value		public
+flag	issue list	--web	-w	bool		public
+flag	issue lock	--reason	-r	value		public
+flag	issue lock	--repo	-R	value		public
+flag	issue pin	--repo	-R	value		public
+flag	issue reopen	--comment	-c	value		public
+flag	issue reopen	--repo	-R	value		public
+flag	issue status	--jq	-q	value		public
+flag	issue status	--json		value		public
+flag	issue status	--repo	-R	value		public
+flag	issue status	--template	-t	value		public
+flag	issue transfer	--repo	-R	value		public
+flag	issue unlock	--repo	-R	value		public
+flag	issue unpin	--repo	-R	value		public
+flag	issue view	--comments	-c	bool		public
+flag	issue view	--jq	-q	value		public
+flag	issue view	--json		value		public
+flag	issue view	--repo	-R	value		public
+flag	issue view	--template	-t	value		public
+flag	issue view	--web	-w	bool		public

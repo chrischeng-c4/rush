@@ -1,0 +1,12 @@
+command	api					public
+flag	api	--field	-F	value		public
+flag	api	--form		value		public
+flag	api	--header	-H	value		public
+flag	api	--hostname		value		public
+flag	api	--include	-i	bool		public
+flag	api	--input		value		public
+flag	api	--method	-X	value	GET	public
+flag	api	--output		value	json	public
+flag	api	--paginate		bool		public
+flag	api	--raw-field	-f	value		public
+flag	api	--silent		bool		public

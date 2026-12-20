@@ -1,0 +1,52 @@
+alias	incident close	incident resolve				public
+alias	incident list	incident ls				public
+alias	incident note	incident comment				public
+alias	incident reopen	incident open				public
+alias	incident subscribe	incident sub				public
+alias	incident unsubscribe	incident unsub				public
+alias	incident view	incident show				public
+command	incident					public
+command	incident close					public
+command	incident list					public
+command	incident note					public
+command	incident reopen					public
+command	incident subscribe					public
+command	incident unsubscribe					public
+command	incident view					public
+flag	incident	--repo	-R	value		public
+flag	incident close	--repo	-R	value		public
+flag	incident list	--all	-A	bool		public
+flag	incident list	--assignee	-a	value		public
+flag	incident list	--author		value		public
+flag	incident list	--closed	-c	bool		public
+flag	incident list	--confidential	-C	bool		public
+flag	incident list	--epic	-e	value		public
+flag	incident list	--group	-g	value		public
+flag	incident list	--in		value	title,description	public
+flag	incident list	--jq		value		public
+flag	incident list	--label	-l	value		public
+flag	incident list	--milestone	-m	value		public
+flag	incident list	--not-assignee		value		public
+flag	incident list	--not-author		value		public
+flag	incident list	--not-label		value		public
+flag	incident list	--order		value	created_at	public
+flag	incident list	--output	-O	value	text	public
+flag	incident list	--output-format	-F	value	details	public
+flag	incident list	--page	-p	value	1	public
+flag	incident list	--per-page	-P	value	30	public
+flag	incident list	--repo	-R	value		public
+flag	incident list	--search		value		public
+flag	incident list	--sort	-s	value	desc	public
+flag	incident note	--message	-m	value		public
+flag	incident note	--repo	-R	value		public
+flag	incident reopen	--repo	-R	value		public
+flag	incident subscribe	--repo	-R	value		public
+flag	incident unsubscribe	--repo	-R	value		public
+flag	incident view	--comments	-c	bool		public
+flag	incident view	--jq		value		public
+flag	incident view	--output	-F	value	text	public
+flag	incident view	--page	-p	value	1	public
+flag	incident view	--per-page	-P	value	20	public
+flag	incident view	--repo	-R	value		public
+flag	incident view	--system-logs	-s	bool		public
+flag	incident view	--web	-w	bool		public

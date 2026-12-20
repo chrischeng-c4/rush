@@ -1,0 +1,12 @@
+alias	todo list	todo ls				public
+command	todo					public
+command	todo done					public
+command	todo list					public
+flag	todo done	--all		bool		public
+flag	todo list	--action	-a	value		public
+flag	todo list	--jq		value		public
+flag	todo list	--output	-F	value	text	public
+flag	todo list	--page	-p	value	1	public
+flag	todo list	--per-page	-P	value	30	public
+flag	todo list	--state	-s	value	pending	public
+flag	todo list	--type	-t	value		public

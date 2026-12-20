@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod daemon;
+pub mod mock;
 pub mod zsh;
 
 use std::path::{Path, PathBuf};

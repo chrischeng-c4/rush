@@ -1,0 +1,143 @@
+alias	repo autolink create	repo autolink new				public
+alias	repo autolink list	repo autolink ls				public
+alias	repo create	repo new				public
+alias	repo deploy-key list	repo deploy-key ls				public
+alias	repo gitignore list	repo gitignore ls				public
+alias	repo license list	repo license ls				public
+alias	repo list	repo ls				public
+command	repo					public
+command	repo archive					public
+command	repo autolink					public
+command	repo autolink create					public
+command	repo autolink delete					public
+command	repo autolink list					public
+command	repo autolink view					public
+command	repo clone					public
+command	repo create					public
+command	repo credits					hidden
+command	repo delete					public
+command	repo deploy-key					public
+command	repo deploy-key add					public
+command	repo deploy-key delete					public
+command	repo deploy-key list					public
+command	repo edit					public
+command	repo fork					public
+command	repo garden					hidden
+command	repo gitignore					public
+command	repo gitignore list					public
+command	repo gitignore view					public
+command	repo license					public
+command	repo license list					public
+command	repo license view					public
+command	repo list					public
+command	repo rename					public
+command	repo set-default					public
+command	repo sync					public
+command	repo unarchive					public
+command	repo view					public
+flag	repo archive	--confirm		bool	false	deprecated
+flag	repo archive	--yes	-y	bool		public
+flag	repo autolink	--repo	-R	value		public
+flag	repo autolink create	--numeric	-n	bool		public
+flag	repo autolink create	--repo	-R	value		public
+flag	repo autolink delete	--repo	-R	value		public
+flag	repo autolink delete	--yes		bool		public
+flag	repo autolink list	--jq	-q	value		public
+flag	repo autolink list	--json		value		public
+flag	repo autolink list	--repo	-R	value		public
+flag	repo autolink list	--template	-t	value		public
+flag	repo autolink list	--web	-w	bool		public
+flag	repo autolink view	--jq	-q	value		public
+flag	repo autolink view	--json		value		public
+flag	repo autolink view	--repo	-R	value		public
+flag	repo autolink view	--template	-t	value		public
+flag	repo clone	--upstream-remote-name	-u	value	upstream	public
+flag	repo create	--add-readme		bool		public
+flag	repo create	--clone	-c	bool		public
+flag	repo create	--confirm	-y	bool	false	deprecated
+flag	repo create	--description	-d	value		public
+flag	repo create	--disable-issues		bool		public
+flag	repo create	--disable-wiki		bool		public
+flag	repo create	--enable-issues		bool	true	deprecated
+flag	repo create	--enable-wiki		bool	true	deprecated
+flag	repo create	--gitignore	-g	value		public
+flag	repo create	--homepage	-h	value		public
+flag	repo create	--include-all-branches		bool		public
+flag	repo create	--internal		bool		public
+flag	repo create	--license	-l	value		public
+flag	repo create	--private		bool		public
+flag	repo create	--public		bool		public
+flag	repo create	--push		bool		public
+flag	repo create	--remote	-r	value		public
+flag	repo create	--source	-s	value		public
+flag	repo create	--team	-t	value		public
+flag	repo create	--template	-p	value		public
+flag	repo credits	--static	-s	bool		public
+flag	repo delete	--confirm		bool	false	deprecated
+flag	repo delete	--yes		bool		public
+flag	repo deploy-key	--repo	-R	value		public
+flag	repo deploy-key add	--allow-write	-w	bool		public
+flag	repo deploy-key add	--repo	-R	value		public
+flag	repo deploy-key add	--title	-t	value		public
+flag	repo deploy-key delete	--repo	-R	value		public
+flag	repo deploy-key list	--jq	-q	value		public
+flag	repo deploy-key list	--json		value		public
+flag	repo deploy-key list	--repo	-R	value		public
+flag	repo deploy-key list	--template	-t	value		public
+flag	repo edit	--accept-visibility-change-consequences		bool		public
+flag	repo edit	--add-topic		value		public
+flag	repo edit	--allow-forking		bool		public
+flag	repo edit	--allow-update-branch		bool		public
+flag	repo edit	--default-branch		value		public
+flag	repo edit	--delete-branch-on-merge		bool		public
+flag	repo edit	--description	-d	value		public
+flag	repo edit	--enable-advanced-security		bool		public
+flag	repo edit	--enable-auto-merge		bool		public
+flag	repo edit	--enable-discussions		bool		public
+flag	repo edit	--enable-issues		bool		public
+flag	repo edit	--enable-merge-commit		bool		public
+flag	repo edit	--enable-projects		bool		public
+flag	repo edit	--enable-rebase-merge		bool		public
+flag	repo edit	--enable-secret-scanning		bool		public
+flag	repo edit	--enable-secret-scanning-push-protection		bool		public
+flag	repo edit	--enable-squash-merge		bool		public
+flag	repo edit	--enable-wiki		bool		public
+flag	repo edit	--homepage	-h	value		public
+flag	repo edit	--remove-topic		value		public
+flag	repo edit	--template		bool		public
+flag	repo edit	--visibility		value		public
+flag	repo fork	--clone		bool		public
+flag	repo fork	--default-branch-only		bool		public
+flag	repo fork	--fork-name		value		public
+flag	repo fork	--org		value		public
+flag	repo fork	--remote		bool		public
+flag	repo fork	--remote-name		value	origin	public
+flag	repo license view	--web	-w	bool		public
+flag	repo list	--archived		bool		public
+flag	repo list	--fork		bool		public
+flag	repo list	--jq	-q	value		public
+flag	repo list	--json		value		public
+flag	repo list	--language	-l	value		public
+flag	repo list	--limit	-L	value	30	public
+flag	repo list	--no-archived		bool		public
+flag	repo list	--private		bool	false	deprecated
+flag	repo list	--public		bool	false	deprecated
+flag	repo list	--source		bool		public
+flag	repo list	--template	-t	value		public
+flag	repo list	--topic		value		public
+flag	repo list	--visibility		value		public
+flag	repo rename	--confirm		bool	false	deprecated
+flag	repo rename	--repo	-R	value		public
+flag	repo rename	--yes	-y	bool		public
+flag	repo set-default	--unset	-u	bool		public
+flag	repo set-default	--view	-v	bool		public
+flag	repo sync	--branch	-b	value	[default branch]	public
+flag	repo sync	--force		bool		public
+flag	repo sync	--source	-s	value		public
+flag	repo unarchive	--confirm		bool	false	deprecated
+flag	repo unarchive	--yes	-y	bool		public
+flag	repo view	--branch	-b	value		public
+flag	repo view	--jq	-q	value		public
+flag	repo view	--json		value		public
+flag	repo view	--template	-t	value		public
+flag	repo view	--web	-w	bool		public

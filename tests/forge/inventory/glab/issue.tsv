@@ -1,0 +1,106 @@
+alias	issue board create	issue board new				public
+alias	issue create	issue new				public
+alias	issue delete	issue del				public
+alias	issue list	issue ls				public
+alias	issue note	issue comment				public
+alias	issue reopen	issue open				public
+alias	issue subscribe	issue sub				public
+alias	issue unsubscribe	issue unsub				public
+alias	issue view	issue show				public
+command	issue					public
+command	issue board					public
+command	issue board create					public
+command	issue board view					public
+command	issue close					public
+command	issue create					public
+command	issue delete					public
+command	issue list					public
+command	issue note					public
+command	issue reopen					public
+command	issue subscribe					public
+command	issue unsubscribe					public
+command	issue update					public
+command	issue view					public
+flag	issue	--repo	-R	value		public
+flag	issue board	--repo	-R	value		public
+flag	issue board create	--name	-n	value		public
+flag	issue board create	--repo	-R	value		public
+flag	issue board view	--assignee	-a	value		public
+flag	issue board view	--labels	-l	value		public
+flag	issue board view	--milestone	-m	value		public
+flag	issue board view	--repo	-R	value		public
+flag	issue close	--repo	-R	value		public
+flag	issue create	--assignee	-a	value		public
+flag	issue create	--confidential	-c	bool		public
+flag	issue create	--description	-d	value		public
+flag	issue create	--due-date		value		public
+flag	issue create	--epic		value		public
+flag	issue create	--label	-l	value		public
+flag	issue create	--link-type		value	relates_to	public
+flag	issue create	--linked-issues		value		public
+flag	issue create	--linked-mr		value		public
+flag	issue create	--milestone	-m	value		public
+flag	issue create	--no-editor		bool		public
+flag	issue create	--recover		bool		public
+flag	issue create	--repo	-R	value		public
+flag	issue create	--template		value		public
+flag	issue create	--time-estimate	-e	value		public
+flag	issue create	--time-spent	-s	value		public
+flag	issue create	--title	-t	value		public
+flag	issue create	--web		bool		public
+flag	issue create	--weight	-w	value		public
+flag	issue create	--yes	-y	bool		public
+flag	issue delete	--repo	-R	value		public
+flag	issue list	--all	-A	bool		public
+flag	issue list	--assignee	-a	value		public
+flag	issue list	--author		value		public
+flag	issue list	--closed	-c	bool		public
+flag	issue list	--confidential	-C	bool		public
+flag	issue list	--epic	-e	value		public
+flag	issue list	--group	-g	value		public
+flag	issue list	--in		value	title,description	public
+flag	issue list	--issue-type	-t	value		public
+flag	issue list	--iteration	-i	value		public
+flag	issue list	--jq		value		public
+flag	issue list	--label	-l	value		public
+flag	issue list	--milestone	-m	value		public
+flag	issue list	--mine	-M	bool	false	deprecated
+flag	issue list	--not-assignee		value		public
+flag	issue list	--not-author		value		public
+flag	issue list	--not-label		value		public
+flag	issue list	--opened	-o	bool	false	deprecated
+flag	issue list	--order		value	created_at	public
+flag	issue list	--output	-O	value	text	public
+flag	issue list	--output-format	-F	value	details	public
+flag	issue list	--page	-p	value	1	public
+flag	issue list	--per-page	-P	value	30	public
+flag	issue list	--repo	-R	value		public
+flag	issue list	--search		value		public
+flag	issue list	--sort	-s	value	desc	public
+flag	issue note	--message	-m	value		public
+flag	issue note	--repo	-R	value		public
+flag	issue reopen	--repo	-R	value		public
+flag	issue subscribe	--repo	-R	value		public
+flag	issue unsubscribe	--repo	-R	value		public
+flag	issue update	--assignee	-a	value		public
+flag	issue update	--confidential	-c	bool		public
+flag	issue update	--description	-d	value		public
+flag	issue update	--due-date		value		public
+flag	issue update	--label	-l	value		public
+flag	issue update	--lock-discussion		bool		public
+flag	issue update	--milestone	-m	value		public
+flag	issue update	--public	-p	bool		public
+flag	issue update	--repo	-R	value		public
+flag	issue update	--title	-t	value		public
+flag	issue update	--unassign		bool		public
+flag	issue update	--unlabel	-u	value		public
+flag	issue update	--unlock-discussion		bool		public
+flag	issue update	--weight	-w	value		public
+flag	issue view	--comments	-c	bool		public
+flag	issue view	--jq		value		public
+flag	issue view	--output	-F	value	text	public
+flag	issue view	--page	-p	value	1	public
+flag	issue view	--per-page	-P	value	20	public
+flag	issue view	--repo	-R	value		public
+flag	issue view	--system-logs	-s	bool		public
+flag	issue view	--web	-w	bool		public

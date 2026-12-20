@@ -1,0 +1,9 @@
+alias	config list	config ls				public
+command	config					public
+command	config clear-cache					public
+command	config get					public
+command	config list					public
+command	config set					public
+flag	config get	--host	-h	value		public
+flag	config list	--host	-h	value		public
+flag	config set	--host	-h	value		public

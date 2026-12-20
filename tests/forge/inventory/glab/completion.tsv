@@ -1,0 +1,3 @@
+command	completion					public
+flag	completion	--no-desc		bool		public
+flag	completion	--shell	-s	value	bash	public

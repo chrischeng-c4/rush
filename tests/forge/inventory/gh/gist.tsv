@@ -1,0 +1,28 @@
+alias	gist create	gist new				public
+alias	gist list	gist ls				public
+command	gist					public
+command	gist clone					public
+command	gist create					public
+command	gist delete					public
+command	gist edit					public
+command	gist list					public
+command	gist rename					public
+command	gist view					public
+flag	gist create	--desc	-d	value		public
+flag	gist create	--filename	-f	value		public
+flag	gist create	--public	-p	bool	secret	public
+flag	gist create	--web	-w	bool		public
+flag	gist delete	--yes		bool		public
+flag	gist edit	--add	-a	value		public
+flag	gist edit	--desc	-d	value		public
+flag	gist edit	--filename	-f	value		public
+flag	gist edit	--remove	-r	value		public
+flag	gist list	--filter		value		public
+flag	gist list	--include-content		bool		public
+flag	gist list	--limit	-L	value	10	public
+flag	gist list	--public		bool		public
+flag	gist list	--secret		bool		public
+flag	gist view	--filename	-f	value		public
+flag	gist view	--files		bool		public
+flag	gist view	--raw	-r	bool		public
+flag	gist view	--web	-w	bool		public

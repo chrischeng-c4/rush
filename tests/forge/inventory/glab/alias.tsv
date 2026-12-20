@@ -1,0 +1,5 @@
+command	alias					public
+command	alias delete					public
+command	alias list					public
+command	alias set					public
+flag	alias set	--shell	-s	bool		public

@@ -1,0 +1,183 @@
+#version gh 2.72.0
+=== gh label
+Work with GitHub labels.
+
+USAGE
+  gh label <command> [flags]
+
+AVAILABLE COMMANDS
+  clone:         Clones labels from one repository to another
+  create:        Create a new label
+  delete:        Delete a label from a repository
+  edit:          Edit a label
+  list:          List labels in a repository
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh label clone
+Clones labels from a source repository to a destination repository on GitHub.
+By default, the destination repository is the current repository.
+
+All labels from the source repository will be copied to the destination
+repository. Labels in the destination repository that are not in the source
+repository will not be deleted or modified.
+
+Labels from the source repository that already exist in the destination
+repository will be skipped. You can overwrite existing labels in the
+destination repository using the `--force` flag.
+
+
+USAGE
+  gh label clone <source-repository> [flags]
+
+FLAGS
+  -f, --force   Overwrite labels in the destination repository
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Clone and overwrite labels from cli/cli repository into the current repository
+  $ gh label clone cli/cli --force
+
+  # Clone labels from cli/cli repository into a octocat/cli repository
+  $ gh label clone cli/cli --repo octocat/cli
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh label create
+Create a new label on GitHub, or update an existing one with `--force`.
+
+Must specify name for the label. The description and color are optional.
+If a color isn't provided, a random one will be chosen.
+
+The label color needs to be 6 character hex value.
+
+
+USAGE
+  gh label create <name> [flags]
+
+FLAGS
+  -c, --color string         Color of the label
+  -d, --description string   Description of the label
+  -f, --force                Update the label color and description if label already exists
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Create new bug label
+  $ gh label create bug --description "Something isn't working" --color E99695
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh label delete
+Delete a label from a repository
+
+USAGE
+  gh label delete <name> [flags]
+
+FLAGS
+  --yes   Confirm deletion without prompting
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh label edit
+Update a label on GitHub.
+
+A label can be renamed using the `--name` flag.
+
+The label color needs to be 6 character hex value.
+
+
+USAGE
+  gh label edit <name> [flags]
+
+FLAGS
+  -c, --color string         Color of the label
+  -d, --description string   Description of the label
+  -n, --name string          New name of the label
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Update the color of the bug label
+  $ gh label edit bug --color FF0000
+
+  # Rename and edit the description of the bug label
+  $ gh label edit bug --name big-bug --description "Bigger than normal bug"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh label list
+Display labels in a GitHub repository.
+
+When using the `--search` flag results are sorted by best match of the query.
+This behavior cannot be configured with the `--order` or `--sort` flags.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh label list [flags]
+
+ALIASES
+  gh label ls
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -L, --limit int         Maximum number of labels to fetch (default 30)
+      --order string      Order of labels returned: {asc|desc} (default "asc")
+  -S, --search string     Search label names and descriptions
+      --sort string       Sort fetched labels: {created|name} (default "created")
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               List labels in the web browser
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  color, createdAt, description, id, isDefault, name, updatedAt, url
+
+EXAMPLES
+  # Sort labels by name
+  $ gh label list --sort name
+
+  # Find labels with "bug" in the name or description
+  $ gh label list --search bug
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

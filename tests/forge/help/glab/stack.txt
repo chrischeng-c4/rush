@@ -1,0 +1,399 @@
+#version glab 1.106.0
+=== glab stack
+
+  Stacked diffs are a way of creating small changes that build upon each other to ultimately deliver a feature. This
+  kind of workflow can be used to accelerate development time by continuing to build upon your changes, while earlier
+  changes in the stack are reviewed and updated based on feedback.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack <command> [command] [--flags]
+
+  EXAMPLES
+
+    glab stack create cool-new-feature
+    glab stack sync
+
+  COMMANDS
+
+    amend [--flags]                   Save more changes to a stacked diff. (EXPERIMENTAL)
+    create                            Create a new stacked diff. (EXPERIMENTAL)
+    first                             Moves to the first diff in the stack. (EXPERIMENTAL)
+    infer <revision-range> [--flags]  Add layers to a stack based on a range of commits. (EXPERIMENTAL)
+    last                              Moves to the last diff in the stack. (EXPERIMENTAL)
+    list                              Lists all entries in the stack. (EXPERIMENTAL)
+    move                              Moves to any selected entry in the stack. (EXPERIMENTAL)
+    next                              Moves to the next diff in the stack. (EXPERIMENTAL)
+    prev                              Moves to the previous diff in the stack. (EXPERIMENTAL)
+    reorder                           Reorder a stack of merge requests. (EXPERIMENTAL)
+    save [--flags]                    Save your progress within a stacked diff. (EXPERIMENTAL)
+    switch [stack-name]               Switch between stacks. (EXPERIMENTAL)
+    sync [--flags]                    Sync and submit progress on a stacked diff. (EXPERIMENTAL)
+
+  FLAGS
+
+    -h --help                         Show help for this command.
+    -R --repo                         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack amend
+
+  Add more changes to an existing stacked diff.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack amend [--flags]
+
+  EXAMPLES
+
+    # Amend diff with currently staged changes
+    glab stack amend -m "Fix a function"
+
+    # Add specified file to staged changes and amend diff
+    glab stack amend newfile -m "forgot to add this"
+
+    # Add all tracked files to staged changes and amend diff
+    glab stack amend -a -m "fixed a function in exisiting file"
+
+    # Add all tracked and untracked files to staged changes and amend diff
+    glab stack amend . -m "refactored file into new files"
+
+    # Reword the commit message without adding any files
+    glab stack amend --reword -m "updated commit message"
+
+  FLAGS
+
+    -a --all          Automatically stage modified and deleted tracked files.
+    -d --description  A description of the change.
+    -h --help         Show help for this command.
+    -m --message      Alias for the description flag.
+    --no-verify       Bypass the pre-commit and commit-msg hooks of git-commit(1).
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --reword          Only update the commit message without staging any files.
+=== glab stack create
+
+  Create a new stacked diff. Adds metadata to your `./.git/stacked` directory.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack create [--flags]
+
+  EXAMPLES
+
+    glab stack create cool-new-feature
+    glab stack new cool-new-feature
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack first
+
+  Moves to the first diff in the stack, and checks out that branch.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack first [--flags]
+
+  EXAMPLES
+
+    glab stack first
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack infer
+
+  Add layers to a stack based on a range of commits.
+  This will append layers to an existing stack, or create a new one if needed.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack infer <revision-range> [--flags]
+
+  EXAMPLES
+
+    # Commit range syntax is similar to "git rev-list".
+    # The start of the range must be a branch name (not a relative ref like HEAD~5).
+
+    # Infer stack from commits between main and current branch
+    glab stack infer main..HEAD
+
+    # Infer stack from commits on a feature branch since it diverged from develop
+    glab stack infer develop..HEAD
+
+    # Create a new stack with a specific name
+    glab stack infer --name feature-stack main..HEAD
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -n --name  Name for the new stack (used when creating a stack)
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack last
+
+  Moves to the last diff in the stack, and checks out that branch.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack last [--flags]
+
+  EXAMPLES
+
+    glab stack last
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack list
+
+  Lists all entries in the stack. To select a different revision, use a command like 'stack move'.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack list [--flags]
+
+  EXAMPLES
+
+    glab stack list
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack move
+
+  Shows a menu with a fuzzy finder to select a stack.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack move [--flags]
+
+  EXAMPLES
+
+    glab stack move
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack next
+
+  Moves to the next diff in the stack, and checks out that branch.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack next [--flags]
+
+  EXAMPLES
+
+    glab stack next
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack prev
+
+  Moves to the previous diff in the stack, and checks out that branch.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack prev [--flags]
+
+  EXAMPLES
+
+    glab stack prev
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack reorder
+
+  Reorder how the current stack's merge requests are merged.
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack reorder [--flags]
+
+  EXAMPLES
+
+    glab stack reorder
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack save
+
+  Save your current progress with a diff on the stack.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack save [--flags]
+
+  EXAMPLES
+
+    # Save currently staged changes as diff with description
+    glab stack save -m "added a function"
+
+    # Add specified file to staged changes and save diff
+    glab stack save added_file
+
+    # Add all tracked files to staged changes and save diff
+    glab stack save -a -m "added a function to exisiting file"
+
+    # Add all tracked and untracked files to staged changes and save diff
+    glab stack save . -m "added new file"
+
+  FLAGS
+
+    -a --all          Automatically stage modified and deleted tracked files.
+    -d --description  Description of the change.
+    -h --help         Show help for this command.
+    -m --message      Alias for the description flag.
+    --no-verify       Bypass the pre-commit and commit-msg hooks of git-commit(1).
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack switch
+
+  Switch between stacks to work on another stack created with "glab stack create".
+  When stack-name is omitted, choose from the list of all stacks.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack switch [stack-name] [--flags]
+
+  EXAMPLES
+
+    # Interactively pick from the list of available stacks.
+    glab stack switch
+
+    # Switch to a specific stack by name.
+    glab stack switch <stack-name>
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab stack sync
+
+  Sync and submit progress on a stacked diff. This command runs these steps:
+
+  1. Optional. If working in a fork, select whether to push to the fork,
+     or the upstream repository.
+  1. Optional. If --update-base is set, rebases the entire stack onto the
+     latest version of the base branch.
+  1. Pushes any amended changes to their merge requests.
+  1. Rebases any changes that happened previously in the stack.
+  1. Creates merge requests for branches that don't have one yet,
+     unless --skip-mr-creation is set.
+  1. Removes any branches that were already merged, or with a closed merge request.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab stack sync [--flags]
+
+  EXAMPLES
+
+    glab stack sync
+    glab stack sync --no-verify
+    glab stack sync --update-base
+    glab stack sync --skip-mr-creation
+    glab stack sync --assignee user1,user2
+    glab stack sync --label bug,priority::high
+    glab stack sync --reviewer user1 --reviewer user2
+
+  FLAGS
+
+    -a --assignee       Assign merge request to people by their `usernames`. Multiple usernames can be comma-separated or specified by repeating the flag.
+    -h --help           Show help for this command.
+    -l --label          Add label by `name`. Multiple labels can be comma-separated or specified by repeating the flag.
+    --no-verify         Bypass the pre-push hook. (See githooks(5) for more information.)
+    -R --repo           Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --reviewer          Request review from users by their `usernames`. Multiple usernames can be comma-separated or specified by repeating the flag.
+    --skip-mr-creation  Skip creating merge requests for branches that don't have one yet.
+    --update-base       Rebase the stack onto the latest version of the base branch.

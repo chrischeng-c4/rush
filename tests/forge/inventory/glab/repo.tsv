@@ -1,0 +1,112 @@
+alias	repo	project				public
+alias	repo contributors	repo users				public
+alias	repo list	repo ls				public
+alias	repo search	repo find				public
+alias	repo search	repo lookup				public
+command	repo					public
+command	repo archive					public
+command	repo clone					public
+command	repo contributors					public
+command	repo create					public
+command	repo delete					public
+command	repo fork					public
+command	repo list					public
+command	repo members					public
+command	repo members add					public
+command	repo members remove					public
+command	repo mirror					public
+command	repo prune					public
+command	repo publish					public
+command	repo publish catalog					public
+command	repo remote					public
+command	repo remote add					public
+command	repo search					public
+command	repo transfer					public
+command	repo update					public
+command	repo view					public
+flag	repo archive	--format	-f	value	zip	public
+flag	repo archive	--sha	-s	value		public
+flag	repo clone	--active		bool		public
+flag	repo clone	--archived	-a	bool		public
+flag	repo clone	--group	-g	value		public
+flag	repo clone	--include-subgroups	-G	bool	true	public
+flag	repo clone	--mine	-m	bool		public
+flag	repo clone	--page		value	1	public
+flag	repo clone	--paginate		bool		public
+flag	repo clone	--per-page		value	30	public
+flag	repo clone	--preserve-namespace	-p	bool		public
+flag	repo clone	--visibility	-v	value		public
+flag	repo clone	--with-issues-enabled	-I	bool		public
+flag	repo clone	--with-mr-enabled	-M	bool		public
+flag	repo clone	--with-shared	-S	bool	true	public
+flag	repo contributors	--jq		value		public
+flag	repo contributors	--order	-o	value	commits	public
+flag	repo contributors	--output	-F	value	text	public
+flag	repo contributors	--page	-p	value	1	public
+flag	repo contributors	--per-page	-P	value	30	public
+flag	repo contributors	--repo	-R	value		public
+flag	repo contributors	--sort	-s	value		public
+flag	repo create	--defaultBranch		value		public
+flag	repo create	--description	-d	value		public
+flag	repo create	--group	-g	value		public
+flag	repo create	--internal		bool		public
+flag	repo create	--name	-n	value		public
+flag	repo create	--private	-p	bool		public
+flag	repo create	--public	-P	bool		public
+flag	repo create	--readme		bool		public
+flag	repo create	--remoteName		value	origin	public
+flag	repo create	--skipGitInit	-s	bool		public
+flag	repo create	--tag	-t	value		public
+flag	repo delete	--yes	-y	bool		public
+flag	repo fork	--clone	-c	bool		public
+flag	repo fork	--name	-n	value		public
+flag	repo fork	--path	-p	value		public
+flag	repo fork	--remote		bool		public
+flag	repo list	--all	-a	bool		public
+flag	repo list	--archived		bool		public
+flag	repo list	--group	-g	value		public
+flag	repo list	--include-subgroups	-G	bool		public
+flag	repo list	--jq		value		public
+flag	repo list	--member		bool		public
+flag	repo list	--mine	-m	bool		public
+flag	repo list	--order	-o	value	last_activity_at	public
+flag	repo list	--output	-F	value	text	public
+flag	repo list	--page	-p	value	1	public
+flag	repo list	--per-page	-P	value	30	public
+flag	repo list	--sort	-s	value		public
+flag	repo list	--starred		bool		public
+flag	repo list	--user	-u	value		public
+flag	repo members add	--expires-at	-e	value	YYYY-MM-DD	public
+flag	repo members add	--repo	-R	value		public
+flag	repo members add	--role	-r	value	developer	public
+flag	repo members add	--role-id		value		public
+flag	repo members add	--user-id	-u	value		public
+flag	repo members add	--username		value		public
+flag	repo members remove	--repo	-R	value		public
+flag	repo members remove	--user-id	-u	value		public
+flag	repo members remove	--username		value		public
+flag	repo mirror	--allow-divergence		bool		public
+flag	repo mirror	--direction		value	pull	public
+flag	repo mirror	--enabled		bool	true	public
+flag	repo mirror	--protected-branches-only		bool		public
+flag	repo mirror	--url		value		public
+flag	repo prune	--dry-run		bool		public
+flag	repo prune	--exclude	-e	value		public
+flag	repo prune	--merged		bool		public
+flag	repo prune	--yes	-y	bool		public
+flag	repo remote add	--name	-n	value		public
+flag	repo remote add	--protocol	-p	value		public
+flag	repo search	--jq		value		public
+flag	repo search	--output	-F	value	text	public
+flag	repo search	--page	-p	value	1	public
+flag	repo search	--per-page	-P	value	20	public
+flag	repo search	--search	-s	value		public
+flag	repo transfer	--target-namespace	-t	value		public
+flag	repo transfer	--yes	-y	bool		public
+flag	repo update	--archive		bool		public
+flag	repo update	--defaultBranch		value		public
+flag	repo update	--description	-d	value		public
+flag	repo view	--branch	-b	value		public
+flag	repo view	--jq		value		public
+flag	repo view	--output	-F	value	text	public
+flag	repo view	--web	-w	bool		public

@@ -1,0 +1,967 @@
+#version gh 2.72.0
+=== gh repo
+Work with GitHub repositories.
+
+USAGE
+  gh repo <command> [flags]
+
+GENERAL COMMANDS
+  create:        Create a new repository
+  list:          List repositories owned by user or organization
+
+TARGETED COMMANDS
+  archive:       Archive a repository
+  autolink:      Manage autolink references
+  clone:         Clone a repository locally
+  delete:        Delete a repository
+  deploy-key:    Manage deploy keys in a repository
+  edit:          Edit repository settings
+  fork:          Create a fork of a repository
+  gitignore:     List and view available repository gitignore templates
+  license:       Explore repository licenses
+  rename:        Rename a repository
+  set-default:   Configure default repository for this directory
+  sync:          Sync a repository
+  unarchive:     Unarchive a repository
+  view:          View a repository
+
+INHERITED FLAGS
+  --help   Show help for command
+
+ARGUMENTS
+  A repository can be supplied as an argument in any of the following formats:
+  - "OWNER/REPO"
+  - by URL, e.g. "https://github.com/OWNER/REPO"
+
+EXAMPLES
+  $ gh repo create
+  $ gh repo clone cli/cli
+  $ gh repo view --web
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo archive
+Archive a GitHub repository.
+
+With no argument, archives the current repository.
+
+USAGE
+  gh repo archive [<repository>] [flags]
+
+FLAGS
+  -y, --yes   Skip the confirmation prompt
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo autolink
+Autolinks link issues, pull requests, commit messages, and release descriptions to external third-party services.
+
+Autolinks require `admin` role to view or manage.
+
+For more information, see <https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/configuring-autolinks-to-reference-external-resources>
+
+
+USAGE
+  gh repo autolink <command> [flags]
+
+AVAILABLE COMMANDS
+  create:        Create a new autolink reference
+  delete:        Delete an autolink reference
+  list:          List autolink references for a GitHub repository
+  view:          View an autolink reference
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo autolink create
+Create a new autolink reference for a repository.
+
+The `keyPrefix` argument specifies the prefix that will generate a link when it is appended by certain characters.
+
+The `urlTemplate` argument specifies the target URL that will be generated when the keyPrefix is found, which
+must contain `<num>` variable for the reference number.
+
+By default, autolinks are alphanumeric with `--numeric` flag used to create a numeric autolink.
+
+The `<num>` variable behavior differs depending on whether the autolink is alphanumeric or numeric:
+
+- alphanumeric: matches `A-Z` (case insensitive), `0-9`, and `-`
+- numeric: matches `0-9`
+
+If the template contains multiple instances of `<num>`, only the first will be replaced.
+
+
+USAGE
+  gh repo autolink create <keyPrefix> <urlTemplate> [flags]
+
+ALIASES
+  gh repo autolink new
+
+FLAGS
+  -n, --numeric   Mark autolink as numeric
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Create an alphanumeric autolink to example.com for the key prefix "TICKET-".
+  # Generates https://example.com/TICKET?query=123abc from "TICKET-123abc".
+  $ gh repo autolink create TICKET- "https://example.com/TICKET?query=<num>"
+
+  # Create a numeric autolink to example.com for the key prefix "STORY-".
+  # Generates https://example.com/STORY?id=123 from "STORY-123".
+  $ gh repo autolink create STORY- "https://example.com/STORY?id=<num>" --numeric
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo autolink delete
+Delete an autolink reference for a repository.
+
+USAGE
+  gh repo autolink delete <id> [flags]
+
+FLAGS
+  --yes   Confirm deletion without prompting
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo autolink list
+Gets all autolink references that are configured for a repository.
+
+Information about autolinks is only available to repository administrators.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh repo autolink list [flags]
+
+ALIASES
+  gh repo autolink ls
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               List autolink references in the web browser
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  id, isAlphanumeric, keyPrefix, urlTemplate
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo autolink view
+View an autolink reference for a repository.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh repo autolink view <id> [flags]
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  id, isAlphanumeric, keyPrefix, urlTemplate
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo clone
+Clone a GitHub repository locally. Pass additional `git clone` flags by listing
+them after `--`.
+
+If the `OWNER/` portion of the `OWNER/REPO` repository argument is omitted, it
+defaults to the name of the authenticating user.
+
+When a protocol scheme is not provided in the repository argument, the `git_protocol` will be
+chosen from your configuration, which can be checked via `gh config get git_protocol`. If the protocol
+scheme is provided, the repository will be cloned using the specified protocol.
+
+If the repository is a fork, its parent repository will be added as an additional
+git remote called `upstream`. The remote name can be configured using `--upstream-remote-name`.
+The `--upstream-remote-name` option supports an `@owner` value which will name
+the remote after the owner of the parent repository.
+
+If the repository is a fork, its parent repository will be set as the default remote repository.
+
+
+USAGE
+  gh repo clone <repository> [<directory>] [-- <gitflags>...]
+
+FLAGS
+  -u, --upstream-remote-name string   Upstream remote name when cloning a fork (default "upstream")
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Clone a repository from a specific org
+  $ gh repo clone cli/cli
+
+  # Clone a repository from your own account
+  $ gh repo clone myrepo
+
+  # Clone a repo, overriding git protocol configuration
+  $ gh repo clone https://github.com/cli/cli
+  $ gh repo clone git@github.com:cli/cli.git
+
+  # Clone a repository to a custom directory
+  $ gh repo clone cli/cli workspace/cli
+
+  # Clone a repository with additional git clone flags
+  $ gh repo clone cli/cli -- --depth=1
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo create
+Create a new GitHub repository.
+
+To create a repository interactively, use `gh repo create` with no arguments.
+
+To create a remote repository non-interactively, supply the repository name and one of `--public`, `--private`, or `--internal`.
+Pass `--clone` to clone the new repository locally.
+
+If the `OWNER/` portion of the `OWNER/REPO` name argument is omitted, it
+defaults to the name of the authenticating user.
+
+To create a remote repository from an existing local repository, specify the source directory with `--source`.
+By default, the remote repository name will be the name of the source directory.
+
+Pass `--push` to push any local commits to the new repository. If the repo is bare, this will mirror all refs.
+
+For language or platform .gitignore templates to use with `--gitignore`, <https://github.com/github/gitignore>.
+
+For license keywords to use with `--license`, run `gh repo license list` or visit <https://choosealicense.com>.
+
+The repo is created with the configured repository default branch, see <https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-personal-account-on-github/managing-user-account-settings/managing-the-default-branch-name-for-your-repositories>.
+
+
+USAGE
+  gh repo create [<name>] [flags]
+
+ALIASES
+  gh repo new
+
+FLAGS
+      --add-readme             Add a README file to the new repository
+  -c, --clone                  Clone the new repository to the current directory
+  -d, --description string     Description of the repository
+      --disable-issues         Disable issues in the new repository
+      --disable-wiki           Disable wiki in the new repository
+  -g, --gitignore string       Specify a gitignore template for the repository
+  -h, --homepage URL           Repository home page URL
+      --include-all-branches   Include all branches from template repository
+      --internal               Make the new repository internal
+  -l, --license string         Specify an Open Source License for the repository
+      --private                Make the new repository private
+      --public                 Make the new repository public
+      --push                   Push local commits to the new repository
+  -r, --remote string          Specify remote name for the new repository
+  -s, --source string          Specify path to local repository to use as source
+  -t, --team name              The name of the organization team to be granted access
+  -p, --template repository    Make the new repository based on a template repository
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Create a repository interactively
+  $ gh repo create
+
+  # Create a new remote repository and clone it locally
+  $ gh repo create my-project --public --clone
+
+  # Create a new remote repository in a different organization
+  $ gh repo create my-org/my-project --public
+
+  # Create a remote repository from the current directory
+  $ gh repo create my-project --private --source=. --remote=upstream
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo credits
+View credits for a repository
+
+USAGE
+  gh repo credits [<repository>] [flags]
+
+FLAGS
+  -s, --static   Print a static version of the credits
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # View credits for the current repository
+  $ gh repo credits
+
+  # View credits for a specific repository
+  $ gh repo credits cool/repo
+
+  # Print a non-animated thank you
+  $ gh repo credits -s
+
+  # Pipe to just print the contributors, one per line
+  $ gh repo credits | cat
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo delete
+Delete a GitHub repository.
+
+With no argument, deletes the current repository. Otherwise, deletes the specified repository.
+
+Deletion requires authorization with the `delete_repo` scope.
+To authorize, run `gh auth refresh -s delete_repo`
+
+
+USAGE
+  gh repo delete [<repository>] [flags]
+
+FLAGS
+  --yes   Confirm deletion without prompting
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo deploy-key
+Manage deploy keys in a repository
+
+USAGE
+  gh repo deploy-key <command> [flags]
+
+AVAILABLE COMMANDS
+  add:           Add a deploy key to a GitHub repository
+  delete:        Delete a deploy key from a GitHub repository
+  list:          List deploy keys in a GitHub repository
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo deploy-key add
+Add a deploy key to a GitHub repository.
+
+Note that any key added by gh will be associated with the current authentication token.
+If you de-authorize the GitHub CLI app or authentication token from your account, any
+deploy keys added by GitHub CLI will be removed as well.
+
+
+USAGE
+  gh repo deploy-key add <key-file> [flags]
+
+FLAGS
+  -w, --allow-write    Allow write access for the key
+  -t, --title string   Title of the new key
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Generate a passwordless SSH key and add it as a deploy key to a repository
+  $ ssh-keygen -t ed25519 -C "my description" -N "" -f ~/.ssh/gh-test
+  $ gh repo deploy-key add ~/.ssh/gh-test.pub
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo deploy-key delete
+Delete a deploy key from a GitHub repository
+
+USAGE
+  gh repo deploy-key delete <key-id> [flags]
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo deploy-key list
+List deploy keys in a GitHub repository
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh repo deploy-key list [flags]
+
+ALIASES
+  gh repo deploy-key ls
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  createdAt, id, key, readOnly, title
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo edit
+Edit repository settings.
+
+To toggle a setting off, use the `--<flag>=false` syntax.
+
+Changing repository visibility can have unexpected consequences including but not limited to:
+
+- Losing stars and watchers, affecting repository ranking
+- Detaching public forks from the network
+- Disabling push rulesets
+- Allowing access to GitHub Actions history and logs
+
+When the `--visibility` flag is used, `--accept-visibility-change-consequences` flag is required.
+
+For information on all the potential consequences, see <https://gh.io/setting-repository-visibility>.
+
+
+USAGE
+  gh repo edit [<repository>] [flags]
+
+FLAGS
+      --accept-visibility-change-consequences    Accept the consequences of changing the repository visibility
+      --add-topic strings                        Add repository topic
+      --allow-forking                            Allow forking of an organization repository
+      --allow-update-branch                      Allow a pull request head branch that is behind its base branch to be updated
+      --default-branch name                      Set the default branch name for the repository
+      --delete-branch-on-merge                   Delete head branch when pull requests are merged
+  -d, --description string                       Description of the repository
+      --enable-advanced-security                 Enable advanced security in the repository
+      --enable-auto-merge                        Enable auto-merge functionality
+      --enable-discussions                       Enable discussions in the repository
+      --enable-issues                            Enable issues in the repository
+      --enable-merge-commit                      Enable merging pull requests via merge commit
+      --enable-projects                          Enable projects in the repository
+      --enable-rebase-merge                      Enable merging pull requests via rebase
+      --enable-secret-scanning                   Enable secret scanning in the repository
+      --enable-secret-scanning-push-protection   Enable secret scanning push protection in the repository. Secret scanning must be enabled first
+      --enable-squash-merge                      Enable merging pull requests via squashed commit
+      --enable-wiki                              Enable wiki in the repository
+  -h, --homepage URL                             Repository home page URL
+      --remove-topic strings                     Remove repository topic
+      --template                                 Make the repository available as a template repository
+      --visibility string                        Change the visibility of the repository to {public,private,internal}
+
+INHERITED FLAGS
+  --help   Show help for command
+
+ARGUMENTS
+  A repository can be supplied as an argument in any of the following formats:
+  - "OWNER/REPO"
+  - by URL, e.g. "https://github.com/OWNER/REPO"
+
+EXAMPLES
+  # Enable issues and wiki
+  $ gh repo edit --enable-issues --enable-wiki
+
+  # Disable projects
+  $ gh repo edit --enable-projects=false
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo fork
+Create a fork of a repository.
+
+With no argument, creates a fork of the current repository. Otherwise, forks
+the specified repository.
+
+By default, the new fork is set to be your `origin` remote and any existing
+origin remote is renamed to `upstream`. To alter this behavior, you can set
+a name for the new fork's remote with `--remote-name`.
+
+The `upstream` remote will be set as the default remote repository.
+
+Additional `git clone` flags can be passed after `--`.
+
+
+USAGE
+  gh repo fork [<repository>] [-- <gitflags>...] [flags]
+
+FLAGS
+  --clone                 Clone the fork
+  --default-branch-only   Only include the default branch in the fork
+  --fork-name string      Rename the forked repository
+  --org string            Create the fork in an organization
+  --remote                Add a git remote for the fork
+  --remote-name string    Specify the name for the new remote (default "origin")
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo garden
+Use arrow keys, WASD or vi keys to move. q to quit.
+
+USAGE
+  gh repo garden [<repository>] [flags]
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo gitignore
+List and view available repository gitignore templates
+
+USAGE
+  gh repo gitignore <command> [flags]
+
+AVAILABLE COMMANDS
+  list:          List available repository gitignore templates
+  view:          View an available repository gitignore template
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo gitignore list
+List available repository gitignore templates
+
+USAGE
+  gh repo gitignore list [flags]
+
+ALIASES
+  gh repo gitignore ls
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo gitignore view
+View an available repository `.gitignore` template.
+
+`<template>` is a case-sensitive `.gitignore` template name.
+
+For a list of available templates, run `gh repo gitignore list`.
+
+
+USAGE
+  gh repo gitignore view <template> [flags]
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # View the Go gitignore template
+  $ gh repo gitignore view Go
+
+  # View the Python gitignore template
+  $ gh repo gitignore view Python
+
+  # Create a new .gitignore file using the Go template
+  $ gh repo gitignore view Go > .gitignore
+
+  # Create a new .gitignore file using the Python template
+  $ gh repo gitignore view Python > .gitignore
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo license
+Explore repository licenses
+
+USAGE
+  gh repo license <command> [flags]
+
+AVAILABLE COMMANDS
+  list:          List common repository licenses
+  view:          View a specific repository license
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo license list
+List common repository licenses.
+
+For even more licenses, visit <https://choosealicense.com/appendix>
+
+
+USAGE
+  gh repo license list [flags]
+
+ALIASES
+  gh repo license ls
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo license view
+View a specific repository license by license key or SPDX ID.
+
+Run `gh repo license list` to see available commonly used licenses. For even more licenses, visit <https://choosealicense.com/appendix>.
+
+
+USAGE
+  gh repo license view {<license-key> | <spdx-id>} [flags]
+
+FLAGS
+  -w, --web   Open https://choosealicense.com/ in the browser
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # View the MIT license from SPDX ID
+  $ gh repo license view MIT
+
+  # View the MIT license from license key
+  $ gh repo license view mit
+
+  # View the GNU AGPL-3.0 license from SPDX ID
+  $ gh repo license view AGPL-3.0
+
+  # View the GNU AGPL-3.0 license from license key
+  $ gh repo license view agpl-3.0
+
+  # Create a LICENSE.md with the MIT license
+  $ gh repo license view MIT > LICENSE.md
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo list
+List repositories owned by a user or organization.
+
+Note that the list will only include repositories owned by the provided argument,
+and the `--fork` or `--source` flags will not traverse ownership boundaries. For example,
+when listing the forks in an organization, the output would not include those owned by individual users.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh repo list [<owner>] [flags]
+
+ALIASES
+  gh repo ls
+
+FLAGS
+      --archived            Show only archived repositories
+      --fork                Show only forks
+  -q, --jq expression       Filter JSON output using a jq expression
+      --json fields         Output JSON with the specified fields
+  -l, --language string     Filter by primary coding language
+  -L, --limit int           Maximum number of repositories to list (default 30)
+      --no-archived         Omit archived repositories
+      --source              Show only non-forks
+  -t, --template string     Format JSON output using a Go template; see "gh help formatting"
+      --topic strings       Filter by topic
+      --visibility string   Filter by repository visibility: {public|private|internal}
+
+INHERITED FLAGS
+  --help   Show help for command
+
+JSON FIELDS
+  archivedAt, assignableUsers, codeOfConduct, contactLinks, createdAt,
+  defaultBranchRef, deleteBranchOnMerge, description, diskUsage, forkCount,
+  fundingLinks, hasDiscussionsEnabled, hasIssuesEnabled, hasProjectsEnabled,
+  hasWikiEnabled, homepageUrl, id, isArchived, isBlankIssuesEnabled, isEmpty,
+  isFork, isInOrganization, isMirror, isPrivate, isSecurityPolicyEnabled,
+  isTemplate, isUserConfigurationRepository, issueTemplates, issues, labels,
+  languages, latestRelease, licenseInfo, mentionableUsers, mergeCommitAllowed,
+  milestones, mirrorUrl, name, nameWithOwner, openGraphImageUrl, owner, parent,
+  primaryLanguage, projects, projectsV2, pullRequestTemplates, pullRequests,
+  pushedAt, rebaseMergeAllowed, repositoryTopics, securityPolicyUrl,
+  squashMergeAllowed, sshUrl, stargazerCount, templateRepository, updatedAt, url,
+  usesCustomOpenGraphImage, viewerCanAdminister, viewerDefaultCommitEmail,
+  viewerDefaultMergeMethod, viewerHasStarred, viewerPermission,
+  viewerPossibleCommitEmails, viewerSubscription, visibility, watchers
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo rename
+Rename a GitHub repository.
+
+`<new-name>` is the desired repository name without the owner.
+
+By default, the current repository is renamed. Otherwise, the repository specified
+with `--repo` is renamed.
+
+To transfer repository ownership to another user account or organization,
+you must follow additional steps on <github.com>.
+
+For more information on transferring repository ownership, see:
+<https://docs.github.com/en/repositories/creating-and-managing-repositories/transferring-a-repository>
+
+
+USAGE
+  gh repo rename [<new-name>] [flags]
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+  -y, --yes                      Skip the confirmation prompt
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Rename the current repository (foo/bar -> foo/baz)
+  $ gh repo rename baz
+
+  # Rename the specified repository (qux/quux -> qux/baz)
+  $ gh repo rename -R qux/quux baz
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo set-default
+This command sets the default remote repository to use when querying the
+GitHub API for the locally cloned repository.
+
+gh uses the default repository for things like:
+
+ - viewing and creating pull requests
+ - viewing and creating issues
+ - viewing and creating releases
+ - working with GitHub Actions
+
+### NOTE: gh does not use the default repository for managing repository and environment secrets.
+
+USAGE
+  gh repo set-default [<repository>] [flags]
+
+FLAGS
+  -u, --unset   Unset the current default repository
+  -v, --view    View the current default repository
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Interactively select a default repository
+  $ gh repo set-default
+
+  # Set a repository explicitly
+  $ gh repo set-default owner/repo
+
+  # View the current default repository
+  $ gh repo set-default --view
+
+  # Show more repository options in the interactive picker
+  $ git remote add newrepo https://github.com/owner/repo
+  $ gh repo set-default
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo sync
+Sync destination repository from source repository. Syncing uses the default branch
+of the source repository to update the matching branch on the destination
+repository so they are equal. A fast forward update will be used except when the
+`--force` flag is specified, then the two branches will
+be synced using a hard reset.
+
+Without an argument, the local repository is selected as the destination repository.
+
+The source repository is the parent of the destination repository by default.
+This can be overridden with the `--source` flag.
+
+
+USAGE
+  gh repo sync [<destination-repository>] [flags]
+
+FLAGS
+  -b, --branch string   Branch to sync (default [default branch])
+      --force           Hard reset the branch of the destination repository to match the source repository
+  -s, --source string   Source repository
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # Sync local repository from remote parent
+  $ gh repo sync
+
+  # Sync local repository from remote parent on specific branch
+  $ gh repo sync --branch v1
+
+  # Sync remote fork from its parent
+  $ gh repo sync owner/cli-fork
+
+  # Sync remote repository from another remote repository
+  $ gh repo sync owner/repo --source owner2/repo2
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo unarchive
+Unarchive a GitHub repository.
+
+With no argument, unarchives the current repository.
+
+USAGE
+  gh repo unarchive [<repository>] [flags]
+
+FLAGS
+  -y, --yes   Skip the confirmation prompt
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh repo view
+Display the description and the README of a GitHub repository.
+
+With no argument, the repository for the current directory is displayed.
+
+With `--web`, open the repository in a web browser instead.
+
+With `--branch`, view a specific branch of the repository.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh repo view [<repository>] [flags]
+
+FLAGS
+  -b, --branch string     View a specific branch of the repository
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open a repository in the browser
+
+INHERITED FLAGS
+  --help   Show help for command
+
+JSON FIELDS
+  archivedAt, assignableUsers, codeOfConduct, contactLinks, createdAt,
+  defaultBranchRef, deleteBranchOnMerge, description, diskUsage, forkCount,
+  fundingLinks, hasDiscussionsEnabled, hasIssuesEnabled, hasProjectsEnabled,
+  hasWikiEnabled, homepageUrl, id, isArchived, isBlankIssuesEnabled, isEmpty,
+  isFork, isInOrganization, isMirror, isPrivate, isSecurityPolicyEnabled,
+  isTemplate, isUserConfigurationRepository, issueTemplates, issues, labels,
+  languages, latestRelease, licenseInfo, mentionableUsers, mergeCommitAllowed,
+  milestones, mirrorUrl, name, nameWithOwner, openGraphImageUrl, owner, parent,
+  primaryLanguage, projects, projectsV2, pullRequestTemplates, pullRequests,
+  pushedAt, rebaseMergeAllowed, repositoryTopics, securityPolicyUrl,
+  squashMergeAllowed, sshUrl, stargazerCount, templateRepository, updatedAt, url,
+  usesCustomOpenGraphImage, viewerCanAdminister, viewerDefaultCommitEmail,
+  viewerDefaultMergeMethod, viewerHasStarred, viewerPermission,
+  viewerPossibleCommitEmails, viewerSubscription, visibility, watchers
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

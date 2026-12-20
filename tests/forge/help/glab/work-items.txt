@@ -1,0 +1,190 @@
+#version glab 1.106.0
+=== glab work-items
+
+  Work with GitLab work items.
+
+  Work items are the unified GitLab system for planning and tracking work, supporting
+  various types including epics, issues, tasks, incidents, and test cases. Work items
+  can be organized hierarchically to break down complex work into manageable pieces.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab work-items <command> [command] [--flags]
+
+  COMMANDS
+
+    create [--flags]        Create work items in a project or group. (EXPERIMENTAL)
+    delete <iid> [--flags]  Delete a work item in a project or group. (EXPERIMENTAL)
+    list [--flags]          List work items in a project or group. (EXPERIMENTAL)
+    update <iid> [--flags]  Update work items in a project or group. (EXPERIMENTAL)
+
+  FLAGS
+
+    -h --help               Show help for this command.
+=== glab work-items create
+
+  Use `--type` to specify the kind of work item to create.
+  The command uses your repository context to detect scope automatically.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab work-items create [--flags]
+
+  EXAMPLES
+
+    # Create a work item in the current project
+    glab work-items create --type issue
+
+    # Create a work item in a group
+    glab work-items create --type epic --group my-group
+
+  FLAGS
+
+    -c --confidential  Mark work item confidential.
+    -d --description   Description of the work item. Set to "-" to open an editor.
+    -g --group         Create work items for a group or subgroup.
+    -h --help          Show help for this command.
+    --jq               Filter JSON output with a jq expression.
+    -F --output        Format output as: text, json. (text)
+    -R --repo          Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -t --title         Add a title for the work item.
+    -T --type          Type of work item (epic, incident, issue, key_result, objective, requirement, task, test_case, ticket).
+=== glab work-items delete
+
+  Delete a work item by its internal ID (IID). This action cannot be undone.
+
+  The command behavior depends on context:
+
+  - By default, deletes from the current repository's project.
+  - With `--group`, deletes from the specified group.
+  - With `--repo`, deletes from the specified project.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab work-items delete <iid> [--flags]
+
+  EXAMPLES
+
+    # Delete a work item by IID from the current project
+    glab work-items delete 42
+
+    # Delete a group work item
+    glab work-items delete 42 --group my-group
+
+  FLAGS
+
+    -g --group   Delete a work items from a group or subgroup.
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab work-items list
+
+  List work items in a project or group.
+
+  Automatically detects scope from repository context. Use --group flag
+  for group-level work items or -R to specify a different project.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab work-items list [--flags]
+
+  EXAMPLES
+
+    # List first 20 open work items in current project
+    glab work-items list
+
+    # List open epics in a group (default: 20 items)
+    glab work-items list --type epic -g gitlab-org
+
+    # List first 50 open work items
+    glab work-items list --per-page 50 -g gitlab-org
+
+    # Get next page using cursor from previous output
+    glab work-items list --after "eyJpZCI6OTk5OX0" -g gitlab-org
+
+    # List closed work items
+    glab work-items list --state closed -g gitlab-org
+
+    # List all work items regardless of state
+    glab work-items list --state all -g gitlab-org
+
+    # JSON output with pagination metadata
+    glab work-items list --output json -g gitlab-org
+
+    # List issues in a specific project
+    glab work-items list --type issue -R gitlab-org/cli
+
+  FLAGS
+
+    --after        Fetch items after this cursor (for pagination)
+    -g --group     List work items for a group or subgroup.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -P --per-page  Number of items to list per page (max 100) (20)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --state        Filter by state: opened, closed, all. (opened)
+    -t --type      Filter by work item type (epic, issue, task, etc.) Multiple types can be comma-separated or specified by repeating the flag.
+=== glab work-items update
+
+  The command uses your repository context to detect scope automatically.
+
+  Use `--group` to target a group or subgroup. `--group` and `--repo` are mutually exclusive.
+
+  This feature is an experiment and is not ready for production use.
+  It might be unstable or removed at any time.
+  For more information, see
+  https://docs.gitlab.com/policy/development_stages_support/.
+
+
+  USAGE
+
+    glab work-items update <iid> [--flags]
+
+  EXAMPLES
+
+    # Update a work item in current project
+    glab work-items update 42 --description "this issue tracks a new feature"
+
+    # Update a work item in a group
+    glab work-items update 40 --group MYGROUP --description "this epic tracks a new feature"
+
+  FLAGS
+
+    -a --assignee     Update the work item assignee with the supplied GitLab usernames.
+    -d --description  Update the description for the work item.
+    --duedate         Update the due date for the work item.
+    -g --group        Update work items for a group or subgroup.
+    -h --help         Show help for this command.
+    --jq              Filter JSON output with a jq expression.
+    -m --milestone    Update the work item milestone with the title or ID.
+    -F --output       Format output as: text, json. (text)
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --startdate       Update the start date for the work item.
+    -t --title        Update the title for the work item.
+    -w --weight       Update the weight value for the work item.

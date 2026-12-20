@@ -1,0 +1,42 @@
+command	milestone					public
+command	milestone create					public
+command	milestone delete					public
+command	milestone edit					public
+command	milestone get					public
+command	milestone list					public
+flag	milestone	--repo	-R	value		public
+flag	milestone create	--description		value		public
+flag	milestone create	--due-date		value		public
+flag	milestone create	--group		value		public
+flag	milestone create	--project		value		public
+flag	milestone create	--repo	-R	value		public
+flag	milestone create	--start-date		value		public
+flag	milestone create	--title		value		public
+flag	milestone delete	--group		value		public
+flag	milestone delete	--project		value		public
+flag	milestone delete	--repo	-R	value		public
+flag	milestone edit	--description		value		public
+flag	milestone edit	--due-date		value		public
+flag	milestone edit	--group		value		public
+flag	milestone edit	--project		value		public
+flag	milestone edit	--repo	-R	value		public
+flag	milestone edit	--start-date		value		public
+flag	milestone edit	--state		value		public
+flag	milestone edit	--title		value		public
+flag	milestone get	--group		value		public
+flag	milestone get	--jq		value		public
+flag	milestone get	--output	-F	value	text	public
+flag	milestone get	--project		value		public
+flag	milestone get	--repo	-R	value		public
+flag	milestone list	--group		value		public
+flag	milestone list	--include-ancestors		bool		public
+flag	milestone list	--jq		value		public
+flag	milestone list	--output	-F	value	text	public
+flag	milestone list	--page	-p	value	1	public
+flag	milestone list	--per-page	-P	value	20	public
+flag	milestone list	--project		value		public
+flag	milestone list	--repo	-R	value		public
+flag	milestone list	--search		value		public
+flag	milestone list	--show-id		bool		public
+flag	milestone list	--state		value		public
+flag	milestone list	--title		value		public

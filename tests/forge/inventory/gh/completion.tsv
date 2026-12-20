@@ -1,0 +1,2 @@
+command	completion					public
+flag	completion	--shell	-s	value		public
