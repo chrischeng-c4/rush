@@ -4,6 +4,8 @@
 
 **2026-12-16 更新**　階段 9 優先實作 [022 Google 生態系](issues/022-google-cli.md)。舊數據保留原量測日期，歷史的零覆蓋率不代表目前支援狀態。
 
+**2026-12-20 更新**　維護者決定 `gh` 與 `glab` 100% 由 rush 原生支援，沒有安裝原版也能使用。見 [026](issues/026-gh-glab-native.md) 與 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
 資料來源為 [README.md](../README.md)、[BENCHMARKS.md](../BENCHMARKS.md)（2026-12-12）與 `rush:console` 的匿名統計（2026-12-13）。推算值標為「粗估」，沒有量到的項目標為「未量測」。
 
 ## 0. 目標（2026-12-16）
@@ -11,7 +13,7 @@
 **先做到 agent 的命令不必退回 zsh、bash 或 sh。** Rush 處理 shell 語意與管線，外部程式可以直接執行。只要相容性與 guard 允許，單一工具超出內建範圍時只交出那一段。使用者明確指定的 shell 與腳本解譯器仍須保留原本語意。
 
 1. **先支援組合。** 優先讓 `find`、`grep`、glob、`xargs` 和 `jq` 能和其他命令串接。測真正常用的整條管線，包含特殊檔名、引用、錯誤、空輸入和提前結束。見[管線驗收與量測](issues/021-agent-pipelines.md)。
-2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。
+2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)）：目標是不安裝原版也能使用。
 3. **保留必要的相容路徑。** 若 Rush 無法保留方言、函式、alias 或 login 初始化，依 guard 決定是否在執行前交回相應 shell。移除既有回退仍需 trace 顯示 **14 天**沒有使用且使用者同意。受保護的刪除遵守第 4 節規則 5。
 4. **合併同一筆呼叫的相容段落。** 優先整條合併，遇到外部工具保留必要的 pipe。相容的前段和尾段仍可分別合併。見 [023](issues/023-partial-pipeline-fusion.md)。
 
@@ -187,11 +189,11 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 3. **尊重 `PATH`**：`PATH` 前面有同名程式時，執行那個程式。
 4. **`RUSH_EXTERNAL=1` 保留**，只供測試與找錯（見設計原則 3），不是一般使用的開關。
 5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。唯一刻意改變刪除效果的例外是 [`rm` 的垃圾桶規則](../README.md#guard)。Rush 的 agent guard 對工作區外的直接刪除預設移到垃圾桶，`rmdir` 和 `unlink` 共用此規則。受保護目標仍拒絕。回退不得使可還原的操作變成永久刪除。已知缺口與驗證進度見 [020](issues/020-claude-prefix-fallbacks.md)，其餘限制見 [guard 實作](../src/guard.rs)與[測試](../tests/agent_guard.rs)。
-6. **不新增 crate，除非使用者決定**（見 D4）。
+6. **不新增 crate，除非使用者決定**（見 D4）。`gh`／`glab` 的待決定項目見 [026](issues/026-gh-glab-native.md#11-待維護者決定)。
 7. **互動模式保留工作控制。** 互動執行外部工具時，保留前景程序群組與 Ctrl-C、Ctrl-Z 的行為。`cd` 等改變 shell 狀態的 builtin 仍由 shell 自己執行。
 8. **agent 模式與目標 shell 的結果必須相同**。[011](issues/011-agent-mode-differs-from-zsh.md) 已處理 glob、排序與 BOM 等已知差異。Claude Code 的呼叫格式更新後，分別驗證外層 login shell 和內層 prefix，見 [020](issues/020-claude-prefix-fallbacks.md)。
 9. **分清楚直接執行與 shell 回退。** 工具的選項或格式超出內建範圍時，優先直接執行該工具。若 shell 語意無法保證，依第 0 節保留必要回退。不得因管線某一段失敗就重跑整條命令。
-10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。
+10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。2026-12-20 起 `gh`、`glab` 例外：完整原生支援包含登入，rush 依原版的規則讀寫共用的設定與 keychain，只在使用者明確要求時印出 token（[026](issues/026-gh-glab-native.md#4-登入與憑證)）。
 11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。
 12. **script 語言與建置程式不改寫**：rush 直接啟動 `python3`、`perl`、`node`、`cargo`、`uv`、`docker` 等。
 
@@ -199,7 +201,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 
 ### 5.1 原始階段（2026-12-13）與階段 9（2026-12-16）
 
-下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。
+下表保留原排程與當時的出口條件。新工作依第 0 節決定是否值得內建。階段 3 至 5 的內建率不再是發行或支援某個工具的必要條件。`gh` 與 `glab` 自 2026-12-20 起依 [026](issues/026-gh-glab-native.md) 與 [#122](https://github.com/chrischeng-c4/rush/issues/122) 的順序進行，取代下表階段 4、6、7 中它們的範圍。
 
 | 階段 | 內容 | 出口條件 |
 |---|---|---|
@@ -272,7 +274,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 - 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）。
+- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)）。
 
 ## 7. 待使用者決定
 
@@ -310,6 +312,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - [023 整條與局部管線合併](issues/023-partial-pipeline-fusion.md)
 - [024 gws 原生支援（含登入）](issues/024-gws-native.md)
 - [025 文件類 CLI：CSV 與 XLSX 讀取](issues/025-document-clis.md)
+- [026 gh 與 glab 完整原生支援](issues/026-gh-glab-native.md)
 
 - [效能與互動設計原則](performance.md)
 - [020 Claude Code 外層與內層回退的重現及 CPU 對照](issues/020-claude-prefix-fallbacks.md)

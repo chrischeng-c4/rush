@@ -1,6 +1,8 @@
 # 013 `gh` 讀取命令
 
-- 狀態：未開始
+**2026-12-20**　維護者決定 `gh` 100% 原生支援。本文件是第一批實作的紀錄；完整範圍見 [026](026-gh-glab-native.md)，進度見 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
+- 狀態：部分形式已完成（`src/gh.rs`：`api` 讀取、`issue view`／`list`、`pr view`／`list`／`checks`／`diff`；`run view`／`list`／`watch` 未實作）
 - 優先級：P1
 - 依賴：[012](012-gh-foundation.md)
 
@@ -35,7 +37,7 @@ agent 用到的 `gh` 讀取命令（2026-12-13，rush:console，`gh` 共 29,580 
 ## 不在範圍
 
 - 寫入命令（`issue comment`、`pr create` 等）。那是 [016](016-gh-writes.md)。
-- 沒有出現在使用清單中的子命令。
+- 沒有出現在使用清單中的子命令（2026-12-20 起由 [026](026-gh-glab-native.md) 涵蓋）。
 
 ## 驗收條件
 

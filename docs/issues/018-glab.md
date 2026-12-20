@@ -1,6 +1,8 @@
 # 018 `glab`
 
-- 狀態：已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`）
+**2026-12-20**　維護者決定 `glab` 100% 原生支援。本文件是第一批實作的紀錄；完整範圍見 [026](026-gh-glab-native.md)，進度見 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
+- 狀態：部分形式已完成（`src/glab.rs` + `rush --daemon` `glab_read`/`glab_write` + guard，`tests/glab_parity.rs`）
 - 優先級：P3
 - 依賴：012（HTTPS 與 API 的基礎）、D5（登入來源）
 
@@ -12,16 +14,9 @@
 
 ## 範圍
 
-目前沒有範圍。開始條件：
+已實作：`api`、`mr view`／`list`／`create`／`merge`、`issue view`／`list`／`create`／`close`／`note` 的部分形式。
 
-1. 14 天的 trace 中出現 `glab` 的使用（rush:console 提供的量測）。
-2. 出現的形式清單寫入本 issue（匿名，不含真實的 repo 名稱與內容）。
-3. 之後才寫具體的範圍，比照 [013](013-gh-read-commands.md)（讀取）與 [016](016-gh-writes.md)（寫入）的做法。
-
-## 不在範圍
-
-- 在沒有使用量之前，不實作任何 `glab` 形式。
-- 寫入命令在沒有使用量與使用者決定之前，不做。
+原本的開始條件（14 天 trace 出現使用後才寫範圍）已不適用；`glab` 的全部指令在 [026](026-gh-glab-native.md) 的範圍內，排在 `gh` 之後。
 
 ## 驗收條件
 
@@ -32,5 +27,5 @@
 
 ## 風險
 
-- 沒有使用量，就無法判斷實際的形式；提前實作會浪費工作，也可能與實際使用不符。
+- 使用量很低，缺少真實案例；以原版對照測試代替。
 - 與 `gh` 的 HTTPS 與登入相同（012、D5）；重複實作要避免。

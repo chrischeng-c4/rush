@@ -1,0 +1,279 @@
+# 026 gh 與 glab 完整原生支援
+
+**版本 1.0 · 2026-12-20 · P0**　GitHub epic [#122](https://github.com/chrischeng-c4/rush/issues/122) · 本文件 [#123](https://github.com/chrischeng-c4/rush/issues/123) · [索引](README.md)
+
+本文件是規格與設計。工作項目、順序、驗收條件和進度只記在 GitHub：[#122](https://github.com/chrischeng-c4/rush/issues/122) 與它的 sub-issue。
+
+## 1. 範圍與定義
+
+2026-12-20 維護者決定：`gh` 與 `glab` 100% 由 rush 原生支援，沒有安裝原版的機器上 agent 和人都能照常使用。這是「不重寫整套 CLI」的例外，與 `gws`（[024](024-gws-native.md)）相同。理由是要能不安裝原版就使用；CPU 節省不是判斷依據（`glab` 的用量很低，見 epic）。
+
+「100%」的定義與 epic 一致：
+
+- 對照版本固定為 [`gh` 2.72.0](https://github.com/cli/cli/tree/v2.72.0)（174 個指令）與 [`glab` 1.106.0](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0)（223 個指令），包含全部參數、別名、說明、登入和互動形式。換版本另開 issue（見 [11.3](#113-對照版本的更新時機)）。
+- 原版自己會啟動的外部程式仍由 rush 啟動，不重寫，例如 `git`、`ssh`、`scp`、編輯器、瀏覽器、`cosign`、`kubectl`、`tofu`、Duo CLI、Orbit CLI 和 `gh` extension。
+- 覆蓋率以指令和參數計算，由 [#124](https://github.com/chrischeng-c4/rush/issues/124) 的覆蓋表與測試決定，不以命中率代替。
+
+各 sub-issue 直接引用 [#122](https://github.com/chrischeng-c4/rush/issues/122) 的 9 條共用驗收條件，本文件不重抄。指令清單與分組見各 sub-issue。
+
+## 2. 目前的實際狀況
+
+依 2026-12-20 的原始碼（[`src/gh.rs`](../../src/gh.rs)、[`src/glab.rs`](../../src/glab.rs)、[`src/shell.rs`](../../src/shell.rs)、[`src/daemon.rs`](../../src/daemon.rs)、[`src/guard.rs`](../../src/guard.rs)）。
+
+### 2.1 已原生的形式
+
+| 工具 | 讀取 | 寫入 |
+|---|---|---|
+| `gh`（13 個指令） | `api`（GET、GraphQL query）、`issue view`／`list`、`pr view`／`list`／`checks`／`diff` | `api`（其他方法、GraphQL mutation）、`issue comment`／`create`／`edit`／`close`、`pr create`／`merge` |
+| `glab`（10 個指令） | `api`、`mr view`／`list`、`issue view`／`list` | `api`、`mr create`／`merge`、`issue create`／`close`／`note` |
+
+每個指令只接手部分參數組合。欄位與分頁上限見 [daemon](../daemon.md#a-native-read-is-complete-or-it-is-not-answered)，寫入形式見 [016](016-gh-writes.md) 與 [018](018-glab.md)。
+
+### 2.2 交給原版的情況
+
+- rush 在互動模式，或內建工具停用。
+- stdout 是終端機。
+- `RUSH_EXTERNAL=1`。
+- 上表以外的指令、不認識的參數、缺少 `--title`／`--body` 等會開啟提示或編輯器的形式、檔案參數是 `-`（stdin）。
+- `gh`：`--template`、`--web`；`--jq` 超出 [006](006-jq-subset.md) 子集或用在 `pr diff`；`*.ghe.com` 與 `github.localhost`；repo 的主機與 `GH_HOST`（預設 github.com）不同。
+- `glab`：主機不是 `GITLAB_HOST`，或（未設定時）不是 gitlab.com 也不在 `config.yml` 的 `hosts`。
+- daemon 不可用、取不到 token、回應超過 16 MiB 或超過分頁上限。寫入請求一旦送出就不再交給原版（[daemon](../daemon.md#a-gh--glab-write-runs-at-most-once)）。
+
+### 2.3 登入怎麼取得
+
+| 工具 | 順序 |
+|---|---|
+| `gh` | github.com 用 `GH_TOKEN`、`GITHUB_TOKEN`；其他主機用 `GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`。沒有時 daemon 執行原版 `gh auth token --hostname <host>` |
+| `glab` | `GITLAB_TOKEN`、`GLAB_TOKEN`；沒有時 daemon 讀 `config.yml` 的 `hosts.<host>.token`，再沒有就執行原版 `glab auth status --hostname <host> --show-token` |
+
+daemon 把取得的 token 只放在記憶體，最多 10 分鐘、32 筆；`hosts.yml`（`gh`）或 `config.yml`（`glab`）的修改時間改變即失效。所以現在沒有原版 `gh` 就無法用既有登入；`glab` 只在 token 明文存在 `config.yml` 時可以。OAuth token 的到期與更新目前沒有處理。
+
+## 3. 架構
+
+### 3.1 模組切分
+
+`src/gh.rs` 約 5,600 行（用戶端解析、daemon 端執行、測試各約三分之一），`src/glab.rs` 約 3,500 行。目前新增一個指令要改同一個檔案的兩處分派，平行開發必然衝突。提議在 [#125](https://github.com/chrischeng-c4/rush/issues/125) 改成：
+
+```
+src/forge/            gh 與 glab 共用層
+  spec.rs             指令表的型別：名稱、別名、參數、互斥、說明文字
+  args.rs             解析、錯誤訊息、--help 與 help topics
+  output/             表格、色彩、時間、Markdown、JSON、--jq、--template、pager
+  prompt.rs           提示、確認、編輯器、瀏覽器
+  http.rs             請求、分頁、速率限制、代理、CA、上傳下載
+  rpc.rs              與 daemon 的協定、寫入的最多一次規則
+  repo.rs             主機、git remote、目前分支
+  store.rs            設定檔、keychain
+src/gh/
+  mod.rs              入口與指令登記表
+  auth/ api.rs issue.rs pr_read.rs pr_write.rs run.rs repo.rs release.rs
+  search.rs project.rs secrets.rs extension.rs codespace/ attestation/
+src/glab/
+  mod.rs  auth/ api.rs mr.rs issue.rs ci.rs repo.rs runner.rs stack.rs extras.rs
+```
+
+避免不同 issue 改同一個檔案的規則：
+
+1. 每個指令群組一個檔案，內含自己的指令表、解析後的處理、輸出格式和單元測試。一個 sub-issue 只擁有自己的檔案。
+2. [#125](https://github.com/chrischeng-c4/rush/issues/125) 一次建立所有空模組和 `mod.rs` 的登記。之後的 issue 不改 `mod.rs`、`shell.rs`、`daemon.rs`。
+3. daemon 依指令 ID 分派到登記表，新增指令不需要新的 RPC op。`gh_read`／`gh_write`、`glab_read`／`glab_write` 的讀寫區分保留。
+4. 共用層的修改獨立成小 PR 先合併，不混在指令群組的 PR 裡。
+5. 測試一組一個檔案（`tests/gh_<群組>.rs`），覆蓋表一組一個檔案（[#124](https://github.com/chrischeng-c4/rush/issues/124)）。
+6. `src/guard.rs`、`src/form.rs`、`src/complete.rs` 是共用檔案。需要改它們的項目不同時進行。
+7. 搬移既有程式的重構先於任何指令群組，搬移前後的測試結果相同。
+
+### 3.2 指令表
+
+一份資料同時驅動解析、`--help`、補全、覆蓋表比對和「讀或寫」的分類。表裡沒有的指令或參數，在送出任何請求前交給原版（[#140](https://github.com/chrischeng-c4/rush/issues/140)、[#150](https://github.com/chrischeng-c4/rush/issues/150) 之後：有原版時交回，沒有時給明確錯誤）。表是編譯期的靜態資料，只在命令名稱是 `gh` 或 `glab` 時讀取。
+
+### 3.3 輸出層
+
+指令只產生資料列與欄位，格式由輸出層決定：終端機與非終端機的表格、`--json` 欄位投影、`--jq`、`--template`、色彩設定、寬度、相對時間、Markdown 與分頁程式。注意：
+
+- `--jq` 與 `--template` 需要原版函式庫的完整行為（`gojq`、Go template）。現有 `src/jq.rs` 是子集；補齊是 [#125](https://github.com/chrischeng-c4/rush/issues/125) 的工作，且不得改變 shell 內 `jq` 的行為。
+- 輸出必須可串流（分頁、logs、下載），不能都收成一個字串再回傳。現在的 16 MiB 回覆上限在 100% 目標下不能以「交給原版」收尾。
+
+### 3.4 daemon 與用戶端行程
+
+| 工作 | 行程 |
+|---|---|
+| 非互動、短時間的 API 讀寫 | daemon（沿用連線池與 token 快取） |
+| 登入、提示、編輯器、pager、`watch`、串流 log、上傳下載、codespace 通道、啟動外部程式 | 用戶端 |
+| 解析、`--help`、本機設定指令 | 用戶端 |
+
+- 同一份執行程式可在兩邊跑。原版移除後不能依賴 daemon：daemon 不可用或版本較舊時，用戶端自己 `dlopen` 系統 `libcurl` 執行（`gws` 已採用，見 [024](024-gws-native.md#架構)）。
+- 寫入一旦交給 daemon，用戶端不得自己再送一次。
+- `gh`、`glab` 的 RPC 只傳呼叫端本來就有的輸入；憑證的規則見第 4 節。
+
+### 3.5 互動元件不影響 agent 路徑
+
+- 是否互動只由原版的規則決定（stdin／stdout 是否為終端機、`GH_PROMPT_DISABLED` 等）。非互動時不建立提示、選單、pager 或色彩狀態，錯誤訊息與原版相同。
+- `prompt` 與終端機格式是獨立模組，只從互動分支呼叫。不在啟動時做任何初始化，不加入 `rush` 啟動路徑的靜態建構。
+- 互動畫面以 PTY 測試（[#125](https://github.com/chrischeng-c4/rush/issues/125)），不開視窗。
+- 互動模式的 rush 也要能原生執行 `gh`／`glab`：工具在子行程執行，保留工作控制（[路線圖](../roadmap.md#4-每個內建命令與回退的規則)規則 7）。
+- 不經 rush shell 直接啟動 `gh`、`glab` 的程式需要 shim，在 [#140](https://github.com/chrischeng-c4/rush/issues/140)、[#150](https://github.com/chrischeng-c4/rush/issues/150) 處理。
+
+## 4. 登入與憑證
+
+### 4.1 與原版共用
+
+| | `gh` 2.72.0 | `glab` 1.106.0 |
+|---|---|---|
+| 設定 | `GH_CONFIG_DIR`、`$XDG_CONFIG_HOME/gh`、`~/.config/gh` 下的 `hosts.yml`、`config.yml` | `GLAB_CONFIG_DIR` 等位置下的 `config.yml`。完整查找順序由 [#141](https://github.com/chrischeng-c4/rush/issues/141) 對照原版確認 |
+| 系統 keychain | service `gh:<host>`，account 為空字串（目前帳號）或使用者名稱（[config.go](https://github.com/cli/cli/blob/v2.72.0/internal/config/config.go)） | service `glab:<host>:<key>`，例如 `token`、`oauth2_refresh_token`；另有舊格式（[config_mapping.go 等](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0/internal/config)） |
+| 讀取順序 | 環境變數、`hosts.yml` 明文、keychain | 由 `use_keyring` 等設定決定，順序由 [#141](https://github.com/chrischeng-c4/rush/issues/141) 確認 |
+
+兩個原版都使用 [`zalando/go-keyring`](https://github.com/zalando/go-keyring)。它在 macOS 上執行 `/usr/bin/security`，寫入的值加上 `go-keyring-base64:` 前綴（[keyring_darwin.go](https://github.com/zalando/go-keyring/blob/v0.2.5/keyring_darwin.go)）。rush 必須能解這個格式（也要能解舊的 `go-keyring-encoded:`）。
+
+keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/126) 以暫存 keychain 實測後決定：項目由 `security` 建立，rush 用 Security.framework 直接讀取時可能跳出授權視窗（未查證）。無法回應視窗的呼叫不得卡住。
+
+### 4.2 更新
+
+- `gh` 的 OAuth token 與 `glab` 的 refresh token 流程各自比照原版。`glab` 的 refresh 會改寫儲存的 token，rush 與原版可能同時更新：寫入用原子改名，更新前重讀，失敗時不刪除既有憑證。
+- 解不開或讀不懂的憑證保留原狀並報錯（與 024 的決定一致）。
+- 寫 `hosts.yml`／`config.yml` 時保留不認識的欄位與註解。
+
+### 4.3 不外洩
+
+- token 與 secret 只送到它所屬的主機；重新導向到其他 origin 不帶憑證。
+- 不寫入 stats、trace、debug log、錯誤訊息或命令形式記錄。只有使用者明確要求的指令（`auth token`、`--show-token`）輸出 token。
+- 不跨主機、帳號或設定目錄快取。
+- 不經命令列參數傳給子行程。
+- 新檔案 0600、目錄 0700。
+- 伺服器回傳的文字印到終端機前清理控制字元；刻意與原版不同的地方列在差異表。
+
+## 5. 寫入規則
+
+- **最多一次。** 沿用 [daemon](../daemon.md#a-gh--glab-write-runs-at-most-once) 的規則：只有確定沒有送出時才能改走別的路徑。daemon 與原版都不重試。
+- **結果不明。** exit 1，stderr 含 `rush: the write may already have happened; check the result before you retry`。用戶端行程執行的寫入用同一行。多步驟指令（例如合併後刪除分支、建立 release 後上傳檔案）要說明哪些步驟已完成。`glab` 的逾時訊息見 [#57](https://github.com/chrischeng-c4/rush/issues/57)。
+- **確認流程。** 原版要求確認的指令（例如刪除類指令的 `--yes`、輸入名稱確認），rush 要求相同的輸入。非互動且沒有確認參數時，在送出前失敗。rush 不自動代替使用者確認。
+- **guard。** 目前 guard 拒絕 `gh api` 與 `glab api` 的 `DELETE`。原生化不得讓 guard 的判斷變鬆：新增的刪除類指令在各自的 issue 寫明 guard 的處理與測試。判斷在送出任何請求前完成，alias 展開後也要判斷。
+- **不重跑比對。** 與原版對照時，兩邊各對自己的假伺服器送一次。
+
+## 6. 測試方法
+
+- **覆蓋表**（[#124](https://github.com/chrischeng-c4/rush/issues/124)）：由固定版本的指令說明產生，列出指令、別名、參數、隱藏指令；每項標示「原生／部分／交給原版」。漏項時測試失敗。
+- **假伺服器**：localhost，記錄方法、路徑、標頭與內文，回放固定回應；含分頁、錯誤、速率限制、中斷。假 token、暫存 `HOME` 與設定目錄、暫存 keychain。`git`、`ssh`、瀏覽器、編輯器用替身程式。
+- **與原版對照**：同一案例分別執行，比較 stdout、stderr、結束狀態、請求序列、檔案內容與權限。C 與 en_US.UTF-8 各一次，終端機（PTY）與非終端機各一次。原版需要能把 API 指到本機假伺服器的方法，由 #124 決定並記錄。
+- **CI 沒有固定版本的原版**：用指令錄下的原版結果提交到 `tests/fixtures/`，CI 只比對固定結果；重錄腳本先檢查原版版本。作法同 024 的 golden 測試。fixture 不含真實 repo、帳號或 token。
+- 子程序一律用 `common::command` 建立，清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）。
+- TDD：每個 issue 先提交失敗的測試。
+
+## 7. 成本上限
+
+- 沒有使用 `gh`／`glab` 的呼叫，不增加可量測的啟動 CPU 與記憶體。`rush` 二進位不靜態連結新的系統函式庫；需要時才 `dlopen`。
+- 每個指令群組合併前，比較 release 版與原版的 CPU（用戶端加 daemon），並以 `true` 等不相關命令比較改動前後的啟動 CPU。分開記錄 CPU time 與 wall time（[performance](../performance.md)）。
+- 執行檔大小：每個 PR 記錄 release 版改動前後的位元組數（`cargo build --release` 後 `ls -l`），新增 crate 時另記它的部分。不設固定上限；單一 PR 增加超過 500 KiB 時說明原因（提議值，維護者可改）。
+- 大型靜態表（說明文字等）放在唯讀資料段，不在啟動時解析或配置。
+
+## 8. 相依關係與風險
+
+完整順序與勾選狀態見 [#122](https://github.com/chrischeng-c4/rush/issues/122)。
+
+```
+#123 → #124 → #125 → gh 指令群組（#127–#139）→ #140
+                   → #142 → glab 指令群組（#143–#149）→ #150
+```
+
+- #125 完成前，指令群組不開始。#130 依賴 #129；#137 依賴 #126；#143 起依賴 #142；#149 也依賴 #141。
+- 依 3.1 切分後，#127、#128、#129、#131 可以平行；#132–#136 可以平行；`glab` 各群組在 #142 之後可以平行。#126 與其他會改 `forge/store.rs` 的項目不同時進行。
+
+| Issue | 主要風險 |
+|---|---|
+| [#124](https://github.com/chrischeng-c4/rush/issues/124) | 說明文字漏掉隱藏參數；清單要和原始碼核對 |
+| [#125](https://github.com/chrischeng-c4/rush/issues/125) | `gojq`、Go template、Markdown 與表格寬度很難逐字相同；重構破壞既有行為 |
+| [#126](https://github.com/chrischeng-c4/rush/issues/126)、[#141](https://github.com/chrischeng-c4/rush/issues/141) | 弄壞使用者的登入；keychain 授權視窗；OAuth client 未決定 |
+| [#127](https://github.com/chrischeng-c4/rush/issues/127)、[#142](https://github.com/chrischeng-c4/rush/issues/142) | 欄位語法與方法推斷；讀寫誤判 |
+| [#128](https://github.com/chrischeng-c4/rush/issues/128)、[#144](https://github.com/chrischeng-c4/rush/issues/144) | 範本、project 等需要多個請求；部分成功 |
+| [#129](https://github.com/chrischeng-c4/rush/issues/129) | `checkout` 中途失敗留下半完成的工作區 |
+| [#130](https://github.com/chrischeng-c4/rush/issues/130)、[#143](https://github.com/chrischeng-c4/rush/issues/143) | 合併與刪分支無法復原；自動 push 與 fork |
+| [#131](https://github.com/chrischeng-c4/rush/issues/131)、[#145](https://github.com/chrischeng-c4/rush/issues/145) | `watch` 與串流的間隔、中斷；log 很大 |
+| [#132](https://github.com/chrischeng-c4/rush/issues/132)、[#133](https://github.com/chrischeng-c4/rush/issues/133)、[#146](https://github.com/chrischeng-c4/rush/issues/146) | 刪除類指令的 guard；大檔上傳下載、解壓路徑 |
+| [#134](https://github.com/chrischeng-c4/rush/issues/134)、[#136](https://github.com/chrischeng-c4/rush/issues/136) | 搜尋語法與大量 GraphQL 分頁 |
+| [#135](https://github.com/chrischeng-c4/rush/issues/135) | `secret set` 的加密（11.1） |
+| [#137](https://github.com/chrischeng-c4/rush/issues/137) | 下載並執行第三方程式；extension 內再呼叫 `gh` |
+| [#138](https://github.com/chrischeng-c4/rush/issues/138) | 通道協定沒有公開規格文件可依賴（未查證是否另有規格） |
+| [#139](https://github.com/chrischeng-c4/rush/issues/139) | 驗證做錯會回報假的成功 |
+| [#147](https://github.com/chrischeng-c4/rush/issues/147)、[#148](https://github.com/chrischeng-c4/rush/issues/148)、[#149](https://github.com/chrischeng-c4/rush/issues/149) | 使用量低，缺少真實案例；下載外部執行檔的驗證 |
+| [#140](https://github.com/chrischeng-c4/rush/issues/140)、[#150](https://github.com/chrischeng-c4/rush/issues/150) | 沒有原版時任何缺口都會直接失敗 |
+
+## 9. 授權
+
+| 專案 | 授權 | 來源 |
+|---|---|---|
+| `gh` 2.72.0 | MIT，Copyright (c) 2019 GitHub Inc. | [LICENSE](https://github.com/cli/cli/blob/v2.72.0/LICENSE) |
+| `glab` 1.106.0 | MIT，Copyright (c) 2022-present GitLab Inc.、Copyright (c) 2019 GitHub Inc. | [LICENSE](https://gitlab.com/gitlab-org/cli/-/blob/v1.106.0/LICENSE) |
+
+rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在檔頭註明來源檔案、版本與原著作權行，並把兩份授權全文放進 repo（例如 `THIRD_PARTY_NOTICES`，由第一個移植的 PR 建立），隨原始碼與發行檔散布。原版相依函式庫（`gojq`、`go-gh` 等）的授權各不相同，移植它們的內容前逐一查證。名稱與商標的使用限制未查證。
+
+## 10. 刻意的差異
+
+所有與原版不同的行為和不固定的欄位，由各 issue 記在本節；做不到逐字相符的項目交維護者決定。目前已有：
+
+- 取不到確認結果的寫入回報失敗（[daemon](../daemon.md#a-write-is-successful-only-when-the-reply-confirms-it)）。
+- 結果不明的寫入多一行提示（第 5 節）。
+
+## 11. 待維護者決定
+
+決定前都不影響 #124、#125 和常用的 `gh` 指令群組（#127–#131）。
+
+### 11.1 是否新增 crate
+
+現況：相依只有 `libc` 和 macOS 上的 `ring`（為 `gws` 加入）。不自行實作密碼學。
+
+**(a) `gh secret set`。** GitHub 要求用 libsodium 加密（[文件](https://docs.github.com/en/rest/guides/encrypting-secrets-for-the-rest-api)）；sealed box 是 X25519、XSalsa20-Poly1305，nonce 由 BLAKE2b 導出（[libsodium](https://libsodium.gitbook.io/doc/public-key_cryptography/sealed_boxes)）。
+
+- `ring` 0.17.14 有 X25519（`agreement`），AEAD 只有 AES-GCM 與 ChaCha20-Poly1305，原始碼中沒有 XSalsa20 或 BLAKE2b。不夠。
+- macOS [CryptoKit](https://developer.apple.com/documentation/cryptokit) 列有 Curve25519、ChaChaPoly、AES，沒有 XSalsa20 或 NaCl box；SDK 的 CommonCrypto 與 Security 標頭也沒找到。CryptoKit 只有 Swift 介面。不夠。
+
+| 選項 | 影響 |
+|---|---|
+| A. 加 RustCrypto [`crypto_box`](https://crates.io/crates/crypto_box)（`seal` 功能） | 純 Rust，帶入數個相依；審查狀態在加入前確認 |
+| B. 執行時 `dlopen` 系統上的 libsodium | 不加 crate，但 macOS 沒有內建，使用者要自己安裝，不符合開箱即用 |
+| C. `secret set` 維持交給原版 | 達不到 100% |
+
+建議 A，只在 macOS 與這個指令使用。
+
+**(b) `gh attestation verify`。** 原版用 [`sigstore-go`](https://github.com/sigstore/sigstore-go)，涵蓋憑證鏈、簽章、透明度記錄、時間戳與 TUF 信任根。
+
+| 選項 | 影響 |
+|---|---|
+| A. 用 [`sigstore`](https://crates.io/crates/sigstore)（sigstore-rs） | 相依很多、執行檔明顯變大；功能與原版的政策檢查是否對等未查證 |
+| B. 用 `ring`、`rustls-webpki` 類 crate 或 Security.framework 做基本驗證，rush 組合 bundle、TUF 與政策流程 | 相依少；驗證流程自己寫，做錯就是假的成功 |
+| C. 驗證時啟動外部 `cosign`（原版不這樣做） | 使用者要另裝，輸出無法相同 |
+
+建議：#139 排在 `gh` 最後，開始前先做比較（功能缺口、相依、大小）再定 A 或 B。不建議 C。
+
+**(c) codespace 通道。** 原版用 [microsoft/dev-tunnels](https://github.com/microsoft/dev-tunnels) 的 Go SDK 經中繼服務做連接埠轉送，之上有 SSH 層和 gRPC（[portforwarder](https://github.com/cli/cli/tree/v2.72.0/internal/codespaces/portforwarder)、[rpc](https://github.com/cli/cli/tree/v2.72.0/internal/codespaces/rpc)）；最後的 shell 用系統 `ssh`／`scp`。macOS 沒有可直接呼叫的 SSH 通道函式庫（未查證）。
+
+| 選項 | 影響 |
+|---|---|
+| A. 加 Rust 的 SSH、WebSocket、HTTP/2 相依，自己實作通道用戶端 | 工作量大、相依多；dev-tunnels 是否有 Rust SDK 可用需在 #138 查證 |
+| B. 另外發行一個輔助執行檔承擔通道 | 主執行檔不變大；多一個要安裝與更新的檔案 |
+| C. 通道類指令維持交給原版 | 達不到 100% |
+
+建議：#138 先做只用 API 的指令；通道部分研究完再決定，傾向 A 並以可選的 build feature 隔離。
+
+### 11.2 瀏覽器登入的 OAuth client
+
+- `gh` 把自己的 client ID 與 client secret 寫在原始碼（[flow.go](https://github.com/cli/cli/blob/v2.72.0/internal/authflow/flow.go)）。
+- `glab` 對 gitlab.com 使用內建的 client ID（[host.go](https://gitlab.com/gitlab-org/cli/-/blob/v1.106.0/internal/glinstance/host.go)），不需要 secret；自架主機要使用者設定 `client_id`（[文件](https://docs.gitlab.com/cli/auth/login/)）。
+- GitHub 文件說 CLI 這類公開用戶端無法保護 secret，而且任何人都能拿 client ID 來登入（[best practices](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/best-practices-for-creating-an-oauth-app)）。第三方工具沿用另一個應用程式的 client 是否符合服務條款：**不確定**。在 [服務條款](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service)讀到的部分沒有找到相關文字（沒有讀完全文），GitLab 的條款未查證。技術上可行不代表允許；授權畫面會顯示成 GitHub CLI 或 GitLab CLI，使用者看不出是 rush，原廠也可以隨時撤換。
+
+| 選項 | 影響 |
+|---|---|
+| A. 沿用原版的 client | 行為與 scope 最接近原版；條款不確定 |
+| B. 維護者註冊 rush 自己的 OAuth app | 授權畫面顯示 rush；要維護 app；GitHub 組織可能需要另外核准，既有的組織核准不沿用 |
+| C. 只支援 `--with-token` 與讀取原版既有登入 | 沒有瀏覽器登入，達不到 100% |
+
+建議 B，gitlab.com 同樣註冊；使用者仍可設定自己的 `client_id`。決定前可以先做：讀取與寫出共用憑證、`--with-token`、`status`、`logout`、`switch`、`token`、`setup-git`，以及用可替換的 client 對假 OAuth 服務寫完登入流程。
+
+### 11.3 對照版本的更新時機
+
+| 選項 | 影響 |
+|---|---|
+| A. 固定到 #140／#150 完成，之後才升版 | 目標不移動；新版的指令暫時交給原版或回報錯誤 |
+| B. 每季升版 | 較新；覆蓋表與 fixture 持續變動，可能一直做不完 |
+| C. 使用紀錄出現新版功能時才升 | 工作量最小；落後程度不固定 |
+
+建議 A；例外是影響安全或服務端 API 停用的變更，單獨開 issue 處理。#140 之後依 C，另外每半年檢查一次原版的變更紀錄。
