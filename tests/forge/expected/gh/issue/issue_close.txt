@@ -1,0 +1,21 @@
+--- status
+|0
+--- stdout
+|
+--- stderr
+|✓ Closed issue acme/demo#42 (Speed up)
+|
+--- requests
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"\\n\\tquery IssueByNumber($owner: String!, $repo: String!, $number: Int!) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\thasIssuesEnabled\\n\\t\\t\\tissue: issueOrPullRequest(number: $number) {\\n\\t\\t\\t\\t__typename\\n\\t\\t\\t\\t...on Issue{id,number,title,state}\\n\\t\\t\\t\\t...on PullRequest{id,number,title,state}\\n\\t\\t\\t}\\n\\t\\t}\\n\\t}","variables":{"number":42,"owner":"acme","repo":"demo"}}
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  body: {"query":"mutation IssueClose($input:CloseIssueInput!){closeIssue(input: $input){issue{id}}}","variables":{"input":{"issueId":"I_42","stateReason":"COMPLETED"}}}
+|
+--- files
+|

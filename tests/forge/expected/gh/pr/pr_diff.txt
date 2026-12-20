@@ -1,0 +1,19 @@
+--- status
+|0
+--- stdout
+|diff --git a/a b/a
+|--- a/a
+|+++ b/a
+|@@ -1 +1 @@
+|-1
+|+2
+|
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo/pulls/17
+|  accept: application/vnd.github.v3.diff
+|  authorization: fake-token-not-real
+|
+--- files
+|

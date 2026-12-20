@@ -9,9 +9,9 @@ command	ci cancel					public
 command	ci cancel job					public
 command	ci cancel pipeline					public
 command	ci ci					hidden
-command	ci ci lint					public
-command	ci ci trace					public
-command	ci ci view					public
+command	ci ci lint					hidden
+command	ci ci trace					hidden
+command	ci ci view					hidden
 command	ci config					public
 command	ci config compile					public
 command	ci delete					public

@@ -1,0 +1,21 @@
+--- status
+|0
+--- stdout
+|https://github.com/acme/demo/issues/42#issuecomment-9001
+|
+--- stderr
+|
+--- requests
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"\\n\\tquery IssueByNumber($owner: String!, $repo: String!, $number: Int!) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\thasIssuesEnabled\\n\\t\\t\\tissue: issueOrPullRequest(number: $number) {\\n\\t\\t\\t\\t__typename\\n\\t\\t\\t\\t...on Issue{id,url}\\n\\t\\t\\t\\t...on PullRequest{id,url}\\n\\t\\t\\t}\\n\\t\\t}\\n\\t}","variables":{"number":42,"owner":"acme","repo":"demo"}}
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  body: {"query":"mutation CommentCreate($input:AddCommentInput!){addComment(input: $input){commentEdge{node{url}}}}","variables":{"input":{"body":"Body from a file.\\n","subjectId":"I_42"}}}
+|
+--- files
+|

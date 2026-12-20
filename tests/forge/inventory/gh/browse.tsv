@@ -1,6 +1,6 @@
 command	browse					public
 flag	browse	--branch	-b	value		public
-flag	browse	--commit	-c	value		public
+flag	browse	--commit	-c	bool		public
 flag	browse	--no-browser	-n	bool		public
 flag	browse	--projects	-p	bool		public
 flag	browse	--releases	-r	bool		public

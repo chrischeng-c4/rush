@@ -37,21 +37,25 @@ fn glab_cases_match_the_recorded_results() {
 /// 覆蓋表不能少列：原生指令的其他參數，rush 都交給原版。
 #[test]
 fn no_native_flag_is_missing_from_the_table() {
+    let all = cases::all();
+    let mut omitted = Vec::new();
     for (tool, _) in table::TOOLS {
         let claims = table::claims(tool);
         assert!(!claims.is_empty(), "{tool}: no claim");
-        let all = cases::all();
         for command in claims.iter().filter(|c| c.name == "-") {
             let case = all
                 .iter()
                 .find(|c| c.tool == tool && c.name == command.case)
                 .expect("case");
-            let extra = forge::run::unclaimed_native_flags(case);
-            assert!(
-                extra.is_empty(),
-                "{tool} {}: rush runs these flags itself but the table omits them: {extra:?}",
-                command.command
-            );
+            let extra = forge::run::unclaimed_native_flags(case, &command.command);
+            if !extra.is_empty() {
+                omitted.push(format!("{tool} {}: {extra:?}", command.command));
+            }
         }
     }
+    assert!(
+        omitted.is_empty(),
+        "rush runs these flags itself but the table omits them:\n{}",
+        omitted.join("\n")
+    );
 }

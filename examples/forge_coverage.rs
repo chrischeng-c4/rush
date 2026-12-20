@@ -9,19 +9,23 @@ mod help;
 #[path = "../tests/forge/table.rs"]
 mod table;
 
+fn command(program: &std::path::Path) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         None => print!("{}", table::report()),
         Some("generate") => {
             // 先確認兩個版本，避免只更新一半。
             for (tool, _) in table::TOOLS {
-                if let Err(e) = help::find_original(tool) {
+                if let Err(e) = help::find_original(tool, command) {
                     eprintln!("forge_coverage: {e}");
                     std::process::exit(1);
                 }
             }
             for (tool, _) in table::TOOLS {
-                if let Err(e) = help::generate(tool) {
+                if let Err(e) = help::generate(tool, command) {
                     eprintln!("forge_coverage: {e}");
                     std::process::exit(1);
                 }

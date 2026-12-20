@@ -1,0 +1,13 @@
+--- status
+|1
+--- stdout
+|{"message":"Not Found"}
+--- stderr
+|glab: Not Found (HTTP 404)
+|
+--- requests
+|GET /api/v4/projects/2
+|  private-token: fake-token-not-real
+|
+--- files
+|

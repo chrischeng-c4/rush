@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|{"id":1042,"iid":42,"external_id":"","state":"opened","description":"","health_status":"","author":{"id":0,"state":"","web_url":"","name":"","avatar_url":"","username":"chris"},"milestone":null,"project_id":101,"assignees":[],"updated_at":null,"closed_at":null,"closed_by":null,"title":"Speed up","created_at":null,"moved_to_id":0,"labels":[],"label_details":null,"upvotes":0,"downvotes":0,"due_date":null,"web_url":"https://gitlab.example.com/acme/demo/-/issues/42","references":null,"time_stats":null,"confidential":false,"weight":0,"discussion_locked":false,"subscribed":false,"user_notes_count":0,"_links":null,"issue_link_id":0,"merge_requests_count":0,"epic_issue_id":0,"epic":null,"iteration":null,"task_completion_status":null,"service_desk_reply_to":"","assignee":null}
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/issues/42
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

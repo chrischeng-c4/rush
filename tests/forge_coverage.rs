@@ -1,5 +1,6 @@
 //! #124：覆蓋表涵蓋固定版本的全部指令與參數，宣稱由案例支持。
 
+mod common;
 mod forge;
 
 use forge::cases::{self, Rush};
@@ -27,6 +28,26 @@ fn inventory_matches_the_committed_help() {
         assert!(
             missing.is_empty() && extra.is_empty(),
             "{tool}: missing {missing:?}\nextra {extra:?}"
+        );
+    }
+}
+
+/// 值的佔位字長得像參數時，仍取參數自己的名稱。
+#[test]
+fn a_placeholder_that_looks_like_a_flag_keeps_the_flag_name() {
+    let flags: BTreeSet<(String, String)> = table::inventory("gh")
+        .into_iter()
+        .filter(|i| i.kind == "flag")
+        .map(|i| (i.command, i.name))
+        .collect();
+    for (command, flag) in [
+        ("pr checks", "--interval"),
+        ("auth setup-git", "--force"),
+        ("cache delete", "--succeed-on-no-caches"),
+    ] {
+        assert!(
+            flags.contains(&(command.into(), flag.into())),
+            "{command}: {flag} is missing"
         );
     }
 }
@@ -125,6 +146,44 @@ fn every_claim_has_a_case_that_uses_it() {
     }
 }
 
+/// rush 自己執行的案例，傳的每個參數都在覆蓋表。
+#[test]
+fn every_flag_of_a_native_case_is_claimed() {
+    for (tool, _) in table::TOOLS {
+        let inventory = table::inventory(tool);
+        let claims = table::claims(tool);
+        let commands: Vec<&str> = claims
+            .iter()
+            .filter(|c| c.name == "-")
+            .map(|c| c.command.as_str())
+            .collect();
+        for case in cases::all().into_iter().filter(|c| c.tool == tool) {
+            if !matches!(case.rush, Rush::Native(_)) {
+                continue;
+            }
+            let line = words(case.args);
+            let command = commands
+                .iter()
+                .find(|c| line == **c || line.starts_with(&format!("{c} ")))
+                .unwrap_or_else(|| panic!("{tool} {}: no claimed command", case.name));
+            for flag in inventory
+                .iter()
+                .filter(|i| i.kind == "flag" && i.command == *command)
+                .filter(|i| uses_flag(case.args, &i.name, &i.short))
+            {
+                assert!(
+                    claims
+                        .iter()
+                        .any(|c| c.command == *command && c.name == flag.name),
+                    "{tool} {command} {}: used by case {} but not claimed",
+                    flag.name,
+                    case.name
+                );
+            }
+        }
+    }
+}
+
 /// 026 第 2.1 節的原生形式都在覆蓋表。
 #[test]
 fn the_native_commands_of_026_are_claimed() {
@@ -177,15 +236,18 @@ fn committed_data_is_free_of_local_values() {
     assert!(!files.is_empty(), "no committed data");
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
-        for bad in [
-            "/Users/",
-            "/private/var/",
-            "/tmp/rf-",
-            "ghp_",
-            "gho_",
-            "glpat-",
-        ] {
+        for bad in ["/Users/", "/private/var/", "/tmp/rf-"] {
             assert!(!text.contains(bad), "{}: {bad}", f.display());
+        }
+        // 官方說明裡的 `glpat-xxx` 是佔位字，不是 token。
+        for prefix in ["ghp_", "gho_", "glpat-"] {
+            for after in text.split(prefix).skip(1) {
+                assert!(
+                    after.starts_with("xxx"),
+                    "{}: a token after {prefix}",
+                    f.display()
+                );
+            }
         }
     }
 }

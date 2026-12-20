@@ -1,0 +1,16 @@
+--- status
+|0
+--- stdout
+|Speed up
+|
+--- stderr
+|
+--- requests
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"fragment issue on Issue {number,title}\\n\\tquery IssueList($owner: String!, $repo: String!, $limit: Int, $endCursor: String, $states: [IssueState!] = OPEN, $assignee: String, $author: String, $mention: String) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\thasIssuesEnabled\\n\\t\\t\\tissues(first: $limit, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}, states: $states, filterBy: {assignee: $assignee, createdBy: $author, mentioned: $mention}) {\\n\\t\\t\\t\\ttotalCount\\n\\t\\t\\t\\tnodes {\\n\\t\\t\\t\\t\\t...issue\\n\\t\\t\\t\\t}\\n\\t\\t\\t\\tpageInfo {\\n\\t\\t\\t\\t\\thasNextPage\\n\\t\\t\\t\\t\\tendCursor\\n\\t\\t\\t\\t}\\n\\t\\t\\t}\\n\\t\\t}\\n\\t}\\n\\t","variables":{"limit":5,"owner":"acme","repo":"demo","states":["OPEN"]}}
+|
+--- files
+|

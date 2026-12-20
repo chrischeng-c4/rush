@@ -1,13 +1,626 @@
-//! 執行案例並和固定結果比對。
+//! 執行案例：原版和 rush 各自對自己的假伺服器送一次，比較五個欄位。
 
-use super::cases::Case;
+use super::cases::{Case, Route, Rush};
+use super::table;
+use crate::common;
+use crate::common::daemon::DaemonGuard;
+use crate::common::mock::{MockServer, RecordedReq, Reply};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const LOCALES: [&str; 2] = ["C", "en_US.UTF-8"];
+const TOKEN: &str = "fake-token-not-real";
+/// 原版以外的請求目標一律連到這個關閉的連接埠。
+const DEAD_PROXY: &str = "http://127.0.0.1:9";
+const FIELDS: [&str; 5] = ["status", "stdout", "stderr", "requests", "files"];
+
+fn env_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// 一次執行的暫存目錄：`work`（工作目錄）、`home`、兩個設定目錄。
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Unix socket 路徑有長度上限，所以放在 /tmp。
+        let root = PathBuf::from(format!("/tmp/rf-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["work", "home", "gh", "glab", "bin", "daemon"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Sandbox { root }
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// 寫輸入檔案與原版、rush 共用的設定檔。`glab_host` 是假 GitLab 的位址。
+    fn configure(&self, case: &Case, glab_host: &str) {
+        for (name, content) in case.files {
+            let path = self.dir("work").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content.replace("{host}", glab_host)).unwrap();
+        }
+        let socket = self.dir("s");
+        let write = |file: PathBuf, text: String| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(
+            self.dir("gh").join("config.yml"),
+            format!("version: \"1\"\nhttp_unix_socket: {}\n", socket.display()),
+        );
+        write(
+            self.dir("glab").join("config.yml"),
+            format!(
+                "check_update: false\ntelemetry: false\nlast_seen_version: v1.106.0\n\
+                 hosts:\n    {glab_host}:\n        \
+                 api_protocol: http\n        api_host: {glab_host}\n        git_protocol: https\n"
+            ),
+        );
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, String> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            for path in table::files(dir) {
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if let Ok(meta) = std::fs::metadata(&path) {
+                    let name = path.strip_prefix(base).unwrap().display().to_string();
+                    let content =
+                        String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default())
+                            .into_owned();
+                    out.insert(
+                        name,
+                        format!("{:o} {content:?}", meta.permissions().mode() & 0o777),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for dir in ["work", "gh", "glab"] {
+            walk(&self.root, &self.dir(dir), &mut out);
+        }
+        out
+    }
+}
+
+fn handler(routes: &'static [Route]) -> impl Fn(&RecordedReq) -> Reply + Send + Sync {
+    let used = Mutex::new(vec![0usize; routes.len()]);
+    move |req: &RecordedReq| {
+        let matching: Vec<usize> = (0..routes.len())
+            .filter(|&i| {
+                let r = &routes[i];
+                let path = req.path.split('?').next().unwrap_or("");
+                r.method == req.method
+                    && (r.path == req.path || r.path == path)
+                    && req.body.contains(r.body_has)
+            })
+            .collect();
+        let mut used = used.lock().unwrap();
+        // 同一個請求有多個回應時依序使用，最後一個重複使用。
+        let Some(&i) = matching.iter().find(|&&i| used[i] == 0).or(matching.last()) else {
+            return Reply::new("404 Not Found", r#"{"message":"Not Found"}"#);
+        };
+        used[i] += 1;
+        let r = &routes[i];
+        let base = format!("http://{}", req.header("host").unwrap_or_default());
+        let mut reply = Reply::new(r.status, r.reply);
+        reply.hang_up = r.status.is_empty();
+        reply.headers = r
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.replace("{base}", &base)))
+            .collect();
+        reply
+    }
+}
+
+/// 鍵排序後的 JSON；不是 JSON 時原樣傳回。
+fn canonical(text: &str) -> String {
+    fn value(s: &[u8], i: &mut usize) -> Option<String> {
+        let space = |s: &[u8], i: &mut usize| {
+            while s.get(*i).is_some_and(u8::is_ascii_whitespace) {
+                *i += 1;
+            }
+        };
+        space(s, i);
+        let start = *i;
+        match s.get(*i)? {
+            b'"' => {
+                *i += 1;
+                while *s.get(*i)? != b'"' {
+                    *i += if s[*i] == b'\\' { 2 } else { 1 };
+                }
+                *i += 1;
+                Some(String::from_utf8_lossy(&s[start..*i]).into_owned())
+            }
+            b'{' | b'[' => {
+                let open = s[*i];
+                let close = if open == b'{' { b'}' } else { b']' };
+                *i += 1;
+                let mut parts = Vec::new();
+                loop {
+                    space(s, i);
+                    if *s.get(*i)? == close {
+                        *i += 1;
+                        break;
+                    }
+                    let mut part = value(s, i)?;
+                    if open == b'{' {
+                        space(s, i);
+                        if *s.get(*i)? != b':' {
+                            return None;
+                        }
+                        *i += 1;
+                        part = format!("{part}:{}", value(s, i)?);
+                    }
+                    parts.push(part);
+                    space(s, i);
+                    if *s.get(*i)? == b',' {
+                        *i += 1;
+                    }
+                }
+                if open == b'{' {
+                    parts.sort();
+                }
+                let (a, b) = (open as char, close as char);
+                Some(format!("{a}{}{b}", parts.join(",")))
+            }
+            _ => {
+                while s.get(*i).is_some_and(|c| !b",]} \n\t\r:".contains(c)) {
+                    *i += 1;
+                }
+                (*i > start).then(|| String::from_utf8_lossy(&s[start..*i]).into_owned())
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    match value(bytes, &mut i) {
+        Some(v) if text[i..].trim().is_empty() => v,
+        _ => text.to_string(),
+    }
+}
+
+fn request_text(req: &RecordedReq) -> String {
+    let mut out = format!("{} {}\n", req.method, req.path);
+    let mut names: Vec<&String> = req
+        .headers
+        .keys()
+        .filter(|n| {
+            matches!(
+                n.as_str(),
+                "accept" | "authorization" | "private-token" | "x-github-api-version"
+            ) || (n.as_str() == "content-type" && !req.body.is_empty())
+                || (n.starts_with("x-") && n.as_str() != "x-github-api-version")
+        })
+        .collect();
+    names.sort();
+    for n in names {
+        let mut v = req.headers[n].clone();
+        if n == "authorization" {
+            // `token X` 與 `Bearer X` 相同。
+            v = v.split_whitespace().last().unwrap_or("").to_string();
+        }
+        out.push_str(&format!("  {n}: {v}\n"));
+    }
+    if !req.body.is_empty() {
+        out.push_str(&format!("  body: {}\n", canonical(&req.body)));
+    }
+    out
+}
+
+/// 一次執行的結果，每個欄位是可以直接比較的文字。
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    fields: [String; 5],
+}
+
+impl Outcome {
+    /// 固定結果的格式：每行以 `|` 開頭，控制字元寫成跳脫序列。
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for (name, value) in FIELDS.iter().zip(&self.fields) {
+            out.push_str(&format!("--- {name}\n"));
+            for line in value.split('\n') {
+                let line = line
+                    .replace('\\', "\\\\")
+                    .replace('\r', "\\r")
+                    .replace('\x1b', "\\e");
+                out.push_str(&format!("|{line}\n"));
+            }
+        }
+        out
+    }
+
+    fn section<'a>(text: &'a str, name: &str) -> &'a str {
+        let start = format!("--- {name}\n");
+        let Some(i) = text.find(&start) else {
+            return "";
+        };
+        let rest = &text[i + start.len()..];
+        &rest[..rest.find("\n--- ").map_or(rest.len(), |j| j + 1)]
+    }
+
+    /// 和固定結果不同的欄位。
+    fn differs(&self, recorded: &str) -> Vec<&'static str> {
+        let mine = self.text();
+        FIELDS
+            .into_iter()
+            .filter(|f| Self::section(&mine, f) != Self::section(recorded, f))
+            .collect()
+    }
+}
+
+/// 在期限內取得輸出；`tty` 時 stdout 接在虛擬終端機上。
+fn execute(mut cmd: Command, tty: bool) -> Output {
+    cmd.stdin(Stdio::null()).stderr(Stdio::piped());
+    let mut master = -1;
+    if tty {
+        let mut slave = -1;
+        let mut size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert_eq!(rc, 0, "openpty");
+        unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
+        cmd.stdout(unsafe { Stdio::from_raw_fd(slave) });
+    } else {
+        cmd.stdout(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("spawn");
+    drop(cmd);
+    let reader = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            // 終端機的另一端關閉後，讀取以錯誤結束；已讀到的保留。
+            let _ = r.read_to_end(&mut out);
+            out
+        })
+    };
+    let stdout: Box<dyn Read + Send> = if tty {
+        Box::new(unsafe { std::fs::File::from_raw_fd(master) })
+    } else {
+        Box::new(child.stdout.take().unwrap())
+    };
+    let out = reader(stdout);
+    let err = reader(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break child.wait().expect("wait");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
+fn outcome(
+    sandbox: &Sandbox,
+    before: &BTreeMap<String, String>,
+    out: Output,
+    requests: Vec<RecordedReq>,
+    host: &str,
+    unordered: bool,
+) -> Outcome {
+    let after = sandbox.snapshot();
+    let mut files = String::new();
+    for (name, value) in &after {
+        if before.get(name) != Some(value) {
+            files.push_str(&format!("changed {name} {value}\n"));
+        }
+    }
+    for name in before.keys().filter(|n| !after.contains_key(*n)) {
+        files.push_str(&format!("removed {name}\n"));
+    }
+    let root = sandbox.root.display().to_string();
+    let normalize = |s: String| {
+        let s = s
+            .replace(&format!("/private{root}"), "TMP")
+            .replace(&root, "TMP");
+        if host.is_empty() {
+            s
+        } else {
+            s.replace(host, "FAKE_HOST")
+        }
+    };
+    let mut requests: Vec<String> = requests.iter().map(request_text).collect();
+    if unordered {
+        requests.sort();
+    }
+    let requests = requests.concat();
+    Outcome {
+        fields: [
+            out.status.code().map_or("signal".into(), |c| c.to_string()),
+            normalize(String::from_utf8_lossy(&out.stdout).into_owned()),
+            normalize(String::from_utf8_lossy(&out.stderr).into_owned()),
+            normalize(requests),
+            normalize(files),
+        ],
+    }
+}
+
+/// 對假伺服器執行一次原版。
+fn run_original(case: &Case, program: &Path, locale: &str) -> Result<Outcome, String> {
+    let sandbox = Sandbox::new();
+    // gh 經 Unix socket，glab 經 TCP。
+    let server = if case.tool == "gh" {
+        MockServer::start_unix(&sandbox.dir("s"), handler(case.routes))
+    } else {
+        MockServer::start(handler(case.routes))
+    }
+    .ok_or("cannot start the fake server")?;
+    let host = server.base_url.trim_start_matches("http://").to_string();
+    sandbox.configure(case, &host);
+    let before = sandbox.snapshot();
+    let mut cmd = common::command(program);
+    cmd.args(case.args)
+        .current_dir(sandbox.dir("work"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", sandbox.dir("home"))
+        .env("LANG", locale)
+        .env("LC_ALL", locale)
+        .env("TERM", "xterm-256color")
+        .env("HTTPS_PROXY", DEAD_PROXY)
+        .env("HTTP_PROXY", DEAD_PROXY)
+        .env("NO_PROXY", "127.0.0.1,localhost");
+    if case.tool == "gh" {
+        cmd.env("GH_CONFIG_DIR", sandbox.dir("gh"))
+            .env("GH_TOKEN", TOKEN)
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_PAGER", "cat");
+    } else {
+        cmd.env("GLAB_CONFIG_DIR", sandbox.dir("glab"))
+            .env("GITLAB_TOKEN", TOKEN)
+            .env("GITLAB_HOST", &host)
+            .env("GLAB_CHECK_UPDATE", "false")
+            .env("GLAB_SEND_TELEMETRY", "0")
+            .env("PAGER", "cat");
+    }
+    let out = execute(cmd, case.tty);
+    Ok(outcome(
+        &sandbox,
+        &before,
+        out,
+        server.take_recorded(),
+        &host,
+        case.unordered,
+    ))
+}
+
+/// rush 與它的 daemon，原版換成只記錄呼叫的替身。
+struct Rig {
+    sandbox: Sandbox,
+    server: MockServer,
+    _daemon: DaemonGuard,
+    host: String,
+}
+
+impl Rig {
+    fn start(case: &'static Case) -> Result<Rig, String> {
+        let sandbox = Sandbox::new();
+        let server =
+            MockServer::start(handler(case.routes)).ok_or("cannot start the fake server")?;
+        let host = server.base_url.trim_start_matches("http://").to_string();
+        sandbox.configure(case, &host);
+        let stub = sandbox.dir("bin").join(case.tool);
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho \"$*\" >> \"${0%/*}/ran.log\"\nexit 97\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let api = if case.tool == "gh" {
+            ("RUSH_GH_API_BASE", server.base_url.clone())
+        } else {
+            ("RUSH_GLAB_API_BASE", format!("{}/api/v4", server.base_url))
+        };
+        let daemon = DaemonGuard::start(
+            &sandbox.dir("daemon"),
+            &[(api.0, &api.1), ("NO_PROXY", "127.0.0.1,localhost")],
+        );
+        Ok(Rig {
+            sandbox,
+            server,
+            _daemon: daemon,
+            host,
+        })
+    }
+
+    /// `None`：rush 交給原版。
+    fn run(&self, case: &Case, args: &[&str], locale: &str) -> Option<Outcome> {
+        let log = self.sandbox.dir("bin").join("ran.log");
+        let _ = std::fs::remove_file(&log);
+        let _ = self.server.take_recorded();
+        let before = self.sandbox.snapshot();
+        let script: Vec<String> = std::iter::once(&case.tool)
+            .chain(args)
+            .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
+            .collect();
+        // 指令名稱不加引號。
+        let script = format!("{} {}", case.tool, script[1..].join(" "));
+        let bin = self.sandbox.dir("bin");
+        let mut cmd = common::command(common::RUSH);
+        cmd.args(["-c", &script])
+            .current_dir(self.sandbox.dir("work"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", self.sandbox.dir("home"))
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
+            .env("TERM", "xterm-256color")
+            .env("HTTPS_PROXY", DEAD_PROXY)
+            .env("HTTP_PROXY", DEAD_PROXY)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("RUSH_DAEMON_DIR", self.sandbox.dir("daemon"))
+            .env("RUSH_TEST_NATIVE_STUB_DIR", &bin);
+        if case.tool == "gh" {
+            cmd.env("GH_CONFIG_DIR", self.sandbox.dir("gh"))
+                .env("GH_TOKEN", TOKEN);
+        } else {
+            cmd.env("GLAB_CONFIG_DIR", self.sandbox.dir("glab"))
+                .env("GITLAB_TOKEN", TOKEN)
+                .env("GITLAB_HOST", &self.host);
+        }
+        let out = execute(cmd, case.tty);
+        if log.exists() {
+            return None;
+        }
+        Some(outcome(
+            &self.sandbox,
+            &before,
+            out,
+            self.server.take_recorded(),
+            &self.host,
+            case.unordered,
+        ))
+    }
+}
+
+fn fixture(case: &Case) -> PathBuf {
+    table::root()
+        .join("expected")
+        .join(case.tool)
+        .join(case.args[0])
+        .join(format!("{}.txt", case.name))
+}
+
+/// 原版的固定結果；`FORGE_RECORD=1` 重錄，`FORGE_LIVE=1` 確認仍相同。
+fn expected(case: &Case) -> Result<String, String> {
+    let path = fixture(case);
+    let (record, live) = (env_set("FORGE_RECORD"), env_set("FORGE_LIVE"));
+    if record || live {
+        let program = super::help::find_original(case.tool, |p| common::command(p))?;
+        let mut texts = Vec::new();
+        for locale in LOCALES {
+            texts.push(run_original(case, &program, locale)?.text());
+        }
+        if texts[0] != texts[1] {
+            let diff: Vec<String> = texts[0]
+                .lines()
+                .zip(texts[1].lines())
+                .filter(|(a, b)| a != b)
+                .map(|(a, b)| format!("C    {a}\nUTF8 {b}"))
+                .collect();
+            return Err(format!(
+                "the original differs between locales:\n{}",
+                diff.join("\n")
+            ));
+        }
+        if record {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&path, &texts[0]).map_err(|e| e.to_string())?;
+        } else if std::fs::read_to_string(&path).ok().as_deref() != Some(&texts[0]) {
+            return Err(format!("the recorded result is stale:\n{}", texts[0]));
+        }
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
 
 /// 比對一個案例的 rush 結果；不符時回傳說明。
-pub fn check(_case: &Case) -> Result<(), String> {
-    Err("not implemented".into())
+pub fn check(case: &'static Case) -> Result<(), String> {
+    let recorded = expected(case)?;
+    let rig = Rig::start(case)?;
+    for locale in LOCALES {
+        let got = rig.run(case, case.args, locale);
+        match (&case.rush, got) {
+            (Rush::Delegated, None) => {}
+            (Rush::Delegated, Some(o)) => {
+                return Err(format!("{locale}: rush ran it itself:\n{}", o.text()))
+            }
+            (Rush::Native(_), None) => return Err(format!("{locale}: rush delegated it")),
+            (Rush::Native(listed), Some(o)) => {
+                let differs = o.differs(&recorded);
+                if differs != *listed {
+                    return Err(format!(
+                        "{locale}: fields that differ are {differs:?}, the case lists \
+                         {listed:?}\n# original\n{recorded}# rush\n{}",
+                        o.text()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 案例的指令裡，rush 自己處理而覆蓋表沒有列出的參數。
-pub fn unclaimed_native_flags(_case: &Case) -> Vec<String> {
-    Vec::new()
+pub fn unclaimed_native_flags(case: &'static Case, command: &str) -> Vec<String> {
+    // 值要能通過各個解析器；任一個被接受就算原生。
+    const VALUES: [&str; 8] = [
+        "1",
+        "name",
+        "@me",
+        "k=v",
+        "k:v",
+        "acme/demo",
+        "open",
+        "in.json",
+    ];
+    let claimed: Vec<String> = table::claims(case.tool)
+        .into_iter()
+        .filter(|c| c.command == command)
+        .map(|c| c.name)
+        .collect();
+    let rig = Rig::start(case).expect("rig");
+    let mut extra = Vec::new();
+    for item in table::inventory(case.tool) {
+        if item.kind != "flag" || item.command != command || claimed.contains(&item.name) {
+            continue;
+        }
+        let tries: Vec<Vec<&str>> = if item.takes == "bool" {
+            vec![vec![item.name.as_str()]]
+        } else {
+            VALUES.iter().map(|v| vec![item.name.as_str(), v]).collect()
+        };
+        let native = tries.iter().any(|more| {
+            let mut args = case.args.to_vec();
+            args.extend(more);
+            rig.run(case, &args, "C").is_some()
+        });
+        if native {
+            extra.push(item.name);
+        }
+    }
+    extra
 }

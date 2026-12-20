@@ -1,0 +1,15 @@
+--- status
+|0
+--- stdout
+|{"data":{"viewer":{"login":"octo"}}}
+--- stderr
+|
+--- requests
+|POST /graphql
+|  accept: */*
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"query { viewer { login } }"}
+|
+--- files
+|

@@ -10,7 +10,6 @@ use std::process::Command;
 struct Flag {
     long: String,
     short: String,
-    value: bool,
     default: String,
 }
 
@@ -36,12 +35,11 @@ fn flag_line(line: &str) -> Option<Flag> {
     };
     let mut flag = Flag::default();
     for word in left.split([' ', ',']).filter(|w| !w.is_empty()) {
-        if word.starts_with("--") {
+        // 第二個 `--x` 是值的佔位字（例如 `--interval --watch`）。
+        if word.starts_with("--") && flag.long.is_empty() {
             flag.long = word.to_string();
         } else if word.starts_with('-') && word.len() == 2 {
             flag.short = word.to_string();
-        } else {
-            flag.value = true;
         }
     }
     if flag.long.is_empty() {
@@ -264,9 +262,6 @@ fn derive(tool: &str, pages: &BTreeMap<String, String>) -> Result<Vec<Item>, Str
             let mut flag = item("flag", &path, &f.long, "public");
             flag.short = f.short.clone();
             flag.default = f.default.clone();
-            if tool == "gh" {
-                flag.takes = if f.value { "value" } else { "bool" }.into();
-            }
             items.push(flag);
         }
         pending.extend(page.commands.iter().map(|c| join(&path, c)));
@@ -308,15 +303,19 @@ pub fn rebuild(tool: &str) -> Result<Vec<Item>, String> {
     derive(tool, &read_pages(tool)?)
 }
 
+/// 建立子程序的方式：測試傳 `common::command`，產生器（example）傳自己的。
+pub type NewCommand = fn(&Path) -> Command;
+
 /// 執行原版，環境只含暫存目錄，代理指向關閉的連接埠。
 struct Original {
+    command: NewCommand,
     program: PathBuf,
     home: PathBuf,
 }
 
 impl Original {
     fn run(&self, words: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.program)
+        let out = (self.command)(&self.program)
             .args(words)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -338,7 +337,7 @@ impl Original {
 }
 
 /// 依 `PATH` 尋找固定版本的原版；版本不符就回傳錯誤。
-pub fn find_original(tool: &str) -> Result<PathBuf, String> {
+pub fn find_original(tool: &str, command: NewCommand) -> Result<PathBuf, String> {
     let version = table::version(tool);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let program = std::env::split_paths(&path)
@@ -348,7 +347,7 @@ pub fn find_original(tool: &str) -> Result<PathBuf, String> {
             std::fs::canonicalize(p).is_ok_and(|real| real.file_name().is_some_and(|n| n == tool))
         })
         .ok_or_else(|| format!("{tool} {version} is not installed"))?;
-    let out = Command::new(&program)
+    let out = command(&program)
         .arg("--version")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GLAB_CHECK_UPDATE", "false")
@@ -384,12 +383,13 @@ fn write_files(dir: &Path, files: BTreeMap<String, String>) -> Result<(), String
 }
 
 /// 用原版重新產生 `help/<tool>/` 與 `inventory/<tool>/`，並逐項確認補充清單。
-pub fn generate(tool: &str) -> Result<(), String> {
+pub fn generate(tool: &str, command: NewCommand) -> Result<(), String> {
     let version = table::version(tool);
-    let program = find_original(tool)?;
+    let program = find_original(tool, command)?;
     let home = std::env::temp_dir().join(format!("forge-help-{}-{tool}", std::process::id()));
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let original = Original {
+        command,
         program,
         home: home.clone(),
     };
@@ -449,11 +449,15 @@ pub fn generate(tool: &str) -> Result<(), String> {
         }
     }
 
+    // 是否取值由原版決定：說明裡的佔位字不可靠。
     let mut items = derive(tool, &pages)?;
     for flag in items.iter_mut() {
         if flag.kind == "flag" && flag.takes.is_empty() {
             let text = probe(&flag.command, &flag.name)?;
-            flag.takes = if text.contains("needs an argument") {
+            // gh 對缺值的 `--json` 不說缺值，改印欄位清單。
+            flag.takes = if text.contains("needs an argument")
+                || text.contains("comma-separated fields for `--json`")
+            {
                 "value".into()
             } else {
                 "bool".into()

@@ -1,0 +1,17 @@
+--- status
+|0
+--- stdout
+|\e[1;38m{\e[m\r
+|  \e[1;34m"name"\e[m\e[1;38m:\e[m \e[32m"demo"\e[m\e[1;38m,\e[m\r
+|  \e[1;34m"full_name"\e[m\e[1;38m:\e[m \e[32m"acme/demo"\e[m\r
+|\e[1;38m}\e[m\r
+|
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

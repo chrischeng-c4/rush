@@ -1,0 +1,13 @@
+--- status
+|1
+--- stdout
+|{"message":"429 Too Many Requests"}
+--- stderr
+|glab: 429 Too Many Requests (HTTP 429)
+|
+--- requests
+|GET /api/v4/projects/1
+|  private-token: fake-token-not-real
+|
+--- files
+|

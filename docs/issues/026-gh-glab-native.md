@@ -10,7 +10,7 @@
 
 「100%」的定義與 epic 一致：
 
-- 對照版本固定為 [`gh` 2.72.0](https://github.com/cli/cli/tree/v2.72.0)（174 個指令）與 [`glab` 1.106.0](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0)（223 個指令），包含全部參數、別名、說明、登入和互動形式。換版本另開 issue（見 [11.3](#113-對照版本的更新時機)）。
+- 對照版本固定為 [`gh` 2.72.0](https://github.com/cli/cli/tree/v2.72.0)（174 個公開末端指令）與 [`glab` 1.106.0](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0)（225 個公開末端指令；另有隱藏指令與別名，見覆蓋表），包含全部參數、別名、說明、登入和互動形式。換版本另開 issue（見 [11.3](#113-對照版本的更新時機)）。
 - 原版自己會啟動的外部程式仍由 rush 啟動，不重寫，例如 `git`、`ssh`、`scp`、編輯器、瀏覽器、`cosign`、`kubectl`、`tofu`、Duo CLI、Orbit CLI 和 `gh` extension。
 - 覆蓋率以指令和參數計算，由 [#124](https://github.com/chrischeng-c4/rush/issues/124) 的覆蓋表與測試決定，不以命中率代替。
 
@@ -28,6 +28,16 @@
 |---|---|---|
 | `gh`（13 個指令） | `api`（GET、GraphQL query）、`issue view`／`list`、`pr view`／`list`／`checks`／`diff` | `api`（其他方法、GraphQL mutation）、`issue comment`／`create`／`edit`／`close`、`pr create`／`merge` |
 | `glab`（10 個指令） | `api`、`mr view`／`list`、`issue view`／`list` | `api`、`mr create`／`merge`、`issue create`／`close`／`note` |
+
+各指令與參數目前的狀態以[覆蓋表](../../tests/forge/status/)為準（[6.1](#61-覆蓋表)）。[#124](https://github.com/chrischeng-c4/rush/issues/124) 對照原版時看到，這些形式目前沒有一個和原版完全相同，所以全部標示為「部分」：
+
+- 多數只差請求：`gh` 的 `issue`／`pr` 讀寫原版走 GraphQL，rush 走 REST；`api` 的 `Accept` 等標頭不同；`glab` 的查詢參數順序不同，寫入前少一次讀取。
+- `gh api`、`glab api` 收到 4xx 時，原版把回應內文印到 stdout，rush 沒有。`gh api --paginate` 的陣列，原版合併成一個，rush 直接串接。`--include` 的狀態列與標頭格式不同。
+- `glab` 的 `-F json`／`--output json`，原版輸出完整的物件，rush 輸出 API 的原始 JSON。`glab issue list -F json` 原版印表格（`-F` 是 `--output-format`），rush 印 JSON。
+- rush 接受原版沒有的參數：`glab mr list --state`、`glab issue list --state`、`glab mr view --output-format`。原版回 `Unknown flag`。
+- 成功的寫入少了原版印在 stderr 或 stdout 的訊息（例如 `gh issue close` 的 `✓ Closed issue`、`glab mr merge` 的 `✓ Merged!`）。`glab issue note` 印出的網址主機取自 `GITLAB_HOST`，不是回應的 `web_url`。
+
+上列由各 `gh`／`glab` 指令群組的 issue 修正，本節不另外排程。
 
 每個指令只接手部分參數組合。欄位與分頁上限見 [daemon](../daemon.md#a-native-read-is-complete-or-it-is-not-answered)，寫入形式見 [016](016-gh-writes.md) 與 [018](018-glab.md)。
 

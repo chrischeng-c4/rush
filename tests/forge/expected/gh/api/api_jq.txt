@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|demo
+|
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

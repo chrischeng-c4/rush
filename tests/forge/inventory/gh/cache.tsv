@@ -3,9 +3,9 @@ command	cache					public
 command	cache delete					public
 command	cache list					public
 flag	cache	--repo	-R	value		public
-flag	cache delete	--all		bool		public
 flag	cache delete	--all	-a	bool		public
 flag	cache delete	--repo	-R	value		public
+flag	cache delete	--succeed-on-no-caches		bool		public
 flag	cache list	--jq	-q	value		public
 flag	cache list	--json		value		public
 flag	cache list	--key	-k	value		public

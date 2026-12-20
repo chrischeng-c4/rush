@@ -23,7 +23,7 @@ flag	auth refresh	--remove-scopes	-r	value		public
 flag	auth refresh	--reset-scopes		bool		public
 flag	auth refresh	--scopes	-s	value		public
 flag	auth refresh	--secure-storage		bool	false	hidden
-flag	auth setup-git	--hostname	-f	bool		public
+flag	auth setup-git	--force	-f	bool		public
 flag	auth setup-git	--hostname	-h	value		public
 flag	auth status	--active	-a	bool		public
 flag	auth status	--hostname	-h	value		public

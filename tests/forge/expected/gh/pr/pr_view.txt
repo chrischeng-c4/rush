@@ -1,0 +1,16 @@
+--- status
+|0
+--- stdout
+|Fast path
+|
+--- stderr
+|
+--- requests
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"\\n\\tquery PullRequestByNumber($owner: String!, $repo: String!, $pr_number: Int!) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\tpullRequest(number: $pr_number) {number,title,id}\\n\\t\\t}\\n\\t}","variables":{"owner":"acme","pr_number":17,"repo":"demo"}}
+|
+--- files
+|

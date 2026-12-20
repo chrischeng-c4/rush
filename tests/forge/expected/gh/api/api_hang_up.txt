@@ -1,0 +1,14 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|Get "https://api.github.com/repos/acme/demo": EOF
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

@@ -1,0 +1,20 @@
+--- status
+|0
+--- stdout
+|HTTP/1.1 200 OK
+|Content-Length: 15\r
+|Content-Type: application/json\r
+|\r
+|
+--- stderr
+|
+--- requests
+|POST /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  x-test: 1
+|  body: {"count":2,"title":"hi"}
+|
+--- files
+|

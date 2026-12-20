@@ -1,0 +1,18 @@
+--- status
+|0
+--- stdout
+|Showing 1 open issue in acme/demo that match your search. (Page 1)
+|
+|ID	Title	Labels	Created at
+|#42	Speed up		
+|
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/issues?in=title%2Cdescription&order_by=created_at&page=1&per_page=5&sort=desc&state=opened
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

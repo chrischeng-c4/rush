@@ -1,0 +1,13 @@
+--- status
+|0
+--- stdout
+|{"name":"demo","full_name":"acme/demo"}
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

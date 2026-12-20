@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|[{"id":1042,"iid":42,"external_id":"","state":"opened","description":"","health_status":"","author":null,"milestone":null,"project_id":101,"assignees":null,"updated_at":null,"closed_at":null,"closed_by":null,"title":"Speed up","created_at":null,"moved_to_id":0,"labels":null,"label_details":null,"upvotes":0,"downvotes":0,"due_date":null,"web_url":"","references":null,"time_stats":null,"confidential":false,"weight":0,"discussion_locked":false,"subscribed":false,"user_notes_count":0,"_links":null,"issue_link_id":0,"merge_requests_count":0,"epic_issue_id":0,"epic":null,"iteration":null,"task_completion_status":null,"service_desk_reply_to":"","assignee":null}]
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/issues?in=title%2Cdescription&order_by=created_at&page=1&per_page=30&sort=desc&state=all
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

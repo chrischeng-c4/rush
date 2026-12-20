@@ -26,13 +26,13 @@ flag	pr checkout	--force	-f	bool		public
 flag	pr checkout	--recurse-submodules		bool		public
 flag	pr checkout	--repo	-R	value		public
 flag	pr checks	--fail-fast		bool		public
+flag	pr checks	--interval	-i	value	10	public
 flag	pr checks	--jq	-q	value		public
 flag	pr checks	--json		value		public
 flag	pr checks	--repo	-R	value		public
 flag	pr checks	--required		bool		public
 flag	pr checks	--template	-t	value		public
 flag	pr checks	--watch		bool		public
-flag	pr checks	--watch	-i	bool	10	public
 flag	pr checks	--web	-w	bool		public
 flag	pr close	--comment	-c	value		public
 flag	pr close	--delete-branch	-d	bool		public

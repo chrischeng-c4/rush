@@ -1,0 +1,19 @@
+--- status
+|0
+--- stdout
+|HTTP/1.1 200 OK
+|Content-Length: 8\r
+|Content-Type: application/json\r
+|\r
+|
+--- stderr
+|
+--- requests
+|POST /api/v4/projects/1
+|  content-type: application/json; charset=utf-8
+|  private-token: fake-token-not-real
+|  x-test: 1
+|  body: {"count":2,"title":"hi"}
+|
+--- files
+|
