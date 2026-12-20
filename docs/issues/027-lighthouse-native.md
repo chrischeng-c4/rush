@@ -204,7 +204,7 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 
 ### 6.4 逾時
 
-`--max-wait-for-load` 預設 45,000 ms，FCP 30,000 ms，網路與 CPU 靜止各 1,000 ms（第 5.2 節）。每個 CDP 命令另有逾時（比照 `core/gather/session.js`，實作時確認數值），逾時回報 `PROTOCOL_TIMEOUT`，不得卡住。
+`--max-wait-for-load` 預設 45,000 ms，FCP 30,000 ms，網路與 CPU 靜止各 1,000 ms（第 5.2 節）。每個 CDP 命令另有逾時（預設 30,000 ms，`core/gather/session.js`；個別 gatherer 會改），逾時回報 `PROTOCOL_TIMEOUT`，不得卡住。
 
 ## 7. 對 agent 路徑與執行檔的影響
 
