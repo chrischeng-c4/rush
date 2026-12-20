@@ -179,7 +179,7 @@ fn start_job_control(sh: &mut Shell) -> Option<i32> {
 
 pub fn run(sh: &mut Shell, login: bool) -> i32 {
     sh.interactive = true;
-    sh.capture_hangar_brief();
+    sh.capture_host_brief();
     sh.reset_sigs = true;
     // A person can interrupt or stop any command only if it is a process of its own.
     sh.opts.tools = false;

@@ -70,6 +70,7 @@ impl DaemonState {
             return Err(io::Error::last_os_error());
         }
         self.state_lock = Some(lock);
+        self.import(&path)?;
         self.store = path;
         self.history.load(self.store.join("history"), minute())?;
         let mut damaged = false;
@@ -178,6 +179,7 @@ impl DaemonState {
                     | "http_pending"
                     | "upgrading"
                     | "candidate"
+                    | "import"
             )
         });
         fields.push(("current".into(), self.history.save(minute())?));

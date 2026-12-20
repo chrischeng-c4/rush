@@ -162,7 +162,7 @@ pub struct Shell {
     pub jobs: Vec<i32>,
     pub opts: Opts,
     pub interactive: bool,
-    hangar_brief: Option<String>,
+    host_brief: Option<hangar::HostBrief>,
     pub noerrexit: u32,
     pub path_cache: HashMap<String, String>,
     env_cache: Option<Vec<CString>>,
@@ -261,7 +261,7 @@ impl Shell {
                 ..Default::default()
             },
             interactive: false,
-            hangar_brief: None,
+            host_brief: None,
             noerrexit: 0,
             path_cache: HashMap::new(),
             env_cache: None,

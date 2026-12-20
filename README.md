@@ -45,13 +45,13 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 選項：-e -u -x -f、-o errexit|nounset|xtrace|noglob|pipefail、-s、-l
 ```
 
-在 Hangar 裡，互動式 Rush 啟動時會收下 Hangar 提供的 `HANGAR_AGENT_BRIEF`，不把這段文字匯出給一般子程序。標準輸入與輸出都連到終端時，直接啟動 `claude`（含 `--name`、`--continue` 和 `--resume`）時以 `--append-system-prompt` 傳入。可用 `HANGAR_AGENT_CONTEXT=0 claude` 略過。指定自訂提示、帶任務文字、`-p`、管理子命令及不認識的選項都維持原樣。新版 Hangar 的 `hangar help agent` 提供操作範例。
+在 Rusterm（原名 Hangar）裡，互動式 Rush 啟動時會收下它提供的 `RUSTERM_AGENT_BRIEF`，不把這段文字匯出給一般子程序。標準輸入與輸出都連到終端時，直接啟動 `claude`（含 `--name`、`--continue` 和 `--resume`）時以 `--append-system-prompt` 傳入。可用 `RUSTERM_AGENT_CONTEXT=0 claude` 略過。指定自訂提示、帶任務文字、`-p`、管理子命令及不認識的選項都維持原樣。新版 Rusterm 的 `rusterm help agent` 提供操作範例。舊的 Hangar 分頁仍然支援：`RUSTERM_SESSION_ID` 和 `RUSTERM_SOCKET` 沒有同時設定時，改用 `HANGAR_*` 這一組（[規則](docs/daemon.md#names-of-the-terminal-app)）。
 
 非互動模式（無 `-l`）不讀任何設定檔。Login shell（`-l` 或 `argv[0]` 以 `-` 開頭）依序執行零子行程環境探索並讀取 `~/.rush_profile`（可選）；互動模式另讀取 `~/.rushrc`（設 `RUSH_NO_RC=1` 可略過兩者）。
 
 ## 零設定 Login Shell（`rush -l` / `-rush`）
 
-針對從 GUI（如 `Hangar.app`）直接啟動、缺乏 shell 環境的情況，`src/env_boot.rs` 在不啟動任何外部子行程的前提下完成環境初始化（`< 0.1 ms` `stat` 探索）：
+針對從 GUI（如 `Rusterm.app`）直接啟動、缺乏 shell 環境的情況，`src/env_boot.rs` 在不啟動任何外部子行程的前提下完成環境初始化（`< 0.1 ms` `stat` 探索）：
 
 - **`PATH` 探索順序**：
   1. `RUSH_SHIM_DIR`（若設定則永遠固定在索引 `0` 且去重）
@@ -148,7 +148,7 @@ CLAUDE_CODE_SHELL_PREFIX=/some/dir/rush-agent claude
 
 也可以寫成 `rush --agent-prefix '<invocation>'`。這只影響設了這個環境變數的那一個 session；rush 不會修改任何設定檔。
 
-**每次呼叫 `rush-agent` 或 `rush --agent-prefix` 都會啟動新的程序。** 同一筆呼叫內可以共用 shell 和合併管線。若另經 login shell 或巢狀 shim，一筆請求可能啟動多個程序。Hangar 的 `hangard` 保存終端 session，[Rush daemon](docs/daemon.md) 收集遙測、管理重型命令的併發，並處理部分 CLI 的網路操作。一般 shell 命令仍在呼叫端執行。
+**每次呼叫 `rush-agent` 或 `rush --agent-prefix` 都會啟動新的程序。** 同一筆呼叫內可以共用 shell 和合併管線。若另經 login shell 或巢狀 shim，一筆請求可能啟動多個程序。Rusterm 的 `rustermd` 保存終端 session，[Rush daemon](docs/daemon.md) 收集遙測、管理重型命令的併發，並處理部分 CLI 的網路操作。一般 shell 命令仍在呼叫端執行。
 
 ### 搜尋與 JSON 管線
 
@@ -307,7 +307,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
   - `parse_invocation` 允許沒有 `source <snapshot>` 的 Bash tool invocation，不需載入 snapshot 也能加速路由。
   - 非 Bash tool invocation（例如 Claude Code `! <cmd>` 直接指令、hook 等）由 `run_direct_sh` 處理：自動剝除開頭的 `! `（若存在），經過 parser 與 guard 檢查後直接以 `rush` 執行（保留真實結束狀態），不支援才交給 `/bin/sh`。
 - **多 Agent Shell Shims（`sh` / `bash` / `zsh` -> `rush`）**：
-  - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Hangar 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
+  - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Rusterm 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
   - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。
 
 ### 和 zsh 的結果
