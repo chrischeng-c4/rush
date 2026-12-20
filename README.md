@@ -49,7 +49,7 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 
 非互動模式（無 `-l`）不讀任何設定檔。Login shell（`-l` 或 `argv[0]` 以 `-` 開頭）依序執行零子行程環境探索並讀取 `~/.rush_profile`（可選）；互動模式另讀取 `~/.rushrc`（設 `RUSH_NO_RC=1` 可略過兩者）。
 
-`rush --licenses` 印出 rush 的授權（MIT）與第三方相依套件的授權聲明（`THIRD_PARTY_NOTICES`），結束狀態 0。內容已編進執行檔，不需要其他檔案。哪些套件要列、如何更新，見[第三方授權聲明](docs/third-party-notices.md)。
+`rush --licenses` 印出 rush 的授權（MIT）與第三方授權聲明（`THIRD_PARTY_NOTICES`），包括相依套件、移植的程式碼與 Rust 標準函式庫，結束狀態 0。內容已編進執行檔，不需要其他檔案。哪些內容要列、如何更新，見[第三方授權聲明](docs/third-party-notices.md)。
 
 ## 零設定 Login Shell（`rush -l` / `-rush`）
 
