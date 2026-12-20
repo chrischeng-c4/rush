@@ -35,6 +35,12 @@ SIZES = {"small": (250, 100), "medium": (5000, 2000), "large": (60000, 5000), "b
 ROUNDS = {"small": 30, "medium": 20, "large": 8, "bigfile": 20}
 
 work = os.path.realpath(opts.work)
+marker = os.path.join(work, ".rush-git-bench")
+# build_repo and clone_tree delete directories below WORKDIR, so only take our own.
+if os.path.isdir(work) and os.listdir(work) and not os.path.exists(marker):
+    raise SystemExit(f"{work} is not empty and was not made by this script")
+os.makedirs(work, exist_ok=True)
+open(marker, "w").close()
 home = os.path.join(work, "home")
 os.makedirs(home, exist_ok=True)
 with open(os.path.join(home, ".gitconfig"), "w") as fh:
@@ -77,7 +83,7 @@ def build_repo(name):
     stream = []
 
     def body(i, version):
-        return "".join(f"fn item_{i}_{n}() {{ /* version {version if n == 7 else 0} word{n % 13} */ }}\n" for n in range(40 if name != "bigfile" else 1200))  # bigfile: about 90 KB each
+        return "".join(f"fn item_{i}_{n}() {{ /* version {version if n == 7 else 0} word{n % 13} */ }}\n" for n in range(40 if name != "bigfile" else 1200))  # bigfile: about 50 KB each
 
     for c in range(commits):
         message = f"commit {c}\n"

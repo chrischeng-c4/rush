@@ -13,8 +13,11 @@ import sys
 usage, reads, writes = (json.load(open(p)) for p in sys.argv[1:4])
 calls = collections.Counter()
 for agent in usage.values():
-    for key, n in agent["forms"]:
-        calls[json.loads(key)[1]] += n
+    if "subcommands" in agent:  # published results: full totals, rare forms removed
+        calls.update(agent["subcommands"])
+    else:
+        for key, n in agent["forms"]:
+            calls[json.loads(key)[1]] += n
 
 READ = {"status": "status", "diff": "diff", "log": "log", "show": "show rev:path",
         "ls-files": "ls-files", "grep": "grep"}

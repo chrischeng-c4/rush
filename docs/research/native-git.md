@@ -6,9 +6,9 @@
 
 **不建議整個重寫。建議擴充現有的 `src/git/`，順序是：先修正確性，再讓它在一般設定下生效，最後才擴充形式與加速。網路命令永遠交給官方 git。**
 
-1. **rush 已經有約 1.2 萬行原生 git，但多數時候沒有生效。** 把 agent 實際用過的形式放到一次性 repo 重播：最乾淨的設定下 63% 在行程內執行；加上 Git LFS 與幾個常見偏好後剩 17%（扣掉量測用的本機 remote 後約 11%）；全域設定有 `include`／`includeIf` 時是 **0%**。量測機器的設定就有 `includeIf`。
-2. **小 repo 的收益是省掉行程啟動。** 每次約省 5–8 ms CPU（`rev-parse`：rush 原生 3.9 ms，rush 轉呼叫官方 git 9.8 ms）。
-3. **大 repo 上原生實作目前比官方 git 慢（以等待時間算）。** 6 萬檔的 `status`：rush 562 ms，官方 git 158 ms，開 fsmonitor 後 35 ms。rush 是單執行緒，官方 git 會平行掃描。CPU 時間則相近或較少。
+1. **rush 已經有約 1 萬行原生 git（`src/git/` 共約 1.2 萬行，含單元測試），但多數時候沒有生效。** 把 agent 實際用過的形式放到一次性 repo 重播：最乾淨的設定下 63% 在行程內執行；加上 Git LFS 與幾個常見偏好後剩 17%（扣掉量測用的本機 remote 後約 11%）；全域設定有 `include`／`includeIf` 時是 **0%**（依讀碼，並以 `rev-parse`、`status` 實測確認，不是重播）。量測機器的設定就有 `includeIf`。
+2. **小 repo 的收益主要是省掉行程啟動。** 讀取命令每次約省 5–8 ms CPU（`rev-parse`：rush 原生 3.9 ms，rush 轉呼叫官方 git 9.8 ms）。
+3. **大 repo 上原生實作目前比官方 git 慢（以等待時間算）。** 6 萬檔的 `status`：rush 562 ms，官方 git 158 ms，開 fsmonitor 後 35 ms。rush 是單執行緒，官方 git 會平行掃描。讀取命令的 CPU 時間則相近或較少。
 4. **現有實作有正確性問題。** 除了 #48–#52，本次另外確認：檔案內容改了、但大小與 mtime 不變時，原生 `status` 與 `diff` 看不出來。擴大涵蓋範圍前要先處理。
 5. **整個重寫買不到更多速度。** 速度來自「在行程內執行」、「平行掃描」、「不掃描（檔案監看）」，三者都不需要重寫全部命令。`merge`、`rebase`、`apply`、`stash` 這類長尾命令呼叫少、語意多，重寫的正確性風險最高。
 
@@ -46,7 +46,7 @@ agent 路徑（非互動、stdout 不是 TTY；`worktree add` 例外），且 `g
 | SHA-256、reftable、partial clone、`worktreeConfig` 等 extensions；`objects/info/alternates` | 全部命令 | 格式不支援 |
 | 不認得的 `GIT_*` 環境變數 | 全部命令 | 保守 |
 | 全域旗標不是 `-C`／`--no-pager`（例如 `-c`） | 該次呼叫 | 不解析 |
-| 任何 `filter.*` 設定（含 Git LFS 的全域安裝）、`core.autocrlf` 為 `true`／`input`、`core.attributesFile` | 寫入命令；後兩者還有 `status`／`diff` | 不執行 filter 與換行轉換 |
+| 任何 `filter.*` 設定（含 Git LFS 的全域安裝）、`core.autocrlf` 為 `true`／`input`、`core.attributesFile` | `add`、`commit`、`switch`、`checkout`、`worktree add`；後兩者還有 `status`／`diff` | 不執行 filter 與換行轉換 |
 | `diff.*` 設定（例如 `diff.algorithm`） | `diff`、`show --stat` | 只實作預設演算法 |
 | `log.date`、`log.decorate` 等 | `log`、`show` | 格式 |
 | `core.excludesFile` | `status`（含未追蹤檔時） | 忽略規則 |
@@ -79,14 +79,15 @@ agent 路徑（非互動、stdout 不是 TTY；`worktree add` 例外），且 `g
 
 | repo | 官方 git | rush + APFS | rush 不用 APFS | git `checkout.workers=0` |
 |---|---|---|---|---|
-| 250 檔、約 2.5 KB | 57／73 | 38／43 | 66／70 | 161／85 |
-| 5,000 檔、約 2.5 KB | 631／1,583 | 633／1,234 | 1,263／2,141 | 1,250／676 |
-| 60,000 檔、約 2.5 KB | 6,740／17,292 | 8,710／18,043 | 15,064／29,296 | 10,470／6,294 |
-| 3,000 檔、約 90 KB | 748／950 | **374／427** | 3,962／4,718 | 1,339／443 |
+| 250 檔、約 1.6 KB | 57／73 | 38／43 | 66／70 | 161／85 |
+| 5,000 檔、約 1.6 KB | 631／1,583 | 633／1,234 | 1,263／2,141 | 1,250／676 |
+| 60,000 檔、約 1.6 KB | 6,740／17,292 | 8,710／18,043 | 15,064／29,296 | 10,470／6,294 |
+| 3,000 檔、約 50 KB | 748／950 | **374／427** | 3,962／4,718 | 1,339／443 |
 
 - **收益取決於檔案大小。** 大檔案時 CPU 減半。大量小檔案時，逐檔 clone 並不比官方 git 寫檔便宜。
 - 官方 git 只要開平行 checkout（改設定），大量小檔案時經過時間就比 APFS 版短，但 CPU 較多。
-- APFS clone 不佔額外磁碟空間，這點本次沒有量。
+- 上表前三列的 repo 有歷史。另一輪量測（`bench.json`，同樣的 repo）中，中 repo 的經過時間方向相反（官方 770、rush 888 ms），大 repo 兩輪都是 rush 的 CPU 較高（7,476 對 6,292 ms）。小檔案的差距在波動之內或略輸。
+- APFS clone 依設計不佔額外磁碟空間，本次沒有量。
 
 ## 2. 使用分布
 
@@ -211,7 +212,7 @@ repo 由 `git fast-import` 產生：小 250 檔／100 commit，中 5,000／2,000
 | 讀 index（ms） | — | 0.4 | 3.1 | `GIT_TRACE2_PERF` |
 | 比對工作目錄 stat（經過 ms） | 0.8 | 7 | 66 | 同上，平行 preload |
 | 找未追蹤檔（經過 ms） | 0.5 | 7.5 | 75 | 同上 |
-| 解壓物件並寫出（CPU ms） | 28 | 630 | 8,300 | 不用 APFS 與用 APFS 的差，含寫檔 |
+| 解壓物件並寫出（CPU ms） | 28 | 630 | 6,350 | 不用 APFS 與用 APFS 的差，含寫檔 |
 | hooks | 沒量：由使用者的程式決定，rush 一律回退 | | | |
 | 網路 | 沒量：相對於本機的幾毫秒通常大得多，原生省不到 | | | |
 
@@ -320,4 +321,4 @@ python3 docs/research/native-git/bench.py "$bin" /tmp/bench-work /tmp/bench-writ
 python3 docs/research/native-git/savings.py /tmp/usage.json /tmp/bench.json /tmp/bench-writes.json /tmp/replay.json /tmp/replay-typical.json
 ```
 
-gix 探針不在 repo 內（不新增相依）。`results/` 的 `usage.json` 只留出現 5 次以上的匿名形式，所以用它重算的上限比第 4 節低約一成。
+gix 探針不在 repo 內（不新增相依）。`results/` 的 `usage.json` 只留出現 5 次以上的匿名形式，另附各子命令的總次數，供 `savings.py` 重算第 4 節。
