@@ -73,6 +73,6 @@ for g in "ABC":
             kinds[k] += int(v)
     used = [r for r in s if int(r["cg_calls"])]
     print(f"- {g}：{len(s)} 次執行；工具 {dict(kinds)}；用到 codegraph {len(used)}/{len(s)}；"
-          f"用了之後又 grep/find {sum(1 for r in used if int(r['search_after_cg'] or 0))}/{len(used)}；"
+          f"之後輪次又 grep/find {sum(1 for r in used if int(r['search_after_cg'] or 0))}/{len(used)}；"
           f"權限拒絕 {sum(int(r['denials']) for r in s)}；非 ok {[(r['question'], r['rep'], r['status']) for r in s if r['status'] != 'ok']}；"
           f"總費用 ${sum(num(r['cost_usd']) for r in s):.2f}")

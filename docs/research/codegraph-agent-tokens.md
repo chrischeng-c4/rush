@@ -4,7 +4,7 @@
 
 ## 結論
 
-**在這 14 題唯讀的程式碼問答上，codegraph 沒有讓 Claude Sonnet 5.5 少用 token。MCP 接法反而比較貴。**
+**在這 14 題唯讀的程式碼問答上，量不出 codegraph CLI 讓 Claude Sonnet 5.5 省 token；MCP 接法反而比較貴。** MCP 組的工具是一開始就載入的（`ENABLE_TOOL_SEARCH=false`）。
 
 | 相對基準（只用 grep／讀檔），每次執行 | B：codegraph CLI | C：codegraph MCP |
 |---|---:|---:|
@@ -13,14 +13,16 @@
 | 工具呼叫次數 | −24%（區間含 0） | −19%（區間不含 0） |
 | 答對率 | 100%，基準也是 100% | 100%，基準也是 100% |
 
-- 有 codegraph 時工具呼叫和輸出 token 較少，但每次放進 context 的內容較多，總量沒有下降。
+- C 組的工具呼叫和輸出 token 較少，但快取寫入較多，總量反而增加。B 組的點估計方向相同，但區間都含 0。
+- B 組總 token 的區間下界是 −22%，不能排除省兩成左右。
 - 換到大 4 倍的 repo（rust-analyzer）沒有翻轉：C 組費用 +58%。
 - **答對率量不出差別**：三組 84 次執行全部答對（題目太容易，碰到上限）。這不代表在更難的任務上也沒有差別。
-- **不改變 [#103 的決定](codegraph-graphify.md)**：rush 不做原生支援。也沒有理由為了省 token 而在 agent 環境安裝 codegraph。
+- **不改變 [#103 的決定](codegraph-graphify.md)**：rush 不做原生支援。就本次的唯讀問答而言，沒有理由為了省 token 而在 agent 環境安裝 codegraph。
 
 ## 方法
 
 - 三組。A：`Read`、`Grep`、`Glob` 與唯讀 Bash。B：同 A，加 `codegraph` CLI 和[簡短用法](codegraph-agent-tokens/instructions-b.md)。C：同 A，加 codegraph MCP server（它自己送出指示）和 [`codegraph install` 寫進 `CLAUDE.md` 的區塊](codegraph-agent-tokens/instructions-c.md)。說明的 token 算進該組。
+- 三組都設 `ENABLE_TOOL_SEARCH=false`：C 組的 MCP 工具 schema 一開始就在 context，不經 ToolSearch 延後載入。
 - 模型 `claude-sonnet-5-5`，Claude Code 2.1.353，`claude -p` 每次全新 session。沒有子代理、網路、編輯、寫入工具。
 - 隔離：`--setting-sources ""`、`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`、`--strict-mcp-config`、清空的環境變數；不載入使用者的 CLAUDE.md、hooks、外掛。
 - 對象：rush `2192241`（約 14 萬行 Rust，索引 207 個檔案）與 rust-analyzer `93f4803`（約 60 萬行 Rust，索引 1,570 個檔案）。選 rust-analyzer 是因為它和 rush 同語言、大 4 倍以上、跨約 40 個 crate、同名符號與 trait 多。
@@ -97,12 +99,13 @@
 | | A | B | C |
 |---|---:|---:|---:|
 | 有用到 codegraph 的執行 | 0／28 | 24／28 | 20／28 |
-| 用了之後又 grep／find | — | 18／24 | 12／20 |
-| codegraph 呼叫次數 | 0 | 38 | 26 |
+| 之後輪次又 grep／find | — | 14／24 | 7／20 |
+| 含 codegraph 的工具呼叫 | 0 | 38 | 26 |
 | 權限拒絕（多為含迴圈的複合 shell 指令） | 8 | 4 | 5 |
 
 - 在圖譜較有利的 9 題上，B、C 的 18 次執行分別有 18、16 次用到 codegraph。
-- 官方指示寫「不要用 grep 重新確認」，C 組仍有 60% 再搜尋。
+- 官方指示寫「不要用 grep 重新確認」，C 組用過 codegraph 的執行仍有 35% 在之後輪次又搜尋（不一定是重新確認，也可能在找別的東西）。和第一次 codegraph 呼叫同一輪平行發出的搜尋不算。
+- 一個 Bash 呼叫常串多個 `codegraph` 指令，所以「工具呼叫」低估 B 組實際下的指令數（約 60 個）。被拒絕的呼叫也算在內。
 - 權限拒絕會讓該次多一輪。A 最多，所以這項誤差偏向讓 codegraph 看起來較好，不影響結論方向。
 - 沒有逾時、錯誤或沒回答的執行。
 
@@ -116,10 +119,13 @@
 | 沒有改動時 `sync` | 0.4 s | 0.5 s |
 | 改一個檔後 `sync` | 0.75 s | 2.3 s |
 
-各量一次，機器上同時有其他工作。C 組另外每個 session 啟動 MCP proxy，每個專案一個背景 daemon（[先前量測](codegraph-graphify.md#常駐程序實測-codegraph)）。
+各量一次，機器上同時有其他工作。`sync` 耗時取自當時的終端輸出，沒有提交記錄。C 組另外每個 session 啟動 MCP proxy，每個專案一個背景 daemon（[先前量測](codegraph-graphify.md#常駐程序實測-codegraph)）。
 
 ## 限制
 
+- MCP 工具延後載入（tool search 開啟）時沒有量：可能省下 schema，但多一輪 ToolSearch。
+- 沒有量 agent 執行期間 codegraph CLI 與 daemon 的 CPU。
+- C 組的說明提到可用 shell 執行 `codegraph explore`，但 C 組的 PATH 和允許清單沒有它。實際上 C 組沒有嘗試。
 - 只有問答，沒有改程式、跑測試或長 session。長 session 中圖譜結果留在 context 的累積效果、以及快取重用，都沒有量。
 - 全部答對，答對率沒有鑑別力。14 題、每格 2 次，樣本小；區間含 0 的項目是「不確定」，不是「相同」。
 - 題目由研究者出，答案是明確的函式清單；開放式的架構理解沒有測。呼叫者題用唯一名稱或很少同名的符號，trait 動態分派沒有涵蓋。

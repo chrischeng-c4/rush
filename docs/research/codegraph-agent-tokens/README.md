@@ -5,7 +5,7 @@
 | 檔案 | 內容 |
 |---|---|
 | `make_questions.py`、`questions.json` | 14 題與標準答案 |
-| `instructions-b.md`、`instructions-c.md` | B、C 組附加到 system prompt 的說明。C 組取自 codegraph 1.6.7 的 `installer/instructions-template.js`（`codegraph install` 寫進 `CLAUDE.md` 的區塊，MIT）；另外 MCP server 會自己送出 `mcp/server-instructions.js` 的指示 |
+| `instructions-b.md`、`instructions-c.md` | B、C 組附加到 system prompt 的說明。C 組取自 codegraph 1.6.7 的 `installer/instructions-template.js`（`codegraph install` 寫進 `CLAUDE.md` 的區塊，MIT，Copyright (c) Colby McHenry）；另外 MCP server 會自己送出 `mcp/server-instructions.js` 的指示 |
 | `run.py` | 執行腳本 |
 | `score.py` | 評分與彙整，輸出 `runs.csv`、`pilot.csv` |
 | `analyze.py` | 配對比較與 bootstrap 信賴區間 |
@@ -24,7 +24,7 @@
 `WORK` 是暫存目錄（本次在 `/tmp` 下），需要：
 
 - `WORK/bin/codegraph`：包住 codegraph 1.6.7 的腳本，設定暫存 `HOME`、`CODEGRAPH_TELEMETRY=0`、`DO_NOT_TRACK=1`、`CODEGRAPH_NO_UPDATE_CHECK=1`。
-- `WORK/w/r-a`、`r-b`：rush `2192241` 的 `git archive`，移除 `AGENTS.md`、`docs/research/codegraph-*`；`r-b` 另外 `codegraph init`。
+- `WORK/w/r-a`、`r-b`：rush `2192241` 的 `git archive`，移除 `AGENTS.md`、`docs/research/codegraph-*`；再 `git init` 並做一個 snapshot commit；`r-b` 另外 `codegraph init`。
 - `WORK/w/a-a`、`a-b`：rust-analyzer `93f48034d8e96a3428438ad77da548025550bf84`，同上移除 `AGENTS.md`、`CLAUDE.md`、`.claude`。
 - `WORK/zdot`：空目錄。
 

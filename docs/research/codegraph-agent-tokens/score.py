@@ -35,7 +35,7 @@ def score(qid, text):
 
 def row(path):
     qid, group, rep = path.stem.split("-")
-    calls, cmds, result, init, timeout = [], [], {}, {}, False
+    calls, cmds, msgs, result, init, timeout = [], [], [], {}, {}, False
     for line in path.read_text(errors="replace").splitlines():
         if not line.startswith("{"):
             continue
@@ -47,6 +47,7 @@ def row(path):
                 if c.get("type") == "tool_use":
                     calls.append(c["name"])
                     cmds.append(c["input"].get("command", ""))
+                    msgs.append(j["message"]["id"])
         elif j["type"] == "result":
             result = j
         elif j["type"] == "timeout":
@@ -76,7 +77,9 @@ def row(path):
                 cost_usd=round(result.get("total_cost_usd", 0), 5), turns=result.get("num_turns", ""),
                 duration_s=round(result.get("duration_ms", 0) / 1000, 1), tool_calls=len(calls),
                 kinds=" ".join(f"{k}={v}" for k, v in sorted(kinds.items())), cg_calls=sum(is_cg),
-                search_after_cg=sum(is_search[first_cg + 1:]) if first_cg is not None else "",
+                # 只算之後輪次：同一則回應平行發出的搜尋，當時還沒看到 codegraph 的結果
+                search_after_cg=sum(s for s, m in zip(is_search, msgs) if msgs.index(m) > msgs.index(msgs[first_cg]))
+                if first_cg is not None else "",
                 denials=len(result.get("permission_denials", [])),
                 mcp=" ".join(f"{s['name']}:{s['status']}" for s in init.get("mcp_servers", [])))
 
