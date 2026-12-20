@@ -16,7 +16,7 @@
 主要發現：
 
 1. 在 rush 這個 repo（約 14 萬行 Rust）上，**單次圖譜查詢比 `rush -c 'grep ...'` 花更多 CPU**：codegraph 約 105–150 ms，graphify 約 170–390 ms，rush grep 約 56–80 ms。
-2. 圖譜的好處在**輸出較短、直接給出呼叫者名稱與影響範圍**，省的是 agent 的 token 與往返次數。這次沒有量 agent 任務層級的效果。
+2. 圖譜的好處在**輸出較短、直接給出呼叫者名稱與影響範圍**，省的是 agent 的 token 與往返次數。這次沒有量 agent 任務層級的效果（後續量測見 [codegraph-agent-tokens.md](codegraph-agent-tokens.md)，沒有省到 token）。
 3. codegraph 的呼叫者結果在抽樣上很接近 grep（562 個呼叫行中找到 555 個），但**不支援 shell**。graphify 支援 shell，但它的圖每個「呼叫者 → 被呼叫者」只留一個行號，要靠它另外執行的 `rg` 補齊。
 4. 純程式碼的建索引與查詢都能**在禁網路的 sandbox 中完成**。但 codegraph 遙測預設開啟；graphify 的文件類檔案語意分析會依環境中的 API key 或 AWS 設定自動選外部 LLM。
 5. 裝上 graphify 的 Claude Code hook 後，**每次 Bash 呼叫多約 90 ms CPU**（扣掉 shell 基準後）。這正是 AGENTS.md P0 要避免的每次呼叫成本。
