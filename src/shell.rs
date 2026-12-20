@@ -470,8 +470,11 @@ impl Shell {
             }
             ptrs.push(c.as_ptr());
         }
-        for (n, v) in temp {
-            own.push(sys::cstr(&format!("{n}={v}")));
+        for (i, (n, v)) in temp.iter().enumerate() {
+            // of two assignments to one name, the last one counts
+            if temp[i + 1..].iter().all(|(later, _)| later != n) {
+                own.push(sys::cstr(&format!("{n}={v}")));
+            }
         }
         for c in &own {
             ptrs.push(c.as_ptr());
@@ -2806,6 +2809,7 @@ impl Shell {
                 // zsh says more about a file of this name that cannot run
                 let path = temp
                     .iter()
+                    .rev()
                     .find(|(n, _)| n == "PATH")
                     .map(|(_, p)| p.as_str());
                 let path = path.unwrap_or_else(|| self.var_str("PATH"));

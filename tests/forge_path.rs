@@ -264,21 +264,31 @@ fn a_program_that_is_not_a_script_runs_instead() {
 fn every_way_to_start_a_command_finds_the_same_program() {
     let rig = Rig::start();
     let path = format!("{}:{SYSTEM}", rig.sub("fake"));
-    let (prog, args) = ("gh", "issue comment 1 -R acme/demo -b hello");
-    let line = format!("fake {prog} {args}");
-    for script in [
-        format!("{prog} {args} | cat"),
-        format!("true | {prog} {args}"),
-        format!("x=$({prog} {args}); echo $x"),
-        format!("{prog} {args} & wait"),
-        format!("( {prog} {args} )"),
-        format!("command {prog} {args}"),
-        format!("env {prog} {args}"),
-        format!("exec {prog} {args}"),
-        format!("echo hello | xargs {prog} issue comment 1 -R acme/demo -b"),
-        format!("timeout 5 {prog} {args}"),
-    ] {
-        rig.handed_off(&path, &script, &[], &line);
+    let timeout = ["/usr/bin/timeout", "/bin/timeout"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    for (prog, args, _) in CALLS.iter().filter(|(_, _, write)| *write) {
+        let line = format!("fake {prog} {args}");
+        let (first, rest) = args.split_once(' ').unwrap();
+        let mut scripts = vec![
+            format!("{prog} {args} | cat"),
+            format!("true | {prog} {args}"),
+            format!("x=$({prog} {args}); echo $x"),
+            format!("{prog} {args} & wait"),
+            format!("( {prog} {args} )"),
+            format!("command {prog} {args}"),
+            format!("env {prog} {args}"),
+            format!("exec {prog} {args}"),
+            format!("echo {rest} | xargs {prog} {first}"),
+        ];
+        if timeout {
+            scripts.push(format!("timeout 5 {prog} {args}"));
+        } else {
+            common::skipped("no system timeout");
+        }
+        for script in scripts {
+            rig.handed_off(&path, &script, &[], &line);
+        }
     }
 }
 
@@ -311,6 +321,51 @@ fn a_function_comes_first() {
     assert_eq!(out.stdout, b"fn\n");
 }
 
+/// A lookup that is already in the cache of the shell does not outlive its `PATH`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cached_original_gives_way_to_a_new_path() {
+    let rig = Rig::start();
+    let (std_dir, fake) = (rig.sub("std"), rig.sub("fake"));
+    let env = [("RUSH_TEST_STANDARD_DIR", std_dir.clone())];
+    let std_first = format!("{std_dir}:{SYSTEM}");
+    let fake_first = format!("{fake}:{SYSTEM}");
+    for (prog, args, _) in CALLS {
+        let call = format!("{prog} {args}");
+        let line = format!("fake {call}");
+        // (first `PATH`, script, requests)
+        for (path, script, sent) in [
+            (&std_first, format!("{call}; PATH={fake}:$PATH; {call}"), 1),
+            (
+                &std_first,
+                format!("{call}; export PATH={fake}:$PATH; {call}"),
+                1,
+            ),
+            // into a function with a local `PATH`, and out of it again
+            (
+                &std_first,
+                format!("f() {{ local PATH={fake}:$PATH; {call}; }}; {call}; f; {call}"),
+                2,
+            ),
+            // the lookup inside the function does not stay after it
+            (
+                &fake_first,
+                format!("f() {{ local PATH={std_dir}:$PATH; {call}; }}; f; {call}"),
+                1,
+            ),
+            // without `PATH` the name is not found
+            (&fake_first, format!("{call}; unset PATH; {call}"), 1),
+        ] {
+            let (out, ran, requests) = rig.run(path, &script, &env);
+            assert_eq!(
+                (ran, requests),
+                (vec![line.clone()], sent),
+                "{script}: {out:?}"
+            );
+        }
+    }
+}
+
 /// `RUSH_TEST_STANDARD_DIR` counts as a standard directory, in debug builds only.
 #[cfg(debug_assertions)]
 #[test]
@@ -338,4 +393,24 @@ fn a_script_in_a_standard_directory_is_a_wrapper() {
         rig.handed_off(&path, &format!("{prog} {args}"), &env, &line);
         rig.handed_off(SYSTEM, &format!("{wrap}/{prog} {args}"), &env, &line);
     }
+}
+
+/// Of two `PATH=` before one command the last one counts, as in zsh.
+#[test]
+fn the_last_path_assignment_wins() {
+    if !common::zsh::have_zsh() {
+        return;
+    }
+    let env = common::zsh::Env::new("lastpath", "");
+    env.as_zsh(
+        &[
+            "PATH=/usr/bin:/bin PATH=/no/such cat a.txt",
+            "PATH=/no/such PATH=/usr/bin:/bin cat a.txt",
+            "mkdir d && touch d/nx && PATH=$PWD/d PATH=/no/such nx",
+            "mkdir d && touch d/nx && PATH=/no/such PATH=$PWD/d nx",
+            "PATH=/no/such PATH=/usr/bin:/bin printenv PATH",
+            "PATH=/no/such PATH=/usr/bin:/bin /usr/bin/env | /usr/bin/grep '^PATH='",
+        ],
+        &[],
+    );
 }
