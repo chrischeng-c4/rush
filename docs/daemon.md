@@ -6,7 +6,7 @@ The service adds no Rust crates beyond `libc = "0.2"`; on macOS the package also
 
 ### Which process runs an agent command?
 
-A Hangar session can outlive the GUI. The `hangard` process owns the PTY and [injects Rush settings](https://github.com/faberline/hangar/blob/main/src/rush_bridge.rs) for eligible sessions. Each invocation of `rush-agent`, `rush --agent-prefix` or a non-interactive shell shim still starts a fresh process. Rush may [combine adjacent stages](issues/023-partial-pipeline-fusion.md) inside that invocation. A shell handoff can replace the process with `execve`.
+A Rusterm (formerly Hangar) session can outlive the GUI. The `rustermd` process (`hangard` before the rename) owns the PTY and [injects Rush settings](https://github.com/faberline/hangar/blob/main/src/rush_bridge.rs) for eligible sessions. Each invocation of `rush-agent`, `rush --agent-prefix` or a non-interactive shell shim still starts a fresh process. Rush may [combine adjacent stages](issues/023-partial-pipeline-fusion.md) inside that invocation. A shell handoff can replace the process with `execve`.
 
 The telemetry channel reports activity. The RPC endpoints accept specific control operations and requests for `gh`, `gcloud` and `glab`. They have no general shell execution operation.
 
@@ -23,11 +23,22 @@ rush stats --since-upgrade
 rush stats --compare 30m
 ```
 
-History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take precedence. Read-only window queries can discover the default Hangar runtime when standalone sockets are absent. Use `--dir "/tmp/hangar-rush-$(id -u)"` explicitly for Hangar administrative commands. `--reset` requires a live daemon and resets cumulative counters only. Offline resets fail without deleting the last snapshot. `--clear-history` erases the window history and starts a fresh interval.
+History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take precedence. Without both, a read-only window query (`--since`, `--compare`, `--since-upgrade`, `--by-version`) uses the first running daemon of [this list](#which-daemon-answers-a-history-query). Pass `--dir` for administrative commands against a Rusterm or Hangar daemon. `--reset` requires a live daemon and resets cumulative counters only. Offline resets fail without deleting the last snapshot. `--clear-history` erases the window history and starts a fresh interval.
 
 The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
 
 On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
+
+### Which daemon answers a history query
+
+Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders for `status` and uses the first one that answers. It never adds up two daemons.
+
+1. Its own default folder (`$TMPDIR/rush-<uid>`).
+2. `~/Library/Application Support/rusterm/rush`.
+3. `~/.rusterm/rush`, the folder of Rusterm when the socket path of the second one is too long.
+4. `/tmp/hangar-rush-<uid>`, for a Hangar installation that still runs.
+
+`--clear-history` and `--reset` never search: they act on `--dir`, `RUSH_DAEMON_DIR` or the default folder. `~/Library/Application Support/hangar/rush` is not searched; pass it with `--dir`.
 
 Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
 
@@ -41,6 +52,53 @@ Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each rele
 | 1ea186d | 2.3529 | 0.0331 | 2.3861 | 140.87 | 6.47 | 9.35 |
 
 Combined CPU was within the 2% overhead target for this short workload. Daemon CPU rose about 8 ms per batch. Host load varies. This test does not measure a full week of history or concurrent dashboard reads.
+
+## Names of the terminal app
+
+Hangar is renamed to Rusterm. rush accepts both sets of variables. The [names are shared with the app](https://github.com/chrischeng-c4/rush/issues/157).
+
+| New | Old | Meaning |
+|---|---|---|
+| `RUSTERM_SESSION_ID` | `HANGAR_SESSION_ID` | Session number of the tab |
+| `RUSTERM_SOCKET` | `HANGAR_SOCKET` | Control socket; rush only checks that it is set |
+| `RUSTERM_AGENT_BRIEF` | `HANGAR_AGENT_BRIEF` | Text for the agent |
+| `RUSTERM_AGENT_CONTEXT` | `HANGAR_AGENT_CONTEXT` | `0` turns the text off |
+
+- The new set is used when `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` are both set and not empty. No `HANGAR_*` value is read then, also not for a missing brief or switch.
+- Otherwise the old set is used, with the rules of v0.7.0. No `RUSTERM_*` value is read then.
+- The text for the agent, its switch and the session of the telemetry follow the same choice. An interactive shell makes the choice for the text once, when it starts.
+- The text needs a whole number as the session id. Telemetry accepts any value that is not empty.
+- When the shell takes the text of either set, it removes both `*_AGENT_BRIEF` variables from the environment of child programs. Without such a set (incomplete, or a session id that is not a number) it leaves them as they are.
+- The built-in text (when the app gives none) names Rusterm and `rusterm` for the new set. For the old set it is unchanged, because an old tab has only the `hangar` command.
+
+The runtime folder of Rusterm is `~/Library/Application Support/rusterm/rush`, or `~/.rusterm/rush` when the socket path is too long. The app passes it with `--dir`, so the state is `<dir>/state`. rush has no special case for it.
+
+## Import the state of an old installation
+
+```sh
+rush --daemon --dir <new runtime folder> --import-state <folder>
+```
+
+`<folder>` is an old state folder (`state.json`, `state.previous.json`, `history/`) or an old runtime folder that has only `stats.json`. The daemon copies: it never writes to, renames or removes a file of the source. It may create the lock file there.
+
+- The import happens only when the daemon has no state of its own: no `state.json`, `state.previous.json` or `legacy.json` in its state folder and no `stats.json` in its runtime folder. A damaged state of its own still stops the start.
+- The source must be a real directory of this user that no other user can write to. rush follows no symbolic link in it.
+- The daemon holds the old lock while it reads: `state.lock` for a state folder, `daemon.lock` for a runtime folder. Stop the old daemon first.
+- The history files are written first and `state.json` last, which marks the import as complete. After an interruption the next start imports again and counts nothing twice.
+- The imported gate limit applies, unless `--gate-limit` is given. Minutes of another build keep their build id.
+
+`status` reports the result of this start in `import`:
+
+| Value | Meaning |
+|---|---|
+| `ok` | The state was imported |
+| `none` | Nothing to import: the daemon has its own state, or the source folder or its files do not exist |
+| `locked` | A process holds the lock of the source |
+| `invalid` | A damaged file, an unknown schema, a symbolic link, another owner or a folder that others can write to |
+
+A problem of the source is not a failed start: the daemon starts with an empty state and says it once on stderr. That is final, because the daemon then has its own state. The field is not saved in the checkpoint.
+
+`--import-state` without a value or given twice ends with code 2. With `--state-dir`, the import goes into that folder. rush 0.7.0 and older end with code 2 on this option.
 
 ## 1. Runtime Directory & Lifecycle
 
@@ -58,7 +116,7 @@ The directory must be a real directory (not a symlink) owned by the effective us
 | `debug-<sid>.log` | `0600` | Opt-in per-session redacted debug trace (max 256 KiB ring/truncation). Never created unless `set_debug` is enabled for `<sid>`. |
 
 CLI entry points:
-- `rush --daemon [--dir <path>] [--gate-limit <N>]`: starts the `kqueue` service; default `gate_limit = max(2, ncpu * 3 / 4)`.
+- `rush --daemon [--dir <path>] [--gate-limit <N>] [--import-state <folder>]`: starts the `kqueue` service; default `gate_limit = max(2, ncpu * 3 / 4)`.
 - `rush stats [--dir <path>] [--json] [--reset]`: queries `status` RPC (falling back to offline `stats.json` when no daemon is running) and prints either single-line JSON or a human summary table.
 
 ## 2. Dual-Transport v1.1 (UDS Primary + Seatbelt POSIX FIFO Fallback)
@@ -71,7 +129,7 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 
 ## 3. Zero-Blocking Telemetry & `EVFILT_PROC` Tracking
 
-- `rush` emits anonymized command shapes from `src/form.rs` (never raw arguments, paths, or tokens) tagged with `HANGAR_SESSION_ID` (default `"0"`), route (`rush_inproc`, `rush_daemon`, `rush_ext`, `fallback_zsh`, `fallback_bash`, `fallback_sh`, `blocked`), and monotonic timestamps (`CLOCK_UPTIME_RAW`).
+- `rush` emits anonymized command shapes from `src/form.rs` (never raw arguments, paths, or tokens) tagged with the session id of the [terminal app](#names-of-the-terminal-app) (default `"0"`), route (`rush_inproc`, `rush_daemon`, `rush_ext`, `fallback_zsh`, `fallback_bash`, `fallback_sh`, `blocked`), and monotonic timestamps (`CLOCK_UPTIME_RAW`).
 - In-process and `wait_pid` executions emit `Start` + `End` (including `getrusage(RUSAGE_SELF)` + `RUSAGE_CHILDREN` CPU microseconds).
 - For `execve` handoffs, the client sets `exec: true` or sends an `exec` upgrade event. The daemon watches the PID with `EVFILT_PROC` / `NOTE_EXIT` and samples `proc_pid_rusage` on exit. This avoids keeping a wrapper process alive. If the process exits before registration or the usage query fails, the recorded CPU value can be zero.
 - All log and telemetry strings pass through `ipc::redact_secrets`, redacting `TOKEN=`, `Bearer `, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, and `ya29.`.
@@ -96,6 +154,7 @@ Use these counters to find work worth measuring under the [P0 agent performance 
 
 - `{"op":"status"}` returns single-line JSON. The original fields are listed below. Protocol 2 adds build, state_ok, legacy, candidate, upgrading, active_commands and http_pending.
   `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`).
+  A daemon that was started with `--import-state` also reports [`import`](#import-the-state-of-an-old-installation). Without the option the field is absent. Clients ignore unknown fields.
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.
   - `{"op":"set_debug","session_id":"<id>","enabled":<bool>}` — toggles per-session `debug-<id>.log`.
@@ -228,6 +287,6 @@ For exact supported CLI forms and the offline comparison tools see [022](issues/
 - The server resumes partially written status and history replies when the socket becomes writable. A slow dashboard must not delay Gate admission for another client (#58).
 - Authenticated daemon calls use the same daemon bucket in both cumulative and minute counters (#60).
 - A handoff marker only affects the short live upgrade window. Abandoned or expired markers must not delay later heavy commands (#61).
-- Each standalone runtime has its own persistent directory below the standalone root. Hangar keeps its dedicated store. An explicit state directory still selects one exclusive writer (#62).
+- Each standalone runtime has its own persistent directory below the standalone root. `/tmp/hangar-rush-<uid>` keeps its dedicated store. An explicit state directory still selects one exclusive writer (#62).
 - Skip damaged history records independently. Report the number skipped on startup and keep adjacent valid minutes. Unsupported checkpoint schemas still stop startup (#63).
 - Claude prompt injection requires an interactive shell with terminal stdin and stdout. Leave pipes, file redirection and command substitutions alone (#64).
