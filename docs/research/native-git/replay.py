@@ -5,6 +5,7 @@ runs in-process (RUSH_TOOL_STRICT=1 exits 125 for the others).
 Usage: python3 replay.py RUSH_BIN USAGE.json WORKDIR OUT.json
 WORKDIR must not exist. The global config is a minimal temporary file, so the
 result is the best case: no include, log.*, diff.*, filter.* or CRLF settings.
+Set REPLAY_CONFIG=typical to add a few common settings (still without include).
 """
 import collections
 import json
@@ -20,9 +21,16 @@ home = os.path.join(work, "home")
 os.makedirs(home)
 with open(os.path.join(home, ".gitconfig"), "w") as fh:
     fh.write("[user]\n\tname = Bench\n\temail = bench@example.invalid\n[init]\n\tdefaultBranch = main\n")
+    # A config that many developer machines have: Git LFS plus a few preferences.
+    if os.environ.get("REPLAY_CONFIG") == "typical":
+        fh.write("[core]\n\tautocrlf = input\n\texcludesfile = ~/ignore\n[diff]\n\talgorithm = patience\n"
+                 "[log]\n\tdate = local\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n"
+                 "\tsmudge = git-lfs smudge -- %f\n\trequired = true\n")
+
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("RUSH_", "HANGAR_", "RUSTERM_", "GIT_"))}
 ENV.update(HOME=home, GIT_CONFIG_NOSYSTEM="1", LC_ALL="en_US.UTF-8",
+           RUSH_DAEMON_DIR=os.path.join(work, "no-daemon"),  # keep telemetry away from a real daemon
            XDG_CONFIG_HOME=os.path.join(home, "xdg"),
            PATH="/opt/homebrew/bin:/usr/bin:/bin")
 
