@@ -45,7 +45,11 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         cmd.env_remove(name);
     }
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("RUSH_") {
+        let name_str = name.to_string_lossy();
+        if ["RUSH_", "HANGAR_", "RUSTERM_"]
+            .iter()
+            .any(|p| name_str.starts_with(p))
+        {
             cmd.env_remove(name);
         }
     }
