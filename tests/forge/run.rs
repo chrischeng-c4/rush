@@ -290,7 +290,8 @@ fn execute(mut cmd: Command, tty: bool) -> Output {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                // macOS 要 `*mut`，Linux 要 `*const`。
+                std::ptr::addr_of_mut!(size),
             )
         };
         assert_eq!(rc, 0, "openpty");
