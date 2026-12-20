@@ -46,22 +46,24 @@ fn show(p: &Pkg) -> String {
 /// that is not linked but has no reason here stops the regeneration: a person decides.
 fn not_linked_reason(name: &str) -> Option<&'static str> {
     match name {
-        "cc" | "find-msvc-tools" | "shlex" => Some(
+        "cc" => Some(
             "A build-dependency of ring (build-dependencies only). It runs at build time, \
              and its code is not in the executable. The C objects that cc compiles for ring \
              belong to ring and are covered by its entry.",
         ),
-        "windows-sys" | "windows-targets" => Some(
-            "Only for Windows targets, which rush does not build. Not in the macOS or Linux \
-             executables.",
+        "find-msvc-tools" | "shlex" => Some(
+            "A dependency of cc, which is a build-dependency of ring. It runs at build time \
+             only, and its code is not in the executable.",
         ),
-        n if n.starts_with("windows_") => Some(
-            "Only for Windows targets, which rush does not build. Not in the macOS or Linux \
-             executables.",
-        ),
+        "windows-sys" | "windows-targets" => {
+            Some("Only for Windows targets. The macOS and Linux executables do not contain it.")
+        }
+        n if n.starts_with("windows_") => {
+            Some("Only for Windows targets. The macOS and Linux executables do not contain it.")
+        }
         "wasi" => Some(
-            "Only for target_os = \"wasi\" (a getrandom dependency). Not in the macOS or Linux \
-             executables.",
+            "Only for target_os = \"wasi\" (a getrandom dependency). The macOS and Linux \
+             executables do not contain it.",
         ),
         _ => None,
     }
