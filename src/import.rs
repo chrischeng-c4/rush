@@ -2,6 +2,9 @@
 // the state of an old installation. The source is only read; rush may create
 // the old lock file in it.
 
+/// No checkpoint or history file of rush is near this size.
+const SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// Marks history that was copied and that no `state.json` has closed yet.
 const IMPORTING: &str = "importing";
 
@@ -55,7 +58,14 @@ fn source_file(path: &Path) -> Result<Option<Vec<u8>>, ImportError> {
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(invalid(format!("{} is not a file", path.display())));
     }
-    file.read_to_end(&mut data).map_err(invalid)?;
+    // One byte more shows a file over the limit, also one that still grows.
+    (&mut file)
+        .take(SOURCE_LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(invalid)?;
+    if data.len() as u64 > SOURCE_LIMIT {
+        return Err(invalid(format!("{} is too large", path.display())));
+    }
     Ok(Some(data))
 }
 
@@ -168,6 +178,8 @@ impl DaemonState {
             .iter()
             .any(|n| exists(&store.join(n)));
         // An interrupted import left a part of another history. Remove it.
+        // The mark exists only from the first copied file to the first use of
+        // `state.json`, so without a state file all history here is that copy.
         if exists(&store.join(IMPORTING)) {
             if !own {
                 if let Ok(entries) = fs::read_dir(store.join("history")) {
@@ -195,7 +207,7 @@ impl DaemonState {
             Err(ImportError::Own(e)) => return Err(e),
             Err(ImportError::Source(result, why)) => {
                 sys::err(&format!(
-                    "rush: import of {}: {result} ({why}); starting with an empty state",
+                    "import of {}: {result} ({why}); starting with an empty state",
                     source.display()
                 ));
                 result

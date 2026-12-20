@@ -31,7 +31,7 @@ On macOS, persistent state lives under `~/Library/Application Support/Rush/{hang
 
 ### Which daemon answers a history query
 
-Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders for `status` and uses the first one that answers. It never adds up two daemons.
+Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders for `status` and uses the first one that answers within 1 s. It never adds up two daemons. So when your own daemon does not answer, the query shows the next one.
 
 1. Its own default folder (`$TMPDIR/rush-<uid>`).
 2. `~/Library/Application Support/rusterm/rush`.
@@ -68,7 +68,9 @@ Hangar is renamed to Rusterm. rush accepts both sets of variables. The [names ar
 - Otherwise the old set is used, with the rules of v0.7.0. No `RUSTERM_*` value is read then.
 - The text for the agent, its switch and the session of the telemetry follow the same choice. An interactive shell makes the choice for the text once, when it starts.
 - The text needs a whole number as the session id. Telemetry accepts any value that is not empty.
-- When the shell takes the text of either set, it removes both `*_AGENT_BRIEF` variables from the environment of child programs. Without such a set (incomplete, or a session id that is not a number) it leaves them as they are.
+- With the new set, the shell removes both `*_AGENT_BRIEF` variables from the environment of child programs, also when the session id is not a number.
+- With the old set, it removes them only when the session id is a number and the socket is set, as v0.7.0 does. Otherwise it leaves them as they are.
+- As in v0.7.0, only the start of an interactive shell removes them. `rush -c`, a script, a shim and `rush-agent` pass them on.
 - The built-in text (when the app gives none) names Rusterm and `rusterm` for the new set. For the old set it is unchanged, because an old tab has only the `hangar` command.
 
 The runtime folder of Rusterm is `~/Library/Application Support/rusterm/rush`, or `~/.rusterm/rush` when the socket path is too long. The app passes it with `--dir`, so the state is `<dir>/state`. rush has no special case for it.
@@ -82,9 +84,9 @@ rush --daemon --dir <new runtime folder> --import-state <folder>
 `<folder>` is an old state folder (`state.json`, `state.previous.json`, `history/`) or an old runtime folder that has only `stats.json`. The daemon copies: it never writes to, renames or removes a file of the source. It may create the lock file there.
 
 - The import happens only when the daemon has no state of its own: no `state.json`, `state.previous.json` or `legacy.json` in its state folder and no `stats.json` in its runtime folder. A damaged state of its own still stops the start.
-- The source must be a real directory of this user that no other user can write to. rush follows no symbolic link in it.
+- The source must be a real directory of this user that no other user can write to. rush follows no symbolic link in it. A file over 64 MiB is invalid.
 - The daemon holds the old lock while it reads: `state.lock` for a state folder, `daemon.lock` for a runtime folder. Stop the old daemon first.
-- The history files are written first and `state.json` last, which marks the import as complete. After an interruption the next start imports again and counts nothing twice.
+- The history files are written first and `state.json` last, which marks the import as complete. After an interruption the next start imports again and counts nothing twice: the file `importing` in the state folder marks the copied history, and a start that finds it without a state file removes all history files of that folder.
 - The imported gate limit applies, unless `--gate-limit` is given. Minutes of another build keep their build id.
 
 `status` reports the result of this start in `import`:

@@ -1375,8 +1375,18 @@ fn history_folders(own: PathBuf, home: Option<PathBuf>, uid: u32) -> Vec<PathBuf
         folders.push(home.join("Library/Application Support/rusterm/rush"));
         folders.push(home.join(".rusterm/rush"));
     }
-    folders.push(PathBuf::from(format!("/tmp/hangar-rush-{uid}")));
+    folders.push(hangar_folder(uid));
     folders
+}
+
+/// The folder of a Hangar installation. A debug build lets a test replace it, so
+/// that no test can reach the daemon of this user.
+fn hangar_folder(uid: u32) -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("RUSH_TEST_HANGAR_DIR") {
+        return dir.into();
+    }
+    PathBuf::from(format!("/tmp/hangar-rush-{uid}"))
 }
 
 /// The first of `folders` whose daemon answers. A crash can leave a socket
@@ -1385,7 +1395,7 @@ fn first_running(folders: Vec<PathBuf>) -> Option<PathBuf> {
     let status = Json::Object(vec![("op".into(), Json::Str("status".into()))]);
     folders
         .into_iter()
-        .find(|d| trusted_daemon_dir(d) && rpc_call(d, &status, 3000).is_ok())
+        .find(|d| trusted_daemon_dir(d) && rpc_call(d, &status, 1000).is_ok())
 }
 
 pub fn run_stats_cli(args: &[String]) -> i32 {

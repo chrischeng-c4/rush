@@ -35,6 +35,8 @@ impl Temp {
         c.env_clear()
             .env("HOME", self.path("home"))
             .env("TMPDIR", &self.0)
+            // A history query without `--dir` must never reach a real daemon.
+            .env("RUSH_TEST_HANGAR_DIR", self.path("hg"))
             .env("PATH", "/usr/bin:/bin");
         c
     }
@@ -565,6 +567,8 @@ fn stats(t: &Temp, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Debug builds only: a release build searches the real `/tmp` folder.
+#[cfg(debug_assertions)]
 #[test]
 fn history_finds_the_first_running_daemon() {
     let t = Temp::new("find");
@@ -574,6 +578,7 @@ fn history_finds_the_first_running_daemon() {
         d.sample(build);
         d
     };
+    let mut hangar = start("hg", "hangarbuild");
     let mut dot = start("home/.rusterm/rush", "dotbuild");
     let mut support = start(
         "home/Library/Application Support/rusterm/rush",
@@ -583,7 +588,7 @@ fn history_finds_the_first_running_daemon() {
         let out = stats(&t, &["--since", "30m", "--json"]);
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert_eq!(out.status.code(), Some(0), "{expected}: {out:?}");
-        for build in ["ownbuild", "supportbuild", "dotbuild"] {
+        for build in ["ownbuild", "supportbuild", "dotbuild", "hangarbuild"] {
             assert_eq!(
                 text.contains(build),
                 build == expected,
@@ -607,6 +612,8 @@ fn history_finds_the_first_running_daemon() {
     support.kill();
     found("dotbuild");
     dot.stop();
+    found("hangarbuild");
+    hangar.stop();
 }
 
 /// The session in the telemetry of one `rush -c true`.

@@ -21,9 +21,10 @@ impl Shell {
     /// exporting it to each command or re-reading it from the shell later.
     pub(crate) fn capture_host_brief(&mut self) {
         let names = host_names(|name| !self.var_str(name).is_empty());
-        if self.var_str(names.session).parse::<u64>().is_err()
-            || self.var_str(names.socket).is_empty()
-        {
+        let number = self.var_str(names.session).parse::<u64>().is_ok();
+        // A new set is complete once selected, and takes the briefs with any
+        // session id. The old set keeps the conditions of v0.7.0.
+        if names.brief == HANGAR.brief && (!number || self.var_str(names.socket).is_empty()) {
             return;
         }
         let (mut text, mut removed) = (None, false);
@@ -37,6 +38,9 @@ impl Shell {
         }
         if removed {
             self.env_changed();
+        }
+        if !number {
+            return;
         }
         let text = text.unwrap_or_else(|| {
             let builtin = if names.brief == RUSTERM.brief {
