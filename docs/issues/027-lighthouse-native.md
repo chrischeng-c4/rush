@@ -323,6 +323,8 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 
 固定頁面至少涵蓋：render-blocking CSS／JS、長任務、版面位移、大圖、無障礙錯誤、SEO 缺項、重導、404、iframe、HTTPS 以外的情況。
 
+固定頁面、官方結果、覆蓋表與比對腳本在 [`tests/fixtures/lighthouse/`](../../tests/fixtures/lighthouse/README.md)，重錄方式寫在該處。覆蓋表每一項只有一個負責的 sub-issue。
+
 [weave#117](https://github.com/chrischeng-c4/weave/issues/117) 的需求：release 版、headless、暫存設定檔、固定的命令／旗標／JSON 欄位；accessibility、SEO、best-practices 可讓檢查失敗，performance 只記錄（提議中）。第 13 節的順序讓這三類在效能工作之前可用。
 
 ## 11. 刻意的差異
