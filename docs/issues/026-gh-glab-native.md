@@ -14,7 +14,7 @@
 - 原版自己會啟動的外部程式仍由 rush 啟動，不重寫，例如 `git`、`ssh`、`scp`、編輯器、瀏覽器、`cosign`、`kubectl`、`tofu`、Duo CLI、Orbit CLI 和 `gh` extension。
 - 覆蓋率以指令和參數計算，由 [#124](https://github.com/chrischeng-c4/rush/issues/124) 的覆蓋表與測試決定，不以命中率代替。
 
-**平台。** 現有的 daemon 端 `gh`／`glab` 程式只支援 macOS。「100%」的平台範圍待維護者決定（[11.4](#114-100的平台範圍)）；決定前以 macOS 為準，Linux 維持交給原版。
+**平台。** 現有的 daemon 端 `gh`／`glab` 程式只支援 macOS。「100%」以 macOS 為準，Linux 維持交給原版，需要時另開 issue（維護者 2026-12-20 決定，[11.4](#114-100的平台範圍)）。
 
 各 sub-issue 直接引用 [#122](https://github.com/chrischeng-c4/rush/issues/122) 的 9 條共用驗收條件，本文件不重抄。指令清單與分組見各 sub-issue。
 
@@ -204,7 +204,7 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 |---|---|
 | [#124](https://github.com/chrischeng-c4/rush/issues/124) | 說明文字漏掉隱藏參數；清單要和原始碼核對 |
 | [#125](https://github.com/chrischeng-c4/rush/issues/125) | `gojq`、Go template、Markdown 與表格寬度很難逐字相同；重構破壞既有行為 |
-| [#126](https://github.com/chrischeng-c4/rush/issues/126)、[#141](https://github.com/chrischeng-c4/rush/issues/141) | 弄壞使用者的登入；keychain 授權視窗；OAuth client 未決定 |
+| [#126](https://github.com/chrischeng-c4/rush/issues/126)、[#141](https://github.com/chrischeng-c4/rush/issues/141) | 弄壞使用者的登入；keychain 授權視窗；rush 的 OAuth app 尚未註冊 |
 | [#127](https://github.com/chrischeng-c4/rush/issues/127)、[#142](https://github.com/chrischeng-c4/rush/issues/142) | 欄位語法與方法推斷；讀寫誤判 |
 | [#128](https://github.com/chrischeng-c4/rush/issues/128)、[#144](https://github.com/chrischeng-c4/rush/issues/144) | 範本、project 等需要多個請求；部分成功 |
 | [#129](https://github.com/chrischeng-c4/rush/issues/129) | `checkout` 中途失敗留下半完成的工作區 |
@@ -236,9 +236,9 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 - 結果不明的寫入多一行提示（第 5 節）。
 - `gh pr merge --auto` 對可以立即合併、已合併或使用 merge queue 的 PR，行為與原版不同（[daemon](../daemon.md#a-write-is-successful-only-when-the-reply-confirms-it)）。由 [#130](https://github.com/chrischeng-c4/rush/issues/130) 處理。
 
-## 11. 待維護者決定
+## 11. 決定與待決定事項
 
-決定前都不影響 #124、#125 和常用的 `gh` 指令群組（#127–#131）。
+維護者 2026-12-20 決定了 11.1(a)、11.2 和 11.4；11.3 維持建議；11.1(b)、(c) 研究後再決定。未決定的項目不影響 #124、#125 和常用的 `gh` 指令群組（#127–#131）。各節保留選項與理由。
 
 ### 11.1 是否新增 crate
 
@@ -255,7 +255,7 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | B. 執行時 `dlopen` 系統上的 libsodium | 不加 crate，但 macOS 沒有內建，使用者要自己安裝，不符合開箱即用 |
 | C. `secret set` 維持交給原版 | 達不到 100% |
 
-建議 A，只在 macOS 與這個指令使用。
+**已決定（維護者，2026-12-20）：A。** 同意加入 `crypto_box`，只用於 `gh secret set`，只在 macOS。加入前確認它的審查狀態、授權和對執行檔大小的影響（[#135](https://github.com/chrischeng-c4/rush/issues/135)）。
 
 **(b) `gh attestation verify`。** 原版用 [`sigstore-go`](https://github.com/sigstore/sigstore-go)，涵蓋憑證鏈、簽章、透明度記錄、時間戳與 TUF 信任根。
 
@@ -265,7 +265,7 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | B. 用 `ring`、`rustls-webpki` 類 crate 或 Security.framework 做基本驗證，rush 組合 bundle、TUF 與政策流程 | 相依少；驗證流程自己寫，做錯就是假的成功 |
 | C. 驗證時啟動外部 `cosign`（原版不這樣做） | 使用者要另裝，輸出無法相同 |
 
-建議：#139 排在 `gh` 最後，開始前先做比較（功能缺口、相依、大小）再定 A 或 B。不建議 C。
+**待決定（研究後）。** 建議：#139 排在 `gh` 最後，開始前先做比較（功能缺口、相依、大小）再定 A 或 B。不建議 C。
 
 **(c) codespace 通道。** 原版用 [microsoft/dev-tunnels](https://github.com/microsoft/dev-tunnels) 的 Go SDK 經中繼服務做連接埠轉送，之上有 SSH 層和 gRPC（[portforwarder](https://github.com/cli/cli/tree/v2.72.0/internal/codespaces/portforwarder)、[rpc](https://github.com/cli/cli/tree/v2.72.0/internal/codespaces/rpc)）；最後的 shell 用系統 `ssh`／`scp`。
 
@@ -277,7 +277,7 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | B. 另外發行一個輔助執行檔承擔通道 | 主執行檔不變大；多一個要安裝與更新的檔案 |
 | C. 通道類指令維持交給原版 | 達不到 100% |
 
-建議：#138 先做只用 API 的指令。通道部分先量 A 的大小與相依，並確認中繼連線與 `gh` 相容；可接受就用 A 並放進 B 的獨立輔助執行檔，避免主執行檔帶入這些相依。
+**待決定（研究後）。** 建議：#138 先做只用 API 的指令。通道部分先量 A 的大小與相依，並確認中繼連線與 `gh` 相容；可接受就用 A 並放進 B 的獨立輔助執行檔，避免主執行檔帶入這些相依。
 
 ### 11.2 瀏覽器登入的 OAuth client
 
@@ -291,7 +291,7 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | B. 維護者註冊 rush 自己的 OAuth app | 授權畫面顯示 rush；要維護 app；GitHub 組織可能需要另外核准，既有的組織核准不沿用 |
 | C. 只支援 `--with-token` 與讀取原版既有登入 | 沒有瀏覽器登入，達不到 100% |
 
-建議 B，gitlab.com 同樣註冊；使用者仍可設定自己的 `client_id`。決定前可以先做：讀取與寫出共用憑證、`--with-token`、`status`、`logout`、`switch`、`token`、`setup-git`，以及用可替換的 client 對假 OAuth 服務寫完登入流程。
+**已決定（維護者，2026-12-20）：B。** 註冊 rush 自己的 OAuth app，GitHub 與 gitlab.com 各一個；使用者仍可設定自己的 `client_id`。註冊由維護者進行，[#126](https://github.com/chrischeng-c4/rush/issues/126)、[#141](https://github.com/chrischeng-c4/rush/issues/141) 開始時提出需要的設定。註冊完成前可以先做：讀取與寫出共用憑證、`--with-token`、`status`、`logout`、`switch`、`token`、`setup-git`，以及用可替換的 client 對假 OAuth 服務寫完登入流程。
 
 ### 11.3 對照版本的更新時機
 
@@ -301,7 +301,7 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | B. 每季升版 | 較新；覆蓋表與 fixture 持續變動，可能一直做不完 |
 | C. 使用紀錄出現新版功能時才升 | 工作量最小；落後程度不固定 |
 
-建議 A；例外是影響安全或服務端 API 停用的變更，單獨開 issue 處理。#140 之後依 C，另外每半年檢查一次原版的變更紀錄。
+沒有另外決定。epic [#122](https://github.com/chrischeng-c4/rush/issues/122) 已固定版本，維持建議 A（2026-12-20）；例外是影響安全或服務端 API 停用的變更，單獨開 issue 處理。#140 之後依 C，另外每半年檢查一次原版的變更紀錄。
 
 ### 11.4 「100%」的平台範圍
 
@@ -312,4 +312,4 @@ rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在�
 | A. 以 macOS 為準，Linux 維持交給原版 | 範圍明確；Linux 上仍需要安裝原版 |
 | B. macOS 與 Linux 都算 | 要另做 Linux 的 daemon、keyring、TLS 與 CI 測試；時程明顯拉長 |
 
-建議 A；Linux 另開 issue。
+**已決定（維護者，2026-12-20）：A。** 100% 以 macOS 為準，Linux 維持交給原版，需要時另開 issue。
