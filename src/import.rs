@@ -104,6 +104,9 @@ fn source_checkpoint(source: &Path, names: &[&str]) -> Result<Vec<u8>, ImportErr
 /// Copies `source` into the empty `store`: the history first, `state.json` last.
 fn import_from(source: &Path, store: &Path) -> Result<(), ImportError> {
     const STATE: [&str; 3] = ["state.json", "state.previous.json", "legacy.json"];
+    // A trailing slash would follow a link to the folder.
+    let source: PathBuf = source.components().collect();
+    let source = source.as_path();
     if !source_dir(source)? {
         return Err(ImportError::Source("none", "no such folder".into()));
     }

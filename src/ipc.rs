@@ -1385,7 +1385,7 @@ fn first_running(folders: Vec<PathBuf>) -> Option<PathBuf> {
     let status = Json::Object(vec![("op".into(), Json::Str("status".into()))]);
     folders
         .into_iter()
-        .find(|d| trusted_daemon_dir(d) && rpc_call(d, &status, 1000).is_ok())
+        .find(|d| trusted_daemon_dir(d) && rpc_call(d, &status, 3000).is_ok())
 }
 
 pub fn run_stats_cli(args: &[String]) -> i32 {
