@@ -1,6 +1,6 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.1 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.2 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
 本文件是規格與設計。尚未實作任何部分。工作進度只記在 GitHub。
 
@@ -11,9 +11,9 @@
 - 預設設定有 163 個 audit、29 個 artifact。68 個靠 axe-core（注入原版），49 個要先錄 trace（最難的部分都在這裡）。
 - 估計 25,000–35,000 行 Rust（不含另外的測試檔），執行檔增加 2–3 MB（目前 4,312,640 bytes）。兩者都是估計。
 - SEO 與 accessibility 可以在沒有 trace 的情況下先交付；best-practices 要先做 trace 擷取（第 13 節）。
-- 使用者仍需安裝 Chrome。
+- 使用者仍需安裝 Chrome。和官方一樣，沒有指定 `--chrome-flags=--headless` 時會開瀏覽器視窗。
 - 最大風險：模擬節流（Lantern）與 trace 分析要逐值相同；上游每幾週發版；Chrome 更新會改變結果。
-- 需要維護者決定的事項見[第 12 節](#12-需要維護者決定)。
+- 維護者 2026-12-21 的決定見[第 12 節](#12-決定)。只支援 macOS。
 
 ## 1. 範圍
 
@@ -21,7 +21,7 @@
 
 不在範圍內：Node 函式庫介面（`import lighthouse`）、user flow（timespan、snapshot，CLI 沒有入口）、flow report、treemap／trace viewer 網站、錯誤回報（Sentry）。
 
-做不到逐字相同的部分：JavaScript 的自訂設定與 plugin（[D2](#12-需要維護者決定)）。
+不支援 JavaScript 的自訂設定與 plugin（[D2](#12-決定)）。
 
 ## 2. 命令列
 
@@ -214,14 +214,15 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 
 - 順序比照 `chrome-launcher` 1.2.3：`CHROME_PATH`，再來是已安裝的 Chrome Canary／Stable；找不到就錯誤、exit 1。偵測順序的細節由實作 issue 對照原始碼。
 - 旗標比照 `chrome-launcher` 的 `DEFAULT_FLAGS`（停用擴充、同步、背景網路、元件更新，`--password-store=basic`、`--use-mock-keychain`、`--no-first-run` 等），再加 `--chrome-flags` 與 `--enable-features=DevToolsWebMCPSupport`。
-- 官方預設開視窗；常見用法是 `--chrome-flags="--headless"`（或 `=new`）。`chrome-launcher` 另在環境變數 `HEADLESS` 有值時加上 `--headless`。
-- Chromium 159 只看有沒有 `headless` 開關，不看值（[`headless_mode_util.cc`](https://github.com/chromium/chromium/blob/159.0.8154.110/chrome/browser/headless/headless_mode_util.cc) 的 `HasSwitch`），所以 `--headless=false` **仍是 headless**。rush 的預設見 [D3](#12-需要維護者決定)。
+- 和官方一樣，預設開視窗（[D3](#12-決定)）。要 headless 時用 `--chrome-flags="--headless"`（或 `=new`）。比照 `chrome-launcher`，環境變數 `HEADLESS` 有值時也加上 `--headless`。rush 不自行加這個旗標。
+- Chromium 159 只看有沒有 `headless` 開關，不看值（[`headless_mode_util.cc`](https://github.com/chromium/chromium/blob/159.0.8154.110/chrome/browser/headless/headless_mode_util.cc) 的 `HasSwitch`），所以 `--headless=false` **仍是 headless**；rush 原樣傳給 Chrome，沒有特殊約定。
+- 沒有畫面的環境（SSH、CI 沒有桌面工作階段）不加 `--headless` 時，比照官方：rush 照樣啟動，Chrome 的結果就是結果；啟動或連線失敗時 exit 1。Chrome 在 macOS 上這種情況會失敗、卡住還是照常執行，**待實測**（項目 3）。不論哪一種，逾時都不得卡住。
 
 ### 6.2 暫存設定檔與清理
 
 - 每次執行用 `mkdtemp` 建 `lighthouse.XXXXXXX`（0700），傳 `--user-data-dir`。rush **不接受** `--chrome-flags` 覆寫它，也不讀使用者的 Chrome 設定檔、cookie 或登入狀態。
 - Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP 都要終止整個 group 並刪除暫存目錄。
-- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次執行清理（只清自己建立、且紀錄的行程已不存在的）。
+- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次；開視窗模式待實測）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次執行清理（只清自己建立、且紀錄的行程已不存在的）。
 - 因此正常路徑不能依賴 EOF：rush 要主動終止整個 process group 並等它結束。
 
 ### 6.3 連線：pipe
@@ -231,7 +232,7 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 | 需要 | `pipe(2)`、把 fd 3／4 交給子行程、以 NUL 分隔的 JSON。`libc` 就夠 | TCP、HTTP upgrade、frame 與 masking，要自己寫（rush 沒有 WebSocket 相依；系統 libcurl 是否支援未查證） |
 | 安全 | 不開本機 port | 本機任何行程可連 |
 
-**採用 pipe。** `--port`／`--hostname`（連到已開的 Chrome）見 [D4](#12-需要維護者決定)。
+**採用 pipe。** `--port`／`--hostname`（連到已開的 Chrome）依 [D4](#12-決定) 處理。
 
 子 target（iframe、worker）用 `Target.setAutoAttach` 的 flatten session。用到的 domain：`Page`、`Network`、`Runtime`、`DOM`、`CSS`、`Debugger`、`Profiler`、`Tracing`、`IO`、`Emulation`、`Audits`、`Storage`、`Target`、`Log`、`Animation`、`Browser`、`DOMDebugger`、`WebMCP`。
 
@@ -258,29 +259,28 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 | `standalone.js` | 191,830 | 49,757 |
 | 報告 CSS 與樣板 | 104,312 | 24,256 |
 | `en-US.json`（Lighthouse） | 253,426 | 44,250 |
-| zh-TW（Lighthouse 與 trace_engine，D1 選 B 時） | 326,056 | 63,427 |
+| zh-TW（Lighthouse 與 trace_engine） | 326,056 | 63,427 |
 | Public Suffix List（`tldts-icann` 的 trie） | 89,535 | 27,952 |
 | 授權與聲明文字（`--licenses` 要未壓縮） | — | 約 50,000（估計，不壓縮） |
 | third-party-web nostats | 107,902 | 23,355 |
 | stack packs、library 偵測 | — | 約 32,500 |
 | 其他（trace_engine 字串、baseline、頁面函式） | — | 約 40,000（估計） |
 
-資料合計約 550 KB（含 zh-TW、PSL、聲明）。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。
+資料合計約 550 KB（含 zh-TW、PSL、聲明）。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。上限 +4 MB（[D7](#12-決定)）。
 
 - **程式量（估計）**：CLI 與設定 2,500、CDP 與 Chrome 2,000、gatherer 3,500、非 insight 的 audit 6,000、insight 4,000、trace 處理 5,000、Lantern 3,500、Speed Index 與影像 1,000、ICU 與語系 1,000、報告 1,500，約 30,000 行 Rust（範圍 25,000–35,000），`tests/` 的測試另計。現有 `src/` 有 103 個 `.rs` 檔、95,924 行（含檔內的測試），約增加三成。依據是官方 `core/` 約 45,000 行 JS 加上實際會用到的 trace_engine。
 
 ## 8. 安裝了官方版時
 
-規則：**只有呼叫端的 `PATH` 上找不到任何 `lighthouse` 時，rush 才自己回答**；找得到就執行它。
+規則：**呼叫端的 `PATH` 上找不到任何 `lighthouse` 時，rush 自己回答**；找得到就執行它。唯一例外（[D12](#12-決定)）：找到的檔案是 Node script（shebang 指向 `node`），但缺少它需要的 `node` 時，rush 自己回答，並在 stderr 說明。`node` 版本太舊不處理，照樣執行官方版。編譯好的同名程式不適用這個例外。
 
 和 `gh`／`glab`（[#156](https://github.com/chrischeng-c4/rush/pull/156)，[daemon](../daemon.md)）不同：那裡標準目錄中的非 script 視為原版並由 rush 接手。`lighthouse` 不能這樣做，因為官方版是 Node script，而同名的其他程式（例如 Sigma Prime 的 Ethereum consensus client `lighthouse`）是編譯好的執行檔，接手會執行完全不同的東西。
 
 - `PATH` 是該命令的 `PATH`（含 `PATH=... lighthouse`）。含 `/` 的呼叫照路徑執行。
 - 專案的 `node_modules/.bin/lighthouse` 只要在 `PATH` 上就用它。
 - `RUSH_EXTERNAL=1` 而找不到時：說明原因、exit 127（同 [026 3.6](026-gh-glab-native.md)）。
-- 找到官方版時，版本與結果由它決定（可能不是 13.9.1）。rush 原生結果如何辨認見 [D11](#12-需要維護者決定)。
-- `PATH` 上有官方版但沒有 `node` 或版本太舊時的處理見 [D12](#12-需要維護者決定)。
-- `npx lighthouse` 不處理（[D5](#12-需要維護者決定)）。
+- 找到官方版時，版本與結果由它決定（可能不是 13.9.1）。rush 原生的 LHR 在 `environment.credits` 有 `rush-native`（值是 rush 版本），`lighthouseVersion` 仍是 13.9.1（[D11](#12-決定)）。
+- `npx lighthouse` 不處理（[D5](#12-決定)）。
 - 不經 rush shell 直接啟動 `lighthouse` 的程式需要 shim，列在最後的 sub-issue。
 
 ## 9. 安全
@@ -294,9 +294,15 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 分兩層，把「算得對不對」和「量得一不一樣」分開。
 
+**測試規則（因為預設開視窗）。**
+
+- 自動測試、CI 與比對腳本啟動真的 Chrome 時一律明確傳 `--chrome-flags=--headless`。測試的共用輔助函式在啟動前檢查 argv，沒有就讓測試失敗。測試程式不得在桌面開視窗。
+- 「沒有指定時不加 `--headless`」用假的 Chrome 檢查：`CHROME_PATH` 指向只記錄 argv 的程式，清掉 `HEADLESS`，確認 argv 沒有 `--headless`；再分別確認指定旗標與設定 `HEADLESS` 時有。
+- 需要真視窗才能確認的行為，執行前先取得維護者同意。
+
 **A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`。排除時間戳、執行耗時、路徑。這一層不需要 Chrome 與 Node，CI 可跑。
 
-**B. 端到端（發布前）。** 固定的本機頁面與本機伺服器；Lighthouse 13.9.1 與固定版本的 Chrome for Testing；同一台機器、交錯執行各 5 次、比中位數。
+**B. 端到端（發布前）。** 固定的本機頁面與本機伺服器，雙方都用 `--chrome-flags=--headless`；Lighthouse 13.9.1 與固定版本的 Chrome for Testing；同一台機器、交錯執行各 5 次、比中位數。
 
 | 項目 | 容許誤差（提議） |
 |---|---|
@@ -323,101 +329,45 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 
 - 不做錯誤回報與詢問（第 9 節）。
 - 拒絕能執行任意程式的 Chrome 旗標，以及覆寫 `--user-data-dir`（第 6、9 節）。
-- `--debug-navigation`（依 [D13](#12-需要維護者決定)）。
-- headless 與 `--port` 的行為（依 D3、D4）。
+- `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
+- `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
+- `--debug-navigation`：exit 1 並說明（D13）。
+- LHR 的 `environment.credits` 多一筆 `rush-native`（D11）。
 - 紀錄訊息的文字與時間格式不保證逐字相同；`Runtime error encountered:` 那一行與結束狀態要相同。
-- 依第 12 節的決定增加。
 
-## 12. 需要維護者決定
+## 12. 決定
 
-每項列出選了會怎樣。「官方版」指 npm 安裝的 `lighthouse`。
+維護者於 2026-12-21 決定。「官方版」指 npm 安裝的 `lighthouse`。
 
-**D1　報告與訊息支援哪些語言？**（官方有 48 個語系檔）
-- A：只有英文。`--locale zh-TW` 仍產生英文報告，並在 `runWarnings` 說明。
-- B：英文與繁體中文（多約 63 KB）。其他語言同 A 的處理。
-- C：全部（多約 2.5 MB）。和官方一致。
-- 建議 **B**。
+| | 問題 | 決定 | 理由 |
+|---|---|---|---|
+| D1 | 語言 | 英文與繁體中文。其他語言產生英文報告，`runWarnings` 說明 | 全部語系多約 2.5 MB |
+| D2 | `.js` 設定檔與 `--plugins` | 不支援，exit 1 並說明；`.json` 設定照常 | 需要在 rush 內嵌 JavaScript 引擎 |
+| D3 | 瀏覽器視窗 | 和官方一樣，預設開視窗；headless 用 `--chrome-flags=--headless` | 維護者選擇與官方一致（原建議是預設 headless） |
+| D4 | `--port`、`--hostname` | `--port=0` 與本機 `--hostname` 照常；非 0 埠或非本機主機 exit 1 並說明 | rush 用 pipe；忽略參數會讓結果悄悄不同 |
+| D5 | `npx lighthouse` | 不處理 | 有 `npx` 就有 Node |
+| D6 | agentic-browsing | 做，排最後 | 13.9.1 預設開啟 |
+| D7 | 執行檔增加上限 | +4 MB | 估計 +2–3 MB，需要餘裕 |
+| D8 | artifacts（`-G`／`-A`／`--save-assets`） | 與 13.9.1 雙向互通 | 主要的比對方法需要讀官方資料 |
+| D9 | 對照版本 | 固定 13.9.1 到第 13 節全部完成，之後每半年檢查 | 目標不移動 |
+| D10 | HTML 報告 | 內嵌官方的報告程式 | 畫面與官方相同 |
+| D11 | 標示原生結果 | LHR 的 `environment.credits` 加 `rush-native` | 分數差異要能追溯是哪個實作 |
+| D12 | 有官方版但缺 `node` 或版本太舊 | 缺 `node` 時由 rush 回答；太舊不處理 | 判斷版本要多執行一次 `node` |
+| D13 | `--debug-navigation` | 不支援，exit 1 並說明 | 需要人操作瀏覽器 console |
 
-**D2　`.js` 設定檔與 `--plugins` 要支援嗎？**（需要 JavaScript 引擎）
-- A：不支援。用到時 exit 1 並說明原因；`.json` 設定檔照常。要用這兩項的人安裝官方版（rush 會改用它）。
-- B：在 rush 內嵌 JavaScript 引擎。行為接近官方，但多一個大型相依，工作量另估。
-- 建議 **A**。
+平台只支援 macOS；Linux 不提供原生版（比照 [026 11.4](026-gh-glab-native.md)）。
 
-**D3　要不要開瀏覽器視窗？** 官方預設開視窗。把 `--headless=false` 傳給 Chrome 仍是 headless。
-- A：一律不開視窗。原生版沒有任何方法看到瀏覽器。
-- B：預設不開視窗；rush 自行約定 `--chrome-flags=--headless=false` 代表開視窗（rush 攔下這個值，不傳給 Chrome）。
-- C：比照官方，沒寫 `--headless` 就開視窗。agent 跑檢查時會在桌面跳出視窗。
-- 建議 **B**。headless 的數值可能和官方開視窗時不同。
+## 13. 實作項目
 
-**D4　`--port`、`--hostname` 怎麼辦？** 官方：`--port=0`（預設）自選埠啟動；`--port=N` 先連 N 上已開的 Chrome，沒有就在 N 啟動；遠端 `--hostname` 只連接。rush 用 pipe，沒有埠。
-- A：`--port=0` 與本機 `--hostname` 照常。`--port` 非 0 或非本機 `--hostname` 時 exit 1 並說明。指定埠啟動的既有腳本要改。
-- B：非 0 的埠接受但忽略，仍啟動自己的 Chrome，stderr 警告。腳本不用改，但原本要連已開瀏覽器（含它的登入狀態）的人會得到不同結果。
-- C：完整支援。要自己寫 WebSocket，而且可能連到使用者登入中的 Chrome。
-- 建議 **A**。
-
-**D5　要處理 `npx lighthouse` 嗎？**
-- A：不處理。它照舊由 npm 下載執行（需要 Node）。
-- B：rush 攔下不帶版本號的 `npx lighthouse`，改用原生版。要模擬 npx 的查找規則。
-- 建議 **A**。
-
-**D6　agentic-browsing 類別（WebMCP、`llms.txt`、ARD）要做嗎？** 13.9.1 預設開啟。
-- A：做，排最後。
-- B：不做。原生版的報告少一個類別。
-- 建議 **A**。
-
-**D7　執行檔最多可以變大多少？** 估計 +2–3 MB（含繁中、PSL、聲明），上緣就是 3 MB。
-- A：+3 MB。沒有餘裕，超過就要砍語言或功能。
-- B：+4 MB。
-- C：第 13 節項目 4 完成後，依實測再定。
-- 建議 **B**。
-
-**D8　收集到的中間資料（`-G`／`-A`／`--save-assets`）要和官方互通嗎？**
-- A：雙向互通。可以用官方收集、rush 計算，反之亦然；第 10 節的主要比對方法需要能讀。
-- B：只能讀官方的。
-- C：rush 自己的格式。
-- 建議 **A**。
-
-**D9　官方出新版時何時跟進？**
-- A：固定在 13.9.1 直到第 13 節全部完成，之後每半年看一次。
-- B：每個上游版本都跟。目標一直移動。
-- 建議 **A**。
-
-**D10　HTML 報告怎麼做？**
-- A：內嵌官方的報告程式（`standalone.js` 等）。畫面和官方相同。
-- B：rush 自己寫。可以較小，但畫面不同、要自己維護。
-- 建議 **A**。
-
-**D11　rush 原生算出的結果要不要標示？** 不標示時，分數和官方不同的人分不出是哪一個實作算的。
-- A：LHR 的 `environment.credits` 加一筆 `rush-native`（值是 rush 版本），`lighthouseVersion` 仍是 13.9.1。讀固定欄位的工具不受影響，比對時排除這一筆。
-- B：只在 stderr 印一行。報告檔本身分不出來。
-- C：不標示。
-- 建議 **A**。
-
-**D12　`PATH` 上有官方版，但沒有 `node` 或版本太舊（需要 22.19 以上）？**
-- A：照樣執行官方版。使用者看到 `env: node: No such file or directory` 之類的錯誤。
-- B：找不到 `node` 時由 rush 原生回答並在 stderr 說明；版本太舊不處理（判斷版本要多執行一次 `node`）。
-- C：缺少或太舊都由 rush 回答。每次多一次 `node --version`。
-- 建議 **B**。
-
-**D13　`--debug-navigation` 怎麼辦？** 它在頁面載入後暫停，要人在瀏覽器 console 輸入 `continueLighthouseRun`。
-- A：不支援，exit 1 並說明。
-- B：改成在終端機按 Enter 繼續（非互動時 exit 1）。
-- C：接受但忽略，不暫停。
-- 建議 **A**。
-
-Linux 比照 [026 11.4](026-gh-glab-native.md)：以 macOS 為準，Linux 不提供原生版。如不同意請指出。
-
-## 13. 實作 sub-issue 草案
-
-維護者確認第 12 節後才建立。全部類別完成前，rush 只回答支援範圍內的要求（例如 `--only-categories=seo,accessibility`）；其他要求說明缺哪些類別並 exit 非 0，不輸出部分結果冒充完整報告。
+工作項目、驗收條件與進度以 epic [#162](https://github.com/chrischeng-c4/rush/issues/162) 的 sub-issue 為準。全部類別完成前，rush 只回答支援範圍內的要求（例如 `--only-categories=seo,accessibility`）；其他要求說明缺哪些類別並 exit 非 0，不輸出部分結果冒充完整報告。
 
 | # | 項目 | 依賴 | 驗收條件 |
 |---|---|---|---|
-| 0 | 為現有相依（`ring`、`libc`）補 `THIRD_PARTY_NOTICES`（獨立先行，不屬於本 epic 也可） | — | 授權全文在 repo 與 release；`rush --licenses` 可讀 |
+| 0 | 為現有相依（`ring`、`libc`）補 `THIRD_PARTY_NOTICES`（獨立先行，[#167](https://github.com/chrischeng-c4/rush/issues/167)） | — | 授權全文在 repo 與 release；`rush --licenses` 可讀 |
 | 1 | 覆蓋表與 fixture：固定頁面、官方結果、比對腳本 | — | 覆蓋表列出全部旗標、audit、artifact 與**負責的子項**，漏項或沒有負責者時測試失敗；fixture 不含本機路徑；重錄腳本先檢查版本 |
-| 2 | 命令列、設定解析、路由（第 2、8 節），含 `--debug-navigation`、`--port`、`--hostname` | 1 | 旗標、錯誤訊息、`--list-*`、結束狀態與固定結果相同；`PATH` 上有 `lighthouse` 時執行它；`true` 的啟動 CPU 無可量測增加 |
-| 3 | Chrome 啟動、CDP pipe、清理（第 6 節） | 2 | 成功、失敗、逾時、SIGINT（130）、SIGTERM（143）後沒有殘留行程與目錄；只用暫存設定檔；危險旗標被拒絕 |
-| 4 | 導覽、不需 trace 的 gatherer、json／csv、ICU、讀官方 artifacts（`-A`）、第三方分類（PSL）、壓縮資料機制、聲明 | 3 | SEO 各項與分數在 A、B 層相同；zlib 資料與來源雜湊相符 |
+| 2 | 命令列、設定解析、路由（第 2、8 節），含 `--debug-navigation`、`--port`、`--hostname` | 1 | 旗標、錯誤訊息、`--list-*`、結束狀態與固定結果相同；`PATH` 上有 `lighthouse` 時執行它，Node script 缺 `node` 時例外；`true` 的啟動 CPU 無可量測增加 |
+| 3 | Chrome 啟動、CDP pipe、清理（第 6 節） | 2 | 成功、失敗、逾時、SIGINT（130）、SIGTERM（143）後沒有殘留行程與目錄；只用暫存設定檔；危險旗標被拒絕；假的 Chrome 確認未指定時不加 `--headless`、指定旗標或 `HEADLESS` 時有；真的 Chrome 測試一律 headless、不開視窗；沒有畫面時的行為經實測記錄且不卡住 |
+| 4 | 導覽、不需 trace 的 gatherer、json／csv、ICU、讀官方 artifacts（`-A`）、第三方分類（PSL）、壓縮資料機制、聲明、繁體中文、`rush-native` 標示 | 3 | SEO 各項與分數在 A、B 層相同；zlib 資料與來源雜湊相符 |
 | 5 | axe-core 與 accessibility；MPL 義務 | 4 | 各項與分數在 A、B 層相同；release 含原始碼 tarball 與聲明 |
 | 6 | Trace 擷取與串流、`Scripts`、`SourceMaps` | 4 | artifacts 與官方同一頁面的內容相符；大型 trace 有記憶體上限 |
 | 7 | best-practices | 6 | 各項與分數在 A、B 層相同；可供 weave#117 使用 |
@@ -428,7 +378,7 @@ Linux 比照 [026 11.4](026-gh-glab-native.md)：以 macOS 為準，Linux 不提
 | 12 | insights 與其餘 performance audit（可再拆） | 9、11 | 全部 performance audit 在 A 層相同 |
 | 13 | `-G`／`--save-assets`、多 URL、`--view` | 6 | 官方與 rush 的 artifacts 可互讀 |
 | 14 | agentic-browsing（含 axe 的可及性樹與 CLS） | 5、9 | 該類各項相同 |
-| 15 | shim、大小與啟動成本驗收、文件 | 全部 | 增加量在 D7 上限內；沒有 Node 的機器上 `lighthouse <url>` 產生三種報告 |
+| 15 | shim、大小與啟動成本驗收、文件 | 全部 | 增加量在 +4 MB 內；沒有 Node 的機器上 `lighthouse <url>` 產生三種報告 |
 
 **非效能類別能不能先交付：** SEO（項目 4）與 accessibility（項目 5）可以，它們的 audit 都不需要 trace。best-practices 不行，`errors-in-console`、`deprecations`、`geolocation-on-start`、`notification-on-start`、`valid-source-maps`、`baseline` 要先有項目 6。項目 6 只做擷取與 script 對應，不需要效能分析，所以 weave#117 需要的三類仍能在效能工作之前完成（項目 1–7）。
 
