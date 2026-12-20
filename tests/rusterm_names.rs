@@ -330,7 +330,7 @@ fn import_of_an_old_runtime_folder_with_only_stats() {
 #[test]
 fn import_rejects_a_source_it_cannot_trust() {
     type Spoil = fn(&Temp, &Path) -> PathBuf;
-    let cases: [(&str, Spoil); 7] = [
+    let cases: [(&str, Spoil); 8] = [
         ("damaged", |_, s| {
             fs::write(s.join("state.json"), "{").unwrap();
             let _ = fs::remove_file(s.join("state.previous.json"));
@@ -343,6 +343,10 @@ fn import_rejects_a_source_it_cannot_trust() {
         ("dir-link", |t, s| {
             symlink(s, t.path("link")).unwrap();
             t.path("link")
+        }),
+        ("dir-link-slash", |t, s| {
+            symlink(s, t.path("link")).unwrap();
+            t.path("link/")
         }),
         ("file-link", |t, s| {
             fs::rename(s.join("state.json"), t.path("moved.json")).unwrap();
