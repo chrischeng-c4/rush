@@ -480,6 +480,10 @@ fn run_rush(cwd: &Path, script: &str, env: &[(&str, &str)]) -> (i32, String, Str
         .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
+        // the stand-ins at the front of this `PATH` take the place of the originals
+        if *k == "PATH" {
+            cmd.env("RUSH_TEST_NATIVE_STUB_DIR", v.split(':').next().unwrap());
+        }
     }
     let out = cmd.output().expect("run rush");
     (

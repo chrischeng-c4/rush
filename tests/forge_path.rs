@@ -275,7 +275,7 @@ fn every_way_to_start_a_command_finds_the_same_program() {
         format!("command {prog} {args}"),
         format!("env {prog} {args}"),
         format!("exec {prog} {args}"),
-        format!("echo | xargs -J %  {prog} {args}"),
+        format!("echo hello | xargs {prog} issue comment 1 -R acme/demo -b"),
         format!("timeout 5 {prog} {args}"),
     ] {
         rig.handed_off(&path, &script, &[], &line);
