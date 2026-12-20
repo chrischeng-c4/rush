@@ -2173,3 +2173,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod remote_tests;

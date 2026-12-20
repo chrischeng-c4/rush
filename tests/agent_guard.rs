@@ -826,3 +826,45 @@ fn catastrophic_and_indirect_rm_still_blocked_in_trash_mode() {
         "safe"
     );
 }
+
+/// Remote deletion. `gh` and `glab` are stubs, the tokens are false and the API
+/// bases are a local server: no request and no program is allowed.
+#[test]
+fn remote_deletion_is_denied_and_nothing_is_sent() {
+    let env = Env::new("guard-remote");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let daemon = env.fx.dir.join("daemon");
+    let config = env.fx.dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let extra = [
+        ("RUSH_GH_API_BASE", base.as_str()),
+        ("RUSH_GLAB_API_BASE", base.as_str()),
+        ("RUSH_DAEMON_DIR", daemon.to_str().unwrap()),
+        ("GH_CONFIG_DIR", config.to_str().unwrap()),
+        ("GLAB_CONFIG_DIR", config.to_str().unwrap()),
+        ("GH_TOKEN", "false-token"),
+        ("GITLAB_TOKEN", "false-token"),
+    ];
+    for cmd in [
+        "gh repo delete acme/demo --yes",
+        "glab repo delete acme/demo -y",
+        "gh api graphql -f query='mutation { deleteIssue(input:{}) { x } }'",
+        "glab api graphql -f query='mutation { projectDelete(input:{}) { x } }'",
+        "R=acme/demo; gh repo delete \"$R\" --yes",
+        "Y=--yes; gh repo delete acme/demo \"$Y\"",
+        "Q='mutation { deleteIssue { x } }'; gh api graphql -f query=\"$Q\"",
+        "echo 'mutation { deleteIssue { x } }' | gh api graphql -F query=@-",
+        "a=(1 2); gh repo delete acme/demo --yes",
+        "ls | xargs gh repo delete acme/demo --yes",
+    ] {
+        let (o, log, _) = env.run_at_env(&env.nested, cmd, &extra);
+        assert_eq!(o.code, 126, "{cmd}: {}", o.stderr);
+        assert!(
+            !log.contains("RAN gh") && !log.contains("RAN glab"),
+            "{cmd}: {log}"
+        );
+    }
+    assert!(server.accept().is_err(), "a request reached the server");
+}
