@@ -437,12 +437,12 @@ fn decode_regular_file(
     file.write_all(&obj.data).ok()?;
     let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
     file.set_permissions(Permissions::from_mode(perm)).ok()?;
-    drop(file);
-    let meta = std::fs::symlink_metadata(&dst_full).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    Some(index_entry_from_metadata(path.to_vec(), &meta, mode, oid))
+    // The file that was written, even if another now has its name.
+    let meta = file.metadata().ok()?;
+    let mut entry = index_entry_from_metadata(path.to_vec(), &meta, mode, oid);
+    // A change of the size since the write then shows.
+    entry.file_size = obj.data.len() as u32;
+    Some(entry)
 }
 
 /// Create each missing component of `rel_dir` below `base` and require that every one of

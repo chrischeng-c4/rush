@@ -1347,11 +1347,16 @@ fn switch_existing_branch(
                 std::fs::create_dir_all(parent).ok()?;
             }
             let obj = repo.store.read_object(&oid).ok()?;
-            std::fs::write(&full, &obj.data).ok()?;
+            let mut file = File::create(&full).ok()?;
+            file.write_all(&obj.data).ok()?;
             let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-            let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm));
-            let meta = std::fs::symlink_metadata(&full).ok()?;
-            new_entries.push(build_index_entry(path.clone(), &meta, oid).ok()?);
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(perm));
+            // The file that was written, even if another now has its name.
+            let meta = file.metadata().ok()?;
+            let mut entry = build_index_entry(path.clone(), &meta, oid).ok()?;
+            // A change of the size since the write then shows.
+            entry.file_size = obj.data.len() as u32;
+            new_entries.push(entry);
         }
 
         let new_index = GitIndex {

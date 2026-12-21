@@ -700,12 +700,14 @@ fn apfs_cow_fallbacks_dirty_racy_diff_commit_and_env_disable() {
     fs::write(repo.join("diff_commit.txt"), "version 2\n").unwrap();
     backdate(&repo.join("diff_commit.txt"), 15);
     fs::write(repo.join("racy.txt"), "racy committed\n").unwrap();
+    let racy_mtime = now_sec() + 60;
+    set_file_mtime(&repo.join("racy.txt"), racy_mtime, 0);
     real_git_ok(&repo, &["add", "."]);
     real_git_ok_date(&repo, &["commit", "-q", "-m", "c2"], "1734150100 +0800");
 
     // Force deterministic racy-git condition: set `.git/index` mtime == `racy.txt` mtime.
-    // Meanwhile `clean.txt`, `dirty.txt`, and `diff_commit.txt` are 15-30s older than index.
-    let racy_mtime = fs::symlink_metadata(repo.join("racy.txt")).unwrap().mtime();
+    // Meanwhile both times of `clean.txt`, `dirty.txt`, and `diff_commit.txt` are older than
+    // the index.
     set_file_mtime(&repo.join(".git/index"), racy_mtime, 0);
 
     // Dirty `dirty.txt` in working tree without staging/committing

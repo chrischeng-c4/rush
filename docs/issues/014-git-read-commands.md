@@ -75,3 +75,20 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 - **index 的寫入**：`status` 會嘗試更新 index；與其他 `git` 程序的 lock 互動要與 `git` 相同。
 - **pager**：非終端機時沒有 pager，但 `core.pager`、`PAGER` 設定要確認。
 - **signing**：`log --show-signature` 會呼叫 gpg。無法證明結果相同時，交給 `git`。
+
+## 工作區變更判斷（[#189](https://github.com/chrischeng-c4/rush/issues/189)）
+
+`status`、`diff`、`switch`、`checkout`、`worktree remove`、`worktree add` 的 APFS 來源共用同一個判斷（`GitIndex::stat_proves_clean`）。只有下列條件全部成立，才只憑 stat 認定檔案沒變，否則讀內容比對：
+
+- 大小、mtime、ctime（秒與 nsec）、ino、uid、gid 和 index 記錄的相同。
+- mtime 不是 0，且 mtime 與 ctime 的 nsec 不全是 0（只記整秒的檔案系統）。
+- 大小為 0 時，記錄的內容是空 blob。官方 git 用大小 0 標記必須比內容的項目。
+- 不是 racy 項目。
+
+**racy 的定義**：檔案的 mtime 或 ctime 以 (秒, nsec) 比較，不早於（`>=`）index 檔的 mtime，或不知道 index 的時間。rush 改寫 index 前，把內容已改的 racy 項目大小記為 0。
+
+**交給官方 git 的設定**：`core.trustctime=false`、`core.checkStat` 不是 `default`（含 `minimal`），包括子模組自己的設定。這些設定讓官方 git 少比一些 stat 欄位，只有它能給出相同的結果。
+
+**和官方 git 的差異**：官方 git 的 ctime 通常只比到秒，rush 比到 nsec。`git add` 之後同一秒內改成相同大小、再還原 mtime，官方 git 顯示乾淨，rush 顯示 ` M`。`switch`、`checkout` 遇到這種情況時，rush 交給官方 git，由官方 git 決定，它可能蓋掉這個修改，和直接使用官方 git 的結果相同。
+
+原生 `status` 不改寫 index，所以 racy 項目每次都會讀內容，直到 `git add` 或官方 git 寫入較新的 index。
