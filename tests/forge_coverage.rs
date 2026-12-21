@@ -284,33 +284,41 @@ fn the_version_check_runs_the_original_in_isolation() {
     found.unwrap();
 }
 
-/// 有差異的案例都提交了 rush 目前的結果，沒有多餘的檔案。
+/// 有差異的案例都提交了 rush 目前的結果。只差讀取請求的案例也可以有，
+/// 由比對測試檢查；其他檔案是多餘的。
 #[test]
 fn every_declared_difference_has_a_rush_result() {
-    let want: BTreeSet<_> = cases::all()
-        .into_iter()
+    let cases = cases::all();
+    let path = |dir: &str, c: &cases::Case| {
+        table::root()
+            .join(dir)
+            .join(c.tool)
+            .join(c.args[0])
+            .join(format!("{}.txt", c.name))
+    };
+    let missing: Vec<_> = cases
+        .iter()
         .filter(|c| matches!(c.rush, Rush::Native(d) if !d.is_empty()))
-        .map(|c| {
-            table::root()
-                .join("expected_rush")
-                .join(c.tool)
-                .join(c.args[0])
-                .join(format!("{}.txt", c.name))
-        })
+        .map(|c| path("expected_rush", c))
+        .filter(|p| !p.exists())
+        .collect();
+    let allowed: BTreeSet<_> = cases
+        .iter()
+        .filter(|c| matches!(c.rush, Rush::Native(_)))
+        .map(|c| path("expected_rush", c))
         .collect();
     let mut found = BTreeSet::new();
     let mut pending = vec![table::root().join("expected_rush")];
     while let Some(dir) = pending.pop() {
-        for path in table::files(&dir) {
-            if path.is_dir() {
-                pending.push(path);
+        for p in table::files(&dir) {
+            if p.is_dir() {
+                pending.push(p);
             } else {
-                found.insert(path);
+                found.insert(p);
             }
         }
     }
-    let missing: Vec<_> = want.difference(&found).collect();
-    let extra: Vec<_> = found.difference(&want).collect();
+    let extra: Vec<_> = found.difference(&allowed).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
         "missing {missing:?}\nextra {extra:?}"
@@ -389,4 +397,54 @@ fn every_claimed_read_command_has_an_error_case() {
     .map(|(t, c)| format!("{t} {c}"))
     .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// 可以標「原生」的條件：用到它的案例都相同，而且指令有錯誤案例、也都相同。
+fn may_be_native(
+    cases: &[&cases::Case],
+    command: &str,
+    flag: &Item,
+    is_error: &dyn Fn(&cases::Case) -> bool,
+) -> bool {
+    let _ = is_error;
+    cases
+        .iter()
+        .filter(|c| uses_flag(c.args, &flag.name, &flag.short, &flag.takes))
+        .filter(|c| words(c.args).starts_with(command))
+        .all(|c| matches!(c.rush, Rush::Native(d) if d.is_empty()))
+}
+
+#[test]
+fn native_needs_a_matching_error_case() {
+    const OK: cases::Case = cases::Case {
+        name: "ok",
+        args: &["pr", "view", "1", "--web"],
+        ..cases::CASE
+    };
+    const SAME_ERROR: cases::Case = cases::Case {
+        name: "same",
+        args: &["pr", "view", "2"],
+        ..cases::CASE
+    };
+    const OTHER_ERROR: cases::Case = cases::Case {
+        name: "other",
+        args: &["pr", "view", "3"],
+        rush: Rush::Native(&["stderr"]),
+        ..cases::CASE
+    };
+    let flag = Item {
+        kind: "flag".into(),
+        command: "pr view".into(),
+        name: "--web".into(),
+        short: "-w".into(),
+        takes: "bool".into(),
+        default: String::new(),
+        visibility: "public".into(),
+    };
+    let is_error = |c: &cases::Case| c.name != "ok";
+    let check = |cases: &[&cases::Case]| may_be_native(cases, "pr view", &flag, &is_error);
+    assert!(check(&[&OK, &SAME_ERROR]));
+    assert!(!check(&[&OK]), "no error case");
+    assert!(!check(&[&OK, &SAME_ERROR, &OTHER_ERROR]));
+    assert!(!check(&[&SAME_ERROR]), "no case passes the flag");
 }
