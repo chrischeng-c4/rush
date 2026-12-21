@@ -427,8 +427,8 @@ fn may_be_native(
     let errors: Vec<_> = of_command.iter().filter(|c| is_error(c)).collect();
     !passing.is_empty()
         && !errors.is_empty()
-        && passing.into_iter().all(|c| same(c))
-        && errors.into_iter().all(|c| same(c))
+        && passing.into_iter().all(same)
+        && errors.into_iter().all(same)
 }
 
 #[test]
