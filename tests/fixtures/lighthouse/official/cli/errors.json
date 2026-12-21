@@ -1,0 +1,20 @@
+[
+ {
+  "args": [
+   "--chrome-flags=--headless"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Please provide a url\n\nSpecify --help for available options\n"
+ },
+ {
+  "args": [
+   "http://127.0.0.1:1/",
+   "--output=xml",
+   "--chrome-flags=--headless"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "\"xml\" is not a valid 'output' value. Argument 'output' must be an array from choices \"json\", \"html\", \"csv\"\n\nSpecify --help for available options\n"
+ }
+]

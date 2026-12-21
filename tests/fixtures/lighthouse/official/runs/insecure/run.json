@@ -1,0 +1,12 @@
+{
+ "url": "http://insecure.test:8317/insecure.html",
+ "flags": [
+  "--chrome-flags=--headless",
+  "--chrome-flags=--host-resolver-rules=\"MAP insecure.test 127.0.0.1\"",
+  "--no-enable-error-reporting",
+  "--quiet"
+ ],
+ "gatherStatus": 0,
+ "status": 0,
+ "stderr": ""
+}
