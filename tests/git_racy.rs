@@ -350,3 +350,68 @@ fn weak_stat_settings_give_the_answer_of_git() {
         }
     }
 }
+
+/// Give the index an exact modification time.
+fn set_index_time(dir: &Path, secs: i64, nanos: i64) {
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join(".git/index"))
+        .unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::new(secs as u64, nanos as u32))
+        .unwrap();
+}
+
+/// `git checkout` writes the files and the index within one second. Nanoseconds show
+/// that the index is the newer one, so the stat values are enough.
+#[test]
+fn entry_older_than_the_index_in_the_same_second_is_not_racy() {
+    let r = repo();
+    git_ok(&r.dir, &["checkout", "-q", "other"]);
+    let m = fs::metadata(r.dir.join("a.txt")).unwrap();
+    patch_index(&r.dir, "a.txt", |e| e[40..60].fill(0x11));
+    // Later than both times of the file, and in the same second unless the file was
+    // written in the last microsecond of one.
+    let newest = (m.mtime(), m.mtime_nsec()).max((m.ctime(), m.ctime_nsec()));
+    set_index_time(&r.dir, newest.0, newest.1 + 1_000);
+    let out = native(&r.dir, "git status --porcelain");
+    assert_eq!((out.code, out.stdout.as_str()), (0, "M  a.txt\n"));
+}
+
+/// The modification time can be set back; the change time cannot. A file whose change
+/// time is not older than the index is racy too.
+#[test]
+fn change_time_not_older_than_the_index_is_racy() {
+    let r = repo();
+    patch_index(&r.dir, "a.txt", |e| e[40..60].fill(0x11));
+    set_index_time(&r.dir, OLD as i64 + 1, 0);
+    let out = native(&r.dir, "git status --porcelain");
+    assert_eq!((out.code, out.stdout.as_str()), (0, "MM a.txt\n"));
+}
+
+#[test]
+fn weak_stat_setting_of_a_submodule_is_left_to_git() {
+    let r = repo();
+    let lib = repo();
+    git_ok(
+        &r.dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.dir.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git_ok(&r.dir, &["commit", "-q", "-m", "submodule"]);
+    let status = native(&r.dir, "git status --porcelain");
+    assert_eq!(status.code, 0, "not native: {}", status.stderr);
+
+    git_ok(&r.dir.join("lib"), &["config", "core.trustctime", "false"]);
+    let strict = native(&r.dir, "git status --porcelain");
+    assert_ne!(strict.code, 0, "rush answered: {}", strict.stdout);
+    let out = rush_env(&r.dir, "git status --porcelain", false);
+    let (code, stdout) = git(&r.dir, &["status", "--porcelain"]);
+    assert_eq!((out.code, out.stdout), (code, stdout));
+}
