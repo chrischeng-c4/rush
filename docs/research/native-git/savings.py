@@ -71,3 +71,13 @@ for BASELINE, title in (("rush-external", "vs rush running official git"), ("git
                     got += n * per_call[sub] / 1000
             print(f"   already saved with {label} (local commands only): {got:.0f} CPU s")
         print("   top:", ", ".join(f"{s} {v:.0f}" for s, v in top.most_common(8)))
+
+# Native share of all calls, and without the commands handed to official git until
+# they are fixed (decision 2).
+GATED = {"switch", "checkout", "worktree remove", "commit", "fetch"}
+print("== replay: native share of all calls")
+for label, path in zip(("clean config", "typical config"), sys.argv[4:]):
+    native = [(json.loads(key)[1], n) for key, n, ok in json.load(open(path))["results"] if ok]
+    now = sum(n for _, n in native)
+    open_only = sum(n for sub, n in native if sub not in GATED)
+    print(f"{label}: {now / total_calls:.1%}; without gated commands {open_only / total_calls:.1%}")

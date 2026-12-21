@@ -294,7 +294,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 - git 是 **GPL-2.0-only**（`COPYING` 開頭的聲明）；`xdiff/` 是 LGPL-2.1+。rush 是 MIT。逐段移植或翻譯官方程式碼會讓衍生部分受 GPL 約束。
 - 可行做法：依公開的格式文件（`Documentation/gitformat-*`）與黑箱行為測試獨立實作，或使用 MIT／Apache 的程式庫。執行官方測試套件不影響授權。
 - **要做一次來源檢查（低度疑慮，[#195](https://github.com/chrischeng-c4/rush/issues/195)）。** `src/git/read.rs` 有一處註解用 git 的 `wt-status.c` 說明輸出順序，`--stat` 的 `scale_linear` 與 git `diff.c` 的函式同名、行為相同（公式寫法不同）。要輸出逐字相同，相同的算術在所難免。本次沒有逐行比對。做法：
-  - **時間**：階段 1 動到 `read.rs` 之前。
+  - **時間**：任何會動到 `read.rs` 的工作之前。唯一的例外是 [#189](https://github.com/chrischeng-c4/rush/issues/189)（PR #191）：它修資料遺失，只加乾淨檢查，不依賴也不擴充待查的程式，不等授權檢查。
   - **比對**：一個不寫實作的 session 唯讀比對這兩處與官方原始碼，只回報是否有逐段相似。
   - **如需改寫**：由另一個沒讀過 git 原始碼的 session，依格式文件與黑箱測試重做；註解改成描述行為，不引用官方檔名。用官方 git 對 `--stat` 的比例縮放做交叉測試。
   - **結果**：比對結果交給維護者。
@@ -303,7 +303,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 
 | | A 擴充現有 | B gitoxide | C 全部重寫 | D daemon 快取 | E 官方 git + 設定 |
 |---|---|---|---|---|---|
-| 新增程式量（估計） | 階段 0–2：1.4–2.5 千行；到階段 4：3–6 千行 | 接合 2–4 千行，仍要自寫大部分命令輸出 | 4–9 萬行（算法見下） | 2–4 千行 | 數百行 |
+| 新增程式量（估計） | 階段 0–2：1.4–2.9 千行；到階段 4：3.2–6.4 千行 | 接合 2–4 千行，仍要自寫大部分命令輸出 | 長尾部分 4–9 萬行（算法見下） | 2–4 千行 | 數百行 |
 | 新相依 | 無 | 約 100 個 crate | 無或少 | 無 | 無 |
 | 授權 | MIT | MIT／Apache-2.0 | MIT，來源管理壓力最大 | MIT | 不涉及 |
 | 主要風險 | 正確性、設定語意 | 上游變動、功能缺口 | 寫入遺失資料、永遠追不上官方 | 快取過期給出舊答案 | fsmonitor 常駐程序的資源 |
@@ -313,7 +313,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 
 這是原本提出的方向。資料結構不變與保留 APFS 都做得到：`src/git/` 已經直接讀寫官方格式，APFS clone 也已經接在上面。問題只在工作量與相容性。
 
-**行數怎麼估。** 把 git 主線原始碼（`GIT-VERSION-GEN` 為 v2.98.0-rc2，只數行數）中，目前沒有原生實作的主要部分分組相加：
+**行數怎麼估。** 把 git/git 主線 commit `be38539fbd77`（2026-12-19）的原始碼（只數行數）中，目前沒有原生實作的主要部分分組相加：
 
 | 部分 | 主要檔案 | git C 行數 |
 |---|---|---:|
@@ -323,7 +323,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 | checkout／reset、filter、hooks、簽章、submodule | `unpack-trees.c`、`convert.c`、`submodule.c` 等 | 17,000 |
 | 合計 | | 約 87,000 |
 
-假設 Rust 版是 C 行數的 0.5–1 倍（假設，沒有實測換算率），約 **4–9 萬行**，不含 diff 引擎與 refs 的補強和測試。整個 git 的 `*.c` 與 `builtin/` 約 32 萬行。目前 rush 的非測試 git 程式約 9,700 行；A 做完階段 4 約 1.3–1.6 萬行。C 因此是 A 終點的 3–7 倍。
+假設 Rust 版是 C 行數的 0.5–1 倍（假設，沒有實測換算率），約 **4–9 萬行**，不含 diff 引擎與 refs 的補強和測試。整個 git 的 `*.c` 與 `builtin/` 約 32 萬行。目前 rush 的非測試 git 程式約 9,700 行；A 做完階段 4 的總量約 1.3–1.6 萬行。C 包含 A，再加長尾部分，總量約 5.3–11 萬行。總量對總量，C 是 A 的約 3–8 倍。
 
 **長尾命令怎麼測。** 官方 `t/` 有約 1,060 個腳本，檔名含 merge 85 個、rebase 38、apply 42、cherry-pick／revert 18、stash 8（有重疊）。除了跑這些，還需要：
 
@@ -364,13 +364,24 @@ D 的判斷是推測：大 repo 的成本在 `lstat` 與走訪目錄（合計約
 | 順序 | 範圍 | 議題 | 估計程式量 | 預期收益 |
 |---|---|---|---|---|
 | 1a 止血 | 寫入暫時交給官方 git（PR #191 合併後開始）；修乾淨檢查 | [#194](https://github.com/chrischeng-c4/rush/issues/194)、[#189](https://github.com/chrischeng-c4/rush/issues/189) | 100–300 行 | 不遺失資料 |
-| — | 授權來源檢查 | [#195](https://github.com/chrischeng-c4/rush/issues/195) | — | — |
+| — | 授權來源檢查（之後動到 `read.rs` 的工作都要等它；#189 例外） | [#195](https://github.com/chrischeng-c4/rush/issues/195) | — | — |
 | 0 量真實比例 | 回退原因只記在本機 | [#196](https://github.com/chrischeng-c4/rush/issues/196) | 100–200 行 | 之後的決定有依據 |
 | 1b 正確性 | `index.lock` 清理、#48–#52 | [#197](https://github.com/chrischeng-c4/rush/issues/197)、[#48](https://github.com/chrischeng-c4/rush/issues/48)–[#52](https://github.com/chrischeng-c4/rush/issues/52) | 400–900 行 | 無速度收益；逐一恢復原生寫入 |
 | 2 讓它生效 | `include`／`includeIf`、設定只在實際影響時回退、大 repo 門檻、fsmonitor | [#198](https://github.com/chrischeng-c4/rush/issues/198)、[#199](https://github.com/chrischeng-c4/rush/issues/199)、[#200](https://github.com/chrischeng-c4/rush/issues/200)、[#201](https://github.com/chrischeng-c4/rush/issues/201) | 800–1,500 行 | 上限每天約 10 CPU 秒 |
 | **停** | 上線 30 天後複查 | [#202](https://github.com/chrischeng-c4/rush/issues/202) | — | — |
 
 驗收條件寫在各議題。
+
+**順序的例外。** #189 排在授權來源檢查之前：它是資料遺失的修正，只加乾淨檢查，不依賴也不擴充待查的程式。其他會動到 `read.rs` 的工作仍要等 #195。
+
+**階段 2 能把原生比例提高多少。** 由 `results/replay-*.json` 重算（[`savings.py`](native-git/savings.py)，分母是全部 77,219 次，`fetch`／`push` 用本機 remote）：
+
+| 重播設定 | 研究當時 | 扣掉決定 2 暫停的命令後 |
+|---|---:|---:|
+| 最乾淨 | 62.8% | 54.9% |
+| 常見設定 | 17.3% | 11.9% |
+
+因此在寫入恢復之前，階段 2 在常見設定下的天花板是 54.9%，而且只有「新增的設定完全不影響輸出」時才到得了。實際上 `diff.algorithm`、`log.date`、`core.excludesFile` 會改變一部分命令的輸出，這些仍要回退。影響多少形式取決於各形式是否印日期、是否產生 patch，本次沒有逐一判定，所以不設百分比目標。驗收改為逐形式比較兩種設定的重播結果（#199）；要訂數字目標，等 #196 的回退紀錄。
 
 **不做的部分，除非複查過關。**
 
