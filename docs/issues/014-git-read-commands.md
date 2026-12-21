@@ -85,10 +85,10 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 - 大小為 0 時，記錄的內容是空 blob。官方 git 用大小 0 標記必須比內容的項目。
 - 不是 racy 項目。
 
-**racy 的定義**：檔案的 mtime 或 ctime 以 (秒, nsec) 比較，不早於（`>=`）index 檔的 mtime，或不知道 index 的時間。rush 改寫 index 前，把內容已改的 racy 項目大小記為 0。
+**racy 的定義**：符合任一項即是：檔案 mtime 的秒數不早於（`>=`）index 檔 mtime 的秒數；檔案的 ctime 以 (秒, nsec) 比較，不早於 index 檔的 mtime；不知道 index 的時間。mtime 只能比到秒，因為官方 git 就是如此（2.49 與 Apple 2.54 實測）：檔案在寫入後、取 stat 前被改寫時，stat 會全部相符，官方 git 靠「與 index 同一秒」讀出這個修改，比得更細會讓 `switch` 蓋掉它。ctime 是 rush 多做的檢查。rush 改寫 index 前，把內容已改的 racy 項目大小記為 0。
 
 **交給官方 git 的設定**：`core.trustctime=false`、`core.checkStat` 不是 `default`（含 `minimal`），包括子模組自己的設定。這些設定讓官方 git 少比一些 stat 欄位，只有它能給出相同的結果。
 
-**和官方 git 的差異**：官方 git 的 ctime 通常只比到秒，rush 比到 nsec。`git add` 之後同一秒內改成相同大小、再還原 mtime，官方 git 顯示乾淨，rush 顯示 ` M`。`switch`、`checkout` 遇到這種情況時，rush 交給官方 git，由官方 git 決定，它可能蓋掉這個修改，和直接使用官方 git 的結果相同。
+**和官方 git 的差異**：官方 git 比較 mtime、ctime 通常都只到秒，rush 的 stat 比對到 nsec。`git add` 之後同一秒內改成相同大小、再還原 mtime，官方 git 顯示乾淨，rush 顯示 ` M`。`switch`、`checkout` 遇到這種情況時，rush 交給官方 git，由官方 git 決定，它可能蓋掉這個修改，和直接使用官方 git 的結果相同。
 
 原生 `status` 不改寫 index，所以 racy 項目每次都會讀內容，直到 `git add` 或官方 git 寫入較新的 index。

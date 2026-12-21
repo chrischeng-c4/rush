@@ -78,13 +78,14 @@ impl From<&Metadata> for FileStat {
 }
 
 impl GitIndex {
-    /// "Racy git": a file whose modification or change time is not older than the index
-    /// may have changed after git recorded it without any stat value changing. An index
-    /// with no known time is always racy.
+    /// "Racy git": a file that is not older than the index may have changed after git
+    /// recorded it without any stat value changing. The modification time counts in
+    /// whole seconds, as in git: a finer comparison would trust entries that git reads.
+    /// The change time, with nanoseconds, is an extra check. An index with no known
+    /// time is always racy.
     pub fn is_racy(&self, e: &IndexEntry) -> bool {
-        self.mtime.is_none_or(|index| {
-            (e.mtime_sec, e.mtime_nsec) >= index || (e.ctime_sec, e.ctime_nsec) >= index
-        })
+        self.mtime
+            .is_none_or(|index| e.mtime_sec >= index.0 || (e.ctime_sec, e.ctime_nsec) >= index)
     }
 
     /// Whether the stat values alone show that the file still has the content of the
