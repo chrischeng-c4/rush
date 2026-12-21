@@ -153,8 +153,11 @@ fn sha1(data: &[u8]) -> Vec<u8> {
 
 /// Rewrite the entry of `name` in a version 2 index, then the checksum.
 fn patch_index(dir: &Path, name: &str, patch: impl FnOnce(&mut [u8])) {
-    let path = dir.join(".git/index");
-    let mut data = fs::read(&path).unwrap();
+    patch_index_file(&dir.join(".git/index"), name, patch);
+}
+
+fn patch_index_file(path: &Path, name: &str, patch: impl FnOnce(&mut [u8])) {
+    let mut data = fs::read(path).unwrap();
     assert_eq!(&data[4..8], 2u32.to_be_bytes());
     let mut pos = 12;
     loop {
@@ -168,7 +171,7 @@ fn patch_index(dir: &Path, name: &str, patch: impl FnOnce(&mut [u8])) {
     let end = data.len() - 20;
     let sum = sha1(&data[..end]);
     data[end..].copy_from_slice(&sum);
-    fs::write(&path, data).unwrap();
+    fs::write(path, data).unwrap();
 }
 
 /// A racily clean entry: the file changed, every recorded stat value still matches, and
@@ -177,8 +180,14 @@ fn make_racy(dir: &Path, name: &str, text: &str) {
     let path = dir.join(name);
     fs::write(&path, text).unwrap();
     set_mtime(&path, OLD);
-    let m = fs::metadata(&path).unwrap();
-    patch_index(dir, name, |e| {
+    record_stat(&dir.join(".git/index"), &path, name);
+    set_mtime(&dir.join(".git/index"), OLD);
+}
+
+/// Make the entry of `name` record the stat values that `path` has now.
+fn record_stat(index: &Path, path: &Path, name: &str) {
+    let m = fs::metadata(path).unwrap();
+    patch_index_file(index, name, |e| {
         for (i, v) in [
             m.ctime() as u32,
             m.ctime_nsec() as u32,
@@ -196,7 +205,22 @@ fn make_racy(dir: &Path, name: &str, text: &str) {
         e[32..36].copy_from_slice(&m.gid().to_be_bytes());
         e[36..40].copy_from_slice(&(m.len() as u32).to_be_bytes());
     });
-    set_mtime(&dir.join(".git/index"), OLD);
+}
+
+/// Later than both times of `path`, and in the same second unless the file was written
+/// in the last microsecond of one.
+fn set_index_just_after(index: &Path, path: &Path) {
+    let m = fs::metadata(path).unwrap();
+    let newest = (m.mtime(), m.mtime_nsec()).max((m.ctime(), m.ctime_nsec()));
+    set_time(index, newest.0, newest.1 + 1_000);
+}
+
+/// Every stat value matches and the content differs, in an index that is newer than the
+/// file by less than a second. Git compares seconds here, so it reads the content.
+fn make_same_second(index: &Path, path: &Path, name: &str, text: &str) {
+    fs::write(path, text).unwrap();
+    record_stat(index, path, name);
+    set_index_just_after(index, path);
 }
 
 fn assert_same_as_git(dir: &Path, args: &str) {
@@ -351,30 +375,92 @@ fn weak_stat_settings_give_the_answer_of_git() {
     }
 }
 
-/// Give the index an exact modification time.
-fn set_index_time(dir: &Path, secs: i64, nanos: i64) {
-    let file = fs::File::options()
-        .write(true)
-        .open(dir.join(".git/index"))
-        .unwrap();
+/// Give a file an exact modification time.
+fn set_time(path: &Path, secs: i64, nanos: i64) {
+    let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(UNIX_EPOCH + Duration::new(secs as u64, nanos as u32))
         .unwrap();
 }
 
-/// `git checkout` writes the files and the index within one second. Nanoseconds show
-/// that the index is the newer one, so the stat values are enough.
+/// `git checkout` writes the files and the index within one second. Git compares the
+/// modification time with the index in whole seconds, so it reads the content.
 #[test]
-fn entry_older_than_the_index_in_the_same_second_is_not_racy() {
+fn entry_in_the_same_second_as_the_index_is_racy() {
     let r = repo();
     git_ok(&r.dir, &["checkout", "-q", "other"]);
-    let m = fs::metadata(r.dir.join("a.txt")).unwrap();
     patch_index(&r.dir, "a.txt", |e| e[40..60].fill(0x11));
-    // Later than both times of the file, and in the same second unless the file was
-    // written in the last microsecond of one.
-    let newest = (m.mtime(), m.mtime_nsec()).max((m.ctime(), m.ctime_nsec()));
-    set_index_time(&r.dir, newest.0, newest.1 + 1_000);
+    set_index_just_after(&r.dir.join(".git/index"), &r.dir.join("a.txt"));
     let out = native(&r.dir, "git status --porcelain");
-    assert_eq!((out.code, out.stdout.as_str()), (0, "M  a.txt\n"));
+    assert_eq!((out.code, out.stdout.as_str()), (0, "MM a.txt\n"));
+    assert_same_as_git(&r.dir, "status --porcelain");
+}
+
+fn same_second_change(r: &Repo) {
+    let index = r.dir.join(".git/index");
+    make_same_second(&index, &r.dir.join("a.txt"), "a.txt", "two\n");
+}
+
+#[test]
+fn same_second_change_shows_in_status_and_diff() {
+    let r = repo();
+    same_second_change(&r);
+    assert_reads_match(&r.dir);
+}
+
+#[test]
+fn same_second_change_survives_switch_and_checkout() {
+    for verb in ["switch", "checkout"] {
+        let r = repo();
+        same_second_change(&r);
+        assert_switch_keeps_the_change(&r.dir, verb);
+    }
+}
+
+#[test]
+fn same_second_change_blocks_worktree_remove() {
+    let r = repo();
+    let wt = r.root.join("wt");
+    git_ok(
+        &r.dir,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    let index = r.dir.join(".git/worktrees/wt/index");
+    make_same_second(&index, &wt.join("a.txt"), "a.txt", "two\n");
+    let out = rush_env(
+        &r.dir,
+        &format!("git worktree remove {}", wt.display()),
+        false,
+    );
+    assert_ne!(out.code, 0, "remove went through: {}", out.stderr);
+    assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+}
+
+#[test]
+fn same_second_change_is_not_cloned_into_a_new_worktree() {
+    let r = repo();
+    same_second_change(&r);
+    let wt = r.root.join("wt");
+    let out = rush_env(
+        &r.dir,
+        &format!("git worktree add --detach {}", wt.display()),
+        false,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "one\n");
+}
+
+/// `git add` in a later second writes an index that is no longer racy for the entry.
+#[test]
+fn same_second_change_stays_after_rush_rewrites_the_index() {
+    let r = repo();
+    same_second_change(&r);
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(r.dir.join("b.txt"), "more bee\n").unwrap();
+    let out = native(&r.dir, "git add b.txt");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let (_, status) = git(&r.dir, &["status", "--porcelain"]);
+    assert_eq!(status, " M a.txt\nM  b.txt\n");
+    assert_same_as_git(&r.dir, "status --porcelain");
 }
 
 /// The modification time can be set back; the change time cannot. A file whose change
@@ -383,7 +469,7 @@ fn entry_older_than_the_index_in_the_same_second_is_not_racy() {
 fn change_time_not_older_than_the_index_is_racy() {
     let r = repo();
     patch_index(&r.dir, "a.txt", |e| e[40..60].fill(0x11));
-    set_index_time(&r.dir, OLD as i64 + 1, 0);
+    set_time(&r.dir.join(".git/index"), OLD as i64 + 1, 0);
     let out = native(&r.dir, "git status --porcelain");
     assert_eq!((out.code, out.stdout.as_str()), (0, "MM a.txt\n"));
 }

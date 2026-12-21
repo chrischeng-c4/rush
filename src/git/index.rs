@@ -539,18 +539,31 @@ mod stat_tests {
         assert!(index.stat_proves_clean(&entry, &st), "an empty file");
     }
 
+    /// The modification time counts in whole seconds, as in git. The change time is an
+    /// extra check of rush with nanoseconds.
     #[test]
-    fn racy_compares_both_times_with_nanoseconds() {
-        let (mut index, entry, st) = clean();
+    fn racy_compares_seconds_of_mtime_and_all_of_ctime() {
+        let (mut index, mut entry, mut st) = clean();
+        (entry.ctime_sec, st.ctime_sec) = (150, 150);
         for (time, racy) in [
-            (Some((100, 3)), false),
-            (Some((100, 2)), true), // the change time
-            (Some((100, 1)), true),
-            (Some((99, 9)), true),
+            (Some((150, 3)), false),
+            (Some((150, 2)), true), // the change time
+            (Some((149, 9)), true),
             (None, true),
         ] {
             index.mtime = time;
-            assert_eq!(index.is_racy(&entry), racy, "{time:?}");
+            assert_eq!(index.is_racy(&entry), racy, "ctime, {time:?}");
+            assert_eq!(index.stat_proves_clean(&entry, &st), !racy, "{time:?}");
+        }
+        (entry.ctime_sec, st.ctime_sec) = (50, 50);
+        for (time, racy) in [
+            (Some((101, 0)), false),
+            (Some((100, 999_999_999)), true), // later, in the same second
+            (Some((100, 0)), true),
+            (Some((99, 9)), true),
+        ] {
+            index.mtime = time;
+            assert_eq!(index.is_racy(&entry), racy, "mtime, {time:?}");
             assert_eq!(index.stat_proves_clean(&entry, &st), !racy, "{time:?}");
         }
     }
