@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|[{"id":1042,"iid":42,"project_id":101,"title":"Speed up","state":"opened"}]
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/issues?state=opened&per_page=5&page=1
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

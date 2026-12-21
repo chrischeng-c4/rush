@@ -78,6 +78,11 @@ const DELETED_PLAIN: Route = Route {
 };
 
 const JSON_ROUTES: &[Route] = &[
+    // GitHub 對可以直接合併的 PR 拒絕開啟 auto-merge；只有 rush 會送這個請求。
+    graphql(
+        "enablePullRequestAutoMerge",
+        r#"{"data":{"enablePullRequestAutoMerge":null},"errors":[{"message":"Pull request Pull request is in clean status"}]}"#,
+    ),
     DELETED,
     DELETED_PLAIN,
     STATUS_CHECKS,

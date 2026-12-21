@@ -1,0 +1,21 @@
+--- status
+|0
+--- stdout
+|https://github.com/acme/demo/pull/17
+|
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|POST /repos/acme/demo/pulls
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  body: {"base":"main","body":"Body from a file.\\n","head":"feat/x","title":"Fast path"}
+|
+--- files
+|

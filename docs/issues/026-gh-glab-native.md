@@ -202,6 +202,14 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 - **交給原版**：rush 不處理。
 - 指令本身目前最多是「部分」，因為終端機輸出仍交給原版。
 
+目前的判定方式是五個欄位都要相同，請求也在內。`gh` 的原版多走 GraphQL，rush 走 REST，所以只差請求的案例仍是「部分」。「原生」是否要求請求相同由維護者決定（[#122](https://github.com/chrischeng-c4/rush/issues/122)、[#125](https://github.com/chrischeng-c4/rush/issues/125)）；決定前維持現在的定義。
+
+這些檢查的限制：
+
+- CI 沒有固定版本的原版，只能確認 `inventory/` 和已提交的 `help/`、`supplement` 一致。`help/` 與 `supplement` 是否仍和原版一致，要在裝有原版的機器上用 `FORGE_LIVE=1` 確認。
+- `FORGE_LIVE=1` 只能確認 `supplement` 列出的項目存在。`--help` 不顯示的 `glab` 別名是從原始碼手寫，漏列時沒有測試會發現。
+- 反向檢查每次只加一個參數，取值的參數只試 `tests/forge/run.rs` 裡固定的一組值。只接受其他值、或要和別的參數一起使用才由 rush 處理的參數，可能少列。
+
 印出目前覆蓋率（不需要原版）：
 
 ```sh
@@ -222,7 +230,9 @@ cargo run --example forge_coverage -- generate
 - 比較 stdout、stderr、結束狀態、請求順序與內容、工作目錄與設定目錄的檔案和權限。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
 - 不比較的部分：連接埠與暫存目錄換成固定文字；JSON 內文忽略鍵的順序；標頭只比較 `Accept`、`Authorization` 的 token（不比 `token`／`Bearer` 寫法）、`Content-Type`（有內文時）、`Private-Token`、`X-GitHub-Api-Version` 和案例自己加的 `X-` 標頭。
 - 原版的結果提交在 [`tests/forge/expected/`](../../tests/forge/expected/)。CI 沒有固定版本的原版，只用固定結果比對 rush。
-- 重錄固定結果（會先檢查原版版本）：`FORGE_RECORD=1 cargo test --locked --test forge_compare`。確認固定結果仍和本機原版一致：`FORGE_LIVE=1 cargo test --locked --test forge_compare`。重錄後檢查 diff 不含本機路徑、使用者名稱或 token。
+- 和原版有差異的案例，rush 目前的結果另外提交在 [`tests/forge/expected_rush/`](../../tests/forge/expected_rush/)。rush 的結果要和它完全相同，所以在已宣告有差異的欄位裡變得更糟也會失敗。改了 rush 的行為後用 `FORGE_RECORD_RUSH=1 cargo test --locked --test forge_compare` 重錄，並檢查 diff；修到某個欄位和原版相同時，案例列出的欄位也要跟著改。
+- 原版或 rush 打到假伺服器沒有設定的路徑時，案例失敗。要測 404 就明確設定回 404 的路由。
+- 重錄固定結果（會先檢查原版版本）：`FORGE_RECORD=1 cargo test --locked --test forge_compare`。確認固定結果、`help/` 與 `supplement` 仍和本機原版一致：`FORGE_LIVE=1 cargo test --locked --test forge_compare --test forge_coverage`。重錄後檢查 diff 不含本機路徑、使用者名稱或 token。
 - 子程序的環境先清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）；原版另外清掉整個環境。
 - TDD：每個 issue 先提交失敗的測試。
 

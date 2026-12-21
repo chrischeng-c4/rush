@@ -32,6 +32,11 @@ const RATE_LIMITED: &[Route] = &[Route {
     )
 }];
 
+const NOT_FOUND: &[Route] = &[Route {
+    status: "404 Not Found",
+    ..route("GET", "/repos/acme/missing", r#"{"message":"Not Found"}"#)
+}];
+
 const HANG_UP: &[Route] = &[Route {
     status: "",
     ..route("GET", "/repos/acme/demo", "")
@@ -111,6 +116,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "api_not_found",
         args: &["api", "repos/acme/missing"],
+        routes: NOT_FOUND,
         rush: Rush::Native(&["stdout", "requests"]),
         ..CASE
     },

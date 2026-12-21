@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOCALES: [&str; 2] = ["C", "en_US.UTF-8"];
@@ -104,7 +104,13 @@ impl Sandbox {
     }
 }
 
-fn handler(routes: &'static [Route]) -> impl Fn(&RecordedReq) -> Reply + Send + Sync {
+/// 沒有路由的請求記在 `missed`，和案例宣告的差異分開。
+type Missed = Arc<Mutex<Vec<String>>>;
+
+fn handler(
+    routes: &'static [Route],
+    missed: Missed,
+) -> impl Fn(&RecordedReq) -> Reply + Send + Sync {
     let used = Mutex::new(vec![0usize; routes.len()]);
     move |req: &RecordedReq| {
         let matching: Vec<usize> = (0..routes.len())
@@ -119,6 +125,8 @@ fn handler(routes: &'static [Route]) -> impl Fn(&RecordedReq) -> Reply + Send + 
         let mut used = used.lock().unwrap();
         // 同一個請求有多個回應時依序使用，最後一個重複使用。
         let Some(&i) = matching.iter().find(|&&i| used[i] == 0).or(matching.last()) else {
+            let request = format!("{} {}", req.method, req.path);
+            missed.lock().unwrap().push(request);
             return Reply::new("404 Not Found", r#"{"message":"Not Found"}"#);
         };
         used[i] += 1;
@@ -261,15 +269,14 @@ impl Outcome {
         let rest = &text[i + start.len()..];
         &rest[..rest.find("\n--- ").map_or(rest.len(), |j| j + 1)]
     }
+}
 
-    /// 和固定結果不同的欄位。
-    fn differs(&self, recorded: &str) -> Vec<&'static str> {
-        let mine = self.text();
-        FIELDS
-            .into_iter()
-            .filter(|f| Self::section(&mine, f) != Self::section(recorded, f))
-            .collect()
-    }
+/// 兩份固定結果裡不同的欄位。
+fn differs(a: &str, b: &str) -> Vec<&'static str> {
+    FIELDS
+        .into_iter()
+        .filter(|f| Outcome::section(a, f) != Outcome::section(b, f))
+        .collect()
 }
 
 /// 在期限內取得輸出；`tty` 時 stdout 接在虛擬終端機上。
@@ -384,10 +391,12 @@ fn outcome(
 fn run_original(case: &Case, program: &Path, locale: &str) -> Result<Outcome, String> {
     let sandbox = Sandbox::new();
     // gh 經 Unix socket，glab 經 TCP。
+    let missed = Missed::default();
+    let routes = handler(case.routes, missed.clone());
     let server = if case.tool == "gh" {
-        MockServer::start_unix(&sandbox.dir("s"), handler(case.routes))
+        MockServer::start_unix(&sandbox.dir("s"), routes)
     } else {
-        MockServer::start(handler(case.routes))
+        MockServer::start(routes)
     }
     .ok_or("cannot start the fake server")?;
     let host = server.base_url.trim_start_matches("http://").to_string();
@@ -419,11 +428,16 @@ fn run_original(case: &Case, program: &Path, locale: &str) -> Result<Outcome, St
             .env("PAGER", "cat");
     }
     let out = execute(cmd, case.tty);
+    let requests = server.take_recorded();
+    let missed = missed.lock().unwrap();
+    if !missed.is_empty() {
+        return Err(format!("no route for the original: {missed:?}"));
+    }
     Ok(outcome(
         &sandbox,
         &before,
         out,
-        server.take_recorded(),
+        requests,
         &host,
         case.unordered,
     ))
@@ -435,13 +449,15 @@ struct Rig {
     server: MockServer,
     _daemon: DaemonGuard,
     host: String,
+    missed: Missed,
 }
 
 impl Rig {
     fn start(case: &'static Case) -> Result<Rig, String> {
         let sandbox = Sandbox::new();
-        let server =
-            MockServer::start(handler(case.routes)).ok_or("cannot start the fake server")?;
+        let missed = Missed::default();
+        let server = MockServer::start(handler(case.routes, missed.clone()))
+            .ok_or("cannot start the fake server")?;
         let host = server.base_url.trim_start_matches("http://").to_string();
         sandbox.configure(case, &host);
         let stub = sandbox.dir("bin").join(case.tool);
@@ -465,6 +481,7 @@ impl Rig {
             server,
             _daemon: daemon,
             host,
+            missed,
         })
     }
 
@@ -473,6 +490,7 @@ impl Rig {
         let log = self.sandbox.dir("bin").join("ran.log");
         let _ = std::fs::remove_file(&log);
         let _ = self.server.take_recorded();
+        self.missed.lock().unwrap().clear();
         let before = self.sandbox.snapshot();
         let script: Vec<String> = std::iter::once(&case.tool)
             .chain(args)
@@ -518,17 +536,23 @@ impl Rig {
     }
 }
 
-fn fixture(case: &Case) -> PathBuf {
+/// `expected` 是原版的固定結果，`expected_rush` 是 rush 目前的結果。
+fn fixture(dir: &str, case: &Case) -> PathBuf {
     table::root()
-        .join("expected")
+        .join(dir)
         .join(case.tool)
         .join(case.args[0])
         .join(format!("{}.txt", case.name))
 }
 
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
 /// 原版的固定結果；`FORGE_RECORD=1` 重錄，`FORGE_LIVE=1` 確認仍相同。
 fn expected(case: &Case) -> Result<String, String> {
-    let path = fixture(case);
+    let path = fixture("expected", case);
     let (record, live) = (env_set("FORGE_RECORD"), env_set("FORGE_LIVE"));
     if record || live {
         let program = super::help::find_original(case.tool, |p| common::command(p))?;
@@ -549,8 +573,7 @@ fn expected(case: &Case) -> Result<String, String> {
             ));
         }
         if record {
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&path, &texts[0]).map_err(|e| e.to_string())?;
+            write(&path, &texts[0])?;
         } else if std::fs::read_to_string(&path).ok().as_deref() != Some(&texts[0]) {
             return Err(format!("the recorded result is stale:\n{}", texts[0]));
         }
@@ -561,38 +584,60 @@ fn expected(case: &Case) -> Result<String, String> {
 /// 一次 rush 執行是否符合案例。`original` 與 `rush` 是兩份固定結果，`got` 是這次的結果，
 /// `missed` 是假伺服器沒有路由的請求。
 pub fn judge(
-    _listed: &[&str],
-    _original: &str,
-    _rush: Option<&str>,
-    _got: &str,
-    _missed: &[String],
+    listed: &[&str],
+    original: &str,
+    rush: Option<&str>,
+    got: &str,
+    missed: &[String],
 ) -> Result<(), String> {
-    Ok(())
+    let fail = |why: String| Err(format!("{why}\n# original\n{original}# rush\n{got}"));
+    if !missed.is_empty() {
+        return fail(format!("the fake server has no route for {missed:?}"));
+    }
+    let now = differs(got, original);
+    if now != listed {
+        return fail(format!(
+            "fields that differ are {now:?}, the case lists {listed:?}"
+        ));
+    }
+    match rush {
+        None if !listed.is_empty() => fail("there is no recorded rush result".into()),
+        Some(_) if listed.is_empty() => fail("remove the recorded rush result".into()),
+        Some(recorded) if recorded != got => fail(format!(
+            "{:?} changed from the recorded rush result\n# recorded\n{recorded}",
+            differs(got, recorded)
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// 比對一個案例的 rush 結果；不符時回傳說明。
+/// `FORGE_RECORD_RUSH=1` 重錄 rush 的固定結果。
 pub fn check(case: &'static Case) -> Result<(), String> {
-    let recorded = expected(case)?;
+    let original = expected(case)?;
+    let path = fixture("expected_rush", case);
     let rig = Rig::start(case)?;
     for locale in LOCALES {
         let got = rig.run(case, case.args, locale);
-        match (&case.rush, got) {
-            (Rush::Delegated, None) => {}
+        let (listed, got) = match (&case.rush, got) {
+            (Rush::Delegated, None) => continue,
             (Rush::Delegated, Some(o)) => {
                 return Err(format!("{locale}: rush ran it itself:\n{}", o.text()))
             }
             (Rush::Native(_), None) => return Err(format!("{locale}: rush delegated it")),
-            (Rush::Native(listed), Some(o)) => {
-                let differs = o.differs(&recorded);
-                if differs != *listed {
-                    return Err(format!(
-                        "{locale}: fields that differ are {differs:?}, the case lists \
-                         {listed:?}\n# original\n{recorded}# rush\n{}",
-                        o.text()
-                    ));
-                }
+            (Rush::Native(listed), Some(o)) => (*listed, o.text()),
+        };
+        if env_set("FORGE_RECORD_RUSH") && locale == LOCALES[0] {
+            if listed.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                write(&path, &got)?;
             }
         }
+        let recorded = std::fs::read_to_string(&path).ok();
+        let missed = rig.missed.lock().unwrap().clone();
+        judge(listed, &original, recorded.as_deref(), &got, &missed)
+            .map_err(|e| format!("{locale}: {e}"))?;
     }
     Ok(())
 }
@@ -600,7 +645,7 @@ pub fn check(case: &'static Case) -> Result<(), String> {
 /// 案例的指令裡，rush 自己處理而覆蓋表沒有列出的參數。
 pub fn unclaimed_native_flags(case: &'static Case, command: &str) -> Vec<String> {
     // 值要能通過各個解析器；任一個被接受就算原生。
-    const VALUES: [&str; 8] = [
+    const VALUES: [&str; 18] = [
         "1",
         "name",
         "@me",
@@ -609,6 +654,16 @@ pub fn unclaimed_native_flags(case: &'static Case, command: &str) -> Vec<String>
         "acme/demo",
         "open",
         "in.json",
+        "json",
+        "number,title",
+        ".",
+        "all",
+        "closed",
+        "GET",
+        "squash",
+        "completed",
+        "details",
+        "1h",
     ];
     let claimed: Vec<String> = table::claims(case.tool)
         .into_iter()

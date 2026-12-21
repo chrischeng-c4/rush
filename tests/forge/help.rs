@@ -5,6 +5,7 @@ use super::table::{self, Item};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Default)]
 struct Flag {
@@ -336,6 +337,25 @@ impl Original {
     }
 }
 
+/// 給原版用的空 `HOME`，離開作用域時刪除。
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> Result<TempHome, String> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("forge-help-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(TempHome(dir))
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 依 `PATH` 尋找固定版本的原版；版本不符就回傳錯誤。
 pub fn find_original(tool: &str, command: NewCommand) -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -351,13 +371,14 @@ pub fn find_in(tool: &str, path: &std::ffi::OsStr, command: NewCommand) -> Resul
             std::fs::canonicalize(p).is_ok_and(|real| real.file_name().is_some_and(|n| n == tool))
         })
         .ok_or_else(|| format!("{tool} {version} is not installed"))?;
-    let out = command(&program)
-        .arg("--version")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("GLAB_CHECK_UPDATE", "false")
-        .output()
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let home = TempHome::new()?;
+    let original = Original {
+        command,
+        program,
+        home: home.0.clone(),
+    };
+    let text = original.run(&["--version"])?;
+    let program = original.program;
     let found = text.split_whitespace().find(|w| w.contains('.'));
     if found != Some(version) {
         return Err(format!(
@@ -386,16 +407,37 @@ fn write_files(dir: &Path, files: BTreeMap<String, String>) -> Result<(), String
     Ok(())
 }
 
+/// 檔名與內容。
+type Files = BTreeMap<String, String>;
+
 /// 用原版重新產生 `help/<tool>/` 與 `inventory/<tool>/`，並逐項確認補充清單。
 pub fn generate(tool: &str, command: NewCommand) -> Result<(), String> {
+    let (help, lists) = collect(tool, command)?;
+    write_files(&table::root().join("help").join(tool), help)?;
+    write_files(&table::root().join("inventory").join(tool), lists)
+}
+
+/// 和 `generate` 做同樣的事但不寫檔，回傳已提交內容裡過期的檔案。
+pub fn verify(tool: &str, command: NewCommand) -> Result<Vec<String>, String> {
+    let (help, lists) = collect(tool, command)?;
+    let mut stale = Vec::new();
+    for (dir, fresh) in [("help", help), ("inventory", lists)] {
+        for name in differences(&table::root().join(dir).join(tool), &fresh) {
+            stale.push(format!("{dir}/{tool}/{name}"));
+        }
+    }
+    Ok(stale)
+}
+
+/// `(help/ 的檔案, inventory/ 的檔案)`。
+fn collect(tool: &str, command: NewCommand) -> Result<(Files, Files), String> {
     let version = table::version(tool);
     let program = find_original(tool, command)?;
-    let home = std::env::temp_dir().join(format!("forge-help-{}-{tool}", std::process::id()));
-    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let home = TempHome::new()?;
     let original = Original {
         command,
         program,
-        home: home.clone(),
+        home: home.0.clone(),
     };
     let extra = supplement(tool)?;
 
@@ -487,12 +529,21 @@ pub fn generate(tool: &str, command: NewCommand) -> Result<(), String> {
             .or_default()
             .push_str(&table::line(i));
     }
-    let _ = std::fs::remove_dir_all(&home);
-    write_files(&table::root().join("help").join(tool), help)?;
-    write_files(&table::root().join("inventory").join(tool), lists)
+    Ok((help, lists))
 }
 
 /// 已提交目錄和重新產生內容的差異：缺少、多出或內容不同的檔案。
-pub fn differences(_dir: &Path, _fresh: &BTreeMap<String, String>) -> Vec<String> {
-    Vec::new()
+pub fn differences(dir: &Path, fresh: &BTreeMap<String, String>) -> Vec<String> {
+    let mut stale: BTreeSet<String> = fresh
+        .iter()
+        .filter(|(name, text)| std::fs::read_to_string(dir.join(name)).ok().as_ref() != Some(text))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for path in table::files(dir) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !fresh.contains_key(&name) {
+            stale.insert(name);
+        }
+    }
+    stale.into_iter().collect()
 }

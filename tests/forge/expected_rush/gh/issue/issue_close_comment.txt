@@ -1,0 +1,22 @@
+--- status
+|0
+--- stdout
+|
+--- stderr
+|
+--- requests
+|POST /repos/acme/demo/issues/42/comments
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  body: {"body":"Done"}
+|PATCH /repos/acme/demo/issues/42
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  body: {"state":"closed"}
+|
+--- files
+|

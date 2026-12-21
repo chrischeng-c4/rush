@@ -6,6 +6,15 @@ const LIST: &str =
 const PROJECT: &str = r#"{"id":101,"path_with_namespace":"acme/demo","default_branch":"main","merge_method":"merge","merge_requests_enabled":true,"merge_requests_access_level":"enabled","issues_enabled":true,"permissions":{"project_access":{"access_level":40}}}"#;
 
 const ROUTES: &[Route] = &[
+    // 原版的 `mr view` 會問核准狀態；沒有核准功能的專案回 404。
+    Route {
+        status: "404 Not Found",
+        ..route(
+            "GET",
+            "/api/v4/projects/acme%2Fdemo/merge_requests/12/approval_state",
+            r#"{"message":"Not Found"}"#,
+        )
+    },
     route("GET", "/api/v4/projects/acme%2Fdemo", PROJECT),
     route("GET", "/api/v4/projects/101", PROJECT),
     route("GET", "/api/v4/projects/acme%2Fdemo/merge_requests/12", MR),

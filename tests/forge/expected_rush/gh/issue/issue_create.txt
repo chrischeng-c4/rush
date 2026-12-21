@@ -1,0 +1,17 @@
+--- status
+|0
+--- stdout
+|https://github.com/acme/demo/issues/99
+|
+--- stderr
+|
+--- requests
+|POST /repos/acme/demo/issues
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  body: {"body":"Text","title":"New"}
+|
+--- files
+|

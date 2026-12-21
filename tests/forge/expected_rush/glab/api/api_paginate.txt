@@ -1,0 +1,16 @@
+--- status
+|0
+--- stdout
+|[{"name":"v1"}][{"name":"v2"}]
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/1/repository/tags
+|  accept: application/json
+|  private-token: fake-token-not-real
+|GET /api/v4/projects/1/repository/tags?page=2
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

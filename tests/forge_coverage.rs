@@ -80,11 +80,13 @@ fn words(args: &[&str]) -> String {
         .join(" ")
 }
 
-fn uses_flag(args: &[&str], long: &str, short: &str, _takes: &str) -> bool {
+fn uses_flag(args: &[&str], long: &str, short: &str, takes: &str) -> bool {
     args.iter().any(|a| {
         *a == long
             || a.starts_with(&format!("{long}="))
-            || (!short.is_empty() && a.starts_with(short) && !a.starts_with("--"))
+            || (!short.is_empty()
+                // 只有取值的參數能把值接在短參數後面。
+                && (*a == short || (takes != "bool" && a.starts_with(short))))
     })
 }
 
@@ -330,4 +332,16 @@ fn a_stale_help_file_is_reported() {
     let found = forge::help::differences(&dir, &fresh);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(found, ["changed.txt", "extra.txt", "new.txt"]);
+}
+
+/// `FORGE_LIVE=1`：已提交的 `help/`、`inventory/` 仍和原版相同，補充清單逐項通過原版。
+#[test]
+fn committed_help_matches_the_installed_original() {
+    if std::env::var_os("FORGE_LIVE").is_none_or(|v| v != "1") {
+        return;
+    }
+    for (tool, _) in table::TOOLS {
+        let stale = forge::help::verify(tool, |p| common::command(p)).expect(tool);
+        assert!(stale.is_empty(), "{tool}: stale {stale:?}");
+    }
 }

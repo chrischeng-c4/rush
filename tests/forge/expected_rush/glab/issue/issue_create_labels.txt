@@ -1,0 +1,16 @@
+--- status
+|0
+--- stdout
+|https://gitlab.example.com/acme/demo/-/issues/42
+|
+--- stderr
+|
+--- requests
+|POST /api/v4/projects/acme%2Fdemo/issues
+|  accept: application/json
+|  content-type: application/json
+|  private-token: fake-token-not-real
+|  body: {"description":"Text","labels":"bug","title":"New"}
+|
+--- files
+|

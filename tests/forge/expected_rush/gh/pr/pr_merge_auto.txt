@@ -1,0 +1,22 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|GraphQL: Pull request Pull request is in clean status
+|rush: the write may already have happened; check the result before you retry
+|
+--- requests
+|GET /repos/acme/demo/pulls/17
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|POST /graphql
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  body: {"query":"mutation EnablePullRequestAutoMerge($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { pullRequest { number } } }","variables":{"input":{"commitBody":"Text","commitHeadline":"Title","expectedHeadOid":"abc123","mergeMethod":"MERGE","pullRequestId":"PR_17"}}}
+|
+--- files
+|

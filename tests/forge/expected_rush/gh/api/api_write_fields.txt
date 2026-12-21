@@ -1,0 +1,22 @@
+--- status
+|0
+--- stdout
+|HTTP/1.1 200
+|content-type: application/json
+|content-length: 15
+|connection: close
+|
+|
+--- stderr
+|
+--- requests
+|POST /repos/acme/demo
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  x-github-api-version: 2022-11-28
+|  x-test: 1
+|  body: {"count":2,"title":"hi"}
+|
+--- files
+|
