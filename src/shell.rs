@@ -2446,6 +2446,19 @@ impl Shell {
                 );
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.opts.tools && argv[0] == "lighthouse" {
+            if let Some(res) = self.lighthouse_command(&argv, &temp) {
+                return self.finish_buffered_launch(
+                    res.stdout.as_bytes(),
+                    res.stderr.as_bytes(),
+                    res.status,
+                    mode,
+                    keep0,
+                    saved,
+                );
+            }
+        }
         if mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
             let pid = self.fork_job();
             if pid == 0 {
@@ -2514,6 +2527,48 @@ impl Shell {
             (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
             (l, _) => Ok(l),
         }
+    }
+
+    /// `rush` answers `lighthouse` only when `PATH` has none that can start (027
+    /// section 8). `None`: the program in `PATH` runs.
+    #[cfg(target_os = "macos")]
+    fn lighthouse_command(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+    ) -> Option<crate::lighthouse::Output> {
+        let found = self.command_path(&argv[0], temp);
+        let mut note = String::new();
+        if let Some(program) = found {
+            let path = match temp.iter().rev().find(|(k, _)| k == "PATH") {
+                Some((_, p)) => p.as_str(),
+                None => self.var_str("PATH"),
+            };
+            if !crate::lighthouse::lacks_node(&program, path) {
+                return None;
+            }
+            note = format!(
+                "rush: lighthouse: {program} needs node, which is not available; rush answers instead.\n"
+            );
+        }
+        if rush_external_enabled(&self.vars, temp) {
+            return Some(crate::lighthouse::Output {
+                stdout: String::new(),
+                stderr: "rush: lighthouse: not found in PATH, and RUSH_EXTERNAL=1 asks for the original.\n"
+                    .to_string(),
+                status: 127,
+            });
+        }
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(argv) {
+                crate::agent::blocked(&reason);
+            }
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let mut res = crate::lighthouse::run(&argv[1..], &cwd, sys::isatty(1));
+        res.stderr.insert_str(0, &note);
+        self.telem_route = "rush_inproc";
+        Some(res)
     }
 
     pub(crate) fn google_command(

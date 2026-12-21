@@ -78,7 +78,12 @@ fn refuses(out: &Output, status: i32, needle: &str) {
 #[test]
 fn version_lists_and_piped_help_are_the_official_bytes() {
     let e = Env::new("lh-lists");
-    is(&e.sh("lighthouse --version"), 0, &official("version.txt"), "");
+    is(
+        &e.sh("lighthouse --version"),
+        0,
+        &official("version.txt"),
+        "",
+    );
     for (flag, file) in [
         ("--list-all-audits", "list-all-audits.json"),
         ("--list-locales", "list-locales.txt"),
@@ -148,7 +153,12 @@ fn recorded_errors_are_the_official_ones() {
     assert_eq!(cases.len(), 2);
     for (args, status, stderr) in cases {
         let line: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
-        is(&e.sh(&format!("lighthouse {}", line.join(" "))), status, "", &stderr);
+        is(
+            &e.sh(&format!("lighthouse {}", line.join(" "))),
+            status,
+            "",
+            &stderr,
+        );
     }
 }
 
@@ -216,7 +226,11 @@ fn refused_forms() {
         ("--plugins=lighthouse-plugin-x", "--plugins"),
         ("--config-path=x.js", ".js"),
     ] {
-        refuses(&e.sh(&format!("lighthouse http://a.test/ {args}")), 1, needle);
+        refuses(
+            &e.sh(&format!("lighthouse http://a.test/ {args}")),
+            1,
+            needle,
+        );
     }
 }
 
@@ -269,10 +283,7 @@ fn a_node_script_without_node_does_not_stop_rush() {
     e.program("node", "#!/bin/sh\necho NODE\n");
     is(&e.sh("lighthouse --version"), 0, "NODE\n", "");
     // An interpreter given by its path.
-    e.program(
-        "lighthouse",
-        "#!/nonexistent/bin/node\nprocess.exit(3)\n",
-    );
+    e.program("lighthouse", "#!/nonexistent/bin/node\nprocess.exit(3)\n");
     let out = e.sh("lighthouse --version");
     assert_eq!(text(&out.stdout), official("version.txt"));
 }
@@ -280,7 +291,11 @@ fn a_node_script_without_node_does_not_stop_rush() {
 #[test]
 fn rush_external_does_not_answer() {
     let e = Env::new("lh-external");
-    refuses(&e.sh("RUSH_EXTERNAL=1 lighthouse --version"), 127, "lighthouse");
+    refuses(
+        &e.sh("RUSH_EXTERNAL=1 lighthouse --version"),
+        127,
+        "lighthouse",
+    );
     refuses(
         &e.sh("export RUSH_EXTERNAL=1; lighthouse --version"),
         127,
@@ -292,11 +307,31 @@ fn rush_external_does_not_answer() {
 fn the_output_goes_where_the_shell_sends_it() {
     let e = Env::new("lh-shell");
     let version = official("version.txt");
-    is(&e.sh("x=$(lighthouse --version); echo \"$x\""), 0, &version, "");
+    is(
+        &e.sh("x=$(lighthouse --version); echo \"$x\""),
+        0,
+        &version,
+        "",
+    );
     is(&e.sh("lighthouse --version | cat"), 0, &version, "");
     is(&e.sh("lighthouse --version > v; cat v"), 0, &version, "");
     is(&e.sh("lighthouse --version & wait"), 0, &version, "");
-    is(&e.sh("lighthouse 2>&1 >/dev/null | head -1"), 0, "Please provide a url\n", "");
-    is(&e.sh("lighthouse --version && echo ok"), 0, &format!("{version}ok\n"), "");
-    is(&e.sh("lighthouse || echo $?"), 0, "1\n", "Please provide a url\n\nSpecify --help for available options\n");
+    is(
+        &e.sh("lighthouse 2>&1 >/dev/null | head -1"),
+        0,
+        "Please provide a url\n",
+        "",
+    );
+    is(
+        &e.sh("lighthouse --version && echo ok"),
+        0,
+        &format!("{version}ok\n"),
+        "",
+    );
+    is(
+        &e.sh("lighthouse || echo $?"),
+        0,
+        "1\n",
+        "Please provide a url\n\nSpecify --help for available options\n",
+    );
 }

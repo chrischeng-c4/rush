@@ -2,7 +2,7 @@
 
 **版本 1.3 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
-本文件是規格與設計。尚未實作任何部分。工作進度只記在 GitHub。
+本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)）；rush 還不能稽核任何類別。工作進度只記在 GitHub。
 
 ## 結論
 
@@ -281,7 +281,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - `RUSH_EXTERNAL=1` 而找不到時：說明原因、exit 127（同 [026 3.6](026-gh-glab-native.md)）。
 - 找到官方版時，版本與結果由它決定（可能不是 13.9.1）。rush 原生的 LHR 在 `environment.credits` 有 `rush-native`（值是 rush 版本），`lighthouseVersion` 仍是 13.9.1（[D11](#12-決定)）。
 - `npx lighthouse` 不處理（[D5](#12-決定)）。
-- 不經 rush shell 直接啟動 `lighthouse` 的程式需要 shim，列在最後的 sub-issue。
+- 不經 rush shell 直接啟動 `lighthouse` 的程式（含 `env lighthouse`、`command lighthouse`、交給 zsh 執行的整條命令）需要 shim，列在最後的 sub-issue。
 
 ## 9. 安全
 
@@ -334,6 +334,9 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
 - `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
 - `--debug-navigation`：exit 1 並說明（D13）。
+- `--help` 輸出到終端機時固定用官方 80 欄的排版，不依實際寬度換行。輸出到管線時與官方相同（不換行）。
+- `.json` 設定檔目前只支援 `extends: "lighthouse:default"` 與 `settings`；其他鍵 exit 1 並說明。`--preset` 給了兩次時 exit 1。
+- 讀不到或解析不了 `--config-path`、`--extra-headers` 時的錯誤文字與官方不同；`--extra-headers` 的內容不出現在錯誤訊息。
 - LHR 的 `environment.credits` 多一筆 `rush-native`（D11）。
 - 紀錄訊息的文字與時間格式不保證逐字相同；`Runtime error encountered:` 那一行與結束狀態要相同。
 

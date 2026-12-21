@@ -114,7 +114,8 @@ fn command_lines_resolve_as_official_lighthouse() {
 fn settings_match_the_recorded_reports() {
     for name in ["full", "devtools", "good", "notfound"] {
         let dir = fixtures().join("official/runs").join(name);
-        let run_json = Json::parse(&std::fs::read_to_string(dir.join("run.json")).unwrap()).unwrap();
+        let run_json =
+            Json::parse(&std::fs::read_to_string(dir.join("run.json")).unwrap()).unwrap();
         let mut args = vec![run_json.get_str("url").unwrap().to_string()];
         args.extend(strings(run_json.get("flags")));
         let gz = std::process::Command::new("/usr/bin/gzip")
