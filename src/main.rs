@@ -30,6 +30,7 @@ mod guard;
 mod interactive;
 mod ipc;
 mod jq;
+#[cfg(target_os = "macos")]
 mod lighthouse;
 mod parser;
 mod pattern;
