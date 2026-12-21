@@ -30,6 +30,7 @@ mod guard;
 mod interactive;
 mod ipc;
 mod jq;
+mod lighthouse;
 mod parser;
 mod pattern;
 mod regex;
