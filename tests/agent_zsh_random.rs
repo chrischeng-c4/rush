@@ -8,7 +8,7 @@
 //! runs many; `ZSH_CASES` sets the number.
 
 mod common;
-use common::zsh::{have_zsh, Env, Seen, ZSH};
+use common::zsh::{have_zsh, hide_run_times, run_minutes, Env, Seen, ZSH};
 use common::RUSH;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -491,4 +491,48 @@ fn many_random_commands() {
             number("ZSH_SHOW", 40) as usize,
         );
     }
+}
+
+/// `ls -n` in a folder that a run made: a time inside the minutes of the run is hidden.
+#[test]
+fn a_time_of_the_run_is_hidden() {
+    let dec_20_1706 = [(11, 20, 17, 6)];
+    let listing = "-rw-r--r--  1 501  20    6 Dec 20 17:06 a.txt\n";
+    assert_eq!(
+        hide_run_times(listing, &dec_20_1706),
+        "-rw-r--r--  1 501  20    6 Dec 20 <time> a.txt\n"
+    );
+    // a single-digit day is padded with a space
+    let dec_5_0905 = [(11, 5, 9, 5)];
+    let padded = "-rw-r--r--  1 501  20    6 Dec  5 09:05 a.txt\n";
+    assert_eq!(
+        hide_run_times(padded, &dec_5_0905),
+        "-rw-r--r--  1 501  20    6 Dec  5 <time> a.txt\n"
+    );
+}
+
+/// A time that the run could not have printed is kept, so it still differs.
+#[test]
+fn a_time_outside_the_run_is_kept() {
+    let listing = "-rw-r--r--  1 501  20    6 Dec 20 17:06 a.txt\n";
+    // another minute, another day, another month
+    for minutes in [[(11, 20, 17, 5)], [(11, 21, 17, 6)], [(10, 20, 17, 6)]] {
+        assert_eq!(hide_run_times(listing, &minutes), listing);
+    }
+    // an old file prints the year, not a time
+    let old = "-rw-r--r--  1 501  20    6 Nov 14  2023 a.txt\n";
+    assert_eq!(hide_run_times(old, &[(10, 14, 22, 13)]), old);
+    // words that only look like a date are kept
+    let text = "Dec 20 1706 x 99:99 Foo 20 17:06\n";
+    assert_eq!(hide_run_times(text, &[(11, 20, 17, 6)]), text);
+}
+
+/// The minutes of a run that goes over a minute boundary: both minutes are included.
+#[test]
+fn run_minutes_cover_the_whole_run() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let start = UNIX_EPOCH + Duration::from_secs(60 * 1_000_000);
+    let end = start + Duration::from_secs(61);
+    assert_eq!(run_minutes(start, end).len(), 2);
+    assert_eq!(run_minutes(start, start).len(), 1);
 }
