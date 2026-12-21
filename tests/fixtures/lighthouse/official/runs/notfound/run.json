@@ -1,0 +1,11 @@
+{
+ "url": "http://127.0.0.1:8317/missing",
+ "flags": [
+  "--chrome-flags=--headless",
+  "--no-enable-error-reporting",
+  "--quiet"
+ ],
+ "gatherStatus": 0,
+ "status": 1,
+ "stderr": "Runtime error encountered: Lighthouse was unable to reliably load the page you requested. Make sure you are testing the correct URL and that the server is properly responding to all requests. (Status code: 404)\n"
+}

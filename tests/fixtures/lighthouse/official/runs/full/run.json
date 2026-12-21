@@ -1,0 +1,11 @@
+{
+ "url": "http://127.0.0.1:8317/full.html",
+ "flags": [
+  "--chrome-flags=--headless",
+  "--no-enable-error-reporting",
+  "--quiet"
+ ],
+ "gatherStatus": 0,
+ "status": 0,
+ "stderr": ""
+}

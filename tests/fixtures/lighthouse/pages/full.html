@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+<title>Rush fixture: problems</title>
+<link rel="canonical" href="/one">
+<link rel="canonical" href="/two">
+<link rel="alternate" hreflang="not a language" href="/other">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/unused.css">
+<script src="/blocking.js"></script>
+<script src="/unused.js"></script>
+</head>
+<body>
+<h1>Fixture page</h1>
+<h3>Skipped heading level</h3>
+<img src="/large.png" width="200">
+<p class="low">low contrast text</p>
+<button></button>
+<input type="text">
+<input type="password" onpaste="return false">
+<div aria-bogus="1" role="button">bad ARIA</div>
+<a href="/good.html">click here</a>
+<a href="javascript:void(0)">not crawlable</a>
+<iframe src="/frame.html"></iframe>
+<script src="/app.js"></script>
+</body>
+</html>
