@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -124,6 +124,7 @@ fn has_write_config_hazards(repo: &GitRepo) -> bool {
         || repo.config.has_crlf_config
         || repo.config.has_filter_config
         || repo.config.has_attributes_file
+        || repo.config.has_weak_stat_config
         || !repo.config.file_mode
 }
 
@@ -157,8 +158,24 @@ fn is_valid_branch_name(name: &str) -> bool {
     })
 }
 
-fn build_index_entry(repo_path: Vec<u8>, full_path: &Path, oid: Oid) -> Result<IndexEntry, ()> {
-    let meta = std::fs::symlink_metadata(full_path).map_err(|_| ())?;
+/// Writing the index gives it a newer time, so a racy entry that changed would look
+/// clean afterwards. Record the size 0 for it, as git does, so that git and rush still
+/// compare its content.
+fn smudge_racy_entries(wt: &Path, index: &mut GitIndex) {
+    for i in 0..index.entries.len() {
+        let e = &index.entries[i];
+        if e.mode != 0o160000
+            && index.is_racy(e)
+            && worktree_status_for_entry(wt, index, e) != Some(b' ')
+        {
+            index.entries[i].file_size = 0;
+        }
+    }
+}
+
+/// `meta` must be from before the content of `oid` was read: a later change then
+/// differs from the recorded values.
+fn build_index_entry(repo_path: Vec<u8>, meta: &Metadata, oid: Oid) -> Result<IndexEntry, ()> {
     if !meta.file_type().is_file() {
         return Err(());
     }
@@ -418,11 +435,14 @@ pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExec
     // Re-read index after holding lock to ensure consistency.
     index = GitIndex::load(&repo.git_dir).ok()?;
 
+    smudge_racy_entries(wt, &mut index);
+
     // Write loose blob objects and update index entries.
     for (norm, full) in &targets {
+        let meta = std::fs::symlink_metadata(full).ok()?;
         let data = std::fs::read(full).ok()?;
         let oid = repo.store.write_loose_object(ObjType::Blob, &data).ok()?;
-        let new_entry = build_index_entry(norm.as_bytes().to_vec(), full, oid).ok()?;
+        let new_entry = build_index_entry(norm.as_bytes().to_vec(), &meta, oid).ok()?;
         if let Some(existing) = index.entries.iter_mut().find(|e| e.path == new_entry.path) {
             *existing = new_entry;
         } else {
@@ -1252,7 +1272,7 @@ fn switch_existing_branch(
                 Some(&(m, o)) if m == e.mode && o == e.oid => {}
                 _ => return None,
             }
-            if worktree_status_for_entry(wt, e)? != b' ' {
+            if worktree_status_for_entry(wt, &index, e)? != b' ' {
                 return None;
             }
         }
@@ -1330,7 +1350,8 @@ fn switch_existing_branch(
             std::fs::write(&full, &obj.data).ok()?;
             let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
             let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm));
-            new_entries.push(build_index_entry(path.clone(), &full, oid).ok()?);
+            let meta = std::fs::symlink_metadata(&full).ok()?;
+            new_entries.push(build_index_entry(path.clone(), &meta, oid).ok()?);
         }
 
         let new_index = GitIndex {
@@ -2087,7 +2108,7 @@ fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult>
             Some(&(m, o)) if m == e.mode && o == e.oid => {}
             _ => return None,
         }
-        if worktree_status_for_entry(&canon_wt, e)? != b' ' {
+        if worktree_status_for_entry(&canon_wt, &wt_index, e)? != b' ' {
             return None;
         }
     }

@@ -12,11 +12,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fmt::Write as _;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::git::config::{has_risky_gitattributes, EnvView};
-use crate::git::index::{GitIndex, IndexEntry};
+use crate::git::index::{FileStat, GitIndex, IndexEntry};
 use crate::git::objects::{
     hash_blob, parse_tree, Commit, HeadRef, ObjType, Oid, RefTarget, Signature, TreeEntry,
 };
@@ -803,6 +803,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         || repo.config.has_status_config
         || repo.config.has_crlf_config
         || repo.config.has_attributes_file
+        || repo.config.has_weak_stat_config
         || !repo.config.file_mode
     {
         return None;
@@ -910,7 +911,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
         };
 
-        let y = worktree_status_for_entry(wt, entry)?;
+        let y = worktree_status_for_entry(wt, &index, entry)?;
 
         if x != b' ' || y != b' ' {
             entries_xy.insert(entry.path.clone(), (x, y));
@@ -1017,7 +1018,12 @@ fn emit_status_branch_header(
     }
 }
 
-pub(crate) fn worktree_status_for_entry(wt: &Path, entry: &IndexEntry) -> Option<u8> {
+/// The worktree column of `git status` for one entry of `index`.
+pub(crate) fn worktree_status_for_entry(
+    wt: &Path,
+    index: &GitIndex,
+    entry: &IndexEntry,
+) -> Option<u8> {
     let rel_str = std::str::from_utf8(&entry.path).ok()?;
     let full_path = wt.join(rel_str);
     let meta = match std::fs::symlink_metadata(&full_path) {
@@ -1055,20 +1061,8 @@ pub(crate) fn worktree_status_for_entry(wt: &Path, entry: &IndexEntry) -> Option
         return Some(b'M');
     }
 
-    // Fast stat-cache check: exact mtime + size match (excluding size == 0 / racily clean edge)
-    let mtime_sec = meta.mtime() as u32;
-    let mtime_nsec = meta.mtime_nsec() as u32;
-    let size = meta.len() as u32;
-    if entry.file_size == size
-        && entry.mtime_sec == mtime_sec
-        && entry.mtime_nsec == mtime_nsec
-        && entry.mtime_sec != 0
-    {
-        // Note: check racily-clean only if index mtime == file mtime? Computing SHA-1 directly
-        // on mismatch and trusting exact nsec match is safe; if nsec == 0, verify content!
-        if mtime_nsec != 0 {
-            return Some(b' ');
-        }
+    if index.stat_proves_clean(entry, &FileStat::from(&meta)) {
+        return Some(b' ');
     }
 
     let data = std::fs::read(&full_path).ok()?;
@@ -1090,6 +1084,9 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
         Ok(Some(r)) => r,
         _ => return None,
     };
+    if sub_repo.config.has_weak_stat_config {
+        return None;
+    }
     let sub_head = sub_repo.store.resolve_rev("HEAD").ok()??;
     if sub_head != *expected_oid {
         return Some(b'M');
@@ -1109,7 +1106,7 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
             Some(&(hm, ho)) if hm == e.mode && ho == e.oid => {}
             _ => return Some(b'M'),
         }
-        if worktree_status_for_entry(sub_path, e)? != b' ' {
+        if worktree_status_for_entry(sub_path, &sub_idx, e)? != b' ' {
             return Some(b'M');
         }
     }
@@ -1673,6 +1670,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         || repo.config.color_always_diff
         || repo.config.has_crlf_config
         || repo.config.has_attributes_file
+        || repo.config.has_weak_stat_config
         || !repo.config.file_mode
     {
         return None;
@@ -2054,16 +2052,7 @@ fn compute_index_to_worktree_diff(
         } else {
             0o100644
         };
-        let mtime_sec = meta.mtime() as u32;
-        let mtime_nsec = meta.mtime_nsec() as u32;
-        let size = meta.len() as u32;
-        if new_mode == entry.mode
-            && entry.file_size == size
-            && entry.mtime_sec == mtime_sec
-            && entry.mtime_nsec == mtime_nsec
-            && entry.mtime_sec != 0
-            && mtime_nsec != 0
-        {
+        if new_mode == entry.mode && index.stat_proves_clean(entry, &FileStat::from(&meta)) {
             continue;
         }
 

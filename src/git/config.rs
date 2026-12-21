@@ -109,6 +109,9 @@ pub struct GitConfig {
     pub bare: bool,
     pub file_mode: bool,
     pub has_crlf_config: bool,
+    /// `core.trustctime=false` or `core.checkStat=minimal`: git compares fewer stat
+    /// values, so only real git gives its answer.
+    pub has_weak_stat_config: bool,
     pub has_excludes_file: bool,
     pub has_attributes_file: bool,
     pub has_core_abbrev: bool,
@@ -387,6 +390,13 @@ impl GitConfig {
         }
         if let Some(v) = self.entries.get("core.filemode") {
             self.file_mode = parse_bool(v).unwrap_or(true);
+        }
+        let trust_ctime = self.entries.get("core.trustctime");
+        let check_stat = self.entries.get("core.checkstat");
+        if trust_ctime.is_some_and(|v| parse_bool(v) != Some(true))
+            || check_stat.is_some_and(|v| !v.trim().eq_ignore_ascii_case("default"))
+        {
+            self.has_weak_stat_config = true;
         }
         if let Some(v) = self.entries.get("core.autocrlf") {
             let low = v.trim().to_ascii_lowercase();
