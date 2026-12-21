@@ -25,11 +25,57 @@ fn restore_tree_perms(dir: &Path) {
     walk(dir);
 }
 
+/// Fixed modification time (and access time) given to every entry of both fixtures.
+/// Without it, the two fixtures differ whenever their creation crosses a whole second,
+/// and any output that prints a time (e.g. `diff -c` headers) no longer matches.
+const PARITY_MTIME_SECS: libc::time_t = 1_700_000_000;
+
+fn set_fixed_mtime(p: &Path, nofollow: bool) {
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    let ts = [libc::timespec {
+        tv_sec: PARITY_MTIME_SECS,
+        tv_nsec: 0,
+    }; 2];
+    let flags = if nofollow {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), flags) };
+    assert_eq!(rc, 0, "utimensat failed for {}", p.display());
+}
+
+/// Gives every entry under `dir` the same fixed mtime, deepest entries first, so each
+/// directory's time is written after its contents. Symlinks are not followed: their own
+/// time is set. A directory without read permission is opened for the walk only, and its
+/// original mode is restored afterwards.
+fn normalize_tree_mtime(dir: &Path) {
+    fn walk(p: &Path) {
+        let Ok(md) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if md.is_dir() {
+            let mode = md.permissions().mode() & 0o7777;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for ent in std::fs::read_dir(p).unwrap().flatten() {
+                walk(&ent.path());
+            }
+            set_fixed_mtime(p, false);
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        } else {
+            set_fixed_mtime(p, md.file_type().is_symlink());
+        }
+    }
+    walk(dir);
+}
+
 fn assert_parity_env(name: &str, script: &str, env: &[(&str, &str)], setup: impl Fn(&Path)) {
     let fa = Fixture::new(&format!("{name}-a"));
     let fb = Fixture::new(&format!("{name}-b"));
     setup(&fa.dir);
     setup(&fb.dir);
+    normalize_tree_mtime(&fa.dir);
+    normalize_tree_mtime(&fb.dir);
     let a = run_in(&fa.dir, RUSH, &["-c", script], None, env);
     let b = run_in(&fb.dir, "/bin/sh", &["-c", script], None, env);
     restore_tree_perms(&fa.dir);
@@ -150,39 +196,7 @@ fn diff_parity_c_and_utf8() {
     for (idx, script) in cases.iter().enumerate() {
         for (tag, locale) in [("c", "C"), ("utf8", "en_US.UTF-8")] {
             let env = [("LC_ALL", locale), ("TZ", "UTC")];
-            assert_parity_env(&format!("diff-{tag}-{idx}"), script, &env, |d| {
-                setup(d);
-                // Ensure both fixtures share identical mtime for unified headers.
-                for name in [
-                    "empty",
-                    "f1",
-                    "f2",
-                    "nonl1",
-                    "nonl2",
-                    "withnl",
-                    "ctx_nonl1",
-                    "ctx_nonl2",
-                    "multi1",
-                    "multi2",
-                    "utf1",
-                    "utf2",
-                ] {
-                    let c = std::ffi::CString::new(d.join(name).to_str().unwrap()).unwrap();
-                    let ts = [
-                        libc::timespec {
-                            tv_sec: 1_700_000_000,
-                            tv_nsec: 0,
-                        },
-                        libc::timespec {
-                            tv_sec: 1_700_000_000,
-                            tv_nsec: 0,
-                        },
-                    ];
-                    unsafe {
-                        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0);
-                    }
-                }
-            });
+            assert_parity_env(&format!("diff-{tag}-{idx}"), script, &env, setup);
             assert_strict_inproc(&format!("diff-s-{tag}-{idx}"), script, &env, setup);
         }
     }
