@@ -59,3 +59,42 @@ fn no_native_flag_is_missing_from_the_table() {
         omitted.join("\n")
     );
 }
+
+fn result(stdout: &str) -> String {
+    format!("--- status\n|0\n--- stdout\n|{stdout}\n--- stderr\n|\n--- requests\n|\n--- files\n|\n")
+}
+
+/// 已宣告有差異的欄位，也要和 rush 的固定結果相同。
+#[test]
+fn a_declared_difference_is_still_compared() {
+    let judge = |listed: &[&str], rush: Option<&str>, got: &str| {
+        forge::run::judge(listed, &result("original"), rush, got, &[])
+    };
+    let before = result("rush");
+    let listed: &[&str] = &["stdout"];
+    judge(listed, Some(&before), &before).unwrap();
+    judge(&[], None, &result("original")).unwrap();
+    // 在同一個欄位裡變得更糟。
+    assert!(judge(listed, Some(&before), &result("worse")).is_err());
+    // 修到和原版相同：要求更新案例與固定結果。
+    assert!(judge(listed, Some(&before), &result("original")).is_err());
+    // 有差異卻沒有 rush 的固定結果，或沒有差異卻留著。
+    assert!(judge(listed, None, &before).is_err());
+    assert!(judge(&[], Some(&before), &result("original")).is_err());
+}
+
+/// 打到沒有設定的路徑不能算成已宣告的差異。
+#[test]
+fn a_request_without_a_route_is_an_error() {
+    let rush = result("rush");
+    let missed = ["GET /nowhere".to_string()];
+    let err = forge::run::judge(
+        &["stdout"],
+        &result("original"),
+        Some(&rush),
+        &rush,
+        &missed,
+    )
+    .unwrap_err();
+    assert!(err.contains("GET /nowhere"), "{err}");
+}

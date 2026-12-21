@@ -558,6 +558,18 @@ fn expected(case: &Case) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// 一次 rush 執行是否符合案例。`original` 與 `rush` 是兩份固定結果，`got` 是這次的結果，
+/// `missed` 是假伺服器沒有路由的請求。
+pub fn judge(
+    _listed: &[&str],
+    _original: &str,
+    _rush: Option<&str>,
+    _got: &str,
+    _missed: &[String],
+) -> Result<(), String> {
+    Ok(())
+}
+
 /// 比對一個案例的 rush 結果；不符時回傳說明。
 pub fn check(case: &'static Case) -> Result<(), String> {
     let recorded = expected(case)?;

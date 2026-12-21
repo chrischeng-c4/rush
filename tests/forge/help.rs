@@ -338,9 +338,13 @@ impl Original {
 
 /// 依 `PATH` 尋找固定版本的原版；版本不符就回傳錯誤。
 pub fn find_original(tool: &str, command: NewCommand) -> Result<PathBuf, String> {
-    let version = table::version(tool);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let program = std::env::split_paths(&path)
+    find_in(tool, &path, command)
+}
+
+pub fn find_in(tool: &str, path: &std::ffi::OsStr, command: NewCommand) -> Result<PathBuf, String> {
+    let version = table::version(tool);
+    let program = std::env::split_paths(path)
         .map(|d| d.join(tool))
         .find(|p| {
             // rush 的 shim 是指向 rush 的連結，不是原版。
@@ -486,4 +490,9 @@ pub fn generate(tool: &str, command: NewCommand) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&home);
     write_files(&table::root().join("help").join(tool), help)?;
     write_files(&table::root().join("inventory").join(tool), lists)
+}
+
+/// 已提交目錄和重新產生內容的差異：缺少、多出或內容不同的檔案。
+pub fn differences(_dir: &Path, _fresh: &BTreeMap<String, String>) -> Vec<String> {
+    Vec::new()
 }

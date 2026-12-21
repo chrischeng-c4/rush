@@ -80,7 +80,7 @@ fn words(args: &[&str]) -> String {
         .join(" ")
 }
 
-fn uses_flag(args: &[&str], long: &str, short: &str) -> bool {
+fn uses_flag(args: &[&str], long: &str, short: &str, _takes: &str) -> bool {
     args.iter().any(|a| {
         *a == long
             || a.starts_with(&format!("{long}="))
@@ -129,7 +129,7 @@ fn every_claim_has_a_case_that_uses_it() {
             );
             if c.name != "-" {
                 assert!(
-                    uses_flag(case.args, &item.name, &item.short),
+                    uses_flag(case.args, &item.name, &item.short, &item.takes),
                     "{at}: case {} does not pass the flag",
                     c.case
                 );
@@ -169,7 +169,7 @@ fn every_flag_of_a_native_case_is_claimed() {
             for flag in inventory
                 .iter()
                 .filter(|i| i.kind == "flag" && i.command == *command)
-                .filter(|i| uses_flag(case.args, &i.name, &i.short))
+                .filter(|i| uses_flag(case.args, &i.name, &i.short, &i.takes))
             {
                 assert!(
                     claims
@@ -233,6 +233,7 @@ fn committed_data_is_free_of_local_values() {
     let mut files = Vec::new();
     walk(&table::root().join("expected"), &mut files);
     walk(&table::root().join("help"), &mut files);
+    walk(&table::root().join("expected_rush"), &mut files);
     assert!(!files.is_empty(), "no committed data");
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
@@ -250,4 +251,83 @@ fn committed_data_is_free_of_local_values() {
             }
         }
     }
+}
+
+#[test]
+fn a_short_bool_flag_does_not_match_a_longer_word() {
+    assert!(uses_flag(&["pr", "view", "-w"], "--web", "-w", "bool"));
+    assert!(!uses_flag(&["pr", "view", "-wx"], "--web", "-w", "bool"));
+    assert!(uses_flag(&["pr", "view", "-Ra/b"], "--repo", "-R", "value"));
+}
+
+/// `--version` 的檢查也不能帶著使用者的環境執行原版。
+#[test]
+fn the_version_check_runs_the_original_in_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("forge-version-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let real_home = std::env::var("HOME").unwrap_or_default();
+    let fake = dir.join("gh");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ \"$HOME\" != '{real_home}' ] && [ \"$HTTPS_PROXY\" = http://127.0.0.1:9 ] \\\n\
+             && [ -z \"$CARGO_MANIFEST_DIR\" ]; then echo 'gh version 2.72.0'; else echo leaked 0.0; fi\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = forge::help::find_in("gh", dir.as_os_str(), |p| common::command(p));
+    let _ = std::fs::remove_dir_all(&dir);
+    found.unwrap();
+}
+
+/// 有差異的案例都提交了 rush 目前的結果，沒有多餘的檔案。
+#[test]
+fn every_declared_difference_has_a_rush_result() {
+    let want: BTreeSet<_> = cases::all()
+        .into_iter()
+        .filter(|c| matches!(c.rush, Rush::Native(d) if !d.is_empty()))
+        .map(|c| {
+            table::root()
+                .join("expected_rush")
+                .join(c.tool)
+                .join(c.args[0])
+                .join(format!("{}.txt", c.name))
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    let mut pending = vec![table::root().join("expected_rush")];
+    while let Some(dir) = pending.pop() {
+        for path in table::files(&dir) {
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.insert(path);
+            }
+        }
+    }
+    let missing: Vec<_> = want.difference(&found).collect();
+    let extra: Vec<_> = found.difference(&want).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "missing {missing:?}\nextra {extra:?}"
+    );
+}
+
+#[test]
+fn a_stale_help_file_is_reported() {
+    let dir = std::env::temp_dir().join(format!("forge-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("same.txt"), "a").unwrap();
+    std::fs::write(dir.join("changed.txt"), "old").unwrap();
+    std::fs::write(dir.join("extra.txt"), "x").unwrap();
+    let fresh: BTreeMap<String, String> =
+        [("same.txt", "a"), ("changed.txt", "new"), ("new.txt", "n")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+    let found = forge::help::differences(&dir, &fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(found, ["changed.txt", "extra.txt", "new.txt"]);
 }
