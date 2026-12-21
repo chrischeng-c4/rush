@@ -291,12 +291,111 @@ fn du_parity_c_and_utf8() {
 // df
 // ============================================================================
 
+/// Columns of a `df` table that count the nodes of the filesystem: `1024-blocks` (`512-blocks`
+/// without `-k`, `Size` with `-h`), `Used` and `iused`. On devfs (`/dev`) a process that opens
+/// a pty adds a node, so these numbers move between two runs of the same command (observed:
+/// `1024-blocks` and `Used` 342 → 343, `iused` 1184 → 1187). The other columns are compared
+/// byte for byte.
+const DF_NODE_COUNT_COLUMNS: &[&str] = &["1024-blocks", "512-blocks", "Size", "Used", "iused"];
+
+/// The `(start, end)` byte range of each whitespace-separated field of `line`.
+fn field_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                spans.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, line.len()));
+    }
+    spans
+}
+
+/// Replaces each node-count number of a `df` table with `N`. The header names the columns,
+/// so the masked columns are found in each output; the header, the spacing and every other
+/// field are kept as they are.
+fn mask_df_node_counts(text: &str) -> String {
+    let header = text.lines().next().unwrap_or_default();
+    let masked: Vec<usize> = header
+        .split_whitespace()
+        .enumerate()
+        .filter(|(_, name)| DF_NODE_COUNT_COLUMNS.contains(name))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out = String::new();
+    for (row, line) in text.split_inclusive('\n').enumerate() {
+        if row == 0 || masked.is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        let mut last = 0;
+        for (field, (start, end)) in field_spans(line).into_iter().enumerate() {
+            out.push_str(&line[last..start]);
+            if masked.contains(&field) {
+                out.push('N');
+            } else {
+                out.push_str(&line[start..end]);
+            }
+            last = end;
+        }
+        out.push_str(&line[last..]);
+    }
+    out
+}
+
+/// `df` parity: the exit status, the standard error and the standard output must match, with
+/// the node-count columns masked (see `DF_NODE_COUNT_COLUMNS`).
+fn assert_df_parity(name: &str, script: &str, env: &[(&str, &str)]) {
+    let fa = Fixture::new(&format!("{name}-a"));
+    let fb = Fixture::new(&format!("{name}-b"));
+    let a = run_in(&fa.dir, RUSH, &["-c", script], None, env);
+    let b = run_in(&fb.dir, "/bin/sh", &["-c", script], None, env);
+    assert_eq!(
+        (mask_df_node_counts(&a.stdout), &a.stderr, a.code),
+        (mask_df_node_counts(&b.stdout), &b.stderr, b.code),
+        "df parity mismatch for script `{script}` env={env:?}\n  rush: code={} out={:?} err={:?}\n  sh:   code={} out={:?} err={:?}",
+        a.code, a.stdout, a.stderr, b.code, b.stdout, b.stderr
+    );
+}
+
+#[test]
+fn df_node_count_mask_keeps_every_other_column() {
+    let row = |blocks: &str, avail: &str, iused: &str| {
+        format!(
+            "Filesystem 1024-blocks Used Available Capacity iused ifree %iused  Mounted on\n\
+             devfs {blocks} {blocks} {avail} 100% {iused} 0 100% /dev\n"
+        )
+    };
+    // The node counts moved between the two runs: the masked tables are the same.
+    assert_eq!(
+        mask_df_node_counts(&row("342", "0", "1184")),
+        mask_df_node_counts(&row("343", "0", "1187")),
+    );
+    // Any other column that differs is still a difference.
+    assert_ne!(
+        mask_df_node_counts(&row("342", "0", "1184")),
+        mask_df_node_counts(&row("342", "1", "1184")),
+    );
+    // The header is compared as it is.
+    assert_ne!(
+        mask_df_node_counts("Filesystem Used\n"),
+        mask_df_node_counts("Filesystem Usage\n"),
+    );
+}
+
 #[test]
 fn df_parity_c_and_utf8() {
     for (tag, locale) in [("c", "C"), ("utf8", "en_US.UTF-8")] {
         let env = [("LC_ALL", locale)];
 
-        // Exact byte-for-byte parity on stable devfs and error cases.
+        // Parity on devfs (node-count columns masked) and on error cases (exact).
         for (idx, script) in [
             "df -k /dev",
             "df -k /nonexistent_rush_df_probe",
@@ -305,7 +404,7 @@ fn df_parity_c_and_utf8() {
         .iter()
         .enumerate()
         {
-            assert_parity_env(&format!("df-{tag}-{idx}"), script, &env, |_| {});
+            assert_df_parity(&format!("df-{tag}-{idx}"), script, &env);
             assert_strict_inproc(&format!("df-s-{tag}-{idx}"), script, &env, |_| {});
         }
 
@@ -342,7 +441,7 @@ fn df_parity_c_and_utf8() {
     // Fallback checks
     for (idx, script) in ["df -h /dev", "df -P /dev", "df /dev"].iter().enumerate() {
         assert_strict_fallback(&format!("df-fb-{idx}"), script, |_| {});
-        assert_parity_env(&format!("df-fbp-{idx}"), script, &[("LC_ALL", "C")], |_| {});
+        assert_df_parity(&format!("df-fbp-{idx}"), script, &[("LC_ALL", "C")]);
     }
 }
 
