@@ -122,7 +122,30 @@ fn coverage_rejects_a_truncated_inventory() {
 }
 
 #[test]
-fn local_paths_and_user_names_are_rejected() {
+fn inventory_must_agree_with_the_official_listings() {
+    let fx = Fixture::new("lh-listings");
+    let dir = damaged(&fx);
+    for (file, old, new) in [
+        (
+            "help.txt",
+            "      --verbose ",
+            "      --not-a-flag\n      --verbose ",
+        ),
+        ("help.txt", "      --verbose ", "      "),
+        ("list-all-audits.json", "\"redirects\"", "\"not-an-audit\""),
+    ] {
+        let path = dir.join("official/cli").join(file);
+        let good = std::fs::read_to_string(&path).unwrap();
+        assert!(good.contains(old), "{file}: {old}");
+        std::fs::write(&path, good.replacen(old, new, 1)).unwrap();
+        fails_with(verify("coverage", &dir), file);
+        std::fs::write(&path, good).unwrap();
+    }
+    passes(verify("coverage", &dir));
+}
+
+#[test]
+fn local_paths_and_secrets_are_rejected() {
     let fx = Fixture::new("lh-privacy");
     let dir = damaged(&fx);
     passes(verify("privacy", &dir));
@@ -144,14 +167,35 @@ fn local_paths_and_user_names_are_rejected() {
     fails_with(verify("privacy", &dir), "planted.txt.gz");
 
     std::fs::remove_file(dir.join("official/planted.txt.gz")).unwrap();
+
+    // Built from parts, so that no scanner takes this file for a leaked secret.
+    for leak in [
+        format!("by someone.real{}example.org", "@"),
+        format!("ghp_{}", "a1".repeat(18)),
+        format!("github_pat_{}", "a1".repeat(30)),
+        format!("AKIA{}", "Z7".repeat(8)),
+        format!("sk-ant-{}", "a1".repeat(20)),
+        format!("eyJ{0}.eyJ{0}.{0}", "a1".repeat(10)),
+        format!("-----BEGIN {} KEY-----", "OPENSSH PRIVATE"),
+    ] {
+        std::fs::write(&planted, &leak).unwrap();
+        fails_with(verify("privacy", &dir), "planted.txt");
+    }
+
+    // A name of this machine can be an ordinary word of the fixtures, so only the
+    // recorder, or an explicit flag, looks for it.
     std::fs::write(&planted, "built by zz-planted-user").unwrap();
-    let out = command("python3")
-        .args([SCRIPT, "verify", "privacy", "--dir"])
-        .arg(&dir)
-        .env("USER", "zz-planted-user")
-        .output()
-        .unwrap();
-    fails_with(out, "planted.txt");
+    let with_user = |extra: &[&str]| {
+        command("python3")
+            .args([SCRIPT, "verify", "privacy", "--dir"])
+            .arg(&dir)
+            .args(extra)
+            .env("USER", "zz-planted-user")
+            .output()
+            .unwrap()
+    };
+    passes(with_user(&[]));
+    fails_with(with_user(&["--local-names"]), "planted.txt");
 }
 
 #[test]
@@ -349,6 +393,20 @@ fn compare_reports_the_same_artifacts() {
     }
     fails_with(compare("del r['audits']['is-on-https']"), "is-on-https");
     fails_with(compare("r['categories']['seo']['score']=0.01"), "seo");
+    fails_with(compare("r['runWarnings']=['x']"), "runWarnings");
+    fails_with(
+        compare("r['configSettings']['formFactor']='desktop'"),
+        "configSettings",
+    );
+    // Where the files were read and written does not change a result.
+    passes(compare(
+        "c=r['configSettings']; c['auditMode']='a'; c['gatherMode']='b'; c['output']=['json']",
+    ));
+    // `true` is not the number 1, on either side.
+    fails_with(
+        compare("r['audits']['is-on-https']['score']=True"),
+        "is-on-https",
+    );
 }
 
 #[test]
