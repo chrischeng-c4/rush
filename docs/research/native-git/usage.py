@@ -4,9 +4,11 @@
 Only aggregates leave this script: subcommand names, flag names and the *kind* of
 each positional argument. No command text, path, ref or message is written.
 
-Usage: python3 usage.py OUT.json
+Usage: python3 usage.py OUT.json [DAILY.json]
+DAILY.json gets per-day call statistics (numbers only, no dates per record).
 """
 import collections
+import datetime
 import glob
 import json
 import os
@@ -263,8 +265,25 @@ def antigravity_commands():
                         yield f"{root}:{n}:{m}", c, rec.get("created_at")
 
 
-def main(out_path):
+def daily_summary(days):
+    """days: Counter of YYYY-MM-DD -> git calls, all agents together."""
+    def stats(counts):
+        counts = sorted(counts)
+        n = len(counts)
+        if not n:
+            return None
+        return dict(active_days=n, calls=sum(counts), mean=round(sum(counts) / n),
+                    median=counts[n // 2], p90=counts[min(n - 1, int(n * 0.9))], max=counts[-1])
+    if not days:
+        return {}
+    newest = datetime.date.fromisoformat(max(days))
+    recent = lambda k: [v for d, v in days.items() if (newest - datetime.date.fromisoformat(d)).days < k]
+    return dict(all=stats(days.values()), last_30_days=stats(recent(30)), last_7_days=stats(recent(7)))
+
+
+def main(out_path, daily_path=None):
     result = {}
+    days = collections.Counter()
     for agent, source in (("claude", claude_commands), ("codex", codex_commands), ("antigravity", antigravity_commands)):
         seen, forms = set(), collections.Counter()
         total = with_git = calls = piped_calls = env_calls = multi = 0
@@ -287,6 +306,8 @@ def main(out_path):
             multi += len(found) > 1
             for (g, sub, flags, pos), piped, git_env in found:
                 calls += 1
+                if stamp:
+                    days[str(stamp)[:10]] += 1
                 piped_calls += piped
                 env_calls += git_env
                 forms[json.dumps([g, sub, flags, pos])] += 1
@@ -298,7 +319,11 @@ def main(out_path):
         print(agent, {k: v for k, v in result[agent].items() if k != "forms"}, len(forms))
     with open(out_path, "w") as fh:
         json.dump(result, fh)
+    if daily_path:
+        with open(daily_path, "w") as fh:
+            json.dump(daily_summary(days), fh, indent=1)
+        print(json.dumps(daily_summary(days)))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:3])

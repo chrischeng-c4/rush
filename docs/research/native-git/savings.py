@@ -3,11 +3,13 @@
 
 Usage: python3 savings.py USAGE.json BENCH.json BENCH_WRITES.json [REPLAY.json [REPLAY_TYPICAL.json]]
 Saving per call = CPU(rush forcing external git) - CPU(rush in-process), from the
-benchmark. Commands that were not measured get the rev-parse difference, which is
+benchmark. A second total per size uses git run directly (no rush) as the baseline.
+Per-day figures use results/daily.json. Commands that were not measured get the rev-parse difference, which is
 roughly the cost of starting one git process. Negative values are kept.
 """
 import collections
 import json
+import os
 import sys
 
 usage, reads, writes = (json.load(open(p)) for p in sys.argv[1:4])
@@ -26,37 +28,46 @@ WRITE = {"add": (reads, "add one file"), "commit": (writes, "commit -q -m"), "sw
 NETWORK = {"fetch", "push", "ls-remote", "pull", "clone"}
 
 
+BASELINE = "rush-external"
+daily = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "daily.json")))
+
+
 def delta(row):
-    return row["rush-external"]["cpu_ms"] - row["rush-native"]["cpu_ms"]
+    return row[BASELINE]["cpu_ms"] - row["rush-native"]["cpu_ms"]
 
 
 total_calls = sum(calls.values())
 print(f"git calls: {total_calls}")
-for size in ("small", "medium", "large"):
-    base = delta(reads["sizes"][size]["read"]["rev-parse"])
-    groups = collections.Counter()
-    top = collections.Counter()
-    per_call = {}
-    for sub, n in calls.items():
-        if sub in READ:
-            each = delta(reads["sizes"][size]["read"][READ[sub]])
-        elif sub in WRITE:
-            data, label = WRITE[sub]
-            each = delta(data["sizes"][size]["write"][label])
-        else:
-            each = base
-        per_call[sub] = each
-        group = "network" if sub in NETWORK else "write" if sub in WRITE else "grep" if sub == "grep" else "read/other"
-        groups[group] += n * each / 1000
-        top[sub] += n * each / 1000
-    total = sum(groups.values())
-    print(f"{size}: total {total:.0f} CPU s, {total * 1000 / total_calls:.1f} ms/call; "
-          + ", ".join(f"{g} {v:.0f}" for g, v in groups.most_common()))
-    for label, path in zip(("clean config", "typical config"), sys.argv[4:]):
-        got = 0.0
-        for key, n, native in json.load(open(path))["results"]:
-            sub = json.loads(key)[1]
-            if native and sub not in NETWORK:
-                got += n * per_call[sub] / 1000
-        print(f"   already saved with {label} (local commands only): {got:.0f} CPU s")
-    print("   top:", ", ".join(f"{s} {v:.0f}" for s, v in top.most_common(8)))
+for BASELINE, title in (("rush-external", "vs rush running official git"), ("git", "vs running official git directly")):
+    print(f"== {title}")
+    for size in ("small", "medium", "large"):
+        base = delta(reads["sizes"][size]["read"]["rev-parse"])
+        groups = collections.Counter()
+        top = collections.Counter()
+        per_call = {}
+        for sub, n in calls.items():
+            if sub in READ:
+                each = delta(reads["sizes"][size]["read"][READ[sub]])
+            elif sub in WRITE:
+                data, label = WRITE[sub]
+                each = delta(data["sizes"][size]["write"][label])
+            else:
+                each = base
+            per_call[sub] = each
+            group = "network" if sub in NETWORK else "write" if sub in WRITE else "grep" if sub == "grep" else "read/other"
+            groups[group] += n * each / 1000
+            top[sub] += n * each / 1000
+        total = sum(groups.values())
+        print(f"{size}: total {total:.0f} CPU s, {total * 1000 / total_calls:.1f} ms/call; "
+              + ", ".join(f"{g} {v:.0f}" for g, v in groups.most_common()))
+        for window in ("last_30_days", "last_7_days"):
+            per_day = daily[window]["mean"]
+            print(f"   per day at {per_day} calls ({window} mean): {total * per_day / total_calls:.0f} CPU s")
+        for label, path in zip(("clean config", "typical config"), sys.argv[4:]):
+            got = 0.0
+            for key, n, native in json.load(open(path))["results"]:
+                sub = json.loads(key)[1]
+                if native and sub not in NETWORK:
+                    got += n * per_call[sub] / 1000
+            print(f"   already saved with {label} (local commands only): {got:.0f} CPU s")
+        print("   top:", ", ".join(f"{s} {v:.0f}" for s, v in top.most_common(8)))

@@ -1,22 +1,23 @@
 # 用 Rust 重寫 git：值不值得
 
-研究日期 2026-12-20 至 21，議題 [#165](https://github.com/chrischeng-c4/rush/issues/165)。只做研究與量測，沒有改 `src/`、`tests/` 或相依套件。標為「推測」或「估計」的內容沒有實測。
+研究日期 2026-12-20 至 21（12-21 依獨立審查修訂），議題 [#165](https://github.com/chrischeng-c4/rush/issues/165)。只做研究與量測，沒有改 `src/`、`tests/` 或相依套件。標為「推測」或「估計」的內容沒有實測。
 
 ## 結論與建議
 
-**不建議整個重寫。建議擴充現有的 `src/git/`，順序是：先修正確性，再讓它在一般設定下生效，最後才擴充形式與加速。網路命令永遠交給官方 git。**
+**先修資料遺失錯誤（[#189](https://github.com/chrischeng-c4/rush/issues/189)）。之後不要整個重寫：量真實的回退原因、支援 `include`／`includeIf`，做到這裡就停，等資料支持再擴充。網路命令交給官方 git。**
 
-1. **rush 已經有約 1 萬行原生 git（`src/git/` 共約 1.2 萬行，含單元測試），但多數時候沒有生效。** 把 agent 實際用過的形式放到一次性 repo 重播：最乾淨的設定下 63% 在行程內執行；加上 Git LFS 與幾個常見偏好後剩 17%（扣掉量測用的本機 remote 後約 11%）；全域設定有 `include`／`includeIf` 時是 **0%**（依讀碼，並以 `rev-parse`、`status` 實測確認，不是重播）。量測機器的設定就有 `includeIf`。
-2. **小 repo 的收益主要是省掉行程啟動。** 讀取命令每次約省 5–8 ms CPU（`rev-parse`：rush 原生 3.9 ms，rush 轉呼叫官方 git 9.8 ms）。
-3. **大 repo 上原生實作目前比官方 git 慢（以等待時間算）。** 6 萬檔的 `status`：rush 562 ms，官方 git 158 ms，開 fsmonitor 後 35 ms。rush 是單執行緒，官方 git 會平行掃描。讀取命令的 CPU 時間則相近或較少。
-4. **現有實作有正確性問題。** 除了 #48–#52，本次另外確認：檔案內容改了、但大小與 mtime 不變時，原生 `status` 與 `diff` 看不出來。擴大涵蓋範圍前要先處理。
-5. **整個重寫買不到更多速度。** 速度來自「在行程內執行」、「平行掃描」、「不掃描（檔案監看）」，三者都不需要重寫全部命令。`merge`、`rebase`、`apply`、`stash` 這類長尾命令呼叫少、語意多，重寫的正確性風險最高。
+1. **原生寫入目前可能遺失未提交的修改。** 乾淨檢查沒有比較 ctime，也沒有 racy 檢查。在一次性 repo 重現：原生 `switch` 蓋掉未提交的修改，原生 `worktree remove` 把含修改的整個 worktree 刪掉；官方 git 兩者都看得到修改。修好前這些命令應回退官方 git。
+2. **rush 已經有約 1 萬行原生 git（`src/git/` 共約 1.2 萬行，含單元測試），但多數時候沒有生效。** 把 agent 實際用過的形式重播：最乾淨的設定下 63% 在行程內執行；加上 Git LFS 與幾個常見偏好後剩 17%；全域設定有 `include`／`includeIf` 時是 **0%**。0% 是量測這台機器的設定造成的，不代表每位使用者。
+3. **小 repo 每次讀取省的 CPU 很少。** 和「rush 轉呼叫官方 git」比約省 6–8 ms；和「agent 直接執行官方 git」比只省約 3–5 ms。
+4. **每天的總量也小。** 最近 30 天平均每個有紀錄的日子 1,874 次 git 呼叫。中 repo、全部原生的上限約 **每天 36 CPU 秒**（最近 7 天的量 3,328 次則約 65 秒），其中現有實作能在常見設定下多拿回的約 10 秒。
+5. **大 repo 上原生實作目前比官方 git 慢（以等待時間算）。** 6 萬檔的 `status`：rush 562 ms，官方 git 158 ms，開 fsmonitor 後 35 ms。rush 是單執行緒，官方 git 會平行掃描。
+6. **整個重寫幾乎買不到更多速度。** 長尾命令（`merge`、`rebase`、`apply`、`stash`、`cherry-pick`）約占呼叫的 2%，每天不到 1 CPU 秒。若目標是「完全用 rush 取代 git」而不只是加速，判斷標準不同，見第 6 節。
 
-| 方案 | 判斷 |
+| 方案 | 判斷（以「讓 agent 更快」為目標） |
 |---|---|
-| **A. 擴充現有 `src/git/`** | **採用** |
-| B. 改用 gitoxide（gix） | 現在不採用。日後只在需要替換物件層或 `status` 時再評估 |
-| C. 整個自行重寫 | 不採用 |
+| **A. 擴充現有 `src/git/`** | **採用，但範圍縮小到階段 0–2** |
+| B. 改用 gitoxide（gix） | 現在不採用；階段 2 若自寫 `include` 成本高，可只評估 `gix-config` |
+| C. 整個自行重寫 | 不建議。可以分階段逼近，A 就是它的第一段 |
 | D. 常駐 daemon 快取 index 與物件 | 不採用。沒有檔案監看時省得很少 |
 | E. 保留官方 git，只改呼叫方式與設定 | 部分採用：大 repo 的最大收益來自設定 |
 
@@ -67,9 +68,12 @@ agent 路徑（非互動、stdout 不是 TTY；`worktree add` 例外），且 `g
 
 本次另外看到（沒有另開 issue）：
 
-- **同大小、同 mtime 的修改看不出來。** 在一次性 repo 改寫內容後把 mtime 設回原值，官方 git 顯示 ` M`（它還比對 ctime），rush 的 `status --short` 與 `diff --stat` 沒有輸出。原因在 `worktree_status_for_entry` 只比 size 與 mtime。
+- **乾淨檢查漏掉修改，有資料遺失風險**（已另開 [#189](https://github.com/chrischeng-c4/rush/issues/189)；重現腳本 [`clean_check.sh`](native-git/clean_check.sh)）。`worktree_status_for_entry` 在 size 與 mtime 相符且 nsec 不為 0 時直接當作乾淨。這是兩個不同的缺口：
+  - (a) **沒有比較 ctime。** 改寫內容、大小不變、mtime 還原（`cp -p`、`rsync -t`、`tar` 解壓、`touch -r` 之類會還原 mtime）時，官方 git 顯示 ` M`，rush 沒有。
+  - (b) **沒有 racy 檢查。** 官方 git 對「檔案 mtime 不早於 index 寫入時間」的項目會改比內容。腳本用未來的 mtime 搭配 `core.trustctime=false` 構造出這個條件：官方顯示 ` M`，rush 沒有。自然發生需要在同一個時間戳內修改，APFS 是 ns 精度，機率很低。`worktree_apfs.rs` 的 clone 路徑已有 racy 與 ctime 檢查，`read.rs` 沒有。
+  - 影響：`status`、`diff` 顯示沒有變更；`switch`／`checkout` 的乾淨檢查通過後覆寫檔案（已重現）；`worktree remove` 的乾淨檢查通過後刪掉整個 worktree（已重現）。`worktree add` 的 APFS clone 另有含 ctime 的檢查，漏掉的檔案改由物件寫出，不受影響。
 - **原生 `status` 不回寫 index 的 stat 資料。** 檔案被 `touch`、解壓或複製後，官方 git 重算一次就寫回；rush 每次都重讀全部內容（6 萬檔：每次 2.7 CPU 秒，官方 git 之後每次 0.48 秒）。
-- **寫入沒有呼叫 `fsync`，也沒有 signal 清理**（讀碼，未做當機測試）。`index.lock` 靠 Rust 的 `Drop` 刪除，行程被 signal 終止時不會執行，會留下 lock 檔。
+- **`index.lock` 沒有 signal 清理**（讀碼，未做當機測試）。它靠 Rust 的 `Drop` 刪除，行程被 `SIGTERM` 終止時不會執行。rush 也不呼叫 `fsync`，但官方 git 預設的 `core.fsync` 同樣不 fsync loose object 與 index，`SIGKILL` 下兩者都會留下 lock。比較大的寫入風險是 `switch` 做到一半（#48）。
 
 ### 1.4 APFS worktree
 
@@ -218,20 +222,46 @@ repo 由 `git fast-import` 產生：小 250 檔／100 commit，中 5,000／2,000
 
 shell 回退：`git` 原生不接手時，rush 直接執行官方 git，不會回到 zsh，所以成本就是上表第二列。
 
-**上限**＝使用分布 × 每次（轉呼叫 − 原生）的 CPU 差（[`savings.py`](native-git/savings.py)）。假設 77,219 次呼叫全部能原生，沒量到的命令只算行程啟動的差：
+### 每次省多少：兩種基準
 
-| repo 大小 | 全部原生可省（CPU 秒） | 每次平均 | 最乾淨設定已省 | 常見設定已省 | 其中 `grep` |
+CPU ms，小 repo：
+
+| 命令 | rush 原生 | rush 轉呼叫官方 git | 直接執行官方 git | 對轉呼叫省 | 對直接執行省 |
 |---|---:|---:|---:|---:|---:|
-| 小 | 594 | 7.7 ms | 316 | 59 | 63 |
-| 中 | 1,503 | 19 ms | 642 | 243 | 695 |
-| 大 | 14,402 | 187 ms | 5,760 | 2,736 | 9,594 |
+| `rev-parse HEAD` | 3.9 | 9.8 | 6.8 | 5.9 | 2.9 |
+| `status --short` | 6.8 | 12.7 | 9.4 | 5.9 | 2.6 |
+| `diff` | 6.2 | 13.0 | 9.8 | 6.8 | 3.7 |
+| `log --oneline -20` | 5.1 | 13.4 | 9.9 | 8.3 | 4.8 |
+| `show HEAD:path` | 3.9 | 10.0 | 7.2 | 6.1 | 3.2 |
+
+agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完全不用 rush 比，看「直接執行」。
+
+### 上限
+
+**上限**＝使用分布 × 每次的 CPU 差（[`savings.py`](native-git/savings.py)）。假設所有呼叫都能原生，沒量到的命令只算行程啟動的差。總量是全部紀錄期間（2026-07-09 至 12-21）的 77,219 次，**不是每天**。每天的量用 [`usage.py`](native-git/usage.py) 依時間戳另算（[`results/daily.json`](native-git/results/daily.json)）：
+
+| 期間 | 有紀錄的天數 | 每天平均 | 中位數 | p90 | 最多 |
+|---|---:|---:|---:|---:|---:|
+| 全部 | 113 | 698 | 196 | 2,013 | 8,527 |
+| 最近 30 天 | 28 | 1,874 | 710 | 7,057 | 8,527 |
+| 最近 7 天 | 7 | 3,328 | 2,205 | 8,527 | 8,527 |
+
+量在增加，而且較舊的紀錄有些已經清掉，所以用最近 30 天當基準、7 天當偏高的情境。對「轉呼叫」的上限：
+
+| repo 大小 | 77,219 次合計（CPU 秒） | 每次平均 | 每天（30 天均量） | 每天（7 天均量） | 最乾淨設定已省 | 常見設定已省 | 其中 `grep` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 小 | 594 | 7.7 ms | 14 | 26 | 316 | 59 | 63 |
+| 中 | 1,503 | 19 ms | 36 | 65 | 642 | 243 | 695 |
+
+對「直接執行官方 git」的上限較低：小 repo 356 秒（4.6 ms／次，每天 9 秒），中 repo 1,331 秒（17 ms／次，每天 32 秒）。
 
 讀法：
 
-- 這是 CPU 秒，10 核機器上不等於等待時間。以每天 1 萬次 git 呼叫、中 repo 估計，上限約每天 195 CPU 秒。
-- 大 repo 的數字主要來自單執行緒的 `grep` 與 `diff` 少用 CPU，但換來較長的經過時間。在改成平行之前，不應把它當成「更快」。
-- 網路命令算在內的 48–56 秒實際拿不到（要自己實作傳輸）。
-- 讓現有實作在常見設定下生效，可多拿小 repo 約 260、中約 400 CPU 秒，不需要新增任何命令。
+- 這是 CPU 秒，10 核機器上不等於等待時間。
+- 大 repo 不列總數：它幾乎全部來自單執行緒的 `grep` 與 `diff` 少用 CPU，但等待時間反而較長（`grep` 2,441 對 1,124 ms）。平行化之前不應算成「更快」。
+- 網路命令算在內的部分實際拿不到（要自己實作傳輸）。
+- 讓現有實作在常見設定下生效，可多拿的約是中 repo 400 秒／77,219 次，即 30 天均量下每天約 10 CPU 秒。
+- 這些是單機、負載很高時的量測乘上使用分布，只能當數量級。
 
 ## 5. 相容與安全清單
 
@@ -263,49 +293,98 @@ shell 回退：`git` 原生不接手時，rush 直接執行官方 git，不會�
 
 - git 是 **GPL-2.0-only**（`COPYING` 開頭的聲明）；`xdiff/` 是 LGPL-2.1+。rush 是 MIT。逐段移植或翻譯官方程式碼會讓衍生部分受 GPL 約束。
 - 可行做法：依公開的格式文件（`Documentation/gitformat-*`）與黑箱行為測試獨立實作，或使用 MIT／Apache 的程式庫。執行官方測試套件不影響授權。
-- **建議做一次來源檢查。** `src/git/read.rs` 有一處註解指向 git 的 `wt-status.c`，`--stat` 的 `scale_linear` 與 git `diff.c` 的函式同名、行為相同（公式寫法不同）。要輸出逐字相同，相同的算術在所難免，但本次無法判斷撰寫時是否參照了原始碼。
+- **建議做一次來源檢查（低度疑慮）。** `src/git/read.rs` 有一處註解用 git 的 `wt-status.c` 說明輸出順序，`--stat` 的 `scale_linear` 與 git `diff.c` 的函式同名、行為相同（公式寫法不同）。要輸出逐字相同，相同的算術在所難免。本次沒有逐行比對。做法：
+  - **時間**：階段 1 動到 `read.rs` 之前。
+  - **比對**：一個不寫實作的 session 唯讀比對這兩處與官方原始碼，只回報是否有逐段相似。
+  - **如需改寫**：由另一個沒讀過 git 原始碼的 session，依格式文件與黑箱測試重做；註解改成描述行為，不引用官方檔名。用官方 git 對 `--stat` 的比例縮放做交叉測試。
+  - **決定**：比對結果交給維護者。
 
 ## 6. 方案比較
 
 | | A 擴充現有 | B gitoxide | C 全部重寫 | D daemon 快取 | E 官方 git + 設定 |
 |---|---|---|---|---|---|
-| 新增程式量（估計） | 3–6 千行 | 接合 2–4 千行，仍要自寫大部分命令輸出 | 5–10 萬行以上 | 2–4 千行 | 數百行 |
+| 新增程式量（估計） | 階段 0–2：1.4–2.5 千行；到階段 4：3–6 千行 | 接合 2–4 千行，仍要自寫大部分命令輸出 | 4–9 萬行（算法見下） | 2–4 千行 | 數百行 |
 | 新相依 | 無 | 約 100 個 crate | 無或少 | 無 | 無 |
 | 授權 | MIT | MIT／Apache-2.0 | MIT，來源管理壓力最大 | MIT | 不涉及 |
 | 主要風險 | 正確性、設定語意 | 上游變動、功能缺口 | 寫入遺失資料、永遠追不上官方 | 快取過期給出舊答案 | fsmonitor 常駐程序的資源 |
-| 收益 | 每次 5–8 ms，加平行後大 repo 不再落後 | 與 A 相近 | 與 A 相近（長尾呼叫少） | 小：index 只占 3 ms | 大 repo `status` 最多快一個量級以上 |
+| 速度收益 | 中 repo 上限每天約 36 CPU 秒 | 與 A 相近（推測） | 比 A 每天多不到 1 CPU 秒（估計） | 小：index 只占 3 ms | 大 repo `status` 最多快一個量級以上 |
 
-gitoxide 的實測（0.91.0，只開 `status,revision,blob-diff,sha1`，做 `rev-parse`、`status`、`log` 的小探針）：
+### 方案 C：全部重寫、資料結構不變、保留 APFS worktree
+
+這是原本提出的方向。資料結構不變與保留 APFS 都做得到：`src/git/` 已經直接讀寫官方格式，APFS clone 也已經接在上面。問題只在工作量與相容性。
+
+**行數怎麼估。** 把 git 主線原始碼（`GIT-VERSION-GEN` 為 v2.98.0-rc2，只數行數）中，目前沒有原生實作的主要部分分組相加：
+
+| 部分 | 主要檔案 | git C 行數 |
+|---|---|---:|
+| 歷史改寫：merge、rebase、cherry-pick、revert、stash、apply、am | `merge-ort.c`、`sequencer.c`、`apply.c` 等 | 27,000 |
+| 傳輸：fetch、push、clone、pull、HTTP／SSH、credential | `transport*.c`、`fetch-pack.c`、`http.c` 等 | 24,000 |
+| 寫 pack 與維護：pack-objects、repack、gc、commit-graph | `builtin/pack-objects.c`、`builtin/index-pack.c` 等 | 19,000 |
+| checkout／reset、filter、hooks、簽章、submodule | `unpack-trees.c`、`convert.c`、`submodule.c` 等 | 17,000 |
+| 合計 | | 約 87,000 |
+
+假設 Rust 版是 C 行數的 0.5–1 倍（假設，沒有實測換算率），約 **4–9 萬行**，不含 diff 引擎與 refs 的補強和測試。整個 git 的 `*.c` 與 `builtin/` 約 32 萬行。目前 rush 的非測試 git 程式約 9,700 行；A 做完階段 4 約 1.3–1.6 萬行。C 因此是 A 終點的 3–7 倍。
+
+**長尾命令怎麼測。** 官方 `t/` 有約 1,060 個腳本，檔名含 merge 85 個、rebase 38、apply 42、cherry-pick／revert 18、stash 8（有重疊）。除了跑這些，還需要：
+
+- 同一個 repo 的兩份副本，各跑官方與 rush，比對 refs、index（含衝突 stage）、工作目錄、reflog、`MERGE_HEAD`／`sequencer/` 等狀態檔與 hooks 的呼叫紀錄。
+- 交接測試：rush 停在衝突，官方 `--continue`／`--abort` 能接手；反向亦然。
+- 故障注入：每個寫入步驟中斷行程，之後 `git fsck` 通過、沒有遺失未提交的內容。
+
+**可以分階段逼近 C。** 每個命令在通過上述測試前都回退官方 git，所以不必一次換掉。A 就是第一段：
+
+| 段 | 範圍 | 進入下一段的條件 |
+|---|---|---|
+| C1 | A 的階段 0–4（讀取與常用寫入） | 寫入在故障注入下不遺失資料；`include` 與常見設定下原生比例達標 |
+| C2 | checkout／reset／restore、filter、hooks、簽章 | 相關 `t/` 腳本全過 |
+| C3 | stash、cherry-pick、revert、merge、rebase、apply | 交接測試全過；真實遙測顯示值得 |
+| C4 | 寫 pack、傳輸、gc | 只有在目標是「不需要安裝官方 git」時才做 |
+
+**建議與取捨。** 以速度為目標不建議：C2–C3 換到的是約 2% 的呼叫，而且這些命令多半要執行 hooks，行程啟動省下的比例很小。以「完全取代 git」為目標則可以照上表走，但 AGENTS.md 的 P0 規則是「勿為追求內建率重寫整套 CLI」，需要像 `gws`、`gh`／`glab` 那樣由維護者指定為例外，並接受長期追官方版本的成本。
+
+### 方案 B：gitoxide
+
+版本依 2026-12-21 查到的最新穩定版 0.91.0。實測（只開 `status,revision,blob-diff,sha1`，做 `rev-parse`、`status`、`log` 的小探針）：
 
 - 執行檔 2.8 MB，空的 Rust 程式 0.30 MB；rush 目前 4.3 MB。加入 rush 的實際增量預期小於 2.5 MB（估計）。
 - 冷編譯 CPU 約 197 秒（高負載下經過 335 秒）。要求 Rust 1.95。
 - `rev-parse`、`log` 與 rush 原生相近。大 repo `status` 的 CPU 是 284 ms（rush 545），經過 294 ms（rush 562、git 158）。探針的輸出格式與 git 不同，只比工作量。
-- 依它的 `crate-status.md`，尚缺：`push`、hooks 執行、checkout／switch／reset 的整套流程、merge／rebase 的整套流程、untracked cache、split／sparse index、reftable、簽章 commit。正好是風險最高、rush 也最想交出去的部分。
+
+能力（依主線 `crate-status.md` 與 0.91.0 原始碼，查詢日 2026-12-21）：
+
+- **優點**：`gix-config` 原生解析 `include` 與 `includeIf`（`gitdir`、`gitdir/i`、`onbranch`、`hasconfig`），正是 0% 原生比例的主因。已有低階 checkout、三方與 commit merge、worktree 新增、經網路的 fetch／clone。
+- **缺口**：`push`、hooks 探索與執行、`checkout`／`switch`／`restore`／`reset` 的完整流程、merge 流程的狀態保存與 `--continue`、rebase、stash、apply、untracked cache、split／sparse index、reftable、簽章 commit。多是風險最高的寫入部分。
 
 D 的判斷是推測：大 repo 的成本在 `lstat` 與走訪目錄（合計約 140 ms 經過時間），不在讀 index（3 ms）。快取要省掉掃描就得監看檔案系統，等於重做 git 已有的 fsmonitor。
 
 ## 7. 分階段建議
 
-行數與收益都是估計。每階段沿用 AGENTS.md 的順序（issue、docs、TDD、review）。
+行數與收益都是估計。每階段沿用 AGENTS.md 的順序（issue、docs、TDD、review）。收益以中 repo、30 天均量、對「轉呼叫」計。
 
 | 階段 | 範圍 | 估計程式量 | 預期收益 | 驗收 | 停止條件 |
 |---|---|---|---|---|---|
-| 0 量真實比例 | 原生回退時記錄原因（匿名），納入既有遙測 | 100–200 行 | 之後的決定有依據 | `rush stats` 看得到各原因次數 | — |
-| 1 正確性 | #48–#52、ctime 比對、signal 清理；修好前對應寫入改為回退 | 500–1,000 行 | 無速度收益 | 每個問題一個先失敗的測試；故障注入後 `git fsck` 通過 | 某寫入命令修正成本高於收益就永久回退 |
-| 2 讓它生效 | `include`／`includeIf`；設定只在實際影響該命令時回退；`-c` | 800–1,500 行 | 小 repo 約 +260、中約 +400 CPU 秒（每 77k 次） | 以常見設定重播，原生比例回到 55% 以上；讀取輸出逐字相同 | 某設定的語意無法證明相同就維持回退 |
-| 3 不比官方慢 | `status`／`diff`／`grep` 平行化；回寫 index stat | 800–1,500 行 | 大 repo 的經過時間追上官方 | 中、大 repo 經過時間與 CPU 都不高於官方 git | 做不到就讓超過某檔案數的 repo 回退（建議先做這個簡單版） |
-| 4 高頻形式 | `add -A`、`commit -qm`／`-am`／`-F`、`diff --check`、無旗標 `status`、`merge-base`、`rev-list --count`、`cat-file`、`remote -v`、`stash list` | 1–2 千行 | 原生比例約 +10 個百分點 | 同上 | 單一形式 30 天少於總呼叫 0.3% 就不做 |
+| 1a 止血（先做） | #189；修好前 `switch`、`checkout`、`worktree remove` 回退 | 100–300 行 | 不遺失資料 | #189 的驗收條件 | — |
+| 0 量真實比例 | 原生回退時記錄原因，納入既有的本機遙測 | 100–200 行 | 之後的決定有依據 | `rush stats` 看得到各原因次數 | — |
+| 1b 正確性 | #48–#52、signal 清理；修好前對應寫入回退 | 400–900 行 | 無速度收益 | 每個問題一個先失敗的測試；故障注入後 `git fsck` 通過 | 某寫入命令修正成本高就永久回退 |
+| 2 讓它生效 | `include`／`includeIf`；設定只在實際影響該命令時回退 | 800–1,500 行 | 上限每天約 10 CPU 秒 | 以常見設定重播，原生比例 55% 以上；讀取輸出逐字相同 | 語意無法證明相同就維持回退 |
+| — | **建議停在這裡** | | | | |
+| 3 不比官方慢 | `status`／`diff`／`grep` 平行化；回寫 index stat | 800–1,500 行 | 大 repo 的等待時間追上官方 | 中、大 repo 經過時間與 CPU 都不高於官方 git | 先做「超過檔案數門檻就回退」的簡單版 |
+| 4 高頻形式 | `add -A`、`commit -qm`／`-am`／`-F`、`diff --check`、無旗標 `status` 等 | 1–2 千行 | 原生比例約 +10 個百分點 | 同上 | — |
 
-整體停止點：階段 2 完成後看階段 0 的遙測。如果每天實際省下的 CPU 低於約 100 秒，就停在修好正確性，不再擴充。
+**要不要做階段 3、4。** 依目前的紀錄，全部原生的上限是每天約 36 CPU 秒（7 天均量 65 秒），階段 3、4 只能再拿其中一部分。建議的門檻是：階段 2 上線 30 天後，遙測顯示「還沒拿到的部分」超過每天 100 CPU 秒才繼續（約每天 5,000 次以上且大多落在中型以上 repo）。100 秒是判斷值，不是量出來的；依現在的數字不成立。大 repo 的門檻回退是例外：它修的是「比官方慢」，可以直接做。
+
+階段 2 本身的 CPU 收益也小。做它的理由是現有約 1 萬行在有 `includeIf` 的機器上完全沒用；不打算做，方案 (c)「停止投入」是合理的選擇。
 
 ## 8. 需要維護者決定
 
-1. **方向。** (a) 全部重寫；(b) **依第 7 節擴充，建議**；(c) 停止投入，只保留讀取與 APFS worktree。
-2. **修好前的原生寫入。** (a) 維持現狀；(b) **`switch`、`checkout -b`、`commit`、`fetch` 先交給官方 git，建議**（#48–#52 都在寫入路徑）；(c) 所有寫入永久交給官方，只留 `worktree add`。
-3. **大 repo。** (a) **超過檔案數門檻就回退，建議先做**；(b) 直接做平行掃描；(c) 不處理。
+1. **方向。** (a) 全部重寫（方案 C，分段進行）；(b) **修正確性、做到階段 2，建議**；(c) 停止投入，只保留讀取與 APFS worktree。目標若是完全取代 git，選 (a)。
+2. **修好前的原生寫入。** (a) 維持現狀；(b) **`switch`、`checkout`、`worktree remove`、`commit`、`fetch` 先交給官方 git，建議**（#189、#48–#52）；(c) 所有寫入永久交給官方，只留 `worktree add`。
+3. **大 repo。** (a) **超過檔案數門檻就回退，建議**；(b) 直接做平行掃描；(c) 不處理。
 4. **開了 fsmonitor 的 repo。** (a) 維持全部回退；(b) **只讓 `status`／`diff` 回退，其他照原生，建議**。rush 是否替使用者開 fsmonitor：建議不要，只在文件說明。
-5. **gitoxide。** (a) 現在引入；(b) **不引入，階段 3 再評估 `status`，建議**。
+5. **gitoxide。** (a) 現在引入；(b) **不引入，建議**；階段 2 估出自寫 `include` 的成本後，可只評估 `gix-config`。
 6. **網路命令。** (a) 自行實作傳輸；(b) **永遠交給官方 git，建議**。
+7. **授權來源檢查。** (a) **階段 1 前由不寫實作的 session 比對，建議**（做法見第 5 節）；(b) 不比對，直接由沒讀過官方原始碼的 session 重寫那兩處；(c) 不處理。
+8. **階段 0 的回退原因紀錄。** (a) **只存本機、只記原因代碼與子命令，建議**；(b) 可選擇性上傳彙總。不記引數、路徑或 repo 名稱。
 
 ## 重跑方式
 
@@ -313,7 +392,8 @@ D 的判斷是推測：大 repo 的成本在 `lstat` 與走訪目錄（合計約
 export CARGO_TARGET_DIR=/tmp/cargo-target/rush-native-git
 cargo build --release --locked --bin rush
 bin="$CARGO_TARGET_DIR/release/rush"
-python3 docs/research/native-git/usage.py /tmp/usage.json
+sh docs/research/native-git/clean_check.sh "$bin"   # #189 的重現
+python3 docs/research/native-git/usage.py /tmp/usage.json docs/research/native-git/results/daily.json
 python3 docs/research/native-git/replay.py "$bin" /tmp/usage.json /tmp/replay-work /tmp/replay.json
 REPLAY_CONFIG=typical python3 docs/research/native-git/replay.py "$bin" /tmp/usage.json /tmp/replay-work2 /tmp/replay-typical.json
 python3 docs/research/native-git/bench.py "$bin" /tmp/bench-work /tmp/bench.json
@@ -321,4 +401,4 @@ python3 docs/research/native-git/bench.py "$bin" /tmp/bench-work /tmp/bench-writ
 python3 docs/research/native-git/savings.py /tmp/usage.json /tmp/bench.json /tmp/bench-writes.json /tmp/replay.json /tmp/replay-typical.json
 ```
 
-gix 探針不在 repo 內（不新增相依）。`results/` 的 `usage.json` 只留出現 5 次以上的匿名形式，另附各子命令的總次數，供 `savings.py` 重算第 4 節。
+gix 探針不在 repo 內（不新增相依）。`results/` 的 `usage.json` 只留出現 5 次以上的匿名形式，另附各子命令的總次數，供 `savings.py` 重算第 4 節；`daily.json` 只有每日呼叫次數的統計值。
