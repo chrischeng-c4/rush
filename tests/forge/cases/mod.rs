@@ -2,9 +2,11 @@
 
 mod gh_api;
 mod gh_issue;
+mod gh_missing;
 mod gh_pr;
 mod glab_api;
 mod glab_issue;
+mod glab_missing;
 mod glab_mr;
 
 pub struct Case {
@@ -40,6 +42,7 @@ pub struct Route {
 #[derive(Debug)]
 pub enum Rush {
     /// rush 自己執行；列出的欄位和原版不同，其他相同。
+    /// 只讀取的案例不比較 `requests`（026 第 6.2 節），所以不會列出它。
     Native(&'static [&'static str]),
     /// rush 交給原版。
     Delegated,
@@ -79,9 +82,11 @@ pub fn all() -> Vec<&'static Case> {
     [
         gh_api::CASES,
         gh_issue::CASES,
+        gh_missing::CASES,
         gh_pr::CASES,
         glab_api::CASES,
         glab_issue::CASES,
+        glab_missing::CASES,
         glab_mr::CASES,
     ]
     .into_iter()

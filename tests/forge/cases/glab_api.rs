@@ -57,7 +57,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "api_get",
         args: &["api", "projects/1"],
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..GLAB
     },
     Case {
@@ -97,28 +97,28 @@ pub const CASES: &[Case] = &[
         name: "api_paginate",
         args: &["api", "--paginate", "projects/1/repository/tags"],
         routes: PAGES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..GLAB
     },
     Case {
         name: "api_not_found",
         args: &["api", "projects/2"],
         routes: NOT_FOUND,
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
         name: "api_rate_limit",
         args: &["api", "projects/1"],
         routes: RATE_LIMITED,
-        rush: Rush::Native(&["stdout", "stderr", "requests"]),
+        rush: Rush::Native(&["stdout", "stderr"]),
         ..GLAB
     },
     Case {
         name: "api_hang_up",
         args: &["api", "projects/1"],
         routes: HANG_UP,
-        rush: Rush::Native(&["stderr", "requests"]),
+        rush: Rush::Native(&["stderr"]),
         ..GLAB
     },
     Case {

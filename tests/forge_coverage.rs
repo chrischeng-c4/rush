@@ -136,13 +136,19 @@ fn every_claim_has_a_case_that_uses_it() {
                     c.case
                 );
             }
-            match case.rush {
-                Rush::Native(differs) => assert!(
-                    c.status != "native" || differs.is_empty(),
-                    "{at}: native, but case {} differs in {differs:?}",
-                    c.case
-                ),
-                Rush::Delegated => panic!("{at}: case {} is delegated", c.case),
+            assert!(
+                matches!(case.rush, Rush::Native(_)),
+                "{at}: case {} is delegated",
+                c.case
+            );
+            if c.status == "native" {
+                // 指令本身有終端機輸出，交給原版，所以只有參數可以是原生。
+                assert_ne!(c.name, "-", "{at}: a command is at most partial");
+                let of_tool: Vec<_> = cases.iter().filter(|x| x.tool == tool).copied().collect();
+                assert!(
+                    may_be_native(&of_tool, &c.command, item, &is_error_case),
+                    "{at}: native without matching cases"
+                );
             }
         }
     }
@@ -406,12 +412,23 @@ fn may_be_native(
     flag: &Item,
     is_error: &dyn Fn(&cases::Case) -> bool,
 ) -> bool {
-    let _ = is_error;
-    cases
+    let of_command: Vec<_> = cases
+        .iter()
+        .filter(|c| {
+            let line = words(c.args);
+            line == command || line.starts_with(&format!("{command} "))
+        })
+        .collect();
+    let same = |c: &&&cases::Case| matches!(c.rush, Rush::Native(d) if d.is_empty());
+    let passing: Vec<_> = of_command
         .iter()
         .filter(|c| uses_flag(c.args, &flag.name, &flag.short, &flag.takes))
-        .filter(|c| words(c.args).starts_with(command))
-        .all(|c| matches!(c.rush, Rush::Native(d) if d.is_empty()))
+        .collect();
+    let errors: Vec<_> = of_command.iter().filter(|c| is_error(c)).collect();
+    !passing.is_empty()
+        && !errors.is_empty()
+        && passing.into_iter().all(|c| same(c))
+        && errors.into_iter().all(|c| same(c))
 }
 
 #[test]

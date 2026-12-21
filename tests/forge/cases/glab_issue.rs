@@ -48,13 +48,13 @@ pub const CASES: &[Case] = &[
             "--page",
             "1",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
         name: "issue_list_output",
         args: &["issue", "list", "-R", "acme/demo", "--output", "json"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -104,7 +104,7 @@ pub const CASES: &[Case] = &[
             "json",
             "--all",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -118,7 +118,7 @@ pub const CASES: &[Case] = &[
             "json",
             "--closed",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -133,7 +133,7 @@ pub const CASES: &[Case] = &[
             "--state",
             "closed",
         ],
-        rush: Rush::Native(&["status", "stdout", "stderr", "requests"]),
+        rush: Rush::Native(&["status", "stdout", "stderr"]),
         ..GLAB
     },
     Case {

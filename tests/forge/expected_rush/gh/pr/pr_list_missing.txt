@@ -1,0 +1,15 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|gh: Not Found (HTTP 404)
+|
+--- requests
+|GET /repos/acme/missing/pulls?state=open&per_page=30
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|
+--- files
+|

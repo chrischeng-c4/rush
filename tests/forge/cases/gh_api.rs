@@ -47,7 +47,7 @@ pub const CASES: &[Case] = &[
         name: "api_get",
         args: &["api", "repos/acme/demo"],
         routes: REPO,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -61,7 +61,7 @@ pub const CASES: &[Case] = &[
             "github.com",
         ],
         routes: REPO,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -103,35 +103,35 @@ pub const CASES: &[Case] = &[
         name: "api_graphql",
         args: &["api", "graphql", "-f", "query=query { viewer { login } }"],
         routes: REPO,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
         name: "api_paginate",
         args: &["api", "--paginate", "repos/acme/demo/tags"],
         routes: PAGES,
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..CASE
     },
     Case {
         name: "api_not_found",
         args: &["api", "repos/acme/missing"],
         routes: NOT_FOUND,
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..CASE
     },
     Case {
         name: "api_rate_limit",
         args: &["api", "repos/acme/demo"],
         routes: RATE_LIMITED,
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..CASE
     },
     Case {
         name: "api_hang_up",
         args: &["api", "repos/acme/demo"],
         routes: HANG_UP,
-        rush: Rush::Native(&["stderr", "requests"]),
+        rush: Rush::Native(&["stderr"]),
         ..CASE
     },
     Case {

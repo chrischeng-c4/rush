@@ -130,7 +130,7 @@ pub const CASES: &[Case] = &[
             ".title",
         ],
         routes: JSON_ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -150,7 +150,7 @@ pub const CASES: &[Case] = &[
             ".[].title",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -166,7 +166,7 @@ pub const CASES: &[Case] = &[
         ],
         routes: JSON_ROUTES,
         unordered: true,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -184,14 +184,14 @@ pub const CASES: &[Case] = &[
         ],
         routes: JSON_ROUTES,
         unordered: true,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
         name: "pr_diff",
         args: &["pr", "diff", "17", "-R", "acme/demo"],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -257,7 +257,7 @@ pub const CASES: &[Case] = &[
             "feat/x",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {

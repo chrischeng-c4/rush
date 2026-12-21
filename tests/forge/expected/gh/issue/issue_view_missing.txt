@@ -1,0 +1,16 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|GraphQL: Could not resolve to a Repository with the name 'acme/missing'. (repository)
+|
+--- requests
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"query":"\\n\\tquery IssueByNumber($owner: String!, $repo: String!, $number: Int!) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\thasIssuesEnabled\\n\\t\\t\\tissue: issueOrPullRequest(number: $number) {\\n\\t\\t\\t\\t__typename\\n\\t\\t\\t\\t...on Issue{number,title,id}\\n\\t\\t\\t\\t...on PullRequest{number,title,id}\\n\\t\\t\\t}\\n\\t\\t}\\n\\t}","variables":{"number":99,"owner":"acme","repo":"missing"}}
+|
+--- files
+|

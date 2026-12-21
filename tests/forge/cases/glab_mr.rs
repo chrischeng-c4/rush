@@ -51,7 +51,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "mr_view",
         args: &["mr", "view", "12", "-R", "acme/demo", "-F", "json"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -68,7 +68,7 @@ pub const CASES: &[Case] = &[
             "--page",
             "1",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -101,19 +101,19 @@ pub const CASES: &[Case] = &[
     Case {
         name: "mr_list_all",
         args: &["mr", "list", "-R", "acme/demo", "-F", "json", "--all"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
         name: "mr_list_closed",
         args: &["mr", "list", "-R", "acme/demo", "-F", "json", "--closed"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
         name: "mr_list_merged",
         args: &["mr", "list", "-R", "acme/demo", "-F", "json", "--merged"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -128,7 +128,7 @@ pub const CASES: &[Case] = &[
             "--state",
             "closed",
         ],
-        rush: Rush::Native(&["status", "stdout", "stderr", "requests"]),
+        rush: Rush::Native(&["status", "stdout", "stderr"]),
         ..GLAB
     },
     Case {
@@ -142,7 +142,7 @@ pub const CASES: &[Case] = &[
             "--output-format",
             "json",
         ],
-        rush: Rush::Native(&["status", "stdout", "stderr", "requests"]),
+        rush: Rush::Native(&["status", "stdout", "stderr"]),
         ..GLAB
     },
     Case {

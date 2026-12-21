@@ -581,6 +581,27 @@ fn expected(case: &Case) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// 固定結果的請求裡有沒有寫入：`GET`、`HEAD` 和 GraphQL query 以外的請求。
+fn writes(text: &str) -> bool {
+    let mut graphql = false;
+    for line in Outcome::section(text, "requests").lines() {
+        let Some(line) = line.strip_prefix('|') else {
+            continue;
+        };
+        if line.starts_with("  body: ") {
+            if graphql && line.contains("mutation") {
+                return true;
+            }
+        } else if !line.starts_with(' ') && !line.is_empty() {
+            graphql = line.starts_with("POST ") && line.ends_with("/graphql");
+            if !graphql && !line.starts_with("GET ") && !line.starts_with("HEAD ") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 一次 rush 執行是否符合案例。`original` 與 `rush` 是兩份固定結果，`got` 是這次的結果，
 /// `missed` 是假伺服器沒有路由的請求。
 pub fn judge(
@@ -594,15 +615,20 @@ pub fn judge(
     if !missed.is_empty() {
         return fail(format!("the fake server has no route for {missed:?}"));
     }
-    let now = differs(got, original);
+    // 寫入才比對請求。原版只讀取而 rush 寫入也算寫入。
+    let write = writes(original) || writes(got);
+    let now: Vec<&str> = differs(got, original)
+        .into_iter()
+        .filter(|&f| write || f != "requests")
+        .collect();
     if now != listed {
         return fail(format!(
             "fields that differ are {now:?}, the case lists {listed:?}"
         ));
     }
     match rush {
-        None if !listed.is_empty() => fail("there is no recorded rush result".into()),
-        Some(_) if listed.is_empty() => fail("remove the recorded rush result".into()),
+        None if got != original => fail("there is no recorded rush result".into()),
+        Some(_) if got == original => fail("remove the recorded rush result".into()),
         Some(recorded) if recorded != got => fail(format!(
             "{:?} changed from the recorded rush result\n# recorded\n{recorded}",
             differs(got, recorded)
@@ -628,7 +654,7 @@ pub fn check(case: &'static Case) -> Result<(), String> {
             (Rush::Native(listed), Some(o)) => (*listed, o.text()),
         };
         if env_set("FORGE_RECORD_RUSH") && locale == LOCALES[0] {
-            if listed.is_empty() {
+            if got == original {
                 let _ = std::fs::remove_file(&path);
             } else {
                 write(&path, &got)?;

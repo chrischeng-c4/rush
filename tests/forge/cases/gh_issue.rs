@@ -113,7 +113,7 @@ pub const CASES: &[Case] = &[
             "number,title",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -130,7 +130,7 @@ pub const CASES: &[Case] = &[
             ".title",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -150,7 +150,7 @@ pub const CASES: &[Case] = &[
             ".[].title",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
@@ -266,7 +266,7 @@ pub const CASES: &[Case] = &[
             "closed",
         ],
         routes: ROUTES,
-        rush: Rush::Native(&["requests"]),
+        rush: Rush::Native(&[]),
         ..CASE
     },
     Case {
