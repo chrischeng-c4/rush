@@ -1,6 +1,6 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.2 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.3 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
 本文件是規格與設計。尚未實作任何部分。工作進度只記在 GitHub。
 
@@ -300,9 +300,9 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 「沒有指定時不加 `--headless`」用假的 Chrome 檢查：`CHROME_PATH` 指向只記錄 argv 的程式，清掉 `HEADLESS`，確認 argv 沒有 `--headless`；再分別確認指定旗標與設定 `HEADLESS` 時有。
 - 需要真視窗才能確認的行為，執行前先取得維護者同意。
 
-**A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`。排除時間戳、執行耗時、路徑。這一層不需要 Chrome 與 Node，CI 可跑。
+**A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除輸入輸出路徑與 `output`）。這一層不需要 Chrome 與 Node，CI 可跑。
 
-**B. 端到端（發布前）。** 固定的本機頁面與本機伺服器，雙方都用 `--chrome-flags=--headless`；Lighthouse 13.9.1 與固定版本的 Chrome for Testing；同一台機器、交錯執行各 5 次、比中位數。
+**B. 端到端（發布前）。** 固定的本機頁面與本機伺服器，雙方都用 `--chrome-flags=--headless`；Lighthouse 13.9.1 與固定版本的 Chrome for Testing；同一台機器、交錯執行各 5 次、比中位數。要在閒置的機器上量：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
 | 項目 | 容許誤差（提議） |
 |---|---|
@@ -369,8 +369,8 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 | 1 | 覆蓋表與 fixture：固定頁面、官方結果、比對腳本 | — | 覆蓋表列出全部旗標、audit、artifact 與**負責的子項**，漏項或沒有負責者時測試失敗；fixture 不含本機路徑；重錄腳本先檢查版本 |
 | 2 | 命令列、設定解析、路由（第 2、8 節），含 `--debug-navigation`、`--port`、`--hostname` | 1 | 旗標、錯誤訊息、`--list-*`、結束狀態與固定結果相同；`PATH` 上有 `lighthouse` 時執行它，Node script 缺 `node` 時例外；`true` 的啟動 CPU 無可量測增加 |
 | 3 | Chrome 啟動、CDP pipe、清理（第 6 節） | 2 | 成功、失敗、逾時、SIGINT（130）、SIGTERM（143）後沒有殘留行程與目錄；只用暫存設定檔；危險旗標被拒絕；假的 Chrome 確認未指定時不加 `--headless`、指定旗標或 `HEADLESS` 時有；真的 Chrome 測試一律 headless、不開視窗；沒有畫面時的行為經實測記錄且不卡住 |
-| 4 | 導覽、不需 trace 的 gatherer、json／csv、ICU、讀官方 artifacts（`-A`）、第三方分類（PSL）、壓縮資料機制、聲明、繁體中文、`rush-native` 標示 | 3 | SEO 各項與分數在 A、B 層相同；zlib 資料與來源雜湊相符 |
-| 5 | axe-core 與 accessibility；MPL 義務 | 4 | 各項與分數在 A、B 層相同；release 含原始碼 tarball 與聲明 |
+| 4 | 導覽、不需 trace 的 gatherer、json／csv、ICU、讀官方 artifacts（`-A`）、第三方分類（PSL）、壓縮資料機制、聲明、繁體中文、`rush-native` 標示 | 3 | SEO 的 9 項（`document-title`、`image-alt` 除外）在 A、B 層相同；zlib 資料與來源雜湊相符 |
+| 5 | axe-core 與 accessibility；MPL 義務 | 4 | accessibility 各項與分數在 A、B 層相同；SEO 的 `document-title`、`image-alt` 與 SEO 類別分數也相同；release 含原始碼 tarball 與聲明 |
 | 6 | Trace 擷取與串流、`Scripts`、`SourceMaps` | 4 | artifacts 與官方同一頁面的內容相符；大型 trace 有記憶體上限 |
 | 7 | best-practices | 6 | 各項與分數在 A、B 層相同；可供 weave#117 使用 |
 | 8 | HTML 報告 | 4 | 同一 LHR 產生的報告與官方相同（排除版本字串）；headless 瀏覽器開啟無 console 錯誤 |
@@ -382,7 +382,7 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 | 14 | agentic-browsing（含 axe 的可及性樹與 CLS） | 5、9 | 該類各項相同 |
 | 15 | shim、大小與啟動成本驗收、文件 | 全部 | 增加量在 +4 MB 內；沒有 Node 的機器上 `lighthouse <url>` 產生三種報告 |
 
-**非效能類別能不能先交付：** SEO（項目 4）與 accessibility（項目 5）可以，它們的 audit 都不需要 trace。best-practices 不行，`errors-in-console`、`deprecations`、`geolocation-on-start`、`notification-on-start`、`valid-source-maps`、`baseline` 要先有項目 6。項目 6 只做擷取與 script 對應，不需要效能分析，所以 weave#117 需要的三類仍能在效能工作之前完成（項目 1–7）。
+**非效能類別能不能先交付：** accessibility 與 SEO 在項目 5 之後可以，它們的 audit 都不需要 trace。SEO 的 `document-title` 與 `image-alt` 由 axe-core 計算，所以項目 4 只交付 SEO 的其他 9 項；在項目 5 之前，整個 SEO 類別仍算未支援。best-practices 不行，`errors-in-console`、`deprecations`、`geolocation-on-start`、`notification-on-start`、`valid-source-maps`、`baseline` 要先有項目 6。項目 6 只做擷取與 script 對應，不需要效能分析，所以 weave#117 需要的三類仍能在效能工作之前完成（項目 1–7）。
 
 ## 14. 風險
 
@@ -397,7 +397,7 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 
 ## 附錄 A：audit 清單
 
-預設設定的 163 個。分類欄：P performance、A accessibility、B best-practices、S seo、G agentic-browsing。「trace」類中的 `insights/*` 與 Lantern 指標依第 5 節。
+預設設定的 163 個。官方 `--list-all-audits` 與[覆蓋表](../../tests/fixtures/lighthouse/coverage.tsv)有 167 個：另外 4 個是預設設定不跑的 `autocomplete`、`insights/slow-css-selector-insight`、`oopif-iframe-test-audit`、`predictive-perf`。導覽模式的 LHR 有 162 個，少的是只在 timespan 模式跑的 `interaction-to-next-paint`。分類欄：P performance、A accessibility、B best-practices、S seo、G agentic-browsing。「trace」類中的 `insights/*` 與 Lantern 指標依第 5 節。
 
 | 類別 | 數量 | 做法 |
 |---|---|---|

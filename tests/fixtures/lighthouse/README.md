@@ -15,7 +15,9 @@
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
 
-固定資料約 1.0 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。
+固定資料約 1.2 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。trace 另含錄製機器的硬體型號、系統與 GPU 版本，這些不是個人資料。
+
+覆蓋表的旗標不另列 `--no-*`：負向旗標和它的正向旗標由同一個 sub-issue 負責。audit 有 167 個，比預設設定多 4 個，名稱見規格附錄 A。
 
 ## 情境
 
@@ -35,11 +37,18 @@ python3 scripts/lighthouse-fixtures.py verify
 cargo test --locked --test lighthouse_fixtures
 ```
 
-`verify` 檢查：覆蓋表和 `inventory.json` 完全一致、每一項都有負責者（#170–#183）、固定資料不含本機路徑與使用者名稱、每個情境的官方結果確實包含上表的情況。
+`verify` 檢查：
+
+- 覆蓋表和 `inventory.json` 完全一致，每一項都有負責者（#170–#183）。
+- `inventory.json` 的旗標、audit 和 `official/cli/` 的 `help.txt`、`list-all-audits.json` 一致。
+- 固定資料不含本機路徑、email 位址與常見格式的 token。
+- 每個情境的官方結果確實包含上表的情況。
+
+錄製者的使用者名稱和主機名稱只有錄製的機器知道，所以由 `record` 檢查。要在本機重查，執行 `verify privacy --local-names`。
 
 ## 比對
 
-- A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數與 `runtimeError`。忽略時間戳與耗時。可讀 `.gz`。
+- A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數、`runtimeError`、`runWarnings` 與 `configSettings`（不比輸入輸出路徑與 `output`）。忽略時間戳與耗時。可讀 `.gz`。
 - B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。要在閒置的機器上跑：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
 ## 重錄

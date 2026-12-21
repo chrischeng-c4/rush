@@ -54,6 +54,8 @@ flag	url-file	#181
 flag	verbose	#172
 flag	version	#170
 flag	view	#181
+# accessibility/document-title 與 accessibility/image-alt 也算在 SEO 類別。它們靠 axe-core，
+# 所以由 #173 負責，SEO 類別分數也在 #173 完成。
 audit	accessibility/accesskeys	#173
 audit	accessibility/aria-allowed-attr	#173
 audit	accessibility/aria-allowed-role	#173
