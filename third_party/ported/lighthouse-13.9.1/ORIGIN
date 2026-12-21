@@ -1,7 +1,7 @@
 project: Lighthouse 13.9.1
 version: 13.9.1
-source: https://github.com/GoogleChrome/lighthouse (tag v13.9.1)
-commit: 9f38e86
+source: https://github.com/GoogleChrome/lighthouse (annotated tag v13.9.1, tag object 9f38e86)
+commit: a6af78f
 copyright: Copyright 2016-2021 Google LLC
 license: Apache-2.0
 notice-file: none

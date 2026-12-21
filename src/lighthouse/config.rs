@@ -150,7 +150,15 @@ fn strings(settings: &Json, key: &str) -> Option<Vec<String>> {
 
 fn validate(settings: &Json) -> Result<(), String> {
     const DOCS: &str = "See https://github.com/GoogleChrome/lighthouse/blob/main/docs/emulation.md";
-    let form = settings.get_str("formFactor").unwrap_or_default();
+    // `--form-factor` given twice is an array; a message joins it as JavaScript does.
+    let form = match settings.get("formFactor") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .filter_map(Json::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        other => other.and_then(Json::as_str).unwrap_or_default().to_string(),
+    };
     if form.is_empty() {
         return Err(format!(
             "`settings.formFactor` must be defined as 'mobile' or 'desktop'. {DOCS}"

@@ -181,6 +181,13 @@ fn split(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Was `--no-<name>` given?
+fn negated(parsed: &Parsed, name: &str) -> bool {
+    parsed
+        .values(name)
+        .is_some_and(|v| v.contains(&Value::Bool(false)))
+}
+
 /// `--screenEmulation.*` and `--throttling.*`: an object of numbers and booleans.
 fn object(
     parsed: &Parsed,
@@ -204,15 +211,15 @@ fn object(
     for key in numbers {
         match parsed.member(name, key) {
             None => {}
-            Some(Value::Num(n)) => out.push((key.to_string(), number(*n))),
+            Some([Value::Num(n)]) => out.push((key.to_string(), number(*n))),
             Some(_) => return Err(format!("Invalid value: '{name}.{key}' must be a number")),
         }
     }
     for key in booleans {
         let value = match parsed.member(name, key) {
             None => continue,
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Str(s)) if s == "true" || s == "false" => s == "true",
+            Some([Value::Bool(b)]) => *b,
+            Some([Value::Str(s)]) if s == "true" || s == "false" => s == "true",
             Some(_) => return Err(format!("Invalid value: '{name}.{key}' must be a boolean")),
         };
         out.push((key.to_string(), Json::Bool(value)));
@@ -255,6 +262,9 @@ impl Flags {
             }
         }
         for key in ["onlyAudits", "onlyCategories", "skipAudits"] {
+            if negated(parsed, key) {
+                return Err("value.split is not a function".into());
+            }
             if let Some(items) = parsed.list(key) {
                 set(key, list(split(items)));
             }
@@ -265,7 +275,7 @@ impl Flags {
             let name: Vec<String> = values.iter().map(text).collect();
             let name = name.join(",");
             let unreadable = || format!("--url-file ({name}) cannot be read");
-            if name.is_empty() || values.len() != 1 {
+            if name.is_empty() || values.len() != 1 || negated(parsed, "urlFile") {
                 return Err(unreadable());
             }
             let lines = std::fs::read_to_string(cwd.join(&name)).map_err(|_| unreadable())?;
@@ -278,6 +288,12 @@ impl Flags {
             );
         }
 
+        if negated(parsed, "output") {
+            return Err(
+                "Invalid values. Argument 'output' must be an array from choices \"json\", \"html\", \"csv\""
+                    .into(),
+            );
+        }
         let outputs = split(parsed.list("output").unwrap_or_else(|| vec!["html".into()]));
         if let Some(bad) = outputs
             .iter()
@@ -297,7 +313,11 @@ impl Flags {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            if name.is_empty() || values.len() != 1 || !cwd.join(parent).exists() {
+            if name.is_empty()
+                || values.len() != 1
+                || negated(parsed, "outputPath")
+                || !cwd.join(parent).exists()
+            {
                 return Err(format!("--output-path ({name}) cannot be written to"));
             }
             output_path = Some(name);
@@ -323,7 +343,11 @@ impl Flags {
         )? {
             set("throttling", throttling);
         }
-        if let Some(values) = parsed.values("extraHeaders") {
+        if negated(parsed, "plugins") {
+            return Err("value.split is not a function".into());
+        }
+        // Given twice, `refused` answers.
+        if let Some(values @ [_]) = parsed.values("extraHeaders") {
             set("extraHeaders", extra_headers(values, cwd)?);
         }
 
@@ -332,11 +356,15 @@ impl Flags {
             let Some((_, flag, choices)) = CHOICES.iter().find(|(n, ..)| *n == name) else {
                 continue;
             };
-            for value in parsed.values(name).unwrap_or_default().iter().map(text) {
-                if !choices.contains(&value.as_str()) {
+            for value in parsed.values(name).unwrap_or_default() {
+                let given = match value {
+                    Value::Bool(b) => b.to_string(),
+                    other => format!("\"{}\"", text(other)),
+                };
+                if !choices.contains(&text(value).as_str()) {
                     let choices: Vec<String> = choices.iter().map(|c| format!("\"{c}\"")).collect();
                     bad.push_str(&format!(
-                        "\n  Argument: {flag}, Given: \"{value}\", Choices: {}",
+                        "\n  Argument: {flag}, Given: {given}, Choices: {}",
                         choices.join(", ")
                     ));
                 }
@@ -345,9 +373,12 @@ impl Flags {
         if !bad.is_empty() {
             return Err(format!("Invalid values:{bad}"));
         }
+        // Given twice it is an array, which the check of the settings can refuse.
         for key in ["formFactor", "throttlingMethod"] {
-            if let Some(value) = parsed.values(key).and_then(<[_]>::last) {
-                set(key, json(value));
+            match parsed.values(key) {
+                Some([value]) => set(key, json(value)),
+                Some(values) => set(key, Json::Array(values.iter().map(json).collect())),
+                None => {}
             }
         }
 
@@ -375,14 +406,21 @@ impl Flags {
         }
 
         if let Some(value) = parsed.single("maxWaitForLoad") {
-            set("maxWaitForLoad", json(value));
+            // `--no-max-wait-for-load` is 0.
+            let value = match value {
+                Value::Bool(false) => Json::Int(0),
+                other => json(other),
+            };
+            set("maxWaitForLoad", value);
         }
-        if let Some(value) = parsed.values("additionalTraceCategories") {
-            let joined: Vec<String> = value.iter().map(text).collect();
-            set("additionalTraceCategories", Json::Str(joined.join(",")));
+        if let Some(value) = parsed.single("additionalTraceCategories") {
+            set("additionalTraceCategories", json(value));
         }
-        if let Some(items) = parsed.list("blockedUrlPatterns") {
-            set("blockedUrlPatterns", list(items));
+        if let Some(values) = parsed.values("blockedUrlPatterns") {
+            set(
+                "blockedUrlPatterns",
+                Json::Array(values.iter().map(json).collect()),
+            );
         }
         for key in [
             "disableStorageReset",
@@ -420,8 +458,33 @@ fn extra_headers(values: &[Value], cwd: &Path) -> Result<Json, String> {
     Json::parse(&text).map_err(|_| "Invalid value: 'extra-headers' is not valid JSON".into())
 }
 
+/// Flags that `refused` allows only once; `formFactor` is checked after the settings.
+const ONCE: &[(&str, &str)] = &[
+    ("cliFlagsPath", "--cli-flags-path"),
+    ("maxWaitForLoad", "--max-wait-for-load"),
+    ("throttlingMethod", "--throttling-method"),
+    ("additionalTraceCategories", "--additional-trace-categories"),
+    ("port", "--port"),
+    ("hostname", "--hostname"),
+    ("extraHeaders", "--extra-headers"),
+    (
+        "precomputedLanternDataPath",
+        "--precomputed-lantern-data-path",
+    ),
+    ("lanternDataOutputPath", "--lantern-data-output-path"),
+    ("configPath", "--config-path"),
+    ("preset", "--preset"),
+];
+
 /// Forms that `rush` does not support and does not answer differently.
 fn refused(parsed: &Parsed) -> Option<String> {
+    // Official Lighthouse takes each of these as an array when it is given twice,
+    // and goes wrong later or ignores one of the values. rush does not guess.
+    for (name, flag) in ONCE {
+        if parsed.values(name).is_some_and(|v| v.len() > 1) {
+            return Some(format!("{flag} was given more than once."));
+        }
+    }
     if parsed.flag("debugNavigation") {
         return Some("--debug-navigation is not supported.".into());
     }
@@ -429,7 +492,8 @@ fn refused(parsed: &Parsed) -> Option<String> {
         .values("port")
         .unwrap_or_default()
         .iter()
-        .any(|v| !matches!(v, Value::Num(n) if *n == 0.0) && text(v) != "0")
+        // `--no-port` is port 0.
+        .any(|v| !matches!(v, Value::Num(n) if *n == 0.0) && !matches!(v, Value::Bool(false)))
     {
         return Some(
             "--port is not supported: rush starts its own Chrome and talks to it over a pipe."
@@ -456,8 +520,8 @@ fn refused(parsed: &Parsed) -> Option<String> {
 fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
     let mut experimental = false;
     let path = parsed
-        .values("configPath")
-        .and_then(<[_]>::last)
+        .single("configPath")
+        .filter(|v| !matches!(v, Value::Bool(false)))
         .map(text)
         .filter(|p| !p.is_empty());
     let config = match path {
@@ -465,20 +529,22 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
             Ok(settings) => settings,
             Err(plan) => return plan,
         },
-        None => match parsed.values("preset") {
+        None => match parsed.single("preset") {
             None => Vec::new(),
-            Some([name]) => {
+            Some(name) => {
                 let name = text(name);
                 experimental = name == "experimental";
                 config::preset(&name)
             }
-            Some(_) => return Plan::Refused("--preset was given more than once.".into()),
         },
     };
     let settings = match config::settings(config, flags.settings) {
         Ok(settings) => settings,
         Err(m) => return Plan::Config(m),
     };
+    if parsed.values("formFactor").is_some_and(|v| v.len() > 1) {
+        return Plan::Refused("--form-factor was given more than once.".into());
+    }
     let selection = match config::select(&settings, experimental) {
         Ok(selection) => selection,
         Err(m) => return Plan::Config(m),
@@ -526,6 +592,12 @@ fn config_file(path: &str, cwd: &Path) -> Result<Vec<(String, Json)>, Plan> {
                 ))
             }
             ("settings", Json::Object(entries)) => settings = entries,
+            // What official Lighthouse says of it.
+            ("settings", Json::Null) => {
+                return Err(Plan::Config(
+                    "Cannot convert undefined or null to object".into(),
+                ))
+            }
             (key, _) => {
                 return Err(Plan::Refused(format!(
                     "{path}: the config key '{key}' is not supported yet; \

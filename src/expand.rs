@@ -880,7 +880,7 @@ impl Shell {
             }
         }
         // `lighthouse` can be a tool of rush: run it where the tools are on.
-        if cfg!(target_os = "macos") && self.opts.tools && name == "lighthouse" {
+        if cfg!(target_os = "macos") && name == "lighthouse" {
             return Ok(None);
         }
         // one external command: start it directly, with no intermediate shell process

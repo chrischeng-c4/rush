@@ -2446,8 +2446,9 @@ impl Shell {
                 );
             }
         }
+        // Also with the tools off (`RUSH_EXTERNAL`): a missing program is explained.
         #[cfg(target_os = "macos")]
-        if self.opts.tools && argv[0] == "lighthouse" {
+        if argv[0] == "lighthouse" {
             if let Some(res) = self.lighthouse_command(&argv, &temp) {
                 return self.finish_buffered_launch(
                     res.stdout.as_bytes(),
@@ -2539,6 +2540,7 @@ impl Shell {
     ) -> Option<crate::lighthouse::Output> {
         let found = self.command_path(&argv[0], temp);
         let mut note = String::new();
+        let mut reason = "not found in PATH".to_string();
         if let Some(program) = found {
             let path = match temp.iter().rev().find(|(k, _)| k == "PATH") {
                 Some((_, p)) => p.as_str(),
@@ -2547,15 +2549,15 @@ impl Shell {
             if !crate::lighthouse::lacks_node(&program, path) {
                 return None;
             }
-            note = format!(
-                "rush: lighthouse: {program} needs node, which is not available; rush answers instead.\n"
-            );
+            reason = format!("{program} needs node, which is not available");
+            note = format!("rush: lighthouse: {reason}; rush answers instead.\n");
         }
         if rush_external_enabled(&self.vars, temp) {
             return Some(crate::lighthouse::Output {
                 stdout: String::new(),
-                stderr: "rush: lighthouse: not found in PATH, and RUSH_EXTERNAL=1 asks for the original.\n"
-                    .to_string(),
+                stderr: format!(
+                    "rush: lighthouse: {reason}, and RUSH_EXTERNAL=1 asks for the original.\n"
+                ),
                 status: 127,
             });
         }

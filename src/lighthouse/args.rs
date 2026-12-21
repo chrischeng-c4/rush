@@ -1,6 +1,6 @@
 //! The command line of Lighthouse, as `yargs` reads it.
 //!
-//! Ported from Lighthouse 13.9.1 (`cli/cli-flags.js`), Apache-2.0, Copyright 2016-2020
+//! Ported from Lighthouse 13.9.1 (`cli/cli-flags.js`), Apache-2.0, Copyright 2017
 //! Google LLC; rewritten in Rust for rush. The `yargs` behaviour it relies on is
 //! reproduced from recorded results, see `scripts/lighthouse-cli-cases.mjs`.
 
@@ -132,8 +132,8 @@ impl Parsed {
     }
 
     /// `--name.key` or a key of the object that `--cli-flags-path` gave.
-    pub fn member(&self, name: &str, key: &str) -> Option<&Value> {
-        self.values(&format!("{name}.{key}"))?.last()
+    pub fn member(&self, name: &str, key: &str) -> Option<&[Value]> {
+        self.values(&format!("{name}.{key}"))
     }
 
     pub fn has_members(&self, name: &str) -> bool {
@@ -207,7 +207,7 @@ fn typed(kind: Kind, s: &str) -> Value {
     match kind {
         Kind::Bool => Value::Bool(s == "true"),
         Kind::Str | Kind::Array => Value::Str(s.to_string()),
-        Kind::Num => Value::Num(number(s).unwrap_or(f64::NAN)),
+        Kind::Num => Value::Num(number(s.strip_prefix('+').unwrap_or(s)).unwrap_or(f64::NAN)),
         Kind::Any => match (s, number(s)) {
             ("true", _) => Value::Bool(true),
             ("false", _) => Value::Bool(false),
@@ -235,6 +235,16 @@ fn value_of(name: &str, s: &str) -> Value {
     typed(kind, s)
 }
 
+/// The last letter of a group of short flags; the ones before it are set.
+fn short(parsed: &mut Parsed, letters: &str) -> String {
+    let mut letters: Vec<char> = letters.chars().collect();
+    let last = letters.pop().unwrap_or('-');
+    for c in letters {
+        parsed.push(camel(&c.to_string()), vec![Value::Bool(true)]);
+    }
+    camel(&last.to_string())
+}
+
 pub(super) fn scan(args: &[String]) -> Parsed {
     let mut parsed = Parsed::default();
     let mut i = 0;
@@ -254,7 +264,11 @@ pub(super) fn scan(args: &[String]) -> Parsed {
             None => (false, &arg[1..]),
         };
         if let Some((name, value)) = body.split_once('=') {
-            let name = camel(name);
+            let name = if long {
+                camel(name)
+            } else {
+                short(&mut parsed, name)
+            };
             let values = match value {
                 "" if kind(&name) == Kind::Array => Vec::new(),
                 _ => vec![value_of(&name, value)],
@@ -272,12 +286,7 @@ pub(super) fn scan(args: &[String]) -> Parsed {
         let name = if long {
             camel(body)
         } else {
-            let mut letters: Vec<char> = body.chars().collect();
-            let last = letters.pop().unwrap_or('-');
-            for c in letters {
-                parsed.push(camel(&c.to_string()), vec![Value::Bool(true)]);
-            }
-            camel(&last.to_string())
+            short(&mut parsed, body)
         };
         let next = args.get(i).map(String::as_str).filter(|s| is_value(s));
         let values = match kind(&name) {

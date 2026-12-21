@@ -373,7 +373,12 @@ fn rush_external_from_the_environment() {
     for script in ["lighthouse --version", "x=$(lighthouse --version)"] {
         refuses(&run("1", script), 127, "RUSH_EXTERNAL");
     }
-    is(&run("0", "lighthouse --version"), 0, &official("version.txt"), "");
+    is(
+        &run("0", "lighthouse --version"),
+        0,
+        &official("version.txt"),
+        "",
+    );
 }
 
 #[test]

@@ -34,7 +34,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 | 來源 | 版本 | 授權 | 內容 |
 |---|---|---|---|
 | Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
-| Lighthouse | 13.9.1（commit `9f38e86`） | Apache-2.0，Copyright 2016-2021 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析，以及 `src/lighthouse/data/` 的官方輸出。上游沒有 NOTICE 檔。 |
+| Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2021 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析，以及 `src/lighthouse/data/` 的官方輸出。上游沒有 NOTICE 檔。 |
 | faberline/core | 39a463a | MIT，Copyright (c) 2025 Chris Cheng | `src/google/kube.rs`、`src/google/storage.rs`。同一擁有者的專案，原始碼 adapted 自該 revision。 |
 
 授權全文存在 `third_party/ported/<來源>/LICENSE`，由產生器讀取。每個來源的 `ORIGIN` 檔記錄來源網址、commit、著作權人、授權、已修改的說明，以及 rush 內的檔案清單。新增移植的檔案時，同一個 PR 要更新 `ORIGIN`。

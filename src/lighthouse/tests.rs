@@ -186,19 +186,30 @@ fn a_repeated_flag_is_refused_not_guessed() {
             "--form-factor",
         ),
         (
-            &["u", "--config-path=desktop.json", "--config-path=desktop.json"],
+            &[
+                "u",
+                "--config-path=desktop.json",
+                "--config-path=desktop.json",
+            ],
             "--config-path",
         ),
         (&["u", "--preset=perf", "--preset=perf"], "--preset"),
         (
-            &["u", "--cli-flags-path=flags.json", "--cli-flags-path=flags.json"],
+            &[
+                "u",
+                "--cli-flags-path=flags.json",
+                "--cli-flags-path=flags.json",
+            ],
             "--cli-flags-path",
         ),
     ] {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         match plan(&args, &cwd) {
             Plan::Refused(m) => {
-                assert!(m.contains(needle) && m.contains("more than once"), "{args:?}: {m}")
+                assert!(
+                    m.contains(needle) && m.contains("more than once"),
+                    "{args:?}: {m}"
+                )
             }
             other => panic!("{args:?}: {other:?}"),
         }
