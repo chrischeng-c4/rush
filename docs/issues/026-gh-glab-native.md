@@ -31,7 +31,7 @@
 
 各指令與參數目前的狀態以[覆蓋表](../../tests/forge/status/)為準（[6.1](#61-覆蓋表)）。[#124](https://github.com/chrischeng-c4/rush/issues/124) 對照原版時看到，這些形式目前沒有一個和原版完全相同，所以全部標示為「部分」：
 
-- 寫入的請求不同：`gh` 的 `issue`／`pr` 原版走 GraphQL，rush 走 REST；`gh api` 的 `Accept` 等標頭不同；`glab` 寫入多送 `Accept` 標頭，寫入前的讀取也不同。讀取的請求不同不算差異。
+- 寫入的請求不同：`gh` 的 `issue`／`pr` 原版走 GraphQL，rush 走 REST；`gh api` 的 `Accept` 等標頭不同；`glab` 的 `api`、`issue create`、`mr create`、`mr merge` 部分案例也不同。`glab issue close`、`issue note`、帶標籤的 `issue create`、帶參數的 `mr merge` 案例，寫入請求和原版相同，只少了寫入前的讀取。讀取的請求不同不算差異。
 - 讀取遇到錯誤時，rush 的訊息和原版不同（repo 或 project 不存在的案例）。
 - `gh api`、`glab api` 收到 4xx 時，原版把回應內文印到 stdout，rush 沒有。`gh api --paginate` 的陣列，原版合併成一個，rush 直接串接。`--include` 的狀態列與標頭格式不同。
 - `glab` 的 `-F json`／`--output json`，原版輸出完整的物件，rush 輸出 API 的原始 JSON。`glab issue list -F json` 原版印表格（`-F` 是 `--output-format`），rush 印 JSON。
@@ -198,7 +198,7 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 
 `tests/forge_coverage.rs` 在下列情況失敗：清單和 `help/` 與 `supplement` 重新推出的結果不同；`status/` 指向不存在的項目或案例；案例的參數沒有用到它宣稱的指令或參數；「原生」的項目不符合下面的條件。`tests/forge_compare.rs` 另外對每個宣稱原生形式的指令逐一試它的其他參數，rush 自己處理而覆蓋表沒有列出的參數也會失敗。
 
-- **原生**：非終端機下，該參數由 rush 處理，用到它的案例都和原版相同，而且該指令至少有一個錯誤案例、錯誤案例也都相同。「相同」的範圍見下段。
+- **原生**：非終端機下，該參數由 rush 處理，用到它的案例都和原版相同，而且該指令至少有一個錯誤案例、錯誤案例也都相同。取值的參數（例如 `--json` 的欄位名、`--state` 的值、`--jq` 的運算式）另外要有一個給它錯誤值的案例（案例的 `bad_value` 欄位指出是哪個參數，原版必須失敗），而且相同。「相同」的範圍見下段。
 - **部分**：rush 只處理某些值或組合，或處理了但和原版有差異。
 - **交給原版**：rush 不處理。
 - 指令本身目前最多是「部分」，因為終端機輸出仍交給原版。
@@ -206,13 +206,13 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 「相同」的範圍（維護者 2026-12-21 決定，[#122](https://github.com/chrischeng-c4/rush/issues/122) 共用驗收條件 1）：
 
 - **讀取**：stdout、stderr（含錯誤訊息）、結束狀態和檔案變更相同。請求可以不同，例如原版用 GraphQL、rush 用 REST。
-- **寫入**：上述之外，送出的請求也要相同。案例裡原版或 rush 任一邊送出 `GET`、`HEAD`、GraphQL query 以外的請求，就算寫入；測試由請求內容判斷，不手動標記。
+- **寫入**：上述之外，送出的寫入請求和順序也要相同；寫入前的讀取請求可以不同。`GET`、`HEAD` 和 GraphQL query 是讀取，其他請求（含 GraphQL mutation）是寫入。測試由請求內容判斷，不手動標記；原版只讀取而 rush 寫入，算請求不同。
 
-依這個規則目前沒有「原生」的參數。部分讀取參數的成功案例已經相同，但同一指令的錯誤訊息不同（rush 印 `gh: Not Found (HTTP 404)` 或 `glab: … (HTTP 404)`，原版印 GraphQL 錯誤或 `ERROR` 區塊）；寫入案例的請求都和原版不同。
+依這個規則目前沒有「原生」的參數。`gh` 有部分讀取參數的成功案例已經相同；`glab` 只有 `api --paginate`，它的 `-F json` 輸出和原版不同。這些指令的錯誤訊息都和原版不同（rush 印 `gh: …` 或 `glab: …` 加 `(HTTP 404)`，原版印自己的錯誤訊息），寫入案例裡，寫入請求和原版相同的只有上述幾個 `glab` 案例，而它們的 stdout 或 stderr 不同。
 
 這些檢查的限制：
 
-- CI 沒有固定版本的原版，只能確認 `inventory/` 和已提交的 `help/`、`supplement` 一致。`help/` 與 `supplement` 是否仍和原版一致，要在裝有原版的機器上用 `FORGE_LIVE=1` 確認。
+- CI 沒有固定版本的原版，只能確認 `inventory/` 和已提交的 `help/`、`supplement` 一致。`help/` 與 `supplement` 是否仍和原版一致，要在同時裝有 `gh` 2.72.0 與 `glab` 1.106.0 的機器上用 `FORGE_LIVE=1` 確認；缺任何一個，測試失敗。
 - `FORGE_LIVE=1` 只能確認 `supplement` 列出的項目存在。`--help` 不顯示的 `glab` 別名是從原始碼手寫，漏列時沒有測試會發現。
 - 反向檢查每次只加一個參數，取值的參數只試 `tests/forge/run.rs` 裡固定的一組值。只接受其他值、或要和別的參數一起使用才由 rush 處理的參數，可能少列。
 
@@ -233,7 +233,7 @@ cargo run --example forge_coverage -- generate
 - 案例定義在 [`tests/forge/cases/`](../../tests/forge/cases/)：參數、輸入檔案、假伺服器的回應、rush 的預期（相同、哪些欄位不同、或交給原版）。
 - 假伺服器只聽 localhost（[`tests/common/mock.rs`](../../tests/common/mock.rs)，和其他 `gh`／`glab` 測試共用），記錄方法、路徑、標頭與內文。`HOME`、設定目錄是暫存目錄，token 是 `fake-token-not-real`，代理指向關閉的連接埠。
 - 原版指到假伺服器的方法：`gh` 用設定 `http_unix_socket`（經 Unix socket 送出明文 HTTP，主機仍是 `api.github.com`）；`glab` 在 `config.yml` 對 `GITLAB_HOST` 設 `api_protocol: http`。rush 用 `RUSH_GH_API_BASE`、`RUSH_GLAB_API_BASE`。
-- 比較 stdout、stderr、結束狀態、工作目錄與設定目錄的檔案和權限；寫入案例另比較請求順序與內容（[6.1](#61-覆蓋表)）。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
+- 比較 stdout、stderr、結束狀態、工作目錄與設定目錄的檔案和權限；請求只比較寫入請求的順序與內容（[6.1](#61-覆蓋表)）。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
 - 不比較的部分：連接埠與暫存目錄換成固定文字；JSON 內文忽略鍵的順序；標頭只比較 `Accept`、`Authorization` 的 token（不比 `token`／`Bearer` 寫法）、`Content-Type`（有內文時）、`Private-Token`、`X-GitHub-Api-Version` 和案例自己加的 `X-` 標頭。
 - 原版的結果提交在 [`tests/forge/expected/`](../../tests/forge/expected/)。CI 沒有固定版本的原版，只用固定結果比對 rush。
 - rush 的輸出或請求和原版固定結果不完全相同的案例（含只差讀取請求的），rush 目前的結果另外提交在 [`tests/forge/expected_rush/`](../../tests/forge/expected_rush/)。rush 的結果要和它完全相同，所以在已宣告有差異的欄位裡變得更糟也會失敗。改了 rush 的行為後用 `FORGE_RECORD_RUSH=1 cargo test --locked --test forge_compare` 重錄，並檢查 diff；修到某個欄位和原版相同時，案例列出的欄位也要跟著改。

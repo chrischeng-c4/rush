@@ -187,7 +187,7 @@ pub const CASES: &[Case] = &[
             "--squash-message",
             "Sq",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
 ];

@@ -123,11 +123,11 @@ fn every_claim_has_a_case_that_uses_it() {
                 .iter()
                 .find(|x| x.tool == tool && x.name == c.case)
                 .unwrap_or_else(|| panic!("{at}: no case {}", c.case));
-            let line = words(case.args);
             assert!(
-                line == c.command || line.starts_with(&format!("{} ", c.command)),
-                "{at}: case {} runs `{line}`",
-                c.case
+                runs(tool, case.args, &c.command),
+                "{at}: case {} runs `{}`",
+                c.case,
+                words(case.args)
             );
             if c.name != "-" {
                 assert!(
@@ -169,10 +169,9 @@ fn every_flag_of_a_native_case_is_claimed() {
             if !matches!(case.rush, Rush::Native(_)) {
                 continue;
             }
-            let line = words(case.args);
             let command = commands
                 .iter()
-                .find(|c| line == **c || line.starts_with(&format!("{c} ")))
+                .find(|c| runs(tool, case.args, c))
                 .unwrap_or_else(|| panic!("{tool} {}: no claimed command", case.name));
             for flag in inventory
                 .iter()
@@ -395,7 +394,7 @@ fn every_claimed_read_command_has_an_error_case() {
         !cases.iter().any(|c| {
             c.tool == *tool
                 && matches!(c.rush, Rush::Native(_))
-                && words(c.args).starts_with(command)
+                && runs(tool, c.args, command)
                 && (c.name.starts_with("api_") || c.name.ends_with("_missing"))
                 && is_error_case(c)
         })
@@ -414,10 +413,7 @@ fn may_be_native(
 ) -> bool {
     let of_command: Vec<_> = cases
         .iter()
-        .filter(|c| {
-            let line = words(c.args);
-            line == command || line.starts_with(&format!("{command} "))
-        })
+        .filter(|c| runs(c.tool, c.args, command))
         .collect();
     let same = |c: &&&cases::Case| matches!(c.rush, Rush::Native(d) if d.is_empty());
     let passing: Vec<_> = of_command
@@ -425,8 +421,11 @@ fn may_be_native(
         .filter(|c| uses_flag(c.args, &flag.name, &flag.short, &flag.takes))
         .collect();
     let errors: Vec<_> = of_command.iter().filter(|c| is_error(c)).collect();
+    // 取值的參數另外要有給它錯誤值的案例。
+    let bad_value = flag.takes == "bool" || errors.iter().any(|c| c.bad_value == flag.name);
     !passing.is_empty()
-        && !errors.is_empty()
+        && bad_value
+        && errors.iter().any(|c| c.bad_value.is_empty())
         && passing.into_iter().all(same)
         && errors.into_iter().all(same)
 }
@@ -526,7 +525,14 @@ fn a_command_is_matched_in_full() {
     assert!(!runs("glab", &["ci", "ci", "trace"], "ci"));
 }
 
-/// 案例執行的是不是這個指令。
-fn runs(_tool: &str, args: &[&str], command: &str) -> bool {
-    words(args).starts_with(command)
+/// 案例執行的是不是這個指令：取清單裡符合開頭最長的指令。
+fn runs(tool: &str, args: &[&str], command: &str) -> bool {
+    let line = words(args);
+    table::inventory(tool)
+        .into_iter()
+        .filter(|i| i.kind == "command" && !i.command.is_empty())
+        .map(|i| i.command)
+        .filter(|c| line == *c || line.starts_with(&format!("{c} ")))
+        .max_by_key(String::len)
+        .is_some_and(|c| c == command)
 }

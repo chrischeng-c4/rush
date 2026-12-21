@@ -581,25 +581,55 @@ fn expected(case: &Case) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// 固定結果的請求裡有沒有寫入：`GET`、`HEAD` 和 GraphQL query 以外的請求。
-fn writes(text: &str) -> bool {
-    let mut graphql = false;
-    for line in Outcome::section(text, "requests").lines() {
-        let Some(line) = line.strip_prefix('|') else {
-            continue;
-        };
-        if line.starts_with("  body: ") {
-            if graphql && line.contains("mutation") {
-                return true;
-            }
-        } else if !line.starts_with(' ') && !line.is_empty() {
-            graphql = line.starts_with("POST ") && line.ends_with("/graphql");
-            if !graphql && !line.starts_with("GET ") && !line.starts_with("HEAD ") {
-                return true;
-            }
+/// GraphQL 文件是不是含 mutation 操作。`body` 是請求內文的 JSON。
+fn is_mutation(body: &str) -> bool {
+    let Some((_, rest)) = body.split_once("\"query\":\"") else {
+        // 看不出操作時當成寫入。
+        return true;
+    };
+    let mut query = String::from(" ");
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n' | 'r' | 't') => query.push(' '),
+                Some(other) => query.push(other),
+                None => break,
+            },
+            c => query.push(c),
         }
     }
-    false
+    query.match_indices("mutation").any(|(i, word)| {
+        query[..i].ends_with([' ', '}']) && query[i + word.len()..].starts_with([' ', '(', '{'])
+    })
+}
+
+/// 固定結果裡的寫入請求，依送出順序。`GET`、`HEAD` 和 GraphQL query 是讀取。
+fn writes(text: &str) -> Vec<String> {
+    let mut requests: Vec<String> = Vec::new();
+    for line in Outcome::section(text, "requests").lines() {
+        let line = line.strip_prefix('|').unwrap_or(line);
+        match requests.last_mut() {
+            Some(last) if line.starts_with(' ') => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ if line.is_empty() => {}
+            _ => requests.push(line.to_string()),
+        }
+    }
+    requests.retain(|r| {
+        let head = r.lines().next().unwrap_or("");
+        if head.starts_with("POST ") && head.ends_with("/graphql") {
+            let body = r.lines().find_map(|l| l.strip_prefix("  body: "));
+            // 固定結果把反斜線寫成兩個。
+            body.is_none_or(|b| is_mutation(&b.replace("\\\\", "\\")))
+        } else {
+            !head.starts_with("GET ") && !head.starts_with("HEAD ")
+        }
+    });
+    requests
 }
 
 /// 一次 rush 執行是否符合案例。`original` 與 `rush` 是兩份固定結果，`got` 是這次的結果，
@@ -615,11 +645,13 @@ pub fn judge(
     if !missed.is_empty() {
         return fail(format!("the fake server has no route for {missed:?}"));
     }
-    // 寫入才比對請求。原版只讀取而 rush 寫入也算寫入。
-    let write = writes(original) || writes(got);
-    let now: Vec<&str> = differs(got, original)
+    // 請求只比對寫入的部分和順序；rush 多送寫入也算不同。
+    let now: Vec<&str> = FIELDS
         .into_iter()
-        .filter(|&f| write || f != "requests")
+        .filter(|&f| match f {
+            "requests" => writes(got) != writes(original),
+            _ => Outcome::section(got, f) != Outcome::section(original, f),
+        })
         .collect();
     if now != listed {
         return fail(format!(

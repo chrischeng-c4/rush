@@ -76,7 +76,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "issue_close",
         args: &["issue", "close", "42", "-R", "acme/demo"],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -90,7 +90,7 @@ pub const CASES: &[Case] = &[
             "--message",
             "Done.",
         ],
-        rush: Rush::Native(&["stdout", "requests"]),
+        rush: Rush::Native(&["stdout"]),
         ..GLAB
     },
     Case {
@@ -151,7 +151,7 @@ pub const CASES: &[Case] = &[
             "bug",
             "--yes",
         ],
-        rush: Rush::Native(&["stderr", "requests"]),
+        rush: Rush::Native(&["stderr"]),
         ..GLAB
     },
 ];
