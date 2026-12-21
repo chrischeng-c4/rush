@@ -304,6 +304,79 @@ fn rush_external_does_not_answer() {
 }
 
 #[test]
+fn rush_external_runs_the_installed_one() {
+    let e = Env::new("lh-external-there");
+    e.program("lighthouse", "#!/bin/sh\necho \"OFFICIAL $*\"\n");
+    is(&e.sh("RUSH_EXTERNAL=1 lighthouse a"), 0, "OFFICIAL a\n", "");
+}
+
+/// The installed one is there, but it cannot start: say that, not "not found".
+#[test]
+fn rush_external_with_a_script_without_node() {
+    let e = Env::new("lh-external-node");
+    let path = e.program("lighthouse", "#!/usr/bin/env node\n");
+    let out = e.sh("RUSH_EXTERNAL=1 lighthouse --version");
+    refuses(&out, 127, "needs node");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("RUSH_EXTERNAL"), "{stderr}");
+    assert!(!stderr.contains("not found in PATH"), "{stderr}");
+}
+
+#[test]
+fn the_forms_of_a_node_shebang() {
+    let e = Env::new("lh-shebang");
+    for line in [
+        "#!/usr/bin/env -S node --no-warnings",
+        "#! /usr/bin/env node",
+        "#!/usr/bin/env NODE_OPTIONS=x node",
+    ] {
+        e.program("lighthouse", &format!("{line}\n"));
+        let out = e.sh("lighthouse --version");
+        assert_eq!(text(&out.stdout), official("version.txt"), "{line}");
+        assert!(text(&out.stderr).contains("needs node"), "{line}");
+    }
+}
+
+/// `node` is looked for in the `PATH` of the command, not in that of the shell.
+#[test]
+fn node_is_found_in_the_path_of_the_command() {
+    let e = Env::new("lh-node-path");
+    e.program("lighthouse", "#!/usr/bin/env node\n");
+    let other = e.fx.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("node"), "#!/bin/sh\necho NODE\n").unwrap();
+    std::fs::set_permissions(other.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "PATH={}:{}:/usr/bin:/bin lighthouse a",
+        e.bin().display(),
+        other.display()
+    );
+    is(&e.sh(&script), 0, "NODE\n", "");
+}
+
+/// `RUSH_EXTERNAL` in the environment turns the tools of rush off at startup. The
+/// reason is still given, and `0` does not ask for the original.
+#[test]
+fn rush_external_from_the_environment() {
+    let e = Env::new("lh-external-env");
+    let run = |value: &str, script: &str| {
+        command(RUSH)
+            .args(["-c", script])
+            .current_dir(&e.fx.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RUSH_EXTERNAL", value)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for script in ["lighthouse --version", "x=$(lighthouse --version)"] {
+        refuses(&run("1", script), 127, "RUSH_EXTERNAL");
+    }
+    is(&run("0", "lighthouse --version"), 0, &official("version.txt"), "");
+}
+
+#[test]
 fn the_output_goes_where_the_shell_sends_it() {
     let e = Env::new("lh-shell");
     let version = official("version.txt");

@@ -43,6 +43,27 @@ fn kind(plan: &Plan) -> &'static str {
     }
 }
 
+/// Official Lighthouse takes these as an array and goes wrong later, or ignores
+/// the repetition; rush refuses them.
+fn repeats_a_refused_flag(args: &[String]) -> bool {
+    const FLAGS: &[&str] = &[
+        "--max-wait-for-load",
+        "--throttling-method",
+        "--additional-trace-categories",
+        "--port",
+        "--hostname",
+        "--extra-headers",
+        "--precomputed-lantern-data-path",
+        "--lantern-data-output-path",
+    ];
+    FLAGS.iter().any(|flag| {
+        args.iter()
+            .filter(|a| a.split('=').next() == Some(*flag))
+            .count()
+            > 1
+    })
+}
+
 /// `scripts/lighthouse-cli-cases.mjs` recorded what official Lighthouse does.
 #[test]
 fn command_lines_resolve_as_official_lighthouse() {
@@ -57,6 +78,13 @@ fn command_lines_resolve_as_official_lighthouse() {
             continue;
         }
         let plan = plan(&args, &cwd);
+        if repeats_a_refused_flag(&args) {
+            match &plan {
+                Plan::Refused(m) if m.contains("more than once") => {}
+                other => failures.push(format!("{args:?}: {other:?}, want a refusal")),
+            }
+            continue;
+        }
         let want = case.get_str("kind").unwrap();
         if kind(&plan) != want {
             failures.push(format!("{args:?}: {plan:?}, want {want} {case:?}"));
@@ -139,6 +167,40 @@ fn settings_match_the_recorded_reports() {
                 got.is_some_and(|g| same(g, value)),
                 "{name}: {key} = {got:?}, want {value:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_repeated_flag_is_refused_not_guessed() {
+    let cwd = fixtures().join("cli-cases");
+    for (args, needle) in [
+        // Official Lighthouse would run these with an array as the value.
+        (
+            &[
+                "u",
+                "--form-factor=desktop",
+                "--form-factor=desktop",
+                "--screenEmulation.mobile=false",
+            ][..],
+            "--form-factor",
+        ),
+        (
+            &["u", "--config-path=desktop.json", "--config-path=desktop.json"],
+            "--config-path",
+        ),
+        (&["u", "--preset=perf", "--preset=perf"], "--preset"),
+        (
+            &["u", "--cli-flags-path=flags.json", "--cli-flags-path=flags.json"],
+            "--cli-flags-path",
+        ),
+    ] {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        match plan(&args, &cwd) {
+            Plan::Refused(m) => {
+                assert!(m.contains(needle) && m.contains("more than once"), "{args:?}: {m}")
+            }
+            other => panic!("{args:?}: {other:?}"),
         }
     }
 }

@@ -141,6 +141,30 @@ const list = [
   ['-A'], ['-A', '-G'], [], ['--url-file=urls.txt'], ['--url-file=nofile'], ['u', '--url-file'],
   ['u', '--url-file=nofile', '--output=xml'],
   ['u', '--precomputed-lantern-data-path=x'], ['u', '--fail-fast'],
+  // Flags given twice.
+  ...[['--max-wait-for-load=1', '--max-wait-for-load=2'],
+    ['--form-factor=desktop', '--form-factor=desktop'],
+    ['--form-factor=mobile', '--form-factor=desktop'],
+    ['--throttling-method=devtools', '--throttling-method=provided'],
+    ['--throttling.rttMs=1', '--throttling.rttMs=2'],
+    ['--screenEmulation.width=1', '--screenEmulation.width=2'],
+    ['--screenEmulation.disabled', '--screenEmulation.disabled'],
+    ['--screenEmulation.mobile=true', '--screenEmulation.mobile=false'],
+    ['--additional-trace-categories=a', '--additional-trace-categories=b'],
+    ['--port=0', '--port=0'], ['--hostname=localhost', '--hostname=localhost'],
+    ['-A=x', '-A=y'], ['-G', '-G'], ['--extra-headers={}', '--extra-headers={}'],
+    ['--precomputed-lantern-data-path=a', '--precomputed-lantern-data-path=b'],
+    ['--lantern-data-output-path=a', '--lantern-data-output-path=b'],
+    ['--channel=a', '--channel=b'], ['--url-file=urls.txt', '--url-file=urls.txt'],
+  ].map((args) => ['u', ...args]),
+  // Signs, short groups, negated flags.
+  ...['--max-wait-for-load=+5', '--port=+0', '--screenEmulation.width=+5', '-GA=x',
+    '--no-only-categories', '--no-only-audits', '--no-skip-audits', '--no-output',
+    '--no-blocked-url-patterns', '--no-max-wait-for-load', '--no-port', '--no-config-path',
+    '--no-preset', '--no-form-factor', '--no-throttling-method', '--no-output-path',
+    '--no-locale', '--no-screenEmulation', '--no-throttling', '--no-extra-headers',
+    '--no-url-file', '--no-gather-mode', '--no-additional-trace-categories',
+    '--config-path=null-settings.json'].map((arg) => ['u', arg]),
   // Help, version, lists.
   ['--help'], ['u', '--help'], ['--help', '--output=xml'], ['--preset=x', '--help'], ['help'],
   ['u', 'help'], ['--version'], ['--version', '--preset=x'], ['--help', '--version'],
@@ -162,8 +186,11 @@ async function main() {
     if (text.startsWith('lighthouse <url>')) return {args, kind: 'help'};
     throw new Error(`${args}: unexpected output ${text.slice(0, 200)}`);
   });
+  // Some messages of Node name the directory of the package or of this repository.
+  const portable = (text) => text.replaceAll(pathToFileURL(lighthouse).href, 'lighthouse:')
+    .replaceAll(lighthouse, 'lighthouse:').replaceAll(root, 'rush:');
   fs.writeFileSync(path.join(fixtures, 'official/cli/cases.json'),
-    '[\n' + records.map((r) => JSON.stringify(r)).join(',\n') + '\n]\n');
+    '[\n' + records.map((r) => portable(JSON.stringify(r))).join(',\n') + '\n]\n');
   const help = execFileSync(process.execPath, [path.join(lighthouse, 'cli/index.js'), '--help'],
     {cwd: cases, env, encoding: 'utf-8'});
   fs.writeFileSync(path.join(fixtures, 'official/cli/help-pipe.txt'), help);
