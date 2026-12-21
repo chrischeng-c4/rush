@@ -364,13 +364,20 @@ def record_run(name, lighthouse, env, work, port, out):
     (out / "run.json").write_text(json.dumps(about, indent=1) + "\n")
 
 
+def flags_of(help_text):
+    """The flags that `--help` defines. Its examples and descriptions, which also start
+    lines with `--` in the 80-column output, are not definitions."""
+    definitions = help_text.split("\nExamples:")[0]
+    flags = set(re.findall(r"^(?: {6}|  -\w, )--([\w.-]+)", definitions, re.M))
+    # The parts of --screenEmulation are named only in its description.
+    return flags | set(re.findall(r"--(screenEmulation\.\w+)", definitions))
+
+
 def inventory(lighthouse, env, work, runs):
     code, help_text, stderr = run([lighthouse, "--help"], work, env)
     if code != 0:
         raise Failure(f"--help exited {code}: {stderr}")
-    flags = set(re.findall(r"^\s+(?:-\w, )?--([\w.-]+)", help_text, re.M))
-    # The parts of --screenEmulation are named only in its description.
-    flags |= set(re.findall(r"--(screenEmulation\.\w+)", help_text))
+    flags = flags_of(help_text)
     code, listed, stderr = run([lighthouse, "--list-all-audits"], work, env)
     if code != 0:
         raise Failure(f"--list-all-audits exited {code}: {stderr}")
@@ -401,7 +408,7 @@ def record(out):
             record_cli(lighthouse, env, temp, stage / "cli")
         items = inventory(lighthouse, env, temp, stage / "runs")
         (stage / "inventory.json").write_text(json.dumps(items, indent=1) + "\n")
-        check_privacy([stage])
+        check_privacy([stage], local_names=True)
         versions = {"lighthouse": LIGHTHOUSE_VERSION, "chrome": CHROME_VERSION}
         (stage / "versions.json").write_text(json.dumps(versions, indent=1) + "\n")
         if out.exists():
@@ -417,7 +424,15 @@ def check_coverage(root):
     for kind, size in INVENTORY_SIZE.items():
         if len(set(items.get(kind, []))) != size:
             raise Failure(f"inventory: {len(items.get(kind, []))} {kind}s, expected {size}")
+    cli = root / "official/cli"
+    listed = {
+        "flag": ("help.txt", flags_of((cli / "help.txt").read_text())),
+        "audit": ("list-all-audits.json", set(read_json(cli / "list-all-audits.json")["audits"])),
+    }
     problems = []
+    for kind, (file, names) in listed.items():
+        problems += [f"{file}: {kind} {n} is not in the inventory" for n in names - set(items[kind])]
+        problems += [f"{file}: no {kind} {n}" for n in set(items[kind]) - names]
     seen = set()
     for number, line in enumerate((root / "coverage.tsv").read_text().splitlines(), 1):
         if not line or line.startswith("#"):
@@ -450,13 +465,34 @@ def check_coverage(root):
         raise Failure("coverage:\n  " + "\n  ".join(sorted(set(problems))))
 
 
-def check_privacy(roots):
-    """No path or name of the machine that recorded the fixtures."""
-    patterns = [r"/Users/", r"/home/\w", r"/private/(var|tmp)", r"/var/folders", r"file:///"]
-    names = {os.environ.get("USER", ""), getpass.getuser(), socket.gethostname().split(".")[0]}
-    # Accounts of CI are ordinary words.
-    names -= {"", "root", "runner", "localhost"}
-    patterns += [rf"\b{re.escape(n)}\b" for n in names if len(n) > 3]
+# Local paths, email addresses and the usual shapes of secrets.
+PRIVATE = [
+    r"/Users/",
+    r"/home/\w",
+    r"/private/(var|tmp)",
+    r"/var/folders",
+    r"file:///",
+    r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[A-Za-z]{2,}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{36}",
+    r"\bgithub_pat_\w{50}",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\bAIza[\w-]{35}\b",
+    r"\bsk-(ant-)?[A-Za-z0-9_-]{32}",
+    r"\bxox[abprs]-\d{6}",
+    r"\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY",
+]
+
+
+def check_privacy(roots, local_names=False):
+    """No local path or secret. With `local_names`, also no user or host name of this
+    machine: only the machine that records knows them, and on another one such a name
+    can be an ordinary word."""
+    patterns = list(PRIVATE)
+    if local_names:
+        names = {os.environ.get("USER", ""), getpass.getuser(), socket.gethostname().split(".")[0]}
+        names -= {"", "root", "runner", "localhost"}
+        patterns += [rf"\b{re.escape(n)}\b" for n in names if len(n) > 3]
     wanted = re.compile("|".join(patterns))
     problems = []
     for root in roots:
@@ -524,11 +560,11 @@ def check_scenarios(root):
         raise Failure("scenarios:\n  " + "\n  ".join(problems))
 
 
-def verify(part, root):
+def verify(part, root, local_names=False):
     if part in (None, "coverage"):
         check_coverage(root)
     if part in (None, "privacy"):
-        check_privacy([root / "official", root / "pages"])
+        check_privacy([root / "official", root / "pages"], local_names)
     if part in (None, "scenarios"):
         check_scenarios(root)
 
@@ -538,8 +574,10 @@ def verify(part, root):
 
 def same(a, b):
     """Equal, with a relative error of 0.1% for numbers."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
     number = (int, float)
-    if isinstance(a, number) and isinstance(b, number) and not isinstance(a, bool):
+    if isinstance(a, number) and isinstance(b, number):
         return abs(a - b) <= 0.001 * max(abs(a), abs(b))
     if type(a) is not type(b):
         return False
@@ -548,6 +586,10 @@ def same(a, b):
     if isinstance(a, list):
         return len(a) == len(b) and all(map(same, a, b))
     return a == b
+
+
+# Settings that only say where files are read and written.
+PATH_SETTINGS = {"auditMode", "gatherMode", "output"}
 
 
 def compare_reports(expected, actual):
@@ -565,6 +607,10 @@ def compare_reports(expected, actual):
         expected.get("runtimeError", {}).get("code"),
         actual.get("runtimeError", {}).get("code"),
     )
+    check("runWarnings", expected.get("runWarnings"), actual.get("runWarnings"))
+    a, b = (r.get("configSettings", {}) for r in (expected, actual))
+    for key in sorted((a.keys() | b.keys()) - PATH_SETTINGS):
+        check(f"configSettings: {key}", a.get(key), b.get(key))
     for audit in sorted(expected["audits"].keys() | actual["audits"].keys()):
         a, b = expected["audits"].get(audit), actual["audits"].get(audit)
         if a is None or b is None:
@@ -646,6 +692,7 @@ def main():
     p = sub.add_parser("verify")
     p.add_argument("part", nargs="?", choices=["coverage", "privacy", "scenarios"])
     p.add_argument("--dir", type=Path, default=FIXTURES)
+    p.add_argument("--local-names", action="store_true")
     p = sub.add_parser("record")
     p.add_argument("--out", type=Path, default=FIXTURES / "official")
     p = sub.add_parser("compare")
@@ -663,7 +710,7 @@ def main():
 
     try:
         if args.command == "verify":
-            verify(args.part, args.dir)
+            verify(args.part, args.dir, args.local_names)
         elif args.command == "record":
             record(args.out.resolve())
         elif args.command == "check-argv":
