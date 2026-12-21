@@ -465,3 +465,68 @@ fn native_needs_a_matching_error_case() {
     assert!(!check(&[&OK, &SAME_ERROR, &OTHER_ERROR]));
     assert!(!check(&[&SAME_ERROR]), "no case passes the flag");
 }
+
+/// 取值的參數還要有「給了錯誤值」的案例。
+#[test]
+fn a_value_flag_needs_a_bad_value_case() {
+    const OK: cases::Case = cases::Case {
+        name: "ok",
+        args: &["pr", "view", "1", "--json", "title"],
+        ..cases::CASE
+    };
+    const MISSING: cases::Case = cases::Case {
+        name: "missing",
+        args: &["pr", "view", "2", "--json", "title"],
+        ..cases::CASE
+    };
+    const BAD: cases::Case = cases::Case {
+        name: "bad",
+        args: &["pr", "view", "1", "--json", "nope"],
+        bad_value: "--json",
+        ..cases::CASE
+    };
+    const BAD_DIFFERS: cases::Case = cases::Case {
+        rush: Rush::Native(&["stderr"]),
+        ..BAD
+    };
+    let flag = Item {
+        kind: "flag".into(),
+        command: "pr view".into(),
+        name: "--json".into(),
+        short: String::new(),
+        takes: "value".into(),
+        default: String::new(),
+        visibility: "public".into(),
+    };
+    let is_error = |c: &cases::Case| c.name != "ok";
+    let check = |cases: &[&cases::Case]| may_be_native(cases, "pr view", &flag, &is_error);
+    assert!(!check(&[&OK, &MISSING]), "no bad value case");
+    assert!(check(&[&OK, &MISSING, &BAD]));
+    assert!(!check(&[&OK, &MISSING, &BAD_DIFFERS]));
+    assert!(!check(&[&OK, &BAD]), "no other error case");
+}
+
+/// 標成錯誤值的案例確實傳了那個參數，而且原版失敗。
+#[test]
+fn a_bad_value_case_passes_the_flag_and_fails() {
+    for c in cases::all() {
+        if !c.bad_value.is_empty() {
+            assert!(c.args.contains(&c.bad_value), "{} {}", c.tool, c.name);
+            assert!(is_error_case(c), "{} {}", c.tool, c.name);
+        }
+    }
+}
+
+#[test]
+fn a_command_is_matched_in_full() {
+    assert!(runs("gh", &["pr", "view", "1"], "pr view"));
+    assert!(!runs("gh", &["pr", "checkout", "1"], "pr check"));
+    // `ci ci trace` 不是 `ci`，也不是 `ci ci`。
+    assert!(runs("glab", &["ci", "ci", "trace"], "ci ci trace"));
+    assert!(!runs("glab", &["ci", "ci", "trace"], "ci"));
+}
+
+/// 案例執行的是不是這個指令。
+fn runs(_tool: &str, args: &[&str], command: &str) -> bool {
+    words(args).starts_with(command)
+}

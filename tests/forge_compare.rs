@@ -130,3 +130,55 @@ fn only_writes_compare_the_requests() {
     // 只差讀取請求時，rush 的固定結果仍然要有。
     assert!(forge::run::judge(&[], &graphql_read, None, &rest_read, &[]).is_err());
 }
+
+fn requests(list: &[&str]) -> String {
+    sent(&list.join("\n|"), "a")
+}
+
+/// 寫入案例只比對寫入請求和它們的順序；寫入前的讀取可以不同。
+#[test]
+fn a_write_case_compares_only_the_writes() {
+    let judge = |original: &str, rush: &str, listed: &[&str]| {
+        forge::run::judge(listed, original, Some(rush), rush, &[])
+    };
+    let original = requests(&[QUERY, "PUT /a", "DELETE /b"]);
+    judge(
+        &original,
+        &requests(&[GET, GET, "PUT /a", "DELETE /b"]),
+        &[],
+    )
+    .unwrap();
+    for other in [
+        requests(&[GET, "DELETE /b", "PUT /a"]),
+        requests(&[GET, "PUT /a"]),
+        requests(&[GET, "PUT /a", "PUT /a", "DELETE /b"]),
+        requests(&[GET, "PUT /a\n|  body: {\"x\":1}", "DELETE /b"]),
+    ] {
+        assert!(judge(&original, &other, &[]).is_err(), "{other}");
+        judge(&original, &other, &["requests"]).unwrap();
+    }
+}
+
+/// GraphQL 都是 `POST`，依操作是 query 或 mutation 分讀寫。
+#[test]
+fn graphql_is_a_write_only_for_a_mutation() {
+    let judge = |body: &str| {
+        let original = sent(GET, "a");
+        let rush = sent(&format!("POST /graphql\n|  body: {body}"), "a");
+        forge::run::judge(&[], &original, Some(&rush), &rush, &[])
+    };
+    for read in [
+        r#"{"query":"query Q{__schema{mutationType{name}}}"}"#,
+        r#"{"query":"{viewer{login}}"}"#,
+        r#"{"query":"query Q($t:String){a}","variables":{"t":"mutation M{x}"}}"#,
+    ] {
+        judge(read).unwrap_or_else(|e| panic!("{read}: {e}"));
+    }
+    for write in [
+        r#"{"query":"mutation{x}"}"#,
+        r#"{"query":"\\n\\tmutation M($i:I!){x(input:$i){id}}"}"#,
+        r#"{"query":"fragment f on R{id} mutation M{x{...f}}"}"#,
+    ] {
+        assert!(judge(write).is_err(), "{write}");
+    }
+}

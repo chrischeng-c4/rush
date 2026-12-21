@@ -21,6 +21,8 @@ pub struct Case {
     pub tty: bool,
     /// 原版同時送出多個請求、順序不固定時，比較前先排序。
     pub unordered: bool,
+    /// 這個案例刻意給它錯誤值的參數（長名稱）；不是就空字串。
+    pub bad_value: &'static str,
 }
 
 /// 假伺服器的一個回應。
@@ -57,6 +59,7 @@ pub const CASE: Case = Case {
     rush: Rush::Native(&[]),
     tty: false,
     unordered: false,
+    bad_value: "",
 };
 
 pub const fn route(method: &'static str, path: &'static str, reply: &'static str) -> Route {
