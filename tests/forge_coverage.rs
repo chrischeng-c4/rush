@@ -345,3 +345,48 @@ fn committed_help_matches_the_installed_original() {
         assert!(stale.is_empty(), "{tool}: stale {stale:?}");
     }
 }
+
+/// 原版的固定結果是失敗的案例。
+fn is_error_case(c: &cases::Case) -> bool {
+    let path = table::root()
+        .join("expected")
+        .join(c.tool)
+        .join(c.args[0])
+        .join(format!("{}.txt", c.name));
+    !std::fs::read_to_string(path)
+        .expect("fixture")
+        .starts_with("--- status\n|0\n")
+}
+
+/// 「原生」要求錯誤也相同，所以每個讀取指令都要有錯誤案例。
+#[test]
+fn every_claimed_read_command_has_an_error_case() {
+    let cases = cases::all();
+    let missing: Vec<String> = [
+        ("gh", "api"),
+        ("gh", "issue view"),
+        ("gh", "issue list"),
+        ("gh", "pr view"),
+        ("gh", "pr list"),
+        ("gh", "pr checks"),
+        ("gh", "pr diff"),
+        ("glab", "api"),
+        ("glab", "mr view"),
+        ("glab", "mr list"),
+        ("glab", "issue view"),
+        ("glab", "issue list"),
+    ]
+    .into_iter()
+    .filter(|(tool, command)| {
+        !cases.iter().any(|c| {
+            c.tool == *tool
+                && matches!(c.rush, Rush::Native(_))
+                && words(c.args).starts_with(command)
+                && (c.name.starts_with("api_") || c.name.ends_with("_missing"))
+                && is_error_case(c)
+        })
+    })
+    .map(|(t, c)| format!("{t} {c}"))
+    .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}

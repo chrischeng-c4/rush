@@ -98,3 +98,35 @@ fn a_request_without_a_route_is_an_error() {
     .unwrap_err();
     assert!(err.contains("GET /nowhere"), "{err}");
 }
+
+fn sent(request: &str, stdout: &str) -> String {
+    format!("--- status\n|0\n--- stdout\n|{stdout}\n--- stderr\n|\n--- requests\n|{request}\n--- files\n|\n")
+}
+
+const GET: &str = "GET /repos/a/b";
+const QUERY: &str = "POST /graphql\n|  body: {\"query\":\"query Q{viewer{login}}\"}";
+const MUTATION: &str = "POST /graphql\n|  body: {\"query\":\"mutation M{x}\"}";
+
+/// 讀取的請求可以不同；寫入的請求要相同。
+#[test]
+fn only_writes_compare_the_requests() {
+    let judge = |original: &str, rush: &str, listed: &[&str]| {
+        forge::run::judge(listed, original, Some(rush), rush, &[])
+    };
+    let graphql_read = sent(QUERY, "a");
+    let rest_read = sent(GET, "a");
+    judge(&graphql_read, &rest_read, &[]).unwrap();
+    for (original, rush) in [
+        (MUTATION, "PATCH /repos/a/b"),
+        ("POST /repos/a/b", "PUT /repos/a/b"),
+        // 原版只讀取，rush 卻寫入。
+        (GET, "DELETE /repos/a/b"),
+        (QUERY, MUTATION),
+    ] {
+        let (original, rush) = (sent(original, "a"), sent(rush, "a"));
+        assert!(judge(&original, &rush, &[]).is_err(), "{original}{rush}");
+        judge(&original, &rush, &["requests"]).unwrap();
+    }
+    // 只差讀取請求時，rush 的固定結果仍然要有。
+    assert!(forge::run::judge(&[], &graphql_read, None, &rest_read, &[]).is_err());
+}
