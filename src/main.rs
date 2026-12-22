@@ -18,6 +18,7 @@ mod daemon;
 mod editor;
 mod env_boot;
 mod expand;
+mod forge;
 pub mod form;
 mod forward;
 mod fs_tools;

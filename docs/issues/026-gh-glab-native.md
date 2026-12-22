@@ -20,7 +20,7 @@
 
 ## 2. 目前的實際狀況
 
-依 2026-12-20 的原始碼（[`src/gh.rs`](../../src/gh.rs)、[`src/glab.rs`](../../src/glab.rs)、[`src/shell.rs`](../../src/shell.rs)、[`src/daemon.rs`](../../src/daemon.rs)、[`src/guard.rs`](../../src/guard.rs)）。
+依 2026-12-20 的原始碼（`src/gh.rs`、`src/glab.rs`（#125 之後是 [`src/gh/`](../../src/gh)、[`src/glab/`](../../src/glab)）、[`src/shell.rs`](../../src/shell.rs)、[`src/daemon.rs`](../../src/daemon.rs)、[`src/guard.rs`](../../src/guard.rs)）。
 
 ### 2.1 已原生的形式
 
@@ -67,7 +67,7 @@ daemon 把取得的 token 只放在記憶體，最多 10 分鐘、32 筆；`host
 
 ### 3.1 模組切分
 
-`src/gh.rs` 約 5,600 行（用戶端解析、daemon 端執行、測試各約三分之一），`src/glab.rs` 約 3,500 行。目前新增一個指令要改同一個檔案的兩處分派，平行開發必然衝突。提議在 [#125](https://github.com/chrischeng-c4/rush/issues/125) 改成：
+改動前 `src/gh.rs` 約 5,600 行（用戶端解析、daemon 端執行、測試各約三分之一），`src/glab.rs` 約 3,500 行。目前新增一個指令要改同一個檔案的兩處分派，平行開發必然衝突。提議在 [#125](https://github.com/chrischeng-c4/rush/issues/125) 改成：
 
 ```
 src/forge/            gh 與 glab 共用層
@@ -143,6 +143,76 @@ src/glab/
 - 互動畫面以 PTY 測試（[#125](https://github.com/chrischeng-c4/rush/issues/125)），不開視窗。
 - 互動模式的 rush 也要能原生執行 `gh`／`glab`：工具在子行程執行，保留工作控制（[路線圖](../roadmap.md#4-每個內建命令與回退的規則)規則 7）。
 - 不經 rush shell 直接啟動 `gh`、`glab` 的程式需要 shim，在 [#140](https://github.com/chrischeng-c4/rush/issues/140)、[#150](https://github.com/chrischeng-c4/rush/issues/150) 處理。
+
+## 3A. #125 共用基礎的設計
+
+### 3A.1 分批
+
+#125 的內容（參數、說明、輸出、互動、連線、執行位置、登記）一次做完，審查範圍太大，而且互動與連線目前沒有任何指令會用到。第一批做指令群組開工前必須有的部分，其餘列為 #125 之下的後續：
+
+| 批次 | 內容 | 理由 |
+|---|---|---|
+| 第一批 | 依群組拆檔、指令表登記、參數解析、guard 與補全的登記、找出真正的原版、用戶端行程執行、輸出的共用規則（終端機偵測、色彩設定、表格、截斷、相對時間） | 指令群組（#127–#131）一開工就要改這些地方，之後再改會讓平行的分支衝突 |
+| 後續 A | `--jq` 完整 `gojq` 行為、`--template`、Markdown、分頁程式 | 各是獨立的相容性工作；第一個需要終端機輸出的指令群組開工前完成 |
+| 後續 B | 提示、確認、編輯器、瀏覽器與它們的 PTY 測試 | 目前沒有原生指令會互動；終端機形式仍交給原版 |
+| 後續 C | GitHub Enterprise、自架 GitLab、代理、自訂 CA、速率限制、分頁 | 需要各自的假伺服器案例；現有行為不變 |
+| 後續 D | 各指令的 `--help` 與 help topics 文字 | 解析器已能回報「要求說明」；文字由各群組放進自己的指令表 |
+
+### 3A.2 檔案與登記
+
+```
+src/forge/          共用層：spec.rs（指令表型別）、args.rs（解析）、registry.rs（查表、guard、補全）、
+                    original.rs（找原版）、output.rs（終端機、表格、時間）、exec.rs（群組登記與執行位置）
+src/gh/             mod.rs（入口、群組登記）、daemon.rs（daemon 端共用）、api.rs、issue.rs、pr.rs；
+                    auth、run、repo、release、search、project、secrets、extension、codespace、
+                    attestation 是空模組
+src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci、repo、runner、stack、
+                    extras 是空模組
+```
+
+每個群組檔案輸出一個 `GROUP`：指令表（路徑與別名、參數、互斥組、破壞性理由）、用戶端的 `build`（把解析結果做成請求；回 `None` 表示交給原版），以及 daemon 端依請求 `kind` 執行的 `read`、`write`。`mod.rs` 已登記全部群組，新增指令只改自己的群組檔案。
+
+3.1 的 `spec.rs`、`args.rs`、`output/` 之外，`prompt.rs`、`http.rs`、`rpc.rs`、`repo.rs`、`store.rs` 由需要它們的後續批次建立。
+
+### 3A.3 參數解析
+
+規則比照原版使用的 cobra／pflag：`--x=y`、`--x y`、`-x y`、`-xy`、`-x=y`、短旗標合併（`-ab`）、`--flag=false`、清單型參數可重複並以逗號分隔、`--` 之後都是位置參數、重複的單值參數以最後一個為準。解析結果有三種：可執行、要求說明（`--help`／`-h`）、錯誤（未知參數、缺值、布林值錯誤、互斥參數；訊息與原版相同）。後兩種目前都在送出任何請求前交給原版。
+
+### 3A.4 guard 與補全
+
+- 指令表只能宣告「破壞性」。`src/guard.rs` 仍是唯一做最終判斷的地方：它把自己的判斷和登記的判斷取較嚴的一個，所以登記不能放寬任何既有規則。非破壞性的指令不影響判斷。
+- 補全在既有的子指令清單上，加上指令表中的子指令與參數。只在互動模式呼叫。畫面樣式不變。
+
+### 3A.5 找出真正的原版
+
+依呼叫端的 `PATH` 尋找，跳過 `RUSH_SHIM_DIR`，也跳過解析符號連結後和目前執行檔相同的檔案。`gh`／`glab` 交給原版時用找到的路徑啟動；找不到就回報找不到（exit 127）。`RUSH_EXTERNAL=1` 而找不到原版時說明原因。查找結果隨請求傳給 daemon，daemon 用它執行 `gh auth token`、`glab auth status`；請求沒有帶（呼叫端找不到原版）時，daemon 依自己的 `PATH` 找，同樣跳過 rush。互動模式下交給原版時也用同一個查找。
+
+### 3A.6 執行位置
+
+原版存在時，daemon 不可用就照舊交給原版（輸出和原版相同，不改變既有行為）。找不到原版時，用戶端行程自己載入 `libcurl`，執行和 daemon 相同的函式：daemon 連不上，或 daemon 回覆「交給原版」（表示沒有送出）才走這條路。寫入請求交給 daemon 後沒有收到完整回覆時，回報可能已完成，不在用戶端重送。
+
+### 3A.7 成本
+
+指令表是唯讀靜態資料，只在命令名稱是 `gh`、`glab`（含 guard 判斷與互動補全）時讀取。不加啟動時的初始化。第一批沒有互動元件；`gh`、`glab` 的程式不引用行編輯器、互動模式、補全與歷史模組。終端機輸出規則在第一批還沒有指令使用，終端機形式仍交給原版。
+
+### 3A.8 第一批改變的行為
+
+- 解析器接受 pflag 的其他寫法（例如 `--head=x`、`-sd`），原本交給原版的部分形式改由 rush 執行。
+- 仍交給原版：沒有 `-R`／`--repo` 的 `pr merge --delete-branch`（原版還會切換分支、刪本機分支），以及帶 `@me` 的 `issue list --assignee`。
+- `pr list --head` 依分支名篩選。REST 的 `head` 參數只接受 `owner:branch`，其他值會被忽略。空字串等於沒有篩選。
+- 找不到原版時，指令替換裡的 `gh`／`glab` 在開啟內建工具的子行程執行。
+
+### 3A.9 量測（2026-12-22）
+
+macOS、release 版、改動前（`da1e4e8`）與改動後交錯執行，每個腳本 2000 對，CPU 是 `wait4` 的 user＋sys，做兩輪：
+
+| 腳本（`rush -c`） | 改動前 CPU 平均 | 改動後減改動前（95% 信賴區間） | 最大常駐記憶體中位數（前／後） |
+|---|---|---|---|
+| `true` | 2.33 ms | +0.001、−0.005 ms（±0.010） | 2640／2624 KiB |
+| `echo`、`$(pwd)`、`[ ]` | 2.31–2.37 ms | −0.008、−0.005 ms（±0.010） | 2864／2848 KiB |
+| `/bin/ls / \| grep -c .` | 3.87–4.01 ms | −0.006、+0.016 ms（±0.018） | 3008／3008 KiB |
+
+執行檔從 4,709,248 位元組變成 4,676,464 位元組（量測時的建置）。
 
 ## 4. 登入與憑證
 

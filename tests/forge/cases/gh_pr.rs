@@ -52,7 +52,7 @@ const ROUTES: &[Route] = &[
     route(
         "GET",
         "/repos/acme/demo/pulls",
-        r#"[{"number":17,"title":"Fast path","state":"open"}]"#,
+        r#"[{"number":17,"title":"Fast path","state":"open","head":{"ref":"feat/x"}}]"#,
     ),
     route("GET", "/repos/acme/demo", r#"{"default_branch":"main"}"#),
     route(

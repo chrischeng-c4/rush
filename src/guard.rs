@@ -26,6 +26,7 @@
 mod remote;
 
 use crate::ast::*;
+use crate::forge::spec::Command as ForgeCommand;
 use crate::parser;
 use remote::Host;
 use std::cell::{Cell, RefCell};
@@ -441,8 +442,21 @@ impl Guard {
             }
             "find" | "gfind" | "bfs" => self.find(args),
             "git" => self.git(args),
-            "gh" => self.gh(args).join(self.remote(Host::GitHub, args)),
-            "glab" => self.glab(args).join(self.remote(Host::GitLab, args)),
+            // A registration is joined with the guard's own verdict: it only tightens.
+            "gh" => self
+                .gh(args)
+                .join(registered(
+                    &crate::forge::exec::tables(crate::gh::GROUPS),
+                    args,
+                ))
+                .join(self.remote(Host::GitHub, args)),
+            "glab" => self
+                .glab(args)
+                .join(registered(
+                    &crate::forge::exec::tables(crate::glab::GROUPS),
+                    args,
+                ))
+                .join(self.remote(Host::GitLab, args)),
             "eval" => {
                 let mut text = String::new();
                 for a in args {
@@ -1930,6 +1944,14 @@ pub fn deny_argv(argv: &[String]) -> Option<String> {
     }
 }
 
+/// 指令表登記的判斷。
+fn registered(tables: &[&[ForgeCommand]], args: Words) -> Verdict {
+    match crate::forge::registry::destructive(tables, args) {
+        Some(reason) => Verdict::Deny(reason.into()),
+        None => Verdict::Allow,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2293,6 +2315,30 @@ mod tests {
         ] {
             assert!(deny_text(text).is_some(), "expected deny_text for {text}");
         }
+    }
+
+    #[test]
+    fn a_registration_can_only_tighten_the_verdict() {
+        const TABLE: &[ForgeCommand] = &[ForgeCommand {
+            destructive: Some("`gh repo delete' deletes a repository"),
+            ..ForgeCommand::new(&["repo", "delete"], &[])
+        }];
+        let words = |line: &str| -> Vec<Option<String>> {
+            line.split(' ').map(|w| Some(w.to_string())).collect()
+        };
+        let deny = Verdict::Deny("`gh repo delete' deletes a repository".into());
+        assert_eq!(registered(&[TABLE], &words("repo delete a/b")), deny);
+        assert_eq!(registered(&[TABLE], &words("repo view")), Verdict::Allow);
+        // Joined with what the guard says by itself, the stricter one stays.
+        let own = Verdict::Deny("own".into());
+        assert_eq!(
+            own.clone().join(registered(&[TABLE], &words("repo view"))),
+            own
+        );
+        assert_eq!(
+            Verdict::Allow.join(registered(&[TABLE], &words("repo delete"))),
+            deny
+        );
     }
 }
 
