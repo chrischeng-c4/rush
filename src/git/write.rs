@@ -815,33 +815,14 @@ fn insert_tree_node(
     }
 }
 
-fn git_tree_name_cmp(
-    a_name: &[u8],
-    a_is_dir: bool,
-    b_name: &[u8],
-    b_is_dir: bool,
-) -> std::cmp::Ordering {
-    let min_len = a_name.len().min(b_name.len());
-    match a_name[..min_len].cmp(&b_name[..min_len]) {
-        std::cmp::Ordering::Equal => {
-            let a_next = if a_name.len() > min_len {
-                a_name[min_len]
-            } else if a_is_dir {
-                b'/'
-            } else {
-                0
-            };
-            let b_next = if b_name.len() > min_len {
-                b_name[min_len]
-            } else if b_is_dir {
-                b'/'
-            } else {
-                0
-            };
-            a_next.cmp(&b_next)
-        }
-        other => other,
+/// The order of the entries of a tree object: by the bytes of the name, where the name of a
+/// directory counts as if it ended in `/`.
+fn tree_entry_order(a: (&[u8], bool), b: (&[u8], bool)) -> std::cmp::Ordering {
+    fn key((name, is_dir): (&[u8], bool)) -> impl Iterator<Item = &u8> {
+        let end: &[u8] = if is_dir { b"/" } else { b"" };
+        name.iter().chain(end)
     }
+    key(a).cmp(key(b))
 }
 
 fn write_tree_node(store: &ObjectStore, map: &BTreeMap<Vec<u8>, TreeNode>) -> Result<Oid, String> {
@@ -855,7 +836,7 @@ fn write_tree_node(store: &ObjectStore, map: &BTreeMap<Vec<u8>, TreeNode>) -> Re
             }
         }
     }
-    items.sort_by(|a, b| git_tree_name_cmp(a.0, a.1, b.0, b.1));
+    items.sort_by(|a, b| tree_entry_order((a.0, a.1), (b.0, b.1)));
 
     let mut raw = Vec::new();
     for (name, is_dir, mode, oid) in items {
@@ -2582,17 +2563,17 @@ mod tests {
         assert!(parse_git_date_env("not-a-date").is_none());
         assert!(parse_git_date_env("1734150000 +99").is_none());
 
-        // git_tree_name_cmp (trees sort as if trailing '/')
+        // tree_entry_order (trees sort as if trailing '/')
         assert_eq!(
-            git_tree_name_cmp(b"foo", false, b"foo", true),
+            tree_entry_order((b"foo", false), (b"foo", true)),
             std::cmp::Ordering::Less
         );
         assert_eq!(
-            git_tree_name_cmp(b"foo-bar", false, b"foo", true),
+            tree_entry_order((b"foo-bar", false), (b"foo", true)),
             std::cmp::Ordering::Less
         );
         assert_eq!(
-            git_tree_name_cmp(b"foo", true, b"foo", true),
+            tree_entry_order((b"foo", true), (b"foo", true)),
             std::cmp::Ordering::Equal
         );
 

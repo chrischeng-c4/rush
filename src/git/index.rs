@@ -340,6 +340,9 @@ fn read_u32(data: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
 }
 
+/// Reads the number of bytes that a path of an index of version 4 takes off the path before
+/// it. The encoding is the one of the offset of an OFS_DELTA entry: gitformat-index(5),
+/// "Index entry", and gitformat-pack(5), "offset encoding".
 fn decode_git_varint(data: &[u8], pos: &mut usize, limit: usize) -> Result<usize, String> {
     if *pos >= limit {
         return Err("truncated git varint".into());

@@ -897,7 +897,7 @@ mod tests {
         }
         assert_eq!(run_clean(&["push", "origin"]).unwrap().status, 0);
         assert_eq!(run_clean(&["fetch", "origin"]).unwrap().status, 0);
-        // Modify 150 lines (triggers scale_linear in emit_diff_stat!), delete delme.txt, create f2.txt, chmod f1.txt
+        // Modify 150 lines (scales the graph of --stat), delete delme.txt, create f2.txt, chmod f1.txt
         let mut lines150_b = String::new();
         for i in 0..150 {
             lines150_b.push_str(&format!("row {i} updated\n"));
