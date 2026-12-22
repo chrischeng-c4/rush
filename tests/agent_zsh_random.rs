@@ -536,3 +536,49 @@ fn run_minutes_cover_the_whole_run() {
     assert_eq!(run_minutes(start, end).len(), 2);
     assert_eq!(run_minutes(start, start).len(), 1);
 }
+
+/// Issue 208: a signal has its number in the result, so that a failure tells which one.
+#[test]
+fn a_signal_is_reported_by_its_number() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-signal", "");
+    for (signal, code) in [("KILL", -libc::SIGKILL), ("SEGV", -libc::SIGSEGV)] {
+        for shell in [ZSH, RUSH] {
+            let (seen, _) = env.run(shell, &format!("kill -{signal} $$"), &[]);
+            assert_eq!(seen.code, code, "{shell} {signal}");
+        }
+    }
+}
+
+/// Issue 208: the zsh of macOS can crash while it exits. Such a run is made again, and a
+/// crash of rush is not.
+#[test]
+fn only_a_crash_of_zsh_is_run_again() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-crash", "");
+    // the first run crashes, and the next one does not
+    let case = |shell: &str, name: &str, signal: &str, more: &str| {
+        let once = env.fx.dir.join(name);
+        let command = format!("mkdir \"$ONCE\" 2>/dev/null && kill -{signal} $$; echo end{more}");
+        env.run(shell, &command, &[("ONCE", once.to_str().unwrap())])
+    };
+    let (seen, _) = case(ZSH, "zsh", "SEGV", "");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
+
+    // rush gives this one to zsh
+    let (seen, route) = case(RUSH, "handed", "SEGV", " $x:h");
+    assert!(route.starts_with("zsh\t"), "{route}");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
+
+    let (seen, route) = case(RUSH, "rush", "SEGV", "");
+    assert_eq!(route, "rush");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGSEGV));
+
+    // another signal is a result
+    let (seen, _) = case(RUSH, "other", "TERM", " $x:h");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGTERM));
+}
