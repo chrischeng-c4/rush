@@ -1156,3 +1156,188 @@ fn rusterm_switch_follows_the_selected_set() {
         assert_eq!(rusterm_case(name, &vars, &["claude"]).0, expected, "{name}");
     }
 }
+
+/// Issue 211. The text has all that a shell would expand or split.
+const SETTINGS: &str =
+    "{\"statusLine\": {\"command\": \"'a b' $HOME $(echo bad > expanded) `x`\"}}\nend";
+
+#[test]
+fn rusterm_settings_are_one_argument_of_a_session_launch() {
+    let d = claude_recorder("settings");
+    let path = format!("{}:/usr/bin:/bin", d.path.display());
+    let vars = [
+        &[
+            ("PATH", path.as_str()),
+            ("RUSTERM_CLAUDE_SETTINGS", SETTINGS),
+        ][..],
+        &NEW_TAB,
+        &[("RUSTERM_AGENT_BRIEF", "new-brief")],
+    ]
+    .concat();
+    let both = format!("<--append-system-prompt><new-brief><--settings><{SETTINGS}>");
+    let settings = format!("<--settings><{SETTINGS}>");
+    let cases = [
+        ("claude", format!("{both}<>")),
+        (
+            "claude --name api --model sonnet",
+            format!("{both}<--name><api><--model><sonnet>"),
+        ),
+        ("claude --resume abc", format!("{both}<--resume><abc>")),
+        ("claude --continue", format!("{both}<--continue>")),
+        // a task gets the settings, not the text
+        ("claude 'fix this'", format!("{settings}<fix this>")),
+        ("claude '修這個錯誤'", format!("{settings}<修這個錯誤>")),
+        ("claude /review", format!("{settings}</review>")),
+        (
+            "claude --model sonnet 'fix this'",
+            format!("{settings}<--model><sonnet><fix this>"),
+        ),
+        (
+            "claude 'fix this' --continue",
+            format!("{settings}<fix this><--continue>"),
+        ),
+        // it can be a command, or it is not a session
+        ("claude task", "<task>".into()),
+        ("claude ''", "<>".into()),
+        ("claude mcp list", "<mcp><list>".into()),
+        ("claude mcp 'a b'", "<mcp><a b>".into()),
+        (
+            "claude mcp add name /path",
+            "<mcp><add><name></path>".into(),
+        ),
+        ("claude install 2.1.0", "<install><2.1.0>".into()),
+        ("claude 'a b' 'c d'", "<a b><c d>".into()),
+        ("claude --version", "<--version>".into()),
+        ("claude -p 'fix this'", "<-p><fix this>".into()),
+        ("claude 'fix this' -p", "<fix this><-p>".into()),
+        (
+            "claude --unknown 'fix this'",
+            "<--unknown><fix this>".into(),
+        ),
+        // the choice of the user
+        ("claude --settings mine", "<--settings><mine>".into()),
+        ("claude --settings=mine", "<--settings=mine>".into()),
+        (
+            "claude 'fix this' --settings mine",
+            "<fix this><--settings><mine>".into(),
+        ),
+        // the switch, and no terminal
+        ("RUSTERM_AGENT_CONTEXT=0 claude", "<>".into()),
+        ("claude | cat", "<>".into()),
+        ("claude < /dev/null", "<>".into()),
+        // a later value is not used
+        ("RUSTERM_CLAUDE_SETTINGS=other claude", format!("{both}<>")),
+    ];
+    let mut lines: Vec<&str> = cases.iter().map(|(line, _)| *line).collect();
+    lines.push("/usr/bin/env > child");
+    run_hangar_shell(&d, &vars, &lines);
+    let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
+    // `printf '<%s>'` without arguments prints `<>`
+    let expected: String = cases
+        .iter()
+        .map(|(_, call)| match call.strip_suffix("<>") {
+            Some(added) if !added.is_empty() => format!("{added}\n"),
+            _ => format!("{call}\n"),
+        })
+        .collect();
+    assert_eq!(calls, expected);
+    let child = std::fs::read_to_string(d.path.join("child")).unwrap();
+    // `rusterm wt exec` reads it
+    assert!(
+        child.contains(&format!("RUSTERM_CLAUDE_SETTINGS={SETTINGS}\n")),
+        "{child}"
+    );
+    assert!(!d.path.join("expanded").exists());
+}
+
+#[test]
+fn rusterm_settings_need_the_new_names_and_a_value() {
+    let text = "<--append-system-prompt><new-brief>";
+    let brief = |value| ("RUSTERM_AGENT_BRIEF", value);
+    let with = |value| ("RUSTERM_CLAUDE_SETTINGS", value);
+    let old_text = "<--append-system-prompt><old-brief>";
+    for (name, vars, call) in [
+        ("none", [&NEW_TAB[..], &[brief("new-brief")]].concat(), text),
+        (
+            "empty",
+            [&NEW_TAB[..], &[brief("new-brief"), with("")]].concat(),
+            text,
+        ),
+        (
+            "blank",
+            [&NEW_TAB[..], &[brief("new-brief"), with(" \n")]].concat(),
+            text,
+        ),
+        // the settings do not depend on the text
+        (
+            "no-text",
+            [&NEW_TAB[..], &[brief(""), with("{}")]].concat(),
+            "<--settings><{}>",
+        ),
+        (
+            "old-tab",
+            [&OLD_TAB[..], &BRIEFS, &[with("{}")]].concat(),
+            old_text,
+        ),
+        ("no-tab", vec![with("{}")], "<>"),
+        (
+            "no-number",
+            vec![
+                ("RUSTERM_SESSION_ID", "x"),
+                ("RUSTERM_SOCKET", "/tmp/s"),
+                with("{}"),
+            ],
+            "<>",
+        ),
+    ] {
+        let (calls, _) = rusterm_case(&format!("settings-{name}"), &vars, &["claude"]);
+        assert_eq!(calls, format!("{call}\n"), "{name}");
+    }
+}
+
+#[test]
+fn rusterm_settings_are_not_added_without_an_interactive_shell() {
+    let d = claude_recorder("settings-command");
+    assert!(common::command(RUSH)
+        .args(["-c", "claude; claude 'fix this'"])
+        .current_dir(&d.path)
+        .env("PATH", &d.path)
+        .env("RUSTERM_CLAUDE_SETTINGS", "{}")
+        .envs(NEW_TAB)
+        .status()
+        .unwrap()
+        .success());
+    let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
+    assert_eq!(calls, "<>\n<fix this>\n");
+}
+
+#[test]
+fn rusterm_settings_reach_the_claude_of_a_profile() {
+    let d = claude_recorder("settings-profile");
+    let launcher = d.path.join("claude");
+    std::fs::copy(&launcher, d.path.join("other")).unwrap();
+    let vars = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", d.path.to_str().unwrap()),
+            ("RUSTERM_CLAUDE", launcher.to_str().unwrap()),
+            ("RUSTERM_AGENT_BRIEF", "new-brief"),
+            ("RUSTERM_CLAUDE_SETTINGS", "{}"),
+        ],
+    ]
+    .concat();
+    let lines = [
+        "\"$RUSTERM_CLAUDE\"",
+        "\"$RUSTERM_CLAUDE\" --resume abc",
+        "\"$RUSTERM_CLAUDE\" mcp list",
+        "./claude",
+        "RUSTERM_CLAUDE=./other",
+        "\"$RUSTERM_CLAUDE\"",
+    ];
+    run_hangar_shell(&d, &vars, &lines);
+    let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
+    assert_eq!(
+        calls,
+        "<--settings><{}>\n<--settings><{}><--resume><abc>\n<mcp><list>\n<>\n<>\n"
+    );
+}
