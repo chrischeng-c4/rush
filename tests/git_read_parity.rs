@@ -775,3 +775,105 @@ fn git_exported_rush_external_bypasses_strict_error() {
         out.stdout
     );
 }
+
+/// Small, equal and nearly full rows are where the rounding of a scaled graph shows.
+fn stat_samples(max: usize) -> Vec<(usize, usize)> {
+    let mut rows = vec![(max - max / 3, max / 3)];
+    for total in [1, 2, 3, 5, 8, 11, 26, 50, max / 2, max - 7, max - 1, max] {
+        let total = total.min(max);
+        for ins in [
+            0,
+            1,
+            total / 3,
+            total / 2,
+            total - total / 3,
+            total - 1,
+            total,
+        ] {
+            let ins = ins.min(total);
+            if !rows.contains(&(ins, total - ins)) {
+                rows.push((ins, total - ins));
+            }
+        }
+    }
+    rows
+}
+
+/// Issue 195: the scaled `+`/`-` graph of `--stat`, from the first scaled width on.
+#[test]
+fn git_diff_stat_graph_scales_like_git() {
+    // the largest change, and the length of the longest name: it makes the graph narrower
+    for (max, name_len) in [
+        (66, 4),
+        (67, 4),
+        (68, 4),
+        (100, 4),
+        (151, 20),
+        (400, 36),
+        (1000, 4),
+    ] {
+        let tmp = TempDir::new("stat");
+        let dir = &tmp.path;
+        git_cmd(dir, &["init", "-q"]);
+        let rows: Vec<(String, usize, usize)> = stat_samples(max)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ins, del))| {
+                let name = if i == 0 {
+                    "m".repeat(name_len)
+                } else {
+                    format!("f{i:03}")
+                };
+                (name, ins, del)
+            })
+            .collect();
+        let lines =
+            |word: &str, n: usize| -> String { (0..n).map(|i| format!("{word} {i}\n")).collect() };
+        // the removed lines are first and the added ones last, so git has one way to match them
+        for (name, _, del) in &rows {
+            fs::write(dir.join(name), lines("old", *del) + &lines("kept", 3)).unwrap();
+        }
+        git_cmd(dir, &["add", "."]);
+        git_cmd(dir, &["commit", "-qm", "one"]);
+        for (name, ins, _) in &rows {
+            fs::write(dir.join(name), lines("kept", 3) + &lines("new", *ins)).unwrap();
+        }
+        git_cmd(dir, &["add", "."]);
+        git_cmd(dir, &["commit", "-qm", "two"]);
+        assert_git_parity(dir, "git diff --stat HEAD~1 HEAD", &[], true);
+        assert_git_parity(dir, "git show --stat --format=%s HEAD", &[], true);
+    }
+}
+
+/// Issue 195: the default length of a short id depends on the number of objects.
+#[test]
+fn git_default_abbreviation_grows_like_git() {
+    let tmp = TempDir::new("abbrev");
+    let dir = &tmp.path;
+    git_cmd(dir, &["init", "-q"]);
+    fs::write(dir.join("f"), "one\n").unwrap();
+    git_cmd(dir, &["add", "."]);
+    git_cmd(dir, &["commit", "-qm", "one"]);
+    fs::write(dir.join("f"), "two\n").unwrap();
+    git_cmd(dir, &["commit", "-qam", "two"]);
+    // one pack, so that the count of loose objects is only the files made here
+    git_cmd(dir, &["repack", "-adq"]);
+    git_cmd(dir, &["prune-packed", "-q"]);
+    let loose = dir.join(".git/objects/17");
+    fs::create_dir_all(&loose).unwrap();
+    // git takes each file in this folder as 256 objects
+    let mut made = 0;
+    for count in [1, 31, 32, 63, 64, 127, 128, 255, 256] {
+        while made < count {
+            fs::write(loose.join(format!("{made:038x}")), "").unwrap();
+            made += 1;
+        }
+        for script in [
+            "git log --oneline -2",
+            "git rev-parse --short HEAD",
+            "git diff HEAD~1 HEAD",
+        ] {
+            assert_git_parity(dir, script, &[], true);
+        }
+    }
+}
