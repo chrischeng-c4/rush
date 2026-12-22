@@ -132,6 +132,14 @@ fn list(m: &Matches, ctx: &Ctx) -> Option<Vec<(String, Json)>> {
     if jq.is_some_and(|jq| !crate::jq::is_supported_filter(jq)) {
         return None;
     }
+    // `gh` asks who `@me` is.
+    let assignee = m.get("assignee").map(str::to_string);
+    if assignee
+        .as_ref()
+        .is_some_and(|a| has_special_assignee(std::slice::from_ref(a)))
+    {
+        return None;
+    }
     let limit = match m.get("limit") {
         Some(limit) => limit.parse::<i64>().ok().filter(|l| *l >= 1)?,
         None => 30,

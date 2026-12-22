@@ -105,6 +105,8 @@ pub struct ExecResult {
     pub status: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// 由本行程送出請求，不是 daemon。
+    pub local: bool,
 }
 
 fn result(reply: &Json) -> ExecResult {
@@ -113,6 +115,7 @@ fn result(reply: &Json) -> ExecResult {
         status: reply.get_i64("exit_code").unwrap_or(1) as i32,
         stdout: bytes("stdout"),
         stderr: bytes("stderr"),
+        local: false,
     }
 }
 
@@ -139,6 +142,7 @@ pub fn send(
                 status: 1,
                 stdout: Vec::new(),
                 stderr: stderr.into_bytes(),
+                local: false,
             });
         }
         // A read may run again; nothing was run when there is no reply at all.
@@ -148,5 +152,8 @@ pub fn send(
         return None;
     }
     let reply = local(req)?;
-    (reply.get_bool("fallback") != Some(true)).then(|| result(&reply))
+    (reply.get_bool("fallback") != Some(true)).then(|| ExecResult {
+        local: true,
+        ..result(&reply)
+    })
 }

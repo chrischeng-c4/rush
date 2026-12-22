@@ -204,6 +204,12 @@ fn merge(m: &Matches, ctx: &Ctx) -> Option<Vec<(String, Json)>> {
         (false, false, true) => "rebase",
         _ => return None,
     };
+    // Without a named repository `gh` also switches to the base branch and deletes the
+    // local branch.
+    let named = m.get("repo").is_some() || ctx.env("GH_REPO").is_some_and(|r| !r.is_empty());
+    if m.flag("delete-branch") && !named {
+        return None;
+    }
     let body = body(m, ctx)?;
     let repo = resolve_repo(m.get("repo"), ctx.cwd, ctx.vars, ctx.temp)?;
     let num = number(m)?;
@@ -586,7 +592,10 @@ mod exec {
         let api_state = if state == "merged" { "closed" } else { state };
         let limit = req.get_u64("limit").unwrap_or(30) as usize;
         // `merged` skips closed pull requests, so it reads full pages.
-        let per_page = if state == "merged" {
+        // The API takes `owner:branch` only and ignores anything else; `gh` compares the
+        // branch name. Both filters read full pages.
+        let head = req.get_str("head");
+        let per_page = if state == "merged" || head.is_some() {
             100
         } else {
             limit.min(100)
@@ -595,9 +604,6 @@ mod exec {
             format!("{api_base}/repos/{repo}/pulls?state={api_state}&per_page={per_page}");
         if let Some(b) = req.get_str("base") {
             url.push_str(&format!("&base={}", pct_encode(b)));
-        }
-        if let Some(h) = req.get_str("head") {
-            url.push_str(&format!("&head={}", pct_encode(h)));
         }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
         let mut items = Vec::new();
@@ -609,6 +615,10 @@ mod exec {
                         .map(|v| *v == Json::Null)
                         .unwrap_or(true)
                 {
+                    continue;
+                }
+                let branch = item.get("head").and_then(|h| h.get_str("ref"));
+                if head.is_some() && branch != head {
                     continue;
                 }
                 items.push(project_pr(item, &fields).ok_or_else(fallback_json)?);

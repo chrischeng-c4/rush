@@ -567,6 +567,11 @@ impl Shell {
         }
     }
 
+    /// Whether `PATH` has an original program for `gh` / `glab`.
+    pub(crate) fn has_forge_original(&mut self, arg0: &str) -> bool {
+        matches!(self.forge_original(arg0, &[]), Original::At(_))
+    }
+
     /// `gh` / `glab`: answered natively, or handed to the original.
     fn forge_command(
         &mut self,
@@ -598,7 +603,11 @@ impl Shell {
                     crate::glab::try_run_glab(argv, &cwd, &self.vars, temp, path)
                 };
                 if let Some(res) = res {
-                    self.telem_route = "rush_daemon";
+                    self.telem_route = if res.local {
+                        "rush_inproc"
+                    } else {
+                        "rush_daemon"
+                    };
                     return self.finish_buffered_launch(
                         &res.stdout,
                         &res.stderr,

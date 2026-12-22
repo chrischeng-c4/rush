@@ -883,6 +883,11 @@ impl Shell {
         if cfg!(target_os = "macos") && name == "lighthouse" {
             return Ok(None);
         }
+        // Without an original, `rush` may answer `gh` / `glab` itself: with the tools on.
+        if matches!(name.rsplit('/').next(), Some("gh" | "glab")) && !self.has_forge_original(name)
+        {
+            return Ok(None);
+        }
         // one external command: start it directly, with no intermediate shell process
         let (r, w) = match sys::pipe_cloexec() {
             Some(p) => p,

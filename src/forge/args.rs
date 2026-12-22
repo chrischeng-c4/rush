@@ -113,7 +113,8 @@ fn scan(command: &Command, args: &[String]) -> Result<Option<Matches>, String> {
                     }
                     return Err(format!("unknown shorthand flag: '{short}' in -{group}"));
                 };
-                if let Some(value) = rest.strip_prefix('=') {
+                // pflag drops the `=` only when something follows it.
+                if let Some(value) = rest.strip_prefix('=').filter(|v| !v.is_empty()) {
                     let value = if flag.kind == Kind::Bool {
                         boolean(flag, value)?
                     } else {
@@ -209,6 +210,9 @@ mod tests {
             assert_eq!(run(words).get("repo"), Some("a/b"), "{words:?}");
         }
         assert_eq!(run(&["--title="]).get("title"), Some(""));
+        // As pflag does: the `=` of a short flag is dropped only before a value.
+        assert_eq!(run(&["-t="]).get("title"), Some("="));
+        assert_eq!(run(&["-dt="]).get("title"), Some("="));
         // A value may look like a flag.
         assert_eq!(run(&["--title", "--web"]).get("title"), Some("--web"));
         assert_eq!(run(&["-t", "-d"]).get("title"), Some("-d"));

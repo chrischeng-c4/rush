@@ -57,7 +57,13 @@ impl Rig {
                 ),
             );
         }
-        let server = MockServer::start(move |_req: &RecordedReq| {
+        let server = MockServer::start(move |req: &RecordedReq| {
+            if req.path.starts_with("/repos/acme/demo/pulls?") {
+                return Reply::new(
+                    "200 OK",
+                    r#"[{"number":1,"head":{"ref":"other"}},{"number":2,"head":{"ref":"feat/x"}}]"#,
+                );
+            }
             let mut reply = Reply::new(
                 "201 Created",
                 r#"{"id":1,"iid":1,"number":1,"title":"from-the-server","html_url":"https://example.invalid/from-the-server","web_url":"https://example.invalid/from-the-server","body":"from-the-server"}"#,
@@ -362,4 +368,75 @@ fn the_agent_path_writes_no_control_sequences() {
     let (status, stdout, stderr) = text(&out);
     assert_eq!(status, Some(0), "{stderr}");
     assert!(!format!("{stdout}{stderr}").contains('\x1b'), "{stdout:?}");
+}
+
+/// GitHub ignores a `head` filter without an owner, so `rush` filters by the branch name,
+/// as `gh` does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_head_filter_lists_only_that_branch() {
+    let Some(rig) = Rig::new(false) else {
+        return common::skipped("no loopback");
+    };
+    for head in ["--head=feat/x", "-Hfeat/x", "--head feat/x"] {
+        let out = rig.run(
+            &rig.rush_first(),
+            &format!("gh pr list -R acme/demo --json number {head}"),
+            &[],
+        );
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(
+            (status, stdout.as_str()),
+            (Some(0), "[{\"number\":2}]\n"),
+            "{head}: {stderr}"
+        );
+    }
+}
+
+/// Forms that `rush` would answer differently: the original answers and nothing is sent.
+#[test]
+fn forms_that_need_the_original_send_nothing() {
+    let Some(rig) = Rig::new(false) else {
+        return common::skipped("no loopback");
+    };
+    let stub = rig.sub("stub");
+    let path = format!("{}:{SYSTEM}", stub);
+    let env = [("RUSH_TEST_NATIVE_STUB_DIR", stub.as_str())];
+    // Without a named repository `gh` also deletes the local branch.
+    std::fs::create_dir_all(rig.dir.join(".git")).unwrap();
+    std::fs::write(
+        rig.dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/acme/demo.git\n",
+    )
+    .unwrap();
+    for script in [
+        "gh pr merge 1 -sd",
+        "gh pr merge 1 --squash --delete-branch",
+        "gh issue list -R acme/demo --json number --assignee=@me",
+        "gh issue list -R acme/demo --json number -a @me",
+    ] {
+        let out = rig.run(&path, script, &env);
+        assert!(text(&out).1.starts_with("original-"), "{script}: {out:?}");
+    }
+    assert!(rig.sent().is_empty());
+}
+
+/// The client loads `libcurl` in a forked part of the shell too.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_client_sends_from_a_substitution_and_a_pipeline() {
+    let Some(rig) = Rig::new(false) else {
+        return common::skipped("no loopback");
+    };
+    for script in [
+        "x=$(gh api repos/acme/demo); echo \"$x\"",
+        "gh api repos/acme/demo | cat",
+        "true | gh api repos/acme/demo",
+    ] {
+        let out = rig.run(&rig.rush_first(), script, &[]);
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(status, Some(0), "{script}: {stderr}");
+        assert!(stdout.contains("from-the-server"), "{script}: {stdout}");
+        assert_eq!(rig.sent().len(), 1, "{script}");
+    }
 }

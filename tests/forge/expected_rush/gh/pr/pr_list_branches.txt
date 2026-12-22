@@ -6,7 +6,7 @@
 --- stderr
 |
 --- requests
-|GET /repos/acme/demo/pulls?state=open&per_page=30&base=main&head=feat%2Fx
+|GET /repos/acme/demo/pulls?state=open&per_page=100&base=main
 |  accept: application/vnd.github+json
 |  authorization: fake-token-not-real
 |  x-github-api-version: 2022-11-28
