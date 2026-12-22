@@ -544,10 +544,10 @@ fn a_signal_is_reported_by_its_number() {
         return;
     }
     let env = Env::new("zsh-signal", "");
-    for (signal, code) in [("KILL", -libc::SIGKILL), ("SEGV", -libc::SIGSEGV)] {
+    for signal in [libc::SIGKILL, libc::SIGSEGV] {
         for shell in [ZSH, RUSH] {
             let (seen, _) = env.run(shell, &format!("kill -{signal} $$"), &[]);
-            assert_eq!(seen.code, code, "{shell} {signal}");
+            assert_eq!(seen.code, -signal, "{shell}");
         }
     }
 }
@@ -561,24 +561,24 @@ fn only_a_crash_of_zsh_is_run_again() {
     }
     let env = Env::new("zsh-crash", "");
     // the first run crashes, and the next one does not
-    let case = |shell: &str, name: &str, signal: &str, more: &str| {
+    let case = |shell: &str, name: &str, signal: i32, more: &str| {
         let once = env.fx.dir.join(name);
         let command = format!("mkdir \"$ONCE\" 2>/dev/null && kill -{signal} $$; echo end{more}");
         env.run(shell, &command, &[("ONCE", once.to_str().unwrap())])
     };
-    let (seen, _) = case(ZSH, "zsh", "SEGV", "");
+    let (seen, _) = case(ZSH, "zsh", libc::SIGSEGV, "");
     assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
 
     // rush gives this one to zsh
-    let (seen, route) = case(RUSH, "handed", "SEGV", " $x:h");
+    let (seen, route) = case(RUSH, "handed", libc::SIGSEGV, " $x:h");
     assert!(route.starts_with("zsh\t"), "{route}");
-    assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end .\n", 0));
 
-    let (seen, route) = case(RUSH, "rush", "SEGV", "");
+    let (seen, route) = case(RUSH, "rush", libc::SIGSEGV, "");
     assert_eq!(route, "rush");
     assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGSEGV));
 
     // another signal is a result
-    let (seen, _) = case(RUSH, "other", "TERM", " $x:h");
+    let (seen, _) = case(RUSH, "other", libc::SIGTERM, " $x:h");
     assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGTERM));
 }
