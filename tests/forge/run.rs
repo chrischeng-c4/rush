@@ -432,13 +432,18 @@ fn outcome(
     let requests = arrange(requests.iter().map(request_text).collect(), order).concat();
     Outcome {
         fields: [
-            out.status.code().map_or("signal".into(), |c| c.to_string()),
+            status_text(&out),
             normalize(String::from_utf8_lossy(&out.stdout).into_owned()),
             normalize(String::from_utf8_lossy(&out.stderr).into_owned()),
             normalize(requests),
             normalize(files),
         ],
     }
+}
+
+/// 結束狀態；被 signal 終止時是 `signal`。
+fn status_text(out: &Output) -> String {
+    out.status.code().map_or("signal".into(), |c| c.to_string())
 }
 
 /// 對假伺服器執行一次原版。
@@ -573,6 +578,7 @@ impl Rig {
             let requests = self.server.take_recorded();
             return Ran::Delegated {
                 calls,
+                status: status_text(&out),
                 requests: requests.iter().map(request_text).collect(),
             };
         }
@@ -593,6 +599,7 @@ enum Ran {
     /// 交給原版；`calls` 是替身的記錄，`requests` 是 rush 自己送出的請求。
     Delegated {
         calls: String,
+        status: String,
         requests: Vec<String>,
     },
 }
@@ -804,6 +811,7 @@ pub fn judge(
 pub fn judge_delegated(
     args: &[&str],
     calls: &str,
+    _status: &str,
     requests: &[String],
     missed: &[String],
 ) -> Result<(), String> {
@@ -830,9 +838,16 @@ pub fn check(case: &'static Case) -> Result<(), String> {
     for locale in LOCALES {
         let got = rig.run(case, case.args, locale);
         let (listed, got) = match (&case.rush, got) {
-            (Rush::Delegated, Ran::Delegated { calls, requests }) => {
+            (
+                Rush::Delegated,
+                Ran::Delegated {
+                    calls,
+                    status,
+                    requests,
+                },
+            ) => {
                 let missed = rig.missed.lock().unwrap().clone();
-                judge_delegated(case.args, &calls, &requests, &missed)
+                judge_delegated(case.args, &calls, &status, &requests, &missed)
                     .map_err(|e| format!("{locale}: {e}"))?;
                 continue;
             }

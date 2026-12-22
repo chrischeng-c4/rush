@@ -34,7 +34,7 @@ fn glab_cases_match_the_recorded_results() {
     check("glab");
 }
 
-/// 覆蓋表不能少列：原生指令的其他參數，rush 都交給原版。
+/// 覆蓋表不能少列：原生指令的其他參數，rush 都交給原版，而且交出前沒有送出請求。
 #[test]
 fn no_native_flag_is_missing_from_the_table() {
     let all = cases::all();
@@ -256,11 +256,14 @@ fn a_delegated_case_sends_nothing_and_runs_the_original_once() {
     let judge = forge::run::judge_delegated;
     let args = ["api", "a b", ""];
     let once = "3\napi\na b\n\n";
-    judge(&args, once, &[], &[]).unwrap();
+    judge(&args, once, "97", &[], &[]).unwrap();
+    // 原版的結束狀態要原樣傳回。
+    assert!(judge(&args, once, "0", &[], &[]).is_err());
+    assert!(judge(&args, once, "signal", &[], &[]).is_err());
     let sent = ["POST /x\n".to_string()];
-    assert!(judge(&args, once, &sent, &[]).is_err());
-    assert!(judge(&args, once, &[], &["GET /x".to_string()]).is_err());
-    assert!(judge(&args, &once.repeat(2), &[], &[]).is_err());
-    assert!(judge(&args, "2\napi\na b\n", &[], &[]).is_err());
-    assert!(judge(&args, "4\napi\na\nb\n\n", &[], &[]).is_err());
+    assert!(judge(&args, once, "97", &sent, &[]).is_err());
+    assert!(judge(&args, once, "97", &[], &["GET /x".to_string()]).is_err());
+    assert!(judge(&args, &once.repeat(2), "97", &[], &[]).is_err());
+    assert!(judge(&args, "2\napi\na b\n", "97", &[], &[]).is_err());
+    assert!(judge(&args, "4\napi\na\nb\n\n", "97", &[], &[]).is_err());
 }
