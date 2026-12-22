@@ -1640,7 +1640,7 @@ Files in rush:
 ----- END LICENSE FILE -----
 
 ### Lighthouse 13.9.1
-Source: https://github.com/GoogleChrome/lighthouse (tag v13.9.1)
+Source: https://github.com/GoogleChrome/lighthouse (annotated tag v13.9.1, tag object 9f38e86)
 Copyright: Copyright 2016-2021 Google LLC
 License: Apache-2.0
 Notice file: none

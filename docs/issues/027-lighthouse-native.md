@@ -279,6 +279,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - `PATH` 是該命令的 `PATH`（含 `PATH=... lighthouse`）。含 `/` 的呼叫照路徑執行。
 - 專案的 `node_modules/.bin/lighthouse` 只要在 `PATH` 上就用它。
 - `RUSH_EXTERNAL=1` 而找不到時：說明原因、exit 127（同 [026 3.6](026-gh-glab-native.md)）。
+- 環境變數形式的 `RUSH_EXTERNAL`（啟動時就關閉內建工具）同樣適用：`=1` 時說明原因、exit 127；`RUSH_EXTERNAL=0` 仍由 rush 回答。
 - 找到官方版時，版本與結果由它決定（可能不是 13.9.1）。rush 原生的 LHR 在 `environment.credits` 有 `rush-native`（值是 rush 版本），`lighthouseVersion` 仍是 13.9.1（[D11](#12-決定)）。
 - `npx lighthouse` 不處理（[D5](#12-決定)）。
 - 不經 rush shell 直接啟動 `lighthouse` 的程式（含 `env`、`command`、`timeout`、`xargs`、`nohup`、`exec` 之後的 `lighthouse`，交給 zsh 執行的整條命令，以及其他程式用 `Command::new("lighthouse")` 之類的直接啟動）需要 shim，列在最後的 sub-issue。
