@@ -114,7 +114,7 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 **寫什麼。** 只在原檔的位元組上修改，所以版本、路徑和擴充都原樣保留（`UNTR` 例外，見下）：
 
 - 內容相同的項目：記錄讀取內容之前取得的 stat。
-- 內容已改的 racy 項目，而且 stat 只比到秒時看不出修改：大小記為 0，之後一定會比對內容。
+- 內容已改的 racy 項目，而且 stat 只比到秒時看不出修改：大小記為 0，之後一定會比對內容。同一秒內 `chmod` 的檔案也會記為 0，官方 git 不會；兩者的輸出相同。
 - 最後的 checksum 重算；原本全是 0（`index.skipHash`）就維持 0。
 
 **不寫，照常輸出：**
@@ -122,10 +122,10 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 - `GIT_OPTIONAL_LOCKS` 是 `0`、`false`、`no`、`off` 或空字串。`--no-optional-locks` 整個命令交給官方 git。
 - 拿不到 `index.lock`，或拿到鎖時 index 已經不是讀取的那個檔案。
 - 原檔的 checksum 不正確。重算會把損壞的內容變成看似正確。
-- 剛讀過內容的檔案，mtime 或 ctime 不早於「開始檢查的那一秒」，而且 mtime 早於新 index 的那一秒。它可能在讀取後同一秒內又被改寫，而新的 index 會讓官方 git 以為它沒變。下一次 `status` 會再寫。官方 git 沒有檢查 ctime 這部分，所以改寫後還原 mtime 的檔案，rush 比它保守。
+- 剛讀過內容的檔案，mtime 或 ctime 不早於「開始檢查的那一秒」，而且 mtime 早於新 index 的那一秒。它可能在讀取後同一秒內又被改寫，而新的 index 會讓官方 git 以為它沒變。下一次 `status` 會再寫。看到時已修改、但 index 記錄的 ctime 不早於「開始檢查的那一秒」的 racy 項目也一樣：它可能在同一秒內改回原來的大小。拿鎖之前就能確定不寫時，不拿鎖。官方 git 沒有檢查 ctime 這部分，所以改寫後還原 mtime 的檔案，rush 比它保守。
 - 檔案系統的時間和系統時鐘不同秒。
 
-**需要寫時整個交給官方 git：** 有 `post-index-change` hook 或設定了 `core.hooksPath`、設定了 `core.sharedRepository`、index 是 symlink，或 index 有 untracked cache（`UNTR`）。`UNTR` 記錄資料夾的時間，也受「同一秒」影響；只給 index 較新的時間，官方 git 會漏掉未追蹤檔案的改名。
+**需要寫時整個交給官方 git：** 有 `post-index-change` hook 或設定了 `core.hooksPath`、設定了 `core.sharedRepository`、index 是 symlink，或 index 有 untracked cache（`UNTR`）。`UNTR` 記錄資料夾的時間，也受「同一秒」影響；只給 index 較新的時間，官方 git 會漏掉未追蹤檔案的改名。`.git` 不能寫入時（例如 sandbox），官方 git 也寫不了，所以不交給它，只照常輸出。
 
 官方 git 只比到秒。只有 rush 看得到的差異（奈秒，或 ctime 不早於 index）官方不會寫，所以這時不交給它，只照常輸出；否則每次都會執行兩遍。
 
