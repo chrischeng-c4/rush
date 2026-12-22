@@ -278,6 +278,15 @@ mod imp {
     include!("import.rs");
     include!("history.rs");
     include!("upgrade.rs");
+
+    /// A subcommand or reason of `git_fallbacks`: only a short name, from a message or the file.
+    fn git_name(j: &Json, key: &str) -> Option<String> {
+        j.get_str(key)
+            .filter(|v| (1..=32).contains(&v.len()))
+            .filter(|v| v.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
+            .map(str::to_string)
+    }
+
     struct DaemonState {
         idle_since: u64,
         candidate: bool,
@@ -649,13 +658,8 @@ mod imp {
         }
 
         fn record_git(&mut self, msg: &Json) {
-            let name = |key: &str| {
-                msg.get_str(key)
-                    .filter(|v| (1..=32).contains(&v.len()))
-                    .filter(|v| v.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
-                    .map(str::to_string)
-            };
-            let (Some(command), Some(reason)) = (name("command"), name("reason")) else {
+            let (Some(command), Some(reason)) = (git_name(msg, "command"), git_name(msg, "reason"))
+            else {
                 return;
             };
             let key = (command, reason);
