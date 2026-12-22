@@ -164,15 +164,20 @@ fn a_signal_during_add_leaves_no_lock() {
     }
 }
 
-/// `worktree add` takes the index lock of the new worktree, and then ref locks.
+/// `worktree add` takes the index lock of the new worktree, then the lock of its `HEAD` and of
+/// the new branch.
 #[test]
 fn a_signal_during_worktree_add_leaves_no_lock() {
-    for name in ["index.lock", "HEAD.lock"] {
+    for (name, path) in [
+        ("index.lock", "worktrees/side/index.lock"),
+        ("HEAD.lock", "worktrees/side/HEAD.lock"),
+        ("side.lock", "refs/heads/side.lock"),
+    ] {
         for signal in SIGNALS {
             let repo = Repo::new();
             fs::write(repo.pause().join("at"), name).unwrap();
             let (mut child, lock) = repo.start("git worktree add -q -b side ../side");
-            assert_eq!(lock, repo.work().join(".git/worktrees/side").join(name));
+            assert_eq!(lock, repo.work().join(".git").join(path));
             repo.signal(&child, signal);
             assert_killed(child.wait().unwrap(), signal);
             repo.assert_usable();

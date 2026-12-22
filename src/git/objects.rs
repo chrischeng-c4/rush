@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use crate::git::lock::LockFile;
 use crate::tools::Sha1;
 use crate::zlib_ffi::{zlib_compress, zlib_decompress, zlib_decompress_stream};
 
@@ -1152,23 +1153,12 @@ pub fn write_ref_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let mut lock_os = path.as_os_str().to_os_string();
     lock_os.push(".lock");
     let lock_path = PathBuf::from(lock_os);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
+    let lock = LockFile::create(&lock_path)
         .map_err(|e| format!("lock ref {}: {e}", lock_path.display()))?;
-    crate::git::lock::pause_for_test(&lock_path);
-    if let Err(e) = file.write_all(content) {
-        drop(file);
-        let _ = std::fs::remove_file(&lock_path);
-        return Err(format!("write ref lock: {e}"));
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&lock_path, path) {
-        let _ = std::fs::remove_file(&lock_path);
-        return Err(format!("rename ref lock: {e}"));
-    }
-    Ok(())
+    lock.write(content)
+        .map_err(|e| format!("write ref lock: {e}"))?;
+    lock.rename(path)
+        .map_err(|e| format!("rename ref lock: {e}"))
 }
 
 fn find_path_colon(spec: &str) -> Option<usize> {
