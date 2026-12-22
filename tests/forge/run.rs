@@ -1,6 +1,6 @@
 //! 執行案例：原版和 rush 各自對自己的假伺服器送一次，比較五個欄位。
 
-use super::cases::{Case, Route, Rush};
+use super::cases::{Case, Order, Route, Rush};
 use super::table;
 use crate::common;
 use crate::common::daemon::DaemonGuard;
@@ -238,6 +238,14 @@ fn request_text(req: &RecordedReq) -> String {
     out
 }
 
+/// 把順序不固定的請求排序。
+pub fn arrange(mut requests: Vec<String>, order: Order) -> Vec<String> {
+    if order != Order::Sent {
+        requests.sort();
+    }
+    requests
+}
+
 /// 一次執行的結果，每個欄位是可以直接比較的文字。
 #[derive(Debug, PartialEq)]
 struct Outcome {
@@ -348,7 +356,7 @@ fn outcome(
     out: Output,
     requests: Vec<RecordedReq>,
     host: &str,
-    unordered: bool,
+    order: Order,
 ) -> Outcome {
     let after = sandbox.snapshot();
     let mut files = String::new();
@@ -371,11 +379,7 @@ fn outcome(
             s.replace(host, "FAKE_HOST")
         }
     };
-    let mut requests: Vec<String> = requests.iter().map(request_text).collect();
-    if unordered {
-        requests.sort();
-    }
-    let requests = requests.concat();
+    let requests = arrange(requests.iter().map(request_text).collect(), order).concat();
     Outcome {
         fields: [
             out.status.code().map_or("signal".into(), |c| c.to_string()),
@@ -433,14 +437,7 @@ fn run_original(case: &Case, program: &Path, locale: &str) -> Result<Outcome, St
     if !missed.is_empty() {
         return Err(format!("no route for the original: {missed:?}"));
     }
-    Ok(outcome(
-        &sandbox,
-        &before,
-        out,
-        requests,
-        &host,
-        case.unordered,
-    ))
+    Ok(outcome(&sandbox, &before, out, requests, &host, case.order))
 }
 
 /// rush 與它的 daemon，原版換成只記錄呼叫的替身。
@@ -531,7 +528,7 @@ impl Rig {
             out,
             self.server.take_recorded(),
             &self.host,
-            case.unordered,
+            case.order,
         ))
     }
 }
@@ -734,6 +731,16 @@ pub fn judge(
         )),
         _ => Ok(()),
     }
+}
+
+/// 交給原版的一次執行是否正確。`calls` 是替身記錄的呼叫。
+pub fn judge_delegated(
+    _args: &[&str],
+    _calls: &str,
+    _requests: &[String],
+    _missed: &[String],
+) -> Result<(), String> {
+    Ok(())
 }
 
 /// 比對一個案例的 rush 結果；不符時回傳說明。

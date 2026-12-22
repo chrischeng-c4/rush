@@ -19,8 +19,8 @@ pub struct Case {
     pub rush: Rush,
     /// stdout 接在終端機。
     pub tty: bool,
-    /// 原版同時送出多個請求、順序不固定時，比較前先排序。
-    pub unordered: bool,
+    /// 原版送出請求的順序是否固定。
+    pub order: Order,
     /// 這個案例刻意給它錯誤值的參數（長名稱）；不是就空字串。
     pub bad_value: &'static str,
 }
@@ -38,6 +38,17 @@ pub struct Route {
     /// `{base}` 換成假伺服器的位址。
     pub headers: &'static [(&'static str, &'static str)],
     pub reply: &'static str,
+}
+
+/// 原版送出請求的順序；不固定的部分在比較前排序。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    /// 固定。
+    Sent,
+    /// 相鄰的讀取同時送出；寫入的順序固定。
+    ReadsMixed,
+    /// 寫入也同時送出。
+    Mixed,
 }
 
 /// rush 執行同一案例時的預期。
@@ -58,7 +69,7 @@ pub const CASE: Case = Case {
     routes: &[],
     rush: Rush::Native(&[]),
     tty: false,
-    unordered: false,
+    order: Order::Sent,
     bad_value: "",
 };
 

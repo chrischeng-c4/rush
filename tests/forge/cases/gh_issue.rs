@@ -1,4 +1,4 @@
-use super::{graphql, route, Case, Route, Rush, CASE};
+use super::{graphql, route, Case, Order, Route, Rush, CASE};
 
 const ROUTES: &[Route] = &[
     // gh 的 GraphQL
@@ -307,7 +307,7 @@ pub const CASES: &[Case] = &[
             "gone",
         ],
         routes: ROUTES,
-        unordered: true,
+        order: Order::Mixed,
         rush: Rush::Native(&["requests"]),
         ..CASE
     },

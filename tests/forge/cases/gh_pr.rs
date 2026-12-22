@@ -1,4 +1,4 @@
-use super::{graphql, route, Case, Route, Rush, CASE};
+use super::{graphql, route, Case, Order, Route, Rush, CASE};
 
 /// gh 先詢問伺服器支援哪些欄位；回應只能含查詢要的型別。
 const FIELDS: Route = graphql(
@@ -165,7 +165,7 @@ pub const CASES: &[Case] = &[
             "name,state",
         ],
         routes: JSON_ROUTES,
-        unordered: true,
+        order: Order::ReadsMixed,
         rush: Rush::Native(&[]),
         ..CASE
     },
@@ -183,7 +183,7 @@ pub const CASES: &[Case] = &[
             ".[].name",
         ],
         routes: JSON_ROUTES,
-        unordered: true,
+        order: Order::ReadsMixed,
         rush: Rush::Native(&[]),
         ..CASE
     },
@@ -238,7 +238,7 @@ pub const CASES: &[Case] = &[
         name: "pr_merge",
         args: &["pr", "merge", "17", "-R", "acme/demo", "--squash"],
         routes: JSON_ROUTES,
-        unordered: true,
+        order: Order::ReadsMixed,
         rush: Rush::Native(&["requests"]),
         ..CASE
     },
@@ -278,7 +278,7 @@ pub const CASES: &[Case] = &[
             "abc123",
         ],
         routes: JSON_ROUTES,
-        unordered: true,
+        order: Order::ReadsMixed,
         rush: Rush::Native(&["status", "stderr", "requests"]),
         ..CASE
     },
@@ -294,7 +294,7 @@ pub const CASES: &[Case] = &[
             "--delete-branch",
         ],
         routes: JSON_ROUTES,
-        unordered: true,
+        order: Order::ReadsMixed,
         rush: Rush::Native(&["requests"]),
         ..CASE
     },

@@ -4,7 +4,7 @@
 mod common;
 mod forge;
 
-use forge::cases;
+use forge::cases::{self, Order};
 use forge::table;
 
 fn check(tool: &str) {
@@ -170,6 +170,8 @@ fn graphql_is_a_write_only_for_a_mutation() {
     for read in [
         r#"{"query":"query Q{__schema{mutationType{name}}}"}"#,
         r#"{"query":"{viewer{login}}"}"#,
+        r#"{"query":"query Q{a}\\n# mutation M{x}\\n{b}"}"#,
+        r#"{"query":"query Q($query:String){a}","variables":{"query":"mutation"}}"#,
         r#"{"query":"query Q($t:String){a}","variables":{"t":"mutation M{x}"}}"#,
     ] {
         judge(read).unwrap_or_else(|e| panic!("{read}: {e}"));
@@ -190,8 +192,75 @@ fn graphql_is_a_write_only_for_a_mutation() {
         r#"{"query":"subscription S{x}"}"#,
         r#"{"query":"fragment f on R{id}"}"#,
         r#"{"query":""}"#,
+        // 註解只到行尾，後面的 mutation 仍算。
+        r#"{"query":"query Q{a}\\n# note\\nmutation M{x}"}"#,
+        r#"{"query":"query Q{a}\\r# note\\rmutation M{x}"}"#,
+        // 批次請求、跳脫的關鍵字、重複或跳脫的欄位名、block string。
+        r#"[{"query":"query Q{a}"},{"query":"mutation M{x}"}]"#,
+        r#"{"query":"query Q{a} \\u006dutation M{x}"}"#,
+        r#"{"query":"query Q{a}","query":"mutation M{x}"}"#,
+        r#"{"query":"query Q{a}","qu\\u0065ry":"mutation M{x}"}"#,
+        r#"{"query":"query Q{a(b:\\"\\"\\"\\\\\\"\\"\\"\\"\\"\\")} mutation M{x}"}"#,
+        r#"{"variables":{"query":"query Q{a}"}}"#,
         r#"not json"#,
     ] {
         assert!(judge(write).is_err(), "{write}");
     }
+}
+
+/// 平行的讀取可以排序，寫入的順序不能因此消失。
+#[test]
+fn sorting_concurrent_reads_keeps_the_order_of_the_writes() {
+    let arrange = |list: &[&str], order: Order| {
+        forge::run::arrange(list.iter().map(|r| format!("{r}\n")).collect(), order).concat()
+    };
+    let merge = ["GET /b", "GET /a", "PUT /merge", "DELETE /branch"];
+    let swapped = ["GET /a", "GET /b", "DELETE /branch", "PUT /merge"];
+    assert_eq!(
+        arrange(&merge, Order::ReadsMixed),
+        "GET /a\nGET /b\nPUT /merge\nDELETE /branch\n"
+    );
+    assert_ne!(
+        arrange(&merge, Order::ReadsMixed),
+        arrange(&swapped, Order::ReadsMixed)
+    );
+    // 讀取不會越過寫入。
+    assert_eq!(
+        arrange(&["PUT /x", "GET /a"], Order::ReadsMixed),
+        "PUT /x\nGET /a\n"
+    );
+    assert_eq!(
+        arrange(&merge, Order::Sent),
+        format!("{}\n", merge.join("\n"))
+    );
+    assert_eq!(
+        arrange(&merge, Order::Mixed),
+        arrange(&swapped, Order::Mixed)
+    );
+}
+
+/// 只有原版平行送出寫入的案例可以不管寫入的順序。
+#[test]
+fn only_issue_edit_may_ignore_the_order_of_writes() {
+    let mixed: Vec<_> = cases::all()
+        .into_iter()
+        .filter(|c| c.order == Order::Mixed)
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(mixed, ["issue_edit_labels"]);
+}
+
+/// 交給原版之前不能送出請求；原版剛好執行一次，參數不變。
+#[test]
+fn a_delegated_case_sends_nothing_and_runs_the_original_once() {
+    let judge = forge::run::judge_delegated;
+    let args = ["api", "a b", ""];
+    let once = "3\napi\na b\n\n";
+    judge(&args, once, &[], &[]).unwrap();
+    let sent = ["POST /x\n".to_string()];
+    assert!(judge(&args, once, &sent, &[]).is_err());
+    assert!(judge(&args, once, &[], &["GET /x".to_string()]).is_err());
+    assert!(judge(&args, &once.repeat(2), &[], &[]).is_err());
+    assert!(judge(&args, "2\napi\na b\n", &[], &[]).is_err());
+    assert!(judge(&args, "4\napi\na\nb\n\n", &[], &[]).is_err());
 }

@@ -564,3 +564,32 @@ fn a_bad_value_may_be_written_with_an_equals_sign() {
     assert!(bad_value_is_passed(&EQUALS));
     assert!(!bad_value_is_passed(&OTHER));
 }
+
+/// 是否取值決定「原生」要不要錯誤值的案例；手改一項時數量會不同。
+#[test]
+fn the_kinds_of_flags_are_counted() {
+    for (tool, value, optional, bool) in [("gh", 731, 1, 259), ("glab", 861, 0, 251)] {
+        let flags: Vec<_> = table::inventory(tool)
+            .into_iter()
+            .filter(|i| i.kind == "flag")
+            .collect();
+        let count = |takes: &str| flags.iter().filter(|i| i.takes == takes).count();
+        assert_eq!(
+            (count("value"), count("optional"), count("bool")),
+            (value, optional, bool),
+            "{tool}: check the changed flags against the original"
+        );
+        assert_eq!(flags.len(), value + optional + bool, "{tool}");
+    }
+}
+
+/// 值可以省略的參數（`string[="last"]`）不是 bool，仍要錯誤值的案例。
+#[test]
+fn an_optional_value_is_not_a_bool() {
+    let flags = forge::help::rebuild("gh").unwrap();
+    let commit = flags
+        .iter()
+        .find(|i| i.command == "browse" && i.name == "--commit")
+        .unwrap();
+    assert_eq!(commit.takes, "optional");
+}
