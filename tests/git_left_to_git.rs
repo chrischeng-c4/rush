@@ -93,7 +93,7 @@ fn rush(root: &Path, cmd: &str, extra: &[(&str, &str)]) -> Out {
     run_in(&root.join("w"), RUSH, &["-c", cmd], None, &env)
 }
 
-/// The files, refs, index and reflogs. A second run of a write adds a reflog line.
+/// The files, refs, index and reflogs.
 fn state(root: &Path) -> String {
     let script = "\
 cd w
@@ -144,7 +144,31 @@ fn real_git_runs_once_with_its_own_result() {
     let before = state(&copy(&t).0);
     for cmd in LEFT {
         let (a, b) = (copy(&t), copy(&t));
-        let rush_out = rush(&a.0, cmd, &[]);
+        // git logs a start event for each process; a child has a `/` in its session id
+        let config = a.0.with_extension("config");
+        let events = config.with_extension("events");
+        fs::write(
+            &config,
+            format!("[trace2]\n\teventTarget = {}\n", events.display()),
+        )
+        .unwrap();
+        let rush_out = rush(
+            &a.0,
+            cmd,
+            &[("GIT_CONFIG_GLOBAL", config.to_str().unwrap())],
+        );
+        let log = fs::read_to_string(&events).unwrap_or_default();
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&events);
+        let runs = log
+            .lines()
+            .filter(|l| l.contains(r#""event":"start""#))
+            .filter(|l| {
+                let sid = l.split(r#""sid":""#).nth(1).unwrap();
+                !sid.split('"').next().unwrap().contains('/')
+            })
+            .count();
+        assert_eq!(runs, 1, "`{cmd}`: runs of git\n{log}");
         let git_out = rush(&b.0, cmd, &[("RUSH_EXTERNAL", "1")]);
         let norm = |r: &Root, s: &str| s.replace(&*r.0.to_string_lossy(), "ROOT");
         assert_eq!(rush_out.code, 0, "`{cmd}`: {}", rush_out.stderr);

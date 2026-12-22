@@ -215,7 +215,7 @@ fn logical_git_dir(logical_cwd: &Path, prefix: &str, canon_git_dir: &Path) -> Pa
 /// Native writes that are off until they are fixed (issue 194): real git runs them. `first`
 /// is the first argument after the subcommand. What each one needs before it comes back is
 /// in `docs/issues/015-git-writes-and-network.md`:
-/// `switch`, `checkout`: #48; `commit`: #49, #50, #51; `fetch`: #52; `worktree remove`:
+/// `switch`, `checkout`: #48 and the list of staged files; `commit`: #49, #50, #51; `fetch`: #52; `worktree remove`:
 /// the native form tested again after #189.
 pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
     match subcmd {

@@ -42,7 +42,7 @@
 | [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 + RAM token） | D4、D5、010（`--jq` 依 006） |
 | [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 部分形式已完成（`api` GET/GraphQL query、`issue`/`pr` `--json`、`pr diff`），完整範圍見 [026](026-gh-glab-native.md) | 012 |
 | [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`） | 008、010 |
-| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
+| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成；`switch`、`checkout`、`worktree remove`、`commit`、`fetch` 暫時交給官方 git（#194）（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
 | [016](016-gh-writes.md) | P1 | `gh` 寫入 | 部分形式已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護），完整範圍見 [026](026-gh-glab-native.md) | 012、013 |
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
 | [022 Google](022-google-cli.md) | P0 | Google 生態系原生支援 | 五個 CLI 首批已通過本機驗收，後續分批擴充 | 001、010、012、017 |
