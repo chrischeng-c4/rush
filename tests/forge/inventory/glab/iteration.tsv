@@ -1,0 +1,10 @@
+alias	iteration list	iteration ls				public
+command	iteration					public
+command	iteration list					public
+flag	iteration	--repo	-R	value		public
+flag	iteration list	--group	-g	value		public
+flag	iteration list	--jq		value		public
+flag	iteration list	--output	-F	value	text	public
+flag	iteration list	--page	-p	value	1	public
+flag	iteration list	--per-page	-P	value	30	public
+flag	iteration list	--repo	-R	value		public

@@ -1,0 +1,118 @@
+#version glab 1.106.0
+=== glab config
+
+  Manage key/value strings.
+
+  Current respected settings:
+
+  - `browser`: If unset, uses the default browser. Override with environment variable `$BROWSER`.
+  - `check_update`: If true, notifies of new versions of glab. Defaults to `true`. Override with environment variable
+  `$GLAB_CHECK_UPDATE`.
+  - `display_hyperlinks`: If `false`, disables hyperlinks in terminal output. Defaults to `true`. Override with
+  environment variable `$FORCE_HYPERLINKS`.
+  - `editor`: If unset, uses the default editor. Override with environment variable `$EDITOR`.
+  - `glab_pager`: Your desired pager command to use, such as `less -R`.
+  - `glamour_style`: Your desired Markdown renderer style. Options are dark, light, notty. Custom styles are available
+  using glamour.
+  - `host`: If unset, defaults to `https://gitlab.com`.
+  - `show_whats_new`: If true, shows a one-time post-upgrade banner pointing at `glab whatsnew` when a new version is
+  detected. Defaults to `true`. Override with environment variable `$GLAB_SHOW_WHATS_NEW`.
+  - `token`: Your GitLab access token. Defaults to environment variables.
+  - `visual`: Takes precedence over `editor`. If unset, uses the default editor. Override with environment variable
+  `$VISUAL`.
+
+
+  USAGE
+
+    glab config [command] [--flags]
+
+  COMMANDS
+
+    edit [--flags]               Opens the glab configuration file.
+    get <key> [--flags]          Prints the value of a given configuration key.
+    set <key> <value> [--flags]  Updates configuration with the value of a given key.
+
+  FLAGS
+
+    -g --global                  Use global config file.
+    -h --help                    Show help for this command.
+=== glab config edit
+
+  The command uses the following order when choosing the editor to use:
+
+  1. `glab_editor` field in the configuration file.
+  1. `VISUAL` environment variable.
+  1. `EDITOR` environment variable.
+
+
+  USAGE
+
+    glab config edit [--flags]
+
+  EXAMPLES
+
+    # Open the configuration file with the default editor
+    glab config edit
+
+    # Open the configuration file with vim
+    EDITOR=vim glab config edit
+
+    # Set vim to be used for all future 'glab config edit' invocations
+    glab config set editor vim
+    glab config edit
+
+    # Open the local configuration file with the default editor
+    glab config edit -l
+
+  FLAGS
+
+    -h --help   Show help for this command.
+    -l --local  Open '.git/glab-cli/config.yml' file instead of the global '~/.config/glab-cli/config.yml' file.
+=== glab config get
+
+  By default, the lookup order is: environment variables, then the local
+  repository configuration, then the global configuration. Use `--global` to
+  read only from the global configuration file, or `--host` to read a
+  per-host setting.
+
+  If the key is not set, nothing is printed.
+
+
+  USAGE
+
+    glab config get <key> [--flags]
+
+  EXAMPLES
+
+    $ glab config get editor
+    vim
+
+    $ glab config get glamour_style
+    notty
+
+  FLAGS
+
+    -g --global  Read from global config file (~/.config/glab-cli/config.yml). (default checks 'Environment variables → Local → Global')
+    -h --help    Show help for this command.
+    --host       Get per-host setting.
+=== glab config set
+
+  Use `glab config set --global` to write to the global configuration.
+  Specifying the `--host` flag also saves to the global configuration file.
+
+
+  USAGE
+
+    glab config set <key> <value> [--flags]
+
+  EXAMPLES
+
+    glab config set editor vim
+    glab config set token xxxxx --host gitlab.com
+    glab config set check_update false --global
+
+  FLAGS
+
+    -g --global  Write to global '~/.config/glab-cli/config.yml' file rather than the repository's '.git/glab-cli/config.yml' file.
+    -h --help    Show help for this command.
+    --host       Set per-host setting.

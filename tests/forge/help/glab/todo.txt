@@ -1,0 +1,80 @@
+#version glab 1.106.0
+=== glab todo
+
+  Your to-do list collects the items that need your attention, such as
+  issues and merge requests where you were assigned, mentioned, or
+  asked to review.
+
+  List pending items, then mark them as done individually or all at once.
+
+
+  USAGE
+
+    glab todo <command> [command] [--flags]
+
+  EXAMPLES
+
+    glab todo list
+    glab todo done 123
+    glab todo done --all
+
+  COMMANDS
+
+    done [<id>] [--flags]  Mark a to-do item as done.
+    list [--flags]         List your to-do items.
+
+  FLAGS
+
+    -h --help              Show help for this command.
+=== glab todo done
+
+  Pass a to-do item's ID to mark that single item as done, or use
+  `--all` to mark every pending item as done at once.
+
+  Find item IDs with `glab todo list`.
+
+
+  USAGE
+
+    glab todo done [<id>] [--flags]
+
+  EXAMPLES
+
+    glab todo done 123
+    glab todo done --all
+
+  FLAGS
+
+    --all      Mark all pending to-do items as done.
+    -h --help  Show help for this command.
+=== glab todo list
+
+  By default, lists your pending to-do items. Use `--state` to
+  show done or all items instead.
+
+  Narrow the results with `--action` to filter by why an item was
+  created, or `--type` to filter by its target type.
+
+
+  USAGE
+
+    glab todo list [--flags]
+
+  EXAMPLES
+
+    glab todo list
+    glab todo list --state=done
+    glab todo list --action=assigned
+    glab todo list --type=MergeRequest
+    glab todo list --output=json
+
+  FLAGS
+
+    -a --action    Filter by action: assigned, mentioned, build_failed, marked, approval_required, directly_addressed.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -s --state     Filter by state: pending, done, all. (pending)
+    -t --type      Filter by target type: Issue, MergeRequest.

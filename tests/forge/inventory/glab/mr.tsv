@@ -1,0 +1,199 @@
+alias	mr create	mr new				public
+alias	mr delete	mr del				public
+alias	mr for	mr create-for				public
+alias	mr for	mr for-issue				public
+alias	mr for	mr new-for				public
+alias	mr issues	mr issue				public
+alias	mr list	mr ls				public
+alias	mr merge	mr accept				public
+alias	mr note	mr comment				public
+alias	mr reopen	mr open				public
+alias	mr revoke	mr unapprove				public
+alias	mr subscribe	mr sub				public
+alias	mr todo	mr add-todo				public
+alias	mr unsubscribe	mr unsub				public
+alias	mr view	mr show				public
+command	mr					public
+command	mr approve					public
+command	mr approvers					public
+command	mr checkout					public
+command	mr close					public
+command	mr create					public
+command	mr delete					public
+command	mr diff					public
+command	mr for					public
+command	mr issues					public
+command	mr list					public
+command	mr merge					public
+command	mr note					public
+command	mr note create					public
+command	mr note delete					public
+command	mr note list					public
+command	mr note reopen					public
+command	mr note resolve					public
+command	mr note update					public
+command	mr rebase					public
+command	mr reopen					public
+command	mr revoke					public
+command	mr subscribe					public
+command	mr todo					public
+command	mr unsubscribe					public
+command	mr update					public
+command	mr view					public
+flag	mr	--repo	-R	value		public
+flag	mr approve	--repo	-R	value		public
+flag	mr approve	--sha	-s	value		public
+flag	mr approvers	--jq		value		public
+flag	mr approvers	--output	-F	value	text	public
+flag	mr approvers	--repo	-R	value		public
+flag	mr checkout	--branch	-b	value		public
+flag	mr checkout	--force	-f	bool		public
+flag	mr checkout	--repo	-R	value		public
+flag	mr checkout	--set-upstream-to	-u	value		public
+flag	mr checkout	--track	-t	bool	true	deprecated
+flag	mr close	--repo	-R	value		public
+flag	mr create	--allow-collaboration		bool		public
+flag	mr create	--assignee	-a	value		public
+flag	mr create	--auto-merge		bool		public
+flag	mr create	--copy-issue-labels		bool		public
+flag	mr create	--create-source-branch		bool		public
+flag	mr create	--description	-d	value		public
+flag	mr create	--draft		bool		public
+flag	mr create	--fill	-f	bool		public
+flag	mr create	--fill-commit-body		bool		public
+flag	mr create	--head	-H	value		public
+flag	mr create	--label	-l	value		public
+flag	mr create	--milestone	-m	value		public
+flag	mr create	--no-editor		bool		public
+flag	mr create	--push		bool		public
+flag	mr create	--recover		bool		public
+flag	mr create	--related-issue	-i	value		public
+flag	mr create	--remove-source-branch		bool		public
+flag	mr create	--repo	-R	value		public
+flag	mr create	--reviewer		value		public
+flag	mr create	--signoff		bool		public
+flag	mr create	--source-branch	-s	value		public
+flag	mr create	--squash-before-merge		bool		public
+flag	mr create	--target-branch	-b	value		public
+flag	mr create	--target-project		value		deprecated
+flag	mr create	--template		value		public
+flag	mr create	--title	-t	value		public
+flag	mr create	--web	-w	bool		public
+flag	mr create	--wip		bool		public
+flag	mr create	--yes	-y	bool		public
+flag	mr delete	--repo	-R	value		public
+flag	mr diff	--color		value	auto	public
+flag	mr diff	--raw		bool		public
+flag	mr diff	--repo	-R	value		public
+flag	mr for	--allow-collaboration		bool		public
+flag	mr for	--assignee	-a	value		public
+flag	mr for	--draft		bool	true	public
+flag	mr for	--label	-l	value		public
+flag	mr for	--milestone	-m	value	-1	public
+flag	mr for	--remove-source-branch		bool		public
+flag	mr for	--repo	-R	value		public
+flag	mr for	--target-branch	-b	value		public
+flag	mr for	--wip		bool		public
+flag	mr for	--with-labels		bool		public
+flag	mr issues	--repo	-R	value		public
+flag	mr list	--all	-A	bool		public
+flag	mr list	--assignee	-a	value		public
+flag	mr list	--author		value		public
+flag	mr list	--closed	-c	bool		public
+flag	mr list	--created-after		value		public
+flag	mr list	--created-before		value		public
+flag	mr list	--deployed-after		value		public
+flag	mr list	--deployed-before		value		public
+flag	mr list	--draft	-d	bool		public
+flag	mr list	--environment		value		public
+flag	mr list	--group	-g	value		public
+flag	mr list	--jq		value		public
+flag	mr list	--label	-l	value		public
+flag	mr list	--merged	-M	bool		public
+flag	mr list	--milestone	-m	value		public
+flag	mr list	--mine		bool	false	deprecated
+flag	mr list	--not-draft		bool		public
+flag	mr list	--not-label		value		public
+flag	mr list	--opened	-O	bool	false	deprecated
+flag	mr list	--order	-o	value		public
+flag	mr list	--output	-F	value	text	public
+flag	mr list	--page	-p	value	1	public
+flag	mr list	--per-page	-P	value	30	public
+flag	mr list	--repo	-R	value		public
+flag	mr list	--reviewer	-r	value		public
+flag	mr list	--search		value		public
+flag	mr list	--sort	-S	value		public
+flag	mr list	--source-branch	-s	value		public
+flag	mr list	--target-branch	-t	value		public
+flag	mr merge	--auto-merge		bool	true	public
+flag	mr merge	--message	-m	value		public
+flag	mr merge	--rebase	-r	bool		public
+flag	mr merge	--remove-source-branch	-d	bool		public
+flag	mr merge	--repo	-R	value		public
+flag	mr merge	--sha		value		public
+flag	mr merge	--squash	-s	bool		public
+flag	mr merge	--squash-message		value		public
+flag	mr merge	--when-pipeline-succeeds		bool	true	deprecated
+flag	mr merge	--yes	-y	bool		public
+flag	mr note	--message	-m	value		deprecated
+flag	mr note	--repo	-R	value		public
+flag	mr note	--resolve		value		deprecated
+flag	mr note	--unique		bool	false	deprecated
+flag	mr note	--unresolve		value		deprecated
+flag	mr note create	--file		value		public
+flag	mr note create	--line		value		public
+flag	mr note create	--message	-m	value		public
+flag	mr note create	--old-line		value		public
+flag	mr note create	--reply		value		public
+flag	mr note create	--repo	-R	value		public
+flag	mr note create	--resolvable		bool	true	public
+flag	mr note create	--unique		bool		public
+flag	mr note delete	--repo	-R	value		public
+flag	mr note delete	--yes	-y	bool		public
+flag	mr note list	--file		value		public
+flag	mr note list	--jq		value		public
+flag	mr note list	--output	-F	value	text	public
+flag	mr note list	--repo	-R	value		public
+flag	mr note list	--state		value	all	public
+flag	mr note list	--type	-t	value	all	public
+flag	mr note reopen	--repo	-R	value		public
+flag	mr note resolve	--repo	-R	value		public
+flag	mr note update	--message	-m	value		public
+flag	mr note update	--repo	-R	value		public
+flag	mr rebase	--repo	-R	value		public
+flag	mr rebase	--skip-ci		bool		public
+flag	mr reopen	--repo	-R	value		public
+flag	mr revoke	--repo	-R	value		public
+flag	mr subscribe	--repo	-R	value		public
+flag	mr todo	--repo	-R	value		public
+flag	mr unsubscribe	--repo	-R	value		public
+flag	mr update	--assignee	-a	value		public
+flag	mr update	--description	-d	value		public
+flag	mr update	--draft		bool		public
+flag	mr update	--fill	-f	bool		public
+flag	mr update	--fill-commit-body		bool		public
+flag	mr update	--label	-l	value		public
+flag	mr update	--lock-discussion		bool		public
+flag	mr update	--milestone	-m	value		public
+flag	mr update	--ready	-r	bool		public
+flag	mr update	--remove-source-branch		bool		public
+flag	mr update	--repo	-R	value		public
+flag	mr update	--reviewer		value		public
+flag	mr update	--squash-before-merge		bool		public
+flag	mr update	--target-branch		value		public
+flag	mr update	--title	-t	value		public
+flag	mr update	--unassign		bool		public
+flag	mr update	--unlabel	-u	value		public
+flag	mr update	--unlock-discussion		bool		public
+flag	mr update	--wip		bool		public
+flag	mr update	--yes	-y	bool		public
+flag	mr view	--comments	-c	bool		public
+flag	mr view	--jq		value		public
+flag	mr view	--output	-F	value	text	public
+flag	mr view	--page	-p	value		public
+flag	mr view	--per-page	-P	value	20	public
+flag	mr view	--repo	-R	value		public
+flag	mr view	--resolved		bool		public
+flag	mr view	--system-logs	-s	bool		public
+flag	mr view	--unresolved		bool		public
+flag	mr view	--web	-w	bool		public

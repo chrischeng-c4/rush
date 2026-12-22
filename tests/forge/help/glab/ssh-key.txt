@@ -1,0 +1,139 @@
+#version glab 1.106.0
+=== glab ssh-key
+
+  Add, list, get, and delete the SSH keys associated with your account.
+
+  GitLab uses SSH keys to authenticate Git operations over SSH, and,
+  depending on each key's usage type, to verify signed commits.
+
+
+  USAGE
+
+    glab ssh-key <command> [command] [--flags]
+
+  COMMANDS
+
+    add [key-file] [--flags]   Add an SSH key to your GitLab account.
+    delete <key-id> [--flags]  Deletes a single SSH key specified by the ID.
+    get <key-id> [--flags]     Returns a single SSH key specified by the ID.
+    list [--flags]             Get a list of SSH keys for the currently authenticated user.
+
+  FLAGS
+
+    -h --help                  Show help for this command.
+    -R --repo                  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab ssh-key add
+
+  Creates a new SSH key owned by the currently authenticated user.
+
+  Requires the '--title' flag.
+
+
+  USAGE
+
+    glab ssh-key add [key-file] [--flags]
+
+  EXAMPLES
+
+    # Read ssh key from stdin and upload.
+    glab ssh-key add -t "my title"
+
+    # Read ssh key from specified key file, upload and set the ssh key type to "authentication".
+    glab ssh-key add ~/.ssh/id_ed25519.pub -t "my title" --usage-type "auth"
+
+  FLAGS
+
+    -e --expires-at  The expiration date of the SSH key. Uses ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ.
+    -h --help        Show help for this command.
+    -R --repo        Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -t --title       New SSH key's title.
+    -u --usage-type  Usage scope for the key. Possible values: 'auth', 'signing' or 'auth_and_signing'. Default value: 'auth_and_signing'. (auth_and_signing)
+=== glab ssh-key delete
+
+  Pass the key ID as an argument, or run the command without arguments
+  to select a key interactively. Find key IDs by running `glab ssh-key list --show-id`.
+
+  This action is permanent and cannot be undone.
+
+
+  USAGE
+
+    glab ssh-key delete <key-id> [--flags]
+
+  EXAMPLES
+
+    # Delete SSH key with ID as argument
+    glab ssh-key delete 7750633
+
+    # Interactive
+    glab ssh-key delete
+
+    # Interactive, with pagination
+    glab ssh-key delete -P 50 -p 2
+
+  FLAGS
+
+    -h --help      Show help for this command.
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab ssh-key get
+
+  Pass the key ID as an argument, or run the command without arguments
+  to select a key interactively. Find key IDs by running `glab ssh-key list --show-id`.
+
+  By default, the command prints the public key. Use `--output json` to return
+  the full key object.
+
+
+  USAGE
+
+    glab ssh-key get <key-id> [--flags]
+
+  EXAMPLES
+
+    # Get ssh key with ID as argument
+    glab ssh-key get 7750633
+
+    # Interactive
+    glab ssh-key get
+
+    # Interactive, with pagination
+    glab ssh-key get -P 50 -p 2
+
+  FLAGS
+
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (20)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab ssh-key list
+
+  Each row shows the key's title, key, usage type, and creation date.
+  Pass `--show-id` to also display the key ID, which the `get` and `delete`
+  commands accept as an argument.
+
+
+  USAGE
+
+    glab ssh-key list [--flags]
+
+  EXAMPLES
+
+    # List your SSH keys
+    glab ssh-key list
+
+    # Include the key ID in the output
+    glab ssh-key list --show-id
+
+  FLAGS
+
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --show-id      Shows IDs of SSH keys.

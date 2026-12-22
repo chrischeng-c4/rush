@@ -1,0 +1,114 @@
+alias	codespace	cs				public
+alias	codespace list	codespace ls				public
+alias	codespace list	cs ls				public
+command	codespace					public
+command	codespace code					public
+command	codespace cp					public
+command	codespace create					public
+command	codespace delete					public
+command	codespace edit					public
+command	codespace jupyter					public
+command	codespace list					public
+command	codespace logs					public
+command	codespace ports					public
+command	codespace ports forward					public
+command	codespace ports visibility					public
+command	codespace rebuild					public
+command	codespace select					hidden
+command	codespace ssh					public
+command	codespace stop					public
+command	codespace view					public
+flag	codespace code	--codespace	-c	value		public
+flag	codespace code	--insiders		bool		public
+flag	codespace code	--repo	-R	value	user/repo	public
+flag	codespace code	--repo-owner		value		public
+flag	codespace code	--web	-w	bool		public
+flag	codespace cp	--codespace	-c	value		public
+flag	codespace cp	--expand	-e	bool		public
+flag	codespace cp	--profile	-p	value		public
+flag	codespace cp	--recursive	-r	bool		public
+flag	codespace cp	--repo	-R	value	user/repo	public
+flag	codespace cp	--repo-owner		value		public
+flag	codespace create	--branch	-b	value		public
+flag	codespace create	--default-permissions		bool		public
+flag	codespace create	--devcontainer-path		value		public
+flag	codespace create	--display-name	-d	value		public
+flag	codespace create	--idle-timeout		value		public
+flag	codespace create	--location	-l	value		public
+flag	codespace create	--machine	-m	value		public
+flag	codespace create	--repo	-R	value		public
+flag	codespace create	--repo-deprecated	-r	value		hidden
+flag	codespace create	--retention-period		value		public
+flag	codespace create	--status	-s	bool		public
+flag	codespace create	--web	-w	bool		public
+flag	codespace delete	--all		bool		public
+flag	codespace delete	--codespace	-c	value		public
+flag	codespace delete	--days		value		public
+flag	codespace delete	--force	-f	bool		public
+flag	codespace delete	--org	-o	value	admin-only	public
+flag	codespace delete	--repo	-R	value	user/repo	public
+flag	codespace delete	--repo-deprecated	-r	value		hidden
+flag	codespace delete	--repo-owner		value		public
+flag	codespace delete	--user	-u	value		public
+flag	codespace edit	--codespace	-c	value		public
+flag	codespace edit	--display-name	-d	value		public
+flag	codespace edit	--displayName		value		deprecated
+flag	codespace edit	--machine	-m	value		public
+flag	codespace edit	--repo	-R	value	user/repo	public
+flag	codespace edit	--repo-owner		value		public
+flag	codespace jupyter	--codespace	-c	value		public
+flag	codespace jupyter	--repo	-R	value	user/repo	public
+flag	codespace jupyter	--repo-owner		value		public
+flag	codespace list	--jq	-q	value		public
+flag	codespace list	--json		value		public
+flag	codespace list	--limit	-L	value	30	public
+flag	codespace list	--org	-o	value	admin-only	public
+flag	codespace list	--repo	-R	value		public
+flag	codespace list	--repo-deprecated	-r	value		hidden
+flag	codespace list	--template	-t	value		public
+flag	codespace list	--user	-u	value		public
+flag	codespace list	--web	-w	bool		public
+flag	codespace logs	--codespace	-c	value		public
+flag	codespace logs	--follow	-f	bool		public
+flag	codespace logs	--repo	-R	value	user/repo	public
+flag	codespace logs	--repo-owner		value		public
+flag	codespace ports	--codespace	-c	value		public
+flag	codespace ports	--jq	-q	value		public
+flag	codespace ports	--json		value		public
+flag	codespace ports	--repo	-R	value	user/repo	public
+flag	codespace ports	--repo-owner		value		public
+flag	codespace ports	--template	-t	value		public
+flag	codespace ports forward	--codespace	-c	value		public
+flag	codespace ports forward	--repo	-R	value	user/repo	public
+flag	codespace ports forward	--repo-owner		value		public
+flag	codespace ports visibility	--codespace	-c	value		public
+flag	codespace ports visibility	--repo	-R	value	user/repo	public
+flag	codespace ports visibility	--repo-owner		value		public
+flag	codespace rebuild	--codespace	-c	value		public
+flag	codespace rebuild	--full		bool		public
+flag	codespace rebuild	--repo	-R	value	user/repo	public
+flag	codespace rebuild	--repo-owner		value		public
+flag	codespace select	--codespace	-c	value		public
+flag	codespace select	--file	-f	value		public
+flag	codespace select	--repo	-R	value	user/repo	public
+flag	codespace select	--repo-owner		value		public
+flag	codespace ssh	--codespace	-c	value		public
+flag	codespace ssh	--config		bool		public
+flag	codespace ssh	--debug	-d	bool		public
+flag	codespace ssh	--debug-file		value		public
+flag	codespace ssh	--profile		value		public
+flag	codespace ssh	--repo	-R	value	user/repo	public
+flag	codespace ssh	--repo-owner		value		public
+flag	codespace ssh	--server-port		value		public
+flag	codespace ssh	--stdio		bool	false	hidden
+flag	codespace stop	--codespace	-c	value		public
+flag	codespace stop	--org	-o	value	admin-only	public
+flag	codespace stop	--repo	-R	value	user/repo	public
+flag	codespace stop	--repo-owner		value		public
+flag	codespace stop	--user	-u	value		public
+flag	codespace view	--codespace	-c	value		public
+flag	codespace view	--jq	-q	value		public
+flag	codespace view	--json		value		public
+flag	codespace view	--repo	-R	value	user/repo	public
+flag	codespace view	--repo-owner		value		public
+flag	codespace view	--template	-t	value		public

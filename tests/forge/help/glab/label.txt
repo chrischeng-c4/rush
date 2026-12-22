@@ -1,0 +1,176 @@
+#version glab 1.106.0
+=== glab label
+
+  Manage labels on projects and groups. Labels are used to categorize
+  and filter issues, merge requests, and epics. Use the subcommands to
+  create, list, edit, delete, or look up labels in the current repository
+  or in another project or group.
+
+
+  USAGE
+
+    glab label <command> [command] [--flags]
+
+  COMMANDS
+
+    create [--flags]          Create a label in a project.
+    delete <name> [--flags]   Delete a label from a project.
+    edit [--flags]            Edit a label in a project.
+    get <label-id> [--flags]  Get information about a single label by ID.
+    list [--flags]            List labels in a project or group.
+
+  FLAGS
+
+    -h --help                 Show help for this command.
+    -R --repo                 Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab label create
+
+  Use the flags to set the label name, color, description, and priority.
+  The `--name` flag is required; `--color` defaults to
+  `#428BCA` if not specified.
+
+  By default, the label is created in the current repository. Use
+  `--repo` to target another project.
+
+
+  USAGE
+
+    glab label create [--flags]
+
+  EXAMPLES
+
+    # Create a label in the current repository
+    glab label create --name bug --color "#FF0000" --description "Something is broken"
+
+    # Create a label in another project
+    glab label create --name bug -R owner/repo
+
+  FLAGS
+
+    -c --color        Color of the label, in plain or HEX code. (#428BCA)
+    -d --description  Label description.
+    -h --help         Show help for this command.
+    -n --name         Name of the label.
+    -p --priority     Label priority.
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab label delete
+
+  Delete a label from a project by name. The label is removed from
+  the project; it is not removed from issues, merge requests, or
+  epics that already use it.
+
+  By default, the label is deleted from the current repository. Use
+  `--repo` to target another project.
+
+
+  USAGE
+
+    glab label delete <name> [--flags]
+
+  EXAMPLES
+
+    # Delete a label from the current repository
+    glab label delete bug
+
+    # Delete a label from another project
+    glab label delete bug -R owner/repo
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab label edit
+
+  Edit an existing label in a project. The `--label-id` flag is required
+  to identify the label to update. At least one of `--new-name` or
+  `--color` must be provided; `--description` and `--priority` are optional.
+
+  By default, the label is edited in the current repository. Use
+  `--repo` to target another project.
+
+
+  USAGE
+
+    glab label edit [--flags]
+
+  EXAMPLES
+
+    # Rename a label in the current repository
+    glab label edit --label-id 1234 --new-name critical
+
+    # Change a label's color and description in another project
+    glab label edit --label-id 1234 --color "#FF0000" --description "Top priority" -R owner/repo
+
+  FLAGS
+
+    -c --color        The color of the label given in 6-digit hex notation with leading ‘#’ sign.
+    -d --description  Label description.
+    -h --help         Show help for this command.
+    -l --label-id     The label ID we are updating.
+    -n --new-name     The new name of the label.
+    -p --priority     Label priority.
+    -R --repo         Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab label get
+
+  Get information about a single label in a project, identified by
+  its numeric ID. Use the JSON output to integrate with other tools
+  or scripts.
+
+  By default, the label is looked up in the current repository. Use
+  `--repo` to target another project.
+
+
+  USAGE
+
+    glab label get <label-id> [--flags]
+
+  EXAMPLES
+
+    # Get label info using label 1234 as argument
+    glab label get 1234
+
+    # Get info about a label in another project
+    glab label get 1234 -R owner/repo
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab label list
+
+  By default, labels are listed for the current repository. Use
+  `--group` to list labels for a group or subgroup, or
+  `--repo` to target another project.
+
+  Use `--output json` to format the result as JSON for use with other tools.
+
+
+  USAGE
+
+    glab label list [--flags]
+
+  EXAMPLES
+
+    # List labels in the current repository
+    glab label list
+
+    # List labels in another project
+    glab label list -R owner/repository
+
+    # List labels in a group
+    glab label list -g mygroup
+
+    # List labels as JSON
+    glab label list --output json
+
+  FLAGS
+
+    -g --group     List labels for a group.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.

@@ -1,0 +1,17 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|          
+|   ERROR  
+|          
+|  Unknown flag: --state.                                                                                              
+|
+|  Try --help for usage.
+|
+|
+--- requests
+|
+--- files
+|

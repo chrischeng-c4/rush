@@ -1,0 +1,42 @@
+alias	attestation	at				public
+command	attestation					public
+command	attestation download					public
+command	attestation inspect					hidden
+command	attestation trusted-root					public
+command	attestation verify					public
+flag	attestation download	--digest-alg	-d	value	sha256	public
+flag	attestation download	--hostname		value		public
+flag	attestation download	--limit	-L	value	30	public
+flag	attestation download	--owner	-o	value		public
+flag	attestation download	--predicate-type		value		public
+flag	attestation download	--repo	-R	value		public
+flag	attestation inspect	--format		value		public
+flag	attestation inspect	--hostname		value		public
+flag	attestation inspect	--jq	-q	value		public
+flag	attestation inspect	--template	-t	value		public
+flag	attestation trusted-root	--hostname		value		public
+flag	attestation trusted-root	--tuf-root		value		public
+flag	attestation trusted-root	--tuf-url		value		public
+flag	attestation trusted-root	--verify-only		bool		public
+flag	attestation verify	--bundle	-b	value		public
+flag	attestation verify	--bundle-from-oci		bool		public
+flag	attestation verify	--cert-identity		value		public
+flag	attestation verify	--cert-identity-regex	-i	value		public
+flag	attestation verify	--cert-oidc-issuer		value	https://token.actions.githubusercontent.com	public
+flag	attestation verify	--custom-trusted-root		value		public
+flag	attestation verify	--deny-self-hosted-runners		bool		public
+flag	attestation verify	--digest-alg	-d	value	sha256	public
+flag	attestation verify	--format		value		public
+flag	attestation verify	--hostname		value		public
+flag	attestation verify	--jq	-q	value		public
+flag	attestation verify	--limit	-L	value	30	public
+flag	attestation verify	--no-public-good		bool		public
+flag	attestation verify	--owner	-o	value		public
+flag	attestation verify	--predicate-type		value	https://slsa.dev/provenance/v1	public
+flag	attestation verify	--repo	-R	value		public
+flag	attestation verify	--signer-digest		value		public
+flag	attestation verify	--signer-repo		value	<owner>/<repo>	public
+flag	attestation verify	--signer-workflow		value	[host/]<owner>/<repo>/<path>/<to>/<workflow>	public
+flag	attestation verify	--source-digest		value		public
+flag	attestation verify	--source-ref		value		public
+flag	attestation verify	--template	-t	value		public

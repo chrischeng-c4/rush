@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|[{"id":1012,"iid":12,"project_id":101,"title":"Fast path","state":"opened"}]
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/merge_requests?state=merged&per_page=30
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

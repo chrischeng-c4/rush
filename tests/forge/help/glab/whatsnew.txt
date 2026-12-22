@@ -1,0 +1,34 @@
+#version glab 1.106.0
+=== glab whatsnew
+
+  With no arguments, shows release notes for every glab release
+  published since the last time you ran 'whatsnew' or saw the
+  post-upgrade banner — capped at the most recent 10 releases.
+
+  Pass a version argument to view notes for a specific release,
+  or use --since to set an explicit baseline.
+
+
+  USAGE
+
+    glab whatsnew [version] [--flags]
+
+  EXAMPLES
+
+    # Show release notes for every release since you last looked
+    glab whatsnew
+
+    # Show notes for the latest published release
+    glab whatsnew --latest
+
+    # Show notes for a specific version
+    glab whatsnew v1.85.0
+
+    # Show notes for every release published after a given version
+    glab whatsnew --since v1.80.0
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    --latest   Show release notes for the latest published release only.
+    --since    Show release notes for every release newer than this version.

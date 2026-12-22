@@ -1,0 +1,17 @@
+alias	cache list	cache ls				public
+command	cache					public
+command	cache delete					public
+command	cache list					public
+flag	cache	--repo	-R	value		public
+flag	cache delete	--all	-a	bool		public
+flag	cache delete	--repo	-R	value		public
+flag	cache delete	--succeed-on-no-caches		bool		public
+flag	cache list	--jq	-q	value		public
+flag	cache list	--json		value		public
+flag	cache list	--key	-k	value		public
+flag	cache list	--limit	-L	value	30	public
+flag	cache list	--order	-O	value	desc	public
+flag	cache list	--ref	-r	value		public
+flag	cache list	--repo	-R	value		public
+flag	cache list	--sort	-S	value	last_accessed_at	public
+flag	cache list	--template	-t	value		public

@@ -1,0 +1,30 @@
+alias	label create	label new				public
+alias	label list	label ls				public
+command	label					public
+command	label create					public
+command	label delete					public
+command	label edit					public
+command	label get					public
+command	label list					public
+flag	label	--repo	-R	value		public
+flag	label create	--color	-c	value	#428BCA	public
+flag	label create	--description	-d	value		public
+flag	label create	--name	-n	value		public
+flag	label create	--priority	-p	value		public
+flag	label create	--repo	-R	value		public
+flag	label delete	--repo	-R	value		public
+flag	label edit	--color	-c	value		public
+flag	label edit	--description	-d	value		public
+flag	label edit	--label-id	-l	value		public
+flag	label edit	--new-name	-n	value		public
+flag	label edit	--priority	-p	value		public
+flag	label edit	--repo	-R	value		public
+flag	label get	--jq		value		public
+flag	label get	--output	-F	value	text	public
+flag	label get	--repo	-R	value		public
+flag	label list	--group	-g	value		public
+flag	label list	--jq		value		public
+flag	label list	--output	-F	value	text	public
+flag	label list	--page	-p	value	1	public
+flag	label list	--per-page	-P	value	30	public
+flag	label list	--repo	-R	value		public

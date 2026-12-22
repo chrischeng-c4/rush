@@ -1,0 +1,8 @@
+alias	gpg-key list	gpg-key ls				public
+command	gpg-key					public
+command	gpg-key add					public
+command	gpg-key delete					public
+command	gpg-key list					public
+flag	gpg-key add	--title	-t	value		public
+flag	gpg-key delete	--confirm		bool	false	deprecated
+flag	gpg-key delete	--yes	-y	bool		public

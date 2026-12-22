@@ -1,0 +1,15 @@
+--- status
+|0
+--- stdout
+|Speed up
+|
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo/issues?state=open&per_page=100
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|
+--- files
+|

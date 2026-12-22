@@ -1,0 +1,49 @@
+#version glab 1.106.0
+=== glab iteration
+
+  Iterations are time-boxed periods, similar to sprints, that group
+  issues and merge requests in a project or group.
+
+  List the iterations for the current project, or use the `--group`
+  flag to list a group's iterations instead.
+
+
+  USAGE
+
+    glab iteration <command> [command] [--flags]
+
+  COMMANDS
+
+    list [--flags]  List project iterations.
+
+  FLAGS
+
+    -h --help       Show help for this command.
+    -R --repo       Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab iteration list
+
+  By default, lists the iterations for the current project. Use
+  `--group` to list a group's iterations instead, or `--repo` to
+  target a project other than the current one.
+
+
+  USAGE
+
+    glab iteration list [--flags]
+
+  EXAMPLES
+
+    glab iteration list
+    glab iteration ls
+    glab iteration list -R owner/repository
+    glab iteration list -g mygroup
+
+  FLAGS
+
+    -g --group     List iterations for a group.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.

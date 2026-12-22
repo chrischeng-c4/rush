@@ -1,0 +1,25 @@
+alias	workflow list	workflow ls				public
+command	workflow					public
+command	workflow disable					public
+command	workflow enable					public
+command	workflow list					public
+command	workflow run					public
+command	workflow view					public
+flag	workflow	--repo	-R	value		public
+flag	workflow disable	--repo	-R	value		public
+flag	workflow enable	--repo	-R	value		public
+flag	workflow list	--all	-a	bool		public
+flag	workflow list	--jq	-q	value		public
+flag	workflow list	--json		value		public
+flag	workflow list	--limit	-L	value	50	public
+flag	workflow list	--repo	-R	value		public
+flag	workflow list	--template	-t	value		public
+flag	workflow run	--field	-F	value		public
+flag	workflow run	--json		bool		public
+flag	workflow run	--raw-field	-f	value		public
+flag	workflow run	--ref	-r	value		public
+flag	workflow run	--repo	-R	value		public
+flag	workflow view	--ref	-r	value		public
+flag	workflow view	--repo	-R	value		public
+flag	workflow view	--web	-w	bool		public
+flag	workflow view	--yaml	-y	bool		public

@@ -1,0 +1,9 @@
+alias	ssh-key list	ssh-key ls				public
+command	ssh-key					public
+command	ssh-key add					public
+command	ssh-key delete					public
+command	ssh-key list					public
+flag	ssh-key add	--title	-t	value		public
+flag	ssh-key add	--type		value	authentication	public
+flag	ssh-key delete	--confirm		bool	false	deprecated
+flag	ssh-key delete	--yes	-y	bool		public

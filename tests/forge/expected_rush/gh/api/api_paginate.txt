@@ -1,0 +1,18 @@
+--- status
+|0
+--- stdout
+|[{"name":"v1"}][{"name":"v2"}]
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo/tags
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|GET /repos/acme/demo/tags?page=2
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
+|
+--- files
+|

@@ -1,0 +1,10 @@
+command	search					public
+command	search semantic					public
+flag	search	--repo	-R	value		public
+flag	search semantic	--directory-path	-d	value		public
+flag	search semantic	--jq		value		public
+flag	search semantic	--knn		value		public
+flag	search semantic	--limit	-l	value		public
+flag	search semantic	--output	-F	value	text	public
+flag	search semantic	--query	-q	value		public
+flag	search semantic	--repo	-R	value		public

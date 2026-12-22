@@ -1,0 +1,18 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|          
+|   ERROR  
+|          
+|  Failed to get merge request 99: 404 Not Found.                                                                      
+|
+|
+--- requests
+|GET /api/v4/projects/acme%2Fmissing/merge_requests/99?include_diverged_commits_count=true&include_rebase_in_progress=true&render_html=true
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

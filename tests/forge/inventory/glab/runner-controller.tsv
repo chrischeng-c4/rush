@@ -1,0 +1,51 @@
+alias	runner-controller	rc				public
+command	runner-controller					public
+command	runner-controller create					public
+command	runner-controller delete					public
+command	runner-controller get					public
+command	runner-controller list					public
+command	runner-controller scope					public
+command	runner-controller scope create					public
+command	runner-controller scope delete					public
+command	runner-controller scope list					public
+command	runner-controller token					public
+command	runner-controller token create					public
+command	runner-controller token list					public
+command	runner-controller token revoke					public
+command	runner-controller token rotate					public
+command	runner-controller update					public
+flag	runner-controller create	--description	-d	value		public
+flag	runner-controller create	--jq		value		public
+flag	runner-controller create	--output	-F	value	text	public
+flag	runner-controller create	--state		value		public
+flag	runner-controller delete	--force	-f	bool		public
+flag	runner-controller get	--jq		value		public
+flag	runner-controller get	--output	-F	value	text	public
+flag	runner-controller list	--jq		value		public
+flag	runner-controller list	--output	-F	value	text	public
+flag	runner-controller list	--page	-p	value	1	public
+flag	runner-controller list	--per-page	-P	value	30	public
+flag	runner-controller scope create	--instance		bool		public
+flag	runner-controller scope create	--jq		value		public
+flag	runner-controller scope create	--output	-F	value	text	public
+flag	runner-controller scope create	--runner		value		public
+flag	runner-controller scope delete	--force	-f	bool		public
+flag	runner-controller scope delete	--instance		bool		public
+flag	runner-controller scope delete	--runner		value		public
+flag	runner-controller scope list	--jq		value		public
+flag	runner-controller scope list	--output	-F	value	text	public
+flag	runner-controller token create	--description	-d	value		public
+flag	runner-controller token create	--jq		value		public
+flag	runner-controller token create	--output	-F	value	text	public
+flag	runner-controller token list	--jq		value		public
+flag	runner-controller token list	--output	-F	value	text	public
+flag	runner-controller token list	--page	-p	value	1	public
+flag	runner-controller token list	--per-page	-P	value	30	public
+flag	runner-controller token revoke	--force	-f	bool		public
+flag	runner-controller token rotate	--force	-f	bool		public
+flag	runner-controller token rotate	--jq		value		public
+flag	runner-controller token rotate	--output	-F	value	text	public
+flag	runner-controller update	--description	-d	value		public
+flag	runner-controller update	--jq		value		public
+flag	runner-controller update	--output	-F	value	text	public
+flag	runner-controller update	--state		value		public

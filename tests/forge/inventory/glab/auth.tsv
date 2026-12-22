@@ -1,0 +1,29 @@
+command	auth					public
+command	auth configure-docker					public
+command	auth credential-helper					hidden
+command	auth docker-helper					public
+command	auth dpop-gen					public
+command	auth git-credential					hidden
+command	auth login					public
+command	auth logout					public
+command	auth status					public
+flag	auth credential-helper	--repo	-R	value		public
+flag	auth dpop-gen	--hostname		value	gitlab.com	public
+flag	auth dpop-gen	--pat		value		public
+flag	auth dpop-gen	--private-key	-p	value		public
+flag	auth login	--api-host	-a	value		public
+flag	auth login	--api-protocol	-p	value		public
+flag	auth login	--container-registry-domains		value		public
+flag	auth login	--device		bool		public
+flag	auth login	--git-protocol	-g	value		public
+flag	auth login	--hostname		value		public
+flag	auth login	--job-token	-j	value		public
+flag	auth login	--ssh-hostname		value		public
+flag	auth login	--stdin		bool		public
+flag	auth login	--token	-t	value		public
+flag	auth login	--use-keyring		bool		public
+flag	auth login	--web		bool		public
+flag	auth logout	--hostname		value		public
+flag	auth status	--all	-a	bool		public
+flag	auth status	--hostname		value		public
+flag	auth status	--show-token	-t	bool		public

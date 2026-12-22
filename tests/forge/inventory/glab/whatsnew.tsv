@@ -1,0 +1,3 @@
+command	whatsnew					public
+flag	whatsnew	--latest		bool		public
+flag	whatsnew	--since		value		public

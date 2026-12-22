@@ -1,0 +1,14 @@
+--- status
+|1
+--- stdout
+|{"message":"API rate limit exceeded for user ID 1."}
+--- stderr
+|gh: API rate limit exceeded for user ID 1. (HTTP 403)
+|
+--- requests
+|GET /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

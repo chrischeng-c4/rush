@@ -1,0 +1,10 @@
+alias	snippet create	snippet new				public
+command	snippet					public
+command	snippet create					public
+flag	snippet	--repo	-R	value		public
+flag	snippet create	--description	-d	value		public
+flag	snippet create	--filename	-f	value		public
+flag	snippet create	--personal	-p	bool		public
+flag	snippet create	--repo	-R	value		public
+flag	snippet create	--title	-t	value		public
+flag	snippet create	--visibility	-v	value	private	public

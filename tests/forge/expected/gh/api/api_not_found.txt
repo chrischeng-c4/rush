@@ -1,0 +1,14 @@
+--- status
+|1
+--- stdout
+|{"message":"Not Found"}
+--- stderr
+|gh: Not Found (HTTP 404)
+|
+--- requests
+|GET /repos/acme/missing
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

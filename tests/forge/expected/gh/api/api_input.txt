@@ -1,0 +1,15 @@
+--- status
+|0
+--- stdout
+|{"name":"demo"}
+--- stderr
+|
+--- requests
+|POST /repos/acme/demo
+|  accept: */*
+|  authorization: fake-token-not-real
+|  content-type: application/json; charset=utf-8
+|  body: {"title":"from file"}
+|
+--- files
+|

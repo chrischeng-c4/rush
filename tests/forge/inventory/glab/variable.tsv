@@ -1,0 +1,56 @@
+alias	variable	var				public
+alias	variable delete	variable remove				public
+alias	variable export	variable ex				public
+alias	variable list	variable ls				public
+alias	variable set	variable create				public
+alias	variable set	variable new				public
+command	variable					public
+command	variable delete					public
+command	variable export					public
+command	variable get					public
+command	variable list					public
+command	variable set					public
+command	variable update					public
+flag	variable	--repo	-R	value		public
+flag	variable delete	--group	-g	value		public
+flag	variable delete	--repo	-R	value		public
+flag	variable delete	--scope	-s	value	*	public
+flag	variable export	--format		value	json	deprecated
+flag	variable export	--group	-g	value		public
+flag	variable export	--jq		value		public
+flag	variable export	--output	-F	value	json	public
+flag	variable export	--page	-p	value	1	public
+flag	variable export	--per-page	-P	value	100	public
+flag	variable export	--repo	-R	value		public
+flag	variable export	--scope	-s	value	*	public
+flag	variable get	--group	-g	value		public
+flag	variable get	--jq		value		public
+flag	variable get	--output	-F	value	text	public
+flag	variable get	--repo	-R	value		public
+flag	variable get	--scope	-s	value	*	public
+flag	variable list	--group	-g	value		public
+flag	variable list	--instance	-i	bool		public
+flag	variable list	--jq		value		public
+flag	variable list	--output	-F	value	text	public
+flag	variable list	--page	-p	value	1	public
+flag	variable list	--per-page	-P	value	20	public
+flag	variable list	--repo	-R	value		public
+flag	variable set	--description	-d	value		public
+flag	variable set	--group	-g	value		public
+flag	variable set	--hidden		bool		public
+flag	variable set	--masked	-m	bool		public
+flag	variable set	--protected	-p	bool		public
+flag	variable set	--raw	-r	bool		public
+flag	variable set	--repo	-R	value		public
+flag	variable set	--scope	-s	value	*	public
+flag	variable set	--type	-t	value	env_var	public
+flag	variable set	--value	-v	value		public
+flag	variable update	--description	-d	value		public
+flag	variable update	--group	-g	value		public
+flag	variable update	--masked	-m	bool		public
+flag	variable update	--protected	-p	bool		public
+flag	variable update	--raw	-r	bool		public
+flag	variable update	--repo	-R	value		public
+flag	variable update	--scope	-s	value	*	public
+flag	variable update	--type	-t	value	env_var	public
+flag	variable update	--value	-v	value		public

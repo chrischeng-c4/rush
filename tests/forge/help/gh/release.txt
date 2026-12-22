@@ -1,0 +1,318 @@
+#version gh 2.72.0
+=== gh release
+Manage releases
+
+USAGE
+  gh release <command> [flags]
+
+GENERAL COMMANDS
+  create:        Create a new release
+  list:          List releases in a repository
+
+TARGETED COMMANDS
+  delete:        Delete a release
+  delete-asset:  Delete an asset from a release
+  download:      Download release assets
+  edit:          Edit a release
+  upload:        Upload assets to a release
+  view:          View information about a release
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+INHERITED FLAGS
+  --help   Show help for command
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release create
+Create a new GitHub Release for a repository.
+
+A list of asset files may be given to upload to the new release. To define a
+display label for an asset, append text starting with `#` after the file name.
+
+If a matching git tag does not yet exist, one will automatically get created
+from the latest state of the default branch.
+Use `--target` to point to a different branch or commit for the automatic tag creation.
+Use `--verify-tag` to abort the release if the tag doesn't already exist.
+To fetch the new tag locally after the release, do `git fetch --tags origin`.
+
+To create a release from an annotated git tag, first create one locally with
+git, push the tag to GitHub, then run this command.
+Use `--notes-from-tag` to automatically generate the release notes
+from the annotated git tag.
+
+When using automatically generated release notes, a release title will also be automatically
+generated unless a title was explicitly passed. Additional release notes can be prepended to
+automatically generated notes by using the `--notes` flag.
+
+By default, the release is created even if there are no new commits since the last release.
+This may result in the same or duplicate release which may not be desirable in some cases.
+Use `--fail-on-no-commits` to fail if no new commits are available. This flag has no
+effect if there are no existing releases or this is the very first release.
+
+
+USAGE
+  gh release create [<tag>] [<filename>... | <pattern>...]
+
+ALIASES
+  gh release new
+
+FLAGS
+      --discussion-category string   Start a discussion in the specified category
+  -d, --draft                        Save the release as a draft instead of publishing it
+      --fail-on-no-commits           Fail if there are no commits since the last release (no impact on the first release)
+      --generate-notes               Automatically generate title and notes for the release
+      --latest                       Mark this release as "Latest" (default [automatic based on date and version]). --latest=false to explicitly NOT set as latest
+  -n, --notes string                 Release notes
+  -F, --notes-file file              Read release notes from file (use "-" to read from standard input)
+      --notes-from-tag               Automatically generate notes from annotated tag
+      --notes-start-tag string       Tag to use as the starting point for generating release notes
+  -p, --prerelease                   Mark the release as a prerelease
+      --target branch                Target branch or full commit SHA (default [main branch])
+  -t, --title string                 Release title
+      --verify-tag                   Abort in case the git tag doesn't already exist in the remote repository
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Interactively create a release
+  $ gh release create
+
+  # Interactively create a release from specific tag
+  $ gh release create v1.2.3
+
+  # Non-interactively create a release
+  $ gh release create v1.2.3 --notes "bugfix release"
+
+  # Use automatically generated release notes
+  $ gh release create v1.2.3 --generate-notes
+
+  # Use release notes from a file
+  $ gh release create v1.2.3 -F release-notes.md
+
+  # Use annotated tag notes
+  $ gh release create v1.2.3 --notes-from-tag
+
+  # Don't mark the release as latest
+  $ gh release create v1.2.3 --latest=false
+
+  # Upload all tarballs in a directory as release assets
+  $ gh release create v1.2.3 ./dist/*.tgz
+
+  # Upload a release asset with a display label
+  $ gh release create v1.2.3 '/path/to/asset.zip#My display label'
+
+  # Create a release and start a discussion
+  $ gh release create v1.2.3 --discussion-category "General"
+
+  # Create a release only if there are new commits available since the last release
+  $ gh release create v1.2.3 --fail-on-no-commits
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release delete
+Delete a release
+
+USAGE
+  gh release delete <tag> [flags]
+
+FLAGS
+      --cleanup-tag   Delete the specified tag in addition to its release
+  -y, --yes           Skip the confirmation prompt
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release delete-asset
+Delete an asset from a release
+
+USAGE
+  gh release delete-asset <tag> <asset-name> [flags]
+
+FLAGS
+  -y, --yes   Skip the confirmation prompt
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release download
+Download assets from a GitHub release.
+
+Without an explicit tag name argument, assets are downloaded from the
+latest release in the project. In this case, `--pattern` or `--archive`
+is required.
+
+
+USAGE
+  gh release download [<tag>] [flags]
+
+FLAGS
+  -A, --archive format        Download the source code archive in the specified format (zip or tar.gz)
+      --clobber               Overwrite existing files of the same name
+  -D, --dir directory         The directory to download files into (default ".")
+  -O, --output file           The file to write a single asset to (use "-" to write to standard output)
+  -p, --pattern stringArray   Download only assets that match a glob pattern
+      --skip-existing         Skip downloading when files of the same name exist
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Download all assets from a specific release
+  $ gh release download v1.2.3
+
+  # Download only Debian packages for the latest release
+  $ gh release download --pattern '*.deb'
+
+  # Specify multiple file patterns
+  $ gh release download -p '*.deb' -p '*.rpm'
+
+  # Download the archive of the source code for a release
+  $ gh release download v1.2.3 --archive=zip
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release edit
+Edit a release
+
+USAGE
+  gh release edit <tag>
+
+FLAGS
+      --discussion-category string   Start a discussion in the specified category when publishing a draft
+      --draft                        Save the release as a draft instead of publishing it
+      --latest                       Explicitly mark the release as "Latest"
+  -n, --notes string                 Release notes
+  -F, --notes-file file              Read release notes from file (use "-" to read from standard input)
+      --prerelease                   Mark the release as a prerelease
+      --tag string                   The name of the tag
+      --target branch                Target branch or full commit SHA (default [main branch])
+  -t, --title string                 Release title
+      --verify-tag                   Abort in case the git tag doesn't already exist in the remote repository
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Publish a release that was previously a draft
+  $ gh release edit v1.0 --draft=false
+
+  # Update the release notes from the content of a file
+  $ gh release edit v1.0 --notes-file /path/to/release_notes.md
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release list
+List releases in a repository
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh release list [flags]
+
+ALIASES
+  gh release ls
+
+FLAGS
+      --exclude-drafts         Exclude draft releases
+      --exclude-pre-releases   Exclude pre-releases
+  -q, --jq expression          Filter JSON output using a jq expression
+      --json fields            Output JSON with the specified fields
+  -L, --limit int              Maximum number of items to fetch (default 30)
+  -O, --order string           Order of releases returned: {asc|desc} (default "desc")
+  -t, --template string        Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  createdAt, isDraft, isLatest, isPrerelease, name, publishedAt, tagName
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release upload
+Upload asset files to a GitHub Release.
+
+To define a display label for an asset, append text starting with `#` after the
+file name.
+
+
+USAGE
+  gh release upload <tag> <files>... [flags]
+
+FLAGS
+  --clobber   Overwrite existing assets of the same name
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh release view
+View information about a GitHub Release.
+
+Without an explicit tag name argument, the latest release in the project
+is shown.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh release view [<tag>] [flags]
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open the release in the browser
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  apiUrl, assets, author, body, createdAt, databaseId, id, isDraft, isPrerelease,
+  name, publishedAt, tagName, tarballUrl, targetCommitish, uploadUrl, url,
+  zipballUrl
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

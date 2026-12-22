@@ -1,0 +1,14 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|could not find pull request diff: HTTP 404: Not Found (https://api.github.com/repos/acme/missing/pulls/99)
+|
+--- requests
+|GET /repos/acme/missing/pulls/99
+|  accept: application/vnd.github.v3.diff
+|  authorization: fake-token-not-real
+|
+--- files
+|

@@ -1,0 +1,130 @@
+alias	project list	project ls				public
+command	project					public
+command	project close					public
+command	project copy					public
+command	project create					public
+command	project delete					public
+command	project edit					public
+command	project field-create					public
+command	project field-delete					public
+command	project field-list					public
+command	project item-add					public
+command	project item-archive					public
+command	project item-create					public
+command	project item-delete					public
+command	project item-edit					public
+command	project item-list					public
+command	project link					public
+command	project list					public
+command	project mark-template					public
+command	project unlink					public
+command	project view					public
+flag	project close	--format		value		public
+flag	project close	--jq	-q	value		public
+flag	project close	--owner		value		public
+flag	project close	--template	-t	value		public
+flag	project close	--undo		bool		public
+flag	project copy	--drafts		bool		public
+flag	project copy	--format		value		public
+flag	project copy	--jq	-q	value		public
+flag	project copy	--source-owner		value		public
+flag	project copy	--target-owner		value		public
+flag	project copy	--template	-t	value		public
+flag	project copy	--title		value		public
+flag	project create	--format		value		public
+flag	project create	--jq	-q	value		public
+flag	project create	--owner		value		public
+flag	project create	--template	-t	value		public
+flag	project create	--title		value		public
+flag	project delete	--format		value		public
+flag	project delete	--jq	-q	value		public
+flag	project delete	--owner		value		public
+flag	project delete	--template	-t	value		public
+flag	project edit	--description	-d	value		public
+flag	project edit	--format		value		public
+flag	project edit	--jq	-q	value		public
+flag	project edit	--owner		value		public
+flag	project edit	--readme		value		public
+flag	project edit	--template	-t	value		public
+flag	project edit	--title		value		public
+flag	project edit	--visibility		value		public
+flag	project field-create	--data-type		value		public
+flag	project field-create	--format		value		public
+flag	project field-create	--jq	-q	value		public
+flag	project field-create	--name		value		public
+flag	project field-create	--owner		value		public
+flag	project field-create	--single-select-options		value		public
+flag	project field-create	--template	-t	value		public
+flag	project field-delete	--format		value		public
+flag	project field-delete	--id		value		public
+flag	project field-delete	--jq	-q	value		public
+flag	project field-delete	--template	-t	value		public
+flag	project field-list	--format		value		public
+flag	project field-list	--jq	-q	value		public
+flag	project field-list	--limit	-L	value	30	public
+flag	project field-list	--owner		value		public
+flag	project field-list	--template	-t	value		public
+flag	project item-add	--format		value		public
+flag	project item-add	--jq	-q	value		public
+flag	project item-add	--owner		value		public
+flag	project item-add	--template	-t	value		public
+flag	project item-add	--url		value		public
+flag	project item-archive	--format		value		public
+flag	project item-archive	--id		value		public
+flag	project item-archive	--jq	-q	value		public
+flag	project item-archive	--owner		value		public
+flag	project item-archive	--template	-t	value		public
+flag	project item-archive	--undo		bool		public
+flag	project item-create	--body		value		public
+flag	project item-create	--format		value		public
+flag	project item-create	--jq	-q	value		public
+flag	project item-create	--owner		value		public
+flag	project item-create	--template	-t	value		public
+flag	project item-create	--title		value		public
+flag	project item-delete	--format		value		public
+flag	project item-delete	--id		value		public
+flag	project item-delete	--jq	-q	value		public
+flag	project item-delete	--owner		value		public
+flag	project item-delete	--template	-t	value		public
+flag	project item-edit	--body		value		public
+flag	project item-edit	--clear		bool		public
+flag	project item-edit	--date		value	YYYY-MM-DD	public
+flag	project item-edit	--field-id		value		public
+flag	project item-edit	--format		value		public
+flag	project item-edit	--id		value		public
+flag	project item-edit	--iteration-id		value		public
+flag	project item-edit	--jq	-q	value		public
+flag	project item-edit	--number		value		public
+flag	project item-edit	--project-id		value		public
+flag	project item-edit	--single-select-option-id		value		public
+flag	project item-edit	--template	-t	value		public
+flag	project item-edit	--text		value		public
+flag	project item-edit	--title		value		public
+flag	project item-list	--format		value		public
+flag	project item-list	--jq	-q	value		public
+flag	project item-list	--limit	-L	value	30	public
+flag	project item-list	--owner		value		public
+flag	project item-list	--template	-t	value		public
+flag	project link	--owner		value		public
+flag	project link	--repo	-R	value		public
+flag	project link	--team	-T	value		public
+flag	project list	--closed		bool		public
+flag	project list	--format		value		public
+flag	project list	--jq	-q	value		public
+flag	project list	--limit	-L	value	30	public
+flag	project list	--owner		value		public
+flag	project list	--template	-t	value		public
+flag	project list	--web	-w	bool		public
+flag	project mark-template	--format		value		public
+flag	project mark-template	--jq	-q	value		public
+flag	project mark-template	--owner		value		public
+flag	project mark-template	--template	-t	value		public
+flag	project mark-template	--undo		bool		public
+flag	project unlink	--owner		value		public
+flag	project unlink	--repo	-R	value		public
+flag	project unlink	--team	-T	value		public
+flag	project view	--format		value		public
+flag	project view	--jq	-q	value		public
+flag	project view	--owner		value		public
+flag	project view	--template	-t	value		public
+flag	project view	--web	-w	bool		public

@@ -1,0 +1,16 @@
+--- status
+|0
+--- stdout
+|[{"name":"v1"},{"name":"v2"}]
+--- stderr
+|
+--- requests
+|GET /repos/acme/demo/tags?per_page=100
+|  accept: */*
+|  authorization: fake-token-not-real
+|GET /repos/acme/demo/tags?page=2
+|  accept: */*
+|  authorization: fake-token-not-real
+|
+--- files
+|

@@ -1,0 +1,29 @@
+alias	securefile create	securefile upload				public
+alias	securefile get	securefile show				public
+alias	securefile list	securefile ls				public
+alias	securefile remove	securefile delete				public
+alias	securefile remove	securefile rm				public
+command	securefile					public
+command	securefile create					public
+command	securefile download					public
+command	securefile get					public
+command	securefile list					public
+command	securefile remove					public
+flag	securefile	--repo	-R	value		public
+flag	securefile create	--repo	-R	value		public
+flag	securefile download	--all		bool		public
+flag	securefile download	--force-download		bool		public
+flag	securefile download	--id		value		public
+flag	securefile download	--name		value		public
+flag	securefile download	--no-verify		bool		public
+flag	securefile download	--output-dir		value	.	public
+flag	securefile download	--path	-p	value	./downloaded.tmp	public
+flag	securefile download	--repo	-R	value		public
+flag	securefile get	--jq		value		public
+flag	securefile get	--repo	-R	value		public
+flag	securefile list	--jq		value		public
+flag	securefile list	--page	-p	value	1	public
+flag	securefile list	--per-page	-P	value	30	public
+flag	securefile list	--repo	-R	value		public
+flag	securefile remove	--repo	-R	value		public
+flag	securefile remove	--yes	-y	bool		public

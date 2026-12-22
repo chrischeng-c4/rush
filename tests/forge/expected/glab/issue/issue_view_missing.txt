@@ -1,0 +1,18 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|          
+|   ERROR  
+|          
+|  404 Not Found.                                                                                                      
+|
+|
+--- requests
+|GET /api/v4/projects/acme%2Fmissing/issues/99
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

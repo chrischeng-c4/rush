@@ -1,0 +1,17 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|          
+|   ERROR  
+|          
+|  Get "http://FAKE_HOST/api/v4/projects/1": EOF.                                                                
+|
+|
+--- requests
+|GET /api/v4/projects/1
+|  private-token: fake-token-not-real
+|
+--- files
+|

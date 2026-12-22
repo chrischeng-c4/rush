@@ -1,0 +1,106 @@
+alias	cluster agent bootstrap	cluster agent bs				public
+alias	cluster agent list	cluster agent ls				public
+command	cluster					public
+command	cluster agent					public
+command	cluster agent bootstrap					public
+command	cluster agent check_manifest_usage					public
+command	cluster agent get-token					public
+command	cluster agent list					public
+command	cluster agent token					public
+command	cluster agent token list					public
+command	cluster agent token revoke					public
+command	cluster agent token-cache					public
+command	cluster agent token-cache clear					public
+command	cluster agent token-cache list					public
+command	cluster agent update-kubeconfig					public
+command	cluster graph					public
+flag	cluster	--repo	-R	value		public
+flag	cluster agent	--repo	-R	value		public
+flag	cluster agent bootstrap	--commit-author-email		value	noreply@glab.gitlab.com	public
+flag	cluster agent bootstrap	--commit-author-name		value	glab	public
+flag	cluster agent bootstrap	--create-environment		bool	true	public
+flag	cluster agent bootstrap	--create-flux-environment		bool	true	public
+flag	cluster agent bootstrap	--environment-flux-resource-path		value	helm.toolkit.fluxcd.io/v2beta1/namespaces/<helm-release-namespace>/helmreleases/<helm-release-name>	public
+flag	cluster agent bootstrap	--environment-name		value	<helm-release-namespace>/<helm-release-name>	public
+flag	cluster agent bootstrap	--environment-namespace		value	<helm-release-namespace>	public
+flag	cluster agent bootstrap	--flux-environment-flux-resource-path		value	kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/flux-system	public
+flag	cluster agent bootstrap	--flux-environment-name		value	<flux-source-namespace>/<flux-source-name>	public
+flag	cluster agent bootstrap	--flux-environment-namespace		value	<flux-source-namespace>	public
+flag	cluster agent bootstrap	--flux-source-name		value	flux-system	public
+flag	cluster agent bootstrap	--flux-source-namespace		value	flux-system	public
+flag	cluster agent bootstrap	--flux-source-type		value	git	public
+flag	cluster agent bootstrap	--gitlab-agent-token-secret-name		value	gitlab-agent-token	public
+flag	cluster agent bootstrap	--helm-release-filepath		value	gitlab-agent-helm-release.yaml	public
+flag	cluster agent bootstrap	--helm-release-name		value	gitlab-agent	public
+flag	cluster agent bootstrap	--helm-release-namespace		value	flux-system	public
+flag	cluster agent bootstrap	--helm-release-target-namespace		value	gitlab-agent	public
+flag	cluster agent bootstrap	--helm-release-values		value		public
+flag	cluster agent bootstrap	--helm-release-values-from		value		public
+flag	cluster agent bootstrap	--helm-repository-address		value	https://charts.gitlab.io	public
+flag	cluster agent bootstrap	--helm-repository-filepath		value	gitlab-helm-repository.yaml	public
+flag	cluster agent bootstrap	--helm-repository-name		value	gitlab	public
+flag	cluster agent bootstrap	--helm-repository-namespace		value	flux-system	public
+flag	cluster agent bootstrap	--manifest-branch	-b	value		public
+flag	cluster agent bootstrap	--manifest-path	-p	value		public
+flag	cluster agent bootstrap	--no-reconcile		bool		public
+flag	cluster agent bootstrap	--repo	-R	value		public
+flag	cluster agent bootstrap	--use-api-commit-author		bool		public
+flag	cluster agent check_manifest_usage	--agent-page	-a	value	1	public
+flag	cluster agent check_manifest_usage	--agent-per-page	-A	value	30	public
+flag	cluster agent check_manifest_usage	--group	-g	value		public
+flag	cluster agent check_manifest_usage	--page	-p	value	1	public
+flag	cluster agent check_manifest_usage	--per-page	-P	value	30	public
+flag	cluster agent check_manifest_usage	--recursive	-r	bool		public
+flag	cluster agent check_manifest_usage	--repo	-R	value		public
+flag	cluster agent get-token	--agent	-a	value		public
+flag	cluster agent get-token	--cache-mode	-c	value	force-keyring	public
+flag	cluster agent get-token	--check-revoked		bool		public
+flag	cluster agent get-token	--jq		value		public
+flag	cluster agent get-token	--repo	-R	value		public
+flag	cluster agent get-token	--token-expiry-duration		value	24h0m0s	public
+flag	cluster agent list	--jq		value		public
+flag	cluster agent list	--output	-F	value	text	public
+flag	cluster agent list	--page	-p	value	1	public
+flag	cluster agent list	--per-page	-P	value	30	public
+flag	cluster agent list	--repo	-R	value		public
+flag	cluster agent token	--repo	-R	value		public
+flag	cluster agent token list	--jq		value		public
+flag	cluster agent token list	--output	-F	value	text	public
+flag	cluster agent token list	--repo	-R	value		public
+flag	cluster agent token revoke	--repo	-R	value		public
+flag	cluster agent token-cache	--repo	-R	value		public
+flag	cluster agent token-cache clear	--agent		value		public
+flag	cluster agent token-cache clear	--filesystem		bool	true	public
+flag	cluster agent token-cache clear	--keyring		bool	true	public
+flag	cluster agent token-cache clear	--repo	-R	value		public
+flag	cluster agent token-cache clear	--revoke		bool	true	public
+flag	cluster agent token-cache list	--agent		value		public
+flag	cluster agent token-cache list	--filesystem		bool	true	public
+flag	cluster agent token-cache list	--keyring		bool	true	public
+flag	cluster agent token-cache list	--repo	-R	value		public
+flag	cluster agent update-kubeconfig	--agent	-a	value		public
+flag	cluster agent update-kubeconfig	--cache-mode	-c	value	force-keyring	public
+flag	cluster agent update-kubeconfig	--check-revoked		bool		public
+flag	cluster agent update-kubeconfig	--kubeconfig		value		public
+flag	cluster agent update-kubeconfig	--repo	-R	value		public
+flag	cluster agent update-kubeconfig	--token-expiry-duration		value	24h0m0s	public
+flag	cluster agent update-kubeconfig	--use-context	-u	bool		public
+flag	cluster graph	--agent	-a	value		public
+flag	cluster graph	--apps		bool		public
+flag	cluster graph	--batch		bool		public
+flag	cluster graph	--cluster-rbac		bool		public
+flag	cluster graph	--core		bool		public
+flag	cluster graph	--crd		bool		public
+flag	cluster graph	--ignore-arc-direction		bool		public
+flag	cluster graph	--listen-addr		value	localhost:0	public
+flag	cluster graph	--listen-net		value	tcp	public
+flag	cluster graph	--log-watch-request		bool		public
+flag	cluster graph	--namespace	-n	value		public
+flag	cluster graph	--ns-expression		value		public
+flag	cluster graph	--ns-field-selector		value		public
+flag	cluster graph	--ns-label-selector		value		public
+flag	cluster graph	--rbac		bool		public
+flag	cluster graph	--repo	-R	value		public
+flag	cluster graph	--resource	-r	value		public
+flag	cluster graph	--root-expression		value		public
+flag	cluster graph	--stdin		bool		public

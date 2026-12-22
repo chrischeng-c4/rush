@@ -1,0 +1,47 @@
+alias	run list	run ls				public
+command	run					public
+command	run cancel					public
+command	run delete					public
+command	run download					public
+command	run list					public
+command	run rerun					public
+command	run view					public
+command	run watch					public
+flag	run	--repo	-R	value		public
+flag	run cancel	--repo	-R	value		public
+flag	run delete	--repo	-R	value		public
+flag	run download	--dir	-D	value	.	public
+flag	run download	--name	-n	value		public
+flag	run download	--pattern	-p	value		public
+flag	run download	--repo	-R	value		public
+flag	run list	--all	-a	bool		public
+flag	run list	--branch	-b	value		public
+flag	run list	--commit	-c	value		public
+flag	run list	--created		value		public
+flag	run list	--event	-e	value		public
+flag	run list	--jq	-q	value		public
+flag	run list	--json		value		public
+flag	run list	--limit	-L	value	20	public
+flag	run list	--repo	-R	value		public
+flag	run list	--status	-s	value		public
+flag	run list	--template	-t	value		public
+flag	run list	--user	-u	value		public
+flag	run list	--workflow	-w	value		public
+flag	run rerun	--debug	-d	bool		public
+flag	run rerun	--failed		bool		public
+flag	run rerun	--job	-j	value		public
+flag	run rerun	--repo	-R	value		public
+flag	run view	--attempt	-a	value		public
+flag	run view	--exit-status		bool		public
+flag	run view	--job	-j	value		public
+flag	run view	--jq	-q	value		public
+flag	run view	--json		value		public
+flag	run view	--log		bool		public
+flag	run view	--log-failed		bool		public
+flag	run view	--repo	-R	value		public
+flag	run view	--template	-t	value		public
+flag	run view	--verbose	-v	bool		public
+flag	run view	--web	-w	bool		public
+flag	run watch	--exit-status		bool		public
+flag	run watch	--interval	-i	value	3	public
+flag	run watch	--repo	-R	value		public

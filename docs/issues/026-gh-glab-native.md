@@ -10,7 +10,7 @@
 
 「100%」的定義與 epic 一致：
 
-- 對照版本固定為 [`gh` 2.72.0](https://github.com/cli/cli/tree/v2.72.0)（174 個指令）與 [`glab` 1.106.0](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0)（223 個指令），包含全部參數、別名、說明、登入和互動形式。換版本另開 issue（見 [11.3](#113-對照版本的更新時機)）。
+- 對照版本固定為 [`gh` 2.72.0](https://github.com/cli/cli/tree/v2.72.0)（174 個公開末端指令）與 [`glab` 1.106.0](https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0)（225 個公開末端指令；另有隱藏指令與別名，見覆蓋表），包含全部參數、別名、說明、登入和互動形式。換版本另開 issue（見 [11.3](#113-對照版本的更新時機)）。
 - 原版自己會啟動的外部程式仍由 rush 啟動，不重寫，例如 `git`、`ssh`、`scp`、編輯器、瀏覽器、`cosign`、`kubectl`、`tofu`、Duo CLI、Orbit CLI 和 `gh` extension。
 - 覆蓋率以指令和參數計算，由 [#124](https://github.com/chrischeng-c4/rush/issues/124) 的覆蓋表與測試決定，不以命中率代替。
 
@@ -28,6 +28,17 @@
 |---|---|---|
 | `gh`（13 個指令） | `api`（GET、GraphQL query）、`issue view`／`list`、`pr view`／`list`／`checks`／`diff` | `api`（其他方法、GraphQL mutation）、`issue comment`／`create`／`edit`／`close`、`pr create`／`merge` |
 | `glab`（10 個指令） | `api`、`mr view`／`list`、`issue view`／`list` | `api`、`mr create`／`merge`、`issue create`／`close`／`note` |
+
+各指令與參數目前的狀態以[覆蓋表](../../tests/forge/status/)為準（[6.1](#61-覆蓋表)）。[#124](https://github.com/chrischeng-c4/rush/issues/124) 對照原版時看到，這些形式目前沒有一個和原版完全相同，所以全部標示為「部分」：
+
+- 寫入的請求不同：`gh` 的 `issue`／`pr` 原版走 GraphQL，rush 走 REST；`gh api` 的 `Accept` 等標頭不同；`glab` 的 `api`、`issue create`、`mr create`、`mr merge` 部分案例也不同。`glab issue close`、`issue note`、帶標籤的 `issue create`、帶參數的 `mr merge` 案例，寫入請求和原版相同，只少了寫入前的讀取。讀取的請求不同不算差異。
+- 讀取遇到錯誤時，rush 的訊息和原版不同（repo 或 project 不存在的案例）。
+- `gh api`、`glab api` 收到 4xx 時，原版把回應內文印到 stdout，rush 沒有。`gh api --paginate` 的陣列，原版合併成一個，rush 直接串接。`--include` 的狀態列與標頭格式不同。
+- `glab` 的 `-F json`／`--output json`，原版輸出完整的物件，rush 輸出 API 的原始 JSON。`glab issue list -F json` 原版印表格（`-F` 是 `--output-format`），rush 印 JSON。
+- rush 接受原版沒有的參數：`glab mr list --state`、`glab issue list --state`、`glab mr view --output-format`。原版回 `Unknown flag`。
+- 成功的寫入少了原版印在 stderr 或 stdout 的訊息（例如 `gh issue close` 的 `✓ Closed issue`、`glab mr merge` 的 `✓ Merged!`）。`glab issue note` 印出的網址主機取自 `GITLAB_HOST`，不是回應的 `web_url`。
+
+上列由各 `gh`／`glab` 指令群組的 issue 修正，本節不另外排程。
 
 每個指令只接手部分參數組合。欄位與分頁上限見 [daemon](../daemon.md#a-native-read-is-complete-or-it-is-not-answered)，寫入形式見 [016](016-gh-writes.md) 與 [018](018-glab.md)。
 
@@ -174,11 +185,64 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 
 ## 6. 測試方法
 
-- **覆蓋表**（[#124](https://github.com/chrischeng-c4/rush/issues/124)）：由固定版本的指令說明產生，列出指令、別名、參數、隱藏指令；每項標示「原生／部分／交給原版」。漏項時測試失敗。
-- **假伺服器**：localhost，記錄方法、路徑、標頭與內文，回放固定回應；含分頁、錯誤、速率限制、中斷。假 token、暫存 `HOME` 與設定目錄、暫存 keychain。`git`、`ssh`、瀏覽器、編輯器用替身程式。
-- **與原版對照**：同一案例分別執行，比較 stdout、stderr、結束狀態、請求序列、檔案內容與權限。C 與 en_US.UTF-8 各一次，終端機（PTY）與非終端機各一次。原版需要能把 API 指到本機假伺服器的方法，由 #124 決定並記錄。
-- **CI 沒有固定版本的原版**：用指令錄下的原版結果提交到 `tests/fixtures/`，CI 只比對固定結果；重錄腳本先檢查原版版本。作法同 024 的 golden 測試。fixture 不含真實 repo、帳號或 token。
-- 子程序一律用 `common::command` 建立，清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）。
+### 6.1 覆蓋表
+
+資料都在 [`tests/forge/`](../../tests/forge/)，一個指令群組（指令的第一個字）一個檔案：
+
+| 目錄 | 內容 | 怎麼產生 |
+|---|---|---|
+| `help/<tool>/` | 固定版本原版的 `--help` 原文 | 產生器 |
+| `supplement_<tool>.tsv` | `--help` 不顯示的項目（隱藏指令、隱藏與棄用參數、`glab` 的別名），各列註明原始碼檔案 | 對照版本 tag 的原始碼手寫，產生器向原版逐項確認 |
+| `inventory/<tool>/` | 指令、別名、參數、help topic，含參數是否取值與預設值 | 產生器，不手改 |
+| `status/<tool>/` | 原生與部分原生的項目，各指向一個比對案例。沒有列出的就是交給原版 | 手寫，由測試驗證 |
+
+`tests/forge_coverage.rs` 在下列情況失敗：清單和 `help/` 與 `supplement` 重新推出的結果不同；`status/` 指向不存在的項目或案例；案例的參數沒有用到它宣稱的指令或參數；「原生」的項目不符合下面的條件。`tests/forge_compare.rs` 另外對每個宣稱原生形式的指令逐一試它的其他參數，rush 自己處理而覆蓋表沒有列出的參數也會失敗。
+
+- **原生**：非終端機下，該參數由 rush 處理，用到它的案例都和原版相同，而且該指令至少有一個錯誤案例、錯誤案例也都相同。取值的參數（例如 `--json` 的欄位名、`--state` 的值、`--jq` 的運算式；清單中的 `value` 與可省略值的 `optional`）另外要有一個給它錯誤值的案例（案例的 `bad_value` 欄位指出是哪個參數，原版必須失敗），而且相同。「相同」的範圍見下段。
+- **部分**：rush 只處理某些值或組合，或處理了但和原版有差異。
+- **交給原版**：rush 不處理。
+- 指令本身目前最多是「部分」，因為終端機輸出仍交給原版。
+
+「相同」的範圍（維護者 2026-12-21 決定，[#122](https://github.com/chrischeng-c4/rush/issues/122) 共用驗收條件 1）：
+
+- **讀取**：stdout、stderr（含錯誤訊息）、結束狀態和檔案變更相同。請求可以不同，例如原版用 GraphQL、rush 用 REST。
+- **寫入**：上述之外，送出的寫入請求和順序也要相同；寫入前的讀取請求可以不同。`GET`、`HEAD` 和確定只含 query 操作的 GraphQL 是讀取，其他請求都是寫入；看不懂的 GraphQL 內文也算寫入（批次陣列、含 `\u` 跳脫、重複的 `query` 欄位、block string）。測試由請求內容判斷，不手動標記；原版只讀取而 rush 寫入，算請求不同。
+
+依這個規則目前沒有「原生」的參數。成功案例已經相同的讀取參數，`gh` 有 `api --hostname`、`api --jq`、`issue`／`pr` 的 `view`、`list`、`checks`、`diff` 的多數參數；`glab` 只有 `api` 的 get 與 `--paginate`。`glab` 的 `mr`／`issue` 的 `view`、`list` 在 `-F json` 的輸出和原版不同。這些指令的錯誤訊息都和原版不同（rush 印 `gh: …` 或 `glab: …` 加 `(HTTP 404)`，原版印自己的錯誤訊息）。寫入案例裡，寫入請求和原版相同的只有幾個 `glab` 案例，而它們的 stdout 或 stderr 不同。
+
+這些檢查的限制：
+
+- CI 沒有固定版本的原版，只能確認 `inventory/` 和已提交的 `help/`、`supplement` 一致。`help/` 與 `supplement` 是否仍和原版一致，要在同時裝有 `gh` 2.72.0 與 `glab` 1.106.0 的機器上用 `FORGE_LIVE=1` 確認；缺任何一個，測試失敗。
+- `FORGE_LIVE=1` 只能確認 `supplement` 列出的項目存在。`--help` 不顯示的 `glab` 別名是從原始碼手寫，漏列時沒有測試會發現。
+- 參數是否取值（`value`／`bool`）由原版決定，說明文字看不出來。CI 只核對各工具的數量，擋下單獨改一項；要逐項確認用 `FORGE_LIVE=1`。
+- 反向檢查每次只加一個參數，取值的參數只試 `tests/forge/run.rs` 裡固定的一組值。只接受其他值、或要和別的參數一起使用才由 rush 處理的參數，可能少列。
+
+印出目前覆蓋率（不需要原版）：
+
+```sh
+cargo run --example forge_coverage
+```
+
+重新產生 `help/` 與 `inventory/`（需要 `gh` 2.72.0 與 `glab` 1.106.0，版本不符就停止）：
+
+```sh
+cargo run --example forge_coverage -- generate
+```
+
+### 6.2 與原版對照
+
+- 案例定義在 [`tests/forge/cases/`](../../tests/forge/cases/)：參數、輸入檔案、假伺服器的回應、rush 的預期（相同、哪些欄位不同、或交給原版）。
+- 假伺服器只聽 localhost（[`tests/common/mock.rs`](../../tests/common/mock.rs)，和其他 `gh`／`glab` 測試共用），記錄方法、路徑、標頭與內文。`HOME`、設定目錄是暫存目錄，token 是 `fake-token-not-real`，代理指向關閉的連接埠。
+- 原版指到假伺服器的方法：`gh` 用設定 `http_unix_socket`（經 Unix socket 送出明文 HTTP，主機仍是 `api.github.com`）；`glab` 在 `config.yml` 對 `GITLAB_HOST` 設 `api_protocol: http`。rush 用 `RUSH_GH_API_BASE`、`RUSH_GLAB_API_BASE`。
+- 比較 stdout、stderr、結束狀態、工作目錄與設定目錄的檔案和權限；請求只比較寫入請求的順序與內容（[6.1](#61-覆蓋表)）。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
+- 請求依送出的順序記錄。原版同時送出多個請求時順序不固定，案例用 `order` 註明：`ReadsMixed` 只把相鄰的讀取排序，寫入的順序仍要相同（`pr checks`、`pr merge`，原版平行查詢功能支援）；`Mixed` 連寫入也排序，只用於原版平行送出寫入的案例（目前只有 `issue edit`，[editable_http.go](https://github.com/cli/cli/blob/v2.72.0/pkg/cmd/pr/shared/editable_http.go)）。
+- 交給原版的案例，rush 不能先送出任何請求，原版要剛好執行一次、參數完全相同，rush 也要傳回它的結束狀態。反向檢查也確認沒有列在表上的參數，在交給原版前沒有送出請求。
+- 不比較的部分：`HOME` 裡設定目錄以外的檔案（[#126](https://github.com/chrischeng-c4/rush/issues/126) 處理登入時再加）；連接埠與暫存目錄換成固定文字；JSON 內文忽略鍵的順序；標頭只比較 `Accept`、`Authorization` 的 token（不比 `token`／`Bearer` 寫法）、`Content-Type`（有內文時）、`Private-Token`、`X-GitHub-Api-Version` 和案例自己加的 `X-` 標頭。
+- 原版的結果提交在 [`tests/forge/expected/`](../../tests/forge/expected/)。CI 沒有固定版本的原版，只用固定結果比對 rush。
+- rush 的輸出或請求和原版固定結果不完全相同的案例（含只差讀取請求的），rush 目前的結果另外提交在 [`tests/forge/expected_rush/`](../../tests/forge/expected_rush/)。rush 的結果要和它完全相同，所以在已宣告有差異的欄位裡變得更糟也會失敗。改了 rush 的行為後用 `FORGE_RECORD_RUSH=1 cargo test --locked --test forge_compare` 重錄，並檢查 diff；修到某個欄位和原版相同時，案例列出的欄位也要跟著改。
+- 原版或 rush 打到假伺服器沒有設定的路徑時，案例失敗。要測 404 就明確設定回 404 的路由。
+- 重錄固定結果（會先檢查原版版本）：`FORGE_RECORD=1 cargo test --locked --test forge_compare`。確認固定結果、`help/` 與 `supplement` 仍和本機原版一致：`FORGE_LIVE=1 cargo test --locked --test forge_compare --test forge_coverage`。重錄後檢查 diff 不含本機路徑、使用者名稱或 token。
+- 子程序的環境先清掉繼承的 `RUSH_*`（[#70](https://github.com/chrischeng-c4/rush/issues/70)）；原版另外清掉整個環境。
 - TDD：每個 issue 先提交失敗的測試。
 
 ## 7. 成本上限
@@ -226,7 +290,7 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 | `gh` 2.72.0 | MIT，Copyright (c) 2019 GitHub Inc. | [LICENSE](https://github.com/cli/cli/blob/v2.72.0/LICENSE) |
 | `glab` 1.106.0 | MIT，Copyright (c) 2022-present GitLab Inc.、Copyright (c) 2019 GitHub Inc. | [LICENSE](https://gitlab.com/gitlab-org/cli/-/blob/v1.106.0/LICENSE) |
 
-rush 也是 MIT。移植程式、說明文字、訊息或測試資料時：在檔頭註明來源檔案、版本與原著作權行，並把兩份授權全文放進 repo（例如 `THIRD_PARTY_NOTICES`，由第一個移植的 PR 建立），隨原始碼與發行檔散布。原版相依函式庫（`gojq`、`go-gh` 等）的授權各不相同，移植它們的內容前逐一查證。名稱與商標的使用限制未查證。
+rush 也是 MIT。`tests/forge/help/` 與 `tests/forge/expected/` 收錄原版的說明文字和輸出，兩份授權全文放在 [`tests/forge/LICENSES.md`](../../tests/forge/LICENSES.md)。移植程式、說明文字、訊息或測試資料時：在檔頭註明來源檔案、版本與原著作權行，並把兩份授權全文放進 repo（例如 `THIRD_PARTY_NOTICES`，由第一個移植的 PR 建立），隨原始碼與發行檔散布。原版相依函式庫（`gojq`、`go-gh` 等）的授權各不相同，移植它們的內容前逐一查證。名稱與商標的使用限制未查證。
 
 ## 10. 刻意的差異
 

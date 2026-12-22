@@ -1,0 +1,42 @@
+#version glab 1.106.0
+=== glab user
+
+  Look up information about GitLab users, such as the events a user has
+  generated.
+
+
+  USAGE
+
+    glab user <command> [command] [--flags]
+
+  COMMANDS
+
+    events [--flags]  View user events.
+
+  FLAGS
+
+    -h --help         Show help for this command.
+=== glab user events
+
+  By default, lists events for the current project. Use `--all` to
+  include events from every project you can access.
+
+
+  USAGE
+
+    glab user events [--flags]
+
+  EXAMPLES
+
+    glab user events
+    glab user events --all
+    glab user events -F json
+
+  FLAGS
+
+    -a --all       Get events from all projects.
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: 'text', 'json'. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)

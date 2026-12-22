@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|{"id":1012,"iid":12,"project_id":101,"title":"Fast path","state":"opened","source_branch":"feat/x","target_branch":"main","web_url":"https://gitlab.example.com/acme/demo/-/merge_requests/12","author":{"username":"alice"},"labels":[],"merge_when_pipeline_succeeds":false,"has_conflicts":false,"detailed_merge_status":"mergeable","sha":"abc123","user":{"can_merge":true}}
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/merge_requests/12
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

@@ -1,0 +1,7 @@
+command	duo					public
+command	duo ask					hidden
+command	duo cli					public
+flag	duo ask	--git		bool	true	public
+flag	duo cli	--install		bool		public
+flag	duo cli	--update		bool		public
+flag	duo cli	--yes	-y	bool		public

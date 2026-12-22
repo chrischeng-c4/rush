@@ -1,0 +1,32 @@
+alias	schedule	sched				public
+alias	schedule	skd				public
+command	schedule					public
+command	schedule create					public
+command	schedule delete					public
+command	schedule list					public
+command	schedule run					public
+command	schedule update					public
+flag	schedule	--repo	-R	value		public
+flag	schedule create	--active		bool	true	public
+flag	schedule create	--cron		value		public
+flag	schedule create	--cronTimeZone		value	UTC	public
+flag	schedule create	--description		value		public
+flag	schedule create	--ref		value		public
+flag	schedule create	--repo	-R	value		public
+flag	schedule create	--variable		value		public
+flag	schedule delete	--repo	-R	value		public
+flag	schedule list	--jq		value		public
+flag	schedule list	--output	-F	value	text	public
+flag	schedule list	--page	-p	value	1	public
+flag	schedule list	--per-page	-P	value	30	public
+flag	schedule list	--repo	-R	value		public
+flag	schedule run	--repo	-R	value		public
+flag	schedule update	--active		bool		public
+flag	schedule update	--create-variable		value		public
+flag	schedule update	--cron		value		public
+flag	schedule update	--cronTimeZone		value		public
+flag	schedule update	--delete-variable		value		public
+flag	schedule update	--description		value		public
+flag	schedule update	--ref		value		public
+flag	schedule update	--repo	-R	value		public
+flag	schedule update	--update-variable		value		public

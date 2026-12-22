@@ -1,0 +1,31 @@
+alias	extension	ext				public
+alias	extension	extensions				public
+alias	extension list	ext ls				public
+alias	extension list	extension ls				public
+alias	extension list	extensions ls				public
+command	extension					public
+command	extension browse					public
+command	extension create					public
+command	extension exec					public
+command	extension install					public
+command	extension list					public
+command	extension remove					public
+command	extension search					public
+command	extension upgrade					public
+flag	extension browse	--debug		bool		public
+flag	extension browse	--single-column	-s	bool		public
+flag	extension create	--precompiled		value		public
+flag	extension install	--force		bool		public
+flag	extension install	--pin		value		public
+flag	extension search	--jq	-q	value		public
+flag	extension search	--json		value		public
+flag	extension search	--license		value		public
+flag	extension search	--limit	-L	value	30	public
+flag	extension search	--order		value	desc	public
+flag	extension search	--owner		value		public
+flag	extension search	--sort		value	best-match	public
+flag	extension search	--template	-t	value		public
+flag	extension search	--web	-w	bool		public
+flag	extension upgrade	--all		bool		public
+flag	extension upgrade	--dry-run		bool		public
+flag	extension upgrade	--force		bool		public

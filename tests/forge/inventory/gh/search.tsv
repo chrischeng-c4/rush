@@ -1,0 +1,144 @@
+command	search					public
+command	search code					public
+command	search commits					public
+command	search issues					public
+command	search prs					public
+command	search repos					public
+flag	search code	--extension		value		public
+flag	search code	--filename		value		public
+flag	search code	--jq	-q	value		public
+flag	search code	--json		value		public
+flag	search code	--language		value		public
+flag	search code	--limit	-L	value	30	public
+flag	search code	--match		value		public
+flag	search code	--owner		value		public
+flag	search code	--repo	-R	value		public
+flag	search code	--size		value		public
+flag	search code	--template	-t	value		public
+flag	search code	--web	-w	bool		public
+flag	search commits	--author		value		public
+flag	search commits	--author-date		value		public
+flag	search commits	--author-email		value		public
+flag	search commits	--author-name		value		public
+flag	search commits	--committer		value		public
+flag	search commits	--committer-date		value		public
+flag	search commits	--committer-email		value		public
+flag	search commits	--committer-name		value		public
+flag	search commits	--hash		value		public
+flag	search commits	--jq	-q	value		public
+flag	search commits	--json		value		public
+flag	search commits	--limit	-L	value	30	public
+flag	search commits	--merge		bool		public
+flag	search commits	--order		value	desc	public
+flag	search commits	--owner		value		public
+flag	search commits	--parent		value		public
+flag	search commits	--repo	-R	value		public
+flag	search commits	--sort		value	best-match	public
+flag	search commits	--template	-t	value		public
+flag	search commits	--tree		value		public
+flag	search commits	--visibility		value		public
+flag	search commits	--web	-w	bool		public
+flag	search issues	--app		value		public
+flag	search issues	--archived		bool		public
+flag	search issues	--assignee		value		public
+flag	search issues	--author		value		public
+flag	search issues	--closed		value		public
+flag	search issues	--commenter		value		public
+flag	search issues	--comments		value		public
+flag	search issues	--created		value		public
+flag	search issues	--include-prs		bool		public
+flag	search issues	--interactions		value		public
+flag	search issues	--involves		value		public
+flag	search issues	--jq	-q	value		public
+flag	search issues	--json		value		public
+flag	search issues	--label		value		public
+flag	search issues	--language		value		public
+flag	search issues	--limit	-L	value	30	public
+flag	search issues	--locked		bool		public
+flag	search issues	--match		value		public
+flag	search issues	--mentions		value		public
+flag	search issues	--milestone		value		public
+flag	search issues	--no-assignee		bool		public
+flag	search issues	--no-label		bool		public
+flag	search issues	--no-milestone		bool		public
+flag	search issues	--no-project		bool		public
+flag	search issues	--order		value	desc	public
+flag	search issues	--owner		value		public
+flag	search issues	--project		value		public
+flag	search issues	--reactions		value		public
+flag	search issues	--repo	-R	value		public
+flag	search issues	--sort		value	best-match	public
+flag	search issues	--state		value		public
+flag	search issues	--team-mentions		value		public
+flag	search issues	--template	-t	value		public
+flag	search issues	--updated		value		public
+flag	search issues	--visibility		value		public
+flag	search issues	--web	-w	bool		public
+flag	search prs	--app		value		public
+flag	search prs	--archived		bool		public
+flag	search prs	--assignee		value		public
+flag	search prs	--author		value		public
+flag	search prs	--base	-B	value		public
+flag	search prs	--checks		value		public
+flag	search prs	--closed		value		public
+flag	search prs	--commenter		value		public
+flag	search prs	--comments		value		public
+flag	search prs	--created		value		public
+flag	search prs	--draft		bool		public
+flag	search prs	--head	-H	value		public
+flag	search prs	--interactions		value		public
+flag	search prs	--involves		value		public
+flag	search prs	--jq	-q	value		public
+flag	search prs	--json		value		public
+flag	search prs	--label		value		public
+flag	search prs	--language		value		public
+flag	search prs	--limit	-L	value	30	public
+flag	search prs	--locked		bool		public
+flag	search prs	--match		value		public
+flag	search prs	--mentions		value		public
+flag	search prs	--merged		bool		public
+flag	search prs	--merged-at		value		public
+flag	search prs	--milestone		value		public
+flag	search prs	--no-assignee		bool		public
+flag	search prs	--no-label		bool		public
+flag	search prs	--no-milestone		bool		public
+flag	search prs	--no-project		bool		public
+flag	search prs	--order		value	desc	public
+flag	search prs	--owner		value		public
+flag	search prs	--project		value		public
+flag	search prs	--reactions		value		public
+flag	search prs	--repo	-R	value		public
+flag	search prs	--review		value		public
+flag	search prs	--review-requested		value		public
+flag	search prs	--reviewed-by		value		public
+flag	search prs	--sort		value	best-match	public
+flag	search prs	--state		value		public
+flag	search prs	--team-mentions		value		public
+flag	search prs	--template	-t	value		public
+flag	search prs	--updated		value		public
+flag	search prs	--visibility		value		public
+flag	search prs	--web	-w	bool		public
+flag	search repos	--archived		bool		public
+flag	search repos	--created		value		public
+flag	search repos	--followers		value		public
+flag	search repos	--forks		value		public
+flag	search repos	--good-first-issues		value		public
+flag	search repos	--help-wanted-issues		value		public
+flag	search repos	--include-forks		value		public
+flag	search repos	--jq	-q	value		public
+flag	search repos	--json		value		public
+flag	search repos	--language		value		public
+flag	search repos	--license		value		public
+flag	search repos	--limit	-L	value	30	public
+flag	search repos	--match		value		public
+flag	search repos	--number-topics		value		public
+flag	search repos	--order		value	desc	public
+flag	search repos	--owner		value		public
+flag	search repos	--size		value		public
+flag	search repos	--sort		value	best-match	public
+flag	search repos	--stars		value		public
+flag	search repos	--template	-t	value		public
+flag	search repos	--topic		value		public
+flag	search repos	--updated		value		public
+flag	search repos	--visibility		value		public
+flag	search repos	--web	-w	bool		public

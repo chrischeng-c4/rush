@@ -1,0 +1,121 @@
+# glab 1.106.0：--help 不顯示的項目與別名。路徑相對於 https://gitlab.com/gitlab-org/cli/-/tree/v1.106.0
+command	auth credential-helper	page	internal/commands/auth/credentialhelper/credentialhelper.go
+command	auth git-credential	page	internal/commands/auth/login/helper.go
+command	ci ci	page	internal/commands/ci/legacyci/pipeline_ci.go
+command	ci artifact	page	internal/commands/ci/artifact/artifact.go
+command	duo ask	page	internal/commands/duo/ask/ask.go
+command	__complete	nopage	github.com/spf13/cobra completions.go
+alias	__complete	__completeNoDesc	github.com/spf13/cobra completions.go
+flag		--repo	-R	value		hidden	internal/cmdutils/repo_override.go
+flag	ci config compile	--repo	-R	value		hidden	internal/commands/ci/config/compile/compile.go
+flag	mr list	--opened	-O	bool	false	deprecated	internal/commands/mr/list/mr_list.go
+flag	mr list	--mine		bool	false	deprecated	internal/commands/mr/list/mr_list.go
+flag	mr create	--target-project		value		deprecated	internal/commands/mr/create/mr_create.go
+flag	mr merge	--when-pipeline-succeeds		bool	true	deprecated	internal/commands/mr/merge/mr_merge.go
+flag	mr checkout	--track	-t	bool	true	deprecated	internal/commands/mr/checkout/mr_checkout.go
+flag	mr note	--resolve		value		deprecated	internal/commands/mr/note/mr_note.go
+flag	mr note	--unresolve		value		deprecated	internal/commands/mr/note/mr_note.go
+flag	mr note	--message	-m	value		deprecated	internal/commands/mr/note/mr_note.go
+flag	mr note	--unique		bool	false	deprecated	internal/commands/mr/note/mr_note.go
+flag	issue list	--output-format	-F	value	details	public	internal/commands/issuable/list/issuable_list.go
+flag	issue list	--opened	-o	bool	false	deprecated	internal/commands/issuable/list/issuable_list.go
+flag	issue list	--mine	-M	bool	false	deprecated	internal/commands/issuable/list/issuable_list.go
+flag	ci get	--output-format	-o	value	text	deprecated	internal/commands/ci/get/get.go
+flag	ci list	--orderBy		value	id	deprecated	internal/commands/ci/list/list.go
+flag	release list	--tag	-t	value		deprecated	internal/commands/release/list/release_list.go
+flag	release create	--experimental-notes-text-or-file		value		hidden	internal/commands/release/create/create.go
+flag	variable export	--format		value	json	deprecated	internal/commands/variable/export/export.go
+flag	orbit remote graph-status	--format		value		deprecated	internal/commands/orbit/remote/graphstatus/graphstatus.go
+flag	orbit remote query	--format		value		deprecated	internal/commands/orbit/remote/query/query.go
+alias	token rotate	rot	internal/commands/token/rotate/rotate.go
+alias	token revoke	rm	internal/commands/token/revoke/revoke.go
+alias	token list	ls	internal/commands/token/list/list.go
+alias	token create	new	internal/commands/token/create/create.go
+alias	cluster agent bootstrap	bs	internal/commands/cluster/agent/bootstrap/agent_bootstrap.go
+alias	cluster agent list	ls	internal/commands/cluster/agent/list/agent_list.go
+alias	orbit remote	r	internal/commands/orbit/remote/remote.go
+alias	schedule	sched	internal/commands/schedule/schedule.go
+alias	schedule	skd	internal/commands/schedule/schedule.go
+alias	container-registry	cr	internal/commands/container_registry/container_registry.go
+alias	container-registry repository delete	del	internal/commands/container_registry/repository/delete/delete.go
+alias	container-registry repository list	ls	internal/commands/container_registry/repository/list/list.go
+alias	container-registry repository view	show	internal/commands/container_registry/repository/view/view.go
+alias	container-registry tag	tags	internal/commands/container_registry/tag/tag.go
+alias	container-registry tag delete	del	internal/commands/container_registry/tag/delete/delete.go
+alias	container-registry tag list	ls	internal/commands/container_registry/tag/list/list.go
+alias	container-registry tag view	show	internal/commands/container_registry/tag/view/view.go
+alias	check-update	update	internal/commands/update/check_update.go
+alias	mr note	comment	internal/commands/mr/note/mr_note.go
+alias	mr delete	del	internal/commands/mr/delete/mr_delete.go
+alias	mr merge	accept	internal/commands/mr/merge/mr_merge.go
+alias	mr revoke	unapprove	internal/commands/mr/revoke/mr_revoke.go
+alias	mr unsubscribe	unsub	internal/commands/mr/unsubscribe/mr_unsubscribe.go
+alias	mr todo	add-todo	internal/commands/mr/todo/mr_todo.go
+alias	mr subscribe	sub	internal/commands/mr/subscribe/mr_subscribe.go
+alias	mr list	ls	internal/commands/mr/list/mr_list.go
+alias	mr view	show	internal/commands/mr/view/mr_view.go
+alias	mr for	new-for	internal/commands/mr/for/mr_for.go
+alias	mr for	create-for	internal/commands/mr/for/mr_for.go
+alias	mr for	for-issue	internal/commands/mr/for/mr_for.go
+alias	mr issues	issue	internal/commands/mr/issues/mr_issues.go
+alias	mr create	new	internal/commands/mr/create/mr_create.go
+alias	mr reopen	open	internal/commands/mr/reopen/mr_reopen.go
+alias	securefile remove	rm	internal/commands/securefile/remove/remove.go
+alias	securefile remove	delete	internal/commands/securefile/remove/remove.go
+alias	securefile get	show	internal/commands/securefile/get/get.go
+alias	securefile list	ls	internal/commands/securefile/list/list.go
+alias	securefile create	upload	internal/commands/securefile/create/create.go
+alias	variable	var	internal/commands/variable/variable.go
+alias	variable delete	remove	internal/commands/variable/delete/delete.go
+alias	variable list	ls	internal/commands/variable/list/list.go
+alias	variable set	new	internal/commands/variable/set/set.go
+alias	variable set	create	internal/commands/variable/set/set.go
+alias	variable export	ex	internal/commands/variable/export/export.go
+alias	config	conf	internal/commands/config/config.go
+alias	ci	pipe	internal/commands/ci/ci.go
+alias	ci	pipeline	internal/commands/ci/ci.go
+alias	ci get	stats	internal/commands/ci/get/get.go
+alias	ci artifact	push	internal/commands/ci/artifact/artifact.go
+alias	ci run	create	internal/commands/ci/run/run.go
+alias	runner list	ls	internal/commands/runner/list/list.go
+alias	work-items list	ls	internal/commands/workitems/list/list.go
+alias	snippet create	new	internal/commands/snippet/create/create.go
+alias	label list	ls	internal/commands/label/list/label_list.go
+alias	label create	new	internal/commands/label/create/label_create.go
+alias	release list	ls	internal/commands/release/list/release_list.go
+alias	todo list	ls	internal/commands/todo/list/list.go
+alias	issue note	comment	internal/commands/issuable/note/issuable_note_create.go
+alias	issue unsubscribe	unsub	internal/commands/issuable/unsubscribe/issuable_unsubscribe.go
+alias	issue subscribe	sub	internal/commands/issuable/subscribe/issuable_subscribe.go
+alias	issue list	ls	internal/commands/issuable/list/issuable_list.go
+alias	issue view	show	internal/commands/issuable/view/issuable_view.go
+alias	issue reopen	open	internal/commands/issuable/reopen/issuable_reopen.go
+alias	incident note	comment	internal/commands/issuable/note/issuable_note_create.go
+alias	incident unsubscribe	unsub	internal/commands/issuable/unsubscribe/issuable_unsubscribe.go
+alias	incident subscribe	sub	internal/commands/issuable/subscribe/issuable_subscribe.go
+alias	incident list	ls	internal/commands/issuable/list/issuable_list.go
+alias	incident view	show	internal/commands/issuable/view/issuable_view.go
+alias	incident reopen	open	internal/commands/issuable/reopen/issuable_reopen.go
+alias	incident close	resolve	internal/commands/issuable/close/issuable_close.go
+alias	repo contributors	users	internal/commands/project/contributors/repo_contributors.go
+alias	repo search	find	internal/commands/project/search/project_search.go
+alias	repo search	lookup	internal/commands/project/search/project_search.go
+alias	repo	project	internal/commands/project/repo.go
+alias	repo list	ls	internal/commands/project/list/list.go
+alias	version	v	internal/commands/version/version.go
+alias	issue delete	del	internal/commands/issue/delete/issue_delete.go
+alias	issue board create	new	internal/commands/issue/board/create/issue_board_create.go
+alias	issue create	new	internal/commands/issue/create/issue_create.go
+alias	packages delete	rm	internal/commands/packages/delete/delete.go
+alias	packages download	dl	internal/commands/packages/download/download.go
+alias	packages list	ls	internal/commands/packages/list/list.go
+alias	packages upload	ul	internal/commands/packages/upload/upload.go
+alias	job artifact	push	internal/commands/job/artifact/artifact.go
+alias	iteration list	ls	internal/commands/iteration/list/iteration_list.go
+alias	stack	stacks	internal/commands/stack/stack.go
+alias	stack list	ls	internal/commands/stack/list/stack_list.go
+alias	stack create	new	internal/commands/stack/create/stack_create.go
+alias	runner-controller	rc	internal/commands/runnercontroller/runnercontroller.go
+alias	opentofu	terraform	internal/commands/opentofu/opentofu.go
+alias	opentofu	tf	internal/commands/opentofu/opentofu.go
+# ci status 原始碼也宣告別名 stats，但原版解析到 ci get，所以不列。

@@ -1,0 +1,24 @@
+command	ssh-key					public
+command	ssh-key add					public
+command	ssh-key delete					public
+command	ssh-key get					public
+command	ssh-key list					public
+flag	ssh-key	--repo	-R	value		public
+flag	ssh-key add	--expires-at	-e	value		public
+flag	ssh-key add	--repo	-R	value		public
+flag	ssh-key add	--title	-t	value		public
+flag	ssh-key add	--usage-type	-u	value	auth_and_signing	public
+flag	ssh-key delete	--page	-p	value	1	public
+flag	ssh-key delete	--per-page	-P	value	30	public
+flag	ssh-key delete	--repo	-R	value		public
+flag	ssh-key get	--jq		value		public
+flag	ssh-key get	--output	-F	value	text	public
+flag	ssh-key get	--page	-p	value	1	public
+flag	ssh-key get	--per-page	-P	value	20	public
+flag	ssh-key get	--repo	-R	value		public
+flag	ssh-key list	--jq		value		public
+flag	ssh-key list	--output	-F	value	text	public
+flag	ssh-key list	--page	-p	value	1	public
+flag	ssh-key list	--per-page	-P	value	30	public
+flag	ssh-key list	--repo	-R	value		public
+flag	ssh-key list	--show-id		bool		public

@@ -1,0 +1,36 @@
+# gh 2.72.0：--help 不顯示的項目。路徑相對於 https://github.com/cli/cli/tree/v2.72.0
+command	codespace select	page	pkg/cmd/codespace/select.go
+command	auth git-credential	page	pkg/cmd/auth/gitcredential/helper.go
+command	version	page	pkg/cmd/version/version.go
+command	actions	page	pkg/cmd/actions/actions.go
+command	accessibility	page	pkg/cmd/accessibility/accessibility.go
+command	attestation inspect	page	pkg/cmd/attestation/inspect/inspect.go
+command	repo garden	page	pkg/cmd/repo/garden/garden.go
+command	repo credits	page	pkg/cmd/repo/credits/credits.go
+command	credits	page	pkg/cmd/repo/credits/credits.go
+command	help	nopage	github.com/spf13/cobra command.go
+command	__complete	nopage	github.com/spf13/cobra completions.go
+alias	__complete	__completeNoDesc	github.com/spf13/cobra completions.go
+alias	accessibility	a11y	pkg/cmd/accessibility/accessibility.go
+flag	codespace create	--repo-deprecated	-r	value		hidden	pkg/cmd/codespace/common.go
+flag	codespace delete	--repo-deprecated	-r	value		hidden	pkg/cmd/codespace/common.go
+flag	codespace list	--repo-deprecated	-r	value		hidden	pkg/cmd/codespace/common.go
+flag	codespace ssh	--stdio		bool	false	hidden	pkg/cmd/codespace/ssh.go
+flag	auth login	--secure-storage		bool	false	hidden	pkg/cmd/auth/login/login.go
+flag	auth refresh	--secure-storage		bool	false	hidden	pkg/cmd/auth/refresh/refresh.go
+flag	auth token	--secure-storage		bool	false	hidden	pkg/cmd/auth/token/token.go
+flag	codespace edit	--displayName		value		deprecated	pkg/cmd/codespace/edit.go
+flag	ssh-key delete	--confirm		bool	false	deprecated	pkg/cmd/ssh-key/delete/delete.go
+flag	label delete	--confirm		bool	false	deprecated	pkg/cmd/label/delete.go
+flag	issue delete	--confirm		bool	false	deprecated	pkg/cmd/issue/delete/delete.go
+flag	repo archive	--confirm		bool	false	deprecated	pkg/cmd/repo/archive/archive.go
+flag	repo delete	--confirm		bool	false	deprecated	pkg/cmd/repo/delete/delete.go
+flag	repo unarchive	--confirm		bool	false	deprecated	pkg/cmd/repo/unarchive/unarchive.go
+flag	repo rename	--confirm		bool	false	deprecated	pkg/cmd/repo/rename/rename.go
+flag	gpg-key delete	--confirm		bool	false	deprecated	pkg/cmd/gpg-key/delete/delete.go
+flag	issue develop	--issue-repo	-i	value		deprecated	pkg/cmd/issue/develop/develop.go
+flag	repo list	--public		bool	false	deprecated	pkg/cmd/repo/list/list.go
+flag	repo list	--private		bool	false	deprecated	pkg/cmd/repo/list/list.go
+flag	repo create	--confirm	-y	bool	false	deprecated	pkg/cmd/repo/create/create.go
+flag	repo create	--enable-issues		bool	true	deprecated	pkg/cmd/repo/create/create.go
+flag	repo create	--enable-wiki		bool	true	deprecated	pkg/cmd/repo/create/create.go

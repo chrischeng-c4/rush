@@ -1,0 +1,7 @@
+alias	job artifact	job push				public
+command	job					public
+command	job artifact					public
+flag	job	--repo	-R	value		public
+flag	job artifact	--list-paths	-l	bool		public
+flag	job artifact	--path	-p	value	./	public
+flag	job artifact	--repo	-R	value		public

@@ -1,0 +1,20 @@
+command	deploy-key					public
+command	deploy-key add					public
+command	deploy-key delete					public
+command	deploy-key get					public
+command	deploy-key list					public
+flag	deploy-key	--repo	-R	value		public
+flag	deploy-key add	--can-push	-c	bool		public
+flag	deploy-key add	--expires-at	-e	value		public
+flag	deploy-key add	--repo	-R	value		public
+flag	deploy-key add	--title	-t	value		public
+flag	deploy-key delete	--repo	-R	value		public
+flag	deploy-key get	--jq		value		public
+flag	deploy-key get	--output	-F	value	text	public
+flag	deploy-key get	--repo	-R	value		public
+flag	deploy-key list	--jq		value		public
+flag	deploy-key list	--output	-F	value	text	public
+flag	deploy-key list	--page	-p	value	1	public
+flag	deploy-key list	--per-page	-P	value	30	public
+flag	deploy-key list	--repo	-R	value		public
+flag	deploy-key list	--show-id		bool		public

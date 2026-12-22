@@ -1,0 +1,30 @@
+alias	variable delete	variable remove				public
+alias	variable list	variable ls				public
+command	variable					public
+command	variable delete					public
+command	variable get					public
+command	variable list					public
+command	variable set					public
+flag	variable	--repo	-R	value		public
+flag	variable delete	--env	-e	value		public
+flag	variable delete	--org	-o	value		public
+flag	variable delete	--repo	-R	value		public
+flag	variable get	--env	-e	value		public
+flag	variable get	--jq	-q	value		public
+flag	variable get	--json		value		public
+flag	variable get	--org	-o	value		public
+flag	variable get	--repo	-R	value		public
+flag	variable get	--template	-t	value		public
+flag	variable list	--env	-e	value		public
+flag	variable list	--jq	-q	value		public
+flag	variable list	--json		value		public
+flag	variable list	--org	-o	value		public
+flag	variable list	--repo	-R	value		public
+flag	variable list	--template	-t	value		public
+flag	variable set	--body	-b	value		public
+flag	variable set	--env	-e	value		public
+flag	variable set	--env-file	-f	value		public
+flag	variable set	--org	-o	value		public
+flag	variable set	--repo	-R	value		public
+flag	variable set	--repos	-r	value		public
+flag	variable set	--visibility	-v	value	private	public

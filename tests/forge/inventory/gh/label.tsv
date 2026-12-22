@@ -1,0 +1,30 @@
+alias	label list	label ls				public
+command	label					public
+command	label clone					public
+command	label create					public
+command	label delete					public
+command	label edit					public
+command	label list					public
+flag	label	--repo	-R	value		public
+flag	label clone	--force	-f	bool		public
+flag	label clone	--repo	-R	value		public
+flag	label create	--color	-c	value		public
+flag	label create	--description	-d	value		public
+flag	label create	--force	-f	bool		public
+flag	label create	--repo	-R	value		public
+flag	label delete	--confirm		bool	false	deprecated
+flag	label delete	--repo	-R	value		public
+flag	label delete	--yes		bool		public
+flag	label edit	--color	-c	value		public
+flag	label edit	--description	-d	value		public
+flag	label edit	--name	-n	value		public
+flag	label edit	--repo	-R	value		public
+flag	label list	--jq	-q	value		public
+flag	label list	--json		value		public
+flag	label list	--limit	-L	value	30	public
+flag	label list	--order		value	asc	public
+flag	label list	--repo	-R	value		public
+flag	label list	--search	-S	value		public
+flag	label list	--sort		value	created	public
+flag	label list	--template	-t	value		public
+flag	label list	--web	-w	bool		public

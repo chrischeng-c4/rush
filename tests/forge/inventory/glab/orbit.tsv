@@ -1,0 +1,38 @@
+alias	orbit remote	orbit r				public
+command	orbit					public
+command	orbit local					public
+command	orbit remote					public
+command	orbit remote dsl					public
+command	orbit remote graph-status					public
+command	orbit remote query					public
+command	orbit remote schema					public
+command	orbit remote status					public
+command	orbit remote tools					public
+command	orbit setup					public
+flag	orbit local	--install		bool		public
+flag	orbit local	--update		bool		public
+flag	orbit local	--yes	-y	bool		public
+flag	orbit remote dsl	--hostname		value		public
+flag	orbit remote graph-status	--format		value		deprecated
+flag	orbit remote graph-status	--full-path		value		public
+flag	orbit remote graph-status	--hostname		value		public
+flag	orbit remote graph-status	--jq		value		public
+flag	orbit remote graph-status	--namespace-id		value		public
+flag	orbit remote graph-status	--project-id		value		public
+flag	orbit remote graph-status	--response-format		value	raw	public
+flag	orbit remote query	--format		value		deprecated
+flag	orbit remote query	--hostname		value		public
+flag	orbit remote query	--response-format		value	llm	public
+flag	orbit remote schema	--hostname		value		public
+flag	orbit remote schema	--jq		value		public
+flag	orbit remote status	--hostname		value		public
+flag	orbit remote status	--jq		value		public
+flag	orbit remote tools	--hostname		value		public
+flag	orbit remote tools	--jq		value		public
+flag	orbit setup	--global	-g	bool		public
+flag	orbit setup	--hostname		value		public
+flag	orbit setup	--path		value		public
+flag	orbit setup	--skip-local		bool		public
+flag	orbit setup	--skip-skill		bool		public
+flag	orbit setup	--upgrade		bool		public
+flag	orbit setup	--yes	-y	bool		public

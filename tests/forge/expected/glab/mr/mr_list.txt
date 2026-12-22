@@ -1,0 +1,14 @@
+--- status
+|0
+--- stdout
+|[{"id":1012,"iid":12,"target_branch":"","source_branch":"","project_id":101,"title":"Fast path","state":"opened","imported":false,"imported_from":"","created_at":null,"updated_at":null,"upvotes":0,"downvotes":0,"author":null,"assignee":null,"assignees":null,"reviewers":null,"source_project_id":0,"target_project_id":0,"labels":null,"label_details":null,"description":"","draft":false,"milestone":null,"merge_when_pipeline_succeeds":false,"detailed_merge_status":"","merge_user":null,"merged_at":null,"merge_after":null,"prepared_at":null,"closed_by":null,"closed_at":null,"sha":"","merge_commit_sha":"","squash_commit_sha":"","user_notes_count":0,"should_remove_source_branch":false,"force_remove_source_branch":false,"allow_collaboration":false,"allow_maintainer_to_push":false,"web_url":"","references":null,"discussion_locked":false,"time_stats":null,"squash":false,"squash_on_merge":false,"task_completion_status":null,"has_conflicts":false,"blocking_discussions_resolved":false,"merged_by":null}]
+|
+--- stderr
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo/merge_requests?page=1&per_page=5&state=opened
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

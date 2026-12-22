@@ -1,0 +1,22 @@
+--- status
+|0
+--- stdout
+|https://gitlab.example.com/acme/demo/-/merge_requests/12
+|
+--- stderr
+|
+|Creating merge request for feat/x into main in acme/demo
+|
+|
+--- requests
+|GET /api/v4/projects/acme%2Fdemo?license=true&with_custom_attributes=true
+|  accept: application/json
+|  private-token: fake-token-not-real
+|POST /api/v4/projects/acme%2Fdemo/merge_requests
+|  accept: application/json
+|  content-type: application/json
+|  private-token: fake-token-not-real
+|  body: {"description":"Text","labels":"","source_branch":"feat/x","target_branch":"main","target_project_id":101,"title":"Fast path"}
+|
+--- files
+|

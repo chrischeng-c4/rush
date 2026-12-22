@@ -1,0 +1,3 @@
+flag		--help	-h	bool		public
+flag		--repo	-R	value		hidden
+flag		--version	-v	bool		public

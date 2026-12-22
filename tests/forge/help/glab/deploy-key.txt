@@ -1,0 +1,131 @@
+#version glab 1.106.0
+=== glab deploy-key
+
+  Add, list, get, and delete the deploy keys for a project.
+
+  Deploy keys grant access to a repository over SSH without being tied to a
+  user account, and are commonly used by CI/CD jobs and external systems.
+  These commands operate on the current project. Use `--repo` to target
+  another project.
+
+
+  USAGE
+
+    glab deploy-key <command> [command] [--flags]
+
+  COMMANDS
+
+    add [key-file] [--flags]  Add a deploy key to a GitLab project.
+    delete <key-id>           Deletes a single deploy key specified by the ID.
+    get <key-id> [--flags]    Returns a single deploy key specified by the ID.
+    list [--flags]            Get a list of deploy keys for the current project.
+
+  FLAGS
+
+    -h --help                 Show help for this command.
+    -R --repo                 Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab deploy-key add
+
+  Creates a new deploy key.
+
+  Requires the '--title' flag.
+
+
+  USAGE
+
+    glab deploy-key add [key-file] [--flags]
+
+  EXAMPLES
+
+    # Read deploy key from stdin and upload.
+    glab deploy-key add -t "my title"
+
+    # Read deploy key from specified key file and upload
+    cat ~/.ssh/id_ed25519.pub | glab deploy-key add --title='test' -
+
+    # Read deploy key from specified key file, upload and set "can push" attribute.
+    glab deploy-key add ~/.ssh/id_ed25519.pub -t "my title" --can-push true
+
+  FLAGS
+
+    -c --can-push    If true, deploy keys can be used for pushing code to the repository.
+    -e --expires-at  The expiration date of the deploy key, using the ISO-8601 format: YYYY-MM-DDTHH:MM:SSZ.
+    -h --help        Show help for this command.
+    -R --repo        Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    -t --title       New deploy key's title.
+=== glab deploy-key delete
+
+  Pass the ID of the key to delete as an argument. Find key IDs by
+  running `glab deploy-key list --show-id`. Use `--repo` to target a
+  project other than the current one.
+
+  This action is permanent and cannot be undone.
+
+
+  USAGE
+
+    glab deploy-key delete <key-id> [--flags]
+
+  EXAMPLES
+
+    # Delete deploy key with ID as argument
+    glab deploy-key delete 1234
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab deploy-key get
+
+  Pass the ID of the key to return as an argument. Find key IDs by
+  running `glab deploy-key list --show-id`. Use `--repo` to target a
+  project other than the current one.
+
+  By default, the command prints the key's title, public key, push access,
+  and creation date. Use `--output json` to return the full key object.
+
+
+  USAGE
+
+    glab deploy-key get <key-id> [--flags]
+
+  EXAMPLES
+
+    # Get deploy key with ID as argument
+    glab deploy-key get 1234
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab deploy-key list
+
+  Each row shows the key's title, key, push access, and creation date.
+  Pass `--show-id` to also display the key ID, which the `get` and `delete`
+  commands accept as an argument. Use `--repo` to target a project other than
+  the current one.
+
+
+  USAGE
+
+    glab deploy-key list [--flags]
+
+  EXAMPLES
+
+    # List the current project's deploy keys
+    glab deploy-key list
+
+    # Include the key ID in the output
+    glab deploy-key list --show-id
+
+  FLAGS
+
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --show-id      Shows IDs of deploy keys.

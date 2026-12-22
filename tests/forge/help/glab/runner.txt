@@ -1,0 +1,222 @@
+#version glab 1.106.0
+=== glab runner
+
+  Manages GitLab CI/CD runners for projects, groups, or the entire instance.
+
+
+  USAGE
+
+    glab runner <command> [command] [--flags]
+
+  COMMANDS
+
+    assign <runner-id> [--flags]    Assign a runner to a project.
+    delete <runner-id> [--flags]    Delete a runner.
+    jobs <runner-id> [--flags]      List jobs processed by a runner.
+    list [--flags]                  List runners.
+    managers <runner-id> [--flags]  List runner managers.
+    unassign <runner-id> [--flags]  Unassign a runner from a project.
+    update <runner-id> [--flags]    Update a runner.
+
+  FLAGS
+
+    -h --help                       Show help for this command.
+=== glab runner assign
+
+  Assigns a runner to a project.
+
+  Requires the Maintainer or Owner role for the project.
+
+
+  USAGE
+
+    glab runner assign <runner-id> [--flags]
+
+  EXAMPLES
+
+    # Assign runner 9 to the current repository
+    glab runner assign 9
+
+    # Assign runner 9 to a specific repository
+    glab runner assign 9 -R owner/repo
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab runner delete
+
+  Permanently deletes a runner from the GitLab instance.
+
+  Prerequisites:
+
+  - Maintainer or Owner role for project runners.
+  - Owner role for group runners.
+  - Administrator access for instance runners.
+
+
+  USAGE
+
+    glab runner delete <runner-id> [--flags]
+
+  EXAMPLES
+
+    # Delete a runner (prompts for confirmation)
+    glab runner delete 6
+
+    # Skip confirmation prompt
+    glab runner delete 6 --force
+
+  FLAGS
+
+    -f --force  Skip confirmation prompt.
+    -h --help   Show help for this command.
+=== glab runner jobs
+
+  Lists jobs processed by the specified runner, including jobs that are currently running.
+
+  Requires the Maintainer or Owner role for the project.
+
+
+  USAGE
+
+    glab runner jobs <runner-id> [--flags]
+
+  EXAMPLES
+
+    # List all jobs for runner 9
+    glab runner jobs 9
+
+    # List only running jobs
+    glab runner jobs 9 --status running
+
+    # List jobs as JSON
+    glab runner jobs 9 --output json
+
+  FLAGS
+
+    -h --help      Show help for this command.
+    --jq           Filter JSON output with a jq expression.
+    --order-by     Order jobs by: id. (id)
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+    --sort         Sort order: asc or desc. (desc)
+    --status       Filter jobs by status: running, success, failed, canceled.
+=== glab runner list
+
+  List runners for a project (default), group, or instance.
+
+  Instance scope requires administrator access.
+
+
+  USAGE
+
+    glab runner list [--flags]
+
+  EXAMPLES
+
+    # List runners for the current project
+    glab runner list
+
+    # List runners for a specific project
+    glab runner list -R owner/repo
+
+    # List runners for a group
+    glab runner list --group mygroup
+
+    # List runners as JSON
+    glab runner list --output json
+
+  FLAGS
+
+    -g --group     List runners for a group. Ignored if -R/--repo is set.
+    -h --help      Show help for this command.
+    -i --instance  List all runners available to the user (instance scope).
+    --jq           Filter JSON output with a jq expression.
+    -F --output    Format output as: text, json. (text)
+    -p --page      Page number. (1)
+    -P --per-page  Number of items to list per page. (30)
+    -R --repo      Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab runner managers
+
+  Lists the managers of a runner.
+
+
+  USAGE
+
+    glab runner managers <runner-id> [--flags]
+
+  EXAMPLES
+
+    # List managers for runner 1
+    glab runner managers 1
+
+    # List managers as JSON
+    glab runner managers 1 --output json
+
+  FLAGS
+
+    -h --help    Show help for this command.
+    --jq         Filter JSON output with a jq expression.
+    -F --output  Format output as: text, json. (text)
+    -R --repo    Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab runner unassign
+
+  Unassign a runner from a project.
+  You cannot unassign a runner from the owner project.
+  Use `glab runner delete` instead.
+
+  Requires the Maintainer or Owner role for the project.
+
+
+  USAGE
+
+    glab runner unassign <runner-id> [--flags]
+
+  EXAMPLES
+
+    # Unassign runner 9 from the current repository
+    glab runner unassign 9
+
+    # Unassign runner 9 from a specific repository
+    glab runner unassign 9 -R owner/repo
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    -R --repo  Select another repository. You can use either OWNER/REPO or GROUP/NAMESPACE/REPO. The full URL or Git URL is also accepted.
+=== glab runner update
+
+  Updates settings for a GitLab CI/CD runner.
+
+  Use flags to update the runner configuration, such as the pause state.
+
+  Prerequisites:
+
+  - Maintainer or Owner role for project runners.
+  - Owner role for group runners.
+  - Administrator access for instance runners.
+
+
+  USAGE
+
+    glab runner update <runner-id> [--flags]
+
+  EXAMPLES
+
+    # Pause a runner
+    glab runner update <runner-id> --pause
+
+    # Unpause a runner
+    glab runner update <runner-id> --unpause
+
+    # Pause a runner in a specific project
+    glab runner update <runner-id> --pause -R owner/repo
+
+  FLAGS
+
+    -h --help  Show help for this command.
+    --pause    Pause the runner.
+    --unpause  Resume a paused runner.

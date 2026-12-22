@@ -1,0 +1,32 @@
+alias	runner list	runner ls				public
+command	runner					public
+command	runner assign					public
+command	runner delete					public
+command	runner jobs					public
+command	runner list					public
+command	runner managers					public
+command	runner unassign					public
+command	runner update					public
+flag	runner assign	--repo	-R	value		public
+flag	runner delete	--force	-f	bool		public
+flag	runner jobs	--jq		value		public
+flag	runner jobs	--order-by		value	id	public
+flag	runner jobs	--output	-F	value	text	public
+flag	runner jobs	--page	-p	value	1	public
+flag	runner jobs	--per-page	-P	value	30	public
+flag	runner jobs	--repo	-R	value		public
+flag	runner jobs	--sort		value	desc	public
+flag	runner jobs	--status		value		public
+flag	runner list	--group	-g	value		public
+flag	runner list	--instance	-i	bool		public
+flag	runner list	--jq		value		public
+flag	runner list	--output	-F	value	text	public
+flag	runner list	--page	-p	value	1	public
+flag	runner list	--per-page	-P	value	30	public
+flag	runner list	--repo	-R	value		public
+flag	runner managers	--jq		value		public
+flag	runner managers	--output	-F	value	text	public
+flag	runner managers	--repo	-R	value		public
+flag	runner unassign	--repo	-R	value		public
+flag	runner update	--pause		bool		public
+flag	runner update	--unpause		bool		public

@@ -1,0 +1,14 @@
+--- status
+|1
+--- stdout
+|
+--- stderr
+|glab: 429 Too Many Requests (HTTP 429) retry-after=0
+|
+--- requests
+|GET /api/v4/projects/1
+|  accept: application/json
+|  private-token: fake-token-not-real
+|
+--- files
+|

@@ -1,0 +1,35 @@
+command	auth					public
+command	auth git-credential					hidden
+command	auth login					public
+command	auth logout					public
+command	auth refresh					public
+command	auth setup-git					public
+command	auth status					public
+command	auth switch					public
+command	auth token					public
+flag	auth login	--git-protocol	-p	value		public
+flag	auth login	--hostname	-h	value		public
+flag	auth login	--insecure-storage		bool		public
+flag	auth login	--scopes	-s	value		public
+flag	auth login	--secure-storage		bool	false	hidden
+flag	auth login	--skip-ssh-key		bool		public
+flag	auth login	--web	-w	bool		public
+flag	auth login	--with-token		bool		public
+flag	auth logout	--hostname	-h	value		public
+flag	auth logout	--user	-u	value		public
+flag	auth refresh	--hostname	-h	value		public
+flag	auth refresh	--insecure-storage		bool		public
+flag	auth refresh	--remove-scopes	-r	value		public
+flag	auth refresh	--reset-scopes		bool		public
+flag	auth refresh	--scopes	-s	value		public
+flag	auth refresh	--secure-storage		bool	false	hidden
+flag	auth setup-git	--force	-f	bool		public
+flag	auth setup-git	--hostname	-h	value		public
+flag	auth status	--active	-a	bool		public
+flag	auth status	--hostname	-h	value		public
+flag	auth status	--show-token	-t	bool		public
+flag	auth switch	--hostname	-h	value		public
+flag	auth switch	--user	-u	value		public
+flag	auth token	--hostname	-h	value		public
+flag	auth token	--secure-storage		bool	false	hidden
+flag	auth token	--user	-u	value		public

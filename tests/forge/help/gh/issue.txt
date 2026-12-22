@@ -1,0 +1,474 @@
+#version gh 2.72.0
+=== gh issue
+Work with GitHub issues.
+
+USAGE
+  gh issue <command> [flags]
+
+GENERAL COMMANDS
+  create:        Create a new issue
+  list:          List issues in a repository
+  status:        Show status of relevant issues
+
+TARGETED COMMANDS
+  close:         Close issue
+  comment:       Add a comment to an issue
+  delete:        Delete issue
+  develop:       Manage linked branches for an issue
+  edit:          Edit issues
+  lock:          Lock issue conversation
+  pin:           Pin a issue
+  reopen:        Reopen issue
+  transfer:      Transfer issue to another repository
+  unlock:        Unlock issue conversation
+  unpin:         Unpin a issue
+  view:          View an issue
+
+FLAGS
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+INHERITED FLAGS
+  --help   Show help for command
+
+ARGUMENTS
+  An issue can be supplied as argument in any of the following formats:
+  - by number, e.g. "123"; or
+  - by URL, e.g. "https://github.com/OWNER/REPO/issues/123".
+
+EXAMPLES
+  $ gh issue list
+  $ gh issue create --label bug
+  $ gh issue view 123 --web
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue close
+Close issue
+
+USAGE
+  gh issue close {<number> | <url>} [flags]
+
+FLAGS
+  -c, --comment string   Leave a closing comment
+  -r, --reason string    Reason for closing: {completed|not planned}
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue comment
+Add a comment to a GitHub issue.
+
+Without the body text supplied through flags, the command will interactively
+prompt for the comment text.
+
+
+USAGE
+  gh issue comment {<number> | <url>} [flags]
+
+FLAGS
+  -b, --body text        The comment body text
+  -F, --body-file file   Read body text from file (use "-" to read from standard input)
+      --create-if-none   Create a new comment if no comments are found. Can be used only with --edit-last
+      --edit-last        Edit the last comment of the same author
+  -e, --editor           Skip prompts and open the text editor to write the body in
+  -w, --web              Open the web browser to write the comment
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  $ gh issue comment 12 --body "Hi from GitHub CLI"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue create
+Create an issue on GitHub.
+
+Adding an issue to projects requires authorization with the `project` scope.
+To authorize, run `gh auth refresh -s project`.
+
+
+USAGE
+  gh issue create [flags]
+
+ALIASES
+  gh issue new
+
+FLAGS
+  -a, --assignee login   Assign people by their login. Use "@me" to self-assign.
+  -b, --body string      Supply a body. Will prompt for one otherwise.
+  -F, --body-file file   Read body text from file (use "-" to read from standard input)
+  -e, --editor           Skip prompts and open the text editor to write the title and body in. The first line is the title and the remaining text is the body.
+  -l, --label name       Add labels by name
+  -m, --milestone name   Add the issue to a milestone by name
+  -p, --project title    Add the issue to projects by title
+      --recover string   Recover input from a failed run of create
+  -T, --template name    Template name to use as starting body text
+  -t, --title string     Supply a title. Will prompt for one otherwise.
+  -w, --web              Open the browser to create an issue
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  $ gh issue create --title "I found a bug" --body "Nothing works"
+  $ gh issue create --label "bug,help wanted"
+  $ gh issue create --label bug --label "help wanted"
+  $ gh issue create --assignee monalisa,hubot
+  $ gh issue create --assignee "@me"
+  $ gh issue create --project "Roadmap"
+  $ gh issue create --template "Bug Report"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue delete
+Delete issue
+
+USAGE
+  gh issue delete {<number> | <url>} [flags]
+
+FLAGS
+  --yes   Confirm deletion without prompting
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue develop
+Manage linked branches for an issue.
+
+When using the `--base` flag, the new development branch will be created from the specified
+remote branch. The new branch will be configured as the base branch for pull requests created using
+`gh pr create`.
+
+
+USAGE
+  gh issue develop {<number> | <url>} [flags]
+
+FLAGS
+  -b, --base string          Name of the remote branch you want to make your new branch from
+      --branch-repo string   Name or URL of the repository where you want to create your new branch
+  -c, --checkout             Checkout the branch after creating it
+  -l, --list                 List linked branches for the issue
+  -n, --name string          Name of the branch to create
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # List branches for issue 123
+  $ gh issue develop --list 123
+
+  # List branches for issue 123 in repo cli/cli
+  $ gh issue develop --list --repo cli/cli 123
+
+  # Create a branch for issue 123 based on the my-feature branch
+  $ gh issue develop 123 --base my-feature
+
+  # Create a branch for issue 123 and checkout it out
+  $ gh issue develop 123 --checkout
+
+  # Create a branch in repo monalisa/cli for issue 123 in repo cli/cli
+  $ gh issue develop 123 --repo cli/cli --branch-repo monalisa/cli
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue edit
+Edit one or more issues within the same repository.
+
+Editing issues' projects requires authorization with the `project` scope.
+To authorize, run `gh auth refresh -s project`.
+
+
+USAGE
+  gh issue edit {<numbers> | <urls>} [flags]
+
+FLAGS
+      --add-assignee login      Add assigned users by their login. Use "@me" to assign yourself.
+      --add-label name          Add labels by name
+      --add-project title       Add the issue to projects by title
+  -b, --body string             Set the new body.
+  -F, --body-file file          Read body text from file (use "-" to read from standard input)
+  -m, --milestone name          Edit the milestone the issue belongs to by name
+      --remove-assignee login   Remove assigned users by their login. Use "@me" to unassign yourself.
+      --remove-label name       Remove labels by name
+      --remove-milestone        Remove the milestone association from the issue
+      --remove-project title    Remove the issue from projects by title
+  -t, --title string            Set the new title.
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  $ gh issue edit 23 --title "I found a bug" --body "Nothing works"
+  $ gh issue edit 23 --add-label "bug,help wanted" --remove-label "core"
+  $ gh issue edit 23 --add-assignee "@me" --remove-assignee monalisa,hubot
+  $ gh issue edit 23 --add-project "Roadmap" --remove-project v1,v2
+  $ gh issue edit 23 --milestone "Version 1"
+  $ gh issue edit 23 --remove-milestone
+  $ gh issue edit 23 --body-file body.txt
+  $ gh issue edit 23 34 --add-label "help wanted"
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue list
+List issues in a GitHub repository. By default, this only lists open issues.
+
+The search query syntax is documented here:
+<https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests>
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh issue list [flags]
+
+ALIASES
+  gh issue ls
+
+FLAGS
+      --app string         Filter by GitHub App author
+  -a, --assignee string    Filter by assignee
+  -A, --author string      Filter by author
+  -q, --jq expression      Filter JSON output using a jq expression
+      --json fields        Output JSON with the specified fields
+  -l, --label strings      Filter by label
+  -L, --limit int          Maximum number of issues to fetch (default 30)
+      --mention string     Filter by mention
+  -m, --milestone string   Filter by milestone number or title
+  -S, --search query       Search issues with query
+  -s, --state string       Filter by state: {open|closed|all} (default "open")
+  -t, --template string    Format JSON output using a Go template; see "gh help formatting"
+  -w, --web                List issues in the web browser
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  assignees, author, body, closed, closedAt, comments, createdAt, id, isPinned,
+  labels, milestone, number, projectCards, projectItems, reactionGroups, state,
+  stateReason, title, updatedAt, url
+
+EXAMPLES
+  $ gh issue list --label "bug" --label "help wanted"
+  $ gh issue list --author monalisa
+  $ gh issue list --assignee "@me"
+  $ gh issue list --milestone "The big 1.0"
+  $ gh issue list --search "error no:assignee sort:created-asc"
+  $ gh issue list --state all
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue lock
+Lock issue conversation
+
+USAGE
+  gh issue lock {<number> | <url>} [flags]
+
+FLAGS
+  -r, --reason string   Optional reason for locking conversation (off_topic, resolved, spam, too_heated).
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue pin
+Pin an issue to a repository.
+
+The issue can be specified by issue number or URL.
+
+
+USAGE
+  gh issue pin {<number> | <url>} [flags]
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Pin an issue to the current repository
+  $ gh issue pin 23
+
+  # Pin an issue by URL
+  $ gh issue pin https://github.com/owner/repo/issues/23
+
+  # Pin an issue to specific repository
+  $ gh issue pin 23 --repo owner/repo
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue reopen
+Reopen issue
+
+USAGE
+  gh issue reopen {<number> | <url>} [flags]
+
+FLAGS
+  -c, --comment string   Add a reopening comment
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue status
+Show status of relevant issues
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh issue status [flags]
+
+FLAGS
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  assignees, author, body, closed, closedAt, comments, createdAt, id, isPinned,
+  labels, milestone, number, projectCards, projectItems, reactionGroups, state,
+  stateReason, title, updatedAt, url
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue transfer
+Transfer issue to another repository
+
+USAGE
+  gh issue transfer {<number> | <url>} <destination-repo> [flags]
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue unlock
+Unlock issue conversation
+
+USAGE
+  gh issue unlock {<number> | <url>} [flags]
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue unpin
+Unpin an issue from a repository.
+
+The issue can be specified by issue number or URL.
+
+
+USAGE
+  gh issue unpin {<number> | <url>} [flags]
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+EXAMPLES
+  # Unpin issue from the current repository
+  $ gh issue unpin 23
+
+  # Unpin issue by URL
+  $ gh issue unpin https://github.com/owner/repo/issues/23
+
+  # Unpin an issue from specific repository
+  $ gh issue unpin 23 --repo owner/repo
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+=== gh issue view
+Display the title, body, and other information about an issue.
+
+With `--web` flag, open the issue in a web browser instead.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh issue view {<number> | <url>} [flags]
+
+FLAGS
+  -c, --comments          View issue comments
+  -q, --jq expression     Filter JSON output using a jq expression
+      --json fields       Output JSON with the specified fields
+  -t, --template string   Format JSON output using a Go template; see "gh help formatting"
+  -w, --web               Open an issue in the browser
+
+INHERITED FLAGS
+      --help                     Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  assignees, author, body, closed, closedAt, comments, createdAt, id, isPinned,
+  labels, milestone, number, projectCards, projectItems, reactionGroups, state,
+  stateReason, title, updatedAt, url
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

@@ -1,0 +1,20 @@
+alias	ruleset	rs				public
+alias	ruleset list	rs ls				public
+alias	ruleset list	ruleset ls				public
+command	ruleset					public
+command	ruleset check					public
+command	ruleset list					public
+command	ruleset view					public
+flag	ruleset	--repo	-R	value		public
+flag	ruleset check	--default		bool		public
+flag	ruleset check	--repo	-R	value		public
+flag	ruleset check	--web	-w	bool		public
+flag	ruleset list	--limit	-L	value	30	public
+flag	ruleset list	--org	-o	value		public
+flag	ruleset list	--parents	-p	bool	true	public
+flag	ruleset list	--repo	-R	value		public
+flag	ruleset list	--web	-w	bool		public
+flag	ruleset view	--org	-o	value		public
+flag	ruleset view	--parents	-p	bool	true	public
+flag	ruleset view	--repo	-R	value		public
+flag	ruleset view	--web	-w	bool		public

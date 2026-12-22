@@ -1,0 +1,29 @@
+alias	packages delete	packages rm				public
+alias	packages download	packages dl				public
+alias	packages list	packages ls				public
+alias	packages upload	packages ul				public
+command	packages					public
+command	packages delete					public
+command	packages download					public
+command	packages list					public
+command	packages upload					public
+flag	packages	--repo	-R	value		public
+flag	packages delete	--repo	-R	value		public
+flag	packages delete	--yes	-y	bool		public
+flag	packages download	--filename		value		public
+flag	packages download	--force		bool		public
+flag	packages download	--name	-n	value		public
+flag	packages download	--no-verify		bool		public
+flag	packages download	--path	-p	value		public
+flag	packages download	--repo	-R	value		public
+flag	packages download	--version		value		public
+flag	packages list	--jq		value		public
+flag	packages list	--name	-n	value		public
+flag	packages list	--package-type		value		public
+flag	packages list	--page	-p	value	1	public
+flag	packages list	--per-page	-P	value	30	public
+flag	packages list	--repo	-R	value		public
+flag	packages upload	--filename		value		public
+flag	packages upload	--name	-n	value		public
+flag	packages upload	--repo	-R	value		public
+flag	packages upload	--version	-v	value		public

@@ -1,0 +1,23 @@
+alias	opentofu	terraform				public
+alias	opentofu	tf				public
+command	opentofu					public
+command	opentofu init					public
+command	opentofu state					public
+command	opentofu state delete					public
+command	opentofu state download					public
+command	opentofu state list					public
+command	opentofu state lock					public
+command	opentofu state unlock					public
+flag	opentofu	--repo	-R	value		public
+flag	opentofu init	--binary	-b	value	tofu	public
+flag	opentofu init	--directory	-d	value	.	public
+flag	opentofu init	--repo	-R	value		public
+flag	opentofu state	--repo	-R	value		public
+flag	opentofu state delete	--force	-f	bool		public
+flag	opentofu state delete	--repo	-R	value		public
+flag	opentofu state download	--repo	-R	value		public
+flag	opentofu state list	--jq		value		public
+flag	opentofu state list	--output	-F	value	text	public
+flag	opentofu state list	--repo	-R	value		public
+flag	opentofu state lock	--repo	-R	value		public
+flag	opentofu state unlock	--repo	-R	value		public

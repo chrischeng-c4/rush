@@ -1,0 +1,11 @@
+alias	config	conf				public
+command	config					public
+command	config edit					public
+command	config get					public
+command	config set					public
+flag	config	--global	-g	bool		public
+flag	config edit	--local	-l	bool		public
+flag	config get	--global	-g	bool	checks 'Environment variables → Local → Global'	public
+flag	config get	--host		value		public
+flag	config set	--global	-g	bool		public
+flag	config set	--host		value		public

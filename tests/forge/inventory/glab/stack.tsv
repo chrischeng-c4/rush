@@ -1,0 +1,47 @@
+alias	stack	stacks				public
+alias	stack create	stack new				public
+alias	stack list	stack ls				public
+command	stack					public
+command	stack amend					public
+command	stack create					public
+command	stack first					public
+command	stack infer					public
+command	stack last					public
+command	stack list					public
+command	stack move					public
+command	stack next					public
+command	stack prev					public
+command	stack reorder					public
+command	stack save					public
+command	stack switch					public
+command	stack sync					public
+flag	stack	--repo	-R	value		public
+flag	stack amend	--all	-a	bool		public
+flag	stack amend	--description	-d	value		public
+flag	stack amend	--message	-m	value		public
+flag	stack amend	--no-verify		bool		public
+flag	stack amend	--repo	-R	value		public
+flag	stack amend	--reword		bool		public
+flag	stack create	--repo	-R	value		public
+flag	stack first	--repo	-R	value		public
+flag	stack infer	--name	-n	value		public
+flag	stack infer	--repo	-R	value		public
+flag	stack last	--repo	-R	value		public
+flag	stack list	--repo	-R	value		public
+flag	stack move	--repo	-R	value		public
+flag	stack next	--repo	-R	value		public
+flag	stack prev	--repo	-R	value		public
+flag	stack reorder	--repo	-R	value		public
+flag	stack save	--all	-a	bool		public
+flag	stack save	--description	-d	value		public
+flag	stack save	--message	-m	value		public
+flag	stack save	--no-verify		bool		public
+flag	stack save	--repo	-R	value		public
+flag	stack switch	--repo	-R	value		public
+flag	stack sync	--assignee	-a	value		public
+flag	stack sync	--label	-l	value		public
+flag	stack sync	--no-verify		bool		public
+flag	stack sync	--repo	-R	value		public
+flag	stack sync	--reviewer		value		public
+flag	stack sync	--skip-mr-creation		bool		public
+flag	stack sync	--update-base		bool		public

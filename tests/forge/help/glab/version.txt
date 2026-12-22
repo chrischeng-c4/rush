@@ -1,0 +1,18 @@
+#version glab 1.106.0
+=== glab version
+
+  Prints the installed glab version and the commit it was built from.
+  Include this information when reporting a bug.
+
+
+  USAGE
+
+    glab version [--flags]
+
+  EXAMPLES
+
+    glab version
+
+  FLAGS
+
+    -h --help  Show help for this command.

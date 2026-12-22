@@ -1,0 +1,8 @@
+command	changelog					public
+command	changelog generate					public
+flag	changelog generate	--config-file		value		public
+flag	changelog generate	--date		value		public
+flag	changelog generate	--from		value		public
+flag	changelog generate	--to		value		public
+flag	changelog generate	--trailer		value		public
+flag	changelog generate	--version	-v	value		public

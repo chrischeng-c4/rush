@@ -1,0 +1,28 @@
+#version gh 2.72.0
+=== gh credits
+View animated credits for gh, the tool you are currently using :)
+
+USAGE
+  gh credits [flags]
+
+FLAGS
+  -s, --static   Print a static version of the credits
+
+INHERITED FLAGS
+  --help   Show help for command
+
+EXAMPLES
+  # See a credits animation for this project
+  $ gh credits
+
+  # Display a non-animated thank you
+  $ gh credits -s
+
+  # Just print the contributors, one per line
+  $ gh credits | cat
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`

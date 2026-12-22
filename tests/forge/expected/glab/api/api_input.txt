@@ -1,0 +1,13 @@
+--- status
+|0
+--- stdout
+|{"id":1}
+--- stderr
+|
+--- requests
+|POST /api/v4/projects/1
+|  private-token: fake-token-not-real
+|  body: {"title":"from file"}
+|
+--- files
+|
