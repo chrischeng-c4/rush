@@ -278,11 +278,11 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
         ),
         (
             "git worktree remove ../wt",
-            "cmd=git\tform=git worktree remove\tstatus=external",
+            "cmd=git\tform=git worktree\tstatus=external",
         ),
         (
             "git worktree add ../wt",
-            "cmd=git\tform=git worktree add\tstatus=in-process",
+            "cmd=git\tform=git worktree\tstatus=in-process",
         ),
         ("git add a.txt", "cmd=git\tform=git add\tstatus=in-process"),
         (
