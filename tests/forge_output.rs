@@ -134,7 +134,7 @@ fn the_width_of_a_terminal_is_read_from_it() {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &mut size as *mut libc::winsize,
         )
     };
     assert_eq!(opened, 0, "openpty");
