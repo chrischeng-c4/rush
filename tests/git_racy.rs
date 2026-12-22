@@ -207,12 +207,13 @@ fn record_stat(index: &Path, path: &Path, name: &str) {
     });
 }
 
-/// Later than both times of `path`, and in the same second unless the file was written
-/// in the last microsecond of one.
+/// In the same second as `path` and not earlier than either of its times: 1 µs after
+/// the newer one, or the last nanosecond of the second if the file was written in its
+/// last microsecond. The index never falls into the next second.
 fn set_index_just_after(index: &Path, path: &Path) {
     let m = fs::metadata(path).unwrap();
     let newest = (m.mtime(), m.mtime_nsec()).max((m.ctime(), m.ctime_nsec()));
-    set_time(index, newest.0, newest.1 + 1_000);
+    set_time(index, newest.0, (newest.1 + 1_000).min(999_999_999));
 }
 
 /// Every stat value matches and the content differs, in an index that is newer than the
