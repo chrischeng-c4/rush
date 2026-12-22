@@ -41,7 +41,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 「已修改的說明」只寫概要。逐行差異要和上游的對應 tag 比較。
 
-**所有列出的移植檔都已修改。** 列入的 Rust 檔都用 rush 自己的模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與每個檔頭的 `Ported` 或 `Generated from` 一起做到。
+**所有列出的移植檔都已修改。** 列入的 Rust 檔都用 rush 自己的模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與 Rust 檔的檔頭一起做到。`src/google/workspace/shared.md` 會原樣印給使用者，檔案內不加檔頭，修改只寫在 `ORIGIN`。
 
 例外是 `src/lighthouse/data/` 的 6 個檔案：它們不是上游的原始檔，而是執行官方 Lighthouse 得到的輸出（說明文字與清單），以及由預設設定產生的 audit 表。輸出照原樣保存，檔案內不能加檔頭，所以來源只寫在 `ORIGIN`。以後新增「未修改的上游檔案複本」時，要另外列出，不可放進這張表。
 
@@ -73,7 +73,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 ### 3.1 標準函式庫自己連結的套件與 Unicode 資料（#192）
 
-標準函式庫又靜態連結一批外部套件。它們不在 rush 的 `Cargo.lock`，而在 toolchain 版本對應的 `rust-lang/rust` 的 `library/Cargo.lock`。每一個都逐一列出名稱、版本、著作權行與授權全文，存在 `third_party/rust-std-deps/<toolchain 版本>/<名稱>-<版本>/`，每個目錄有 `ORIGIN` 與授權檔（逐字取自 crates.io 的套件，`compiler_builtins` 取自 tag）。
+標準函式庫又靜態連結一批外部套件。它們不在 rush 的 `Cargo.lock`，而在 toolchain 版本對應的 `rust-lang/rust` 的 `library/Cargo.lock`。每一個都逐一列出名稱、版本、著作權行與授權全文，存在 `third_party/rust-std-deps/<toolchain 版本>/<名稱>-<版本>/`，每個目錄有 `ORIGIN` 與授權檔（逐字取自 crates.io 的套件，`compiler_builtins` 與 `backtrace` 取自 tag）。檔名改過的在 `ORIGIN` 註明。原始檔檔頭另有著作權行、但授權檔沒寫到的（目前只有 `gimli`），列在 `ORIGIN` 的 `source-copyright:`。
 
 為什麼不只引用 toolchain 的 `COPYRIGHT-library.html`：它的「Out-of-tree dependencies」列的是整個 `library/` 工作區（含建置與測試工具，例如 clap、rayon、wasm 的套件），並且和實際連結的不一致。1.99.1 的該檔沒有列出 `addr2line`、`adler2`、`miniz_oxide`、`object`、`compiler_builtins`，`memchr` 寫 2.8.0，實際連結的是 2.8.3。所以只當作對照，不當作清單。
 
@@ -88,6 +88,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 |---|---|---|
 | `addr2line` | 0.27.1 | Apache-2.0 OR MIT |
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| `backtrace`（樹內的 submodule） | 0.3.76 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.4 | MIT OR Apache-2.0 |
 | `compiler_builtins`（樹內） | 0.1.160 | MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0) |
 | `gimli` | 0.34.0 | MIT OR Apache-2.0 |
@@ -100,13 +101,22 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 `libc` 這一筆是標準函式庫自己的 0.2.189，和 rush 直接相依的 `libc`（`Cargo.lock` 的版本）是兩份不同的版本，各自列出。
 
+`compiler_builtins` 內含 `libm` 的數學函式，部分來自 musl，著作權人不同。所以它有兩個授權檔：自己的 `LICENSE.txt`，以及 `LICENSE-LIBM.txt`（tag 的 `library/compiler-builtins/libm/LICENSE.txt`，只改檔名）。
+
+**樹內但著作權人不同的程式碼。** `COPYRIGHT-library.html` 的「In-tree files」除了 Unicode 還有三個例外：
+
+- `library/backtrace`：連結進執行檔，是獨立的 repo，有自己的 `LICENSE-MIT`（Alex Crichton），所以在上表單獨列出。它編進 `std`，沒有自己的 rlib。
+- `library/std/src/sync/mpmc`：著作權 2019 The Crossbeam Project Developers，授權和 Rust 相同，tag 內沒有另外的授權檔，所以寫在標準函式庫條目的著作權行。
+- `library/std/src/sys/sync/mutex/fuchsia.rs`：只用於 Fuchsia，不列入。
+
 **Unicode 資料。** `library/core/src/unicode` 的資料表來自 Unicode，授權是 Unicode-3.0，著作權 `1991-2024 Unicode, Inc`（`COPYRIGHT-library.html` 的「In-tree files」）。條款全文放在 `third_party/rust-std-deps/<版本>/unicode-data-<版本>/LICENSE-UNICODE-3.0`，取自 toolchain 的 `share/doc/rust/licenses/Unicode-3.0.txt`。
 
 **測試。** `tests/licenses.rs` 不連網。需要 toolchain 的檔案時，用 `rustc --print sysroot` 找；找不到就以清楚的訊息失敗，不會悄悄通過：
 
 - `rustc -vV` 的版本與 commit 要和 `rust-toolchain.toml`、`third_party/rust-std/<版本>/ORIGIN` 相符。toolchain 版本改變而這一節沒更新時失敗。
-- toolchain 的 rlib 去掉樹內套件後，要和列出的套件完全一致（名稱），有 `/rust/deps/` 路徑的要版本一致。多一個、少一個或版本不同都失敗。
+- toolchain 的 rlib 去掉樹內套件後，要和列出的套件完全一致（名稱），多一個或少一個都失敗。版本用套件自己的 rlib 或 `libstd` 的 rlib 裡的 `/rust/deps/` 路徑核對。`adler2` 與 `compiler_builtins` 沒有這種路徑，版本無法由測試核對，更新 toolchain 時要人工對照 `library/Cargo.lock`。
 - 每個套件的授權檔逐字出現在聲明中，`copyright:` 的每一行都要逐字出現在它的授權檔中。
+- 聲明的標準函式庫段落要和產生器的輸出完全相同，所以手改授權或著作權行也會失敗。
 
 ## 4. 不列入的套件
 
