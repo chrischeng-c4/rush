@@ -19,6 +19,8 @@ const LOCALES: [&str; 2] = ["C", "en_US.UTF-8"];
 const TOKEN: &str = "fake-token-not-real";
 /// 原版以外的請求目標一律連到這個關閉的連接埠。
 const DEAD_PROXY: &str = "http://127.0.0.1:9";
+/// 原版替身的結束狀態。
+const STUB_STATUS: &str = "97";
 const FIELDS: [&str; 5] = ["status", "stdout", "stderr", "requests", "files"];
 
 fn env_set(name: &str) -> bool {
@@ -811,13 +813,18 @@ pub fn judge(
 pub fn judge_delegated(
     args: &[&str],
     calls: &str,
-    _status: &str,
+    status: &str,
     requests: &[String],
     missed: &[String],
 ) -> Result<(), String> {
     if !requests.is_empty() || !missed.is_empty() {
         return Err(format!(
             "rush sent requests before it delegated: {requests:?}, no route for {missed:?}"
+        ));
+    }
+    if status != STUB_STATUS {
+        return Err(format!(
+            "the original exits with {STUB_STATUS}, rush with {status}"
         ));
     }
     let want = format!("{}\n{}\n", args.len(), args.join("\n"));
@@ -922,7 +929,11 @@ pub fn unclaimed_native_flags(case: &'static Case, command: &str) -> Vec<String>
         let native = tries.iter().any(|more| {
             let mut args = case.args.to_vec();
             args.extend(more.iter().map(String::as_str));
-            matches!(rig.run(case, &args, "C"), Ran::Native(_))
+            match rig.run(case, &args, "C") {
+                Ran::Native(_) => true,
+                // 先送出請求再交給原版，也算 rush 自己處理。
+                Ran::Delegated { requests, .. } => !requests.is_empty(),
+            }
         });
         if native {
             extra.push(item.name);

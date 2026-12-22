@@ -236,7 +236,7 @@ cargo run --example forge_coverage -- generate
 - 原版指到假伺服器的方法：`gh` 用設定 `http_unix_socket`（經 Unix socket 送出明文 HTTP，主機仍是 `api.github.com`）；`glab` 在 `config.yml` 對 `GITLAB_HOST` 設 `api_protocol: http`。rush 用 `RUSH_GH_API_BASE`、`RUSH_GLAB_API_BASE`。
 - 比較 stdout、stderr、結束狀態、工作目錄與設定目錄的檔案和權限；請求只比較寫入請求的順序與內容（[6.1](#61-覆蓋表)）。C 與 en_US.UTF-8 各跑一次。案例可以指定 stdout 是終端機（PTY）。
 - 請求依送出的順序記錄。原版同時送出多個請求時順序不固定，案例用 `order` 註明：`ReadsMixed` 只把相鄰的讀取排序，寫入的順序仍要相同（`pr checks`、`pr merge`，原版平行查詢功能支援）；`Mixed` 連寫入也排序，只用於原版平行送出寫入的案例（目前只有 `issue edit`，[editable_http.go](https://github.com/cli/cli/blob/v2.72.0/pkg/cmd/pr/shared/editable_http.go)）。
-- 交給原版的案例，rush 不能先送出任何請求，原版要剛好執行一次，而且參數完全相同。
+- 交給原版的案例，rush 不能先送出任何請求，原版要剛好執行一次、參數完全相同，rush 也要傳回它的結束狀態。反向檢查也確認沒有列在表上的參數，在交給原版前沒有送出請求。
 - 不比較的部分：`HOME` 裡設定目錄以外的檔案（[#126](https://github.com/chrischeng-c4/rush/issues/126) 處理登入時再加）；連接埠與暫存目錄換成固定文字；JSON 內文忽略鍵的順序；標頭只比較 `Accept`、`Authorization` 的 token（不比 `token`／`Bearer` 寫法）、`Content-Type`（有內文時）、`Private-Token`、`X-GitHub-Api-Version` 和案例自己加的 `X-` 標頭。
 - 原版的結果提交在 [`tests/forge/expected/`](../../tests/forge/expected/)。CI 沒有固定版本的原版，只用固定結果比對 rush。
 - rush 的輸出或請求和原版固定結果不完全相同的案例（含只差讀取請求的），rush 目前的結果另外提交在 [`tests/forge/expected_rush/`](../../tests/forge/expected_rush/)。rush 的結果要和它完全相同，所以在已宣告有差異的欄位裡變得更糟也會失敗。改了 rush 的行為後用 `FORGE_RECORD_RUSH=1 cargo test --locked --test forge_compare` 重錄，並檢查 diff；修到某個欄位和原版相同時，案例列出的欄位也要跟著改。
