@@ -1,8 +1,9 @@
 //! Runtime `dlopen` bindings for macOS `/usr/lib/libcurl.4.dylib` with
 //! persistent `curl_multi` HTTP/2 connection pooling.
 //!
-//! IMPORTANT: Only loaded inside `rush --daemon`. Normal `rush` invocations
-//! NEVER link against or `dlopen` `libcurl`.
+//! IMPORTANT: Loaded inside `rush --daemon`, and by a command that has to send its
+//! own request (`gws`; `gh` / `glab` without the original and without a daemon).
+//! `rush` never links against `libcurl`, and no other command `dlopen`s it.
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::ptr;

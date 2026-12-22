@@ -1,6 +1,6 @@
 //! 依 cobra／pflag 的規則解析參數。
 
-use super::spec::Command;
+use super::spec::{Command, Flag, Kind};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Matches {
@@ -11,18 +11,26 @@ pub struct Matches {
 
 impl Matches {
     /// 最後一次給的值。
-    pub fn get(&self, _long: &str) -> Option<&str> {
-        None
+    pub fn get(&self, long: &str) -> Option<&str> {
+        self.set
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == long)
+            .map(|(_, value)| value.as_str())
     }
 
     /// 全部的值，依出現順序。
-    pub fn all(&self, _long: &str) -> Vec<&str> {
-        Vec::new()
+    pub fn all(&self, long: &str) -> Vec<&str> {
+        self.set
+            .iter()
+            .filter(|(name, _)| *name == long)
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 
     /// 布林參數是否開啟。
-    pub fn flag(&self, _long: &str) -> bool {
-        false
+    pub fn flag(&self, long: &str) -> bool {
+        self.get(long) == Some("true")
     }
 }
 
@@ -34,14 +42,130 @@ pub enum Outcome {
     Error(String),
 }
 
+/// pflag 的 `strconv.ParseBool`。
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+fn boolean(flag: &Flag, value: &str) -> Result<String, String> {
+    parse_bool(value).map(|b| b.to_string()).ok_or_else(|| {
+        let name = match flag.short {
+            Some(short) => format!("-{short}, --{}", flag.long),
+            None => format!("--{}", flag.long),
+        };
+        format!(
+            "invalid argument \"{value}\" for \"{name}\" flag: strconv.ParseBool: parsing \"{value}\": invalid syntax"
+        )
+    })
+}
+
 /// `args` 是指令路徑之後的字。
-pub fn parse(_command: &Command, _args: &[String]) -> Outcome {
-    Outcome::Error("not implemented".into())
+pub fn parse(command: &Command, args: &[String]) -> Outcome {
+    match scan(command, args) {
+        Ok(Some(matches)) => match conflict(command, &matches) {
+            Some(message) => Outcome::Error(message),
+            None => Outcome::Run(matches),
+        },
+        Ok(None) => Outcome::Help,
+        Err(message) => Outcome::Error(message),
+    }
+}
+
+/// `Ok(None)`：要求說明。
+fn scan(command: &Command, args: &[String]) -> Result<Option<Matches>, String> {
+    let mut matches = Matches::default();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            matches.positionals.extend(words.by_ref().cloned());
+        } else if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let Some(flag) = command.flags.iter().find(|f| f.long == name) else {
+                if name == "help" {
+                    return Ok(None);
+                }
+                return Err(format!("unknown flag: --{name}"));
+            };
+            let value = match value {
+                Some(value) if flag.kind == Kind::Bool => boolean(flag, value)?,
+                Some(value) => value.to_string(),
+                None if flag.kind == Kind::Bool => "true".to_string(),
+                None => words
+                    .next()
+                    .ok_or_else(|| format!("flag needs an argument: --{name}"))?
+                    .clone(),
+            };
+            matches.set.push((flag.long, value));
+        } else if word.len() > 1 && word.starts_with('-') {
+            let mut group = &word[1..];
+            while let Some(short) = group.chars().next() {
+                let rest = &group[short.len_utf8()..];
+                let Some(flag) = command.flags.iter().find(|f| f.short == Some(short)) else {
+                    if short == 'h' {
+                        return Ok(None);
+                    }
+                    return Err(format!("unknown shorthand flag: '{short}' in -{group}"));
+                };
+                if let Some(value) = rest.strip_prefix('=') {
+                    let value = if flag.kind == Kind::Bool {
+                        boolean(flag, value)?
+                    } else {
+                        value.to_string()
+                    };
+                    matches.set.push((flag.long, value));
+                    break;
+                }
+                if flag.kind == Kind::Bool {
+                    matches.set.push((flag.long, "true".to_string()));
+                    group = rest;
+                    continue;
+                }
+                let value = if rest.is_empty() {
+                    words
+                        .next()
+                        .ok_or_else(|| format!("flag needs an argument: '{short}' in -{group}"))?
+                        .clone()
+                } else {
+                    rest.to_string()
+                };
+                matches.set.push((flag.long, value));
+                break;
+            }
+        } else {
+            matches.positionals.push(word.clone());
+        }
+    }
+    Ok(Some(matches))
+}
+
+fn conflict(command: &Command, matches: &Matches) -> Option<String> {
+    for group in command.exclusive {
+        let mut set: Vec<&str> = group
+            .iter()
+            .copied()
+            .filter(|name| matches.get(name).is_some())
+            .collect();
+        if set.len() > 1 {
+            set.sort_unstable();
+            return Some(format!(
+                "if any flags in the group [{}] are set none of the others can be; [{}] were all set",
+                group.join(" "),
+                set.join(" ")
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::spec::Flag;
     use super::*;
 
     const FLAGS: &[Flag] = &[

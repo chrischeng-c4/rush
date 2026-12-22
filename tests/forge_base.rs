@@ -140,7 +140,10 @@ fn the_original_is_looked_up_past_rush_and_its_shims() {
     let path = format!("{}:{}", rig.rush_first(), rig.sub("stub"));
     for name in ["gh", "glab"] {
         // Not a form that rush answers, so the original runs.
-        for script in [format!("{name} version"), format!("x=$({name} version); echo $x")] {
+        for script in [
+            format!("{name} version"),
+            format!("x=$({name} version); echo $x"),
+        ] {
             let out = rig.run(&path, &script, &[]);
             let (status, stdout, stderr) = text(&out);
             assert_eq!(

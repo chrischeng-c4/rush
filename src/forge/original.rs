@@ -1,23 +1,60 @@
 //! 找出真正的 `gh`／`glab`：跳過 rush 的 shim 和解析後是 rush 本身的檔案。
 
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+fn real(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// 啟動 `candidate` 會回到 rush：它在 shim 目錄，或解析後就是 rush。
+pub fn is_rush(candidate: &Path, shim_dir: Option<&str>, myself: Option<&Path>) -> bool {
+    let shim_dir = shim_dir
+        .filter(|d| !d.is_empty())
+        .and_then(|d| real(Path::new(d)));
+    let in_shims = shim_dir.is_some() && candidate.parent().and_then(real) == shim_dir;
+    let myself = myself.and_then(real);
+    in_shims || (myself.is_some() && real(candidate) == myself)
+}
 
 /// 依 `path`（呼叫端的 `PATH`）找 `name`。相對的項目以 `cwd` 為起點。
 /// `shim_dir` 是 `RUSH_SHIM_DIR`，`myself` 是目前的執行檔。
 pub fn find(
-    _name: &str,
-    _path: &str,
-    _cwd: &Path,
-    _shim_dir: Option<&str>,
-    _myself: Option<&Path>,
+    name: &str,
+    path: &str,
+    cwd: &Path,
+    shim_dir: Option<&str>,
+    myself: Option<&Path>,
 ) -> Option<String> {
-    None
+    path.split(':').find_map(|entry| {
+        let candidate = cwd
+            .join(if entry.is_empty() { "." } else { entry })
+            .join(name);
+        let meta = std::fs::metadata(&candidate).ok()?;
+        let runs = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+        (runs && !is_rush(&candidate, shim_dir, myself))
+            .then(|| candidate.to_string_lossy().into_owned())
+    })
+}
+
+/// `req` 帶的原版路徑；沒有時依本行程的 `PATH` 找，仍跳過 rush。
+pub fn program(given: Option<&str>, name: &str) -> Option<String> {
+    if let Some(given) = given.filter(|p| Path::new(p).is_absolute()) {
+        return Some(given.to_string());
+    }
+    find(
+        name,
+        &std::env::var("PATH").unwrap_or_default(),
+        &std::env::current_dir().ok()?,
+        std::env::var("RUSH_SHIM_DIR").ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     fn program(path: &Path, mode: u32) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
