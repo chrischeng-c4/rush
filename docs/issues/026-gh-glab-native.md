@@ -20,7 +20,7 @@
 
 ## 2. 目前的實際狀況
 
-依 2026-12-20 的原始碼（[`src/gh.rs`](../../src/gh.rs)、[`src/glab.rs`](../../src/glab.rs)、[`src/shell.rs`](../../src/shell.rs)、[`src/daemon.rs`](../../src/daemon.rs)、[`src/guard.rs`](../../src/guard.rs)）。
+依 2026-12-20 的原始碼（`src/gh.rs`、`src/glab.rs`（#125 之後是 [`src/gh/`](../../src/gh)、[`src/glab/`](../../src/glab)）、[`src/shell.rs`](../../src/shell.rs)、[`src/daemon.rs`](../../src/daemon.rs)、[`src/guard.rs`](../../src/guard.rs)）。
 
 ### 2.1 已原生的形式
 
@@ -67,7 +67,7 @@ daemon 把取得的 token 只放在記憶體，最多 10 分鐘、32 筆；`host
 
 ### 3.1 模組切分
 
-`src/gh.rs` 約 5,600 行（用戶端解析、daemon 端執行、測試各約三分之一），`src/glab.rs` 約 3,500 行。目前新增一個指令要改同一個檔案的兩處分派，平行開發必然衝突。提議在 [#125](https://github.com/chrischeng-c4/rush/issues/125) 改成：
+改動前 `src/gh.rs` 約 5,600 行（用戶端解析、daemon 端執行、測試各約三分之一），`src/glab.rs` 約 3,500 行。目前新增一個指令要改同一個檔案的兩處分派，平行開發必然衝突。提議在 [#125](https://github.com/chrischeng-c4/rush/issues/125) 改成：
 
 ```
 src/forge/            gh 與 glab 共用層
@@ -194,6 +194,25 @@ src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci�
 ### 3A.7 成本
 
 指令表是唯讀靜態資料，只在命令名稱是 `gh`、`glab`（含 guard 判斷與互動補全）時讀取。不加啟動時的初始化。第一批沒有互動元件；`gh`、`glab` 的程式不引用行編輯器、互動模式、補全與歷史模組。終端機輸出規則在第一批還沒有指令使用，終端機形式仍交給原版。
+
+### 3A.8 第一批改變的行為
+
+- 解析器接受 pflag 的其他寫法（例如 `--head=x`、`-sd`），原本交給原版的部分形式改由 rush 執行。
+- 仍交給原版：沒有指定 repo 的 `pr merge --delete-branch`（原版還會切換分支、刪本機分支），以及帶 `@me` 的 `issue list --assignee`。
+- `pr list --head` 依分支名篩選。REST 的 `head` 參數只接受 `owner:branch`，其他值會被忽略。
+- 找不到原版時，指令替換裡的 `gh`／`glab` 在開啟內建工具的子行程執行。
+
+### 3A.9 量測（2026-12-22）
+
+macOS、release 版、改動前（`da1e4e8`）與改動後交錯執行，每個腳本 2000 對，CPU 是 `wait4` 的 user＋sys，做兩輪：
+
+| 腳本（`rush -c`） | 改動前 CPU 平均 | 改動後減改動前（95% 信賴區間） | 最大常駐記憶體中位數（前／後） |
+|---|---|---|---|
+| `true` | 2.33 ms | +0.001、−0.005 ms（±0.010） | 2640／2624 KiB |
+| `echo`、`$(pwd)`、`[ ]` | 2.31–2.37 ms | −0.008、−0.005 ms（±0.010） | 2864／2848 KiB |
+| `/bin/ls / \| grep -c .` | 3.87–4.01 ms | −0.006、+0.016 ms（±0.018） | 3008／3008 KiB |
+
+執行檔從 4,709,248 位元組變成 4,676,464 位元組（量測時的建置）。
 
 ## 4. 登入與憑證
 
