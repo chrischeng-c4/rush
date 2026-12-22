@@ -568,6 +568,9 @@ fn only_a_crash_of_zsh_is_run_again() {
     };
     let (seen, _) = case(ZSH, "zsh", libc::SIGSEGV, "");
     assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
+    // the zsh of macOS 26 ends by this signal just as often
+    let (seen, _) = case(ZSH, "zsh-kill", libc::SIGKILL, "");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
 
     // rush gives this one to zsh
     let (seen, route) = case(RUSH, "handed", libc::SIGSEGV, " $x:h");
@@ -577,6 +580,9 @@ fn only_a_crash_of_zsh_is_run_again() {
     let (seen, route) = case(RUSH, "rush", libc::SIGSEGV, "");
     assert_eq!(route, "rush");
     assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGSEGV));
+
+    let (seen, _) = case(RUSH, "rush-kill", libc::SIGKILL, "");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGKILL));
 
     // another signal is a result
     let (seen, _) = case(RUSH, "other", libc::SIGTERM, " $x:h");
@@ -615,4 +621,18 @@ fn many_crashes_of_zsh_fail() {
     for _ in 0..3 {
         env.run(ZSH, "kill -11 $$", &[]);
     }
+}
+
+/// This is how it was seen in CI: rush gave the command to zsh, and SIGKILL ended it.
+#[test]
+fn a_kill_of_the_zsh_that_rush_started_is_run_again() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-handed-kill", "");
+    let once = env.fx.dir.join("once");
+    let command = "mkdir \"$ONCE\" 2>/dev/null && kill -9 $$; echo end $x:h";
+    let (seen, route) = env.run(RUSH, command, &[("ONCE", once.to_str().unwrap())]);
+    assert!(route.starts_with("zsh\t"), "{route}");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end .\n", 0));
 }
