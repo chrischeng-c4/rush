@@ -1,6 +1,6 @@
 # 015 `git` 寫入與網路
 
-- 狀態：已完成（`src/git/write.rs`、`src/guard.rs`、`tests/git_write_parity.rs`、`tests/agent_guard.rs`）
+- 狀態：已完成（`src/git/write.rs`、`src/guard.rs`、`tests/git_write_parity.rs`、`tests/agent_guard.rs`），其中五個命令[暫時交給官方 git](#暫時交給官方-git194)
 - 優先級：P1
 - 依賴：[014](014-git-read-commands.md)、008（試行）、010（in-process 的安全）、D4（HTTPS，`fetch`、`push` 需要）、路線圖規則 11（寫入的測試與使用者決定）
 
@@ -48,7 +48,24 @@
 - [x] 實作形式與範圍記錄於本 issue（見下）。
 - [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
 
+## 暫時交給官方 git（[#194](https://github.com/chrischeng-c4/rush/issues/194)）
+
+原生寫入有會遺失資料或結果不同的已知問題（研究見 [native-git](../research/native-git.md)）。維護者 2026-12-21 決定：修好並測過之前，下列命令的所有形式都執行官方 git，每個命令各自恢復。
+
+| 命令 | 恢復原生前要完成 |
+|---|---|
+| `switch`、`checkout` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併）、[#48](https://github.com/chrischeng-c4/rush/issues/48)；有已暫存的檔案時，`switch <既有分支>` 要和官方 git 一樣列出它們（例如 `A	b.txt`），原生目前不印 |
+| `worktree remove` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併） |
+| `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49)、[#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51) |
+| `fetch` | [#52](https://github.com/chrischeng-c4/rush/issues/52) |
+
+- `add`、`push`、`worktree add`、`worktree list` 和讀取命令仍由 rush 執行。guard 在這個判斷之前，不受影響。
+- 判斷在 `src/git/mod.rs` 的 `left_to_git`，在讀取 repo 之前，所以寫入只由官方 git 執行一次。`RUSH_TOOL_STRICT=1` 時回 125，不執行。`rush --agent-coverage` 把這些形式列為 `external`。
+- 恢復一個命令：完成表中的項目，從 `left_to_git` 和 `tests/common/mod.rs` 的 `git_left_to_git` 移除它，並更新這張表。`git_write_parity`、`git_write_paths`、`git_racy` 會再次測到原生實作。停用期間，原生實作只由 `src/git/mod.rs` 的單元測試執行；`git_write_parity` 中 `commit` 遇到 hook、`gpgsign`、`core.hooksPath` 回 125 的檢查也不能證明原生有偵測到它們。`tests/git_left_to_git.rs` 的案例在恢復時改為要求原生執行並保留和官方 git 的比對，不要刪除。
+
 ## 已接手形式與防護（2026-12-14）
+
+`commit`、`switch`、`checkout`、`worktree remove`、`fetch` 目前停用，見上一節。
 
 - `add`：明確字面一般檔案路徑，寫入 loose blob 並以 `index.lock` + `rename` 原子更新 `.git/index` v2。
 - `commit`：`-m <msg>`（單一或多個 `-m`）、`--allow-empty`、`--no-verify`、`-q`；建構 canonical tree 與 commit 物件並原子更新 ref 與 reflog。

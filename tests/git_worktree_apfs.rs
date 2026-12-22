@@ -1049,11 +1049,9 @@ fn worktree_add_and_remove_symlinks_parity() {
     );
 
     // Clean `git worktree remove` parity (including symlink dirty check!)
-    let ra_rm = run_in(
+    let ra_rm = common::run_git_in_rush(
         &ra,
-        RUSH,
-        &["-c", &format!("git worktree remove {}", wta.display())],
-        None,
+        &format!("git worktree remove {}", wta.display()),
         &base_env(true, false),
     );
     let rb_rm = run_in(
@@ -1062,11 +1060,6 @@ fn worktree_add_and_remove_symlinks_parity() {
         &["-c", &format!("git worktree remove {}", wtb.display())],
         None,
         &env_ext,
-    );
-    assert!(
-        !ra_rm.stderr.contains("not an in-process form"),
-        "expected symlink worktree remove to run in-process, stderr={:?}",
-        ra_rm.stderr
     );
     assert_eq!(ra_rm.code, 0, "worktree remove failed: {}", ra_rm.stderr);
     assert_eq!(ra_rm.code, rb_rm.code);

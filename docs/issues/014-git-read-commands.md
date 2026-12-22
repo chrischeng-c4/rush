@@ -78,7 +78,7 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 ## 工作區變更判斷（[#189](https://github.com/chrischeng-c4/rush/issues/189)）
 
-`status`、`diff`、`switch`、`checkout`、`worktree remove`、`worktree add` 的 APFS 來源共用同一個判斷（`GitIndex::stat_proves_clean`）。只有下列條件全部成立，才只憑 stat 認定檔案沒變，否則讀內容比對：
+`status`、`diff`、`switch`、`checkout`、`worktree remove`、`worktree add` 的 APFS 來源共用同一個判斷（`GitIndex::stat_proves_clean`）。其中 `switch`、`checkout`、`worktree remove` 目前[暫時交給官方 git](015-git-writes-and-network.md#暫時交給官方-git194)。只有下列條件全部成立，才只憑 stat 認定檔案沒變，否則讀內容比對：
 
 - 大小、mtime、ctime（秒與 nsec）、ino、uid、gid 和 index 記錄的相同。
 - mtime 不是 0，且 mtime 與 ctime 的 nsec 不全是 0（只記整秒的檔案系統）。

@@ -212,7 +212,20 @@ fn logical_git_dir(logical_cwd: &Path, prefix: &str, canon_git_dir: &Path) -> Pa
     }
 }
 
-/// Attempt to run a proven read-only `git` command in-process.
+/// Native writes that are off until they are fixed (issue 194): real git runs them. `first`
+/// is the first argument after the subcommand. What each one needs before it comes back is
+/// in `docs/issues/015-git-writes-and-network.md`:
+/// `switch`, `checkout`: #48 and the list of staged files; `commit`: #49, #50, #51; `fetch`: #52; `worktree remove`:
+/// the native form tested again after #189.
+pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
+    match subcmd {
+        "switch" | "checkout" | "commit" | "fetch" => true,
+        "worktree" => first == Some("remove"),
+        _ => false,
+    }
+}
+
+/// Attempt to run a proven `git` command in-process.
 /// Returns `None` to fall back transparently to real `git`.
 pub fn try_run_git(
     argv: &[String],
@@ -272,6 +285,10 @@ pub fn try_run_git(
 
     let subcmd = argv.get(idx)?.as_str();
     let sub_args = &argv[idx + 1..];
+
+    if left_to_git(subcmd, sub_args.first().map(String::as_str)) {
+        return None;
+    }
 
     let is_worktree_add =
         subcmd == "worktree" && sub_args.first().map(|s| s.as_str()) == Some("add");

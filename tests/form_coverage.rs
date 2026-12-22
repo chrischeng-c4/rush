@@ -261,8 +261,30 @@ fn agent_coverage_classifies_proven_and_fallback_statuses() {
         ),
         (
             "git commit -m 'msg'",
-            "cmd=git\tform=git commit -m\tstatus=in-process",
+            "cmd=git\tform=git commit -m\tstatus=external",
         ),
+        // left to git for now (issue 194)
+        (
+            "git switch main",
+            "cmd=git\tform=git switch\tstatus=external",
+        ),
+        (
+            "git checkout -b new",
+            "cmd=git\tform=git checkout -b\tstatus=external",
+        ),
+        (
+            "git fetch origin",
+            "cmd=git\tform=git fetch\tstatus=external",
+        ),
+        (
+            "git worktree remove ../wt",
+            "cmd=git\tform=git worktree\tstatus=external",
+        ),
+        (
+            "git worktree add ../wt",
+            "cmd=git\tform=git worktree\tstatus=in-process",
+        ),
+        ("git add a.txt", "cmd=git\tform=git add\tstatus=in-process"),
         (
             "git push origin main",
             "cmd=git\tform=git push\tstatus=in-process",
