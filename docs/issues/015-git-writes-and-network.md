@@ -60,7 +60,7 @@
 | `fetch` | [#52](https://github.com/chrischeng-c4/rush/issues/52) |
 
 - `add`、`push`、`worktree add`、`worktree list` 和讀取命令仍由 rush 執行。guard 在這個判斷之前，不受影響。
-- 判斷在 `src/git/mod.rs` 的 `left_to_git`，在讀取 repo 之前，所以寫入只由官方 git 執行一次。`RUSH_TOOL_STRICT=1` 時回 125，不執行。`rush agent coverage` 把這些形式列為 `external`。
+- 判斷在 `src/git/mod.rs` 的 `left_to_git`，在讀取 repo 之前，所以寫入只由官方 git 執行一次。`RUSH_TOOL_STRICT=1` 時回 125，不執行。`rush --agent-coverage` 把這些形式列為 `external`。
 - 恢復一個命令：完成表中的項目，從 `left_to_git` 和 `tests/common/mod.rs` 的 `git_left_to_git` 移除它，並更新這張表。`git_write_parity`、`git_write_paths`、`git_racy` 會再次測到原生實作。停用期間，原生實作只由 `src/git/mod.rs` 的單元測試執行。
 
 ## 已接手形式與防護（2026-12-14）

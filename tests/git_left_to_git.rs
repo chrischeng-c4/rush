@@ -1,0 +1,164 @@
+//! Issue 194: `git switch`, `checkout`, `worktree remove`, `commit` and `fetch` are left to
+//! real git until their native versions are fixed. Rush does not answer them, real git runs
+//! once, and the result is the one of real git. The other native commands stay native.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::{run_in, Out, RUSH};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const ENV: &[(&str, &str)] = &[
+    ("LC_ALL", "C"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_AUTHOR_NAME", "Rush Test"),
+    ("GIT_AUTHOR_EMAIL", "test@rush.local"),
+    ("GIT_COMMITTER_NAME", "Rush Test"),
+    ("GIT_COMMITTER_EMAIL", "test@rush.local"),
+    ("GIT_AUTHOR_DATE", "1734150000 +0800"),
+    ("GIT_COMMITTER_DATE", "1734150000 +0800"),
+];
+
+/// `w` is on `main` with a staged file, a branch `side`, a clean worktree `wt`, and a remote
+/// `up.git` that has one commit more than `w` knows.
+const SETUP: &str = "\
+git init -q -b main w
+cd w
+echo one > a.txt
+git add a.txt
+git commit -qm one
+git branch side
+git init -q --bare -b main ../up.git
+git remote add origin ../up.git
+git push -q origin main
+git clone -q ../up.git ../peer
+cd ../peer
+echo peer > peer.txt
+git add peer.txt
+git commit -qm peer
+git push -q origin main
+cd ../w
+git worktree add -q --detach ../wt
+echo two > b.txt
+git add b.txt
+";
+
+fn root() -> Root {
+    let path = std::env::temp_dir().join(format!(
+        "rush-git-left-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    let root = Root(fs::canonicalize(&path).unwrap());
+    let out = run_in(&root.0, "/bin/sh", &["-ec", SETUP], None, ENV);
+    assert_eq!(out.code, 0, "setup failed: {}", out.stderr);
+    root
+}
+
+fn rush(root: &Path, cmd: &str, extra: &[(&str, &str)]) -> Out {
+    let env = [ENV, extra].concat();
+    run_in(&root.join("w"), RUSH, &["-c", cmd], None, &env)
+}
+
+/// The files, refs, index and reflogs. A second run of a write adds a reflog line.
+fn state(root: &Path) -> String {
+    let script = "\
+cd w
+git status --porcelain --branch
+git ls-files --stage
+git for-each-ref
+git worktree list --porcelain
+cat .git/logs/HEAD
+cat .git/logs/refs/remotes/origin/main
+cat .git/FETCH_HEAD 2>/dev/null || echo no FETCH_HEAD
+ls . ..
+";
+    let out = run_in(root, "/bin/sh", &["-c", script], None, ENV);
+    out.stdout.replace(&*root.to_string_lossy(), "ROOT")
+}
+
+const LEFT: &[&str] = &[
+    "git switch side",
+    "git switch -c new",
+    "git -C . switch side",
+    "git checkout side",
+    "git checkout -b new",
+    "git --no-pager checkout -q side",
+    "git commit -m two",
+    "git commit --allow-empty -m empty",
+    "git fetch origin",
+    "git worktree remove ../wt",
+];
+
+#[test]
+fn rush_does_not_answer_the_command() {
+    for cmd in LEFT {
+        let r = root();
+        let before = state(&r.0);
+        let out = rush(&r.0, cmd, &[("RUSH_TOOL_STRICT", "1")]);
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (125, "", "rush: git: not an in-process form\n"),
+            "`{cmd}`"
+        );
+        assert_eq!(state(&r.0), before, "`{cmd}` changed the repository");
+    }
+}
+
+#[test]
+fn real_git_runs_once_with_its_own_result() {
+    for cmd in LEFT {
+        let (a, b) = (root(), root());
+        let before = state(&a.0);
+        let rush_out = rush(&a.0, cmd, &[]);
+        let git_out = rush(&b.0, cmd, &[("RUSH_EXTERNAL", "1")]);
+        let norm = |r: &Root, s: &str| s.replace(&*r.0.to_string_lossy(), "ROOT");
+        assert_eq!(rush_out.code, 0, "`{cmd}`: {}", rush_out.stderr);
+        assert_eq!(rush_out.code, git_out.code, "`{cmd}`");
+        assert_eq!(
+            norm(&a, &rush_out.stdout),
+            norm(&b, &git_out.stdout),
+            "`{cmd}`"
+        );
+        assert_eq!(
+            norm(&a, &rush_out.stderr),
+            norm(&b, &git_out.stderr),
+            "`{cmd}`"
+        );
+        let after = state(&a.0);
+        assert_ne!(after, before, "`{cmd}` did nothing");
+        assert_eq!(after, state(&b.0), "`{cmd}`");
+    }
+}
+
+#[test]
+fn the_other_commands_stay_native() {
+    let r = root();
+    fs::write(r.0.join("w/c.txt"), "three\n").unwrap();
+    for cmd in [
+        "git status --short",
+        "git log --oneline",
+        "git add c.txt",
+        "git push origin side",
+        "git worktree list",
+        "git worktree add --detach ../wt2",
+    ] {
+        let out = rush(&r.0, cmd, &[("RUSH_TOOL_STRICT", "1")]);
+        assert_eq!(out.code, 0, "`{cmd}`: {}", out.stderr);
+    }
+}
