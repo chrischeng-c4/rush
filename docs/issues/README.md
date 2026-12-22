@@ -30,6 +30,7 @@
 | [024](024-gws-native.md) | P0 | gws 原生支援（含登入），不需原版 | 階段 a 已完成，其餘尚未實作（GitHub [#37](https://github.com/chrischeng-c4/rush/issues/37)） | 022a、022b、022e、022h |
 | [025](025-document-clis.md) | P0 後續 | 文件類 CLI：CSV 與 XLSX 讀取 | 規劃完成，尚未實作（GitHub [#66](https://github.com/chrischeng-c4/rush/issues/66)、[#67](https://github.com/chrischeng-c4/rush/issues/67)） | 010 |
 | [026](026-gh-glab-native.md) | P0 | gh 與 glab 100% 原生支援（含登入），不需原版 | 規格，進度見 GitHub [#122](https://github.com/chrischeng-c4/rush/issues/122) | 012、013、016、018 |
+| [027](027-lighthouse-native.md) | P0 | 內建完整的 Lighthouse CLI（含效能分數），不需 Node.js | 規格，進度見 GitHub [#162](https://github.com/chrischeng-c4/rush/issues/162) | 010 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
@@ -41,7 +42,7 @@
 | [012](012-gh-foundation.md) | P1 | `gh` 基礎：HTTPS、登入、JSON 輸出 | 已完成（`rush --daemon` `dlopen` `libcurl` HTTP/2 + RAM token） | D4、D5、010（`--jq` 依 006） |
 | [013](013-gh-read-commands.md) | P1 | `gh` 讀取命令 | 部分形式已完成（`api` GET/GraphQL query、`issue`/`pr` `--json`、`pr diff`），完整範圍見 [026](026-gh-glab-native.md) | 012 |
 | [014](014-git-read-commands.md) | P1 | `git` 讀取命令 | 已完成（`src/git/read.rs` + `dlopen` `libz.1.dylib`） | 008、010 |
-| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
+| [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成；`switch`、`checkout`、`worktree remove`、`commit`、`fetch` 暫時交給官方 git（#194）（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
 | [016](016-gh-writes.md) | P1 | `gh` 寫入 | 部分形式已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護），完整範圍見 [026](026-gh-glab-native.md) | 012、013 |
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
 | [022 Google](022-google-cli.md) | P0 | Google 生態系原生支援 | 五個 CLI 首批已通過本機驗收，後續分批擴充 | 001、010、012、017 |

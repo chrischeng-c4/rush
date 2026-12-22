@@ -1,0 +1,18 @@
+project: Lighthouse 13.9.1
+version: 13.9.1
+source: https://github.com/GoogleChrome/lighthouse (annotated tag v13.9.1, tag object 9f38e86)
+commit: a6af78f
+copyright: Copyright 2016-2021 Google LLC
+license: Apache-2.0
+notice-file: none
+modifications: cli/bin.js, cli/cli-flags.js and core/config/{constants,config-helpers,config,filters,validation}.js are rewritten in Rust. src/lighthouse/data holds output of the program (help texts and lists) and a table of the audits of its default config. No NOTICE file in the npm package or the tag.
+files:
+src/lighthouse.rs
+src/lighthouse/args.rs
+src/lighthouse/config.rs
+src/lighthouse/data/audits.tsv
+src/lighthouse/data/help-80.txt
+src/lighthouse/data/help-pipe.txt
+src/lighthouse/data/list-all-audits.json
+src/lighthouse/data/list-locales.txt
+src/lighthouse/data/list-trace-categories.txt

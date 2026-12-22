@@ -1,0 +1,85 @@
+# Lighthouse 比對用的固定資料
+
+規格：[027-lighthouse-native.md](../../../docs/issues/027-lighthouse-native.md) 第 10 節。項目 [#169](https://github.com/chrischeng-c4/rush/issues/169)。
+對照版本固定為 Lighthouse 13.9.1 與 Chrome 159.0.8154.110。
+
+## 內容
+
+| 路徑 | 內容 |
+|---|---|
+| `coverage.tsv` | 覆蓋表：`種類`、`名稱`、`負責的 sub-issue`。種類是 `flag`、`audit`、`artifact` |
+| `pages/` | 固定的測試頁面。大圖由本機伺服器在執行時產生，不放進 repo |
+| `official/inventory.json` | 從官方套件取出的旗標、audit、artifact 清單 |
+| `official/cli/` | `--help`（80 欄）、`--version`、`--list-*` 與參數錯誤的輸出和結束狀態 |
+| `official/cli/cases.json` | 官方如何讀各種命令列：錯誤訊息，或解析出的設定、類別與 audit 數。由 `scripts/lighthouse-cli-cases.mjs` 錄製 |
+| `official/cli/help-pipe.txt` | `--help` 輸出到管線時的內容 |
+| `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
+| `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
+
+`.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
+
+固定資料約 1.2 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。trace 另含錄製機器的硬體型號、系統與 GPU 版本，這些不是個人資料。
+
+覆蓋表的旗標不另列 `--no-*`：負向旗標和它的正向旗標由同一個 sub-issue 負責。audit 有 167 個，比預設設定多 4 個，名稱見規格附錄 A。
+
+## 命令列案例
+
+`LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-cli-cases.mjs` 重錄。它只呼叫官方的 `getFlags` 與 `initializeConfig`，不啟動 Chrome。
+
+`cases.json` **不**涵蓋 `cli/bin.js` 與 `cli/run.js` 才做的事：讀 `--precomputed-lantern-data-path`（檔案不存在時官方報錯，案例記成 run）、在 Chrome 旗標加 `--enable-features=DevToolsWebMCPSupport`、拆解 `--chrome-flags`、`--port` 與 `--hostname` 的連線，以及錯誤的 stderr 格式。
+
+## 情境
+
+| 情境 | 涵蓋（規格第 10 節） |
+|---|---|
+| `full` | render-blocking CSS／JS、長任務、版面位移、大圖、無障礙錯誤、SEO 缺項、iframe |
+| `devtools` | `full` 的頁面，`--throttling-method=devtools --preset=desktop` |
+| `good` | 通過的對照頁 |
+| `redirect` | 302 重導 |
+| `notfound` | HTTP 404（`runtimeError`，exit 1） |
+| `insecure` | HTTPS 以外：以 `--host-resolver-rules` 把 `insecure.test` 指到本機 |
+
+## 檢查（CI，不需要 Node 與 Chrome）
+
+```
+python3 scripts/lighthouse-fixtures.py verify
+cargo test --locked --test lighthouse_fixtures
+```
+
+`verify` 檢查：
+
+- 覆蓋表和 `inventory.json` 完全一致，每一項都有負責者（#170–#183）。
+- `inventory.json` 的旗標、audit 和 `official/cli/` 的 `help.txt`、`list-all-audits.json` 一致。
+- 固定資料不含本機路徑、email 位址與常見格式的 token。
+- 每個情境的官方結果確實包含上表的情況。
+
+錄製者的使用者名稱和主機名稱只有錄製的機器知道，所以由 `record` 檢查。要在本機重查，執行 `verify privacy --local-names`。
+
+## 比對
+
+- A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數、`runtimeError`、`runWarnings` 與 `configSettings`（不比輸入輸出路徑與 `output`）。忽略時間戳與耗時。可讀 `.gz`。
+- B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。要在閒置的機器上跑：負載高時，官方版和自己比也會超出 TBT 的容許值。
+
+## 重錄
+
+只在維護者決定更換對照版本，或固定頁面改變時重錄。
+
+1. 安裝官方套件到暫存目錄，不做全域安裝：
+
+   ```
+   npm install --prefix /tmp/rush-lh/prefix --cache /tmp/rush-lh/cache lighthouse@13.9.1
+   ```
+
+2. 準備 Chrome 159.0.8154.110。安裝的 Chrome 版本不同時，用 `CHROME_PATH` 指到同版本的 Chrome for Testing。
+3. 執行：
+
+   ```
+   LIGHTHOUSE=/tmp/rush-lh/prefix/node_modules/.bin/lighthouse python3 scripts/lighthouse-fixtures.py record
+   ```
+
+腳本先檢查兩個版本，不符就停止。啟動 Chrome 的每一條命令都要帶 `--chrome-flags=--headless`，沒有就在啟動前失敗。
+執行時 `HOME` 與工作目錄是暫存目錄，Chrome 用 `chrome-launcher` 的暫存設定檔，頁面只由本機伺服器提供（port 8317）。
+
+## 授權
+
+`official/` 下的內容是 Lighthouse 的輸出，含其中的文字與程式產生的資料。聲明見 [NOTICE.md](NOTICE.md)，授權全文見 [LICENSE.lighthouse](LICENSE.lighthouse)。

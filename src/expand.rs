@@ -879,6 +879,10 @@ impl Shell {
                 return Ok(Some(trim_newlines(result.stdout)));
             }
         }
+        // `lighthouse` can be a tool of rush: run it where the tools are on.
+        if cfg!(target_os = "macos") && name == "lighthouse" {
+            return Ok(None);
+        }
         // one external command: start it directly, with no intermediate shell process
         let (r, w) = match sys::pipe_cloexec() {
             Some(p) => p,

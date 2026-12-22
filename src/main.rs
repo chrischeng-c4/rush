@@ -30,6 +30,8 @@ mod guard;
 mod interactive;
 mod ipc;
 mod jq;
+#[cfg(target_os = "macos")]
+mod lighthouse;
 mod parser;
 mod pattern;
 mod regex;
@@ -43,6 +45,14 @@ mod zsh;
 
 use shell::{flow_status, Shell};
 
+/// `rush --licenses`: rush's license, then the notices of the linked third-party packages.
+/// Both texts are compiled into the executable. Nothing is read at run time.
+const LICENSES: &str = concat!(
+    include_str!("../LICENSE"),
+    "\n",
+    include_str!("../THIRD_PARTY_NOTICES")
+);
+
 const HELP: &str = "usage: rush [options] [script [args...]]
        rush [options] -c command [name [args...]]
 
@@ -54,6 +64,7 @@ options:
   -e -u -x -f  same as `set -e`, `set -u`, `set -x`, `set -f`
   -o name      same as `set -o name` (errexit, nounset, xtrace, noglob, pipefail)
   --version    print the version
+  --licenses   print rush's license and the third-party notices
   --agent-prefix invocation
                run one invocation of a coding agent (see README, Agent prefix mode);
                the name `rush-agent` for the program does the same
@@ -163,6 +174,10 @@ fn real_main() {
                 1,
                 format!("rush {}\n", env!("CARGO_PKG_VERSION")).as_bytes(),
             );
+            return;
+        }
+        if a == "--licenses" {
+            sys::write_all(1, LICENSES.as_bytes());
             return;
         }
         if a == "--help" {

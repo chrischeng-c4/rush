@@ -426,6 +426,9 @@ fn classify_git_status(args: &[Word]) -> &'static str {
     }
 
     let rest = &args[i + 1..];
+    if crate::git::left_to_git(&sub, rest.first().and_then(literal).as_deref()) {
+        return "external";
+    }
     let mut has_commit_msg = false;
     let mut has_no_edit = false;
     let mut wt_sub: Option<String> = None;

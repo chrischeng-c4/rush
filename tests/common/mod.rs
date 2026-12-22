@@ -344,3 +344,40 @@ pub fn real_shell(shell: &str, dirs: &[PathBuf]) -> String {
         _ => shell.to_string(),
     }
 }
+
+/// Issue 194: the native writes that are off until their fixes are in. Remove a command
+/// here when `left_to_git` in `src/git/mod.rs` gives it back to rush.
+pub fn git_left_to_git(cmd: &str) -> bool {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    matches!(
+        words.as_slice(),
+        ["git", "switch" | "checkout" | "commit" | "fetch", ..] | ["git", "worktree", "remove", ..]
+    )
+}
+
+/// Run one `git` command that rush answers itself (`env` has `RUSH_TOOL_STRICT=1`). For a
+/// command that is left to git, check that rush does not answer it, then run it without
+/// the strict mode.
+pub fn run_git_in_rush(dir: &Path, cmd: &str, env: &[(&str, &str)]) -> Out {
+    assert!(env.contains(&("RUSH_TOOL_STRICT", "1")));
+    let strict = run_in(dir, RUSH, &["-c", cmd], None, env);
+    if !git_left_to_git(cmd) {
+        assert!(
+            !strict.stderr.contains("not an in-process form"),
+            "expected `{cmd}` to run in-process, stderr={:?}",
+            strict.stderr
+        );
+        return strict;
+    }
+    assert_eq!(
+        (strict.code, strict.stdout.as_str(), strict.stderr.as_str()),
+        (125, "", "rush: git: not an in-process form\n"),
+        "expected `{cmd}` to be left to git"
+    );
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .filter(|(k, _)| *k != "RUSH_TOOL_STRICT")
+        .copied()
+        .collect();
+    run_in(dir, RUSH, &["-c", cmd], None, &env)
+}

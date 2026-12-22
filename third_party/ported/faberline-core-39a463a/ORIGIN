@@ -1,0 +1,11 @@
+project: faberline/core 39a463a
+version: 39a463a
+source: faberline/core at commit 39a463a (cli-std, e2e-support, storage-object); no public URL recorded here
+commit: 39a463a
+copyright: Copyright (c) 2025 Chris Cheng
+license: MIT
+notice-file: none
+modifications: The command examples in kube.rs and the GCS read logic in storage.rs are adapted from that revision; rush's code differs from it. The MIT license of the same revision is kept in LICENSE (copied from tests/fixtures/google/core-gke/LICENSE).
+files:
+src/google/kube.rs
+src/google/storage.rs
