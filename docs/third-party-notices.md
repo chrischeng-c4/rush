@@ -73,7 +73,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 ### 3.1 標準函式庫自己連結的套件與 Unicode 資料（#192）
 
-標準函式庫又靜態連結一批外部套件。它們不在 rush 的 `Cargo.lock`，而在 toolchain 版本對應的 `rust-lang/rust` 的 `library/Cargo.lock`。每一個都逐一列出名稱、版本、著作權行與授權全文，存在 `third_party/rust-std-deps/<toolchain 版本>/<名稱>-<版本>/`，每個目錄有 `ORIGIN` 與授權檔（逐字取自 crates.io 的套件，`compiler_builtins` 與 `backtrace` 取自 tag）。檔名改過的在 `ORIGIN` 註明。原始檔檔頭另有著作權行、但授權檔沒寫到的（目前只有 `gimli`），列在 `ORIGIN` 的 `source-copyright:`。
+標準函式庫又靜態連結一批外部套件。它們不在 rush 的 `Cargo.lock`，而在 toolchain 版本對應的 `rust-lang/rust` 的 `library/Cargo.lock`。每一個都逐一列出名稱、版本、著作權行與授權全文，存在 `third_party/rust-std-deps/<toolchain 版本>/<名稱>-<版本>/`，每個目錄有 `ORIGIN` 與授權檔（逐字取自 crates.io 的套件，`compiler_builtins` 與 `backtrace` 取自 tag）。檔名改過的在 `ORIGIN` 註明。原始檔檔頭另有著作權行、但授權檔沒寫到的（目前有 `gimli` 與 `compiler_builtins` 的 libm），列在 `ORIGIN` 的 `source-copyright:`。
 
 為什麼不只引用 toolchain 的 `COPYRIGHT-library.html`：它的「Out-of-tree dependencies」列的是整個 `library/` 工作區（含建置與測試工具，例如 clap、rayon、wasm 的套件），並且和實際連結的不一致。1.99.1 的該檔沒有列出 `addr2line`、`adler2`、`miniz_oxide`、`object`、`compiler_builtins`，`memchr` 寫 2.8.0，實際連結的是 2.8.3。所以只當作對照，不當作清單。
 
