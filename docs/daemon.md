@@ -80,9 +80,10 @@ The runtime folder of Rusterm is `~/Library/Application Support/rusterm/rush`, o
 
 Rusterm shows the cost and the context of a conversation from the status line of Claude. It puts a JSON text in `RUSTERM_CLAUDE_SETTINGS`, and an interactive rush passes it to `claude` as one `--settings` argument ([#211](https://github.com/chrischeng-c4/rush/issues/211)). rush does not read the JSON.
 
-- It is used with the new set only. The shell takes it once, when it starts, and removes it from the environment of child programs.
+- It is used with the new set only. The shell reads it once, when it starts. Child programs still get it: `rusterm wt exec` starts `claude` without rush and adds the argument itself.
 - The conditions are the ones of the text for the agent: standard input and output are terminals, the session id is a whole number, the switch is not `0`, and rush knows every option on the command line. `-p`, a prompt option such as `--append-system-prompt`, and an unknown option leave the command as it is.
-- A task does not prevent it, unlike the text for the agent: `claude "fix this"` gets the settings only. An argument is a task when it has a character other than an ASCII letter, a digit, `-` or `_`. One plain word can be a command, as in `claude mcp`, so nothing is added.
+- A command name equal to the value of `RUSTERM_CLAUDE` at the start of the shell counts as `claude`: Rusterm uses `"$RUSTERM_CLAUDE"` in a tab with a profile. The text for the agent is not added there, as before.
+- A task does not prevent it, unlike the text for the agent: `claude "fix this"` gets the settings only. The task must be the only argument that is not an option or its value. An argument is a task when it has a character other than an ASCII letter, a digit, `-` or `_`. One plain word can be a command, as in `claude mcp`, so nothing is added.
 - With `--settings` on the command line nothing is added: the choice of the user counts.
 - An empty variable adds nothing.
 
