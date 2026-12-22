@@ -845,29 +845,40 @@ fn git_diff_stat_graph_scales_like_git() {
     }
 }
 
-/// Issue 195: the default length of a short id depends on the number of objects.
+/// Issue 195: the default length of a short id depends on the number of packed objects.
 #[test]
 fn git_default_abbreviation_grows_like_git() {
-    let tmp = TempDir::new("abbrev");
-    let dir = &tmp.path;
-    git_cmd(dir, &["init", "-q"]);
-    fs::write(dir.join("f"), "one\n").unwrap();
-    git_cmd(dir, &["add", "."]);
-    git_cmd(dir, &["commit", "-qm", "one"]);
-    fs::write(dir.join("f"), "two\n").unwrap();
-    git_cmd(dir, &["commit", "-qam", "two"]);
-    // one pack, so that the count of loose objects is only the files made here
-    git_cmd(dir, &["repack", "-adq"]);
-    git_cmd(dir, &["prune-packed", "-q"]);
-    let loose = dir.join(".git/objects/17");
-    fs::create_dir_all(&loose).unwrap();
-    // git takes each file in this folder as 256 objects
-    let mut made = 0;
-    for count in [1, 31, 32, 63, 64, 127, 128, 255, 256] {
-        while made < count {
-            fs::write(loose.join(format!("{made:038x}")), "").unwrap();
-            made += 1;
+    for objects in [8191, 8192, 16383, 16384, 32768] {
+        let tmp = TempDir::new("abbrev");
+        let dir = &tmp.path;
+        git_cmd(dir, &["init", "-q", "-b", "main"]);
+        // one pack: the blobs, and a blob, a tree and a commit for each of two commits
+        let mut stream = String::new();
+        for i in 0..objects - 6 {
+            let text = i.to_string();
+            stream += &format!("blob\ndata {}\n{text}\n", text.len());
         }
+        for text in ["x", "y"] {
+            stream += &format!(
+                "commit refs/heads/main\ncommitter t <t@t.invalid> 1734150000 +0000\n\
+                 data 1\n{text}\nM 100644 inline f\ndata 1\n{text}\n\n"
+            );
+        }
+        fs::write(dir.join("stream"), stream).unwrap();
+        let out = common::command("/usr/bin/git")
+            .args(["-c", "fastimport.unpackLimit=1", "fast-import", "--quiet"])
+            .current_dir(dir)
+            .stdin(fs::File::open(dir.join("stream")).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let count = common::command("/usr/bin/git")
+            .args(["count-objects", "-v"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let count = String::from_utf8_lossy(&count.stdout).into_owned();
+        assert!(count.contains(&format!("in-pack: {objects}\n")), "{count}");
         for script in [
             "git log --oneline -2",
             "git rev-parse --short HEAD",
@@ -876,4 +887,21 @@ fn git_default_abbreviation_grows_like_git() {
             assert_git_parity(dir, script, &[], true);
         }
     }
+}
+
+/// Issue 195: loose objects do not make the short id longer.
+#[test]
+fn git_default_abbreviation_ignores_loose_objects() {
+    let tmp = TempDir::new("loose");
+    let dir = &tmp.path;
+    git_cmd(dir, &["init", "-q"]);
+    fs::write(dir.join("f"), "one\n").unwrap();
+    git_cmd(dir, &["add", "."]);
+    git_cmd(dir, &["commit", "-qm", "one"]);
+    let loose = dir.join(".git/objects/17");
+    fs::create_dir_all(&loose).unwrap();
+    for i in 0..256 {
+        fs::write(loose.join(format!("{i:038x}")), "").unwrap();
+    }
+    assert_git_parity(dir, "git log --oneline -1", &[], true);
 }
