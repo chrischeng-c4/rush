@@ -62,7 +62,8 @@ Hangar is renamed to Rusterm. rush accepts both sets of variables. The [names ar
 | `RUSTERM_SESSION_ID` | `HANGAR_SESSION_ID` | Session number of the tab |
 | `RUSTERM_SOCKET` | `HANGAR_SOCKET` | Control socket; rush only checks that it is set |
 | `RUSTERM_AGENT_BRIEF` | `HANGAR_AGENT_BRIEF` | Text for the agent |
-| `RUSTERM_AGENT_CONTEXT` | `HANGAR_AGENT_CONTEXT` | `0` turns the text off |
+| `RUSTERM_AGENT_CONTEXT` | `HANGAR_AGENT_CONTEXT` | `0` turns the text and the settings off |
+| `RUSTERM_CLAUDE_SETTINGS` | none | [Settings for `claude`](#settings-for-claude) |
 
 - The new set is used when `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` are both set and not empty. No `HANGAR_*` value is read then, also not for a missing brief or switch.
 - Otherwise the old set is used, with the rules of v0.7.0. No `RUSTERM_*` value is read then.
@@ -74,6 +75,17 @@ Hangar is renamed to Rusterm. rush accepts both sets of variables. The [names ar
 - The built-in text (when the app gives none) names Rusterm and `rusterm` for the new set. For the old set it is unchanged, because an old tab has only the `hangar` command.
 
 The runtime folder of Rusterm is `~/Library/Application Support/rusterm/rush`, or `~/.rusterm/rush` when the socket path is too long. The app passes it with `--dir`, so the state is `<dir>/state`. rush has no special case for it.
+
+### Settings for claude
+
+Rusterm shows the cost and the context of a conversation from the status line of Claude. It puts a JSON text in `RUSTERM_CLAUDE_SETTINGS`, and an interactive rush passes it to `claude` as one `--settings` argument ([#211](https://github.com/chrischeng-c4/rush/issues/211)). rush does not read the JSON.
+
+- It is used with the new set only. The shell reads it once, when it starts. Child programs still get it: `rusterm wt exec` starts `claude` without rush and adds the argument itself.
+- The conditions are the ones of the text for the agent: standard input and output are terminals, the session id is a whole number, the switch is not `0`, and rush knows every option on the command line. `-p`, a prompt option such as `--append-system-prompt`, and an unknown option leave the command as it is.
+- A command name equal to the value of `RUSTERM_CLAUDE` at the start of the shell counts as `claude`: Rusterm uses `"$RUSTERM_CLAUDE"` in a tab with a profile. The text for the agent is not added there, as before.
+- A task does not prevent it, unlike the text for the agent: `claude "fix this"` gets the settings only. The task must be the only argument that is not an option or its value. An argument is a task when it has a character other than an ASCII letter, a digit, `-` or `_`. One plain word can be a command, as in `claude mcp`, so nothing is added.
+- With `--settings` on the command line nothing is added: the choice of the user counts.
+- An empty variable adds nothing.
 
 ## Import the state of an old installation
 

@@ -2897,8 +2897,8 @@ impl Shell {
         };
         let cpath = sys::cstr(&path);
         let mut cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
-        if self.interactive && argv[0] == "claude" {
-            hangar::append_context(self, &argv[1..], temp, &mut cargs);
+        if self.interactive {
+            hangar::append_context(self, argv, temp, &mut cargs);
         }
         let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
