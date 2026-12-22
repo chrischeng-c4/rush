@@ -6,6 +6,7 @@
 
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::git::config::{has_executable_hook, EnvView};
@@ -105,7 +106,7 @@ impl Refresh {
             return None;
         }
         if let Some(data) = self.new_data(file) {
-            self.replace(repo, file, &data);
+            self.replace(&repo.git_dir, file, &data);
         }
         Some(())
     }
@@ -138,13 +139,13 @@ impl Refresh {
     }
 
     /// Any failure leaves the old index: the output of the status does not depend on it.
-    fn replace(&self, repo: &GitRepo, file: &IndexFile, data: &[u8]) {
+    fn replace(&self, git_dir: &Path, file: &IndexFile, data: &[u8]) {
         // before the lock, so that the lock is removed first
         let _signals = HeldSignals::new();
-        let Ok(mut lock) = IndexLock::acquire(&repo.git_dir) else {
+        let Ok(mut lock) = IndexLock::acquire(git_dir) else {
             return;
         };
-        if !file.is_current(&repo.git_dir) {
+        if !file.is_current(git_dir) {
             return;
         }
         let before = clock();
@@ -196,15 +197,49 @@ impl Drop for HeldSignals {
 mod tests {
     use super::*;
 
+    fn with(recent: &[u32]) -> Refresh {
+        Refresh {
+            recent: recent.to_vec(),
+            ..Refresh::new()
+        }
+    }
+
+    #[test]
+    fn only_the_index_that_was_read_is_replaced_and_only_when_it_is_safe() {
+        let dir = std::env::temp_dir().join(format!("rush-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index");
+        let old = crate::git::index::GitIndex::default().serialize_v2();
+        std::fs::write(&index, &old).unwrap();
+        let file = IndexFile::load(&dir).unwrap();
+        // `replace` writes what it gets
+        let written = |refresh: Refresh, file: &IndexFile| {
+            refresh.replace(&dir, file, b"new");
+            assert!(!dir.join("index.lock").exists());
+            std::fs::read(&index).unwrap() == b"new"
+        };
+
+        // read in a past second, and maybe changed after that
+        assert!(!written(with(&[clock() - 3]), &file));
+        // another process wrote the index, with the same bytes
+        std::fs::write(dir.join("other"), &old).unwrap();
+        std::fs::rename(dir.join("other"), &index).unwrap();
+        assert!(!written(with(&[]), &file));
+        // another process has the lock
+        let file = IndexFile::load(&dir).unwrap();
+        std::fs::write(dir.join("index.lock"), "").unwrap();
+        with(&[]).replace(&dir, &file, b"new");
+        assert!(dir.join("index.lock").exists());
+        assert!(std::fs::read(&index).unwrap() == old);
+        std::fs::remove_file(dir.join("index.lock")).unwrap();
+
+        assert!(written(with(&[]), &file));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_change_in_the_second_of_the_check_is_not_hidden() {
-        let with = |recent: &[u32]| Refresh {
-            started: 100,
-            stats: Vec::new(),
-            changed: Vec::new(),
-            racy: false,
-            recent: recent.to_vec(),
-        };
         // the index is of the same second as the file: git reads the file
         assert!(!with(&[100]).may_hide_a_change(100));
         // the file may have changed after the check, still in second 100
