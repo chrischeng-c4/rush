@@ -442,8 +442,21 @@ impl Guard {
             }
             "find" | "gfind" | "bfs" => self.find(args),
             "git" => self.git(args),
-            "gh" => self.gh(args).join(self.remote(Host::GitHub, args)),
-            "glab" => self.glab(args).join(self.remote(Host::GitLab, args)),
+            // A registration is joined with the guard's own verdict: it only tightens.
+            "gh" => self
+                .gh(args)
+                .join(registered(
+                    &crate::forge::exec::tables(crate::gh::GROUPS),
+                    args,
+                ))
+                .join(self.remote(Host::GitHub, args)),
+            "glab" => self
+                .glab(args)
+                .join(registered(
+                    &crate::forge::exec::tables(crate::glab::GROUPS),
+                    args,
+                ))
+                .join(self.remote(Host::GitLab, args)),
             "eval" => {
                 let mut text = String::new();
                 for a in args {
@@ -1932,8 +1945,11 @@ pub fn deny_argv(argv: &[String]) -> Option<String> {
 }
 
 /// 指令表登記的判斷。
-fn registered(_tables: &[&[ForgeCommand]], _args: Words) -> Verdict {
-    Verdict::Allow
+fn registered(tables: &[&[ForgeCommand]], args: Words) -> Verdict {
+    match crate::forge::registry::destructive(tables, args) {
+        Some(reason) => Verdict::Deny(reason.into()),
+        None => Verdict::Allow,
+    }
 }
 
 #[cfg(test)]

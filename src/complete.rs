@@ -615,14 +615,34 @@ fn complete_cargo(sh: &Shell, args: &[String], word: &str) -> Vec<Candidate> {
     complete_path(sh, word, false)
 }
 
-fn complete_gh(sh: &Shell, args: &[String], word: &str) -> Vec<Candidate> {
-    if args.is_empty() {
-        return static_candidates(GH_SUBCOMMANDS, word);
+/// The fixed list of subcommands, with what the command tables of `gh` / `glab` add.
+fn complete_forge(
+    sh: &Shell,
+    groups: &[&crate::forge::exec::Group],
+    (first, second): (&[&str], &[&str]),
+    args: &[String],
+    word: &str,
+) -> Vec<Candidate> {
+    let tables = crate::forge::exec::tables(groups);
+    let mut out = match args {
+        [] => static_candidates(first, word),
+        [group] if first.contains(&group.as_str()) => static_candidates(second, word),
+        _ => Vec::new(),
+    };
+    for value in crate::forge::registry::complete(&tables, args, word) {
+        if !out.iter().any(|c| c.value == value) {
+            out.push(Candidate {
+                display: value.clone(),
+                value,
+                suffix: Some(' '),
+            });
+        }
     }
-    if args.len() == 1 && GH_SUBCOMMANDS.contains(&args[0].as_str()) {
-        return static_candidates(GH_L2_SUBCOMMANDS, word);
+    let listed = args.is_empty() || (args.len() == 1 && first.contains(&args[0].as_str()));
+    if out.is_empty() && !listed {
+        return complete_path(sh, word, false);
     }
-    complete_path(sh, word, false)
+    finish_candidates(out)
 }
 
 fn complete_gl(sh: &Shell, args: &[String], word: &str) -> Vec<Candidate> {
@@ -705,7 +725,20 @@ pub fn complete(sh: &Shell, buf: &[char], cur: usize) -> Completion {
         "cd" | "pushd" => complete_path(sh, &word, true),
         "git" => complete_git(sh, args, &word),
         "cargo" => complete_cargo(sh, args, &word),
-        "gh" => complete_gh(sh, args, &word),
+        "gh" => complete_forge(
+            sh,
+            crate::gh::GROUPS,
+            (GH_SUBCOMMANDS, GH_L2_SUBCOMMANDS),
+            args,
+            &word,
+        ),
+        "glab" => complete_forge(
+            sh,
+            crate::glab::GROUPS,
+            (GL_SUBCOMMANDS, GL_L2_SUBCOMMANDS),
+            args,
+            &word,
+        ),
         "gl" => complete_gl(sh, args, &word),
         "claude" | "codex" => complete_agent_cli(sh, &word),
         "rush" => complete_rush(sh, args, &word),

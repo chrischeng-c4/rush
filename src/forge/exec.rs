@@ -51,7 +51,7 @@ impl Request {
         }
     }
 
-    pub fn to_host(mut self, host: Option<String>) -> Request {
+    pub fn on_host(mut self, host: Option<String>) -> Request {
         self.host_override = host;
         self
     }
@@ -83,6 +83,11 @@ impl Group {
         #[cfg(target_os = "macos")]
         write: |_, _, _, _, _| None,
     };
+}
+
+/// 各群組的指令表。
+pub fn tables(groups: &[&Group]) -> Vec<&'static [Command]> {
+    groups.iter().map(|group| group.commands).collect()
 }
 
 /// `args`（不含程式名）要送出什麼。指令表以外的形式回 `None`。

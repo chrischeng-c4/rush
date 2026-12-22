@@ -128,7 +128,7 @@ fn build(_command: &Command, m: &Matches, ctx: &Ctx) -> Option<Request> {
             ("silent".into(), Json::Bool(silent)),
             ("headers".into(), Json::Array(headers)),
         ];
-        return Some(Request::read(req_fields).to_host(host_override));
+        return Some(Request::read(req_fields).on_host(host_override));
     }
 
     if !matches!(eff_method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") || paginate {
@@ -170,7 +170,7 @@ fn build(_command: &Command, m: &Matches, ctx: &Ctx) -> Option<Request> {
     if has_body {
         req_fields.push(("raw_body".into(), Json::Str(raw_body)));
     }
-    Some(Request::write(req_fields).to_host(host_override))
+    Some(Request::write(req_fields).on_host(host_override))
 }
 
 fn parse_typed_api_field(val: &str, cwd: &str) -> Option<Json> {

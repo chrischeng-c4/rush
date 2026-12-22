@@ -1,0 +1,10 @@
+project: go-gh 2.12.0
+version: 2.12.0
+source: https://github.com/cli/go-gh, tag v2.12.0 (the version that gh 2.72.0 uses)
+commit: 61bf393cf4aeea6d00a6251390f5f67f5b67e727
+copyright: Copyright (c) 2021 GitHub Inc.
+license: MIT
+notice-file: none
+modifications: Rewritten in Rust for rush. The environment rules of pkg/term/env.go, the truncation, padding and relative time of pkg/text/text.go, and the column widths of pkg/tableprinter/table.go are followed; display width uses a short table of East Asian and combining ranges, not the upstream libraries.
+files:
+src/forge/output.rs

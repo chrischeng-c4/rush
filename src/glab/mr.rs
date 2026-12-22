@@ -84,7 +84,7 @@ fn view(m: &Matches, ctx: &Ctx) -> Option<Request> {
         ("iid".into(), Json::Str(iid)),
         ("format".into(), Json::Str(format.into())),
     ];
-    Some(Request::read(fields).to_host(rref.host))
+    Some(Request::read(fields).on_host(rref.host))
 }
 
 fn list(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -119,7 +119,7 @@ fn list(m: &Matches, ctx: &Ctx) -> Option<Request> {
     if let Some(p) = page {
         fields.push(("page".into(), Json::Int(p)));
     }
-    Some(Request::read(fields).to_host(rref.host))
+    Some(Request::read(fields).on_host(rref.host))
 }
 
 fn create(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -161,7 +161,7 @@ fn create(m: &Matches, ctx: &Ctx) -> Option<Request> {
     if !labels.is_empty() {
         fields.push(("labels".into(), Json::Str(labels.join(","))));
     }
-    Some(Request::write(fields).to_host(rref.host))
+    Some(Request::write(fields).on_host(rref.host))
 }
 
 fn merge(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -187,7 +187,7 @@ fn merge(m: &Matches, ctx: &Ctx) -> Option<Request> {
     if let Some(sm) = squash_message {
         fields.push(("squash_message".into(), Json::Str(sm)));
     }
-    Some(Request::write(fields).to_host(rref.host))
+    Some(Request::write(fields).on_host(rref.host))
 }
 
 fn normalize_mr_state(s: &str) -> Option<&'static str> {

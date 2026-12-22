@@ -152,7 +152,7 @@ src/glab/
 
 | 批次 | 內容 | 理由 |
 |---|---|---|
-| 第一批 | 依群組拆檔、指令表登記、參數解析、guard 與補全的登記、找出真正的原版、用戶端行程執行、輸出的共用部分（表格、色彩設定、相對時間、`--json` 欄位投影） | 指令群組（#127–#131）一開工就要改這些地方，之後再改會讓平行的分支衝突 |
+| 第一批 | 依群組拆檔、指令表登記、參數解析、guard 與補全的登記、找出真正的原版、用戶端行程執行、輸出的共用規則（終端機偵測、色彩設定、表格、截斷、相對時間） | 指令群組（#127–#131）一開工就要改這些地方，之後再改會讓平行的分支衝突 |
 | 後續 A | `--jq` 完整 `gojq` 行為、`--template`、Markdown、分頁程式 | 各是獨立的相容性工作；第一個需要終端機輸出的指令群組開工前完成 |
 | 後續 B | 提示、確認、編輯器、瀏覽器與它們的 PTY 測試 | 目前沒有原生指令會互動；終端機形式仍交給原版 |
 | 後續 C | GitHub Enterprise、自架 GitLab、代理、自訂 CA、速率限制、分頁 | 需要各自的假伺服器案例；現有行為不變 |
@@ -162,12 +162,17 @@ src/glab/
 
 ```
 src/forge/          共用層：spec.rs（指令表型別）、args.rs（解析）、registry.rs（查表、guard、補全）、
-                    original.rs（找原版）、output.rs（表格、色彩、時間、JSON 投影）、exec.rs（執行位置）
-src/gh/mod.rs       入口、指令表彙整；api.rs、issue.rs、pr.rs；其他群組為空模組
-src/glab/mod.rs     入口、指令表彙整；api.rs、mr.rs、issue.rs；其他群組為空模組
+                    original.rs（找原版）、output.rs（終端機、表格、時間）、exec.rs（群組登記與執行位置）
+src/gh/             mod.rs（入口、群組登記）、daemon.rs（daemon 端共用）、api.rs、issue.rs、pr.rs；
+                    auth、run、repo、release、search、project、secrets、extension、codespace、
+                    attestation 是空模組
+src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci、repo、runner、stack、
+                    extras 是空模組
 ```
 
-每個群組檔案輸出 `COMMANDS: &[Command]`。一個 `Command` 包含路徑與別名、參數表、風險（一般或破壞性）、用戶端的 `build`（把解析結果做成 RPC 請求；回 `None` 表示交給原版）。daemon 端的執行函式放在同一個檔案，依 RPC 的 `kind` 分派。新增指令只改自己的群組檔案。
+每個群組檔案輸出一個 `GROUP`：指令表（路徑與別名、參數、互斥組、破壞性理由）、用戶端的 `build`（把解析結果做成請求；回 `None` 表示交給原版），以及 daemon 端依請求 `kind` 執行的 `read`、`write`。`mod.rs` 已登記全部群組，新增指令只改自己的群組檔案。
+
+3.1 的 `spec.rs`、`args.rs`、`output/` 之外，`prompt.rs`、`http.rs`、`rpc.rs`、`repo.rs`、`store.rs` 由需要它們的後續批次建立。
 
 ### 3A.3 參數解析
 
@@ -180,7 +185,7 @@ src/glab/mod.rs     入口、指令表彙整；api.rs、mr.rs、issue.rs；其�
 
 ### 3A.5 找出真正的原版
 
-依呼叫端的 `PATH` 尋找，跳過 `RUSH_SHIM_DIR`，也跳過解析符號連結後和目前執行檔相同的檔案。`gh`／`glab` 交給原版時用找到的路徑啟動；找不到就回報找不到（exit 127）。`RUSH_EXTERNAL=1` 而找不到原版時說明原因。daemon 執行 `gh auth token`、`glab auth status` 時用同一個查找方式（`PATH` 隨請求傳入）。
+依呼叫端的 `PATH` 尋找，跳過 `RUSH_SHIM_DIR`，也跳過解析符號連結後和目前執行檔相同的檔案。`gh`／`glab` 交給原版時用找到的路徑啟動；找不到就回報找不到（exit 127）。`RUSH_EXTERNAL=1` 而找不到原版時說明原因。查找結果隨請求傳給 daemon，daemon 用它執行 `gh auth token`、`glab auth status`；請求沒有帶（呼叫端找不到原版）時，daemon 依自己的 `PATH` 找，同樣跳過 rush。互動模式下交給原版時也用同一個查找。
 
 ### 3A.6 執行位置
 
@@ -188,7 +193,7 @@ src/glab/mod.rs     入口、指令表彙整；api.rs、mr.rs、issue.rs；其�
 
 ### 3A.7 成本
 
-指令表是唯讀靜態資料，只在命令名稱是 `gh`、`glab` 時讀取。不加啟動時的初始化。非互動路徑不呼叫終端機輸出與互動模組。
+指令表是唯讀靜態資料，只在命令名稱是 `gh`、`glab`（含 guard 判斷與互動補全）時讀取。不加啟動時的初始化。第一批沒有互動元件；`gh`、`glab` 的程式不引用行編輯器、互動模式、補全與歷史模組。終端機輸出規則在第一批還沒有指令使用，終端機形式仍交給原版。
 
 ## 4. 登入與憑證
 

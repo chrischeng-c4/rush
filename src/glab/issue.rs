@@ -70,7 +70,7 @@ fn view(m: &Matches, ctx: &Ctx) -> Option<Request> {
         ("iid".into(), Json::Str(iid)),
         ("format".into(), Json::Str(format.into())),
     ];
-    Some(Request::read(fields).to_host(rref.host))
+    Some(Request::read(fields).on_host(rref.host))
 }
 
 fn list(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -104,7 +104,7 @@ fn list(m: &Matches, ctx: &Ctx) -> Option<Request> {
     if let Some(p) = page {
         fields.push(("page".into(), Json::Int(p)));
     }
-    Some(Request::read(fields).to_host(rref.host))
+    Some(Request::read(fields).on_host(rref.host))
 }
 
 fn create(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -128,7 +128,7 @@ fn create(m: &Matches, ctx: &Ctx) -> Option<Request> {
     if !labels.is_empty() {
         fields.push(("labels".into(), Json::Str(labels.join(","))));
     }
-    Some(Request::write(fields).to_host(rref.host))
+    Some(Request::write(fields).on_host(rref.host))
 }
 
 fn close(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -139,7 +139,7 @@ fn close(m: &Matches, ctx: &Ctx) -> Option<Request> {
         ("repo".into(), Json::Str(rref.path)),
         ("iid".into(), Json::Str(iid)),
     ];
-    Some(Request::write(fields).to_host(rref.host))
+    Some(Request::write(fields).on_host(rref.host))
 }
 
 fn note(m: &Matches, ctx: &Ctx) -> Option<Request> {
@@ -153,7 +153,7 @@ fn note(m: &Matches, ctx: &Ctx) -> Option<Request> {
         ("iid".into(), Json::Str(iid)),
         ("body".into(), Json::Str(body)),
     ];
-    Some(Request::write(fields).to_host(rref.host))
+    Some(Request::write(fields).on_host(rref.host))
 }
 
 fn normalize_issue_state(s: &str) -> Option<&'static str> {
