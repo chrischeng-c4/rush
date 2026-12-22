@@ -2,12 +2,12 @@
 
 **版本 1.3 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
-本文件是規格與設計。尚未實作任何部分。工作進度只記在 GitHub。
+本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)）；rush 還不能稽核任何類別。工作進度只記在 GitHub。
 
 ## 結論
 
 - 2026-12-20 維護者決定：完整版（含效能分數）、內建在 `rush` 執行檔、沒有 Node.js 也能用。這是「不重寫整套 CLI」的例外，與 `gws`、`gh`／`glab` 相同。rush 不附帶瀏覽器。
-- 對照版本固定為 [Lighthouse 13.9.1](https://github.com/GoogleChrome/lighthouse/tree/v13.9.1)（commit `9f38e86`，當日 npm 的 `latest`）。以下原始碼路徑都相對於它。
+- 對照版本固定為 [Lighthouse 13.9.1](https://github.com/GoogleChrome/lighthouse/tree/v13.9.1)（commit `a6af78f`，tag 物件 `9f38e86`；當日 npm 的 `latest`）。以下原始碼路徑都相對於它。
 - 預設設定有 163 個 audit、29 個 artifact。68 個靠 axe-core（注入原版），49 個要先錄 trace（最難的部分都在這裡）。
 - 估計 25,000–35,000 行 Rust（不含另外的測試檔），執行檔增加 2–3 MB（目前 4,312,640 bytes）。兩者都是估計。
 - SEO 與 accessibility 可以在沒有 trace 的情況下先交付；best-practices 要先做 trace 擷取（第 13 節）。
@@ -279,9 +279,10 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - `PATH` 是該命令的 `PATH`（含 `PATH=... lighthouse`）。含 `/` 的呼叫照路徑執行。
 - 專案的 `node_modules/.bin/lighthouse` 只要在 `PATH` 上就用它。
 - `RUSH_EXTERNAL=1` 而找不到時：說明原因、exit 127（同 [026 3.6](026-gh-glab-native.md)）。
+- 環境變數形式的 `RUSH_EXTERNAL`（啟動時就關閉內建工具）同樣適用：`=1` 時說明原因、exit 127；`RUSH_EXTERNAL=0` 仍由 rush 回答。
 - 找到官方版時，版本與結果由它決定（可能不是 13.9.1）。rush 原生的 LHR 在 `environment.credits` 有 `rush-native`（值是 rush 版本），`lighthouseVersion` 仍是 13.9.1（[D11](#12-決定)）。
 - `npx lighthouse` 不處理（[D5](#12-決定)）。
-- 不經 rush shell 直接啟動 `lighthouse` 的程式需要 shim，列在最後的 sub-issue。
+- 不經 rush shell 直接啟動 `lighthouse` 的程式（含 `env`、`command`、`timeout`、`xargs`、`nohup`、`exec` 之後的 `lighthouse`，交給 zsh 執行的整條命令，以及其他程式用 `Command::new("lighthouse")` 之類的直接啟動）需要 shim，列在最後的 sub-issue。
 
 ## 9. 安全
 
@@ -334,6 +335,11 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
 - `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
 - `--debug-navigation`：exit 1 並說明（D13）。
+- `--help` 輸出到終端機時固定用官方 80 欄的排版，不依實際寬度換行。輸出到管線時與官方相同（不換行）。
+- `.json` 設定檔目前只支援 `extends: "lighthouse:default"` 與 `settings`；其他鍵 exit 1 並說明。沒有 `extends` 的設定檔也 exit 1。
+- 下列旗標給了兩次時 exit 1 並說明（官方把它們當陣列，之後才出錯或忽略其中一個值）：`--cli-flags-path`、`--config-path`、`--preset`、`--form-factor`（官方在解析階段就報錯的情況，訊息相同）、`--throttling-method`、`--max-wait-for-load`、`--additional-trace-categories`、`--port`、`--hostname`、`--extra-headers`、`--precomputed-lantern-data-path`、`--lantern-data-output-path`。
+- `--no-hostname` 當作非本機主機拒絕。
+- 讀不到或解析不了 `--config-path`、`--extra-headers` 時的錯誤文字與官方不同；`--extra-headers` 的內容不出現在錯誤訊息。
 - LHR 的 `environment.credits` 多一筆 `rush-native`（D11）。
 - 紀錄訊息的文字與時間格式不保證逐字相同；`Runtime error encountered:` 那一行與結束狀態要相同。
 

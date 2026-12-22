@@ -11,6 +11,9 @@
 | `pages/` | 固定的測試頁面。大圖由本機伺服器在執行時產生，不放進 repo |
 | `official/inventory.json` | 從官方套件取出的旗標、audit、artifact 清單 |
 | `official/cli/` | `--help`（80 欄）、`--version`、`--list-*` 與參數錯誤的輸出和結束狀態 |
+| `official/cli/cases.json` | 官方如何讀各種命令列：錯誤訊息，或解析出的設定、類別與 audit 數。由 `scripts/lighthouse-cli-cases.mjs` 錄製 |
+| `official/cli/help-pipe.txt` | `--help` 輸出到管線時的內容 |
+| `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
@@ -18,6 +21,12 @@
 固定資料約 1.2 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。trace 另含錄製機器的硬體型號、系統與 GPU 版本，這些不是個人資料。
 
 覆蓋表的旗標不另列 `--no-*`：負向旗標和它的正向旗標由同一個 sub-issue 負責。audit 有 167 個，比預設設定多 4 個，名稱見規格附錄 A。
+
+## 命令列案例
+
+`LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-cli-cases.mjs` 重錄。它只呼叫官方的 `getFlags` 與 `initializeConfig`，不啟動 Chrome。
+
+`cases.json` **不**涵蓋 `cli/bin.js` 與 `cli/run.js` 才做的事：讀 `--precomputed-lantern-data-path`（檔案不存在時官方報錯，案例記成 run）、在 Chrome 旗標加 `--enable-features=DevToolsWebMCPSupport`、拆解 `--chrome-flags`、`--port` 與 `--hostname` 的連線，以及錯誤的 stderr 格式。
 
 ## 情境
 
