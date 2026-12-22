@@ -1188,6 +1188,7 @@ fn rusterm_settings_are_one_argument_of_a_session_launch() {
         ("claude 'fix this'", format!("{settings}<fix this>")),
         ("claude '修這個錯誤'", format!("{settings}<修這個錯誤>")),
         ("claude /review", format!("{settings}</review>")),
+        ("claude continue.", format!("{settings}<continue.>")),
         (
             "claude --model sonnet 'fix this'",
             format!("{settings}<--model><sonnet><fix this>"),
@@ -1198,6 +1199,8 @@ fn rusterm_settings_are_one_argument_of_a_session_launch() {
         ),
         // it can be a command, or it is not a session
         ("claude task", "<task>".into()),
+        ("claude setup-token", "<setup-token>".into()),
+        ("claude a_1", "<a_1>".into()),
         ("claude ''", "<>".into()),
         ("claude mcp list", "<mcp><list>".into()),
         ("claude mcp 'a b'", "<mcp><a b>".into()),
@@ -1298,17 +1301,20 @@ fn rusterm_settings_need_the_new_names_and_a_value() {
 #[test]
 fn rusterm_settings_are_not_added_without_an_interactive_shell() {
     let d = claude_recorder("settings-command");
-    assert!(common::command(RUSH)
-        .args(["-c", "claude; claude 'fix this'"])
-        .current_dir(&d.path)
-        .env("PATH", &d.path)
-        .env("RUSTERM_CLAUDE_SETTINGS", "{}")
-        .envs(NEW_TAB)
-        .status()
-        .unwrap()
-        .success());
+    d.write("script", "claude\nclaude 'fix this'\n");
+    for args in [&["-c", "claude; claude 'fix this'"][..], &["script"]] {
+        assert!(common::command(RUSH)
+            .args(args)
+            .current_dir(&d.path)
+            .env("PATH", &d.path)
+            .env("RUSTERM_CLAUDE_SETTINGS", "{}")
+            .envs(NEW_TAB)
+            .status()
+            .unwrap()
+            .success());
+    }
     let calls = std::fs::read_to_string(d.path.join("calls")).unwrap();
-    assert_eq!(calls, "<>\n<fix this>\n");
+    assert_eq!(calls, "<>\n<fix this>\n".repeat(2));
 }
 
 #[test]
