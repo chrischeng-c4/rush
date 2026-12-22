@@ -91,6 +91,12 @@ fn make_racy(r: &Repo) {
     set_mtime(&index(r), at, 9000);
 }
 
+/// Waits until the files that a test just made are of a past second. Rush does not write while
+/// a file can still change in the second in which it was read.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
 /// Another content with the same size and time.
 fn change_racy(r: &Repo, name: &str) {
     let path = r.0.join(name);
@@ -115,6 +121,7 @@ fn wrote(r: &Repo, before: &Saved) -> bool {
 /// Runs the status of git and then the one of rush from the same index. Both must print the
 /// same, write or not, and leave the same bytes. Returns whether they wrote.
 fn same_as_git(r: &Repo, what: &str) -> bool {
+    settle();
     let start = save(r);
     let expected = git(&r.0, &["status", "--porcelain"], &[]);
     let (by_git, git_wrote) = (save(r), wrote(r, &start));
@@ -174,6 +181,7 @@ fn versions_and_extensions_are_kept() {
     git_ok(&r.0, &["update-index", "--force-untracked-cache"]);
     git_ok(&r.0, &["status"]);
     make_racy(&r);
+    settle();
     assert!(has(&r, b"UNTR"));
     let before = save(&r);
     assert_eq!(native(&r.0, &[]).code, 0);
@@ -207,6 +215,7 @@ fn versions_and_extensions_are_kept() {
     git_ok(&r.0, &["commit", "-qm", "many"]);
     assert!(has(&r, b"EOIE") && has(&r, b"IEOT"));
     make_racy(&r);
+    settle();
     let before = save(&r);
     assert_eq!(native(&r.0, &[]).stdout, "");
     assert!(wrote(&r, &before) && has(&r, b"EOIE") && has(&r, b"IEOT"));
@@ -219,6 +228,7 @@ fn a_switch_or_a_lock_leaves_the_index() {
     let r = repo(&[]);
     make_racy(&r);
     change_racy(&r, "a");
+    settle();
     let before = save(&r);
     for value in ["0", "false", "no", "off", ""] {
         let got = native(&r.0, &[("GIT_OPTIONAL_LOCKS", value)]);
@@ -268,7 +278,8 @@ fn hooks_and_shared_repositories_are_left_to_git() {
         fs::rename(index(r), r.0.join(".git/real")).unwrap();
         std::os::unix::fs::symlink("real", index(r)).unwrap();
     };
-    let cases: [(&str, &dyn Fn(&Repo)); 4] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(&Repo));
+    let cases: [Case; 4] = [
         ("hook", &hook),
         ("shared", &shared),
         ("hooks path", &hooks_path),
@@ -278,6 +289,7 @@ fn hooks_and_shared_repositories_are_left_to_git() {
         let r = repo(&[]);
         make_racy(&r);
         set(&r);
+        settle();
         assert_eq!(native(&r.0, &[]).code, 125, "{name}");
         // without strict mode git does it, once
         let vars = VARS;
@@ -300,6 +312,7 @@ fn a_damaged_index_is_not_made_valid() {
     data[last] ^= 1;
     fs::write(index(&r), &data).unwrap();
     set_mtime(&index(&r), before.1 as u64, before.2 as u32);
+    settle();
     native(&r.0, &[]);
     assert!(save(&r).0 == data);
 }
@@ -310,7 +323,9 @@ fn a_file_from_the_future_does_not_cause_a_write_each_time() {
     let r = repo(&[]);
     make_racy(&r);
     set_mtime(&r.0.join("a"), now() + 5000, 1);
+    settle();
     native(&r.0, &[]);
+    assert_eq!(native(&r.0, &[]).code, 0);
     let before = save(&r);
     for _ in 0..3 {
         assert_eq!(native(&r.0, &[]).stdout, "");
@@ -356,4 +371,26 @@ fn status_and_add_at_the_same_time_keep_the_index_whole() {
     git_ok(&r.0, &["fsck"]);
     change_racy(&r, "b");
     assert!(native(&r.0, &[]).stdout.starts_with(" M b\n"));
+}
+
+/// Right after a checkout the files are of this second. An index of a later second would hide a
+/// change that git and rush would still see now.
+#[test]
+fn a_change_right_after_the_status_is_seen() {
+    let r = repo(&[]);
+    for i in 0..40 {
+        let path = r.0.join("a");
+        fs::write(&path, format!("a {:03}\n", 2 * i)).unwrap();
+        git_ok(&r.0, &["add", "a"]);
+        native(&r.0, &[]);
+        fs::write(&path, format!("a {:03}\n", 2 * i + 1)).unwrap();
+        for out in [
+            native(&r.0, &[]),
+            git(&r.0, &["status", "--porcelain"], &[]),
+        ] {
+            assert!(out.stdout.contains("M a\n"), "{i}: {:?}", out.stdout);
+        }
+        // other parts of a second in each round
+        std::thread::sleep(Duration::from_millis(37));
+    }
 }

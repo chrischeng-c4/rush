@@ -12,14 +12,16 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fmt::Write as _;
+use std::fs::Metadata;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::git::config::{has_risky_gitattributes, EnvView};
-use crate::git::index::{FileStat, GitIndex, IndexEntry};
+use crate::git::index::{FileStat, GitIndex, IndexEntry, IndexFile};
 use crate::git::objects::{
     hash_blob, parse_tree, Commit, HeadRef, ObjType, Oid, RefTarget, Signature, TreeEntry,
 };
+use crate::git::refresh::{optional_locks, Refresh};
 use crate::git::{GitExecResult, GitRepo};
 use crate::regex as rush_regex;
 
@@ -798,7 +800,8 @@ pub(crate) enum UntrackedMode {
     All,
 }
 
-pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    let may_lock = optional_locks(env)?;
     if repo.config.bare
         || repo.config.has_status_config
         || repo.config.has_crlf_config
@@ -848,7 +851,8 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     }
 
     let wt = repo.work_tree.as_ref()?;
-    let index = GitIndex::load(&repo.git_dir).ok()?;
+    let file = IndexFile::load(&repo.git_dir).ok()?;
+    let index = &file.index;
     if index.has_conflicts
         || index.has_sparse_or_split
         || index.has_intent_to_add
@@ -896,7 +900,8 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     }
 
     // 2. Entries in index
-    for entry in &index.entries {
+    let mut refresh = Refresh::new();
+    for (i, entry) in index.entries.iter().enumerate() {
         let x = match head_tree.get(&entry.path) {
             None => {
                 staged_adds += 1;
@@ -911,7 +916,12 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
         };
 
-        let y = worktree_status_for_entry(wt, &index, entry)?;
+        let (y, meta) = compare_entry(wt, index, entry)?;
+        match (y, meta) {
+            (b' ', Some(meta)) => refresh.clean(&file, i, &meta),
+            (b'M', Some(_)) => refresh.changed(&file, i),
+            _ => {}
+        }
 
         if x != b' ' || y != b' ' {
             entries_xy.insert(entry.path.clone(), (x, y));
@@ -959,6 +969,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         out.push(b'\n');
     }
 
+    refresh.write(repo, &file, may_lock)?;
     ok_result(out)
 }
 
@@ -1024,11 +1035,20 @@ pub(crate) fn worktree_status_for_entry(
     index: &GitIndex,
     entry: &IndexEntry,
 ) -> Option<u8> {
+    compare_entry(wt, index, entry).map(|(status, _)| status)
+}
+
+/// The same, with the stat values of a file or a link from before its content was read.
+fn compare_entry(
+    wt: &Path,
+    index: &GitIndex,
+    entry: &IndexEntry,
+) -> Option<(u8, Option<Metadata>)> {
     let rel_str = std::str::from_utf8(&entry.path).ok()?;
     let full_path = wt.join(rel_str);
     let meta = match std::fs::symlink_metadata(&full_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(b'D'),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((b'D', None)),
         Err(_) => return None,
     };
 
@@ -1037,7 +1057,7 @@ pub(crate) fn worktree_status_for_entry(
         if !meta.is_dir() {
             return None;
         }
-        return check_submodule_dirty(&full_path, &entry.oid);
+        return check_submodule_dirty(&full_path, &entry.oid).map(|status| (status, None));
     }
 
     // Symlink (`120000`)
@@ -1047,7 +1067,8 @@ pub(crate) fn worktree_status_for_entry(
         }
         let target = std::fs::read_link(&full_path).ok()?;
         let oid = hash_blob(target.to_string_lossy().as_bytes());
-        return Some(if oid == entry.oid { b' ' } else { b'M' });
+        let status = if oid == entry.oid { b' ' } else { b'M' };
+        return Some((status, Some(meta)));
     }
 
     // Regular file (`100644` / `100755`)
@@ -1058,16 +1079,17 @@ pub(crate) fn worktree_status_for_entry(
     let disk_exec = (meta.permissions().mode() & 0o111) != 0;
     let idx_exec = entry.mode == 0o100755;
     if disk_exec != idx_exec {
-        return Some(b'M');
+        return Some((b'M', Some(meta)));
     }
 
     if index.stat_proves_clean(entry, &FileStat::from(&meta)) {
-        return Some(b' ');
+        return Some((b' ', Some(meta)));
     }
 
     let data = std::fs::read(&full_path).ok()?;
     let oid = hash_blob(&data);
-    Some(if oid == entry.oid { b' ' } else { b'M' })
+    let status = if oid == entry.oid { b' ' } else { b'M' };
+    Some((status, Some(meta)))
 }
 
 fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {

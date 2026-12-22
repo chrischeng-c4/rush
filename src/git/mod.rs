@@ -9,6 +9,7 @@ pub mod config;
 pub mod index;
 pub mod objects;
 pub mod read;
+pub mod refresh;
 pub mod worktree_apfs;
 pub mod write;
 
@@ -341,7 +342,7 @@ fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<
         "ls-files" => read::cmd_ls_files(&repo, args),
         "ls-tree" => read::cmd_ls_tree(&repo, args),
         "branch" => read::cmd_branch(&repo, args),
-        "status" => read::cmd_status(&repo, args),
+        "status" => read::cmd_status(&repo, args, env),
         "show" => read::cmd_show(&repo, args),
         "diff" => read::cmd_diff(&repo, args),
         "log" => read::cmd_log(&repo, args),
