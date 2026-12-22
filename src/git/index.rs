@@ -1,5 +1,8 @@
 //! Pure-Rust Git index (`.git/index`) v2, v3, and v4 parser.
 
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::git::objects::Oid;
@@ -35,19 +38,96 @@ pub struct GitIndex {
     pub has_sparse_or_split: bool,
     pub has_intent_to_add: bool,
     pub has_assume_valid: bool,
+    /// Modification time (seconds, nanoseconds) of the index file, if it was read from
+    /// a file.
+    pub mtime: Option<(u32, u32)>,
+}
+
+/// The object id of a blob with no content.
+const EMPTY_BLOB: Oid = Oid([
+    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2,
+    0xe4, 0x8c, 0x53, 0x91,
+]);
+
+/// The stat values of a file that the index records.
+#[derive(Clone, Copy, Debug)]
+pub struct FileStat {
+    pub size: u32,
+    pub mtime_sec: u32,
+    pub mtime_nsec: u32,
+    pub ctime_sec: u32,
+    pub ctime_nsec: u32,
+    pub ino: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl From<&Metadata> for FileStat {
+    fn from(m: &Metadata) -> Self {
+        FileStat {
+            size: m.len() as u32,
+            mtime_sec: m.mtime() as u32,
+            mtime_nsec: m.mtime_nsec() as u32,
+            ctime_sec: m.ctime() as u32,
+            ctime_nsec: m.ctime_nsec() as u32,
+            ino: m.ino() as u32,
+            uid: m.uid(),
+            gid: m.gid(),
+        }
+    }
 }
 
 impl GitIndex {
+    /// "Racy git": a file that is not older than the index may have changed after git
+    /// recorded it without any stat value changing. The modification time counts in
+    /// whole seconds, as in git: a finer comparison would trust entries that git reads.
+    /// The change time, with nanoseconds, is an extra check. An index with no known
+    /// time is always racy.
+    pub fn is_racy(&self, e: &IndexEntry) -> bool {
+        self.mtime
+            .is_none_or(|index| e.mtime_sec >= index.0 || (e.ctime_sec, e.ctime_nsec) >= index)
+    }
+
+    /// Whether the stat values alone show that the file still has the content of the
+    /// entry. `false` does not mean that it changed: the caller compares the content.
+    pub fn stat_proves_clean(&self, e: &IndexEntry, st: &FileStat) -> bool {
+        e.file_size == st.size
+            && e.mtime_sec == st.mtime_sec
+            && e.mtime_nsec == st.mtime_nsec
+            && e.ctime_sec == st.ctime_sec
+            && e.ctime_nsec == st.ctime_nsec
+            && e.ino == st.ino
+            && e.uid == st.uid
+            && e.gid == st.gid
+            // No time, or a file system that records whole seconds only.
+            && e.mtime_sec != 0
+            && (e.mtime_nsec != 0 || e.ctime_nsec != 0)
+            // Git writes the size 0 to mark an entry whose content it must compare.
+            && (e.file_size != 0 || e.oid == EMPTY_BLOB)
+            && !self.is_racy(e)
+    }
+
     pub fn load(git_dir: &Path) -> Result<Self, String> {
         let path = git_dir.join("index");
-        let data = match std::fs::read(&path) {
-            Ok(b) => b,
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(GitIndex::default());
             }
             Err(e) => return Err(format!("read index: {e}")),
         };
-        Self::parse(&data)
+        Self::read_from(&mut file)
+    }
+
+    /// Parse an open index file. Its time and content come from the same file.
+    pub fn read_from(file: &mut File) -> Result<Self, String> {
+        let meta = file.metadata().map_err(|e| format!("read index: {e}"))?;
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut data)
+            .map_err(|e| format!("read index: {e}"))?;
+        let mut index = Self::parse(&data)?;
+        index.mtime = Some((meta.mtime() as u32, meta.mtime_nsec() as u32));
+        Ok(index)
     }
 
     pub fn parse(data: &[u8]) -> Result<Self, String> {
@@ -211,6 +291,7 @@ impl GitIndex {
             has_sparse_or_split,
             has_intent_to_add,
             has_assume_valid,
+            mtime: None,
         })
     }
 
@@ -365,5 +446,126 @@ mod tests {
         assert_eq!(parsed4.version, 4);
         assert_eq!(parsed4.entries[0].path, b"dir/alpha.txt");
         assert_eq!(parsed4.entries[1].path, b"dir/beta.txt");
+    }
+}
+
+#[cfg(test)]
+mod stat_tests {
+    use super::*;
+
+    /// An entry and the stat values that match it, in an index written later.
+    fn clean() -> (GitIndex, IndexEntry, FileStat) {
+        let index = GitIndex {
+            mtime: Some((200, 500)),
+            ..Default::default()
+        };
+        let entry = IndexEntry {
+            ctime_sec: 100,
+            ctime_nsec: 2,
+            mtime_sec: 100,
+            mtime_nsec: 1,
+            dev: 1,
+            ino: 7,
+            mode: 0o100644,
+            uid: 501,
+            gid: 20,
+            file_size: 4,
+            oid: Oid([0x11; 20]),
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: false,
+            intent_to_add: false,
+            path: b"a".to_vec(),
+        };
+        let st = FileStat {
+            size: 4,
+            mtime_sec: 100,
+            mtime_nsec: 1,
+            ctime_sec: 100,
+            ctime_nsec: 2,
+            ino: 7,
+            uid: 501,
+            gid: 20,
+        };
+        (index, entry, st)
+    }
+
+    #[test]
+    fn each_stat_value_must_match() {
+        let (index, entry, st) = clean();
+        assert!(index.stat_proves_clean(&entry, &st));
+        let changes: [fn(&mut FileStat); 8] = [
+            |s| s.size += 1,
+            |s| s.mtime_sec += 1,
+            |s| s.mtime_nsec += 1,
+            |s| s.ctime_sec += 1,
+            |s| s.ctime_nsec += 1,
+            |s| s.ino += 1,
+            |s| s.uid += 1,
+            |s| s.gid += 1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = st;
+            change(&mut other);
+            assert!(!index.stat_proves_clean(&entry, &other), "value {i}");
+        }
+    }
+
+    #[test]
+    fn stat_values_that_prove_nothing() {
+        let (index, mut entry, mut st) = clean();
+        (entry.mtime_sec, st.mtime_sec) = (0, 0);
+        assert!(
+            !index.stat_proves_clean(&entry, &st),
+            "no modification time"
+        );
+
+        // A file system with whole seconds: the content must be read.
+        let (index, mut entry, mut st) = clean();
+        (entry.mtime_nsec, st.mtime_nsec) = (0, 0);
+        assert!(
+            index.stat_proves_clean(&entry, &st),
+            "the change time has them"
+        );
+        (entry.ctime_nsec, st.ctime_nsec) = (0, 0);
+        assert!(!index.stat_proves_clean(&entry, &st), "no nanoseconds");
+
+        let (index, mut entry, mut st) = clean();
+        (entry.file_size, st.size) = (0, 0);
+        assert!(
+            !index.stat_proves_clean(&entry, &st),
+            "size 0 marks a racy entry"
+        );
+        entry.oid = EMPTY_BLOB;
+        assert!(index.stat_proves_clean(&entry, &st), "an empty file");
+    }
+
+    /// The modification time counts in whole seconds, as in git. The change time is an
+    /// extra check of rush with nanoseconds.
+    #[test]
+    fn racy_compares_seconds_of_mtime_and_all_of_ctime() {
+        let (mut index, mut entry, mut st) = clean();
+        (entry.ctime_sec, st.ctime_sec) = (150, 150);
+        for (time, racy) in [
+            (Some((150, 3)), false),
+            (Some((150, 2)), true), // the change time
+            (Some((149, 9)), true),
+            (None, true),
+        ] {
+            index.mtime = time;
+            assert_eq!(index.is_racy(&entry), racy, "ctime, {time:?}");
+            assert_eq!(index.stat_proves_clean(&entry, &st), !racy, "{time:?}");
+        }
+        (entry.ctime_sec, st.ctime_sec) = (50, 50);
+        for (time, racy) in [
+            (Some((101, 0)), false),
+            (Some((100, 999_999_999)), true), // later, in the same second
+            (Some((100, 0)), true),
+            (Some((99, 9)), true),
+        ] {
+            index.mtime = time;
+            assert_eq!(index.is_racy(&entry), racy, "mtime, {time:?}");
+            assert_eq!(index.stat_proves_clean(&entry, &st), !racy, "{time:?}");
+        }
     }
 }
