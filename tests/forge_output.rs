@@ -1,12 +1,13 @@
 //! 輸出層的規則。終端機的偵測在背景 PTY 裡測，不開視窗。
 
+mod common;
 #[path = "../src/forge/output.rs"]
 mod output;
 
 use output::{display_width, relative_time, table, truncate, Term};
 use std::io::Read;
 use std::os::fd::FromRawFd;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
@@ -142,7 +143,7 @@ fn the_width_of_a_terminal_is_read_from_it() {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     let stdout = unsafe { Stdio::from_raw_fd(slave) };
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = common::command(std::env::current_exe().unwrap());
     cmd.args([
         "--exact",
         "print_the_terminal",
