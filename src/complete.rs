@@ -852,4 +852,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Commands of the forge tables complete their flags.
+    #[test]
+    fn complete_from_the_forge_command_tables() {
+        let sh = Shell::new();
+        let has = |line: &str, want: &str| {
+            let got = run_comp(&sh, line);
+            got.candidates.iter().any(|c| c.value == want)
+        };
+        assert!(has("gh issue view --js", "--json"));
+        assert!(has("gh pr merge 1 --sq", "--squash"));
+        assert!(has("glab mr list --per", "--per-page"));
+        assert!(has("glab issue no", "note"));
+        assert!(has("glab ", "mr"));
+        // The list that was there before stays.
+        assert!(has("gh ", "pr"));
+        assert!(has("gh repo v", "view"));
+    }
 }
