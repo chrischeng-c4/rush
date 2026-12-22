@@ -1,0 +1,10 @@
+project: backtrace
+version: 0.3.76
+kind: in-tree
+source: https://github.com/rust-lang/backtrace-rs, commit d902726a1dcdc1e1c66f73d1162181b5423c645b (the submodule library/backtrace of rust-lang/rust, tag 1.99.1)
+license: MIT OR Apache-2.0
+copyright: Copyright (c) 2014 Alex Crichton
+toolchain: 1.99.1
+linked-by: library/std of rust-lang/rust, tag 1.99.1, which compiles it as a module (it has no rlib of its own)
+notice-file: none
+modifications: none; the license files are copied from the commit

@@ -1,0 +1,10 @@
+project: Unicode data of the Rust standard library (library/core/src/unicode)
+version: 1.99.1
+kind: data
+source: toolchain 1.99.1, share/doc/rust/COPYRIGHT-library.html ("In-tree files": library/core/src/unicode) and share/doc/rust/licenses/Unicode-3.0.txt
+license: Unicode-3.0
+copyright: Copyright © 1991-2024 Unicode, Inc.
+toolchain: 1.99.1
+linked-by: library/core of rust-lang/rust, tag 1.99.1, in every executable
+notice-file: none
+modifications: none; the license text is copied from the toolchain
