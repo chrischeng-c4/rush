@@ -1,0 +1,326 @@
+{
+ "git": "git version 2.49.0",
+ "load_start": [
+  63.53662109375,
+  81.71728515625,
+  84.83544921875
+ ],
+ "sizes": {
+  "small": {
+   "files": 250,
+   "commits": 100,
+   "read": {},
+   "write": {
+    "commit -q -m": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 16.21,
+      "wall_ms": 19.6,
+      "cpu_min_ms": 15.2,
+      "wall_p90_ms": 24.38
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 4.62,
+      "wall_ms": 6.75,
+      "cpu_min_ms": 4.25,
+      "wall_p90_ms": 7.13
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 18.68,
+      "wall_ms": 22.67,
+      "cpu_min_ms": 17.65,
+      "wall_p90_ms": 24.24
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 7,
+      "cpu_ms": 57.09,
+      "wall_ms": 72.53,
+      "cpu_min_ms": 54.34,
+      "wall_p90_ms": 85.3
+     },
+     "rush-native": {
+      "n": 7,
+      "cpu_ms": 38.48,
+      "wall_ms": 43.05,
+      "cpu_min_ms": 36.53,
+      "wall_p90_ms": 54.74
+     },
+     "rush-external": {
+      "n": 7,
+      "cpu_ms": 59.79,
+      "wall_ms": 75.66,
+      "cpu_min_ms": 57.58,
+      "wall_p90_ms": 95.99
+     },
+     "rush-native no-apfs": {
+      "n": 7,
+      "cpu_ms": 65.75,
+      "wall_ms": 70.35,
+      "cpu_min_ms": 63.68,
+      "wall_p90_ms": 86.14
+     },
+     "git checkout.workers=0": {
+      "n": 7,
+      "cpu_ms": 161.3,
+      "wall_ms": 84.95,
+      "cpu_min_ms": 157.23,
+      "wall_p90_ms": 88.59
+     }
+    }
+   },
+   "load": [
+    63.53662109375,
+    81.71728515625,
+    84.83544921875
+   ],
+   "apfs_trace": "cloned=250 decoded=0 symlinks=0 fallback=none",
+   "parallel": {},
+   "load_end": [
+    60.423828125,
+    79.6298828125,
+    84.001953125
+   ]
+  },
+  "medium": {
+   "files": 5000,
+   "commits": 2000,
+   "read": {},
+   "write": {
+    "commit -q -m": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 45.27,
+      "wall_ms": 29.7,
+      "cpu_min_ms": 35.04,
+      "wall_p90_ms": 58.47
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 12.7,
+      "wall_ms": 15.95,
+      "cpu_min_ms": 11.62,
+      "wall_p90_ms": 26.38
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 49.54,
+      "wall_ms": 32.91,
+      "cpu_min_ms": 36.14,
+      "wall_p90_ms": 60.3
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 5,
+      "cpu_ms": 631.3,
+      "wall_ms": 1582.76,
+      "cpu_min_ms": 596.38,
+      "wall_p90_ms": 1668.18
+     },
+     "rush-native": {
+      "n": 5,
+      "cpu_ms": 632.74,
+      "wall_ms": 1233.89,
+      "cpu_min_ms": 620.25,
+      "wall_p90_ms": 1460.95
+     },
+     "rush-external": {
+      "n": 5,
+      "cpu_ms": 606.96,
+      "wall_ms": 1187.56,
+      "cpu_min_ms": 534.79,
+      "wall_p90_ms": 1585.7
+     },
+     "rush-native no-apfs": {
+      "n": 5,
+      "cpu_ms": 1262.91,
+      "wall_ms": 2141.47,
+      "cpu_min_ms": 1147.85,
+      "wall_p90_ms": 3320.86
+     },
+     "git checkout.workers=0": {
+      "n": 5,
+      "cpu_ms": 1250.15,
+      "wall_ms": 675.73,
+      "cpu_min_ms": 1204.57,
+      "wall_p90_ms": 896.78
+     }
+    }
+   },
+   "load": [
+    60.423828125,
+    79.6298828125,
+    84.001953125
+   ],
+   "apfs_trace": "cloned=5000 decoded=0 symlinks=0 fallback=none",
+   "parallel": {},
+   "load_end": [
+    82.11572265625,
+    80.8974609375,
+    83.9912109375
+   ]
+  },
+  "large": {
+   "files": 60000,
+   "commits": 5000,
+   "read": {},
+   "write": {
+    "commit -q -m": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 424.29,
+      "wall_ms": 147.55,
+      "cpu_min_ms": 384.29,
+      "wall_p90_ms": 530.89
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 111.05,
+      "wall_ms": 127.35,
+      "cpu_min_ms": 106.42,
+      "wall_p90_ms": 202.18
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 425.68,
+      "wall_ms": 172.85,
+      "cpu_min_ms": 400.66,
+      "wall_p90_ms": 509.76
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 3,
+      "cpu_ms": 6740.11,
+      "wall_ms": 17292.36,
+      "cpu_min_ms": 6680.27,
+      "wall_p90_ms": 22214.36
+     },
+     "rush-native": {
+      "n": 3,
+      "cpu_ms": 8709.85,
+      "wall_ms": 18042.87,
+      "cpu_min_ms": 7989.25,
+      "wall_p90_ms": 24196.01
+     },
+     "rush-external": {
+      "n": 3,
+      "cpu_ms": 6951.57,
+      "wall_ms": 21473.37,
+      "cpu_min_ms": 6819.67,
+      "wall_p90_ms": 21962.84
+     },
+     "rush-native no-apfs": {
+      "n": 3,
+      "cpu_ms": 15064.28,
+      "wall_ms": 29295.7,
+      "cpu_min_ms": 13663.09,
+      "wall_p90_ms": 66138.8
+     },
+     "git checkout.workers=0": {
+      "n": 3,
+      "cpu_ms": 10469.91,
+      "wall_ms": 6294.48,
+      "cpu_min_ms": 10055.52,
+      "wall_p90_ms": 6623.71
+     }
+    }
+   },
+   "load": [
+    100.998046875,
+    85.54736328125,
+    85.52880859375
+   ],
+   "apfs_trace": "cloned=60000 decoded=0 symlinks=0 fallback=none",
+   "parallel": {},
+   "load_end": [
+    138.33349609375,
+    162.681640625,
+    132.28076171875
+   ]
+  },
+  "bigfile": {
+   "files": 3000,
+   "commits": 50,
+   "read": {},
+   "write": {
+    "commit -q -m": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 35.94,
+      "wall_ms": 57.07,
+      "cpu_min_ms": 30.91,
+      "wall_p90_ms": 79.39
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 9.43,
+      "wall_ms": 20.81,
+      "cpu_min_ms": 8.48,
+      "wall_p90_ms": 42.99
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 37.93,
+      "wall_ms": 50.77,
+      "cpu_min_ms": 34.93,
+      "wall_p90_ms": 88.39
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 5,
+      "cpu_ms": 747.64,
+      "wall_ms": 950.25,
+      "cpu_min_ms": 711.28,
+      "wall_p90_ms": 1540.54
+     },
+     "rush-native": {
+      "n": 5,
+      "cpu_ms": 373.66,
+      "wall_ms": 427.31,
+      "cpu_min_ms": 348.84,
+      "wall_p90_ms": 646.84
+     },
+     "rush-external": {
+      "n": 5,
+      "cpu_ms": 806.5,
+      "wall_ms": 1671.32,
+      "cpu_min_ms": 739.09,
+      "wall_p90_ms": 1750.69
+     },
+     "rush-native no-apfs": {
+      "n": 5,
+      "cpu_ms": 3961.77,
+      "wall_ms": 4718.11,
+      "cpu_min_ms": 3798.96,
+      "wall_p90_ms": 8789.24
+     },
+     "git checkout.workers=0": {
+      "n": 5,
+      "cpu_ms": 1339.24,
+      "wall_ms": 442.91,
+      "cpu_min_ms": 1205.33,
+      "wall_p90_ms": 1122.11
+     }
+    }
+   },
+   "load": [
+    186.02099609375,
+    173.2734375,
+    138.20458984375
+   ],
+   "apfs_trace": "cloned=3000 decoded=0 symlinks=0 fallback=none",
+   "parallel": {},
+   "load_end": [
+    114.84814453125,
+    154.697265625,
+    134.84521484375
+   ]
+  }
+ }
+}

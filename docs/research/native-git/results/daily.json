@@ -1,0 +1,26 @@
+{
+ "all": {
+  "active_days": 113,
+  "calls": 78829,
+  "mean": 698,
+  "median": 196,
+  "p90": 2013,
+  "max": 8527
+ },
+ "last_30_days": {
+  "active_days": 28,
+  "calls": 52476,
+  "mean": 1874,
+  "median": 710,
+  "p90": 7057,
+  "max": 8527
+ },
+ "last_7_days": {
+  "active_days": 7,
+  "calls": 23298,
+  "mean": 3328,
+  "median": 2205,
+  "p90": 8527,
+  "max": 8527
+ }
+}

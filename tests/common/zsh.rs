@@ -5,6 +5,7 @@
 use super::{run_in, skipped, Fixture, RUSH};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ZSH: &str = "/bin/zsh";
 
@@ -35,28 +36,130 @@ pub struct Seen {
     pub files: Vec<String>,
 }
 
-/// The files of a case. Some names need care in a sort.
+/// The modification time (and access time) of every file and folder of a case. `ls -n`
+/// and `ls -l` print it, and zsh and rush each make their own copy, so a copy made in
+/// another minute would print another time (see `hide_run_times` for what the commands
+/// make themselves).
+const FIXTURE_MTIME_SECS: libc::time_t = 1_700_000_000;
+
+fn set_fixed_mtime(p: &Path) {
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    let ts = [libc::timespec {
+        tv_sec: FIXTURE_MTIME_SECS,
+        tv_nsec: 0,
+    }; 2];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) };
+    assert_eq!(rc, 0, "utimensat failed for {}", p.display());
+}
+
+/// The top-level files of a case. Some names need care in a sort.
+const NAMES: &[&str] = &[
+    "a.txt",
+    "B.txt",
+    "c.txt",
+    "_d.txt",
+    ".h.txt",
+    "sp ace.txt",
+    "中文.txt",
+    "中.txt",
+    "一.txt",
+    "あ.txt",
+    "1.txt",
+    "10.txt",
+    "2.txt",
+];
+
+/// Writes the files of a case into `dir`, with the fixed times.
 pub fn files(dir: &Path) {
-    for n in [
-        "a.txt",
-        "B.txt",
-        "c.txt",
-        "_d.txt",
-        ".h.txt",
-        "sp ace.txt",
-        "中文.txt",
-        "中.txt",
-        "一.txt",
-        "あ.txt",
-        "1.txt",
-        "10.txt",
-        "2.txt",
-    ] {
+    for n in NAMES {
         std::fs::write(dir.join(n), format!("{n}\n")).unwrap();
     }
     std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
     std::fs::write(dir.join("sub/s.txt"), "s\n").unwrap();
     std::fs::write(dir.join("sub/deep/d.log"), "d\n").unwrap();
+    // The times are set last: writing an entry changes the time of its folder.
+    for p in NAMES.iter().copied().chain(["sub/s.txt", "sub/deep/d.log"]) {
+        set_fixed_mtime(&dir.join(p));
+    }
+    for p in ["sub/deep", "sub", ""] {
+        set_fixed_mtime(&dir.join(p));
+    }
+}
+
+/// The minutes in which a run was going on, as `(month 0-11, day, hour, minute)` in local
+/// time: from the start to the end of the run, both included.
+pub fn run_minutes(start: SystemTime, end: SystemTime) -> Vec<(usize, u32, u32, u32)> {
+    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+    let (first, last) = (secs(start), secs(end));
+    let mut minutes = Vec::new();
+    let mut t = first;
+    loop {
+        let at = t.min(last);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&at, &mut tm) };
+        let minute = (
+            tm.tm_mon as usize,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        );
+        if !minutes.contains(&minute) {
+            minutes.push(minute);
+        }
+        if at == last {
+            break;
+        }
+        t += 60;
+    }
+    minutes
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Replaces each `Mon DD HH:MM` in `text` (the time that `ls -n`, `ls -l` and `find -ls`
+/// print) with `<time>` when it is a minute of `minutes`, the minutes in which the run was
+/// going on. Any other time is kept, so a time that the command could not have printed
+/// still differs. A date older than six months prints the year instead, and is kept.
+pub fn hide_run_times(text: &str, minutes: &[(usize, u32, u32, u32)]) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            // splitting on one space and joining again gives the line back exactly
+            let mut words: Vec<String> = line.split(' ').map(str::to_string).collect();
+            let filled: Vec<usize> = (0..words.len()).filter(|&i| !words[i].is_empty()).collect();
+            let mut hide = Vec::new();
+            for k in 0..filled.len().saturating_sub(2) {
+                let (m, d, time) = (
+                    &words[filled[k]],
+                    &words[filled[k + 1]],
+                    &words[filled[k + 2]],
+                );
+                let Some(month) = MONTHS.iter().position(|name| name == m) else {
+                    continue;
+                };
+                let (Ok(day), Some((h, mi))) = (d.parse::<u32>(), parse_clock(time)) else {
+                    continue;
+                };
+                if minutes.contains(&(month, day, h, mi)) {
+                    hide.push(filled[k + 2]);
+                }
+            }
+            for i in hide {
+                words[i] = "<time>".to_string();
+            }
+            words.join(" ")
+        })
+        .collect()
+}
+
+/// `HH:MM` as its two numbers.
+fn parse_clock(s: &str) -> Option<(u32, u32)> {
+    let (h, m) = s.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    Some((h.parse().ok()?, m.parse().ok()?))
 }
 
 fn listing(dir: &Path, under: &str, out: &mut Vec<String>) {
@@ -136,7 +239,9 @@ impl Env {
         } else {
             vec!["-c", &inv]
         };
+        let started = SystemTime::now();
         let o = run_in(&dir, shell, &args, None, &all);
+        let minutes = run_minutes(started, SystemTime::now());
         let here = std::fs::canonicalize(&dir).unwrap();
         let clean = |s: String| {
             s.replace(here.to_str().unwrap(), "<dir>")
@@ -151,8 +256,8 @@ impl Env {
         listing(&dir, "", &mut left);
         let left: Vec<String> = left.into_iter().map(clean).collect();
         let seen = Seen {
-            stdout: clean(o.stdout),
-            stderr: clean(o.stderr),
+            stdout: hide_run_times(&clean(o.stdout), &minutes),
+            stderr: hide_run_times(&clean(o.stderr), &minutes),
             code: o.code,
             cwd: std::fs::read_to_string(&cwd_file).ok().map(clean),
             files: left,

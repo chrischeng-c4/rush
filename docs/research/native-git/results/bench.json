@@ -1,0 +1,1806 @@
+{
+ "git": "git version 2.49.0",
+ "load_start": [
+  22.68310546875,
+  69.85986328125,
+  105.6669921875
+ ],
+ "sizes": {
+  "small": {
+   "files": 250,
+   "commits": 100,
+   "read": {
+    "rev-parse": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 6.8,
+      "wall_ms": 9.48,
+      "cpu_min_ms": 5.43,
+      "wall_p90_ms": 12.59
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 3.86,
+      "wall_ms": 6.25,
+      "cpu_min_ms": 3.14,
+      "wall_p90_ms": 7.79
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 9.77,
+      "wall_ms": 12.8,
+      "cpu_min_ms": 8.11,
+      "wall_p90_ms": 17.27
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 6.8,
+      "wall_ms": 9.37,
+      "cpu_min_ms": 5.27,
+      "wall_p90_ms": 11.66
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 7.01,
+      "wall_ms": 9.28,
+      "cpu_min_ms": 5.49,
+      "wall_p90_ms": 11.17
+     },
+     "apple-git-shim": {
+      "n": 30,
+      "cpu_ms": 12.66,
+      "wall_ms": 16.88,
+      "cpu_min_ms": 10.63,
+      "wall_p90_ms": 21.76
+     },
+     "gix-probe": {
+      "n": 30,
+      "cpu_ms": 3.82,
+      "wall_ms": 6.23,
+      "cpu_min_ms": 2.99,
+      "wall_p90_ms": 8.52
+     }
+    },
+    "status": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 9.41,
+      "wall_ms": 12.83,
+      "cpu_min_ms": 7.56,
+      "wall_p90_ms": 16.13
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 6.83,
+      "wall_ms": 9.45,
+      "cpu_min_ms": 5.06,
+      "wall_p90_ms": 13.42
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 12.72,
+      "wall_ms": 16.23,
+      "cpu_min_ms": 10.04,
+      "wall_p90_ms": 23.72
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 9.68,
+      "wall_ms": 12.61,
+      "cpu_min_ms": 7.58,
+      "wall_p90_ms": 17.48
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 9.17,
+      "wall_ms": 20.91,
+      "cpu_min_ms": 6.74,
+      "wall_p90_ms": 25.52
+     },
+     "gix-probe": {
+      "n": 30,
+      "cpu_ms": 5.6,
+      "wall_ms": 8.34,
+      "cpu_min_ms": 4.36,
+      "wall_p90_ms": 13.76
+     }
+    },
+    "status -uno": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 8.96,
+      "wall_ms": 11.58,
+      "cpu_min_ms": 7.63,
+      "wall_p90_ms": 14.91
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 5.38,
+      "wall_ms": 7.79,
+      "cpu_min_ms": 4.53,
+      "wall_p90_ms": 11.75
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 11.65,
+      "wall_ms": 15.06,
+      "cpu_min_ms": 10.64,
+      "wall_p90_ms": 20.81
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 8.91,
+      "wall_ms": 11.4,
+      "cpu_min_ms": 7.56,
+      "wall_p90_ms": 18.2
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 8.6,
+      "wall_ms": 22.4,
+      "cpu_min_ms": 7.65,
+      "wall_p90_ms": 26.66
+     }
+    },
+    "diff": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 9.83,
+      "wall_ms": 12.51,
+      "cpu_min_ms": 9.39,
+      "wall_p90_ms": 13.45
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 6.18,
+      "wall_ms": 8.86,
+      "cpu_min_ms": 5.7,
+      "wall_p90_ms": 9.55
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 12.97,
+      "wall_ms": 16.17,
+      "cpu_min_ms": 11.49,
+      "wall_p90_ms": 17.72
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 9.92,
+      "wall_ms": 12.38,
+      "cpu_min_ms": 9.36,
+      "wall_p90_ms": 13.59
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 9.66,
+      "wall_ms": 15.71,
+      "cpu_min_ms": 8.9,
+      "wall_p90_ms": 23.61
+     }
+    },
+    "diff --stat": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 9.34,
+      "wall_ms": 11.95,
+      "cpu_min_ms": 8.65,
+      "wall_p90_ms": 13.04
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 5.92,
+      "wall_ms": 8.13,
+      "cpu_min_ms": 5.42,
+      "wall_p90_ms": 8.98
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 12.06,
+      "wall_ms": 15.18,
+      "cpu_min_ms": 11.24,
+      "wall_p90_ms": 17.38
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 9.57,
+      "wall_ms": 12.13,
+      "cpu_min_ms": 8.71,
+      "wall_p90_ms": 13.36
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 9.2,
+      "wall_ms": 15.34,
+      "cpu_min_ms": 8.43,
+      "wall_p90_ms": 23.31
+     }
+    },
+    "log": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 9.86,
+      "wall_ms": 12.74,
+      "cpu_min_ms": 7.1,
+      "wall_p90_ms": 14.91
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 5.1,
+      "wall_ms": 7.89,
+      "cpu_min_ms": 3.59,
+      "wall_p90_ms": 9.71
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 13.4,
+      "wall_ms": 17.24,
+      "cpu_min_ms": 9.35,
+      "wall_p90_ms": 20.35
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 9.83,
+      "wall_ms": 12.71,
+      "cpu_min_ms": 7.0,
+      "wall_p90_ms": 16.34
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 9.87,
+      "wall_ms": 13.01,
+      "cpu_min_ms": 6.96,
+      "wall_p90_ms": 14.97
+     },
+     "gix-probe": {
+      "n": 30,
+      "cpu_ms": 4.65,
+      "wall_ms": 7.36,
+      "cpu_min_ms": 3.3,
+      "wall_p90_ms": 9.76
+     }
+    },
+    "show rev:path": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 7.16,
+      "wall_ms": 9.23,
+      "cpu_min_ms": 6.38,
+      "wall_p90_ms": 14.37
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 3.94,
+      "wall_ms": 6.0,
+      "cpu_min_ms": 3.54,
+      "wall_p90_ms": 11.68
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 9.95,
+      "wall_ms": 12.65,
+      "cpu_min_ms": 8.66,
+      "wall_p90_ms": 18.25
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 7.25,
+      "wall_ms": 9.61,
+      "cpu_min_ms": 6.16,
+      "wall_p90_ms": 15.85
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 7.44,
+      "wall_ms": 9.58,
+      "cpu_min_ms": 6.35,
+      "wall_p90_ms": 13.77
+     }
+    },
+    "ls-files": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 5.91,
+      "wall_ms": 8.06,
+      "cpu_min_ms": 5.25,
+      "wall_p90_ms": 8.77
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 3.26,
+      "wall_ms": 5.25,
+      "cpu_min_ms": 2.97,
+      "wall_p90_ms": 5.72
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 8.47,
+      "wall_ms": 11.28,
+      "cpu_min_ms": 7.91,
+      "wall_p90_ms": 12.24
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 5.88,
+      "wall_ms": 7.96,
+      "cpu_min_ms": 5.33,
+      "wall_p90_ms": 8.73
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 5.95,
+      "wall_ms": 12.42,
+      "cpu_min_ms": 5.53,
+      "wall_p90_ms": 19.4
+     }
+    },
+    "grep": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 24.51,
+      "wall_ms": 12.39,
+      "cpu_min_ms": 19.35,
+      "wall_p90_ms": 17.44
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 9.68,
+      "wall_ms": 12.08,
+      "cpu_min_ms": 8.65,
+      "wall_p90_ms": 20.13
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 26.37,
+      "wall_ms": 16.25,
+      "cpu_min_ms": 22.75,
+      "wall_p90_ms": 21.21
+     },
+     "git-tuned": {
+      "n": 30,
+      "cpu_ms": 23.84,
+      "wall_ms": 12.8,
+      "cpu_min_ms": 20.34,
+      "wall_p90_ms": 17.41
+     },
+     "git-fsmonitor": {
+      "n": 30,
+      "cpu_ms": 24.54,
+      "wall_ms": 14.93,
+      "cpu_min_ms": 22.01,
+      "wall_p90_ms": 23.5
+     }
+    },
+    "status after touch": {
+     "rush-native": {
+      "n": 10,
+      "cpu_ms": 11.47,
+      "wall_ms": 13.77,
+      "cpu_min_ms": 10.79,
+      "wall_p90_ms": 14.27
+     },
+     "git first run": {
+      "n": 1,
+      "cpu_ms": 14.05,
+      "wall_ms": 16.48
+     },
+     "git later runs": {
+      "n": 3,
+      "cpu_ms": 7.98,
+      "wall_ms": 10.29,
+      "cpu_min_ms": 7.81,
+      "wall_p90_ms": 10.44
+     }
+    }
+   },
+   "write": {
+    "add one file": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 10.96,
+      "wall_ms": 15.86,
+      "cpu_min_ms": 6.88,
+      "wall_p90_ms": 36.26
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 5.73,
+      "wall_ms": 11.12,
+      "cpu_min_ms": 3.57,
+      "wall_p90_ms": 19.45
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 15.5,
+      "wall_ms": 24.4,
+      "cpu_min_ms": 9.54,
+      "wall_p90_ms": 38.49
+     }
+    },
+    "commit -qm": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 18.71,
+      "wall_ms": 23.03,
+      "cpu_min_ms": 15.6,
+      "wall_p90_ms": 28.69
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 21.86,
+      "wall_ms": 26.76,
+      "cpu_min_ms": 19.46,
+      "wall_p90_ms": 34.9
+     },
+     "rush-native": {
+      "error": "commit -qm is not an in-process form (exit 125)"
+     }
+    },
+    "switch": {
+     "git": {
+      "n": 10,
+      "cpu_ms": 16.4,
+      "wall_ms": 19.89,
+      "cpu_min_ms": 14.8,
+      "wall_p90_ms": 30.61
+     },
+     "rush-native": {
+      "n": 10,
+      "cpu_ms": 9.31,
+      "wall_ms": 12.04,
+      "cpu_min_ms": 8.41,
+      "wall_p90_ms": 13.52
+     },
+     "rush-external": {
+      "n": 10,
+      "cpu_ms": 19.58,
+      "wall_ms": 23.85,
+      "cpu_min_ms": 18.55,
+      "wall_p90_ms": 26.09
+     }
+    },
+    "fetch (local, up to date)": {
+     "git": {
+      "n": 30,
+      "cpu_ms": 35.07,
+      "wall_ms": 41.67,
+      "cpu_min_ms": 31.63,
+      "wall_p90_ms": 45.25
+     },
+     "rush-native": {
+      "n": 30,
+      "cpu_ms": 3.76,
+      "wall_ms": 5.91,
+      "cpu_min_ms": 3.51,
+      "wall_p90_ms": 6.58
+     },
+     "rush-external": {
+      "n": 30,
+      "cpu_ms": 37.6,
+      "wall_ms": 44.79,
+      "cpu_min_ms": 33.46,
+      "wall_p90_ms": 49.1
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 7,
+      "cpu_ms": 60.07,
+      "wall_ms": 68.24,
+      "cpu_min_ms": 52.99,
+      "wall_p90_ms": 96.41
+     },
+     "rush-native": {
+      "n": 7,
+      "cpu_ms": 42.21,
+      "wall_ms": 45.17,
+      "cpu_min_ms": 35.88,
+      "wall_p90_ms": 53.96
+     },
+     "rush-external": {
+      "n": 7,
+      "cpu_ms": 68.1,
+      "wall_ms": 79.53,
+      "cpu_min_ms": 55.59,
+      "wall_p90_ms": 98.34
+     },
+     "rush-native no-apfs": {
+      "n": 7,
+      "cpu_ms": 69.61,
+      "wall_ms": 74.83,
+      "cpu_min_ms": 58.49,
+      "wall_p90_ms": 101.59
+     },
+     "git checkout.workers=0": {
+      "n": 7,
+      "cpu_ms": 184.62,
+      "wall_ms": 73.5,
+      "cpu_min_ms": 171.24,
+      "wall_p90_ms": 116.64
+     }
+    }
+   },
+   "load": [
+    21.5068359375,
+    68.83251953125,
+    105.09423828125
+   ],
+   "status_regions_wall_ms": {
+    "cache_tree:label:read": 0.02,
+    "index:label:do_read_index .git/index": 0.13,
+    "index:label:refresh": 0.76,
+    "diff:label:setup": 0.01,
+    "diff:label:write back to queue": 0.01,
+    "status:label:worktrees": 0.13,
+    "unpack_trees:label:traverse_trees": 0.02,
+    "unpack_trees:label:unpack_trees": 0.11,
+    "status:label:index": 1.42,
+    "index:label:name-hash-init": 0.04,
+    "dir:label:read_directory": 0.38,
+    "status:label:untracked": 0.46,
+    "status:label:print": 0.02
+   },
+   "parallel": {
+    "git x8": {
+     "calls": 48,
+     "cpu_s": 0.43,
+     "wall_s": 0.11,
+     "calls_per_s": 452.0,
+     "p95_wall_ms": 18.7
+    },
+    "rush-native x8": {
+     "calls": 48,
+     "cpu_s": 0.29,
+     "wall_s": 0.1,
+     "calls_per_s": 497.8,
+     "p95_wall_ms": 20.6
+    },
+    "rush-external x8": {
+     "calls": 48,
+     "cpu_s": 0.7,
+     "wall_s": 0.15,
+     "calls_per_s": 324.8,
+     "p95_wall_ms": 27.4
+    },
+    "git-tuned x8": {
+     "calls": 48,
+     "cpu_s": 0.55,
+     "wall_s": 0.13,
+     "calls_per_s": 379.4,
+     "p95_wall_ms": 23.1
+    },
+    "git x32": {
+     "calls": 192,
+     "cpu_s": 2.31,
+     "wall_s": 0.55,
+     "calls_per_s": 349.3,
+     "p95_wall_ms": 143.6
+    },
+    "rush-native x32": {
+     "calls": 192,
+     "cpu_s": 1.39,
+     "wall_s": 0.47,
+     "calls_per_s": 412.0,
+     "p95_wall_ms": 93.8
+    },
+    "rush-external x32": {
+     "calls": 192,
+     "cpu_s": 3.2,
+     "wall_s": 0.87,
+     "calls_per_s": 219.6,
+     "p95_wall_ms": 183.2
+    },
+    "git-tuned x32": {
+     "calls": 192,
+     "cpu_s": 2.43,
+     "wall_s": 0.76,
+     "calls_per_s": 253.9,
+     "p95_wall_ms": 134.9
+    }
+   },
+   "load_end": [
+    22.3671875,
+    60.54736328125,
+    99.5283203125
+   ]
+  },
+  "medium": {
+   "files": 5000,
+   "commits": 2000,
+   "read": {
+    "rev-parse": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 7.66,
+      "wall_ms": 14.55,
+      "cpu_min_ms": 6.79,
+      "wall_p90_ms": 31.49
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 4.18,
+      "wall_ms": 10.62,
+      "cpu_min_ms": 3.29,
+      "wall_p90_ms": 16.03
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 11.06,
+      "wall_ms": 20.41,
+      "cpu_min_ms": 9.72,
+      "wall_p90_ms": 51.09
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 7.64,
+      "wall_ms": 14.07,
+      "cpu_min_ms": 6.41,
+      "wall_p90_ms": 29.14
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 7.5,
+      "wall_ms": 15.46,
+      "cpu_min_ms": 6.55,
+      "wall_p90_ms": 32.55
+     },
+     "apple-git-shim": {
+      "n": 20,
+      "cpu_ms": 14.55,
+      "wall_ms": 24.27,
+      "cpu_min_ms": 12.69,
+      "wall_p90_ms": 53.64
+     },
+     "gix-probe": {
+      "n": 20,
+      "cpu_ms": 4.48,
+      "wall_ms": 12.61,
+      "cpu_min_ms": 3.55,
+      "wall_p90_ms": 25.98
+     }
+    },
+    "status": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 49.02,
+      "wall_ms": 31.03,
+      "cpu_min_ms": 39.13,
+      "wall_p90_ms": 34.54
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 47.47,
+      "wall_ms": 56.0,
+      "cpu_min_ms": 42.7,
+      "wall_p90_ms": 70.96
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 51.03,
+      "wall_ms": 36.41,
+      "cpu_min_ms": 34.32,
+      "wall_p90_ms": 53.16
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 42.58,
+      "wall_ms": 25.51,
+      "cpu_min_ms": 34.34,
+      "wall_p90_ms": 30.13
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 11.42,
+      "wall_ms": 35.41,
+      "cpu_min_ms": 10.16,
+      "wall_p90_ms": 104.46
+     },
+     "gix-probe": {
+      "n": 20,
+      "cpu_ms": 29.24,
+      "wall_ms": 36.3,
+      "cpu_min_ms": 26.26,
+      "wall_p90_ms": 39.89
+     }
+    },
+    "status -uno": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 42.78,
+      "wall_ms": 24.59,
+      "cpu_min_ms": 25.59,
+      "wall_p90_ms": 37.41
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 28.55,
+      "wall_ms": 34.68,
+      "cpu_min_ms": 25.6,
+      "wall_p90_ms": 82.95
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 44.79,
+      "wall_ms": 29.59,
+      "cpu_min_ms": 34.66,
+      "wall_p90_ms": 38.14
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 40.49,
+      "wall_ms": 25.34,
+      "cpu_min_ms": 28.01,
+      "wall_p90_ms": 55.91
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 11.3,
+      "wall_ms": 32.95,
+      "cpu_min_ms": 9.62,
+      "wall_p90_ms": 121.45
+     }
+    },
+    "diff": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 45.36,
+      "wall_ms": 21.81,
+      "cpu_min_ms": 33.25,
+      "wall_p90_ms": 28.82
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 23.4,
+      "wall_ms": 27.02,
+      "cpu_min_ms": 18.78,
+      "wall_p90_ms": 36.4
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 47.34,
+      "wall_ms": 25.08,
+      "cpu_min_ms": 41.91,
+      "wall_p90_ms": 33.89
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 42.13,
+      "wall_ms": 21.43,
+      "cpu_min_ms": 33.9,
+      "wall_p90_ms": 28.34
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 12.5,
+      "wall_ms": 17.3,
+      "cpu_min_ms": 11.15,
+      "wall_p90_ms": 34.29
+     }
+    },
+    "diff --stat": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 47.2,
+      "wall_ms": 24.42,
+      "cpu_min_ms": 43.17,
+      "wall_p90_ms": 28.89
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 23.77,
+      "wall_ms": 27.95,
+      "cpu_min_ms": 19.54,
+      "wall_p90_ms": 31.03
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 51.67,
+      "wall_ms": 28.9,
+      "cpu_min_ms": 36.92,
+      "wall_p90_ms": 42.51
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 46.0,
+      "wall_ms": 24.6,
+      "cpu_min_ms": 38.84,
+      "wall_p90_ms": 29.57
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 14.12,
+      "wall_ms": 28.48,
+      "cpu_min_ms": 10.75,
+      "wall_p90_ms": 32.76
+     }
+    },
+    "log": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 7.97,
+      "wall_ms": 11.33,
+      "cpu_min_ms": 6.76,
+      "wall_p90_ms": 12.76
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 4.89,
+      "wall_ms": 8.03,
+      "cpu_min_ms": 3.97,
+      "wall_p90_ms": 9.21
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 10.83,
+      "wall_ms": 14.85,
+      "cpu_min_ms": 9.66,
+      "wall_p90_ms": 16.79
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 8.14,
+      "wall_ms": 11.6,
+      "cpu_min_ms": 6.9,
+      "wall_p90_ms": 14.12
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 7.67,
+      "wall_ms": 11.12,
+      "cpu_min_ms": 6.55,
+      "wall_p90_ms": 13.46
+     },
+     "gix-probe": {
+      "n": 20,
+      "cpu_ms": 3.81,
+      "wall_ms": 7.05,
+      "cpu_min_ms": 3.26,
+      "wall_p90_ms": 8.02
+     }
+    },
+    "show rev:path": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 7.39,
+      "wall_ms": 10.71,
+      "cpu_min_ms": 6.91,
+      "wall_p90_ms": 12.15
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 4.27,
+      "wall_ms": 7.21,
+      "cpu_min_ms": 3.91,
+      "wall_p90_ms": 8.12
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 10.27,
+      "wall_ms": 14.07,
+      "cpu_min_ms": 9.35,
+      "wall_p90_ms": 15.02
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 7.53,
+      "wall_ms": 10.82,
+      "cpu_min_ms": 6.76,
+      "wall_p90_ms": 12.98
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 7.29,
+      "wall_ms": 10.77,
+      "cpu_min_ms": 6.76,
+      "wall_p90_ms": 11.75
+     }
+    },
+    "ls-files": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 7.06,
+      "wall_ms": 10.49,
+      "cpu_min_ms": 6.06,
+      "wall_p90_ms": 15.43
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 4.11,
+      "wall_ms": 7.39,
+      "cpu_min_ms": 3.79,
+      "wall_p90_ms": 12.31
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 9.82,
+      "wall_ms": 13.61,
+      "cpu_min_ms": 8.92,
+      "wall_p90_ms": 20.12
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 7.17,
+      "wall_ms": 10.75,
+      "cpu_min_ms": 6.23,
+      "wall_p90_ms": 17.55
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 7.1,
+      "wall_ms": 20.99,
+      "cpu_min_ms": 6.51,
+      "wall_p90_ms": 27.75
+     }
+    },
+    "grep": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 371.51,
+      "wall_ms": 88.07,
+      "cpu_min_ms": 307.28,
+      "wall_p90_ms": 135.65
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 182.51,
+      "wall_ms": 192.18,
+      "cpu_min_ms": 149.48,
+      "wall_p90_ms": 306.46
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 365.44,
+      "wall_ms": 87.14,
+      "cpu_min_ms": 302.75,
+      "wall_p90_ms": 153.94
+     },
+     "git-tuned": {
+      "n": 20,
+      "cpu_ms": 375.05,
+      "wall_ms": 91.32,
+      "cpu_min_ms": 324.96,
+      "wall_p90_ms": 142.21
+     },
+     "git-fsmonitor": {
+      "n": 20,
+      "cpu_ms": 370.12,
+      "wall_ms": 104.18,
+      "cpu_min_ms": 318.57,
+      "wall_p90_ms": 176.6
+     }
+    },
+    "status after touch": {
+     "rush-native": {
+      "n": 6,
+      "cpu_ms": 184.2,
+      "wall_ms": 190.01,
+      "cpu_min_ms": 168.78,
+      "wall_p90_ms": 225.14
+     },
+     "git first run": {
+      "n": 1,
+      "cpu_ms": 208.66,
+      "wall_ms": 183.96
+     },
+     "git later runs": {
+      "n": 3,
+      "cpu_ms": 41.64,
+      "wall_ms": 22.17,
+      "cpu_min_ms": 41.14,
+      "wall_p90_ms": 22.29
+     }
+    }
+   },
+   "write": {
+    "add one file": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 11.05,
+      "wall_ms": 14.39,
+      "cpu_min_ms": 9.78,
+      "wall_p90_ms": 18.56
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 8.15,
+      "wall_ms": 11.46,
+      "cpu_min_ms": 7.0,
+      "wall_p90_ms": 16.08
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 14.28,
+      "wall_ms": 18.42,
+      "cpu_min_ms": 12.01,
+      "wall_p90_ms": 26.73
+     }
+    },
+    "commit -qm": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 52.96,
+      "wall_ms": 29.19,
+      "cpu_min_ms": 49.64,
+      "wall_p90_ms": 30.96
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 55.68,
+      "wall_ms": 32.59,
+      "cpu_min_ms": 53.1,
+      "wall_p90_ms": 36.53
+     },
+     "rush-native": {
+      "error": "commit -qm is not an in-process form (exit 125)"
+     }
+    },
+    "switch": {
+     "git": {
+      "n": 6,
+      "cpu_ms": 55.82,
+      "wall_ms": 29.48,
+      "cpu_min_ms": 50.59,
+      "wall_p90_ms": 33.58
+     },
+     "rush-native": {
+      "n": 6,
+      "cpu_ms": 36.34,
+      "wall_ms": 40.27,
+      "cpu_min_ms": 35.53,
+      "wall_p90_ms": 45.89
+     },
+     "rush-external": {
+      "n": 6,
+      "cpu_ms": 56.52,
+      "wall_ms": 32.71,
+      "cpu_min_ms": 49.28,
+      "wall_p90_ms": 40.18
+     }
+    },
+    "fetch (local, up to date)": {
+     "git": {
+      "n": 20,
+      "cpu_ms": 50.12,
+      "wall_ms": 68.48,
+      "cpu_min_ms": 37.52,
+      "wall_p90_ms": 80.01
+     },
+     "rush-native": {
+      "n": 20,
+      "cpu_ms": 5.79,
+      "wall_ms": 12.01,
+      "cpu_min_ms": 4.72,
+      "wall_p90_ms": 20.19
+     },
+     "rush-external": {
+      "n": 20,
+      "cpu_ms": 53.52,
+      "wall_ms": 72.22,
+      "cpu_min_ms": 39.74,
+      "wall_p90_ms": 83.27
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 5,
+      "cpu_ms": 713.2,
+      "wall_ms": 770.01,
+      "cpu_min_ms": 627.95,
+      "wall_p90_ms": 796.11
+     },
+     "rush-native": {
+      "n": 5,
+      "cpu_ms": 820.84,
+      "wall_ms": 887.66,
+      "cpu_min_ms": 634.8,
+      "wall_p90_ms": 933.91
+     },
+     "rush-external": {
+      "n": 5,
+      "cpu_ms": 626.17,
+      "wall_ms": 643.41,
+      "cpu_min_ms": 532.06,
+      "wall_p90_ms": 848.91
+     },
+     "rush-native no-apfs": {
+      "n": 5,
+      "cpu_ms": 1412.02,
+      "wall_ms": 1597.62,
+      "cpu_min_ms": 1118.92,
+      "wall_p90_ms": 1930.5
+     },
+     "git checkout.workers=0": {
+      "n": 5,
+      "cpu_ms": 1792.46,
+      "wall_ms": 459.83,
+      "cpu_min_ms": 1749.55,
+      "wall_p90_ms": 551.47
+     }
+    }
+   },
+   "load": [
+    28.7958984375,
+    60.04345703125,
+    98.66357421875
+   ],
+   "status_regions_wall_ms": {
+    "cache_tree:label:read": 0.04,
+    "index:label:do_read_index .git/index": 0.41,
+    "index:label:preload": 7.17,
+    "index:label:refresh": 0.15,
+    "diff:label:setup": 0.01,
+    "diff:label:write back to queue": 0.01,
+    "status:label:worktrees": 0.19,
+    "unpack_trees:label:traverse_trees": 0.02,
+    "unpack_trees:label:unpack_trees": 0.14,
+    "status:label:index": 1.78,
+    "index:label:name-hash-init": 0.3,
+    "dir:label:read_directory": 7.52,
+    "status:label:untracked": 7.62,
+    "status:label:print": 0.02
+   },
+   "parallel": {
+    "git x8": {
+     "calls": 48,
+     "cpu_s": 1.53,
+     "wall_s": 0.24,
+     "calls_per_s": 199.2,
+     "p95_wall_ms": 58.5
+    },
+    "rush-native x8": {
+     "calls": 48,
+     "cpu_s": 1.95,
+     "wall_s": 0.33,
+     "calls_per_s": 143.9,
+     "p95_wall_ms": 98.3
+    },
+    "rush-external x8": {
+     "calls": 48,
+     "cpu_s": 1.96,
+     "wall_s": 0.3,
+     "calls_per_s": 157.8,
+     "p95_wall_ms": 63.8
+    },
+    "git-tuned x8": {
+     "calls": 48,
+     "cpu_s": 1.69,
+     "wall_s": 0.26,
+     "calls_per_s": 183.9,
+     "p95_wall_ms": 55.1
+    },
+    "git x32": {
+     "calls": 192,
+     "cpu_s": 7.43,
+     "wall_s": 1.3,
+     "calls_per_s": 147.2,
+     "p95_wall_ms": 341.2
+    },
+    "rush-native x32": {
+     "calls": 192,
+     "cpu_s": 8.71,
+     "wall_s": 1.25,
+     "calls_per_s": 153.3,
+     "p95_wall_ms": 339.2
+    },
+    "rush-external x32": {
+     "calls": 192,
+     "cpu_s": 8.16,
+     "wall_s": 1.28,
+     "calls_per_s": 149.9,
+     "p95_wall_ms": 350.4
+    },
+    "git-tuned x32": {
+     "calls": 192,
+     "cpu_s": 6.8,
+     "wall_s": 1.09,
+     "calls_per_s": 176.9,
+     "p95_wall_ms": 315.8
+    }
+   },
+   "load_end": [
+    26.6826171875,
+    47.37060546875,
+    87.4814453125
+   ]
+  },
+  "large": {
+   "files": 60000,
+   "commits": 5000,
+   "read": {
+    "rev-parse": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 6.62,
+      "wall_ms": 13.86,
+      "cpu_min_ms": 5.99,
+      "wall_p90_ms": 14.59
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 3.84,
+      "wall_ms": 10.88,
+      "cpu_min_ms": 3.69,
+      "wall_p90_ms": 11.4
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 9.48,
+      "wall_ms": 17.51,
+      "cpu_min_ms": 9.15,
+      "wall_p90_ms": 18.33
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 6.51,
+      "wall_ms": 13.8,
+      "cpu_min_ms": 6.26,
+      "wall_p90_ms": 14.44
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 6.49,
+      "wall_ms": 13.87,
+      "cpu_min_ms": 6.15,
+      "wall_p90_ms": 14.35
+     },
+     "apple-git-shim": {
+      "n": 8,
+      "cpu_ms": 12.54,
+      "wall_ms": 20.86,
+      "cpu_min_ms": 11.79,
+      "wall_p90_ms": 21.99
+     },
+     "gix-probe": {
+      "n": 8,
+      "cpu_ms": 4.04,
+      "wall_ms": 11.07,
+      "cpu_min_ms": 3.86,
+      "wall_p90_ms": 11.65
+     }
+    },
+    "status": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 566.29,
+      "wall_ms": 158.16,
+      "cpu_min_ms": 507.8,
+      "wall_p90_ms": 170.74
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 544.56,
+      "wall_ms": 561.85,
+      "cpu_min_ms": 481.03,
+      "wall_p90_ms": 691.49
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 566.64,
+      "wall_ms": 161.51,
+      "cpu_min_ms": 496.59,
+      "wall_p90_ms": 194.89
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 454.89,
+      "wall_ms": 86.77,
+      "cpu_min_ms": 415.54,
+      "wall_p90_ms": 104.93
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 19.2,
+      "wall_ms": 35.07,
+      "cpu_min_ms": 17.4,
+      "wall_p90_ms": 39.11
+     },
+     "gix-probe": {
+      "n": 8,
+      "cpu_ms": 284.27,
+      "wall_ms": 294.4,
+      "cpu_min_ms": 248.56,
+      "wall_p90_ms": 368.74
+     }
+    },
+    "status -uno": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 480.07,
+      "wall_ms": 81.15,
+      "cpu_min_ms": 414.27,
+      "wall_p90_ms": 106.52
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 266.44,
+      "wall_ms": 276.86,
+      "cpu_min_ms": 219.43,
+      "wall_p90_ms": 436.49
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 468.28,
+      "wall_ms": 85.12,
+      "cpu_min_ms": 385.82,
+      "wall_p90_ms": 117.6
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 452.35,
+      "wall_ms": 81.67,
+      "cpu_min_ms": 435.23,
+      "wall_p90_ms": 104.13
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 15.07,
+      "wall_ms": 33.81,
+      "cpu_min_ms": 14.01,
+      "wall_p90_ms": 41.3
+     }
+    },
+    "diff": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 505.38,
+      "wall_ms": 87.91,
+      "cpu_min_ms": 407.98,
+      "wall_p90_ms": 95.63
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 199.48,
+      "wall_ms": 208.99,
+      "cpu_min_ms": 169.86,
+      "wall_p90_ms": 223.14
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 495.11,
+      "wall_ms": 91.59,
+      "cpu_min_ms": 438.43,
+      "wall_p90_ms": 124.15
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 463.82,
+      "wall_ms": 85.59,
+      "cpu_min_ms": 417.97,
+      "wall_p90_ms": 109.22
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 17.04,
+      "wall_ms": 33.63,
+      "cpu_min_ms": 14.37,
+      "wall_p90_ms": 35.13
+     }
+    },
+    "diff --stat": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 492.55,
+      "wall_ms": 87.31,
+      "cpu_min_ms": 471.64,
+      "wall_p90_ms": 97.53
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 201.34,
+      "wall_ms": 212.46,
+      "cpu_min_ms": 187.37,
+      "wall_p90_ms": 291.58
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 496.49,
+      "wall_ms": 92.86,
+      "cpu_min_ms": 456.9,
+      "wall_p90_ms": 121.16
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 487.84,
+      "wall_ms": 93.5,
+      "cpu_min_ms": 432.76,
+      "wall_p90_ms": 99.68
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 19.16,
+      "wall_ms": 35.38,
+      "cpu_min_ms": 16.58,
+      "wall_p90_ms": 54.32
+     }
+    },
+    "log": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 9.17,
+      "wall_ms": 17.22,
+      "cpu_min_ms": 7.63,
+      "wall_p90_ms": 17.59
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 5.6,
+      "wall_ms": 13.37,
+      "cpu_min_ms": 5.13,
+      "wall_p90_ms": 15.15
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 11.88,
+      "wall_ms": 20.71,
+      "cpu_min_ms": 10.99,
+      "wall_p90_ms": 23.14
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 8.51,
+      "wall_ms": 16.63,
+      "cpu_min_ms": 7.95,
+      "wall_p90_ms": 19.02
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 8.65,
+      "wall_ms": 16.55,
+      "cpu_min_ms": 8.14,
+      "wall_p90_ms": 17.41
+     },
+     "gix-probe": {
+      "n": 8,
+      "cpu_ms": 4.51,
+      "wall_ms": 12.14,
+      "cpu_min_ms": 3.9,
+      "wall_p90_ms": 12.53
+     }
+    },
+    "show rev:path": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 8.25,
+      "wall_ms": 15.67,
+      "cpu_min_ms": 7.9,
+      "wall_p90_ms": 16.74
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 5.09,
+      "wall_ms": 12.5,
+      "cpu_min_ms": 4.85,
+      "wall_p90_ms": 17.17
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 11.1,
+      "wall_ms": 19.53,
+      "cpu_min_ms": 10.35,
+      "wall_p90_ms": 21.4
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 7.99,
+      "wall_ms": 15.4,
+      "cpu_min_ms": 7.67,
+      "wall_p90_ms": 16.33
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 7.82,
+      "wall_ms": 15.13,
+      "cpu_min_ms": 7.39,
+      "wall_p90_ms": 16.33
+     }
+    },
+    "ls-files": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 18.74,
+      "wall_ms": 27.02,
+      "cpu_min_ms": 16.9,
+      "wall_p90_ms": 29.39
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 12.22,
+      "wall_ms": 20.15,
+      "cpu_min_ms": 11.67,
+      "wall_p90_ms": 23.65
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 21.91,
+      "wall_ms": 31.06,
+      "cpu_min_ms": 19.85,
+      "wall_p90_ms": 33.34
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 19.3,
+      "wall_ms": 28.79,
+      "cpu_min_ms": 17.94,
+      "wall_p90_ms": 31.06
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 18.99,
+      "wall_ms": 38.16,
+      "cpu_min_ms": 17.61,
+      "wall_p90_ms": 43.16
+     }
+    },
+    "grep": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 4842.37,
+      "wall_ms": 1123.57,
+      "cpu_min_ms": 4531.5,
+      "wall_p90_ms": 1564.82
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 2370.14,
+      "wall_ms": 2440.62,
+      "cpu_min_ms": 1867.28,
+      "wall_p90_ms": 4181.75
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 4894.3,
+      "wall_ms": 1097.02,
+      "cpu_min_ms": 4685.8,
+      "wall_p90_ms": 1618.96
+     },
+     "git-tuned": {
+      "n": 8,
+      "cpu_ms": 4983.11,
+      "wall_ms": 1084.26,
+      "cpu_min_ms": 4575.33,
+      "wall_p90_ms": 1659.89
+     },
+     "git-fsmonitor": {
+      "n": 8,
+      "cpu_ms": 4931.42,
+      "wall_ms": 998.27,
+      "cpu_min_ms": 4541.54,
+      "wall_p90_ms": 1974.04
+     }
+    },
+    "status after touch": {
+     "rush-native": {
+      "n": 3,
+      "cpu_ms": 2676.28,
+      "wall_ms": 3287.31,
+      "cpu_min_ms": 2667.97,
+      "wall_p90_ms": 3786.65
+     },
+     "git first run": {
+      "n": 1,
+      "cpu_ms": 2499.35,
+      "wall_ms": 2409.83
+     },
+     "git later runs": {
+      "n": 3,
+      "cpu_ms": 480.71,
+      "wall_ms": 134.08,
+      "cpu_min_ms": 452.03,
+      "wall_p90_ms": 153.3
+     }
+    }
+   },
+   "write": {
+    "add one file": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 34.38,
+      "wall_ms": 40.8,
+      "cpu_min_ms": 33.45,
+      "wall_p90_ms": 55.29
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 45.18,
+      "wall_ms": 55.95,
+      "cpu_min_ms": 44.7,
+      "wall_p90_ms": 93.06
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 37.26,
+      "wall_ms": 44.11,
+      "cpu_min_ms": 35.56,
+      "wall_p90_ms": 79.31
+     }
+    },
+    "commit -qm": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 488.36,
+      "wall_ms": 153.3,
+      "cpu_min_ms": 435.02,
+      "wall_p90_ms": 543.57
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 475.88,
+      "wall_ms": 173.97,
+      "cpu_min_ms": 411.5,
+      "wall_p90_ms": 408.17
+     },
+     "rush-native": {
+      "error": "commit -qm is not an in-process form (exit 125)"
+     }
+    },
+    "switch": {
+     "git": {
+      "n": 4,
+      "cpu_ms": 552.01,
+      "wall_ms": 164.23,
+      "cpu_min_ms": 523.02,
+      "wall_p90_ms": 176.15
+     },
+     "rush-native": {
+      "n": 4,
+      "cpu_ms": 494.54,
+      "wall_ms": 813.58,
+      "cpu_min_ms": 470.51,
+      "wall_p90_ms": 897.67
+     },
+     "rush-external": {
+      "n": 4,
+      "cpu_ms": 491.37,
+      "wall_ms": 169.45,
+      "cpu_min_ms": 462.5,
+      "wall_p90_ms": 224.22
+     }
+    },
+    "fetch (local, up to date)": {
+     "git": {
+      "n": 8,
+      "cpu_ms": 44.64,
+      "wall_ms": 79.35,
+      "cpu_min_ms": 42.23,
+      "wall_p90_ms": 106.18
+     },
+     "rush-native": {
+      "n": 8,
+      "cpu_ms": 5.05,
+      "wall_ms": 11.83,
+      "cpu_min_ms": 4.69,
+      "wall_p90_ms": 29.13
+     },
+     "rush-external": {
+      "n": 8,
+      "cpu_ms": 48.77,
+      "wall_ms": 95.83,
+      "cpu_min_ms": 45.29,
+      "wall_p90_ms": 133.61
+     }
+    },
+    "worktree add": {
+     "git": {
+      "n": 3,
+      "cpu_ms": 6291.66,
+      "wall_ms": 7872.82,
+      "cpu_min_ms": 6059.63,
+      "wall_p90_ms": 9232.36
+     },
+     "rush-native": {
+      "n": 3,
+      "cpu_ms": 7475.93,
+      "wall_ms": 9473.09,
+      "cpu_min_ms": 7399.93,
+      "wall_p90_ms": 11520.53
+     },
+     "rush-external": {
+      "n": 3,
+      "cpu_ms": 6253.77,
+      "wall_ms": 7686.33,
+      "cpu_min_ms": 6174.01,
+      "wall_p90_ms": 8050.31
+     },
+     "rush-native no-apfs": {
+      "n": 3,
+      "cpu_ms": 13381.23,
+      "wall_ms": 15588.43,
+      "cpu_min_ms": 13076.66,
+      "wall_p90_ms": 18847.43
+     },
+     "git checkout.workers=0": {
+      "n": 3,
+      "cpu_ms": 12123.03,
+      "wall_ms": 5505.88,
+      "cpu_min_ms": 11421.59,
+      "wall_p90_ms": 5804.21
+     }
+    }
+   },
+   "load": [
+    19.126953125,
+    40.53759765625,
+    81.50146484375
+   ],
+   "status_regions_wall_ms": {
+    "cache_tree:label:read": 0.17,
+    "index:label:do_read_index .git/index": 3.12,
+    "index:label:preload": 66.23,
+    "index:label:refresh": 0.65,
+    "diff:label:setup": 0.02,
+    "diff:label:write back to queue": 0.01,
+    "status:label:worktrees": 0.64,
+    "unpack_trees:label:traverse_trees": 0.05,
+    "unpack_trees:label:unpack_trees": 0.74,
+    "status:label:index": 2.3,
+    "index:label:name-hash-init": 2.01,
+    "dir:label:read_directory": 74.94,
+    "status:label:untracked": 75.02,
+    "status:label:print": 0.03
+   },
+   "parallel": {
+    "git x8": {
+     "calls": 16,
+     "cpu_s": 6.86,
+     "wall_s": 1.02,
+     "calls_per_s": 15.8,
+     "p95_wall_ms": 944.4
+    },
+    "rush-native x8": {
+     "calls": 16,
+     "cpu_s": 6.19,
+     "wall_s": 1.27,
+     "calls_per_s": 12.6,
+     "p95_wall_ms": 1128.0
+    },
+    "rush-external x8": {
+     "calls": 16,
+     "cpu_s": 5.11,
+     "wall_s": 0.75,
+     "calls_per_s": 21.3,
+     "p95_wall_ms": 623.5
+    },
+    "git-tuned x8": {
+     "calls": 16,
+     "cpu_s": 6.09,
+     "wall_s": 0.84,
+     "calls_per_s": 19.1,
+     "p95_wall_ms": 665.6
+    },
+    "git x32": {
+     "calls": 64,
+     "cpu_s": 20.97,
+     "wall_s": 2.61,
+     "calls_per_s": 24.5,
+     "p95_wall_ms": 1128.7
+    },
+    "rush-native x32": {
+     "calls": 64,
+     "cpu_s": 28.0,
+     "wall_s": 3.69,
+     "calls_per_s": 17.3,
+     "p95_wall_ms": 3001.8
+    },
+    "rush-external x32": {
+     "calls": 64,
+     "cpu_s": 20.73,
+     "wall_s": 2.68,
+     "calls_per_s": 23.9,
+     "p95_wall_ms": 1072.8
+    },
+    "git-tuned x32": {
+     "calls": 64,
+     "cpu_s": 18.26,
+     "wall_s": 2.31,
+     "calls_per_s": 27.7,
+     "p95_wall_ms": 742.0
+    }
+   },
+   "load_end": [
+    86.560546875,
+    87.57666015625,
+    86.9423828125
+   ]
+  }
+ }
+}
