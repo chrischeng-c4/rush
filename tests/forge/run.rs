@@ -143,68 +143,101 @@ fn handler(
     }
 }
 
-/// 鍵排序後的 JSON；不是 JSON 時原樣傳回。
-fn canonical(text: &str) -> String {
-    fn value(s: &[u8], i: &mut usize) -> Option<String> {
-        let space = |s: &[u8], i: &mut usize| {
-            while s.get(*i).is_some_and(u8::is_ascii_whitespace) {
-                *i += 1;
+/// 讀一個 JSON 值，寫成鍵排序後的文字。
+fn json_value(s: &[u8], i: &mut usize) -> Option<String> {
+    let space = |s: &[u8], i: &mut usize| {
+        while s.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+    };
+    space(s, i);
+    let start = *i;
+    match s.get(*i)? {
+        b'"' => {
+            *i += 1;
+            while *s.get(*i)? != b'"' {
+                *i += if s[*i] == b'\\' { 2 } else { 1 };
             }
-        };
-        space(s, i);
-        let start = *i;
-        match s.get(*i)? {
-            b'"' => {
-                *i += 1;
-                while *s.get(*i)? != b'"' {
-                    *i += if s[*i] == b'\\' { 2 } else { 1 };
+            *i += 1;
+            Some(String::from_utf8_lossy(&s[start..*i]).into_owned())
+        }
+        b'{' | b'[' => {
+            let open = s[*i];
+            let close = if open == b'{' { b'}' } else { b']' };
+            *i += 1;
+            let mut parts = Vec::new();
+            loop {
+                space(s, i);
+                if *s.get(*i)? == close {
+                    *i += 1;
+                    break;
                 }
-                *i += 1;
-                Some(String::from_utf8_lossy(&s[start..*i]).into_owned())
-            }
-            b'{' | b'[' => {
-                let open = s[*i];
-                let close = if open == b'{' { b'}' } else { b']' };
-                *i += 1;
-                let mut parts = Vec::new();
-                loop {
-                    space(s, i);
-                    if *s.get(*i)? == close {
-                        *i += 1;
-                        break;
-                    }
-                    let mut part = value(s, i)?;
-                    if open == b'{' {
-                        space(s, i);
-                        if *s.get(*i)? != b':' {
-                            return None;
-                        }
-                        *i += 1;
-                        part = format!("{part}:{}", value(s, i)?);
-                    }
-                    parts.push(part);
-                    space(s, i);
-                    if *s.get(*i)? == b',' {
-                        *i += 1;
-                    }
-                }
+                let mut part = json_value(s, i)?;
                 if open == b'{' {
-                    parts.sort();
+                    space(s, i);
+                    if *s.get(*i)? != b':' {
+                        return None;
+                    }
+                    *i += 1;
+                    part = format!("{part}:{}", json_value(s, i)?);
                 }
-                let (a, b) = (open as char, close as char);
-                Some(format!("{a}{}{b}", parts.join(",")))
-            }
-            _ => {
-                while s.get(*i).is_some_and(|c| !b",]} \n\t\r:".contains(c)) {
+                parts.push(part);
+                space(s, i);
+                if *s.get(*i)? == b',' {
                     *i += 1;
                 }
-                (*i > start).then(|| String::from_utf8_lossy(&s[start..*i]).into_owned())
             }
+            if open == b'{' {
+                parts.sort();
+            }
+            let (a, b) = (open as char, close as char);
+            Some(format!("{a}{}{b}", parts.join(",")))
+        }
+        _ => {
+            while s.get(*i).is_some_and(|c| !b",]} \n\t\r:".contains(c)) {
+                *i += 1;
+            }
+            (*i > start).then(|| String::from_utf8_lossy(&s[start..*i]).into_owned())
         }
     }
+}
+
+/// JSON 物件最外層的欄位（鍵和值都是 JSON 文字）；不是完整的物件就是 `None`。
+fn members(text: &str) -> Option<Vec<(String, String)>> {
+    let s = text.trim().as_bytes();
+    let space = |i: &mut usize| {
+        while s.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+    };
+    if s.first() != Some(&b'{') {
+        return None;
+    }
+    let (mut i, mut out) = (1, Vec::new());
+    loop {
+        space(&mut i);
+        if *s.get(i)? == b'}' {
+            return (i + 1 == s.len()).then_some(out);
+        }
+        let key = json_value(s, &mut i)?;
+        space(&mut i);
+        if *s.get(i)? != b':' {
+            return None;
+        }
+        i += 1;
+        out.push((key, json_value(s, &mut i)?));
+        space(&mut i);
+        if *s.get(i)? == b',' {
+            i += 1;
+        }
+    }
+}
+
+/// 鍵排序後的 JSON；不是 JSON 時原樣傳回。
+fn canonical(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut i = 0;
-    match value(bytes, &mut i) {
+    match json_value(bytes, &mut i) {
         Some(v) if text[i..].trim().is_empty() => v,
         _ => text.to_string(),
     }
@@ -238,12 +271,29 @@ fn request_text(req: &RecordedReq) -> String {
     out
 }
 
-/// 把順序不固定的請求排序。
+/// 把順序不固定的請求排序。`ReadsMixed` 只排序相鄰的讀取，寫入留在原位。
 pub fn arrange(mut requests: Vec<String>, order: Order) -> Vec<String> {
-    if order != Order::Sent {
-        requests.sort();
+    match order {
+        Order::Sent => {}
+        Order::ReadsMixed => {
+            for reads in requests.split_mut(|r| is_write(r)) {
+                reads.sort();
+            }
+        }
+        Order::Mixed => requests.sort(),
     }
     requests
+}
+
+/// 請求（`request_text` 的格式）是不是寫入。`GET`、`HEAD` 和 GraphQL query 是讀取。
+fn is_write(request: &str) -> bool {
+    let head = request.lines().next().unwrap_or("");
+    if head.starts_with("POST ") && head.ends_with("/graphql") {
+        let body = request.lines().find_map(|l| l.strip_prefix("  body: "));
+        !body.is_some_and(is_query)
+    } else {
+        !head.starts_with("GET ") && !head.starts_with("HEAD ")
+    }
 }
 
 /// 一次執行的結果，每個欄位是可以直接比較的文字。
@@ -442,11 +492,12 @@ fn run_original(case: &Case, program: &Path, locale: &str) -> Result<Outcome, St
 
 /// rush 與它的 daemon，原版換成只記錄呼叫的替身。
 struct Rig {
-    sandbox: Sandbox,
     server: MockServer,
     _daemon: DaemonGuard,
     host: String,
     missed: Missed,
+    /// 欄位依宣告順序釋放：daemon 停止後才刪除它的目錄。
+    sandbox: Sandbox,
 }
 
 impl Rig {
@@ -460,7 +511,7 @@ impl Rig {
         let stub = sandbox.dir("bin").join(case.tool);
         std::fs::write(
             &stub,
-            "#!/bin/sh\necho \"$*\" >> \"${0%/*}/ran.log\"\nexit 97\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> \"${0%/*}/ran.log\"\nexit 97\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -482,8 +533,7 @@ impl Rig {
         })
     }
 
-    /// `None`：rush 交給原版。
-    fn run(&self, case: &Case, args: &[&str], locale: &str) -> Option<Outcome> {
+    fn run(&self, case: &Case, args: &[&str], locale: &str) -> Ran {
         let log = self.sandbox.dir("bin").join("ran.log");
         let _ = std::fs::remove_file(&log);
         let _ = self.server.take_recorded();
@@ -519,10 +569,14 @@ impl Rig {
                 .env("GITLAB_HOST", &self.host);
         }
         let out = execute(cmd, case.tty);
-        if log.exists() {
-            return None;
+        if let Ok(calls) = std::fs::read_to_string(&log) {
+            let requests = self.server.take_recorded();
+            return Ran::Delegated {
+                calls,
+                requests: requests.iter().map(request_text).collect(),
+            };
         }
-        Some(outcome(
+        Ran::Native(outcome(
             &self.sandbox,
             &before,
             out,
@@ -531,6 +585,16 @@ impl Rig {
             case.order,
         ))
     }
+}
+
+/// rush 對一次呼叫做了什麼。
+enum Ran {
+    Native(Outcome),
+    /// 交給原版；`calls` 是替身的記錄，`requests` 是 rush 自己送出的請求。
+    Delegated {
+        calls: String,
+        requests: Vec<String>,
+    },
 }
 
 /// `expected` 是原版的固定結果，`expected_rush` 是 rush 目前的結果。
@@ -582,27 +646,37 @@ fn expected(case: &Case) -> Result<String, String> {
 /// 最外層只有 query 操作（含 `{` 開頭的簡寫），沒有 mutation 或 subscription。
 /// 其他情況，包含看不懂的，都不是 query。`body` 是請求內文的 JSON。
 fn is_query(body: &str) -> bool {
-    let Some((_, rest)) = body.split_once("\"query\":\"") else {
+    let Some(fields) = members(body) else {
+        return false;
+    };
+    // 跳脫的欄位名可能是另一個 `query`。
+    if fields.iter().any(|(key, _)| key.contains('\\')) {
+        return false;
+    }
+    let mut queries = fields.iter().filter(|(key, _)| key == "\"query\"");
+    let (Some((_, text)), None) = (queries.next(), queries.next()) else {
+        return false;
+    };
+    let Some(text) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
         return false;
     };
     let mut doc = String::new();
-    let mut chars = rest.chars();
-    let mut closed = false;
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                closed = true;
-                break;
-            }
+        doc.push(match c {
             '\\' => match chars.next() {
-                Some('n' | 'r' | 't') => doc.push(' '),
-                Some(other) => doc.push(other),
-                None => break,
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => ' ',
+                Some(c @ ('"' | '\\' | '/')) => c,
+                // `\u` 可能拼出關鍵字，不解讀。
+                _ => return false,
             },
-            c => doc.push(c),
-        }
+            c => c,
+        });
     }
-    if !closed {
+    // block string 的結束規則不同，不解讀。
+    if doc.contains("\"\"\"") {
         return false;
     }
     let (mut braces, mut parens) = (0usize, 0usize);
@@ -614,7 +688,7 @@ fn is_query(body: &str) -> bool {
     let mut chars = doc.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '#' => while chars.next_if(|&n| n != '\n').is_some() {},
+            '#' => while chars.next_if(|&n| !matches!(n, '\n' | '\r')).is_some() {},
             '"' => {
                 // GraphQL 字串；`\"` 不結束字串。
                 while let Some(n) = chars.next() {
@@ -683,16 +757,8 @@ fn writes(text: &str) -> Vec<String> {
             _ => requests.push(line.to_string()),
         }
     }
-    requests.retain(|r| {
-        let head = r.lines().next().unwrap_or("");
-        if head.starts_with("POST ") && head.ends_with("/graphql") {
-            let body = r.lines().find_map(|l| l.strip_prefix("  body: "));
-            // 固定結果把反斜線寫成兩個。
-            !body.is_some_and(|b| is_query(&b.replace("\\\\", "\\")))
-        } else {
-            !head.starts_with("GET ") && !head.starts_with("HEAD ")
-        }
-    });
+    // 固定結果把反斜線寫成兩個。
+    requests.retain(|r| is_write(&r.replace("\\\\", "\\")));
     requests
 }
 
@@ -733,13 +799,25 @@ pub fn judge(
     }
 }
 
-/// 交給原版的一次執行是否正確。`calls` 是替身記錄的呼叫。
+/// 交給原版的一次執行是否正確。`calls` 是替身記錄的呼叫：每次一行參數個數，
+/// 接著每行一個參數。
 pub fn judge_delegated(
-    _args: &[&str],
-    _calls: &str,
-    _requests: &[String],
-    _missed: &[String],
+    args: &[&str],
+    calls: &str,
+    requests: &[String],
+    missed: &[String],
 ) -> Result<(), String> {
+    if !requests.is_empty() || !missed.is_empty() {
+        return Err(format!(
+            "rush sent requests before it delegated: {requests:?}, no route for {missed:?}"
+        ));
+    }
+    let want = format!("{}\n{}\n", args.len(), args.join("\n"));
+    if calls != want {
+        return Err(format!(
+            "the original must run once with {args:?}, the calls are {calls:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -752,12 +830,19 @@ pub fn check(case: &'static Case) -> Result<(), String> {
     for locale in LOCALES {
         let got = rig.run(case, case.args, locale);
         let (listed, got) = match (&case.rush, got) {
-            (Rush::Delegated, None) => continue,
-            (Rush::Delegated, Some(o)) => {
+            (Rush::Delegated, Ran::Delegated { calls, requests }) => {
+                let missed = rig.missed.lock().unwrap().clone();
+                judge_delegated(case.args, &calls, &requests, &missed)
+                    .map_err(|e| format!("{locale}: {e}"))?;
+                continue;
+            }
+            (Rush::Delegated, Ran::Native(o)) => {
                 return Err(format!("{locale}: rush ran it itself:\n{}", o.text()))
             }
-            (Rush::Native(_), None) => return Err(format!("{locale}: rush delegated it")),
-            (Rush::Native(listed), Some(o)) => (*listed, o.text()),
+            (Rush::Native(_), Ran::Delegated { .. }) => {
+                return Err(format!("{locale}: rush delegated it"))
+            }
+            (Rush::Native(listed), Ran::Native(o)) => (*listed, o.text()),
         };
         if env_set("FORGE_RECORD_RUSH") && locale == LOCALES[0] {
             if got == original {
@@ -808,15 +893,21 @@ pub fn unclaimed_native_flags(case: &'static Case, command: &str) -> Vec<String>
         if item.kind != "flag" || item.command != command || claimed.contains(&item.name) {
             continue;
         }
-        let tries: Vec<Vec<&str>> = if item.takes == "bool" {
-            vec![vec![item.name.as_str()]]
-        } else {
-            VALUES.iter().map(|v| vec![item.name.as_str(), v]).collect()
-        };
+        let name = item.name.as_str();
+        let mut tries: Vec<Vec<String>> = Vec::new();
+        if item.takes != "value" {
+            tries.push(vec![name.into()]);
+        }
+        if item.takes == "value" {
+            tries.extend(VALUES.map(|v| vec![name.into(), v.into()]));
+        } else if item.takes == "optional" {
+            // 可省略的值只能接在等號後面。
+            tries.extend(VALUES.map(|v| vec![format!("{name}={v}")]));
+        }
         let native = tries.iter().any(|more| {
             let mut args = case.args.to_vec();
-            args.extend(more);
-            rig.run(case, &args, "C").is_some()
+            args.extend(more.iter().map(String::as_str));
+            matches!(rig.run(case, &args, "C"), Ran::Native(_))
         });
         if native {
             extra.push(item.name);

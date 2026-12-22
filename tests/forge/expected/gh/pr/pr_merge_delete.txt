@@ -5,14 +5,6 @@
 --- stderr
 |
 --- requests
-|DELETE /repos/acme/demo/git/refs/heads/feat%2Fx
-|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
-|  authorization: fake-token-not-real
-|POST /graphql
-|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
-|  authorization: fake-token-not-real
-|  content-type: application/json
-|  body: {"query":"mutation PullRequestMerge($input:MergePullRequestInput!){mergePullRequest(input: $input){clientMutationId}}","variables":{"input":{"mergeMethod":"REBASE","pullRequestId":"PR_17"}}}
 |POST /graphql
 |  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
 |  authorization: fake-token-not-real
@@ -30,6 +22,14 @@
 |  authorization: fake-token-not-real
 |  content-type: application/json; charset=utf-8
 |  body: {"query":"\\n\\tquery PullRequestByNumber($owner: String!, $repo: String!, $pr_number: Int!) {\\n\\t\\trepository(owner: $owner, name: $repo) {\\n\\t\\t\\tpullRequest(number: $pr_number) {id,number,state,title,commits(last:1){nodes{commit{oid}}},mergeStateStatus,headRepositoryOwner{id,login,...on User{name}},headRefName,baseRefName,headRefOid,isInMergeQueue,isMergeQueueEnabled}\\n\\t\\t}\\n\\t}","variables":{"owner":"acme","pr_number":17,"repo":"demo"}}
+|POST /graphql
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
+|  content-type: application/json
+|  body: {"query":"mutation PullRequestMerge($input:MergePullRequestInput!){mergePullRequest(input: $input){clientMutationId}}","variables":{"input":{"mergeMethod":"REBASE","pullRequestId":"PR_17"}}}
+|DELETE /repos/acme/demo/git/refs/heads/feat%2Fx
+|  accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview
+|  authorization: fake-token-not-real
 |
 --- files
 |

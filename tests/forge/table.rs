@@ -33,7 +33,7 @@ pub struct Item {
     /// flag 是長名稱（含 `--`），alias 是別名路徑，topic 是名稱。
     pub name: String,
     pub short: String,
-    /// flag 是 `value` 或 `bool`。
+    /// flag 是 `value`、`optional`（值可以省略）或 `bool`。
     pub takes: String,
     pub default: String,
     /// public、hidden、deprecated

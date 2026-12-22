@@ -12,6 +12,8 @@ struct Flag {
     long: String,
     short: String,
     default: String,
+    /// 值可以省略（`string[="last"]`）。
+    optional: bool,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +49,7 @@ fn flag_line(line: &str) -> Option<Flag> {
         return None;
     }
     flag.default = default_of(desc);
+    flag.optional = left.contains("[=");
     Some(flag)
 }
 
@@ -263,6 +266,9 @@ fn derive(tool: &str, pages: &BTreeMap<String, String>) -> Result<Vec<Item>, Str
             let mut flag = item("flag", &path, &f.long, "public");
             flag.short = f.short.clone();
             flag.default = f.default.clone();
+            if f.optional {
+                flag.takes = "optional".into();
+            }
             items.push(flag);
         }
         pending.extend(page.commands.iter().map(|c| join(&path, c)));

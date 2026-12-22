@@ -5,10 +5,6 @@
 --- stderr
 |
 --- requests
-|DELETE /repos/acme/demo/git/refs/heads/feat/x
-|  accept: application/vnd.github+json
-|  authorization: fake-token-not-real
-|  x-github-api-version: 2022-11-28
 |GET /repos/acme/demo/pulls/17
 |  accept: application/vnd.github+json
 |  authorization: fake-token-not-real
@@ -19,6 +15,10 @@
 |  content-type: application/json
 |  x-github-api-version: 2022-11-28
 |  body: {"merge_method":"rebase"}
+|DELETE /repos/acme/demo/git/refs/heads/feat/x
+|  accept: application/vnd.github+json
+|  authorization: fake-token-not-real
+|  x-github-api-version: 2022-11-28
 |
 --- files
 |

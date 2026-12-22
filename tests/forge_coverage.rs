@@ -7,9 +7,13 @@ use forge::cases::{self, Rush};
 use forge::table::{self, Item};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn key(i: &Item) -> (String, String, String, String, String, String) {
-    let i = i.clone();
-    (i.kind, i.command, i.name, i.short, i.default, i.visibility)
+/// `value` 與 `bool` 由原版決定，說明文字只看得出 `optional`。
+fn key(i: &Item) -> Item {
+    let mut i = i.clone();
+    if i.takes != "optional" {
+        i.takes.clear();
+    }
+    i
 }
 
 /// 清單漏掉任何一項（或多出任何一項）時失敗。
