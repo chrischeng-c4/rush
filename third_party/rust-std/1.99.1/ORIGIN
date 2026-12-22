@@ -3,7 +3,7 @@ version: 1.99.1
 source: https://github.com/rust-lang/rust, tag 1.99.1
 commit: 58cf8f9c35b355199727627d07ae34a4e2846d67
 toolchain: rustc 1.99.1 (commit 58cf8f9c3), as pinned by rust-toolchain.toml
-copyright: The Rust Project Developers (see the toolchain's share/doc/rust/COPYRIGHT.html); LICENSE-MIT of the tag: Copyright (c) The Rust Project Contributors
+copyright: The Rust Project Developers (see the toolchain's share/doc/rust/COPYRIGHT.html); LICENSE-MIT of the tag: Copyright (c) The Rust Project Contributors; library/std/src/sync/mpmc: 2019 The Crossbeam Project Developers
 license: Apache-2.0 OR MIT
 notice-file: none
 modifications: none; the license texts are copied from the tag. The toolchain's share/doc/rust/licenses/MIT.txt is a template and is not used.

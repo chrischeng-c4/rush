@@ -1220,12 +1220,17 @@ fn push_std_dependencies(out: &mut String, std_version: &str) {
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        let mut copyright = field(&fields, "copyright").replace(" | ", "; ");
+        // A copyright line in a source file that the license files do not have.
+        if let Some(line) = fields.get("source-copyright") {
+            copyright.push_str(&format!("; {line}"));
+        }
         out.push_str(&format!(
             "### {} {} (Rust standard library dependency)\nSource: {}\nCopyright: {}\nLicense: {}\nLinked into: {}\nChanges: {}\n\n",
             field(&fields, "project"),
             field(&fields, "version"),
             field(&fields, "source"),
-            field(&fields, "copyright").replace(" | ", "; "),
+            copyright,
             field(&fields, "license"),
             field(&fields, "linked-by"),
             field(&fields, "modifications"),

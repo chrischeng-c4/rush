@@ -4,6 +4,7 @@ kind: crate
 source: https://crates.io/crates/gimli/0.34.0
 license: MIT OR Apache-2.0
 copyright: Copyright (c) 2015 The Rust Project Developers
+source-copyright: Copyright 2016 The rust-dwarf Developers (src/constants.rs)
 toolchain: 1.99.1
 linked-by: library/std of rust-lang/rust, tag 1.99.1 (library/Cargo.lock), on aarch64 and x86_64 macOS and Linux
 notice-file: none
