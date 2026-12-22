@@ -568,6 +568,9 @@ fn only_a_crash_of_zsh_is_run_again() {
     };
     let (seen, _) = case(ZSH, "zsh", libc::SIGSEGV, "");
     assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
+    // the zsh of macOS 26 ends by this signal just as often
+    let (seen, _) = case(ZSH, "zsh-kill", libc::SIGKILL, "");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end\n", 0));
 
     // rush gives this one to zsh
     let (seen, route) = case(RUSH, "handed", libc::SIGSEGV, " $x:h");
@@ -577,6 +580,9 @@ fn only_a_crash_of_zsh_is_run_again() {
     let (seen, route) = case(RUSH, "rush", libc::SIGSEGV, "");
     assert_eq!(route, "rush");
     assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGSEGV));
+
+    let (seen, _) = case(RUSH, "rush-kill", libc::SIGKILL, "");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGKILL));
 
     // another signal is a result
     let (seen, _) = case(RUSH, "other", libc::SIGTERM, " $x:h");
