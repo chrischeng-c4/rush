@@ -923,7 +923,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return None;
     }
 
-    // 3. Untracked files (printed AFTER tracked changes, sorted by path, matching Git's wt-status.c)
+    // 3. Untracked files (printed AFTER tracked changes, sorted by path)
     let mut untracked_entries: BTreeMap<Vec<u8>, (u8, u8)> = BTreeMap::new();
     if untracked != UntrackedMode::No {
         let mut ignore_stack = GitIgnoreStack::load_root(&repo.common_dir).ok()?;
@@ -2405,7 +2405,7 @@ fn emit_diff_stat(changes: &[FileChange], out: &mut Vec<u8>) -> Option<()> {
     }
 
     let stat_width = 80usize;
-    let number_width = decimal_width(max_change);
+    let number_width = digit_count(max_change);
     let graph_width = stat_width.saturating_sub(max_name_len + number_width + 6);
     if max_change > graph_width {
         // Scaled graph rounding can be subtle when graph_width is exceeded -> fallback if tight.
@@ -2428,20 +2428,7 @@ fn emit_diff_stat(changes: &[FileChange], out: &mut Vec<u8>) -> Option<()> {
             let (plus, minus) = if max_change <= graph_width {
                 (*ins, *del)
             } else {
-                let mut total_bars = scale_linear(sum, graph_width, max_change);
-                if total_bars < 2 && *ins > 0 && *del > 0 {
-                    total_bars = 2;
-                }
-                let mut p = scale_linear(*ins, graph_width, max_change);
-                let mut m = scale_linear(*del, graph_width, max_change);
-                if p + m > total_bars {
-                    if p > m {
-                        p = total_bars - m;
-                    } else {
-                        m = total_bars - p;
-                    }
-                }
-                (p, m)
+                scaled_bars(*ins, *del, graph_width, max_change)
             };
             for _ in 0..plus {
                 out.push(b'+');
@@ -2493,28 +2480,27 @@ fn emit_diff_stat(changes: &[FileChange], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn decimal_width(n: usize) -> usize {
-    if n < 10 {
-        1
-    } else if n < 100 {
-        2
-    } else if n < 1000 {
-        3
-    } else if n < 10000 {
-        4
-    } else {
-        n.to_string().len()
-    }
+/// The number of digits of `n`.
+fn digit_count(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |log| log as usize + 1)
 }
 
-fn scale_linear(it: usize, width: usize, max_change: usize) -> usize {
-    if it == 0 {
-        return 0;
+/// The `+` and `-` of a row of `--stat` when the largest change is wider than the graph.
+/// The rule is from the output of git: docs/issues/014-git-read-commands.md.
+fn scaled_bars(ins: usize, del: usize, graph_width: usize, max_change: usize) -> (usize, usize) {
+    let bar = |lines: usize| match lines {
+        0 => 0,
+        n => 1 + n * (graph_width - 1) / max_change,
+    };
+    let at_least = if ins > 0 && del > 0 { 2 } else { 0 };
+    let row = bar(ins + del).max(at_least);
+    if ins < del {
+        let plus = bar(ins);
+        (plus, row - plus)
+    } else {
+        let minus = bar(del);
+        (row - minus, minus)
     }
-    if max_change <= 1 {
-        return 1;
-    }
-    ((it - 1) * (width - 1) / (max_change - 1)) + 1
 }
 
 fn emit_unified_diff(repo: &GitRepo, ch: &FileChange, ctx: usize, out: &mut Vec<u8>) -> Option<()> {
@@ -3784,15 +3770,23 @@ mod tests {
         let raw_utf8 = quote_path(b"caf\xc3\xa9.txt");
         assert!(raw_utf8.starts_with(b"\""));
 
-        // decimal_width & scale_linear
-        assert_eq!(decimal_width(0), 1);
-        assert_eq!(decimal_width(9), 1);
-        assert_eq!(decimal_width(10), 2);
-        assert_eq!(decimal_width(1234), 4);
-        assert_eq!(scale_linear(0, 50, 10), 0);
-        assert_eq!(scale_linear(5, 50, 10), 22);
-        assert_eq!(scale_linear(1, 10, 1000), 1);
-        assert_eq!(scale_linear(10, 50, 0), 1);
+        for (n, digits) in [
+            (0, 1),
+            (9, 1),
+            (10, 2),
+            (1234, 4),
+            (99_999, 5),
+            (100_000, 6),
+        ] {
+            assert_eq!(digit_count(n), digits);
+        }
+        // rows that git 2.54 printed for a graph of 67 columns and a largest change of 100
+        assert_eq!(scaled_bars(11, 0, 67, 100), (8, 0));
+        assert_eq!(scaled_bars(0, 5, 67, 100), (0, 4));
+        assert_eq!(scaled_bars(74, 26, 67, 100), (49, 18));
+        // both signs stay visible in a short row
+        assert_eq!(scaled_bars(1, 5, 66, 1000), (1, 1));
+        assert_eq!(scaled_bars(0, 0, 66, 1000), (0, 0));
 
         // relativize_to_prefix coverage (no prefix, inside prefix, sibling, parent traversal)
         assert_eq!(relativize_to_prefix(b"a/b/c.rs", ""), b"a/b/c.rs");

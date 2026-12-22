@@ -76,6 +76,20 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 - **pager**：非終端機時沒有 pager，但 `core.pager`、`PAGER` 設定要確認。
 - **signing**：`log --show-signature` 會呼叫 gpg。無法證明結果相同時，交給 `git`。
 
+## `--stat` 的長條與預設縮寫長度（[#195](https://github.com/chrischeng-c4/rush/issues/195)）
+
+規則由 Apple git 2.54 的輸出推得（不讀官方原始碼），由 `tests/git_read_parity.rs` 和官方 git 交叉比對。
+
+**長條。** 圖寬是 `80 − 最長檔名 − 最大變更數的位數 − 6`。最大變更數不超過圖寬時，一個 `+` 或 `-` 代表一行。超過時：
+
+- n 行的長度是 `1 + n × (圖寬 − 1) ÷ 最大變更數`（捨去小數）；0 行沒有長條。
+- 先算整列的長度，再算新增與刪除中較少的一邊（相等時算刪除），另一邊是剩下的長度。
+- 兩邊都有變更時，整列至少 2 格。
+
+**縮寫長度。** 沒有設定 `core.abbrev` 時，長度是物件數的二進位位數除以 2（進位），最少 7。物件數是各 pack 的總和；散裝物件不計（實測到 `objects/17/` 有 4,096 個檔案，長度不變）。例如 16,383 個物件是 7，16,384 個是 8。縮寫不唯一時再加長。
+
+**已知差異。** rush 不看 `COLUMNS`，固定以 80 欄計算；有 multi-pack-index 而且各 pack 有重複物件時，官方不重複計算，rush 會（[#214](https://github.com/chrischeng-c4/rush/issues/214)）。長條依 rush 算出的行數畫，行數本身有時和官方不同（[#213](https://github.com/chrischeng-c4/rush/issues/213)）。
+
 ## 工作區變更判斷（[#189](https://github.com/chrischeng-c4/rush/issues/189)）
 
 `status`、`diff`、`switch`、`checkout`、`worktree remove`、`worktree add` 的 APFS 來源共用同一個判斷（`GitIndex::stat_proves_clean`）。其中 `switch`、`checkout`、`worktree remove` 目前[暫時交給官方 git](015-git-writes-and-network.md#暫時交給官方-git194)。只有下列條件全部成立，才只憑 stat 認定檔案沒變，否則讀內容比對：

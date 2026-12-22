@@ -601,27 +601,19 @@ impl ObjectStore {
         Err(format!("base object not found: {hex}"))
     }
 
-    /// Estimate default short hash length matching Git's `default_abbrev` algorithm.
+    /// The length of a short id without `core.abbrev`: half the binary digits of the number of
+    /// packed objects, rounded up, and at least 7. Loose objects do not count (docs/issues/014-git-read-commands.md).
     pub fn default_abbrev_len(&self) -> usize {
-        let mut approx_objects: u64 = 0;
+        let mut packed: u64 = 0;
         if self.ensure_packs().is_ok() {
             if let Some(packs) = self.packs.borrow().as_ref() {
                 for p in packs {
-                    approx_objects = approx_objects.saturating_add(p.num_objects as u64);
+                    packed = packed.saturating_add(p.num_objects as u64);
                 }
             }
         }
-        // Git estimates loose object count as 256 * count(objects/17)
-        if let Ok(rd) = std::fs::read_dir(self.objects_dir.join("17")) {
-            let c = rd.filter_map(|e| e.ok()).count() as u64;
-            approx_objects = approx_objects.saturating_add(c.saturating_mul(256));
-        }
-        if approx_objects == 0 {
-            return 7;
-        }
-        let msb = 63 - approx_objects.leading_zeros() as usize;
-        let len = msb.div_ceil(2) + 1;
-        len.clamp(7, 40)
+        let binary_digits = (u64::BITS - packed.leading_zeros()) as usize;
+        binary_digits.div_ceil(2).max(7)
     }
 
     /// Abbreviate `oid` to at least `min_len` (or Git's default auto-abbrev), extending
@@ -1271,75 +1263,56 @@ fn read_delta_varint(delta: &[u8], pos: &mut usize) -> Result<usize, String> {
     }
 }
 
+/// Rebuilds an object from its base and a delta, in the format of gitformat-pack(5),
+/// "Deltified representation".
 fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
     let mut pos = 0usize;
-    let src_size = read_delta_varint(delta, &mut pos)?;
-    if src_size != base.len() {
+    if read_delta_varint(delta, &mut pos)? != base.len() {
         return Err("delta base size mismatch".into());
     }
-    let dst_size = read_delta_varint(delta, &mut pos)?;
-    if dst_size > 256 * 1024 * 1024 {
+    let result_len = read_delta_varint(delta, &mut pos)?;
+    if result_len > 256 * 1024 * 1024 {
         return Err("delta target too large".into());
     }
-    let mut out = Vec::with_capacity(dst_size);
-    while pos < delta.len() {
-        let cmd = delta[pos];
+    let mut result = Vec::with_capacity(result_len);
+    while let Some(&instruction) = delta.get(pos) {
         pos += 1;
-        if cmd & 0x80 != 0 {
-            let mut cp_off = 0usize;
-            let mut cp_size = 0usize;
-            if cmd & 0x01 != 0 {
-                cp_off |= *delta.get(pos).ok_or("delta eof")? as usize;
-                pos += 1;
+        let piece = if instruction & 0x80 != 0 {
+            // Copy from the base. Each of the seven low bits says that a byte follows: four
+            // bytes of the offset, then three of the length, the lowest byte first.
+            let mut fields = [0u8; 7];
+            for (bit, field) in fields.iter_mut().enumerate() {
+                if instruction & (1 << bit) != 0 {
+                    *field = *delta.get(pos).ok_or("delta eof")?;
+                    pos += 1;
+                }
             }
-            if cmd & 0x02 != 0 {
-                cp_off |= (*delta.get(pos).ok_or("delta eof")? as usize) << 8;
-                pos += 1;
-            }
-            if cmd & 0x04 != 0 {
-                cp_off |= (*delta.get(pos).ok_or("delta eof")? as usize) << 16;
-                pos += 1;
-            }
-            if cmd & 0x08 != 0 {
-                cp_off |= (*delta.get(pos).ok_or("delta eof")? as usize) << 24;
-                pos += 1;
-            }
-            if cmd & 0x10 != 0 {
-                cp_size |= *delta.get(pos).ok_or("delta eof")? as usize;
-                pos += 1;
-            }
-            if cmd & 0x20 != 0 {
-                cp_size |= (*delta.get(pos).ok_or("delta eof")? as usize) << 8;
-                pos += 1;
-            }
-            if cmd & 0x40 != 0 {
-                cp_size |= (*delta.get(pos).ok_or("delta eof")? as usize) << 16;
-                pos += 1;
-            }
-            if cp_size == 0 {
-                cp_size = 0x10000;
-            }
-            let end = cp_off.checked_add(cp_size).ok_or("delta copy overflow")?;
-            if end > base.len() {
-                return Err("delta copy out of range".into());
-            }
-            out.extend_from_slice(&base[cp_off..end]);
-        } else if cmd > 0 {
-            let n = cmd as usize;
-            let end = pos.checked_add(n).ok_or("delta insert overflow")?;
-            if end > delta.len() {
-                return Err("delta insert out of range".into());
-            }
-            out.extend_from_slice(&delta[pos..end]);
-            pos = end;
+            let [o0, o1, o2, o3, l0, l1, l2] = fields;
+            let start = u32::from_le_bytes([o0, o1, o2, o3]) as usize;
+            let len = match u32::from_le_bytes([l0, l1, l2, 0]) as usize {
+                0 => 0x10000,
+                len => len,
+            };
+            let end = start.checked_add(len).ok_or("delta copy overflow")?;
+            base.get(start..end).ok_or("delta copy out of range")?
+        } else if instruction != 0 {
+            // Insert the bytes that follow; the instruction is their number.
+            let start = pos;
+            pos += instruction as usize;
+            delta.get(start..pos).ok_or("delta insert out of range")?
         } else {
-            return Err("invalid delta opcode 0".into());
+            return Err("delta reserved command 0".into());
+        };
+        // Stop before a bad delta grows past the size that it announced.
+        if piece.len() > result_len - result.len() {
+            return Err("delta result size mismatch".into());
         }
+        result.extend_from_slice(piece);
     }
-    if out.len() != dst_size {
+    if result.len() != result_len {
         return Err("delta result size mismatch".into());
     }
-    Ok(out)
+    Ok(result)
 }
 
 pub fn parse_tree(data: &[u8]) -> Result<Vec<TreeEntry>, String> {
