@@ -752,7 +752,7 @@ fn rustc(args: &[&str]) -> String {
 
 /// The `crate name -> version seen in the rlib` of the standard library of the toolchain,
 /// for every rlib that is not a package of the Rust tree itself. The version is `None` when
-/// the rlib carries no `/rust/deps/<name>-<version>` path.
+/// neither its own rlib nor the one of `std` carries a `/rust/deps/<name>-<version>` path.
 fn toolchain_std_packages() -> BTreeMap<String, Option<String>> {
     // Packages of the Rust tree: covered by the license of Rust, not listed one by one.
     // `getopts`, `test`, `proc_macro`, `profiler_builtins` and `rustc_literal_escaper` are in
@@ -790,7 +790,7 @@ fn toolchain_std_packages() -> BTreeMap<String, Option<String>> {
         "{} is not a directory: install the pinned toolchain (rust-toolchain.toml) to check the standard library notices",
         lib.display()
     );
-    let mut out = BTreeMap::new();
+    let mut rlibs: BTreeMap<String, String> = BTreeMap::new();
     for entry in std::fs::read_dir(&lib).unwrap() {
         let path = entry.unwrap().path();
         let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
@@ -803,12 +803,26 @@ fn toolchain_std_packages() -> BTreeMap<String, Option<String>> {
             continue;
         };
         let name = stem.rsplit_once('-').map_or(stem, |(n, _)| n).to_string();
-        if IN_TREE.contains(&name.as_str()) {
-            continue;
-        }
         let bytes = std::fs::read(&path).unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        let version = [name.replace('_', "-"), name.clone()].iter().find_map(|n| {
+        rlibs.insert(name, String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let std_rlib = rlibs.get("std").expect("the rlib of std").clone();
+    rlibs
+        .into_iter()
+        .filter(|(name, _)| !IN_TREE.contains(&name.as_str()))
+        .map(|(name, own)| {
+            let version =
+                version_in_rlib(&own, &name).or_else(|| version_in_rlib(&std_rlib, &name));
+            (name, version)
+        })
+        .collect()
+}
+
+/// The version in the first `/rust/deps/<name>-<version>` path of an rlib.
+fn version_in_rlib(text: &str, name: &str) -> Option<String> {
+    [name.replace('_', "-"), name.to_string()]
+        .iter()
+        .find_map(|n| {
             let prefix = format!("/rust/deps/{n}-");
             let at = text.find(&prefix)? + prefix.len();
             let v: String = text[at..]
@@ -816,10 +830,7 @@ fn toolchain_std_packages() -> BTreeMap<String, Option<String>> {
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
-        });
-        out.insert(name, version);
-    }
-    out
+        })
 }
 
 #[test]
@@ -883,12 +894,65 @@ fn rust_std_packages_agree_with_the_toolchain() {
         "the packages in the rlibs of the toolchain's standard library and the packages in third_party/rust-std-deps differ"
     );
     for (name, seen) in &installed {
-        if let Some(seen) = seen {
-            assert_eq!(
+        match seen {
+            Some(seen) => assert_eq!(
                 &listed[name], seen,
                 "{name}: the rlib of the toolchain has version {seen}"
-            );
+            ),
+            // docs/third-party-notices.md, 3.1: compared with library/Cargo.lock by hand.
+            None => assert!(
+                ["adler2", "compiler_builtins"].contains(&name.as_str()),
+                "{name}: no rlib of the toolchain shows its version, so it is not checked"
+            ),
         }
+    }
+}
+
+/// A changed `License:` or `Copyright:` line is a difference too, not only a license text.
+#[test]
+fn rust_std_section_is_the_output_of_the_generator() {
+    let notices = notices_text();
+    let mut expected = String::new();
+    push_std_section(&mut expected);
+    let expected = expected
+        .strip_prefix(STD_HEADING)
+        .expect("the heading")
+        .trim();
+    let actual = section(&notices, STD_HEADING);
+    let actual = actual.strip_prefix(STD_HEADING).unwrap_or(actual).trim();
+    if let Some((a, e)) = actual.lines().zip(expected.lines()).find(|(a, e)| a != e) {
+        panic!("THIRD_PARTY_NOTICES has {a:?}, the generator gives {e:?}: regenerate it");
+    }
+    assert!(
+        actual == expected,
+        "the standard library section has another length than the generator's output: regenerate it"
+    );
+}
+
+/// Code inside the standard library with other copyright holders: the math functions of
+/// `compiler_builtins` (libm, in part from musl), `library/backtrace`, and `sync/mpmc`.
+#[test]
+fn rust_std_notice_names_the_holders_of_the_code_inside_its_packages() {
+    let notices = notices_text();
+    let body = section(&notices, STD_HEADING);
+    for line in [
+        "Copyright (c) 2018 Jorge Aparicio",
+        "Copyright © 2005-2020 Rich Felker, et al.",
+        "Copyright © 1993,2004 Sun Microsystems",
+        "Copyright (c) 2014 Alex Crichton",
+        "2019 The Crossbeam Project Developers",
+        "Copyright 2016 The rust-dwarf Developers",
+    ] {
+        assert!(body.contains(line), "the notices lack {line:?}");
+    }
+    for heading in [
+        "compiler_builtins-0.1.160/LICENSE-LIBM.txt",
+        "backtrace-0.3.76/LICENSE-MIT",
+    ] {
+        assert!(
+            body.contains(&format!("#### rust-std-dep-{heading}\n")),
+            "the notices lack {heading}"
+        );
     }
 }
 
