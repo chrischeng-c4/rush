@@ -6,7 +6,7 @@
 
 1. **Linked packages**：連結進執行檔的 Rust 相依套件。
 2. **Code ported from other projects**：從其他專案移植或由其產生的 rush 原始碼。
-3. **Rust standard library**：執行檔靜態連結的 Rust 標準函式庫。
+3. **Rust standard library**：執行檔靜態連結的 Rust 標準函式庫，加上它自己連結的套件與 Unicode 資料。
 4. **Not linked**：`Cargo.lock` 中不進執行檔的套件，附理由。
 
 ## 1. 會連結進執行檔的相依套件
@@ -33,12 +33,29 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 | 來源 | 版本 | 授權 | 內容 |
 |---|---|---|---|
-| Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
+| Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace.rs`、`src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
 | faberline/core | 39a463a | MIT，Copyright (c) 2025 Chris Cheng | `src/google/kube.rs`、`src/google/storage.rs`。同一擁有者的專案，原始碼 adapted 自該 revision。 |
 
 授權全文存在 `third_party/ported/<來源>/LICENSE`，由產生器讀取。每個來源的 `ORIGIN` 檔記錄來源網址、commit、著作權人、授權、已修改的說明，以及 rush 內的檔案清單。新增移植的檔案時，同一個 PR 要更新 `ORIGIN`。
 
 「已修改的說明」只寫概要。逐行差異要和上游的對應 tag 比較。
+
+**所有列出的移植檔都已修改。** 列入的檔案都是 rush 自己的 Rust 原始碼，用 rush 的 `cli`、`value`、`store` 等模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與每個檔頭的 `Ported in part` 或 `Generated from` 一起做到。以後新增「未修改的複本」時，要另外列出，不可放進這張表。
+
+**測試只能偵測有標示來源的檔案。** `tests/licenses.rs` 掃描 `src/` 每個檔案的前 12 行，找 `Ported `、`Generated from`、`adapted from` 或 `Copyright `。沒有這些字樣的檔案，測試不知道它來自別處，所以移植卻沒有寫檔頭的程式碼不會被發現。新增移植的檔案時，必須先在檔頭標示來源，再更新 `ORIGIN`。測試也不能判斷「標示是否足夠」，那要靠審查。
+
+### `src/google/workspace.rs` 的判斷（維護者要求，對照 gws 0.22.5）
+
+結論：**需要來源標記，標為 `Ported in part`，並列入 `ORIGIN`。**
+
+比對上游 tag `v0.22.5` 的 `crates/google-workspace-cli/src/main.rs`。`workspace.rs` 的程式結構是 rush 自己的（不用 clap，分派到 `cli`、`discovery`、`execute` 等 rush 自己的模組，沒有一行逐字相同的程式碼），但它依 `main.rs` 的行為重寫，並帶有上游的受保護內容：
+
+- 錯誤與提示文字逐字取自上游：`No service specified. Usage: gws <service> <resource> [sub-resource] <method> [flags]`、`warning: unknown output format '…'; falling back to json (valid options: json, table, yaml, csv)`、`This is not an officially supported Google product.`。
+- 指令分派的流程與上游 `run()` 相同：`--help`／`-h`、`--version`／`-V`／`version`、`schema`、`generate-skills`、`auth`，其餘當成服務名稱。
+- `command_word`、`service_words` 對應上游的 `parse_service_and_version` 與 `filter_args_for_subcommand`（`--api-version` 與 `--api-version=`、`服務:版本` 的寫法）。
+- 環境變數名稱（`GOOGLE_WORKSPACE_CLI_LOG`、`GOOGLE_WORKSPACE_CLI_SANITIZE_*`）與 `.env` 的讀取行為來自上游。
+
+沒有標記的風險大於標記的成本，所以標記。這是「部分移植」，不是複製。
 
 ## 3. Rust 標準函式庫
 
@@ -50,6 +67,43 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 - toolchain 自帶的 `Apache-2.0.txt` 正文與 tag 的 `LICENSE-APACHE` 逐字相同（按單字比對），只多了末尾的 APPENDIX 說明。採用 tag 的檔案。
 
 測試檢查 `third_party/rust-std/` 的版本與 `rust-toolchain.toml` 的 `channel` 相符。升級 toolchain 時，要同時更新這個目錄。
+
+### 3.1 標準函式庫自己連結的套件與 Unicode 資料（#192）
+
+標準函式庫又靜態連結一批外部套件。它們不在 rush 的 `Cargo.lock`，而在 toolchain 版本對應的 `rust-lang/rust` 的 `library/Cargo.lock`。每一個都逐一列出名稱、版本、著作權行與授權全文，存在 `third_party/rust-std-deps/<toolchain 版本>/<名稱>-<版本>/`，每個目錄有 `ORIGIN` 與授權檔（逐字取自 crates.io 的套件，`compiler_builtins` 取自 tag）。
+
+為什麼不只引用 toolchain 的 `COPYRIGHT-library.html`：它的「Out-of-tree dependencies」列的是整個 `library/` 工作區（含建置與測試工具，例如 clap、rayon、wasm 的套件），並且和實際連結的不一致。1.99.1 的該檔沒有列出 `addr2line`、`adler2`、`miniz_oxide`、`object`、`compiler_builtins`，`memchr` 寫 2.8.0，實際連結的是 2.8.3。所以只當作對照，不當作清單。
+
+**判斷哪些套件進執行檔：**
+
+1. 從 tag 的 `library/Cargo.lock` 取 `std` 的相依，往下展開，再依 `library/std/Cargo.toml` 的 `[target.'cfg(...)'.dependencies]` 篩選 rush 的目標（`aarch64` 與 `x86_64` 的 macOS 與 Linux）。去掉只在其他目標出現的套件：`dlmalloc`、`fortanix-sgx-abi`、`hermit-abi`、`moto-rt`、`wasip1`／`wasip2`／`wasip3`、`r-efi`、`r-efi-alloc`、`vex-sdk`、`windows-link`、`unwinding`；去掉只在測試用的 `rand`、`rand_xorshift`；去掉 `compiler_builtins` 的建置相依 `cc`、`shlex`，它們只在建置 toolchain 時執行。
+2. 用 toolchain 自帶、已編好的 rlib 核對：`lib/rustlib/<host>/lib/` 的 `lib<名稱>-*.rlib`，並讀裡面的 `/rust/deps/<名稱>-<版本>` 路徑確認版本。`hashbrown` 的選用相依 `foldhash` 在 `Cargo.lock`，但沒有 rlib，所以不列入。`std_detect`、`panic_unwind`、`unwind`、`rustc_std_workspace_*` 等是樹內的套件，由 Rust 本身的授權涵蓋。`getopts`、`test`、`proc_macro`、`profiler_builtins`、`rustc_literal_escaper` 的 rlib 在 toolchain 裡，但一般程式不連結它們。
+
+結果（1.99.1）：
+
+| 套件 | 版本 | 授權 |
+|---|---|---|
+| `addr2line` | 0.27.1 | Apache-2.0 OR MIT |
+| `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| `cfg-if` | 1.0.4 | MIT OR Apache-2.0 |
+| `compiler_builtins`（樹內） | 0.1.160 | MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0) |
+| `gimli` | 0.34.0 | MIT OR Apache-2.0 |
+| `hashbrown` | 0.17.1 | MIT OR Apache-2.0 |
+| `libc` | 0.2.189 | MIT OR Apache-2.0 |
+| `memchr` | 2.8.3 | Unlicense OR MIT |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| `object` | 0.39.1 | Apache-2.0 OR MIT |
+| `rustc-demangle` | 0.1.28 | MIT/Apache-2.0 |
+
+`libc` 這一筆是標準函式庫自己的 0.2.189，和 rush 直接相依的 `libc`（`Cargo.lock` 的版本）是兩份不同的版本，各自列出。
+
+**Unicode 資料。** `library/core/src/unicode` 的資料表來自 Unicode，授權是 Unicode-3.0，著作權 `1991-2024 Unicode, Inc`（`COPYRIGHT-library.html` 的「In-tree files」）。條款全文放在 `third_party/rust-std-deps/<版本>/unicode-data/LICENSE-UNICODE-3.0`，取自 toolchain 的 `share/doc/rust/licenses/Unicode-3.0.txt`。
+
+**測試。** `tests/licenses.rs` 不連網。需要 toolchain 的檔案時，用 `rustc --print sysroot` 找；找不到就以清楚的訊息失敗，不會悄悄通過：
+
+- `rustc -vV` 的版本與 commit 要和 `rust-toolchain.toml`、`third_party/rust-std/<版本>/ORIGIN` 相符。toolchain 版本改變而這一節沒更新時失敗。
+- toolchain 的 rlib 去掉樹內套件後，要和列出的套件完全一致（名稱），有 `/rust/deps/` 路徑的要版本一致。多一個、少一個或版本不同都失敗。
+- 每個套件的授權檔逐字出現在聲明中，`copyright:` 的每一行都要逐字出現在它的授權檔中。
 
 ## 4. 不列入的套件
 
@@ -94,10 +148,12 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 - 每個連結套件目錄內的授權檔逐字出現在聲明中，原始檔的著作權行也出現。
 - `src/` 中每個標示移植的檔案都列在「Code ported from other projects」段落中，且列出的檔案都存在。
 - `third_party/` 下每個授權檔逐字出現在聲明中，Rust 標準函式庫的版本與 `rust-toolchain.toml` 相符。
+- 標準函式庫連結的套件與 toolchain 的 rlib 一致（見 3.1）。
 
 「Not linked」的分類仍要人判斷。測試只能確認聲明和四個目標的實際結果一致。Windows 目標不在檢查範圍內。
 
 ## 7. 已知限制
 
 - 測試需要 `~/.cargo/registry` 內有已下載的套件。找不到時，測試會先執行 `cargo fetch --locked`。只有本機目標連結的套件找不到時才會失敗；其他目標的套件找不到時，略過它的授權檔檢查並印出提示。
-- 聲明只涵蓋上述四類內容。`rush` 還有測試用的 fixture（`tests/fixtures/google/`）含 gws 產生的文字，它們不進執行檔，不在本聲明範圍內。
+- 聲明只涵蓋上述四類內容。`tests/fixtures/google/gws-cli/` 的測試資料含 gws 產生的文字與 Google 的 Discovery 文件，不進執行檔，不在本聲明範圍內；但那個目錄附上 Apache-2.0 授權副本（`LICENSE`，和 `third_party/ported/googleworkspace-cli-0.22.5/LICENSE` 逐字相同，`SOURCE.md` 說明），隨原始碼散布時授權文字跟著走。
+- 標準函式庫的套件清單以 rlib 與 `library/Cargo.lock` 為準，只涵蓋 rush 的四個目標。換成其他目標（例如 Windows、wasm）要重做 3.1 的判斷。
