@@ -8,7 +8,7 @@
 //! runs many; `ZSH_CASES` sets the number.
 
 mod common;
-use common::zsh::{have_zsh, hide_run_times, run_minutes, Env, Seen, ZSH};
+use common::zsh::{ended_in_zsh, have_zsh, hide_run_times, run_minutes, Env, Seen, ZSH};
 use common::RUSH;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -581,4 +581,38 @@ fn only_a_crash_of_zsh_is_run_again() {
     // another signal is a result
     let (seen, _) = case(RUSH, "other", libc::SIGTERM, " $x:h");
     assert_eq!((seen.stdout.as_str(), seen.code), ("", -libc::SIGTERM));
+
+    // a crash that stays is a result, after three runs
+    let log = env.fx.dir.join("log");
+    let vars = [("LOG", log.to_str().unwrap())];
+    let (seen, _) = env.run(ZSH, "echo run >> $LOG; kill -11 $$", &vars);
+    assert_eq!(seen.code, -libc::SIGSEGV);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "run\n".repeat(3));
+}
+
+#[test]
+fn the_last_line_of_the_trace_tells_that_zsh_ran() {
+    for (route, zsh) in [
+        ("zsh\ta modifier after a parameter", true),
+        ("grep\tzsh: a pattern\nzsh\tthe rest", true),
+        ("rush", false),
+        ("", false),
+        ("grep\tzsh: a pattern", false),
+        ("zsh\tone\nrush", false),
+    ] {
+        assert_eq!(ended_in_zsh(route), zsh, "{route:?}");
+    }
+}
+
+/// Many crashes are not the rare one of zsh: the runs again must not hide them.
+#[test]
+#[should_panic(expected = "zsh crashed 6 times")]
+fn many_crashes_of_zsh_fail() {
+    if !have_zsh() {
+        panic!("zsh crashed 6 times: not tested, there is no zsh");
+    }
+    let env = Env::new("zsh-crashes", "");
+    for _ in 0..3 {
+        env.run(ZSH, "kill -11 $$", &[]);
+    }
 }

@@ -3,6 +3,7 @@
 //! status, the file of `pwd -P`, and the files that the command left behind.
 
 use super::{run_in, skipped, Fixture, RUSH};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ pub struct Env {
     pub fx: Fixture,
     pub snapshot: PathBuf,
     runs: AtomicUsize,
+    crashes: AtomicUsize,
 }
 
 #[derive(PartialEq, Debug)]
@@ -188,10 +190,14 @@ pub fn invocation(snapshot: &Path, command: &str, cwd_file: &Path) -> String {
     )
 }
 
-/// A line of the trace that says that rush gave the call to zsh.
-fn is_zsh_route(line: &str) -> bool {
-    line.starts_with("zsh\t")
+/// The last line of the trace says that rush gave the call to zsh. A line such as
+/// `grep\tzsh: ...` is about a part of the command, and rush was still there.
+pub fn ended_in_zsh(route: &str) -> bool {
+    route.lines().last().is_some_and(|l| l.starts_with("zsh\t"))
 }
+
+/// More crashes of zsh than this in one test are not chance: each is about 1 in 1000 runs.
+const MOST_CRASHES: usize = 5;
 
 impl Env {
     /// A snapshot of bash: rush must give such a call to bash.
@@ -223,6 +229,7 @@ impl Env {
             fx,
             snapshot,
             runs: AtomicUsize::new(0),
+            crashes: AtomicUsize::new(0),
         }
     }
 
@@ -236,11 +243,17 @@ impl Env {
         let mut tries = 1;
         loop {
             let (seen, route) = self.run_once(shell, command, env);
-            let by_zsh = shell == ZSH || route.lines().last().is_some_and(is_zsh_route);
+            let by_zsh = shell == ZSH || ended_in_zsh(&route);
             if tries == 3 || seen.code != -libc::SIGSEGV || !by_zsh {
                 return (seen, route);
             }
-            eprintln!("zsh crashed (SIGSEGV), run {tries} of 3: {command:?}");
+            // not `eprintln!`: the output of a test that passes is hidden
+            let _ = writeln!(
+                std::io::stderr(),
+                "zsh crashed (SIGSEGV), run {tries} of 3: {command:?}"
+            );
+            let crashes = self.crashes.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(crashes <= MOST_CRASHES, "zsh crashed {crashes} times");
             tries += 1;
         }
     }
