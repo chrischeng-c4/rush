@@ -510,7 +510,7 @@ fn a_value_flag_needs_a_bad_value_case() {
 fn a_bad_value_case_passes_the_flag_and_fails() {
     for c in cases::all() {
         if !c.bad_value.is_empty() {
-            assert!(c.args.contains(&c.bad_value), "{} {}", c.tool, c.name);
+            assert!(bad_value_is_passed(c), "{} {}", c.tool, c.name);
             assert!(is_error_case(c), "{} {}", c.tool, c.name);
         }
     }
@@ -535,4 +535,29 @@ fn runs(tool: &str, args: &[&str], command: &str) -> bool {
         .filter(|c| line == *c || line.starts_with(&format!("{c} ")))
         .max_by_key(String::len)
         .is_some_and(|c| c == command)
+}
+
+/// 案例傳了 `bad_value` 的參數，`--flag value` 與 `--flag=value` 都算。
+fn bad_value_is_passed(c: &cases::Case) -> bool {
+    c.args.contains(&c.bad_value)
+}
+
+#[test]
+fn a_bad_value_may_be_written_with_an_equals_sign() {
+    const SPACE: cases::Case = cases::Case {
+        args: &["pr", "view", "1", "--json", "nope"],
+        bad_value: "--json",
+        ..cases::CASE
+    };
+    const EQUALS: cases::Case = cases::Case {
+        args: &["pr", "view", "1", "--json=nope"],
+        ..SPACE
+    };
+    const OTHER: cases::Case = cases::Case {
+        args: &["pr", "view", "1", "--jsonx=nope"],
+        ..SPACE
+    };
+    assert!(bad_value_is_passed(&SPACE));
+    assert!(bad_value_is_passed(&EQUALS));
+    assert!(!bad_value_is_passed(&OTHER));
 }

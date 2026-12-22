@@ -178,6 +178,19 @@ fn graphql_is_a_write_only_for_a_mutation() {
         r#"{"query":"mutation{x}"}"#,
         r#"{"query":"\\n\\tmutation M($i:I!){x(input:$i){id}}"}"#,
         r#"{"query":"fragment f on R{id} mutation M{x{...f}}"}"#,
+        // 查詢文字裡的跳脫引號（固定結果裡寫成 `\\"`）。
+        r#"{"query":"mutation M{x(a:\\"b\\"){id}}"}"#,
+        r#"{"query":"mutation M{x(a:\\"q\\\\\\"){id}}"}"#,
+        r#"{"query":"mutation M{x(a:\\"query\\"){id}}","variables":{}}"#,
+        r#"{"query":"query Q{a(b:\\"c\\")} mutation M{x}"}"#,
+        // 無法確定是 query 的都當作寫入。
+        r#"{"query":"query Q{a"#,
+        r#"{"query":5}"#,
+        r#"{"variables":{}}"#,
+        r#"{"query":"subscription S{x}"}"#,
+        r#"{"query":"fragment f on R{id}"}"#,
+        r#"{"query":""}"#,
+        r#"not json"#,
     ] {
         assert!(judge(write).is_err(), "{write}");
     }
