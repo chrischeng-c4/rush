@@ -448,9 +448,49 @@ fn the_daemon_takes_only_names() {
     send("status", "a/b");
     send(&"a".repeat(200), "state");
     send("", "state");
+    send("status", "");
+    for name in refused_names() {
+        send(&name, "state");
+        send("status", &name);
+    }
     send("status", "state");
     wait(|| !f.counts().is_empty());
     assert_eq!(f.counts(), ["status state 1"]);
+    daemon.stop();
+}
+
+/// Upper case, a digit, `_`, and one more character than a name can have.
+fn refused_names() -> [String; 4] {
+    ["Status", "state2", "no_repository", &"a".repeat(33)].map(String::from)
+}
+
+/// The file of the daemon is filtered as the messages are.
+#[test]
+fn a_name_in_the_file_is_filtered_too() {
+    let f = Fixture::new();
+    let daemon = f.start();
+    f.rush("git stash list");
+    wait(|| !f.counts().is_empty());
+    daemon.stop();
+
+    let path = f.root.join("state/state.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let list = "\"git_fallbacks\":[";
+    assert!(text.contains(list), "{text}");
+    let row = |command: &str, reason: &str| {
+        format!("{{\"command\":\"{command}\",\"reason\":\"{reason}\",\"count\":7}},")
+    };
+    let mut rows: String = refused_names()
+        .iter()
+        .flat_map(|name| [row(name, "state"), row("status", name)])
+        .collect();
+    rows += &row("", "state");
+    rows += &row("status", "");
+    rows += &row("/tmp/a b", "state");
+    fs::write(&path, text.replacen(list, &format!("{list}{rows}"), 1)).unwrap();
+
+    let daemon = f.start();
+    assert_eq!(f.counts(), ["stash command 1"]);
     daemon.stop();
 }
 
