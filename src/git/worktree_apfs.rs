@@ -9,13 +9,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, Metadata, OpenOptions, Permissions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::git::config::EnvView;
-use crate::git::index::{GitIndex, IndexEntry};
+use crate::git::index::{FileStat, GitIndex, IndexEntry};
 use crate::git::objects::{ObjType, Oid};
 use crate::git::GitRepo;
 use crate::sys::{self, CloneOutcome};
@@ -106,7 +106,6 @@ impl Drop for DirFdCache {
 
 struct CowSource {
     index: GitIndex,
-    index_mtime_sec: u32,
     dir_fds: DirFdCache,
     disabled: bool,
 }
@@ -118,11 +117,7 @@ impl CowSource {
         }
         let index_path = git_dir.join("index");
         let mut f = File::open(&index_path).ok()?;
-        let meta = f.metadata().ok()?;
-        let index_mtime_sec = meta.mtime() as u32;
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut data).ok()?;
-        let mut index = GitIndex::parse(&data).ok()?;
+        let mut index = GitIndex::read_from(&mut f).ok()?;
         if index.has_conflicts || index.has_sparse_or_split || index.entries.is_empty() {
             return None;
         }
@@ -132,19 +127,18 @@ impl CowSource {
         }
         Some(Self {
             index,
-            index_mtime_sec,
             dir_fds: DirFdCache::new(work_tree, SRC_FD_CACHE_CAP),
             disabled: false,
         })
     }
+}
 
-    fn find_entry(&self, path: &[u8]) -> Option<&IndexEntry> {
-        self.index
-            .entries
-            .binary_search_by(|e| e.path.as_slice().cmp(path))
-            .ok()
-            .map(|idx| &self.index.entries[idx])
-    }
+fn find_entry<'a>(index: &'a GitIndex, path: &[u8]) -> Option<&'a IndexEntry> {
+    index
+        .entries
+        .binary_search_by(|e| e.path.as_slice().cmp(path))
+        .ok()
+        .map(|idx| &index.entries[idx])
 }
 
 struct CowSourcePool {
@@ -321,7 +315,8 @@ fn try_clone_from_pool(
         if source.disabled {
             continue;
         }
-        let Some(entry) = source.find_entry(path) else {
+        let index = &source.index;
+        let Some(entry) = find_entry(index, path) else {
             continue;
         };
         if entry.oid != oid
@@ -333,19 +328,6 @@ fn try_clone_from_pool(
         {
             continue;
         }
-        // Racy-git guard: source file mtime must be strictly older than source index mtime.
-        if entry.mtime_sec == 0 || entry.mtime_sec >= source.index_mtime_sec {
-            continue;
-        }
-
-        let entry_file_size = entry.file_size;
-        let entry_mtime_sec = entry.mtime_sec;
-        let entry_mtime_nsec = entry.mtime_nsec;
-        let entry_ctime_sec = entry.ctime_sec;
-        let entry_ctime_nsec = entry.ctime_nsec;
-        let entry_dev = entry.dev;
-        let entry_ino = entry.ino;
-
         let Some(src_dirfd) = source.dir_fds.get_or_open(rel_dir) else {
             continue;
         };
@@ -356,17 +338,7 @@ fn try_clone_from_pool(
         let Some(attempt) = with_cstr(file_name, |c_name| {
             // Pre-clone lstat verification against source index entry.
             let src_st = lstat_at(src_dirfd, c_name)?;
-            if !stat_matches_clean_source(
-                &src_st,
-                entry_file_size,
-                entry_mtime_sec,
-                entry_mtime_nsec,
-                entry_ctime_sec,
-                entry_ctime_nsec,
-                entry_dev,
-                entry_ino,
-                expected_exec,
-            ) {
+            if !stat_matches_clean_source(&src_st, index, entry, expected_exec) {
                 return None;
             }
 
@@ -383,9 +355,9 @@ fn try_clone_from_pool(
 
                     if !stat_is_regular_file(&dst_st)
                         || dst_st.st_size != src_st.st_size
-                        || (dst_st.st_size as u32) != entry_file_size
-                        || (dst_st.st_mtime as u32) != entry_mtime_sec
-                        || (dst_st.st_mtime_nsec as u32) != entry_mtime_nsec
+                        || (dst_st.st_size as u32) != entry.file_size
+                        || (dst_st.st_mtime as u32) != entry.mtime_sec
+                        || (dst_st.st_mtime_nsec as u32) != entry.mtime_nsec
                     {
                         unlink_at(dst_dirfd, c_name);
                         return Some(CloneAttempt::RaceFallback);
@@ -465,12 +437,12 @@ fn decode_regular_file(
     file.write_all(&obj.data).ok()?;
     let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
     file.set_permissions(Permissions::from_mode(perm)).ok()?;
-    drop(file);
-    let meta = std::fs::symlink_metadata(&dst_full).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    Some(index_entry_from_metadata(path.to_vec(), &meta, mode, oid))
+    // The file that was written, even if another now has its name.
+    let meta = file.metadata().ok()?;
+    let mut entry = index_entry_from_metadata(path.to_vec(), &meta, mode, oid);
+    // A change of the size since the write then shows.
+    entry.file_size = obj.data.len() as u32;
+    Some(entry)
 }
 
 /// Create each missing component of `rel_dir` below `base` and require that every one of
@@ -557,16 +529,10 @@ fn stat_is_regular_file(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stat_matches_clean_source(
     st: &libc::stat,
-    file_size: u32,
-    mtime_sec: u32,
-    mtime_nsec: u32,
-    ctime_sec: u32,
-    ctime_nsec: u32,
-    dev: u32,
-    ino: u32,
+    index: &GitIndex,
+    entry: &IndexEntry,
     expected_exec: bool,
 ) -> bool {
     if !stat_is_regular_file(st) || st.st_size < 0 {
@@ -591,13 +557,17 @@ fn stat_matches_clean_source(
         return false;
     }
 
-    (st.st_size as u32) == file_size
-        && (st.st_mtime as u32) == mtime_sec
-        && (st.st_mtime_nsec as u32) == mtime_nsec
-        && (st.st_ctime as u32) == ctime_sec
-        && (st.st_ctime_nsec as u32) == ctime_nsec
-        && (st.st_dev as u32) == dev
-        && (st.st_ino as u32) == ino
+    let found = FileStat {
+        size: st.st_size as u32,
+        mtime_sec: st.st_mtime as u32,
+        mtime_nsec: st.st_mtime_nsec as u32,
+        ctime_sec: st.st_ctime as u32,
+        ctime_nsec: st.st_ctime_nsec as u32,
+        ino: st.st_ino as u32,
+        uid: st.st_uid,
+        gid: st.st_gid,
+    };
+    index.stat_proves_clean(entry, &found) && (st.st_dev as u32) == entry.dev
 }
 
 fn index_entry_from_stat(path: Vec<u8>, st: &libc::stat, mode: u32, oid: Oid) -> IndexEntry {

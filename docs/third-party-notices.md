@@ -34,13 +34,16 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 | 來源 | 版本 | 授權 | 內容 |
 |---|---|---|---|
 | Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace.rs`、`src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
+| Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2021 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析，以及 `src/lighthouse/data/` 的官方輸出。上游沒有 NOTICE 檔。 |
 | faberline/core | 39a463a | MIT，Copyright (c) 2025 Chris Cheng | `src/google/kube.rs`、`src/google/storage.rs`。同一擁有者的專案，原始碼 adapted 自該 revision。 |
 
 授權全文存在 `third_party/ported/<來源>/LICENSE`，由產生器讀取。每個來源的 `ORIGIN` 檔記錄來源網址、commit、著作權人、授權、已修改的說明，以及 rush 內的檔案清單。新增移植的檔案時，同一個 PR 要更新 `ORIGIN`。
 
 「已修改的說明」只寫概要。逐行差異要和上游的對應 tag 比較。
 
-**所有列出的移植檔都已修改。** 列入的檔案都是 rush 自己的 Rust 原始碼，用 rush 的 `cli`、`value`、`store` 等模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與每個檔頭的 `Ported in part` 或 `Generated from` 一起做到。以後新增「未修改的複本」時，要另外列出，不可放進這張表。
+**所有列出的移植檔都已修改。** 列入的 Rust 檔都用 rush 自己的模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與每個檔頭的 `Ported` 或 `Generated from` 一起做到。
+
+例外是 `src/lighthouse/data/` 的 6 個檔案：它們不是上游的原始檔，而是執行官方 Lighthouse 得到的輸出（說明文字與清單），以及由預設設定產生的 audit 表。輸出照原樣保存，檔案內不能加檔頭，所以來源只寫在 `ORIGIN`。以後新增「未修改的上游檔案複本」時，要另外列出，不可放進這張表。
 
 **測試只能偵測有標示來源的檔案。** `tests/licenses.rs` 掃描 `src/` 每個檔案的前 12 行，找 `Ported `、`Generated from`、`adapted from` 或 `Copyright `。沒有這些字樣的檔案，測試不知道它來自別處，所以移植卻沒有寫檔頭的程式碼不會被發現。新增移植的檔案時，必須先在檔頭標示來源，再更新 `ORIGIN`。測試也不能判斷「標示是否足夠」，那要靠審查。
 
@@ -97,7 +100,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 `libc` 這一筆是標準函式庫自己的 0.2.189，和 rush 直接相依的 `libc`（`Cargo.lock` 的版本）是兩份不同的版本，各自列出。
 
-**Unicode 資料。** `library/core/src/unicode` 的資料表來自 Unicode，授權是 Unicode-3.0，著作權 `1991-2024 Unicode, Inc`（`COPYRIGHT-library.html` 的「In-tree files」）。條款全文放在 `third_party/rust-std-deps/<版本>/unicode-data/LICENSE-UNICODE-3.0`，取自 toolchain 的 `share/doc/rust/licenses/Unicode-3.0.txt`。
+**Unicode 資料。** `library/core/src/unicode` 的資料表來自 Unicode，授權是 Unicode-3.0，著作權 `1991-2024 Unicode, Inc`（`COPYRIGHT-library.html` 的「In-tree files」）。條款全文放在 `third_party/rust-std-deps/<版本>/unicode-data-<版本>/LICENSE-UNICODE-3.0`，取自 toolchain 的 `share/doc/rust/licenses/Unicode-3.0.txt`。
 
 **測試。** `tests/licenses.rs` 不連網。需要 toolchain 的檔案時，用 `rustc --print sysroot` 找；找不到就以清楚的訊息失敗，不會悄悄通過：
 
