@@ -154,6 +154,30 @@ A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry
 
 A telemetry datagram has no acknowledgement, and an RPC on another descriptor can be handled first. A test that needs a sample in `status` polls for it.
 
+### Why native git left a command to git
+
+When native git gives a command to the official git, the client sends one more datagram: `{"ev":"git","command":"status","reason":"config-include"}`. `rush stats` lists the counts, and `status` returns them as `git_fallbacks` (`[{command, reason, count}]`). They are saved with the cumulative counters and cleared by `--reset`. They stay on this machine.
+
+- Both values come from fixed lists in [`src/git/fallback.rs`](../src/git/fallback.rs). A subcommand that git does not have, such as an alias, is `other`; no subcommand is `none`. Arguments, paths, refs and repository names are never sent.
+- A command that rush runs itself sends nothing more. Without a daemon, or when the send fails, the command runs as before.
+- Only the first reason that stops rush is counted. A repository with `include` and `filter` settings counts as `config-include`, so to remove one reason can make another one appear.
+- Not counted: a `git` that a script or another shell runs, a `git` at a path that rush does not take over, and strict mode (`RUSH_TOOL_STRICT`).
+- There is no time window. For a rate, compare two readings and check for a reset between them.
+
+| Reason | Meaning |
+|---|---|
+| `paused` | A native write that is off until it is fixed ([epic #193](https://github.com/chrischeng-c4/rush/issues/193)) |
+| `command` | Rush has no native form of the subcommand |
+| `global-option` | An option before the subcommand, such as `-c` |
+| `arguments` | An option or argument that the native form does not take, including a revision it does not resolve |
+| `state` | The arguments are fine; the content or state of the repository is not |
+| `terminal` | The output is a terminal |
+| `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
+| `bare`, `hook` | A bare repository; a hook that git must run |
+| `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit`, `worktree`; `config-file` is a file that rush cannot read |
+| `panic` | A fault in native git |
+
 ### Interpreting CPU and route counters
 
 Use these counters to find work worth measuring under the [P0 agent performance policy](performance.md). Compare deltas over the same interval and check for daemon restarts or counter resets.
@@ -167,7 +191,7 @@ Use these counters to find work worth measuring under the [P0 agent performance 
 ### RPC Schema (`rpc.sock` / `rpc.fifo`)
 
 - `{"op":"status"}` returns single-line JSON. The original fields are listed below. Protocol 2 adds build, state_ok, legacy, candidate, upgrading, active_commands and http_pending.
-  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`).
+  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`), [`git_fallbacks`](#why-native-git-left-a-command-to-git).
   A daemon that was started with `--import-state` also reports [`import`](#import-the-state-of-an-old-installation). Without the option the field is absent. Clients ignore unknown fields.
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.
