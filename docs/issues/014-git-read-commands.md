@@ -88,6 +88,8 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 **縮寫長度。** 沒有設定 `core.abbrev` 時，長度是物件數的二進位位數除以 2（進位），最少 7。物件數是各 pack 的總和；散裝物件不計（實測到 `objects/17/` 有 4,096 個檔案，長度不變）。例如 16,383 個物件是 7，16,384 個是 8。縮寫不唯一時再加長。
 
+**已知差異。** rush 不看 `COLUMNS`，固定以 80 欄計算；有 multi-pack-index 而且各 pack 有重複物件時，官方不重複計算，rush 會（[#214](https://github.com/chrischeng-c4/rush/issues/214)）。長條依 rush 算出的行數畫，行數本身有時和官方不同（[#213](https://github.com/chrischeng-c4/rush/issues/213)）。
+
 ## 工作區變更判斷（[#189](https://github.com/chrischeng-c4/rush/issues/189)）
 
 `status`、`diff`、`switch`、`checkout`、`worktree remove`、`worktree add` 的 APFS 來源共用同一個判斷（`GitIndex::stat_proves_clean`）。其中 `switch`、`checkout`、`worktree remove` 目前[暫時交給官方 git](015-git-writes-and-network.md#暫時交給官方-git194)。只有下列條件全部成立，才只憑 stat 認定檔案沒變，否則讀內容比對：

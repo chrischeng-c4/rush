@@ -829,6 +829,8 @@ fn git_diff_stat_graph_scales_like_git() {
             .collect();
         let lines =
             |word: &str, n: usize| -> String { (0..n).map(|i| format!("{word} {i}\n")).collect() };
+        // a COLUMNS of the developer changes the width that git uses
+        let width = [("COLUMNS", "80")];
         // the removed lines are first and the added ones last, so git has one way to match them
         for (name, _, del) in &rows {
             fs::write(dir.join(name), lines("old", *del) + &lines("kept", 3)).unwrap();
@@ -840,8 +842,8 @@ fn git_diff_stat_graph_scales_like_git() {
         }
         git_cmd(dir, &["add", "."]);
         git_cmd(dir, &["commit", "-qm", "two"]);
-        assert_git_parity(dir, "git diff --stat HEAD~1 HEAD", &[], true);
-        assert_git_parity(dir, "git show --stat --format=%s HEAD", &[], true);
+        assert_git_parity(dir, "git diff --stat HEAD~1 HEAD", &width, true);
+        assert_git_parity(dir, "git show --stat --format=%s HEAD", &width, true);
     }
 }
 
