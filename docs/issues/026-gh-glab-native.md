@@ -198,8 +198,8 @@ src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci�
 ### 3A.8 第一批改變的行為
 
 - 解析器接受 pflag 的其他寫法（例如 `--head=x`、`-sd`），原本交給原版的部分形式改由 rush 執行。
-- 仍交給原版：沒有指定 repo 的 `pr merge --delete-branch`（原版還會切換分支、刪本機分支），以及帶 `@me` 的 `issue list --assignee`。
-- `pr list --head` 依分支名篩選。REST 的 `head` 參數只接受 `owner:branch`，其他值會被忽略。
+- 仍交給原版：沒有 `-R`／`--repo` 的 `pr merge --delete-branch`（原版還會切換分支、刪本機分支），以及帶 `@me` 的 `issue list --assignee`。
+- `pr list --head` 依分支名篩選。REST 的 `head` 參數只接受 `owner:branch`，其他值會被忽略。空字串等於沒有篩選。
 - 找不到原版時，指令替換裡的 `gh`／`glab` 在開啟內建工具的子行程執行。
 
 ### 3A.9 量測（2026-12-22）

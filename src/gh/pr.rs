@@ -204,10 +204,9 @@ fn merge(m: &Matches, ctx: &Ctx) -> Option<Vec<(String, Json)>> {
         (false, false, true) => "rebase",
         _ => return None,
     };
-    // Without a named repository `gh` also switches to the base branch and deletes the
+    // Without the `--repo` flag `gh` also switches to the base branch and deletes the
     // local branch.
-    let named = m.get("repo").is_some() || ctx.env("GH_REPO").is_some_and(|r| !r.is_empty());
-    if m.flag("delete-branch") && !named {
+    if m.flag("delete-branch") && m.get("repo").is_none() {
         return None;
     }
     let body = body(m, ctx)?;
@@ -594,7 +593,7 @@ mod exec {
         // `merged` skips closed pull requests, so it reads full pages.
         // The API takes `owner:branch` only and ignores anything else; `gh` compares the
         // branch name. Both filters read full pages.
-        let head = req.get_str("head");
+        let head = req.get_str("head").filter(|h| !h.is_empty());
         let per_page = if state == "merged" || head.is_some() {
             100
         } else {
