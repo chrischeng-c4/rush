@@ -5,6 +5,7 @@
 //! the version, the paths and every extension stay as they are.
 
 use std::fs::Metadata;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +35,11 @@ fn clock() -> u32 {
         .map_or(0, |t| t.as_secs() as u32)
 }
 
+fn may_write(dir: &Path) -> bool {
+    std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 })
+}
+
 /// What a status learned about the entries, by their number.
 pub struct Refresh {
     /// The second in which the first file was looked at.
@@ -46,8 +52,9 @@ pub struct Refresh {
     racy: bool,
     /// Git would write too. It compares whole seconds, so it writes less often than rush.
     git_writes: bool,
-    /// The modification times of files whose content was found to be clean, and that changed in
-    /// the second `started` or later.
+    /// The modification times that git must not take as older than the index: of clean files
+    /// that changed in the second `started` or later, and of changed files that may get the
+    /// recorded values back.
     recent: Vec<u32>,
 }
 
@@ -93,6 +100,9 @@ impl Refresh {
         {
             self.changed.push(i);
             self.git_writes |= file.index.is_racy_for_git(entry);
+        } else if entry.ctime_sec >= self.started && file.index.is_racy(entry) {
+            // it can still get the recorded size back in the recorded second
+            self.recent.push(entry.mtime_sec);
         }
     }
 
@@ -123,7 +133,8 @@ impl Refresh {
             || !file.is_plain_file(&repo.git_dir)
         {
             // if git does not write, the next status would be given to it again
-            return (!self.git_writes).then_some(());
+            let git_writes = self.git_writes && may_write(&repo.git_dir);
+            return (!git_writes).then_some(());
         }
         if let Some(data) = self.new_data(file) {
             self.replace(&repo.git_dir, file, &data);
@@ -160,6 +171,10 @@ impl Refresh {
 
     /// Any failure leaves the old index: the output of the status does not depend on it.
     fn replace(&self, git_dir: &Path, file: &IndexFile, data: &[u8]) {
+        // the time of the new index is not older than this
+        if self.may_hide_a_change(clock()) {
+            return;
+        }
         // before the lock, so that the lock is removed first
         let _signals = HeldSignals::new();
         let Ok(mut lock) = IndexLock::acquire(git_dir) else {
