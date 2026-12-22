@@ -38,6 +38,7 @@ pub struct GitIndex {
     pub has_sparse_or_split: bool,
     pub has_intent_to_add: bool,
     pub has_assume_valid: bool,
+    pub has_untracked_cache: bool,
     /// Modification time (seconds, nanoseconds) of the index file, if it was read from
     /// a file.
     pub mtime: Option<(u32, u32)>,
@@ -77,6 +78,111 @@ impl From<&Metadata> for FileStat {
     }
 }
 
+impl IndexEntry {
+    /// Whether these are the stat values that the entry records. The device does not count: it
+    /// can be another number after a restart.
+    pub fn has_stat(&self, st: &FileStat) -> bool {
+        self.file_size == st.size
+            && self.mtime_sec == st.mtime_sec
+            && self.mtime_nsec == st.mtime_nsec
+            && self.ctime_sec == st.ctime_sec
+            && self.ctime_nsec == st.ctime_nsec
+            && self.ino == st.ino
+            && self.uid == st.uid
+            && self.gid == st.gid
+    }
+
+    /// The same in whole seconds, which is how git compares.
+    pub fn has_stat_in_seconds(&self, st: &FileStat) -> bool {
+        self.file_size == st.size
+            && self.mtime_sec == st.mtime_sec
+            && self.ctime_sec == st.ctime_sec
+            && self.ino == st.ino
+            && self.uid == st.uid
+            && self.gid == st.gid
+    }
+
+    /// Puts stat values in the bytes of an entry, which are the same in every version.
+    pub fn put_stat(bytes: &mut [u8], st: &FileStat, dev: u32) {
+        let times = [st.ctime_sec, st.ctime_nsec, st.mtime_sec, st.mtime_nsec];
+        put_u32s(bytes, 0, &times);
+        put_u32s(bytes, 16, &[dev, st.ino]);
+        // the mode is between them
+        put_u32s(bytes, 28, &[st.uid, st.gid]);
+        Self::put_size(bytes, st.size);
+    }
+
+    pub fn put_size(bytes: &mut [u8], size: u32) {
+        put_u32s(bytes, 36, &[size]);
+    }
+}
+
+fn put_u32s(bytes: &mut [u8], at: usize, values: &[u32]) {
+    for (i, value) in values.iter().enumerate() {
+        bytes[at + 4 * i..at + 4 * i + 4].copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// An index with the bytes of its file, to write it back with other stat values.
+pub struct IndexFile {
+    pub index: GitIndex,
+    pub data: Vec<u8>,
+    /// Where each entry starts in `data`.
+    pub starts: Vec<usize>,
+    /// `None` if there is no file.
+    meta: Option<Metadata>,
+}
+
+impl IndexFile {
+    pub fn load(git_dir: &Path) -> Result<Self, String> {
+        let mut file = match File::open(git_dir.join("index")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(IndexFile {
+                    index: GitIndex::default(),
+                    data: Vec::new(),
+                    starts: Vec::new(),
+                    meta: None,
+                });
+            }
+            Err(e) => return Err(format!("read index: {e}")),
+        };
+        let mut starts = Vec::new();
+        let (index, data, meta) = GitIndex::read_all(&mut file, Some(&mut starts))?;
+        Ok(IndexFile {
+            index,
+            data,
+            starts,
+            meta: Some(meta),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn for_test(index: GitIndex) -> Self {
+        IndexFile {
+            index,
+            data: Vec::new(),
+            starts: Vec::new(),
+            meta: None,
+        }
+    }
+
+    /// Whether the index is a file, not a link to one.
+    pub fn is_plain_file(&self, git_dir: &Path) -> bool {
+        std::fs::symlink_metadata(git_dir.join("index")).is_ok_and(|m| m.is_file())
+    }
+
+    /// Whether the index is still the file that was read.
+    pub fn is_current(&self, git_dir: &Path) -> bool {
+        let id = |m: &Metadata| {
+            let times = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+            (m.dev(), m.ino(), m.len(), times)
+        };
+        let now = std::fs::symlink_metadata(git_dir.join("index"));
+        matches!((&self.meta, now), (Some(old), Ok(now)) if id(old) == id(&now))
+    }
+}
+
 impl GitIndex {
     /// "Racy git": a file that is not older than the index may have changed after git
     /// recorded it without any stat value changing. The modification time counts in
@@ -88,17 +194,15 @@ impl GitIndex {
             .is_none_or(|index| e.mtime_sec >= index.0 || (e.ctime_sec, e.ctime_nsec) >= index)
     }
 
+    /// Whether git takes the entry as racy: by the modification time only.
+    pub fn is_racy_for_git(&self, e: &IndexEntry) -> bool {
+        self.mtime.is_none_or(|index| e.mtime_sec >= index.0)
+    }
+
     /// Whether the stat values alone show that the file still has the content of the
     /// entry. `false` does not mean that it changed: the caller compares the content.
     pub fn stat_proves_clean(&self, e: &IndexEntry, st: &FileStat) -> bool {
-        e.file_size == st.size
-            && e.mtime_sec == st.mtime_sec
-            && e.mtime_nsec == st.mtime_nsec
-            && e.ctime_sec == st.ctime_sec
-            && e.ctime_nsec == st.ctime_nsec
-            && e.ino == st.ino
-            && e.uid == st.uid
-            && e.gid == st.gid
+        e.has_stat(st)
             // No time, or a file system that records whole seconds only.
             && e.mtime_sec != 0
             && (e.mtime_nsec != 0 || e.ctime_nsec != 0)
@@ -121,16 +225,29 @@ impl GitIndex {
 
     /// Parse an open index file. Its time and content come from the same file.
     pub fn read_from(file: &mut File) -> Result<Self, String> {
+        Self::read_all(file, None).map(|(index, _, _)| index)
+    }
+
+    fn read_all(
+        file: &mut File,
+        starts: Option<&mut Vec<usize>>,
+    ) -> Result<(Self, Vec<u8>, Metadata), String> {
         let meta = file.metadata().map_err(|e| format!("read index: {e}"))?;
         let mut data = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut data)
             .map_err(|e| format!("read index: {e}"))?;
-        let mut index = Self::parse(&data)?;
+        let mut index = Self::parse_with(&data, starts)?;
         index.mtime = Some((meta.mtime() as u32, meta.mtime_nsec() as u32));
-        Ok(index)
+        Ok((index, data, meta))
     }
 
+    #[cfg(test)]
     pub fn parse(data: &[u8]) -> Result<Self, String> {
+        Self::parse_with(data, None)
+    }
+
+    /// `starts` gets the position of each entry.
+    fn parse_with(data: &[u8], mut starts: Option<&mut Vec<usize>>) -> Result<Self, String> {
         if data.len() < 12 + 20 {
             return Err("index file too short".into());
         }
@@ -148,6 +265,7 @@ impl GitIndex {
         let mut has_sparse_or_split = false;
         let mut has_intent_to_add = false;
         let mut has_assume_valid = false;
+        let mut has_untracked_cache = false;
 
         let mut pos = 12usize;
         let end_limit = data.len() - 20; // trailing 20-byte SHA-1 checksum
@@ -155,6 +273,9 @@ impl GitIndex {
 
         for _ in 0..num_entries {
             let entry_start = pos;
+            if let Some(starts) = &mut starts {
+                starts.push(pos);
+            }
             if pos + 62 > end_limit {
                 return Err("truncated index entry".into());
             }
@@ -275,6 +396,9 @@ impl GitIndex {
             if sig == b"link" || sig == b"sdir" || sig == b"FSMN" {
                 has_sparse_or_split = true;
             }
+            if sig == b"UNTR" {
+                has_untracked_cache = true;
+            }
             let Some(next) = pos.checked_add(ext_len) else {
                 break;
             };
@@ -291,6 +415,7 @@ impl GitIndex {
             has_sparse_or_split,
             has_intent_to_add,
             has_assume_valid,
+            has_untracked_cache,
             mtime: None,
         })
     }

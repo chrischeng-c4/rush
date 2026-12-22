@@ -51,12 +51,12 @@ fn err_res(status: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Option<GitExecResul
 // Atomic `.git/index.lock` RAII Guard
 // ===========================================================================
 
-enum LockErr {
+pub(crate) enum LockErr {
     AlreadyExists,
     Other,
 }
 
-struct IndexLock {
+pub(crate) struct IndexLock {
     lock_path: PathBuf,
     index_path: PathBuf,
     file: Option<File>,
@@ -64,7 +64,7 @@ struct IndexLock {
 }
 
 impl IndexLock {
-    fn acquire(git_dir: &Path) -> Result<Self, LockErr> {
+    pub(crate) fn acquire(git_dir: &Path) -> Result<Self, LockErr> {
         let index_path = git_dir.join("index");
         let lock_path = git_dir.join("index.lock");
         match OpenOptions::new()
@@ -84,11 +84,20 @@ impl IndexLock {
     }
 
     fn commit(mut self, data: &[u8]) -> Result<(), ()> {
+        self.write(data)?;
+        self.finish()
+    }
+
+    /// Writes the new index into the lock file. The time of the result is the time that the
+    /// index gets.
+    pub(crate) fn write(&mut self, data: &[u8]) -> Result<Metadata, ()> {
         let mut f = self.file.take().ok_or(())?;
-        if f.write_all(data).is_err() {
-            return Err(());
-        }
-        drop(f);
+        f.write_all(data).map_err(|_| ())?;
+        f.metadata().map_err(|_| ())
+    }
+
+    /// Makes the lock file the index.
+    pub(crate) fn finish(mut self) -> Result<(), ()> {
         if std::fs::rename(&self.lock_path, &self.index_path).is_err() {
             return Err(());
         }
@@ -175,7 +184,11 @@ fn smudge_racy_entries(wt: &Path, index: &mut GitIndex) {
 
 /// `meta` must be from before the content of `oid` was read: a later change then
 /// differs from the recorded values.
-fn build_index_entry(repo_path: Vec<u8>, meta: &Metadata, oid: Oid) -> Result<IndexEntry, ()> {
+pub(crate) fn build_index_entry(
+    repo_path: Vec<u8>,
+    meta: &Metadata,
+    oid: Oid,
+) -> Result<IndexEntry, ()> {
     if !meta.file_type().is_file() {
         return Err(());
     }

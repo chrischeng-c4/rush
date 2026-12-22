@@ -105,4 +105,37 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 **和官方 git 的差異**：官方 git 比較 mtime、ctime 通常都只到秒，rush 的 stat 比對到 nsec。`git add` 之後同一秒內改成相同大小、再還原 mtime，官方 git 顯示乾淨，rush 顯示 ` M`。`switch`、`checkout` 遇到這種情況時，rush 交給官方 git，由官方 git 決定，它可能蓋掉這個修改，和直接使用官方 git 的結果相同。
 
-原生 `status` 不改寫 index，所以 racy 項目每次都會讀內容，直到 `git add` 或官方 git 寫入較新的 index。
+### `status` 更新 index（[#204](https://github.com/chrischeng-c4/rush/issues/204)）
+
+racy 項目每次都要讀內容，直到 index 有較新的時間。所以原生 `status` 和官方 git 一樣，在輸出前順便寫回 index。規則由 Apple git 2.54 的行為推得，不讀官方原始碼。
+
+**何時寫。** 符合任一項：內容相同但 stat 和記錄不同；有 racy 項目，而且寫入後就不再是 racy（mtime 在未來的檔案不算，否則每次都會寫）。沒有就不碰鎖。
+
+**寫什麼。** 只在原檔的位元組上修改，所以版本、路徑和擴充都原樣保留（`UNTR` 例外，見下）：
+
+- 內容相同的項目：記錄讀取內容之前取得的 stat。
+- 內容已改的 racy 項目，而且 stat 只比到秒時看不出修改：大小記為 0，之後一定會比對內容。同一秒內 `chmod` 的檔案也會記為 0，官方 git 不會；兩者的輸出相同。
+- 最後的 checksum 重算；原本全是 0（`index.skipHash`）就維持 0。
+
+**不寫，照常輸出：**
+
+- `GIT_OPTIONAL_LOCKS` 是 `0`、`false`、`no`、`off` 或空字串。`--no-optional-locks` 整個命令交給官方 git。
+- 拿不到 `index.lock`，或拿到鎖時 index 已經不是讀取的那個檔案。
+- 原檔的 checksum 不正確。重算會把損壞的內容變成看似正確。
+- 剛讀過內容的檔案，mtime 或 ctime 不早於「開始檢查的那一秒」，而且 mtime 早於新 index 的那一秒。它可能在讀取後同一秒內又被改寫，而新的 index 會讓官方 git 以為它沒變。下一次 `status` 會再寫。看到時已修改、但 index 記錄的 ctime 不早於「開始檢查的那一秒」的 racy 項目也一樣：它可能在同一秒內改回原來的大小。拿鎖之前就能確定不寫時，不拿鎖。官方 git 沒有檢查 ctime 這部分，所以改寫後還原 mtime 的檔案，rush 比它保守。
+- 檔案系統的時間和系統時鐘不同秒。
+
+**需要寫時整個交給官方 git：** 有 `post-index-change` hook 或設定了 `core.hooksPath`、設定了 `core.sharedRepository`、index 是 symlink，或 index 有 untracked cache（`UNTR`）。`UNTR` 記錄資料夾的時間，也受「同一秒」影響；只給 index 較新的時間，官方 git 會漏掉未追蹤檔案的改名。`.git` 不能寫入時（例如 sandbox），官方 git 也寫不了，所以不交給它，只照常輸出。
+
+官方 git 只比到秒。只有 rush 看得到的差異（奈秒，或 ctime 不早於 index）官方不會寫，所以這時不交給它，只照常輸出；否則每次都會執行兩遍。
+
+`GIT_OPTIONAL_LOCKS` 是其他值時也交給它。
+
+寫入用 `index.lock` 再改名，不會留下寫到一半的 index。持有鎖的期間擋下 signal，避免留下鎖；SIGKILL 擋不下。
+
+**和官方 git 的其他差異：**
+
+- 原生 `diff` 和子模組自己的 index 不寫。
+- `index.skipHash`、`core.splitIndex`、`core.untrackedCache`、`feature.manyFiles` 剛設定、index 還沒轉換時，官方 git 會在寫入時轉換，rush 維持原來的格式。
+
+和官方相同的限制：`status` 執行時，已修改的 racy 檔案剛好被移走、之後又移回來，官方 git 會看不到那個修改；rush 看得到。
