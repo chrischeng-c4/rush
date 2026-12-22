@@ -23,6 +23,7 @@ use crate::git::config::{
     has_executable_hook, has_risky_gitattributes, parse_bool, EnvView, GitConfig,
 };
 use crate::git::index::{GitIndex, IndexEntry};
+use crate::git::lock::pause_for_test;
 use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
 use crate::git::read::{
     buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, myers_diff,
@@ -72,12 +73,15 @@ impl IndexLock {
             .create_new(true)
             .open(&lock_path)
         {
-            Ok(f) => Ok(IndexLock {
-                lock_path,
-                index_path,
-                file: Some(f),
-                committed: false,
-            }),
+            Ok(f) => {
+                pause_for_test(&lock_path);
+                Ok(IndexLock {
+                    lock_path,
+                    index_path,
+                    file: Some(f),
+                    committed: false,
+                })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(LockErr::AlreadyExists),
             Err(_) => Err(LockErr::Other),
         }

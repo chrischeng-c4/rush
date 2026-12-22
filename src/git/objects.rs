@@ -1157,6 +1157,7 @@ pub fn write_ref_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
         .create_new(true)
         .open(&lock_path)
         .map_err(|e| format!("lock ref {}: {e}", lock_path.display()))?;
+    crate::git::lock::pause_for_test(&lock_path);
     if let Err(e) = file.write_all(content) {
         drop(file);
         let _ = std::fs::remove_file(&lock_path);
