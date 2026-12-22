@@ -158,10 +158,11 @@ A telemetry datagram has no acknowledgement, and an RPC on another descriptor ca
 
 When native git gives a command to the official git, the client sends one more datagram: `{"ev":"git","command":"status","reason":"config-include"}`. `rush stats` lists the counts, and `status` returns them as `git_fallbacks` (`[{command, reason, count}]`). They are saved with the cumulative counters and cleared by `--reset`. They stay on this machine.
 
-- Both values come from fixed lists in [`src/git/fallback.rs`](../src/git/fallback.rs). A subcommand that git does not have, such as an alias, is `other`; no subcommand is `none`. Arguments, paths, refs and repository names are never sent.
+- Both values come from fixed lists in [`src/git/fallback.rs`](../src/git/fallback.rs). A word that is not in the list, such as an alias, is `other`; no subcommand is `none`. Arguments, paths, refs and repository names are never sent.
 - A command that rush runs itself sends nothing more. Without a daemon, or when the send fails, the command runs as before.
 - Only the first reason that stops rush is counted. A repository with `include` and `filter` settings counts as `config-include`, so to remove one reason can make another one appear.
-- Not counted: a `git` that a script or another shell runs, a `git` at a path that rush does not take over, and strict mode (`RUSH_TOOL_STRICT`).
+- Counted is that native git gave up. If there is then no `git` to run, the command is counted too. A script that rush runs is counted as well.
+- Not counted, because native git is never asked: a command substitution with only one git command (`x=$(git status)`, [#222](https://github.com/chrischeng-c4/rush/issues/222)), `command git`, `exec git`, and a `git` that another program starts, such as another shell, `env`, `xargs`, `find -exec`, `time`, `timeout` or `nohup`. The same for a `git` at a path that rush does not take over. Strict mode (`RUSH_TOOL_STRICT`) runs no git and is not counted.
 - There is no time window. For a rate, compare two readings and check for a reset between them.
 
 | Reason | Meaning |
@@ -170,12 +171,12 @@ When native git gives a command to the official git, the client sends one more d
 | `command` | Rush has no native form of the subcommand |
 | `global-option` | An option before the subcommand, such as `-c` |
 | `arguments` | An option or argument that the native form does not take, including most revisions that it does not resolve |
-| `state` | The arguments are fine; the content or state of the repository is not |
+| `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
 | `bare`, `hook`, `attributes` | A bare repository; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit`, `worktree`; `config-file` is a file that rush cannot read |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit`, `worktree`, `shared`; `config-file` is a file that rush cannot read |
 | `panic` | A fault in native git |
 
 ### Interpreting CPU and route counters
