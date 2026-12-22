@@ -1,0 +1,11 @@
+project: compiler_builtins
+version: 0.1.160
+kind: crate
+source: https://github.com/rust-lang/rust, tag 1.99.1, library/compiler-builtins (a package of the Rust tree, not on crates.io)
+license: MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)
+copyright: Copyright (c) 2009-2016 by the contributors listed in CREDITS.TXT | Copyright (c) 2018 Jorge Aparicio | Copyright © 2005-2020 Rich Felker, et al. | Copyright © 1993,2004 Sun Microsystems | Copyright © 2003-2011 David Schultz | Copyright © 2003-2009 Steven G. Kargl | Copyright © 2003-2009 Bruce D. Evans | Copyright © 2008 Stephen L. Moshier | Copyright © 2017-2018 Arm Limited
+source-copyright: Copyright (c) 2021-2022 Alexei Sibidanov (libm/src/math/cbrt.rs); Copyright (c) 2022 Alexei Sibidanov (libm/src/math/hypot.rs)
+toolchain: 1.99.1
+linked-by: library/alloc of rust-lang/rust, tag 1.99.1 (library/Cargo.lock), on aarch64 and x86_64 macOS and Linux
+notice-file: none
+modifications: none; LICENSE.txt is copied from the tag, and LICENSE-LIBM.txt is library/compiler-builtins/libm/LICENSE.txt of the tag under another name. The first copyright line is from LICENSE.txt; the others are from the libm file, for the math functions.

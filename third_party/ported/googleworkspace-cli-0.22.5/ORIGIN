@@ -7,6 +7,7 @@ license: Apache-2.0
 notice-file: none (the tag has no NOTICE file; its only license file is LICENSE)
 modifications: Adapted for rush: these files are part of rush's own binary and differ from the upstream files. Each file header names the upstream files it follows ("Ported in part" or "Generated from"). shared.md is skills/gws-shared/SKILL.md of the tag with its version field replaced by __VERSION__. Line-by-line differences are not listed; compare with the tag.
 files:
+src/google/workspace.rs
 src/google/workspace/account.rs
 src/google/workspace/auth.rs
 src/google/workspace/execute.rs

@@ -1,0 +1,10 @@
+project: miniz_oxide
+version: 0.9.1
+kind: crate
+source: https://crates.io/crates/miniz_oxide/0.9.1
+license: MIT OR Zlib OR Apache-2.0
+copyright: Copyright (c) 2017 Frommi | Copyright (c) 2017-2024 oyvindln | Copyright (c) 2020 Frommi | Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC | Copyright 2013-2014 RAD Game Tools and Valve Software
+toolchain: 1.99.1
+linked-by: library/std of rust-lang/rust, tag 1.99.1 (library/Cargo.lock), on aarch64 and x86_64 macOS and Linux
+notice-file: none
+modifications: none; the license files are copied from the package on crates.io

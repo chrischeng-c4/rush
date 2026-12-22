@@ -1,0 +1,10 @@
+project: memchr
+version: 2.8.3
+kind: crate
+source: https://crates.io/crates/memchr/2.8.3
+license: Unlicense OR MIT
+copyright: Copyright (c) 2015 Andrew Gallant
+toolchain: 1.99.1
+linked-by: library/std of rust-lang/rust, tag 1.99.1 (library/Cargo.lock), on aarch64 and x86_64 macOS and Linux
+notice-file: none
+modifications: none; the license files are copied from the package on crates.io (LICENSE-UNLICENSE is its UNLICENSE under another name)

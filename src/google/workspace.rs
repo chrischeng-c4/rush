@@ -2,6 +2,9 @@
 //! read, `schema`, `generate-skills` and `auth`. Writes and the other helpers
 //! are left to the original. Neither a Discovery document nor an RPC can send
 //! a request outside `https://*.googleapis.com`.
+//! Ported in part from gws (Apache-2.0, Copyright 2026 Google LLC):
+//! crates/google-workspace-cli/src/main.rs (command dispatch, `--api-version`
+//! handling and the message texts).
 use super::{read_bytes, CliOutput, Env, TRANSPORT};
 
 mod account;

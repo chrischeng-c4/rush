@@ -708,6 +708,393 @@ fn rust_std_notice_is_for_the_pinned_toolchain() {
     );
 }
 
+/// The `third_party/rust-std-deps/<channel>/` directories: the packages that the standard
+/// library links, and its Unicode data. Each has an `ORIGIN` file and its license files.
+fn std_dep_dirs() -> Vec<PathBuf> {
+    let channel = pinned_channel();
+    let base = root().join("third_party/rust-std-deps").join(&channel);
+    assert!(
+        base.is_dir(),
+        "no third_party/rust-std-deps/{channel}: list the packages that the standard library \
+         {channel} links (docs/third-party-notices.md, 3.1)"
+    );
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn pinned_channel() -> String {
+    read(&root().join("rust-toolchain.toml"))
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = \""))
+        .and_then(|v| v.strip_suffix('"'))
+        .expect("channel in rust-toolchain.toml")
+        .to_string()
+}
+
+/// The output of a `rustc` of the pinned toolchain. The tests do not use the network: when
+/// the toolchain is not installed, they fail with this message and do not pass.
+fn rustc(args: &[&str]) -> String {
+    let out = common::command("rustc")
+        .args(args)
+        .current_dir(root())
+        .output()
+        .unwrap_or_else(|e| {
+            panic!("rustc cannot run ({e}): the standard library notices are checked against the toolchain")
+        });
+    assert!(out.status.success(), "rustc {args:?} failed");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The `crate name -> version seen in the rlib` of the standard library of the toolchain,
+/// for every rlib that is not a package of the Rust tree itself. The version is `None` when
+/// neither its own rlib nor the one of `std` carries a `/rust/deps/<name>-<version>` path.
+fn toolchain_std_packages() -> BTreeMap<String, Option<String>> {
+    // Packages of the Rust tree: covered by the license of Rust, not listed one by one.
+    // `getopts`, `test`, `proc_macro`, `profiler_builtins` and `rustc_literal_escaper` are in
+    // the toolchain, but an ordinary program does not link them.
+    const IN_TREE: [&str; 16] = [
+        "alloc",
+        "core",
+        "std",
+        "std_detect",
+        "panic_abort",
+        "panic_unwind",
+        "unwind",
+        "sysroot",
+        "rustc_std_workspace_alloc",
+        "rustc_std_workspace_core",
+        "rustc_std_workspace_std",
+        "getopts",
+        "test",
+        "proc_macro",
+        "profiler_builtins",
+        "rustc_literal_escaper",
+    ];
+    let sysroot = rustc(&["--print", "sysroot"]);
+    let verbose = rustc(&["-vV"]);
+    let host = verbose
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .expect("host in rustc -vV");
+    let lib = Path::new(sysroot.trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("lib");
+    assert!(
+        lib.is_dir(),
+        "{} is not a directory: install the pinned toolchain (rust-toolchain.toml) to check the standard library notices",
+        lib.display()
+    );
+    let mut rlibs: BTreeMap<String, String> = BTreeMap::new();
+    for entry in std::fs::read_dir(&lib).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file
+            .strip_prefix("lib")
+            .and_then(|f| f.strip_suffix(".rlib"))
+        else {
+            continue;
+        };
+        let name = stem.rsplit_once('-').map_or(stem, |(n, _)| n).to_string();
+        let bytes = std::fs::read(&path).unwrap();
+        rlibs.insert(name, String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let std_rlib = rlibs.get("std").expect("the rlib of std").clone();
+    rlibs
+        .into_iter()
+        .filter(|(name, _)| !IN_TREE.contains(&name.as_str()))
+        .map(|(name, own)| {
+            let version =
+                version_in_rlib(&own, &name).or_else(|| version_in_rlib(&std_rlib, &name));
+            (name, version)
+        })
+        .collect()
+}
+
+/// The version in the first `/rust/deps/<name>-<version>` path of an rlib.
+fn version_in_rlib(text: &str, name: &str) -> Option<String> {
+    [name.replace('_', "-"), name.to_string()]
+        .iter()
+        .find_map(|n| {
+            let prefix = format!("/rust/deps/{n}-");
+            let at = text.find(&prefix)? + prefix.len();
+            let v: String = text[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
+        })
+}
+
+#[test]
+fn rust_std_notice_matches_the_installed_toolchain() {
+    let channel = pinned_channel();
+    let verbose = rustc(&["-vV"]);
+    let release = verbose
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .expect("release in rustc -vV");
+    let commit = verbose
+        .lines()
+        .find_map(|l| l.strip_prefix("commit-hash: "))
+        .expect("commit-hash in rustc -vV");
+    assert_eq!(
+        release, channel,
+        "rustc is {release}, rust-toolchain.toml pins {channel}"
+    );
+    let origin = read(
+        &root()
+            .join("third_party/rust-std")
+            .join(&channel)
+            .join("ORIGIN"),
+    );
+    let fields = origin_fields(&origin);
+    assert_eq!(
+        field(&fields, "commit"),
+        commit,
+        "third_party/rust-std/{channel}/ORIGIN is for another commit than the toolchain's rustc"
+    );
+    assert_eq!(field(&fields, "version"), channel);
+    for dir in std_dep_dirs() {
+        let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        assert_eq!(
+            field(&fields, "toolchain"),
+            channel,
+            "{} is for another toolchain",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn rust_std_packages_agree_with_the_toolchain() {
+    let installed = toolchain_std_packages();
+    let mut listed: BTreeMap<String, String> = BTreeMap::new();
+    for dir in std_dep_dirs() {
+        let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        if field(&fields, "kind") != "crate" {
+            continue;
+        }
+        listed.insert(
+            field(&fields, "project").replace('-', "_"),
+            field(&fields, "version"),
+        );
+    }
+    let installed_names: BTreeSet<&String> = installed.keys().collect();
+    let listed_names: BTreeSet<&String> = listed.keys().collect();
+    assert_eq!(
+        installed_names, listed_names,
+        "the packages in the rlibs of the toolchain's standard library and the packages in third_party/rust-std-deps differ"
+    );
+    for (name, seen) in &installed {
+        match seen {
+            Some(seen) => assert_eq!(
+                &listed[name], seen,
+                "{name}: the rlib of the toolchain has version {seen}"
+            ),
+            // docs/third-party-notices.md, 3.1: compared with library/Cargo.lock by hand.
+            None => assert!(
+                ["adler2", "compiler_builtins"].contains(&name.as_str()),
+                "{name}: no rlib of the toolchain shows its version, so it is not checked"
+            ),
+        }
+    }
+}
+
+/// A changed `License:` or `Copyright:` line is a difference too, not only a license text.
+#[test]
+fn rust_std_section_is_the_output_of_the_generator() {
+    let notices = notices_text();
+    let mut expected = String::new();
+    push_std_section(&mut expected);
+    let expected = expected
+        .strip_prefix(STD_HEADING)
+        .expect("the heading")
+        .trim();
+    let actual = section(&notices, STD_HEADING);
+    let actual = actual.strip_prefix(STD_HEADING).unwrap_or(actual).trim();
+    if let Some((a, e)) = actual.lines().zip(expected.lines()).find(|(a, e)| a != e) {
+        panic!("THIRD_PARTY_NOTICES has {a:?}, the generator gives {e:?}: regenerate it");
+    }
+    assert!(
+        actual == expected,
+        "the standard library section has another length than the generator's output: regenerate it"
+    );
+}
+
+/// Code inside the standard library with other copyright holders: the math functions of
+/// `compiler_builtins` (libm, in part from musl), `library/backtrace`, and `sync/mpmc`.
+#[test]
+fn rust_std_notice_names_the_holders_of_the_code_inside_its_packages() {
+    let notices = notices_text();
+    let body = section(&notices, STD_HEADING);
+    for line in [
+        "Copyright (c) 2018 Jorge Aparicio",
+        "Copyright © 2005-2020 Rich Felker, et al.",
+        "Copyright © 1993,2004 Sun Microsystems",
+        "Copyright (c) 2014 Alex Crichton",
+        "2019 The Crossbeam Project Developers",
+        "Copyright 2016 The rust-dwarf Developers",
+        "Copyright (c) 2021-2022 Alexei Sibidanov",
+        "Copyright (c) 2022 Alexei Sibidanov",
+    ] {
+        assert!(body.contains(line), "the notices lack {line:?}");
+    }
+    for heading in [
+        "compiler_builtins-0.1.160/LICENSE-LIBM.txt",
+        "backtrace-0.3.76/LICENSE-MIT",
+    ] {
+        assert!(
+            body.contains(&format!("#### rust-std-dep-{heading}\n")),
+            "the notices lack {heading}"
+        );
+    }
+}
+
+#[test]
+fn rust_std_dependencies_carry_their_license_files_and_copyright() {
+    let notices = notices_text();
+    let body = section(&notices, STD_HEADING).to_string();
+    for dir in std_dep_dirs() {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        for key in [
+            "project",
+            "version",
+            "kind",
+            "source",
+            "license",
+            "copyright",
+            "toolchain",
+        ] {
+            assert!(fields.contains_key(key), "{name}: ORIGIN has no {key}:");
+        }
+        let files = license_files(&dir);
+        assert!(!files.is_empty(), "{name}: no license file");
+        let all: String = files.iter().map(|f| read(f)).collect();
+        for line in field(&fields, "copyright").split(" | ") {
+            assert!(
+                all.contains(line),
+                "{name}: the copyright line {line:?} is not in its license files"
+            );
+        }
+        let heading = format!(
+            "### {} {} (Rust standard library dependency)\n",
+            field(&fields, "project"),
+            field(&fields, "version")
+        );
+        assert!(
+            body.contains(&heading),
+            "{name}: no \"{}\" in the notices",
+            heading.trim()
+        );
+        for file in files {
+            let rel = file.strip_prefix(&dir).unwrap().display().to_string();
+            assert!(
+                body.contains(&format!("#### rust-std-dep-{name}/{rel}\n")),
+                "{name}: {rel} is not listed under \"{STD_HEADING}\""
+            );
+            assert!(
+                body.contains(&read(&file)),
+                "{name}: {rel} is not copied unchanged"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_std_notice_covers_the_unicode_data_and_the_expected_packages() {
+    let dirs = std_dep_dirs();
+    let names: BTreeSet<String> = dirs
+        .iter()
+        .map(|d| d.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for expected in [
+        "addr2line",
+        "adler2",
+        "cfg-if",
+        "compiler_builtins",
+        "gimli",
+        "hashbrown",
+        "libc",
+        "memchr",
+        "miniz_oxide",
+        "object",
+        "rustc-demangle",
+    ] {
+        assert!(
+            names.iter().any(|n| n.starts_with(&format!("{expected}-"))),
+            "{expected} is not listed"
+        );
+    }
+    let unicode = dirs
+        .into_iter()
+        .find(|d| {
+            d.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("unicode-data")
+        })
+        .expect("unicode-data directory");
+    let license = read(&unicode.join("LICENSE-UNICODE-3.0"));
+    assert!(
+        license.contains("UNICODE LICENSE V3"),
+        "not the Unicode-3.0 text"
+    );
+    let fields = origin_fields(&read(&unicode.join("ORIGIN")));
+    assert_eq!(field(&fields, "license"), "Unicode-3.0");
+    assert!(field(&fields, "copyright").contains("1991-2024 Unicode, Inc"));
+}
+
+#[test]
+fn gws_test_fixtures_carry_the_apache_license() {
+    let fixture = root().join("tests/fixtures/google/gws-cli/LICENSE");
+    let ported = root().join("third_party/ported/googleworkspace-cli-0.22.5/LICENSE");
+    assert_eq!(
+        read(&fixture),
+        read(&ported),
+        "tests/fixtures/google/gws-cli/LICENSE is missing or differs from third_party/ported"
+    );
+}
+
+#[test]
+fn workspace_rs_is_marked_and_listed_as_ported() {
+    let path = "src/google/workspace.rs";
+    let head: String = read(&root().join(path))
+        .lines()
+        .take(12)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        head.contains("Ported in part from gws"),
+        "{path} has no source mark"
+    );
+    let origin = read(&root().join("third_party/ported/googleworkspace-cli-0.22.5/ORIGIN"));
+    assert!(
+        origin_files(&origin).contains(path),
+        "{path} is not in the ORIGIN file"
+    );
+}
+
+#[test]
+fn docs_state_the_limits_of_the_ported_file_check() {
+    let docs = read(&root().join("docs/third-party-notices.md"));
+    for sentence in ["測試只能偵測有標示來源的檔案", "所有列出的移植檔都已修改"]
+    {
+        assert!(
+            docs.contains(sentence),
+            "docs/third-party-notices.md lacks: {sentence}"
+        );
+    }
+}
+
 #[test]
 fn not_linked_packages_have_their_reason_in_the_notices() {
     let (_, not_linked) = parse_notices(&notices_text());
@@ -816,6 +1203,41 @@ fn push_std_section(out: &mut String) {
         ));
         let version = field(&fields, "version");
         push_license_blocks(out, &format!("rust-std-{version}"), &dir);
+        push_std_dependencies(out, &version);
+    }
+}
+
+/// The packages that the standard library links and its Unicode data, from
+/// `third_party/rust-std-deps/<version>/<name>-<version>/`.
+fn push_std_dependencies(out: &mut String, std_version: &str) {
+    let base = root().join("third_party/rust-std-deps").join(std_version);
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        let mut copyright = field(&fields, "copyright").replace(" | ", "; ");
+        // A copyright line in a source file that the license files do not have.
+        if let Some(line) = fields.get("source-copyright") {
+            copyright.push_str(&format!("; {line}"));
+        }
+        out.push_str(&format!(
+            "### {} {} (Rust standard library dependency)\nSource: {}\nCopyright: {}\nLicense: {}\nLinked into: {}\nChanges: {}\n\n",
+            field(&fields, "project"),
+            field(&fields, "version"),
+            field(&fields, "source"),
+            copyright,
+            field(&fields, "license"),
+            field(&fields, "linked-by"),
+            field(&fields, "modifications"),
+        ));
+        push_license_blocks(out, &format!("rust-std-dep-{name}"), &dir);
     }
 }
 
