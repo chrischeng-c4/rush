@@ -295,8 +295,8 @@ fn the_state_of_the_repository_is_named() {
     ok(&f, &["add", "-N", "b"]);
     assert_eq!(reason_of(&f, "git status --short"), ["status state"]);
     assert_eq!(
-        reason_of(&f, "git stash list; git"),
-        ["stash command", "none command"]
+        reason_of(&f, "git -c a.b=c status; git"),
+        ["status global-option", "none command"]
     );
     file(&f, ".gitattributes", "* text\n");
     ok(&f, &["add", "b", ".gitattributes"]);
