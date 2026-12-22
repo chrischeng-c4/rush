@@ -73,7 +73,7 @@ agent 路徑（非互動、stdout 不是 TTY；`worktree add` 例外），且 `g
   - (b) **沒有 racy 檢查。** 官方 git 對「檔案 mtime 不早於 index 寫入時間」的項目會改比內容。腳本用未來的 mtime 搭配 `core.trustctime=false` 構造出這個條件：官方顯示 ` M`，rush 沒有。自然發生需要在同一個時間戳內修改，APFS 是 ns 精度，機率很低。`worktree_apfs.rs` 的 clone 路徑已有 racy 與 ctime 檢查，`read.rs` 沒有。
   - 影響：`status`、`diff` 顯示沒有變更；`switch`／`checkout` 的乾淨檢查通過後覆寫檔案（已重現）；`worktree remove` 的乾淨檢查通過後刪掉整個 worktree（已重現）。`worktree add` 的 APFS clone 另有含 ctime 的檢查，漏掉的檔案改由物件寫出，不受影響。
 - **原生 `status` 不回寫 index 的 stat 資料。** 檔案被 `touch`、解壓或複製後，官方 git 重算一次就寫回；rush 每次都重讀全部內容（6 萬檔：每次 2.7 CPU 秒，官方 git 之後每次 0.48 秒）。
-- **`index.lock` 沒有 signal 清理**（讀碼，未做當機測試）。它靠 Rust 的 `Drop` 刪除，行程被 `SIGTERM` 終止時不會執行。rush 也不呼叫 `fsync`，但官方 git 預設的 `core.fsync` 同樣不 fsync loose object 與 index，`SIGKILL` 下兩者都會留下 lock。比較大的寫入風險是 `switch` 做到一半（#48）。
+- **`index.lock` 沒有 signal 清理**（讀碼，未做當機測試）。它靠 Rust 的 `Drop` 刪除，行程被 `SIGTERM` 終止時不會執行。rush 也不呼叫 `fsync`，但官方 git 預設的 `core.fsync` 同樣不 fsync loose object 與 index，`SIGKILL` 下兩者都會留下 lock。比較大的寫入風險是 `switch` 做到一半（#48）。（signal 清理已由 [#197](https://github.com/chrischeng-c4/rush/issues/197) 加上，設計見 [015](../issues/015-git-writes-and-network.md)。）
 
 ### 1.4 APFS worktree
 
