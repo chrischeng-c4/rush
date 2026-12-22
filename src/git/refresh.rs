@@ -298,6 +298,52 @@ mod tests {
         assert!(!refresh.is_safe(now, now, now));
     }
 
+    /// A file that looks changed can get its old size back in the same second.
+    #[test]
+    fn a_changed_file_that_may_change_back_counts_as_recent() {
+        let path = std::env::temp_dir().join(format!("rush-refresh-back-{}", std::process::id()));
+        let mut refresh = Refresh::new();
+        std::fs::write(&path, "x").unwrap();
+        let added = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, "longer").unwrap();
+        let now = std::fs::metadata(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut index = crate::git::index::GitIndex::default();
+        for name in [b"a", b"b"] {
+            index.entries.push(
+                crate::git::write::build_index_entry(name.to_vec(), &added, Oid([0; 20])).unwrap(),
+            );
+        }
+        // this one was added long ago, and a file cannot get such a change time again
+        index.entries[1].ctime_sec -= 100;
+        let added = index.entries[0].mtime_sec;
+        let file = IndexFile::for_test(index);
+        refresh.changed(&file, 1, &now);
+        assert!(refresh.recent.is_empty());
+        refresh.changed(&file, 0, &now);
+        assert_eq!(refresh.recent, [added]);
+        assert!(refresh.changed.is_empty());
+    }
+
+    #[test]
+    fn no_lock_is_taken_for_a_write_that_is_not_safe() {
+        let dir = std::env::temp_dir().join(format!("rush-refresh-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = crate::git::index::GitIndex::default().serialize_v2();
+        std::fs::write(dir.join("index"), old).unwrap();
+        let file = IndexFile::load(&dir).unwrap();
+        // to make and remove a lock changes the time of the folder
+        let time = UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let times = std::fs::FileTimes::new().set_modified(time);
+        std::fs::File::open(&dir).unwrap().set_times(times).unwrap();
+        with(&[clock() - 3]).replace(&dir, &file, b"new");
+        let after = std::fs::metadata(&dir).unwrap().mtime();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(after, 1000);
+    }
+
     #[test]
     fn signals_wait_until_the_lock_is_gone() {
         let blocked = |signal| unsafe {

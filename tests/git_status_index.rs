@@ -291,6 +291,23 @@ fn hooks_and_shared_repositories_are_left_to_git() {
     }
 }
 
+/// Git cannot write there either, so to give it the command would only run the status twice.
+#[test]
+fn a_git_folder_that_cannot_be_written_is_not_left_to_git() {
+    let r = repo(&[("core.hooksPath", "/nonexistent")]);
+    make_racy(&r);
+    settle();
+    let mode = |mode| {
+        let path = r.0.join(".git");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    let got = native(&r.0, &[]);
+    mode(0o755);
+    assert_eq!((got.code, got.stdout.as_str()), (0, ""));
+    assert_eq!(native(&r.0, &[]).code, 125, "now git can write");
+}
+
 #[test]
 fn a_damaged_index_is_not_made_valid() {
     let r = repo(&[]);
