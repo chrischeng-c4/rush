@@ -622,3 +622,17 @@ fn many_crashes_of_zsh_fail() {
         env.run(ZSH, "kill -11 $$", &[]);
     }
 }
+
+/// This is how it was seen in CI: rush gave the command to zsh, and SIGKILL ended it.
+#[test]
+fn a_kill_of_the_zsh_that_rush_started_is_run_again() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("zsh-handed-kill", "");
+    let once = env.fx.dir.join("once");
+    let command = "mkdir \"$ONCE\" 2>/dev/null && kill -9 $$; echo end $x:h";
+    let (seen, route) = env.run(RUSH, command, &[("ONCE", once.to_str().unwrap())]);
+    assert!(route.starts_with("zsh\t"), "{route}");
+    assert_eq!((seen.stdout.as_str(), seen.code), ("end .\n", 0));
+}

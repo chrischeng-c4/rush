@@ -78,19 +78,27 @@ macOS 內建的 zsh 偶爾在結束時以 SIGSEGV 或 SIGKILL 終止（[#208](ht
 
 2026-12-22 以同一條命令交錯執行，各 1,626 次：直接執行 zsh 當 1 次，只做 `exec` 的 C 程式 1 次，先配置 8 MB 再 `exec` 2 次，經過 rush 0 次（另一輪不交錯：經過 rush 2,006 次中 7 次，直接執行 3,011 次中 0 次；發生率隨時間差變動）。交給 zsh 時的環境變數、資源限制、檔案描述子和 signal 設定也和直接執行相同。審查者另外交錯執行各 1,840 次：直接 2 次，`exec` 2 次，經過 rush 3 次。
 
-CI 的 macOS 26.7.3 發生得更多，而且有兩種 signal。完全不經過 rush，交錯執行各 11,534 次：
+CI 的 macOS 26.7.3 發生得更多，而且有兩種 signal。交錯執行，每次 4 個同時執行，各 5,359 次：
 
-| 方式 | SIGSEGV | SIGKILL |
-|---|---|---|
-| 直接執行 zsh | 64 | 71 |
-| C 程式 `exec` zsh | 60 | 72 |
-| 先配置 8 MB 再 `exec` | 65 | 69 |
+| 方式 | SIGKILL | SIGSEGV | 其他 |
+|---|---|---|---|
+| 經過 rush | 42 | 36 | SIGABRT 1 |
+| 經過 rush，不寫 trace | 38 | 54 | 0 |
+| 直接執行 zsh | 56 | 48 | 0 |
+| C 程式 `exec` zsh | 34 | 45 | 0 |
+| 先配置 8 MB 再 `exec` | 45 | 55 | 0 |
 
-系統為什麼有時改用 SIGKILL 沒有查明；CI 上沒有找到對應的當機報告。
+經過 rush 是 1.60%，不經過 rush 是 1.76%，看不出差別。另一輪沒有 rush 的量測（各 11,534 次）是 1.1% 到 1.2%。
+
+還沒有解釋的：
+
+- 系統為什麼有時用 SIGKILL。CI 的當機報告沒有完整檢查。
+- 最近 38 次 CI 有 5 次因這條命令失敗，比上面的機率高。在 CI 上單獨重複這個測試 25 次，失敗 1 次。
+- 那一次 SIGABRT 是哪個程式。它不在重跑規則內，再發生會照常失敗。
 
 這些測試會用 `kill -11` 故意終止程式，所以 `~/Library/Logs/DiagnosticReports` 會多出 zsh 和 rush 的當機報告。最上層是 `__kill` 的是測試產生的；zsh 這個缺陷的最上層是 `getlinknode`。
 
-所以 `tests/common/zsh.rs` 在「最後執行的是 zsh，而且結果是 SIGSEGV 或 SIGKILL」時重跑，最多三次，並在測試輸出（包含 CI）印出 `zsh crashed`。連續三次都當、同一個測試超過五次、其他 signal，或 Rush 自己執行時當掉，都照常算失敗。
+所以 `tests/common/zsh.rs` 在「最後執行的是 zsh，而且結果是 SIGSEGV 或 SIGKILL」時重跑，最多三次，並在測試輸出（包含 CI）印出 `zsh crashed`，以及是直接執行還是經過 rush。如果之後幾乎都是經過 rush，就要重查。連續三次都當、同一個測試超過五次、其他 signal，或 Rush 自己執行時當掉，都照常算失敗。
 
 ## P1 如何驗收
 

@@ -252,7 +252,7 @@ impl Env {
             // not `eprintln!`: the output of a test that passes is hidden
             let _ = writeln!(
                 std::io::stderr(),
-                "zsh crashed (signal {}), run {tries} of 3: {command:?}",
+                "zsh crashed (signal {}, started by {shell}), run {tries} of 3: {command:?}",
                 -seen.code
             );
             let crashes = self.crashes.fetch_add(1, Ordering::Relaxed) + 1;
