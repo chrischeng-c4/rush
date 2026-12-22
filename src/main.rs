@@ -19,6 +19,7 @@ mod editor;
 mod env_boot;
 mod expand;
 pub mod form;
+mod forge;
 mod forward;
 mod fs_tools;
 mod gcloud;
