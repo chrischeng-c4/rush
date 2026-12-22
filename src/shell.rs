@@ -2417,6 +2417,7 @@ impl Shell {
                     self.restore(saved);
                     return Ok(Launch::Done(125));
                 }
+                crate::git::fallback::report(&argv);
             }
         }
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh") {

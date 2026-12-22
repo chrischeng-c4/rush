@@ -245,7 +245,12 @@ fn each_reason_is_named() {
         ("status.branch", "true", "status", "config-status"),
         ("log.date", "iso", "log", "config-log"),
         ("core.autocrlf", "input", "status", "config-crlf"),
-        ("core.excludesFile", "/none", "status", "config-excludes"),
+        (
+            "core.excludesFile",
+            "/none",
+            "status --short",
+            "config-excludes",
+        ),
         ("core.checkStat", "minimal", "status", "config-stat"),
         ("branch.sort", "refname", "branch", "config-branch-sort"),
         ("grep.lineNumber", "true", "grep x", "config-grep"),

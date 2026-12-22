@@ -169,11 +169,11 @@ When native git gives a command to the official git, the client sends one more d
 | `paused` | A native write that is off until it is fixed ([epic #193](https://github.com/chrischeng-c4/rush/issues/193)) |
 | `command` | Rush has no native form of the subcommand |
 | `global-option` | An option before the subcommand, such as `-c` |
-| `arguments` | An option or argument that the native form does not take, including a revision it does not resolve |
+| `arguments` | An option or argument that the native form does not take, including most revisions that it does not resolve |
 | `state` | The arguments are fine; the content or state of the repository is not |
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
-| `bare`, `hook` | A bare repository; a hook that git must run |
+| `bare`, `hook`, `attributes` | A bare repository; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
 | `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit`, `worktree`; `config-file` is a file that rush cannot read |
 | `panic` | A fault in native git |

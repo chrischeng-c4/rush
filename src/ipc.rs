@@ -1101,6 +1101,13 @@ pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: boo
     ts
 }
 
+/// Native git left a command to the official git. Both values are names from
+/// `git::fallback`.
+pub fn send_git_fallback(command: &'static str, reason: &'static str) {
+    let msg = format!(r#"{{"ev":"git","command":"{command}","reason":"{reason}"}}"#);
+    send_dgram_nonblock(&daemon_dir(None).join("telem.sock"), msg.as_bytes());
+}
+
 pub fn send_telem_exec_upgrade(route: &str) {
     let dir = daemon_dir(None);
     let sock_path = dir.join("telem.sock");
@@ -1613,6 +1620,18 @@ fn print_human_stats(st: &Json) {
                 let reason = fb.get_str("reason").unwrap_or("");
                 let count = fb.get_u64("count").unwrap_or(0);
                 let _ = writeln!(out, "  {count:>6}  {reason}");
+            }
+        }
+    }
+
+    if let Some(list) = st.get("git_fallbacks").and_then(|v| v.as_array()) {
+        if !list.is_empty() {
+            let _ = writeln!(out, "\nnative git left to git:");
+            for f in list {
+                let count = f.get_u64("count").unwrap_or(0);
+                let command = f.get_str("command").unwrap_or("");
+                let reason = f.get_str("reason").unwrap_or("");
+                let _ = writeln!(out, "  {count:>6}  {command:<13}  {reason}");
             }
         }
     }

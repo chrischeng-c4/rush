@@ -313,7 +313,9 @@ mod imp {
         total_gate_wait_us: u64,
         sessions: HashMap<String, SessionStats>,
         forms: HashMap<(String, String), FormStats>, // (form, route) -> stats
-        fallbacks: HashMap<String, u64>,             // reason -> count
+        /// (subcommand, reason) -> count of commands that native git left to git
+        git_fallbacks: HashMap<(String, String), u64>,
+        fallbacks: HashMap<String, u64>, // reason -> count
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
         replies: HashMap<i32, PendingReply>,
@@ -357,6 +359,7 @@ mod imp {
                 total_gate_wait_us: 0,
                 sessions: HashMap::new(),
                 forms: HashMap::new(),
+                git_fallbacks: HashMap::new(),
                 fallbacks: HashMap::new(),
                 active_cmds: HashMap::new(),
                 clients: HashMap::new(),
@@ -435,6 +438,19 @@ mod imp {
                 })
                 .collect();
 
+            let mut git_list: Vec<_> = self.git_fallbacks.iter().collect();
+            git_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let git_fallbacks_json = git_list
+                .into_iter()
+                .map(|((command, reason), &count)| {
+                    Json::Object(vec![
+                        ("command".into(), Json::Str(command.clone())),
+                        ("reason".into(), Json::Str(reason.clone())),
+                        ("count".into(), number(count)),
+                    ])
+                })
+                .collect();
+
             let mut summary = Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
                 ("build".into(), ipc::identity()),
@@ -500,6 +516,7 @@ mod imp {
                 ("sessions".into(), Json::Array(sessions_json)),
                 ("top_forms".into(), Json::Array(top_forms_json)),
                 ("top_fallbacks".into(), Json::Array(top_fallbacks_json)),
+                ("git_fallbacks".into(), Json::Array(git_fallbacks_json)),
             ]);
             if let (Json::Object(fields), Some(result)) = (&mut summary, self.import) {
                 fields.push(("import".into(), Json::Str(result.into())));
@@ -561,6 +578,7 @@ mod imp {
                 Some("start") => self.record_start(kq, &msg),
                 Some("exec") => self.record_exec_upgrade(kq, &msg),
                 Some("end") => self.record_end(&msg),
+                Some("git") => self.record_git(&msg),
                 _ => {}
             }
         }
@@ -628,6 +646,24 @@ mod imp {
                 self.active_cmds.insert(pid, cmd);
             }
             self.dirty = true;
+        }
+
+        fn record_git(&mut self, msg: &Json) {
+            let name = |key: &str| {
+                msg.get_str(key)
+                    .filter(|v| (1..=32).contains(&v.len()))
+                    .filter(|v| v.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
+                    .map(str::to_string)
+            };
+            let (Some(command), Some(reason)) = (name("command"), name("reason")) else {
+                return;
+            };
+            let key = (command, reason);
+            // the real names are far fewer
+            if self.git_fallbacks.len() < 1000 || self.git_fallbacks.contains_key(&key) {
+                *self.git_fallbacks.entry(key).or_insert(0) += 1;
+                self.dirty = true;
+            }
         }
 
         fn record_exec_upgrade(&mut self, kq: i32, msg: &Json) {
@@ -939,6 +975,7 @@ mod imp {
                     self.total_gate_wait_us = 0;
                     self.forms.clear();
                     self.fallbacks.clear();
+                    self.git_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }
@@ -1058,6 +1095,7 @@ mod imp {
                     self.total_gate_wait_us = 0;
                     self.forms.clear();
                     self.fallbacks.clear();
+                    self.git_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }

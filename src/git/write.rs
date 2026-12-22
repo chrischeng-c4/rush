@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::git::config::{
     has_executable_hook, has_risky_gitattributes, parse_bool, EnvView, GitConfig,
 };
+use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
 use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
 use crate::git::read::{
@@ -129,12 +130,12 @@ fn index_lock_conflict_result(repo: &GitRepo) -> Option<GitExecResult> {
 // ===========================================================================
 
 fn has_write_config_hazards(repo: &GitRepo) -> bool {
-    repo.config.bare
-        || repo.config.has_crlf_config
-        || repo.config.has_filter_config
-        || repo.config.has_attributes_file
-        || repo.config.has_weak_stat_config
-        || !repo.config.file_mode
+    gate(repo.config.bare, "bare")
+        || gate(repo.config.has_crlf_config, "config-crlf")
+        || gate(repo.config.has_filter_config, "config-filter")
+        || gate(repo.config.has_attributes_file, "config-attributes")
+        || gate(repo.config.has_weak_stat_config, "config-stat")
+        || gate(!repo.config.file_mode, "config-file-mode")
 }
 
 fn has_in_progress_state(git_dir: &Path) -> bool {
@@ -394,6 +395,7 @@ pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExec
         targets.push((norm, full));
     }
 
+    stage("state");
     // Check existing index & attributes BEFORE acquiring lock.
     let mut index = GitIndex::load(&repo.git_dir).ok()?;
     if index.has_conflicts
@@ -409,7 +411,10 @@ pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExec
     for (p, _) in &targets {
         tracked_paths.push(p.as_bytes());
     }
-    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+    if gate(
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+        "attributes",
+    ) {
         return None;
     }
 
@@ -420,7 +425,7 @@ pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExec
         .iter()
         .any(|(p, _)| !tracked_set.contains(p.as_bytes()));
     if any_new {
-        if repo.config.has_excludes_file {
+        if gate(repo.config.has_excludes_file, "config-excludes") {
             return None;
         }
         // Every new target is checked against every ignore source of git: the global
@@ -565,10 +570,10 @@ fn is_path_possibly_ignored(
 
 pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
-        || repo.config.has_hooks_path
-        || repo.config.commit_gpgsign
-        || repo.config.has_commit_template
-        || repo.config.has_core_abbrev
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.commit_gpgsign, "config-commit")
+        || gate(repo.config.has_commit_template, "config-commit")
+        || gate(repo.config.has_core_abbrev, "config-abbrev")
         || has_in_progress_state(&repo.git_dir)
     {
         return None;
@@ -630,7 +635,10 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
             "post-commit",
         ]
     };
-    if has_executable_hook(&repo.common_dir, hooks_to_check) {
+    if gate(
+        has_executable_hook(&repo.common_dir, hooks_to_check),
+        "hook",
+    ) {
         return None;
     }
 
@@ -673,7 +681,10 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     }
 
     let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+    if gate(
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+        "attributes",
+    ) {
         return None;
     }
 
@@ -1088,9 +1099,12 @@ fn create_and_switch_branch(
     env: &EnvView,
 ) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
-        || repo.config.has_hooks_path
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
         || has_in_progress_state(&repo.git_dir)
-        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+        || gate(
+            has_executable_hook(&repo.common_dir, &["post-checkout"]),
+            "hook",
+        )
     {
         return None;
     }
@@ -1196,9 +1210,12 @@ fn switch_existing_branch(
     env: &EnvView,
 ) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
-        || repo.config.has_hooks_path
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
         || has_in_progress_state(&repo.git_dir)
-        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+        || gate(
+            has_executable_hook(&repo.common_dir, &["post-checkout"]),
+            "hook",
+        )
     {
         return None;
     }
@@ -1241,7 +1258,10 @@ fn switch_existing_branch(
     }
 
     let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+    if gate(
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+        "attributes",
+    ) {
         return None;
     }
 
@@ -1409,10 +1429,11 @@ fn cmd_worktree_list(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     if !args.is_empty() {
         return None;
     }
-    if repo.config.has_core_abbrev {
+    if gate(repo.config.has_core_abbrev, "config-abbrev") {
         return None;
     }
 
+    stage("state");
     let mut rows: Vec<(String, String)> = Vec::new();
 
     // 1. Main worktree
@@ -1649,14 +1670,19 @@ fn is_remote_tracking_start_point(repo: &GitRepo, spec: &str) -> Option<bool> {
 
 fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
-        || repo.config.has_hooks_path
-        || repo.config.has_core_abbrev
-        || repo
-            .config
-            .get("worktree.userelativepaths")
-            .and_then(parse_bool)
-            == Some(true)
-        || has_executable_hook(&repo.common_dir, &["post-checkout"])
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.has_core_abbrev, "config-abbrev")
+        || gate(
+            repo.config
+                .get("worktree.userelativepaths")
+                .and_then(parse_bool)
+                == Some(true),
+            "config-worktree",
+        )
+        || gate(
+            has_executable_hook(&repo.common_dir, &["post-checkout"]),
+            "hook",
+        )
     {
         return None;
     }
@@ -1773,6 +1799,7 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
         }
     };
 
+    stage("state");
     let (target_oid, action) = match mode {
         WorktreeAddMode::ExistingBranch { branch } => {
             if !is_valid_branch_name(branch) {
@@ -1879,7 +1906,10 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
         }
     }
     let tree_paths: Vec<&[u8]> = tree_map.keys().map(|k| k.as_slice()).collect();
-    if has_risky_gitattributes(repo.work_tree.as_deref(), &repo.common_dir, &tree_paths) {
+    if gate(
+        has_risky_gitattributes(repo.work_tree.as_deref(), &repo.common_dir, &tree_paths),
+        "attributes",
+    ) {
         return None;
     }
     // Check if `.gitattributes` inside target tree has risky attributes!
@@ -2176,7 +2206,9 @@ fn open_local_remote_store(
 }
 
 pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
-    if repo.config.has_hooks_path || repo.config.has_core_abbrev {
+    if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.has_core_abbrev, "config-abbrev")
+    {
         return None;
     }
 
@@ -2404,9 +2436,9 @@ fn push_target_is_plain(
 }
 
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
-    if repo.config.has_hooks_path
-        || repo.config.has_core_abbrev
-        || has_executable_hook(&repo.common_dir, &["pre-push"])
+    if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.has_core_abbrev, "config-abbrev")
+        || gate(has_executable_hook(&repo.common_dir, &["pre-push"]), "hook")
     {
         return None;
     }
@@ -2425,6 +2457,7 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         return None;
     }
 
+    stage("state");
     let cur_branch = match repo.store.read_head().ok()? {
         HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
         HeadRef::Detached(_) => None,

@@ -17,6 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::git::config::{has_risky_gitattributes, EnvView};
+use crate::git::fallback::{gate, part, stage};
 use crate::git::index::{FileStat, GitIndex, IndexEntry, IndexFile};
 use crate::git::objects::{
     hash_blob, parse_tree, Commit, HeadRef, ObjType, Oid, RefTarget, Signature, TreeEntry,
@@ -198,7 +199,7 @@ pub fn cmd_rev_parse(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 abbrev_ref = true;
             }
             "--short" => {
-                if abbrev_ref || repo.config.has_core_abbrev {
+                if abbrev_ref || gate(repo.config.has_core_abbrev, "config-abbrev") {
                     return None;
                 }
                 short_len = Some(None);
@@ -375,6 +376,7 @@ pub fn cmd_ls_files(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         pathspecs.push(normalize_simple_pathspec(a, &repo.prefix)?);
     }
 
+    crate::git::fallback::stage("state");
     let index = GitIndex::load(&repo.git_dir).ok()?;
     if index.has_sparse_or_split {
         return None;
@@ -468,6 +470,7 @@ pub fn cmd_ls_tree(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     let rev = tree_ish?;
     let rev_oid = repo.store.resolve_rev(rev).ok()??;
     let root_tree_oid = repo.store.resolve_tree(&rev_oid).ok()?;
+    stage("state");
 
     // Scope to cwd prefix subtree
     let base_tree_oid = if repo.prefix.is_empty() {
@@ -668,7 +671,9 @@ fn emit_tree_entry(
 // ===========================================================================
 
 pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
-    if repo.config.color_always_branch || repo.config.has_branch_sort {
+    if gate(repo.config.color_always_branch, "config-color")
+        || gate(repo.config.has_branch_sort, "config-branch-sort")
+    {
         return None;
     }
 
@@ -700,6 +705,7 @@ pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         if saw_list || list_remotes {
             return None;
         }
+        stage("state");
         let mut out = Vec::new();
         if let HeadRef::Symbolic(refname) = repo.store.read_head().ok()? {
             if let Some(short) = refname.strip_prefix("refs/heads/") {
@@ -710,6 +716,7 @@ pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return ok_result(out);
     }
 
+    stage("state");
     let head = repo.store.read_head().ok()?;
     let current_branch = match &head {
         HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
@@ -802,12 +809,12 @@ pub(crate) enum UntrackedMode {
 
 pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     let may_lock = optional_locks(env)?;
-    if repo.config.bare
-        || repo.config.has_status_config
-        || repo.config.has_crlf_config
-        || repo.config.has_attributes_file
-        || repo.config.has_weak_stat_config
-        || !repo.config.file_mode
+    if gate(repo.config.bare, "bare")
+        || gate(repo.config.has_status_config, "config-status")
+        || gate(repo.config.has_crlf_config, "config-crlf")
+        || gate(repo.config.has_attributes_file, "config-attributes")
+        || gate(repo.config.has_weak_stat_config, "config-stat")
+        || gate(!repo.config.file_mode, "config-file-mode")
     {
         return None;
     }
@@ -843,12 +850,13 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
         // Long human-readable `git status` -> fallback.
         return None;
     }
-    if short && !porcelain && repo.config.color_always_status {
+    if short && !porcelain && gate(repo.config.color_always_status, "config-color") {
         return None;
     }
-    if untracked != UntrackedMode::No && repo.config.has_excludes_file {
+    if untracked != UntrackedMode::No && gate(repo.config.has_excludes_file, "config-excludes") {
         return None;
     }
+    stage("state");
 
     let wt = repo.work_tree.as_ref()?;
     let file = IndexFile::load(&repo.git_dir).ok()?;
@@ -862,7 +870,10 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     }
 
     let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-    if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+    if gate(
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+        "attributes",
+    ) {
         return None;
     }
 
@@ -1057,7 +1068,7 @@ fn compare_entry(
         if !meta.is_dir() {
             return None;
         }
-        return check_submodule_dirty(&full_path, &entry.oid).map(|status| (status, None));
+        return part(|| check_submodule_dirty(&full_path, &entry.oid)).map(|status| (status, None));
     }
 
     // Symlink (`120000`)
@@ -1106,7 +1117,7 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
         Ok(Some(r)) => r,
         _ => return None,
     };
-    if sub_repo.config.has_weak_stat_config {
+    if gate(sub_repo.config.has_weak_stat_config, "config-stat") {
         return None;
     }
     let sub_head = sub_repo.store.resolve_rev("HEAD").ok()??;
@@ -1506,7 +1517,9 @@ pub(crate) fn walk_untracked(
 // ===========================================================================
 
 pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
-    if repo.config.color_always_log || repo.config.has_log_config {
+    if gate(repo.config.color_always_log, "config-color")
+        || gate(repo.config.has_log_config, "config-log")
+    {
         return None;
     }
 
@@ -1575,7 +1588,10 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     if !no_patch && !stat && !name_only {
         return None;
     }
-    if (stat || name_only) && (repo.config.has_diff_config || repo.config.color_always_diff) {
+    if (stat || name_only)
+        && (gate(repo.config.has_diff_config, "config-diff")
+            || gate(repo.config.color_always_diff, "config-color"))
+    {
         return None;
     }
 
@@ -1597,10 +1613,13 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return None;
     }
 
+    stage("state");
     let mut out = Vec::new();
     match &format {
         Some(spec) => {
-            if matches!(spec, PrettySpec::OnelineShort) && repo.config.has_core_abbrev {
+            if matches!(spec, PrettySpec::OnelineShort)
+                && gate(repo.config.has_core_abbrev, "config-abbrev")
+            {
                 return None;
             }
             format_commit(repo, &oid, &commit, spec, &mut out)?;
@@ -1631,7 +1650,10 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     if stat {
         if let Some(wt) = &repo.work_tree {
             let paths: Vec<&[u8]> = new_tree.keys().map(|k| k.as_slice()).collect();
-            if has_risky_gitattributes(Some(wt), &repo.common_dir, &paths) {
+            if gate(
+                has_risky_gitattributes(Some(wt), &repo.common_dir, &paths),
+                "attributes",
+            ) {
                 return None;
             }
         }
@@ -1688,12 +1710,12 @@ struct FileChange {
 }
 
 pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
-    if repo.config.has_diff_config
-        || repo.config.color_always_diff
-        || repo.config.has_crlf_config
-        || repo.config.has_attributes_file
-        || repo.config.has_weak_stat_config
-        || !repo.config.file_mode
+    if gate(repo.config.has_diff_config, "config-diff")
+        || gate(repo.config.color_always_diff, "config-color")
+        || gate(repo.config.has_crlf_config, "config-crlf")
+        || gate(repo.config.has_attributes_file, "config-attributes")
+        || gate(repo.config.has_weak_stat_config, "config-stat")
+        || gate(!repo.config.file_mode, "config-file-mode")
     {
         return None;
     }
@@ -1763,7 +1785,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
-    if matches!(mode, DiffMode::Unified(_)) && repo.config.has_core_abbrev {
+    if matches!(mode, DiffMode::Unified(_)) && gate(repo.config.has_core_abbrev, "config-abbrev") {
         return None;
     }
 
@@ -1780,18 +1802,23 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
         let oid1 = repo.store.resolve_rev(revs[0]).ok()??;
         let oid2 = repo.store.resolve_rev(revs[1]).ok()??;
+        stage("state");
         let t1 = repo.store.resolve_tree(&oid1).ok()?;
         let t2 = repo.store.resolve_tree(&oid2).ok()?;
         let m1 = repo.store.flatten_tree(&t1).ok()?;
         let m2 = repo.store.flatten_tree(&t2).ok()?;
         if let Some(wt) = &repo.work_tree {
             let paths: Vec<&[u8]> = m2.keys().map(|k| k.as_slice()).collect();
-            if has_risky_gitattributes(Some(wt), &repo.common_dir, &paths) {
+            if gate(
+                has_risky_gitattributes(Some(wt), &repo.common_dir, &paths),
+                "attributes",
+            ) {
                 return None;
             }
         }
         compute_tree_to_tree_diff(repo, &m1, &m2, &pathspecs, need_content)?
     } else if cached {
+        stage("state");
         let index = GitIndex::load(&repo.git_dir).ok()?;
         if index.has_conflicts
             || index.has_sparse_or_split
@@ -1801,7 +1828,10 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             return None;
         }
         let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-        if has_risky_gitattributes(repo.work_tree.as_deref(), &repo.common_dir, &tracked_paths) {
+        if gate(
+            has_risky_gitattributes(repo.work_tree.as_deref(), &repo.common_dir, &tracked_paths),
+            "attributes",
+        ) {
             return None;
         }
         let base_map = if let Some(rev) = revs.first() {
@@ -1823,6 +1853,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
         compute_tree_to_tree_diff(repo, &base_map, &idx_tree, &pathspecs, need_content)?
     } else if revs.len() == 1 {
+        stage("state");
         let wt = repo.work_tree.as_ref()?;
         let index = GitIndex::load(&repo.git_dir).ok()?;
         if index.has_conflicts
@@ -1833,7 +1864,10 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             return None;
         }
         let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-        if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+        if gate(
+            has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+            "attributes",
+        ) {
             return None;
         }
         let oid = repo.store.resolve_rev(revs[0]).ok()??;
@@ -1842,6 +1876,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         compute_tree_to_worktree_diff(repo, wt, &base_map, &index, &pathspecs, need_content)?
     } else {
         // Index vs worktree
+        stage("state");
         let wt = repo.work_tree.as_ref()?;
         let index = GitIndex::load(&repo.git_dir).ok()?;
         if index.has_conflicts
@@ -1852,7 +1887,10 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             return None;
         }
         let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-        if has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths) {
+        if gate(
+            has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+            "attributes",
+        ) {
             return None;
         }
         compute_index_to_worktree_diff(repo, wt, &index, &pathspecs, need_content)?
@@ -2036,7 +2074,7 @@ fn compute_index_to_worktree_diff(
         };
 
         if entry.mode == 0o160000 {
-            if check_submodule_dirty(&full_path, &entry.oid)? != b' ' {
+            if part(|| check_submodule_dirty(&full_path, &entry.oid))? != b' ' {
                 // Dirty submodule diff formatting -> fallback.
                 return None;
             }
@@ -2210,7 +2248,7 @@ fn compute_tree_to_worktree_diff(
                 if bm == 0o160000 || entry.mode == 0o160000 {
                     if bm != entry.mode
                         || bo != entry.oid
-                        || check_submodule_dirty(&full_path, &bo)? != b' '
+                        || part(|| check_submodule_dirty(&full_path, &bo))? != b' '
                     {
                         return None;
                     }
@@ -2905,7 +2943,9 @@ fn validate_format_placeholders(fmt: &str) -> Option<()> {
 }
 
 pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
-    if repo.config.color_always_log || repo.config.has_log_config {
+    if gate(repo.config.color_always_log, "config-color")
+        || gate(repo.config.has_log_config, "config-log")
+    {
         return None;
     }
 
@@ -2958,7 +2998,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     }
 
     // Check if core.abbrev could affect output
-    if repo.config.has_core_abbrev
+    if gate(repo.config.has_core_abbrev, "config-abbrev")
         && (matches!(&format, Some(PrettySpec::OnelineShort))
             || matches!(
                 &format,
@@ -2986,6 +3026,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     };
 
     let start_oid = repo.store.resolve_rev(include_rev).ok()??;
+    stage("state");
     let start_peeled = repo.store.peel_tags(&start_oid).ok()?;
 
     // Mark all commits reachable from `exclude_rev` as uninteresting.
@@ -3547,7 +3588,10 @@ impl GrepMatcher {
 }
 
 pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
-    if repo.config.bare || repo.config.has_grep_config || repo.config.color_always_grep {
+    if gate(repo.config.bare, "bare")
+        || gate(repo.config.has_grep_config, "config-grep")
+        || gate(repo.config.color_always_grep, "config-color")
+    {
         return None;
     }
 
@@ -3652,6 +3696,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         let re = rush_regex::compile(&pat, ere, icase, utf8)?;
         GrepMatcher::Regex(re)
     };
+    stage("state");
 
     let mut pathspecs = Vec::with_capacity(raw_paths.len());
     for p in raw_paths {
