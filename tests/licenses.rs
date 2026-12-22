@@ -1137,6 +1137,36 @@ fn push_std_section(out: &mut String) {
         ));
         let version = field(&fields, "version");
         push_license_blocks(out, &format!("rust-std-{version}"), &dir);
+        push_std_dependencies(out, &version);
+    }
+}
+
+/// The packages that the standard library links and its Unicode data, from
+/// `third_party/rust-std-deps/<version>/<name>-<version>/`.
+fn push_std_dependencies(out: &mut String, std_version: &str) {
+    let base = root().join("third_party/rust-std-deps").join(std_version);
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let fields = origin_fields(&read(&dir.join("ORIGIN")));
+        out.push_str(&format!(
+            "### {} {} (Rust standard library dependency)\nSource: {}\nCopyright: {}\nLicense: {}\nLinked into: {}\nChanges: {}\n\n",
+            field(&fields, "project"),
+            field(&fields, "version"),
+            field(&fields, "source"),
+            field(&fields, "copyright").replace(" | ", "; "),
+            field(&fields, "license"),
+            field(&fields, "linked-by"),
+            field(&fields, "modifications"),
+        ));
+        push_license_blocks(out, &format!("rust-std-dep-{name}"), &dir);
     }
 }
 

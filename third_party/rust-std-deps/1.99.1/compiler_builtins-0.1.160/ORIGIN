@@ -1,0 +1,10 @@
+project: compiler_builtins
+version: 0.1.160
+kind: crate
+source: https://github.com/rust-lang/rust, tag 1.99.1, library/compiler-builtins (a package of the Rust tree, not on crates.io)
+license: MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)
+copyright: Copyright (c) 2009-2016 by the contributors listed in CREDITS.TXT
+toolchain: 1.99.1
+linked-by: library/alloc of rust-lang/rust, tag 1.99.1 (library/Cargo.lock), on aarch64 and x86_64 macOS and Linux
+notice-file: none
+modifications: none; LICENSE.txt is copied from the tag. The copyright line is the LLVM line in it; the package has no other copyright line.
