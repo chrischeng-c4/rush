@@ -177,17 +177,6 @@ fn versions_and_extensions_are_kept() {
     assert!(save(&r).0.ends_with(&[0; 20]));
     assert!(same_as_git(&r, "no checksum"));
 
-    let r = repo(&[("core.untrackedCache", "true")]);
-    git_ok(&r.0, &["update-index", "--force-untracked-cache"]);
-    git_ok(&r.0, &["status"]);
-    make_racy(&r);
-    settle();
-    assert!(has(&r, b"UNTR"));
-    let before = save(&r);
-    assert_eq!(native(&r.0, &[]).code, 0);
-    assert!(wrote(&r, &before) && has(&r, b"UNTR"));
-    assert_eq!(git_ok(&r.0, &["status", "--porcelain"]), "");
-
     // a merge conflict that was solved leaves REUC
     let r = repo(&[]);
     for (branch, text) in [("other", "x\n"), ("main", "y\n")] {
@@ -393,4 +382,78 @@ fn a_change_right_after_the_status_is_seen() {
         // other parts of a second in each round
         std::thread::sleep(Duration::from_millis(37));
     }
+}
+
+/// The untracked cache has times of folders, which git trusts when the index is newer. Only git
+/// can check them, so it gets the command when there is something to write.
+#[test]
+fn an_index_with_an_untracked_cache_is_written_by_git() {
+    let r = repo(&[("core.untrackedCache", "true")]);
+    git_ok(&r.0, &["update-index", "--force-untracked-cache"]);
+    make_racy(&r);
+    settle();
+    git_ok(&r.0, &["status"]);
+    // the folder changes in the second in which git recorded it, and keeps its size
+    let start = now();
+    while now() == start {}
+    fs::write(r.0.join("one"), "").unwrap();
+    git_ok(&r.0, &["status"]);
+    fs::rename(r.0.join("one"), r.0.join("two")).unwrap();
+    settle();
+    assert!(save(&r).0.windows(4).any(|w| w == b"UNTR"));
+
+    assert_eq!(native(&r.0, &[]).stdout, "?? two\n");
+    set_mtime(&r.0.join("a"), now() - 5000, 7);
+    assert_eq!(native(&r.0, &[]).code, 125);
+    let vars = VARS;
+    for _ in 0..2 {
+        let got = run_in(&r.0, RUSH, &["-c", "git status --porcelain"], None, &vars);
+        assert_eq!(got.stdout, "?? two\n");
+        assert_eq!(git_ok(&r.0, &["status", "--porcelain"]), "?? two\n");
+    }
+    assert_eq!(native(&r.0, &[]).code, 0, "git wrote it");
+}
+
+/// Git compares seconds, and does not write when only the nanoseconds are different. To give it
+/// the command then would run the status twice on every call.
+#[test]
+fn a_difference_that_git_does_not_see_is_not_left_to_git() {
+    let r = repo(&[("core.hooksPath", "/nonexistent")]);
+    let path = r.0.join("a");
+    let recorded = |r: &Repo| {
+        for _ in 0..50 {
+            set_mtime(&path, now() - 5000, 1);
+            git_ok(&r.0, &["add", "a"]);
+            let ctime = fs::metadata(&path).unwrap().ctime();
+            let mtime = fs::metadata(&path).unwrap().mtime() as u64;
+            set_mtime(&path, mtime, 2);
+            if fs::metadata(&path).unwrap().ctime() == ctime {
+                return true;
+            }
+        }
+        false
+    };
+    settle();
+    git_ok(&r.0, &["status"]);
+    assert!(recorded(&r), "never in one second");
+    settle();
+    git_ok(&r.0, &["status"]);
+    let before = save(&r);
+    git_ok(&r.0, &["status"]);
+    assert!(!wrote(&r, &before), "git has nothing to write");
+    for _ in 0..3 {
+        assert_eq!(native(&r.0, &[]).code, 0);
+    }
+}
+
+/// Git makes the size 0 only when its own comparison of the stat values would miss the change.
+#[test]
+fn changed_entries_get_the_same_bytes_as_from_git() {
+    let r = repo(&[]);
+    make_racy(&r);
+    settle();
+    change_racy(&r, "a");
+    fs::set_permissions(r.0.join("b"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(r.0.join("c"), "other size\n").unwrap();
+    assert!(same_as_git(&r, "changed in another second"));
 }
