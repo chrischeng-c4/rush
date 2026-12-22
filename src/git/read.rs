@@ -919,7 +919,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
         let (y, meta) = compare_entry(wt, index, entry)?;
         match (y, meta) {
             (b' ', Some(meta)) => refresh.clean(&file, i, &meta),
-            (b'M', Some(_)) => refresh.changed(&file, i),
+            (b'M', Some(meta)) => refresh.changed(&file, i, &meta),
             _ => {}
         }
 

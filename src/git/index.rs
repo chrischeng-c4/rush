@@ -38,6 +38,7 @@ pub struct GitIndex {
     pub has_sparse_or_split: bool,
     pub has_intent_to_add: bool,
     pub has_assume_valid: bool,
+    pub has_untracked_cache: bool,
     /// Modification time (seconds, nanoseconds) of the index file, if it was read from
     /// a file.
     pub mtime: Option<(u32, u32)>,
@@ -86,6 +87,16 @@ impl IndexEntry {
             && self.mtime_nsec == st.mtime_nsec
             && self.ctime_sec == st.ctime_sec
             && self.ctime_nsec == st.ctime_nsec
+            && self.ino == st.ino
+            && self.uid == st.uid
+            && self.gid == st.gid
+    }
+
+    /// The same in whole seconds, which is how git compares.
+    pub fn has_stat_in_seconds(&self, st: &FileStat) -> bool {
+        self.file_size == st.size
+            && self.mtime_sec == st.mtime_sec
+            && self.ctime_sec == st.ctime_sec
             && self.ino == st.ino
             && self.uid == st.uid
             && self.gid == st.gid
@@ -146,6 +157,16 @@ impl IndexFile {
         })
     }
 
+    #[cfg(test)]
+    pub fn for_test(index: GitIndex) -> Self {
+        IndexFile {
+            index,
+            data: Vec::new(),
+            starts: Vec::new(),
+            meta: None,
+        }
+    }
+
     /// Whether the index is a file, not a link to one.
     pub fn is_plain_file(&self, git_dir: &Path) -> bool {
         std::fs::symlink_metadata(git_dir.join("index")).is_ok_and(|m| m.is_file())
@@ -171,6 +192,11 @@ impl GitIndex {
     pub fn is_racy(&self, e: &IndexEntry) -> bool {
         self.mtime
             .is_none_or(|index| e.mtime_sec >= index.0 || (e.ctime_sec, e.ctime_nsec) >= index)
+    }
+
+    /// Whether git takes the entry as racy: by the modification time only.
+    pub fn is_racy_for_git(&self, e: &IndexEntry) -> bool {
+        self.mtime.is_none_or(|index| e.mtime_sec >= index.0)
     }
 
     /// Whether the stat values alone show that the file still has the content of the
@@ -239,6 +265,7 @@ impl GitIndex {
         let mut has_sparse_or_split = false;
         let mut has_intent_to_add = false;
         let mut has_assume_valid = false;
+        let mut has_untracked_cache = false;
 
         let mut pos = 12usize;
         let end_limit = data.len() - 20; // trailing 20-byte SHA-1 checksum
@@ -369,6 +396,9 @@ impl GitIndex {
             if sig == b"link" || sig == b"sdir" || sig == b"FSMN" {
                 has_sparse_or_split = true;
             }
+            if sig == b"UNTR" {
+                has_untracked_cache = true;
+            }
             let Some(next) = pos.checked_add(ext_len) else {
                 break;
             };
@@ -385,6 +415,7 @@ impl GitIndex {
             has_sparse_or_split,
             has_intent_to_add,
             has_assume_valid,
+            has_untracked_cache,
             mtime: None,
         })
     }

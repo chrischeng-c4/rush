@@ -184,7 +184,11 @@ fn smudge_racy_entries(wt: &Path, index: &mut GitIndex) {
 
 /// `meta` must be from before the content of `oid` was read: a later change then
 /// differs from the recorded values.
-fn build_index_entry(repo_path: Vec<u8>, meta: &Metadata, oid: Oid) -> Result<IndexEntry, ()> {
+pub(crate) fn build_index_entry(
+    repo_path: Vec<u8>,
+    meta: &Metadata,
+    oid: Oid,
+) -> Result<IndexEntry, ()> {
     if !meta.file_type().is_file() {
         return Err(());
     }

@@ -40,11 +40,14 @@ pub struct Refresh {
     started: u32,
     /// The content is the one of the entry, but the stat values are not.
     stats: Vec<(usize, FileStat, u32)>,
-    /// The content is another one, and the stat values may not show it after a write.
+    /// The content is another one, and git would not see it in the stat values after a write.
     changed: Vec<usize>,
     /// A clean entry is racy only because the index is old.
     racy: bool,
-    /// The times, from `started` on, of files whose content was found to be clean.
+    /// Git would write too. It compares whole seconds, so it writes less often than rush.
+    git_writes: bool,
+    /// The modification times of files whose content was found to be clean, and that changed in
+    /// the second `started` or later.
     recent: Vec<u32>,
 }
 
@@ -55,6 +58,7 @@ impl Refresh {
             stats: Vec::new(),
             changed: Vec::new(),
             racy: false,
+            git_writes: false,
             recent: Vec::new(),
         }
     }
@@ -67,29 +71,43 @@ impl Refresh {
         if recorded && !file.index.is_racy(entry) {
             return;
         }
-        let times = [stat.mtime_sec, stat.ctime_sec];
-        self.recent
-            .extend(times.into_iter().filter(|t| *t >= self.started));
+        let settled = stat.mtime_sec.max(stat.ctime_sec) < self.started;
+        if !settled {
+            self.recent.push(stat.mtime_sec);
+        }
         if !recorded {
             self.stats.push((i, stat, meta.dev() as u32));
-        } else if times.iter().all(|t| *t < self.started) {
+        } else if settled {
             self.racy = true;
         }
+        self.git_writes |=
+            !entry.has_stat_in_seconds(&stat) || (settled && file.index.is_racy_for_git(entry));
     }
 
     /// The file of entry `i` has another content.
-    pub fn changed(&mut self, file: &IndexFile, i: usize) {
+    pub fn changed(&mut self, file: &IndexFile, i: usize, meta: &Metadata) {
         let entry = &file.index.entries[i];
-        if entry.file_size != 0 && file.index.is_racy(entry) {
+        if entry.file_size != 0
+            && file.index.is_racy(entry)
+            && entry.has_stat_in_seconds(&FileStat::from(meta))
+        {
             self.changed.push(i);
+            self.git_writes |= file.index.is_racy_for_git(entry);
         }
     }
 
     /// A file can change again in the second in which it was read, and keep its size. While
-    /// the index is of the same second, git reads such a file. An index of a later second
-    /// would make it trust the values.
+    /// its modification time is not older than the index, git reads it. An index of a later
+    /// second would make git trust the values.
     fn may_hide_a_change(&self, index_time: u32) -> bool {
-        self.recent.iter().any(|t| *t < index_time)
+        self.recent.iter().any(|mtime| *mtime < index_time)
+    }
+
+    /// Whether an index with this time may replace the old one. The times of files are from
+    /// the file system and `started` is from the clock, so the two must agree: the clock said
+    /// `before` and `after` around the write.
+    fn is_safe(&self, index_time: u32, before: u32, after: u32) -> bool {
+        (before..=after).contains(&index_time) && !self.may_hide_a_change(index_time)
     }
 
     /// Writes the index if that helps. Not to get the lock is no error. `None`: git does more
@@ -98,12 +116,14 @@ impl Refresh {
         if !allowed || !(self.racy || !self.stats.is_empty() || !self.changed.is_empty()) {
             return Some(());
         }
-        if repo.config.has_hooks_path
+        if file.index.has_untracked_cache
+            || repo.config.has_hooks_path
             || repo.config.entries.contains_key("core.sharedrepository")
             || has_executable_hook(&repo.common_dir, &["post-index-change"])
             || !file.is_plain_file(&repo.git_dir)
         {
-            return None;
+            // if git does not write, the next status would be given to it again
+            return (!self.git_writes).then_some(());
         }
         if let Some(data) = self.new_data(file) {
             self.replace(&repo.git_dir, file, &data);
@@ -152,16 +172,14 @@ impl Refresh {
         let Ok(meta) = lock.write(data) else {
             return;
         };
-        let time = meta.mtime() as u32;
-        // the times of the files are from the file system, `started` is from the clock
-        let same_clock = (before..=clock()).contains(&time);
-        if same_clock && !self.may_hide_a_change(time) {
+        if self.is_safe(meta.mtime() as u32, before, clock()) {
             let _ = lock.finish();
         }
     }
 }
 
-/// Holds back the signals that would end rush and leave the lock behind.
+/// Holds back the signals that would end or stop rush and leave the lock behind. A fault of
+/// rush itself is not held back.
 struct HeldSignals(libc::sigset_t);
 
 impl HeldSignals {
@@ -169,15 +187,16 @@ impl HeldSignals {
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             let mut old: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            for signal in [
-                libc::SIGINT,
-                libc::SIGTERM,
-                libc::SIGHUP,
-                libc::SIGQUIT,
-                libc::SIGPIPE,
+            libc::sigfillset(&mut set);
+            for fault in [
+                libc::SIGSEGV,
+                libc::SIGBUS,
+                libc::SIGILL,
+                libc::SIGFPE,
+                libc::SIGTRAP,
+                libc::SIGABRT,
             ] {
-                libc::sigaddset(&mut set, signal);
+                libc::sigdelset(&mut set, fault);
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
             HeldSignals(old)
@@ -196,6 +215,7 @@ impl Drop for HeldSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::objects::Oid;
 
     fn with(recent: &[u32]) -> Refresh {
         Refresh {
@@ -241,13 +261,65 @@ mod tests {
     #[test]
     fn a_change_in_the_second_of_the_check_is_not_hidden() {
         // the index is of the same second as the file: git reads the file
-        assert!(!with(&[100]).may_hide_a_change(100));
+        assert!(with(&[100]).is_safe(100, 100, 100));
         // the file may have changed after the check, still in second 100
-        assert!(with(&[100]).may_hide_a_change(101));
-        assert!(with(&[500, 100]).may_hide_a_change(101));
+        assert!(!with(&[100]).is_safe(101, 101, 101));
+        assert!(!with(&[500, 100]).is_safe(101, 101, 101));
         // newer than the index
-        assert!(!with(&[500]).may_hide_a_change(101));
-        assert!(!with(&[]).may_hide_a_change(101));
+        assert!(with(&[500]).is_safe(101, 101, 101));
+        assert!(with(&[]).is_safe(101, 100, 102));
+        // the file system has another time than the clock
+        assert!(!with(&[]).is_safe(99, 100, 102));
+        assert!(!with(&[]).is_safe(103, 100, 102));
+    }
+
+    /// An old modification time that was set just now: the change time tells it.
+    #[test]
+    fn a_restored_time_counts_as_recent() {
+        let path = std::env::temp_dir().join(format!("rush-refresh-time-{}", std::process::id()));
+        let mut refresh = Refresh::new();
+        std::fs::write(&path, "x").unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let times = std::fs::FileTimes::new().set_modified(old);
+        let f = std::fs::File::open(&path).unwrap();
+        f.set_times(times).unwrap();
+        let meta = f.metadata().unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut index = crate::git::index::GitIndex::default();
+        index.entries.push(
+            crate::git::write::build_index_entry(b"x".to_vec(), &meta, Oid([0; 20])).unwrap(),
+        );
+        index.entries[0].ino ^= 1;
+        let file = IndexFile::for_test(index);
+        refresh.clean(&file, 0, &meta);
+        assert_eq!(refresh.recent, [1000]);
+        let now = clock();
+        assert!(!refresh.is_safe(now, now, now));
+    }
+
+    #[test]
+    fn signals_wait_until_the_lock_is_gone() {
+        let blocked = |signal| unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set);
+            libc::sigismember(&set, signal) == 1
+        };
+        let list = [
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
+            libc::SIGALRM,
+            libc::SIGUSR1,
+            libc::SIGTSTP,
+        ];
+        let held = HeldSignals::new();
+        assert!(list.iter().all(|s| blocked(*s)));
+        assert!(!blocked(libc::SIGSEGV));
+        drop(held);
+        assert!(!list.iter().any(|s| blocked(*s)));
     }
 
     #[test]
