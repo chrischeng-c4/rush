@@ -45,7 +45,7 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 選項：-e -u -x -f、-o errexit|nounset|xtrace|noglob|pipefail、-s、-l
 ```
 
-在 Rusterm（原名 Hangar）裡，互動式 Rush 啟動時會收下它提供的 `RUSTERM_AGENT_BRIEF`，不把這段文字匯出給一般子程序。標準輸入與輸出都連到終端時，直接啟動 `claude`（含 `--name`、`--continue` 和 `--resume`）時以 `--append-system-prompt` 傳入。可用 `RUSTERM_AGENT_CONTEXT=0 claude` 略過。指定自訂提示、帶任務文字、`-p`、管理子命令及不認識的選項都維持原樣。新版 Rusterm 的 `rusterm help agent` 提供操作範例。舊的 Hangar 分頁仍然支援：`RUSTERM_SESSION_ID` 和 `RUSTERM_SOCKET` 沒有同時設定時，改用 `HANGAR_*` 這一組（[規則](docs/daemon.md#names-of-the-terminal-app)）。
+在 Rusterm（原名 Hangar）裡，互動式 Rush 啟動時會收下它提供的 `RUSTERM_AGENT_BRIEF`，不把這段文字匯出給一般子程序。標準輸入與輸出都連到終端時，直接啟動 `claude`（含 `--name`、`--continue` 和 `--resume`）時以 `--append-system-prompt` 傳入。可用 `RUSTERM_AGENT_CONTEXT=0 claude` 略過。指定自訂提示、帶任務文字、`-p`、管理子命令及不認識的選項都維持原樣。Rusterm 提供的 `RUSTERM_CLAUDE_SETTINGS` 以相同方式收下，以 `--settings` 傳入，讓 Rusterm 顯示費用和 context 用量；帶任務文字時也會加，已有 `--settings` 時不加（[規則](docs/daemon.md#settings-for-claude)）。新版 Rusterm 的 `rusterm help agent` 提供操作範例。舊的 Hangar 分頁仍然支援：`RUSTERM_SESSION_ID` 和 `RUSTERM_SOCKET` 沒有同時設定時，改用 `HANGAR_*` 這一組（[規則](docs/daemon.md#names-of-the-terminal-app)）。
 
 非互動模式（無 `-l`）不讀任何設定檔。Login shell（`-l` 或 `argv[0]` 以 `-` 開頭）依序執行零子行程環境探索並讀取 `~/.rush_profile`（可選）；互動模式另讀取 `~/.rushrc`（設 `RUSH_NO_RC=1` 可略過兩者）。
 
