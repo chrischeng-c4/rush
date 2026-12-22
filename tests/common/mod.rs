@@ -283,8 +283,16 @@ pub fn run_in(
     Out {
         stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        code: o.status.code().unwrap_or(-1),
+        code: code_or_signal(o.status),
     }
+}
+
+/// The exit code, or the number of the signal that ended the process as a negative number.
+pub fn code_or_signal(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| -status.signal().unwrap_or(0))
 }
 
 pub fn rush(dir: &Path, script: &str) -> Out {

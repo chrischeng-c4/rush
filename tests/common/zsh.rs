@@ -3,6 +3,7 @@
 //! status, the file of `pwd -P`, and the files that the command left behind.
 
 use super::{run_in, skipped, Fixture, RUSH};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ pub struct Env {
     pub fx: Fixture,
     pub snapshot: PathBuf,
     runs: AtomicUsize,
+    crashes: AtomicUsize,
 }
 
 #[derive(PartialEq, Debug)]
@@ -188,6 +190,15 @@ pub fn invocation(snapshot: &Path, command: &str, cwd_file: &Path) -> String {
     )
 }
 
+/// The last line of the trace says that rush gave the call to zsh. A line such as
+/// `grep\tzsh: ...` is about a part of the command, and rush was still there.
+pub fn ended_in_zsh(route: &str) -> bool {
+    route.lines().last().is_some_and(|l| l.starts_with("zsh\t"))
+}
+
+/// More crashes of zsh than this in one test are not chance: each is about 1 in 1000 runs.
+const MOST_CRASHES: usize = 5;
+
 impl Env {
     /// A snapshot of bash: rush must give such a call to bash.
     pub fn bash(name: &str) -> Env {
@@ -218,11 +229,36 @@ impl Env {
             fx,
             snapshot,
             runs: AtomicUsize::new(0),
+            crashes: AtomicUsize::new(0),
         }
     }
 
     /// Run `command` in a new folder with the files of `files`.
+    ///
+    /// The zsh of macOS can crash while it exits: a child that ends at that moment makes its
+    /// signal handler use a job that is already freed. It is rare and also happens without
+    /// rush (docs/performance.md, issue 208). Only such a run is made again: SIGSEGV, and zsh
+    /// was the last program. A crash that stays, or one of rush itself, is a result.
     pub fn run(&self, shell: &str, command: &str, env: &[(&str, &str)]) -> (Seen, String) {
+        let mut tries = 1;
+        loop {
+            let (seen, route) = self.run_once(shell, command, env);
+            let by_zsh = shell == ZSH || ended_in_zsh(&route);
+            if tries == 3 || seen.code != -libc::SIGSEGV || !by_zsh {
+                return (seen, route);
+            }
+            // not `eprintln!`: the output of a test that passes is hidden
+            let _ = writeln!(
+                std::io::stderr(),
+                "zsh crashed (SIGSEGV), run {tries} of 3: {command:?}"
+            );
+            let crashes = self.crashes.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(crashes <= MOST_CRASHES, "zsh crashed {crashes} times");
+            tries += 1;
+        }
+    }
+
+    fn run_once(&self, shell: &str, command: &str, env: &[(&str, &str)]) -> (Seen, String) {
         // the same length for both shells: the name can be in a message
         let n = self.runs.fetch_add(1, Ordering::Relaxed);
         let base = self.fx.dir.join(format!("run{n:06}"));

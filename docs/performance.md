@@ -72,6 +72,16 @@ bin="$CARGO_TARGET_DIR/release"
 
 [`bench`](../examples/bench.rs) 也會量 PTY 按鍵回應時間。[`agentbench`](../examples/agentbench.rs) 需要本機 Claude Code 的 zsh snapshot，使用最新一份執行比較。可選的 `--check` 會與 `cap run` 比較，需要可用的 `cap`。兩支工具的 CPU 表列出中位數。歷史結果見 [BENCHMARKS.md](../BENCHMARKS.md)。
 
+### 和 zsh 比對時，zsh 自己會當掉
+
+macOS 內建的 zsh 偶爾在結束時以 SIGSEGV 當掉（[#208](https://github.com/chrischeng-c4/rush/issues/208)）。當機報告顯示：`exit()` 進行中有子程序結束，signal handler 又去刪除已經釋放的 job。命令因錯誤中止、而管線的子程序還沒回收時會遇到。
+
+2026-12-22 以同一條命令交錯執行，各 1,626 次：直接執行 zsh 當 1 次，只做 `exec` 的 C 程式 1 次，先配置 8 MB 再 `exec` 2 次，經過 rush 0 次（另一輪不交錯：經過 rush 2,006 次中 7 次，直接執行 3,011 次中 0 次；發生率隨時間差變動）。交給 zsh 時的環境變數、資源限制、檔案描述子和 signal 設定也和直接執行相同。審查者另外交錯執行各 1,840 次：直接 2 次，`exec` 2 次，經過 rush 3 次。
+
+這些測試會用 `kill -11` 故意終止程式，所以 `~/Library/Logs/DiagnosticReports` 會多出 zsh 和 rush 的當機報告。最上層是 `__kill` 的是測試產生的；zsh 這個缺陷的最上層是 `getlinknode`。
+
+所以 `tests/common/zsh.rs` 在「最後執行的是 zsh，而且結果是 SIGSEGV」時重跑，最多三次，並在測試輸出（包含 CI）印出 `zsh crashed`。連續三次都當、同一個測試超過五次、其他 signal，或 Rush 自己執行時當掉，都照常算失敗。
+
 ## P1 如何驗收
 
 用日常操作驗證。按 Tab 時可以搜尋路徑和列出候選說明，調整視窗大小時可以重排提示列。保留有助於操作的配色與提示，優先解決按鍵延遲、誤執行、游標錯位和草稿遺失。
