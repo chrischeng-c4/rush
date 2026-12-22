@@ -739,7 +739,7 @@ fn pinned_channel() -> String {
 /// The output of a `rustc` of the pinned toolchain. The tests do not use the network: when
 /// the toolchain is not installed, they fail with this message and do not pass.
 fn rustc(args: &[&str]) -> String {
-    let out = std::process::Command::new("rustc")
+    let out = common::command("rustc")
         .args(args)
         .current_dir(root())
         .output()
