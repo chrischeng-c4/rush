@@ -269,9 +269,105 @@ fn each_reason_is_named() {
         let want = [format!("{name} {reason}")];
         assert_eq!(reason_of(&f, &format!("git {command}")), want, "{key}");
     }
+    // a setting that has no effect on this command is not the reason
     let f = Fixture::new();
+    f.config("core.abbrev", "9");
+    assert_eq!(
+        reason_of(&f, "git log --format=%s nonesuch"),
+        ["log arguments"]
+    );
+    assert_eq!(reason_of(&f, "git log --format=%h"), ["log config-abbrev"]);
+    let f = Fixture::new();
+    assert_eq!(reason_of(&f, "git log nonesuch..HEAD"), ["log arguments"]);
     fs::write(f.repo.join(".git/config"), "[core\n").unwrap();
     assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
+}
+
+/// What is in the repository, not in the settings.
+#[test]
+fn the_state_of_the_repository_is_named() {
+    let file = |f: &Fixture, name: &str, text: &str| fs::write(f.repo.join(name), text).unwrap();
+    let ok = |f: &Fixture, args: &[&str]| assert_eq!(f.run(GIT, args, &[]).code, 0, "{args:?}");
+    let f = Fixture::new();
+    file(&f, "a", "1\n");
+    file(&f, "b", "1\n");
+    ok(&f, &["add", "a"]);
+    ok(&f, &["add", "-N", "b"]);
+    assert_eq!(reason_of(&f, "git status --short"), ["status state"]);
+    assert_eq!(
+        reason_of(&f, "git stash list; git"),
+        ["stash command", "none command"]
+    );
+    file(&f, ".gitattributes", "* text\n");
+    ok(&f, &["add", "b", ".gitattributes"]);
+    assert_eq!(reason_of(&f, "git status --short"), ["status attributes"]);
+
+    // git writes the index, for a hook or a setting of the repository
+    let written = |f: &Fixture| {
+        file(f, "a", "1\n");
+        ok(f, &["add", "a"]);
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        let times = fs::FileTimes::new().set_modified(old);
+        let a = fs::File::open(f.repo.join("a")).unwrap();
+        a.set_times(times).unwrap();
+        reason_of(f, "git status --short")
+    };
+    let f = Fixture::new();
+    let hooks = f.repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("post-index-change"), "#!/bin/sh\n").unwrap();
+    let mode = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(hooks.join("post-index-change"), mode).unwrap();
+    assert_eq!(written(&f), ["status hook"]);
+    let f = Fixture::new();
+    f.config("core.sharedRepository", "group");
+    assert_eq!(written(&f), ["status config-shared"]);
+
+    let f = Fixture::new();
+    ok(&f, &["config", "core.bare", "true"]);
+    assert_eq!(reason_of(&f, "git status --short"), ["status bare"]);
+
+    // a submodule that was looked at before does not leave its own reason
+    let f = Fixture::new();
+    let inner = f.repo.join("m");
+    fs::create_dir(&inner).unwrap();
+    let vars = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    ] {
+        assert_eq!(run_in(&inner, GIT, args, None, &vars).code, 0);
+    }
+    ok(&f, &["add", "m"]);
+    file(&f, "z", "1\n");
+    ok(&f, &["add", "z"]);
+    fs::remove_file(f.repo.join("z")).unwrap();
+    std::os::unix::fs::symlink("m", f.repo.join("z")).unwrap();
+    assert_eq!(reason_of(&f, "git status --short"), ["status state"]);
+}
+
+/// Strict mode runs no git, so there is nothing to count.
+#[test]
+fn strict_mode_is_not_counted() {
+    let f = Fixture::new();
+    let list = packets(&f, || {
+        let vars = [("RUSH_TOOL_STRICT", "1")];
+        assert_eq!(f.run(RUSH, &["-c", "git stash list"], &vars).code, 125);
+    });
+    assert_eq!(list, [""; 0]);
 }
 
 #[test]
@@ -290,11 +386,15 @@ fn no_argument_path_or_name_is_recorded() {
         format!("git {PRIVATE}"),
         format!("git stash push -m {PRIVATE}"),
     ];
-    let list = packets(&f, || {
-        for command in &commands {
-            f.rush(command);
-        }
-    });
+    // each alone, so that the buffer of the socket is never full
+    let list: Vec<String> = commands
+        .iter()
+        .flat_map(|command| {
+            packets(&f, || {
+                f.rush(command);
+            })
+        })
+        .collect();
     assert_eq!(list.len(), commands.len(), "{list:?}");
     for packet in &list {
         assert!(!packet.contains(PRIVATE), "{packet}");
