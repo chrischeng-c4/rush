@@ -197,8 +197,9 @@ impl Drop for LockFile {
 
 /// Stops after a lock was taken, so that a test can act while rush holds it. With
 /// `RUSH_TEST_LOCK_PAUSE=<dir>`, rush writes `<dir>/ready` and waits for `<dir>/go`. A file
-/// `<dir>/at` limits this to the locks with the name in it.
-#[cfg(debug_assertions)]
+/// `<dir>/at` limits this to the locks with the name in it. Not in the unit tests: one takes a
+/// lock after `fork`, where to read the environment can block for ever.
+#[cfg(all(debug_assertions, not(test)))]
 fn pause_for_test(lock: &Path) {
     let Some(dir) = std::env::var_os("RUSH_TEST_LOCK_PAUSE") else {
         return;
@@ -219,7 +220,7 @@ fn pause_for_test(lock: &Path) {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 fn pause_for_test(_lock: &Path) {}
 
 #[cfg(test)]
