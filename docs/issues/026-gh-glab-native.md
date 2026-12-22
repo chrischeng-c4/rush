@@ -206,9 +206,9 @@ keychain 的存取方式在 [#126](https://github.com/chrischeng-c4/rush/issues/
 「相同」的範圍（維護者 2026-12-21 決定，[#122](https://github.com/chrischeng-c4/rush/issues/122) 共用驗收條件 1）：
 
 - **讀取**：stdout、stderr（含錯誤訊息）、結束狀態和檔案變更相同。請求可以不同，例如原版用 GraphQL、rush 用 REST。
-- **寫入**：上述之外，送出的寫入請求和順序也要相同；寫入前的讀取請求可以不同。`GET`、`HEAD` 和 GraphQL query 是讀取，其他請求（含 GraphQL mutation）是寫入。測試由請求內容判斷，不手動標記；原版只讀取而 rush 寫入，算請求不同。
+- **寫入**：上述之外，送出的寫入請求和順序也要相同；寫入前的讀取請求可以不同。`GET`、`HEAD` 和確定只含 query 操作的 GraphQL 是讀取，其他請求都是寫入；看不懂的 GraphQL 內文也算寫入。測試由請求內容判斷，不手動標記；原版只讀取而 rush 寫入，算請求不同。
 
-依這個規則目前沒有「原生」的參數。`gh` 有部分讀取參數的成功案例已經相同；`glab` 只有 `api --paginate`，它的 `-F json` 輸出和原版不同。這些指令的錯誤訊息都和原版不同（rush 印 `gh: …` 或 `glab: …` 加 `(HTTP 404)`，原版印自己的錯誤訊息），寫入案例裡，寫入請求和原版相同的只有上述幾個 `glab` 案例，而它們的 stdout 或 stderr 不同。
+依這個規則目前沒有「原生」的參數。成功案例已經相同的讀取參數，`gh` 有 `api --hostname`、`api --jq`、`issue`／`pr` 的 `view`、`list`、`checks`、`diff` 的多數參數；`glab` 只有 `api` 的 get 與 `--paginate`。`glab` 的 `mr`／`issue` 的 `view`、`list` 在 `-F json` 的輸出和原版不同。這些指令的錯誤訊息都和原版不同（rush 印 `gh: …` 或 `glab: …` 加 `(HTTP 404)`，原版印自己的錯誤訊息）。寫入案例裡，寫入請求和原版相同的只有幾個 `glab` 案例，而它們的 stdout 或 stderr 不同。
 
 這些檢查的限制：
 

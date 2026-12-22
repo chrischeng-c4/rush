@@ -581,28 +581,95 @@ fn expected(case: &Case) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// GraphQL 文件是不是含 mutation 操作。`body` 是請求內文的 JSON。
-fn is_mutation(body: &str) -> bool {
+/// 請求內文能確定是 GraphQL query 才回傳 `true`：`query` 欄位是完整的字串，
+/// 最外層只有 query 操作（含 `{` 開頭的簡寫），沒有 mutation 或 subscription。
+/// 其他情況，包含看不懂的，都不是 query。`body` 是請求內文的 JSON。
+fn is_query(body: &str) -> bool {
     let Some((_, rest)) = body.split_once("\"query\":\"") else {
-        // 看不出操作時當成寫入。
-        return true;
+        return false;
     };
-    let mut query = String::from(" ");
+    let mut doc = String::new();
     let mut chars = rest.chars();
+    let mut closed = false;
     while let Some(c) = chars.next() {
         match c {
-            '"' => break,
+            '"' => {
+                closed = true;
+                break;
+            }
             '\\' => match chars.next() {
-                Some('n' | 'r' | 't') => query.push(' '),
-                Some(other) => query.push(other),
+                Some('n' | 'r' | 't') => doc.push(' '),
+                Some(other) => doc.push(other),
                 None => break,
             },
-            c => query.push(c),
+            c => doc.push(c),
         }
     }
-    query.match_indices("mutation").any(|(i, word)| {
-        query[..i].ends_with([' ', '}']) && query[i + word.len()..].starts_with([' ', '(', '{'])
-    })
+    if !closed {
+        return false;
+    }
+    let (mut braces, mut parens) = (0usize, 0usize);
+    let (mut query, mut other) = (false, false);
+    // 操作或 fragment 關鍵字後面的字是名稱，不是關鍵字。
+    let mut name_next = false;
+    // 一個定義的開頭；`{` 在這裡才是簡寫的 query。
+    let mut fresh = true;
+    let mut chars = doc.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' => while chars.next_if(|&n| n != '\n').is_some() {},
+            '"' => {
+                // GraphQL 字串；`\"` 不結束字串。
+                while let Some(n) = chars.next() {
+                    match n {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' => {
+                if braces == 0 && parens == 0 && fresh {
+                    query = true;
+                }
+                fresh = false;
+                name_next = false;
+                braces += 1;
+            }
+            '}' => {
+                braces = braces.saturating_sub(1);
+                fresh = braces == 0;
+            }
+            '(' => parens += 1,
+            ')' => parens = parens.saturating_sub(1),
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut word = String::from(c);
+                while let Some(n) = chars.next_if(|n| n.is_alphanumeric() || *n == '_') {
+                    word.push(n);
+                }
+                if braces > 0 || parens > 0 {
+                    continue;
+                }
+                fresh = false;
+                if std::mem::take(&mut name_next) {
+                    continue;
+                }
+                match word.as_str() {
+                    "query" => {
+                        query = true;
+                        name_next = true;
+                    }
+                    "fragment" => name_next = true,
+                    "mutation" | "subscription" => other = true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    query && !other
 }
 
 /// 固定結果裡的寫入請求，依送出順序。`GET`、`HEAD` 和 GraphQL query 是讀取。
@@ -624,7 +691,7 @@ fn writes(text: &str) -> Vec<String> {
         if head.starts_with("POST ") && head.ends_with("/graphql") {
             let body = r.lines().find_map(|l| l.strip_prefix("  body: "));
             // 固定結果把反斜線寫成兩個。
-            body.is_none_or(|b| is_mutation(&b.replace("\\\\", "\\")))
+            !body.is_some_and(|b| is_query(&b.replace("\\\\", "\\")))
         } else {
             !head.starts_with("GET ") && !head.starts_with("HEAD ")
         }

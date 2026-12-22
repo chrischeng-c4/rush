@@ -539,7 +539,10 @@ fn runs(tool: &str, args: &[&str], command: &str) -> bool {
 
 /// 案例傳了 `bad_value` 的參數，`--flag value` 與 `--flag=value` 都算。
 fn bad_value_is_passed(c: &cases::Case) -> bool {
-    c.args.contains(&c.bad_value)
+    let with_value = format!("{}=", c.bad_value);
+    c.args
+        .iter()
+        .any(|a| *a == c.bad_value || a.starts_with(&with_value))
 }
 
 #[test]
