@@ -51,12 +51,11 @@ git add peer.txt
 git commit -qm peer
 git push -q origin main
 cd ../w
-git worktree add -q --detach ../wt
 echo two > b.txt
 git add b.txt
 ";
 
-fn root() -> Root {
+fn new_dir() -> Root {
     let path = std::env::temp_dir().join(format!(
         "rush-git-left-{}-{}",
         std::process::id(),
@@ -64,9 +63,28 @@ fn root() -> Root {
     ));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();
-    let root = Root(fs::canonicalize(&path).unwrap());
-    let out = run_in(&root.0, "/bin/sh", &["-ec", SETUP], None, ENV);
+    Root(fs::canonicalize(&path).unwrap())
+}
+
+fn sh(dir: &Path, script: &str) {
+    let out = run_in(dir, "/bin/sh", &["-ec", script], None, ENV);
     assert_eq!(out.code, 0, "setup failed: {}", out.stderr);
+}
+
+fn template() -> Root {
+    let root = new_dir();
+    sh(&root.0, SETUP);
+    root
+}
+
+/// A copy of the template. The worktree is added here: it records absolute paths.
+fn copy(template: &Root) -> Root {
+    let root = new_dir();
+    let script = format!(
+        "cp -R '{}/.' .\ngit -C w worktree add -q --detach ../wt",
+        template.0.display()
+    );
+    sh(&root.0, &script);
     root
 }
 
@@ -107,24 +125,25 @@ const LEFT: &[&str] = &[
 
 #[test]
 fn rush_does_not_answer_the_command() {
+    let r = copy(&template());
+    let before = state(&r.0);
     for cmd in LEFT {
-        let r = root();
-        let before = state(&r.0);
         let out = rush(&r.0, cmd, &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(
             (out.code, out.stdout.as_str(), out.stderr.as_str()),
             (125, "", "rush: git: not an in-process form\n"),
             "`{cmd}`"
         );
-        assert_eq!(state(&r.0), before, "`{cmd}` changed the repository");
     }
+    assert_eq!(state(&r.0), before, "a command changed the repository");
 }
 
 #[test]
 fn real_git_runs_once_with_its_own_result() {
+    let t = template();
+    let before = state(&copy(&t).0);
     for cmd in LEFT {
-        let (a, b) = (root(), root());
-        let before = state(&a.0);
+        let (a, b) = (copy(&t), copy(&t));
         let rush_out = rush(&a.0, cmd, &[]);
         let git_out = rush(&b.0, cmd, &[("RUSH_EXTERNAL", "1")]);
         let norm = |r: &Root, s: &str| s.replace(&*r.0.to_string_lossy(), "ROOT");
@@ -148,7 +167,7 @@ fn real_git_runs_once_with_its_own_result() {
 
 #[test]
 fn the_other_commands_stay_native() {
-    let r = root();
+    let r = copy(&template());
     fs::write(r.0.join("w/c.txt"), "three\n").unwrap();
     for cmd in [
         "git status --short",
