@@ -3,6 +3,7 @@
 
 mod common;
 
+#[cfg(target_os = "macos")]
 use common::daemon::DaemonGuard;
 use common::mock::{MockServer, RecordedReq, Reply};
 use std::os::unix::fs::{symlink, PermissionsExt};

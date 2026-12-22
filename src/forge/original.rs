@@ -37,6 +37,7 @@ pub fn find(
     })
 }
 
+#[cfg(target_os = "macos")]
 /// `req` 帶的原版路徑；沒有時依本行程的 `PATH` 找，仍跳過 rush。
 pub fn program(given: Option<&str>, name: &str) -> Option<String> {
     if let Some(given) = given.filter(|p| Path::new(p).is_absolute()) {
