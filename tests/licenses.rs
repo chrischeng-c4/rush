@@ -942,6 +942,8 @@ fn rust_std_notice_names_the_holders_of_the_code_inside_its_packages() {
         "Copyright (c) 2014 Alex Crichton",
         "2019 The Crossbeam Project Developers",
         "Copyright 2016 The rust-dwarf Developers",
+        "Copyright (c) 2021-2022 Alexei Sibidanov",
+        "Copyright (c) 2022 Alexei Sibidanov",
     ] {
         assert!(body.contains(line), "the notices lack {line:?}");
     }
