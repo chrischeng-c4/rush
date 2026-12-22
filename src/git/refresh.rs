@@ -129,8 +129,14 @@ impl Refresh {
         }
         if file.index.has_untracked_cache
             || gate(repo.config.has_hooks_path, "config-hooks-path")
-            || repo.config.entries.contains_key("core.sharedrepository")
-            || has_executable_hook(&repo.common_dir, &["post-index-change"])
+            || gate(
+                repo.config.entries.contains_key("core.sharedrepository"),
+                "config-shared",
+            )
+            || gate(
+                has_executable_hook(&repo.common_dir, &["post-index-change"]),
+                "hook",
+            )
             || !file.is_plain_file(&repo.git_dir)
         {
             // if git does not write, the next status would be given to it again

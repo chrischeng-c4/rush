@@ -2998,14 +2998,13 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     }
 
     // Check if core.abbrev could affect output
-    if gate(repo.config.has_core_abbrev, "config-abbrev")
-        && (matches!(&format, Some(PrettySpec::OnelineShort))
-            || matches!(
-                &format,
-                Some(PrettySpec::TFormat(f) | PrettySpec::Format(f))
-                    if f.contains("%h") || f.contains("%t") || f.contains("%p")
-            ))
-    {
+    let has_hash = matches!(&format, Some(PrettySpec::OnelineShort))
+        || matches!(
+            &format,
+            Some(PrettySpec::TFormat(f) | PrettySpec::Format(f))
+                if f.contains("%h") || f.contains("%t") || f.contains("%p")
+        );
+    if gate(has_hash && repo.config.has_core_abbrev, "config-abbrev") {
         return None;
     }
 
@@ -3026,13 +3025,13 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     };
 
     let start_oid = repo.store.resolve_rev(include_rev).ok()??;
-    stage("state");
     let start_peeled = repo.store.peel_tags(&start_oid).ok()?;
 
     // Mark all commits reachable from `exclude_rev` as uninteresting.
     let mut uninteresting: HashSet<Oid> = HashSet::new();
     if let Some(ex) = exclude_rev {
         let ex_oid = repo.store.resolve_rev(ex).ok()??;
+        stage("state");
         let ex_peeled = repo.store.peel_tags(&ex_oid).ok()?;
         let mut stack = vec![ex_peeled];
         while let Some(cur) = stack.pop() {
@@ -3051,6 +3050,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
+    stage("state");
     if max_count == Some(0) {
         return ok_result(Vec::new());
     }
