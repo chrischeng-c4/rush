@@ -843,7 +843,7 @@ impl Shell {
             if self.opts.guard {
                 use crate::guard::{check_argv, ArgvAction};
                 match check_argv(&argv) {
-                    ArgvAction::Deny(reason) => crate::agent::blocked(&reason),
+                    ArgvAction::Deny(reason) => crate::agent::blocked_at_run(&reason),
                     // A direct tool call would unlink the file. Leave the
                     // entire operation to run_simple's normal Trash path.
                     ArgvAction::Trash => return Ok(None),

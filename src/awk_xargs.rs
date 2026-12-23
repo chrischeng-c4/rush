@@ -89,7 +89,7 @@ pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32
     let argv = initial_argv(&cfg)?;
     if let Some(reason) = crate::guard::deny_argv(&argv) {
         if guard_active {
-            crate::agent::blocked(&reason);
+            crate::agent::blocked_at_run(&reason);
         }
         return None;
     }
@@ -1512,7 +1512,7 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
     match crate::guard::check_argv(argv) {
         crate::guard::ArgvAction::Deny(reason) => {
             if guard_active {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
             return run_external_child(argv, io);
         }

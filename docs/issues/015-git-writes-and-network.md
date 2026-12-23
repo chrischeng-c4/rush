@@ -4,6 +4,8 @@
 - 優先級：P1
 - 依賴：[014](014-git-read-commands.md)、008（試行）、010（in-process 的安全）、D4（HTTPS，`fetch`、`push` 需要）、路線圖規則 11（寫入的測試與使用者決定）
 
+> 2026-12-23 起 `git` 的目標是完整原生支援，範圍與階段見 [028](028-git-native.md)。本文件記錄已完成的部分，以及五個暫停命令的恢復條件。
+
 ## 問題
 
 寫入與網路命令會改變 repo、遠端或 index。使用量（2026-12-13，`git` 共 33,394 次）：
@@ -44,7 +46,7 @@
 - [x] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。
 - [x] 有簽章設定（`commit.gpgsign`、`tag.gpgsign`、`-S`/`--gpg-sign`）時：不接手，交給 `git`；測試驗證。
 - [x] `index.lock` 存在時：與 `git` 相同的錯誤與結束狀態（exit 128）；測試驗證。
-- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git push --mirror` / `--prune` / `+refspec`、`git checkout -- <路徑>` / `-f` / `--force`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。長選項的縮寫（git 接受唯一的前綴，例如 `--mirr`、`--del`）視同完整的選項。
+- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git push --mirror` / `--prune` / `+refspec`、`git checkout -- <路徑>` / `-f` / `--force`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。長選項的縮寫（git 接受唯一的前綴，例如 `--mirr`、`--del`）視同完整的選項。例外：以完整分支名稱和完整 commit id 限定的 `--force-with-lease` 會放行，見 [README](../../README.md#guard)（[#225](https://github.com/chrischeng-c4/rush/issues/225)）。
 - [x] 實作形式與範圍記錄於本 issue（見下）。
 - [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
 
