@@ -198,6 +198,13 @@ fn revs_and_paths<'a>(
 
 const GITLINK: u32 = 0o160000;
 
+/// A file, a link and a submodule have different types. A change of the type is left to git,
+/// which prints `T` for it and compares the paths with each side alone.
+fn type_changed(old: Option<u32>, new: Option<u32>) -> bool {
+    old.zip(new)
+        .is_some_and(|(a, b)| a & 0o170000 != b & 0o170000)
+}
+
 /// `a` is the entry `a` or what is in it. `a/` is only what is in it, or the submodule `a`.
 fn path_matches_specs(repo_path: &[u8], is_submodule: bool, specs: &[String]) -> bool {
     if specs.is_empty() {
@@ -338,7 +345,7 @@ pub fn cmd_rev_parse(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
             _ => {
                 rev_count += 1;
-                if verify && rev_count > 1 {
+                if (verify && rev_count > 1) || a.starts_with('^') || a.contains("..") {
                     return None;
                 }
                 if abbrev_ref {
@@ -1990,6 +1997,9 @@ fn compute_tree_to_tree_diff(
         if !path_matches_specs(path, is_submodule, pathspecs) {
             continue;
         }
+        if type_changed(old.map(|e| e.0), new.map(|e| e.0)) {
+            return None;
+        }
         match (old, new) {
             (Some((om, oo)), Some((nm, no))) if om == nm && oo == no => continue,
             (None, Some((nm, no))) => {
@@ -2112,6 +2122,9 @@ fn compute_index_to_worktree_diff(
         };
 
         if entry.mode == 0o160000 {
+            if !meta.is_dir() {
+                return None;
+            }
             if check_submodule_dirty(&full_path, &entry.oid)? != b' ' {
                 // Dirty submodule diff formatting -> fallback.
                 return None;
@@ -2214,6 +2227,10 @@ fn compute_tree_to_worktree_diff(
         let rel_str = std::str::from_utf8(path).ok()?;
         let full_path = wt.join(rel_str);
         let disk_meta = std::fs::symlink_metadata(&full_path).ok();
+        let no_folder = disk_meta.as_ref().is_some_and(|m| !m.is_dir());
+        if type_changed(modes[0], modes[1]) || (modes[1] == Some(GITLINK) && no_folder) {
+            return None;
+        }
 
         match (base, in_idx, disk_meta) {
             (Some((bm, bo)), _, None) => {
@@ -3479,7 +3496,7 @@ fn format_commit_fuller(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) -> Option
 }
 
 /// The message as `medium` prints it, or only the lines of the title. `None` for what is left
-/// to git: no text at all, and a tab after characters that may be wider than one column.
+/// to git: no text at all, and a tab in a line where a character may not be one column wide.
 fn append_indented_message(msg: &str, whole: bool, out: &mut String) -> Option<()> {
     let lines = msg.split('\n').map(message_line);
     let mut lines: Vec<&str> = lines.skip_while(|line| line.is_empty()).collect();
@@ -3502,7 +3519,8 @@ fn append_indented_message(msg: &str, whole: bool, out: &mut String) -> Option<(
             out.push_str(line);
             continue;
         }
-        if !line.is_ascii() {
+        // Git stops after a control character, such as in the codes for colours.
+        if !line.is_ascii() || line.chars().any(|c| c != '\t' && c.is_ascii_control()) {
             return None;
         }
         let mut column = 0;
