@@ -79,15 +79,7 @@ fn run(args: &[String]) {
         .filter(|p| p.exists())
         .unwrap_or_else(|| fail("rush is not built: run `cargo build` first"));
     let work = cache.join(format!("run-{}", std::process::id()));
-    let bin = work.join("bin");
-    std::fs::create_dir_all(&bin).expect("work directory");
-    std::fs::copy(&me, bin.join("git")).expect("copy the wrapper");
-    let paths = runner::Paths {
-        cache,
-        bin,
-        rush,
-        work: work.clone(),
-    };
+    let paths = runner::Paths::new(cache, rush, work.clone(), &me).unwrap_or_else(|e| fail(&e));
     eprintln!("{}", runner::HEADER);
     let reports = runner::run(&paths, &scripts, jobs);
     let mut text = format!("{}\n", runner::HEADER);
@@ -100,7 +92,7 @@ fn run(args: &[String]) {
     }
     let sum = |f: fn(&runner::Report) -> usize| reports.iter().map(f).sum::<usize>();
     println!(
-        "{} scripts, {} by rush; {} tests: {} passed, {} failed, {} skipped, {} fail in official git too; tested commands: {} calls, {} handed to official git; others: {} calls, {} handed",
+        "{} scripts, {} by rush; {} tests: {} passed, {} failed, {} skipped, {} fail in official git too; tested commands: {} calls, {} handed to official git, {} run inside it; others: {} calls, {} handed",
         reports.len(),
         reports.iter().filter(|r| r.by_rush()).count(),
         sum(|r| r.total),
@@ -110,8 +102,12 @@ fn run(args: &[String]) {
         sum(|r| r.official_failed),
         sum(|r| r.calls),
         sum(|r| r.handed),
+        sum(|r| r.inner),
         sum(|r| r.other_calls),
         sum(|r| r.other_handed)
     );
     println!("output: {}", work.display());
+    if runner::stopped() {
+        fail("interrupted: the results are not complete");
+    }
 }

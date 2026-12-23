@@ -308,6 +308,7 @@ blame	--show-email	bool
 blame	--show-name	bool
 blame	--show-number	bool
 blame	--show-stats	bool
+blame	--since	value
 blame	-C	optional
 blame	-L	value
 blame	-M	optional
@@ -448,6 +449,7 @@ check-mailmap	--mailmap-file	value
 check-mailmap	--stdin	bool
 check-ref-format	-	
 check-ref-format	--allow-onelevel	bool
+check-ref-format	--branch	bool
 check-ref-format	--no-allow-onelevel	bool
 check-ref-format	--normalize	bool
 check-ref-format	--refspec-pattern	bool
@@ -693,9 +695,18 @@ commit	-u	optional
 commit	-v	bool
 commit	-z	bool
 commit-graph	-	
+commit-graph	--append	bool
+commit-graph	--changed-paths	bool
+commit-graph	--max-new-filters	bool
+commit-graph	--no-max-new-filters	bool
 commit-graph	--no-progress	bool
 commit-graph	--object-dir	value
 commit-graph	--progress	bool
+commit-graph	--reachable	bool
+commit-graph	--shallow	bool
+commit-graph	--split	optional
+commit-graph	--stdin-commits	bool
+commit-graph	--stdin-packs	bool
 commit-graph verify	-	
 commit-graph verify	--object-dir	value
 commit-graph verify	--progress	bool
@@ -948,6 +959,7 @@ diff	--anchored	value
 diff	--base	bool
 diff	--binary	bool
 diff	--break-rewrites	optional
+diff	--cached	bool
 diff	--check	bool
 diff	--color	optional
 diff	--color-moved	optional
@@ -985,6 +997,7 @@ diff	--ita-invisible-in-index	bool
 diff	--ita-visible-in-index	bool
 diff	--line-prefix	value
 diff	--max-depth	value
+diff	--merge-base	bool
 diff	--minimal	bool
 diff	--name-only	bool
 diff	--name-status	bool
@@ -993,6 +1006,7 @@ diff	--no-color-moved	bool
 diff	--no-color-moved-ws	bool
 diff	--no-ext-diff	bool
 diff	--no-indent-heuristic	bool
+diff	--no-index	bool
 diff	--no-patch	bool
 diff	--no-prefix	bool
 diff	--no-relative	bool
@@ -1019,6 +1033,7 @@ diff	--rotate-to	value
 diff	--shortstat	bool
 diff	--skip-to	value
 diff	--src-prefix	value
+diff	--staged	bool
 diff	--stat	optional
 diff	--stat-count	value
 diff	--stat-graph-width	value
@@ -1053,6 +1068,7 @@ diff	-a	bool
 diff	-b	bool
 diff	-l	value
 diff	-p	bool
+diff	-r	bool
 diff	-s	bool
 diff	-u	bool
 diff	-w	bool
@@ -1060,8 +1076,10 @@ diff	-z	bool
 diff-files	-	
 diff-files	--abbrev	optional
 diff-files	--anchored	value
+diff-files	--base	bool
 diff-files	--binary	bool
 diff-files	--break-rewrites	optional
+diff-files	--cached	bool
 diff-files	--cc	bool
 diff-files	--check	bool
 diff-files	--color	optional
@@ -1115,6 +1133,7 @@ diff-files	--no-rename-empty	bool
 diff-files	--no-renames	bool
 diff-files	--no-textconv	bool
 diff-files	--numstat	bool
+diff-files	--ours	bool
 diff-files	--output	value
 diff-files	--output-indicator-context	value
 diff-files	--output-indicator-new	value
@@ -1142,6 +1161,7 @@ diff-files	--submodule	optional
 diff-files	--summary	bool
 diff-files	--text	bool
 diff-files	--textconv	bool
+diff-files	--theirs	bool
 diff-files	--unified	value
 diff-files	--word-diff	optional
 diff-files	--word-diff-regex	value
@@ -1168,6 +1188,7 @@ diff-files	-c	bool
 diff-files	-l	value
 diff-files	-p	bool
 diff-files	-q	bool
+diff-files	-r	bool
 diff-files	-s	bool
 diff-files	-u	bool
 diff-files	-w	bool
@@ -1279,6 +1300,7 @@ diff-index	-b	bool
 diff-index	-l	value
 diff-index	-m	bool
 diff-index	-p	bool
+diff-index	-r	bool
 diff-index	-s	bool
 diff-index	-u	bool
 diff-index	-w	bool
@@ -1398,6 +1420,7 @@ diff-tree	--always	bool
 diff-tree	--anchored	value
 diff-tree	--binary	bool
 diff-tree	--break-rewrites	optional
+diff-tree	--cached	bool
 diff-tree	--cc	bool
 diff-tree	--check	bool
 diff-tree	--color	optional
@@ -1407,6 +1430,8 @@ diff-tree	--color-words	optional
 diff-tree	--combined-all-paths	bool
 diff-tree	--compact-summary	bool
 diff-tree	--cumulative	bool
+diff-tree	--date	value
+diff-tree	--decorate	bool
 diff-tree	--default-prefix	bool
 diff-tree	--diff-algorithm	value
 diff-tree	--diff-filter	value
@@ -1498,6 +1523,7 @@ diff-tree	--summary	bool
 diff-tree	--text	bool
 diff-tree	--textconv	bool
 diff-tree	--unified	value
+diff-tree	--walk-reflogs	bool
 diff-tree	--word-diff	optional
 diff-tree	--word-diff-regex	value
 diff-tree	--ws-error-highlight	value
@@ -1865,6 +1891,8 @@ fsck	--full	bool
 fsck	--lost-found	bool
 fsck	--name-objects	bool
 fsck	--no-dangling	bool
+fsck	--no-full	bool
+fsck	--no-name-objects	bool
 fsck	--no-progress	bool
 fsck	--no-references	bool
 fsck	--no-reflogs	bool
@@ -1951,6 +1979,7 @@ grep	--null	bool
 grep	--only-matching	bool
 grep	--open-files-in-pager	optional
 grep	--or	bool
+grep	--parent-basename	bool
 grep	--perl-regexp	bool
 grep	--quiet	bool
 grep	--recurse-submodules	bool
@@ -2017,6 +2046,7 @@ help	--info	bool
 help	--man	bool
 help	--no-aliases	bool
 help	--no-external-commands	bool
+help	--no-verbose	bool
 help	--user-interfaces	bool
 help	--verbose	bool
 help	--web	bool
@@ -2042,7 +2072,7 @@ hook	-
 hook	--allow-unknown-hook-name	bool
 hook	--ignore-missing	bool
 hook	--show-scope	bool
-hook	--to-stdin	bool
+hook	--to-stdin	value
 hook	-z	bool
 hook list	-	
 hook list	--allow-unknown-hook-name	bool
@@ -2064,6 +2094,7 @@ http-fetch	--recover	bool
 http-fetch	--stdin	bool
 http-fetch	-a	bool
 http-fetch	-c	bool
+http-fetch	-d	bool
 http-fetch	-t	bool
 http-fetch	-v	bool
 http-fetch	-w	value
@@ -2501,6 +2532,7 @@ merge	--gpg-sign	optional
 merge	--into-name	value
 merge	--log	optional
 merge	--message	value
+merge	--no-allow-unrelated-histories	bool
 merge	--no-autostash	bool
 merge	--no-commit	bool
 merge	--no-edit	bool
@@ -2550,6 +2582,7 @@ merge-file	-
 merge-file	--diff-algorithm	value
 merge-file	--diff3	bool
 merge-file	--marker-size	value
+merge-file	--no-diff3	bool
 merge-file	--object-id	bool
 merge-file	--ours	bool
 merge-file	--quiet	bool
@@ -2603,9 +2636,18 @@ mktree	--batch	bool
 mktree	--missing	bool
 mktree	-z	bool
 multi-pack-index	-	
+multi-pack-index	--batch-size	value
+multi-pack-index	--bitmap	bool
+multi-pack-index	--incremental	bool
+multi-pack-index	--no-bitmap	bool
+multi-pack-index	--no-incremental	bool
 multi-pack-index	--no-progress	bool
+multi-pack-index	--no-stdin-packs	bool
 multi-pack-index	--object-dir	value
+multi-pack-index	--preferred-pack	value
 multi-pack-index	--progress	bool
+multi-pack-index	--refs-snapshot	value
+multi-pack-index	--stdin-packs	bool
 multi-pack-index compact	-	
 multi-pack-index compact	--bitmap	bool
 multi-pack-index compact	--incremental	bool
@@ -2673,6 +2715,7 @@ notes	--verbose	bool
 notes	-C	value
 notes	-F	value
 notes	-c	value
+notes	-e	bool
 notes	-f	bool
 notes	-m	value
 notes	-n	bool
@@ -3049,6 +3092,7 @@ range-diff	--max-memory	value
 range-diff	--minimal	bool
 range-diff	--name-only	bool
 range-diff	--name-status	bool
+range-diff	--no-color	bool
 range-diff	--no-dual-color	bool
 range-diff	--no-notes	bool
 range-diff	--no-patch	bool
@@ -3310,7 +3354,26 @@ refs verify	-
 refs verify	--strict	bool
 refs verify	--verbose	bool
 remote	-	
+remote	--add	bool
+remote	--all	bool
+remote	--auto	bool
+remote	--delete	bool
+remote	--dry-run	bool
+remote	--mirror	value
+remote	--no-progress	bool
+remote	--no-tags	bool
+remote	--progress	bool
+remote	--prune	bool
+remote	--push	bool
+remote	--tags	bool
 remote	--verbose	bool
+remote	-a	bool
+remote	-d	bool
+remote	-f	bool
+remote	-m	bool
+remote	-n	bool
+remote	-p	bool
+remote	-t	bool
 remote	-v	bool
 remote add	-	
 remote add	--fetch	bool
@@ -3482,6 +3545,10 @@ replay	-g	bool
 replay	-i	bool
 replay	-n	value
 repo	-	
+repo	--all	bool
+repo	--format	value
+repo	--keys	bool
+repo	-z	bool
 repo info	-	
 repo info	--all	bool
 repo info	--format	value
@@ -3584,6 +3651,7 @@ rev-list	--count	bool
 rev-list	--cumulative	bool
 rev-list	--date	value
 rev-list	--date-order	bool
+rev-list	--decorate	bool
 rev-list	--default-prefix	bool
 rev-list	--dense	bool
 rev-list	--diff-algorithm	value
@@ -3790,6 +3858,7 @@ rev-parse	--symbolic-full-name	bool
 rev-parse	--tags	optional
 rev-parse	--until	value
 rev-parse	--verify	bool
+rev-parse	-1	bool
 rev-parse	-q	bool
 revert	-	
 revert	--abort	bool
@@ -3931,6 +4000,8 @@ sh-i18n	-
 sh-i18n--envsubst	-	
 sh-setup	-	
 shell	-	
+shell	-s	bool
+shell	-v	bool
 shortlog	-	
 shortlog	--after	value
 shortlog	--all	bool
@@ -3977,6 +4048,7 @@ shortlog	--no-min-parents	bool
 shortlog	--not	bool
 shortlog	--numbered	bool
 shortlog	--perl-regexp	bool
+shortlog	--pretty	value
 shortlog	--reflog	bool
 shortlog	--regexp-ignore-case	bool
 shortlog	--remotes	optional
@@ -4021,6 +4093,7 @@ show	--color-words	optional
 show	--combined-all-paths	bool
 show	--compact-summary	bool
 show	--cumulative	bool
+show	--date	value
 show	--dd	bool
 show	--decorate	optional
 show	--decorate-refs	value
@@ -4112,6 +4185,7 @@ show	--text	bool
 show	--textconv	bool
 show	--unified	value
 show	--use-mailmap	bool
+show	--walk-reflogs	bool
 show	--word-diff	optional
 show	--word-diff-regex	value
 show	--ws-error-highlight	value
@@ -4235,6 +4309,7 @@ stash	--include-untracked	bool
 stash	--index	bool
 stash	--inter-hunk-context	value
 stash	--keep-index	bool
+stash	--message	bool
 stash	--no-include-untracked	bool
 stash	--no-keep-index	bool
 stash	--only-untracked	bool
@@ -4250,6 +4325,7 @@ stash	-S	bool
 stash	-U	value
 stash	-a	bool
 stash	-k	bool
+stash	-m	bool
 stash	-p	bool
 stash	-q	bool
 stash	-u	bool
@@ -4355,9 +4431,11 @@ submodule	--all	bool
 submodule	--branch	value
 submodule	--cached	bool
 submodule	--checkout	bool
+submodule	--default	bool
 submodule	--depth	value
 submodule	--dissociate	bool
 submodule	--files	bool
+submodule	--filter	value
 submodule	--force	bool
 submodule	--init	bool
 submodule	--jobs	value
@@ -4371,12 +4449,14 @@ submodule	--quiet	bool
 submodule	--rebase	bool
 submodule	--recommend-shallow	bool
 submodule	--recursive	bool
+submodule	--ref-format	value
 submodule	--reference	value
 submodule	--remote	bool
 submodule	--single-branch	bool
 submodule	--summary-limit	value
 submodule	-N	bool
 submodule	-b	value
+submodule	-d	bool
 submodule	-f	bool
 submodule	-j	value
 submodule	-n	value
@@ -4559,9 +4639,11 @@ whatchanged	--decorate-refs-exclude	value
 whatchanged	--i-still-use-this	bool
 whatchanged	--mailmap	bool
 whatchanged	--quiet	bool
+whatchanged	--since	value
 whatchanged	--source	bool
 whatchanged	--use-mailmap	bool
 whatchanged	-L	value
+whatchanged	-p	bool
 whatchanged	-q	bool
 worktree	-	
 worktree	--checkout	bool

@@ -155,6 +155,9 @@ pub fn option(heading: &str) -> Vec<(String, &'static str)> {
             .collect()
     };
     let known = |c: char| c.is_ascii_alphanumeric() || "?@".contains(c);
+    if name.len() > 2 && name.ends_with('-') {
+        return Vec::new();
+    }
     if !(1..=2).contains(&dashes) || !name.trim_start_matches('-').starts_with(known) {
         return Vec::new();
     }
@@ -173,12 +176,30 @@ pub fn option(heading: &str) -> Vec<(String, &'static str)> {
     out
 }
 
-/// 說明文件中參數的標題，展開 include 與條件區塊。
+/// 一行裡提到的每個參數，連同後面的寫法（`git diff [--cached | --staged]`）。
+pub fn mentions(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut before = ' ';
+    for (i, c) in line.char_indices() {
+        if c == '-' && " \t[(|`{".contains(before) {
+            // 只有開頭的參數，後面空格隔開的 `<x>` 才是它的值；其他可能是位置參數。
+            let rest = &line[i..];
+            let first = line[..i].trim_matches(['`', ' ', '\t']).is_empty();
+            let end = if first { None } else { rest.find(' ') };
+            out.push(rest[..end.unwrap_or(rest.len())].to_string());
+        }
+        before = c;
+    }
+    out
+}
+
+/// 說明文件的語法摘要與標題中的參數，展開 include 與條件區塊。
 fn headings(doc: &Path, set: &mut BTreeSet<String>, out: &mut Vec<String>) {
     let Ok(text) = std::fs::read_to_string(doc) else {
         return;
     };
     let mut shown: Vec<bool> = Vec::new();
+    let (mut synopsis, mut examples) = (false, false);
     for line in text.lines() {
         let condition = |p: &str| {
             line.strip_prefix(p)
@@ -206,10 +227,28 @@ fn headings(doc: &Path, set: &mut BTreeSet<String>, out: &mut Vec<String>) {
         {
             let next = doc.parent().unwrap_or(doc).join(file);
             headings(&next, set, out);
-        } else if line.starts_with(['-', '`']) && line.trim_end().ends_with("::") {
-            out.extend(line.split(", ").map(str::to_string));
+        } else if line.len() > 3 && line.chars().all(|c| c.is_ascii_uppercase() || c == ' ') {
+            examples = line == "EXAMPLES";
+        } else if examples {
+        } else if line.starts_with("[synopsis]") || line.starts_with("[verse]") {
+            synopsis = true;
+        } else if synopsis && line.is_empty() {
+            synopsis = false;
+        } else if synopsis || line.trim_end().ends_with("::") {
+            out.extend(mentions(line));
         }
     }
+}
+
+/// 官方 git 自己列出的全部指令，加上只有 Apple 的版本會列出的。
+pub fn commands(git: &Path) -> BTreeSet<String> {
+    let lists = LISTS.iter().map(|l| format!("list-{l}"));
+    let mut out: BTreeSet<String> = APPLE.map(String::from).into();
+    for list in lists.chain(["main".into()]) {
+        let names = text(git, &[&format!("--list-cmds={list}")], Path::new("/"));
+        out.extend(names.split_whitespace().map(str::to_string));
+    }
+    out
 }
 
 /// 向固定版本的官方 git 與它的說明文件重新產生清單。
@@ -225,16 +264,7 @@ pub fn generate(git: &Path, source: &Path) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!("rush-git-inventory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     text(git, &["init", "-q"], &dir);
-    let mut commands = BTreeSet::new();
-    for list in LISTS
-        .iter()
-        .map(|l| format!("list-{l}"))
-        .chain(["main".into()])
-    {
-        let names = text(git, &[&format!("--list-cmds={list}")], &dir);
-        commands.extend(names.split_whitespace().map(str::to_string));
-    }
-    commands.extend(APPLE.map(String::from));
+    let commands = commands(git);
     let scope = scope();
     let mut all: BTreeMap<Key, &'static str> = BTreeMap::new();
     let mut add = |command: &str, name: String, takes: &'static str| {
@@ -264,6 +294,8 @@ pub fn generate(git: &Path, source: &Path) -> Result<String, String> {
             own_list(git, &path, &dir, &mut add);
         }
     }
+    // 只在說明文件的內文提到。
+    add("diff", "--staged".into(), "bool");
     let _ = std::fs::remove_dir_all(&dir);
     let mut out = String::from(
         "# 產生的檔案，不要手改：cargo run --example git_coverage -- generate\n# 指令\t參數（- 是指令本身）\t是否取值\n",

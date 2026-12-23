@@ -9,8 +9,10 @@ branch	--show-current	partial	branch --show-current
 branch	-a	partial	branch -a
 branch	-r	partial	branch -r
 diff	-	partial	diff
+diff	--cached	partial	diff --cached
 diff	--name-only	partial	diff --name-only
 diff	--name-status	partial	diff --name-status
+diff	--staged	partial	diff --staged
 diff	--stat	partial	diff --stat
 diff	--unified	partial	diff --unified=1
 diff	-U	partial	diff -U1
@@ -37,6 +39,7 @@ log	--format	partial	log --format=%h
 log	--max-count	partial	log --max-count=1
 log	--no-merges	partial	log --no-merges
 log	--oneline	partial	log --oneline
+log	--pretty	partial	log --pretty=oneline
 log	-n	partial	log -n1
 ls-files	-	partial	ls-files
 ls-files	--cached	partial	ls-files --cached
@@ -67,8 +70,11 @@ rev-parse	--show-toplevel	partial	rev-parse --show-toplevel HEAD
 rev-parse	--verify	partial	rev-parse --verify HEAD
 rev-parse	-q	partial	rev-parse -q HEAD
 show	-	partial	show HEAD:a.txt
+show	--format	partial	show --format=%h -s HEAD
 show	--name-only	partial	show --name-only HEAD
 show	--no-patch	partial	show --no-patch HEAD
+show	--oneline	partial	show --oneline -s HEAD
+show	--pretty	partial	show --pretty=oneline -s HEAD
 show	--stat	partial	show --stat HEAD
 show	-s	partial	show -s HEAD
 status	-	partial	status --short

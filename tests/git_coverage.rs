@@ -44,7 +44,9 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let git = reference().unwrap_or_else(|| "/usr/bin/git".into());
+        let git = reference().expect(
+            "no git 2.54.0 to compare with: run `cargo run --example git_suite -- prepare`",
+        );
         let root = std::env::temp_dir().join(format!("rush-git-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("fx/w/dir")).unwrap();
@@ -74,6 +76,9 @@ impl Fixture {
         write("staged", "s\n");
         git(&["add", "staged"]);
         write("new", "n\n");
+        for hooks in ["fx/w/.git/hooks", "fx/r.git/hooks"] {
+            std::fs::remove_dir_all(f.root.join(hooks)).unwrap();
+        }
         f
     }
 
@@ -96,18 +101,46 @@ impl Fixture {
         c
     }
 
+    /// 寫入之後的 index、refs、worktree 與檔案，由官方 git 讀出。
+    fn state(&self, dir: &Path) -> Vec<u8> {
+        let mut all = b"\n--- state\n".to_vec();
+        for (at, args) in [
+            ("w", &["ls-files", "--stage"][..]),
+            ("w", &["for-each-ref"]),
+            ("w", &["worktree", "list", "--porcelain"]),
+            ("w", &["status", "--porcelain"]),
+            ("w", &["config", "--list", "--local"]),
+            ("w", &["fsck", "--no-dangling"]),
+            ("r.git", &["for-each-ref"]),
+            ("r.git", &["fsck", "--no-dangling"]),
+        ] {
+            let mut c = self.command(&self.git);
+            let o = c.args(args).current_dir(dir.join(at)).output().unwrap();
+            all.extend(o.stdout);
+            all.extend(o.stderr);
+        }
+        let mut files = self.command(Path::new("/usr/bin/find"));
+        files.args([".", "-name", ".git", "-prune", "-o", "-print"]);
+        let found = files.current_dir(dir).output().unwrap().stdout;
+        let found = String::from_utf8_lossy(&found).into_owned();
+        let mut found: Vec<&str> = found.lines().filter(|l| !l.contains("r.git/")).collect();
+        found.sort_unstable();
+        all.extend(found.join("\n").into_bytes());
+        all
+    }
+
     /// 會寫入的命令在 repo 的新副本執行，兩邊的路徑相同；讀取的命令共用一份。
     fn run(&self, slot: &str, args: &[&str], rush: bool) -> Output {
-        let writes = matches!(args, ["add" | "push", ..] | ["worktree", "add", ..]);
+        let writes = matches!(
+            args,
+            [
+                "add" | "push" | "commit" | "switch" | "checkout" | "fetch",
+                ..
+            ] | ["worktree", "add" | "remove", ..]
+        );
         let dir = self.root.join(if writes { slot } else { "fx" });
         if writes {
-            let copied = common::command("/bin/cp")
-                .arg("-Rp")
-                .arg(self.root.join("fx"))
-                .arg(&dir)
-                .status()
-                .unwrap();
-            assert!(copied.success());
+            copy(&self.root.join("fx"), &dir);
         }
         let mut c = if rush {
             let mut c = self.command(Path::new(common::RUSH));
@@ -117,11 +150,25 @@ impl Fixture {
         } else {
             self.command(&self.git)
         };
-        let out = c.args(args).current_dir(dir.join("w")).output().unwrap();
+        let mut out = c.args(args).current_dir(dir.join("w")).output().unwrap();
         if writes {
+            out.stdout.extend(self.state(&dir));
             std::fs::remove_dir_all(&dir).unwrap();
         }
         out
+    }
+}
+
+/// 不啟動 `cp`：反向檢查要複製上千次。
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let next = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy(&e.path(), &next);
+        } else {
+            std::fs::copy(e.path(), next).unwrap();
+        }
     }
 }
 
@@ -130,7 +177,8 @@ fn check<T: Sync>(items: &[T], f: impl Fn(usize, &T) -> Option<String> + Sync) -
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..8 {
+        let half = std::thread::available_parallelism().map_or(4, |n| n.get() / 2);
+        for _ in 0..half.clamp(4, 16) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(item) = items.get(i) else { return };
@@ -191,6 +239,16 @@ fn every_command_has_a_scope_and_every_claim_is_in_the_inventory() {
             c.example
         );
     }
+    // 清單必須和實際的 2.54.0 相同，不能只和自己比。
+    let git = reference().expect("run `cargo run --example git_suite -- prepare`");
+    let real = table::commands(&git);
+    assert_eq!(listed, real.iter().collect::<BTreeSet<_>>());
+    let source = runner::cache().join("src");
+    if git.starts_with(runner::cache()) && source.exists() {
+        let fresh = table::generate(&git, &source).unwrap();
+        let saved = std::fs::read_to_string(table::root().join("inventory.tsv")).unwrap();
+        assert!(fresh == saved, "inventory.tsv is stale: run `generate`");
+    }
     let report = table::report();
     assert!(report.contains("options"), "{report}");
 }
@@ -198,23 +256,11 @@ fn every_command_has_a_scope_and_every_claim_is_in_the_inventory() {
 #[test]
 fn every_claimed_form_runs_in_rush_and_matches_official_git() {
     let f = Fixture::new("claims");
-    let compare = reference().is_some();
-    // CI 的映像檔不一定有 2.54.0：仍檢查是否由 rush 執行，但要講明沒有比對。
-    if !compare {
-        assert!(
-            std::env::var_os("CI").is_some(),
-            "no git 2.54.0 to compare with: run `cargo run --example git_suite -- prepare`"
-        );
-        eprintln!("NOT COMPARED: no git 2.54.0 on this machine");
-    }
     let wrong = check(&table::claims(), |i, c| {
         let args: Vec<&str> = c.example.split(' ').collect();
         let rush = f.run(&format!("c{i}"), &args, true);
         if rush.status.code() == Some(125) {
             return Some(format!("{}: rush does not run it", c.example));
-        }
-        if !compare {
-            return None;
         }
         let git = f.run(&format!("c{i}"), &args, false);
         let same = rush == git;
@@ -228,6 +274,53 @@ fn every_claimed_form_runs_in_rush_and_matches_official_git() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// 16 個命令的基本形式，逐一加上清單中的參數。
+const BASES: [&str; 23] = [
+    "rev-parse",
+    "rev-parse HEAD",
+    "ls-files",
+    "ls-tree HEAD",
+    "branch",
+    "status",
+    "status --short",
+    "show HEAD",
+    "show -s HEAD",
+    "show HEAD:a.txt",
+    "diff",
+    "log",
+    "grep one",
+    "add new",
+    "commit -m x",
+    "switch topic",
+    "checkout topic",
+    "worktree list",
+    "worktree add ../wt topic",
+    "worktree remove ../wt",
+    "fetch origin",
+    "push origin main",
+    "push",
+];
+
+/// 每個參數試的值：一般的值，加上該參數認得的值。
+fn values(name: &str) -> Vec<&'static str> {
+    let mut v = vec!["1", "main", "all"];
+    v.extend(match name {
+        "--pretty" | "--format" => &["oneline", "short", "raw", "%h", "format:%h"][..],
+        "--color" | "--decorate" => &["always", "never", "auto", "short"],
+        "--date" => &["iso", "short", "raw"],
+        "--diff-filter" => &["M"],
+        "--porcelain" => &["v1", "v2"],
+        "--untracked-files" | "-u" | "--ignored" => &["no", "normal", "matching"],
+        "--diff-algorithm" => &["myers", "histogram"],
+        "--abbrev-ref" => &["strict", "loose"],
+        "--sort" => &["refname", "-committerdate"],
+        "--author" | "--grep" | "-e" | "-S" | "-G" => &["A", "one"],
+        "--since" | "--until" | "--after" | "--before" => &["2020-01-01"],
+        _ => &[],
+    });
+    v
+}
+
 /// 反向：rush 自己處理而沒有列出的參數。
 #[test]
 fn every_option_that_rush_runs_is_claimed() {
@@ -235,40 +328,45 @@ fn every_option_that_rush_runs_is_claimed() {
     let claimed: BTreeSet<table::Key> = claims.iter().map(|c| c.key.clone()).collect();
     let f = Fixture::new("reverse");
     let mut forms: Vec<(table::Key, String)> = Vec::new();
-    // 有些命令的參數只在其他寫法才由 rush 處理。
-    let more = ["show HEAD", "status", "rev-parse"].map(|e| {
-        let command = e.split(' ').next().unwrap_or_default().to_string();
-        (command, e.to_string())
-    });
-    let bases = claims.iter().filter(|c| c.key.1 == "-");
-    let bases = bases.map(|c| (c.key.0.clone(), c.example.clone()));
-    for (command, example) in bases.chain(more) {
+    for example in BASES {
+        let path = example.split(' ').take(if example.starts_with("worktree") {
+            2
+        } else {
+            1
+        });
+        let command = path.collect::<Vec<_>>().join(" ");
         let rest = example[command.len()..].to_string();
+        forms.push(((command.clone(), "-".into()), example.to_string()));
         for (key, takes) in table::inventory() {
+            // `worktree` 的參數在清單中屬於各子指令。
             if key.0 != command || key.1 == "-" || claimed.contains(&key) {
                 continue;
             }
             let name = &key.1;
             let joined = if name.starts_with("--") { "=" } else { "" };
-            let mut add =
-                |form: String| forms.push((key.clone(), format!("{command} {form}{rest}")));
+            let mut add = |form: String| {
+                forms.push((key.clone(), format!("{command} {form}{rest}")));
+            };
             if takes != "value" {
                 add(name.clone());
             }
             if takes != "bool" {
-                for value in ["1", "main", "all"] {
+                for value in values(name) {
                     add(format!("{name}{joined}{value}"));
                 }
             }
         }
     }
+    forms.retain(|(key, _)| !claimed.contains(key));
     assert!(forms.len() > 300, "{}", forms.len());
+    let start = std::time::Instant::now();
     let missing = check(&forms, |i, (key, example)| {
         let args: Vec<&str> = example.split(' ').collect();
         let out = f.run(&format!("r{i}"), &args, true);
         (out.status.code() != Some(125))
             .then(|| format!("{}\t{}\tpartial\t{example}", key.0, key.1))
     });
+    eprintln!("{} forms in {:?}", forms.len(), start.elapsed());
     assert!(
         missing.is_empty(),
         "not in claims.tsv:\n{}",
@@ -291,4 +389,10 @@ fn option_headings_are_read() {
     assert_eq!(o("-o <index-file>::"), "-o:value");
     assert_eq!(o("--[no-]progress"), "--progress:bool --no-progress:bool");
     assert_eq!(o("`<path>`::"), "");
+    assert_eq!(o("--term-{new,old}"), "");
+    let all: Vec<String> = table::mentions("git diff [<options>] [--cached|--staged] [-- <p>]")
+        .iter()
+        .map(|m| o(m))
+        .collect();
+    assert_eq!(all, ["--cached:bool", "--staged:bool", ""]);
 }
