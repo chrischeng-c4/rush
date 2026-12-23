@@ -133,7 +133,7 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 
 `GIT_OPTIONAL_LOCKS` 是其他值時也交給它。
 
-寫入用 `index.lock` 再改名，不會留下寫到一半的 index。持有鎖的期間擋下 signal，避免留下鎖；SIGKILL 擋不下。
+寫入用 `index.lock` 再改名，不會留下寫到一半的 index。持有鎖的期間擋下 signal，避免留下鎖；SIGKILL 擋不下。其他寫入的處理見 [015](015-git-writes-and-network.md)（#197）。
 
 **和官方 git 的其他差異：**
 

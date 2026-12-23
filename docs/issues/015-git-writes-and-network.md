@@ -79,6 +79,22 @@
 - `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
 - 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
+## 持有 lock 時收到 signal（[#197](https://github.com/chrischeng-c4/rush/issues/197)）
+
+原生寫入的 `index.lock` 和 `<ref>.lock` 原本只靠 `Drop` 刪除，行程被 signal 終止時 `Drop` 不執行，lock 會留下來擋住之後的 git。實作在 `src/git/lock.rs`。
+
+- **只在持有 lock 的期間處理 `SIGTERM`、`SIGINT`、`SIGHUP`。** 取得第一個 lock 時安裝 handler，放掉最後一個時還原。不拿 lock 的命令沒有多做任何事。
+- **只接手原本是預設處置（`SIG_DFL`）的 signal。** 只有這時 signal 會終止 rush。被忽略（`trap '' TERM`、`nohup`、背景工作的 `SIGINT`）時行程不會結束；有 `trap` 時 rush 只記下 signal，命令做完後才跑 trap。兩者的 lock 都照正常流程釋放，原本的 handler 不動。互動 shell 不走原生 git；子程序的 signal 處置由啟動子程序的程式設定，持有 lock 期間不啟動子程序。
+- **只刪本行程建立的 lock。** 建立時記下路徑和檔案的 device、inode，並在放掉 lock 前保持檔案開啟，inode 不會被別的檔案重用。handler 和正常的 `Drop` 都先比對，路徑上是別的檔案就不動。比對和 `unlink` 之間沒有原子操作，這個空窗和「別人刪掉這個仍在使用的 lock 又建立新的」要同時發生才有影響。
+- **結束狀態和沒有處理時相同。** handler 刪完 lock 後把處置改回 `SIG_DFL`，再 `raise` 同一個 signal，行程仍然是被 signal 結束。
+- **handler 只用 async-signal-safe 的呼叫**（`lstat`、`unlink`、`signal`、`raise`）。路徑在取得 lock 時就轉成 C 字串，handler 不配置記憶體、不拿鎖。
+- **建立和登記之間擋下這三個 signal**，避免 lock 已經建立、handler 還不知道。
+- `status` 寫回 index 時照舊擋下所有 signal（[014](014-git-read-commands.md)），這三個 signal 在 lock 移除後才送達。
+- **`SIGKILL`、當機和斷電無法處理**，lock 會留下，和官方 git 相同。`SIGQUIT` 等其他 signal 也不處理。
+- 清掉的只有 lock 檔。已寫入的 loose object、`worktree add` 做到一半的目錄不在此範圍。
+
+測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。
+
 ## 風險
 
 - **hooks**：`pre-commit`、`commit-msg`、`pre-push`、`post-checkout`、`post-merge` 等使用者的 hooks 會執行外部程式。rush 不重新實作 hooks，遇到就交給 `git`。

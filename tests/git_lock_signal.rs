@@ -1,0 +1,246 @@
+//! A signal while native git holds a lock (issue 197). rush stops after it has taken the lock
+//! (`RUSH_TEST_LOCK_PAUSE`), the test sends the signal, and then lets rush go on.
+
+mod common;
+
+use std::fs;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::RUSH;
+
+const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A repository `repo` with one commit and one file `new` that is not added, and the folder
+/// `pause` of the test hook.
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    fn new() -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rush-git-lock-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        for dir in ["home", "pause", "repo"] {
+            fs::create_dir_all(path.join(dir)).unwrap();
+        }
+        let repo = Repo(fs::canonicalize(&path).unwrap());
+        repo.git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.work().join("old"), "old\n").unwrap();
+        repo.git(&["add", "old"]);
+        repo.git(&["commit", "-q", "-m", "one"]);
+        fs::write(repo.work().join("new"), "new\n").unwrap();
+        repo
+    }
+
+    fn work(&self) -> PathBuf {
+        self.0.join("repo")
+    }
+
+    fn pause(&self) -> PathBuf {
+        self.0.join("pause")
+    }
+
+    fn command(&self, program: &str) -> std::process::Command {
+        let mut cmd = common::command(program);
+        cmd.current_dir(self.work())
+            .env_remove("RUSH_EXTERNAL")
+            .env("LC_ALL", "C")
+            .env("HOME", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", "")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Rush Test")
+            .env("GIT_AUTHOR_EMAIL", "test@rush.local")
+            .env("GIT_COMMITTER_NAME", "Rush Test")
+            .env("GIT_COMMITTER_EMAIL", "test@rush.local");
+        cmd
+    }
+
+    /// Runs real git, which must succeed.
+    fn git(&self, args: &[&str]) -> Output {
+        let out = self.command("git").args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    /// Starts `rush -c script` and waits until it has the lock. The result has the path of
+    /// the lock.
+    fn start(&self, script: &str) -> (Child, PathBuf) {
+        let mut cmd = self.command(RUSH);
+        cmd.args(["-c", script])
+            .env("RUSH_TEST_LOCK_PAUSE", self.pause())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // what runs the tests may ignore a signal, and rush would inherit that
+        unsafe {
+            cmd.pre_exec(|| {
+                for signal in SIGNALS {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let ready = self.pause().join("ready");
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            // the file is complete when the lock that it names is there
+            if let Ok(lock) = fs::read_to_string(&ready) {
+                if Path::new(&lock).exists() {
+                    return (child, PathBuf::from(lock));
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{script}: rush ended without a lock: {status}");
+            }
+            assert!(Instant::now() < end, "{script}: no lock");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Sends the signal and lets rush go on.
+    fn signal(&self, child: &Child, signal: libc::c_int) {
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        fs::write(self.pause().join("go"), "").unwrap();
+    }
+
+    fn locks(&self) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.to_string_lossy().ends_with(".lock") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.work().join(".git"), &mut out);
+        out
+    }
+
+    /// No lock is left, and real git can use the repository.
+    fn assert_usable(&self) {
+        assert_eq!(self.locks(), Vec::<PathBuf>::new());
+        self.git(&["fsck"]);
+        self.git(&["add", "new"]);
+        self.git(&["commit", "-q", "-m", "two"]);
+    }
+}
+
+fn assert_killed(status: ExitStatus, signal: libc::c_int) {
+    assert_eq!(status.signal(), Some(signal), "{status}");
+}
+
+#[test]
+fn a_signal_during_add_leaves_no_lock() {
+    for signal in SIGNALS {
+        let repo = Repo::new();
+        let (mut child, lock) = repo.start("git add new");
+        assert_eq!(lock, repo.work().join(".git/index.lock"));
+        repo.signal(&child, signal);
+        assert_killed(child.wait().unwrap(), signal);
+        // rush ended during the command
+        let staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(staged.stdout, b"");
+        repo.assert_usable();
+    }
+}
+
+/// `worktree add` takes the index lock of the new worktree, then the lock of its `HEAD` and of
+/// the new branch.
+#[test]
+fn a_signal_during_worktree_add_leaves_no_lock() {
+    for (name, path) in [
+        ("index.lock", "worktrees/side/index.lock"),
+        ("HEAD.lock", "worktrees/side/HEAD.lock"),
+        ("side.lock", "refs/heads/side.lock"),
+    ] {
+        for signal in SIGNALS {
+            let repo = Repo::new();
+            fs::write(repo.pause().join("at"), name).unwrap();
+            let (mut child, lock) = repo.start("git worktree add -q -b side ../side");
+            assert_eq!(lock, repo.work().join(".git").join(path));
+            repo.signal(&child, signal);
+            assert_killed(child.wait().unwrap(), signal);
+            repo.assert_usable();
+        }
+    }
+}
+
+/// `status` holds the signals back while it writes the index (issue 204).
+#[test]
+fn a_signal_during_the_index_refresh_of_status_leaves_no_lock() {
+    for signal in SIGNALS {
+        let repo = Repo::new();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = fs::File::options()
+            .write(true)
+            .open(repo.work().join("old"))
+            .unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // the change time must be in a past second, or the index is not written
+        std::thread::sleep(Duration::from_millis(1100));
+        let (mut child, _) = repo.start("git status --porcelain");
+        repo.signal(&child, signal);
+        assert_killed(child.wait().unwrap(), signal);
+        repo.assert_usable();
+    }
+}
+
+#[test]
+fn a_lock_of_another_process_is_not_removed() {
+    for signal in SIGNALS {
+        let repo = Repo::new();
+        let (mut child, lock) = repo.start("git add new");
+        // somebody removed the lock of rush, and another process took one
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, "theirs").unwrap();
+        repo.signal(&child, signal);
+        assert_killed(child.wait().unwrap(), signal);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "theirs");
+    }
+}
+
+/// The signal does not end rush here, so the command goes on and keeps its lock.
+#[test]
+fn an_ignored_or_trapped_signal_stays_that_way() {
+    for (signal, name) in SIGNALS.into_iter().zip(["TERM", "INT", "HUP"]) {
+        for (action, printed) in [("", ""), ("echo got", "got\n")] {
+            let repo = Repo::new();
+            let script = format!("trap '{action}' {name}; git add new; echo $?");
+            let (child, lock) = repo.start(&script);
+            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(lock.exists(), "{script}");
+            fs::write(repo.pause().join("go"), "").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{script}: {}", out.status);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // the trap runs after the command
+            assert_eq!(stdout, format!("{printed}0\n"), "{script}");
+            assert_eq!(out.stderr, b"", "{script}");
+            let staged = repo.git(&["diff", "--cached", "--name-only"]);
+            assert_eq!(staged.stdout, b"new\n", "{script}");
+            assert_eq!(repo.locks(), Vec::<PathBuf>::new(), "{script}");
+        }
+    }
+}
