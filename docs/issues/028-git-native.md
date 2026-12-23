@@ -152,6 +152,47 @@ repo 的設定和 hooks 可以指定要執行的程式。官方 git 用 `safe.di
 
 不在使用者的 repo 上為了比對而重跑寫入。網路測試只用本機伺服器。
 
+### 7.1 覆蓋表
+
+資料在 [`tests/git_suite/`](../../tests/git_suite/)：
+
+| 檔案 | 內容 | 怎麼產生 |
+|---|---|---|
+| `inventory.tsv` | 2.54.0 的指令、子指令與參數名稱，以及參數是否取值 | 產生器，不手改 |
+| `scope.tsv` | 每個指令的處理方式：要支援、排除，或官方內部程式 | 手寫 |
+| `claims.tsv` | rush 目前處理的指令與參數，各附一個實際可執行的例子 | 手寫，由測試驗證 |
+
+- 清單取 `git --list-cmds` 九個 `list-*` 類別與 `main` 的聯集（187 個）。參數名稱取自官方 git 的 `-h`、`--git-completion-helper-all` 和說明文件的標題。只保存名稱，不保存說明文字。
+- 沒有列在 `claims.tsv` 的項目就是交給官方 git。目前終端機輸出仍交給官方 git，所以 rush 處理的項目都算「部分」，沒有「原生」。
+- 測試以 `RUSH_TOOL_STRICT=1` 執行每個例子：rush 必須自己處理，而且 stdout、stderr 和結束狀態和官方 git 相同。測試也反向逐一試 16 個命令的其他參數，rush 自己處理而沒有列出時失敗。
+- 結果與官方 git 不同但仍由 rush 處理的例子，要在 `claims.tsv` 標明對應的 issue。
+
+```sh
+cargo run --example git_coverage                      # 印出覆蓋狀態與總數
+cargo run --example git_coverage -- generate <原始碼>   # 重新產生清單，版本不是 2.54.0 就停止
+```
+
+### 7.2 官方測試套件
+
+```sh
+cargo run --example git_suite -- prepare       # 下載、核對雜湊並建置 2.54.0，放在快取目錄
+cargo run --example git_suite -- run status    # 一個命令對應的全部腳本
+cargo run --example git_suite -- run t7508     # 指定的腳本
+```
+
+**怎麼確認是 rush 通過。** 測試呼叫的 `git` 是一個記錄用的包裝程式，它執行 `rush -c 'git "$@"'`。rush 不處理的形式會呼叫第二個記錄用程式，再由它執行官方的 2.54.0。兩份紀錄對照後，每個腳本列出：
+
+- 通過、失敗、跳過的項目數，以及同一個腳本只用官方 git 時的結果。官方 git 也失敗的項目不算 rush 的問題。
+- 受測命令的呼叫次數，以及其中交給官方 git 的次數。只要有一次交出去，這個腳本就不算由 rush 通過。
+- 準備測試用的其他命令的次數，另外列出。
+
+**限制：**
+
+- 測試框架會設定很多 `GIT_*` 變數，rush 看到不認得的 `GIT_*` 就全部交給官方 git。包裝程式先收起只供測試框架使用的變數，交給官方 git 時再還原。測試本身設定的變數（例如 `GIT_DIR`）不收起。
+- rush 只對固定位置的 `git` 使用原生實作。debug 版可用 `RUSH_TEST_STANDARD_DIR` 把測試目錄也當成固定位置，release 版沒有這個開關。
+- 官方 git 內部再呼叫的 git 不經過包裝程式，也不計入。
+- 測試套件與原始碼只放在快取目錄，不放進 repo，也不在 CI 執行。測試的 `HOME` 由測試框架設在暫存目錄，不會讀寫使用者的 `~/.gitconfig` 或 repo。
+
 ## 8. 階段
 
 | 階段 | 範圍 | 進入下一階段的條件 |
