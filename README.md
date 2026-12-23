@@ -457,7 +457,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - brace expansion（`{a,b}`）不展開，保持原樣（與 `dash` 相同）。
 - 沒有 `CDPATH`。`cd` 用邏輯路徑。
 - alias 只在互動模式有效，且只替換簡單指令的第一個字。
-- `$(...)` 與 `read` 遇到非 UTF-8 的 bytes 時會以 U+FFFD 取代。
+- 不是 UTF-8 的 bytes 會原樣傳給程式與檔案。`${#x}` 等字元運算與 zsh 有少數差別，見 [029](docs/issues/029-non-utf8-bytes.md)。
 - pipeline 中外部程式那幾段的展開在 shell 本身執行，不在 subshell（例如 `x=1 | cmd $((x+=1))` 這類寫法的副作用會留在 shell）。
 - 內建 `grep -i` 只處理 ASCII 樣式；其他情況交給 `/usr/bin/grep`。
 - Agent prefix 的錯誤格式與合併輸出的限制見 [022](docs/issues/022-agent-diagnostics.md)。
