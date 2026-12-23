@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::{run_in, Out, RUSH};
 
 const GIT: &str = "/usr/bin/git";
-const VARS: [(&str, &str); 10] = [
+const VARS: [(&str, &str); 11] = [
+    // rush leaves a command to the git in PATH: the same one, as the texts depend on the version
+    ("PATH", "/usr/bin:/bin"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_OPTIONAL_LOCKS", "0"),
