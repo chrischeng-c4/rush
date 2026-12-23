@@ -293,6 +293,8 @@ fn the_order_of_options_and_words() {
             &["HEAD", "a"],
             &["tag", "HEAD"],
             &["-U3"],
+            &["--stat"],
+            &["--name-only"],
         ] {
             cases.push([&["diff"], words, &[option]].concat());
             cases.push([&["diff"], words, &[option, "--", "d"]].concat());
@@ -465,6 +467,9 @@ fn the_message_is_indented_as_in_git() {
         "one\ttab\n",
         "one\n\n\u{4e2d}\ttab\n",
         " lead\n\nbody\n",
+        "one\n\nbody",
+        "\n \none\t\ntwo \n \n\n  body\n\n\n",
+        "one\r\n\r\nbody\r\n",
         "",
         "\n",
     ] {
@@ -477,7 +482,7 @@ fn the_message_is_indented_as_in_git() {
             "--format=short",
             "--format=full",
             "--format=fuller",
-            "--format=%s%n%b",
+            "--format=<%s><%b><%B>",
         ] {
             cases.push(with("log -2", &[format, id]));
             cases.push(with("show -s", &[format, id]));

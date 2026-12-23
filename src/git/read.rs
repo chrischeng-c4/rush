@@ -115,10 +115,11 @@ fn relativize_to_prefix(path: &[u8], prefix: &str) -> Vec<u8> {
     out
 }
 
-/// Check if a pathspec is a simple literal (no glob metacharacters, no magic `:(...)`, no `..`).
+/// Check if a pathspec is a simple literal (no glob metacharacters, no magic such as `:(...)` or `:!`, no `..`).
 pub(crate) fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<String> {
     if spec.is_empty()
-        || spec.starts_with(":(")
+        || spec.starts_with(':')
+        || spec.contains('\\')
         || spec.contains('*')
         || spec.contains('?')
         || spec.contains('[')
@@ -127,6 +128,14 @@ pub(crate) fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<Stri
         return None;
     }
     let clean = spec.trim_start_matches("./");
+    // Spelled in a way that git makes shorter first.
+    if clean.starts_with('/')
+        || clean.contains("//")
+        || clean.contains("/./")
+        || clean.ends_with("/.")
+    {
+        return None;
+    }
     if clean == ".." || clean.starts_with("../") || clean.contains("/../") || clean.ends_with("/..")
     {
         return None;
@@ -141,16 +150,13 @@ pub(crate) fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<Stri
     Some(joined)
 }
 
-/// The path of a read command. A `/` at the end stays: only what is in the folder matches.
+/// The path of a read command. A `/` at the end stays, see `path_matches_specs`.
 fn read_pathspec(repo: &GitRepo, word: &str) -> Option<String> {
     let spec = normalize_simple_pathspec(word, &repo.prefix)?;
     if spec.is_empty() || !word.ends_with('/') {
         return Some(spec);
     }
-    let dir = repo.work_tree.as_ref()?.join(&spec);
-    let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
-    // the entry of a submodule matches too
-    (is_dir && !dir.join(".git").exists()).then(|| spec + "/")
+    Some(spec + "/")
 }
 
 /// Whether the word names a file, so that git does not take it as a revision.
@@ -190,7 +196,10 @@ fn revs_and_paths<'a>(
     Some((revs, paths))
 }
 
-fn path_matches_specs(repo_path: &[u8], specs: &[String]) -> bool {
+const GITLINK: u32 = 0o160000;
+
+/// `a` is the entry `a` or what is in it. `a/` is only what is in it, or the submodule `a`.
+fn path_matches_specs(repo_path: &[u8], is_submodule: bool, specs: &[String]) -> bool {
     if specs.is_empty() {
         return true;
     }
@@ -200,7 +209,7 @@ fn path_matches_specs(repo_path: &[u8], specs: &[String]) -> bool {
         }
         let sb = spec.as_bytes();
         if sb.ends_with(b"/") {
-            if repo_path.starts_with(sb) {
+            if repo_path.starts_with(sb) || (is_submodule && repo_path == &sb[..sb.len() - 1]) {
                 return true;
             }
             continue;
@@ -341,8 +350,10 @@ pub fn cmd_rev_parse(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 let oid = match repo.store.resolve_rev(a) {
                     Ok(Some(o)) => o,
                     Ok(None) => {
-                        if verify && quiet {
-                            return status_result(1, Vec::new(), Vec::new());
+                        // Git does not check whether the object of a full id exists.
+                        let full_id = a.len() == 40 && a.bytes().all(|b| b.is_ascii_hexdigit());
+                        if verify && quiet && !full_id && std::ptr::eq(arg, args.last()?) {
+                            return status_result(1, out, Vec::new());
                         }
                         // Fall back to real git for exact fatal stderr message.
                         return None;
@@ -359,8 +370,10 @@ pub fn cmd_rev_parse(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
-    // `--short` needs a single revision too.
-    if (verify || short_len.is_some()) && rev_count != 1 {
+    // `--short` needs a single revision too. It counts those after the option and prints the
+    // revision at the end, so only the usual order is done here.
+    let rev_is_last = args.last().is_some_and(|a| !a.starts_with('-'));
+    if (verify || short_len.is_some()) && (rev_count != 1 || !rev_is_last) {
         return None;
     }
 
@@ -443,7 +456,7 @@ pub fn cmd_ls_files(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         if !entry.path.starts_with(pref_bytes) {
             continue;
         }
-        if !path_matches_specs(&entry.path, &pathspecs) {
+        if !path_matches_specs(&entry.path, entry.mode == GITLINK, &pathspecs) {
             continue;
         }
         let rel = &entry.path[pref_bytes.len()..];
@@ -1575,6 +1588,8 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     for arg in args {
         let a = arg.as_str();
         match a {
+            // It turns off an earlier `--stat`.
+            "-s" | "--no-patch" if stat || name_only => return None,
             "-s" | "--no-patch" => no_patch = true,
             "--stat" => stat = true,
             "--name-only" => name_only = true,
@@ -1667,7 +1682,7 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
         }
         None => {
-            format_commit_medium(&oid, &commit, &mut out);
+            format_commit_medium(&oid, &commit, &mut out)?;
             out.push(b'\n');
         }
     }
@@ -1759,6 +1774,8 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     let mut cached = false;
     let mut after_dd = false;
     let mut words: Vec<&str> = Vec::new();
+    let mut words_before_option = 0;
+    let mut forms = 0;
     let mut raw_paths: Vec<&str> = Vec::new();
 
     for arg in args {
@@ -1767,6 +1784,10 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             if a == "--" {
                 after_dd = true;
                 continue;
+            }
+            if a.starts_with('-') {
+                words_before_option = words.len();
+                forms += usize::from(a != "--cached" && a != "--staged");
             }
             match a {
                 "--cached" | "--staged" => {
@@ -1803,6 +1824,10 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
     let (mut revs, paths) = revs_and_paths(repo, &words, after_dd)?;
+    if words_before_option > revs.len() || forms > 1 {
+        // An option after a path is an error, and git can print several forms together.
+        return None;
+    }
     raw_paths.extend(paths);
     if revs.len() > 2 || (revs.len() == 2 && revs.iter().any(|r| r.contains(".."))) {
         return None;
@@ -1959,11 +1984,12 @@ fn compute_tree_to_tree_diff(
     }
 
     for path in all_paths.keys() {
-        if !path_matches_specs(path, pathspecs) {
-            continue;
-        }
         let old = old_map.get(*path).copied();
         let new = new_map.get(*path).copied();
+        let is_submodule = [old, new].iter().flatten().any(|e| e.0 == GITLINK);
+        if !path_matches_specs(path, is_submodule, pathspecs) {
+            continue;
+        }
         match (old, new) {
             (Some((om, oo)), Some((nm, no))) if om == nm && oo == no => continue,
             (None, Some((nm, no))) => {
@@ -2054,7 +2080,7 @@ fn compute_index_to_worktree_diff(
 ) -> Option<Vec<FileChange>> {
     let mut changes = Vec::new();
     for entry in &index.entries {
-        if !path_matches_specs(&entry.path, pathspecs) {
+        if !path_matches_specs(&entry.path, entry.mode == GITLINK, pathspecs) {
             continue;
         }
         let rel_str = std::str::from_utf8(&entry.path).ok()?;
@@ -2178,11 +2204,12 @@ fn compute_tree_to_worktree_diff(
     let mut dels = 0usize;
 
     for path in all_paths.keys() {
-        if !path_matches_specs(path, pathspecs) {
-            continue;
-        }
         let base = base_map.get(*path).copied();
         let in_idx = idx_paths.get(*path).copied();
+        let modes = [base.map(|e| e.0), in_idx.map(|e| e.mode)];
+        if !path_matches_specs(path, modes.contains(&Some(GITLINK)), pathspecs) {
+            continue;
+        }
 
         let rel_str = std::str::from_utf8(path).ok()?;
         let full_path = wt.join(rel_str);
@@ -3165,19 +3192,19 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 format_commit(repo, &item.oid, &item.commit, &pretty, &mut out)?;
             }
             PrettySpec::Medium => {
-                format_commit_medium(&item.oid, &item.commit, &mut out);
+                format_commit_medium(&item.oid, &item.commit, &mut out)?;
                 out.push(b'\n');
             }
             PrettySpec::Short => {
-                format_commit_short(&item.oid, &item.commit, &mut out);
+                format_commit_short(&item.oid, &item.commit, &mut out)?;
                 out.push(b'\n');
             }
             PrettySpec::Full => {
-                format_commit_full(&item.oid, &item.commit, &mut out);
+                format_commit_full(&item.oid, &item.commit, &mut out)?;
                 out.push(b'\n');
             }
             PrettySpec::Fuller => {
-                format_commit_fuller(&item.oid, &item.commit, &mut out);
+                format_commit_fuller(&item.oid, &item.commit, &mut out)?;
                 out.push(b'\n');
             }
         }
@@ -3193,42 +3220,30 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     ok_result(out)
 }
 
-pub(crate) fn commit_subject(msg: &str) -> String {
-    let trimmed = msg.trim_start_matches('\n');
-    let mut parts: Vec<&str> = Vec::new();
-    for line in trimmed.split('\n') {
-        let l = line.trim_end_matches('\r');
-        if l.trim().is_empty() {
-            break;
-        }
-        parts.push(l);
-    }
-    parts.join(" ")
+/// White space at the end of a line of a commit message does not count.
+fn message_line(line: &str) -> &str {
+    line.trim_end_matches([' ', '\t', '\r', '\n'])
 }
 
-fn commit_body(msg: &str) -> String {
-    let trimmed = msg.trim_start_matches('\n');
-    let mut lines = trimmed.split('\n');
-    // Skip first paragraph (subject)
-    for line in lines.by_ref() {
-        if line.trim().is_empty() {
-            break;
+pub(crate) fn commit_subject(msg: &str) -> String {
+    let lines = msg.split('\n').map(message_line);
+    let lines = lines.skip_while(|line| line.is_empty());
+    let title: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
+    title.join(" ")
+}
+
+/// What is after the title and the empty lines around it, as it is.
+fn commit_body(msg: &str) -> &str {
+    let mut rest = msg;
+    for skip_empty in [true, false, true] {
+        while let Some(line) = rest.split_inclusive('\n').next() {
+            if message_line(line).is_empty() != skip_empty {
+                break;
+            }
+            rest = &rest[line.len()..];
         }
     }
-    // Skip blank lines between subject and body
-    let mut rest: Vec<&str> = lines.collect();
-    while rest.first().is_some_and(|l| l.trim().is_empty()) {
-        rest.remove(0);
-    }
-    if rest.is_empty() {
-        String::new()
-    } else {
-        let mut s = rest.join("\n");
-        if !s.ends_with('\n') {
-            s.push('\n');
-        }
-        s
-    }
+    rest
 }
 
 fn format_commit(
@@ -3251,22 +3266,10 @@ fn format_commit(
             out.extend_from_slice(commit_subject(&commit.message).as_bytes());
             Some(())
         }
-        PrettySpec::Short => {
-            format_commit_short(oid, commit, out);
-            Some(())
-        }
-        PrettySpec::Medium => {
-            format_commit_medium(oid, commit, out);
-            Some(())
-        }
-        PrettySpec::Full => {
-            format_commit_full(oid, commit, out);
-            Some(())
-        }
-        PrettySpec::Fuller => {
-            format_commit_fuller(oid, commit, out);
-            Some(())
-        }
+        PrettySpec::Short => format_commit_short(oid, commit, out),
+        PrettySpec::Medium => format_commit_medium(oid, commit, out),
+        PrettySpec::Full => format_commit_full(oid, commit, out),
+        PrettySpec::Fuller => format_commit_fuller(oid, commit, out),
         PrettySpec::TFormat(fmt) | PrettySpec::Format(fmt) => {
             let b = fmt.as_bytes();
             let mut i = 0usize;
@@ -3327,11 +3330,7 @@ fn format_commit(
                             i += 1;
                         }
                         b'B' => {
-                            let mut raw = commit.message.clone();
-                            if !raw.ends_with('\n') && !raw.is_empty() {
-                                raw.push('\n');
-                            }
-                            out.extend_from_slice(raw.as_bytes());
+                            out.extend_from_slice(commit.message.as_bytes());
                             i += 1;
                         }
                         b'a' | b'c' => {
@@ -3370,7 +3369,7 @@ fn format_commit(
     }
 }
 
-fn format_commit_medium(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
+fn format_commit_medium(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) -> Option<()> {
     let mut s = String::new();
     let _ = writeln!(&mut s, "commit {}", oid.to_hex());
     if commit.parents.len() > 1 {
@@ -3391,11 +3390,12 @@ fn format_commit_medium(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         format_git_date_default(&commit.author)
     );
     s.push('\n');
-    append_indented_message(&commit.message, &mut s);
+    append_indented_message(&commit.message, true, &mut s)?;
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
-fn format_commit_short(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
+fn format_commit_short(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) -> Option<()> {
     let mut s = String::new();
     let _ = writeln!(&mut s, "commit {}", oid.to_hex());
     if commit.parents.len() > 1 {
@@ -3411,14 +3411,12 @@ fn format_commit_short(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         commit.author.name, commit.author.email
     );
     s.push('\n');
-    let subj = commit_subject(&commit.message);
-    if !subj.is_empty() {
-        let _ = write!(&mut s, "    {subj}");
-    }
+    append_indented_message(&commit.message, false, &mut s)?;
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
-fn format_commit_full(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
+fn format_commit_full(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) -> Option<()> {
     let mut s = String::new();
     let _ = writeln!(&mut s, "commit {}", oid.to_hex());
     if commit.parents.len() > 1 {
@@ -3439,11 +3437,12 @@ fn format_commit_full(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         commit.committer.name, commit.committer.email
     );
     s.push('\n');
-    append_indented_message(&commit.message, &mut s);
+    append_indented_message(&commit.message, true, &mut s)?;
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
-fn format_commit_fuller(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
+fn format_commit_fuller(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) -> Option<()> {
     let mut s = String::new();
     let _ = writeln!(&mut s, "commit {}", oid.to_hex());
     if commit.parents.len() > 1 {
@@ -3474,24 +3473,50 @@ fn format_commit_fuller(oid: &Oid, commit: &Commit, out: &mut Vec<u8>) {
         format_git_date_default(&commit.committer)
     );
     s.push('\n');
-    append_indented_message(&commit.message, &mut s);
+    append_indented_message(&commit.message, true, &mut s)?;
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
-fn append_indented_message(msg: &str, out: &mut String) {
-    let trimmed = msg.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        return;
+/// The message as `medium` prints it, or only the lines of the title. `None` for what is left
+/// to git: no text at all, and a tab after characters that may be wider than one column.
+fn append_indented_message(msg: &str, whole: bool, out: &mut String) -> Option<()> {
+    let lines = msg.split('\n').map(message_line);
+    let mut lines: Vec<&str> = lines.skip_while(|line| line.is_empty()).collect();
+    if !whole {
+        let title = lines.iter().take_while(|line| !line.is_empty()).count();
+        lines.truncate(title);
     }
-    for (idx, line) in trimmed.split('\n').enumerate() {
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        if !line.is_empty() {
-            out.push_str("    ");
+        out.push_str("    ");
+        if !whole || !line.contains('\t') {
             out.push_str(line);
+            continue;
+        }
+        if !line.is_ascii() {
+            return None;
+        }
+        let mut column = 0;
+        for c in line.chars() {
+            let width = if c == '\t' { 8 - column % 8 } else { 1 };
+            if c == '\t' {
+                out.extend(std::iter::repeat_n(' ', width));
+            } else {
+                out.push(c);
+            }
+            column += width;
         }
     }
+    Some(())
 }
 
 fn parse_tz_offset(tz: &str) -> i64 {
@@ -3614,6 +3639,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     let mut fixed = false;
     let mut ere = false;
     let mut pattern: Option<String> = None;
+    let mut positional = false;
     let mut words: Vec<&str> = Vec::new();
     let mut raw_paths: Vec<&str> = Vec::new();
     let mut after_dd = false;
@@ -3626,6 +3652,10 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
                 after_dd = true;
                 i += 1;
                 continue;
+            }
+            if a.starts_with('-') && (a == "-" || positional || !words.is_empty()) {
+                // An option after the pattern or a path is an error.
+                return None;
             }
             if a == "-e" {
                 if pattern.is_some() {
@@ -3675,6 +3705,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
             }
             if pattern.is_none() {
                 pattern = Some(a.to_string());
+                positional = true;
                 i += 1;
                 continue;
             }
@@ -3733,7 +3764,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         if !entry.path.starts_with(pref_bytes) {
             continue;
         }
-        if !path_matches_specs(&entry.path, &pathspecs) {
+        if !path_matches_specs(&entry.path, entry.mode == GITLINK, &pathspecs) {
             continue;
         }
         let rel_str = std::str::from_utf8(&entry.path).ok()?;
@@ -3941,10 +3972,10 @@ mod tests {
         assert!(normalize_simple_pathspec(":(top)a", "").is_none());
         assert!(normalize_simple_pathspec("..", "").is_none());
         let specs = vec!["src".to_string()];
-        assert!(path_matches_specs(b"src/a.rs", &specs));
-        assert!(path_matches_specs(b"src", &specs));
-        assert!(!path_matches_specs(b"src2/a.rs", &specs));
-        assert!(path_matches_specs(b"anything", &[]));
+        assert!(path_matches_specs(b"src/a.rs", false, &specs));
+        assert!(path_matches_specs(b"src", false, &specs));
+        assert!(!path_matches_specs(b"src2/a.rs", false, &specs));
+        assert!(path_matches_specs(b"anything", false, &[]));
         assert!(parse_pretty_spec("oneline").is_some());
         assert!(parse_pretty_spec("short").is_some());
         assert!(parse_pretty_spec("medium").is_some());
