@@ -1,5 +1,6 @@
 //! git 覆蓋表（028 第 7.1 節）：清單、範圍與宣稱。只用標準函式庫。
 
+use crate::common::command;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -117,7 +118,7 @@ pub fn report() -> String {
 
 /// 不讀使用者的設定。
 fn quiet(git: &Path) -> Command {
-    let mut c = Command::new(git);
+    let mut c = command(git);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_PAGER", "cat")

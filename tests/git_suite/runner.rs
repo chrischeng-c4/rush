@@ -7,6 +7,7 @@
 //! - 官方 git 的執行目錄（`git --exec-path`）裡的 `git` 與 `git-*`：記成 `inner`，
 //!   執行官方 git。hook、script 和官方 git 自己都從這裡呼叫 git。
 
+use crate::common::command;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
@@ -128,8 +129,8 @@ pub fn act_as_git() {
     if handed {
         // 執行目錄的 `git-foo` 執行原本的同名檔案：可能是內建指令，也可能是 script。
         cmd = match dashed {
-            Some(_) => Command::new(official_core(Path::new(git)).join(name)),
-            None => Command::new(git),
+            Some(_) => command(official_core(Path::new(git)).join(name)),
+            None => command(git),
         };
         cmd.args(&args).env_remove(HANDED);
         for (k, v) in std::env::vars_os() {
@@ -147,10 +148,14 @@ pub fn act_as_git() {
             }
         }
     } else {
-        cmd = Command::new(rush);
+        cmd = command(rush);
         cmd.args(["-c", "git \"$@\"", "git"])
             .args(&args)
             .env(HANDED, "1");
+        // `command` 清掉所有 `RUSH_*`；只有這個開關要給 rush。
+        if let Some(root) = me.parent().and_then(Path::parent) {
+            cmd.env("RUSH_TEST_STANDARD_DIR", root.join("bin"));
+        }
         for (k, v) in std::env::vars_os() {
             let value = v.to_string_lossy();
             if let Some(name) = k.to_str().filter(|k| harness_variable(k, &value, ceiling)) {
@@ -329,7 +334,7 @@ fn step(cmd: &mut Command, what: &str) -> Result<(), String> {
 }
 
 pub fn version_of(git: &Path) -> Option<String> {
-    let out = Command::new(git).arg("--version").output().ok()?;
+    let out = command(git).arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     Some(text.trim().strip_prefix("git version ")?.to_string())
 }
@@ -347,7 +352,7 @@ pub fn prepare() -> Result<(), String> {
     if !archive.exists() {
         let part = dir.join("git.tar.xz.part");
         step(
-            Command::new("/usr/bin/curl")
+            command("/usr/bin/curl")
                 .args(["-fsS", "--max-time", "300", "-o"])
                 .arg(&part)
                 .arg(URL),
@@ -355,7 +360,7 @@ pub fn prepare() -> Result<(), String> {
         )?;
         std::fs::rename(&part, &archive).map_err(|e| e.to_string())?;
     }
-    let sum = Command::new("/usr/bin/shasum")
+    let sum = command("/usr/bin/shasum")
         .args(["-a", "256"])
         .arg(&archive)
         .output()
@@ -369,7 +374,7 @@ pub fn prepare() -> Result<(), String> {
         let part = dir.join(format!("src.part{}", std::process::id()));
         std::fs::create_dir_all(&part).map_err(|e| e.to_string())?;
         step(
-            Command::new("/usr/bin/tar")
+            command("/usr/bin/tar")
                 .args(["-xJf"])
                 .arg(&archive)
                 .args(["--strip-components", "1", "-C"])
@@ -385,7 +390,7 @@ pub fn prepare() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
         step(
-            Command::new("/usr/bin/make")
+            command("/usr/bin/make")
                 .current_dir(&src)
                 .arg("-j8")
                 .arg(&prefix)
@@ -532,7 +537,7 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
     let out = std::fs::File::create(&tap).expect("tap");
     let err = out.try_clone().expect("tap");
     let git = p.cache.join("inst/bin");
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = command("/bin/sh");
     cmd.current_dir(p.cache.join("src/t"))
         .arg(format!("./{script}.sh"))
         .arg(format!("--root={}", work.join("root").display()))
@@ -553,7 +558,6 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
         p.wrap(&work, script).expect("wrapper");
         cmd.env("GIT_TEST_INSTALLED", work.join("bin"))
             .env("GIT_TEST_EXEC_PATH", work.join("exec"))
-            .env("RUSH_TEST_STANDARD_DIR", work.join("bin"))
             .env(LOG, &log);
     } else {
         cmd.env("GIT_TEST_INSTALLED", &git)

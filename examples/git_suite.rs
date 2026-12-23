@@ -3,6 +3,9 @@
 //! `cargo run --example git_suite -- run <命令或腳本>... [--jobs N] [--out 檔案] [--control]`
 //! `--control` 用 `/bin/sh` 代替 rush：這時的失敗來自這個工具，不是 rush。
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[path = "../tests/git_suite/runner.rs"]
 mod runner;
 

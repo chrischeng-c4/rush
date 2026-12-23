@@ -2,6 +2,9 @@
 //! `cargo run --example git_coverage` 印出覆蓋狀態與總數；
 //! `cargo run --example git_coverage -- generate [原始碼]` 重新產生清單。
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[allow(dead_code)]
 #[path = "../tests/git_suite/runner.rs"]
 mod runner;
