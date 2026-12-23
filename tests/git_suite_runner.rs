@@ -40,6 +40,8 @@ fn a_test_that_official_git_ran_is_not_a_pass_of_rush() {
     assert!(!run("call\tstatus\ninner\tstatus\n").by_rush());
     assert!(run("call\tstatus\ninner\tmaintenance\n").by_rush());
     assert!(!run("call\tst\nofficial\tst\ncall\tstatus\n").by_rush());
+    assert!(!run("inner\tst\ncall\tstatus\n").by_rush());
+    assert!(!run("inner\t\ncall\tstatus\n").by_rush());
     // 沒有呼叫受測命令也不算。
     assert!(!run("call\tinit\n").by_rush());
 }
@@ -75,6 +77,7 @@ fn the_subcommand_is_found_after_global_options() {
     );
     assert_eq!(subcommand(&s(&["--no-pager", "log"])), "log");
     assert_eq!(subcommand(&s(&["--version"])), "--version");
+    assert_eq!(subcommand(&s(&["--shallow-file", "", "log"])), "log");
 }
 
 /// 測試自己設定的變數不收起：rush 必須看得到。
@@ -157,19 +160,31 @@ impl Chain {
         // `hook` 像官方的 commit：以執行目錄優先的 PATH 啟動 hook，hook 再呼叫 git。
         c.program(
             "cache/inst/bin/git",
-            r#"[ "$1" = version ] && echo "git version 2.54.0"
-[ "$1" = hook ] && PATH="$GIT_EXEC_PATH:$PATH" sh -c 'git ls-files'
+            // 沒有 `GIT_EXEC_PATH` 時，官方 git 用編譯時決定的目錄。
+            r#"core="${GIT_EXEC_PATH:-${0%/bin/git}/libexec/git-core}"
+[ "$1" = version ] && echo "git version 2.54.0"
+[ "$1" = hook ] && PATH="$core:$PATH" sh -c 'git ls-files'
 [ "$1" = update-index ] && echo "official update-index $GIT_TEST_FSYNC $GIT_CEILING_DIRECTORIES"
 exit 0"#,
         );
         for name in ["git", "git-ls-files"] {
-            std::os::unix::fs::symlink(
+            // `make install` 做的是 hard link，不是符號連結。
+            std::fs::hard_link(
                 c.tmp.join("cache/inst/bin/git"),
                 c.tmp.join("cache/inst/libexec/git-core").join(name),
             )
             .unwrap();
         }
-        c.program("cache/inst/libexec/git-core/git-helper", "echo helper");
+        c.program(
+            "cache/inst/libexec/git-core/git-submodule",
+            "echo helper $1",
+        );
+        // 給 script 讀入的檔案不能執行，也不能換成包裝程式。
+        std::fs::write(
+            c.tmp.join("cache/inst/libexec/git-core/git-sh-setup"),
+            "setup=read\n",
+        )
+        .unwrap();
         c
     }
 
@@ -213,10 +228,11 @@ fn calls_are_logged_and_the_framework_variables_come_back() {
     let (r, tap) = c.run(
         r#"[ "$(git ls-files)" = "" ] && echo ok 1 - native
 [ "$(git update-index)" = "official update-index 0 $d/.." ] && echo ok 2 - handed
-[ "$("$GIT_EXEC_PATH/git-helper")" = helper ] && echo ok 3 - helper
-echo 1..3"#,
+[ "$("$GIT_EXEC_PATH/git-submodule" x)" = "helper x" ] && echo ok 3 - helper
+. "$GIT_EXEC_PATH/git-sh-setup"; [ "$setup" = read ] && echo ok 4 - library
+echo 1..4"#,
     );
-    assert_eq!((r.passed, r.note.as_str()), (3, ""), "{tap}");
+    assert_eq!((r.passed, r.note.as_str()), (4, ""), "{tap}");
     assert_eq!(
         (r.calls, r.handed, r.other_calls, r.other_handed),
         (1, 0, 1, 1)
@@ -236,6 +252,18 @@ fn official_git_behind_another_command_is_not_a_pass_of_rush() {
             "\"$GIT_EXEC_PATH/git\" -C . ls-files",
         ),
         ("alias", "git my-alias"),
+        (
+            "hook without GIT_EXEC_PATH",
+            "(unset GIT_EXEC_PATH; git hook >/dev/null)",
+        ),
+        (
+            "hidden global option",
+            "\"$GIT_EXEC_PATH/git\" --shallow-file '' ls-files",
+        ),
+        (
+            "unknown name in the exec path",
+            "\"$GIT_EXEC_PATH/git\" my-alias",
+        ),
     ] {
         let (r, tap) = c.run(&format!("{line}\n{NATIVE}"));
         assert_eq!((r.passed, r.calls), (1, 1), "{what}: {tap}");

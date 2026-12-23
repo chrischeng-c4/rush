@@ -244,7 +244,11 @@ fn every_command_has_a_scope_and_every_claim_is_in_the_inventory() {
     let real = table::commands(&git);
     assert_eq!(listed, real.iter().collect::<BTreeSet<_>>());
     let source = runner::cache().join("src");
-    if git.starts_with(runner::cache()) && source.exists() {
+    if git.starts_with(runner::cache()) {
+        assert!(
+            source.join("Documentation").is_dir(),
+            "the reference build has no Documentation: run `prepare` again"
+        );
         let fresh = table::generate(&git, &source).unwrap();
         let saved = std::fs::read_to_string(table::root().join("inventory.tsv")).unwrap();
         assert!(fresh == saved, "inventory.tsv is stale: run `generate`");
