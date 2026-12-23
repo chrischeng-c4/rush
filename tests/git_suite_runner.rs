@@ -257,6 +257,14 @@ fn official_git_behind_another_command_is_not_a_pass_of_rush() {
             "(unset GIT_EXEC_PATH; git hook >/dev/null)",
         ),
         (
+            "hook with an empty GIT_EXEC_PATH",
+            "(GIT_EXEC_PATH=; git hook >/dev/null)",
+        ),
+        (
+            "another exec path",
+            "git --exec-path=/elsewhere update-index >/dev/null",
+        ),
+        (
             "hidden global option",
             "\"$GIT_EXEC_PATH/git\" --shallow-file '' ls-files",
         ),

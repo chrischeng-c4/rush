@@ -104,7 +104,11 @@ pub fn act_as_git() {
     let name = me.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let dashed = name.strip_prefix("git-").filter(|_| inner);
     let sub = dashed.map_or_else(|| subcommand(&text), str::to_string);
-    let sub = sub.replace(['\t', '\n'], " ");
+    let mut sub = sub.replace(['\t', '\n'], " ");
+    // 換了執行目錄，官方 git 之後的呼叫就沒有紀錄：用不在清單裡的名稱，不算 rush 通過。
+    if handed && text.iter().any(|a| a.starts_with("--exec-path=")) {
+        sub = "exec-path".into();
+    }
     let kind = match (inner, handed) {
         (true, _) => "inner",
         (_, true) => "official",
@@ -128,15 +132,18 @@ pub fn act_as_git() {
             None => Command::new(git),
         };
         cmd.args(&args).env_remove(HANDED);
-        // 沒有這個變數時，官方 git 用編譯時決定的目錄，之後的呼叫就不會有紀錄。
-        if std::env::var_os("GIT_EXEC_PATH").is_none() {
-            if let Some(root) = me.parent().and_then(Path::parent) {
-                cmd.env("GIT_EXEC_PATH", root.join("exec"));
-            }
-        }
         for (k, v) in std::env::vars_os() {
             if let Some(name) = k.to_str().and_then(|k| k.strip_prefix(HIDDEN)) {
                 cmd.env(name, v).env_remove(&k);
+            }
+        }
+        // 沒有這個變數或是空的時，官方 git 用編譯時決定的目錄，之後的呼叫就不會有紀錄。
+        // 它可能被收起，所以還原之後才檢查。
+        let hidden = std::env::var_os(format!("{HIDDEN}GIT_EXEC_PATH"));
+        let given = hidden.or_else(|| std::env::var_os("GIT_EXEC_PATH"));
+        if given.is_none_or(|v| v.is_empty()) {
+            if let Some(root) = me.parent().and_then(Path::parent) {
+                cmd.env("GIT_EXEC_PATH", root.join("exec"));
             }
         }
     } else {
