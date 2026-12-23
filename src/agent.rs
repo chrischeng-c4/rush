@@ -978,8 +978,7 @@ fn removes_grep_alias(text: &str) -> bool {
 }
 
 fn cache_dir() -> Option<String> {
-    let base = std::env::var("TMPDIR")
-        .ok()
+    let base = raw::var("TMPDIR")
         .filter(|d| d.starts_with('/'))
         .unwrap_or_else(|| "/tmp".into());
     let dir = format!("{}/rush-agent-{}", base.trim_end_matches('/'), unsafe {
@@ -1029,12 +1028,11 @@ fn load_index(snapshot: &str) -> Index {
         // zsh goes on without the snapshot (`source ... || true`)
         return Index::empty();
     }
-    let home = std::env::var("HOME")
-        .ok()
+    let home = raw::var("HOME")
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 9 {} {} {} {} {} {home}",
+        "rush-agent-index 10 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -1098,7 +1096,7 @@ fn load_index(snapshot: &str) -> Index {
         }
     }
     let text = match read_file(snapshot, false) {
-        Some((data, _)) => String::from_utf8_lossy(&data).into_owned(),
+        Some((data, _)) => raw::string(data),
         None => return Index::empty(),
     };
     let idx = build_index(&text, &home);
@@ -1300,7 +1298,7 @@ pub fn print_grep_hash(snapshot: &str) -> i32 {
 
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
     let stat = |p: &str| {
-        let c = sys::cstr(p);
+        let c = sys::plain(p);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::stat(c.as_ptr(), &mut st) } == 0 {
             Some((st.st_dev, st.st_ino))
@@ -1318,7 +1316,7 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 /// Returns the file bytes and true if all of it is ASCII.
 fn text_file_data(path: &str) -> Option<(Vec<u8>, bool)> {
     const MAX: i64 = 16 << 20;
-    let c = sys::cstr(path);
+    let c = sys::plain(path);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0
         || st.st_mode & libc::S_IFMT != libc::S_IFREG
@@ -3697,7 +3695,7 @@ impl Check<'_> {
 
 pub(crate) fn trace(route: &str, reason: &str) {
     if let Ok(file) = std::env::var("RUSH_AGENT_TRACE") {
-        let fd = sys::open(
+        let fd = sys::open_plain(
             &file,
             libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
             0o600,
@@ -3832,8 +3830,8 @@ fn zsh_path(inv: &str) -> String {
     } else {
         "zsh"
     };
-    match std::env::var("SHELL") {
-        Ok(s) if s.starts_with('/') && s.rsplit('/').next() == Some(want) => s,
+    match raw::var("SHELL") {
+        Some(s) if s.starts_with('/') && s.rsplit('/').next() == Some(want) => s,
         _ => format!("/bin/{want}"),
     }
 }
@@ -3867,10 +3865,11 @@ fn write_cwd(file: &str) -> i32 {
 }
 
 fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
-    let (cmd_str, fallback_inv): (&str, &OsStr) = match text.trim_start().strip_prefix("! ") {
-        Some(rest) => (rest, OsStr::new(rest)),
-        None => (text, inv),
+    let (cmd_str, fallback_inv) = match text.trim_start().strip_prefix("! ") {
+        Some(rest) => (rest, raw::os(rest)),
+        None => (text, inv.into()),
     };
+    let fallback_inv = &*fallback_inv;
     let prog = match parser::parse(cmd_str) {
         Ok(p) => p,
         Err(e) => {
@@ -3954,8 +3953,9 @@ pub(crate) fn execute_rush_prog(
     if let Some(ref path) = index.path {
         // Apply snapshot PATH to the process environment before Shell::new() so
         // Shell::env_pristine remains true (enabling captools and zero-alloc envp).
-        if std::env::var("PATH").ok().as_deref() != Some(path.as_str()) {
-            std::env::set_var("PATH", path);
+        let path = raw::os(path);
+        if std::env::var_os("PATH").as_deref() != Some(&*path) {
+            std::env::set_var("PATH", &*path);
         }
     }
     let mut sh = Shell::new();
@@ -4011,10 +4011,8 @@ pub(crate) fn execute_rush_prog(
 }
 
 pub fn run(inv: &OsStr) -> ! {
-    let text = match inv.to_str() {
-        Some(t) => t,
-        None => hand_over("/bin/zsh", inv, "the invocation is not UTF-8"),
-    };
+    // `text` is for rush and its guard; another shell always gets `inv` itself
+    let text = &*raw::text(inv.as_bytes());
     if !is_bash_invocation(text) {
         run_direct_sh(text, inv);
     }
@@ -4138,7 +4136,7 @@ fn strip_shim_dir_from_path() {
 
 fn real_shell_for(dialect: Dialect) -> String {
     let want = dialect.name();
-    if let Ok(login) = std::env::var("RUSH_LOGIN_SHELL") {
+    if let Some(login) = raw::var("RUSH_LOGIN_SHELL") {
         if login.starts_with('/') && login.rsplit('/').next() == Some(want) {
             return login;
         }
@@ -4766,9 +4764,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if !has_c || i >= raw.len() {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
-    let Some(cmd_str) = raw[i].to_str() else {
-        exec_real_shell(dialect, raw, "non-UTF-8 command");
-    };
+    let cmd_str = &*raw::text(raw[i].as_bytes());
     if dialect == Dialect::Zsh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
         run_shim_claude_zsh(raw, cmd_str);
     }
@@ -4860,11 +4856,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         }
     };
 
-    let Some(text) = inv.to_str() else {
-        emit("zsh", "non-utf8-invocation", None, None);
-        sys::write_all(1, out.as_bytes());
-        return 0;
-    };
+    let text = &*raw::text(inv.as_bytes());
     if !is_bash_invocation(text) {
         let prog = parser::parse(text).ok();
         emit("sh", "not-bash-tool-invocation", prog.as_ref(), None);

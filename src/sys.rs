@@ -81,11 +81,20 @@ pub fn err_raw(msg: &str) {
 
 /// A string for the system: the bytes that `s` stands for (see `raw`).
 pub fn cstr(s: &str) -> CString {
-    let bytes = raw::bytes(s);
-    match CString::new(&*bytes) {
-        Ok(c) => c,
-        Err(_) => CString::new(raw::bytes(&s.replace('\0', "")).into_owned()).unwrap(),
-    }
+    c_bytes(&raw::bytes(s))
+}
+
+/// A string for the system that did not come from the shell: a name that a tool read in
+/// a folder, or a value of `std::env`. It is its own bytes.
+pub fn plain(s: &str) -> CString {
+    c_bytes(s.as_bytes())
+}
+
+fn c_bytes(b: &[u8]) -> CString {
+    CString::new(b).unwrap_or_else(|_| {
+        let b: Vec<u8> = b.iter().copied().filter(|b| *b != 0).collect();
+        CString::new(b).unwrap_or_default()
+    })
 }
 
 pub fn set_cloexec(fd: i32) {
@@ -129,7 +138,15 @@ pub fn dup2(from: i32, to: i32) -> bool {
 }
 
 pub fn open(path: &str, flags: i32, mode: u32) -> i32 {
-    let c = cstr(path);
+    open_c(&cstr(path), flags, mode)
+}
+
+/// `open` for a path that did not come from the shell (see `plain`).
+pub fn open_plain(path: &str, flags: i32, mode: u32) -> i32 {
+    open_c(&plain(path), flags, mode)
+}
+
+fn open_c(c: &CStr, flags: i32, mode: u32) -> i32 {
     loop {
         let fd = unsafe { libc::open(c.as_ptr(), flags, mode as libc::c_uint) };
         if fd < 0 && errno() == libc::EINTR {
@@ -294,7 +311,7 @@ pub fn seek_start(fd: i32) {
 
 /// True if this process may read the file.
 pub fn readable(path: &str) -> bool {
-    unsafe { libc::access(cstr(path).as_ptr(), libc::R_OK) == 0 }
+    unsafe { libc::access(plain(path).as_ptr(), libc::R_OK) == 0 }
 }
 
 /// Outcome of an APFS Copy-on-Write `clonefileat` attempt.

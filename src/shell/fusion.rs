@@ -37,7 +37,7 @@ fn traced(mut filter: sys::Filter, cmds: &[Command]) -> sys::Filter {
     let mut deferred = false;
     Box::new(move |data, eof, out| {
         if let Some(line) = entry.take_if(|_| !deferred || eof) {
-            let fd = sys::open(
+            let fd = sys::open_plain(
                 &path,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
                 0o600,

@@ -2,8 +2,6 @@
 //! - `rush agent on/off/status` with dry-run by default and exact prior-state restore
 //! - Read-only shadow comparison (`RUSH_AGENT_COMPARE=1`) against `zsh`
 
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -261,7 +259,7 @@ fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> Result<(), Strin
     let pid = unsafe { libc::getpid() };
     let tmp = dir.join(format!(".rush-tmp-{pid}"));
     let tmp_s = tmp.to_string_lossy();
-    let fd = sys::open(
+    let fd = sys::open_plain(
         &tmp_s,
         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
         mode,
@@ -1058,7 +1056,7 @@ fn append_log_line(path: &Path, line: &str) {
         }
     }
     let s = path.to_string_lossy();
-    let fd = sys::open(
+    let fd = sys::open_plain(
         &s,
         libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
         0o600,
@@ -1294,7 +1292,7 @@ pub(crate) fn maybe_shadow_compare(
 
     let mut cmd = std::process::Command::new(zsh);
     cmd.arg("-c")
-        .arg(OsStr::from_bytes(zsh_inv.as_bytes()))
+        .arg(crate::raw::os(&zsh_inv))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

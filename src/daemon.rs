@@ -1293,7 +1293,7 @@ mod imp {
 
         // Exclusive flock on daemon.lock — if another live daemon holds it, exit 0 cleanly!
         let lock_path = dir.join("daemon.lock");
-        let lock_fd = sys::open(
+        let lock_fd = sys::open_plain(
             &lock_path.to_string_lossy(),
             libc::O_CREAT | libc::O_RDWR,
             0o600,
@@ -1682,7 +1682,7 @@ mod imp {
         if !ipc::trusted_daemon_dir(dir) {
             return Err("not a private directory owned by this user".into());
         }
-        let dir_c = sys::cstr(&dir.to_string_lossy());
+        let dir_c = sys::plain(&dir.to_string_lossy());
         unsafe {
             libc::chmod(dir_c.as_ptr(), 0o700);
         }
@@ -1691,14 +1691,14 @@ mod imp {
 
     fn open_fifo_rdwr(path: &Path) -> Result<i32, String> {
         let _ = std::fs::remove_file(path);
-        let c = sys::cstr(&path.to_string_lossy());
+        let c = sys::plain(&path.to_string_lossy());
         if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
             return Err(format!("mkfifo failed: {}", sys::strerror(sys::errno())));
         }
         unsafe {
             libc::chmod(c.as_ptr(), 0o600);
         }
-        let fd = sys::open(
+        let fd = sys::open_plain(
             &path.to_string_lossy(),
             libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0,
@@ -1763,7 +1763,7 @@ mod imp {
             sys::close(fd);
             return Err(format!("bind failed: {}", sys::strerror(e)));
         }
-        let c = sys::cstr(&path.to_string_lossy());
+        let c = sys::plain(&path.to_string_lossy());
         unsafe {
             libc::chmod(c.as_ptr(), 0o600);
         }
@@ -1795,7 +1795,7 @@ mod imp {
             sys::close(fd);
             return Err(format!("listen failed: {}", sys::strerror(e)));
         }
-        let c = sys::cstr(&path.to_string_lossy());
+        let c = sys::plain(&path.to_string_lossy());
         unsafe {
             libc::chmod(c.as_ptr(), 0o600);
         }
@@ -2041,10 +2041,10 @@ mod imp {
             // FIFO RPC coverage
             let make_reply_fifo = |name: &str| -> i32 {
                 let p = dir.join(name);
-                let c = sys::cstr(&p.to_string_lossy());
+                let c = sys::plain(&p.to_string_lossy());
                 let _ = std::fs::remove_file(&p);
                 assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-                let rfd = sys::open(&p.to_string_lossy(), libc::O_RDWR | libc::O_CLOEXEC, 0);
+                let rfd = sys::open_plain(&p.to_string_lossy(), libc::O_RDWR | libc::O_CLOEXEC, 0);
                 assert!(rfd >= 0);
                 rfd
             };
@@ -2265,7 +2265,7 @@ mod imp {
 
             // Send telemetry via FIFO (including a dead pid to exercise EVFILT_TIMER reaping)
             let tf = dir_client.join("telem.fifo");
-            let tfd = sys::open(&tf.to_string_lossy(), libc::O_WRONLY | libc::O_NONBLOCK, 0);
+            let tfd = sys::open_plain(&tf.to_string_lossy(), libc::O_WRONLY | libc::O_NONBLOCK, 0);
             if tfd >= 0 {
                 let msg = format!(
                     "{{\"ev\":\"start\",\"pid\":{},\"sid\":\"t\",\"route\":\"rush_inproc\",\"form\":\"echo\"}}\n{{\"ev\":\"end\",\"pid\":{},\"cpu_us\":5}}\n{{\"ev\":\"start\",\"pid\":999998,\"sid\":\"t\",\"route\":\"rush_inproc\",\"form\":\"dead\"}}\n",

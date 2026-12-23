@@ -500,19 +500,20 @@ fn the_trash_gets_the_file_and_the_message_names_it() {
     let trash = d.0.join("trash");
     std::fs::create_dir_all(d.0.join("w/.git")).unwrap();
     let name = format!("f{INNER_CHAR}");
-    std::fs::write(d.0.join("w").join(&name), "x").unwrap();
+    // outside the workspace `w`: only there `rm` moves to the trash
+    std::fs::write(d.0.join(&name), "x").unwrap();
     let mut c = base(common::RUSH, &d);
     c.current_dir(d.0.join("w"))
         .arg0("sh")
         .env("RUSH_TRASH_DIR", &trash);
-    let out = run(c, br#"rm "$1""#, &[name.as_bytes()]);
+    let out = run(c, br#"rm "../$1""#, &[name.as_bytes()]);
     assert_eq!(out.status.code(), Some(0), "{}", out.stderr.escape_ascii());
-    assert_eq!(std::fs::read_to_string(trash.join(&name)).unwrap(), "x");
     assert!(
         has(&out.stderr, format!("trash/{name}'").as_bytes()),
         "{}",
         out.stderr.escape_ascii()
     );
+    assert_eq!(std::fs::read_to_string(trash.join(&name)).unwrap(), "x");
 }
 
 /// The `PATH` of the snapshot is part of the environment of the programs.

@@ -1568,8 +1568,8 @@ fn history_file_path(sh: &Shell) -> Option<String> {
 
 fn load_history_entries(sh: &Shell) -> Vec<String> {
     if let Some(p) = history_file_path(sh) {
-        if let Ok(bytes) = std::fs::read(&p) {
-            let text = String::from_utf8_lossy(&bytes);
+        if let Ok(bytes) = std::fs::read(raw::os(&p)) {
+            let text = raw::string(bytes);
             return text
                 .lines()
                 .filter(|l| !l.is_empty())
@@ -1937,7 +1937,7 @@ fn read(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     if sys::isatty(0) {
-                        sys::write_all(2, p.as_bytes());
+                        sys::write_all(2, &raw::bytes(p));
                     }
                 }
             }
@@ -2354,12 +2354,9 @@ fn is_exec_file(path: &str) -> bool {
     if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
         return false;
     }
-    match crate::tools::stat(path) {
-        Some(st) => {
-            (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                && (unsafe { libc::getuid() } != 0 || st.st_mode & 0o111 != 0)
-        }
-        None => false,
+    match std::fs::metadata(raw::os(path)) {
+        Ok(m) => m.is_file() && (unsafe { libc::getuid() } != 0 || m.mode() & 0o111 != 0),
+        Err(_) => false,
     }
 }
 

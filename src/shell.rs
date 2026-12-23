@@ -2332,6 +2332,7 @@ impl Shell {
         }
         // a native tool does not know a byte that is not UTF-8 (see `raw`)
         let utf8 = !argv.iter().any(|a| raw::has(a));
+        let client = utf8 && self.client_env_utf8(&argv[0], &temp);
         let mut tool = temp.is_empty();
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
@@ -2435,7 +2436,10 @@ impl Shell {
                 }
             }
         }
-        if utf8 && !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh")
+        if client
+            && !self.interactive
+            && self.opts.tools
+            && argv[0].rsplit('/').next() == Some("gh")
         {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
@@ -2465,7 +2469,7 @@ impl Shell {
         }
         // Also with the tools off (`RUSH_EXTERNAL`): a missing program is explained.
         #[cfg(target_os = "macos")]
-        if utf8 && argv[0] == "lighthouse" {
+        if client && argv[0] == "lighthouse" {
             if let Some(res) = self.lighthouse_command(&argv, &temp) {
                 return self.finish_buffered_launch(
                     res.stdout.as_bytes(),
@@ -2477,7 +2481,7 @@ impl Shell {
                 );
             }
         }
-        if utf8 && mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
+        if client && mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
             let pid = self.fork_job();
             if pid == 0 {
                 let status = match self.google_command(&argv, &temp) {
@@ -2511,7 +2515,7 @@ impl Shell {
                 saved,
             );
         }
-        if utf8
+        if client
             && !self.interactive
             && self.opts.tools
             && argv[0].rsplit('/').next() == Some("glab")
@@ -2544,9 +2548,9 @@ impl Shell {
                 );
             }
         }
-        let l = if !utf8 && self.only_native(&argv[0], &temp) {
+        let l = if !client && self.only_native(&argv[0], &temp) {
             sys::err(&format!(
-                "{}: an argument is not valid UTF-8, and the original program is not installed",
+                "{}: an argument or a variable is not valid UTF-8, and the original program is not installed",
                 argv[0]
             ));
             Launch::Done(2)
@@ -2564,8 +2568,31 @@ impl Shell {
     /// True if `PATH` does not have this program and rush has its own.
     #[cold]
     fn only_native(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
-        (matches!(arg0, "gh" | "glab") || arg0 == "lighthouse" || crate::google::is_cli(arg0))
-            && self.command_path(arg0, temp).is_none()
+        is_client(arg0) && self.command_path(arg0, temp).is_none()
+    }
+
+    /// False if rush has its own client of this name and a variable that such a client
+    /// reads has a byte that is not UTF-8.
+    fn client_env_utf8(&self, arg0: &str, temp: &[(String, String)]) -> bool {
+        const NAMES: &[&str] = &[
+            "GH_",
+            "GITHUB_",
+            "GLAB_",
+            "GITLAB_",
+            "GOOGLE_",
+            "GCLOUD_",
+            "CLOUDSDK_",
+            "GWS_",
+            "KUBE",
+            "CHROME_",
+            "HOME",
+            "XDG_",
+        ];
+        let odd =
+            |name: &str, val: &str| raw::has(val) && NAMES.iter().any(|n| name.starts_with(n));
+        !is_client(arg0.rsplit('/').next().unwrap_or(arg0))
+            || !(self.vars.iter().any(|(n, v)| v.exported && odd(n, &v.val))
+                || temp.iter().any(|(n, v)| odd(n, v)))
     }
 
     /// `rush` answers `lighthouse` only when `PATH` has none that can start (027
@@ -2622,6 +2649,7 @@ impl Shell {
             || !self.opts.tools
             || !crate::google::is_cli(name)
             || argv.iter().any(|a| raw::has(a))
+            || !self.client_env_utf8(arg0, temp)
             || rush_external_enabled(&self.vars, temp)
         {
             return None;
@@ -3041,6 +3069,11 @@ impl Shell {
             Launch::Pid(pid)
         }
     }
+}
+
+/// A client of a service that rush can answer without the original program.
+fn is_client(name: &str) -> bool {
+    matches!(name, "gh" | "glab" | "lighthouse") || crate::google::is_cli(name)
 }
 
 fn cwd_text() -> String {

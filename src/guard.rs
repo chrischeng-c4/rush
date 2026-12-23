@@ -840,8 +840,10 @@ impl Guard {
         match remote::env_chdir(wrappers) {
             Some(to) => {
                 let dir = match (to, self.file_dir()) {
-                    (Some(to), Some(dir)) => Some(dir.join(to)),
-                    (to, _) => to.map(PathBuf::from).filter(|to| to.is_absolute()),
+                    (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
+                    (to, _) => to
+                        .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
+                        .filter(|to| to.is_absolute()),
                 };
                 self.with_files(dir, judge)
             }

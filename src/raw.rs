@@ -5,6 +5,9 @@
 //! character of `U+10FE80..=U+10FEFF`, the byte plus `0x10FE00`. A character of that
 //! range in the input is held as its four bytes, so the way back is always exact.
 //!
+//! Every string of the shell is held so: words, variables, the text of a command. Data and
+//! names that a tool reads for itself, and the values of `std::env`, are not.
+//!
 //! [`text`] and [`string`] are for what comes in. [`bytes`] and [`os`] are for what goes
 //! out. A native tool does not know these characters: with one in an argument
 //! ([`has`]), the program in `PATH` runs.
@@ -99,6 +102,11 @@ pub fn string(b: Vec<u8>) -> String {
 /// The text of a path or another string of the system.
 pub fn os_string(s: impl AsRef<OsStr>) -> String {
     text(s.as_ref().as_bytes()).into_owned()
+}
+
+/// The value of a variable of the process, as text of the shell.
+pub fn var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(os_string)
 }
 
 /// The bytes that `s` stands for.

@@ -1323,7 +1323,7 @@ fn child_resolves_to_system(name: &str) -> bool {
         } else {
             format!("{dir}/{name}")
         };
-        let c = sys::cstr(&full);
+        let c = sys::plain(&full);
         unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             if libc::stat(c.as_ptr(), &mut st) == 0
@@ -1470,7 +1470,7 @@ fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
 
 fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
     let errno = err.raw_os_error().unwrap_or(0);
-    msg(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
+    tools::msg_text(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
     if errno == libc::ENOENT {
         127
     } else {
