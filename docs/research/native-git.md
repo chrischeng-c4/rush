@@ -283,7 +283,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 | 當機復原 | 沒有 `fsync`；`switch` 可能做到一半（#48） | 先寫物件、再 index、最後 ref；決定是否依 `core.fsync` |
 | 設定 | 自寫解析器 | `include`、`includeIf`、多值、`-c` 要正確 |
 
-**永遠交給官方 git 的形式**：任何會執行 hooks 的寫入；GPG／SSH 簽章與驗證；會觸發 filter（含 LFS）的 checkout 與 add；credential helper 與所有 SSH／HTTPS 傳輸；`merge`、`rebase`、`cherry-pick`、`revert`、`stash`、`am`、衝突狀態下的任何寫入；`gc`、`repack`、`maintenance`、`fsck`；submodule 的遞迴操作；partial clone 的補抓；`git lfs` 等外部子命令。
+**永遠交給官方 git 的形式**（2026-12-21 的範圍，已由 [028](../issues/028-git-native.md) 取代）：任何會執行 hooks 的寫入；GPG／SSH 簽章與驗證；會觸發 filter（含 LFS）的 checkout 與 add；credential helper 與所有 SSH／HTTPS 傳輸；`merge`、`rebase`、`cherry-pick`、`revert`、`stash`、`am`、衝突狀態下的任何寫入；`gc`、`repack`、`maintenance`、`fsck`；submodule 的遞迴操作；partial clone 的補抓；`git lfs` 等外部子命令。
 
 **驗證方式**：
 
