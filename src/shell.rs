@@ -581,6 +581,14 @@ impl Shell {
         } else {
             self.resolve("git")
         };
+        // The official test suite puts its own `git` first (028 section 7.2); no effect
+        // in a release build.
+        #[cfg(debug_assertions)]
+        if let (Some(dir), Some(path)) = (std::env::var_os("RUSH_TEST_STANDARD_DIR"), &resolved) {
+            if std::path::Path::new(path).parent() == Some(std::path::Path::new(&dir)) {
+                return true;
+            }
+        }
         matches!(
             resolved.as_deref(),
             Some("/usr/bin/git" | "/opt/homebrew/bin/git" | "/usr/local/bin/git")

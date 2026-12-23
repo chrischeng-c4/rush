@@ -7,7 +7,11 @@ pub mod zsh;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const RUSH: &str = env!("CARGO_BIN_EXE_rush");
+/// Cargo sets this for tests, not for the examples, which only need `command`.
+pub const RUSH: &str = match option_env!("CARGO_BIN_EXE_rush") {
+    Some(path) => path,
+    None => "",
+};
 
 /// Variables of rush that a test run can inherit from a rush session.
 pub const RUSH_VARS: &[&str] = &[
