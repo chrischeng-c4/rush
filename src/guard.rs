@@ -440,7 +440,7 @@ impl Guard {
                 }
             }
             "find" | "gfind" | "bfs" => self.find(args),
-            "git" => self.git(args),
+            "git" => self.git(args, !wrapped && !indirect),
             "gh" => self.gh(args).join(self.remote(Host::GitHub, args)),
             "glab" => self.glab(args).join(self.remote(Host::GitLab, args)),
             "eval" => {
@@ -532,7 +532,8 @@ impl Guard {
         v
     }
 
-    fn git(&self, args: Words) -> Verdict {
+    /// `direct`: rush itself starts git with these words; no other program does.
+    fn git(&self, args: Words, direct: bool) -> Verdict {
         let mut i = 0;
         let sub = loop {
             match args.get(i) {
@@ -583,7 +584,7 @@ impl Guard {
                 }
                 Verdict::Allow
             }
-            "push" => Self::git_push(rest),
+            "push" => self.git_push(rest, direct),
             "branch" => Self::git_branch(rest),
             "checkout" => Self::git_checkout(rest),
             "switch" => Self::git_switch(rest),
@@ -592,9 +593,19 @@ impl Guard {
         }
     }
 
-    fn git_push(rest: Words) -> Verdict {
-        if leased_push(rest) {
-            return Verdict::Allow;
+    fn git_push(&self, rest: Words, direct: bool) -> Verdict {
+        // Only the final words of a git that rush starts can be let through. Before the
+        // run they are not final, and another shell can make other words of them.
+        if direct && leased_push(rest) {
+            if self.runtime {
+                return Verdict::Allow;
+            }
+            if !self.unrun {
+                return Verdict::Runtime(
+                    "`git push' with `--force-with-lease' is let through only when rush runs it"
+                        .into(),
+                );
+            }
         }
         let mut after_dashdash = false;
         let mut j = 0;
@@ -1448,7 +1459,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// Issue 225: a `git push` that can rewrite or delete only branches that it names in full,
 /// each with the full id of the commit that it replaces. Git refuses a branch that moved.
 /// Every word must be known, and an option that is not listed makes this false: `--force`
-/// and a `+refspec` make git ignore the lease. A short name could be a tag.
+/// and a `+refspec` make git ignore the lease. A short name could be a tag. In a SHA-1
+/// repository git reads 64 characters as a name, so only 40 are an id. A word with a
+/// space, a control character or a pattern character is not taken: no name needs one, and
+/// rush drops a NUL when it starts git.
 fn leased_push(rest: Words) -> bool {
     let mut leases: Vec<&str> = Vec::new();
     let mut operands: Vec<&str> = Vec::new();
@@ -1456,11 +1470,17 @@ fn leased_push(rest: Words) -> bool {
         let Some(a) = word.as_deref() else {
             return false;
         };
+        if !a
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !"{}*?[]\\".contains(c))
+        {
+            return false;
+        }
         if let Some(lease) = a.strip_prefix("--force-with-lease=") {
             let Some((name, id)) = lease.split_once(':') else {
                 return false;
             };
-            let full = matches!(id.len(), 40 | 64)
+            let full = id.len() == 40
                 && id.bytes().all(|b| b.is_ascii_hexdigit())
                 && id.bytes().any(|b| b != b'0');
             if !full || !leasable(name) {
@@ -1503,7 +1523,6 @@ fn leased_push(rest: Words) -> bool {
 fn leasable(name: &str) -> bool {
     name.strip_prefix("refs/heads/").is_some_and(|branch| {
         !branch.is_empty()
-            && !branch.contains('*')
             && !branch.eq_ignore_ascii_case("main")
             && !branch.eq_ignore_ascii_case("master")
     })

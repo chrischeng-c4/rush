@@ -368,6 +368,9 @@ git push --force-with-lease=refs/heads/<分支>:<完整 commit id> origin <來�
 
 - 一次可以處理多個分支，每個目的地都要有自己的 `--force-with-lease`。可加 `--atomic`、`--dry-run`（`-n`）、`--quiet`（`-q`）、`--verbose`（`-v`）、`--porcelain`、`--progress`。
 - `main`、`master`、tag、短名稱和縮寫的 commit id 仍會被拒絕，也不能混用上面的強制選項。`--force` 和 `+` 會讓 git 忽略 `--force-with-lease`。
+- 只放行由 rush 直接啟動的 `git push`，並以展開後的最終參數判斷，所以可以在迴圈裡用變數。放在 `xargs`、`find -exec`、`sh -c`、`env` 或 `source` 的檔案裡，或整段要交給其他 shell 時，仍會被拒絕，因為參數之後還可能改變。
+- 完整 commit id 是 40 個十六進位字元；使用 SHA-256 的 repo 不放行。
+- 遠端的分支若是指向另一個分支的 symbolic ref，改的會是它指向的分支，guard 看不到這件事。
 - guard 分不出指令是使用者以 `!` 輸入還是由 agent 執行，所以這個規則對兩者相同。預設分支不叫 `main` 或 `master` 時，guard 認不出來，請在遠端設定分支保護。
 
 拒絕訊息是單行，有較安全的做法時會一併寫出：
