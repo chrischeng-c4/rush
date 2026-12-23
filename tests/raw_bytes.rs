@@ -16,6 +16,8 @@ const CUT: &[u8] = b"\xe4\xbd";
 /// A valid character that rush uses inside to stand for the byte 0xE9.
 const INNER: &[u8] = "\u{10fee9}".as_bytes();
 
+const INNER_CHAR: char = '\u{10fee9}';
+
 struct Dir(PathBuf);
 
 impl Dir {
@@ -61,6 +63,39 @@ fn same(dir: &Dir, script: &[u8], args: &[&[u8]]) -> Output {
         got.stderr.escape_ascii()
     );
     got
+}
+
+/// Standard output and status.
+fn outcome(o: &Output) -> (String, Option<i32>) {
+    (o.stdout.escape_ascii().to_string(), o.status.code())
+}
+
+fn replace(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = text.windows(from.len()).position(|w| w == from).unwrap();
+    [&text[..at], to, &text[at + from.len()..]].concat()
+}
+
+/// `script` with `bytes` for each `@`.
+fn fill(script: &str, bytes: &[u8]) -> Vec<u8> {
+    script
+        .as_bytes()
+        .split(|b| *b == b'@')
+        .collect::<Vec<_>>()
+        .join(bytes)
+}
+
+/// The text inside single quotes, as `common::zsh::invocation` writes it.
+fn in_quotes(text: &[u8]) -> Vec<u8> {
+    text.split(|b| *b == b'\'')
+        .collect::<Vec<_>>()
+        .join(&b"'\"'\"'"[..])
+}
+
+fn snapshot(dir: &Dir, path: &[u8]) -> PathBuf {
+    let file = dir.0.join("snapshot-zsh-1-test.sh");
+    let head = b"# Snapshot file\nunalias -a 2>/dev/null || true\nexport PATH='";
+    std::fs::write(&file, [head, path, b"'\n"].concat()).unwrap();
+    file
 }
 
 fn has(hay: &[u8], needle: &[u8]) -> bool {
@@ -332,16 +367,182 @@ fn shims_keep_the_arguments() {
     }
 }
 
+/// The text of the command of a shim, and of an agent, is input too.
+#[test]
+fn agent_command_text_keeps_its_bytes() {
+    let d = Dir::new("agent-text");
+    let snapshot = snapshot(&d, b"/usr/bin:/bin");
+    let trace = d.0.join("trace");
+    std::fs::create_dir(d.0.join(format!("d{INNER_CHAR}"))).unwrap();
+    std::fs::write(d.0.join(format!("d{INNER_CHAR}/f{INNER_CHAR}")), "in\n").unwrap();
+    for script in [
+        "/usr/bin/printf '<%s>' '@'; echo '@'; echo \"@$(echo @)\"",
+        "/bin/cat <<'E'\n@\nE\n",
+        "cat d@/f@; cat d@/*; ls d@; cd d@ && pwd | tail -c 6",
+        "echo hi > '@.out' && cat '@.out'",
+        "typeset -i q=1; echo '@'",
+        "! echo '@'",
+    ] {
+        for a in [LATIN, INNER] {
+            // APFS has no such name: zsh then fails too, and only the messages differ
+            let text = fill(script, a);
+            for (name, shell) in [
+                ("sh", "/bin/sh"),
+                ("zsh", "/bin/zsh"),
+                ("bash", "/bin/bash"),
+            ] {
+                let mut c = base(common::RUSH, &d);
+                c.arg0(name).env("RUSH_AGENT_TRACE", &trace);
+                let got = run(c, &text, &[]);
+                let want = run(base(shell, &d), &text, &[]);
+                assert_eq!(outcome(&got), outcome(&want), "{name}: {script}");
+            }
+            let inv = common::zsh::invocation(&snapshot, "SCRIPT", &d.0.join("cwd"));
+            let quoted = in_quotes(&text);
+            let inv = replace(inv.as_bytes(), b"SCRIPT", &quoted);
+            let run = |program: &str, flag: &str| {
+                base(program, &d)
+                    .env("SHELL", "/bin/zsh")
+                    .arg(flag)
+                    .arg(OsStr::from_bytes(&inv))
+                    .output()
+                    .unwrap()
+            };
+            let got = run(common::RUSH, "--agent-prefix");
+            let want = run("/bin/zsh", "-c");
+            assert_eq!(outcome(&got), outcome(&want), "agent: {script}");
+        }
+    }
+}
+
+/// The guard judges the path that the command acts on, also when a real shell runs it.
+#[test]
+fn the_guard_sees_the_real_path() {
+    let d = Dir::new("guard");
+    let sandbox = common::Sandbox::new(&d.0);
+    std::os::unix::fs::symlink(
+        std::path::Path::new(&sandbox.victim).parent().unwrap(),
+        sandbox.work.join(format!("l{INNER_CHAR}")),
+    )
+    .unwrap();
+    let snapshot = snapshot(&d, sandbox.stand_ins.path().as_bytes());
+    for script in [
+        "rm 'l@/victim'",
+        "typeset -i q=1; rm 'l@/victim'",
+        "rm $'l\\xf4\\x8f\\xbb\\xa9/victim'",
+    ] {
+        let text = fill(script, INNER);
+        for name in ["sh", "bash", "zsh"] {
+            let mut c = sandbox.command(common::RUSH);
+            c.arg0(name).stdin(Stdio::null());
+            let out = run(c, &text, &[]);
+            assert_eq!(out.status.code(), Some(126), "{name}: {script}");
+        }
+        let inv = common::zsh::invocation(&snapshot, "SCRIPT", &d.0.join("cwd"));
+        let inv = replace(inv.as_bytes(), b"SCRIPT", &in_quotes(&text));
+        let out = sandbox
+            .command(common::RUSH)
+            .env("SHELL", "/bin/zsh")
+            .arg("--agent-prefix")
+            .arg(OsStr::from_bytes(&inv))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(126), "agent: {script}");
+        sandbox.assert_untouched();
+    }
+    // the guard reads the file of a GraphQL call in the folder of `env -C`
+    let query = sandbox.work.join(format!("q{INNER_CHAR}"));
+    std::fs::create_dir(&query).unwrap();
+    std::fs::write(
+        query.join("q.graphql"),
+        "mutation { deleteIssue(input: {issueId: \"x\"}) { clientMutationId } }",
+    )
+    .unwrap();
+    let gh = common::StandIns::install(&d.0.join("gh"), &["gh"]);
+    let mut c = sandbox.command(common::RUSH);
+    c.arg0("sh").env("PATH", gh.path());
+    let script = br#"env -C "$1" gh api graphql -F query=@q.graphql"#;
+    let out = run(c, script, &[&[b"q", INNER].concat()]);
+    assert_eq!(out.status.code(), Some(126));
+    gh.assert_not_run();
+}
+
+#[test]
+fn tools_that_read_folders_find_the_names() {
+    let d = Dir::new("walk");
+    let sub = d.0.join(format!("top/s{INNER_CHAR}"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join(format!("f{INNER_CHAR}")), "needle\n").unwrap();
+    for script in [
+        "du -sk top",
+        "du -k top",
+        "ls -lR top | wc -l",
+        "ls top/*",
+        "find top -type f",
+        "find top -type f | xargs cat",
+        "find top -type f -print0 | xargs -0 cat",
+        "grep -r needle top",
+        "cat top/*/*",
+    ] {
+        same(&d, script.as_bytes(), &[]);
+        let mut c = base(common::RUSH, &d);
+        c.arg0("zsh");
+        let got = run(c, script.as_bytes(), &[]);
+        let want = run(base("/bin/zsh", &d), script.as_bytes(), &[]);
+        assert_eq!(outcome(&got), outcome(&want), "zsh: {script}");
+        assert_eq!(got.stderr, want.stderr, "zsh: {script}");
+    }
+}
+
+#[test]
+fn the_trash_gets_the_file_and_the_message_names_it() {
+    let d = Dir::new("trash");
+    let trash = d.0.join("trash");
+    std::fs::create_dir_all(d.0.join("w/.git")).unwrap();
+    let name = format!("f{INNER_CHAR}");
+    std::fs::write(d.0.join("w").join(&name), "x").unwrap();
+    let mut c = base(common::RUSH, &d);
+    c.current_dir(d.0.join("w"))
+        .arg0("sh")
+        .env("RUSH_TRASH_DIR", &trash);
+    let out = run(c, br#"rm "$1""#, &[name.as_bytes()]);
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr.escape_ascii());
+    assert_eq!(std::fs::read_to_string(trash.join(&name)).unwrap(), "x");
+    assert!(
+        has(&out.stderr, format!("trash/{name}'").as_bytes()),
+        "{}",
+        out.stderr.escape_ascii()
+    );
+}
+
+/// The `PATH` of the snapshot is part of the environment of the programs.
+#[test]
+fn the_path_of_the_snapshot_keeps_its_bytes() {
+    let d = Dir::new("snapshot");
+    let snapshot = snapshot(&d, b"/x\xe9:/usr/bin:/bin");
+    let inv = common::zsh::invocation(&snapshot, "/usr/bin/printenv PATH", &d.0.join("cwd"));
+    // the second run reads the index from the cache
+    for _ in 0..2 {
+        let out = base(common::RUSH, &d)
+            .env("SHELL", "/bin/zsh")
+            .env("TMPDIR", &d.0)
+            .args(["--agent-prefix", &inv])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.stdout.escape_ascii().to_string(),
+            r"/x\xe9:/usr/bin:/bin\n",
+            "{}",
+            out.stderr.escape_ascii()
+        );
+    }
+}
+
 /// zsh shows such a byte in its messages as `\M-i`.
 #[test]
 fn agent_mode_gives_what_zsh_gives() {
     let d = Dir::new("agent");
-    let snapshot = d.0.join("snapshot-zsh-1-test.sh");
-    std::fs::write(
-        &snapshot,
-        "# Snapshot file\nunalias -a 2>/dev/null || true\nexport PATH='/usr/bin:/bin'\n",
-    )
-    .unwrap();
+    let snapshot = snapshot(&d, b"/usr/bin:/bin");
     let trace = d.0.join("trace");
     for script in [
         r"nosuchcmd$'\xe9t'",
@@ -352,9 +553,14 @@ fn agent_mode_gives_what_zsh_gives() {
         r"cat $'\xe9t'",
         r"echo $'\xe9t'; /usr/bin/printf '<%s>' $'\xe9t'",
         r"x=$(printf '\351t'); echo ${#x} ${x%t}; echo $x | wc -c",
+        r"x=$(printf '\351t'); echo ${#x} ${x%?}",
         r"/usr/bin/printf '%s' $T_A; export T_B=1; /usr/bin/printenv T_A",
     ] {
         for locale in ["en_US.UTF-8", "C"] {
+            // zsh runs this one in the C locale, by rule (`Check::param_word`)
+            if locale == "C" && script.contains("%?}") {
+                continue;
+            }
             let text = common::zsh::invocation(&snapshot, script, &d.0.join("cwd"));
             let _ = std::fs::remove_file(&trace);
             let run = |program: &str, flag: &str| {
