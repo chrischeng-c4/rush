@@ -236,6 +236,48 @@ fn a_short_name_needs_one_revision_and_a_format_a_known_name() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// `git show --format= --name-only` is a list of files, with no empty lines before it.
+#[test]
+fn a_format_has_the_line_ends_of_git() {
+    let r = repo();
+    let ok = |args: &[&str]| assert_eq!(git(&r.0, args).code, 0, "{args:?}");
+    ok(&["branch", "last"]);
+    ok(&["commit", "-q", "--allow-empty", "-m", "no files\n\nbody"]);
+    let mut cases = Vec::new();
+    for format in [
+        "",
+        "tformat:",
+        "format:",
+        "%s",
+        "format:%s",
+        "tformat:%h",
+        "format:%b",
+        "%b",
+        "format:%s%n",
+        "short",
+    ] {
+        for option in ["--format", "--pretty"] {
+            let option: &'static str = format!("{option}={format}").leak();
+            for command in ["log", "log -1", "log -0", "log tag..last"] {
+                cases.push(with(command, &[option]));
+            }
+            for command in ["show -s", "show --name-only", "show --stat"] {
+                for rev in ["HEAD", "last", "tag"] {
+                    cases.push(with(command, &[option, rev]));
+                }
+            }
+        }
+    }
+    let bad = different(&r.0, &cases);
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.join("\n")
+    );
+}
+
 /// The usual forms are still done by rush: strict mode refuses to start git.
 #[test]
 fn the_usual_forms_stay_native() {
@@ -252,12 +294,14 @@ fn the_usual_forms_stay_native() {
         "diff HEAD -- gone",
         "diff --stat -- nonesuch",
         "diff tag HEAD -- a d/",
-        "grep x",
+        // not the whole repository: a link is left to git
         "grep x a d",
         "grep -n x -- d/",
         "log --oneline -5 HEAD",
         "log --format=%h tag..HEAD",
         "show --stat HEAD",
+        "show --format= --name-only HEAD",
+        "log --pretty=format:%h",
         "show HEAD:a",
         "ls-files d/",
         "rev-parse --short HEAD",

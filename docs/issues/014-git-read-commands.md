@@ -79,6 +79,8 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 
 bare repo 沒有工作目錄，不檢查同名的檔案。
 
+`log` 與 `show` 的換行：`format:` 只在 commit 之間換行，最後不換行；後面有檔案清單或 `--stat` 時換一行，不空行。`tformat:` 和只寫 `%…` 的格式在每個 commit 後換行。空的格式（`--format=`）不印 commit 的部分，所以 `git show --format= --name-only` 只有檔名。
+
 - `libz.1.dylib` 僅透過 `dlopen` 動態載入（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。
 - 管線輸出 >64KiB 時（`Mode::NoWait`）透過 `Shell::finish_buffered_launch` fork 子程序寫入，避免 pipe deadlock。
 
