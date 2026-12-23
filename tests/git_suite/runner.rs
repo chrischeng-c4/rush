@@ -19,13 +19,16 @@ const LOG: &str = "RUSHSUITE_LOG";
 const RUSH: &str = "RUSHSUITE_RUSH";
 const GIT: &str = "RUSHSUITE_GIT";
 /// 由包裝程式設定：下一個 `git` 是 rush 交出來的。
+const CEILING: &str = "RUSHSUITE_CEILING";
 const HANDED: &str = "RUSHSUITE_HANDED";
 const HIDDEN: &str = "RUSHSUITE_HIDDEN_";
 
 /// 只供測試框架與 `init`／`clone` 使用的變數：不改變 rush 處理的命令的結果，
 /// 但 rush 看到不認得的 `GIT_*` 就全部交給官方 git。交給官方 git 時會還原。
-pub fn harness_variable(name: &str) -> bool {
+/// `GIT_CEILING_DIRECTORIES` 只在值是測試框架自己設定的（`ceiling`）時才算。
+pub fn harness_variable(name: &str, value: &str, ceiling: &str) -> bool {
     name.starts_with("GIT_TEST_")
+        || (name == "GIT_CEILING_DIRECTORIES" && value == ceiling)
         || matches!(
             name,
             "GIT_ATTR_NOSYSTEM"
@@ -36,6 +39,7 @@ pub fn harness_variable(name: &str) -> bool {
                 | "GIT_MERGE_VERBOSITY"
                 | "GIT_SOURCE_DIR"
                 | "GIT_TEMPLATE_DIR"
+                | "GIT_TRACE2_EVENT_NESTING"
                 | "GIT_TRACE_BARE"
         )
 }
@@ -84,12 +88,14 @@ pub fn act_as_git() {
             }
         }
     } else {
+        let ceiling = std::env::var(CEILING).unwrap_or_default();
         cmd = Command::new(std::env::var_os(RUSH).expect("rush"));
         cmd.args(["-c", "git \"$@\"", "git"])
             .args(&args)
             .env(HANDED, "1");
         for (k, v) in std::env::vars_os() {
-            if let Some(name) = k.to_str().filter(|k| harness_variable(k)) {
+            let value = v.to_string_lossy();
+            if let Some(name) = k.to_str().filter(|k| harness_variable(k, &value, &ceiling)) {
                 cmd.env(format!("{HIDDEN}{name}"), v).env_remove(&k);
             }
         }
@@ -319,12 +325,25 @@ pub struct Paths {
     pub work: PathBuf,
 }
 
+/// 收到 SIGINT 或 SIGTERM 後，正在執行的腳本要一起停止。
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_signal(_: i32) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stopped() -> bool {
+    STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn wait(mut child: std::process::Child, limit: Duration) -> bool {
     let end = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < end && !stopped() => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
             _ => {
                 // 測試腳本自己是行程群組的首領。
                 unsafe { libc_kill(-(child.id() as i32), 9) };
@@ -338,6 +357,8 @@ fn wait(mut child: std::process::Child, limit: Duration) -> bool {
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+    #[link_name = "signal"]
+    fn libc_signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
 /// 執行一個腳本。`Err` 是沒有跑完的原因，附上已有的輸出。
@@ -360,6 +381,8 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
         .env("TMPDIR", &work)
         .env("LANG", "C")
         .env("TERM", "dumb")
+        // 只檢查腳本的寫法，和受測的 git 無關。
+        .env("GIT_TEST_CHAIN_LINT", "0")
         .env("TEST_OUTPUT_DIRECTORY", work.join("out"))
         .stdin(Stdio::null())
         .stdout(out)
@@ -370,6 +393,11 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
             .env("GIT_TEST_EXEC_PATH", p.cache.join("inst/libexec/git-core"))
             .env("RUSH_TEST_STANDARD_DIR", &p.bin)
             .env(LOG, &log)
+            .env(
+                CEILING,
+                // 測試框架的寫法：測試目錄加上 `/..`。
+                work.join(format!("root/trash directory.{script}/..")),
+            )
             .env(RUSH, &p.rush)
             .env(GIT, git.join("git"));
     } else {
@@ -388,18 +416,39 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
     (text, calls, note)
 }
 
+/// 官方 git 的結果只和版本、機器有關，跑完一次就存起來。
+fn official_result(p: &Paths, script: &str) -> (String, Option<String>) {
+    let saved = p.cache.join("official").join(format!("{script}.tap"));
+    if let Ok(text) = std::fs::read_to_string(&saved) {
+        return (text, None);
+    }
+    let (text, _, note) = run_script(p, script, false);
+    if note.is_none() {
+        let part = saved.with_extension(format!("part{}", std::process::id()));
+        let _ = std::fs::create_dir_all(p.cache.join("official"));
+        let _ = std::fs::write(&part, &text).and_then(|()| std::fs::rename(&part, &saved));
+    }
+    (text, note)
+}
+
 /// 同時執行多個腳本，結果依輸入的順序。
 pub fn run(p: &Paths, scripts: &[(String, Vec<String>)], jobs: usize) -> Vec<Report> {
+    for sig in [2, 15] {
+        unsafe { libc_signal(sig, on_signal) };
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![Report::default(); scripts.len()]);
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1) {
             s.spawn(|| loop {
+                if stopped() {
+                    return;
+                }
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((script, tested)) = scripts.get(i) else {
                     return;
                 };
-                let (official, _, a) = run_script(p, script, false);
+                let (official, a) = official_result(p, script);
                 let (rush, log, b) = run_script(p, script, true);
                 let mut r = judge(
                     script,

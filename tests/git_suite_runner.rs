@@ -64,6 +64,22 @@ fn the_subcommand_is_found_after_global_options() {
     assert_eq!(subcommand(&s(&["--version"])), "--version");
 }
 
+/// 測試自己設定的變數不收起：rush 必須看得到。
+#[test]
+fn only_variables_of_the_framework_are_hidden() {
+    use runner::harness_variable as hidden;
+    assert!(hidden("GIT_TEST_INSTALLED", "x", "/r"));
+    assert!(hidden("GIT_CEILING_DIRECTORIES", "/r", "/r"));
+    for name in [
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_AUTHOR_NAME",
+    ] {
+        assert!(!hidden(name, "/other", "/r"), "{name}");
+    }
+}
+
 #[test]
 fn every_script_is_listed_for_a_native_command() {
     let mut commands: Vec<String> = runner::suite().into_iter().map(|(c, _)| c).collect();
@@ -91,6 +107,62 @@ fn every_script_is_listed_for_a_native_command() {
     );
 }
 
+/// 包裝程式、rush、記錄程式與官方 git 整條鏈，用一個假的測試腳本代替官方套件。
+#[test]
+fn calls_are_logged_and_the_framework_variables_come_back() {
+    let example = std::path::Path::new(common::RUSH).with_file_name("examples/git_suite");
+    // `cargo test --test ...` 不會建置 example，舊的執行檔會讓結果不對。
+    let built = common::command(env!("CARGO"))
+        .args(["build", "-q", "--locked", "--example", "git_suite"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .unwrap();
+    assert!(built.success() && example.exists(), "{example:?}");
+    let tmp = std::env::temp_dir().join(format!("rush-git-chain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (cache, bin) = (tmp.join("cache"), tmp.join("bin"));
+    for d in ["cache/src/t", "cache/inst/bin", "cache/official", "bin"] {
+        std::fs::create_dir_all(tmp.join(d)).unwrap();
+    }
+    std::fs::copy(&example, bin.join("git")).unwrap();
+    // 代替官方 git：印出它看到的變數。
+    let official = cache.join("inst/bin/git");
+    std::fs::write(
+        &official,
+        "#!/bin/sh\necho \"official $1 $GIT_TEST_FSYNC $GIT_CEILING_DIRECTORIES\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&official, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(cache.join("official/t0.tap"), "ok 1 - a\nok 2 - b\n1..2\n").unwrap();
+    std::fs::write(
+        cache.join("src/t/t0.sh"),
+        r#"root=${1#--root=}; d="$root/trash directory.t0"; mkdir -p "$d"
+/usr/bin/git init -q "$d"; cd "$d" || exit 1
+export GIT_CEILING_DIRECTORIES="$d/.." GIT_TEST_FSYNC=0 GIT_CONFIG_NOSYSTEM=1
+PATH=$GIT_TEST_INSTALLED:$PATH
+[ "$(git ls-files)" = "" ] && echo ok 1 - native
+[ "$(git update-index)" = "official update-index 0 $d/.." ] && echo ok 2 - handed
+echo 1..2
+"#,
+    )
+    .unwrap();
+    let paths = runner::Paths {
+        cache,
+        bin,
+        rush: common::RUSH.into(),
+        work: tmp.join("work"),
+    };
+    let r = runner::run(&paths, &[("t0".into(), s(&["ls-files"]))], 1).remove(0);
+    let tap = std::fs::read_to_string(tmp.join("work/rush/t0/tap")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!((r.passed, r.note.as_str()), (2, ""), "{tap}");
+    assert_eq!(
+        (r.calls, r.handed, r.other_calls, r.other_handed),
+        (1, 0, 1, 1)
+    );
+    assert!(r.by_rush());
+}
+
 /// 測試目錄中的 `git` 只有在指定時才當成固定位置的 git。
 #[test]
 fn a_test_directory_can_stand_in_for_the_standard_one() {
@@ -110,6 +182,7 @@ fn a_test_directory_can_stand_in_for_the_standard_one() {
         let mut c = common::command(common::RUSH);
         c.args(["-c", "git rev-parse --show-toplevel"])
             .current_dir(&repo)
+            .env("HOME", &tmp)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         if let Some(d) = dir {
             c.env("RUSH_TEST_STANDARD_DIR", d);
