@@ -141,6 +141,55 @@ pub(crate) fn normalize_simple_pathspec(spec: &str, prefix: &str) -> Option<Stri
     Some(joined)
 }
 
+/// The path of a read command. A `/` at the end stays: only what is in the folder matches.
+fn read_pathspec(repo: &GitRepo, word: &str) -> Option<String> {
+    let spec = normalize_simple_pathspec(word, &repo.prefix)?;
+    if spec.is_empty() || !word.ends_with('/') {
+        return Some(spec);
+    }
+    let dir = repo.work_tree.as_ref()?.join(&spec);
+    let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+    // the entry of a submodule matches too
+    (is_dir && !dir.join(".git").exists()).then(|| spec + "/")
+}
+
+/// Whether the word names a file, so that git does not take it as a revision.
+fn is_file_name(repo: &GitRepo, word: &str) -> bool {
+    repo.work_tree.is_some() && std::fs::symlink_metadata(repo.cwd.join(word)).is_ok()
+}
+
+/// Sorts the words before a `--`, or all words without one, into revisions and paths. `None`
+/// if git has an error for them. The rules are in docs/issues/014-git-read-commands.md.
+fn revs_and_paths<'a>(
+    repo: &GitRepo,
+    words: &[&'a str],
+    dashdash: bool,
+) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    let is_rev = |word: &str| Some(repo.store.resolve_rev(word).ok()?.is_some());
+    let (mut revs, mut paths) = (Vec::new(), Vec::new());
+    for &word in words {
+        if !paths.is_empty() {
+            if !is_file_name(repo, word) {
+                return None;
+            }
+            paths.push(word);
+            continue;
+        }
+        let rev = match word.split_once("..") {
+            Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.starts_with('.') => {
+                is_rev(a)? && is_rev(b)?
+            }
+            _ => is_rev(word)?,
+        };
+        match (rev, !dashdash && is_file_name(repo, word)) {
+            (true, false) => revs.push(word),
+            (false, true) => paths.push(word),
+            _ => return None,
+        }
+    }
+    Some((revs, paths))
+}
+
 fn path_matches_specs(repo_path: &[u8], specs: &[String]) -> bool {
     if specs.is_empty() {
         return true;
@@ -150,6 +199,12 @@ fn path_matches_specs(repo_path: &[u8], specs: &[String]) -> bool {
             return true;
         }
         let sb = spec.as_bytes();
+        if sb.ends_with(b"/") {
+            if repo_path.starts_with(sb) {
+                return true;
+            }
+            continue;
+        }
         if repo_path == sb
             || (repo_path.len() > sb.len()
                 && repo_path.starts_with(sb)
@@ -304,7 +359,8 @@ pub fn cmd_rev_parse(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
-    if verify && rev_count == 0 {
+    // `--short` needs a single revision too.
+    if (verify || short_len.is_some()) && rev_count != 1 {
         return None;
     }
 
@@ -372,7 +428,7 @@ pub fn cmd_ls_files(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 continue;
             }
         }
-        pathspecs.push(normalize_simple_pathspec(a, &repo.prefix)?);
+        pathspecs.push(read_pathspec(repo, a)?);
     }
 
     let index = GitIndex::load(&repo.git_dir).ok()?;
@@ -1525,14 +1581,14 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             "--oneline" => format = Some(PrettySpec::OnelineShort),
             "--show-signature" => return None,
             _ if a.starts_with("--format=") => {
-                format = Some(parse_pretty_spec(&a["--format=".len()..], false)?);
+                format = Some(parse_pretty_spec(&a["--format=".len()..])?);
             }
             _ if a.starts_with("--pretty=") => {
-                format = Some(parse_pretty_spec(&a["--pretty=".len()..], true)?);
+                format = Some(parse_pretty_spec(&a["--pretty=".len()..])?);
             }
             _ if a.starts_with('-') => return None,
             _ => {
-                if rev_arg.is_some() {
+                if rev_arg.is_some() || is_file_name(repo, a) {
                     return None;
                 }
                 rev_arg = Some(a);
@@ -1603,9 +1659,11 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             if matches!(spec, PrettySpec::OnelineShort) && repo.config.has_core_abbrev {
                 return None;
             }
-            format_commit(repo, &oid, &commit, spec, &mut out)?;
-            if !matches!(spec, PrettySpec::Format(_)) || stat || name_only {
-                out.push(b'\n');
+            if !spec.is_empty() {
+                format_commit(repo, &oid, &commit, spec, &mut out)?;
+                if !matches!(spec, PrettySpec::Format(_)) {
+                    out.push(b'\n');
+                }
             }
         }
         None => {
@@ -1642,12 +1700,11 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return ok_result(out);
     }
 
-    if format.is_none()
-        || !matches!(
-            format,
-            Some(PrettySpec::OnelineShort | PrettySpec::OnelineFull)
-        )
-    {
+    // The end of the line after `format:`, an empty line after the others.
+    let joined = format.as_ref().is_some_and(|f| {
+        f.is_empty() || matches!(f, PrettySpec::OnelineShort | PrettySpec::OnelineFull)
+    });
+    if !joined {
         out.push(b'\n');
     }
 
@@ -1701,7 +1758,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     let mut mode = DiffMode::Unified(3);
     let mut cached = false;
     let mut after_dd = false;
-    let mut revs: Vec<&str> = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
     let mut raw_paths: Vec<&str> = Vec::new();
 
     for arg in args {
@@ -1739,27 +1796,20 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                     continue;
                 }
                 _ if a.starts_with('-') => return None,
-                _ => {
-                    // Could be rev, rev1..rev2, or pathspec (if it exists on disk/index and isn't a rev).
-                    if revs.len() < 2 && !a.contains("...") {
-                        if let Some((r1, r2)) = a.split_once("..") {
-                            if !revs.is_empty() || r1.is_empty() || r2.is_empty() {
-                                return None;
-                            }
-                            revs.push(r1);
-                            revs.push(r2);
-                            continue;
-                        }
-                        if repo.store.resolve_rev(a).ok().flatten().is_some() {
-                            revs.push(a);
-                            continue;
-                        }
-                    }
-                    raw_paths.push(a);
-                }
+                _ => words.push(a),
             }
         } else {
             raw_paths.push(a);
+        }
+    }
+    let (mut revs, paths) = revs_and_paths(repo, &words, after_dd)?;
+    raw_paths.extend(paths);
+    if revs.len() > 2 || (revs.len() == 2 && revs.iter().any(|r| r.contains(".."))) {
+        return None;
+    }
+    if let [range] = revs[..] {
+        if let Some((from, to)) = range.split_once("..") {
+            revs = vec![from, to];
         }
     }
 
@@ -1769,7 +1819,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
 
     let mut pathspecs = Vec::with_capacity(raw_paths.len());
     for p in raw_paths {
-        pathspecs.push(normalize_simple_pathspec(p, &repo.prefix)?);
+        pathspecs.push(read_pathspec(repo, p)?);
     }
 
     let need_content = matches!(mode, DiffMode::Stat | DiffMode::Unified(_));
@@ -2849,7 +2899,14 @@ enum PrettySpec {
     Format(String),
 }
 
-fn parse_pretty_spec(raw: &str, is_pretty_flag: bool) -> Option<PrettySpec> {
+impl PrettySpec {
+    /// Nothing at all is printed for a commit, not even the end of a line.
+    fn is_empty(&self) -> bool {
+        matches!(self, PrettySpec::TFormat(f) | PrettySpec::Format(f) if f.is_empty())
+    }
+}
+
+fn parse_pretty_spec(raw: &str) -> Option<PrettySpec> {
     if let Some(f) = raw.strip_prefix("tformat:") {
         validate_format_placeholders(f)?;
         return Some(PrettySpec::TFormat(f.to_string()));
@@ -2866,7 +2923,8 @@ fn parse_pretty_spec(raw: &str, is_pretty_flag: bool) -> Option<PrettySpec> {
         "fuller" => Some(PrettySpec::Fuller),
         "raw" | "email" | "reference" | "mboxrd" => None,
         other => {
-            if is_pretty_flag && !other.contains('%') {
+            // Git knows more names, short forms and capital letters.
+            if !other.contains('%') && !other.is_empty() {
                 return None;
             }
             validate_format_placeholders(other)?;
@@ -2941,14 +2999,14 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 max_count = Some(a[1..].parse().ok()?);
             }
             _ if a.starts_with("--format=") => {
-                format = Some(parse_pretty_spec(&a["--format=".len()..], false)?);
+                format = Some(parse_pretty_spec(&a["--format=".len()..])?);
             }
             _ if a.starts_with("--pretty=") => {
-                format = Some(parse_pretty_spec(&a["--pretty=".len()..], true)?);
+                format = Some(parse_pretty_spec(&a["--pretty=".len()..])?);
             }
             _ if a.starts_with('-') => return None,
             _ => {
-                if rev_spec.is_some() {
+                if rev_spec.is_some() || is_file_name(repo, a) {
                     return None;
                 }
                 rev_spec = Some(a);
@@ -3098,6 +3156,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 format_commit(repo, &item.oid, &item.commit, &pretty, &mut out)?;
                 out.push(b'\n');
             }
+            PrettySpec::TFormat(f) if f.is_empty() => {}
             PrettySpec::TFormat(_) => {
                 format_commit(repo, &item.oid, &item.commit, &pretty, &mut out)?;
                 out.push(b'\n');
@@ -3129,10 +3188,6 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
                 break;
             }
         }
-    }
-
-    if emitted > 0 && matches!(pretty, PrettySpec::Format(_)) {
-        out.push(b'\n');
     }
 
     ok_result(out)
@@ -3559,6 +3614,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     let mut fixed = false;
     let mut ere = false;
     let mut pattern: Option<String> = None;
+    let mut words: Vec<&str> = Vec::new();
     let mut raw_paths: Vec<&str> = Vec::new();
     let mut after_dd = false;
 
@@ -3622,11 +3678,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
                 i += 1;
                 continue;
             }
-            // Positional arg after pattern without `--`: could be a `<tree-ish>` ref!
-            if repo.store.resolve_rev(a).ok().flatten().is_some() {
-                return None;
-            }
-            raw_paths.push(a);
+            words.push(a);
             i += 1;
             continue;
         }
@@ -3638,6 +3690,12 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     if pat.is_empty() {
         return None;
     }
+    let (revs, paths) = revs_and_paths(repo, &words, after_dd)?;
+    if !revs.is_empty() {
+        // The content of a commit is left to git.
+        return None;
+    }
+    raw_paths.extend(paths);
 
     let matcher = if fixed {
         if icase && !pat.is_ascii() {
@@ -3655,7 +3713,7 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
 
     let mut pathspecs = Vec::with_capacity(raw_paths.len());
     for p in raw_paths {
-        pathspecs.push(normalize_simple_pathspec(p, &repo.prefix)?);
+        pathspecs.push(read_pathspec(repo, p)?);
     }
 
     let wt = repo.work_tree.as_ref()?;
@@ -3887,15 +3945,15 @@ mod tests {
         assert!(path_matches_specs(b"src", &specs));
         assert!(!path_matches_specs(b"src2/a.rs", &specs));
         assert!(path_matches_specs(b"anything", &[]));
-        assert!(parse_pretty_spec("oneline", true).is_some());
-        assert!(parse_pretty_spec("short", true).is_some());
-        assert!(parse_pretty_spec("medium", true).is_some());
-        assert!(parse_pretty_spec("full", true).is_some());
-        assert!(parse_pretty_spec("fuller", true).is_some());
-        assert!(parse_pretty_spec("format:%H %s", true).is_some());
-        assert!(parse_pretty_spec("tformat:%h %B", true).is_some());
-        assert!(parse_pretty_spec("raw", true).is_none());
-        assert!(parse_pretty_spec("email", true).is_none());
+        assert!(parse_pretty_spec("oneline").is_some());
+        assert!(parse_pretty_spec("short").is_some());
+        assert!(parse_pretty_spec("medium").is_some());
+        assert!(parse_pretty_spec("full").is_some());
+        assert!(parse_pretty_spec("fuller").is_some());
+        assert!(parse_pretty_spec("format:%H %s").is_some());
+        assert!(parse_pretty_spec("tformat:%h %B").is_some());
+        assert!(parse_pretty_spec("raw").is_none());
+        assert!(parse_pretty_spec("email").is_none());
         assert!(validate_format_placeholders("%H %h %T %t %P %p %an %ae %at %ad %ai %aI %as %cn %ce %ct %cd %ci %cI %cs %s %b %B %% %n").is_some());
         assert!(validate_format_placeholders("%Z").is_none());
         assert!(validate_format_placeholders("%aZ").is_none());

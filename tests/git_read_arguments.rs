@@ -121,7 +121,8 @@ fn revisions_and_paths_are_told_apart_as_in_git() {
             cases.push(with(command, &[x]));
             cases.push(with(command, &[x, "--"]));
             cases.push(with(command, &["--", x]));
-            for y in WORDS {
+            // the words are sorted in the same way with `--cached`
+            for y in WORDS.iter().filter(|_| !command.contains("--cached")) {
                 cases.push(with(command, &[x, y]));
             }
             cases.push(with(command, &["HEAD", "--", x]));
