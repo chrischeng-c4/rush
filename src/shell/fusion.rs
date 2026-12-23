@@ -96,7 +96,7 @@ impl Shell {
                 let argv = agent::grep_zsh_argv(&zsh, &snapshot, &args);
                 if guard {
                     if let Some(reason) = guard::deny_argv(&argv) {
-                        agent::blocked(&reason);
+                        agent::blocked_at_run(&reason);
                     }
                 }
                 let mut cmd = std::process::Command::new(&argv[0]);
