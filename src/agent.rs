@@ -3745,13 +3745,26 @@ impl Diagnostic<'_> {
     }
 }
 
+/// The guard stops a command when rush is about to start it. The text was not refused
+/// before it ran, so the commands before this one may have run already.
+pub fn blocked_at_run(reason: &str) -> ! {
+    refuse(
+        reason,
+        &format!("{reason}; commands before it may already have run"),
+    )
+}
+
 /// The guard does not let the command run. Status 126: the command cannot run.
 pub fn blocked(reason: &str) -> ! {
+    refuse(reason, reason)
+}
+
+fn refuse(reason: &str, message: &str) -> ! {
     trace("blocked", reason);
     crate::ipc::send_telem_start("blocked", reason, "", false);
     crate::ipc::send_telem_end(Some("blocked"), 0, 126);
-    if !Diagnostic::GuardDenied(reason).emit() {
-        sys::err(&format!("guard: not run: {reason}"));
+    if !Diagnostic::GuardDenied(message).emit() {
+        sys::err(&format!("guard: not run: {message}"));
     }
     sys::exit_process(126)
 }

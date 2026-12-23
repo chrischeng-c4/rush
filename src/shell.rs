@@ -2172,7 +2172,7 @@ impl Shell {
         if self.opts.guard {
             match crate::guard::check_argv(&argv) {
                 crate::guard::ArgvAction::Deny(reason) => {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
                 crate::guard::ArgvAction::Trash => {
                     let save = mode != Mode::Exec;
@@ -2370,7 +2370,7 @@ impl Shell {
         if tool && self.tool_usable(&argv[0]) {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             let mut io = Io::fd();
@@ -2385,7 +2385,7 @@ impl Shell {
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("git") {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if self.git_usable(&argv[0]) {
@@ -2422,7 +2422,7 @@ impl Shell {
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh") {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(res) = self
@@ -2497,7 +2497,7 @@ impl Shell {
         if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("glab") {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(res) = self
@@ -2563,7 +2563,7 @@ impl Shell {
         }
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -2593,7 +2593,7 @@ impl Shell {
         }
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         let env = crate::google::Env {
@@ -2764,7 +2764,7 @@ impl Shell {
     pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         // in zsh `command` runs the program even if a builtin has the name
@@ -2774,7 +2774,7 @@ impl Shell {
         if self.tool_usable(&argv[0]) {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], io, self.opts.guard) {
@@ -2832,7 +2832,7 @@ impl Shell {
     ) -> Launch {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         self.telem_route = "rush_ext";

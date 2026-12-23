@@ -593,6 +593,9 @@ impl Guard {
     }
 
     fn git_push(rest: Words) -> Verdict {
+        if leased_push(rest) {
+            return Verdict::Allow;
+        }
         let mut after_dashdash = false;
         let mut j = 0;
         while j < rest.len() {
@@ -626,7 +629,7 @@ impl Guard {
                         && (a.contains('f') || a.contains('d')))
                 {
                     return Verdict::Deny(
-                        "`git push' with force or delete rewrites or removes remote refs".into(),
+                        "`git push' with force or delete rewrites or removes remote refs; only `--force-with-lease=refs/heads/BRANCH:FULL_COMMIT_ID REMOTE [SOURCE]:refs/heads/BRANCH' is let through, not for main, master or a tag".into(),
                     );
                 }
             }
@@ -1440,6 +1443,70 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+/// Issue 225: a `git push` that can rewrite or delete only branches that it names in full,
+/// each with the full id of the commit that it replaces. Git refuses a branch that moved.
+/// Every word must be known, and an option that is not listed makes this false: `--force`
+/// and a `+refspec` make git ignore the lease. A short name could be a tag.
+fn leased_push(rest: Words) -> bool {
+    let mut leases: Vec<&str> = Vec::new();
+    let mut operands: Vec<&str> = Vec::new();
+    for word in rest {
+        let Some(a) = word.as_deref() else {
+            return false;
+        };
+        if let Some(lease) = a.strip_prefix("--force-with-lease=") {
+            let Some((name, id)) = lease.split_once(':') else {
+                return false;
+            };
+            let full = matches!(id.len(), 40 | 64)
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && id.bytes().any(|b| b != b'0');
+            if !full || !leasable(name) {
+                return false;
+            }
+            leases.push(name);
+        } else if a.starts_with('-') {
+            if !matches!(
+                a,
+                "--atomic"
+                    | "--dry-run"
+                    | "-n"
+                    | "--quiet"
+                    | "-q"
+                    | "--verbose"
+                    | "-v"
+                    | "--porcelain"
+                    | "--progress"
+            ) {
+                return false;
+            }
+        } else {
+            operands.push(a);
+        }
+    }
+    let Some((_remote, refspecs)) = operands.split_first() else {
+        return false;
+    };
+    !refspecs.is_empty()
+        && refspecs.iter().all(|spec| {
+            !spec.starts_with('+')
+                && spec
+                    .split_once(':')
+                    .is_some_and(|(_, to)| leases.contains(&to))
+        })
+}
+
+/// A full branch name that [`leased_push`] can change. The names of the usual default
+/// branches are compared without case: a remote can be on such a file system.
+fn leasable(name: &str) -> bool {
+    name.strip_prefix("refs/heads/").is_some_and(|branch| {
+        !branch.is_empty()
+            && !branch.contains('*')
+            && !branch.eq_ignore_ascii_case("main")
+            && !branch.eq_ignore_ascii_case("master")
+    })
 }
 
 /// Whether `arg` names the git long option `--name` the way git's option parser reads it:
