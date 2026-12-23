@@ -1,0 +1,4636 @@
+# 產生的檔案，不要手改：cargo run --example git_coverage -- generate
+# 指令	參數（- 是指令本身）	是否取值
+add	-	
+add	--all	bool
+add	--auto-advance	bool
+add	--chmod	value
+add	--dry-run	bool
+add	--edit	bool
+add	--force	bool
+add	--ignore-errors	bool
+add	--ignore-missing	bool
+add	--ignore-removal	bool
+add	--intent-to-add	bool
+add	--inter-hunk-context	value
+add	--interactive	bool
+add	--no-all	bool
+add	--no-ignore-removal	bool
+add	--no-warn-embedded-repo	bool
+add	--patch	bool
+add	--pathspec-file-nul	bool
+add	--pathspec-from-file	value
+add	--refresh	bool
+add	--renormalize	bool
+add	--sparse	bool
+add	--unified	value
+add	--update	bool
+add	--verbose	bool
+add	--warn-embedded-repo	bool
+add	-A	bool
+add	-N	bool
+add	-U	value
+add	-e	bool
+add	-f	bool
+add	-i	bool
+add	-n	bool
+add	-p	bool
+add	-u	bool
+add	-v	bool
+am	-	
+am	--3way	bool
+am	--abort	bool
+am	--allow-empty	bool
+am	--binary	bool
+am	--committer-date-is-author-date	bool
+am	--continue	bool
+am	--directory	value
+am	--empty	value
+am	--exclude	value
+am	--gpg-sign	optional
+am	--ignore-date	bool
+am	--ignore-space-change	bool
+am	--ignore-whitespace	bool
+am	--include	value
+am	--interactive	bool
+am	--keep	bool
+am	--keep-cr	bool
+am	--keep-non-patch	bool
+am	--message-id	bool
+am	--no-3way	bool
+am	--no-gpg-sign	bool
+am	--no-keep-cr	bool
+am	--no-message-id	bool
+am	--no-rerere-autoupdate	bool
+am	--no-scissors	bool
+am	--no-utf8	bool
+am	--no-verify	bool
+am	--patch-format	value
+am	--quiet	bool
+am	--quit	bool
+am	--quoted-cr	value
+am	--rebasing	bool
+am	--reject	bool
+am	--rerere-autoupdate	bool
+am	--resolved	bool
+am	--resolvemsg	value
+am	--retry	bool
+am	--scissors	bool
+am	--show-current-patch	optional
+am	--signoff	bool
+am	--skip	bool
+am	--utf8	bool
+am	--verify	bool
+am	--whitespace	value
+am	-3	bool
+am	-C	value
+am	-S	optional
+am	-c	bool
+am	-i	bool
+am	-k	bool
+am	-m	bool
+am	-n	bool
+am	-p	value
+am	-q	bool
+am	-r	bool
+am	-s	bool
+am	-u	bool
+annotate	-	
+annotate	--abbrev	optional
+annotate	--anchored	value
+annotate	--binary	bool
+annotate	--break-rewrites	bool
+annotate	--check	bool
+annotate	--color	bool
+annotate	--color-by-age	bool
+annotate	--color-lines	bool
+annotate	--color-moved	bool
+annotate	--color-moved-ws	value
+annotate	--color-words	bool
+annotate	--compact-summary	bool
+annotate	--contents	value
+annotate	--cumulative	bool
+annotate	--date	value
+annotate	--default-prefix	bool
+annotate	--diff-algorithm	value
+annotate	--diff-filter	value
+annotate	--dirstat	bool
+annotate	--dirstat-by-file	bool
+annotate	--dst-prefix	value
+annotate	--encoding	value
+annotate	--exit-code	bool
+annotate	--ext-diff	bool
+annotate	--find-copies	bool
+annotate	--find-copies-harder	bool
+annotate	--find-object	value
+annotate	--find-renames	bool
+annotate	--first-parent	bool
+annotate	--follow	bool
+annotate	--full-index	bool
+annotate	--function-context	bool
+annotate	--histogram	bool
+annotate	--ignore-all-space	bool
+annotate	--ignore-blank-lines	bool
+annotate	--ignore-cr-at-eol	bool
+annotate	--ignore-matching-lines	value
+annotate	--ignore-rev	value
+annotate	--ignore-revs-file	value
+annotate	--ignore-space-at-eol	bool
+annotate	--ignore-space-change	bool
+annotate	--ignore-submodules	bool
+annotate	--incremental	bool
+annotate	--indent-heuristic	bool
+annotate	--inter-hunk-context	value
+annotate	--irreversible-delete	bool
+annotate	--ita-invisible-in-index	bool
+annotate	--ita-visible-in-index	bool
+annotate	--line-porcelain	bool
+annotate	--line-prefix	value
+annotate	--max-depth	value
+annotate	--minimal	bool
+annotate	--name-only	bool
+annotate	--name-status	bool
+annotate	--no-prefix	bool
+annotate	--no-progress	bool
+annotate	--no-renames	bool
+annotate	--numstat	bool
+annotate	--output	value
+annotate	--output-indicator-context	value
+annotate	--output-indicator-new	value
+annotate	--output-indicator-old	value
+annotate	--patch	bool
+annotate	--patch-with-raw	bool
+annotate	--patch-with-stat	bool
+annotate	--patience	bool
+annotate	--pickaxe-all	bool
+annotate	--pickaxe-regex	bool
+annotate	--porcelain	bool
+annotate	--progress	bool
+annotate	--quiet	bool
+annotate	--raw	bool
+annotate	--relative	bool
+annotate	--rename-empty	bool
+annotate	--reverse	value
+annotate	--root	bool
+annotate	--rotate-to	value
+annotate	--score-debug	bool
+annotate	--shortstat	bool
+annotate	--show-email	bool
+annotate	--show-name	bool
+annotate	--show-number	bool
+annotate	--show-stats	bool
+annotate	--skip-to	value
+annotate	--src-prefix	value
+annotate	--stat	bool
+annotate	--stat-count	value
+annotate	--stat-graph-width	value
+annotate	--stat-name-width	value
+annotate	--stat-width	value
+annotate	--submodule	bool
+annotate	--summary	bool
+annotate	--text	bool
+annotate	--textconv	bool
+annotate	--unified	bool
+annotate	--word-diff	bool
+annotate	--word-diff-regex	value
+annotate	--ws-error-highlight	value
+annotate	-C	optional
+annotate	-L	value
+annotate	-M	optional
+annotate	-S	value
+annotate	-b	bool
+annotate	-c	bool
+annotate	-e	bool
+annotate	-f	bool
+annotate	-h	bool
+annotate	-l	bool
+annotate	-n	bool
+annotate	-p	bool
+annotate	-s	bool
+annotate	-t	bool
+annotate	-w	bool
+apply	-	
+apply	--3way	bool
+apply	--add	bool
+apply	--allow-binary-replacement	bool
+apply	--allow-empty	bool
+apply	--allow-overlap	bool
+apply	--apply	bool
+apply	--binary	bool
+apply	--build-fake-ancestor	value
+apply	--cached	bool
+apply	--check	bool
+apply	--directory	value
+apply	--exclude	value
+apply	--ignore-space-change	bool
+apply	--ignore-whitespace	bool
+apply	--inaccurate-eof	bool
+apply	--include	value
+apply	--index	bool
+apply	--intent-to-add	bool
+apply	--no-add	bool
+apply	--numstat	bool
+apply	--ours	bool
+apply	--quiet	bool
+apply	--recount	bool
+apply	--reject	bool
+apply	--reverse	bool
+apply	--stat	bool
+apply	--summary	bool
+apply	--theirs	bool
+apply	--unidiff-zero	bool
+apply	--union	bool
+apply	--unsafe-paths	bool
+apply	--verbose	bool
+apply	--whitespace	value
+apply	-3	bool
+apply	-C	value
+apply	-N	bool
+apply	-R	bool
+apply	-p	value
+apply	-q	bool
+apply	-v	bool
+apply	-z	bool
+archimport	-	
+archive	-	
+archive	--add-file	value
+archive	--add-virtual-file	value
+archive	--exec	value
+archive	--format	value
+archive	--list	bool
+archive	--mtime	value
+archive	--output	value
+archive	--prefix	value
+archive	--remote	value
+archive	--verbose	bool
+archive	--worktree-attributes	bool
+archive	-N	bool
+archive	-l	bool
+archive	-o	value
+archive	-v	bool
+backfill	-	
+backfill	--min-batch-size	value
+backfill	--no-sparse	bool
+backfill	--sparse	bool
+bisect	-	
+bisect	--first-parent	bool
+bisect	--no-checkout	bool
+bisect log	-	
+bisect next	-	
+bisect replay	-	
+bisect reset	-	
+bisect run	-	
+bisect skip	-	
+bisect start	-	
+bisect terms	-	
+bisect view	-	
+bisect visualize	-	
+blame	-	
+blame	--abbrev	optional
+blame	--color-by-age	bool
+blame	--color-lines	bool
+blame	--contents	value
+blame	--date	value
+blame	--diff-algorithm	value
+blame	--encoding	value
+blame	--first-parent	bool
+blame	--ignore-rev	value
+blame	--ignore-revs-file	value
+blame	--incremental	bool
+blame	--line-porcelain	bool
+blame	--minimal	bool
+blame	--no-progress	bool
+blame	--porcelain	bool
+blame	--progress	bool
+blame	--reverse	value
+blame	--root	bool
+blame	--score-debug	bool
+blame	--show-email	bool
+blame	--show-name	bool
+blame	--show-number	bool
+blame	--show-stats	bool
+blame	-C	optional
+blame	-L	value
+blame	-M	optional
+blame	-S	value
+blame	-b	bool
+blame	-c	bool
+blame	-e	bool
+blame	-f	bool
+blame	-h	bool
+blame	-l	bool
+blame	-n	bool
+blame	-p	bool
+blame	-s	bool
+blame	-t	bool
+blame	-w	bool
+branch	-	
+branch	--abbrev	optional
+branch	--all	bool
+branch	--color	optional
+branch	--column	optional
+branch	--contains	value
+branch	--copy	bool
+branch	--create-reflog	bool
+branch	--delete	bool
+branch	--edit-description	bool
+branch	--force	bool
+branch	--format	value
+branch	--ignore-case	bool
+branch	--list	bool
+branch	--merged	value
+branch	--move	bool
+branch	--no-abbrev	bool
+branch	--no-color	bool
+branch	--no-column	bool
+branch	--no-contains	value
+branch	--no-merged	value
+branch	--no-track	bool
+branch	--omit-empty	bool
+branch	--points-at	value
+branch	--quiet	bool
+branch	--recurse-submodules	bool
+branch	--remotes	bool
+branch	--set-upstream	bool
+branch	--set-upstream-to	value
+branch	--show-current	bool
+branch	--sort	value
+branch	--track	optional
+branch	--unset-upstream	bool
+branch	--verbose	bool
+branch	--with	bool
+branch	--without	bool
+branch	-C	bool
+branch	-D	bool
+branch	-M	bool
+branch	-a	bool
+branch	-c	bool
+branch	-d	bool
+branch	-f	bool
+branch	-i	bool
+branch	-l	bool
+branch	-m	bool
+branch	-q	bool
+branch	-r	bool
+branch	-t	optional
+branch	-u	value
+branch	-v	bool
+bugreport	-	
+bugreport	--diagnose	optional
+bugreport	--no-diagnose	bool
+bugreport	--no-suffix	bool
+bugreport	--output-directory	value
+bugreport	--suffix	value
+bugreport	-o	value
+bugreport	-s	value
+bundle	-	
+bundle	--progress	bool
+bundle	--quiet	bool
+bundle	--version	value
+bundle	-q	bool
+bundle create	-	
+bundle create	--all-progress	bool
+bundle create	--all-progress-implied	bool
+bundle create	--progress	bool
+bundle create	--quiet	bool
+bundle create	--version	value
+bundle create	-q	bool
+bundle list-heads	-	
+bundle unbundle	-	
+bundle unbundle	--progress	bool
+bundle verify	-	
+bundle verify	--quiet	bool
+bundle verify	-q	bool
+cat-file	-	
+cat-file	--allow-unknown-type	bool
+cat-file	--batch	optional
+cat-file	--batch-all-objects	bool
+cat-file	--batch-check	optional
+cat-file	--batch-command	optional
+cat-file	--buffer	bool
+cat-file	--filter	value
+cat-file	--filters	bool
+cat-file	--follow-symlinks	bool
+cat-file	--mailmap	bool
+cat-file	--no-filter	bool
+cat-file	--no-mailmap	bool
+cat-file	--no-use-mailmap	bool
+cat-file	--path	value
+cat-file	--textconv	bool
+cat-file	--unordered	bool
+cat-file	--use-mailmap	bool
+cat-file	-Z	bool
+cat-file	-e	bool
+cat-file	-p	bool
+cat-file	-s	bool
+cat-file	-t	bool
+cat-file	-z	bool
+check-attr	-	
+check-attr	--all	bool
+check-attr	--cached	bool
+check-attr	--source	value
+check-attr	--stdin	bool
+check-attr	-a	bool
+check-attr	-z	bool
+check-ignore	-	
+check-ignore	--index	bool
+check-ignore	--no-index	bool
+check-ignore	--non-matching	bool
+check-ignore	--quiet	bool
+check-ignore	--stdin	bool
+check-ignore	--verbose	bool
+check-ignore	-n	bool
+check-ignore	-q	bool
+check-ignore	-v	bool
+check-ignore	-z	bool
+check-mailmap	-	
+check-mailmap	--mailmap-blob	value
+check-mailmap	--mailmap-file	value
+check-mailmap	--stdin	bool
+check-ref-format	-	
+check-ref-format	--allow-onelevel	bool
+check-ref-format	--no-allow-onelevel	bool
+check-ref-format	--normalize	bool
+check-ref-format	--refspec-pattern	bool
+checkout	-	
+checkout	--auto-advance	bool
+checkout	--conflict	value
+checkout	--detach	bool
+checkout	--force	bool
+checkout	--guess	bool
+checkout	--ignore-other-worktrees	bool
+checkout	--ignore-skip-worktree-bits	bool
+checkout	--inter-hunk-context	value
+checkout	--merge	bool
+checkout	--no-guess	bool
+checkout	--no-overlay	bool
+checkout	--no-overwrite-ignore	bool
+checkout	--no-progress	bool
+checkout	--no-recurse-submodules	bool
+checkout	--no-track	bool
+checkout	--orphan	value
+checkout	--ours	bool
+checkout	--overlay	bool
+checkout	--overwrite-ignore	bool
+checkout	--patch	bool
+checkout	--pathspec-file-nul	bool
+checkout	--pathspec-from-file	value
+checkout	--progress	bool
+checkout	--quiet	bool
+checkout	--recurse-submodules	optional
+checkout	--theirs	bool
+checkout	--track	optional
+checkout	--unified	value
+checkout	-2	bool
+checkout	-3	bool
+checkout	-B	value
+checkout	-U	value
+checkout	-b	value
+checkout	-d	bool
+checkout	-f	bool
+checkout	-l	bool
+checkout	-m	bool
+checkout	-p	bool
+checkout	-q	bool
+checkout	-t	optional
+checkout--worker	-	
+checkout-index	-	
+checkout-index	--all	bool
+checkout-index	--create	bool
+checkout-index	--force	bool
+checkout-index	--ignore-skip-worktree-bits	bool
+checkout-index	--index	bool
+checkout-index	--no-create	bool
+checkout-index	--prefix	value
+checkout-index	--quiet	bool
+checkout-index	--stage	value
+checkout-index	--stdin	bool
+checkout-index	--temp	bool
+checkout-index	-a	bool
+checkout-index	-f	bool
+checkout-index	-n	bool
+checkout-index	-q	bool
+checkout-index	-u	bool
+checkout-index	-z	bool
+cherry	-	
+cherry	--abbrev	optional
+cherry	--verbose	bool
+cherry	-v	bool
+cherry-pick	-	
+cherry-pick	--abort	bool
+cherry-pick	--allow-empty	bool
+cherry-pick	--allow-empty-message	bool
+cherry-pick	--cleanup	value
+cherry-pick	--commit	bool
+cherry-pick	--continue	bool
+cherry-pick	--edit	bool
+cherry-pick	--empty	value
+cherry-pick	--ff	bool
+cherry-pick	--gpg-sign	optional
+cherry-pick	--keep-redundant-commits	bool
+cherry-pick	--mainline	value
+cherry-pick	--no-commit	bool
+cherry-pick	--no-gpg-sign	bool
+cherry-pick	--no-rerere-autoupdate	bool
+cherry-pick	--quit	bool
+cherry-pick	--rerere-autoupdate	bool
+cherry-pick	--signoff	bool
+cherry-pick	--skip	bool
+cherry-pick	--strategy	value
+cherry-pick	--strategy-option	value
+cherry-pick	-S	optional
+cherry-pick	-X	value
+cherry-pick	-e	bool
+cherry-pick	-m	value
+cherry-pick	-n	bool
+cherry-pick	-r	bool
+cherry-pick	-s	bool
+cherry-pick	-x	bool
+citool	-	
+clean	-	
+clean	--dry-run	bool
+clean	--exclude	value
+clean	--force	bool
+clean	--interactive	bool
+clean	--quiet	bool
+clean	-X	bool
+clean	-d	bool
+clean	-e	value
+clean	-f	bool
+clean	-i	bool
+clean	-n	bool
+clean	-q	bool
+clean	-x	bool
+clone	-	
+clone	--also-filter-submodules	bool
+clone	--bare	bool
+clone	--branch	value
+clone	--bundle-uri	value
+clone	--checkout	bool
+clone	--config	value
+clone	--depth	value
+clone	--dissociate	bool
+clone	--filter	value
+clone	--hardlinks	bool
+clone	--ipv4	bool
+clone	--ipv6	bool
+clone	--jobs	value
+clone	--local	bool
+clone	--mirror	bool
+clone	--naked	bool
+clone	--no-checkout	bool
+clone	--no-hardlinks	bool
+clone	--no-reject-shallow	bool
+clone	--no-remote-submodules	bool
+clone	--no-shallow-submodules	bool
+clone	--no-single-branch	bool
+clone	--no-tags	bool
+clone	--origin	value
+clone	--progress	bool
+clone	--quiet	bool
+clone	--recurse-submodules	optional
+clone	--recursive	optional
+clone	--ref-format	value
+clone	--reference	value
+clone	--reference-if-able	value
+clone	--reject-shallow	bool
+clone	--remote-submodules	bool
+clone	--revision	value
+clone	--separate-git-dir	value
+clone	--server-option	value
+clone	--shallow-exclude	value
+clone	--shallow-since	value
+clone	--shallow-submodules	bool
+clone	--shared	bool
+clone	--single-branch	bool
+clone	--sparse	bool
+clone	--tags	bool
+clone	--template	value
+clone	--upload-pack	value
+clone	--verbose	bool
+clone	-4	bool
+clone	-6	bool
+clone	-b	value
+clone	-c	value
+clone	-j	value
+clone	-l	bool
+clone	-n	bool
+clone	-o	value
+clone	-q	bool
+clone	-s	bool
+clone	-u	value
+clone	-v	bool
+column	-	
+column	--command	value
+column	--indent	value
+column	--mode	optional
+column	--nl	value
+column	--padding	value
+column	--raw-mode	value
+column	--width	value
+commit	-	
+commit	--ahead-behind	bool
+commit	--all	bool
+commit	--allow-empty	bool
+commit	--allow-empty-message	bool
+commit	--amend	bool
+commit	--author	value
+commit	--branch	bool
+commit	--cleanup	value
+commit	--date	value
+commit	--dry-run	bool
+commit	--edit	bool
+commit	--file	value
+commit	--fixup	value
+commit	--gpg-sign	optional
+commit	--include	bool
+commit	--inter-hunk-context	value
+commit	--interactive	bool
+commit	--long	bool
+commit	--message	value
+commit	--no-edit	bool
+commit	--no-gpg-sign	bool
+commit	--no-post-rewrite	bool
+commit	--no-signoff	bool
+commit	--no-status	bool
+commit	--no-verify	bool
+commit	--null	bool
+commit	--only	bool
+commit	--patch	bool
+commit	--pathspec-file-nul	bool
+commit	--pathspec-from-file	value
+commit	--porcelain	bool
+commit	--post-rewrite	bool
+commit	--quiet	bool
+commit	--reedit-message	value
+commit	--reset-author	bool
+commit	--reuse-message	value
+commit	--short	bool
+commit	--signoff	bool
+commit	--squash	value
+commit	--status	bool
+commit	--template	value
+commit	--trailer	value
+commit	--unified	value
+commit	--untracked-files	optional
+commit	--verbose	bool
+commit	--verify	bool
+commit	-C	value
+commit	-F	value
+commit	-S	optional
+commit	-U	value
+commit	-a	bool
+commit	-c	value
+commit	-e	bool
+commit	-i	bool
+commit	-m	value
+commit	-n	bool
+commit	-o	bool
+commit	-p	bool
+commit	-q	bool
+commit	-s	bool
+commit	-t	value
+commit	-u	optional
+commit	-v	bool
+commit	-z	bool
+commit-graph	-	
+commit-graph	--no-progress	bool
+commit-graph	--object-dir	value
+commit-graph	--progress	bool
+commit-graph verify	-	
+commit-graph verify	--object-dir	value
+commit-graph verify	--progress	bool
+commit-graph verify	--shallow	bool
+commit-graph write	-	
+commit-graph write	--append	bool
+commit-graph write	--changed-paths	bool
+commit-graph write	--expire-time	value
+commit-graph write	--max-commits	value
+commit-graph write	--max-new-filters	value
+commit-graph write	--object-dir	value
+commit-graph write	--progress	bool
+commit-graph write	--reachable	bool
+commit-graph write	--size-multiple	value
+commit-graph write	--split	optional
+commit-graph write	--stdin-commits	bool
+commit-graph write	--stdin-packs	bool
+commit-tree	-	
+commit-tree	--gpg-sign	optional
+commit-tree	--no-gpg-sign	bool
+commit-tree	-F	value
+commit-tree	-S	optional
+commit-tree	-m	value
+commit-tree	-p	value
+config	-	
+config	--add	value
+config	--all	bool
+config	--append	bool
+config	--blob	value
+config	--bool	bool
+config	--bool-or-int	bool
+config	--comment	value
+config	--default	value
+config	--edit	bool
+config	--expiry-date	bool
+config	--file	value
+config	--fixed-value	bool
+config	--get	value
+config	--get-all	value
+config	--get-color	value
+config	--get-colorbool	value
+config	--get-regexp	value
+config	--get-urlmatch	value
+config	--global	bool
+config	--includes	bool
+config	--int	bool
+config	--list	bool
+config	--local	bool
+config	--name-only	bool
+config	--no-includes	bool
+config	--no-show-names	bool
+config	--no-type	bool
+config	--no-value	bool
+config	--null	bool
+config	--path	bool
+config	--regexp	bool
+config	--remove-section	value
+config	--rename-section	value
+config	--replace-all	bool
+config	--show-names	bool
+config	--show-origin	bool
+config	--show-scope	bool
+config	--system	bool
+config	--type	value
+config	--unset	value
+config	--unset-all	value
+config	--url	value
+config	--value	value
+config	--worktree	bool
+config	-e	bool
+config	-f	value
+config	-l	bool
+config	-z	bool
+config edit	-	
+config edit	--blob	value
+config edit	--file	value
+config edit	--global	bool
+config edit	--local	bool
+config edit	--system	bool
+config edit	--worktree	bool
+config edit	-f	value
+config get	-	
+config get	--all	bool
+config get	--blob	value
+config get	--bool	bool
+config get	--bool-or-int	bool
+config get	--bool-or-str	bool
+config get	--default	value
+config get	--expiry-date	bool
+config get	--file	value
+config get	--fixed-value	bool
+config get	--global	bool
+config get	--includes	bool
+config get	--int	bool
+config get	--local	bool
+config get	--name-only	bool
+config get	--null	bool
+config get	--path	bool
+config get	--regexp	bool
+config get	--show-names	bool
+config get	--show-origin	bool
+config get	--show-scope	bool
+config get	--system	bool
+config get	--type	value
+config get	--url	value
+config get	--value	value
+config get	--worktree	bool
+config get	-f	value
+config get	-t	value
+config get	-z	bool
+config list	-	
+config list	--blob	value
+config list	--bool	bool
+config list	--bool-or-int	bool
+config list	--bool-or-str	bool
+config list	--expiry-date	bool
+config list	--file	value
+config list	--global	bool
+config list	--includes	bool
+config list	--int	bool
+config list	--local	bool
+config list	--name-only	bool
+config list	--null	bool
+config list	--path	bool
+config list	--show-names	bool
+config list	--show-origin	bool
+config list	--show-scope	bool
+config list	--system	bool
+config list	--type	value
+config list	--worktree	bool
+config list	-f	value
+config list	-t	value
+config list	-z	bool
+config remove-section	-	
+config remove-section	--blob	value
+config remove-section	--file	value
+config remove-section	--global	bool
+config remove-section	--local	bool
+config remove-section	--system	bool
+config remove-section	--worktree	bool
+config remove-section	-f	value
+config rename-section	-	
+config rename-section	--blob	value
+config rename-section	--file	value
+config rename-section	--global	bool
+config rename-section	--local	bool
+config rename-section	--system	bool
+config rename-section	--worktree	bool
+config rename-section	-f	value
+config set	-	
+config set	--all	bool
+config set	--append	bool
+config set	--blob	value
+config set	--bool	bool
+config set	--bool-or-int	bool
+config set	--bool-or-str	bool
+config set	--comment	value
+config set	--expiry-date	bool
+config set	--file	value
+config set	--fixed-value	bool
+config set	--global	bool
+config set	--int	bool
+config set	--local	bool
+config set	--path	bool
+config set	--system	bool
+config set	--type	value
+config set	--value	value
+config set	--worktree	bool
+config set	-f	value
+config set	-t	value
+config unset	-	
+config unset	--all	bool
+config unset	--blob	value
+config unset	--file	value
+config unset	--fixed-value	bool
+config unset	--global	bool
+config unset	--local	bool
+config unset	--system	bool
+config unset	--value	value
+config unset	--worktree	bool
+config unset	-f	value
+count-objects	-	
+count-objects	--human-readable	bool
+count-objects	--verbose	bool
+count-objects	-H	bool
+count-objects	-v	bool
+credential	-	
+credential-cache	-	
+credential-cache	--socket	value
+credential-cache	--timeout	value
+credential-cache--daemon	-	
+credential-osxkeychain	-	
+credential-store	-	
+credential-store	--file	value
+cvsexportcommit	-	
+cvsimport	-	
+cvsserver	-	
+daemon	-	
+daemon	--access-hook	value
+daemon	--allow-override	value
+daemon	--base-path	value
+daemon	--base-path-relaxed	bool
+daemon	--detach	bool
+daemon	--disable	value
+daemon	--enable	value
+daemon	--export-all	bool
+daemon	--forbid-override	value
+daemon	--group	value
+daemon	--inetd	bool
+daemon	--informative-errors	bool
+daemon	--init-timeout	value
+daemon	--interpolated-path	value
+daemon	--listen	value
+daemon	--log-destination	value
+daemon	--max-connections	value
+daemon	--no-informative-errors	bool
+daemon	--pid-file	value
+daemon	--port	value
+daemon	--reuseaddr	bool
+daemon	--strict-paths	bool
+daemon	--syslog	bool
+daemon	--timeout	value
+daemon	--user	value
+daemon	--user-path	value
+daemon	--verbose	bool
+describe	-	
+describe	--abbrev	optional
+describe	--all	bool
+describe	--always	bool
+describe	--broken	optional
+describe	--candidates	value
+describe	--contains	bool
+describe	--debug	bool
+describe	--dirty	optional
+describe	--exact-match	bool
+describe	--exclude	value
+describe	--first-parent	bool
+describe	--long	bool
+describe	--match	value
+describe	--tags	bool
+diagnose	-	
+diagnose	--mode	value
+diagnose	--output-directory	value
+diagnose	--suffix	value
+diagnose	-o	value
+diagnose	-s	value
+diff	-	
+diff	--abbrev	optional
+diff	--anchored	value
+diff	--base	bool
+diff	--binary	bool
+diff	--break-rewrites	optional
+diff	--check	bool
+diff	--color	optional
+diff	--color-moved	optional
+diff	--color-moved-ws	value
+diff	--color-words	optional
+diff	--compact-summary	bool
+diff	--cumulative	bool
+diff	--default-prefix	bool
+diff	--diff-algorithm	value
+diff	--diff-filter	value
+diff	--dirstat	optional
+diff	--dirstat-by-file	optional
+diff	--dst-prefix	value
+diff	--exit-code	bool
+diff	--ext-diff	bool
+diff	--find-copies	optional
+diff	--find-copies-harder	bool
+diff	--find-object	value
+diff	--find-renames	optional
+diff	--follow	bool
+diff	--full-index	bool
+diff	--function-context	bool
+diff	--histogram	bool
+diff	--ignore-all-space	bool
+diff	--ignore-blank-lines	bool
+diff	--ignore-cr-at-eol	bool
+diff	--ignore-matching-lines	value
+diff	--ignore-space-at-eol	bool
+diff	--ignore-space-change	bool
+diff	--ignore-submodules	optional
+diff	--indent-heuristic	bool
+diff	--inter-hunk-context	value
+diff	--irreversible-delete	bool
+diff	--ita-invisible-in-index	bool
+diff	--ita-visible-in-index	bool
+diff	--line-prefix	value
+diff	--max-depth	value
+diff	--minimal	bool
+diff	--name-only	bool
+diff	--name-status	bool
+diff	--no-color	bool
+diff	--no-color-moved	bool
+diff	--no-color-moved-ws	bool
+diff	--no-ext-diff	bool
+diff	--no-indent-heuristic	bool
+diff	--no-patch	bool
+diff	--no-prefix	bool
+diff	--no-relative	bool
+diff	--no-rename-empty	bool
+diff	--no-renames	bool
+diff	--no-textconv	bool
+diff	--numstat	bool
+diff	--ours	bool
+diff	--output	value
+diff	--output-indicator-context	value
+diff	--output-indicator-new	value
+diff	--output-indicator-old	value
+diff	--patch	bool
+diff	--patch-with-raw	bool
+diff	--patch-with-stat	bool
+diff	--patience	bool
+diff	--pickaxe-all	bool
+diff	--pickaxe-regex	bool
+diff	--quiet	bool
+diff	--raw	bool
+diff	--relative	optional
+diff	--rename-empty	bool
+diff	--rotate-to	value
+diff	--shortstat	bool
+diff	--skip-to	value
+diff	--src-prefix	value
+diff	--stat	optional
+diff	--stat-count	value
+diff	--stat-graph-width	value
+diff	--stat-name-width	value
+diff	--stat-width	value
+diff	--submodule	optional
+diff	--summary	bool
+diff	--text	bool
+diff	--textconv	bool
+diff	--theirs	bool
+diff	--unified	value
+diff	--word-diff	optional
+diff	--word-diff-regex	value
+diff	--ws-error-highlight	value
+diff	-0	bool
+diff	-1	bool
+diff	-2	bool
+diff	-3	bool
+diff	-B	optional
+diff	-C	optional
+diff	-D	bool
+diff	-G	value
+diff	-I	value
+diff	-M	optional
+diff	-O	value
+diff	-R	bool
+diff	-S	value
+diff	-U	value
+diff	-W	bool
+diff	-X	bool
+diff	-a	bool
+diff	-b	bool
+diff	-l	value
+diff	-p	bool
+diff	-s	bool
+diff	-u	bool
+diff	-w	bool
+diff	-z	bool
+diff-files	-	
+diff-files	--abbrev	optional
+diff-files	--anchored	value
+diff-files	--binary	bool
+diff-files	--break-rewrites	optional
+diff-files	--cc	bool
+diff-files	--check	bool
+diff-files	--color	optional
+diff-files	--color-moved	optional
+diff-files	--color-moved-ws	value
+diff-files	--color-words	optional
+diff-files	--compact-summary	bool
+diff-files	--cumulative	bool
+diff-files	--default-prefix	bool
+diff-files	--diff-algorithm	value
+diff-files	--diff-filter	value
+diff-files	--dirstat	optional
+diff-files	--dirstat-by-file	optional
+diff-files	--dst-prefix	value
+diff-files	--exit-code	bool
+diff-files	--ext-diff	bool
+diff-files	--find-copies	optional
+diff-files	--find-copies-harder	bool
+diff-files	--find-object	value
+diff-files	--find-renames	optional
+diff-files	--follow	bool
+diff-files	--full-index	bool
+diff-files	--function-context	bool
+diff-files	--histogram	bool
+diff-files	--ignore-all-space	bool
+diff-files	--ignore-blank-lines	bool
+diff-files	--ignore-cr-at-eol	bool
+diff-files	--ignore-matching-lines	value
+diff-files	--ignore-space-at-eol	bool
+diff-files	--ignore-space-change	bool
+diff-files	--ignore-submodules	optional
+diff-files	--indent-heuristic	bool
+diff-files	--inter-hunk-context	value
+diff-files	--irreversible-delete	bool
+diff-files	--ita-invisible-in-index	bool
+diff-files	--ita-visible-in-index	bool
+diff-files	--line-prefix	value
+diff-files	--max-depth	value
+diff-files	--minimal	bool
+diff-files	--name-only	bool
+diff-files	--name-status	bool
+diff-files	--no-color	bool
+diff-files	--no-color-moved	bool
+diff-files	--no-color-moved-ws	bool
+diff-files	--no-ext-diff	bool
+diff-files	--no-indent-heuristic	bool
+diff-files	--no-patch	bool
+diff-files	--no-prefix	bool
+diff-files	--no-relative	bool
+diff-files	--no-rename-empty	bool
+diff-files	--no-renames	bool
+diff-files	--no-textconv	bool
+diff-files	--numstat	bool
+diff-files	--output	value
+diff-files	--output-indicator-context	value
+diff-files	--output-indicator-new	value
+diff-files	--output-indicator-old	value
+diff-files	--patch	bool
+diff-files	--patch-with-raw	bool
+diff-files	--patch-with-stat	bool
+diff-files	--patience	bool
+diff-files	--pickaxe-all	bool
+diff-files	--pickaxe-regex	bool
+diff-files	--quiet	bool
+diff-files	--raw	bool
+diff-files	--relative	optional
+diff-files	--rename-empty	bool
+diff-files	--rotate-to	value
+diff-files	--shortstat	bool
+diff-files	--skip-to	value
+diff-files	--src-prefix	value
+diff-files	--stat	optional
+diff-files	--stat-count	value
+diff-files	--stat-graph-width	value
+diff-files	--stat-name-width	value
+diff-files	--stat-width	value
+diff-files	--submodule	optional
+diff-files	--summary	bool
+diff-files	--text	bool
+diff-files	--textconv	bool
+diff-files	--unified	value
+diff-files	--word-diff	optional
+diff-files	--word-diff-regex	value
+diff-files	--ws-error-highlight	value
+diff-files	-0	bool
+diff-files	-1	bool
+diff-files	-2	bool
+diff-files	-3	bool
+diff-files	-B	optional
+diff-files	-C	optional
+diff-files	-D	bool
+diff-files	-G	value
+diff-files	-I	value
+diff-files	-M	optional
+diff-files	-O	value
+diff-files	-R	bool
+diff-files	-S	value
+diff-files	-U	value
+diff-files	-W	bool
+diff-files	-X	bool
+diff-files	-a	bool
+diff-files	-b	bool
+diff-files	-c	bool
+diff-files	-l	value
+diff-files	-p	bool
+diff-files	-q	bool
+diff-files	-s	bool
+diff-files	-u	bool
+diff-files	-w	bool
+diff-files	-z	bool
+diff-index	-	
+diff-index	--abbrev	optional
+diff-index	--anchored	value
+diff-index	--binary	bool
+diff-index	--break-rewrites	optional
+diff-index	--cached	bool
+diff-index	--check	bool
+diff-index	--color	optional
+diff-index	--color-moved	optional
+diff-index	--color-moved-ws	value
+diff-index	--color-words	optional
+diff-index	--compact-summary	bool
+diff-index	--cumulative	bool
+diff-index	--default-prefix	bool
+diff-index	--diff-algorithm	value
+diff-index	--diff-filter	value
+diff-index	--dirstat	optional
+diff-index	--dirstat-by-file	optional
+diff-index	--dst-prefix	value
+diff-index	--exit-code	bool
+diff-index	--ext-diff	bool
+diff-index	--find-copies	optional
+diff-index	--find-copies-harder	bool
+diff-index	--find-object	value
+diff-index	--find-renames	optional
+diff-index	--follow	bool
+diff-index	--full-index	bool
+diff-index	--function-context	bool
+diff-index	--histogram	bool
+diff-index	--ignore-all-space	bool
+diff-index	--ignore-blank-lines	bool
+diff-index	--ignore-cr-at-eol	bool
+diff-index	--ignore-matching-lines	value
+diff-index	--ignore-space-at-eol	bool
+diff-index	--ignore-space-change	bool
+diff-index	--ignore-submodules	optional
+diff-index	--indent-heuristic	bool
+diff-index	--inter-hunk-context	value
+diff-index	--irreversible-delete	bool
+diff-index	--ita-invisible-in-index	bool
+diff-index	--ita-visible-in-index	bool
+diff-index	--line-prefix	value
+diff-index	--max-depth	value
+diff-index	--merge-base	bool
+diff-index	--minimal	bool
+diff-index	--name-only	bool
+diff-index	--name-status	bool
+diff-index	--no-color	bool
+diff-index	--no-color-moved	bool
+diff-index	--no-color-moved-ws	bool
+diff-index	--no-ext-diff	bool
+diff-index	--no-indent-heuristic	bool
+diff-index	--no-patch	bool
+diff-index	--no-prefix	bool
+diff-index	--no-relative	bool
+diff-index	--no-rename-empty	bool
+diff-index	--no-renames	bool
+diff-index	--no-textconv	bool
+diff-index	--numstat	bool
+diff-index	--output	value
+diff-index	--output-indicator-context	value
+diff-index	--output-indicator-new	value
+diff-index	--output-indicator-old	value
+diff-index	--patch	bool
+diff-index	--patch-with-raw	bool
+diff-index	--patch-with-stat	bool
+diff-index	--patience	bool
+diff-index	--pickaxe-all	bool
+diff-index	--pickaxe-regex	bool
+diff-index	--quiet	bool
+diff-index	--raw	bool
+diff-index	--relative	optional
+diff-index	--rename-empty	bool
+diff-index	--rotate-to	value
+diff-index	--shortstat	bool
+diff-index	--skip-to	value
+diff-index	--src-prefix	value
+diff-index	--stat	optional
+diff-index	--stat-count	value
+diff-index	--stat-graph-width	value
+diff-index	--stat-name-width	value
+diff-index	--stat-width	value
+diff-index	--submodule	optional
+diff-index	--summary	bool
+diff-index	--text	bool
+diff-index	--textconv	bool
+diff-index	--unified	value
+diff-index	--word-diff	optional
+diff-index	--word-diff-regex	value
+diff-index	--ws-error-highlight	value
+diff-index	-B	optional
+diff-index	-C	optional
+diff-index	-D	bool
+diff-index	-G	value
+diff-index	-I	value
+diff-index	-M	optional
+diff-index	-O	value
+diff-index	-R	bool
+diff-index	-S	value
+diff-index	-U	value
+diff-index	-W	bool
+diff-index	-X	bool
+diff-index	-a	bool
+diff-index	-b	bool
+diff-index	-l	value
+diff-index	-m	bool
+diff-index	-p	bool
+diff-index	-s	bool
+diff-index	-u	bool
+diff-index	-w	bool
+diff-index	-z	bool
+diff-pairs	-	
+diff-pairs	--abbrev	optional
+diff-pairs	--anchored	value
+diff-pairs	--binary	bool
+diff-pairs	--break-rewrites	optional
+diff-pairs	--check	bool
+diff-pairs	--color	optional
+diff-pairs	--color-moved	optional
+diff-pairs	--color-moved-ws	value
+diff-pairs	--color-words	optional
+diff-pairs	--compact-summary	bool
+diff-pairs	--cumulative	bool
+diff-pairs	--default-prefix	bool
+diff-pairs	--diff-algorithm	value
+diff-pairs	--diff-filter	value
+diff-pairs	--dirstat	optional
+diff-pairs	--dirstat-by-file	optional
+diff-pairs	--dst-prefix	value
+diff-pairs	--exit-code	bool
+diff-pairs	--ext-diff	bool
+diff-pairs	--find-copies	optional
+diff-pairs	--find-copies-harder	bool
+diff-pairs	--find-object	value
+diff-pairs	--find-renames	optional
+diff-pairs	--follow	bool
+diff-pairs	--full-index	bool
+diff-pairs	--function-context	bool
+diff-pairs	--histogram	bool
+diff-pairs	--ignore-all-space	bool
+diff-pairs	--ignore-blank-lines	bool
+diff-pairs	--ignore-cr-at-eol	bool
+diff-pairs	--ignore-matching-lines	value
+diff-pairs	--ignore-space-at-eol	bool
+diff-pairs	--ignore-space-change	bool
+diff-pairs	--ignore-submodules	optional
+diff-pairs	--indent-heuristic	bool
+diff-pairs	--inter-hunk-context	value
+diff-pairs	--irreversible-delete	bool
+diff-pairs	--ita-invisible-in-index	bool
+diff-pairs	--ita-visible-in-index	bool
+diff-pairs	--line-prefix	value
+diff-pairs	--max-depth	value
+diff-pairs	--minimal	bool
+diff-pairs	--name-only	bool
+diff-pairs	--name-status	bool
+diff-pairs	--no-color	bool
+diff-pairs	--no-color-moved	bool
+diff-pairs	--no-color-moved-ws	bool
+diff-pairs	--no-ext-diff	bool
+diff-pairs	--no-indent-heuristic	bool
+diff-pairs	--no-patch	bool
+diff-pairs	--no-prefix	bool
+diff-pairs	--no-relative	bool
+diff-pairs	--no-rename-empty	bool
+diff-pairs	--no-renames	bool
+diff-pairs	--no-textconv	bool
+diff-pairs	--numstat	bool
+diff-pairs	--output	value
+diff-pairs	--output-indicator-context	value
+diff-pairs	--output-indicator-new	value
+diff-pairs	--output-indicator-old	value
+diff-pairs	--patch	bool
+diff-pairs	--patch-with-raw	bool
+diff-pairs	--patch-with-stat	bool
+diff-pairs	--patience	bool
+diff-pairs	--pickaxe-all	bool
+diff-pairs	--pickaxe-regex	bool
+diff-pairs	--quiet	bool
+diff-pairs	--raw	bool
+diff-pairs	--relative	optional
+diff-pairs	--rename-empty	bool
+diff-pairs	--rotate-to	value
+diff-pairs	--shortstat	bool
+diff-pairs	--skip-to	value
+diff-pairs	--src-prefix	value
+diff-pairs	--stat	optional
+diff-pairs	--stat-count	value
+diff-pairs	--stat-graph-width	value
+diff-pairs	--stat-name-width	value
+diff-pairs	--stat-width	value
+diff-pairs	--submodule	optional
+diff-pairs	--summary	bool
+diff-pairs	--text	bool
+diff-pairs	--textconv	bool
+diff-pairs	--unified	optional
+diff-pairs	--word-diff	optional
+diff-pairs	--word-diff-regex	value
+diff-pairs	--ws-error-highlight	value
+diff-pairs	-B	optional
+diff-pairs	-C	optional
+diff-pairs	-D	bool
+diff-pairs	-G	value
+diff-pairs	-I	value
+diff-pairs	-M	optional
+diff-pairs	-O	value
+diff-pairs	-R	bool
+diff-pairs	-S	value
+diff-pairs	-U	optional
+diff-pairs	-W	bool
+diff-pairs	-X	optional
+diff-pairs	-a	bool
+diff-pairs	-b	bool
+diff-pairs	-l	value
+diff-pairs	-p	bool
+diff-pairs	-s	bool
+diff-pairs	-u	bool
+diff-pairs	-w	bool
+diff-pairs	-z	bool
+diff-tree	-	
+diff-tree	--abbrev	optional
+diff-tree	--abbrev-commit	bool
+diff-tree	--always	bool
+diff-tree	--anchored	value
+diff-tree	--binary	bool
+diff-tree	--break-rewrites	optional
+diff-tree	--cc	bool
+diff-tree	--check	bool
+diff-tree	--color	optional
+diff-tree	--color-moved	optional
+diff-tree	--color-moved-ws	value
+diff-tree	--color-words	optional
+diff-tree	--combined-all-paths	bool
+diff-tree	--compact-summary	bool
+diff-tree	--cumulative	bool
+diff-tree	--default-prefix	bool
+diff-tree	--diff-algorithm	value
+diff-tree	--diff-filter	value
+diff-tree	--dirstat	optional
+diff-tree	--dirstat-by-file	optional
+diff-tree	--dst-prefix	value
+diff-tree	--encoding	value
+diff-tree	--exit-code	bool
+diff-tree	--expand-tabs	value
+diff-tree	--ext-diff	bool
+diff-tree	--find-copies	optional
+diff-tree	--find-copies-harder	bool
+diff-tree	--find-object	value
+diff-tree	--find-renames	optional
+diff-tree	--follow	bool
+diff-tree	--format	value
+diff-tree	--full-index	bool
+diff-tree	--function-context	bool
+diff-tree	--histogram	bool
+diff-tree	--ignore-all-space	bool
+diff-tree	--ignore-blank-lines	bool
+diff-tree	--ignore-cr-at-eol	bool
+diff-tree	--ignore-matching-lines	value
+diff-tree	--ignore-space-at-eol	bool
+diff-tree	--ignore-space-change	bool
+diff-tree	--ignore-submodules	optional
+diff-tree	--indent-heuristic	bool
+diff-tree	--inter-hunk-context	value
+diff-tree	--irreversible-delete	bool
+diff-tree	--ita-invisible-in-index	bool
+diff-tree	--ita-visible-in-index	bool
+diff-tree	--line-prefix	value
+diff-tree	--max-depth	value
+diff-tree	--merge-base	bool
+diff-tree	--minimal	bool
+diff-tree	--name-only	bool
+diff-tree	--name-status	bool
+diff-tree	--no-abbrev-commit	bool
+diff-tree	--no-color	bool
+diff-tree	--no-color-moved	bool
+diff-tree	--no-color-moved-ws	bool
+diff-tree	--no-commit-id	bool
+diff-tree	--no-expand-tabs	bool
+diff-tree	--no-ext-diff	bool
+diff-tree	--no-indent-heuristic	bool
+diff-tree	--no-notes	bool
+diff-tree	--no-patch	bool
+diff-tree	--no-prefix	bool
+diff-tree	--no-relative	bool
+diff-tree	--no-rename-empty	bool
+diff-tree	--no-renames	bool
+diff-tree	--no-standard-notes	bool
+diff-tree	--no-textconv	bool
+diff-tree	--notes	optional
+diff-tree	--numstat	bool
+diff-tree	--oneline	bool
+diff-tree	--output	value
+diff-tree	--output-indicator-context	value
+diff-tree	--output-indicator-new	value
+diff-tree	--output-indicator-old	value
+diff-tree	--patch	bool
+diff-tree	--patch-with-raw	bool
+diff-tree	--patch-with-stat	bool
+diff-tree	--patience	bool
+diff-tree	--pickaxe-all	bool
+diff-tree	--pickaxe-regex	bool
+diff-tree	--pretty	optional
+diff-tree	--quiet	bool
+diff-tree	--raw	bool
+diff-tree	--relative	optional
+diff-tree	--rename-empty	bool
+diff-tree	--root	bool
+diff-tree	--rotate-to	value
+diff-tree	--shortstat	bool
+diff-tree	--show-notes	optional
+diff-tree	--show-notes-by-default	bool
+diff-tree	--show-signature	bool
+diff-tree	--skip-to	value
+diff-tree	--src-prefix	value
+diff-tree	--standard-notes	bool
+diff-tree	--stat	optional
+diff-tree	--stat-count	value
+diff-tree	--stat-graph-width	value
+diff-tree	--stat-name-width	value
+diff-tree	--stat-width	value
+diff-tree	--stdin	bool
+diff-tree	--submodule	optional
+diff-tree	--summary	bool
+diff-tree	--text	bool
+diff-tree	--textconv	bool
+diff-tree	--unified	value
+diff-tree	--word-diff	optional
+diff-tree	--word-diff-regex	value
+diff-tree	--ws-error-highlight	value
+diff-tree	-B	optional
+diff-tree	-C	optional
+diff-tree	-D	bool
+diff-tree	-G	value
+diff-tree	-I	value
+diff-tree	-M	optional
+diff-tree	-O	value
+diff-tree	-R	bool
+diff-tree	-S	value
+diff-tree	-U	value
+diff-tree	-W	bool
+diff-tree	-X	bool
+diff-tree	-a	bool
+diff-tree	-b	bool
+diff-tree	-c	bool
+diff-tree	-l	value
+diff-tree	-m	bool
+diff-tree	-p	bool
+diff-tree	-r	bool
+diff-tree	-s	bool
+diff-tree	-t	bool
+diff-tree	-u	bool
+diff-tree	-v	bool
+diff-tree	-w	bool
+diff-tree	-z	bool
+difftool	-	
+difftool	--dir-diff	bool
+difftool	--extcmd	value
+difftool	--gui	bool
+difftool	--index	bool
+difftool	--no-gui	bool
+difftool	--no-index	bool
+difftool	--no-prompt	bool
+difftool	--no-symlinks	bool
+difftool	--no-trust-exit-code	bool
+difftool	--prompt	bool
+difftool	--rotate-to	value
+difftool	--skip-to	value
+difftool	--symlinks	bool
+difftool	--tool	value
+difftool	--tool-help	bool
+difftool	--trust-exit-code	bool
+difftool	-d	bool
+difftool	-g	bool
+difftool	-t	value
+difftool	-x	value
+difftool	-y	bool
+difftool--helper	-	
+fast-export	-	
+fast-export	--anonymize	bool
+fast-export	--anonymize-map	value
+fast-export	--data	bool
+fast-export	--export-marks	value
+fast-export	--fake-missing-tagger	bool
+fast-export	--full-tree	bool
+fast-export	--import-marks	value
+fast-export	--import-marks-if-exists	value
+fast-export	--mark-tags	bool
+fast-export	--no-data	bool
+fast-export	--progress	value
+fast-export	--reencode	value
+fast-export	--reference-excluded-parents	bool
+fast-export	--refspec	value
+fast-export	--show-original-ids	bool
+fast-export	--signed-commits	value
+fast-export	--signed-tags	value
+fast-export	--tag-of-filtered-object	value
+fast-export	--use-done-feature	bool
+fast-export	-C	bool
+fast-export	-M	bool
+fast-import	-	
+fast-import	--active-branches	value
+fast-import	--allow-unsafe-features	bool
+fast-import	--big-file-threshold	value
+fast-import	--cat-blob-fd	value
+fast-import	--date-format	value
+fast-import	--depth	value
+fast-import	--done	bool
+fast-import	--export-marks	value
+fast-import	--export-pack-edges	value
+fast-import	--force	bool
+fast-import	--import-marks	value
+fast-import	--import-marks-if-exists	value
+fast-import	--max-pack-size	value
+fast-import	--no-relative-marks	bool
+fast-import	--quiet	bool
+fast-import	--relative-marks	bool
+fast-import	--rewrite-submodules-from	value
+fast-import	--rewrite-submodules-to	value
+fast-import	--signed-commits	value
+fast-import	--signed-tags	value
+fast-import	--stats	bool
+fetch	-	
+fetch	--all	bool
+fetch	--append	bool
+fetch	--atomic	bool
+fetch	--auto-gc	bool
+fetch	--auto-maintenance	bool
+fetch	--deepen	value
+fetch	--depth	value
+fetch	--dry-run	bool
+fetch	--filter	value
+fetch	--force	bool
+fetch	--ipv4	bool
+fetch	--ipv6	bool
+fetch	--jobs	value
+fetch	--keep	bool
+fetch	--multiple	bool
+fetch	--negotiate-only	bool
+fetch	--negotiation-tip	value
+fetch	--no-all	bool
+fetch	--no-auto-gc	bool
+fetch	--no-auto-maintenance	bool
+fetch	--no-recurse-submodules	bool
+fetch	--no-show-forced-updates	bool
+fetch	--no-tags	bool
+fetch	--no-write-commit-graph	bool
+fetch	--no-write-fetch-head	bool
+fetch	--porcelain	bool
+fetch	--prefetch	bool
+fetch	--progress	bool
+fetch	--prune	bool
+fetch	--prune-tags	bool
+fetch	--quiet	bool
+fetch	--recurse-submodules	optional
+fetch	--recurse-submodules-default	value
+fetch	--refetch	bool
+fetch	--refmap	value
+fetch	--server-option	value
+fetch	--set-upstream	bool
+fetch	--shallow-exclude	value
+fetch	--shallow-since	value
+fetch	--show-forced-updates	bool
+fetch	--stdin	bool
+fetch	--submodule-prefix	value
+fetch	--tags	bool
+fetch	--unshallow	bool
+fetch	--update-head-ok	bool
+fetch	--update-shallow	bool
+fetch	--upload-pack	value
+fetch	--verbose	bool
+fetch	--write-commit-graph	bool
+fetch	--write-fetch-head	bool
+fetch	-4	bool
+fetch	-6	bool
+fetch	-P	bool
+fetch	-a	bool
+fetch	-f	bool
+fetch	-j	value
+fetch	-k	bool
+fetch	-m	bool
+fetch	-n	bool
+fetch	-o	value
+fetch	-p	bool
+fetch	-q	bool
+fetch	-t	bool
+fetch	-u	bool
+fetch	-v	bool
+fetch-pack	-	
+fetch-pack	--all	bool
+fetch-pack	--check-self-contained-and-connected	bool
+fetch-pack	--deepen-relative	bool
+fetch-pack	--depth	value
+fetch-pack	--exec	value
+fetch-pack	--include-tag	bool
+fetch-pack	--keep	bool
+fetch-pack	--no-progress	bool
+fetch-pack	--quiet	bool
+fetch-pack	--refetch	bool
+fetch-pack	--shallow-exclude	value
+fetch-pack	--shallow-since	value
+fetch-pack	--stdin	bool
+fetch-pack	--thin	bool
+fetch-pack	--upload-pack	value
+fetch-pack	-k	bool
+fetch-pack	-q	bool
+fetch-pack	-v	bool
+filter-branch	-	
+filter-branch	--commit-filter	value
+filter-branch	--env-filter	value
+filter-branch	--force	bool
+filter-branch	--index-filter	value
+filter-branch	--msg-filter	value
+filter-branch	--original	value
+filter-branch	--parent-filter	value
+filter-branch	--prune-empty	bool
+filter-branch	--setup	value
+filter-branch	--state-branch	value
+filter-branch	--subdirectory-filter	value
+filter-branch	--tag-name-filter	value
+filter-branch	--tree-filter	value
+filter-branch	-d	value
+filter-branch	-f	bool
+fmt-merge-msg	-	
+fmt-merge-msg	--file	value
+fmt-merge-msg	--into-name	value
+fmt-merge-msg	--log	optional
+fmt-merge-msg	--message	value
+fmt-merge-msg	--no-log	bool
+fmt-merge-msg	--no-summary	bool
+fmt-merge-msg	--summary	bool
+fmt-merge-msg	-F	value
+fmt-merge-msg	-m	value
+for-each-ref	-	
+for-each-ref	--color	optional
+for-each-ref	--contains	optional
+for-each-ref	--count	value
+for-each-ref	--exclude	value
+for-each-ref	--format	optional
+for-each-ref	--ignore-case	bool
+for-each-ref	--include-root-refs	bool
+for-each-ref	--merged	optional
+for-each-ref	--no-contains	optional
+for-each-ref	--no-merged	optional
+for-each-ref	--omit-empty	bool
+for-each-ref	--perl	bool
+for-each-ref	--points-at	value
+for-each-ref	--python	bool
+for-each-ref	--shell	bool
+for-each-ref	--sort	value
+for-each-ref	--start-after	value
+for-each-ref	--stdin	bool
+for-each-ref	--tcl	bool
+for-each-ref	-p	bool
+for-each-ref	-s	bool
+for-each-repo	-	
+for-each-repo	--config	value
+for-each-repo	--keep-going	bool
+format-patch	-	
+format-patch	--abbrev	optional
+format-patch	--add-header	value
+format-patch	--always	bool
+format-patch	--anchored	value
+format-patch	--attach	optional
+format-patch	--base	optional
+format-patch	--binary	bool
+format-patch	--break-rewrites	optional
+format-patch	--cc	value
+format-patch	--commit-list-format	value
+format-patch	--compact-summary	bool
+format-patch	--cover-from-description	value
+format-patch	--cover-letter	bool
+format-patch	--creation-factor	value
+format-patch	--cumulative	bool
+format-patch	--default-prefix	bool
+format-patch	--description-file	value
+format-patch	--diff-algorithm	value
+format-patch	--dirstat	optional
+format-patch	--dirstat-by-file	optional
+format-patch	--dst-prefix	value
+format-patch	--encode-email-headers	bool
+format-patch	--ext-diff	bool
+format-patch	--filename-max-length	value
+format-patch	--find-copies	optional
+format-patch	--find-copies-harder	bool
+format-patch	--find-renames	optional
+format-patch	--force-in-body-from	bool
+format-patch	--from	optional
+format-patch	--full-index	bool
+format-patch	--function-context	bool
+format-patch	--histogram	bool
+format-patch	--ignore-all-space	bool
+format-patch	--ignore-blank-lines	bool
+format-patch	--ignore-cr-at-eol	bool
+format-patch	--ignore-if-in-upstream	bool
+format-patch	--ignore-matching-lines	value
+format-patch	--ignore-space-at-eol	bool
+format-patch	--ignore-space-change	bool
+format-patch	--ignore-submodules	optional
+format-patch	--in-reply-to	value
+format-patch	--indent-heuristic	bool
+format-patch	--inline	optional
+format-patch	--inter-hunk-context	value
+format-patch	--interdiff	value
+format-patch	--irreversible-delete	bool
+format-patch	--ita-invisible-in-index	bool
+format-patch	--keep-subject	bool
+format-patch	--line-prefix	value
+format-patch	--max-depth	value
+format-patch	--minimal	bool
+format-patch	--no-attach	bool
+format-patch	--no-base	bool
+format-patch	--no-binary	bool
+format-patch	--no-cover-letter	bool
+format-patch	--no-encode-email-headers	bool
+format-patch	--no-ext-diff	bool
+format-patch	--no-force-in-body-from	bool
+format-patch	--no-indent-heuristic	bool
+format-patch	--no-notes	bool
+format-patch	--no-numbered	bool
+format-patch	--no-prefix	bool
+format-patch	--no-relative	bool
+format-patch	--no-rename-empty	bool
+format-patch	--no-renames	bool
+format-patch	--no-signature	bool
+format-patch	--no-stat	bool
+format-patch	--no-textconv	bool
+format-patch	--no-thread	bool
+format-patch	--notes	optional
+format-patch	--numbered	bool
+format-patch	--numbered-files	bool
+format-patch	--numstat	bool
+format-patch	--output	value
+format-patch	--output-directory	value
+format-patch	--output-indicator-context	value
+format-patch	--output-indicator-new	value
+format-patch	--output-indicator-old	value
+format-patch	--patience	bool
+format-patch	--progress	bool
+format-patch	--quiet	bool
+format-patch	--range-diff	value
+format-patch	--relative	optional
+format-patch	--rename-empty	bool
+format-patch	--reroll-count	value
+format-patch	--rfc	optional
+format-patch	--root	bool
+format-patch	--rotate-to	value
+format-patch	--shortstat	bool
+format-patch	--signature	value
+format-patch	--signature-file	value
+format-patch	--signoff	bool
+format-patch	--skip-to	value
+format-patch	--src-prefix	value
+format-patch	--start-number	value
+format-patch	--stat	optional
+format-patch	--stdout	bool
+format-patch	--subject-prefix	value
+format-patch	--suffix	value
+format-patch	--summary	bool
+format-patch	--text	bool
+format-patch	--textconv	bool
+format-patch	--thread	optional
+format-patch	--to	value
+format-patch	--unified	value
+format-patch	--zero-commit	bool
+format-patch	-B	optional
+format-patch	-C	optional
+format-patch	-D	bool
+format-patch	-I	value
+format-patch	-M	optional
+format-patch	-N	bool
+format-patch	-O	value
+format-patch	-U	value
+format-patch	-W	bool
+format-patch	-X	bool
+format-patch	-a	bool
+format-patch	-b	bool
+format-patch	-k	bool
+format-patch	-l	value
+format-patch	-n	bool
+format-patch	-o	value
+format-patch	-p	bool
+format-patch	-q	bool
+format-patch	-s	bool
+format-patch	-v	value
+format-patch	-w	bool
+fsck	-	
+fsck	--cache	bool
+fsck	--connectivity-only	bool
+fsck	--dangling	bool
+fsck	--full	bool
+fsck	--lost-found	bool
+fsck	--name-objects	bool
+fsck	--no-dangling	bool
+fsck	--no-progress	bool
+fsck	--no-references	bool
+fsck	--no-reflogs	bool
+fsck	--progress	bool
+fsck	--references	bool
+fsck	--reflogs	bool
+fsck	--root	bool
+fsck	--strict	bool
+fsck	--tags	bool
+fsck	--unreachable	bool
+fsck	--verbose	bool
+fsck	-v	bool
+fsck-objects	-	
+fsck-objects	--cache	bool
+fsck-objects	--connectivity-only	bool
+fsck-objects	--dangling	bool
+fsck-objects	--full	bool
+fsck-objects	--lost-found	bool
+fsck-objects	--name-objects	bool
+fsck-objects	--progress	bool
+fsck-objects	--references	bool
+fsck-objects	--reflogs	bool
+fsck-objects	--root	bool
+fsck-objects	--strict	bool
+fsck-objects	--tags	bool
+fsck-objects	--unreachable	bool
+fsck-objects	--verbose	bool
+fsck-objects	-v	bool
+fsmonitor--daemon	-	
+gc	-	
+gc	--aggressive	bool
+gc	--auto	bool
+gc	--cruft	bool
+gc	--detach	bool
+gc	--expire-to	value
+gc	--force	bool
+gc	--keep-largest-pack	bool
+gc	--max-cruft-size	value
+gc	--no-cruft	bool
+gc	--no-detach	bool
+gc	--no-prune	bool
+gc	--prune	optional
+gc	--quiet	bool
+gc	--skip-foreground-tasks	bool
+gc	-q	bool
+get-tar-commit-id	-	
+gitk	-	
+gitweb	-	
+grep	-	
+grep	--after-context	value
+grep	--all-match	bool
+grep	--and	bool
+grep	--basic-regexp	bool
+grep	--before-context	value
+grep	--break	bool
+grep	--cached	bool
+grep	--color	optional
+grep	--column	bool
+grep	--context	value
+grep	--count	bool
+grep	--exclude-standard	bool
+grep	--ext-grep	bool
+grep	--extended-regexp	bool
+grep	--files-with-matches	bool
+grep	--files-without-match	bool
+grep	--fixed-strings	bool
+grep	--full-name	bool
+grep	--function-context	bool
+grep	--heading	bool
+grep	--ignore-case	bool
+grep	--index	bool
+grep	--invert-match	bool
+grep	--line-number	bool
+grep	--max-count	value
+grep	--max-depth	value
+grep	--name-only	bool
+grep	--no-color	bool
+grep	--no-exclude-standard	bool
+grep	--no-index	bool
+grep	--no-recursive	bool
+grep	--no-textconv	bool
+grep	--not	bool
+grep	--null	bool
+grep	--only-matching	bool
+grep	--open-files-in-pager	optional
+grep	--or	bool
+grep	--perl-regexp	bool
+grep	--quiet	bool
+grep	--recurse-submodules	bool
+grep	--recursive	bool
+grep	--show-function	bool
+grep	--text	bool
+grep	--textconv	bool
+grep	--threads	value
+grep	--untracked	bool
+grep	--word-regexp	bool
+grep	-A	value
+grep	-B	value
+grep	-C	value
+grep	-E	bool
+grep	-F	bool
+grep	-G	bool
+grep	-H	bool
+grep	-I	bool
+grep	-L	bool
+grep	-N	bool
+grep	-O	optional
+grep	-P	bool
+grep	-W	bool
+grep	-a	bool
+grep	-c	bool
+grep	-e	value
+grep	-f	value
+grep	-h	bool
+grep	-i	bool
+grep	-l	bool
+grep	-m	value
+grep	-n	bool
+grep	-o	bool
+grep	-p	bool
+grep	-q	bool
+grep	-r	bool
+grep	-v	bool
+grep	-w	bool
+grep	-z	bool
+gui	-	
+gui--askpass	-	
+gui--askyesno	-	
+hash-object	-	
+hash-object	--filters	bool
+hash-object	--literally	bool
+hash-object	--no-filters	bool
+hash-object	--path	value
+hash-object	--stdin	bool
+hash-object	--stdin-paths	bool
+hash-object	-t	value
+hash-object	-w	bool
+help	-	
+help	--aliases	bool
+help	--aliases-for-completion	bool
+help	--all	bool
+help	--config	bool
+help	--config-for-completion	bool
+help	--config-sections-for-completion	bool
+help	--developer-interfaces	bool
+help	--exclude-guides	bool
+help	--external-commands	bool
+help	--guides	bool
+help	--info	bool
+help	--man	bool
+help	--no-aliases	bool
+help	--no-external-commands	bool
+help	--user-interfaces	bool
+help	--verbose	bool
+help	--web	bool
+help	-a	bool
+help	-c	bool
+help	-g	bool
+help	-i	bool
+help	-m	bool
+help	-v	bool
+help	-w	bool
+history	-	
+history	--dry-run	bool
+history	--update-refs	value
+history reword	-	
+history reword	--dry-run	bool
+history reword	--update-refs	value
+history reword	-n	bool
+history split	-	
+history split	--dry-run	bool
+history split	--update-refs	value
+history split	-n	bool
+hook	-	
+hook	--allow-unknown-hook-name	bool
+hook	--ignore-missing	bool
+hook	--show-scope	bool
+hook	--to-stdin	bool
+hook	-z	bool
+hook list	-	
+hook list	--allow-unknown-hook-name	bool
+hook list	--show-scope	bool
+hook list	-z	bool
+hook run	-	
+hook run	--allow-unknown-hook-name	bool
+hook run	--ignore-missing	bool
+hook run	--to-stdin	value
+http-backend	-	
+http-backend max-age=0,	-	
+http-backend must-revalidate	-	
+http-backend no-cache	-	
+http-backend no-cache,	-	
+http-fetch	-	
+http-fetch	--index-pack-args	value
+http-fetch	--packfile	value
+http-fetch	--recover	bool
+http-fetch	--stdin	bool
+http-fetch	-a	bool
+http-fetch	-c	bool
+http-fetch	-t	bool
+http-fetch	-v	bool
+http-fetch	-w	value
+http-push	-	
+http-push	--all	bool
+http-push	--dry-run	bool
+http-push	--force	bool
+http-push	--verbose	bool
+http-push	-D	bool
+http-push	-d	bool
+imap-send	-	
+imap-send	--curl	bool
+imap-send	--folder	value
+imap-send	--list	bool
+imap-send	--no-curl	bool
+imap-send	--quiet	bool
+imap-send	--verbose	bool
+imap-send	-f	value
+imap-send	-q	bool
+imap-send	-v	bool
+index-pack	-	
+index-pack	--check-self-contained-and-connected	bool
+index-pack	--fix-thin	bool
+index-pack	--fsck-objects	optional
+index-pack	--index-version	value
+index-pack	--keep	value
+index-pack	--max-input-size	value
+index-pack	--no-rev-index	bool
+index-pack	--object-format	value
+index-pack	--progress-title	bool
+index-pack	--promisor	optional
+index-pack	--rev-index	bool
+index-pack	--stdin	bool
+index-pack	--strict	optional
+index-pack	--threads	value
+index-pack	-o	value
+index-pack	-v	bool
+init	-	
+init	--bare	bool
+init	--initial-branch	value
+init	--object-format	value
+init	--quiet	bool
+init	--ref-format	value
+init	--separate-git-dir	value
+init	--shared	optional
+init	--template	value
+init	-b	value
+init	-q	bool
+init-db	-	
+init-db	--bare	bool
+init-db	--initial-branch	value
+init-db	--object-format	value
+init-db	--quiet	bool
+init-db	--ref-format	value
+init-db	--separate-git-dir	value
+init-db	--shared	optional
+init-db	--template	value
+init-db	-b	value
+init-db	-q	bool
+instaweb	-	
+interpret-trailers	-	
+interpret-trailers	--divider	bool
+interpret-trailers	--if-exists	value
+interpret-trailers	--if-missing	value
+interpret-trailers	--in-place	bool
+interpret-trailers	--no-divider	bool
+interpret-trailers	--no-if-exists	bool
+interpret-trailers	--no-if-missing	bool
+interpret-trailers	--no-in-place	bool
+interpret-trailers	--no-only-input	bool
+interpret-trailers	--no-only-trailers	bool
+interpret-trailers	--no-trailer	bool
+interpret-trailers	--no-trim-empty	bool
+interpret-trailers	--no-unfold	bool
+interpret-trailers	--no-where	bool
+interpret-trailers	--only-input	bool
+interpret-trailers	--only-trailers	bool
+interpret-trailers	--parse	bool
+interpret-trailers	--trailer	value
+interpret-trailers	--trim-empty	bool
+interpret-trailers	--unfold	bool
+interpret-trailers	--where	value
+last-modified	-	
+last-modified	--max-depth	value
+last-modified	--recursive	bool
+last-modified	--show-trees	bool
+last-modified	-r	bool
+last-modified	-t	bool
+last-modified	-z	bool
+log	-	
+log	--abbrev	optional
+log	--abbrev-commit	bool
+log	--after	value
+log	--all	bool
+log	--all-match	bool
+log	--alternate-refs	bool
+log	--ancestry-path	optional
+log	--anchored	value
+log	--author	value
+log	--author-date-order	bool
+log	--basic-regexp	bool
+log	--before	value
+log	--binary	bool
+log	--bisect	bool
+log	--boundary	bool
+log	--branches	optional
+log	--break-rewrites	optional
+log	--cc	bool
+log	--check	bool
+log	--cherry	bool
+log	--cherry-mark	bool
+log	--cherry-pick	bool
+log	--children	bool
+log	--clear-decorations	bool
+log	--color	optional
+log	--color-moved	optional
+log	--color-moved-ws	value
+log	--color-words	optional
+log	--combined-all-paths	bool
+log	--committer	value
+log	--compact-summary	bool
+log	--cumulative	bool
+log	--date	value
+log	--date-order	bool
+log	--dd	bool
+log	--decorate	optional
+log	--decorate-refs	value
+log	--decorate-refs-exclude	value
+log	--default-prefix	bool
+log	--dense	bool
+log	--diff-algorithm	value
+log	--diff-filter	value
+log	--diff-merges	value
+log	--dirstat	optional
+log	--dirstat-by-file	optional
+log	--do-walk	bool
+log	--dst-prefix	value
+log	--encoding	value
+log	--exclude	value
+log	--exclude-first-parent-only	bool
+log	--exclude-hidden	value
+log	--expand-tabs	value
+log	--ext-diff	bool
+log	--extended-regexp	bool
+log	--find-copies	optional
+log	--find-copies-harder	bool
+log	--find-object	value
+log	--find-renames	optional
+log	--first-parent	bool
+log	--fixed-strings	bool
+log	--follow	bool
+log	--format	value
+log	--full-diff	bool
+log	--full-history	bool
+log	--full-index	bool
+log	--function-context	bool
+log	--glob	value
+log	--graph	bool
+log	--grep	value
+log	--grep-reflog	value
+log	--histogram	bool
+log	--i-still-use-this	bool
+log	--ignore-all-space	bool
+log	--ignore-blank-lines	bool
+log	--ignore-cr-at-eol	bool
+log	--ignore-matching-lines	value
+log	--ignore-missing	bool
+log	--ignore-space-at-eol	bool
+log	--ignore-space-change	bool
+log	--ignore-submodules	optional
+log	--indent-heuristic	bool
+log	--inter-hunk-context	value
+log	--invert-grep	bool
+log	--irreversible-delete	bool
+log	--ita-invisible-in-index	bool
+log	--left-only	bool
+log	--left-right	bool
+log	--line-prefix	value
+log	--log-size	bool
+log	--mailmap	bool
+log	--max-count	value
+log	--max-depth	value
+log	--max-parents	value
+log	--maximal-only	bool
+log	--merge	bool
+log	--merges	bool
+log	--min-parents	value
+log	--minimal	bool
+log	--name-only	bool
+log	--name-status	bool
+log	--no-abbrev-commit	bool
+log	--no-color	bool
+log	--no-color-moved	bool
+log	--no-color-moved-ws	bool
+log	--no-decorate	bool
+log	--no-diff-merges	bool
+log	--no-expand-tabs	bool
+log	--no-ext-diff	bool
+log	--no-indent-heuristic	bool
+log	--no-mailmap	bool
+log	--no-max-parents	bool
+log	--no-merges	bool
+log	--no-min-parents	bool
+log	--no-notes	bool
+log	--no-patch	bool
+log	--no-prefix	bool
+log	--no-relative	bool
+log	--no-rename-empty	bool
+log	--no-renames	bool
+log	--no-standard-notes	bool
+log	--no-textconv	bool
+log	--no-use-mailmap	bool
+log	--no-walk	optional
+log	--not	bool
+log	--notes	optional
+log	--numstat	bool
+log	--oneline	bool
+log	--output	value
+log	--output-indicator-context	value
+log	--output-indicator-new	value
+log	--output-indicator-old	value
+log	--parents	bool
+log	--patch	bool
+log	--patch-with-raw	bool
+log	--patch-with-stat	bool
+log	--patience	bool
+log	--perl-regexp	bool
+log	--pickaxe-all	bool
+log	--pickaxe-regex	bool
+log	--pretty	optional
+log	--quiet	bool
+log	--raw	bool
+log	--reflog	bool
+log	--regexp-ignore-case	bool
+log	--relative	optional
+log	--relative-date	bool
+log	--remerge-diff	bool
+log	--remotes	optional
+log	--remove-empty	bool
+log	--rename-empty	bool
+log	--reverse	bool
+log	--right-only	bool
+log	--rotate-to	value
+log	--shortstat	bool
+log	--show-linear-break	optional
+log	--show-notes	optional
+log	--show-notes-by-default	bool
+log	--show-pulls	bool
+log	--show-signature	bool
+log	--simplify-by-decoration	bool
+log	--simplify-merges	bool
+log	--since	value
+log	--since-as-filter	value
+log	--single-worktree	bool
+log	--skip	value
+log	--skip-to	value
+log	--source	bool
+log	--sparse	bool
+log	--src-prefix	value
+log	--standard-notes	bool
+log	--stat	optional
+log	--stdin	bool
+log	--submodule	optional
+log	--summary	bool
+log	--tags	optional
+log	--text	bool
+log	--textconv	bool
+log	--topo-order	bool
+log	--unified	value
+log	--until	value
+log	--use-mailmap	bool
+log	--walk-reflogs	bool
+log	--word-diff	optional
+log	--word-diff-regex	value
+log	--ws-error-highlight	value
+log	-B	optional
+log	-C	optional
+log	-D	bool
+log	-E	bool
+log	-F	bool
+log	-G	value
+log	-I	value
+log	-L	value
+log	-M	optional
+log	-O	value
+log	-P	bool
+log	-R	bool
+log	-S	value
+log	-U	value
+log	-W	bool
+log	-X	bool
+log	-a	bool
+log	-b	bool
+log	-c	bool
+log	-g	bool
+log	-i	bool
+log	-l	value
+log	-m	bool
+log	-n	value
+log	-p	bool
+log	-q	bool
+log	-s	bool
+log	-t	bool
+log	-u	bool
+log	-w	bool
+log	-z	bool
+ls-files	-	
+ls-files	--abbrev	optional
+ls-files	--cached	bool
+ls-files	--debug	bool
+ls-files	--deduplicate	bool
+ls-files	--deleted	bool
+ls-files	--directory	bool
+ls-files	--empty-directory	bool
+ls-files	--eol	bool
+ls-files	--error-unmatch	bool
+ls-files	--exclude	value
+ls-files	--exclude-from	value
+ls-files	--exclude-per-directory	value
+ls-files	--exclude-standard	bool
+ls-files	--format	value
+ls-files	--full-name	bool
+ls-files	--ignored	bool
+ls-files	--killed	bool
+ls-files	--modified	bool
+ls-files	--no-empty-directory	bool
+ls-files	--others	bool
+ls-files	--recurse-submodules	bool
+ls-files	--resolve-undo	bool
+ls-files	--sparse	bool
+ls-files	--stage	bool
+ls-files	--unmerged	bool
+ls-files	--with-tree	value
+ls-files	-X	value
+ls-files	-c	bool
+ls-files	-d	bool
+ls-files	-f	bool
+ls-files	-i	bool
+ls-files	-k	bool
+ls-files	-m	bool
+ls-files	-o	bool
+ls-files	-s	bool
+ls-files	-t	bool
+ls-files	-u	bool
+ls-files	-v	bool
+ls-files	-x	value
+ls-files	-z	bool
+ls-remote	-	
+ls-remote	--branches	bool
+ls-remote	--exec	value
+ls-remote	--exit-code	bool
+ls-remote	--get-url	bool
+ls-remote	--heads	bool
+ls-remote	--quiet	bool
+ls-remote	--refs	bool
+ls-remote	--server-option	value
+ls-remote	--sort	value
+ls-remote	--symref	bool
+ls-remote	--tags	bool
+ls-remote	--upload-pack	value
+ls-remote	-b	bool
+ls-remote	-o	value
+ls-remote	-q	bool
+ls-remote	-t	bool
+ls-tree	-	
+ls-tree	--abbrev	optional
+ls-tree	--format	value
+ls-tree	--full-name	bool
+ls-tree	--full-tree	bool
+ls-tree	--long	bool
+ls-tree	--name-only	bool
+ls-tree	--name-status	bool
+ls-tree	--object-only	bool
+ls-tree	-d	bool
+ls-tree	-l	bool
+ls-tree	-r	bool
+ls-tree	-t	bool
+ls-tree	-z	bool
+mailinfo	-	
+mailinfo	--encoding	value
+mailinfo	--inbody-headers	bool
+mailinfo	--message-id	bool
+mailinfo	--no-scissors	bool
+mailinfo	--quoted-cr	value
+mailinfo	--scissors	bool
+mailinfo	-b	bool
+mailinfo	-k	bool
+mailinfo	-m	bool
+mailinfo	-n	bool
+mailinfo	-u	bool
+mailsplit	-	
+mailsplit	--keep-cr	bool
+mailsplit	--mboxrd	bool
+mailsplit	-b	bool
+mailsplit	-d	value
+mailsplit	-f	value
+mailsplit	-o	value
+maintenance	-	
+maintenance	--auto	bool
+maintenance	--quiet	bool
+maintenance	--schedule	bool
+maintenance	--scheduler	value
+maintenance	--task	value
+maintenance is-needed	-	
+maintenance is-needed	--auto	bool
+maintenance is-needed	--task	value
+maintenance register	-	
+maintenance register	--config-file	value
+maintenance run	-	
+maintenance run	--auto	bool
+maintenance run	--detach	bool
+maintenance run	--quiet	bool
+maintenance run	--schedule	value
+maintenance run	--task	value
+maintenance start	-	
+maintenance start	--scheduler	value
+maintenance stop	-	
+maintenance unregister	-	
+maintenance unregister	--config-file	value
+maintenance unregister	--force	bool
+maintenance unregister	-f	bool
+merge	-	
+merge	--abort	bool
+merge	--allow-unrelated-histories	bool
+merge	--autostash	bool
+merge	--cleanup	value
+merge	--commit	bool
+merge	--compact-summary	bool
+merge	--continue	bool
+merge	--edit	bool
+merge	--ff	bool
+merge	--ff-only	bool
+merge	--file	value
+merge	--gpg-sign	optional
+merge	--into-name	value
+merge	--log	optional
+merge	--message	value
+merge	--no-autostash	bool
+merge	--no-commit	bool
+merge	--no-edit	bool
+merge	--no-ff	bool
+merge	--no-gpg-sign	bool
+merge	--no-log	bool
+merge	--no-overwrite-ignore	bool
+merge	--no-progress	bool
+merge	--no-rerere-autoupdate	bool
+merge	--no-signoff	bool
+merge	--no-squash	bool
+merge	--no-stat	bool
+merge	--no-summary	bool
+merge	--no-verify	bool
+merge	--no-verify-signatures	bool
+merge	--overwrite-ignore	bool
+merge	--progress	bool
+merge	--quiet	bool
+merge	--quit	bool
+merge	--rerere-autoupdate	bool
+merge	--signoff	bool
+merge	--squash	bool
+merge	--stat	bool
+merge	--strategy	value
+merge	--strategy-option	value
+merge	--summary	bool
+merge	--verbose	bool
+merge	--verify	bool
+merge	--verify-signatures	bool
+merge	-F	value
+merge	-S	optional
+merge	-X	value
+merge	-e	bool
+merge	-m	value
+merge	-n	bool
+merge	-q	bool
+merge	-s	value
+merge	-v	bool
+merge-base	-	
+merge-base	--all	bool
+merge-base	--fork-point	bool
+merge-base	--independent	bool
+merge-base	--is-ancestor	bool
+merge-base	--octopus	bool
+merge-base	-a	bool
+merge-file	-	
+merge-file	--diff-algorithm	value
+merge-file	--diff3	bool
+merge-file	--marker-size	value
+merge-file	--object-id	bool
+merge-file	--ours	bool
+merge-file	--quiet	bool
+merge-file	--stdout	bool
+merge-file	--theirs	bool
+merge-file	--union	bool
+merge-file	--zdiff3	bool
+merge-file	-L	value
+merge-file	-p	bool
+merge-file	-q	bool
+merge-index	-	
+merge-index	-a	bool
+merge-index	-o	bool
+merge-index	-q	bool
+merge-octopus	-	
+merge-one-file	-	
+merge-ours	-	
+merge-recursive	-	
+merge-recursive-ours	-	
+merge-recursive-theirs	-	
+merge-resolve	-	
+merge-subtree	-	
+merge-tree	-	
+merge-tree	--allow-unrelated-histories	bool
+merge-tree	--merge-base	value
+merge-tree	--messages	bool
+merge-tree	--name-only	bool
+merge-tree	--no-messages	bool
+merge-tree	--quiet	bool
+merge-tree	--stdin	bool
+merge-tree	--strategy-option	value
+merge-tree	--trivial-merge	bool
+merge-tree	--write-tree	bool
+merge-tree	-X	value
+merge-tree	-z	bool
+mergetool	-	
+mergetool	--gui	bool
+mergetool	--no-gui	bool
+mergetool	--no-prompt	bool
+mergetool	--prompt	bool
+mergetool	--tool	value
+mergetool	--tool-help	bool
+mergetool	-O	value
+mergetool	-g	bool
+mergetool	-t	value
+mergetool	-y	bool
+mktag	-	
+mktag	--strict	bool
+mktree	-	
+mktree	--batch	bool
+mktree	--missing	bool
+mktree	-z	bool
+multi-pack-index	-	
+multi-pack-index	--no-progress	bool
+multi-pack-index	--object-dir	value
+multi-pack-index	--progress	bool
+multi-pack-index compact	-	
+multi-pack-index compact	--bitmap	bool
+multi-pack-index compact	--incremental	bool
+multi-pack-index compact	--object-dir	value
+multi-pack-index compact	--progress	bool
+multi-pack-index expire	-	
+multi-pack-index expire	--object-dir	value
+multi-pack-index expire	--progress	bool
+multi-pack-index repack	-	
+multi-pack-index repack	--batch-size	value
+multi-pack-index repack	--object-dir	value
+multi-pack-index repack	--progress	bool
+multi-pack-index verify	-	
+multi-pack-index verify	--object-dir	value
+multi-pack-index verify	--progress	bool
+multi-pack-index write	-	
+multi-pack-index write	--bitmap	bool
+multi-pack-index write	--incremental	bool
+multi-pack-index write	--object-dir	value
+multi-pack-index write	--preferred-pack	value
+multi-pack-index write	--progress	bool
+multi-pack-index write	--refs-snapshot	value
+multi-pack-index write	--stdin-packs	bool
+mv	-	
+mv	--dry-run	bool
+mv	--force	bool
+mv	--sparse	bool
+mv	--verbose	bool
+mv	-f	bool
+mv	-k	bool
+mv	-n	bool
+mv	-v	bool
+name-rev	-	
+name-rev	--all	bool
+name-rev	--always	bool
+name-rev	--annotate-stdin	bool
+name-rev	--exclude	value
+name-rev	--name-only	bool
+name-rev	--no-undefined	bool
+name-rev	--peel-tag	bool
+name-rev	--refs	value
+name-rev	--stdin	bool
+name-rev	--tags	bool
+name-rev	--undefined	bool
+notes	-	
+notes	--abort	bool
+notes	--allow-empty	bool
+notes	--commit	bool
+notes	--dry-run	bool
+notes	--file	value
+notes	--force	bool
+notes	--ignore-missing	bool
+notes	--message	value
+notes	--no-separator	bool
+notes	--no-stripspace	bool
+notes	--quiet	bool
+notes	--reedit-message	value
+notes	--ref	value
+notes	--reuse-message	value
+notes	--separator	value
+notes	--stdin	bool
+notes	--strategy	value
+notes	--stripspace	bool
+notes	--verbose	bool
+notes	-C	value
+notes	-F	value
+notes	-c	value
+notes	-f	bool
+notes	-m	value
+notes	-n	bool
+notes	-q	bool
+notes	-s	value
+notes	-v	bool
+notes add	-	
+notes add	--allow-empty	bool
+notes add	--edit	bool
+notes add	--file	value
+notes add	--force	bool
+notes add	--message	value
+notes add	--reedit-message	value
+notes add	--reuse-message	value
+notes add	--separator	optional
+notes add	--stripspace	bool
+notes add	-C	value
+notes add	-F	value
+notes add	-c	value
+notes add	-e	bool
+notes add	-f	bool
+notes add	-m	value
+notes append	-	
+notes append	--allow-empty	bool
+notes append	--edit	bool
+notes append	--file	value
+notes append	--message	value
+notes append	--reedit-message	value
+notes append	--reuse-message	value
+notes append	--separator	optional
+notes append	--stripspace	bool
+notes append	-C	value
+notes append	-F	value
+notes append	-c	value
+notes append	-e	bool
+notes append	-m	value
+notes copy	-	
+notes copy	--for-rewrite	value
+notes copy	--force	bool
+notes copy	--stdin	bool
+notes copy	-f	bool
+notes edit	-	
+notes edit	--allow-empty	bool
+notes edit	--edit	bool
+notes edit	--file	value
+notes edit	--message	value
+notes edit	--reedit-message	value
+notes edit	--reuse-message	value
+notes edit	--separator	optional
+notes edit	--stripspace	bool
+notes edit	-C	value
+notes edit	-F	value
+notes edit	-c	value
+notes edit	-e	bool
+notes edit	-m	value
+notes get-ref	-	
+notes list	-	
+notes merge	-	
+notes merge	--abort	bool
+notes merge	--commit	bool
+notes merge	--quiet	bool
+notes merge	--strategy	value
+notes merge	--verbose	bool
+notes merge	-q	bool
+notes merge	-s	value
+notes merge	-v	bool
+notes prune	-	
+notes prune	--dry-run	bool
+notes prune	--verbose	bool
+notes prune	-n	bool
+notes prune	-v	bool
+notes remove	-	
+notes remove	--ignore-missing	bool
+notes remove	--stdin	bool
+notes show	-	
+p4	-	
+pack-objects	-	
+pack-objects	--all	bool
+pack-objects	--all-progress	bool
+pack-objects	--all-progress-implied	bool
+pack-objects	--compression	value
+pack-objects	--cruft	bool
+pack-objects	--cruft-expiration	optional
+pack-objects	--delta-base-offset	bool
+pack-objects	--delta-islands	bool
+pack-objects	--depth	value
+pack-objects	--exclude-promisor-objects	bool
+pack-objects	--exclude-promisor-objects-best-effort	bool
+pack-objects	--filter	value
+pack-objects	--honor-pack-keep	bool
+pack-objects	--include-tag	bool
+pack-objects	--incremental	bool
+pack-objects	--index-version	value
+pack-objects	--indexed-objects	bool
+pack-objects	--keep-pack	value
+pack-objects	--keep-true-parents	bool
+pack-objects	--keep-unreachable	bool
+pack-objects	--local	bool
+pack-objects	--max-pack-size	value
+pack-objects	--missing	value
+pack-objects	--name-hash-version	value
+pack-objects	--no-filter	bool
+pack-objects	--no-reuse-delta	bool
+pack-objects	--no-reuse-object	bool
+pack-objects	--no-sparse	bool
+pack-objects	--non-empty	bool
+pack-objects	--pack-loose-unreachable	bool
+pack-objects	--path-walk	bool
+pack-objects	--progress	bool
+pack-objects	--quiet	bool
+pack-objects	--reflog	bool
+pack-objects	--reuse-delta	bool
+pack-objects	--reuse-object	bool
+pack-objects	--revs	bool
+pack-objects	--shallow	bool
+pack-objects	--sparse	bool
+pack-objects	--stdin-packs	optional
+pack-objects	--stdout	bool
+pack-objects	--thin	bool
+pack-objects	--threads	value
+pack-objects	--unpack-unreachable	optional
+pack-objects	--unpacked	bool
+pack-objects	--uri-protocol	value
+pack-objects	--use-bitmap-index	bool
+pack-objects	--window	value
+pack-objects	--window-memory	value
+pack-objects	--write-bitmap-index	bool
+pack-objects	--write-bitmap-index-quiet	bool
+pack-objects	-q	bool
+pack-redundant	-	
+pack-redundant	--all	bool
+pack-redundant	--alt-odb	bool
+pack-redundant	--verbose	bool
+pack-refs	-	
+pack-refs	--all	bool
+pack-refs	--auto	bool
+pack-refs	--exclude	value
+pack-refs	--include	value
+pack-refs	--no-prune	bool
+pack-refs	--prune	bool
+patch-id	-	
+patch-id	--stable	bool
+patch-id	--unstable	bool
+patch-id	--verbatim	bool
+pickaxe	-	
+pickaxe	--abbrev	optional
+pickaxe	--color-by-age	bool
+pickaxe	--color-lines	bool
+pickaxe	--contents	value
+pickaxe	--diff-algorithm	value
+pickaxe	--ignore-rev	value
+pickaxe	--ignore-revs-file	value
+pickaxe	--incremental	bool
+pickaxe	--line-porcelain	bool
+pickaxe	--minimal	bool
+pickaxe	--porcelain	bool
+pickaxe	--progress	bool
+pickaxe	--root	bool
+pickaxe	--score-debug	bool
+pickaxe	--show-email	bool
+pickaxe	--show-name	bool
+pickaxe	--show-number	bool
+pickaxe	--show-stats	bool
+pickaxe	-C	optional
+pickaxe	-L	value
+pickaxe	-M	optional
+pickaxe	-S	value
+pickaxe	-b	bool
+pickaxe	-c	bool
+pickaxe	-e	bool
+pickaxe	-f	bool
+pickaxe	-l	bool
+pickaxe	-n	bool
+pickaxe	-p	bool
+pickaxe	-s	bool
+pickaxe	-t	bool
+pickaxe	-w	bool
+prune	-	
+prune	--dry-run	bool
+prune	--exclude-promisor-objects	bool
+prune	--expire	value
+prune	--progress	bool
+prune	--verbose	bool
+prune	-n	bool
+prune	-v	bool
+prune-packed	-	
+prune-packed	--dry-run	bool
+prune-packed	--quiet	bool
+prune-packed	-n	bool
+prune-packed	-q	bool
+pull	-	
+pull	--all	bool
+pull	--allow-unrelated-histories	bool
+pull	--append	bool
+pull	--atomic	bool
+pull	--autostash	bool
+pull	--cleanup	value
+pull	--commit	bool
+pull	--compact-summary	bool
+pull	--deepen	value
+pull	--depth	value
+pull	--dry-run	bool
+pull	--edit	bool
+pull	--ff	bool
+pull	--ff-only	bool
+pull	--filter	value
+pull	--force	bool
+pull	--gpg-sign	optional
+pull	--ipv4	bool
+pull	--ipv6	bool
+pull	--jobs	optional
+pull	--keep	bool
+pull	--log	optional
+pull	--negotiate-only	bool
+pull	--negotiation-tip	value
+pull	--no-all	bool
+pull	--no-autostash	bool
+pull	--no-commit	bool
+pull	--no-edit	bool
+pull	--no-ff	bool
+pull	--no-gpg-sign	bool
+pull	--no-log	bool
+pull	--no-rebase	bool
+pull	--no-recurse-submodules	bool
+pull	--no-show-forced-updates	bool
+pull	--no-signoff	bool
+pull	--no-squash	bool
+pull	--no-stat	bool
+pull	--no-summary	bool
+pull	--no-tags	bool
+pull	--no-verify	bool
+pull	--no-verify-signatures	bool
+pull	--porcelain	bool
+pull	--prefetch	bool
+pull	--progress	bool
+pull	--prune	bool
+pull	--quiet	bool
+pull	--rebase	optional
+pull	--recurse-submodules	optional
+pull	--refmap	value
+pull	--server-option	value
+pull	--set-upstream	bool
+pull	--shallow-exclude	value
+pull	--shallow-since	value
+pull	--show-forced-updates	bool
+pull	--signoff	optional
+pull	--squash	bool
+pull	--stat	bool
+pull	--strategy	value
+pull	--strategy-option	value
+pull	--summary	bool
+pull	--tags	bool
+pull	--unshallow	bool
+pull	--update-shallow	bool
+pull	--upload-pack	value
+pull	--verbose	bool
+pull	--verify	bool
+pull	--verify-signatures	bool
+pull	-4	bool
+pull	-6	bool
+pull	-S	optional
+pull	-X	value
+pull	-a	bool
+pull	-e	bool
+pull	-f	bool
+pull	-j	optional
+pull	-k	bool
+pull	-n	bool
+pull	-o	value
+pull	-p	bool
+pull	-q	bool
+pull	-r	optional
+pull	-s	value
+pull	-t	bool
+pull	-v	bool
+push	-	
+push	--all	bool
+push	--atomic	bool
+push	--branches	bool
+push	--delete	bool
+push	--dry-run	bool
+push	--exec	value
+push	--follow-tags	bool
+push	--force	bool
+push	--force-if-includes	bool
+push	--force-with-lease	optional
+push	--ipv4	bool
+push	--ipv6	bool
+push	--mirror	bool
+push	--no-atomic	bool
+push	--no-force-if-includes	bool
+push	--no-force-with-lease	bool
+push	--no-recurse-submodules	bool
+push	--no-signed	bool
+push	--no-thin	bool
+push	--no-verify	bool
+push	--porcelain	bool
+push	--progress	bool
+push	--prune	bool
+push	--push-option	value
+push	--quiet	bool
+push	--receive-pack	value
+push	--recurse-submodules	value
+push	--repo	value
+push	--set-upstream	bool
+push	--signed	optional
+push	--tags	bool
+push	--thin	bool
+push	--verbose	bool
+push	--verify	bool
+push	-4	bool
+push	-6	bool
+push	-d	bool
+push	-f	bool
+push	-n	bool
+push	-o	value
+push	-q	bool
+push	-u	bool
+push	-v	bool
+quiltimport	-	
+quiltimport	--author	bool
+quiltimport	--dry-run	bool
+quiltimport	--keep-non-patch	bool
+quiltimport	--patches	value
+quiltimport	--series	value
+quiltimport	-n	bool
+range-diff	-	
+range-diff	--abbrev	optional
+range-diff	--anchored	value
+range-diff	--binary	bool
+range-diff	--break-rewrites	optional
+range-diff	--check	bool
+range-diff	--color	optional
+range-diff	--color-moved	optional
+range-diff	--color-moved-ws	value
+range-diff	--color-words	optional
+range-diff	--compact-summary	bool
+range-diff	--creation-factor	value
+range-diff	--cumulative	bool
+range-diff	--default-prefix	bool
+range-diff	--diff-algorithm	value
+range-diff	--diff-filter	value
+range-diff	--diff-merges	value
+range-diff	--dirstat	optional
+range-diff	--dirstat-by-file	optional
+range-diff	--dst-prefix	value
+range-diff	--dual-color	bool
+range-diff	--exit-code	bool
+range-diff	--ext-diff	bool
+range-diff	--find-copies	optional
+range-diff	--find-copies-harder	bool
+range-diff	--find-object	value
+range-diff	--find-renames	optional
+range-diff	--follow	bool
+range-diff	--full-index	bool
+range-diff	--function-context	bool
+range-diff	--histogram	bool
+range-diff	--ignore-all-space	bool
+range-diff	--ignore-blank-lines	bool
+range-diff	--ignore-cr-at-eol	bool
+range-diff	--ignore-matching-lines	value
+range-diff	--ignore-space-at-eol	bool
+range-diff	--ignore-space-change	bool
+range-diff	--ignore-submodules	optional
+range-diff	--indent-heuristic	bool
+range-diff	--inter-hunk-context	value
+range-diff	--irreversible-delete	bool
+range-diff	--ita-invisible-in-index	bool
+range-diff	--ita-visible-in-index	bool
+range-diff	--left-only	bool
+range-diff	--line-prefix	value
+range-diff	--max-depth	value
+range-diff	--max-memory	value
+range-diff	--minimal	bool
+range-diff	--name-only	bool
+range-diff	--name-status	bool
+range-diff	--no-dual-color	bool
+range-diff	--no-notes	bool
+range-diff	--no-patch	bool
+range-diff	--no-prefix	bool
+range-diff	--no-renames	bool
+range-diff	--notes	optional
+range-diff	--numstat	bool
+range-diff	--output	value
+range-diff	--output-indicator-context	value
+range-diff	--output-indicator-new	value
+range-diff	--output-indicator-old	value
+range-diff	--patch	bool
+range-diff	--patch-with-raw	bool
+range-diff	--patch-with-stat	bool
+range-diff	--patience	bool
+range-diff	--pickaxe-all	bool
+range-diff	--pickaxe-regex	bool
+range-diff	--quiet	bool
+range-diff	--raw	bool
+range-diff	--relative	optional
+range-diff	--remerge-diff	bool
+range-diff	--rename-empty	bool
+range-diff	--right-only	bool
+range-diff	--rotate-to	value
+range-diff	--shortstat	bool
+range-diff	--skip-to	value
+range-diff	--src-prefix	value
+range-diff	--stat	optional
+range-diff	--stat-count	value
+range-diff	--stat-graph-width	value
+range-diff	--stat-name-width	value
+range-diff	--stat-width	value
+range-diff	--submodule	optional
+range-diff	--summary	bool
+range-diff	--text	bool
+range-diff	--textconv	bool
+range-diff	--unified	optional
+range-diff	--word-diff	optional
+range-diff	--word-diff-regex	value
+range-diff	--ws-error-highlight	value
+range-diff	-B	optional
+range-diff	-C	optional
+range-diff	-D	bool
+range-diff	-G	value
+range-diff	-I	value
+range-diff	-M	optional
+range-diff	-O	value
+range-diff	-R	bool
+range-diff	-S	value
+range-diff	-U	optional
+range-diff	-W	bool
+range-diff	-X	optional
+range-diff	-a	bool
+range-diff	-b	bool
+range-diff	-l	value
+range-diff	-p	bool
+range-diff	-s	bool
+range-diff	-u	bool
+range-diff	-w	bool
+range-diff	-z	bool
+read-tree	-	
+read-tree	--aggressive	bool
+read-tree	--debug-unpack	bool
+read-tree	--dry-run	bool
+read-tree	--empty	bool
+read-tree	--exclude-per-directory	value
+read-tree	--index-output	value
+read-tree	--no-recurse-submodules	bool
+read-tree	--no-sparse-checkout	bool
+read-tree	--prefix	value
+read-tree	--quiet	bool
+read-tree	--recurse-submodules	optional
+read-tree	--reset	bool
+read-tree	--sparse-checkout	bool
+read-tree	--super-prefix	value
+read-tree	--trivial	bool
+read-tree	--verbose	bool
+read-tree	-i	bool
+read-tree	-m	bool
+read-tree	-n	bool
+read-tree	-q	bool
+read-tree	-u	bool
+read-tree	-v	bool
+rebase	-	
+rebase	--abort	bool
+rebase	--allow-empty-message	bool
+rebase	--apply	bool
+rebase	--autosquash	bool
+rebase	--autostash	bool
+rebase	--committer-date-is-author-date	bool
+rebase	--continue	bool
+rebase	--edit-todo	bool
+rebase	--empty	value
+rebase	--exec	value
+rebase	--ff	bool
+rebase	--force-rebase	bool
+rebase	--fork-point	bool
+rebase	--gpg-sign	optional
+rebase	--ignore-date	bool
+rebase	--ignore-whitespace	bool
+rebase	--interactive	bool
+rebase	--keep-base	bool
+rebase	--keep-empty	bool
+rebase	--merge	bool
+rebase	--no-autosquash	bool
+rebase	--no-autostash	bool
+rebase	--no-ff	bool
+rebase	--no-fork-point	bool
+rebase	--no-gpg-sign	bool
+rebase	--no-keep-empty	bool
+rebase	--no-reapply-cherry-picks	bool
+rebase	--no-rebase-merges	bool
+rebase	--no-rerere-autoupdate	bool
+rebase	--no-reschedule-failed-exec	bool
+rebase	--no-stat	bool
+rebase	--no-update-refs	bool
+rebase	--no-verify	bool
+rebase	--onto	value
+rebase	--preserve-merges	bool
+rebase	--quiet	bool
+rebase	--quit	bool
+rebase	--reapply-cherry-picks	bool
+rebase	--rebase-merges	optional
+rebase	--rerere-autoupdate	bool
+rebase	--reschedule-failed-exec	bool
+rebase	--reset-author-date	bool
+rebase	--root	bool
+rebase	--show-current-patch	bool
+rebase	--signoff	bool
+rebase	--skip	bool
+rebase	--stat	bool
+rebase	--strategy	value
+rebase	--strategy-option	value
+rebase	--trailer	value
+rebase	--update-refs	bool
+rebase	--verbose	bool
+rebase	--verify	bool
+rebase	--whitespace	value
+rebase	-C	value
+rebase	-S	optional
+rebase	-X	value
+rebase	-f	bool
+rebase	-i	bool
+rebase	-m	bool
+rebase	-n	bool
+rebase	-q	bool
+rebase	-r	optional
+rebase	-s	value
+rebase	-v	bool
+rebase	-x	value
+receive-pack	-	
+receive-pack	--advertise-refs	bool
+receive-pack	--http-backend-info-refs	bool
+receive-pack	--quiet	bool
+receive-pack	--reject-thin-pack-for-testing	bool
+receive-pack	--skip-connectivity-check	bool
+receive-pack	--stateless-rpc	bool
+receive-pack	-q	bool
+reflog	-	
+reflog	--all	bool
+reflog	--dry-run	bool
+reflog	--expire	value
+reflog	--expire-unreachable	value
+reflog	--rewrite	bool
+reflog	--single-worktree	bool
+reflog	--stale-fix	bool
+reflog	--updateref	bool
+reflog	--verbose	bool
+reflog	-n	bool
+reflog delete	-	
+reflog delete	--dry-run	bool
+reflog delete	--rewrite	bool
+reflog delete	--updateref	bool
+reflog delete	--verbose	bool
+reflog delete	-n	bool
+reflog drop	-	
+reflog drop	--all	bool
+reflog drop	--single-worktree	bool
+reflog exists	-	
+reflog expire	-	
+reflog expire	--all	bool
+reflog expire	--dry-run	bool
+reflog expire	--expire	value
+reflog expire	--expire-unreachable	value
+reflog expire	--rewrite	bool
+reflog expire	--single-worktree	bool
+reflog expire	--stale-fix	bool
+reflog expire	--updateref	bool
+reflog expire	--verbose	bool
+reflog expire	-n	bool
+reflog list	-	
+reflog show	-	
+reflog write	-	
+refs	-	
+refs	--all	bool
+refs	--auto	bool
+refs	--color	optional
+refs	--contains	optional
+refs	--count	value
+refs	--dry-run	bool
+refs	--exclude	value
+refs	--format	optional
+refs	--ignore-case	bool
+refs	--include	value
+refs	--include-root-refs	bool
+refs	--merged	optional
+refs	--no-contains	optional
+refs	--no-merged	optional
+refs	--no-prune	bool
+refs	--no-reflog	bool
+refs	--omit-empty	bool
+refs	--perl	bool
+refs	--points-at	value
+refs	--python	bool
+refs	--ref-format	value
+refs	--reflog	bool
+refs	--shell	bool
+refs	--sort	value
+refs	--start-after	value
+refs	--stdin	bool
+refs	--strict	bool
+refs	--tcl	bool
+refs	--verbose	bool
+refs exists	-	
+refs list	-	
+refs list	--color	optional
+refs list	--contains	value
+refs list	--count	value
+refs list	--exclude	value
+refs list	--format	value
+refs list	--ignore-case	bool
+refs list	--include-root-refs	bool
+refs list	--merged	value
+refs list	--no-contains	value
+refs list	--no-merged	value
+refs list	--omit-empty	bool
+refs list	--perl	bool
+refs list	--points-at	value
+refs list	--python	bool
+refs list	--shell	bool
+refs list	--sort	value
+refs list	--start-after	value
+refs list	--stdin	bool
+refs list	--tcl	bool
+refs list	-p	bool
+refs list	-s	bool
+refs migrate	-	
+refs migrate	--dry-run	bool
+refs migrate	--no-reflog	bool
+refs migrate	--ref-format	value
+refs migrate	--reflog	bool
+refs optimize	-	
+refs optimize	--all	bool
+refs optimize	--auto	bool
+refs optimize	--exclude	value
+refs optimize	--include	value
+refs optimize	--prune	bool
+refs verify	-	
+refs verify	--strict	bool
+refs verify	--verbose	bool
+remote	-	
+remote	--verbose	bool
+remote	-v	bool
+remote add	-	
+remote add	--fetch	bool
+remote add	--master	value
+remote add	--mirror	optional
+remote add	--tags	bool
+remote add	--track	value
+remote add	-f	bool
+remote add	-m	value
+remote add	-t	value
+remote get-url	-	
+remote get-url	--all	bool
+remote get-url	--push	bool
+remote prune	-	
+remote prune	--dry-run	bool
+remote prune	-n	bool
+remote remove	-	
+remote rename	-	
+remote rename	--progress	bool
+remote rm	-	
+remote set-branches	-	
+remote set-branches	--add	bool
+remote set-head	-	
+remote set-head	--auto	bool
+remote set-head	--delete	bool
+remote set-head	-a	bool
+remote set-head	-d	bool
+remote set-url	-	
+remote set-url	--add	bool
+remote set-url	--delete	bool
+remote set-url	--push	bool
+remote show	-	
+remote show	-n	bool
+remote update	-	
+remote update	--prune	bool
+remote update	-p	bool
+remote-ext	-	
+remote-fd	-	
+remote-ftp	-	
+remote-ftps	-	
+remote-http	-	
+remote-https	-	
+repack	-	
+repack	--combine-cruft-below-size	value
+repack	--cruft	bool
+repack	--cruft-expiration	value
+repack	--delta-islands	bool
+repack	--depth	value
+repack	--expire-to	value
+repack	--filter	value
+repack	--filter-to	value
+repack	--geometric	value
+repack	--keep-pack	value
+repack	--keep-unreachable	bool
+repack	--local	bool
+repack	--max-cruft-size	value
+repack	--max-pack-size	value
+repack	--name-hash-version	value
+repack	--pack-kept-objects	bool
+repack	--path-walk	bool
+repack	--quiet	bool
+repack	--threads	value
+repack	--unpack-unreachable	value
+repack	--window	value
+repack	--window-memory	value
+repack	--write-bitmap-index	bool
+repack	--write-midx	bool
+repack	-A	bool
+repack	-F	bool
+repack	-a	bool
+repack	-b	bool
+repack	-d	bool
+repack	-f	bool
+repack	-g	value
+repack	-i	bool
+repack	-k	bool
+repack	-l	bool
+repack	-m	bool
+repack	-n	bool
+repack	-q	bool
+replace	-	
+replace	--convert-graft-file	bool
+replace	--delete	bool
+replace	--edit	value
+replace	--force	bool
+replace	--format	value
+replace	--graft	value
+replace	--list	value
+replace	--raw	bool
+replace	-d	bool
+replace	-e	bool
+replace	-f	bool
+replace	-g	bool
+replace	-l	value
+replay	-	
+replay	--advance	value
+replay	--after	value
+replay	--all	bool
+replay	--all-match	bool
+replay	--alternate-refs	bool
+replay	--ancestry-path	optional
+replay	--author	value
+replay	--author-date-order	bool
+replay	--basic-regexp	bool
+replay	--before	value
+replay	--bisect	bool
+replay	--boundary	bool
+replay	--branches	optional
+replay	--cherry	bool
+replay	--cherry-mark	bool
+replay	--cherry-pick	bool
+replay	--committer	value
+replay	--contained	bool
+replay	--date-order	bool
+replay	--dense	bool
+replay	--do-walk	bool
+replay	--exclude	value
+replay	--exclude-first-parent-only	bool
+replay	--exclude-hidden	value
+replay	--extended-regexp	bool
+replay	--first-parent	bool
+replay	--fixed-strings	bool
+replay	--full-history	bool
+replay	--glob	value
+replay	--grep	value
+replay	--grep-reflog	value
+replay	--ignore-missing	bool
+replay	--invert-grep	bool
+replay	--left-only	bool
+replay	--max-count	value
+replay	--max-parents	value
+replay	--maximal-only	bool
+replay	--merge	bool
+replay	--merges	bool
+replay	--min-parents	value
+replay	--no-max-parents	bool
+replay	--no-merges	bool
+replay	--no-min-parents	bool
+replay	--no-walk	optional
+replay	--not	bool
+replay	--onto	value
+replay	--perl-regexp	bool
+replay	--ref	value
+replay	--ref-action	optional
+replay	--reflog	bool
+replay	--regexp-ignore-case	bool
+replay	--remotes	optional
+replay	--remove-empty	bool
+replay	--reverse	bool
+replay	--revert	value
+replay	--right-only	bool
+replay	--show-pulls	bool
+replay	--simplify-by-decoration	bool
+replay	--simplify-merges	bool
+replay	--since	value
+replay	--since-as-filter	value
+replay	--single-worktree	bool
+replay	--skip	value
+replay	--sparse	bool
+replay	--stdin	bool
+replay	--tags	optional
+replay	--topo-order	bool
+replay	--until	value
+replay	--walk-reflogs	bool
+replay	-E	bool
+replay	-F	bool
+replay	-P	bool
+replay	-g	bool
+replay	-i	bool
+replay	-n	value
+repo	-	
+repo info	-	
+repo info	--all	bool
+repo info	--format	value
+repo info	--keys	bool
+repo info	-z	bool
+repo structure	-	
+repo structure	--format	value
+repo structure	--progress	bool
+repo structure	-z	bool
+request-pull	-	
+request-pull	-p	bool
+rerere	-	
+rerere	--rerere-autoupdate	bool
+reset	-	
+reset	--auto-advance	bool
+reset	--hard	bool
+reset	--intent-to-add	bool
+reset	--inter-hunk-context	value
+reset	--keep	bool
+reset	--merge	bool
+reset	--mixed	bool
+reset	--no-recurse-submodules	bool
+reset	--no-refresh	bool
+reset	--patch	bool
+reset	--pathspec-file-nul	bool
+reset	--pathspec-from-file	value
+reset	--quiet	bool
+reset	--recurse-submodules	optional
+reset	--refresh	bool
+reset	--soft	bool
+reset	--unified	value
+reset	-N	bool
+reset	-U	value
+reset	-p	bool
+reset	-q	bool
+restore	-	
+restore	--conflict	value
+restore	--ignore-skip-worktree-bits	bool
+restore	--ignore-unmerged	bool
+restore	--inter-hunk-context	value
+restore	--merge	bool
+restore	--no-overlay	bool
+restore	--no-progress	bool
+restore	--no-recurse-submodules	bool
+restore	--ours	bool
+restore	--overlay	bool
+restore	--patch	bool
+restore	--pathspec-file-nul	bool
+restore	--pathspec-from-file	value
+restore	--progress	bool
+restore	--quiet	bool
+restore	--recurse-submodules	optional
+restore	--source	value
+restore	--staged	bool
+restore	--theirs	bool
+restore	--unified	value
+restore	--worktree	bool
+restore	-2	bool
+restore	-3	bool
+restore	-S	bool
+restore	-U	value
+restore	-W	bool
+restore	-m	bool
+restore	-p	bool
+restore	-q	bool
+restore	-s	value
+rev-list	-	
+rev-list	--abbrev	value
+rev-list	--abbrev-commit	bool
+rev-list	--after	value
+rev-list	--all	bool
+rev-list	--all-match	bool
+rev-list	--alternate-refs	bool
+rev-list	--ancestry-path	optional
+rev-list	--anchored	value
+rev-list	--author	value
+rev-list	--author-date-order	bool
+rev-list	--basic-regexp	bool
+rev-list	--before	value
+rev-list	--binary	bool
+rev-list	--bisect	bool
+rev-list	--bisect-all	bool
+rev-list	--bisect-vars	bool
+rev-list	--boundary	bool
+rev-list	--branches	optional
+rev-list	--break-rewrites	bool
+rev-list	--check	bool
+rev-list	--cherry	bool
+rev-list	--cherry-mark	bool
+rev-list	--cherry-pick	bool
+rev-list	--children	bool
+rev-list	--color	bool
+rev-list	--color-moved	bool
+rev-list	--color-moved-ws	value
+rev-list	--color-words	bool
+rev-list	--commit-header	bool
+rev-list	--committer	value
+rev-list	--compact-summary	bool
+rev-list	--count	bool
+rev-list	--cumulative	bool
+rev-list	--date	value
+rev-list	--date-order	bool
+rev-list	--default-prefix	bool
+rev-list	--dense	bool
+rev-list	--diff-algorithm	value
+rev-list	--diff-filter	value
+rev-list	--dirstat	bool
+rev-list	--dirstat-by-file	bool
+rev-list	--disk-usage	optional
+rev-list	--do-walk	bool
+rev-list	--dst-prefix	value
+rev-list	--encoding	value
+rev-list	--exclude	value
+rev-list	--exclude-first-parent-only	bool
+rev-list	--exclude-hidden	value
+rev-list	--exclude-promisor-objects	bool
+rev-list	--exit-code	bool
+rev-list	--expand-tabs	value
+rev-list	--ext-diff	bool
+rev-list	--extended-regexp	bool
+rev-list	--filter	value
+rev-list	--filter-print-omitted	bool
+rev-list	--filter-provided-objects	bool
+rev-list	--find-copies	bool
+rev-list	--find-copies-harder	bool
+rev-list	--find-object	value
+rev-list	--find-renames	bool
+rev-list	--first-parent	bool
+rev-list	--fixed-strings	bool
+rev-list	--follow	bool
+rev-list	--format	value
+rev-list	--full-history	bool
+rev-list	--full-index	bool
+rev-list	--function-context	bool
+rev-list	--glob	value
+rev-list	--graph	bool
+rev-list	--grep	value
+rev-list	--grep-reflog	value
+rev-list	--header	bool
+rev-list	--histogram	bool
+rev-list	--ignore-all-space	bool
+rev-list	--ignore-blank-lines	bool
+rev-list	--ignore-cr-at-eol	bool
+rev-list	--ignore-matching-lines	value
+rev-list	--ignore-missing	bool
+rev-list	--ignore-space-at-eol	bool
+rev-list	--ignore-space-change	bool
+rev-list	--ignore-submodules	bool
+rev-list	--in-commit-order	bool
+rev-list	--indent-heuristic	bool
+rev-list	--indexed-objects	bool
+rev-list	--inter-hunk-context	value
+rev-list	--invert-grep	bool
+rev-list	--irreversible-delete	bool
+rev-list	--ita-invisible-in-index	bool
+rev-list	--ita-visible-in-index	bool
+rev-list	--left-only	bool
+rev-list	--left-right	bool
+rev-list	--line-prefix	value
+rev-list	--max-age	value
+rev-list	--max-count	value
+rev-list	--max-depth	value
+rev-list	--max-parents	value
+rev-list	--maximal-only	bool
+rev-list	--merge	bool
+rev-list	--merges	bool
+rev-list	--min-age	value
+rev-list	--min-parents	value
+rev-list	--minimal	bool
+rev-list	--missing	value
+rev-list	--name-only	bool
+rev-list	--name-status	bool
+rev-list	--no-abbrev-commit	bool
+rev-list	--no-commit-header	bool
+rev-list	--no-expand-tabs	bool
+rev-list	--no-filter	bool
+rev-list	--no-max-parents	bool
+rev-list	--no-merges	bool
+rev-list	--no-min-parents	bool
+rev-list	--no-object-names	bool
+rev-list	--no-prefix	bool
+rev-list	--no-renames	bool
+rev-list	--no-walk	optional
+rev-list	--not	bool
+rev-list	--numstat	bool
+rev-list	--object-names	bool
+rev-list	--objects	bool
+rev-list	--objects-edge	bool
+rev-list	--objects-edge-aggressive	bool
+rev-list	--oneline	bool
+rev-list	--output	value
+rev-list	--output-indicator-context	value
+rev-list	--output-indicator-new	value
+rev-list	--output-indicator-old	value
+rev-list	--parents	bool
+rev-list	--patch	bool
+rev-list	--patch-with-raw	bool
+rev-list	--patch-with-stat	bool
+rev-list	--patience	bool
+rev-list	--perl-regexp	bool
+rev-list	--pickaxe-all	bool
+rev-list	--pickaxe-regex	bool
+rev-list	--pretty	optional
+rev-list	--progress	value
+rev-list	--quiet	bool
+rev-list	--raw	bool
+rev-list	--reflog	bool
+rev-list	--regexp-ignore-case	bool
+rev-list	--relative	bool
+rev-list	--relative-date	bool
+rev-list	--remotes	optional
+rev-list	--remove-empty	bool
+rev-list	--rename-empty	bool
+rev-list	--reverse	bool
+rev-list	--right-only	bool
+rev-list	--rotate-to	value
+rev-list	--shortstat	bool
+rev-list	--show-linear-break	optional
+rev-list	--show-pulls	bool
+rev-list	--show-signature	bool
+rev-list	--simplify-by-decoration	bool
+rev-list	--simplify-merges	bool
+rev-list	--since	value
+rev-list	--since-as-filter	value
+rev-list	--single-worktree	bool
+rev-list	--skip	value
+rev-list	--skip-to	value
+rev-list	--sparse	bool
+rev-list	--src-prefix	value
+rev-list	--stat	bool
+rev-list	--stat-count	value
+rev-list	--stat-graph-width	value
+rev-list	--stat-name-width	value
+rev-list	--stat-width	value
+rev-list	--stdin	bool
+rev-list	--submodule	bool
+rev-list	--summary	bool
+rev-list	--tags	optional
+rev-list	--text	bool
+rev-list	--textconv	bool
+rev-list	--timestamp	bool
+rev-list	--topo-order	bool
+rev-list	--unified	bool
+rev-list	--unpacked	bool
+rev-list	--until	value
+rev-list	--use-bitmap-index	bool
+rev-list	--walk-reflogs	bool
+rev-list	--word-diff	bool
+rev-list	--word-diff-regex	value
+rev-list	--ws-error-highlight	value
+rev-list	-E	bool
+rev-list	-F	bool
+rev-list	-P	bool
+rev-list	-g	bool
+rev-list	-i	bool
+rev-list	-n	value
+rev-list	-z	bool
+rev-parse	-	
+rev-parse	--abbrev-ref	optional
+rev-parse	--absolute-git-dir	bool
+rev-parse	--after	value
+rev-parse	--all	bool
+rev-parse	--before	value
+rev-parse	--branches	optional
+rev-parse	--default	value
+rev-parse	--disambiguate	value
+rev-parse	--exclude	value
+rev-parse	--exclude-hidden	value
+rev-parse	--flags	bool
+rev-parse	--git-common-dir	bool
+rev-parse	--git-dir	bool
+rev-parse	--git-path	value
+rev-parse	--glob	value
+rev-parse	--is-bare-repository	bool
+rev-parse	--is-inside-git-dir	bool
+rev-parse	--is-inside-work-tree	bool
+rev-parse	--is-shallow-repository	bool
+rev-parse	--keep-dashdash	bool
+rev-parse	--local-env-vars	bool
+rev-parse	--no-flags	bool
+rev-parse	--no-revs	bool
+rev-parse	--not	bool
+rev-parse	--output-object-format	value
+rev-parse	--parseopt	bool
+rev-parse	--path-format	value
+rev-parse	--prefix	value
+rev-parse	--quiet	bool
+rev-parse	--remotes	optional
+rev-parse	--resolve-git-dir	value
+rev-parse	--revs-only	bool
+rev-parse	--shared-index-path	bool
+rev-parse	--short	optional
+rev-parse	--show-cdup	bool
+rev-parse	--show-object-format	optional
+rev-parse	--show-prefix	bool
+rev-parse	--show-ref-format	bool
+rev-parse	--show-superproject-working-tree	bool
+rev-parse	--show-toplevel	bool
+rev-parse	--since	value
+rev-parse	--sq	bool
+rev-parse	--sq-quote	bool
+rev-parse	--stop-at-non-option	bool
+rev-parse	--stuck-long	bool
+rev-parse	--symbolic	bool
+rev-parse	--symbolic-full-name	bool
+rev-parse	--tags	optional
+rev-parse	--until	value
+rev-parse	--verify	bool
+rev-parse	-q	bool
+revert	-	
+revert	--abort	bool
+revert	--cleanup	value
+revert	--commit	bool
+revert	--continue	bool
+revert	--edit	bool
+revert	--gpg-sign	optional
+revert	--mainline	value
+revert	--no-commit	bool
+revert	--no-edit	bool
+revert	--no-gpg-sign	bool
+revert	--no-rerere-autoupdate	bool
+revert	--quit	bool
+revert	--reference	bool
+revert	--rerere-autoupdate	bool
+revert	--signoff	bool
+revert	--skip	bool
+revert	--strategy	value
+revert	--strategy-option	value
+revert	-S	optional
+revert	-X	value
+revert	-e	bool
+revert	-m	value
+revert	-n	bool
+revert	-s	bool
+rm	-	
+rm	--cached	bool
+rm	--dry-run	bool
+rm	--force	bool
+rm	--ignore-unmatch	bool
+rm	--pathspec-file-nul	bool
+rm	--pathspec-from-file	value
+rm	--quiet	bool
+rm	--sparse	bool
+rm	-f	bool
+rm	-n	bool
+rm	-q	bool
+rm	-r	bool
+scalar	-	
+send-email	-	
+send-email	--8bit-encoding	value
+send-email	--annotate	bool
+send-email	--batch-size	value
+send-email	--bcc	value
+send-email	--cc	value
+send-email	--cc-cmd	value
+send-email	--cc-cover	bool
+send-email	--chain-reply-to	bool
+send-email	--compose	bool
+send-email	--compose-encoding	value
+send-email	--confirm	value
+send-email	--dry-run	bool
+send-email	--dump-aliases	bool
+send-email	--envelope-sender	value
+send-email	--force	bool
+send-email	--format-patch	bool
+send-email	--from	value
+send-email	--header-cmd	value
+send-email	--identity	value
+send-email	--imap-sent-folder	value
+send-email	--in-reply-to	value
+send-email	--mailmap	bool
+send-email	--no-bcc	bool
+send-email	--no-cc	bool
+send-email	--no-cc-cover	bool
+send-email	--no-chain-reply-to	bool
+send-email	--no-format-patch	bool
+send-email	--no-header-cmd	bool
+send-email	--no-identity	bool
+send-email	--no-mailmap	bool
+send-email	--no-outlook-id-fix	bool
+send-email	--no-signed-off-by-cc	bool
+send-email	--no-smtp-auth	bool
+send-email	--no-suppress-from	bool
+send-email	--no-thread	bool
+send-email	--no-to	bool
+send-email	--no-to-cover	bool
+send-email	--no-use-imap-only	bool
+send-email	--no-validate	bool
+send-email	--no-xmailer	bool
+send-email	--outlook-id-fix	bool
+send-email	--quiet	bool
+send-email	--relogin-delay	value
+send-email	--reply-to	value
+send-email	--sendmail-cmd	value
+send-email	--signed-off-by-cc	bool
+send-email	--smtp-auth	value
+send-email	--smtp-debug	value
+send-email	--smtp-domain	value
+send-email	--smtp-encryption	value
+send-email	--smtp-pass	optional
+send-email	--smtp-server	value
+send-email	--smtp-server-option	value
+send-email	--smtp-server-port	value
+send-email	--smtp-ssl	bool
+send-email	--smtp-ssl-cert-path	value
+send-email	--smtp-ssl-client-cert	value
+send-email	--smtp-ssl-client-key	value
+send-email	--smtp-user	value
+send-email	--subject	value
+send-email	--suppress-cc	value
+send-email	--suppress-from	bool
+send-email	--thread	bool
+send-email	--to	value
+send-email	--to-cmd	value
+send-email	--to-cover	bool
+send-email	--transfer-encoding	value
+send-email	--translate-aliases	bool
+send-email	--use-imap-only	bool
+send-email	--validate	bool
+send-email	--xmailer	bool
+send-pack	-	
+send-pack	--all	bool
+send-pack	--atomic	bool
+send-pack	--dry-run	bool
+send-pack	--exec	value
+send-pack	--force	bool
+send-pack	--force-if-includes	bool
+send-pack	--force-with-lease	optional
+send-pack	--helper-status	bool
+send-pack	--mirror	bool
+send-pack	--no-signed	bool
+send-pack	--progress	bool
+send-pack	--push-option	value
+send-pack	--quiet	bool
+send-pack	--receive-pack	value
+send-pack	--remote	value
+send-pack	--signed	optional
+send-pack	--stateless-rpc	bool
+send-pack	--stdin	bool
+send-pack	--thin	bool
+send-pack	--verbose	bool
+send-pack	-f	bool
+send-pack	-n	bool
+send-pack	-q	bool
+send-pack	-v	bool
+sh-i18n	-	
+sh-i18n--envsubst	-	
+sh-setup	-	
+shell	-	
+shortlog	-	
+shortlog	--after	value
+shortlog	--all	bool
+shortlog	--all-match	bool
+shortlog	--alternate-refs	bool
+shortlog	--ancestry-path	optional
+shortlog	--author	value
+shortlog	--basic-regexp	bool
+shortlog	--before	value
+shortlog	--bisect	bool
+shortlog	--boundary	bool
+shortlog	--branches	optional
+shortlog	--cherry	bool
+shortlog	--cherry-mark	bool
+shortlog	--cherry-pick	bool
+shortlog	--committer	value
+shortlog	--date	value
+shortlog	--dense	bool
+shortlog	--email	bool
+shortlog	--exclude	value
+shortlog	--exclude-first-parent-only	bool
+shortlog	--exclude-hidden	value
+shortlog	--extended-regexp	bool
+shortlog	--first-parent	bool
+shortlog	--fixed-strings	bool
+shortlog	--format	optional
+shortlog	--full-history	bool
+shortlog	--glob	value
+shortlog	--grep	value
+shortlog	--grep-reflog	value
+shortlog	--group	value
+shortlog	--ignore-missing	bool
+shortlog	--invert-grep	bool
+shortlog	--left-only	bool
+shortlog	--max-count	value
+shortlog	--max-parents	value
+shortlog	--maximal-only	bool
+shortlog	--merge	bool
+shortlog	--merges	bool
+shortlog	--min-parents	value
+shortlog	--no-max-parents	bool
+shortlog	--no-merges	bool
+shortlog	--no-min-parents	bool
+shortlog	--not	bool
+shortlog	--numbered	bool
+shortlog	--perl-regexp	bool
+shortlog	--reflog	bool
+shortlog	--regexp-ignore-case	bool
+shortlog	--remotes	optional
+shortlog	--remove-empty	bool
+shortlog	--right-only	bool
+shortlog	--show-pulls	bool
+shortlog	--simplify-by-decoration	bool
+shortlog	--simplify-merges	bool
+shortlog	--since	value
+shortlog	--since-as-filter	value
+shortlog	--single-worktree	bool
+shortlog	--skip	value
+shortlog	--sparse	bool
+shortlog	--stdin	bool
+shortlog	--summary	bool
+shortlog	--tags	optional
+shortlog	--until	value
+shortlog	--walk-reflogs	bool
+shortlog	-E	bool
+shortlog	-F	bool
+shortlog	-P	bool
+shortlog	-c	bool
+shortlog	-e	bool
+shortlog	-g	bool
+shortlog	-i	bool
+shortlog	-n	value
+shortlog	-s	bool
+shortlog	-w	optional
+show	-	
+show	--abbrev	optional
+show	--abbrev-commit	bool
+show	--anchored	value
+show	--binary	bool
+show	--break-rewrites	optional
+show	--cc	bool
+show	--check	bool
+show	--clear-decorations	bool
+show	--color	optional
+show	--color-moved	optional
+show	--color-moved-ws	value
+show	--color-words	optional
+show	--combined-all-paths	bool
+show	--compact-summary	bool
+show	--cumulative	bool
+show	--dd	bool
+show	--decorate	optional
+show	--decorate-refs	value
+show	--decorate-refs-exclude	value
+show	--default-prefix	bool
+show	--diff-algorithm	value
+show	--diff-filter	value
+show	--diff-merges	value
+show	--dirstat	optional
+show	--dirstat-by-file	optional
+show	--dst-prefix	value
+show	--encoding	value
+show	--expand-tabs	value
+show	--ext-diff	bool
+show	--find-copies	optional
+show	--find-copies-harder	bool
+show	--find-object	value
+show	--find-renames	optional
+show	--format	value
+show	--full-index	bool
+show	--function-context	bool
+show	--histogram	bool
+show	--i-still-use-this	bool
+show	--ignore-all-space	bool
+show	--ignore-blank-lines	bool
+show	--ignore-cr-at-eol	bool
+show	--ignore-matching-lines	value
+show	--ignore-space-at-eol	bool
+show	--ignore-space-change	bool
+show	--ignore-submodules	optional
+show	--indent-heuristic	bool
+show	--inter-hunk-context	value
+show	--irreversible-delete	bool
+show	--ita-invisible-in-index	bool
+show	--line-prefix	value
+show	--mailmap	bool
+show	--max-depth	value
+show	--minimal	bool
+show	--name-only	bool
+show	--name-status	bool
+show	--no-abbrev-commit	bool
+show	--no-color	bool
+show	--no-color-moved	bool
+show	--no-color-moved-ws	bool
+show	--no-diff-merges	bool
+show	--no-expand-tabs	bool
+show	--no-ext-diff	bool
+show	--no-indent-heuristic	bool
+show	--no-notes	bool
+show	--no-patch	bool
+show	--no-prefix	bool
+show	--no-relative	bool
+show	--no-rename-empty	bool
+show	--no-renames	bool
+show	--no-standard-notes	bool
+show	--no-textconv	bool
+show	--notes	optional
+show	--numstat	bool
+show	--oneline	bool
+show	--output	value
+show	--output-indicator-context	value
+show	--output-indicator-new	value
+show	--output-indicator-old	value
+show	--patch	bool
+show	--patch-with-raw	bool
+show	--patch-with-stat	bool
+show	--patience	bool
+show	--pickaxe-all	bool
+show	--pickaxe-regex	bool
+show	--pretty	optional
+show	--quiet	bool
+show	--raw	bool
+show	--relative	optional
+show	--remerge-diff	bool
+show	--rename-empty	bool
+show	--rotate-to	value
+show	--shortstat	bool
+show	--show-notes	optional
+show	--show-notes-by-default	bool
+show	--show-signature	bool
+show	--skip-to	value
+show	--source	bool
+show	--src-prefix	value
+show	--standard-notes	bool
+show	--stat	optional
+show	--submodule	optional
+show	--summary	bool
+show	--text	bool
+show	--textconv	bool
+show	--unified	value
+show	--use-mailmap	bool
+show	--word-diff	optional
+show	--word-diff-regex	value
+show	--ws-error-highlight	value
+show	-B	optional
+show	-C	optional
+show	-D	bool
+show	-G	value
+show	-I	value
+show	-L	value
+show	-M	optional
+show	-O	value
+show	-R	bool
+show	-S	value
+show	-U	value
+show	-W	bool
+show	-X	bool
+show	-a	bool
+show	-b	bool
+show	-c	bool
+show	-l	value
+show	-m	bool
+show	-p	bool
+show	-q	bool
+show	-s	bool
+show	-t	bool
+show	-u	bool
+show	-w	bool
+show	-z	bool
+show-branch	-	
+show-branch	--all	bool
+show-branch	--color	optional
+show-branch	--current	bool
+show-branch	--date-order	bool
+show-branch	--independent	bool
+show-branch	--list	bool
+show-branch	--merge-base	bool
+show-branch	--more	optional
+show-branch	--name	bool
+show-branch	--no-color	bool
+show-branch	--no-name	bool
+show-branch	--reflog	optional
+show-branch	--remotes	bool
+show-branch	--sha1-name	bool
+show-branch	--sparse	bool
+show-branch	--topics	bool
+show-branch	--topo-order	bool
+show-branch	-a	bool
+show-branch	-g	optional
+show-branch	-r	bool
+show-index	-	
+show-index	--object-format	value
+show-ref	-	
+show-ref	--abbrev	optional
+show-ref	--branches	bool
+show-ref	--dereference	bool
+show-ref	--exclude-existing	optional
+show-ref	--exists	bool
+show-ref	--hash	optional
+show-ref	--head	bool
+show-ref	--heads	bool
+show-ref	--quiet	bool
+show-ref	--tags	bool
+show-ref	--verify	bool
+show-ref	-d	bool
+show-ref	-q	bool
+show-ref	-s	optional
+sparse-checkout	-	
+sparse-checkout add	-	
+sparse-checkout check-rules	-	
+sparse-checkout check-rules	--cone	bool
+sparse-checkout check-rules	--rules-file	value
+sparse-checkout check-rules	-z	bool
+sparse-checkout clean	-	
+sparse-checkout disable	-	
+sparse-checkout init	-	
+sparse-checkout init	--cone	bool
+sparse-checkout init	--sparse-index	bool
+sparse-checkout list	-	
+sparse-checkout reapply	-	
+sparse-checkout set	-	
+sparse-checkout set	--cone	bool
+sparse-checkout set	--skip-checks	bool
+sparse-checkout set	--sparse-index	bool
+sparse-checkout set	--stdin	bool
+stage	-	
+stage	--all	bool
+stage	--auto-advance	bool
+stage	--chmod	value
+stage	--dry-run	bool
+stage	--edit	bool
+stage	--force	bool
+stage	--ignore-errors	bool
+stage	--ignore-missing	bool
+stage	--ignore-removal	bool
+stage	--intent-to-add	bool
+stage	--inter-hunk-context	value
+stage	--interactive	bool
+stage	--patch	bool
+stage	--pathspec-file-nul	bool
+stage	--pathspec-from-file	value
+stage	--refresh	bool
+stage	--renormalize	bool
+stage	--sparse	bool
+stage	--unified	value
+stage	--update	bool
+stage	--verbose	bool
+stage	--warn-embedded-repo	bool
+stage	-A	bool
+stage	-N	bool
+stage	-U	value
+stage	-e	bool
+stage	-f	bool
+stage	-i	bool
+stage	-n	bool
+stage	-p	bool
+stage	-u	bool
+stage	-v	bool
+stash	-	
+stash	--all	bool
+stash	--include-untracked	bool
+stash	--index	bool
+stash	--inter-hunk-context	value
+stash	--keep-index	bool
+stash	--no-include-untracked	bool
+stash	--no-keep-index	bool
+stash	--only-untracked	bool
+stash	--patch	bool
+stash	--pathspec-file-nul	bool
+stash	--pathspec-from-file	value
+stash	--print	bool
+stash	--quiet	bool
+stash	--staged	bool
+stash	--to-ref	bool
+stash	--unified	value
+stash	-S	bool
+stash	-U	value
+stash	-a	bool
+stash	-k	bool
+stash	-p	bool
+stash	-q	bool
+stash	-u	bool
+stash apply	-	
+stash apply	--index	bool
+stash apply	--quiet	bool
+stash apply	-q	bool
+stash branch	-	
+stash clear	-	
+stash create	-	
+stash drop	-	
+stash drop	--quiet	bool
+stash drop	-q	bool
+stash export	-	
+stash export	--print	bool
+stash export	--to-ref	value
+stash import	-	
+stash list	-	
+stash pop	-	
+stash pop	--index	bool
+stash pop	--quiet	bool
+stash pop	-q	bool
+stash push	-	
+stash push	--all	bool
+stash push	--auto-advance	bool
+stash push	--include-untracked	bool
+stash push	--inter-hunk-context	value
+stash push	--keep-index	bool
+stash push	--message	value
+stash push	--patch	bool
+stash push	--pathspec-file-nul	bool
+stash push	--pathspec-from-file	value
+stash push	--quiet	bool
+stash push	--staged	bool
+stash push	--unified	value
+stash push	-S	bool
+stash push	-U	value
+stash push	-a	bool
+stash push	-k	bool
+stash push	-m	value
+stash push	-p	bool
+stash push	-q	bool
+stash push	-u	bool
+stash save	-	
+stash save	--all	bool
+stash save	--auto-advance	bool
+stash save	--include-untracked	bool
+stash save	--inter-hunk-context	value
+stash save	--keep-index	bool
+stash save	--message	value
+stash save	--patch	bool
+stash save	--quiet	bool
+stash save	--staged	bool
+stash save	--unified	value
+stash save	-S	bool
+stash save	-U	value
+stash save	-a	bool
+stash save	-k	bool
+stash save	-m	value
+stash save	-p	bool
+stash save	-q	bool
+stash save	-u	bool
+stash show	-	
+stash show	--include-untracked	bool
+stash show	--only-untracked	bool
+stash show	-u	bool
+stash store	-	
+stash store	--message	value
+stash store	--quiet	bool
+stash store	-m	value
+stash store	-q	bool
+status	-	
+status	--ahead-behind	bool
+status	--branch	bool
+status	--column	optional
+status	--find-renames	optional
+status	--ignore-submodules	optional
+status	--ignored	optional
+status	--long	bool
+status	--no-ahead-behind	bool
+status	--no-column	bool
+status	--no-renames	bool
+status	--null	bool
+status	--porcelain	optional
+status	--renames	bool
+status	--short	bool
+status	--show-stash	bool
+status	--untracked-files	optional
+status	--verbose	bool
+status	-M	optional
+status	-b	bool
+status	-s	bool
+status	-u	optional
+status	-v	bool
+status	-z	bool
+stripspace	-	
+stripspace	--comment-lines	bool
+stripspace	--strip-comments	bool
+stripspace	-c	bool
+stripspace	-s	bool
+submodule	-	
+submodule	--all	bool
+submodule	--branch	value
+submodule	--cached	bool
+submodule	--checkout	bool
+submodule	--depth	value
+submodule	--dissociate	bool
+submodule	--files	bool
+submodule	--force	bool
+submodule	--init	bool
+submodule	--jobs	value
+submodule	--merge	bool
+submodule	--name	value
+submodule	--no-fetch	bool
+submodule	--no-recommend-shallow	bool
+submodule	--no-single-branch	bool
+submodule	--progress	bool
+submodule	--quiet	bool
+submodule	--rebase	bool
+submodule	--recommend-shallow	bool
+submodule	--recursive	bool
+submodule	--reference	value
+submodule	--remote	bool
+submodule	--single-branch	bool
+submodule	--summary-limit	value
+submodule	-N	bool
+submodule	-b	value
+submodule	-f	bool
+submodule	-j	value
+submodule	-n	value
+submodule	-q	bool
+submodule--helper	-	
+subtree	-	
+svn	-	
+switch	-	
+switch	--conflict	value
+switch	--create	value
+switch	--detach	bool
+switch	--discard-changes	bool
+switch	--force	bool
+switch	--force-create	value
+switch	--guess	bool
+switch	--ignore-other-worktrees	bool
+switch	--merge	bool
+switch	--no-guess	bool
+switch	--no-progress	bool
+switch	--no-recurse-submodules	bool
+switch	--no-track	bool
+switch	--orphan	value
+switch	--overwrite-ignore	bool
+switch	--progress	bool
+switch	--quiet	bool
+switch	--recurse-submodules	optional
+switch	--track	optional
+switch	-C	value
+switch	-c	value
+switch	-d	bool
+switch	-f	bool
+switch	-m	bool
+switch	-q	bool
+switch	-t	optional
+symbolic-ref	-	
+symbolic-ref	--delete	bool
+symbolic-ref	--no-recurse	bool
+symbolic-ref	--quiet	bool
+symbolic-ref	--recurse	bool
+symbolic-ref	--short	bool
+symbolic-ref	-d	bool
+symbolic-ref	-m	value
+symbolic-ref	-q	bool
+tag	-	
+tag	--annotate	bool
+tag	--cleanup	value
+tag	--color	optional
+tag	--column	optional
+tag	--contains	value
+tag	--create-reflog	bool
+tag	--delete	bool
+tag	--edit	bool
+tag	--file	value
+tag	--force	bool
+tag	--format	value
+tag	--ignore-case	bool
+tag	--list	bool
+tag	--local-user	value
+tag	--merged	value
+tag	--message	value
+tag	--no-column	bool
+tag	--no-contains	value
+tag	--no-merged	value
+tag	--no-sign	bool
+tag	--omit-empty	bool
+tag	--points-at	value
+tag	--sign	bool
+tag	--sort	value
+tag	--trailer	value
+tag	--verify	bool
+tag	--with	bool
+tag	--without	bool
+tag	-F	value
+tag	-a	bool
+tag	-d	bool
+tag	-e	bool
+tag	-f	bool
+tag	-i	bool
+tag	-l	bool
+tag	-m	value
+tag	-n	optional
+tag	-s	bool
+tag	-u	value
+tag	-v	bool
+unpack-file	-	
+unpack-objects	-	
+unpack-objects	--max-input-size	value
+unpack-objects	--strict	bool
+unpack-objects	-n	bool
+unpack-objects	-q	bool
+unpack-objects	-r	bool
+update-index	-	
+update-index	--add	bool
+update-index	--again	bool
+update-index	--assume-unchanged	bool
+update-index	--cacheinfo	value
+update-index	--chmod	value
+update-index	--clear-resolve-undo	bool
+update-index	--force-remove	bool
+update-index	--force-untracked-cache	bool
+update-index	--force-write-index	bool
+update-index	--fsmonitor	bool
+update-index	--fsmonitor-valid	bool
+update-index	--ignore-missing	bool
+update-index	--ignore-skip-worktree-entries	bool
+update-index	--ignore-submodules	bool
+update-index	--index-info	bool
+update-index	--index-version	value
+update-index	--info-only	bool
+update-index	--no-assume-unchanged	bool
+update-index	--no-fsmonitor	bool
+update-index	--no-fsmonitor-valid	bool
+update-index	--no-ignore-skip-worktree-entries	bool
+update-index	--no-skip-worktree	bool
+update-index	--no-split-index	bool
+update-index	--no-untracked-cache	bool
+update-index	--really-refresh	bool
+update-index	--refresh	bool
+update-index	--remove	bool
+update-index	--replace	bool
+update-index	--show-index-version	bool
+update-index	--skip-worktree	bool
+update-index	--split-index	bool
+update-index	--stdin	bool
+update-index	--test-untracked-cache	bool
+update-index	--unmerged	bool
+update-index	--unresolve	bool
+update-index	--untracked-cache	bool
+update-index	--verbose	bool
+update-index	-g	bool
+update-index	-q	bool
+update-index	-z	bool
+update-ref	-	
+update-ref	--batch-updates	bool
+update-ref	--create-reflog	bool
+update-ref	--deref	bool
+update-ref	--no-deref	bool
+update-ref	--stdin	bool
+update-ref	-0	bool
+update-ref	-d	bool
+update-ref	-m	value
+update-ref	-z	bool
+update-server-info	-	
+update-server-info	--force	bool
+update-server-info	-f	bool
+upload-archive	-	
+upload-archive--writer	-	
+upload-pack	-	
+upload-pack	--advertise-refs	bool
+upload-pack	--http-backend-info-refs	bool
+upload-pack	--no-strict	bool
+upload-pack	--stateless-rpc	bool
+upload-pack	--strict	bool
+upload-pack	--timeout	value
+var	-	
+var	-l	bool
+verify-commit	-	
+verify-commit	--raw	bool
+verify-commit	--verbose	bool
+verify-commit	-v	bool
+verify-pack	-	
+verify-pack	--object-format	value
+verify-pack	--stat-only	bool
+verify-pack	--verbose	bool
+verify-pack	-s	bool
+verify-pack	-v	bool
+verify-tag	-	
+verify-tag	--format	value
+verify-tag	--raw	bool
+verify-tag	--verbose	bool
+verify-tag	-v	bool
+version	-	
+version	--build-options	bool
+web--browse	-	
+whatchanged	-	
+whatchanged	--clear-decorations	bool
+whatchanged	--decorate	optional
+whatchanged	--decorate-refs	value
+whatchanged	--decorate-refs-exclude	value
+whatchanged	--i-still-use-this	bool
+whatchanged	--mailmap	bool
+whatchanged	--quiet	bool
+whatchanged	--source	bool
+whatchanged	--use-mailmap	bool
+whatchanged	-L	value
+whatchanged	-q	bool
+worktree	-	
+worktree	--checkout	bool
+worktree	--detach	bool
+worktree	--dry-run	bool
+worktree	--expire	value
+worktree	--force	bool
+worktree	--guess-remote	bool
+worktree	--lock	bool
+worktree	--no-checkout	bool
+worktree	--no-guess-remote	bool
+worktree	--no-relative-paths	bool
+worktree	--no-track	bool
+worktree	--orphan	bool
+worktree	--porcelain	bool
+worktree	--quiet	bool
+worktree	--reason	value
+worktree	--relative-paths	bool
+worktree	--track	bool
+worktree	--verbose	bool
+worktree	-B	value
+worktree	-b	value
+worktree	-d	bool
+worktree	-f	bool
+worktree	-n	bool
+worktree	-q	bool
+worktree	-v	bool
+worktree	-z	bool
+worktree add	-	
+worktree add	--checkout	bool
+worktree add	--detach	bool
+worktree add	--force	bool
+worktree add	--guess-remote	bool
+worktree add	--lock	bool
+worktree add	--orphan	bool
+worktree add	--quiet	bool
+worktree add	--reason	value
+worktree add	--relative-paths	bool
+worktree add	--track	bool
+worktree add	-B	value
+worktree add	-b	value
+worktree add	-d	bool
+worktree add	-f	bool
+worktree add	-q	bool
+worktree list	-	
+worktree list	--expire	value
+worktree list	--porcelain	bool
+worktree list	--verbose	bool
+worktree list	-v	bool
+worktree list	-z	bool
+worktree lock	-	
+worktree lock	--reason	value
+worktree move	-	
+worktree move	--force	bool
+worktree move	--relative-paths	bool
+worktree move	-f	bool
+worktree prune	-	
+worktree prune	--dry-run	bool
+worktree prune	--expire	value
+worktree prune	--verbose	bool
+worktree prune	-n	bool
+worktree prune	-v	bool
+worktree remove	-	
+worktree remove	--force	bool
+worktree remove	-f	bool
+worktree repair	-	
+worktree repair	--relative-paths	bool
+worktree unlock	-	
+write-tree	-	
+write-tree	--ignore-cache-tree	bool
+write-tree	--missing-ok	bool
+write-tree	--prefix	value
