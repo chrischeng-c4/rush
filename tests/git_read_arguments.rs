@@ -281,6 +281,227 @@ fn a_format_has_the_line_ends_of_git() {
     );
 }
 
+/// An option after the first path is an error. `rev-parse` counts what comes after `--short`.
+#[test]
+fn the_order_of_options_and_words() {
+    let r = repo();
+    let mut cases = Vec::new();
+    for option in ["--stat", "--name-only", "--name-status", "--cached", "-U1"] {
+        for words in [
+            &["a"][..],
+            &["HEAD"],
+            &["HEAD", "a"],
+            &["tag", "HEAD"],
+            &["-U3"],
+        ] {
+            cases.push([&["diff"], words, &[option]].concat());
+            cases.push([&["diff"], words, &[option, "--", "d"]].concat());
+            cases.push([&["diff"], words, &[option, "d"]].concat());
+        }
+    }
+    for words in [
+        "x -n",
+        "x a -n",
+        "x -n a",
+        "x -n -- a",
+        "-e x -n",
+        "-e x a -n",
+        "-e x -n a",
+        "x a -l d",
+        "x -",
+        "-",
+    ] {
+        cases.push(with("grep", &words.split(' ').collect::<Vec<_>>()));
+    }
+    for option in ["--short", "--short=5", "--verify", "-q --verify"] {
+        for words in [
+            "HEAD {}",
+            "{} HEAD --git-dir",
+            "--git-dir {} HEAD",
+            "HEAD {} HEAD",
+            "--git-dir {} nonesuch",
+            "{} nonesuch --git-dir",
+        ] {
+            let words: &'static str = words.replace("{}", option).leak();
+            cases.push(with("rev-parse", &words.split(' ').collect::<Vec<_>>()));
+        }
+    }
+    let absent = "1234567890123456789012345678901234567890";
+    cases.push(with("rev-parse --verify -q", &[absent]));
+    for words in [
+        "--stat -s",
+        "-s --stat",
+        "--name-only -s",
+        "--name-only --stat",
+        "--stat --name-only",
+    ] {
+        for format in ["--format=%s", "--pretty=", "--oneline"] {
+            cases.push(with(
+                "show",
+                &[&words.split(' ').collect::<Vec<_>>()[..], &[format]].concat(),
+            ));
+        }
+    }
+    let bad = different(&r.0, &cases);
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.join("\n")
+    );
+}
+
+/// Paths that are not plain names: magic (`:!a`), `//`, `/./` and a backslash.
+#[test]
+fn a_path_with_a_special_spelling() {
+    let r = repo();
+    std::os::unix::fs::symlink("nowhere", r.0.join("dangling")).unwrap();
+    let mut cases = Vec::new();
+    for path in [
+        ":!a", ":^a", ":/a", ":a", "d//x", "d/./x", "d/.", ".//a", "./d//", "d//", "\\a",
+        "dangling", "./",
+    ] {
+        for command in ["diff", "diff --stat --", "grep x", "grep x --", "ls-files"] {
+            cases.push(with(command, &[path]));
+        }
+        cases.push(with("grep x -- .", &[path]));
+    }
+    let bad = different(&r.0, &cases);
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.join("\n")
+    );
+}
+
+/// `sub/` is the entry of a submodule too, also one that is not checked out. A folder that
+/// is deleted, or has taken the place of a file, is one as well.
+#[test]
+fn a_path_with_a_slash_at_the_end() {
+    let r = repo();
+    let ok = |args: &[&str]| assert_eq!(git(&r.0, args).code, 0, "{args:?}");
+    let head = git(&r.0, &["rev-parse", "HEAD"]).stdout;
+    let link = format!("160000,{},sub", head.trim());
+    ok(&["update-index", "--add", "--cacheinfo", &link]);
+    fs::create_dir(r.0.join("sub")).unwrap();
+    ok(&["commit", "-qm", "a submodule"]);
+    ok(&["rm", "-q", "--cached", "sub", "a"]);
+    fs::remove_file(r.0.join("a")).unwrap();
+    for name in ["a", "sub"] {
+        fs::create_dir_all(r.0.join(name)).unwrap();
+        fs::write(r.0.join(name).join("f"), "x\n").unwrap();
+    }
+    ok(&["add", "a/f", "sub/f"]);
+    ok(&["commit", "-qm", "folders"]);
+    fs::remove_dir_all(r.0.join("d")).unwrap();
+    let mut cases = Vec::new();
+    let check = |cases: &[Vec<&str>], what: &str| {
+        let bad = different(&r.0, cases);
+        assert!(
+            bad.is_empty(),
+            "{what}, {} of {}:\n{}",
+            bad.len(),
+            cases.len(),
+            bad.join("\n")
+        );
+    };
+    for path in [
+        "sub/",
+        "./sub/",
+        "sub",
+        "a/",
+        "a",
+        "d/",
+        "d",
+        "gone/",
+        "ln/",
+        "nonesuch/",
+    ] {
+        for command in [
+            "ls-files",
+            "ls-files -s --",
+            "grep x --",
+            "diff --name-status",
+            "diff --name-status --",
+            "diff --name-status HEAD~1 HEAD --",
+            "diff --name-status HEAD~2 HEAD~1 --",
+            "diff --name-status HEAD~1 --",
+            "diff --cached --name-status HEAD~1 --",
+        ] {
+            cases.push(with(command, &[path]));
+        }
+    }
+    check(&cases, "folders");
+    let strict = [("RUSH_TOOL_STRICT", "1")];
+    let args = with("diff --name-status HEAD~1 HEAD --", &["d/", "a/"]);
+    assert_eq!(rush(&r.0, &args, &strict).stdout, "A\ta/f\n");
+    // the submodule is in the index, and only an empty folder is there
+    ok(&["reset", "-q", "--hard", "HEAD~1"]);
+    fs::create_dir_all(r.0.join("sub")).unwrap();
+    check(&cases, "a submodule");
+    assert_eq!(
+        rush(&r.0, &with("ls-files", &["sub/"]), &strict).stdout,
+        "sub\n"
+    );
+}
+
+/// The message of a commit: an empty line has four spaces, a tab becomes spaces.
+#[test]
+fn the_message_is_indented_as_in_git() {
+    let r = repo();
+    let tree = git(&r.0, &["write-tree"]).stdout;
+    let mut cases = Vec::new();
+    for message in [
+        "one",
+        "one\n\nbody\n",
+        "one\n\n\n\nbody\n\nmore\n\n",
+        "one\ntwo\n\nbody\n",
+        "one  \n \nbody  \n \t \nend\n",
+        "\n\none\n\nbody\n",
+        "one\n\n\ttab\n  a\tb\n",
+        "one\ttab\n",
+        "one\n\n\u{4e2d}\ttab\n",
+        " lead\n\nbody\n",
+        "",
+        "\n",
+    ] {
+        let args = ["commit-tree", tree.trim(), "-p", "HEAD"];
+        let made = run_in(&r.0, GIT, &args, Some(message), &VARS);
+        let id: &'static str = made.stdout.trim().to_string().leak();
+        assert_eq!(id.len(), 40, "{message:?}: {}", made.stderr);
+        for format in [
+            "--format=medium",
+            "--format=short",
+            "--format=full",
+            "--format=fuller",
+            "--format=%s%n%b",
+        ] {
+            cases.push(with("log -2", &[format, id]));
+            cases.push(with("show -s", &[format, id]));
+        }
+        cases.push(with("log -2", &[id]));
+        cases.push(with("show --stat", &[id]));
+    }
+    let bad = different(&r.0, &cases);
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.join("\n")
+    );
+    git(
+        &r.0,
+        &["commit", "-q", "--allow-empty", "-m", "one\n\nbody"],
+    );
+    let got = rush(&r.0, &["log", "-1"], &[("RUSH_TOOL_STRICT", "1")]);
+    let want = "    one\n    \n    body\n";
+    assert!(got.stdout.ends_with(want), "{:?}", got.stdout);
+}
+
 /// The usual forms are still done by rush: strict mode refuses to start git.
 #[test]
 fn the_usual_forms_stay_native() {
@@ -294,6 +515,9 @@ fn the_usual_forms_stay_native() {
         "diff a d",
         "diff d/",
         "diff HEAD a",
+        "diff HEAD --stat a",
+        "diff tag HEAD -- gone/",
+        "rev-parse --show-toplevel --short HEAD",
         "diff HEAD -- gone",
         "diff --stat -- nonesuch",
         "diff tag HEAD -- a d/",

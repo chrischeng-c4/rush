@@ -65,24 +65,28 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 7. `diff`：`git diff --name-only`、`--name-status`、`--stat`、純文字 Myers unified diff（遇 binary、rename、CRLF、`.gitattributes` 或不確定縮排 heuristic 時回退）。
 8. `log`：`git log --oneline -20`、`-n N`、`--format=...`/`--pretty=...`、`--no-merges`、`a..b`。
 9. `grep`：`git grep [-n] [-l] [-i] [-F] [-E] [-G] [-c] [-h] [-e] pattern [-- path...]`。
+- `libz.1.dylib` 僅透過 `dlopen` 動態載入（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。
+- 管線輸出 >64KiB 時（`Mode::NoWait`）透過 `Shell::finish_buffered_launch` fork 子程序寫入，避免 pipe deadlock。
 
 ### 版本與路徑的判斷（[#221](https://github.com/chrischeng-c4/rush/issues/221)、[#234](https://github.com/chrischeng-c4/rush/issues/234)）
 
-`git diff nonesuch` 在官方 git 是錯誤（128）。rush 原本把它當成沒有符合的路徑，沒有輸出就回傳 0，會讓人以為沒有差異。規則由官方 git 2.54 的行為歸納，`diff`、`grep`、`log`、`show` 共用。任何一條不成立，就交給官方 git 產生錯誤訊息：
+`git diff nonesuch` 在官方 git 是錯誤（128）。rush 原本把它當成沒有符合的路徑，沒有輸出就回傳 0，會讓人以為沒有差異。規則由官方 git 2.54 的行為歸納。`diff` 與 `grep` 完整套用；`log` 與 `show` 只接受一個版本，有路徑或 `--` 時一律交給官方 git。任何一條不成立，就交給官方 git 產生錯誤訊息：
 
-- **沒有 `--`：** 前面的詞是版本，而且工作目錄沒有同名的檔案（檔案也可能叫 `HEAD`）。遇到第一個路徑後，之後的詞都必須是存在的檔案，即使它也是版本名稱。
+- **沒有 `--`：** 前面的詞是版本，而且工作目錄沒有同名的檔案（檔案也可能叫 `HEAD`）。遇到第一個路徑後，之後的詞都必須是存在的檔案，即使它也是版本名稱。選項也必須在第一個路徑（`grep` 是樣式）之前。
 - **有 `--`：** 前面的詞都必須是版本，後面的都是路徑，不必存在。
 - `diff` 最多兩個版本；`a..b` 只能單獨出現。
-- **結尾是 `/` 的路徑**只對應資料夾裡的檔案。不是資料夾，或是子模組時，交給官方 git。
-- `rev-parse --short` 必須剛好有一個版本，和 `--verify` 相同。
+- **結尾是 `/` 的路徑**只對應資料夾裡的檔案，以及子模組本身（依 index 或 tree 記錄的 mode 判斷，不看磁碟，因為子模組可能還沒取出，資料夾也可能已刪除）。
+- **特殊寫法**交給官方 git：以 `:` 開頭（例如排除用的 `:!a`）、萬用字元、反斜線、`//`、`/./`、`..`。
+- `rev-parse --short` 與 `--verify` 之後必須剛好有一個版本，而且是最後一個參數；其他順序交給官方 git。
+- `diff main...HEAD` 交給官方 git。
+- `show` 的 `-s` 寫在 `--stat` 或 `--name-only` 後面時交給官方 git。
 - `--format=<名稱>` 沒有 `%`，也不是 `oneline`、`short`、`medium`、`full`、`fuller` 時交給官方 git，因為官方接受縮寫和大寫。
 
 bare repo 沒有工作目錄，不檢查同名的檔案。
 
 `log` 與 `show` 的換行：`format:` 只在 commit 之間換行，最後不換行；後面有檔案清單或 `--stat` 時換一行，不空行。`tformat:` 和只寫 `%…` 的格式在每個 commit 後換行。空的格式（`--format=`）不印 commit 的部分，所以 `git show --format= --name-only` 只有檔名。
 
-- `libz.1.dylib` 僅透過 `dlopen` 動態載入（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。
-- 管線輸出 >64KiB 時（`Mode::NoWait`）透過 `Shell::finish_buffered_launch` fork 子程序寫入，避免 pipe deadlock。
+`medium`、`full`、`fuller` 的內文每行縮排四格，空行也印四個空格；去掉行尾空白與開頭的空行，Tab 展開到 8 的倍數。`short` 印出標題的每一行，不展開 Tab。沒有內文，或 Tab 前有非 ASCII 字元時，交給官方 git。
 
 ## 風險
 
