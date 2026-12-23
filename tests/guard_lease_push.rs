@@ -247,3 +247,78 @@ fn a_refusal_says_when_earlier_commands_may_have_run() {
     );
     assert_eq!(env.remote(), before);
 }
+
+/// The guard may trust the words only when nothing changes them before git gets them.
+/// `L` stands for `--force-with-lease=refs/heads/`. `ONE` is a wrong id for the lease.
+#[test]
+fn words_that_another_program_can_change_are_refused() {
+    let env = Env::new("lease-changed");
+    fs::write(env.work().join("main"), "").unwrap();
+    fs::write(
+        env.work().join("push.sh"),
+        format!(
+            "git push --force-with-lease=refs/heads/feat:{} origin :refs/heads/feat; autoload x\n",
+            env.two
+        ),
+    )
+    .unwrap();
+    let long = "a".repeat(64);
+    env.git(&["branch", &long]);
+    let before = env.remote();
+    let long_id = format!("git push Lfeat:{long} origin :refs/heads/feat");
+    for script in [
+        // xargs and find put words in, or add them
+        "echo main | xargs -I{} git push L{}:TWO origin :refs/heads/{}",
+        "echo main | xargs -I% git push L%:TWO origin :refs/heads/%",
+        "echo main | xargs -I B git push LB:TWO origin :refs/heads/B",
+        "echo --force | xargs git push Lfeat:ONE origin ONE:refs/heads/feat",
+        "echo +ONE:refs/heads/main | xargs git push Lfeat:TWO origin :refs/heads/feat",
+        "echo +ONE:refs/heads/main | xargs -P2 git push Lfeat:TWO origin :refs/heads/feat",
+        "find main -exec git push L{}:TWO origin :refs/heads/{} \\;",
+        "find main -exec git push Lfeat:TWO origin :refs/heads/feat \\;",
+        // another shell expands braces and variables
+        "bash -c 'git push L{main,feat}:TWO origin :refs/heads/{main,feat}'",
+        "bash -c 'git push Lfeat:ONE {--force,origin} ONE:refs/heads/feat'",
+        "git push L{main,feat}:TWO origin :refs/heads/{main,feat}",
+        "git push L{main,feat}:TWO origin :refs/heads/{main,feat}; autoload x",
+        "sh -c 'git push Lm$1n:TWO origin :refs/heads/m$1n' _ ai",
+        "sh -c 'x=ai; git push Lm${x}n:TWO origin :refs/heads/m${x}n'",
+        "x=ai; git push Lm${x}n:TWO origin :refs/heads/m${x}n",
+        "x=ai; git push Lm${x}n:TWO origin :refs/heads/m${x}n; autoload y",
+        "sh -c 'git push Lfeat:TWO origin :refs/heads/feat'",
+        "eval 'git push L{main,feat}:TWO origin :refs/heads/{main,feat}'",
+        "git push Lfeat:TWO origin :refs/heads/feat; autoload x",
+        ". ./push.sh",
+        "env git push Lfeat:TWO origin :refs/heads/feat",
+        // rush drops a NUL when it starts git
+        "x=$'\\0'; git push Lma${x}in:TWO origin :refs/heads/ma${x}in",
+        "x=$'\\0'; b=feat; git push L$b:ONE origin ${x}+ONE:refs/heads/feat",
+        // 64 characters are no id here: git reads them as a branch name
+        long_id.as_str(),
+    ] {
+        let o = env.agent(&script.replace(" L", " --force-with-lease=refs/heads/"));
+        assert_eq!(o.code, 126, "`{script}`: {}", o.stderr);
+        assert!(
+            o.stderr.contains("guard: not run: "),
+            "`{script}`: {}",
+            o.stderr
+        );
+        assert_eq!(env.remote(), before, "`{script}`");
+    }
+}
+
+#[test]
+fn a_loop_over_branches_works() {
+    let env = Env::new("lease-loop");
+    let o = env.agent(
+        "for b in feat old; do git -C . push -q --force-with-lease=refs/heads/$b:$(git rev-parse HEAD) \
+         origin :refs/heads/$b || exit 3; done",
+    );
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let left = env.remote();
+    assert!(
+        !left.contains("/feat ") && !left.contains("/old "),
+        "{left}"
+    );
+    assert!(left.contains("refs/heads/main ") && left.contains("refs/tags/v1 "));
+}
