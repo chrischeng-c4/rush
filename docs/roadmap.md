@@ -13,7 +13,7 @@
 **先做到 agent 的命令不必退回 zsh、bash 或 sh。** Rush 處理 shell 語意與管線，外部程式可以直接執行。只要相容性與 guard 允許，單一工具超出內建範圍時只交出那一段。使用者明確指定的 shell 與腳本解譯器仍須保留原本語意。
 
 1. **先支援組合。** 優先讓 `find`、`grep`、glob、`xargs` 和 `jq` 能和其他命令串接。測真正常用的整條管線，包含特殊檔名、引用、錯誤、空輸入和提前結束。見[管線驗收與量測](issues/021-agent-pipelines.md)。
-2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)）：目標是不安裝原版也能使用。
+2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)），以及 `git`（2026-12-23，分階段，[028](issues/028-git-native.md)）：目標是不安裝原版也能使用。
 3. **保留必要的相容路徑。** 若 Rush 無法保留方言、函式、alias 或 login 初始化，依 guard 決定是否在執行前交回相應 shell。移除既有回退仍需 trace 顯示 **14 天**沒有使用且使用者同意。受保護的刪除遵守第 4 節規則 5。
 4. **合併同一筆呼叫的相容段落。** 優先整條合併，遇到外部工具保留必要的 pipe。相容的前段和尾段仍可分別合併。見 [023](issues/023-partial-pipeline-fusion.md)。
 
@@ -274,7 +274,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 - 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-- 為了內建率重寫整個 `git`、`gh`、`jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)），以及 `gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)）。
+- 為了內建率重寫整個 `jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)），以及 `git`（2026-12-23 決定，理由相同，[028](issues/028-git-native.md)）。
 
 ## 7. 待使用者決定
 
@@ -322,4 +322,4 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 
 - 常駐服務與雙傳輸架構（Frozen Contract v1.1）：[daemon.md](daemon.md)
 - 議題索引：[issues/README.md](issues/README.md)
-- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)
+- 議題檔：[001](issues/001-measure-coverage-by-form.md)、[002](issues/002-grep-many-files.md)、[003](issues/003-fewer-zsh-fallbacks.md)（總表）、[003a](issues/003a-zsh-syntax.md)、[003b](issues/003b-command-name-from-variable.md)、[003c](issues/003c-snapshot-functions-and-aliases.md)、[003d](issues/003d-zsh-builtins.md)、[003e](issues/003e-last-pipeline-command.md)、[019](issues/019-bash-and-sh.md)、[004](issues/004-small-tools-group-1.md)、[005](issues/005-xargs-and-awk-subset.md)、[006](issues/006-jq-subset.md)、[007](issues/007-file-and-system-state-tools.md)、[008](issues/008-trial-and-rollout.md)、[009](issues/009-pipelines-without-fork.md)、[010](issues/010-native-tool-safety.md)、[011](issues/011-agent-mode-differs-from-zsh.md)、[012](issues/012-gh-foundation.md)、[013](issues/013-gh-read-commands.md)、[014](issues/014-git-read-commands.md)、[015](issues/015-git-writes-and-network.md)、[016](issues/016-gh-writes.md)、[017](issues/017-gcloud.md)、[018](issues/018-glab.md)、[027](issues/027-lighthouse-native.md)、[028](issues/028-git-native.md)
