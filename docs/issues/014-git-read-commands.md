@@ -78,7 +78,8 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 - **結尾是 `/` 的路徑**只對應資料夾裡的檔案，以及子模組本身（依 index 或 tree 記錄的 mode 判斷，不看磁碟，因為子模組可能還沒取出，資料夾也可能已刪除）。
 - **特殊寫法**交給官方 git：以 `:` 開頭（例如排除用的 `:!a`）、萬用字元、反斜線、`//`、`/./`、`..`。
 - `rev-parse --short` 與 `--verify` 之後必須剛好有一個版本，而且是最後一個參數；其他順序交給官方 git。
-- `diff main...HEAD` 交給官方 git。
+- `diff main...HEAD`、`rev-parse` 的 `^HEAD` 與範圍，以及一次要求多種輸出的 `diff`（`-U`、`--stat`、`--name-only`、`--name-status` 寫了兩個以上）交給官方 git。
+- 類型改變（檔案、symlink、子模組互換）交給官方 git，因為它印 `T`，而且會分別比對兩邊的路徑。
 - `show` 的 `-s` 寫在 `--stat` 或 `--name-only` 後面時交給官方 git。
 - `--format=<名稱>` 沒有 `%`，也不是 `oneline`、`short`、`medium`、`full`、`fuller` 時交給官方 git，因為官方接受縮寫和大寫。
 
@@ -86,7 +87,7 @@ bare repo 沒有工作目錄，不檢查同名的檔案。
 
 `log` 與 `show` 的換行：`format:` 只在 commit 之間換行，最後不換行；後面有檔案清單或 `--stat` 時換一行，不空行。`tformat:` 和只寫 `%…` 的格式在每個 commit 後換行。空的格式（`--format=`）不印 commit 的部分，所以 `git show --format= --name-only` 只有檔名。
 
-`medium`、`full`、`fuller` 的內文每行縮排四格，空行也印四個空格；去掉行尾空白與開頭的空行，Tab 展開到 8 的倍數。`short` 印出標題的每一行，不展開 Tab。沒有內文，或 Tab 前有非 ASCII 字元時，交給官方 git。
+`medium`、`full`、`fuller` 的內文每行縮排四格，空行也印四個空格；去掉行尾空白與開頭的空行，Tab 展開到 8 的倍數。`short` 印出標題的每一行，不展開 Tab。沒有內文，或有 Tab 的那一行含非 ASCII 字元或控制字元（例如終端色碼）時，交給官方 git。
 
 ## 風險
 

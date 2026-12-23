@@ -328,6 +328,12 @@ fn the_order_of_options_and_words() {
             cases.push(with("rev-parse", &words.split(' ').collect::<Vec<_>>()));
         }
     }
+    for word in ["^HEAD", "tag..HEAD", "HEAD..", "tag...HEAD"] {
+        cases.push(with("rev-parse --verify -q", &[word]));
+        cases.push(with("rev-parse --short -q", &[word]));
+    }
+    fs::write(r.0.join("-"), "x\n").unwrap();
+    cases.push(with("grep -e x", &["-"]));
     let absent = "1234567890123456789012345678901234567890";
     cases.push(with("rev-parse --verify -q", &[absent]));
     for words in [
@@ -450,6 +456,58 @@ fn a_path_with_a_slash_at_the_end() {
     );
 }
 
+/// A file that becomes a link, or a submodule that becomes a file, is `T` in git and not `M`.
+#[test]
+fn a_change_of_the_type() {
+    let r = repo();
+    let ok = |args: &[&str]| assert_eq!(git(&r.0, args).code, 0, "{args:?}");
+    let head = git(&r.0, &["rev-parse", "HEAD"]).stdout;
+    let link = format!("160000,{},sub", head.trim());
+    ok(&["reset", "-q", "--hard"]);
+    ok(&["update-index", "--add", "--cacheinfo", &link]);
+    fs::create_dir(r.0.join("sub")).unwrap();
+    ok(&["commit", "-qm", "a submodule"]);
+    let mut cases = Vec::new();
+    for command in [
+        "diff --name-status",
+        "diff --name-only",
+        "diff --stat",
+        "diff --cached --name-status",
+        "diff --name-status HEAD",
+        "diff --name-status HEAD~1 HEAD",
+        "diff --name-status HEAD~1",
+        "show --name-only --format=%s",
+        "show --stat --format=%s",
+    ] {
+        cases.push(with(command, &[]));
+        for path in ["sub", "sub/", "a", "ln"] {
+            cases.push(with(command, &["--", path]));
+        }
+    }
+    let check = |what: &str| {
+        let bad = different(&r.0, &cases);
+        assert!(
+            bad.is_empty(),
+            "{what}, {} of {}:\n{}",
+            bad.len(),
+            cases.len(),
+            bad.join("\n")
+        );
+    };
+    fs::remove_dir(r.0.join("sub")).unwrap();
+    check("no folder");
+    fs::write(r.0.join("sub"), "x\n").unwrap();
+    fs::remove_file(r.0.join("a")).unwrap();
+    std::os::unix::fs::symlink("both", r.0.join("a")).unwrap();
+    fs::remove_file(r.0.join("ln")).unwrap();
+    fs::write(r.0.join("ln"), "x\n").unwrap();
+    check("in the working tree");
+    ok(&["add", "-A"]);
+    check("in the index");
+    ok(&["commit", "-qm", "types"]);
+    check("in a commit");
+}
+
 /// The message of a commit: an empty line has four spaces, a tab becomes spaces.
 #[test]
 fn the_message_is_indented_as_in_git() {
@@ -470,6 +528,9 @@ fn the_message_is_indented_as_in_git() {
         "one\n\nbody",
         "\n \none\t\ntwo \n \n\n  body\n\n\n",
         "one\r\n\r\nbody\r\n",
+        "one\n\nx\u{1b}[0m\ty\na\rb\tc\n",
+        "one\n\u{c}\nbody\n",
+        "one\n\u{a0}\nbody\n",
         "",
         "\n",
     ] {
@@ -518,6 +579,7 @@ fn the_usual_forms_stay_native() {
         "diff tag..HEAD",
         "diff a",
         "diff a d",
+        "diff ln",
         "diff d/",
         "diff HEAD a",
         "diff HEAD --stat a",
