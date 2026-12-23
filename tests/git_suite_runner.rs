@@ -249,10 +249,25 @@ fn official_git_behind_another_command_is_not_a_pass_of_rush() {
 fn a_call_that_cannot_be_logged_fails() {
     let c = Chain::new("nolog");
     let (r, tap) = c.run(
-        r#"[ -n "$RUSH_RUN" ] && RUSHSUITE_LOG=/no/such/log
+        r#"[ -n "$RUSH_RUN" ] && rm -f "$RUSH_RUN" && mkdir "$RUSH_RUN"
 if git ls-files; then echo ok 1 - a; else echo not ok 1 - a; fi; echo 1..1"#,
     );
     assert_eq!((r.passed, r.failed.len()), (0, 1), "{tap}");
+}
+
+/// 測試用的網頁伺服器只留下少數環境變數，再從執行目錄啟動 git。
+#[test]
+fn a_call_with_a_clean_environment_still_works_and_is_logged() {
+    let c = Chain::new("clean");
+    let (r, tap) = c.run(
+        r#"out=$(env -i PATH=/usr/bin:/bin "$GIT_EXEC_PATH/git" update-index)
+[ "$out" = "official update-index  " ] && echo ok 1 - other
+env -i PATH=/usr/bin:/bin "$GIT_EXEC_PATH/git-ls-files" && echo ok 2 - tested
+[ "$(git ls-files)" = "" ] && echo ok 3 - native
+echo 1..3"#,
+    );
+    assert_eq!((r.passed, r.calls), (3, 1), "{tap}");
+    assert_eq!(r.inner, 1, "{r:?}");
 }
 
 /// 結束後不留下行程，也不把官方的失敗或舊腳本的結果存下來。

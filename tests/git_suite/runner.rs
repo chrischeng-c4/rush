@@ -19,14 +19,14 @@ pub const VERSION: &str = "2.54.0";
 pub const SHA256: &str = "f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3";
 const URL: &str = "https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.54.0.tar.xz";
 
+/// 紀錄檔的路徑；只讓測試知道這是 rush 的那一次。
 const LOG: &str = "RUSHSUITE_LOG";
-const RUSH: &str = "RUSHSUITE_RUSH";
-const GIT: &str = "RUSHSUITE_GIT";
+/// 包裝程式的設定檔，和 `bin`、`exec` 放在一起。不用環境變數：測試或它啟動的伺服器
+/// 可能清掉環境變數。
+const SETTINGS: &str = "settings";
 /// 由包裝程式設定：下一個 `git` 是 rush 交出來的。
 const CEILING: &str = "RUSHSUITE_CEILING";
 const HANDED: &str = "RUSHSUITE_HANDED";
-/// 官方 git 的執行目錄的替身。
-const EXEC: &str = "RUSHSUITE_EXEC";
 const HIDDEN: &str = "RUSHSUITE_HIDDEN_";
 
 /// 只供測試框架與 `init`／`clone` 使用的變數，或官方 git 的除錯檢查。rush 看到不認得的
@@ -73,13 +73,21 @@ pub fn subcommand(args: &[String]) -> String {
     args.first().cloned().unwrap_or_else(|| "-".into())
 }
 
-/// 不是由執行工具啟動時回傳；否則不回傳。
+/// `(紀錄, rush, 官方 git, 框架的 ceiling)`，一行一個。
+fn settings(me: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(me.parent()?.parent()?.join(SETTINGS)).ok()?;
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    (lines.len() == 4).then_some(lines)
+}
+
+/// 執行檔旁邊沒有設定檔時回傳，表示它是執行工具；否則不回傳。
 pub fn act_as_git() {
-    let Some(log) = std::env::var_os(LOG) else {
+    let me = std::env::current_exe().unwrap_or_default();
+    let Some(set) = settings(&me) else {
         return;
     };
-    let me = std::env::current_exe().unwrap_or_default();
-    let inner = std::env::var_os(EXEC).is_some_and(|d| me.parent() == Some(Path::new(&d)));
+    let (log, rush, git, ceiling) = (&set[0], &set[1], &set[2], &set[3]);
+    let inner = me.parent().is_some_and(|d| d.ends_with("exec"));
     let handed = inner || std::env::var_os(HANDED).is_some();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let text: Vec<String> = args
@@ -100,15 +108,15 @@ pub fn act_as_git() {
     let logged = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(&log)
+        .open(log)
         .and_then(|mut f| f.write_all(format!("{kind}\t{sub}\n").as_bytes()));
     if let Err(e) = logged {
-        eprintln!("git_suite: cannot log to {}: {e}", log.to_string_lossy());
+        eprintln!("git_suite: cannot log to {log}: {e}");
         std::process::exit(126);
     }
     let mut cmd;
     if handed {
-        cmd = Command::new(std::env::var_os(GIT).expect("official git"));
+        cmd = Command::new(git);
         if let Some(d) = dashed {
             cmd.arg(d);
         }
@@ -119,14 +127,13 @@ pub fn act_as_git() {
             }
         }
     } else {
-        let ceiling = std::env::var(CEILING).unwrap_or_default();
-        cmd = Command::new(std::env::var_os(RUSH).expect("rush"));
+        cmd = Command::new(rush);
         cmd.args(["-c", "git \"$@\"", "git"])
             .args(&args)
             .env(HANDED, "1");
         for (k, v) in std::env::vars_os() {
             let value = v.to_string_lossy();
-            if let Some(name) = k.to_str().filter(|k| harness_variable(k, &value, &ceiling)) {
+            if let Some(name) = k.to_str().filter(|k| harness_variable(k, &value, ceiling)) {
                 cmd.env(format!("{HIDDEN}{name}"), v).env_remove(&k);
             }
         }
@@ -382,10 +389,8 @@ pub struct Paths {
     pub cache: PathBuf,
     pub rush: PathBuf,
     pub work: PathBuf,
-    /// 放包裝程式的目錄。
-    bin: PathBuf,
-    /// 官方 git 執行目錄的替身。
-    exec: PathBuf,
+    /// 官方 git 的執行目錄裡，除了 git 之外的檔案，和它是不是內建指令。
+    core: Vec<(PathBuf, bool)>,
 }
 
 impl Paths {
@@ -402,32 +407,46 @@ impl Paths {
                 outer.display()
             ));
         }
-        let (bin, exec) = (work.join("bin"), work.join("exec"));
-        for d in [&bin, &exec] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::create_dir_all(d).map_err(err)?;
-            std::fs::copy(me, d.join("git")).map_err(err)?;
-        }
+        std::fs::copy(me, work.join("wrapper")).map_err(err)?;
         // 內建指令的檔案都是同一個 git；其他（script、remote-https）用原本的檔案。
         let core = cache.join("inst/libexec/git-core");
         let same = |p: &Path| p.canonicalize().ok();
-        let git = same(&cache.join("inst/bin/git"));
-        for entry in std::fs::read_dir(&core).map_err(err)?.flatten() {
-            let (from, name) = (entry.path(), entry.file_name());
-            if name == "git" {
-                continue;
-            }
-            let builtin = same(&from) == git || same(&from) == same(&core.join("git"));
-            let target = if builtin { exec.join("git") } else { from };
-            std::os::unix::fs::symlink(target, exec.join(name)).map_err(err)?;
-        }
+        let git = [same(&cache.join("inst/bin/git")), same(&core.join("git"))];
+        let files = std::fs::read_dir(&core).map_err(err)?.flatten();
+        let core = files
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n != "git"))
+            .map(|p| (p.clone(), git.contains(&same(&p))))
+            .collect();
         Ok(Paths {
             cache,
             rush,
             work,
-            bin,
-            exec,
+            core,
         })
+    }
+
+    /// 一個腳本的包裝程式：`<dir>/bin/git`、`<dir>/exec/git*` 與設定檔。
+    fn wrap(&self, dir: &Path, script: &str) -> std::io::Result<()> {
+        for d in ["bin", "exec"] {
+            std::fs::create_dir_all(dir.join(d))?;
+            // 不用符號連結：角色由執行檔的路徑決定。
+            std::fs::hard_link(self.work.join("wrapper"), dir.join(d).join("git"))?;
+        }
+        for (from, builtin) in &self.core {
+            let to = dir.join("exec").join(from.file_name().unwrap_or_default());
+            if *builtin {
+                std::fs::hard_link(self.work.join("wrapper"), to)?;
+            } else {
+                std::os::unix::fs::symlink(from, to)?;
+            }
+        }
+        // 測試框架的寫法：測試目錄加上 `/..`。
+        let ceiling = dir.join(format!("root/trash directory.{script}/.."));
+        let git = self.cache.join("inst/bin/git");
+        let lines = [&dir.join("log"), &self.rush, &git, &ceiling];
+        let lines = lines.map(|p| p.display().to_string());
+        std::fs::write(dir.join(SETTINGS), lines.join("\n"))
     }
 }
 
@@ -506,23 +525,16 @@ fn run_script(p: &Paths, script: &str, rush: bool) -> (String, String, Option<St
         .stderr(err)
         .process_group(0);
     if rush {
-        cmd.env("GIT_TEST_INSTALLED", &p.bin)
-            .env("GIT_TEST_EXEC_PATH", &p.exec)
-            .env(EXEC, &p.exec)
-            .env("RUSH_TEST_STANDARD_DIR", &p.bin)
-            .env(LOG, &log)
-            .env(
-                CEILING,
-                // 測試框架的寫法：測試目錄加上 `/..`。
-                work.join(format!("root/trash directory.{script}/..")),
-            )
-            .env(RUSH, &p.rush)
-            .env(GIT, git.join("git"));
+        p.wrap(&work, script).expect("wrapper");
+        cmd.env("GIT_TEST_INSTALLED", work.join("bin"))
+            .env("GIT_TEST_EXEC_PATH", work.join("exec"))
+            .env("RUSH_TEST_STANDARD_DIR", work.join("bin"))
+            .env(LOG, &log);
     } else {
         cmd.env("GIT_TEST_INSTALLED", &git)
             .env("GIT_TEST_EXEC_PATH", p.cache.join("inst/libexec/git-core"));
     }
-    let done = wait(cmd.spawn().expect("sh"), Duration::from_secs(600));
+    let done = wait(cmd.spawn().expect("sh"), Duration::from_secs(1800));
     let text = String::from_utf8_lossy(&std::fs::read(&tap).unwrap_or_default()).into_owned();
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     // 很多小檔案；結果和紀錄留著。

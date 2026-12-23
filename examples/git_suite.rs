@@ -1,6 +1,7 @@
 //! 用官方 git 2.54.0 的測試套件測 rush（028 第 7.2 節）。
 //! `cargo run --example git_suite -- prepare`
-//! `cargo run --example git_suite -- run <命令或腳本>... [--jobs N] [--out 檔案]`
+//! `cargo run --example git_suite -- run <命令或腳本>... [--jobs N] [--out 檔案] [--control]`
+//! `--control` 用 `/bin/sh` 代替 rush：這時的失敗來自這個工具，不是 rush。
 
 #[path = "../tests/git_suite/runner.rs"]
 mod runner;
@@ -20,12 +21,14 @@ fn main() {
             }
         }
         Some("run") => run(&args[1..]),
-        _ => fail("usage: prepare | run <command or script>... [--jobs N] [--out FILE]"),
+        _ => {
+            fail("usage: prepare | run <command or script>... [--jobs N] [--out FILE] [--control]")
+        }
     }
 }
 
 fn run(args: &[String]) {
-    let (mut wanted, mut jobs, mut out) = (Vec::new(), 6usize, None);
+    let (mut wanted, mut jobs, mut out, mut control) = (Vec::new(), 6usize, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -35,6 +38,7 @@ fn run(args: &[String]) {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or_else(|| fail("--jobs needs a number"));
             }
+            "--control" => control = true,
             "--out" => out = it.next().cloned(),
             _ => wanted.push(a.clone()),
         }
@@ -78,6 +82,7 @@ fn run(args: &[String]) {
         .map(|p| p.join("rush"))
         .filter(|p| p.exists())
         .unwrap_or_else(|| fail("rush is not built: run `cargo build` first"));
+    let rush = if control { "/bin/sh".into() } else { rush };
     let work = cache.join(format!("run-{}", std::process::id()));
     let paths = runner::Paths::new(cache, rush, work.clone(), &me).unwrap_or_else(|e| fail(&e));
     eprintln!("{}", runner::HEADER);
