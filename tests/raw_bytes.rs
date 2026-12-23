@@ -393,9 +393,16 @@ fn agent_command_text_keeps_its_bytes() {
             ] {
                 let mut c = base(common::RUSH, &d);
                 c.arg0(name).env("RUSH_AGENT_TRACE", &trace);
+                let _ = std::fs::remove_file(&trace);
                 let got = run(c, &text, &[]);
                 let want = run(base(shell, &d), &text, &[]);
                 assert_eq!(outcome(&got), outcome(&want), "{name}: {script}");
+                // text that is not UTF-8 is no reason to leave rush
+                let route = std::fs::read_to_string(&trace).unwrap();
+                assert!(!route.contains("UTF-8"), "{name}: {script}: {route}");
+                if script.starts_with("/usr/bin/printf") {
+                    assert!(route.starts_with("rush\t"), "{name}: {script}: {route}");
+                }
             }
             let inv = common::zsh::invocation(&snapshot, "SCRIPT", &d.0.join("cwd"));
             let quoted = in_quotes(&text);
@@ -465,6 +472,112 @@ fn the_guard_sees_the_real_path() {
     let out = run(c, script, &[&[b"q", INNER].concat()]);
     assert_eq!(out.status.code(), Some(126));
     gh.assert_not_run();
+}
+
+/// One byte that is not UTF-8, also in a comment or in a file that the command reads,
+/// does not keep the guard from the rest.
+#[test]
+fn the_guard_reads_text_that_is_not_utf8() {
+    let d = Dir::new("guard-text");
+    let sandbox = common::Sandbox::new(&d.0);
+    let outside = std::path::Path::new(&sandbox.victim).parent().unwrap();
+    for link in ["plain".to_string(), format!("l{INNER_CHAR}")] {
+        std::os::unix::fs::symlink(outside, sandbox.work.join(link)).unwrap();
+    }
+    let file = |name: &str, text: &str, a: &[u8]| {
+        std::fs::write(sandbox.work.join(name), fill(text, a)).unwrap();
+    };
+    file("inner.sh", "env rm 'l@/victim'\n", INNER);
+    file("latin.sh", "# @\nenv rm 'plain/victim'\n", LATIN);
+    let snapshot = snapshot(&d, sandbox.stand_ins.path().as_bytes());
+    for script in [
+        "git reset --hard # @",
+        "echo '@'; env rm plain/victim",
+        "typeset -i q=1; echo '@'; rm plain/victim",
+        ". ./inner.sh; typeset -i q=1",
+        ". ./latin.sh; typeset -i q=1",
+        ". ./latin.sh",
+    ] {
+        for a in [LATIN, INNER, b"e"] {
+            let text = fill(script, a);
+            for name in ["sh", "bash", "zsh"] {
+                let mut c = sandbox.command(common::RUSH);
+                c.arg0(name).stdin(Stdio::null());
+                let out = run(c, &text, &[]);
+                assert_eq!(out.status.code(), Some(126), "{name}: {script}");
+            }
+            let inv = common::zsh::invocation(&snapshot, "SCRIPT", &d.0.join("cwd"));
+            let inv = replace(inv.as_bytes(), b"SCRIPT", &in_quotes(&text));
+            let out = sandbox
+                .command(common::RUSH)
+                .env("SHELL", "/bin/zsh")
+                .arg("--agent-prefix")
+                .arg(OsStr::from_bytes(&inv))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(126), "agent: {script}");
+            sandbox.assert_untouched();
+        }
+    }
+}
+
+#[test]
+fn start_files_in_a_home_with_a_reserved_character() {
+    let d = Dir::new("home");
+    let home = d.0.join(format!("h{INNER_CHAR}"));
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::write(home.join(".rush_profile"), "echo profile\n").unwrap();
+    let mut c = base(common::RUSH, &d);
+    c.env("HOME", &home).args(["-l", "-c", "echo $PATH"]);
+    let out = c.output().unwrap().stdout;
+    assert!(out.starts_with(b"profile\n"), "{}", out.escape_ascii());
+    let bin = home.join(".local/bin");
+    assert!(
+        has(&out, bin.as_os_str().as_bytes()),
+        "{}",
+        out.escape_ascii()
+    );
+}
+
+/// The function of the snapshot gets the input that rush does not search, also from a
+/// pipeline that rush runs in one process.
+#[test]
+fn the_grep_function_is_found_by_the_path_of_the_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new("grepfn");
+    let claude = d.0.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\ncat > /dev/null\necho from-function\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = d.0.to_str().unwrap();
+    let cut = home.rfind('/').unwrap();
+    let function = include_str!("fixtures/claude_grep_function.txt")
+        .replace("@CLAUDE1@", "/nonexistent/claude")
+        .replace("@CLAUDE2@", claude.to_str().unwrap())
+        .replace("@HOME@", home)
+        .replace("@BASE@", &home[cut..])
+        .replace("@PARENT@", &home[..cut]);
+    let dir = d.0.join(format!("s{INNER_CHAR}"));
+    std::fs::create_dir(&dir).unwrap();
+    let snapshot = dir.join("snapshot-zsh-1-test.sh");
+    std::fs::write(
+        &snapshot,
+        format!("unalias -a 2>/dev/null || true\n{function}\nexport PATH='/usr/bin:/bin'\n"),
+    )
+    .unwrap();
+    std::fs::write(d.0.join("bin"), b"needle\0\xff\nneedle\n").unwrap();
+    let inv = common::zsh::invocation(&snapshot, "cat bin | grep -c needle", &d.0.join("cwd"));
+    let run = |program: &str, flag: &str| {
+        base(program, &d)
+            .env("SHELL", "/bin/zsh")
+            .env("TMPDIR", &d.0)
+            .args([flag, &inv])
+            .output()
+            .unwrap()
+    };
+    let want = run("/bin/zsh", "-c");
+    assert_eq!(want.stdout, b"from-function\n");
+    let got = run(common::RUSH, "--agent-prefix");
+    assert_eq!(outcome(&got), outcome(&want));
 }
 
 #[test]
