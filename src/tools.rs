@@ -291,6 +291,10 @@ pub fn run_inproc_direct(
     io: &mut Io,
     guard_active: bool,
 ) -> Option<i32> {
+    // the tools do not know a byte that is not UTF-8: the program gets it unchanged
+    if args.iter().any(|a| crate::raw::has(a)) {
+        return None;
+    }
     let had_output = !io.buf.is_empty();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_tool(name, args, io, guard_active)

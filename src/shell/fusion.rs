@@ -2,7 +2,7 @@
 //! Only the producer can decline at dispatch. Consumers are parsed before
 //! the producer starts, so neither pipes nor command effects need replay.
 use super::{flow_status, static_name, Command, Io, Launch, Shell};
-use crate::{agent, builtins, expand, guard, sys, tools, zsh};
+use crate::{agent, builtins, expand, guard, raw, sys, tools, zsh};
 
 pub(super) struct Group {
     producer: Vec<String>,
@@ -102,7 +102,8 @@ impl Shell {
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
                 if let Some(vars) = &exported {
-                    cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+                    cmd.env_clear()
+                        .envs(vars.iter().map(|(k, v)| (k, raw::os(v))));
                 }
                 match crate::forward::Forward::new(&mut cmd, out.is_pipe()) {
                     Ok(child) => host = Some(child),
@@ -129,6 +130,7 @@ impl Shell {
         }
         let argv = self.pure_argv(sc).ok()??;
         if argv.first()?.as_str() != name
+            || argv.iter().any(|a| raw::has(a))
             || (name == "xargs" && !crate::awk_xargs::can_pipe_xargs(&argv[1..]))
             || (self.opts.zsh && builtins::needs_zsh(name, &argv[1..]))
             || (self.opts.guard && guard::check_argv(&argv) != guard::ArgvAction::Allow)

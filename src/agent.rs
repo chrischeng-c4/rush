@@ -28,6 +28,7 @@ use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::parser;
 use crate::pattern;
+use crate::raw;
 use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
 use crate::zsh;
@@ -1908,6 +1909,9 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
         trace("grep", &format!("zsh: {why}"));
         GrepRun::Zsh(None)
     };
+    if words.iter().any(|w| raw::has(w)) {
+        return zsh("an argument is not UTF-8");
+    }
     let mut a = match grep_args(&words) {
         Some(a) => a,
         None => return zsh("the flags"),
@@ -2253,14 +2257,15 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
     if name == "." && !path.contains('/') {
         return Err("`.' without slash searches PATH".into());
     }
-    let meta = std::fs::metadata(path).map_err(|_| "target not readable".to_string())?;
+    let file = raw::os(path);
+    let meta = std::fs::metadata(&file).map_err(|_| "target not readable".to_string())?;
     if !meta.is_file() {
         return Err("target is not a regular file".into());
     }
     if meta.len() > SOURCE_MAX_BYTES {
         return Err("target exceeds size cap".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| "target not readable".to_string())?;
+    let bytes = std::fs::read(&file).map_err(|_| "target not readable".to_string())?;
     let src = String::from_utf8(bytes).map_err(|_| "target is not UTF-8".to_string())?;
     Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), src))
 }
@@ -3700,7 +3705,7 @@ pub(crate) fn trace(route: &str, reason: &str) {
         if fd >= 0 {
             sys::write_all(
                 fd,
-                format!("{route}\t{}\n", reason.replace('\n', " ")).as_bytes(),
+                &raw::bytes(&format!("{route}\t{}\n", reason.replace('\n', " "))),
             );
             sys::close(fd);
         }
@@ -3738,7 +3743,10 @@ impl Diagnostic<'_> {
             let _ = write!(out, ",\"line\":{}", place.line);
         }
         let _ = write!(out, ",\"{field}\":");
-        crate::ipc::write_json_str(&crate::ipc::redact_secrets(value), &mut out);
+        // JSON is text: a byte that is not UTF-8 cannot be in it
+        let value = raw::bytes(value);
+        let value = String::from_utf8_lossy(&value);
+        crate::ipc::write_json_str(&crate::ipc::redact_secrets(&value), &mut out);
         out.push_str("}\n");
         sys::write_all(2, out.as_bytes());
         true
@@ -4807,11 +4815,8 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     sh.opts.guard = true;
     sh.arg0 = dialect.name().to_string();
     if let Some(name) = raw.get(i + 1) {
-        sh.arg0 = name.to_string_lossy().into_owned();
-        sh.positional = raw[i + 2..]
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        sh.arg0 = raw::os_string(name);
+        sh.positional = raw[i + 2..].iter().map(raw::os_string).collect();
     }
     let f = crate::form::classify_program(&prog);
     sh.start_telem("rush_inproc", "", &f);

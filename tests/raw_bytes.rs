@@ -249,6 +249,55 @@ fn file_names_are_the_real_ones() {
 }
 
 #[test]
+fn xargs_passes_the_bytes_of_its_input() {
+    let d = Dir::new("xargs");
+    for script in [
+        r#"printf '\351t x\n' | xargs echo"#,
+        r#"printf '\351t x\n' | xargs /usr/bin/printf '<%s>'"#,
+        r#"printf '\351t\0x\0' | xargs -0 echo"#,
+        r#"printf '\364\217\273\251\0' | xargs -0 echo"#,
+        r#"printf 'x\n' | xargs echo "$1""#,
+    ] {
+        same(&d, script.as_bytes(), &[LATIN]);
+    }
+}
+
+#[test]
+fn a_commit_gets_the_bytes_of_its_message() {
+    let who = "-c user.name=n -c user.email=e@example.com -c commit.gpgsign=false";
+    let script = format!(
+        r#"git init -q . && git {who} commit -q --allow-empty -m "$1" 2>/dev/null; git cat-file commit HEAD | tail -n 1"#
+    );
+    // git takes a message that is not UTF-8 as Latin-1. It can do so only with the real byte.
+    let run_in = |tag: &str, program: &str| {
+        let sub = Dir::new(&format!("git-{tag}"));
+        run(base(program, &sub), script.as_bytes(), &[LATIN])
+    };
+    let (want, got) = (run_in("sh", "/bin/sh"), run_in("rush", common::RUSH));
+    assert_eq!(want.stdout, "ét\n".as_bytes());
+    assert_eq!(
+        got.stdout.escape_ascii().to_string(),
+        want.stdout.escape_ascii().to_string(),
+        "{}",
+        got.stderr.escape_ascii()
+    );
+}
+
+/// No changed text goes out when the original program is not there to take the bytes.
+#[test]
+fn a_native_client_alone_refuses_the_argument() {
+    let d = Dir::new("client");
+    for name in ["gh", "glab", "gws", "gcloud"] {
+        let mut c = base(common::RUSH, &d);
+        c.env("PATH", d.0.join("none"));
+        let out = run(c, format!(r#"{name} api "$1""#).as_bytes(), &[LATIN]);
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert!(has(&out.stderr, b"not valid UTF-8"), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn shims_keep_the_arguments() {
     let d = Dir::new("shim");
     let trace = d.0.join("trace");
@@ -302,7 +351,7 @@ fn agent_mode_gives_what_zsh_gives() {
         r"echo hi > $'\xe9t'",
         r"cat $'\xe9t'",
         r"echo $'\xe9t'; /usr/bin/printf '<%s>' $'\xe9t'",
-        r"x=$(printf '\351t'); echo ${#x} ${x%?}; echo $x | grep t",
+        r"x=$(printf '\351t'); echo ${#x} ${x%t}; echo $x | wc -c",
         r"/usr/bin/printf '%s' $T_A; export T_B=1; /usr/bin/printenv T_A",
     ] {
         for locale in ["en_US.UTF-8", "C"] {

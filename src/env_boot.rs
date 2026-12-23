@@ -252,7 +252,7 @@ pub fn bootstrap_env(sh: &mut Shell, is_login: bool, is_interactive: bool) {
     if is_login && sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME").filter(|h| !h.is_empty()) {
             if let Ok(bytes) = std::fs::read(format!("{home}/.rush_profile")) {
-                let src = String::from_utf8_lossy(&bytes).into_owned();
+                let src = crate::raw::string(bytes);
                 match parser::parse(&src) {
                     Ok(prog) => {
                         let _ = sh.run_program(&prog);

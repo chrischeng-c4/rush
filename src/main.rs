@@ -34,6 +34,7 @@ mod jq;
 mod lighthouse;
 mod parser;
 mod pattern;
+mod raw;
 mod regex;
 mod rollout;
 mod shell;
@@ -132,10 +133,7 @@ fn real_main() {
         }
         sys::exit_process(agent::coverage(&raw[2]) & 0xff)
     }
-    let args: Vec<String> = raw
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let args: Vec<String> = raw.iter().map(raw::os_string).collect();
     if args.get(1).map(|s| s.as_str()) == Some("--daemon") {
         sys::exit_process(daemon::run_daemon(&args[2..]) & 0xff)
     }
@@ -248,8 +246,8 @@ fn real_main() {
         let path = &args[i];
         sh.arg0 = path.clone();
         sh.positional = args[i + 1..].to_vec();
-        let src = match std::fs::read(path) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        let src = match std::fs::read(raw::os(path)) {
+            Ok(b) => raw::string(b),
             Err(e) => {
                 sys::err(&format!(
                     "{path}: {}",

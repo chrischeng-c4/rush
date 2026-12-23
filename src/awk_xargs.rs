@@ -29,6 +29,7 @@
 //!   execution; in guarded mode a denial immediately blocks via `crate::agent::blocked`.
 
 use crate::forward::{exit_status_code, Forward};
+use crate::raw;
 use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
@@ -1421,7 +1422,7 @@ fn tokenize_xargs_input(data: &[u8]) -> Result<Vec<String>, &'static str> {
                 }
             }
         }
-        tokens.push(String::from_utf8_lossy(&tok).into_owned());
+        tokens.push(raw::string(tok));
     }
     Ok(tokens)
 }
@@ -1436,7 +1437,7 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
         if i > 0 {
             io.write(b" ");
         }
-        io.str(a);
+        io.text(a);
     }
     if !no_nl {
         io.write(b"\n");
@@ -1446,8 +1447,9 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
 
 fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
     io.flush();
-    let mut cmd = ProcessCommand::new(&argv[0]);
-    cmd.args(&argv[1..]).stdin(Stdio::null());
+    let mut cmd = ProcessCommand::new(raw::os(&argv[0]));
+    cmd.args(argv[1..].iter().map(|a| raw::os(a)))
+        .stdin(Stdio::null());
     if io.capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
         match cmd.output() {
@@ -1581,7 +1583,7 @@ impl NulBatch {
                     // BSD ignores empty records. A final unterminated record counts.
                     for item in text.split_terminator('\0') {
                         if !cfg!(target_os = "macos") || !item.is_empty() {
-                            argv.push(item.to_owned());
+                            argv.push(raw::text(item.as_bytes()).into_owned());
                         }
                     }
                     if argv.len() == initial && (cfg!(target_os = "macos") || cfg.no_run_if_empty) {

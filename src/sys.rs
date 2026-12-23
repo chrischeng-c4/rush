@@ -1,5 +1,6 @@
 //! Thin wrappers over libc calls.
 
+use crate::raw;
 use std::ffi::{CStr, CString};
 
 /// Flush LLVM source-based coverage counters when built under `cargo llvm-cov`.
@@ -67,7 +68,7 @@ pub fn err(msg: &str) {
     s.push_str("rush: ");
     s.push_str(msg);
     s.push('\n');
-    write_all(2, s.as_bytes());
+    write_all(2, &raw::bytes(&s));
 }
 
 /// Write a message to standard error with no prefix.
@@ -75,13 +76,15 @@ pub fn err_raw(msg: &str) {
     let mut s = String::with_capacity(msg.len() + 1);
     s.push_str(msg);
     s.push('\n');
-    write_all(2, s.as_bytes());
+    write_all(2, &raw::bytes(&s));
 }
 
+/// A string for the system: the bytes that `s` stands for (see `raw`).
 pub fn cstr(s: &str) -> CString {
-    match CString::new(s) {
+    let bytes = raw::bytes(s);
+    match CString::new(&*bytes) {
         Ok(c) => c,
-        Err(_) => CString::new(s.replace('\0', "")).unwrap(),
+        Err(_) => CString::new(raw::bytes(&s.replace('\0', "")).into_owned()).unwrap(),
     }
 }
 
@@ -217,6 +220,10 @@ impl Io {
     pub fn str(&mut self, s: &str) {
         self.write(s.as_bytes());
     }
+    /// Text of the shell: the bytes that it stands for (see `raw`).
+    pub fn text(&mut self, s: &str) {
+        self.write(&raw::bytes(s));
+    }
     pub fn flush(&mut self) {
         if self.buf.is_empty() {
             return;
@@ -287,7 +294,7 @@ pub fn seek_start(fd: i32) {
 
 /// True if this process may read the file.
 pub fn readable(path: &str) -> bool {
-    std::ffi::CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::R_OK) == 0 })
+    unsafe { libc::access(cstr(path).as_ptr(), libc::R_OK) == 0 }
 }
 
 /// Outcome of an APFS Copy-on-Write `clonefileat` attempt.

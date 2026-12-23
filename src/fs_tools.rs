@@ -7,6 +7,7 @@
 //! excluded, binary files, or overwrite cases so the shell falls back transparently
 //! to the system binary.
 
+use crate::raw;
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
 use crate::tools::{is_dir, is_reg, msg, open_read, stat};
@@ -1358,7 +1359,7 @@ fn split_name_ext(name: &str) -> (&str, Option<&str>) {
 }
 
 fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32> {
-    let dst_str = dst.to_string_lossy();
+    let dst_str = raw::os_string(dst);
     let c_src = sys::cstr(src);
     let c_dst = sys::cstr(&dst_str);
 
@@ -1409,11 +1410,11 @@ fn move_path_to_trash(
 
     for attempt in 0u32..10_000 {
         let candidate = if attempt == 0 {
-            trash_dir.join(base_name)
+            trash_dir.join(raw::os(base_name))
         } else if let Some(ext) = ext {
-            trash_dir.join(format!("{stem}-{secs}-{attempt}.{ext}"))
+            trash_dir.join(raw::os(&format!("{stem}-{secs}-{attempt}.{ext}")))
         } else {
-            trash_dir.join(format!("{base_name}-{secs}-{attempt}"))
+            trash_dir.join(raw::os(&format!("{base_name}-{secs}-{attempt}")))
         };
 
         match atomic_move_no_overwrite(trimmed, &candidate) {
@@ -1427,7 +1428,7 @@ fn move_path_to_trash(
                 let status = std::process::Command::new("/bin/mv")
                     .arg("-n")
                     .arg("--")
-                    .arg(trimmed)
+                    .arg(raw::os(trimmed))
                     .arg(&candidate)
                     .status()
                     .map_err(|e| format!("failed to run /bin/mv: {e}"))?;
@@ -1449,7 +1450,7 @@ fn move_path_to_trash(
 }
 
 fn is_dir_empty(path: &str) -> Result<bool, std::io::Error> {
-    let mut entries = std::fs::read_dir(path)?;
+    let mut entries = std::fs::read_dir(raw::os(path))?;
     Ok(entries.next().is_none())
 }
 

@@ -2,9 +2,11 @@
 
 use crate::arith::parse_int;
 use crate::parser;
+use crate::raw;
 use crate::shell::{catch_signal, Flow, Shell, Var, R};
 use crate::sys::{self, Io};
 use crate::zsh;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 pub const NAMES: &[&str] = &[
@@ -179,14 +181,14 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         "pwd" => {
             if args.first().map(|s| s.as_str()) == Some("-P") {
                 match std::env::current_dir() {
-                    Ok(d) => io.str(&d.to_string_lossy()),
+                    Ok(d) => io.write(d.as_os_str().as_bytes()),
                     Err(e) => return fail("pwd", &e.to_string()),
                 }
             } else {
                 let p = sh.var_str("PWD").to_string();
-                io.str(&p);
+                io.text(&p);
             }
-            io.str("\n");
+            io.text("\n");
             Ok(0)
         }
         "export" | "readonly" => export(sh, name, args, io),
@@ -307,7 +309,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                     libc::umask(m);
                     m
                 };
-                io.str(&umask_text(sh, m));
+                io.text(&umask_text(sh, m));
                 Ok(0)
             }
             Some(a) => match u32::from_str_radix(a, 8) {
@@ -326,7 +328,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                 let mut names: Vec<&String> = sh.aliases.keys().collect();
                 names.sort();
                 for n in names {
-                    io.str(&format!("alias {n}={}\n", quote(&sh.aliases[n])));
+                    io.text(&format!("alias {n}={}\n", quote(&sh.aliases[n])));
                 }
                 return Ok(0);
             }
@@ -337,7 +339,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                         sh.aliases.insert(n.to_string(), v.to_string());
                     }
                     _ => match sh.aliases.get(a.as_str()) {
-                        Some(v) => io.str(&format!("alias {a}={}\n", quote(v))),
+                        Some(v) => io.text(&format!("alias {a}={}\n", quote(v))),
                         None => {
                             sys::err(&format!("alias: {a}: not found"));
                             st = 1;
@@ -364,8 +366,8 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                 let mut v: Vec<&String> = sh.path_cache.values().collect();
                 v.sort();
                 for p in v {
-                    io.str(p);
-                    io.str("\n");
+                    io.text(p);
+                    io.text("\n");
                 }
             } else {
                 for a in args {
@@ -382,12 +384,12 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                 sh.reap_jobs();
                 for j in &sh.job_table {
                     let state = if j.stopped { "Stopped" } else { "Running" };
-                    io.str(&format!("[{}]  {state:<9} {}\n", j.id, j.cmd));
+                    io.text(&format!("[{}]  {state:<9} {}\n", j.id, j.cmd));
                 }
                 return Ok(0);
             }
             for (i, pid) in sh.jobs.iter().enumerate() {
-                io.str(&format!("[{}] {pid}\n", i + 1));
+                io.text(&format!("[{}] {pid}\n", i + 1));
             }
             Ok(0)
         }
@@ -521,8 +523,7 @@ fn zsh_kill(args: &[String]) -> i32 {
 // ---------- echo and printf ----------
 
 /// Decode backslash escapes. Returns false if `\c` asked to stop the output.
-fn unescape(s: &str, out: &mut Vec<u8>, echo_style: bool) -> bool {
-    let b = s.as_bytes();
+fn unescape(b: &[u8], out: &mut Vec<u8>, echo_style: bool) -> bool {
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'\\' || i + 1 >= b.len() {
@@ -613,7 +614,7 @@ fn echo_sh(args: &[String], io: &mut Io) -> R {
         if k > 0 {
             out.push(b' ');
         }
-        let b = a.as_bytes();
+        let b = raw::bytes(a);
         let mut i = 0;
         while i < b.len() {
             if b[i] != b'\\' || i + 1 >= b.len() {
@@ -706,7 +707,7 @@ fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
             if k > 0 {
                 io.write(b" ");
             }
-            io.write(a.as_bytes());
+            io.text(a);
         }
     } else {
         let mut out = Vec::new();
@@ -714,7 +715,7 @@ fn echo(args: &[String], io: &mut Io, zsh: bool) -> R {
             if k > 0 {
                 out.push(b' ');
             }
-            if !unescape(a, &mut out, true) {
+            if !unescape(&raw::bytes(a), &mut out, true) {
                 newline = false;
                 break;
             }
@@ -763,7 +764,10 @@ fn c_format(spec: &str, conv: u8, arg: &str, st: &mut i32) -> Vec<u8> {
             let v: i64 = if arg.is_empty() {
                 0
             } else if let Some(rest) = arg.strip_prefix('\'').or_else(|| arg.strip_prefix('"')) {
-                rest.chars().next().map(|c| c as i64).unwrap_or(0)
+                rest.chars()
+                    .next()
+                    .map(|c| raw::byte(c).map_or(c as i64, i64::from))
+                    .unwrap_or(0)
             } else {
                 match parse_int(arg.trim()) {
                     Some(v) => v,
@@ -818,7 +822,7 @@ fn printf(args: &[String], io: &mut Io) -> R {
         args = &args[1..];
     }
     let fmt = match args.first() {
-        Some(f) => f.as_bytes(),
+        Some(f) => raw::bytes(f),
         None => {
             sys::err("printf: usage: printf format [arguments]");
             return Ok(2);
@@ -873,8 +877,7 @@ fn printf(args: &[String], io: &mut Io) -> R {
                         }
                         _ => {}
                     }
-                    let seq = String::from_utf8_lossy(&fmt[start..end]).into_owned();
-                    unescape(&seq, &mut out, false);
+                    unescape(&fmt[start..end], &mut out, false);
                     i = end;
                 } else {
                     out.push(b'\\');
@@ -952,18 +955,19 @@ fn printf(args: &[String], io: &mut Io) -> R {
                     let mut bytes: Vec<u8> = Vec::new();
                     let mut stop = false;
                     match conv {
-                        b'b' => stop = !unescape(&a, &mut bytes, true),
-                        b'q' => bytes = quote(&a).into_bytes(),
-                        _ => bytes = a.into_bytes(),
+                        b'b' => stop = !unescape(&raw::bytes(&a), &mut bytes, true),
+                        b'q' => bytes = raw::bytes(&quote(&a)).into_owned(),
+                        _ => bytes = raw::bytes(&a).into_owned(),
                     }
                     if let Some(p) = prec {
                         // the precision counts characters
-                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        let s = raw::text(&bytes);
                         if s.chars().count() > p {
-                            bytes = s.chars().take(p).collect::<String>().into_bytes();
+                            let cut: String = s.chars().take(p).collect();
+                            bytes = raw::bytes(&cut).into_owned();
                         }
                     }
-                    let chars = String::from_utf8_lossy(&bytes).chars().count();
+                    let chars = raw::text(&bytes).chars().count();
                     pad(&bytes, chars, width, left, &mut out);
                     if stop {
                         io.write(&out);
@@ -973,7 +977,7 @@ fn printf(args: &[String], io: &mut Io) -> R {
                 b'c' => {
                     let a = next(&mut rest);
                     let s: String = a.chars().take(1).collect();
-                    pad(s.as_bytes(), s.chars().count(), width, left, &mut out);
+                    pad(&raw::bytes(&s), s.chars().count(), width, left, &mut out);
                 }
                 b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'e' | b'E' | b'f' | b'F' | b'g'
                 | b'G' => {
@@ -1003,7 +1007,7 @@ fn printf(args: &[String], io: &mut Io) -> R {
 
 fn file_test(op: u8, path: &str) -> bool {
     if op == b'L' || op == b'h' {
-        return std::fs::symlink_metadata(path)
+        return std::fs::symlink_metadata(raw::os(path))
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
     }
@@ -1016,7 +1020,7 @@ fn file_test(op: u8, path: &str) -> bool {
         let c = sys::cstr(path);
         return unsafe { libc::access(c.as_ptr(), mode) == 0 };
     }
-    let m = match std::fs::metadata(path) {
+    let m = match std::fs::metadata(raw::os(path)) {
         Ok(m) => m,
         Err(_) => return false,
     };
@@ -1090,8 +1094,12 @@ pub(crate) fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
         "-gt" => num(a)? > num(b)?,
         "-ge" => num(a)? >= num(b)?,
         "-nt" | "-ot" => {
-            let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
-            let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+            let ma = std::fs::metadata(raw::os(a))
+                .and_then(|m| m.modified())
+                .ok();
+            let mb = std::fs::metadata(raw::os(b))
+                .and_then(|m| m.modified())
+                .ok();
             match (ma, mb) {
                 (Some(x), Some(y)) => {
                     if op == "-nt" {
@@ -1105,7 +1113,7 @@ pub(crate) fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
                 _ => false,
             }
         }
-        "-ef" => match (std::fs::metadata(a), std::fs::metadata(b)) {
+        "-ef" => match (std::fs::metadata(raw::os(a)), std::fs::metadata(raw::os(b))) {
             (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
             _ => false,
         },
@@ -1246,7 +1254,7 @@ fn current_pwd(sh: &Shell) -> String {
         return p.to_string();
     }
     std::env::current_dir()
-        .map(|d| d.to_string_lossy().into_owned())
+        .map(raw::os_string)
         .unwrap_or_default()
 }
 
@@ -1295,7 +1303,7 @@ fn chdir_to(
             return Ok(Err(1));
         }
         new = std::env::current_dir()
-            .map(|d| d.to_string_lossy().into_owned())
+            .map(raw::os_string)
             .unwrap_or(logical);
     }
     sh.set_var("OLDPWD", old)?;
@@ -1355,8 +1363,8 @@ fn cd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     match chdir_to(sh, &target, physical, "cd")? {
         Ok(new) => {
             if print {
-                io.str(&new);
-                io.str("\n");
+                io.text(&new);
+                io.text("\n");
             }
             Ok(0)
         }
@@ -1379,19 +1387,19 @@ fn print_dir_stack(sh: &Shell, io: &mut Io, long: bool, per_line: bool, numbered
             shorten_home(d, home)
         };
         if numbered {
-            io.str(&format!(" {i}  {shown}\n"));
+            io.text(&format!(" {i}  {shown}\n"));
         } else if per_line {
-            io.str(&shown);
-            io.str("\n");
+            io.text(&shown);
+            io.text("\n");
         } else {
             if i > 0 {
-                io.str(" ");
+                io.text(" ");
             }
-            io.str(&shown);
+            io.text(&shown);
         }
     }
     if !per_line && !numbered {
-        io.str("\n");
+        io.text("\n");
     }
 }
 
@@ -1600,13 +1608,13 @@ fn history_cmd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         }
         let start = entries.len().saturating_sub(n);
         for (i, line) in entries[start..].iter().enumerate() {
-            io.str(&format!("{:>5}  {line}\n", start + i + 1));
+            io.text(&format!("{:>5}  {line}\n", start + i + 1));
         }
         return Ok(0);
     }
     let entries = load_history_entries(sh);
     for (i, line) in entries.iter().enumerate() {
-        io.str(&format!("{:>5}  {line}\n", i + 1));
+        io.text(&format!("{:>5}  {line}\n", i + 1));
     }
     Ok(0)
 }
@@ -1627,7 +1635,7 @@ fn export(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             .collect();
         list.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in list {
-            io.str(&format!("{name} {k}={}\n", quote(&v.val)));
+            io.text(&format!("{name} {k}={}\n", quote(&v.val)));
         }
         return Ok(0);
     }
@@ -1698,7 +1706,7 @@ fn set(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         let mut list: Vec<(&String, &Var)> = sh.vars.iter().collect();
         list.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in list {
-            io.str(&format!("{k}={}\n", quote(&v.val)));
+            io.text(&format!("{k}={}\n", quote(&v.val)));
         }
         return Ok(0);
     }
@@ -1738,7 +1746,7 @@ fn set(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
                         ("pipefail", sh.opts.pipefail),
                         ("xtrace", sh.opts.xtrace),
                     ] {
-                        io.str(&format!("{n:<15}\t{}\n", if v { "on" } else { "off" }));
+                        io.text(&format!("{n:<15}\t{}\n", if v { "on" } else { "off" }));
                     }
                     i += 1;
                 }
@@ -1779,20 +1787,23 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     let search_cwd_first = !(sh.opts.zsh && name == ".");
     if !file.contains('/')
         && (!search_cwd_first
-            || std::fs::metadata(file)
+            || std::fs::metadata(raw::os(file))
                 .map(|m| !m.is_file())
                 .unwrap_or(true))
     {
         for dir in sh.var_str("PATH").split(':') {
             let p = format!("{dir}/{file}");
-            if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+            if std::fs::metadata(raw::os(&p))
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
                 path = p;
                 break;
             }
         }
     }
-    let src = match std::fs::read(&path) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+    let src = match std::fs::read(raw::os(&path)) {
+        Ok(b) => raw::string(b),
         Err(e) => {
             sys::err(&format!(
                 "{name}: {file}: {}",
@@ -1831,14 +1842,14 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
 fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
     if let Some(v) = sh.aliases.get(name) {
         if verbose {
-            io.str(&format!("{name} is an alias for {v}\n"));
+            io.text(&format!("{name} is an alias for {v}\n"));
         } else {
-            io.str(&format!("alias {name}={}\n", quote(v)));
+            io.text(&format!("alias {name}={}\n", quote(v)));
         }
         return true;
     }
     if sh.funcs.contains_key(name) {
-        io.str(&if verbose {
+        io.text(&if verbose {
             format!("{name} is a function\n")
         } else {
             format!("{name}\n")
@@ -1846,7 +1857,7 @@ fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
         return true;
     }
     if is_builtin(name) {
-        io.str(&if verbose {
+        io.text(&if verbose {
             format!("{name} is a shell builtin\n")
         } else {
             format!("{name}\n")
@@ -1858,7 +1869,7 @@ fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
         if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
             return false;
         }
-        io.str(&if verbose {
+        io.text(&if verbose {
             format!("{name} is {name}\n")
         } else {
             format!("{name}\n")
@@ -1867,7 +1878,7 @@ fn describe(sh: &mut Shell, name: &str, verbose: bool, io: &mut Io) -> bool {
     }
     match sh.resolve(name) {
         Some(p) => {
-            io.str(&if verbose {
+            io.text(&if verbose {
                 format!("{name} is {p}\n")
             } else {
                 format!("{p}\n")
@@ -1980,7 +1991,7 @@ fn read(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         }
         line.push(c);
     }
-    let text = String::from_utf8_lossy(&line).into_owned();
+    let text = raw::string(line);
     let ifs = match sh.vars.get("IFS") {
         Some(v) => v.val.clone(),
         None => " \t\n".to_string(),
@@ -2112,7 +2123,7 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         let mut list: Vec<(&i32, &String)> = sh.traps.iter().collect();
         list.sort();
         for (n, c) in list {
-            io.str(&format!("trap -- {} {}\n", quote(c), sig_name(*n)));
+            io.text(&format!("trap -- {} {}\n", quote(c), sig_name(*n)));
         }
         return Ok(0);
     }
@@ -2380,14 +2391,14 @@ pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
         let mut found = false;
         if name.contains('/') {
             if is_exec_file(name) {
-                io.str(name);
-                io.str("\n");
+                io.text(name);
+                io.text("\n");
                 found = true;
             }
         } else {
             if zsh::ZSH_RESERVED_WORDS.contains(&name.as_str()) {
-                io.str(name);
-                io.str(": shell reserved word\n");
+                io.text(name);
+                io.text(": shell reserved word\n");
                 found = true;
                 if !all {
                     continue;
@@ -2396,8 +2407,8 @@ pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
             if zsh::BUILTINS.contains(&name.as_str())
                 && !zsh::ZSH_RESERVED_WORDS.contains(&name.as_str())
             {
-                io.str(name);
-                io.str(": shell built-in command\n");
+                io.text(name);
+                io.text(": shell built-in command\n");
                 found = true;
                 if !all {
                     continue;
@@ -2413,8 +2424,8 @@ pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
                         format!("{dir}/{name}")
                     };
                     if is_exec_file(&candidate) {
-                        io.str(&candidate);
-                        io.str("\n");
+                        io.text(&candidate);
+                        io.text("\n");
                         found = true;
                         if !all {
                             break;
@@ -2424,8 +2435,8 @@ pub(crate) fn zsh_which(sh: &Shell, args: &[String], io: &mut Io) -> R {
             }
         }
         if !found {
-            io.str(name);
-            io.str(" not found\n");
+            io.text(name);
+            io.text(" not found\n");
             status = 1;
         }
     }

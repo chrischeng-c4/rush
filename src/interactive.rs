@@ -209,7 +209,7 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     if sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME") {
             if let Ok(b) = std::fs::read(format!("{home}/.rushrc")) {
-                let src = String::from_utf8_lossy(&b).into_owned();
+                let src = crate::raw::string(b);
                 if let Some(st) = run_source(sh, &src, true).filter(|_| false) {
                     return st;
                 }
@@ -312,7 +312,7 @@ pub fn run_stream(sh: &mut Shell) -> i32 {
             buf.clear();
             continue;
         }
-        let src = String::from_utf8_lossy(&buf).into_owned();
+        let src = crate::raw::text(&buf).into_owned();
         if !eof {
             if let Err(e) = parser::parse(&src) {
                 if e.incomplete {

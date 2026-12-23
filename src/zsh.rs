@@ -1,6 +1,7 @@
 //! What agent prefix mode does as zsh does: the place that a message names, the text of
 //! the messages, the names that only zsh knows, and the order of the files of a glob.
 
+use crate::raw;
 use crate::sys;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -77,13 +78,30 @@ fn prefix(p: &Place, builtin: Option<&str>) -> String {
 fn visible(text: &str) -> Vec<u8> {
     let get = |name: &str| std::env::var(name).ok();
     let bytes = !text.is_ascii() && c_ctype(&get);
-    if !bytes && !text.bytes().any(|b| b.is_ascii_control()) {
+    let odd = raw::has(text);
+    if !bytes && !odd && !text.bytes().any(|b| b.is_ascii_control()) {
         return text.as_bytes().to_vec();
     }
     let mut out = Vec::with_capacity(text.len());
-    for b in text.bytes() {
+    let real = raw::bytes(text);
+    // in a locale with UTF-8 zsh shows each byte that is not in a character
+    let mut invalid = vec![false; if odd && !bytes { real.len() } else { 0 }];
+    if !invalid.is_empty() {
+        let mut at = 0;
+        for c in text.chars() {
+            match raw::byte(c) {
+                Some(_) => {
+                    invalid[at] = true;
+                    at += 1;
+                }
+                None => at += c.len_utf8(),
+            }
+        }
+    }
+    for (i, &b) in real.iter().enumerate() {
         // zsh on macOS shows these bytes of the upper half so, and no other
-        let high = bytes && (matches!(b, 0x80..=0x9f) || b == 0xad);
+        let high =
+            bytes && (matches!(b, 0x80..=0x9f) || b == 0xad) || invalid.get(i).is_some_and(|x| *x);
         if !high && !b.is_ascii_control() {
             out.push(b);
             continue;
@@ -501,10 +519,7 @@ pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>, 
             libc::strcoll(b, a)
         }
     }
-    let owned: Vec<CString> = names
-        .iter()
-        .map(|n| CString::new(n.as_str()).unwrap_or_default())
-        .collect();
+    let owned: Vec<CString> = names.iter().map(|n| sys::cstr(n)).collect();
     let mut keys: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
     let set = |category: i32, value: &str| {
         let v = CString::new(value).unwrap_or_default();
@@ -539,6 +554,7 @@ pub fn sort_glob(names: &mut Vec<String>, get: &dyn Fn(&str) -> Option<String>, 
     *names = keys
         .iter()
         .rev()
-        .map(|k| unsafe { CStr::from_ptr(*k) }.to_string_lossy().into_owned())
+        .map(|k| unsafe { CStr::from_ptr(*k) }.to_bytes())
+        .map(|b| raw::text(b).into_owned())
         .collect();
 }

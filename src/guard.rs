@@ -1424,11 +1424,12 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
 fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
-    let raw = Path::new(operand);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
+    let operand_os = crate::raw::os(operand);
+    let path = Path::new(&*operand_os);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        cwd.join(raw)
+        cwd.join(path)
     };
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
     if operand.ends_with('/') {

@@ -1,5 +1,6 @@
 //! Shell pattern matching and pathname expansion.
 
+use crate::raw;
 use std::os::unix::ffi::OsStrExt;
 
 pub fn has_glob(s: &str) -> bool {
@@ -226,7 +227,7 @@ fn comp_has_meta(c: &str) -> bool {
 }
 
 fn exists(path: &str) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+    std::fs::symlink_metadata(raw::os(path)).is_ok()
 }
 
 /// How the names of a folder are read and ordered.
@@ -251,13 +252,22 @@ fn widen(s: &[u8]) -> impl Iterator<Item = char> + '_ {
     })
 }
 
+/// The order of the bytes of the names.
+fn sort(names: &mut [String]) {
+    if names.iter().any(|n| raw::has(n)) {
+        names.sort_by(|a, b| raw::bytes(a).cmp(&raw::bytes(b)));
+    } else {
+        names.sort();
+    }
+}
+
 fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
     let comp = comps[0];
     let last = comps.len() == 1;
     if comp.is_empty() {
         // a trailing slash, or a doubled slash
         if last {
-            if std::fs::metadata(if prefix.is_empty() { "." } else { prefix })
+            if std::fs::metadata(raw::os(if prefix.is_empty() { "." } else { prefix }))
                 .map(|m| m.is_dir())
                 .unwrap_or(false)
             {
@@ -291,7 +301,7 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         glob_rec(prefix, &comps[next..], read, out);
         // Match one or more real (non-symlink, non-hidden) directories
         let dir = if prefix.is_empty() { "." } else { prefix };
-        let rd = match std::fs::read_dir(dir) {
+        let rd = match std::fs::read_dir(raw::os(dir)) {
             Ok(r) => r,
             Err(_) => return,
         };
@@ -303,11 +313,11 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
                 continue;
             }
             if e.file_type().is_ok_and(|ft| ft.is_dir()) {
-                subdirs.push(String::from_utf8_lossy(bytes).into_owned());
+                subdirs.push(raw::text(bytes).into_owned());
             }
         }
         if !read.as_found {
-            subdirs.sort();
+            sort(&mut subdirs);
         }
         for n in subdirs {
             glob_rec(&format!("{prefix}{n}/"), &comps[next - 1..], read, out);
@@ -315,12 +325,12 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         return;
     }
     let dir = if prefix.is_empty() { "." } else { prefix };
-    let rd = match std::fs::read_dir(dir) {
+    let rd = match std::fs::read_dir(raw::os(dir)) {
         Ok(r) => r,
         Err(_) => return,
     };
     let pat: Vec<char> = if read.bytes {
-        widen(comp.as_bytes()).collect()
+        widen(&raw::bytes(comp)).collect()
     } else {
         comp.chars().collect()
     };
@@ -333,7 +343,7 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         if bytes.first() == Some(&b'.') && !dot_ok {
             continue;
         }
-        let name = String::from_utf8_lossy(bytes);
+        let name = raw::text(bytes);
         chars.clear();
         if read.bytes && !bytes.is_ascii() {
             chars.extend(widen(bytes));
@@ -345,7 +355,7 @@ fn glob_rec(prefix: &str, comps: &[&str], read: Read, out: &mut Vec<String>) {
         }
     }
     if !read.as_found {
-        names.sort();
+        sort(&mut names);
     }
     for n in names {
         let path = format!("{prefix}{n}");
