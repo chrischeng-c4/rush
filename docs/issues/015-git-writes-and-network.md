@@ -44,7 +44,7 @@
 - [x] 有 hooks（`.git/hooks`、`core.hooksPath`）時：不接手，交給 `git`；測試驗證。
 - [x] 有簽章設定（`commit.gpgsign`、`tag.gpgsign`、`-S`/`--gpg-sign`）時：不接手，交給 `git`；測試驗證。
 - [x] `index.lock` 存在時：與 `git` 相同的錯誤與結束狀態（exit 128）；測試驗證。
-- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git push --mirror` / `--prune` / `+refspec`、`git checkout -- <路徑>` / `-f` / `--force`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。長選項的縮寫（git 接受唯一的前綴，例如 `--mirr`、`--del`）視同完整的選項。
+- [x] 會遺失工作或改變遠端的形式，guard 必須看得到（已實作於 `src/guard.rs`，並在 `tests/agent_guard.rs` 與 `tests/git_write_parity.rs` 驗證）：`git reset --hard`、`git clean -f`、`git push --force` / `-f` / `--force-with-lease` / `--delete` / `-d` / `:branch` refspec、`git branch -D` / `--delete --force`、`git push --mirror` / `--prune` / `+refspec`、`git checkout -- <路徑>` / `-f` / `--force`、`git switch --discard-changes` / `-f` / `--force`、`git worktree remove --force` / `-f`。長選項的縮寫（git 接受唯一的前綴，例如 `--mirr`、`--del`）視同完整的選項。例外：以完整分支名稱和完整 commit id 限定的 `--force-with-lease` 會放行，見 [README](../../README.md#guard)（[#225](https://github.com/chrischeng-c4/rush/issues/225)）。
 - [x] 實作形式與範圍記錄於本 issue（見下）。
 - [x] `RUSH_TOOL_STRICT=1` 下，接手的形式不印出 `not an in-process form`。
 

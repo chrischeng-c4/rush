@@ -359,10 +359,23 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 guard 只判斷執行前看得到的內容，看不到時放行。Rush 自己執行命令時，會再用展開後的參數檢查一次。
 
+**改寫或刪除遠端分支。** `git push` 帶 `--force`、`-f`、`--delete`、`-d`、`--mirror`、`--prune`、`+refspec` 或 `:分支` 會被拒絕。唯一放行的形式是每個分支都寫明完整名稱與完整 commit id（[#225](https://github.com/chrischeng-c4/rush/issues/225)），遠端分支有變動時 git 會拒絕：
+
+```sh
+git push --force-with-lease=refs/heads/<分支>:<完整 commit id> origin :refs/heads/<分支>        # 刪除
+git push --force-with-lease=refs/heads/<分支>:<完整 commit id> origin <來源>:refs/heads/<分支>  # 改寫
+```
+
+- 一次可以處理多個分支，每個目的地都要有自己的 `--force-with-lease`。可加 `--atomic`、`--dry-run`（`-n`）、`--quiet`（`-q`）、`--verbose`（`-v`）、`--porcelain`、`--progress`。
+- `main`、`master`、tag、短名稱和縮寫的 commit id 仍會被拒絕，也不能混用上面的強制選項。`--force` 和 `+` 會讓 git 忽略 `--force-with-lease`。
+- guard 分不出指令是使用者以 `!` 輸入還是由 agent 執行，所以這個規則對兩者相同。預設分支不叫 `main` 或 `master` 時，guard 認不出來，請在遠端設定分支保護。
+
 拒絕訊息是單行，有較安全的做法時會一併寫出：
 
 - `git reset --hard`：可改用 `git reset --keep`。未提交的修改會被覆蓋時它會停下。它仍會移動目前的 branch，不保護 commit。
 - `git clean -f`：可先用 `git clean -n` 列出檔案。`-f` 仍會被拒絕。
+
+多數命令在執行前就檢查完，拒絕時整段都沒有執行。參數要展開後才知道的（例如 `git push "$opt"`），前面的命令可能已經執行，訊息結尾會加上 `; commands before it may already have run`。
 
 guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執行時才知道），只要文字裡有受管制的字就拒絕，`echo` 的字串和 here-document 的內容也算。訊息會列出觸發的字和原因。請拆成較簡單的命令，命令名稱直接寫出來。
 
