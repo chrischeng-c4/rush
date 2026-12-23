@@ -65,6 +65,20 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 7. `diff`：`git diff --name-only`、`--name-status`、`--stat`、純文字 Myers unified diff（遇 binary、rename、CRLF、`.gitattributes` 或不確定縮排 heuristic 時回退）。
 8. `log`：`git log --oneline -20`、`-n N`、`--format=...`/`--pretty=...`、`--no-merges`、`a..b`。
 9. `grep`：`git grep [-n] [-l] [-i] [-F] [-E] [-G] [-c] [-h] [-e] pattern [-- path...]`。
+
+### 版本與路徑的判斷（[#221](https://github.com/chrischeng-c4/rush/issues/221)、[#234](https://github.com/chrischeng-c4/rush/issues/234)）
+
+`git diff nonesuch` 在官方 git 是錯誤（128）。rush 原本把它當成沒有符合的路徑，沒有輸出就回傳 0，會讓人以為沒有差異。規則由官方 git 2.54 的行為歸納，`diff`、`grep`、`log`、`show` 共用。任何一條不成立，就交給官方 git 產生錯誤訊息：
+
+- **沒有 `--`：** 前面的詞是版本，而且工作目錄沒有同名的檔案（檔案也可能叫 `HEAD`）。遇到第一個路徑後，之後的詞都必須是存在的檔案，即使它也是版本名稱。
+- **有 `--`：** 前面的詞都必須是版本，後面的都是路徑，不必存在。
+- `diff` 最多兩個版本；`a..b` 只能單獨出現。
+- **結尾是 `/` 的路徑**只對應資料夾裡的檔案。不是資料夾，或是子模組時，交給官方 git。
+- `rev-parse --short` 必須剛好有一個版本，和 `--verify` 相同。
+- `--format=<名稱>` 沒有 `%`，也不是 `oneline`、`short`、`medium`、`full`、`fuller` 時交給官方 git，因為官方接受縮寫和大寫。
+
+bare repo 沒有工作目錄，不檢查同名的檔案。
+
 - `libz.1.dylib` 僅透過 `dlopen` 動態載入（`otool -L` 僅連結 `/usr/lib/libSystem.B.dylib`）。
 - 管線輸出 >64KiB 時（`Mode::NoWait`）透過 `Shell::finish_buffered_launch` fork 子程序寫入，避免 pipe deadlock。
 
