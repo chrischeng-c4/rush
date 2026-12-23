@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -64,7 +65,7 @@ pub fn subcommand(args: &[String]) -> String {
     while let Some(a) = args.get(i) {
         match a.as_str() {
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
-            | "--config-env" | "--attr-source" => i += 2,
+            | "--config-env" | "--attr-source" | "--shallow-file" => i += 2,
             _ if a.starts_with('-') => i += 1,
             _ => return a.clone(),
         }
@@ -77,6 +78,12 @@ fn settings(me: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(me.parent()?.parent()?.join(SETTINGS)).ok()?;
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     (lines.len() == 4).then_some(lines)
+}
+
+/// 官方 git 原本的執行目錄；`git` 是 `inst/bin/git`。
+fn official_core(git: &Path) -> PathBuf {
+    let inst = git.parent().and_then(Path::parent);
+    inst.unwrap_or(Path::new("/")).join("libexec/git-core")
 }
 
 /// 執行檔旁邊沒有設定檔時回傳，表示它是執行工具；否則不回傳。
@@ -115,11 +122,18 @@ pub fn act_as_git() {
     }
     let mut cmd;
     if handed {
-        cmd = Command::new(git);
-        if let Some(d) = dashed {
-            cmd.arg(d);
-        }
+        // 執行目錄的 `git-foo` 執行原本的同名檔案：可能是內建指令，也可能是 script。
+        cmd = match dashed {
+            Some(_) => Command::new(official_core(Path::new(git)).join(name)),
+            None => Command::new(git),
+        };
         cmd.args(&args).env_remove(HANDED);
+        // 沒有這個變數時，官方 git 用編譯時決定的目錄，之後的呼叫就不會有紀錄。
+        if std::env::var_os("GIT_EXEC_PATH").is_none() {
+            if let Some(root) = me.parent().and_then(Path::parent) {
+                cmd.env("GIT_EXEC_PATH", root.join("exec"));
+            }
+        }
         for (k, v) in std::env::vars_os() {
             if let Some(name) = k.to_str().and_then(|k| k.strip_prefix(HIDDEN)) {
                 cmd.env(name, v).env_remove(&k);
@@ -258,7 +272,7 @@ pub fn judge(
         };
         // 不認得的名稱可能是 alias，展開後可能就是受測命令。
         let alias = !sub.starts_with('-') && !known.contains(sub);
-        let under_test = tested.iter().any(|t| t == sub) || (who == "official" && alias);
+        let under_test = tested.iter().any(|t| t == sub) || (who != "call" && alias);
         let slot = match (who, under_test) {
             ("inner", true) => &mut r.inner,
             ("inner", false) => continue,
@@ -388,7 +402,7 @@ pub struct Paths {
     pub cache: PathBuf,
     pub rush: PathBuf,
     pub work: PathBuf,
-    /// 官方 git 的執行目錄裡，除了 git 之外的檔案，和它是不是內建指令。
+    /// 官方 git 的執行目錄裡，除了 git 之外的檔案，和它要不要換成包裝程式。
     core: Vec<(PathBuf, bool)>,
 }
 
@@ -407,15 +421,20 @@ impl Paths {
             ));
         }
         std::fs::copy(me, work.join("wrapper")).map_err(err)?;
-        // 內建指令的檔案都是同一個 git；其他（script、remote-https）用原本的檔案。
-        let core = cache.join("inst/libexec/git-core");
-        let same = |p: &Path| p.canonicalize().ok();
-        let git = [same(&cache.join("inst/bin/git")), same(&core.join("git"))];
-        let files = std::fs::read_dir(&core).map_err(err)?.flatten();
+        // 能執行的 `git-*` 都要記錄。不能執行的是給 script 讀入的檔案，用原本的。
+        let files = std::fs::read_dir(official_core(&cache.join("inst/bin/git")));
+        let program = |p: &Path| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let meta = p.metadata();
+            name.starts_with("git-")
+                && meta.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
         let core = files
+            .map_err(err)?
+            .flatten()
             .map(|e| e.path())
             .filter(|p| p.file_name().is_some_and(|n| n != "git"))
-            .map(|p| (p.clone(), git.contains(&same(&p))))
+            .map(|p| (p.clone(), program(&p)))
             .collect();
         Ok(Paths {
             cache,
@@ -432,9 +451,9 @@ impl Paths {
             // 不用符號連結：角色由執行檔的路徑決定。
             std::fs::hard_link(self.work.join("wrapper"), dir.join(d).join("git"))?;
         }
-        for (from, builtin) in &self.core {
+        for (from, program) in &self.core {
             let to = dir.join("exec").join(from.file_name().unwrap_or_default());
-            if *builtin {
+            if *program {
                 std::fs::hard_link(self.work.join("wrapper"), to)?;
             } else {
                 std::os::unix::fs::symlink(from, to)?;

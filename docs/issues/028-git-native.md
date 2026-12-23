@@ -162,7 +162,7 @@ repo 的設定和 hooks 可以指定要執行的程式。官方 git 用 `safe.di
 | `scope.tsv` | 每個指令的處理方式：要支援、排除，或官方內部程式 | 手寫 |
 | `claims.tsv` | rush 目前處理的指令與參數，各附一個實際可執行的例子 | 手寫，由測試驗證 |
 
-- 清單取 `git --list-cmds` 九個 `list-*` 類別與 `main` 的聯集（187 個）。參數名稱取自官方 git 的 `-h`、`--git-completion-helper-all`，以及說明文件的語法摘要和標題。有 2.54.0 時，測試會重新產生清單並比對。只保存名稱，不保存說明文字。
+- 清單取 `git --list-cmds` 九個 `list-*` 類別與 `main` 的聯集（187 個）。參數名稱取自官方 git 的 `-h`、`--git-completion-helper-all`，以及說明文件的語法摘要和標題。測試用 `git_suite prepare` 建置的 2.54.0 重新產生清單並比對；改用系統的 2.54.0 時沒有說明文件，只比對指令名稱。只保存名稱，不保存說明文字。
 - 沒有列在 `claims.tsv` 的項目就是交給官方 git。目前終端機輸出仍交給官方 git，所以 rush 處理的項目都算「部分」，沒有「原生」。
 - 測試以 `RUSH_TOOL_STRICT=1` 執行每個例子：rush 必須自己處理，而且 stdout、stderr 和結束狀態和官方 git 相同；會寫入的命令另外比對 index、refs、worktree、設定、檔案和 `git fsck`。測試也反向逐一試 16 個命令的其他參數，rush 自己處理而沒有列出時失敗。反向檢查每次只加一個參數和一組固定的值，所以只在其他組合才由 rush 處理的參數可能漏列。
 - 對照的官方 git 必須是 2.54.0，來自 `git_suite prepare` 或系統；沒有時測試失敗。CI 會建置並快取這個版本。
@@ -187,15 +187,15 @@ cargo run --example git_suite -- run t7508     # 指定的腳本
 |---|---|---|
 | `call` | 測試腳本呼叫的 `git` | rush（`rush -c 'git "$@"'`） |
 | `official` | rush 不處理、交出來的呼叫 | 官方 git |
-| `inner` | 官方 git 的執行目錄裡的 `git` 與 `git-*`，也就是 hook、git 的 script 和官方 git 自己的呼叫 | 官方 git |
+| `inner` | 官方 git 的執行目錄裡的 `git` 與所有能執行的 `git-*`，也就是 hook、git 的 script 和官方 git 自己的呼叫 | 官方 git |
 
 一個腳本要同時符合下列條件，才算由 rush 通過（`by_rush`）：
 
 - 官方 git 通過的項目，rush 也都通過，而且至少有一項通過。只有 rush 那次才出現的項目不能忽略。
-- 受測命令至少呼叫一次，而且沒有任何一次是 `official` 或 `inner`。交出去的名稱不在指令清單時，可能是展開後會執行受測命令的 alias，也視為受測命令。
+- 受測命令至少呼叫一次，而且沒有任何一次是 `official` 或 `inner`。`official` 或 `inner` 的名稱不在指令清單時，可能是展開後會執行受測命令的 alias，也視為受測命令。
 - 腳本有跑完。無法寫入紀錄時，那次呼叫直接失敗。
 
-官方 git 內部使用受測命令和 hook 使用它無法分開，所以都擋下。這會少算，不會多算。準備測試用的其他命令另外列出。
+官方 git 內部使用受測命令和 hook 使用它無法分開，所以都擋下，寧可少算。準備測試用的其他命令另外列出。
 
 **對照組。** `run --control` 用 `/bin/sh` 代替 rush，其他都相同。這時的失敗來自工具，不是 rush。判斷 rush 的失敗之前，先用它確認同一個腳本沒有問題。
 
@@ -205,7 +205,7 @@ cargo run --example git_suite -- run t7508     # 指定的腳本
 
 - 測試框架會設定很多 `GIT_*` 變數，rush 看到不認得的 `GIT_*` 就全部交給官方 git。包裝程式先收起框架固定設定的變數（逐一列名），交給官方 git 時再還原。測試本身設定的變數（例如 `GIT_DIR`）不收起。
 - rush 只對固定位置的 `git` 使用原生實作。debug 版可用 `RUSH_TEST_STANDARD_DIR` 把測試目錄也當成固定位置，release 版沒有這個開關。
-- 官方 git 直接在自己的行程內執行其他功能時沒有紀錄，例如 `git pull` 內部的合併。
+- 每一次「啟動 git 程式」才有紀錄。官方 git 直接在自己的行程內執行其他功能時沒有紀錄，例如 `git pull` 內部的合併。
 - rush 不看 `GIT_CEILING_DIRECTORIES`，所以工作目錄的上層有 `.git` 時拒絕執行，避免寫到外層的 repo。可用 `RUSH_GIT_SUITE_DIR` 換位置。
 - 測試套件與原始碼只放在快取目錄，不放進 repo；CI 只建置對照用的 git，不執行這個套件。測試的 `HOME` 是暫存目錄，不會讀寫使用者的 `~/.gitconfig`。
 
