@@ -25,7 +25,6 @@ const LOG: &str = "RUSHSUITE_LOG";
 /// 可能清掉環境變數。
 const SETTINGS: &str = "settings";
 /// 由包裝程式設定：下一個 `git` 是 rush 交出來的。
-const CEILING: &str = "RUSHSUITE_CEILING";
 const HANDED: &str = "RUSHSUITE_HANDED";
 const HIDDEN: &str = "RUSHSUITE_HIDDEN_";
 
