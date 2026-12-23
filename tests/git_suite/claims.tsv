@@ -1,0 +1,95 @@
+# rush 自己處理的項目；沒有列出的由官方 git 執行。由 tests/git_coverage.rs 驗證。
+# 指令	參數（- 是指令本身）	partial，或結果和官方 git 不同時的 issue	例子
+add	-	partial	add new
+branch	-	partial	branch
+branch	--all	partial	branch --all
+branch	--list	partial	branch --list
+branch	--remotes	partial	branch --remotes
+branch	--show-current	partial	branch --show-current
+branch	-a	partial	branch -a
+branch	-r	partial	branch -r
+diff	-	partial	diff
+diff	--cached	partial	diff --cached
+diff	--name-only	partial	diff --name-only
+diff	--name-status	partial	diff --name-status
+diff	--staged	partial	diff --staged
+diff	--stat	partial	diff --stat
+diff	--unified	partial	diff --unified=1
+diff	-U	partial	diff -U1
+grep	-	partial	grep one
+grep	--basic-regexp	partial	grep --basic-regexp one
+grep	--count	partial	grep --count one
+grep	--extended-regexp	partial	grep --extended-regexp one
+grep	--files-with-matches	partial	grep --files-with-matches one
+grep	--fixed-strings	partial	grep --fixed-strings one
+grep	--ignore-case	partial	grep --ignore-case one
+grep	--line-number	partial	grep --line-number one
+grep	--name-only	partial	grep --name-only one
+grep	-E	partial	grep -E one
+grep	-F	partial	grep -F one
+grep	-G	partial	grep -G one
+grep	-c	partial	grep -c one
+grep	-e	partial	grep -e one
+grep	-h	partial	grep -h one
+grep	-i	partial	grep -i one
+grep	-l	partial	grep -l one
+grep	-n	partial	grep -n one
+log	-	partial	log
+log	--format	partial	log --format=%h
+log	--max-count	partial	log --max-count=1
+log	--no-merges	partial	log --no-merges
+log	--oneline	partial	log --oneline
+log	--pretty	partial	log --pretty=oneline
+log	-n	partial	log -n1
+ls-files	-	partial	ls-files
+ls-files	--cached	partial	ls-files --cached
+ls-files	--stage	partial	ls-files --stage
+ls-files	-c	partial	ls-files -c
+ls-files	-s	partial	ls-files -s
+ls-files	-z	partial	ls-files -z
+ls-tree	-	partial	ls-tree HEAD
+ls-tree	--long	partial	ls-tree --long HEAD
+ls-tree	--name-only	partial	ls-tree --name-only HEAD
+ls-tree	--name-status	partial	ls-tree --name-status HEAD
+ls-tree	-l	partial	ls-tree -l HEAD
+ls-tree	-r	partial	ls-tree -r HEAD
+ls-tree	-t	partial	ls-tree -t HEAD
+ls-tree	-z	partial	ls-tree -z HEAD
+push	-	partial	push origin main
+push	--quiet	partial	push --quiet origin main
+push	-q	partial	push -q origin main
+rev-parse	-	partial	rev-parse HEAD
+rev-parse	--abbrev-ref	partial	rev-parse --abbrev-ref HEAD
+rev-parse	--git-common-dir	partial	rev-parse --git-common-dir HEAD
+rev-parse	--git-dir	partial	rev-parse --git-dir HEAD
+rev-parse	--is-bare-repository	partial	rev-parse --is-bare-repository HEAD
+rev-parse	--is-inside-work-tree	partial	rev-parse --is-inside-work-tree HEAD
+rev-parse	--quiet	partial	rev-parse --quiet HEAD
+rev-parse	--short	partial	rev-parse --short HEAD
+rev-parse	--show-toplevel	partial	rev-parse --show-toplevel HEAD
+rev-parse	--verify	partial	rev-parse --verify HEAD
+rev-parse	-q	partial	rev-parse -q HEAD
+show	-	partial	show HEAD:a.txt
+show	--format	partial	show --format=%h -s HEAD
+show	--name-only	partial	show --name-only HEAD
+show	--no-patch	partial	show --no-patch HEAD
+show	--oneline	partial	show --oneline -s HEAD
+show	--pretty	partial	show --pretty=oneline -s HEAD
+show	--stat	partial	show --stat HEAD
+show	-s	partial	show -s HEAD
+status	-	partial	status --short
+status	--branch	partial	status --branch --short
+status	--porcelain	partial	status --porcelain --short
+status	--short	partial	status --short --short
+status	--untracked-files	partial	status --untracked-files --short
+status	-b	partial	status -b --short
+status	-s	partial	status -s --short
+status	-u	partial	status -u --short
+worktree add	-	partial	worktree add ../wt topic
+worktree add	--detach	partial	worktree add --detach ../wt topic
+worktree add	--quiet	partial	worktree add --quiet ../wt topic
+worktree add	-B	partial	worktree add -B1 ../wt topic
+worktree add	-b	partial	worktree add -b1 ../wt topic
+worktree add	-d	partial	worktree add -d ../wt topic
+worktree add	-q	partial	worktree add -q ../wt topic
+worktree list	-	partial	worktree list
