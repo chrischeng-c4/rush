@@ -70,7 +70,7 @@ rush 讀寫官方格式的物件、pack、index、refs、reflog 和設定，不�
 
 **沒有官方 git 時。**
 
-- 不能只看路徑是否存在。macOS 的 `/usr/bin/git` 是 Apple 的轉接程式，沒有開發工具時檔案仍在，執行後印出 `xcrun: error` 並回傳 1。判斷時也不可觸發安裝開發工具的視窗。
+- 不能只看路徑是否存在。macOS 的 `/usr/bin/git` 是 Apple 的轉接程式，沒有開發工具時檔案仍在，但無法執行 git。錯誤訊息會隨情況不同，不可依賴訊息內容判斷。以無效的開發工具路徑模擬時，它回傳 1；真正沒有安裝的機器尚未測試。判斷時也不可觸發安裝開發工具的視窗。
 - 不支援的形式要指出是哪個形式，並回傳 128（git 本身的嚴重錯誤）。不可回傳 0 或 1，因為 `diff --quiet`、`merge-base --is-ancestor`、`config --get` 等命令用 1 表示正常的答案。
 - 已支援的形式不可依賴官方 git。目前 `git_usable`（`src/shell.rs`）只在 `git` 位於三個固定路徑時才使用原生實作，要改掉。使用者自己放在 `PATH` 前面的 `git` 包裝程式仍要照常執行。
 
@@ -95,16 +95,17 @@ rush 讀寫官方格式的物件、pack、index、refs、reflog 和設定，不�
 
 ### 5.1 不遺失內容
 
-- **基本原則：** 覆寫或刪除任何內容之前，它必須已經能從 ref、reflog 或狀態檔找回來，或已確認和已提交的內容相同。
+- **基本原則：** 覆寫或刪除任何內容之前，它必須已經能從 ref、reflog 或狀態檔找回來，或已確認和已提交的內容相同。例外是被忽略的檔案：依官方行為處理，`switch` 會以分支中的版本取代它，`worktree remove` 會一起刪除（2026-12-23 以 2.54.0 確認）。
 - **順序依命令而定，不能通用：**
-  - `commit`：先寫物件和 index，最後更新 ref。
+  - `commit`：先寫物件，最後更新 ref。
+  - `commit -a` 和 `commit -- <路徑>`：新的 index 先寫在 `index.lock`，更新 ref 之後才取代原本的 index。hook 或 ref 更新失敗時，原本的 index 不變。官方 2.54.0 也是這個順序。
   - `switch`：先寫物件並檢查全部路徑，再更新工作目錄與 index，最後更新 `HEAD`。
   - `stash` 和 `--autostash`：先寫物件和 `refs/stash`（或 autostash 的狀態檔），之後才還原工作目錄。順序相反時，中斷會讓使用者的修改只剩下找不到的物件。官方 2.54.0 也是這個順序（2026-12-23 用 `reference-transaction` hook 確認）。
   - 使用者明確要求捨棄的形式（例如 `restore`、`reset --hard`）依官方行為執行，由 guard 把關。
-- **覆寫前檢查：** 在寫入第一個檔案前檢查全部路徑，涵蓋未提交的修改和**未追蹤的檔案**（[#48](https://github.com/chrischeng-c4/rush/issues/48)）。檢查包含 ctime 與 racy 的情況（[#189](https://github.com/chrischeng-c4/rush/issues/189)）。symlink 與既有路徑的規則沿用 [015](015-git-writes-and-network.md)。
+- **覆寫前檢查：** 在寫入第一個檔案前檢查全部路徑，涵蓋未提交的修改和**未追蹤且沒有被忽略的檔案**（[#48](https://github.com/chrischeng-c4/rush/issues/48)）。檢查包含 ctime 與 racy 的情況（[#189](https://github.com/chrischeng-c4/rush/issues/189)）。symlink 與既有路徑的規則沿用 [015](015-git-writes-and-network.md)。
 - **多個 ref：** 官方 git 保證全部成功或全部不動的操作，rush 也要做到。
 - **鎖定檔：** 使用官方的 `.lock` 檔名與規則。收到 `SIGINT`、`SIGTERM`、`SIGHUP` 時清掉自己的鎖定檔（[#197](https://github.com/chrischeng-c4/rush/issues/197)）。
-- **寫入磁碟：** 遵守 `core.fsync` 及其預設值。預設會同步 pack 等已提交的內容，不同步 loose object。
+- **寫入磁碟：** 遵守 `core.fsync` 及其預設值。預設同步 pack，不同步 loose object（包括剛建立的 commit）。
 
 ### 5.2 gc、prune 與 repack
 
@@ -112,13 +113,13 @@ rush 讀寫官方格式的物件、pack、index、refs、reflog 和設定，不�
 
 - 保留所有可從 ref、reflog、每個 worktree 的 index 與 `HEAD`、進行中的狀態（`MERGE_HEAD`、rebase、autostash）找到的物件。
 - 遵守寬限期（`gc.pruneExpire` 預設兩週），避免刪掉其他行程正在寫入的物件。
-- 不動有 `.keep` 的 pack 和 promisor pack。`alternates` 讓其他 repo 借用本 repo 的物件，而本 repo 無從得知是誰，所以維持官方的行為與警告。
+- 不動有 `.keep` 的 pack。promisor pack 不和其他 pack 混合，重新打包後保留 `.promisor` 標記。`alternates` 讓其他 repo 借用本 repo 的物件，而本 repo 無從得知是誰，所以維持官方的行為與警告。
 - 新的 pack 寫完、驗證並同步到磁碟後，才刪除舊的物件。
 - **自動維護：** 官方的 `commit`、`fetch` 等命令結束時會執行 `git maintenance run --auto`，rush 目前沒有。恢復原生的 `commit` 和 `fetch` 時要保留這個行為：官方 git 存在時由它執行，移除前改為原生。
 
 ### 5.3 不信任的 repo
 
-repo 的設定和 hooks 可以指定要執行的程式。官方 git 用 `safe.directory` 拒絕其他使用者擁有的 repo，並以 `safe.bareRepository` 限制 bare repo。`src/git/` 目前沒有這些檢查。rush 自己執行 hooks、filter 或設定中的任何程式之前，必須先有相同的檢查和測試。
+repo 的設定和 hooks 可以指定要執行的程式。官方 git 用 `safe.directory` 拒絕其他使用者擁有的 repo，並可用 `safe.bareRepository` 限制 bare repo（預設不限制）。`src/git/` 目前沒有這些檢查。rush 自己執行 hooks、filter 或設定中的任何程式之前，必須先有相同的檢查和測試。`safe.*` 只能從系統設定、使用者的全域設定和命令列讀取，**不可採用 repo 自己的設定**，否則惡意的 repo 可以宣告自己安全；這一點要有測試。
 
 ### 5.4 guard
 
@@ -141,7 +142,7 @@ repo 的設定和 hooks 可以指定要執行的程式。官方 git 用 `safe.di
 |---|---|
 | 與官方 git 對照 | 同一個一次性 repo 的兩份副本各跑一次，比對輸出、結束狀態、refs、index、reflog、工作目錄與 hooks 的執行紀錄 |
 | 官方測試套件 | 該命令對應的 `t/` 腳本。**受測命令**的每次呼叫都要由 rush 執行；測試用來準備 repo 的其他命令（例如 `init`、`update-index`）可以使用官方 git，另外列出（[#232](https://github.com/chrischeng-c4/rush/issues/232)） |
-| 中斷 | 在每個寫入步驟中斷，之後 `git fsck` 通過，未提交的修改和未追蹤的檔案仍在或找得回來 |
+| 中斷 | 在每個寫入步驟中斷，之後 `git fsck` 通過，未提交的修改和未追蹤且沒有被忽略的檔案仍在或找得回來 |
 | 維護命令 | `gc` 等命令前後，5.2 節列出的可達物件完全相同，寬限期內的物件仍在；同時有其他行程寫入時也一樣 |
 | 交接 | rush 停在衝突時，官方 git 能 `--continue` 或 `--abort`；反過來也可以 |
 | 併發 | 多個 rush 與官方 git 同時操作同一個 repo |
