@@ -39,8 +39,8 @@ Unix 的參數、環境變數和檔名是任意位元組。Rush 內部的字串�
 ## 命令字串
 
 - `rush -c`、腳本檔、標準輸入、`source` 和 `$'\xe9'`：在 rush 裡執行，位元組不變。
-- `rush-agent` 的呼叫字串與 shim（`zsh -c`、`bash -c`、`sh -c`）的命令字串：同樣在 rush 裡執行。以前命令字串不是 UTF-8 時整條交給目標 shell，guard 沒有檢查；現在 guard 會先檢查。需要回退時，目標 shell 收到的是原始位元組。
-- `source` 的檔案不是 UTF-8 時，agent 模式仍交給目標 shell。
+- `rush-agent` 的呼叫字串與 shim（`zsh -c`、`bash -c`、`sh -c`）的命令字串：同樣在 rush 裡執行。以前命令字串裡只要有一個不是 UTF-8 的位元組（註解裡也算），整條就交給目標 shell，guard 沒有檢查；現在 guard 會先檢查。需要回退時，目標 shell 收到的是原始位元組。
+- `source` 的檔案：同樣由 guard 檢查，不再因為不是 UTF-8 就整條交給目標 shell。
 
 ## 和 zsh 的已知差別
 

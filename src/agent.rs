@@ -1866,7 +1866,7 @@ pub(crate) const GREP_STDIN_WAIT_MS: u64 = 100;
 
 /// A file with no name, for reading and writing.
 pub(crate) fn temp_file() -> Option<i32> {
-    let name = CString::new(format!("{}/grep-XXXXXX", cache_dir()?)).ok()?;
+    let name = sys::cstr(&format!("{}/grep-XXXXXX", cache_dir()?));
     let mut raw = name.into_bytes_with_nul();
     let fd = unsafe { libc::mkstemp(raw.as_mut_ptr() as *mut libc::c_char) };
     if fd < 0 {
@@ -2246,7 +2246,7 @@ enum SourceCacheEntry {
     Deny(String),
 }
 
-/// Stat and read a static literal `source`/`.` target if it is a small regular UTF-8 file.
+/// Stat and read a static literal `source`/`.` target if it is a small regular file.
 fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, String), String> {
     if path.is_empty() || path.starts_with('-') {
         return Err("unsupported source path".into());
@@ -2264,7 +2264,7 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
         return Err("target exceeds size cap".into());
     }
     let bytes = std::fs::read(&file).map_err(|_| "target not readable".to_string())?;
-    let src = String::from_utf8(bytes).map_err(|_| "target is not UTF-8".to_string())?;
+    let src = raw::string(bytes);
     Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), src))
 }
 
@@ -4737,9 +4737,8 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     let mut i = 1;
     let mut has_c = false;
     while i < raw.len() {
-        let Some(a) = raw[i].to_str() else {
-            exec_real_shell(dialect, raw, "non-UTF-8 arg");
-        };
+        // the command itself also comes by here: it is no reason to leave rush
+        let a = &*raw::text(raw[i].as_bytes());
         if a == "--" {
             i += 1;
             break;

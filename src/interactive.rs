@@ -208,7 +208,7 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     env_boot::bootstrap_env(sh, login, true);
     if sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME") {
-            if let Ok(b) = std::fs::read(format!("{home}/.rushrc")) {
+            if let Ok(b) = std::fs::read(crate::raw::os(&format!("{home}/.rushrc"))) {
                 let src = crate::raw::string(b);
                 if let Some(st) = run_source(sh, &src, true).filter(|_| false) {
                     return st;

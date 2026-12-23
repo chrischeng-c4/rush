@@ -99,8 +99,8 @@ impl Shell {
                         agent::blocked_at_run(&reason);
                     }
                 }
-                let mut cmd = std::process::Command::new(&argv[0]);
-                cmd.args(&argv[1..]);
+                let mut cmd = std::process::Command::new(raw::os(&argv[0]));
+                cmd.args(argv[1..].iter().map(|a| raw::os(a)));
                 if let Some(vars) = &exported {
                     cmd.env_clear()
                         .envs(vars.iter().map(|(k, v)| (k, raw::os(v))));

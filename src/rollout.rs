@@ -1212,7 +1212,7 @@ fn build_shadow_invocation(
 ) -> String {
     let prefix = &raw_inv[..cwd_offset];
     let suffix = &raw_inv[cwd_end..];
-    let quoted = shadow_cwd.to_string_lossy().replace('\'', "'\"'\"'");
+    let quoted = crate::raw::os_string(shadow_cwd).replace('\'', "'\"'\"'");
     format!("{prefix}'{quoted}'{suffix}")
 }
 
@@ -1290,7 +1290,7 @@ pub(crate) fn maybe_shadow_compare(
         .join(format!("rush-shadow-cwd-{}", unsafe { libc::getpid() }));
     let zsh_inv = build_shadow_invocation(raw_inv, parsed.cwd_offset, parsed.cwd_end, &shadow_cwd);
 
-    let mut cmd = std::process::Command::new(zsh);
+    let mut cmd = std::process::Command::new(crate::raw::os(zsh));
     cmd.arg("-c")
         .arg(crate::raw::os(&zsh_inv))
         .stdin(Stdio::null())

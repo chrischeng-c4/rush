@@ -1170,7 +1170,7 @@ impl Guard {
                     if !can_trash {
                         return Verdict::Deny(format!(
                             "`{program}' target `{op}' is not below the Git root `{}'",
-                            r.display()
+                            crate::raw::os_string(r)
                         ));
                     }
                     needs_trash = true;
@@ -1178,7 +1178,7 @@ impl Guard {
             } else if !can_trash {
                 return Verdict::Deny(format!(
                     "`{program}' outside a Git repository: `{}' has no Git root",
-                    cwd.display()
+                    crate::raw::os_string(cwd)
                 ));
             }
         }
@@ -1910,7 +1910,7 @@ fn is_catastrophic_target(
         if target == root {
             return Some(format!(
                 "`{program}' target `{raw_op}' is the Git root `{}'",
-                root.display()
+                crate::raw::os_string(root)
             ));
         }
     }
@@ -1930,7 +1930,7 @@ fn is_catastrophic_target(
         if target == trash || target.starts_with(&trash) {
             return Some(format!(
                 "`{program}' target `{raw_op}' is inside Trash `{}'",
-                trash.display()
+                crate::raw::os_string(&trash)
             ));
         }
     }

@@ -1591,7 +1591,7 @@ fn history_cmd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
                 let _ = std::fs::OpenOptions::new()
                     .write(true)
                     .truncate(true)
-                    .open(&p);
+                    .open(raw::os(&p));
             }
             return Ok(0);
         }
