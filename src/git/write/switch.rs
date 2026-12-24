@@ -1,15 +1,24 @@
-//! `git switch <branch>`. The design is in docs/issues/015-git-writes-and-network.md.
+//! `git switch <branch>`. It does all of the switch, or the work tree, the index and `HEAD` stay
+//! as they are. The design is in docs/issues/015-git-writes-and-network.md (issue 48).
+
+use std::fs;
+use std::io::{Error, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use super::*;
+use crate::fs_tools::atomic_move_no_overwrite;
+use crate::git::lock::HeldSignals;
+use crate::{raw, sys};
 
 /// Called before each step that changes something. A test can fail it, or act there.
 #[cfg(not(test))]
-fn step(_name: &str, _path: &str) -> std::io::Result<()> {
+fn hook_step(_name: &str, _path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(test)]
-use hook::step;
+use hook::step as hook_step;
 
 #[cfg(test)]
 pub(super) mod hook {
@@ -38,50 +47,63 @@ pub(super) mod hook {
     }
 }
 
+/// A path that is not the same in both branches.
+struct Change {
+    path: String,
+    /// The file on disk, which has the committed content. `None`: nothing is there.
+    old: Option<Metadata>,
+    /// `None`: the target branch does not have the path.
+    new: Option<(u32, Oid)>,
+}
+
 pub(super) fn switch_existing_branch(
     repo: &GitRepo,
     target_branch: &str,
     quiet: bool,
     env: &EnvView,
 ) -> Option<GitExecResult> {
+    const HOOKS: &[&str] = &[
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ];
     if has_write_config_hazards(repo)
         || gate(repo.config.has_hooks_path, "config-hooks-path")
-        || has_in_progress_state(&repo.git_dir)
-        || gate(
-            has_executable_hook(&repo.common_dir, &["post-checkout"]),
-            "hook",
-        )
+        || gate(has_executable_hook(&repo.common_dir, HOOKS), "hook")
     {
         return None;
     }
-    if !is_valid_branch_name(target_branch) {
+    stage("state");
+    if has_in_progress_state(&repo.git_dir) || !is_valid_branch_name(target_branch) {
+        return None;
+    }
+    let target_ref = format!("refs/heads/{target_branch}");
+    let target_oid = repo.store.resolve_ref(&target_ref).ok()??;
+    let wt = repo.work_tree.as_ref()?;
+    // git finds a name for the reflog when there is none
+    let identity = resolve_identity(repo, env, false)?;
+    // git prints how far the branch is from its upstream
+    let has_upstream = |key: &str| {
+        let key = format!("branch.{target_branch}.{key}");
+        repo.config.get(&key).is_some()
+    };
+    if !quiet && (has_upstream("merge") || has_upstream("remote")) {
         return None;
     }
 
-    let target_ref = format!("refs/heads/{target_branch}");
-    let target_oid = repo.store.resolve_ref(&target_ref).ok()??;
-
-    let head_ref = repo.store.read_head().ok()?;
-    let cur_ref = match &head_ref {
-        HeadRef::Symbolic(r) => r.clone(),
-        HeadRef::Detached(_) => return None,
+    // HEAD and the index are read under the lock. Every `return None` below releases it.
+    let index_lock = match IndexLock::acquire(&repo.git_dir) {
+        Ok(lock) => lock,
+        Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
+        Err(LockErr::Other) => return None,
     };
-    let cur_branch = cur_ref.strip_prefix("refs/heads/").unwrap_or(&cur_ref);
-
-    if cur_ref == target_ref {
-        let stderr = if quiet {
-            Vec::new()
-        } else {
-            format!("Already on '{target_branch}'\n").into_bytes()
-        };
-        return ok_res(Vec::new(), stderr);
+    let HeadRef::Symbolic(cur_ref) = repo.store.read_head().ok()? else {
+        return None;
+    };
+    if cur_ref != target_ref && branch_checked_out_somewhere(repo, &target_ref) {
+        return None;
     }
-
-    let wt = repo.work_tree.as_ref()?;
     let cur_oid = repo.store.resolve_ref(&cur_ref).ok()??;
-    let cur_tree_oid = repo.store.resolve_tree(&cur_oid).ok()?;
-    let target_tree_oid = repo.store.resolve_tree(&target_oid).ok()?;
-
     let index = GitIndex::load(&repo.git_dir).ok()?;
     if index.has_conflicts
         || index.has_sparse_or_split
@@ -91,161 +113,531 @@ pub(super) fn switch_existing_branch(
     {
         return None;
     }
+    let changes = find_changes(repo, wt, &index, &cur_oid, &target_oid)?;
 
-    let tracked_paths: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
+    // Dropped before the locks, so that a signal which waited finds them and removes them.
+    let mut work = Work::new(repo, wt);
+    let head_lock = match LockFile::create(&repo.git_dir.join("HEAD.lock")) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return head_lock_conflict_result(repo),
+        Err(_) => return None,
+    };
+    // only the lock of HEAD keeps `git symbolic-ref` away
+    if !matches!(repo.store.read_head(), Ok(HeadRef::Symbolic(r)) if r == cur_ref) {
+        return None;
+    }
+
+    let done = match work.stage_files(&changes) {
+        Err(Stop::LeaveToGit) => return None,
+        Err(Stop::Failed(why)) => Err(why),
+        Ok(staged) => work.move_files(&changes, &staged).and_then(|entries| {
+            let head = format!("ref: {target_ref}\n");
+            work.commit(&changes, &index, entries, index_lock, head_lock, &head)
+        }),
+    };
+    if let Err(why) = done {
+        let kept = work.put_back();
+        let mut message = format!("fatal: cannot switch to '{target_branch}': {why}\n");
+        if kept.is_empty() {
+            message += "Nothing was changed.\n";
+        } else {
+            message += "These files could not be put back. Their content is kept:\n";
+            for (path, kept) in kept {
+                let _ = writeln!(message, "\t{} is in {}", path.display(), kept.display());
+            }
+        }
+        return err_res(128, Vec::new(), message.into_bytes());
+    }
+
+    let cur_branch = cur_ref.strip_prefix("refs/heads/").unwrap_or(&cur_ref);
+    let (name, email, time, zone) = identity;
+    append_reflog(
+        repo,
+        &repo.git_dir.join("logs/HEAD"),
+        cur_oid,
+        target_oid,
+        &name,
+        &email,
+        time,
+        &zone,
+        &format!("checkout: moving from {cur_branch} to {target_branch}"),
+    );
+    let stderr = match (quiet, cur_ref == target_ref) {
+        (true, _) => String::new(),
+        (_, true) => format!("Already on '{target_branch}'\n"),
+        _ => format!("Switched to branch '{target_branch}'\n"),
+    };
+    ok_res(Vec::new(), stderr.into_bytes())
+}
+
+fn head_lock_conflict_result(repo: &GitRepo) -> Option<GitExecResult> {
+    let msg = format!(
+        "error: cannot lock ref 'HEAD': Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale\nfatal: unable to update HEAD\n",
+        repo.display_git_dir.join("HEAD.lock").display()
+    );
+    err_res(128, Vec::new(), msg.into_bytes())
+}
+
+// ===========================================================================
+// What changes, and whether rush can do it
+// ===========================================================================
+
+/// The changes between the branches. `None`: the work tree or the index is not the one of
+/// `cur`, or a change is one that git must do.
+fn find_changes(
+    repo: &GitRepo,
+    wt: &Path,
+    index: &GitIndex,
+    cur: &Oid,
+    target: &Oid,
+) -> Option<Vec<Change>> {
+    let tracked: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
     if gate(
-        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked_paths),
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked),
         "attributes",
     ) {
         return None;
     }
-
-    // If tree differs, verify working tree + index are clean before touching any file!
-    if cur_tree_oid != target_tree_oid {
-        let cur_tree = repo.store.flatten_tree(&cur_tree_oid).ok()?;
-        let target_tree = repo.store.flatten_tree(&target_tree_oid).ok()?;
-
-        // Reject submodules/symlinks in either tree -> fallback.
-        for &(m, _) in cur_tree.values().chain(target_tree.values()) {
-            if m == 0o120000 || m == 0o160000 {
-                return None;
-            }
-        }
-
-        // Require index == cur_tree and all tracked files clean in worktree (safe conservative check).
-        if index.entries.len() != cur_tree.len() {
+    let cur = repo.store.resolve_tree(cur).ok()?;
+    let target = repo.store.resolve_tree(target).ok()?;
+    let cur_files = repo.store.flatten_tree(&cur).ok()?;
+    let target_files = if cur == target {
+        cur_files.clone()
+    } else {
+        let files = repo.store.flatten_tree(&target).ok()?;
+        let is_plain = |mode: u32| mode == 0o100644 || mode == 0o100755;
+        if !cur_files
+            .values()
+            .chain(files.values())
+            .all(|f| is_plain(f.0))
+        {
             return None;
         }
-        for e in &index.entries {
-            match cur_tree.get(&e.path) {
-                Some(&(m, o)) if m == e.mode && o == e.oid => {}
-                _ => return None,
-            }
-            if worktree_status_for_entry(wt, &index, e)? != b' ' {
-                return None;
-            }
-        }
-
-        // Every path that this switch writes or removes must stay inside the work tree:
-        // no leading component may be a symbolic link, and nothing on disk (not even a
-        // dangling link) may sit where a new file goes. Otherwise real git decides.
-        for (path, &entry) in target_tree.iter() {
-            let rel = std::str::from_utf8(path).ok()?;
-            match cur_tree.get(path) {
-                Some(&cur) if cur == entry => {}
-                Some(_) => {
-                    if !leading_dirs_are_real(wt, rel) || !is_regular_or_absent(&wt.join(rel)) {
-                        return None;
-                    }
-                }
-                None => {
-                    if !leading_dirs_are_real(wt, rel)
-                        || std::fs::symlink_metadata(wt.join(rel)).is_ok()
-                    {
-                        return None;
-                    }
-                }
-            }
-        }
-        for path in cur_tree.keys() {
-            if !target_tree.contains_key(path) {
-                let rel = std::str::from_utf8(path).ok()?;
-                if !leading_dirs_are_real(wt, rel) || !is_regular_or_absent(&wt.join(rel)) {
-                    return None;
-                }
-            }
-        }
-
-        // Acquire `.git/index.lock` BEFORE modifying working tree files!
-        let lock = match IndexLock::acquire(&repo.git_dir) {
-            Ok(l) => l,
-            Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
-            Err(LockErr::Other) => return None,
-        };
-
-        // Delete removed files first (handles file<->dir transitions cleanly).
-        for path in cur_tree.keys() {
-            if !target_tree.contains_key(path) {
-                let rel = std::str::from_utf8(path).ok()?;
-                let full = wt.join(rel);
-                step("remove", rel).ok()?;
-                let _ = std::fs::remove_file(&full);
-                if let Some(parent) = full.parent() {
-                    prune_empty_parents(parent, wt);
-                }
-            }
-        }
-
-        // Write added or modified files and build new index entries.
-        let mut new_entries = Vec::with_capacity(target_tree.len());
-        let old_idx_map: BTreeMap<&[u8], &IndexEntry> = index
-            .entries
-            .iter()
-            .map(|e| (e.path.as_slice(), e))
-            .collect();
-
-        for (path, &(mode, oid)) in &target_tree {
-            if cur_tree.get(path) == Some(&(mode, oid)) {
-                if let Some(&old_e) = old_idx_map.get(path.as_slice()) {
-                    new_entries.push(old_e.clone());
-                    continue;
-                }
-            }
-            let rel = std::str::from_utf8(path).ok()?;
-            let full = wt.join(rel);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).ok()?;
-            }
-            let obj = repo.store.read_object(&oid).ok()?;
-            step("place", rel).ok()?;
-            let mut file = File::create(&full).ok()?;
-            file.write_all(&obj.data).ok()?;
-            let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(perm));
-            // The file that was written, even if another now has its name.
-            let meta = file.metadata().ok()?;
-            let mut entry = build_index_entry(path.clone(), &meta, oid).ok()?;
-            // A change of the size since the write then shows.
-            entry.file_size = obj.data.len() as u32;
-            new_entries.push(entry);
-        }
-
-        let new_index = GitIndex {
-            version: 2,
-            entries: new_entries,
-            ..Default::default()
-        };
-        let bytes = new_index.serialize_v2();
-        step("index", "").ok()?;
-        lock.commit(&bytes).ok()?;
-    }
-
-    // Update HEAD atomically.
-    step("head", "").ok()?;
-    write_ref_atomic(
-        &repo.git_dir.join("HEAD"),
-        format!("ref: {target_ref}\n").as_bytes(),
-    )
-    .ok()?;
-
-    if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
-        append_reflog(
-            repo,
-            &repo.git_dir.join("logs/HEAD"),
-            cur_oid,
-            target_oid,
-            &cname,
-            &cemail,
-            cts,
-            &ctz,
-            &format!("checkout: moving from {cur_branch} to {target_branch}"),
-        );
-    }
-
-    let stderr = if quiet {
-        Vec::new()
-    } else {
-        format!("Switched to branch '{target_branch}'\n").into_bytes()
+        files
     };
-    ok_res(Vec::new(), stderr)
+    if index.entries.len() != cur_files.len() {
+        return None;
+    }
+
+    let mut changes = Vec::new();
+    for e in &index.entries {
+        let entry = (e.mode, e.oid);
+        if cur_files.get(&e.path) != Some(&entry) {
+            return None;
+        }
+        let new = target_files.get(&e.path).copied();
+        if new != Some(entry) {
+            let path = String::from_utf8(e.path.clone()).ok()?;
+            // from before the content is read
+            let old = Some(fs::symlink_metadata(wt.join(&path)).ok()?);
+            changes.push(Change { path, old, new });
+        }
+        if worktree_status_for_entry(wt, index, e)? != b' ' {
+            return None;
+        }
+    }
+    for (path, new) in &target_files {
+        if !cur_files.contains_key(path) {
+            changes.push(Change {
+                path: String::from_utf8(path.clone()).ok()?,
+                old: None,
+                new: Some(*new),
+            });
+        }
+    }
+
+    let dev = fs::metadata(&repo.git_dir).ok()?.dev();
+    let mut dirs = HashSet::new();
+    for change in &changes {
+        let full = wt.join(&change.path);
+        if gate(full.ends_with(".gitattributes"), "attributes") {
+            return None;
+        }
+        let is_free = match &change.old {
+            Some(old) => old.is_file() && old.dev() == dev && !is_locked(old),
+            // an untracked file, a folder or a link, and also one that git ignores
+            None => is_absent(&full),
+        };
+        if !is_free
+            || !leading_dirs_are_real(wt, &change.path)
+            || !dir_takes_changes(&full, dev, &mut dirs)
+        {
+            return None;
+        }
+    }
+    (!names_collide(&changes)).then_some(changes)
+}
+
+fn is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// Whether a flag such as `uchg` keeps the file from being moved.
+#[cfg(target_os = "macos")]
+fn is_locked(meta: &Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    let flags = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    meta.st_flags() & flags != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_locked(_meta: &Metadata) -> bool {
+    false
+}
+
+/// Whether files can be moved in and out of the folder of `file`, or of the first one above it
+/// that is there. `seen` has the folders for which this is known.
+fn dir_takes_changes(file: &Path, dev: u64, seen: &mut HashSet<PathBuf>) -> bool {
+    for dir in file.ancestors().skip(1) {
+        if seen.contains(dir) {
+            return true;
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                let ok = meta.dev() == dev && !is_locked(&meta) && may_change(dir);
+                if ok {
+                    seen.insert(dir.to_path_buf());
+                }
+                return ok;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn may_change(dir: &Path) -> bool {
+    std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
+}
+
+/// Whether two names can be one file where `A` and `a` are the same.
+fn names_collide(changes: &[Change]) -> bool {
+    let names: Vec<String> = changes.iter().map(|c| c.path.to_lowercase()).collect();
+    let mut files = HashSet::new();
+    if !names.iter().all(|name| files.insert(name.as_str())) {
+        return true;
+    }
+    // a file in one branch cannot be a folder in the same one, so only another case is left
+    names.iter().any(|name| {
+        name.match_indices('/')
+            .any(|(end, _)| files.contains(&name[..end]))
+    })
+}
+
+// ===========================================================================
+// The switch, with a way back
+// ===========================================================================
+
+enum Stop {
+    LeaveToGit,
+    Failed(String),
+}
+
+/// Which file it is, and in which state. A rename does not change these values.
+type FileId = (u64, u64, u32, u64, i64, i64);
+
+fn file_id(m: &Metadata) -> FileId {
+    (
+        m.dev(),
+        m.ino(),
+        m.mode(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+    )
+}
+
+/// How to undo a step.
+enum Undo {
+    /// The file that was at `path` is at `kept`.
+    Moved {
+        path: PathBuf,
+        kept: PathBuf,
+    },
+    Placed {
+        path: PathBuf,
+        id: FileId,
+    },
+    MadeDir(PathBuf),
+    RemovedDir(PathBuf, u32),
+    /// The old index is at this path.
+    Index(PathBuf),
+}
+
+/// A switch that is not finished. When it is dropped, it goes back.
+struct Work<'a> {
+    repo: &'a GitRepo,
+    wt: &'a Path,
+    /// A folder in the git directory: first for the new files, then for the old ones.
+    stage: PathBuf,
+    has_stage: bool,
+    undo: Vec<Undo>,
+    /// Dropped last: then a signal that waited ends rush.
+    signals: HeldSignals,
+}
+
+impl Drop for Work<'_> {
+    fn drop(&mut self) {
+        // nothing is left to undo, unless there was a panic
+        self.put_back();
+        if self.has_stage {
+            let _ = fs::remove_dir_all(&self.stage);
+        }
+    }
+}
+
+fn failed(path: impl AsRef<Path>, e: &Error) -> String {
+    let why = e
+        .raw_os_error()
+        .map_or_else(|| e.to_string(), sys::strerror);
+    format!("{}: {why}", path.as_ref().display())
+}
+
+/// Fails if something is at `to`.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    atomic_move_no_overwrite(&raw::os_string(from), to).map_err(Error::from_raw_os_error)
+}
+
+impl<'a> Work<'a> {
+    fn new(repo: &'a GitRepo, wt: &'a Path) -> Self {
+        Work {
+            repo,
+            wt,
+            stage: repo
+                .git_dir
+                .join(format!("rush-switch-{}", std::process::id())),
+            has_stage: false,
+            undo: Vec::new(),
+            signals: HeldSignals::new(),
+        }
+    }
+
+    /// Before each step: stops if a signal is about to end rush.
+    fn step(&self, name: &str, path: &str) -> Result<(), String> {
+        hook_step(name, path).map_err(|e| failed(path, &e))?;
+        if self.signals.will_end_rush() {
+            return Err("interrupted".into());
+        }
+        Ok(())
+    }
+
+    fn new_file(&self, i: usize) -> PathBuf {
+        self.stage.join(format!("new-{i}"))
+    }
+
+    /// Writes the content of all new files next to the index. The result has a value for each
+    /// change. Nothing in the work tree changes here.
+    fn stage_files(&mut self, changes: &[Change]) -> Result<Vec<Option<FileId>>, Stop> {
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let io = |e: Error| Stop::Failed(failed(&self.stage, &e));
+        self.step("stage", "").map_err(Stop::Failed)?;
+        fs::create_dir(&self.stage).map_err(io)?;
+        self.has_stage = true;
+        // not every file system can link, or rename without overwriting
+        let old_index = self.stage.join("index");
+        fs::hard_link(self.repo.git_dir.join("index"), self.stage.join("probe"))
+            .and_then(|()| move_new(&self.stage.join("probe"), &old_index))
+            .map_err(|_| Stop::LeaveToGit)?;
+        let mut staged = Vec::with_capacity(changes.len());
+        for (i, change) in changes.iter().enumerate() {
+            let Some((mode, oid)) = change.new else {
+                staged.push(None);
+                continue;
+            };
+            self.step("write", &change.path).map_err(Stop::Failed)?;
+            let object = self.repo.store.read_object(&oid);
+            let object = object.map_err(|_| Stop::LeaveToGit)?;
+            if object.kind != ObjType::Blob {
+                return Err(Stop::LeaveToGit);
+            }
+            let path = self.new_file(i);
+            let id = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(if mode == 0o100755 { 0o777 } else { 0o666 })
+                .open(&path)
+                .and_then(|mut file| {
+                    file.write_all(&object.data)?;
+                    file.metadata()
+                })
+                .map_err(|e| Stop::Failed(failed(&path, &e)))?;
+            staged.push(Some(file_id(&id)));
+        }
+        Ok(staged)
+    }
+
+    /// Takes the old files away and puts the new ones in place. The result has the index
+    /// entries of the new files.
+    fn move_files(
+        &mut self,
+        changes: &[Change],
+        staged: &[Option<FileId>],
+    ) -> Result<Vec<IndexEntry>, String> {
+        // first, so that a folder `D` is gone before `d` is made
+        for (i, change) in changes.iter().enumerate() {
+            if change.new.is_none() {
+                self.take_away(i, change)?;
+                self.remove_empty_dirs(&change.path)?;
+            }
+        }
+        let mut entries = Vec::new();
+        for (i, change) in changes.iter().enumerate() {
+            if let (Some((mode, oid)), Some(id)) = (change.new, staged[i]) {
+                self.take_away(i, change)?;
+                let meta = self.place(i, &change.path, id)?;
+                let path = change.path.clone().into_bytes();
+                let mut entry = build_index_entry(path, &meta, oid)
+                    .map_err(|()| format!("{}: not a regular file", change.path))?;
+                entry.mode = mode;
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// A folder can become a link after the check.
+    fn check_dirs(&self, rel: &str) -> Result<(), String> {
+        if leading_dirs_are_real(self.wt, rel) {
+            return Ok(());
+        }
+        Err(format!("{rel}: a folder above it was replaced"))
+    }
+
+    fn take_away(&mut self, i: usize, change: &Change) -> Result<(), String> {
+        let (rel, Some(old)) = (&change.path, &change.old) else {
+            return Ok(());
+        };
+        self.step("remove", rel)?;
+        self.check_dirs(rel)?;
+        let (path, kept) = (self.wt.join(rel), self.stage.join(format!("old-{i}")));
+        move_new(&path, &kept).map_err(|e| failed(rel, &e))?;
+        let now = fs::symlink_metadata(&kept);
+        self.undo.push(Undo::Moved { path, kept });
+        // it can have changed until it was moved
+        if file_id(&now.map_err(|e| failed(rel, &e))?) != file_id(old) {
+            return Err(format!("{rel}: another program changed it"));
+        }
+        Ok(())
+    }
+
+    /// Removes the folders above `rel` that are empty now, but not the current folder.
+    fn remove_empty_dirs(&mut self, rel: &str) -> Result<(), String> {
+        let mut dir = self.wt.join(rel);
+        while dir.pop() && dir != self.wt && !self.repo.cwd.starts_with(&dir) {
+            let name = dir.strip_prefix(self.wt).unwrap_or(&dir);
+            self.step("rmdir", &name.to_string_lossy())?;
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                break;
+            };
+            if fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            self.undo.push(Undo::RemovedDir(dir.clone(), meta.mode()));
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, i: usize, rel: &str, id: FileId) -> Result<Metadata, String> {
+        self.check_dirs(rel)?;
+        for (end, _) in rel.match_indices('/') {
+            let dir = self.wt.join(&rel[..end]);
+            if is_absent(&dir) {
+                self.step("mkdir", &rel[..end])?;
+                fs::create_dir(&dir).map_err(|e| failed(&rel[..end], &e))?;
+                self.undo.push(Undo::MadeDir(dir));
+            }
+        }
+        self.step("place", rel)?;
+        self.check_dirs(rel)?;
+        let path = self.wt.join(rel);
+        move_new(&self.new_file(i), &path).map_err(|e| failed(rel, &e))?;
+        self.undo.push(Undo::Placed {
+            path: path.clone(),
+            id,
+        });
+        let meta = fs::symlink_metadata(&path).map_err(|e| failed(rel, &e))?;
+        if file_id(&meta) != id {
+            return Err(format!("{rel}: another program changed it"));
+        }
+        Ok(meta)
+    }
+
+    /// Replaces the index, if there are changes, and then HEAD.
+    fn commit(
+        &mut self,
+        changes: &[Change],
+        index: &GitIndex,
+        mut entries: Vec<IndexEntry>,
+        mut index_lock: IndexLock,
+        head_lock: LockFile,
+        head: &str,
+    ) -> Result<(), String> {
+        if !changes.is_empty() {
+            let changed: HashSet<&[u8]> = changes.iter().map(|c| c.path.as_bytes()).collect();
+            let kept = index.entries.iter();
+            entries.extend(kept.filter(|e| !changed.contains(&*e.path)).cloned());
+            let data = GitIndex {
+                version: 2,
+                entries,
+                ..Default::default()
+            }
+            .serialize_v2();
+            self.step("index", "index")?;
+            let cannot_write = |()| "cannot write the index".to_string();
+            index_lock.write(&data).map_err(cannot_write)?;
+            index_lock.finish().map_err(cannot_write)?;
+            self.undo.push(Undo::Index(self.stage.join("index")));
+        }
+        self.step("head", "HEAD")?;
+        head_lock
+            .write(head.as_bytes())
+            .and_then(|()| head_lock.rename(&self.repo.git_dir.join("HEAD")))
+            .map_err(|e| failed("HEAD", &e))?;
+        self.undo.clear();
+        Ok(())
+    }
+
+    /// Undoes the steps, the last one first. The result has the files that could not be put
+    /// back, and where they are.
+    fn put_back(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        let mut left = Vec::new();
+        while let Some(undo) = self.undo.pop() {
+            match undo {
+                Undo::Moved { path, kept } => {
+                    if move_new(&kept, &path).is_err() {
+                        left.push((path, kept));
+                    }
+                }
+                Undo::Placed { path, id } => {
+                    // not if another program has changed it
+                    if fs::symlink_metadata(&path).is_ok_and(|now| file_id(&now) == id) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+                Undo::MadeDir(dir) => {
+                    let _ = fs::remove_dir(&dir);
+                }
+                Undo::RemovedDir(dir, mode) => {
+                    if fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
+                        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode));
+                    }
+                }
+                Undo::Index(kept) => {
+                    let index = self.repo.git_dir.join("index");
+                    if fs::rename(&kept, &index).is_err() {
+                        left.push((index, kept));
+                    }
+                }
+            }
+        }
+        if !left.is_empty() {
+            // the only copy of these files is there
+            self.has_stage = false;
+        }
+        left
+    }
 }

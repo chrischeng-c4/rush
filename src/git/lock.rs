@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
-/// The locks that the handler removes. Today at most a ref lock is taken under the index
-/// lock.
+/// The locks that the handler removes. Today at most two are held at the same time.
 static HELD: [AtomicPtr<Held>; 4] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 4];
 
 /// Which file rush created, so that no other one is removed.
@@ -86,20 +85,36 @@ fn replace_handler(from: libc::sighandler_t, to: libc::sighandler_t) {
     }
 }
 
-/// Holds the signals back between the creation of a lock and its entry in `HELD`.
-struct Blocked(libc::sigset_t);
+/// Holds the signals back: between the creation of a lock and its entry in `HELD`, and while a
+/// command has steps that belong together.
+pub(crate) struct HeldSignals(libc::sigset_t);
 
-impl Blocked {
-    fn new() -> Self {
+impl HeldSignals {
+    pub(crate) fn new() -> Self {
         unsafe {
             let mut old: libc::sigset_t = std::mem::zeroed();
             libc::pthread_sigmask(libc::SIG_BLOCK, &signal_set(), &mut old);
-            Blocked(old)
+            HeldSignals(old)
+        }
+    }
+
+    /// Whether a signal waits that ends rush when it is let through. Not one that is ignored or
+    /// trapped. A lock must be held: then the handler shows which ones end rush.
+    pub(crate) fn will_end_rush(&self) -> bool {
+        unsafe {
+            let mut waiting: libc::sigset_t = std::mem::zeroed();
+            libc::sigpending(&mut waiting);
+            SIGNALS.into_iter().any(|signal| {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigismember(&waiting, signal) == 1
+                    && libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+                    && action.sa_sigaction == handler()
+            })
         }
     }
 }
 
-impl Drop for Blocked {
+impl Drop for HeldSignals {
     fn drop(&mut self) {
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
@@ -119,7 +134,7 @@ pub(crate) struct LockFile {
 impl LockFile {
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
         let c_path = CString::new(path.as_os_str().as_bytes())?;
-        let blocked = Blocked::new();
+        let blocked = HeldSignals::new();
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let meta = file.metadata().inspect_err(|_| {
             let _ = std::fs::remove_file(path);
@@ -172,7 +187,7 @@ impl LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        let _blocked = Blocked::new();
+        let _blocked = HeldSignals::new();
         // the box lives until the end of this function
         let held = unsafe { Box::from_raw(self.held) };
         if !self.renamed {

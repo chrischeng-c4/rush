@@ -1361,7 +1361,8 @@ fn split_name_ext(name: &str) -> (&str, Option<&str>) {
     (name, None)
 }
 
-fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32> {
+/// Renames, but fails if `dst` is there.
+pub(crate) fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32> {
     let dst_str = raw::os_string(dst);
     let c_src = sys::cstr(src);
     let c_dst = sys::cstr(&dst_str);

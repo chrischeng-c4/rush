@@ -985,7 +985,7 @@ mod tests {
                 .status,
             0
         );
-        // Switch -c new branch, create nested dirs + files, switch back (hits switch_existing_branch + prune_empty_parents!)
+        // Switch -c new branch, create nested dirs + files, switch back (hits switch_existing_branch and removes the empty folders)
         let _ = run_clean(&["switch", "-c", "sw-new"]);
         std::fs::create_dir_all(clean_repo.join("deep/a/b")).unwrap();
         std::fs::write(clean_repo.join("deep/a/b/c.txt"), "deep file\n").unwrap();

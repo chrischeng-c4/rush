@@ -244,6 +244,10 @@ fn a_switch_has_the_result_of_git() {
     same("same tree", "", "", "", SWITCH, true);
     same("already there", all, "", "", &["switch", "main"], true);
     same("read-only file", all, "chmod 444 m a", "", SWITCH, true);
+}
+
+#[test]
+fn a_switch_leaves_the_folders_that_git_leaves() {
     let deep = "mkdir -p d/e/f\necho x > d/e/f/x\ngit rm -q k/k";
     same(
         "empty folders",
@@ -298,6 +302,15 @@ fn files_in_the_way_are_left_to_git_before_any_change() {
             "git rm -qr k\necho k > k",
             "echo mine > k/mine",
         ),
+    ] {
+        same(case, on_b, then, "", SWITCH, false);
+    }
+}
+
+#[test]
+fn changes_and_names_that_collide_are_left_to_git_before_any_change() {
+    let with_file = "git rm -q a\necho n > n";
+    for (case, on_b, then) in [
         ("link in the target", "git rm -q a\nln -s m l", ""),
         ("changed", with_file, "echo mine > a"),
         ("deleted", with_file, "rm a"),
@@ -502,8 +515,7 @@ fn a_file_that_cannot_be_put_back_is_kept_and_named() {
     assert_eq!(repo.read("a"), b"mine\n");
     let stderr = String::from_utf8(ran.stderr).unwrap();
     assert!(!stderr.contains("Nothing was changed"), "{stderr}");
-    let line = stderr.lines().find(|l| l.contains("rush-switch-")).unwrap();
-    let kept = &line[line.find('/').unwrap()..];
+    let kept = stderr.trim_end().rsplit_once("w/a is in ").unwrap().1;
     assert_eq!(fs::read(kept).unwrap(), b"a\n", "{stderr}");
     assert_eq!(repo.sh("git status --porcelain"), " M a\n");
 }

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{Metadata, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -311,19 +311,6 @@ fn resolve_identity(
         current_unix_and_tz()
     };
     Some((name, email, ts, tz))
-}
-
-/// Remove empty parent directories up to (not including) `stop_at`.
-fn prune_empty_parents(mut dir: &Path, stop_at: &Path) {
-    while dir != stop_at && dir.starts_with(stop_at) {
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        match dir.parent() {
-            Some(p) => dir = p,
-            None => break,
-        }
-    }
 }
 
 // ===========================================================================
@@ -1111,17 +1098,19 @@ fn create_and_switch_branch(
     };
     let head_oid = repo.store.resolve_rev("HEAD").ok()??;
 
-    // Create branch ref + update HEAD atomically (real git does not lock index for `switch -c`).
-    write_ref_atomic(
-        &repo.common_dir.join(&new_ref),
-        format!("{}\n", head_oid.to_hex()).as_bytes(),
-    )
-    .ok()?;
-    write_ref_atomic(
-        &repo.git_dir.join("HEAD"),
-        format!("ref: {new_ref}\n").as_bytes(),
-    )
-    .ok()?;
+    // Real git does not lock the index for `switch -c`. The lock of HEAD comes first: without it
+    // the branch would be there, and real git would then refuse to create it.
+    let head_path = repo.git_dir.join("HEAD");
+    let head_lock = LockFile::create(&repo.git_dir.join("HEAD.lock")).ok()?;
+    head_lock
+        .write(format!("ref: {new_ref}\n").as_bytes())
+        .ok()?;
+    let ref_path = repo.common_dir.join(&new_ref);
+    write_ref_atomic(&ref_path, format!("{}\n", head_oid.to_hex()).as_bytes()).ok()?;
+    if head_lock.rename(&head_path).is_err() {
+        let _ = std::fs::remove_file(&ref_path);
+        return None;
+    }
 
     if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {
         append_reflog(
@@ -1178,14 +1167,6 @@ fn leading_dirs_are_real(wt: &Path, rel: &str) -> bool {
         }
     }
     true
-}
-
-/// Whether `path` is a regular file (not a link) or does not exist.
-fn is_regular_or_absent(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) => m.file_type().is_file(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
 }
 
 // ===========================================================================
@@ -2595,7 +2576,7 @@ mod tests {
         };
         assert_eq!(default_excludes_file(&env), None);
 
-        // Pass 15: is_valid_branch_name, current_unix_and_tz, prune_empty_parents
+        // Pass 15: is_valid_branch_name, current_unix_and_tz
         assert!(is_valid_branch_name("main"));
         assert!(is_valid_branch_name("feat/my-branch_1"));
         assert!(!is_valid_branch_name(""));
@@ -2621,12 +2602,6 @@ mod tests {
         let (now_ts, tz) = current_unix_and_tz();
         assert!(now_ts > 1_000_000_000);
         assert_eq!(tz.len(), 5);
-        let p_root = tmp.join("prune_root");
-        let p_deep = p_root.join("a/b/c");
-        std::fs::create_dir_all(&p_deep).unwrap();
-        prune_empty_parents(&p_deep, &p_root);
-        assert!(!p_root.join("a").exists());
-        assert!(p_root.exists());
 
         // Pass 16: has_in_progress_state, resolve_local_remote_path, has_write_config_hazards
         let state_git = tmp.join("state_git");
