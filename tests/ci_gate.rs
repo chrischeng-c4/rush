@@ -6,9 +6,10 @@
 //! Every doubt of `reuse.sh` must end in "run the tests".
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn root() -> PathBuf {
@@ -82,7 +83,7 @@ fn needs(lint: &str, plan: &str, skip: &str, macos: &str, linux: &str) -> String
 }
 
 fn gate(event: Event, results: &str) -> bool {
-    let out = Command::new("/bin/bash")
+    let out = common::command("/bin/bash")
         .arg(root().join("scripts/ci/gate.sh"))
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -304,7 +305,7 @@ exec /bin/cat '{}'/"$f"
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = dir.join("output");
-    let out = Command::new("/bin/bash")
+    let out = common::command("/bin/bash")
         .arg(root().join("scripts/ci/reuse.sh"))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
