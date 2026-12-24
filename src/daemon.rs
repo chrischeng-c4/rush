@@ -291,6 +291,8 @@ mod imp {
     struct DaemonState {
         idle_since: u64,
         candidate: bool,
+        /// `shutdown_for_upgrade` was accepted: a successor is expected.
+        handoff: bool,
         prepared: Option<u64>,
         history: History,
         store: PathBuf,
@@ -341,6 +343,7 @@ mod imp {
                 pid: unsafe { libc::getpid() } as u32,
                 idle_since: ipc::mono_ns(),
                 candidate: false,
+                handoff: false,
                 prepared: None,
                 history: History::default(),
                 store: dir.join("state"),
@@ -1502,6 +1505,9 @@ mod imp {
         state.candidate = args.iter().any(|a| a == "--candidate");
         if !state.candidate {
             let _ = fs::remove_file(dir.join("upgrading"));
+        } else if dir.join("upgrading").exists() {
+            // If this write fails, the handoff marker expires by itself.
+            let _ = state.claim_marker();
         }
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
@@ -1699,6 +1705,9 @@ mod imp {
         // An unactivated candidate has no successor to clear its marker.
         if state.candidate {
             let _ = fs::remove_file(state.dir.join("upgrading"));
+        } else if state.handoff {
+            // A new write, so that the time for the candidate to start begins now.
+            let _ = atomic(&state.dir.join("upgrading"), ipc::MARKER_HANDOFF.as_bytes());
         }
         // Clean shutdown
         state.gh_pool.stop();

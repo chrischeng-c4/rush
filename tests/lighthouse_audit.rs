@@ -421,8 +421,8 @@ fn what_is_not_supported_yet_writes_no_report() {
             "-G",
         ),
         (
-            "http://127.0.0.1:1/ --only-audits=canonical --output=json",
-            "-A",
+            "http://127.0.0.1:1/ http://127.0.0.1:2/ --only-audits=canonical --output=json",
+            "more than one URL",
         ),
         (
             "-A=artifacts --only-audits=canonical --output=json --save-assets",

@@ -247,6 +247,8 @@ fn each_reason_is_named() {
         ("diff.renames", "false", "diff", "config-diff"),
         ("status.branch", "true", "status", "config-status"),
         ("log.date", "iso", "log", "config-log"),
+        ("mailmap.file", "none", "log --oneline", "config-mailmap"),
+        ("mailmap.blob", "none", "show HEAD:f", "config-mailmap"),
         ("core.autocrlf", "input", "status", "config-crlf"),
         (
             "core.excludesFile",
@@ -313,6 +315,10 @@ fn each_reason_is_named() {
     assert_eq!(reason_of(&f, "git log --format=%h"), ["log config-abbrev"]);
     let f = Fixture::new();
     assert_eq!(reason_of(&f, "git log nonesuch..HEAD"), ["log arguments"]);
+    fs::write(f.repo.join(".mailmap"), "").unwrap();
+    assert_eq!(reason_of(&f, "git log"), ["log mailmap"]);
+    assert_eq!(reason_of(&f, "git show -s"), ["show mailmap"]);
+    assert!(reason_of(&f, "git log --oneline").is_empty());
     // a path that rush does not read is an argument in every command
     for command in ["diff --", "ls-files", "grep x --"] {
         let name = command.split(' ').next().unwrap();

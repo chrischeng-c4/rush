@@ -40,7 +40,22 @@ Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders
 
 `--clear-history` and `--reset` never search: they act on `--dir`, `RUSH_DAEMON_DIR` or the default folder. `~/Library/Application Support/hangar/rush` is not searched; pass it with `--dir`.
 
-Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
+Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior, only while the [`upgrading` marker](#the-upgrading-marker) is valid. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
+
+### The upgrading marker
+
+A heavy command that gets no gate slot looks at `upgrading` in the runtime folder. A valid marker means that a switch is in progress, so the command retries. Otherwise it runs at once, without a slot ([#61](https://github.com/chrischeng-c4/rush/issues/61)).
+
+| Content | Written by | Valid while |
+|---|---|---|
+| `pid <n>` | a daemon at `prepare_upgrade`, and a candidate when it starts and finds a marker | process `n` exists |
+| `handoff` | a daemon that ends after `shutdown_for_upgrade` | less than 2 seconds old |
+| anything else | rush 0.8.1 and older | no extra condition |
+
+- A marker 10 seconds old or older is never valid, whatever it says.
+- Only a regular file counts. The daemon removes it on `activate`, on `cancel_upgrade`, when a candidate ends without `activate`, and when a daemon that is not a candidate starts.
+- So a daemon or a candidate that was killed leaves a marker that no command waits for. A killed process that its parent has not yet reaped still counts until the 10 seconds end.
+- After `shutdown_for_upgrade` no daemon runs until the candidate starts. A command cannot see whether one will come, so it waits until the `handoff` marker is 2 seconds old. A supervisor has to start the candidate within that time.
 
 ### Reproduce the CPU comparison
 
@@ -175,9 +190,10 @@ When native git gives a command to the official git, the client sends one more d
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
 | `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
+| `mailmap` | `log` or `show` would print a name that `.mailmap` can change, or git cannot read `.mailmap` ([014](issues/014-git-read-commands.md)) |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `mailmap` (`mailmap.file` or `mailmap.blob`), `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
 | `panic` | A fault in native git |
 
 ### Records of one tool request
