@@ -263,6 +263,12 @@ fn words_that_ksh_runs() {
         "env ksh 'sudo true'",
         "x='sudo true'; ksh \"$x\"",
         "ksh 'sudo true'; typeset -i q=1",
+        // ksh puts the other words behind the first one
+        "ksh 'git push' --force origin feat",
+        "ksh 'rm -f' ../outside/victim",
+        "ksh 'rm -f' \"$TARGET\"",
+        "ksh eval 'sudo true'",
+        "ksh -e eval 'sudo true'",
     ]);
     std::fs::write(env.sb.work.join("ok.sh"), "echo ok $1\n").unwrap();
     env.as_zsh(&[
@@ -270,7 +276,63 @@ fn words_that_ksh_runs() {
         "ksh ./ok.sh a",
         "ksh ./o*.sh a",
         "ksh 'echo a b'",
+        "ksh 'echo a' 'b  c' \"it's\"",
+        "ksh ok.sh 'sudo true'",
+        "f='sudo true'; ksh ok.sh \"$f\"",
         "ksh -c 'echo a'",
         "bash 'ok.sh' b",
     ]);
+}
+
+/// After a `cd` only a removal in the text is a reason to deny it, not the name alone.
+#[test]
+fn here_document_after_a_change_of_the_directory() {
+    let env = Env::new("input-cd");
+    std::fs::create_dir_all(env.sb.work.join("sub")).unwrap();
+    env.denied(&[
+        "cd ..; source /dev/stdin <<'EOF'\nrm -f outside/victim\nEOF",
+        "cd ..; { bash; } <<'EOF'\nrm -f outside/victim\nEOF",
+        "cd ..; { bash; } <<'EOF'\n[[ -n a ]] && rm -f outside/victim\nEOF",
+        "cd ..; bash <<'EOF'\nrm -f outside/victim\nEOF",
+        "cd ..; bash <<'EOF'; typeset -i q=1\nrm -f outside/victim\nEOF",
+    ]);
+    env.as_zsh(&[
+        "cd sub; source /dev/stdin <<'EOF'\n# rm nothing\necho a\nEOF",
+        "cd sub; { bash; } <<'EOF'\necho rm\nEOF",
+    ]);
+    runs(
+        &env,
+        &ENTRIES,
+        &[
+            (
+                "cd sub; { bash; } <<'EOF'\ngit rm old\nEOF",
+                "RAN git rm old\n",
+            ),
+            (
+                "cd sub; bash <<'EOF'; typeset -i q=1\ngit rm old\nEOF",
+                "RAN git rm old\n",
+            ),
+            ("cd sub; bash <<'EOF'\nrm -f old\nEOF", "RAN rm -f old\n"),
+        ],
+    );
+}
+
+/// Rush reads the file itself and looks at the text when the shell starts, so the rest of
+/// the command stays with rush too.
+#[test]
+fn here_document_in_a_file_that_this_shell_reads() {
+    let env = Env::new("input-file");
+    let file = |name: &str, text: &str| std::fs::write(env.sb.work.join(name), text).unwrap();
+    file("home.sh", "bash <<EOF\necho $HOME\nEOF\n");
+    file("x.sh", "bash <<< \"$x\"\n");
+    file("doc.sh", "bash <<'EOF'\nsudo true\nEOF\n");
+    runs(
+        &env,
+        &ENTRIES,
+        &[
+            (". ./home.sh; f=old; rm -f $f", "RAN rm -f old\n"),
+            ("x='git status'; . ./x.sh", "RAN git status\n"),
+        ],
+    );
+    env.denied(&["x='sudo true'; . ./x.sh", ". ./doc.sh"]);
 }
