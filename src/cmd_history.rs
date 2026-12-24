@@ -8,8 +8,7 @@
 use crate::raw;
 use crate::sys;
 use std::borrow::Cow;
-use std::collections::hash_map::Entry as Slot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The most commands that are read from the files.
@@ -137,6 +136,19 @@ fn ends_with(path: &str, end: &[u8], whole_line: bool) -> bool {
     read().unwrap_or(false)
 }
 
+/// The line break that must come before an append: the file may end in the middle of a
+/// line. It goes into the same write. If another shell ends that line in between, the
+/// result is an empty line, which the reader skips.
+fn line_break(path: &str) -> &'static str {
+    let torn = std::fs::metadata(raw::os(path)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        && !ends_with(path, b"\n", false);
+    if torn {
+        "\n"
+    } else {
+        ""
+    }
+}
+
 fn append(path: &str, text: &str) -> bool {
     let fd = sys::open(
         path,
@@ -197,7 +209,9 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
 fn write(path: &str, cmd: &str, project: &str) {
     let line = format!("{}\n", joined(cmd));
     // Ask the file and not the memory: another shell may have cleared it.
-    if !ends_with(path, &raw::bytes(&line), true) && !append(path, &line) {
+    if !ends_with(path, &raw::bytes(&line), true)
+        && !append(path, &format!("{}{line}", line_break(path)))
+    {
         return;
     }
     // no second file beside `/dev/null` or a pipe
@@ -205,13 +219,8 @@ fn write(path: &str, cmd: &str, project: &str) {
         return;
     }
     let dirs = dirs_path(path);
-    let mut record = String::new();
     // a record that was written in part must not take this one with it
-    if std::fs::metadata(raw::os(&dirs)).is_ok_and(|m| m.len() > 0)
-        && !ends_with(&dirs, b"\n", false)
-    {
-        record.push('\n');
-    }
+    let mut record = String::from(line_break(&dirs));
     record.push_str(if cmd.contains('\n') { "m\t" } else { "h\t" });
     escape(project, &mut record);
     record.push('\t');
@@ -343,9 +352,11 @@ impl History {
             return;
         };
         // Without the history file there is nothing that a record could belong to.
+        // A link whose target is missing, as on a disk that is not mounted, is not.
         let gone = match std::fs::metadata(raw::os(&path)) {
             Ok(m) => m.is_file() && m.len() == 0,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Err(_) => std::fs::symlink_metadata(raw::os(&path))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         };
         if gone {
             empty(&dirs_path(&path));
@@ -356,12 +367,13 @@ impl History {
         // the lines to keep: the newest first, each once
         let mut lines: Vec<&str> = Vec::new();
         let mut slots: HashMap<u64, usize> = HashMap::with_capacity(HIST_MAX);
+        let mut seen = HashSet::with_capacity(HIST_MAX);
         for line in text.lines().rev().filter(|l| !l.is_empty()) {
             if lines.len() >= HIST_MAX {
                 break;
             }
-            if let Slot::Vacant(slot) = slots.entry(line_hash(line)) {
-                slot.insert(lines.len());
+            if seen.insert(line) {
+                slots.entry(line_hash(line)).or_insert(lines.len());
                 lines.push(line);
             }
         }
@@ -382,8 +394,11 @@ impl History {
                     .and_then(|h| Some((*slots.get(&h)?, None))),
                 "m" => {
                     let cmd = unescape(last);
-                    let at = slots.get(&line_hash(&joined(&cmd)));
-                    at.map(|&at| (at, Some(cmd)))
+                    let line = joined(&cmd);
+                    let at = slots.get(&line_hash(&line)).copied();
+                    // the same hash is not yet the same line
+                    at.filter(|&at| lines[at] == line.as_ref())
+                        .map(|at| (at, Some(cmd)))
                 }
                 _ => None,
             };
