@@ -20,9 +20,10 @@
 //!   program that rush starts ([`deny_argv`]). `rm "$file"` is decided there.
 //!
 //! The guard looks into `env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`,
-//! `xargs`, `find -exec`, `sh -c` and `eval`, and behind the reserved words that the parser
-//! takes for a command name (`coproc`, `repeat`; [`after_reserved`]). It cannot look into a script file or into a
-//! program that starts other programs. It prevents accidents; it is not a sandbox.
+//! `xargs`, `find -exec`, `sh -c` and `eval`, and behind the reserved words that the
+//! parser takes for a command name (`coproc`, `repeat`; [`after_reserved`]). It cannot
+//! look into a script file or into a program that starts other programs. It prevents
+//! accidents; it is not a sandbox.
 
 mod remote;
 
@@ -2189,8 +2190,7 @@ fn changes_dir(p: &Program) -> bool {
 
 /// True if `f` is true for the words of a simple command of the list, also after a
 /// reserved word, in a compound command or in the body of a function (then its second
-/// argument is true). The order is that of the
-/// text.
+/// argument is true). The order is that of the text.
 fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
     list_any(p, false, f)
 }

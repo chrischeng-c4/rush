@@ -8,8 +8,11 @@ mod common;
 use common::{Fixture, Sandbox, RUSH};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 const ENTRIES: [&str; 4] = ["agent", "zsh", "bash", "sh"];
+const LIMIT: Duration = Duration::from_secs(30);
 
 struct Env {
     fx: Fixture,
@@ -36,8 +39,28 @@ impl Env {
         Env { fx, sb }
     }
 
+    /// Run in a process group of its own. A command that does not end is stopped with
+    /// all that it started: the shell alone would leave its loop or its children behind.
     fn output(mut c: Command) -> Seen {
-        let o = c.stdin(Stdio::null()).output().unwrap();
+        let child = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id() as libc::pid_t;
+        let (ended, wait) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            let late = wait.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout);
+            if late {
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            late
+        });
+        let o = child.wait_with_output().unwrap();
+        drop(ended);
+        assert!(!watch.join().unwrap(), "not finished in {LIMIT:?}: {c:?}");
         Seen {
             code: o.status.code(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
