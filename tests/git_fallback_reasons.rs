@@ -253,6 +253,9 @@ fn each_reason_is_named() {
         ),
         ("core.checkStat", "minimal", "status", "config-stat"),
         ("branch.sort", "refname", "branch", "config-branch-sort"),
+        ("column.ui", "always", "branch", "config-column"),
+        ("column.branch", "row", "branch", "config-column"),
+        ("column.ui", "nosuchmode", "status --short", "config-column"),
         ("grep.lineNumber", "true", "grep x", "config-grep"),
         (
             "core.abbrev",
@@ -268,6 +271,27 @@ fn each_reason_is_named() {
         let name = command.split(' ').next().unwrap();
         let want = [format!("{name} {reason}")];
         assert_eq!(reason_of(&f, &format!("git {command}")), want, "{key}");
+    }
+    // the output is no terminal, so `auto` changes nothing and rush keeps the command
+    let f = Fixture::new();
+    f.config("column.ui", "auto");
+    assert!(reason_of(&f, "git branch").is_empty());
+    // also when the global and the repository's settings both say so
+    let global = f.root.join("global");
+    fs::write(&global, "[column]\nui = auto\n").unwrap();
+    let with_global = |command: &str| {
+        let command = format!("GIT_CONFIG_GLOBAL='{}' {command}", global.display());
+        reason_of(&f, &command)
+    };
+    assert!(with_global("git branch").is_empty());
+    f.config("column.ui", "always");
+    for command in ["git status --short", "git branch --show-current"] {
+        assert!(with_global(command).is_empty(), "{command}");
+    }
+    fs::write(&global, "[column]\nui = nosuchmode\n").unwrap();
+    f.config("column.ui", "never");
+    for (command, name) in [("git status --short", "status"), ("git branch", "branch")] {
+        assert_eq!(with_global(command), [format!("{name} config-column")]);
     }
     // a setting that has no effect on this command is not the reason
     let f = Fixture::new();

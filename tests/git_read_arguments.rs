@@ -606,3 +606,61 @@ fn the_usual_forms_stay_native() {
         assert_eq!((got.code, &got.stdout), (want.code, &want.stdout), "{line}");
     }
 }
+
+/// Issue 238: `column.ui` and `column.<command>` can put a list in columns. The output of
+/// these tests is no terminal, so `auto` changes nothing. A mode that git does not know is an
+/// error, also when a later setting is valid.
+#[test]
+fn column_settings_give_what_git_gives() {
+    let r = repo();
+    for name in ["b1", "b2", "b3", "b4"] {
+        assert_eq!(git(&r.0, &["branch", name]).code, 0);
+        assert_eq!(git(&r.0, &["tag", &format!("t{name}")]).code, 0);
+        fs::write(r.0.join(format!("new-{name}")), "x").unwrap();
+    }
+    let config = r.0.join(".git/config");
+    let before = fs::read_to_string(&config).unwrap();
+    let mut failures = Vec::new();
+    let mut check = |column: &str, commands: &[&[&str]]| {
+        fs::write(&config, format!("{before}[column]\n{column}\n")).unwrap();
+        for args in commands {
+            let (want, got) = (git(&r.0, args), rush(&r.0, args, &[]));
+            if (want.code, &want.stdout, &want.stderr) != (got.code, &got.stdout, &got.stderr) {
+                failures.push(format!(
+                    "{column:?} {args:?}: git {} {:?}, rush {} {:?}",
+                    want.code, want.stdout, got.code, got.stdout
+                ));
+            }
+        }
+    };
+    for column in [
+        "ui = column,dense",
+        "ui = row",
+        "ui = auto",
+        "ui",
+        "ui = nosuchmode\nui = never",
+        "ui = always\nbranch = never",
+        "branch = never\nui = always",
+        "branch = always",
+    ] {
+        check(column, &[&["branch"]]);
+    }
+    for column in ["ui = always", "ui = nosuchmode"] {
+        check(
+            column,
+            &[
+                &["branch", "-a"],
+                &["branch", "--show-current"],
+                &["status", "--short"],
+                &["tag"],
+                &["log", "-1", "--format=%s"],
+            ],
+        );
+    }
+    check(
+        "status = nosuchmode",
+        &[&["status", "--short"], &["branch"]],
+    );
+    check("status = always", &[&["status", "--short"], &["status"]]);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

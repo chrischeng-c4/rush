@@ -87,6 +87,9 @@ pub struct GitConfig {
     pub entries: HashMap<String, String>,
     /// Keys that are set more than once (multi-valued); `entries` keeps the last value.
     pub repeated: HashSet<String>,
+    /// Every value of the `column.*` settings: git reads all of them, so one that it does
+    /// not know is an error also when a later one is valid.
+    pub columns: Vec<(String, String)>,
     /// Immediate-fallback flags for global hazards.
     pub has_include: bool,
     pub has_fsmonitor: bool,
@@ -323,12 +326,39 @@ impl GitConfig {
                 Some(sub) => format!("{section}.{sub}.{key}"),
                 None => format!("{section}.{key}"),
             };
+            if section == "column" {
+                self.columns.push((full_key.clone(), val.clone()));
+            }
             if self.entries.insert(full_key.clone(), val).is_some() {
                 self.repeated.insert(full_key);
             }
         }
 
         Some(())
+    }
+
+    /// True if `column.ui` or `column.<command>` has a value that git does not know, so that
+    /// it stops with an error.
+    pub fn has_bad_column(&self, command: &str) -> bool {
+        const MODES: &[&str] = &[
+            "", "always", "never", "auto", "plain", "column", "row", "dense", "nodense",
+        ];
+        self.column_is(command, |v| {
+            v.split([' ', ',']).any(|w| !MODES.contains(&w))
+        })
+    }
+
+    /// True if these settings can put a list in columns, or are not valid. Native git runs
+    /// only when the output is no terminal, and then `auto` does nothing.
+    pub fn has_columns(&self, command: &str) -> bool {
+        self.column_is(command, |v| !matches!(v, "auto" | "never"))
+    }
+
+    fn column_is(&self, command: &str, test: impl Fn(&str) -> bool) -> bool {
+        self.columns.iter().any(|(key, value)| {
+            let name = key.strip_prefix("column.");
+            name.is_some_and(|n| n == "ui" || n == command) && test(value)
+        })
     }
 
     fn finalize(&mut self) {
