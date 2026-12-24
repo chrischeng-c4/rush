@@ -9,6 +9,7 @@ use common::guard::{Env, Seen};
 use common::{Fixture, RUSH};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Case {
     fx: Fixture,
@@ -788,7 +789,12 @@ fn deletes_after_cd(
     env: &[(&str, &str)],
     snapshot: &str,
 ) -> (bool, Seen) {
-    let c = Case::new("cd-certain");
+    // the tests run at the same time, so each call has its own place
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let c = Case::new(&format!(
+        "cd-certain-{}",
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     for dir in [
         "outside/.hid",
         "outside/deep",
