@@ -1,8 +1,8 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.5 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.6 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
-本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；`-A` 可以從已有的 artifacts 稽核 SEO 的 9 項（[7.4](#74-報告與--a)）；其他要求還不能執行，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
+本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；只選 SEO 的 9 項時可以載入頁面並產生 json／csv 報告（[7.5](#75-導覽與收集)），也可以用 `-A` 從已有的 artifacts 產生（[7.4](#74-報告與--a)）；其他要求還不能執行，會說明缺什麼，不啟動 Chrome。工作進度只記在 GitHub。
 
 ## 結論
 
@@ -368,8 +368,11 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 **和官方不同，但不影響結果：**
 
 - 不開 `Debugger`。官方用它取得非同步的呼叫堆疊，這 9 項沒有用到；需要它的 artifact 加入時再開。
-- `DOM.getDocument` 只要最上層。官方要整棵樹，但只是為了讓之後的路徑查詢能用。
-- `Page.navigate` 的回應最多等到 `--max-wait-for-load`；官方沒有期限。
+- `DOM.getDocument` 只要最上層。官方要整棵樹，但只是為了讓之後的路徑查詢能用。DOM 太深（約 1,500 層）時 Chrome 回不了整棵樹，官方的 `crawlable-anchors`、`link-text` 因此是 `error`；rush 有結果。
+- 收集完不再清除一次儲存資料：暫存設定檔會整個刪除。
+- 頁面不停送出大量 `console` 訊息時，官方可能處理不完而失敗；rush 有結果。
+- 紀錄在執行結束時一次寫到 stderr，不是逐行即時顯示。
+- `Page.navigate` 的回應最多等到 `--max-wait-for-load`；官方沒有期限。伺服器收下連線卻一直不回應時，rush 約 90 秒後給 `NO_FCP` 的報告；官方實測 453 秒後以未處理的例外結束，沒有報告。
 
 **比對。** `scripts/lighthouse-fixtures.py` 用官方版對固定頁面錄下只選這 9 項的完整報告（`official/navigation/`），測試用真的 Chrome（headless）執行 rush 再比整份報告。測試的伺服器用任意的 port，比對前換成錄製時的 port。不比時間、版本字串、`benchmarkIndex` 與截圖的內容。
 

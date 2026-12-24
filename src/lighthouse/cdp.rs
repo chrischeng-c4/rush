@@ -1,7 +1,7 @@
 //! The Chrome DevTools Protocol over `--remote-debugging-pipe`: JSON messages, each with a
 //! NUL after it (027 section 6.3). No wait is without an end.
 
-use super::signals;
+use super::{js, signals};
 use crate::ipc::{set_nonblock, Json};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -68,29 +68,62 @@ impl Cdp {
         }
     }
 
-    /// Send a command and wait for its result. Events that arrive before it are kept.
-    pub fn call(&mut self, method: &str, params: Json, limit: Duration) -> Result<Json, Error> {
+    /// Send a command to the browser, or to the target of a session. It goes out while rush
+    /// waits for something. The result is the `id` of its answer.
+    pub fn send(&mut self, session: Option<&str>, method: &str, params: Json) -> i64 {
         self.last_id += 1;
-        let message = Json::Object(vec![
+        let mut message = vec![
             ("id".into(), Json::Int(self.last_id)),
             ("method".into(), Json::Str(method.into())),
             ("params".into(), params),
-        ]);
+        ];
+        if let Some(session) = session {
+            message.push(("sessionId".into(), Json::Str(session.into())));
+        }
         self.output
-            .extend_from_slice(message.to_json_string().as_bytes());
+            .extend_from_slice(Json::Object(message).to_json_string().as_bytes());
         self.output.push(0);
+        self.last_id
+    }
+
+    /// The next message, an answer or an event, or `None` when the time is up.
+    pub fn receive(&mut self, until: Instant) -> Result<Option<Json>, Error> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            if let Some(message) = self.message()? {
+                return Ok(Some(message));
+            }
+            if !self.exchange(until)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// What an answer to `method` says.
+    pub fn answer(mut message: Json, method: &str) -> Result<Json, Error> {
+        if let Some(error) = message.get("error") {
+            let why = error.get_str("message").unwrap_or("unknown error");
+            let data = error.get("data").and_then(Json::as_str);
+            let data = data.map_or(String::new(), |data| format!(" {data}"));
+            return Err(Error::Failed(format!(
+                "Protocol error ({method}): {why}{data}"
+            )));
+        }
+        Ok(take(&mut message, "result"))
+    }
+
+    /// Send a command to the browser and wait for its result. Events that arrive before it
+    /// are kept.
+    pub fn call(&mut self, method: &str, params: Json, limit: Duration) -> Result<Json, Error> {
+        let sent = self.send(None, method, params);
         let until = Instant::now() + limit;
         loop {
-            while let Some(mut message) = self.message()? {
+            while let Some(message) = self.message()? {
                 match message.get_i64("id") {
                     None => self.events.push_back(message),
-                    Some(id) if id == self.last_id => {
-                        if let Some(error) = message.get("error") {
-                            let why = error.get_str("message").unwrap_or("unknown error");
-                            return Err(Error::Failed(format!("Protocol error ({method}): {why}")));
-                        }
-                        return Ok(take(&mut message, "result"));
-                    }
+                    Some(id) if id == sent => return Cdp::answer(message, method),
                     // The late answer to a command that timed out.
                     Some(_) => {}
                 }
@@ -131,7 +164,9 @@ impl Cdp {
             return Ok(None);
         };
         let end = self.searched + at;
-        let message = Json::parse(&String::from_utf8_lossy(&self.input[..end]));
+        let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
+        // A page can have half of a character in its texts.
+        let message = Json::parse(&js::whole_characters(text));
         self.input.drain(..=end);
         self.searched = 0;
         message

@@ -252,7 +252,9 @@ fn every_recorded_run_is_compared() {
 #[test]
 fn a_url_that_is_not_one_of_a_page_starts_no_chrome() {
     let fx = Fixture::new("lhn-invalid");
-    let chrome = fx.dir.join("chrome");
+    let work = fx.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let chrome = work.join("chrome");
     std::fs::write(&chrome, "#!/bin/sh\necho > \"$HOME/started\"\n").unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&chrome, mode).unwrap();
@@ -268,9 +270,9 @@ fn a_url_that_is_not_one_of_a_page_starts_no_chrome() {
                 "-c",
                 &format!("lighthouse {url} --only-audits=canonical --output=json --chrome-flags=--headless"),
             ])
-            .current_dir(&fx.dir)
+            .current_dir(&work)
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &fx.dir)
+            .env("HOME", &work)
             .env("CHROME_PATH", &chrome)
             .stdin(Stdio::null())
             .output()
@@ -286,7 +288,7 @@ fn a_url_that_is_not_one_of_a_page_starts_no_chrome() {
             "{url}"
         );
     }
-    assert_eq!(names(&fx.dir), ["chrome"]);
+    assert_eq!(names(&work), ["chrome"]);
 }
 
 #[test]
@@ -363,6 +365,8 @@ fn an_interrupted_run_leaves_nothing() {
 #[test]
 fn what_is_not_supported_yet_starts_no_chrome() {
     let fx = Fixture::new("lhn-unsupported");
+    let work = fx.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
     for (args, what) in [
         ("http://a.test/ http://b.test/", "more than one URL"),
         ("http://a.test/ -G=saved", "-G"),
@@ -374,10 +378,9 @@ fn what_is_not_supported_yet_starts_no_chrome() {
                 "-c",
                 &format!("lighthouse {args} --only-audits=canonical --output=json --chrome-flags=--headless"),
             ])
-            .current_dir(&fx.dir)
+            .current_dir(&work)
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &fx.dir)
-            .env("CHROME_PATH", "/nonexistent")
+            .env("HOME", &work)
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -387,6 +390,6 @@ fn what_is_not_supported_yet_starts_no_chrome() {
             stderr.starts_with("rush: lighthouse: ") && stderr.contains(what),
             "{args}: {stderr}"
         );
-        assert_eq!(names(&fx.dir), Vec::<String>::new());
+        assert_eq!(names(&work), Vec::<String>::new());
     }
 }

@@ -1,0 +1,10 @@
+project: http-link-header 1.1.4
+version: 1.1.4
+source: https://codeberg.org/jhermsmeier/node-http-link-header, tag v1.1.4
+commit: c0e0471
+copyright: Copyright (c) 2016-2026 Jonas Hermsmeier, and contributors
+license: MIT
+notice-file: none
+modifications: lib/link.js (parse and what it needs) is rewritten in Rust. The first line of LICENSE.md is here without its Markdown heading mark.
+files:
+src/lighthouse/link_header.rs

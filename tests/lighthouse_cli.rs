@@ -1,6 +1,6 @@
 //! Issue #170: `rush` as `lighthouse`: output, errors, exit status and routing.
-//! No test here starts Chrome or opens a window: rush does not load a page yet, and
-//! the `lighthouse` programs on `PATH` are stand-in scripts.
+//! No test here starts Chrome or opens a window: `common::command` names a Chrome that
+//! only fails, and the `lighthouse` programs on `PATH` are stand-in scripts.
 #![cfg(target_os = "macos")]
 
 mod common;
