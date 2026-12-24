@@ -513,6 +513,11 @@ fn char_len(text: &[u8], at: usize) -> u8 {
 }
 
 impl Regex {
+    /// From now on `.` and a negated set take one byte.
+    pub fn match_bytes(&mut self) {
+        self.utf8 = false;
+    }
+
     /// Of two threads at the same state the first one stays: it started first.
     fn add(&self, t: &mut Threads, (pc, skip, start): Thread, len: usize, at: usize) {
         let key = pc as usize * 4 + skip as usize;
