@@ -54,11 +54,21 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 判斷方法和 `bash -c` 的 shim 相同，另外下列情況也交給 bash，因為請求是用 `eval` 執行，結果不同或隨 bash 的版本改變：
 
 - 函式外的 `return`、迴圈外的 `break` 與 `continue`
-- `${X?…}`、`${X:?…}`
+- `${X?…}`、`${X:?…}`、`$OLDPWD`、`cd -`、`$"…"`
 - `set` 改變 `pipefail` 以外的選項，例如 `set -e`、`set -u`
+- `trap` 使用 `ERR`、`DEBUG`、`RETURN` 或少見的 signal
+- `export`、`readonly` 的選項、`+=`、`:~`，或前面有 `command`、`builtin` 而值沒有加引號
+- `printf` 的 `%q`、`exit` 後面不是一個數字
+- 變數設定後面是特殊的內建命令，例如 `D=1 :`，因為 bash 執行後不保留變數
+- 命令名稱是變數，而且不是路徑，例如 `$c`
 - 環境裡有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT`，或 bash 匯出的函式
 
-**和 bash 的差別。** stdout、狀態和工作目錄相同。rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。`bash -c` 的 shim 本來就是這樣。
+`export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。rush 以前會分詞，`bash -c` 的 shim 也有這個錯，這次一起修正。
+
+**和 bash 的差別。** 用 177 個命令和 `/bin/bash` 3.2 比對（2026-12-24），rush 執行的命令 stdout、狀態和工作目錄都相同，例外是環境變數 `SHLVL`：bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
+
+- rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。
+- 程式被 signal 結束時，bash 會多印一行，例如 `Terminated: 15`，rush 不印。
 
 ## `-c` 後面的選項
 

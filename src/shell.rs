@@ -2264,12 +2264,14 @@ impl Shell {
         zsh::at_line(sc.line);
         // every word is expanded before the first pattern is matched, as in zsh
         let mut fields = Vec::with_capacity(sc.words.len());
-        // for `export`, `local`, and `typeset`, `name=value` is an assignment and not a pattern
-        let declares = self.opts.zsh
-            && matches!(
-                sc.words.first().and_then(|w| w.first()),
-                Some(Part::Lit(s)) if matches!(s.as_str(), "export" | "local" | "typeset")
-            );
+        // for these, `name=value` is an assignment: no pattern, and no more than one word
+        let declares = match sc.words.first().map(|w| &w[..]) {
+            Some([Part::Lit(s), ..]) if self.opts.zsh => {
+                matches!(s.as_str(), "export" | "local" | "typeset")
+            }
+            Some([Part::Lit(s)]) => matches!(s.as_str(), "export" | "readonly" | "local"),
+            _ => false,
+        };
         for w in &sc.words {
             let assignment = matches!(w.first(), Some(Part::Lit(s))
                 if s.split_once('=').is_some_and(|(n, _)| parser::is_name(n)));
