@@ -231,7 +231,12 @@ pub fn forget_hangup() {
 pub fn is_default(action: libc::sighandler_t) -> bool {
     action == libc::SIG_DFL
         || action == on_quit as extern "C" fn(_) as usize
-        || action == on_hangup as extern "C" fn(_) as usize && !EXIT_TRAP.load(Ordering::Relaxed)
+        || is_hangup(action) && !EXIT_TRAP.load(Ordering::Relaxed)
+}
+
+/// Whether this is the handler with which a hangup ends a shell that stands for zsh.
+pub fn is_hangup(action: libc::sighandler_t) -> bool {
+    action == on_hangup as extern "C" fn(_) as usize
 }
 
 /// What `interruptible` was doing did not end: a hangup came.

@@ -114,7 +114,8 @@ impl HeldSignals {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 libc::sigismember(&waiting, signal) == 1
                     && libc::sigaction(signal, std::ptr::null(), &mut action) == 0
-                    && action.sa_sigaction == handler()
+                    && (action.sa_sigaction == handler()
+                        || crate::signal::is_hangup(action.sa_sigaction))
             })
         }
     }
