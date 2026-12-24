@@ -36,7 +36,7 @@ GitHub 把跳過的 job 當成通過：「A job that is skipped will report its 
 有 `needs` 的 job 要等前面的 job 完成才會建立（這點是在本 repo 觀察到的，文件沒寫），所以轉 ready 後的前十幾分鐘，新的執行還沒有 `gate`。這段時間不能合併，原因分兩種：
 
 - 舊的 `gate` 是紅的（草稿那次）：不論 GitHub 看舊的或新的都不通過。
-- 同一個 commit 已經有綠的 `gate`（例如 ready → 草稿 → ready，中間的草稿執行沒有完成）：只靠 GitHub 只評估最新的 check suite（[上面那份文件](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)）。
+- 同一個 commit 已經有綠的 `gate`（例如 ready 的 PR 關閉再重開，或 ready → 草稿 → ready）：只靠 GitHub 只評估最新的 check suite（[上面那份文件](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)）。
 
 不要對同一個 head 開多個 PR。它們的檢查掛在同一個 commit 上，另一個 ready PR 的綠 `gate` 可能被算進來。
 
