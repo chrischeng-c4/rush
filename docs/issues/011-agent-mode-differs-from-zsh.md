@@ -133,9 +133,18 @@ zsh 自己收到 signal：
 - `(kill -HUP $$)` 把 signal 送給 subshell，外層繼續執行。
 - 外層寫 `f.$$`，`( )` 裡讀 `f.$$` 時找不到檔案。
 
-現在 fork 不再改變 `$$`，agent 模式、三個 shim、`rush -c` 和互動模式都相同。`sh -c 'echo $$'` 是另一個 shell，仍是它自己的 pid。
+現在 fork 不再改變 `$$`，agent 模式、三個 shim、`rush -c` 和互動模式都相同。例外是診斷用的 `RUSH_AGENT_COMPARE=1`：它在另一個程序執行 Rush，`$$` 是那個程序的 pid，所以有 `$$` 的命令會記成不同。`sh -c 'echo $$'` 是另一個 shell，仍是它自己的 pid。
 
 超過 8192 個位元組的 here-document 會用暫存檔，檔名需要每個程序不同的編號，所以用當下程序自己的 pid，不用 `$$`。否則 pipeline 兩段同時建立時會用到同一個檔名，其中一段讀不到內容。
+
+`kill … $$` 現在會從 subshell 送到外層，所以 trap 執行中可能再收到同一個 signal，例如 `trap 'echo t; (kill -TERM $$; true)' TERM`。原本 Rush 會在 trap 裡再執行同一個 trap，一直重複到 stack overflow。實測各 30 次：
+
+| trap 執行中收到同一個 signal | zsh | bash、sh |
+|---|---|---|
+| trap 自己執行 `kill … $$` | 結束後再執行一次 | 結束後再執行一次 |
+| 由 trap 啟動的程序送出（`( )`、pipeline、`sh -c`） | 忽略 | 結束後再執行一次 |
+
+Rush 和上表相同（`rush -c` 和 bash 相同），不會巢狀執行。每次都再送的 trap 在 bash 會結束，次數由它檢查 signal 的時機決定，Rush 也會結束，次數不保證相同；trap 自己每次都直接送時，zsh 不會結束，Rush 的 zsh 模式也不會。zsh 的 `x=$(kill … $$)` 有時會再執行，次數不固定，Rush 一律忽略。
 
 相關的參數：
 

@@ -137,12 +137,24 @@ impl Shells {
         }
     }
 
+    /// The result of the shell itself. The bash of macOS crashes in about 1 of 1000 runs of
+    /// a trap that comes while it waits, so such a run is made again. A crash of rush is a result.
+    fn original(&self, mode: Mode, script: &str) -> Seen {
+        let mut seen = self.run(mode, false, script, false);
+        for _ in 0..2 {
+            if seen.code == -libc::SIGSEGV {
+                seen = self.run(mode, false, script, false);
+            }
+        }
+        seen
+    }
+
     /// The output is `want`, from the shell itself and from rush.
     fn check(&self, modes: &[Mode], cases: &[(&str, &str)], native: bool) {
         let mut bad = Vec::new();
         for &mode in modes {
             for (script, want) in cases {
-                let shell = self.run(mode, false, script, native);
+                let shell = self.original(mode, script);
                 assert_eq!(shell.stdout, *want, "{mode:?} {script:.200}: {shell:?}");
                 let mut rush = self.run(mode, true, script, native);
                 if mode != Mode::Agent && !shell.stderr.is_empty() {
@@ -264,7 +276,8 @@ fn the_other_parameters_with_a_pid() {
     );
     // bash 3.2 of macOS does not have it, a later one does
     let script = "test \"$BASHPID\" = $$ && echo same; (test \"$BASHPID\" = $$ && echo same; true)";
-    let [bash, rush] = [false, true].map(|r| shells.run(Mode::Shim("bash"), r, script, false));
+    let bash = shells.original(Mode::Shim("bash"), script);
+    let rush = shells.run(Mode::Shim("bash"), true, script, false);
     assert_eq!(bash, rush);
 }
 
@@ -344,6 +357,64 @@ fn kill_in_a_subshell_reaches_the_outermost_shell() {
         )],
         true,
     );
+}
+
+/// A trap does not start again inside itself. bash and sh run it once more when it is over.
+/// zsh does so only when the trap itself sends the signal, not a process that it started.
+#[test]
+fn a_signal_during_its_own_trap_does_not_nest() {
+    let Some(shells) = Shells::new("subshell-pid-nest") else {
+        return;
+    };
+    let script = |send: &str| {
+        format!(
+            "n=0; trap 'n=$((n+1)); echo t$n; test $n -lt 2 && {send}; echo e$n' TERM\n\
+             kill -TERM $$; echo a; echo b"
+        )
+    };
+    let (once, twice) = ("t1\ne1\na\nb\n", "t1\ne1\nt2\ne2\na\nb\n");
+    let direct = script("kill -TERM $$");
+    let sub = script("(kill -TERM $$; true)");
+    let pipe = script("kill -TERM $$ | cat");
+    let other = script("sh -c \"kill -TERM $$\"");
+    shells.check(&SHIMS, &[(&direct, twice)], true);
+    shells.check(&[Mode::Agent, Mode::Own], &[(&direct, twice)], false);
+    let in_a_process = [&sub, &pipe, &other];
+    shells.check(&[SHIMS[0]], &in_a_process.map(|s| (s.as_str(), once)), true);
+    shells.check(
+        &[Mode::Agent],
+        &in_a_process.map(|s| (s.as_str(), once)),
+        false,
+    );
+    let bash = [SHIMS[1], SHIMS[2], Mode::Own];
+    shells.check(&bash, &in_a_process.map(|s| (s.as_str(), twice)), true);
+    // each trap sends the signal of the other
+    shells.check(
+        &[SHIMS[0]],
+        &[(
+            "trap 'echo t; (kill -USR1 $$; true); echo e' TERM\n\
+             trap 'echo u; (kill -TERM $$; true)' USR1; kill -TERM $$; echo after",
+            "t\nu\ne\nafter\n",
+        )],
+        true,
+    );
+    // it always sends the signal again: bash and sh end, and so does rush
+    for mode in bash {
+        for send in ["kill -TERM $$", "(kill -TERM $$; true)"] {
+            let script = format!("trap 'echo t; {send}' TERM; kill -TERM $$; echo after");
+            let [shell, rush] = [
+                shells.original(mode, &script),
+                shells.run(mode, true, &script, true),
+            ];
+            for seen in [shell, rush] {
+                assert_eq!(seen.code, 0, "{mode:?} {script}: {seen:.300?}");
+                assert!(
+                    seen.stdout.contains("after\n"),
+                    "{mode:?} {script}: {seen:.300?}"
+                );
+            }
+        }
+    }
 }
 
 /// A long here-document is in a file for a moment. Its name must not come from `$$`: two
