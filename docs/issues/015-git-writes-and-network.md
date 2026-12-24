@@ -58,7 +58,7 @@
 |---|---|
 | `switch`、`checkout` | [#189](https://github.com/chrischeng-c4/rush/issues/189)、[#48](https://github.com/chrischeng-c4/rush/issues/48) 已修正（見 [`switch` 的寫入順序](#switch-的寫入順序48)）；還要由維護者決定是否啟用。有未提交的修改或已暫存的檔案時交給官方 git，由它列出這些檔案 |
 | `worktree remove` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併） |
-| `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49) 已修正（見 [`commit` 的訊息](#commit-的訊息49)）；還要完成 [#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51)，並由維護者決定是否啟用 |
+| `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49) 已修正（見 [`commit` 的訊息](#commit-的訊息49)）；還要完成 [#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51)，處理[其他差異](#啟用-commit-前還有的差異)，並由維護者決定是否啟用 |
 | `fetch` | [#52](https://github.com/chrischeng-c4/rush/issues/52) |
 
 - `add`、`push`、`worktree add`、`worktree list` 和讀取命令仍由 rush 執行。guard 在這個判斷之前，不受影響。
@@ -176,7 +176,7 @@
 | 情況 | 官方 git 的行為 | 原因 |
 |---|---|---|
 | 清理後是空的，或每行都以 `Signed-off-by:` 開頭 | 停止，狀態 1。`Signed-off-by:` 後面沒有內容時仍會 commit，rush 不另外區分 | `arguments` |
-| 訊息，或作者、提交者的名稱與信箱，含 U+FDD0–U+FDEF 或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換整個 commit 並印出警告 | 訊息是 `arguments`，其餘是 `state` |
+| 訊息，或作者、提交者的名稱與信箱，含 U+FDD0–U+FDEF 或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換整個 commit 並印出警告 | 訊息是 `arguments`，其餘是 `state`。設定檔中的名稱要先修好[亂碼](#啟用-commit-前還有的差異)才會判斷正確 |
 | `commit.cleanup` 不是 `default`、`whitespace` 或 `scissors`，或設定了不只一次 | `strip` 會刪除註解行，`verbatim` 不清理，其他值是錯誤。`scissors` 沒有編輯器時和 `whitespace` 相同 | `config-commit` |
 | 有 `core.commentChar` 或 `core.commentString` | 有效的值不影響 `whitespace`；`auto` 會印出警告，空的值是錯誤 | `config-commit` |
 | `i18n.commitEncoding` 或 `i18n.logOutputEncoding` 不是 `UTF-8`、`utf-8`、`UTF8` 或 `utf8`，或設定了不只一次 | 前者在 commit 物件加一行 `encoding`，後者轉換標準輸出的標題 | `config-commit` |
@@ -184,7 +184,9 @@
 
 不是 UTF-8 的參數在更早的地方就交給官方 git（[029](029-non-utf8-bytes.md)）。
 
-**啟用前還有的差異**（2026-12-24 審查時和官方 git 比對，修改前就有；#50、#51 之外的部分）：
+### 啟用 `commit` 前還有的差異
+
+2026-12-24 審查時和官方 git 比對得到，修改前就有。不含 #50 和 #51：
 
 - 設定檔的 `user.name` 含非 ASCII 字元時變成亂碼，commit hash 也不同。原因在 `src/git/config.rs` 的 `parse_value`，已啟用的 `worktree add` 寫 reflog 時也會遇到。
 - 設定檔中的 hook（`hook.<名稱>.command`）沒有執行，也沒有交給官方 git。
@@ -192,6 +194,8 @@
 - 已有 `HEAD.lock`，或已暫存的物件不存在時，官方 git 停止，rush 仍會 commit。
 - 無法更新 ref 或寫入物件時，寫入一部分之後才交給官方 git。
 - 沒有處理 `core.sharedRepository` 的檔案權限；index 是空的時候多寫一個空的 tree 物件；啟用 `rerere` 時沒有建立空的 `MERGE_RR`。
+
+### 測試
 
 測試在 `src/git/write/commit_tests.rs`，因為命令停用時無法從命令列執行原生實作。
 
