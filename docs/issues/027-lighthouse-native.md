@@ -1,6 +1,6 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.3 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.4 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
 本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；rush 還不能稽核任何類別，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
 
@@ -219,7 +219,15 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 - `--chrome-flags` 的拆解比照 `cli/run.js` 的 `parseChromeFlags`：每一個值先去掉包住整串的引號，再全部用空白接起來拆解。同一個旗標給多次時，值用逗號接成一個（使用者的 `--enable-features=X` 因此與 `DevToolsWebMCPSupport` 合併）；沒有值又重複的旗標變成 `--x=true,true`。不是旗標的字忽略。固定結果在 `tests/fixtures/lighthouse/official/cli/chrome-flags.json`。
 - 和官方一樣，預設開視窗（[D3](#12-決定)）。要 headless 時用 `--chrome-flags="--headless"`（或 `=new`）。比照 `chrome-launcher`，環境變數 `HEADLESS` 有值時也加上 `--headless`。rush 不自行加這個旗標。
 - Chromium 159 只看有沒有 `headless` 開關，不看值（[`headless_mode_util.cc`](https://github.com/chromium/chromium/blob/159.0.8154.110/chrome/browser/headless/headless_mode_util.cc) 的 `HasSwitch`），所以 `--headless=false` **仍是 headless**；rush 原樣傳給 Chrome，沒有特殊約定。
-- 沒有畫面的環境（SSH、CI 沒有桌面工作階段）不加 `--headless` 時，比照官方：rush 照樣啟動，Chrome 的結果就是結果；啟動或連線失敗時 exit 1。Chrome 在 macOS 上這種情況會失敗、卡住還是照常執行，**待實測**（項目 3）。不論哪一種，逾時都不得卡住。
+- 沒有畫面的環境（SSH、CI 沒有桌面工作階段）不加 `--headless` 時，比照官方：rush 照樣啟動，Chrome 的結果就是結果；啟動或連線失敗時 exit 1。不論哪一種，逾時都不得卡住。實測（2026-12-24，GitHub 的 macOS 26.7.3 主機，Chrome 159.0.8154.59，各 3 次，從啟動到讀出版本並清理完）：**照常執行，沒有失敗或卡住，也沒有殘留行程。**
+
+  | 環境 | `launchctl managername` | 不加 `--headless` | `--headless` |
+  |---|---|---|---|
+  | 一般 CI 步驟（主機其實有桌面工作階段） | Aqua | 0.9–3.3 秒 | 0.7–0.9 秒 |
+  | 背景服務，使用者同時有桌面工作階段 | System | 1.0 秒 | 0.7 秒 |
+  | 背景服務，使用者從未登入桌面 | System | 9.2–10.9 秒 | 0.6–1.0 秒 |
+
+  最後一種最接近沒有人登入的 SSH；SSH 連線本身沒有另外測。它比 headless 慢約 10 秒，仍在 25 秒的上限內。只量到啟動與連線，還沒量稽核頁面。
 
 ### 6.2 暫存設定檔與清理
 
@@ -230,7 +238,7 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 - Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP、SIGQUIT 都要終止整個 group 並刪除暫存目錄。
 - 終止的順序：對 group 送 SIGKILL（與官方相同），回收 Chrome，等到沒有任何行程屬於這個 group、也沒有任何行程有 `--<名稱>=<暫存目錄>…` 形式的參數，再刪除目錄。後一個條件是因為 `chrome_crashpad_handler` 呼叫 `setsid`，不在 group 內；它在 Chrome 結束後自行結束。1 秒後還在的，依 PID 個別終止；只是開著目錄內檔案的行程（例如 `tail`）不算在內。實測 headless 從 SIGKILL 到全部消失約 0.4 秒。
 - 訊號原本是預設處置時，rush 清理後以 130（SIGINT）、143（SIGTERM）、129（SIGHUP）、131（SIGQUIT）結束，命令列後面的命令不執行。原本忽略的訊號照樣忽略。shell 有 trap 或在互動模式時，`lighthouse` 結束並回傳同樣的狀態，之後由 shell 處理。
-- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次；開視窗模式待實測）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有上述形式的行程在用它。
+- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。不加 `--headless` 時（上表的三種環境各 1 次）0.3–2.4 秒內全部消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有上述形式的行程在用它。
 - 因此正常路徑不能依賴 EOF：rush 要主動終止整個 process group 並等它結束。
 
 ### 6.3 連線：pipe
