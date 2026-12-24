@@ -3913,11 +3913,25 @@ fn workspace_of(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|d| d.join(".git").exists())
 }
 
-/// The directory that the `cd` statements of the preamble lead to from `start`, if each of
-/// them names a directory that is there.
+/// The directory that the `cd` statements of the preamble lead to from `start`, the
+/// current directory, if it is certain that bash and zsh get there too.
 fn preamble_dir(preamble: &[String], start: &Path) -> Option<PathBuf> {
+    // `cd` starts from the path in `PWD`, which can name this directory with a symlink
+    if std::env::var_os("PWD").is_some_and(|pwd| pwd != start.as_os_str()) {
+        return None;
+    }
+    let cdpath = std::env::var_os("CDPATH").is_some();
     let mut dir = start.to_path_buf();
-    for statement in preamble.iter().filter(|p| p.starts_with("cd ")) {
+    for statement in preamble {
+        if !statement.starts_with("cd ") {
+            if ["CDPATH", "cdpath", "PWD"]
+                .iter()
+                .any(|n| statement.contains(n))
+            {
+                return None;
+            }
+            continue;
+        }
         let prog = parser::parse(statement).ok()?;
         let Some(Command::Simple(sc)) = prog.items.first().and_then(|i| i.andor.first.cmds.first())
         else {
@@ -3928,14 +3942,17 @@ fn preamble_dir(preamble: &[String], start: &Path) -> Option<PathBuf> {
             return None;
         }
         let to = literal(word)?;
-        let relative = !to.starts_with('/') && !to.starts_with('.');
-        if to.is_empty()
-            || to.starts_with('-')
-            || (relative && std::env::var_os("CDPATH").is_some())
-        {
+        // every other relative name is one that `CDPATH` is searched for
+        let searched = !(to.starts_with('/')
+            || to == "."
+            || to == ".."
+            || to.starts_with("./")
+            || to.starts_with("../"));
+        if to.is_empty() || to.starts_with(['-', '+']) || (searched && cdpath) {
             return None;
         }
-        // as `cd`, which removes `..` from the text of the path
+        // as `cd`, which removes `..` from the text of the path. No part of the path may
+        // be a symlink: then the text and the directory on disk are the same.
         for part in Path::new(&*raw::os(&to)).components() {
             match part {
                 std::path::Component::ParentDir => {
@@ -3944,28 +3961,159 @@ fn preamble_dir(preamble: &[String], start: &Path) -> Option<PathBuf> {
                 std::path::Component::CurDir => {}
                 part => dir.push(part),
             }
-        }
-        if !dir.is_dir() {
-            return None;
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
         }
     }
-    dir.canonicalize().ok()
+    Some(dir)
 }
 
-/// The verdict for a command that another shell runs after the `cd` of the preamble. rush
-/// cannot move a file to the trash then, so the paths are judged from where the command
-/// runs, and nothing is let through that rush would not delete at once itself.
-fn check_after_cd(prog: &Program, preamble: &[String]) -> Verdict {
+/// True if a line of the snapshot can define `name` as a function or an alias.
+fn snapshot_defines(text: &str, name: &str) -> bool {
+    text.lines().map(str::trim_start).any(|line| {
+        let keyword = line.strip_prefix("function ").map(str::trim_start);
+        let function = keyword
+            .unwrap_or(line)
+            .strip_prefix(name)
+            .is_some_and(|rest| {
+                rest.trim_start().starts_with("()")
+                    || (keyword.is_some() && rest.starts_with([' ', '{']))
+            });
+        let alias = line.strip_prefix("alias ").is_some_and(|rest| {
+            rest.split_whitespace().any(|word| {
+                word.trim_start_matches(['\'', '"'])
+                    .strip_prefix(name)
+                    .is_some_and(|r| r.starts_with('='))
+            })
+        });
+        function || alias
+    })
+}
+
+/// True if the shell that runs the command can have its own `cd`, or its own places to
+/// search for a directory. `snapshot` is the text of the file that it reads first.
+fn cd_can_be_changed(snapshot: &str, bash: bool) -> bool {
+    let shell = if bash {
+        bash_has_own_start()
+    } else {
+        !quiet_zshenv()
+    };
+    shell
+        || snapshot_defines(snapshot, "cd")
+        || ["CDPATH", "cdpath", "chpwd"]
+            .iter()
+            .any(|n| snapshot.contains(n))
+        // what an `eval` or another file defines is not seen here
+        || snapshot
+            .lines()
+            .any(|l| ["eval ", "source ", ". "].iter().any(|w| l.starts_with(w)))
+}
+
+/// True if `prog` only prints and removes files, and each of the files is in `root`, the
+/// workspace, as `from` sees them, with and without the symlinks of their paths.
+fn deletes_only_inside(prog: &Program, from: &Path, root: &Path, snapshot: &str) -> bool {
+    let inside = |p: &Path| p.starts_with(root) && p != root;
+    let file_is_inside = |text: &str| {
+        let path = from.join(&*raw::os(text));
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let Ok(parent) = parent.canonicalize() else {
+            return false;
+        };
+        let entry = parent.join(name);
+        let followed = match entry.symlink_metadata() {
+            Ok(m) if m.is_symlink() => entry.canonicalize().is_ok_and(|to| inside(&to)),
+            _ => !text.ends_with('/') || inside(&entry),
+        };
+        inside(&entry) && followed
+    };
+    let command_is_plain = |cmd: &Command| {
+        let Command::Simple(sc) = cmd else {
+            return false;
+        };
+        if !sc.assigns.is_empty() || !sc.redirs.is_empty() || !sc.words.iter().all(is_word_as_is) {
+            return false;
+        }
+        let Some(words) = sc.words.iter().map(literal).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let Some((name, args)) = words.split_first() else {
+            return false;
+        };
+        if snapshot_defines(snapshot, name) {
+            return false;
+        }
+        match &**name {
+            "echo" | "true" | ":" | "pwd" | "set" | "zmodload" => true,
+            "rm" | "rmdir" | "unlink" => {
+                let mut options = true;
+                args.iter().all(|a| {
+                    if options && a == "--" {
+                        options = false;
+                        true
+                    } else {
+                        (options && a.starts_with('-')) || file_is_inside(a)
+                    }
+                })
+            }
+            _ => false,
+        }
+    };
+    prog.items.iter().all(|item| {
+        let list = &item.andor;
+        !item.bg
+            && std::iter::once(&list.first)
+                .chain(list.rest.iter().map(|(_, pipeline)| pipeline))
+                .all(|p| !p.negate && p.cmds.len() == 1 && command_is_plain(&p.cmds[0]))
+    })
+}
+
+/// A word that every shell takes as it is written.
+fn is_word_as_is(word: &Word) -> bool {
+    is_fixed_word(word) && !word.iter().any(|p| matches!(p, Part::Tilde(_)))
+}
+
+fn severity(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Allow => 0,
+        Verdict::Opaque => 1,
+        Verdict::Runtime(_) => 2,
+        Verdict::Deny(_) => 3,
+    }
+}
+
+/// The verdict to use when another shell gets the command. rush cannot move a file to the
+/// trash then. `here` judges the paths from the current directory. After a `cd` of the
+/// preamble, the command also has to pass where it runs, and the stricter verdict counts.
+/// The one case where `here` does not count: the `cd` leads down into a directory of the
+/// workspace, and the command only removes files of the workspace.
+fn verdict_elsewhere(prog: &Program, parsed: &Invocation, bash: bool, here: Verdict) -> Verdict {
+    if !changes_dir_first(&parsed.preamble) {
+        return here;
+    }
     let unknown = || Verdict::Runtime("the current directory changes before the command".into());
     let Ok(start) = std::env::current_dir() else {
         return unknown();
     };
-    let target = preamble_dir(preamble, &start);
-    let inside = target
+    let snapshot = parsed
+        .snapshot
         .as_deref()
-        .is_some_and(|t| workspace_of(t) == workspace_of(&start));
+        .and_then(|file| std::fs::read(file).ok())
+        .map_or_else(String::new, |text| {
+            String::from_utf8_lossy(&text).into_owned()
+        });
+    let target =
+        preamble_dir(&parsed.preamble, &start).filter(|_| !cd_can_be_changed(&snapshot, bash));
+    let root = workspace_of(&start);
+    let same_workspace = root.is_some() && target.as_deref().and_then(workspace_of) == root;
+    let down_to_files_of_it = same_workspace
+        && target.as_deref().zip(root).is_some_and(|(to, root)| {
+            to != start && to.starts_with(&start) && deletes_only_inside(prog, to, root, &snapshot)
+        });
     // the guard takes a relative path as unknown if it sees the `cd`
-    let with_cd = match parser::parse(&preamble.join(" && ")) {
+    let with_cd = match parser::parse(&parsed.preamble.join(" && ")) {
         Ok(mut all) => {
             all.items.extend(prog.items.iter().cloned());
             all
@@ -3977,19 +4125,15 @@ fn check_after_cd(prog: &Program, preamble: &[String]) -> Verdict {
     if std::env::set_current_dir(from).is_err() {
         return unknown();
     }
-    let verdict = guard::check(if inside { prog } else { &with_cd });
+    let there = guard::check(if same_workspace { prog } else { &with_cd });
     if std::env::set_current_dir(&start).is_err() {
         blocked("the current directory cannot be restored");
     }
-    verdict
-}
-
-/// The verdict to use when another shell gets the command.
-fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
-    if !changes_dir_first(preamble) {
-        return here;
-    }
-    let verdict = check_after_cd(prog, preamble);
+    let verdict = if down_to_files_of_it || severity(&there) >= severity(&here) {
+        there
+    } else {
+        here
+    };
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -4017,7 +4161,7 @@ fn run_bash_request(parsed: &Invocation, inv: &OsStr, shell: &str) -> ! {
         if let Some(denied) = denied {
             blocked(&denied);
         }
-        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
+        match verdict_elsewhere(&prog, parsed, true, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and bash runs this command ({reason}), so the guard cannot check it then"
             )),
@@ -4305,7 +4449,7 @@ pub fn run(inv: &OsStr) -> ! {
     }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
-        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
+        match verdict_elsewhere(&prog, &parsed, dialect == Dialect::Bash, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
@@ -5304,7 +5448,7 @@ fn run_shim_claude_zsh(
         blocked(&reason);
     }
     if let Some(reason) = to_zsh {
-        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
+        match verdict_elsewhere(&prog, &parsed, false, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),

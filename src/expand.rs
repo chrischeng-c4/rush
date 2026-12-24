@@ -625,7 +625,7 @@ impl Shell {
                 }
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(word)?;
-                let r = self.in_units(&v, &pat, |v, pat| trim(v, pat, true, *long));
+                let r = self.in_units(&v, &pat, "", |v, pat, _| trim(v, pat, true, *long));
                 self.emit(&r, quoted, fb);
             }
             ParamOp::TrimSuffix { long, word } => {
@@ -634,7 +634,7 @@ impl Shell {
                 }
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(word)?;
-                let r = self.in_units(&v, &pat, |v, pat| trim(v, pat, false, *long));
+                let r = self.in_units(&v, &pat, "", |v, pat, _| trim(v, pat, false, *long));
                 self.emit(&r, quoted, fb);
             }
             ParamOp::Replace {
@@ -649,14 +649,8 @@ impl Shell {
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(pat)?;
                 let rep = self.expand_str(rep)?;
-                // `rep` passes through: its bytes are one character each, as those of `v`
-                let r = self.in_units(&v, &pat, |v, pat| {
-                    let rep = if v.is_ascii() {
-                        rep.clone()
-                    } else {
-                        one_per_byte(&rep)
-                    };
-                    replace(v, pat, &rep, *all, *anchor)
+                let r = self.in_units(&v, &pat, &rep, |v, pat, rep| {
+                    replace(v, pat, rep, *all, *anchor)
                 });
                 self.emit(&r, quoted, fb);
             }
@@ -728,12 +722,19 @@ impl Shell {
     }
 
     /// Runs a pattern operation on `v`. With the rules of bash or sh, the C locale has
-    /// one character for each byte, as in the length and the substrings.
-    fn in_units(&self, v: &str, pat: &str, f: impl Fn(&str, &str) -> String) -> String {
+    /// one character for each byte, as in the length and the substrings. `v`, `pat` and
+    /// the replacement `rep` change their unit here, and the result changes back.
+    fn in_units(
+        &self,
+        v: &str,
+        pat: &str,
+        rep: &str,
+        f: impl Fn(&str, &str, &str) -> String,
+    ) -> String {
         if self.opts.zsh || v.is_ascii() || !zsh::c_ctype(&|name| self.get_var(name)) {
-            return f(v, pat);
+            return f(v, pat, rep);
         }
-        let out = f(&one_per_byte(v), &one_per_byte(pat));
+        let out = f(&one_per_byte(v), &one_per_byte(pat), &one_per_byte(rep));
         raw::string(
             out.chars()
                 .map(|c| match u32::from(c) {
