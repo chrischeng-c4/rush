@@ -1649,8 +1649,8 @@ fn history_of_several_shells_stays_whole() {
     assert_eq!(records.lines().count(), 32);
     for line in records.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        assert_eq!(f.len(), 4, "{line}");
-        assert!(f[0] == "1" && f[3].contains("\\n: end"), "{line}");
+        assert_eq!(f.len(), 3, "{line}");
+        assert!(f[0] == "m" && f[2].contains("\\n: end"), "{line}");
     }
     for name in [".rush_history", ".rush_history.dirs"] {
         let mode = std::fs::metadata(d.path.join(name))
@@ -1734,4 +1734,97 @@ fn history_multiline_recall_keeps_cursor_and_draft_in_a_narrow_window() {
         "KEPT"
     );
     leave(p);
+}
+
+#[test]
+fn history_dirs_keeps_no_text_of_a_one_line_command() {
+    let d = history_home("hist-hash");
+    history_session(&d, "one", &["echo FAKE_SECRET_123"]);
+    history_session(&d, "two", &["echo in_two"]);
+    assert!(hist_text(&d).contains("FAKE_SECRET_123"));
+    let dirs = dirs_text(&d);
+    assert!(
+        !dirs.contains("FAKE_SECRET") && !dirs.contains("in_two"),
+        "{dirs}"
+    );
+    // The project still sorts it first.
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo FAKE_SECRET_123");
+    up_shows(&mut p, "echo in_two");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_dirs_is_emptied_with_the_history_file() {
+    let d = history_home("hist-orphan");
+    let main = d.path.join(".rush_history");
+    for delete in [true, false] {
+        let mut p = history_shell(&d, "one", 80);
+        paste_line(&mut p, b": FAKE_SECRET_A\n: second");
+        leave(p);
+        assert!(dirs_text(&d).contains("FAKE_SECRET_A"));
+        if delete {
+            std::fs::remove_file(&main).unwrap();
+        } else {
+            std::fs::write(&main, "").unwrap();
+        }
+        let p = history_shell(&d, "one", 80);
+        leave(p);
+        assert_eq!(dirs_text(&d), "", "delete={delete}");
+    }
+}
+
+#[test]
+fn history_run_again_after_another_shell_cleared_it() {
+    let d = history_home("hist-reclear");
+    let mut a = history_shell(&d, "one", 80);
+    let multi = b": FAKE_SECRET_B\n: second";
+    paste_line(&mut a, multi);
+    history_session(&d, "two", &["history -c"]);
+    paste_line(&mut a, multi);
+    leave(a);
+    // `.dirs` holds no text of a command that the history file lacks.
+    assert_eq!(hist_text(&d), ": FAKE_SECRET_B; : second\n");
+    assert!(dirs_text(&d).contains("FAKE_SECRET_B"));
+}
+
+#[test]
+fn history_blank_after_leading_newlines_is_not_saved() {
+    let d = history_home("hist-newline");
+    let mut p = history_shell(&d, "one", 80);
+    run_line(&mut p, "echo kept");
+    paste_line(&mut p, b"\n echo secret_newline");
+    paste_line(&mut p, b"\n\n\techo secret_tab");
+    paste_line(&mut p, b"\n ! echo secret_bang");
+    leave(p);
+    assert_eq!(hist_text(&d), "echo kept\n");
+    assert!(!dirs_text(&d).contains("secret"), "{}", dirs_text(&d));
+}
+
+#[test]
+fn history_record_after_a_torn_one_is_used() {
+    let d = history_home("hist-torn");
+    d.write(".rush_history.dirs", "m\t/torn");
+    history_session(&d, "one", &["echo in_one"]);
+    history_session(&d, "two", &["echo in_two"]);
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo in_one");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_ctrl_r_shows_a_command_once() {
+    let d = history_home("hist-search-once");
+    d.write(".rush_history", "echo dup_a\necho dup_b\necho dup_a\n");
+    let mut p = history_shell(&d, "one", 80);
+    p.send("\x12dup");
+    p.expect("(reverse-i-search)'dup': echo dup_a");
+    p.send("\x12");
+    p.expect("(reverse-i-search)'dup': echo dup_b");
+    // Nothing is older, so another Ctrl-R stays on it.
+    p.send("\x12");
+    let more = p.drain_for(300);
+    assert!(!more.contains("echo dup_a"), "{more:?}");
+    p.send("\x07");
+    leave_after_interrupt(p);
 }

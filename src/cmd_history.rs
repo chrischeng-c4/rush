@@ -408,14 +408,18 @@ mod tests {
         // a record that is damaged or has no line in the history file is not used
         let file = raw::os_string(root.join("hist"));
         std::fs::write(&file, "echo kept\n").unwrap();
+        // the numbers are FNV-1a 64 of `echo gone` and `echo kept`
         std::fs::write(
             dirs_path(&file),
-            "torn\n1\t/p\n1\t/p\t/p\techo gone\n1\t/p\t/p\techo kept\n",
+            "torn\nh\t/p\nh\t/p\tnot-a-number\nz\t/p\tx\nm\t/p\techo\\ngone\n\
+             h\t/p\tf248c35a6ef284db\nh\t/p\t2c54e83b32c2d3cc\n",
         )
         .unwrap();
         let mut h = History::new(Some(file));
         h.load();
         assert_eq!((h.len(), h.get(0)), (1, Some("echo kept")));
+        h.order("/p");
+        assert_eq!(h.entries[0].projects, ["/p"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
