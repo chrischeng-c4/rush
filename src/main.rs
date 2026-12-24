@@ -6,6 +6,7 @@ mod agent;
 mod agent_find;
 mod agent_grep;
 mod agent_ignore;
+mod agent_outer;
 mod arith;
 mod ast;
 mod awk_xargs;

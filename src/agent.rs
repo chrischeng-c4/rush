@@ -53,7 +53,7 @@ pub(crate) struct Invocation {
 }
 
 /// One shell word: bare (no quote, no space) or in single quotes.
-fn take_word(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     if let Some(rest) = s.strip_prefix('\'') {
         let end = rest.find('\'')?;
         return Some((rest[..end].to_string(), &rest[end + 1..]));
@@ -74,7 +74,7 @@ fn take_word(s: &str) -> Option<(String, &str)> {
 }
 
 /// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
-fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = s;
     loop {
@@ -511,7 +511,7 @@ fn strip_stdin_null_suffix(s: &str) -> Option<&str> {
         .or_else(|| s.strip_prefix(" </dev/null"))
 }
 
-fn parse_invocation(s: &str) -> Option<Invocation> {
+pub(crate) fn parse_invocation(s: &str) -> Option<Invocation> {
     let trimmed = s.trim_end_matches([' ', '\t', '\r', '\n']);
     let mut rest = trimmed;
     let mut snapshot = None;
@@ -4651,7 +4651,7 @@ fn run_shim_claude_zsh(
     outer: bool,
 ) -> ! {
     if outer {
-        exec_real_shell(Dialect::Zsh, raw, "the outer shell of a tool request");
+        exec_real_shell(Dialect::Zsh, raw, OUTER_REASON);
     }
     if text.contains("/shell-snapshots/snapshot-bash-") {
         exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
@@ -4821,6 +4821,8 @@ fn starts_prefix(text: &str) -> bool {
     })
 }
 
+const OUTER_REASON: &str = "the outer shell of a tool request";
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         crate::ipc::set_layer(Layer::Bypass);
@@ -4858,6 +4860,11 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
     let cmd_str = &*raw::text(raw[i].as_bytes());
+    if dialect != Dialect::Zsh && raw.get(i + 1).is_none() && crate::agent_outer::is_known(cmd_str)
+    {
+        crate::ipc::set_layer(Layer::Outer);
+        exec_real_shell(dialect, raw, OUTER_REASON);
+    }
     if dialect != Dialect::Sh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
         let parsed = parse_invocation(cmd_str);
         let outer = parsed.is_none() && starts_prefix(cmd_str);
