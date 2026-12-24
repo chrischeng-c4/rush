@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
@@ -3877,13 +3878,25 @@ fn check_bash_request(prog: &Program, parsed: &Invocation, denied: &mut Option<S
         return Err("a backslash at the end differs in bash".into());
     }
     check_plain_preamble(&parsed.preamble)?;
+    // a sourced file is read from where the command runs
+    let start = std::env::current_dir().ok();
+    let moved = changes_dir_first(&parsed.preamble)
+        && start
+            .as_deref()
+            .and_then(|s| preamble_dir(&parsed.preamble, s))
+            .is_some_and(|to| std::env::set_current_dir(to).is_ok());
     let mut state = DialectCheckState {
         request: true,
-        // a relative path of a sourced file is not the one that the check would read
-        cwd_changed: changes_dir_first(&parsed.preamble),
+        // if it is not known where, a relative path of a sourced file is not read
+        cwd_changed: changes_dir_first(&parsed.preamble) && !moved,
         ..DialectCheckState::default()
     };
     let res = check_dialect_prog(prog, Dialect::Bash, &mut state);
+    if let Some(start) = start.filter(|_| moved) {
+        if std::env::set_current_dir(start).is_err() {
+            blocked("the current directory cannot be restored");
+        }
+    }
     *denied = state.guard_denied;
     // `unset f` removes the function `f` if there is no variable of that name
     if res.is_ok() && state.defines_function && state.unsets_name {
@@ -3896,19 +3909,91 @@ fn changes_dir_first(preamble: &[String]) -> bool {
     preamble.iter().any(|p| p.starts_with("cd "))
 }
 
-/// The guard looks at the command with the preamble in front of it, because a `cd` there
-/// changes what the command reaches.
-fn check_with_preamble(prog: &Program, preamble: &[String]) -> Verdict {
-    if !changes_dir_first(preamble) {
-        return guard::check(prog);
+fn workspace_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// The directory that the `cd` statements of the preamble lead to from `start`, if each of
+/// them names a directory that is there.
+fn preamble_dir(preamble: &[String], start: &Path) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    for statement in preamble.iter().filter(|p| p.starts_with("cd ")) {
+        let prog = parser::parse(statement).ok()?;
+        let Some(Command::Simple(sc)) = prog.items.first().and_then(|i| i.andor.first.cmds.first())
+        else {
+            return None;
+        };
+        let word = sc.words.get(1).filter(|_| sc.words.len() == 2)?;
+        if word.iter().any(|p| matches!(p, Part::Tilde(_))) || !is_fixed_word(word) {
+            return None;
+        }
+        let to = literal(word)?;
+        let relative = !to.starts_with('/') && !to.starts_with('.');
+        if to.is_empty()
+            || to.starts_with('-')
+            || (relative && std::env::var_os("CDPATH").is_some())
+        {
+            return None;
+        }
+        // as `cd`, which removes `..` from the text of the path
+        for part in Path::new(&*raw::os(&to)).components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    dir.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => dir.push(part),
+            }
+        }
+        if !dir.is_dir() {
+            return None;
+        }
     }
-    match parser::parse(&preamble.join(" && ")) {
+    dir.canonicalize().ok()
+}
+
+/// The verdict for a command that another shell runs after the `cd` of the preamble. rush
+/// cannot move a file to the trash then, so the paths are judged from where the command
+/// runs, and nothing is let through that rush would not delete at once itself.
+fn check_after_cd(prog: &Program, preamble: &[String]) -> Verdict {
+    let unknown = || Verdict::Runtime("the current directory changes before the command".into());
+    let Ok(start) = std::env::current_dir() else {
+        return unknown();
+    };
+    let target = preamble_dir(preamble, &start);
+    let inside = target
+        .as_deref()
+        .is_some_and(|t| workspace_of(t) == workspace_of(&start));
+    // the guard takes a relative path as unknown if it sees the `cd`
+    let with_cd = match parser::parse(&preamble.join(" && ")) {
         Ok(mut all) => {
             all.items.extend(prog.items.iter().cloned());
-            guard::check(&all)
+            all
         }
-        Err(_) => Verdict::Runtime("the current directory changes before the command".into()),
+        Err(_) => return unknown(),
+    };
+    // in `/`, each deletion is one for the trash
+    let from = target.as_deref().unwrap_or(Path::new("/"));
+    if std::env::set_current_dir(from).is_err() {
+        return unknown();
     }
+    let verdict = guard::check(if inside { prog } else { &with_cd });
+    if std::env::set_current_dir(&start).is_err() {
+        blocked("the current directory cannot be restored");
+    }
+    verdict
+}
+
+/// The verdict to use when another shell gets the command.
+fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
+    if !changes_dir_first(preamble) {
+        return here;
+    }
+    let verdict = check_after_cd(prog, preamble);
+    if let Verdict::Deny(reason) = &verdict {
+        blocked(reason);
+    }
+    verdict
 }
 
 /// Runs a request that has no snapshot with the rules of bash, or gives it to bash.
@@ -3923,7 +4008,7 @@ fn run_bash_request(parsed: &Invocation, inv: &OsStr, shell: &str) -> ! {
             hand_over(shell, inv, &reason)
         }
     };
-    let verdict = check_with_preamble(&prog, &parsed.preamble);
+    let verdict = guard::check(&prog);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -3932,7 +4017,7 @@ fn run_bash_request(parsed: &Invocation, inv: &OsStr, shell: &str) -> ! {
         if let Some(denied) = denied {
             blocked(&denied);
         }
-        match verdict {
+        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and bash runs this command ({reason}), so the guard cannot check it then"
             )),
@@ -4194,7 +4279,7 @@ pub fn run(inv: &OsStr) -> ! {
             )
         }
     };
-    let verdict = check_with_preamble(&prog, &parsed.preamble);
+    let verdict = guard::check(&prog);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -4220,7 +4305,7 @@ pub fn run(inv: &OsStr) -> ! {
     }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
-        match verdict {
+        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
@@ -4648,6 +4733,19 @@ const BASH_BUILTINS: &[&str] = &[
     "wait",
 ];
 
+/// A word that is in the command as it is, or starts with `~`.
+fn is_fixed_word(w: &Word) -> bool {
+    w.iter().all(|p| match p {
+        Part::Lit(s) => !s.contains(['*', '?', '[', '{']),
+        Part::Quoted(_) => true,
+        Part::DQ(inner) => inner
+            .iter()
+            .all(|p| matches!(p, Part::Lit(_) | Part::Quoted(_))),
+        Part::Tilde(user) => user.is_empty(),
+        _ => false,
+    })
+}
+
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -4769,6 +4867,9 @@ fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
         "pwd" => lits().all(|a| matches!(a.as_deref(), Some("-P" | "-L"))),
         // not every bash takes `OLDPWD` from its environment, so `-` is left to bash
         "cd" => {
+            if !args.iter().all(is_fixed_word) {
+                return Err("the directory of `cd' is not fixed text".into());
+            }
             let operands: Vec<_> = lits()
                 .filter(|a| !matches!(a.as_deref(), Some("-P" | "-L" | "--")))
                 .collect();
@@ -5180,7 +5281,7 @@ fn run_shim_claude_zsh(
             );
         }
     };
-    let verdict = check_with_preamble(&prog, &parsed.preamble);
+    let verdict = guard::check(&prog);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -5203,7 +5304,7 @@ fn run_shim_claude_zsh(
         blocked(&reason);
     }
     if let Some(reason) = to_zsh {
-        match verdict {
+        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
@@ -5493,7 +5594,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
             return 0;
         }
     };
-    let verdict = check_with_preamble(&prog, &parsed.preamble);
+    let verdict = guard::check(&prog);
     if matches!(verdict, Verdict::Deny(_)) {
         emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
         sys::write_all(1, out.as_bytes());

@@ -593,3 +593,92 @@ fn the_c_locale_counts_bytes_in_every_form() {
 fn a_directory_in_a_variable_is_left_to_bash() {
     as_in_bash("cd-word", &["x=-; cd $x; pwd", "x=-; cd \"$x\"; pwd"]);
 }
+
+/// Who runs a request whose command rush does not run itself.
+const OTHERS: [(&str, &str); 3] = [
+    ("/bin/bash", "bash"),
+    ("/bin/zsh", "zsh"),
+    ("/bin/zsh", "shim"),
+];
+
+/// A request with `cd` before the command, which only bash or zsh can run.
+fn after_cd(c: &Case, runner: &str, shell: &str, target: &str, rest: &str) -> Seen {
+    let file = c.path("shell-snapshots/snapshot-zsh-1-p.sh");
+    let path = format!("export PATH={}:/usr/bin:/bin\n", c.path("bin"));
+    fs::write(&file, path).unwrap();
+    let (source, unread) = match runner {
+        "bash" => (String::new(), "set -e"),
+        _ => (
+            format!("source {file} 2>/dev/null || true && "),
+            "zmodload zsh/datetime",
+        ),
+    };
+    let request = format!(
+        "{source}cd {target} && eval '{unread}; {rest}' < /dev/null && pwd -P >| {}",
+        c.path("cwd")
+    );
+    let env = [("SHELL", shell)];
+    if runner != "shim" {
+        return c.agent(&request, &env);
+    }
+    fs::create_dir_all(c.path("shims")).unwrap();
+    std::os::unix::fs::symlink(RUSH, c.path("shims/zsh")).unwrap();
+    c.run(&c.path("shims/zsh"), &["-c", &request], &env)
+}
+
+#[test]
+fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
+    // rush runs this one, and reads the file from where the command runs
+    let c = Case::new("cd-source");
+    fs::write(c.path("work/sub/lib.sh"), "V=1\n").unwrap();
+    let request = format!(
+        "cd sub && eval '. ./lib.sh; rm marker; echo $V' < /dev/null && pwd -P >| {}",
+        c.path("cwd")
+    );
+    let seen = c.agent(&request, &[]);
+    assert_eq!(
+        (seen.code, seen.stdout.as_str()),
+        (Some(0), "1\n"),
+        "{}",
+        seen.stderr
+    );
+    assert_eq!(c.take("ran.log").as_deref(), Some("rm marker\n"));
+
+    let inside = [
+        ("sub", "rm marker"),
+        ("sub", "rm ../a.txt"),
+        ("\"sub\"", "rm marker"),
+    ];
+    // main moves these to the trash, or denies them
+    let refused = |c: &Case| {
+        [
+            ("..".to_string(), format!("rm {}", c.path("work/a.txt"))),
+            (c.path("outside"), format!("rm {}", c.path("work/a.txt"))),
+            ("..".to_string(), "rm marker".to_string()),
+            (c.path("outside"), "rm x".to_string()),
+            ("sub".to_string(), "rm ../../marker".to_string()),
+            ("-".to_string(), format!("rm {}", c.path("work/a.txt"))),
+            ("nodir".to_string(), "rm marker".to_string()),
+        ]
+    };
+    for (shell, runner) in OTHERS {
+        for (target, rest) in inside {
+            let c = Case::new("cd-inside");
+            let seen = after_cd(&c, runner, shell, target, rest);
+            let place = format!("{runner}: cd {target}; {rest}");
+            assert_eq!(seen.code, Some(0), "{place}: {}", seen.stderr);
+            // the stand-in ran, as the program would
+            let ran = c.take("ran.log").unwrap_or_default();
+            assert!(ran.starts_with("rm "), "{place}: {ran:?}");
+        }
+        for i in 0..7 {
+            let c = Case::new("cd-outside");
+            fs::create_dir_all(c.path("outside")).unwrap();
+            let (target, rest) = refused(&c)[i].clone();
+            let seen = after_cd(&c, runner, shell, &target, &rest);
+            let place = format!("{runner}: cd {target}; {rest}");
+            assert_eq!(c.take("ran.log"), None, "{place}: {}", seen.stderr);
+            assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+        }
+    }
+}
