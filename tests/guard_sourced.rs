@@ -226,6 +226,13 @@ fn other_sourced_files_run_as_before() {
             ("a=(1 2); . ./inside.sh", "", "rm sub/x\n", ""),
             ("a=(1 2); . ./env.sh; echo $A", "one\n", "", ""),
             ("a=(1 2); . ./tidy.sh; echo .", ".\n", "", ""),
+            // the usual way to find the directory of a script
+            (
+                "D=\"$(cd \"${0%/*}/\" 2>/dev/null && pwd)\"; rm sub/x; typeset -i q=1",
+                "",
+                "rm sub/x\n",
+                "",
+            ),
             ("a=(1 2) # don't cd\n. ./tidy.sh; echo ok", "ok\n", "", ""),
             // a function that stays where the file was read
             ("cd sub && . ../tidy.sh && echo ok", "ok\n", "", ""),
@@ -281,6 +288,8 @@ fn every_form_of_source_is_seen() {
         "a=(1 2); x=\"$(. \"./s.sh\")\"",
         "a=(1 2); x=\"`. ./s.sh`\"",
         "a=(1 2); . \\\n ./s.sh",
+        "a=(1 2) # C:\\dir\\\n. ./s.sh",
+        "a=(1 2); [[ x == (#i)X ]] ; . ./s.sh",
         "# don't\na=(1 2)\n. ./s.sh",
         "a=(1 2) # it's\n. ./s.sh",
         ". ./comment.sh",
@@ -408,5 +417,22 @@ fn the_functions_of_a_snapshot_stop_nothing() {
         let script = "source ROOT/shell-snapshots/snapshot-bash-1-test.sh && typeset -i q=1 && eval '. ROOT/work/inside.sh'";
         let seen = p.run(entry, script);
         assert_eq!(seen.ran, "rm sub/x\n", "{entry}: {}", seen.stderr);
+    }
+}
+
+/// A query that a file holds is read before the run also next to a `source`.
+#[test]
+fn a_query_file_next_to_a_source_is_still_read() {
+    let p = Place::new("query");
+    p.write("env.sh", "A=1\n");
+    p.write(
+        "del.graphql",
+        "mutation { deleteIssue(input: {issueId: \"x\"}) { clientMutationId } }\n",
+    );
+    for entry in ENTRIES {
+        p.blocked(
+            entry,
+            "x=$(. ./env.sh; gh api graphql -F query=@del.graphql); typeset -i q=1",
+        );
     }
 }
