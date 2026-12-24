@@ -3,6 +3,7 @@
 pub mod daemon;
 pub mod guard;
 pub mod mock;
+pub mod stuck;
 pub mod zsh;
 
 use std::path::{Path, PathBuf};
