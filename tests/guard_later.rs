@@ -210,7 +210,7 @@ fn action_of_a_trap() {
         // a target that is written out, and one that is not beside it
         "trap 'rm -rf ../outside/victim' EXIT; typeset -i q=1",
         "trap 'rm -rf \"$TARGET\" ../outside/victim' EXIT; typeset -i q=1",
-        "trap 'rm -rf / \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../outside/victim \"$TARGET\"' EXIT; typeset -i q=1",
         // rush runs it: before the commands in front of it, not after them
         "echo first > first; trap 'sudo true' EXIT",
     ]);
@@ -276,6 +276,11 @@ fn trap_with_a_target_known_only_when_it_runs() {
             ),
             ("c='rm -f old'; trap \"$c\" EXIT; typeset -i q=1", plain),
             ("trap 'rm -f old' EXIT; typeset -i q=1", plain),
+            // a part of the name is not known
+            (
+                "trap 'rm -f \"../outside/x-$q.log\"' EXIT; typeset -i q=1",
+                "RAN rm -f ../outside/x-1.log\n",
+            ),
             // the directory of a relative name is not known
             ("trap 'rm -f old' EXIT; cd ..; typeset -i q=1", plain),
         ],
