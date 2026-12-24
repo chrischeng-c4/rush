@@ -138,6 +138,7 @@ pub struct Shell {
     pub locals: Vec<Vec<(String, Option<Var>)>>,
     pub traps: HashMap<i32, String>,
     pub cmdsub_ran: bool,
+    /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
     pub reset_sigs: bool,
     pub optoff: usize,
@@ -706,7 +707,6 @@ impl Shell {
             self.cur_pids.clear();
             self.interactive = false;
             self.job_ctl = false;
-            self.pid = unsafe { libc::getpid() };
         } else if pid < 0 {
             sys::err(&format!("fork: {}", sys::strerror(sys::errno())));
         } else if job {
@@ -1163,7 +1163,8 @@ impl Shell {
         let path = format!(
             "{}/rush-here-{}-{}",
             dir.trim_end_matches('/'),
-            self.pid,
+            // not `self.pid`: two subshells can be here at the same time
+            std::process::id(),
             self.heredoc_seq
         );
         let fd = sys::open(

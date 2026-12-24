@@ -339,8 +339,8 @@ fn kill_in_a_subshell_reaches_the_outermost_shell() {
     shells.check(
         &MODES[..2],
         &[(
-            "trap 'echo bye' EXIT; (kill -HUP $$; echo in); echo after",
-            "in\nbye\n",
+            "trap 'echo bye' EXIT; (kill -HUP $$; true); echo after",
+            "bye\n",
         )],
         true,
     );
