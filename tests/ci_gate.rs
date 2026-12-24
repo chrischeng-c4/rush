@@ -261,8 +261,15 @@ fn good() -> Answers {
     }
 }
 
-/// Runs `reuse.sh` with a stub `gh` and returns the value of its `skip` output.
-fn reuse_with(answers: &Answers, event: &str, reference: &str, sha: &str, before: &str) -> String {
+/// Runs `reuse.sh` with a stub `gh`. Returns the value of its `skip` output and
+/// what it printed, which names the check that refused.
+fn reuse_with(
+    answers: &Answers,
+    event: &str,
+    reference: &str,
+    sha: &str,
+    before: &str,
+) -> (String, String) {
     let dir = temp_dir();
     for (name, body) in [
         ("pulls", &answers.pulls),
@@ -318,11 +325,12 @@ exec /bin/cat '{}'/"$f"
     );
     let written = std::fs::read_to_string(&output).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
-    written.trim().to_string()
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    (written.trim().to_string(), printed)
 }
 
 fn reuse(answers: &Answers) -> String {
-    reuse_with(answers, "push", "refs/heads/main", SHA, BEFORE)
+    reuse_with(answers, "push", "refs/heads/main", SHA, BEFORE).0
 }
 
 #[track_caller]
@@ -368,7 +376,7 @@ fn reuse_runs_for_another_event_or_ref() {
         ("push", "refs/tags/v1.0.0"),
     ] {
         assert_eq!(
-            reuse_with(&good(), event, reference, SHA, BEFORE),
+            reuse_with(&good(), event, reference, SHA, BEFORE).0,
             "skip=false",
             "{event} {reference}"
         );
@@ -385,12 +393,19 @@ fn reuse_runs_for_a_commit_id_that_is_not_one() {
         (SHA, zero),
         (SHA, "x y"),
     ] {
-        assert_eq!(
-            reuse_with(&good(), "push", "refs/heads/main", sha, before),
-            "skip=false",
-            "{sha:?} {before:?}"
+        let (skip, printed) = reuse_with(&good(), "push", "refs/heads/main", sha, before);
+        assert_eq!(skip, "skip=false", "{sha:?} {before:?}");
+        assert!(
+            printed.contains("no commit ids"),
+            "{sha:?} {before:?}: {printed}"
         );
     }
+    // the head of the pull request goes into a request too
+    let mut answers = good();
+    answers.pulls = Some(format!("[{}]", good_pull().replace(HEAD, "main")));
+    let (skip, printed) = reuse_with(&answers, "push", "refs/heads/main", SHA, BEFORE);
+    assert_eq!(skip, "skip=false");
+    assert!(printed.contains("no head commit"), "{printed}");
 }
 
 #[test]
@@ -440,10 +455,16 @@ fn reuse_runs_for_a_pull_request_of_a_fork() {
 fn reuse_runs_without_a_passed_check() {
     runs(|a| a.checks = Some(checks(&[])));
     runs(|a| a.checks = Some(checks(&[check(77, 1, "completed", "\"success\"")])));
-    // more check runs than one page: the newest may be missing
-    runs(|a| {
-        a.checks = Some(checks(&[passed(77)]).replace("\"total_count\":1", "\"total_count\":101"))
-    });
+    // More check runs than one page: the newest may be missing. jq sorts null and a
+    // missing value below every number.
+    for total in [
+        "\"total_count\":101,",
+        "\"total_count\":null,",
+        "\"total_count\":\"1\",",
+        "",
+    ] {
+        runs(|a| a.checks = Some(checks(&[passed(77)]).replace("\"total_count\":1,", total)));
+    }
 }
 
 #[test]
@@ -474,6 +495,10 @@ fn reuse_runs_when_the_push_changes_a_cache_key() {
     ] {
         runs(|a| a.compare = Some(compare(&["src/main.rs", file])));
     }
+    // a file that was renamed away
+    runs(|a| {
+        a.compare = Some(r#"{"files":[{"filename":"x","previous_filename":"Cargo.lock"}]}"#.into());
+    });
     // the list of the API stops at 300 files
     let many: Vec<String> = (0..300).map(|i| format!("docs/{i}.md")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -503,7 +528,9 @@ fn workflow() -> String {
 #[test]
 fn workflow_starts_on_ready_and_by_hand() {
     let text = workflow();
-    assert!(text.contains("types: [opened, synchronize, reopened, ready_for_review]"));
+    // without converted_to_draft, a green gate and a running macOS job stay on a draft
+    assert!(text
+        .contains("types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]"));
     assert!(text.contains("\n  workflow_dispatch:\n"));
     // only the runs of a pull request cancel each other
     assert!(text.contains(
@@ -524,9 +551,10 @@ fn workflow_skips_macos_for_a_draft_and_for_tested_content() {
     ] {
         assert!(macos.contains(part), "test-macos lacks {part}");
     }
-    // the record of the tested tree comes before anything of the pull request runs
+    // The record of the tested tree comes before anything of the pull request runs.
+    // HEAD is the merge of the head into the base: the content that is tested.
     let record = macos
-        .find("::notice title=tested-tree::")
+        .find(r#"run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')""#)
         .expect("no record");
     assert!(record < macos.find("cargo ").expect("no cargo step"));
 }
@@ -556,6 +584,10 @@ fn workflow_grants_the_read_access_to_the_plan_job_only() {
         "pull-requests: read",
         "checks: read",
         "scripts/ci/reuse.sh",
+        "id: reuse\n",
+        "skip: ${{ steps.reuse.outputs.skip }}",
+        "SHA: ${{ github.sha }}",
+        "BEFORE: ${{ github.event.before }}",
     ] {
         assert!(plan.contains(part), "plan lacks {part}");
     }
