@@ -58,7 +58,7 @@
 |---|---|
 | `switch`、`checkout` | [#189](https://github.com/chrischeng-c4/rush/issues/189)、[#48](https://github.com/chrischeng-c4/rush/issues/48) 已修正（見 [`switch` 的寫入順序](#switch-的寫入順序48)）；還要由維護者決定是否啟用。有未提交的修改或已暫存的檔案時交給官方 git，由它列出這些檔案 |
 | `worktree remove` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併） |
-| `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49)、[#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51) |
+| `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49) 已修正（見 [`commit` 的訊息](#commit-的訊息49)）；還要完成 [#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51)，並由維護者決定是否啟用 |
 | `fetch` | [#52](https://github.com/chrischeng-c4/rush/issues/52) |
 
 - `add`、`push`、`worktree add`、`worktree list` 和讀取命令仍由 rush 執行。guard 在這個判斷之前，不受影響。
@@ -70,7 +70,7 @@
 `commit`、`switch`、`checkout`、`worktree remove`、`fetch` 目前停用，見上一節。
 
 - `add`：明確字面一般檔案路徑，寫入 loose blob 並以 `index.lock` + `rename` 原子更新 `.git/index` v2。
-- `commit`：`-m <msg>`（單一或多個 `-m`）、`--allow-empty`、`--no-verify`、`-q`；建構 canonical tree 與 commit 物件並原子更新 ref 與 reflog。
+- `commit`：`-m <msg>`（單一或多個 `-m`，清理方式見[下文](#commit-的訊息49)）、`--allow-empty`、`--no-verify`、`-q`；建構 canonical tree 與 commit 物件並原子更新 ref 與 reflog。
 - `switch` / `checkout`：明確無歧義形式（`switch <branch>`、`switch -c <new>`、`checkout -b <new>`），先驗證 index 與 worktree 乾淨且無 untracked 衝突，全部成功或全部不動，見[下文](#switch-的寫入順序48)。
 - `worktree`：`worktree list`、`worktree add <path> <branch>`、`worktree add -b <new> <path>`、`worktree remove <path>`（無 `--force`）。
 - `fetch` / `push`：本機 `file://` / bare repo 路徑之 object 複製、fast-forward 檢查（非 fast-forward 傳回相同錯誤與 exit 1）、`FETCH_HEAD` 與原子 ref 更新。
@@ -150,6 +150,41 @@
 `switch -c` 和 `checkout -b` 不動工作目錄。它們先取得 `HEAD.lock` 才建立分支；拿不到就交給官方 git。
 
 測試在 `src/git/write/switch_tests.rs`，因為命令停用時無法從命令列執行原生實作。測試在每一步各注入一次錯誤和一次 signal，並和官方 git 比對。
+
+## `commit` 的訊息（[#49](https://github.com/chrischeng-c4/rush/issues/49)）
+
+訊息的每個位元組都會影響 commit hash。以下規則是在一次性 repo 中觀察官方 git 2.54.0 的輸入和輸出得到的。實作在 `src/git/write.rs` 的 `clean_message` 和 `cmd_commit`。
+
+**清理。** 沒有編輯器時，官方 git 預設用 `whitespace`：
+
+1. 多個 `-m` 之間空一行。
+2. 去掉每行結尾的空白，只算空格、tab、CR、LF。VT、FF、不換行空格（U+00A0）和全形空格（U+3000）都保留。
+3. 去掉開頭和結尾的空行，連續的空行合併成一行，最後以一個換行結束。
+4. 行首的空白、行中間的 CR 和 `#` 開頭的行都保留。
+
+**訊息用在哪裡。**
+
+| 位置 | 內容 |
+|---|---|
+| commit 物件 | 清理後的訊息 |
+| `COMMIT_EDITMSG` | 清理後的訊息。取得 `index.lock` 之後、寫入任何物件之前寫入；寫不進去就交給官方 git |
+| 標準輸出的標題 | 第一段的各行，以一個空格相連 |
+| reflog | 只有第一行，連續的空白合併成一個空格，開頭的空白去掉 |
+
+**交給官方 git 的情況**（都在寫入任何檔案之前判斷）：
+
+| 情況 | 官方 git 的行為 | 原因 |
+|---|---|---|
+| 清理後是空的，或每行都以 `Signed-off-by:` 開頭 | 停止，狀態 1。`Signed-off-by:` 後面沒有內容時仍會 commit，rush 不另外區分 | `arguments` |
+| 含 U+FDD0–U+FDEF，或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換內容並印出警告 | `arguments` |
+| `commit.cleanup` 不是 `default`、`whitespace` 或 `scissors`，或設定了不只一次 | `strip` 會刪除註解行，`verbatim` 不清理，其他值是錯誤。`scissors` 沒有編輯器時和 `whitespace` 相同 | `config-commit` |
+| 有 `core.commentChar` 或 `core.commentString` | 有效的值不影響 `whitespace`；`auto` 會印出警告，空的值是錯誤 | `config-commit` |
+| `i18n.commitEncoding` 或 `i18n.logOutputEncoding` 不是 UTF-8 | 前者在 commit 物件加一行 `encoding`，後者轉換標準輸出的標題 | `config-commit` |
+| 有 `SQUASH_MSG`、`MERGE_MSG`、`MERGE_MODE`、`MERGE_RR` 或 `AUTO_MERGE` | commit 後刪除其中的檔案（`MERGE_RR` 除外），以免下一次 commit 用到舊的訊息 | `state` |
+
+不是 UTF-8 的參數在更早的地方就交給官方 git（[029](029-non-utf8-bytes.md)）。
+
+測試在 `src/git/write/commit_tests.rs`，因為命令停用時無法從命令列執行原生實作。
 
 ## 風險
 
