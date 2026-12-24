@@ -329,7 +329,13 @@ fn an_upstream_that_is_not_the_usual_one_is_left_to_git() {
                 false,
             ),
             Case(
-                with(&[UP, FETCH, set, "git config --add branch.main.remote ."]),
+                with(&[
+                    UP,
+                    FETCH,
+                    set,
+                    "git config --add branch.main.remote .; git branch ",
+                    merge,
+                ]),
                 "git status -sb",
                 false,
             ),
