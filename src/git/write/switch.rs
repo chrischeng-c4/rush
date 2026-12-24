@@ -20,33 +20,6 @@ fn hook_step(_name: &str, _path: &str) -> std::io::Result<()> {
 #[cfg(test)]
 use hook::step as hook_step;
 
-#[cfg(test)]
-pub(super) mod hook {
-    use std::cell::RefCell;
-    use std::io::Result;
-
-    type Hook = Box<dyn FnMut(&str, &str) -> Result<()>>;
-
-    thread_local! {
-        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn step(name: &str, path: &str) -> Result<()> {
-        HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(name, path)))
-    }
-
-    /// Runs `run` with the hook on this thread.
-    pub(crate) fn with<T>(
-        hook: impl FnMut(&str, &str) -> Result<()> + 'static,
-        run: impl FnOnce() -> T,
-    ) -> T {
-        HOOK.set(Some(Box::new(hook)));
-        let result = run();
-        HOOK.set(None);
-        result
-    }
-}
-
 /// A path that is not the same in both branches.
 struct Change {
     path: String,
@@ -639,5 +612,32 @@ impl<'a> Work<'a> {
             self.has_stage = false;
         }
         left
+    }
+}
+
+#[cfg(test)]
+pub(super) mod hook {
+    use std::cell::RefCell;
+    use std::io::Result;
+
+    type Hook = Box<dyn FnMut(&str, &str) -> Result<()>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn step(name: &str, path: &str) -> Result<()> {
+        HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(name, path)))
+    }
+
+    /// Runs `run` with the hook on this thread.
+    pub(crate) fn with<T>(
+        hook: impl FnMut(&str, &str) -> Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        HOOK.set(Some(Box::new(hook)));
+        let result = run();
+        HOOK.set(None);
+        result
     }
 }
