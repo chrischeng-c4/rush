@@ -1,0 +1,53 @@
+# 032 · guard 與保留字後面的命令
+
+- 議題：[#226](https://github.com/chrischeng-c4/rush/issues/226)，屬於 [#101](https://github.com/chrischeng-c4/rush/issues/101)
+- 優先：P0
+
+## 問題
+
+`sudo true` 會被 guard 拒絕，`coproc sudo true` 與 `repeat 1 sudo true` 卻會執行。Rush 的語法樹把 `coproc`、`repeat` 當成一般命令，後面全是它的參數。guard 因此看不到真正的命令，整段又交給 zsh 執行。
+
+用假程式逐一比對 zsh、bash、sh 的保留字與前綴後，同一個原因還有這些寫法：
+
+| 寫法 | 會執行後面命令的 shell |
+|---|---|
+| `coproc 命令`、`coproc { … }` | zsh（bash 4 以後也有 `coproc`，macOS 的 bash 3.2 沒有） |
+| `repeat N 命令`、`repeat N { … }` | zsh |
+| `repeat N if [[ … ]] 命令`、`repeat N while [[ … ]] { … }`、`repeat N function { … }` | zsh |
+| `time ! 命令` | zsh、bash、sh |
+| `time { … }`、`time repeat …`、`time coproc …` | zsh |
+| `{ … } always { …; }` | zsh |
+
+另外兩種原因不同，但也是前綴讓 guard 漏看：
+
+- `exec -la 名稱 命令`：選項合寫時，guard 把名稱當成命令。
+- `… | command sh`、`… | time sh`：直接寫 `… | sh` 會被拒絕，前面多一個字就不會。
+
+`foreach`、`select`、`for`、`if`、`while`、`case`、`function`、`[[`、`((`、`nocorrect`、`noglob`、`-`、`!` 寫在命令開頭時沒有漏洞。
+
+## 做法
+
+語法樹不變。guard 遇到這些保留字時，找出後面真正的命令，用一般規則再判斷一次。原來的判斷保留，兩者取較嚴的結果。以前拒絕、現在放行的只有 `exec -la sudo true` 這種寫法：`sudo` 在這裡是 `true` 的顯示名稱，不會執行。
+
+- 只有沒加引號的字算保留字。`"repeat" 1 sudo` 在 zsh 裡是名為 `repeat` 的程式。
+- `{` 後面的命令到下一個 `}` 為止，再從 `}` 後面繼續找。
+- 語法樹會在 `if [[ a && b ]] 命令` 的 `&&`，以及 `if { a; b } 命令` 的 `;` 切開命令。所以 `]]` 與 `}` 後面的字也當成命令再判斷一次。
+- 上一項有一種誤擋：bash 與 sh 裡 `}` 可以只是參數，但 `echo } sudo true` 也會被拒絕，因為只看字面分不出來。緊接在 `}` 或 `]]` 後面的是一般的字時不受影響；是樣式或大括號展開時（`echo } {a,b}`），和這種寫法出現在命令位置時一樣，也會被拒絕。
+- 換目錄與 `source` 的判斷也看得到這些命令，例如 `repeat 2 cd ..; rm f` 與 `repeat 1 . ./s.sh`。
+- 管線後面的 shell 先略過前綴（`command`、`exec`、`time`、`env` 等）再判斷。`command -v sh` 只印出名稱，不受影響。
+
+這些命令一定由其他 shell 執行，那裡沒有垃圾桶。所以工作區外的 `rm` 和 `rm "$f"` 會被拒絕，和其他要交給 zsh 的命令相同。工作區內直接寫出名稱的 `rm` 照常執行。
+
+bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 sudo true` 在這兩個 shim 也會被拒絕。
+
+## 不處理的情況
+
+前兩項見 [#263](https://github.com/chrischeng-c4/rush/issues/263)，第三項見 [#264](https://github.com/chrischeng-c4/rush/issues/264)。
+
+- 內容是字串、之後才執行：`trap '…' EXIT`、`emulate zsh -c '…'`。
+- 管線後面是複合命令或 `eval`：`… | { sh; }`、`… | (sh)`、`… | eval sh`。
+- `{ …; } always { …; }` 由 zsh shim 執行時，rush 不會執行 `always` 的部分。這是執行結果的錯誤，不會繞過 guard。
+
+## 驗證
+
+`tests/guard_reserved.rs` 用暫存目錄與假程式，涵蓋三個 shim 與 `--agent-prefix`，並檢查假程式沒有被呼叫。沒有受管制命令時，也檢查結果和真正的 zsh 相同。
