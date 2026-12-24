@@ -1,0 +1,61 @@
+//! Third-party data in the executable: zlib files that `scripts/lighthouse-data.py` makes
+//! (027 section 7.1). Nothing is read or unpacked before a run needs it.
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Data {
+    /// The messages of Lighthouse in English and in Traditional Chinese.
+    EnUs,
+    ZhTw,
+    /// The third parties of `third-party-web`.
+    Entities,
+    /// The ICANN rules of the Public Suffix List, sorted, one on a line.
+    Suffixes,
+}
+
+/// The unpacked data.
+pub(super) fn text(_data: Data) -> Result<String, String> {
+    Err("not implemented".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha256(data: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, data)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn the_data_unpacks_to_what_its_sources_say() {
+        let table = include_str!("data/sources.tsv");
+        let mut seen = 0;
+        for line in table.lines() {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let [name, source, original, hash] = cells[..] else {
+                panic!("{line}");
+            };
+            let data = match name {
+                "en-US" => Data::EnUs,
+                "zh-TW" => Data::ZhTw,
+                "entities" => Data::Entities,
+                "suffixes" => Data::Suffixes,
+                _ => panic!("{line}"),
+            };
+            assert_eq!(sha256(text(data).unwrap().as_bytes()), hash, "{name}");
+            // A source in this repository can be checked too; the others are not changed.
+            match source.starts_with("third_party/") {
+                true => {
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
+                    assert_eq!(sha256(&std::fs::read(path).unwrap()), original, "{source}");
+                }
+                false => assert_eq!(original, hash, "{name}"),
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 4);
+    }
+}

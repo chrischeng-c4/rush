@@ -304,7 +304,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 ### 7.3 URL
 
 - 依 [WHATWG URL](https://url.spec.whatwg.org/) 實作，結果和官方用的 `URL` 相同。固定案例由 Node 產生（`scripts/lighthouse-unit-cases.mjs`）。
-- 主機名稱含非 ASCII 字元或 `xn--` 時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。
+- 主機名稱含非 ASCII 字元時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換；全部是 ASCII 時只轉小寫，不檢查 `xn--`（Node 也是這樣）。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。
 - 根網域照 `tldts` 的 `getDomain`；主機是 IP 或沒有根網域時用主機名稱本身。
 
 ## 8. 安裝了官方版時

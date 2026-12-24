@@ -5,6 +5,15 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lighthouse")
 }
 
+/// Cases that `scripts/lighthouse-unit-cases.mjs` recorded.
+pub(super) fn unit_cases(name: &str) -> Vec<Json> {
+    let path = fixtures().join("unit-cases").join(name);
+    match Json::parse(&std::fs::read_to_string(path).unwrap()) {
+        Ok(Json::Array(cases)) if !cases.is_empty() => cases,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
 fn strings(v: Option<&Json>) -> Vec<String> {
     v.and_then(Json::as_array)
         .unwrap_or_default()
