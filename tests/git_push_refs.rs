@@ -12,9 +12,14 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
-const GIT: &str = "/usr/bin/git";
+/// The program behind `/usr/bin/git`, which on macOS only finds and starts it.
+static GIT: LazyLock<String> = LazyLock::new(|| {
+    let out = common::command("/usr/bin/git").arg("--exec-path").output();
+    let dir = String::from_utf8(out.unwrap().stdout).unwrap();
+    format!("{}/git", dir.trim())
+});
 
 struct TempDir(PathBuf);
 
@@ -52,7 +57,8 @@ fn run(root: &Path, dir: &str, program: &str, args: &[&str], strict: bool) -> (i
 }
 
 fn sh(root: &Path, script: &str) {
-    let (code, text) = run(root, ".", "/bin/sh", &["-ec", script], false);
+    let script = format!("git() {{ '{}' \"$@\"; }}\n{script}", *GIT);
+    let (code, text) = run(root, ".", "/bin/sh", &["-ec", &script], false);
     assert_eq!(code, 0, "{script}\n{text}");
 }
 
@@ -85,7 +91,7 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// The refs of both repositories, the reflogs of the remote, and what a hook wrote.
 fn state(root: &Path) -> String {
     let format = "--format=%(refname) %(objectname) %(symref)";
-    let (code, mut all) = run(root, "r.git", GIT, &["for-each-ref", format], false);
+    let (code, mut all) = run(root, "r.git", &GIT, &["for-each-ref", format], false);
     assert_eq!(code, 0, "{all}");
     for dir in ["r.git/logs", "w/.git/refs", "hook"] {
         for (path, content) in files(&root.join(dir)) {
@@ -113,10 +119,10 @@ fn check(tag: &str, cases: &[Case]) {
     // The remote has the first commit in `main`; the local `main` is one commit ahead.
     sh(
         &fixture,
-        "touch global
-        git init -q --bare -b main r.git
+        "git config --file global core.fsync none
+        git init -q --template= --bare -b main r.git
         cd w
-        git init -q -b main
+        git init -q --template= -b main
         git remote add origin ../r.git
         echo 1 >a; git add a; git commit -qm c1
         git push -qu origin main
@@ -129,7 +135,7 @@ fn check(tag: &str, cases: &[Case]) {
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..4 {
+        for _ in 0..2 {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(case) = cases.get(i) else {
@@ -165,14 +171,14 @@ fn compare(fixture: &Path, dir: &Path, case: &Case) -> Option<String> {
         copy(&ready, &root);
         let words = case.push.replace('%', root.to_str().unwrap());
         let mut args = vec!["push"];
-        if program != GIT {
+        if program == common::RUSH {
             args.splice(0..0, ["-c", "git \"$@\"", "git"]);
         }
         args.extend(words.split(' ').filter(|w| !w.is_empty()));
         run(&root, case.dir, program, &args, strict)
     };
 
-    let (want, want_state) = (push(GIT, false), state(&root));
+    let (want, want_state) = (push(&GIT, false), state(&root));
     let (got, got_state) = (push(common::RUSH, false), state(&root));
     if (&want, &want_state) != (&got, &got_state) {
         return Some(format!(
@@ -487,7 +493,7 @@ fn hooks_settings_and_histories() {
                 ("git -C w config protocol.allow never", "origin main"),
                 ("git -C w config protocol.file.allow never", "../r.git main"),
                 (
-                    "mv w full; git clone -q --depth=1 \"file://$PWD/full\" w
+                    "mv w full; git clone -q --template= --depth=1 \"file://$PWD/full\" w
                     git -C w remote set-url origin ../r.git",
                     "origin main:z",
                 ),
@@ -500,7 +506,7 @@ fn hooks_settings_and_histories() {
 /// Git resolves a relative path from the top of the worktree.
 #[test]
 fn relative_remote_in_a_subdirectory() {
-    let setup = "mkdir w/sub; git init -q --bare -b main w/r.git";
+    let setup = "mkdir w/sub; git init -q --template= --bare -b main w/r.git";
     let mut list = cases(
         false,
         &[
