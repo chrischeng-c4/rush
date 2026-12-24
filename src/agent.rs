@@ -5362,7 +5362,9 @@ mod tests {
             let p_od = parser::parse_zsh(&format!("source '{}'", opaque_deny_s.display())).unwrap();
             assert!(chk.program(&p_od).is_err());
             let p_rt = parser::parse_zsh(&format!("source '{}'", rt_only_s.display())).unwrap();
-            assert!(chk.program(&p_rt).is_err());
+            // rush runs it and looks at the final words; another shell must not get it (#245)
+            assert!(chk.program(&p_rt).is_ok());
+            assert!(matches!(guard::check(&p_rt), Verdict::Runtime(_)));
         }
         {
             let mut dst = DialectCheckState::default();
@@ -5372,7 +5374,8 @@ mod tests {
             let p_od = parser::parse(&format!("source '{}'", opaque_deny_s.display())).unwrap();
             assert!(check_dialect_prog(&p_od, Dialect::Bash, &mut dst).is_err());
             let p_rt = parser::parse(&format!("source '{}'", rt_only_s.display())).unwrap();
-            assert!(check_dialect_prog(&p_rt, Dialect::Bash, &mut dst).is_err());
+            assert!(check_dialect_prog(&p_rt, Dialect::Bash, &mut dst).is_ok());
+            assert!(matches!(guard::check(&p_rt), Verdict::Runtime(_)));
         }
         // Wave L + P: `check_dialect_parts` & `coverage()` full routing matrix
         for sh_cmd in [
