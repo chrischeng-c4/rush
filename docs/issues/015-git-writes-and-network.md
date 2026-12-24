@@ -77,6 +77,14 @@
 - 寫入與刪除只在工作目錄內：`switch`、`worktree add`、`add` 經過的每一層都必須是真的目錄（不是 symlink），新檔案的位置不能已有任何項目（包括懸空的連結）；路徑含 `.git`（不分大小寫）時也交給 `git`。
 - `add`：新檔案依 git 的所有 ignore 來源判斷（全域 excludes 檔、`info/exclude`、每一層 `.gitignore`），不分大小寫。只讀簡單的規則（名稱、`*` 加後綴、開頭或結尾的 `/`）；其他規則交給 `git`。
 - `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
+- `push` 的 ref 名稱（[#228](https://github.com/chrischeng-c4/rush/issues/228)）：rush 只把本機的 `refs/heads/<來源>` 推到 remote 的 `refs/heads/<目的地>`。git 還會在其他位置找這兩個名稱、跟隨 symref、拒絕某些更新，並寫 remote 的 reflog。下列情況都在寫入任何物件或 ref 之前交給 `git`：
+  - 來源或目的地以 `refs/` 開頭。
+  - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。
+  - 來源或目的地的分支是 symref。
+  - remote 已有的分支名稱和目的地衝突，例如已有 `a/b` 時推 `a`，或只有大小寫不同（`main` 與 `MAIN`、`Main/x`）。來源的大小寫也要和實際的分支相同。
+  - 名稱含非 ASCII 字元。git 依 `core.precomposeUnicode` 轉換後才使用。
+  - remote 有 linked worktree（git 拒絕更新正在使用的分支）或 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `core.sharedRepository`、任何 `receive.*` 或 `transfer.*`。全域設定也算。
+- `push` 的其他條件：remote 有 `post-update` 或 `reference-transaction` hook、本機有 `reference-transaction` hook、設定了 `protocol.allow` 或 `protocol.<名稱>.allow`、本機是 shallow clone 或有 `git replace` 與 grafts，以及不在工作目錄最上層而 remote 是相對路徑（git 從最上層算起），都交給 `git`。
 - 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
 ## 持有 lock 時收到 signal（[#197](https://github.com/chrischeng-c4/rush/issues/197)）
