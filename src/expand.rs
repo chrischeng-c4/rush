@@ -6,6 +6,7 @@ use crate::builtins;
 use crate::pattern;
 use crate::raw;
 use crate::shell::{flow_status, Flow, Kind, Launch, Mode, Shell};
+use crate::signal;
 use crate::sys::{self, Io};
 use crate::tools;
 use crate::zsh;
@@ -721,7 +722,9 @@ impl Shell {
     // ---------- command substitution ----------
 
     fn read_capture(&mut self, r: i32) -> String {
-        let bytes = sys::read_all(r);
+        let Ok(bytes) = signal::interruptible(|| sys::read_all(r)) else {
+            self.hang_up()
+        };
         sys::close(r);
         self.internal_fds.retain(|f| *f != r);
         trim_newlines(bytes)
@@ -756,13 +759,18 @@ impl Shell {
             let r = &sc.redirs[0];
             if r.op == RedirOp::In && r.fd.is_none() && pure_word(&r.word) {
                 let path = self.expand_str(&r.word)?;
-                let fd = sys::open(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+                let open = || sys::open(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+                let Ok(fd) = signal::interruptible(open) else {
+                    self.hang_up()
+                };
                 if fd < 0 {
                     zsh::file_err(None, &path, sys::errno());
                     self.last_status = 1;
                     return Ok(Some(String::new()));
                 }
-                let bytes = sys::read_all(fd);
+                let Ok(bytes) = signal::interruptible(|| sys::read_all(fd)) else {
+                    self.hang_up()
+                };
                 sys::close(fd);
                 self.last_status = 0;
                 return Ok(Some(trim_newlines(bytes)));
@@ -843,8 +851,12 @@ impl Shell {
                 }
             }
             let mut io = Io::capture();
-            if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
-            {
+            let guard = self.opts.guard;
+            let done = signal::interruptible(|| {
+                tools::run_with_guard(&argv[0], &argv[1..], &mut io, guard)
+            });
+            let Ok(done) = done else { self.hang_up() };
+            if let Some(st) = done {
                 self.last_status = st;
                 return Ok(Some(trim_newlines(io.buf)));
             }
@@ -890,7 +902,9 @@ impl Shell {
         let tools_on = self.opts.tools;
         self.opts.tools = false;
         self.nojob += 1;
+        self.replaced.push([None, Some(saved1)]);
         let launched = self.run_simple(sc, Mode::NoWait);
+        self.replaced.pop();
         self.nojob -= 1;
         self.opts.tools = tools_on;
         if saved1 >= 0 {

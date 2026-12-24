@@ -2,7 +2,7 @@
 //! Only the producer can decline at dispatch. Consumers are parsed before
 //! the producer starts, so neither pipes nor command effects need replay.
 use super::{flow_status, static_name, Command, Io, Launch, Shell};
-use crate::{agent, builtins, expand, guard, raw, sys, tools, zsh};
+use crate::{agent, builtins, expand, guard, raw, signal, sys, tools, zsh};
 
 pub(super) struct Group {
     producer: Vec<String>,
@@ -236,9 +236,17 @@ impl Shell {
             zsh::at_line(sc.line);
         }
         let (name, args) = (producer[0].as_str(), &producer[1..]);
-        let status = if builtins::is_builtin(name) {
-            flow_status(builtins::run(self, name, args, &mut out))
-        } else if let Some(st) = tools::run_with_guard(name, args, &mut out, self.opts.guard) {
+        let guard = self.opts.guard;
+        let done = signal::interruptible(|| {
+            if builtins::is_builtin(name) {
+                Some(flow_status(builtins::run(self, name, args, &mut out)))
+            } else {
+                tools::run_with_guard(name, args, &mut out, guard)
+            }
+        });
+        // the other stages must not see the end of the data
+        let Ok(done) = done else { self.hang_up() };
+        let status = if let Some(st) = done {
             st
         } else {
             // The producer rejected its form before consuming stdin or

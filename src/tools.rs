@@ -301,7 +301,8 @@ pub fn run_inproc_direct(
         run_tool(name, args, io, guard_active)
     })) {
         Ok(res) => res,
-        Err(_) => {
+        Err(panic) => {
+            crate::signal::pass_on(panic);
             if !had_output && io.buf.is_empty() && !io.failed && !io.is_pipe() {
                 None
             } else {
@@ -1831,6 +1832,7 @@ fn sleep_tool(args: &[String]) -> Option<i32> {
             return Some(0);
         }
         if sys::errno() == libc::EINTR {
+            crate::signal::leave_if_hung_up();
             req = rem;
             continue;
         }
@@ -2629,6 +2631,8 @@ fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
             tv_nsec: sleep_ns.max(200_000),
         };
         unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+        // the program goes on, without the limit
+        crate::signal::leave_if_hung_up();
     }
 }
 

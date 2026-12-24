@@ -26,6 +26,7 @@ thread_local! {
 }
 
 pub fn start() {
+    crate::signal::start_zsh();
     PLACE.with(|p| {
         *p.borrow_mut() = Some(Place {
             line: 1,

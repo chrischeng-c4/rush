@@ -12,7 +12,7 @@ mod common;
 
 use common::{command, Fixture, RUSH};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -651,6 +651,41 @@ fn a_signal_ends_chrome_and_removes_its_files() {
                 (Some(status), String::new()),
                 "{signal} {mode}: {:?} {}",
                 out.status,
+                text(&out.stderr)
+            );
+            e.assert_clean();
+        }
+    }
+}
+
+/// A shell that stands for zsh has handlers of its own for the hangup and SIGQUIT.
+#[test]
+fn a_signal_ends_chrome_when_rush_is_zsh() {
+    let e = Env::new("lhc-zsh");
+    for (signal, trap, want) in [
+        (libc::SIGHUP, "", (Some(129), "")),
+        (libc::SIGQUIT, "", (Some(131), "")),
+        // the `EXIT` trap runs, and the status is the one of zsh after a hangup
+        (libc::SIGHUP, "trap 'echo bye' EXIT; ", (Some(1), "bye\n")),
+    ] {
+        for mode in ["silent", ""] {
+            let _ = std::fs::remove_file(e.log("args"));
+            let script = format!("{trap}lighthouse http://a.test/; echo after");
+            let child = e
+                .command("20000,hold", &script)
+                .arg0("zsh")
+                .env("FAKE_MODE", mode)
+                .spawn()
+                .unwrap();
+            wait_for("Chrome", || e.log("args").exists());
+            if mode.is_empty() {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let out = stop(child, signal);
+            assert_eq!(
+                (out.status.code(), &*text(&out.stdout)),
+                want,
+                "{signal} {trap} {mode}: {}",
                 text(&out.stderr)
             );
             e.assert_clean();

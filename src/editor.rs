@@ -477,7 +477,7 @@ impl Editor {
         let n = loop {
             let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 && sys::errno() == libc::EINTR {
-                if crate::shell::take_signal(libc::SIGWINCH) {
+                if crate::signal::take(libc::SIGWINCH) {
                     self.resized = true;
                     return false;
                 }

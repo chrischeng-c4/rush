@@ -310,7 +310,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
   - 非 Bash tool invocation（例如 Claude Code `! <cmd>` 直接指令、hook 等）由 `run_direct_sh` 處理：自動剝除開頭的 `! `（若存在），經過 parser 與 guard 檢查後直接以 `rush` 執行（保留真實結束狀態），不支援才交給 `/bin/sh`。
 - **多 Agent Shell Shims（`sh` / `bash` / `zsh` -> `rush`）**：
   - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Rusterm 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
-  - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。
+  - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--`、`-` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。`-c` 後面有其他選項時（如 `bash -c -e <cmd>`、`-c +e`、`-c -o pipefail`），guard 先檢查命令，再整條交還，見 [019](docs/issues/019-bash-and-sh.md#-c-後面的選項)。
 
 ### 和 zsh 的結果
 
@@ -323,6 +323,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 - stdout 與 stderr 是同一個檔案或 pipe 時（Claude Code 就是如此），`wc`、`head`、`grep`、`cut`、`sed`、`cat -n` 遇到可讀檔案之後的缺檔，改用系統程式，行的順序才會相同。
 - `a && b &`、`a || b &` 交給 zsh：zsh 在 shell 本身執行前面的部分。
 - 名稱含 `snapshot-bash-` 的呼叫交給 bash。
+- 收到 SIGHUP 時以狀態 1 結束，SIGQUIT 沒有作用，和 zsh 相同；Rush 啟動的程式仍是系統預設。
 
 - `.zshenv` 有註解與 `. "$HOME/.cargo/env"` 以外的敘述時，整個呼叫交給 zsh。
 
@@ -440,7 +441,7 @@ guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執�
 - 重導向：`<` `>` `>>` `>|` `<>` `<&` `>&` `n>&m` `n>&-`、here-document `<<` `<<-`、`<<<`、`&>`、`&>>`
 - `if`/`elif`/`else`、`for`、`while`、`until`、`case`、`{ ...; }`、`( ... )`、函式 `name() { ...; }`
 - builtin：`. : [ alias break builtin cd command continue dirs echo eval exec exit export false fg bg getopts hash history jobs kill local popd printf pushd pwd read readonly return set shift source test trap true type umask unalias unset wait`
-- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT`、`HUP`、`INT`、`QUIT`、`TERM`、`USR1`、`USR2`、`PIPE`、`ALRM`）
+- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT` 和 macOS `kill -l` 的 31 個名稱；不支援 `ERR`、`DEBUG`、`RETURN`、`ZERR`）
 
 ## 不支援（會明確報錯，狀態 2）
 
@@ -499,7 +500,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - 被訊號終止的背景 job 顯示為 `Done`，不區分 `Terminated`。
 - 只認 `%n`、`%%`、`%+`；不支援 `%名稱`、`%-`、`disown`、`wait %n`。
 - 在函式或 `{ ...; }` 裡，每個 pipeline 各自是一個 job；整個函式不能當成一個 job 暫停。
-- `kill` 的參數沒有 `%n` 時，交給系統的 `/bin/kill` 執行。
+- `kill` 的參數沒有 `%n` 時，Rush 先檢查 signal 的名稱或編號，再交給系統的 `/bin/kill` 執行。名稱或編號錯誤時和 bash 一樣是狀態 1；沒有 pid 或 pid 不是數字時，狀態是 `/bin/kill` 的 2，bash 是 1。
 - 指令執行期間預先輸入的控制鍵（例如方向鍵）由終端機的一般模式處理，不會被當成編輯鍵。
 
 ## 檔案
