@@ -179,9 +179,14 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 |---|---|
 | 還原工作目錄 | 和 Claude Code 2.1.348 或 2.1.358 的文字逐字相同，或沒有這一段 |
 | prefix | 絕對路徑，和這個 shim 是同一個執行檔。名稱是 `rush-agent`，或後面有 `--agent-prefix` |
-| 內層 | 一個引號字串，`rush-agent` 認得它的形式。snapshot 在 `shell-snapshots` 裡，前置碼通過 guard |
+| 內層 | 一個引號字串，`rush-agent` 認得它的形式 |
+| snapshot | 有引號或只有一般字元的絕對路徑，在 `shell-snapshots` 裡，名稱以 `snapshot-` 開頭 |
+| 內層的變數 | `export`、`unset` 只有名稱和固定形式的值：引號字串、一般字元、`$NAME`、引號裡的 `"${NAME-…}"` 等。不能有註解、`$(…)`、反引號或重導，也不能改 `HOME`、`CDPATH` |
+| 內層的 `cd` | 不能有，因為 guard 會用錯誤的目錄判斷命令 |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
-任何一項不符就照一般規則檢查，和以前相同。Claude Code 改變外層的文字時，bash 會再次拒絕這些請求，需要更新這裡的文字。
+內層的條件比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後整段文字交給 bash，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解會讓兩邊讀到不同的命令。
+
+任何一項不符就照一般規則檢查，和以前相同。因此 `CLAUDE_ENV_FILE` 有行尾註解或 `$(…)` 時，bash 的請求仍會被拒絕。Claude Code 改變外層的文字時，bash 會再次拒絕這些請求，需要更新這裡的文字。
 
 **限制。** 內層交給 bash 執行的請求（有 bash snapshot），刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。rush 沒有 bash 的規則，不能在執行時檢查，這和以前相同。沒有 snapshot 時，內層和 zsh 外層一樣由 rush 執行，檔案移到垃圾桶。

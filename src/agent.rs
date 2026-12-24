@@ -4847,8 +4847,7 @@ fn is_known_outer(text: &str) -> bool {
         return false;
     };
     // a word without quotes can be a pattern
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/_.-+@%,".contains(&b);
-    if !program.starts_with('/') || !(quoted || program.bytes().all(plain)) {
+    if !program.starts_with('/') || !(quoted || program.bytes().all(is_plain_byte)) {
         return false;
     }
     let request = if program.ends_with("/rush-agent") {
@@ -4863,20 +4862,136 @@ fn is_known_outer(text: &str) -> bool {
         && std::env::current_exe().is_ok_and(|exe| same_file(&program, &raw::os_string(exe)))
 }
 
-/// `run` knows the form of the request, so the guard checks its command. `run` does not
-/// check the rest before it gives the request to bash, so that is done here.
+/// `run` knows the form of the request, so the guard checks its command. It takes the
+/// part before the command more loosely than a shell does, and may give it to bash with
+/// no look at it. So here that part must be plain: it starts nothing, a shell finds the
+/// same command after it, and the guard sees the directory and home that the command has.
 fn is_checked_request(text: &str) -> bool {
     let Some(parsed) = parse_invocation(text) else {
         return false;
     };
-    let snapshot = parsed.snapshot.as_deref().is_none_or(|file| {
-        file.rsplit_once("/shell-snapshots/")
-            .is_some_and(|(_, name)| name.starts_with("snapshot-") && !name.contains('/'))
-    });
-    snapshot
-        && (parsed.preamble.is_empty()
-            || parser::parse(&parsed.preamble.join(" && "))
-                .is_ok_and(|prog| matches!(guard::check(&prog), Verdict::Allow)))
+    if let Some(file) = &parsed.snapshot {
+        let named = file
+            .rsplit_once("/shell-snapshots/")
+            .is_some_and(|(_, name)| name.starts_with("snapshot-") && !name.contains('/'));
+        // without quotes the word can be a pattern, a list or a comment
+        let one_file = file.bytes().all(is_plain_byte)
+            || text.matches(file.as_str()).count() == text.matches(&format!("'{file}'")).count();
+        if !(named && file.starts_with('/') && one_file) {
+            return false;
+        }
+    }
+    parsed.preamble.iter().all(|item| {
+        if let Some(body) = item
+            .strip_prefix("export ")
+            .or_else(|| item.strip_prefix("unset "))
+        {
+            return is_plain_variables(body);
+        }
+        // the rm-guard, whose every word `strip_rm_guard_preamble` knows, or a default
+        // value: `{ test -n "${A-}" || export A=...; }`
+        match item.split_once(" || export ") {
+            Some((_, body)) => body.strip_suffix("; }").is_some_and(is_plain_variables),
+            None => item.starts_with("{ ") && item.contains("/rm' "),
+        }
+    })
+}
+
+/// A byte that means itself in a word without quotes, at any place in it.
+fn is_plain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"/_.-+@%,".contains(&b)
+}
+
+/// The arguments of `export` or `unset`: names, and values that start no command. No name
+/// changes where the guard finds a file.
+fn is_plain_variables(body: &str) -> bool {
+    let b = body.as_bytes();
+    let name_end = |mut i: usize| {
+        while b
+            .get(i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"-v ") {
+            i += 3;
+            continue;
+        }
+        let end = name_end(i);
+        let name = &body[i..end];
+        if !parser::is_name(name) || matches!(name, "HOME" | "CDPATH") {
+            return false;
+        }
+        i = end;
+        match b.get(i) {
+            None | Some(b' ' | b'\t') => continue,
+            Some(b'=') => i += 1,
+            Some(_) => return false,
+        }
+        let mut quoted = false;
+        // in `${NAME-...}`
+        let mut nested = false;
+        while let Some(&c) = b.get(i) {
+            match c {
+                b' ' | b'\t' if !quoted => break,
+                b'"' if !nested => quoted = !quoted,
+                b'\'' if !quoted => match body[i + 1..].find('\'') {
+                    Some(n) => i += n + 1,
+                    None => return false,
+                },
+                b'\\' if !nested => match b.get(i + 1) {
+                    Some(n) if *n != b'\n' && n.is_ascii() => i += 1,
+                    _ => return false,
+                },
+                b'}' if nested => nested = false,
+                b'$' => {
+                    let brace = b.get(i + 1) == Some(&b'{');
+                    let start = i + 1 + usize::from(brace);
+                    let end = name_end(start);
+                    if !parser::is_name(&body[start..end]) {
+                        return false;
+                    }
+                    i = end;
+                    if brace {
+                        // a value inside a value has no use, and an unquoted one has a
+                        // word that this does not read
+                        if nested || !quoted {
+                            return false;
+                        }
+                        let op = &body[end..];
+                        let Some(n) = [":-", ":+", "-", "+"].iter().find(|o| op.starts_with(**o))
+                        else {
+                            if !op.starts_with('}') {
+                                return false;
+                            }
+                            i += 1;
+                            continue;
+                        };
+                        nested = true;
+                        i += n.len();
+                    }
+                    continue;
+                }
+                b'"' | b'`' | b'\\' => return false,
+                b'\'' if nested => return false,
+                _ if quoted || is_plain_byte(c) || matches!(c, b':' | b'=' | b'~') => {}
+                _ => return false,
+            }
+            i += 1;
+        }
+        if quoted || nested {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
