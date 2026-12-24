@@ -2430,29 +2430,65 @@ fn is_more_than_a_branch(store: &ObjectStore, name: &str) -> bool {
         )
 }
 
-/// Whether an existing branch takes the place of a parent of `name`, or is below `name`.
-/// The files alone do not show it: the branch can be in `packed-refs`.
-fn conflicts_with_a_branch(store: &ObjectStore, name: &str) -> bool {
-    name.match_indices('/').any(|(end, _)| {
-        let parent = format!("refs/heads/{}", &name[..end]);
-        !matches!(store.read_ref_raw(&parent), Ok(None))
-    }) || !matches!(store.list_refs(&format!("refs/heads/{name}/")), Ok(below) if below.is_empty())
+/// Whether the branch file has this name, also in case. A file system that ignores case opens
+/// `main` for `MAIN`, but git knows only `main`. A branch in `packed-refs` has no file.
+fn has_exact_file_name(git_dir: &Path, name: &str) -> bool {
+    let full = Path::new("refs/heads").join(name);
+    std::fs::canonicalize(git_dir.join(&full)).map_or(true, |real| real.ends_with(&full))
 }
 
-/// Whether the settings of the remote make git write a reflog there or refuse a hidden ref.
-/// Git also adds to a reflog that exists, whatever the setting is.
+/// Whether another branch has this name in another case, or one of the two names is a
+/// directory of the other. The files alone do not show it: a branch can be in `packed-refs`.
+fn conflicts_with_a_branch(store: &ObjectStore, name: &str) -> bool {
+    let Ok(branches) = store.list_refs("refs/heads/") else {
+        return true;
+    };
+    branches.iter().any(|(full, _)| {
+        let other = &full["refs/heads/".len()..];
+        let (long, short) = if other.len() > name.len() {
+            (other.as_bytes(), name.as_bytes())
+        } else {
+            (name.as_bytes(), other.as_bytes())
+        };
+        other != name
+            && long[..short.len()].eq_ignore_ascii_case(short)
+            && matches!(long.get(short.len()), None | Some(b'/'))
+    })
+}
+
+/// Whether a setting of the remote can make git refuse the push or do more than to move the
+/// ref. Git also adds to a reflog that exists, whatever the setting is.
 fn push_needs_remote_config(git_dir: &Path, cfg: &GitConfig) -> bool {
-    let set = |key: &str| cfg.entries.contains_key(key);
-    (set("core.logallrefupdates") && cfg.log_all_ref_updates != Some(false))
+    (cfg.entries.contains_key("core.logallrefupdates") && cfg.log_all_ref_updates != Some(false))
         || git_dir.join("logs").exists()
-        || set("transfer.hiderefs")
-        || set("receive.hiderefs")
+        || cfg
+            .entries
+            .keys()
+            .any(|key| key.starts_with("receive.") || key.starts_with("transfer."))
+}
+
+/// Whether git sees another history here than the commits have: a shallow clone, `git replace`
+/// or grafts.
+fn has_altered_history(repo: &GitRepo) -> bool {
+    repo.common_dir.join("shallow").exists()
+        || repo.common_dir.join("info/grafts").exists()
+        || !matches!(repo.store.list_refs("refs/replace/"), Ok(refs) if refs.is_empty())
 }
 
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
-        || gate(has_executable_hook(&repo.common_dir, &["pre-push"]), "hook")
+        || gate(
+            has_executable_hook(&repo.common_dir, &["pre-push", "reference-transaction"]),
+            "hook",
+        )
+        || gate(
+            repo.config
+                .entries
+                .keys()
+                .any(|key| key.starts_with("protocol.") && key.ends_with(".allow")),
+            "config-push",
+        )
     {
         return None;
     }
@@ -2512,8 +2548,11 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         (b.clone(), b)
     };
     // Below, both names are branches without `refs/heads/`.
+    // Git can change the form of a letter that is not ASCII (`core.precomposeUnicode`).
     if gate(
-        src_branch.starts_with("refs/") || dst_branch.starts_with("refs/"),
+        [&src_branch, &dst_branch]
+            .iter()
+            .any(|name| name.starts_with("refs/") || !name.is_ascii()),
         "arguments",
     ) {
         return None;
@@ -2524,6 +2563,13 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         Some(u) => (u.to_string(), true),
         None => (remote_name.clone(), false),
     };
+    // Git resolves a relative path from the top of the worktree.
+    if !remote_url.starts_with("file://")
+        && !remote_url.starts_with('/')
+        && repo.work_tree.as_ref() != Some(&repo.cwd)
+    {
+        return None;
+    }
     let remote_path = resolve_local_remote_path(&remote_url)?;
     let (remote_git_dir, remote_cfg, remote_store) = open_local_remote_store(&remote_path, env)?;
 
@@ -2532,7 +2578,14 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         || remote_cfg.has_hooks_path
         || has_executable_hook(
             &remote_git_dir,
-            &["pre-receive", "update", "post-receive", "proc-receive"],
+            &[
+                "pre-receive",
+                "update",
+                "post-receive",
+                "post-update",
+                "proc-receive",
+                "reference-transaction",
+            ],
         )
     {
         return None;
@@ -2540,11 +2593,16 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     if gate(
         push_needs_remote_config(&remote_git_dir, &remote_cfg),
         "config-push",
+    ) || gate(
+        remote_cfg.entries.contains_key("core.sharedrepository"),
+        "config-shared",
     ) {
         return None;
     }
     // Git refuses to update a branch that a linked worktree of the remote uses.
-    if remote_git_dir.join("worktrees").exists()
+    if has_altered_history(repo)
+        || remote_git_dir.join("worktrees").exists()
+        || !has_exact_file_name(&repo.common_dir, &src_branch)
         || is_more_than_a_branch(&repo.store, &src_branch)
         || is_more_than_a_branch(&remote_store, &dst_branch)
         || conflicts_with_a_branch(&remote_store, &dst_branch)
