@@ -117,7 +117,7 @@ fn state(root: &Path) -> String {
             all += &format!("--- {remote}/{dir}\n{refs}");
         }
     }
-    for dir in ["r.git/logs", "w/.git/refs", "hook"] {
+    for dir in ["r.git/logs", "w/.git/refs", "d/r.git/refs", "hook"] {
         for (path, content) in files(&root.join(dir)) {
             let name = path.strip_prefix(root).unwrap().display();
             all += &format!("--- {name}\n{}", String::from_utf8_lossy(&content));
@@ -130,6 +130,8 @@ struct Case {
     setup: &'static str,
     /// Where the push runs.
     dir: &'static str,
+    /// The arguments before `push`.
+    before: &'static str,
     /// The arguments. `%/` is the directory of the fixture.
     push: &'static str,
     native: bool,
@@ -195,7 +197,8 @@ fn compare(fixture: &Path, dir: &Path, case: &Case) -> Option<String> {
         let _ = fs::remove_dir_all(&root);
         copy(&ready, &root);
         let words = case.push.replace("%/", &format!("{}/", root.display()));
-        let mut args = vec!["push"];
+        let mut args: Vec<&str> = case.before.split_whitespace().collect();
+        args.push("push");
         if program == common::RUSH {
             args.splice(0..0, ["-c", "git \"$@\"", "git"]);
         }
@@ -233,6 +236,7 @@ fn cases(native: bool, list: &[(&'static str, &'static str)]) -> Vec<Case> {
     let case = |&(setup, push)| Case {
         setup,
         dir: "w",
+        before: "",
         push,
         native,
     };
@@ -723,5 +727,121 @@ fn a_dot_git_inside_the_remote() {
                 ),
             ],
         ),
+    );
+}
+
+/// Git resolves a relative path from the top of the worktree that `-C` names, not from the
+/// directory of the rush process. `d/r.git` and `r.git` are two repositories.
+#[test]
+fn relative_remote_with_dash_c() {
+    let setup = "mkdir d; cp -R w d/w; cp -R r.git d/r.git";
+    let named = "mkdir d; cp -R w d/w; cp -R r.git d/r.git
+        git -C d/w remote add p ../r.git";
+    let mut list = cases(
+        true,
+        &[
+            (setup, "../r.git main:z"),
+            (setup, "origin main:z"),
+            (named, "p main:z"),
+        ],
+    );
+    for case in &mut list {
+        case.dir = "d";
+        case.before = "-C w";
+    }
+    check("dash-c", &list);
+}
+
+/// Git takes the URL of a remote without `remote.<name>.url` from `remotes/<name>` or
+/// `branches/<name>`, also when a directory with that name exists (issue 303).
+#[test]
+fn remotes_and_branches_files() {
+    let repos = "cp -R r.git other.git; cp -R r.git w/p; mkdir w/.git/remotes w/.git/branches";
+    let remotes = format!("{repos}; echo \"URL: $PWD/other.git\" >w/.git/remotes/p");
+    let branches = format!("{repos}; echo \"$PWD/other.git\" >w/.git/branches/p");
+    let fetch_only =
+        format!("{remotes}; git -C w config remote.p.fetch '+refs/heads/*:refs/remotes/p/*'");
+    check(
+        "remotes-file",
+        &cases(
+            false,
+            &[
+                (remotes.clone().leak(), "p main:z"),
+                (remotes.clone().leak(), "-q p main:z"),
+                (branches.clone().leak(), "p main:z"),
+                (fetch_only.leak(), "p main:z"),
+            ],
+        ),
+    );
+    // A linked worktree reads the files of the common directory.
+    let worktree = "git -C w worktree add -q -b side ../wt main; cp -R r.git wt/p";
+    let mut list = cases(
+        false,
+        &[
+            (format!("{remotes}; {worktree}").leak(), "p main:z"),
+            (format!("{branches}; {worktree}").leak(), "p main:z"),
+        ],
+    );
+    for case in &mut list {
+        case.dir = "wt";
+    }
+    check("remotes-file-wt", &list);
+    // The file of another remote changes nothing.
+    check(
+        "remotes-file-other",
+        &cases(true, &[(remotes.leak(), "origin main:z")]),
+    );
+}
+
+/// Git asks more of a repository than `HEAD` and `objects`, and takes the next candidate of
+/// the path or fails (issue 312). Rush leaves all of these to git.
+#[test]
+fn broken_remote_repositories() {
+    let both = "cp -R r.git n.git; cp -R r.git n";
+    let cases_of = |damage: &str| -> &'static str { format!("{both}; {damage}").leak() };
+    check(
+        "broken",
+        &cases(
+            false,
+            &[
+                (cases_of("mv n/refs n/gone"), "../n main:z"),
+                (cases_of("echo junk >n/HEAD"), "../n main:z"),
+                (cases_of(": >n/HEAD"), "../n main:z"),
+                (cases_of("echo 'ref: HEAD' >n/HEAD"), "../n main:z"),
+                (
+                    "mkdir n; cp -R r.git n/.git; echo junk >n/.git/HEAD",
+                    "../n main:z",
+                ),
+                // `commondir` puts the refs in another repository
+                (
+                    "cp -R r.git n.git; cp -R r.git other.git; echo ../other.git >n.git/commondir",
+                    "../n.git main:z",
+                ),
+            ],
+        ),
+    );
+    // Other forms of `HEAD` that git takes.
+    check(
+        "whole",
+        &cases(
+            true,
+            &[
+                (
+                    "git -C r.git update-ref --no-deref HEAD main",
+                    "origin main:z",
+                ),
+                ("ln -sf refs/heads/main r.git/HEAD", "origin main:z"),
+                ("git -C r.git pack-refs --all", "origin main:z"),
+            ],
+        ),
+    );
+}
+
+/// An empty URL is not the worktree itself.
+#[test]
+fn empty_url() {
+    check(
+        "empty-url",
+        &cases(false, &[("git -C w config remote.p.url ''", "p main:z")]),
     );
 }
