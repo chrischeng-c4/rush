@@ -4,6 +4,7 @@ use crate::arith;
 use crate::ast::*;
 use crate::builtins;
 use crate::pattern;
+use crate::raw;
 use crate::shell::{flow_status, Flow, Kind, Launch, Mode, Shell};
 use crate::sys::{self, Io};
 use crate::tools;
@@ -90,8 +91,8 @@ impl Fb {
 
     fn finish(&mut self, force: bool) {
         if self.present || !self.text.is_empty() || force {
-            let t = std::mem::take(&mut self.text);
-            let p = self.pat.take();
+            let t = raw::settle(std::mem::take(&mut self.text));
+            let p = self.pat.take().map(raw::settle);
             self.done.push((t, p));
         }
         self.present = false;
@@ -169,10 +170,7 @@ fn trim_newlines(mut bytes: Vec<u8>) -> String {
     while bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }
+    raw::string(bytes)
 }
 
 impl Shell {
@@ -308,7 +306,7 @@ impl Shell {
         let mut fb = Fb::new(Target::Str);
         fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
-        Ok(fb.text)
+        Ok(raw::settle(fb.text))
     }
 
     /// Expand to a pattern string: quoted characters are escaped.
@@ -316,7 +314,7 @@ impl Shell {
         let mut fb = Fb::new(Target::Pattern);
         fb.zsh = self.opts.zsh;
         self.walk(w, false, false, &mut fb)?;
-        Ok(fb.text)
+        Ok(raw::settle(fb.text))
     }
 
     fn walk(
@@ -419,9 +417,7 @@ impl Shell {
         unsafe {
             let pw = libc::getpwnam(c.as_ptr());
             if !pw.is_null() && !(*pw).pw_dir.is_null() {
-                return std::ffi::CStr::from_ptr((*pw).pw_dir)
-                    .to_string_lossy()
-                    .into_owned();
+                return raw::text(std::ffi::CStr::from_ptr((*pw).pw_dir).to_bytes()).into_owned();
             }
         }
         format!("~{user}")
@@ -570,7 +566,7 @@ impl Shell {
                     }
                     let v = val.unwrap_or_default();
                     if self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name)) {
-                        v.len()
+                        raw::bytes(&v).len()
                     } else {
                         v.chars().count()
                     }
@@ -661,8 +657,9 @@ impl Shell {
                 }
                 let v = val.unwrap_or_default();
                 let by_bytes = self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name));
+                let v_bytes = raw::bytes(&v);
                 let n = if by_bytes {
-                    v.len() as i64
+                    v_bytes.len() as i64
                 } else {
                     v.chars().count() as i64
                 };
@@ -699,12 +696,7 @@ impl Shell {
                     }
                 };
                 let r = if by_bytes {
-                    let (lo, hi) = (o as usize, end as usize);
-                    if v.is_char_boundary(lo) && v.is_char_boundary(hi) {
-                        v[lo..hi].to_string()
-                    } else {
-                        String::from_utf8_lossy(&v.as_bytes()[lo..hi]).into_owned()
-                    }
+                    raw::text(&v_bytes[o as usize..end as usize]).into_owned()
                 } else {
                     let chars: Vec<char> = v.chars().collect();
                     chars[o as usize..end as usize].iter().collect()
@@ -843,7 +835,7 @@ impl Shell {
             if self.opts.guard {
                 use crate::guard::{check_argv, ArgvAction};
                 match check_argv(&argv) {
-                    ArgvAction::Deny(reason) => crate::agent::blocked(&reason),
+                    ArgvAction::Deny(reason) => crate::agent::blocked_at_run(&reason),
                     // A direct tool call would unlink the file. Leave the
                     // entire operation to run_simple's normal Trash path.
                     ArgvAction::Trash => return Ok(None),
@@ -1537,7 +1529,7 @@ mod tests {
                 let _ = pure_word(w);
             }
         }
-        assert_eq!(trim_newlines(vec![0xff, b'\n']), "\u{fffd}");
+        assert_eq!(*raw::bytes(&trim_newlines(vec![0xff, b'\n'])), [0xff]);
         assert_eq!(trim("abc", "zzz", true, false), "abc");
         assert_eq!(replace("abc", "z", "x", false, b'#'), "abc");
         assert_eq!(replace("abc", "z", "x", false, b'%'), "abc");

@@ -359,10 +359,26 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 guard 只判斷執行前看得到的內容，看不到時放行。Rush 自己執行命令時，會再用展開後的參數檢查一次。
 
+**改寫或刪除遠端分支。** `git push` 帶 `--force`、`-f`、`--delete`、`-d`、`--mirror`、`--prune`、`+refspec` 或 `:分支` 會被拒絕。唯一放行的形式是每個分支都寫明完整名稱與完整 commit id（[#225](https://github.com/chrischeng-c4/rush/issues/225)），遠端分支有變動時 git 會拒絕：
+
+```sh
+git push --force-with-lease=refs/heads/<分支>:<完整 commit id> origin :refs/heads/<分支>        # 刪除
+git push --force-with-lease=refs/heads/<分支>:<完整 commit id> origin <來源>:refs/heads/<分支>  # 改寫
+```
+
+- 一次可以處理多個分支，每個目的地都要有自己的 `--force-with-lease`。可加 `--atomic`、`--dry-run`（`-n`）、`--quiet`（`-q`）、`--verbose`（`-v`）、`--porcelain`、`--progress`。
+- `main`、`master`、tag、短名稱和縮寫的 commit id 仍會被拒絕，也不能混用上面的強制選項。`--force` 和 `+` 會讓 git 忽略 `--force-with-lease`。
+- 只放行由 rush 直接啟動的 `git push`，並以展開後的最終參數判斷，所以可以在迴圈裡用變數。刪除分支時，`--force-with-lease` 和目的地要兩個都用變數，或兩個都直接寫出；只有一邊用變數會被拒絕。變數後面接 `:` 時寫成 `${b}:…`，避免 zsh 把 `:` 後的字母當成修飾符。放在 `xargs`、`find -exec`、`sh -c`、`env` 或 `source` 的檔案裡，或整段要交給其他 shell 時，仍會被拒絕，因為參數之後還可能改變。
+- 完整 commit id 是 40 個十六進位字元；使用 SHA-256 的 repo 不放行。
+- 遠端的分支若是指向另一個分支的 symbolic ref，改的會是它指向的分支，guard 看不到這件事。
+- guard 分不出指令是使用者以 `!` 輸入還是由 agent 執行，所以這個規則對兩者相同。預設分支不叫 `main` 或 `master` 時，guard 認不出來，請在遠端設定分支保護。
+
 拒絕訊息是單行，有較安全的做法時會一併寫出：
 
 - `git reset --hard`：可改用 `git reset --keep`。未提交的修改會被覆蓋時它會停下。它仍會移動目前的 branch，不保護 commit。
 - `git clean -f`：可先用 `git clean -n` 列出檔案。`-f` 仍會被拒絕。
+
+多數命令在執行前就檢查完，拒絕時整段都沒有執行。參數要展開後才知道的（例如 `git push "$opt"`），前面的命令可能已經執行，訊息結尾會加上 `; commands before it may already have run`。
 
 guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執行時才知道），只要文字裡有受管制的字就拒絕，`echo` 的字串和 here-document 的內容也算。訊息會列出觸發的字和原因。請拆成較簡單的命令，命令名稱直接寫出來。
 
@@ -441,7 +457,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 - brace expansion（`{a,b}`）不展開，保持原樣（與 `dash` 相同）。
 - 沒有 `CDPATH`。`cd` 用邏輯路徑。
 - alias 只在互動模式有效，且只替換簡單指令的第一個字。
-- `$(...)` 與 `read` 遇到非 UTF-8 的 bytes 時會以 U+FFFD 取代。
+- 不是 UTF-8 的 bytes 會原樣傳給程式與檔案。`${#x}` 等字元運算與 zsh 有少數差別，見 [029](docs/issues/029-non-utf8-bytes.md)。
 - pipeline 中外部程式那幾段的展開在 shell 本身執行，不在 subshell（例如 `x=1 | cmd $((x+=1))` 這類寫法的副作用會留在 shell）。
 - 內建 `grep -i` 只處理 ASCII 樣式；其他情況交給 `/usr/bin/grep`。
 - Agent prefix 的錯誤格式與合併輸出的限制見 [022](docs/issues/022-agent-diagnostics.md)。

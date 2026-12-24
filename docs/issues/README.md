@@ -31,6 +31,8 @@
 | [025](025-document-clis.md) | P0 後續 | 文件類 CLI：CSV 與 XLSX 讀取 | 規劃完成，尚未實作（GitHub [#66](https://github.com/chrischeng-c4/rush/issues/66)、[#67](https://github.com/chrischeng-c4/rush/issues/67)） | 010 |
 | [026](026-gh-glab-native.md) | P0 | gh 與 glab 100% 原生支援（含登入），不需原版 | 規格，進度見 GitHub [#122](https://github.com/chrischeng-c4/rush/issues/122) | 012、013、016、018 |
 | [027](027-lighthouse-native.md) | P0 | 內建完整的 Lighthouse CLI（含效能分數），不需 Node.js | 規格，進度見 GitHub [#162](https://github.com/chrischeng-c4/rush/issues/162) | 010 |
+| [028](028-git-native.md) | P0 | git 完整原生支援，分階段，最後不需官方 git | 規格，進度見 GitHub [#230](https://github.com/chrischeng-c4/rush/issues/230) | 014、015 |
+| [029](029-non-utf8-bytes.md) | P0 | 不是 UTF-8 的參數、環境變數與輸出原樣傳遞 | GitHub [#237](https://github.com/chrischeng-c4/rush/issues/237) | — |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |

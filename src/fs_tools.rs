@@ -7,9 +7,10 @@
 //! excluded, binary files, or overwrite cases so the shell falls back transparently
 //! to the system binary.
 
+use crate::raw;
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
-use crate::tools::{is_dir, is_reg, msg, open_read, stat};
+use crate::tools::{is_dir, is_reg, msg, msg_text, open_read, stat};
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -22,7 +23,10 @@ use std::ffi::CString;
 // ============================================================================
 
 fn lstat_path(path: &str) -> Result<libc::stat, i32> {
-    let c = sys::cstr(path);
+    lstat_c(&sys::plain(path))
+}
+
+fn lstat_c(c: &CStr) -> Result<libc::stat, i32> {
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::lstat(c.as_ptr(), &mut st) == 0 {
@@ -563,7 +567,7 @@ fn du_walk_dir(
     io: &mut Io,
     exit_code: &mut i32,
 ) -> Option<u64> {
-    let cpath = sys::cstr(path);
+    let cpath = sys::plain(path);
     let dp = unsafe { libc::opendir(cpath.as_ptr()) };
     if dp.is_null() {
         msg(io, &format!("du: {path}: {}", sys::strerror(sys::errno())));
@@ -803,7 +807,7 @@ pub fn df(args: &[String], io: &mut Io) -> Option<i32> {
         stats.extend_from_slice(slice);
     } else {
         for p in paths {
-            let c = sys::cstr(p);
+            let c = sys::plain(p);
             let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 {
                 msg(io, &format!("df: {p}: {}", sys::strerror(sys::errno())));
@@ -1205,7 +1209,7 @@ pub fn rm(args: &[String], io: &mut Io) -> Option<i32> {
             if tty_stdin {
                 let is_symlink = (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
                 if !is_symlink {
-                    let c = sys::cstr(f);
+                    let c = sys::plain(f);
                     if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
                         return None;
                     }
@@ -1216,7 +1220,7 @@ pub fn rm(args: &[String], io: &mut Io) -> Option<i32> {
 
     let mut exit_code = 0;
     for f in files {
-        let c = sys::cstr(f);
+        let c = sys::plain(f);
         if unsafe { libc::unlink(c.as_ptr()) } != 0 {
             let e = sys::errno();
             if force && e == libc::ENOENT {
@@ -1258,8 +1262,8 @@ pub fn mv(args: &[String], io: &mut Io) -> Option<i32> {
         return None;
     }
 
-    let c_src = sys::cstr(src);
-    let c_dst = sys::cstr(dst);
+    let c_src = sys::plain(src);
+    let c_dst = sys::plain(dst);
 
     #[cfg(target_os = "macos")]
     let rc = {
@@ -1335,7 +1339,7 @@ pub fn chmod(args: &[String], io: &mut Io) -> Option<i32> {
 
     let mut exit_code = 0;
     for f in files {
-        let c = sys::cstr(f);
+        let c = sys::plain(f);
         if unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) } != 0 {
             msg(io, &format!("chmod: {f}: {}", sys::strerror(sys::errno())));
             exit_code = 1;
@@ -1358,7 +1362,7 @@ fn split_name_ext(name: &str) -> (&str, Option<&str>) {
 }
 
 fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32> {
-    let dst_str = dst.to_string_lossy();
+    let dst_str = raw::os_string(dst);
     let c_src = sys::cstr(src);
     let c_dst = sys::cstr(&dst_str);
 
@@ -1377,7 +1381,7 @@ fn atomic_move_no_overwrite(src: &str, dst: &std::path::Path) -> Result<(), i32>
 
     #[cfg(not(target_os = "macos"))]
     let rc = {
-        if lstat_path(&dst_str).is_ok() {
+        if lstat_c(&c_dst).is_ok() {
             return Err(libc::EEXIST);
         }
         unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) }
@@ -1409,11 +1413,11 @@ fn move_path_to_trash(
 
     for attempt in 0u32..10_000 {
         let candidate = if attempt == 0 {
-            trash_dir.join(base_name)
+            trash_dir.join(raw::os(base_name))
         } else if let Some(ext) = ext {
-            trash_dir.join(format!("{stem}-{secs}-{attempt}.{ext}"))
+            trash_dir.join(raw::os(&format!("{stem}-{secs}-{attempt}.{ext}")))
         } else {
-            trash_dir.join(format!("{base_name}-{secs}-{attempt}"))
+            trash_dir.join(raw::os(&format!("{base_name}-{secs}-{attempt}")))
         };
 
         match atomic_move_no_overwrite(trimmed, &candidate) {
@@ -1427,7 +1431,7 @@ fn move_path_to_trash(
                 let status = std::process::Command::new("/bin/mv")
                     .arg("-n")
                     .arg("--")
-                    .arg(trimmed)
+                    .arg(raw::os(trimmed))
                     .arg(&candidate)
                     .status()
                     .map_err(|e| format!("failed to run /bin/mv: {e}"))?;
@@ -1449,7 +1453,7 @@ fn move_path_to_trash(
 }
 
 fn is_dir_empty(path: &str) -> Result<bool, std::io::Error> {
-    let mut entries = std::fs::read_dir(path)?;
+    let mut entries = std::fs::read_dir(raw::os(path))?;
     Ok(entries.next().is_none())
 }
 
@@ -1483,7 +1487,7 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
                 "--dir" => dir_flag = true,
                 "--verbose" | "--interactive" | "--one-file-system" => {}
                 s if s.starts_with("--") => {
-                    msg(io, &format!("rm: illegal option {s}"));
+                    msg_text(io, &format!("rm: illegal option {s}"));
                     return 1;
                 }
                 _ => {
@@ -1494,7 +1498,7 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
                             b'd' => dir_flag = true,
                             b'v' | b'i' | b'I' | b'P' | b'W' | b'x' => {}
                             _ => {
-                                msg(io, &format!("rm: illegal option -- {}", b as char));
+                                msg_text(io, &format!("rm: illegal option -- {}", b as char));
                                 return 1;
                             }
                         }
@@ -1504,12 +1508,12 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
             "rmdir" => match a {
                 "-p" | "--parents" => {}
                 _ => {
-                    msg(io, &format!("rmdir: illegal option {a}"));
+                    msg_text(io, &format!("rmdir: illegal option {a}"));
                     return 1;
                 }
             },
             _ => {
-                msg(io, &format!("{prog}: illegal option {a}"));
+                msg_text(io, &format!("{prog}: illegal option {a}"));
                 return 1;
             }
         }
@@ -1521,27 +1525,27 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
         if prog == "rm" && force {
             return 0;
         }
-        msg(io, &format!("{prog}: missing operand"));
+        msg_text(io, &format!("{prog}: missing operand"));
         return 1;
     }
     if prog == "unlink" && targets.len() != 1 {
-        msg(io, "unlink: expected a single operand");
+        msg_text(io, "unlink: expected a single operand");
         return 1;
     }
 
     let Some(trash_dir) = crate::guard::trash_dir() else {
-        msg(
+        msg_text(
             io,
             "rush: trash: cannot locate Trash directory ($HOME is not set)",
         );
         return 1;
     };
     if let Err(e) = std::fs::create_dir_all(&trash_dir) {
-        msg(
+        msg_text(
             io,
             &format!(
                 "rush: trash: cannot create Trash directory `{}`: {e}",
-                trash_dir.display()
+                raw::os_string(&trash_dir)
             ),
         );
         return 1;
@@ -1549,11 +1553,11 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
 
     let mut exit_code = 0;
     for target in targets {
-        let st = match lstat_path(target) {
+        let st = match lstat_c(&sys::cstr(target)) {
             Ok(st) => st,
             Err(libc::ENOENT) if prog == "rm" && force => continue,
             Err(e) => {
-                msg(io, &format!("{prog}: {target}: {}", sys::strerror(e)));
+                msg_text(io, &format!("{prog}: {target}: {}", sys::strerror(e)));
                 exit_code = 1;
                 continue;
             }
@@ -1567,18 +1571,18 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
                         match is_dir_empty(target) {
                             Ok(true) => {}
                             Ok(false) => {
-                                msg(io, &format!("rm: {target}: Directory not empty"));
+                                msg_text(io, &format!("rm: {target}: Directory not empty"));
                                 exit_code = 1;
                                 continue;
                             }
                             Err(e) => {
-                                msg(io, &format!("rm: {target}: {e}"));
+                                msg_text(io, &format!("rm: {target}: {e}"));
                                 exit_code = 1;
                                 continue;
                             }
                         }
                     } else {
-                        msg(io, &format!("rm: {target}: is a directory"));
+                        msg_text(io, &format!("rm: {target}: is a directory"));
                         exit_code = 1;
                         continue;
                     }
@@ -1586,26 +1590,26 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
             }
             "rmdir" => {
                 if !target_is_dir {
-                    msg(io, &format!("rmdir: {target}: Not a directory"));
+                    msg_text(io, &format!("rmdir: {target}: Not a directory"));
                     exit_code = 1;
                     continue;
                 }
                 match is_dir_empty(target) {
                     Ok(true) => {}
                     Ok(false) => {
-                        msg(io, &format!("rmdir: {target}: Directory not empty"));
+                        msg_text(io, &format!("rmdir: {target}: Directory not empty"));
                         exit_code = 1;
                         continue;
                     }
                     Err(e) => {
-                        msg(io, &format!("rmdir: {target}: {e}"));
+                        msg_text(io, &format!("rmdir: {target}: {e}"));
                         exit_code = 1;
                         continue;
                     }
                 }
             }
             "unlink" if target_is_dir => {
-                msg(io, &format!("unlink: {target}: is a directory"));
+                msg_text(io, &format!("unlink: {target}: is a directory"));
                 exit_code = 1;
                 continue;
             }
@@ -1614,13 +1618,16 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
 
         match move_path_to_trash(target, &trash_dir) {
             Ok(dst) => {
-                msg(
+                msg_text(
                     io,
-                    &format!("rush: trash: moved `{target}' -> `{}'", dst.display()),
+                    &format!(
+                        "rush: trash: moved `{target}' -> `{}'",
+                        raw::os_string(&dst)
+                    ),
                 );
             }
             Err(e) => {
-                msg(io, &format!("rush: trash: `{target}': {e}"));
+                msg_text(io, &format!("rush: trash: `{target}': {e}"));
                 exit_code = 1;
             }
         }

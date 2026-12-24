@@ -7,11 +7,13 @@ use crate::ast::*;
 use crate::builtins;
 use crate::parser;
 use crate::pattern;
+use crate::raw;
 use crate::sys::{self, Io};
 use crate::tools;
 use crate::zsh;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::os::unix::ffi::OsStringExt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -240,7 +242,7 @@ impl Shell {
             vars.insert(
                 k,
                 Var {
-                    val: v.to_string_lossy().into_owned(),
+                    val: raw::string(v.into_vec()),
                     exported: true,
                     readonly: false,
                 },
@@ -304,7 +306,7 @@ impl Shell {
         // PWD from the environment is used only when it names the current directory.
         let ok = match sh.vars.get("PWD") {
             Some(v) if v.val.starts_with('/') => {
-                match (std::fs::metadata(&v.val), std::fs::metadata(".")) {
+                match (std::fs::metadata(raw::os(&v.val)), std::fs::metadata(".")) {
                     (Ok(a), Ok(b)) => {
                         use std::os::unix::fs::MetadataExt;
                         a.dev() == b.dev() && a.ino() == b.ino()
@@ -319,7 +321,7 @@ impl Shell {
                 sh.vars.insert(
                     "PWD".into(),
                     Var {
-                        val: d.to_string_lossy().into_owned(),
+                        val: raw::os_string(d),
                         exported: true,
                         readonly: false,
                     },
@@ -581,6 +583,14 @@ impl Shell {
         } else {
             self.resolve("git")
         };
+        // The official test suite puts its own `git` first (028 section 7.2); no effect
+        // in a release build.
+        #[cfg(debug_assertions)]
+        if let (Some(dir), Some(path)) = (std::env::var_os("RUSH_TEST_STANDARD_DIR"), &resolved) {
+            if std::path::Path::new(path).parent() == Some(std::path::Path::new(&dir)) {
+                return true;
+            }
+        }
         matches!(
             resolved.as_deref(),
             Some("/usr/bin/git" | "/opt/homebrew/bin/git" | "/usr/local/bin/git")
@@ -1133,7 +1143,7 @@ impl Shell {
     fn here_fd(&mut self, text: &str) -> i32 {
         if text.len() <= 8192 {
             if let Some((r, w)) = sys::pipe_cloexec() {
-                sys::write_all(w, text.as_bytes());
+                sys::write_all(w, &raw::bytes(text));
                 sys::close(w);
                 return r;
             }
@@ -1159,7 +1169,7 @@ impl Shell {
         unsafe {
             libc::unlink(c.as_ptr());
         }
-        sys::write_all(fd, text.as_bytes());
+        sys::write_all(fd, &raw::bytes(text));
         unsafe {
             libc::lseek(fd, 0, libc::SEEK_SET);
         }
@@ -2172,7 +2182,7 @@ impl Shell {
         if self.opts.guard {
             match crate::guard::check_argv(&argv) {
                 crate::guard::ArgvAction::Deny(reason) => {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
                 crate::guard::ArgvAction::Trash => {
                     let save = mode != Mode::Exec;
@@ -2320,6 +2330,9 @@ impl Shell {
                 return Ok(Launch::Done(crate::agent_find::status(status)));
             }
         }
+        // a native tool does not know a byte that is not UTF-8 (see `raw`)
+        let utf8 = !argv.iter().any(|a| raw::has(a));
+        let client = utf8 && self.client_env_utf8(&argv[0], &temp);
         let mut tool = temp.is_empty();
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
@@ -2370,7 +2383,7 @@ impl Shell {
         if tool && self.tool_usable(&argv[0]) {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             let mut io = Io::fd();
@@ -2382,23 +2395,27 @@ impl Shell {
                 return Ok(Launch::Done(st));
             }
         }
-        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("git") {
+        if utf8 && !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("git")
+        {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if self.git_usable(&argv[0]) {
-                let cwd = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| ".".to_string());
+                let cwd = cwd_text();
                 let exported: Vec<(String, String)> = self
                     .vars
                     .iter()
                     .filter(|(_, v)| v.exported)
                     .map(|(k, v)| (k.clone(), v.val.clone()))
                     .collect();
-                if let Some(res) = crate::git::try_run_git(&argv, &cwd, &exported, &temp) {
+                let utf8 =
+                    !raw::has(&cwd) && !exported.iter().chain(&temp).any(|(_, v)| raw::has(v));
+                if let Some(res) = utf8
+                    .then(|| crate::git::try_run_git(&argv, &cwd, &exported, &temp))
+                    .flatten()
+                {
                     self.telem_route = "rush_inproc";
                     return self.finish_buffered_launch(
                         &res.stdout,
@@ -2420,19 +2437,23 @@ impl Shell {
                 crate::git::fallback::report(&argv);
             }
         }
-        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("gh") {
+        if client
+            && !self.interactive
+            && self.opts.tools
+            && argv[0].rsplit('/').next() == Some("gh")
+        {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(res) = self
                 .forge_usable(&argv[0], &temp)
                 .then(|| {
-                    let cwd = std::env::current_dir()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| ".".to_string());
-                    crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp)
+                    let cwd = cwd_text();
+                    (!raw::has(&cwd))
+                        .then(|| crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp))
+                        .flatten()
                 })
                 .flatten()
             {
@@ -2449,7 +2470,7 @@ impl Shell {
         }
         // Also with the tools off (`RUSH_EXTERNAL`): a missing program is explained.
         #[cfg(target_os = "macos")]
-        if argv[0] == "lighthouse" {
+        if client && argv[0] == "lighthouse" {
             if let Some(res) = self.lighthouse_command(&argv, &temp) {
                 return self.finish_buffered_launch(
                     res.stdout.as_bytes(),
@@ -2461,7 +2482,7 @@ impl Shell {
                 );
             }
         }
-        if mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
+        if client && mode == Mode::NoWait && self.opts.tools && crate::google::streams(&argv) {
             let pid = self.fork_job();
             if pid == 0 {
                 let status = match self.google_command(&argv, &temp) {
@@ -2495,19 +2516,25 @@ impl Shell {
                 saved,
             );
         }
-        if !self.interactive && self.opts.tools && argv[0].rsplit('/').next() == Some("glab") {
+        if client
+            && !self.interactive
+            && self.opts.tools
+            && argv[0].rsplit('/').next() == Some("glab")
+        {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(res) = self
                 .forge_usable(&argv[0], &temp)
                 .then(|| {
-                    let cwd = std::env::current_dir()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| ".".to_string());
-                    crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
+                    let cwd = cwd_text();
+                    (!raw::has(&cwd))
+                        .then(|| {
+                            crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
+                        })
+                        .flatten()
                 })
                 .flatten()
             {
@@ -2522,13 +2549,51 @@ impl Shell {
                 );
             }
         }
-        let l = self.spawn_external(&argv, &temp, mode);
+        let l = if !client && self.only_native(&argv[0], &temp) {
+            sys::err(&format!(
+                "{}: an argument or a variable is not valid UTF-8, and the original program is not installed",
+                argv[0]
+            ));
+            Launch::Done(2)
+        } else {
+            self.spawn_external(&argv, &temp, mode)
+        };
         self.restore_stdin(keep0);
         self.restore(saved);
         match (l, mode) {
             (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
             (l, _) => Ok(l),
         }
+    }
+
+    /// True if `PATH` does not have this program and rush has its own.
+    #[cold]
+    fn only_native(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+        is_client(arg0) && self.command_path(arg0, temp).is_none()
+    }
+
+    /// False if rush has its own client of this name and a variable that such a client
+    /// reads has a byte that is not UTF-8.
+    fn client_env_utf8(&self, arg0: &str, temp: &[(String, String)]) -> bool {
+        const NAMES: &[&str] = &[
+            "GH_",
+            "GITHUB_",
+            "GLAB_",
+            "GITLAB_",
+            "GOOGLE_",
+            "GCLOUD_",
+            "CLOUDSDK_",
+            "GWS_",
+            "KUBE",
+            "CHROME_",
+            "HOME",
+            "XDG_",
+        ];
+        let odd =
+            |name: &str, val: &str| raw::has(val) && NAMES.iter().any(|n| name.starts_with(n));
+        !is_client(arg0.rsplit('/').next().unwrap_or(arg0))
+            || !(self.vars.iter().any(|(n, v)| v.exported && odd(n, &v.val))
+                || temp.iter().any(|(n, v)| odd(n, v)))
     }
 
     /// `rush` answers `lighthouse` only when `PATH` has none that can start (027
@@ -2564,7 +2629,7 @@ impl Shell {
         }
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -2584,6 +2649,8 @@ impl Shell {
         if self.interactive
             || !self.opts.tools
             || !crate::google::is_cli(name)
+            || argv.iter().any(|a| raw::has(a))
+            || !self.client_env_utf8(arg0, temp)
             || rush_external_enabled(&self.vars, temp)
         {
             return None;
@@ -2594,7 +2661,7 @@ impl Shell {
         }
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         let env = crate::google::Env {
@@ -2757,7 +2824,7 @@ impl Shell {
         sys::seek_start(file);
         let out = sys::read_all(file);
         sys::close(file);
-        let out = String::from_utf8_lossy(&out).trim_end().to_string();
+        let out = raw::string(out).trim_end().to_string();
         (status == 0).then_some(out)
     }
 
@@ -2765,7 +2832,7 @@ impl Shell {
     pub fn run_argv_nofunc(&mut self, argv: &[String], io: &mut Io) -> R {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         // in zsh `command` runs the program even if a builtin has the name
@@ -2775,7 +2842,7 @@ impl Shell {
         if self.tool_usable(&argv[0]) {
             if self.opts.guard {
                 if let Some(reason) = crate::guard::deny_argv(argv) {
-                    crate::agent::blocked(&reason);
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], io, self.opts.guard) {
@@ -2833,7 +2900,7 @@ impl Shell {
     ) -> Launch {
         if self.opts.guard {
             if let Some(reason) = crate::guard::deny_argv(argv) {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
         }
         self.telem_route = "rush_ext";
@@ -2874,7 +2941,8 @@ impl Shell {
                 let denied = self.opts.zsh
                     && !argv[0].is_empty()
                     && path.split(':').any(|d| {
-                        std::fs::metadata(format!("{d}/{}", argv[0])).is_ok_and(|m| m.is_file())
+                        std::fs::metadata(raw::os(&format!("{d}/{}", argv[0])))
+                            .is_ok_and(|m| m.is_file())
                     });
                 use crate::agent::Diagnostic;
                 let (message, status, diagnostic) = if argv[0].is_empty() || denied {
@@ -3002,6 +3070,15 @@ impl Shell {
             Launch::Pid(pid)
         }
     }
+}
+
+/// A client of a service that rush can answer without the original program.
+fn is_client(name: &str) -> bool {
+    matches!(name, "gh" | "glab" | "lighthouse") || crate::google::is_cli(name)
+}
+
+fn cwd_text() -> String {
+    std::env::current_dir().map_or_else(|_| ".".into(), raw::os_string)
 }
 
 fn rush_external_enabled(vars: &HashMap<String, Var>, temp: &[(String, String)]) -> bool {

@@ -936,12 +936,12 @@ fn rpc_fifo_attempt(
     let seq = REPLY_SEQ.fetch_add(1, Ordering::Relaxed);
     let reply_name = format!("reply-{pid}-{seq}.fifo");
     let reply_path = dir.join(&reply_name);
-    let reply_c = sys::cstr(&reply_path.to_string_lossy());
+    let reply_c = sys::plain(&reply_path.to_string_lossy());
     if unsafe { libc::mkfifo(reply_c.as_ptr(), 0o600) } != 0 {
         return Err(format!("mkfifo failed: {}", sys::strerror(sys::errno())));
     }
     // Open reply FIFO O_RDONLY | O_NONBLOCK *before* sending request so daemon's O_WRONLY succeeds!
-    let rfd = sys::open(
+    let rfd = sys::open_plain(
         &reply_path.to_string_lossy(),
         libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         0,
@@ -1171,7 +1171,7 @@ fn send_dgram_nonblock(path: &Path, payload: &[u8]) {
         // Dual-transport v1.1 fallback: write atomic < 512-byte line to `<dir>/telem.fifo`
         if let Some(dir) = path.parent() {
             let fifo_path = dir.join("telem.fifo");
-            let fd = sys::open(
+            let fd = sys::open_plain(
                 &fifo_path.to_string_lossy(),
                 libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 0,
@@ -1266,7 +1266,7 @@ impl Drop for GateGuard {
                     return;
                 }
                 let fifo = dir.join("rpc.fifo");
-                let fd = sys::open(
+                let fd = sys::open_plain(
                     &fifo.to_string_lossy(),
                     libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                     0,

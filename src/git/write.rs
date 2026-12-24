@@ -24,6 +24,7 @@ use crate::git::config::{
 };
 use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
+use crate::git::lock::LockFile;
 use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
 use crate::git::read::{
     buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, myers_diff,
@@ -58,26 +59,16 @@ pub(crate) enum LockErr {
 }
 
 pub(crate) struct IndexLock {
-    lock_path: PathBuf,
+    lock: LockFile,
     index_path: PathBuf,
-    file: Option<File>,
-    committed: bool,
 }
 
 impl IndexLock {
     pub(crate) fn acquire(git_dir: &Path) -> Result<Self, LockErr> {
-        let index_path = git_dir.join("index");
-        let lock_path = git_dir.join("index.lock");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(f) => Ok(IndexLock {
-                lock_path,
-                index_path,
-                file: Some(f),
-                committed: false,
+        match LockFile::create(&git_dir.join("index.lock")) {
+            Ok(lock) => Ok(IndexLock {
+                lock,
+                index_path: git_dir.join("index"),
             }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(LockErr::AlreadyExists),
             Err(_) => Err(LockErr::Other),
@@ -92,27 +83,13 @@ impl IndexLock {
     /// Writes the new index into the lock file. The time of the result is the time that the
     /// index gets.
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<Metadata, ()> {
-        let mut f = self.file.take().ok_or(())?;
-        f.write_all(data).map_err(|_| ())?;
-        f.metadata().map_err(|_| ())
+        self.lock.write(data).map_err(|_| ())?;
+        self.lock.metadata().map_err(|_| ())
     }
 
     /// Makes the lock file the index.
-    pub(crate) fn finish(mut self) -> Result<(), ()> {
-        if std::fs::rename(&self.lock_path, &self.index_path).is_err() {
-            return Err(());
-        }
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for IndexLock {
-    fn drop(&mut self) {
-        self.file.take();
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.lock_path);
-        }
+    pub(crate) fn finish(self) -> Result<(), ()> {
+        self.lock.rename(&self.index_path).map_err(|_| ())
     }
 }
 
@@ -1975,12 +1952,8 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     // defer mutating shared branch refs (`refs/heads/<branch>`) until the very last
     // fallible step so any error before commit rolls back cleanly with zero ref side effects.
     let dot_git_in_wt = canon_wt.join(".git");
-    std::fs::write(
-        wt_admin.join("gitdir"),
-        format!("{}\n", dot_git_in_wt.display()),
-    )
-    .ok()?;
-    std::fs::write(wt_admin.join("commondir"), "../..\n").ok()?;
+    // `HEAD` is first: real git skips an admin folder without `gitdir`, but `git fsck` fails on
+    // one with `gitdir` and no `HEAD`, which a signal at the `HEAD` lock would leave.
     let head_content = match &action {
         WorktreeBranchAction::CheckoutExisting { target_ref, .. }
         | WorktreeBranchAction::CreateNew { target_ref, .. }
@@ -1990,6 +1963,12 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
         WorktreeBranchAction::Detached => format!("{}\n", target_oid.to_hex()),
     };
     write_ref_atomic(&wt_admin.join("HEAD"), head_content.as_bytes()).ok()?;
+    std::fs::write(
+        wt_admin.join("gitdir"),
+        format!("{}\n", dot_git_in_wt.display()),
+    )
+    .ok()?;
+    std::fs::write(wt_admin.join("commondir"), "../..\n").ok()?;
     std::fs::write(&dot_git_in_wt, format!("gitdir: {}\n", wt_admin.display())).ok()?;
 
     match &action {

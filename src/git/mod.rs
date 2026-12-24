@@ -8,6 +8,7 @@
 pub mod config;
 pub mod fallback;
 pub mod index;
+mod lock;
 pub mod objects;
 pub mod read;
 pub mod refresh;

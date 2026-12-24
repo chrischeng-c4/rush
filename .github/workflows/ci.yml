@@ -51,6 +51,17 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: rush-test-macos
+      # tests/git_coverage.rs compares with exactly this version of git (028 section 7.1).
+      # The hash of the download is checked in tests/git_suite/runner.rs.
+      - id: git-reference
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/rush/git-suite/inst
+            ~/Library/Caches/rush/git-suite/src/Documentation
+          key: git-2.54.0-macos-26-${{ runner.arch }}-1
+      - if: steps.git-reference.outputs.cache-hit != 'true'
+        run: cargo run --locked --example git_suite -- prepare
       # every test binary runs, also after one fails
       - run: cargo test --locked --no-fail-fast
 

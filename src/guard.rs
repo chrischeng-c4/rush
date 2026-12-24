@@ -440,7 +440,7 @@ impl Guard {
                 }
             }
             "find" | "gfind" | "bfs" => self.find(args),
-            "git" => self.git(args),
+            "git" => self.git(args, !wrapped && !indirect),
             "gh" => self.gh(args).join(self.remote(Host::GitHub, args)),
             "glab" => self.glab(args).join(self.remote(Host::GitLab, args)),
             "eval" => {
@@ -532,7 +532,8 @@ impl Guard {
         v
     }
 
-    fn git(&self, args: Words) -> Verdict {
+    /// `direct`: rush itself starts git with these words; no other program does.
+    fn git(&self, args: Words, direct: bool) -> Verdict {
         let mut i = 0;
         let sub = loop {
             match args.get(i) {
@@ -583,7 +584,7 @@ impl Guard {
                 }
                 Verdict::Allow
             }
-            "push" => Self::git_push(rest),
+            "push" => self.git_push(rest, direct),
             "branch" => Self::git_branch(rest),
             "checkout" => Self::git_checkout(rest),
             "switch" => Self::git_switch(rest),
@@ -592,7 +593,20 @@ impl Guard {
         }
     }
 
-    fn git_push(rest: Words) -> Verdict {
+    fn git_push(&self, rest: Words, direct: bool) -> Verdict {
+        // Only the final words of a git that rush starts can be let through. Before the
+        // run they are not final, and another shell can make other words of them.
+        if direct && leased_push(rest) {
+            if self.runtime {
+                return Verdict::Allow;
+            }
+            if !self.unrun {
+                return Verdict::Runtime(
+                    "`git push' with `--force-with-lease' is let through only when rush runs it"
+                        .into(),
+                );
+            }
+        }
         let mut after_dashdash = false;
         let mut j = 0;
         while j < rest.len() {
@@ -626,7 +640,7 @@ impl Guard {
                         && (a.contains('f') || a.contains('d')))
                 {
                     return Verdict::Deny(
-                        "`git push' with force or delete rewrites or removes remote refs".into(),
+                        "`git push' with force or delete rewrites or removes remote refs; only `--force-with-lease=refs/heads/BRANCH:FULL_COMMIT_ID REMOTE [SOURCE]:refs/heads/BRANCH' is let through, not for main, master or a tag".into(),
                     );
                 }
             }
@@ -826,8 +840,10 @@ impl Guard {
         match remote::env_chdir(wrappers) {
             Some(to) => {
                 let dir = match (to, self.file_dir()) {
-                    (Some(to), Some(dir)) => Some(dir.join(to)),
-                    (to, _) => to.map(PathBuf::from).filter(|to| to.is_absolute()),
+                    (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
+                    (to, _) => to
+                        .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
+                        .filter(|to| to.is_absolute()),
                 };
                 self.with_files(dir, judge)
             }
@@ -1154,7 +1170,7 @@ impl Guard {
                     if !can_trash {
                         return Verdict::Deny(format!(
                             "`{program}' target `{op}' is not below the Git root `{}'",
-                            r.display()
+                            crate::raw::os_string(r)
                         ));
                     }
                     needs_trash = true;
@@ -1162,7 +1178,7 @@ impl Guard {
             } else if !can_trash {
                 return Verdict::Deny(format!(
                     "`{program}' outside a Git repository: `{}' has no Git root",
-                    cwd.display()
+                    crate::raw::os_string(cwd)
                 ));
             }
         }
@@ -1410,11 +1426,12 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
 fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
-    let raw = Path::new(operand);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
+    let operand_os = crate::raw::os(operand);
+    let path = Path::new(&*operand_os);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        cwd.join(raw)
+        cwd.join(path)
     };
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
     if operand.ends_with('/') {
@@ -1440,6 +1457,78 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+/// Issue 225: a `git push` that can rewrite or delete only branches that it names in full,
+/// each with the full id of the commit that it replaces. Git refuses a branch that moved.
+/// Every word must be known, and an option that is not listed makes this false: `--force`
+/// and a `+refspec` make git ignore the lease. A short name could be a tag. In a SHA-1
+/// repository git reads 64 characters as a name, so only 40 are an id. A word with a
+/// space, a control character or a pattern character is not taken: no name needs one, and
+/// rush drops a NUL when it starts git.
+fn leased_push(rest: Words) -> bool {
+    let mut leases: Vec<&str> = Vec::new();
+    let mut operands: Vec<&str> = Vec::new();
+    for word in rest {
+        let Some(a) = word.as_deref() else {
+            return false;
+        };
+        if !a
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !"{}*?[]\\".contains(c))
+        {
+            return false;
+        }
+        if let Some(lease) = a.strip_prefix("--force-with-lease=") {
+            let Some((name, id)) = lease.split_once(':') else {
+                return false;
+            };
+            let full = id.len() == 40
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && id.bytes().any(|b| b != b'0');
+            if !full || !leasable(name) {
+                return false;
+            }
+            leases.push(name);
+        } else if a.starts_with('-') {
+            if !matches!(
+                a,
+                "--atomic"
+                    | "--dry-run"
+                    | "-n"
+                    | "--quiet"
+                    | "-q"
+                    | "--verbose"
+                    | "-v"
+                    | "--porcelain"
+                    | "--progress"
+            ) {
+                return false;
+            }
+        } else {
+            operands.push(a);
+        }
+    }
+    let Some((_remote, refspecs)) = operands.split_first() else {
+        return false;
+    };
+    !refspecs.is_empty()
+        && refspecs.iter().all(|spec| {
+            !spec.starts_with('+')
+                && spec
+                    .split_once(':')
+                    .is_some_and(|(_, to)| leases.contains(&to))
+        })
+}
+
+/// A full branch name that [`leased_push`] can change. The names of the usual default
+/// branches are compared without case: a remote can be on such a file system.
+fn leasable(name: &str) -> bool {
+    name.strip_prefix("refs/heads/").is_some_and(|branch| {
+        !branch.is_empty()
+            && !branch.eq_ignore_ascii_case("main")
+            && !branch.eq_ignore_ascii_case("master")
+    })
 }
 
 /// Whether `arg` names the git long option `--name` the way git's option parser reads it:
@@ -1821,7 +1910,7 @@ fn is_catastrophic_target(
         if target == root {
             return Some(format!(
                 "`{program}' target `{raw_op}' is the Git root `{}'",
-                root.display()
+                crate::raw::os_string(root)
             ));
         }
     }
@@ -1841,7 +1930,7 @@ fn is_catastrophic_target(
         if target == trash || target.starts_with(&trash) {
             return Some(format!(
                 "`{program}' target `{raw_op}' is inside Trash `{}'",
-                trash.display()
+                crate::raw::os_string(&trash)
             ));
         }
     }

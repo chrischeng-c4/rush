@@ -29,6 +29,7 @@
 //!   execution; in guarded mode a denial immediately blocks via `crate::agent::blocked`.
 
 use crate::forward::{exit_status_code, Forward};
+use crate::raw;
 use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::text::{self, Locale};
@@ -89,7 +90,7 @@ pub fn run_xargs(args: &[String], io: &mut Io, guard_active: bool) -> Option<i32
     let argv = initial_argv(&cfg)?;
     if let Some(reason) = crate::guard::deny_argv(&argv) {
         if guard_active {
-            crate::agent::blocked(&reason);
+            crate::agent::blocked_at_run(&reason);
         }
         return None;
     }
@@ -1322,7 +1323,7 @@ fn child_resolves_to_system(name: &str) -> bool {
         } else {
             format!("{dir}/{name}")
         };
-        let c = sys::cstr(&full);
+        let c = sys::plain(&full);
         unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             if libc::stat(c.as_ptr(), &mut st) == 0
@@ -1421,7 +1422,7 @@ fn tokenize_xargs_input(data: &[u8]) -> Result<Vec<String>, &'static str> {
                 }
             }
         }
-        tokens.push(String::from_utf8_lossy(&tok).into_owned());
+        tokens.push(raw::string(tok));
     }
     Ok(tokens)
 }
@@ -1436,7 +1437,7 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
         if i > 0 {
             io.write(b" ");
         }
-        io.str(a);
+        io.text(a);
     }
     if !no_nl {
         io.write(b"\n");
@@ -1446,8 +1447,9 @@ fn run_bin_echo(args: &[String], io: &mut Io) -> i32 {
 
 fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
     io.flush();
-    let mut cmd = ProcessCommand::new(&argv[0]);
-    cmd.args(&argv[1..]).stdin(Stdio::null());
+    let mut cmd = ProcessCommand::new(raw::os(&argv[0]));
+    cmd.args(argv[1..].iter().map(|a| raw::os(a)))
+        .stdin(Stdio::null());
     if io.capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
         match cmd.output() {
@@ -1468,7 +1470,7 @@ fn run_external_child(argv: &[String], io: &mut Io) -> Result<i32, i32> {
 
 fn spawn_err_status(name: &str, err: std::io::Error, io: &mut Io) -> i32 {
     let errno = err.raw_os_error().unwrap_or(0);
-    msg(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
+    tools::msg_text(io, &format!("xargs: {name}: {}", sys::strerror(errno)));
     if errno == libc::ENOENT {
         127
     } else {
@@ -1512,7 +1514,7 @@ fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<
     match crate::guard::check_argv(argv) {
         crate::guard::ArgvAction::Deny(reason) => {
             if guard_active {
-                crate::agent::blocked(&reason);
+                crate::agent::blocked_at_run(&reason);
             }
             return run_external_child(argv, io);
         }
@@ -1581,7 +1583,7 @@ impl NulBatch {
                     // BSD ignores empty records. A final unterminated record counts.
                     for item in text.split_terminator('\0') {
                         if !cfg!(target_os = "macos") || !item.is_empty() {
-                            argv.push(item.to_owned());
+                            argv.push(raw::text(item.as_bytes()).into_owned());
                         }
                     }
                     if argv.len() == initial && (cfg!(target_os = "macos") || cfg.no_run_if_empty) {

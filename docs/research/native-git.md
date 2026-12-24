@@ -2,6 +2,8 @@
 
 研究日期 2026-12-20 至 21（12-21 依獨立審查修訂，同日寫入維護者的決定），議題 [#165](https://github.com/chrischeng-c4/rush/issues/165)。只做研究與量測，沒有改 `src/`、`tests/` 或相依套件。標為「推測」或「估計」的內容沒有實測。
 
+> **方向已改變（2026-12-23）：** 維護者決定完整重寫、分階段進行，目標是不必安裝官方 git，見 [028](../issues/028-git-native.md) 與 epic [#230](https://github.com/chrischeng-c4/rush/issues/230)。以下保留 2026-12-21 的決定與理由作為紀錄；量測數據仍然有效。本文件的階段 0–2（epic [#193](https://github.com/chrischeng-c4/rush/issues/193)）是 028 的階段 1。
+
 ## 結論與決定
 
 **決定（2026-12-21）：先修正確性（含資料遺失錯誤 [#189](https://github.com/chrischeng-c4/rush/issues/189)），做到常見設定下也能用（階段 2），然後停。遙測顯示每天還能省超過 100 CPU 秒才決定是否擴充。不整個重寫。工作排在 epic [#193](https://github.com/chrischeng-c4/rush/issues/193)。**
@@ -73,7 +75,7 @@ agent 路徑（非互動、stdout 不是 TTY；`worktree add` 例外），且 `g
   - (b) **沒有 racy 檢查。** 官方 git 對「檔案 mtime 不早於 index 寫入時間」的項目會改比內容。腳本用未來的 mtime 搭配 `core.trustctime=false` 構造出這個條件：官方顯示 ` M`，rush 沒有。自然發生需要在同一個時間戳內修改，APFS 是 ns 精度，機率很低。`worktree_apfs.rs` 的 clone 路徑已有 racy 與 ctime 檢查，`read.rs` 沒有。
   - 影響：`status`、`diff` 顯示沒有變更；`switch`／`checkout` 的乾淨檢查通過後覆寫檔案（已重現）；`worktree remove` 的乾淨檢查通過後刪掉整個 worktree（已重現）。`worktree add` 的 APFS clone 另有含 ctime 的檢查，漏掉的檔案改由物件寫出，不受影響。
 - **原生 `status` 不回寫 index 的 stat 資料。** 檔案被 `touch`、解壓或複製後，官方 git 重算一次就寫回；rush 每次都重讀全部內容（6 萬檔：每次 2.7 CPU 秒，官方 git 之後每次 0.48 秒）。
-- **`index.lock` 沒有 signal 清理**（讀碼，未做當機測試）。它靠 Rust 的 `Drop` 刪除，行程被 `SIGTERM` 終止時不會執行。rush 也不呼叫 `fsync`，但官方 git 預設的 `core.fsync` 同樣不 fsync loose object 與 index，`SIGKILL` 下兩者都會留下 lock。比較大的寫入風險是 `switch` 做到一半（#48）。
+- **`index.lock` 沒有 signal 清理**（讀碼，未做當機測試）。它靠 Rust 的 `Drop` 刪除，行程被 `SIGTERM` 終止時不會執行。rush 也不呼叫 `fsync`，但官方 git 預設的 `core.fsync` 同樣不 fsync loose object 與 index，`SIGKILL` 下兩者都會留下 lock。比較大的寫入風險是 `switch` 做到一半（#48）。（signal 清理已由 [#197](https://github.com/chrischeng-c4/rush/issues/197) 加上，設計見 [015](../issues/015-git-writes-and-network.md)。）
 
 ### 1.4 APFS worktree
 
@@ -281,7 +283,7 @@ agent 已經用 rush 當 shell 時，相關的基準是「轉呼叫」。和完�
 | 當機復原 | 沒有 `fsync`；`switch` 可能做到一半（#48） | 先寫物件、再 index、最後 ref；決定是否依 `core.fsync` |
 | 設定 | 自寫解析器 | `include`、`includeIf`、多值、`-c` 要正確 |
 
-**永遠交給官方 git 的形式**：任何會執行 hooks 的寫入；GPG／SSH 簽章與驗證；會觸發 filter（含 LFS）的 checkout 與 add；credential helper 與所有 SSH／HTTPS 傳輸；`merge`、`rebase`、`cherry-pick`、`revert`、`stash`、`am`、衝突狀態下的任何寫入；`gc`、`repack`、`maintenance`、`fsck`；submodule 的遞迴操作；partial clone 的補抓；`git lfs` 等外部子命令。
+**永遠交給官方 git 的形式**（2026-12-21 的範圍，已由 [028](../issues/028-git-native.md) 取代）：任何會執行 hooks 的寫入；GPG／SSH 簽章與驗證；會觸發 filter（含 LFS）的 checkout 與 add；credential helper 與所有 SSH／HTTPS 傳輸；`merge`、`rebase`、`cherry-pick`、`revert`、`stash`、`am`、衝突狀態下的任何寫入；`gc`、`repack`、`maintenance`、`fsck`；submodule 的遞迴操作；partial clone 的補抓；`git lfs` 等外部子命令。
 
 **驗證方式**：
 
@@ -395,6 +397,8 @@ D 的判斷是推測：大 repo 的成本在 `lstat` 與走訪目錄（合計約
 階段 2 本身的 CPU 收益也小。做它的理由是現有約 1 萬行在有 `includeIf` 的機器上完全沒用。
 
 ## 8. 已決定
+
+> 第 1、6 項已由 2026-12-23 的決定取代：改為完整重寫，網路命令在最後一個階段改為原生。第 3、4 項是過渡做法。見 [028](../issues/028-git-native.md)。
 
 以下由維護者在 2026-12-21 決定。
 
