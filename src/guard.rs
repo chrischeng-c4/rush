@@ -445,6 +445,8 @@ struct Guard<'a> {
     runtime: bool,
     /// The command list can change the current directory before a command runs.
     moves: Cell<bool>,
+    /// As `moves`, but `eval` and `emulate -c` count only for what their strings do.
+    leaves: bool,
     /// The standard input of the commands, also in a block or a string.
     input: RefCell<Input>,
     depth: u32,
@@ -1254,6 +1256,7 @@ impl<'a> Guard<'a> {
             cwd,
             runtime: false,
             moves: Cell::new(true),
+            leaves: list.program().is_some_and(leaves_dir),
             input: RefCell::default(),
             depth: 0,
             direct: true,
@@ -1273,6 +1276,7 @@ impl<'a> Guard<'a> {
             cwd: std::env::current_dir().ok(),
             runtime: true,
             moves: Cell::new(false),
+            leaves: false,
             input: RefCell::default(),
             depth: 0,
             direct: true,
@@ -2143,6 +2147,7 @@ impl<'a> Guard<'a> {
             cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
+            leaves: start.moves || source.list.as_ref().is_ok_and(leaves_dir),
             input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
@@ -2210,6 +2215,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: self.runtime,
             moves: Cell::new(true),
+            leaves: self.leaves || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
@@ -2238,7 +2244,8 @@ impl<'a> Guard<'a> {
     /// which only rush knows when it runs the command.
     fn string_here(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
         let v = self.string(text, this_shell, parse, false);
-        if !self.moves.get() || matches!(v, Verdict::Deny(_)) {
+        let elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
+        if !(self.leaves || elsewhere) || matches!(v, Verdict::Deny(_)) {
             return v;
         }
         v.join(match self.string(text, this_shell, parse, true) {
@@ -2271,6 +2278,7 @@ impl<'a> Guard<'a> {
                             cwd: self.cwd.clone(),
                             runtime: false,
                             moves: Cell::new(true),
+                            leaves: true,
                             input: self.input.borrow().inside(),
                             depth: self.depth + 1,
                             direct: false,
@@ -2300,6 +2308,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(moved || changes_dir(prog)),
+            leaves: moved || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: false,
@@ -2363,6 +2372,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(self.moves.get() || called_elsewhere || changes_dir(&prog)),
+            leaves: self.leaves || called_elsewhere || leaves_dir(&prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: self.direct,
@@ -2780,6 +2790,32 @@ fn changes_dir(p: &Program) -> bool {
             Some(None) => true,
             None => false,
         }
+    })
+}
+
+/// [`changes_dir`], but an `eval` or `emulate -c` with a literal string changes it only if
+/// the string does.
+fn leaves_dir(p: &Program) -> bool {
+    any_simple(p, &mut |words, _| {
+        let mut words = words.iter().map(literal);
+        let mut first = words.next();
+        while matches!(&first, Some(Some(n)) if THIS_SHELL.contains(&n.as_str())) {
+            first = words.by_ref().find(|w| !is_prefix_word(w));
+        }
+        let string = match first {
+            Some(Some(n)) if n == "eval" => {
+                words.collect::<Option<Vec<_>>>().map(|args| args.join(" "))
+            }
+            Some(Some(n)) if n == "emulate" => match emulate_script(&words.collect::<Vec<_>>()) {
+                Some(script) => script.clone(),
+                None => return false,
+            },
+            Some(Some(n)) => return changes_dir_name(&n) || matches!(n.as_str(), "." | "source"),
+            Some(None) => return true,
+            None => return false,
+        };
+        // the string is shorter than the command, so this ends
+        string.is_none_or(|s| parse_any(&s).map_or(true, |p| leaves_dir(&p)))
     })
 }
 
@@ -3342,6 +3378,7 @@ fn check_as(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));
+    g.leaves = leaves_dir(prog);
     if unrun {
         // the caller of `check_source` looks at the files that the file reads
         g.sources = None;
@@ -3734,6 +3771,7 @@ mod tests {
             cwd: Some(cwd.to_path_buf()),
             runtime: true,
             moves: Cell::new(false),
+            leaves: false,
             input: RefCell::default(),
             depth: 0,
             direct: true,

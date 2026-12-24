@@ -128,7 +128,10 @@ fn hides_word(mut set: String, command: &str) -> bool {
         return true;
     }
     // the words of `git push --force` can be in both
-    set = without_directories(&set);
+    // a command that reads `PATH` can take such a name out of it
+    if !command.contains("PATH") {
+        set = without_directories(&set);
+    }
     set.push_str(command);
     guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
 }
