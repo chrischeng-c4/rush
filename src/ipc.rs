@@ -1351,19 +1351,52 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
         let result = try_gate(tool, &dir);
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !dir.join("upgrading").symlink_metadata().is_ok_and(|m| {
-                m.is_file()
-                    && m.modified()
-                        .ok()
-                        .and_then(|stamp| stamp.elapsed().ok())
-                        .is_some_and(|age| age < std::time::Duration::from_secs(10))
-            })
+            || !upgrade_in_progress(&dir)
         {
             return result;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+/// Whether the `upgrading` marker is still valid. A daemon that was killed cannot
+/// remove its marker, so the age alone is not enough (docs/daemon.md).
+fn upgrade_in_progress(dir: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("upgrading"))
+    else {
+        return false;
+    };
+    let Some((true, Ok(age))) = file
+        .metadata()
+        .ok()
+        .and_then(|m| Some((m.is_file(), m.modified().ok()?.elapsed())))
+    else {
+        return false;
+    };
+    let mut content = String::new();
+    let _ = file.take(32).read_to_string(&mut content);
+    if age >= std::time::Duration::from_secs(10) {
+        false
+    } else if content == MARKER_HANDOFF {
+        // No daemon runs between the old one and the candidate.
+        age < std::time::Duration::from_secs(2)
+    } else if let Some(pid) = content
+        .strip_prefix(MARKER_PID)
+        .and_then(|p| p.parse::<libc::pid_t>().ok())
+        .filter(|&p| p > 0)
+    {
+        (unsafe { libc::kill(pid, 0) }) == 0 || sys::errno() == libc::EPERM
+    } else {
+        true
+    }
+}
+/// Content of `upgrading`: the daemon that holds the switch, or the time between two.
+pub(crate) const MARKER_PID: &str = "pid ";
+pub(crate) const MARKER_HANDOFF: &str = "handoff";
 fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();
