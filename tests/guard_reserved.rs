@@ -324,7 +324,7 @@ fn without_a_guarded_command_nothing_changes() {
         "repeat 1 cd ..; pwd",
         "echo a | command -v cat",
         "echo a | command -v sh",
-        "echo a | command -pV sh",
+        "echo a | command -V sh",
         "{ time true } always { echo b; }; autoload x",
         "repeat 1 if [[ -n a && -n b ]] echo c",
     ]);

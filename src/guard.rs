@@ -299,9 +299,12 @@ fn pattern_name(words: &[Word]) -> bool {
     false
 }
 
-/// The commands in the words of a simple command that starts with a reserved word which
-/// the parser does not know (`repeat 2 { a b }`, `time ! a`), or that goes on after a `}`
-/// (`{ a } always { b; }`: the parser takes the last `}` for that of the first `{`).
+/// The commands that zsh finds in the words of a simple command and the parser does not:
+/// - after a reserved word that it does not know: `repeat 2 { a b }`, `time ! a`;
+/// - after a `}`: in `{ a } always { b; }` it takes the last one for the end of the
+///   first `{`;
+/// - after a `]]`: in `repeat 2 if [[ x && y ]] a` it ends a command at the `&&`.
+///
 /// The words as they are must be judged too: another shell can read them as arguments.
 fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
     fn bare(w: &Word) -> Option<&str> {
@@ -310,15 +313,17 @@ fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
             _ => None,
         }
     }
-    let next = |from: usize, name: &str| {
-        let at = words.iter().skip(from).position(|w| bare(w) == Some(name));
+    let next = |from: usize, names: &[&str]| {
+        let named = |w: &Word| bare(w).is_some_and(|w| names.contains(&w));
+        let at = words.iter().skip(from).position(named);
         at.map_or(words.len(), |at| from + at)
     };
-    // the first word, and how many `{` are open there
-    let (mut i, mut open) = match words.first().and_then(bare) {
-        Some("coproc" | "repeat" | "time" | "nocorrect") => (0, 0u32),
-        _ => (next(0, "}"), 1),
+    let mut i = match words.first().and_then(bare) {
+        Some("coproc" | "repeat" | "time" | "nocorrect") => 0,
+        _ => next(0, &["}", "]]"]),
     };
+    // a brace so far: from there on only zsh can have these commands
+    let mut braces = false;
     let mut found = Vec::new();
     while let Some(word) = words.get(i) {
         i += 1;
@@ -330,16 +335,26 @@ fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
             }
             Some(
                 "coproc" | "nocorrect" | "!" | "always" | "if" | "then" | "elif" | "else" | "while"
-                | "until" | "do",
+                | "until" | "do" | "]]",
             ) => {}
-            Some("{") => open += 1,
-            Some("}") => open = open.saturating_sub(1),
-            // `repeat 2 if [[ -n a ]] b`
-            Some("[[") => i = next(i, "]]") + 1,
-            Some("function") => i = next(i, "{"),
+            Some("{") => braces = true,
+            Some("}") => {
+                let goes_on = matches!(
+                    words.get(i).and_then(bare),
+                    Some("always" | "elif" | "else" | "{" | "}")
+                );
+                if !braces && !goes_on {
+                    break; // an argument: `echo } a`
+                }
+                braces = true;
+            }
+            // `repeat 2 if [[ x ]] a`
+            Some("[[") => i = next(i, &["]]"]),
+            Some("function") => i = next(i, &["{"]),
             _ => {
-                let end = if open > 0 { next(i, "}") } else { words.len() };
-                found.push(&words[i - 1..end]);
+                let end = next(i, &["}"]);
+                // without a brace before it, a `}` can be an argument in bash
+                found.push(&words[i - 1..if braces { end } else { words.len() }]);
                 i = end;
             }
         }
@@ -683,6 +698,17 @@ impl Travel {
         }
         self.read.insert(path, self.changes);
     }
+}
+
+/// `command -v` and `command -V` only print what the name stands for.
+fn only_names(wrappers: Words) -> bool {
+    let command = wrappers
+        .iter()
+        .position(|w| w.as_deref() == Some("command"));
+    command.is_some_and(|at| {
+        let options = wrappers[at + 1..].iter().take_while(|w| is_option(w));
+        options.flatten().any(|o| o.contains(['v', 'V']))
+    })
 }
 
 fn changes_dir_name(name: &str) -> bool {
@@ -2056,7 +2082,7 @@ impl<'a> Guard<'a> {
                     a.as_ref()
                         .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
                 });
-                if SHELLS.contains(&name) && !script {
+                if SHELLS.contains(&name) && !script && !only_names(&words[..i]) {
                     let name = words[i - 1].as_deref().unwrap_or(name);
                     return Verdict::Deny(format!(
                         "`{name}' runs what the pipe gives it; the guard cannot check it"
