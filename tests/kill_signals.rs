@@ -41,6 +41,8 @@ fn uncaught(name: &str) -> bool {
 const LIMIT: Duration = Duration::from_secs(60);
 /// For a whole command, also for `spawn` and for reads that have no limit of their own.
 const MOST: Duration = Duration::from_secs(180);
+/// For a whole test that runs its commands through `common`.
+const MOST_OF_A_TEST: Duration = Duration::from_secs(600);
 
 /// Ends the test process when a command is not done in time, and says which one.
 struct Watch {
@@ -86,16 +88,61 @@ fn stuck(what: &str) -> ! {
         }
         next += 1;
     }
+    // should the report itself not end
+    let started = tree[1..].to_vec();
+    std::thread::spawn(move || {
+        std::thread::sleep(MOST);
+        end(&started)
+    });
     say(&output(
         "/bin/ps",
         &["-o", "pid,ppid,stat,etime,command", "-p", &tree.join(",")],
     ));
     if cfg!(target_os = "macos") {
-        for pid in tree.iter().take(6) {
-            say(&output("/usr/bin/sample", &[pid, "1", "-mayDie"]));
+        for pid in tree.iter().take(30) {
+            match stack(pid) {
+                Some(stack) => say(&stack),
+                None => {
+                    say(&format!("sample of {pid} did not end"));
+                    break;
+                }
+            }
         }
     }
-    for pid in &tree[1..] {
+    end(&tree[1..])
+}
+
+/// The stack of the process. `None`: `sample` did not end, as it can on a busy machine.
+fn stack(pid: &str) -> Option<String> {
+    let file =
+        std::env::temp_dir().join(format!("kill-signals-stack-{}-{pid}", std::process::id()));
+    let mut sample = common::command("/usr/bin/sample")
+        .args([pid, "1", "-mayDie", "-file"])
+        .arg(&file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let limit = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        if !matches!(sample.try_wait(), Ok(None)) {
+            break true;
+        }
+        if Instant::now() > limit {
+            let _ = sample.kill();
+            let _ = sample.wait();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    ended.then_some(text)
+}
+
+/// Ends these processes and the test process.
+fn end(started: &[String]) -> ! {
+    for pid in started {
         if let Ok(pid) = pid.parse() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
@@ -434,6 +481,7 @@ impl Target {
     }
 
     fn wait(&self, flags: libc::c_int) -> libc::c_int {
+        let _watch = Watch::new(format!("the wait for the target {}", self.pid), MOST);
         let mut status = 0;
         let r = unsafe { libc::waitpid(self.pid, &mut status, flags) };
         assert_eq!(r, self.pid);
@@ -517,6 +565,7 @@ fn kill_and_stop_arrive() {
 /// The messages and the status of `kill`, above all for a name that does not exist.
 #[test]
 fn kill_reads_its_arguments_as_zsh() {
+    let _watch = Watch::new("kill_reads_its_arguments_as_zsh".into(), MOST_OF_A_TEST);
     if !have_zsh() {
         return;
     }
@@ -792,6 +841,7 @@ fn trap_with_one_word_resets_the_signal() {
 /// The agent mode gives most of these to zsh: the result is what counts.
 #[test]
 fn trap_in_the_agent_mode() {
+    let _watch = Watch::new("trap_in_the_agent_mode".into(), MOST_OF_A_TEST);
     if !have_zsh() {
         return;
     }
@@ -892,7 +942,8 @@ fn a_hangup_ends_rush_while_it_waits() {
         "/bin/cat <&3 >/dev/null",
         "cat <&3 >/dev/null",
         "command cat <&3 >/dev/null",
-        "sleep 6",
+        // longer than the time that the test gives the shell to end
+        "sleep 90",
         "read x <&3; read y <&3",
         "x=$(/bin/cat <&3); echo got $x",
         "x=$(cat <&3); echo got $x",
@@ -1012,10 +1063,10 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
     };
     for script in [
         // zsh runs no other trap in this one after a hangup, and rush does: no output there
-        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 6",
+        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 90",
         "trap '' ALRM; trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo bye\" EXIT; \
-         echo ready; sleep 6",
-        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 6",
+         echo ready; sleep 90",
+        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 90",
     ] {
         let mode = Mode::Shim("zsh");
         let want = hang_up(&shells, mode, false, script);
@@ -1225,6 +1276,7 @@ fn rush_itself_keeps_the_defaults() {
             .env("HOME", &fx.dir)
             .stdin(Stdio::null());
         plain(&mut cmd, None);
+        let _watch = Watch::new(format!("rush -c {script:?}"), MOST);
         let o = cmd.output().unwrap();
         assert_eq!(common::code_or_signal(o.status), code, "{script}");
         assert_eq!(
@@ -1250,6 +1302,7 @@ fn a_shell_gets_no_descriptor_of_another_spawn() {
     let script = format!("if [ -e /dev/fd/{fd} ]; then echo held; else echo closed; fi");
     cmd.args(["-c", &script]).stdin(Stdio::null());
     plain(&mut cmd, None);
+    let _watch = Watch::new("sh with the leaked descriptor".into(), MOST);
     let out = cmd.output().unwrap();
     drop(leaked);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "closed\n");
@@ -1262,12 +1315,16 @@ const STUCK: &str = "KILL_SIGNALS_TEST_STUCK";
 #[test]
 fn a_command_that_does_not_end_is_named() {
     if std::env::var_os(STUCK).is_some() {
-        let _watch = Watch::new("the command that stays".into(), Duration::from_secs(2));
         let mut cmd = common::command("/bin/sleep");
-        cmd.arg("30");
+        cmd.arg("600");
         plain(&mut cmd, None);
-        cmd.status().unwrap();
-        return;
+        let mut child = cmd.spawn().unwrap();
+        let _watch = Watch::new("the command that stays".into(), Duration::from_secs(2));
+        child.wait().unwrap();
+        // the report ends `sleep` first, and only the report ends this process
+        loop {
+            std::thread::park();
+        }
     }
     let mut cmd = common::command(std::env::current_exe().unwrap());
     cmd.args([
@@ -1279,11 +1336,13 @@ fn a_command_that_does_not_end_is_named() {
     let out = cmd.output().unwrap();
     let report = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{report}");
-    for part in ["did not end: the command that stays", "STAT", "sleep 30"] {
+    for part in ["did not end: the command that stays", "STAT", "sleep 600"] {
         assert!(report.contains(part), "no `{part}` in {report}");
     }
     if cfg!(target_os = "macos") {
-        assert!(report.contains("Call graph"), "{report}");
+        // the stacks, or that the system could not give them
+        let stacks = report.contains("Call graph") || report.contains("did not end\n");
+        assert!(stacks, "{report}");
     }
 }
 
