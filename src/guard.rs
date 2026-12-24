@@ -20,7 +20,8 @@
 //!   program that rush starts ([`deny_argv`]). `rm "$file"` is decided there.
 //!
 //! The guard looks into `env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`,
-//! `xargs`, `find -exec`, `sh -c` and `eval`. It cannot look into a script file or into a
+//! `xargs`, `find -exec`, `sh -c` and `eval`, and behind the reserved words that the parser
+//! takes for a command name (`coproc`, `repeat`; [`after_reserved`]). It cannot look into a script file or into a
 //! program that starts other programs. It prevents accidents; it is not a sandbox.
 
 mod remote;
@@ -297,6 +298,65 @@ fn pattern_name(words: &[Word]) -> bool {
     false
 }
 
+/// The commands in the words of a simple command that starts with a reserved word which
+/// the parser does not know (`repeat 2 { a b }`, `time ! a`), or that goes on after a `}`
+/// (`{ a } always { b; }`: the parser takes the last `}` for that of the first `{`).
+/// The words as they are must be judged too: another shell can read them as arguments.
+fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
+    fn bare(w: &Word) -> Option<&str> {
+        match w.as_slice() {
+            [Part::Lit(s)] => Some(s),
+            _ => None,
+        }
+    }
+    let next = |from: usize, name: &str| {
+        let at = words.iter().skip(from).position(|w| bare(w) == Some(name));
+        at.map_or(words.len(), |at| from + at)
+    };
+    // the first word, and how many `{` are open there
+    let (mut i, mut open) = match words.first().and_then(bare) {
+        Some("coproc" | "repeat" | "time" | "nocorrect") => (0, 0u32),
+        _ => (next(0, "}"), 1),
+    };
+    let mut found = Vec::new();
+    while let Some(word) = words.get(i) {
+        i += 1;
+        match bare(word) {
+            Some("repeat") => i += 1, // the count
+            Some("time") => {
+                i += usize::from(words.get(i).and_then(bare) == Some("-p"));
+                i += usize::from(words.get(i).and_then(bare) == Some("--"));
+            }
+            Some(
+                "coproc" | "nocorrect" | "!" | "always" | "if" | "then" | "elif" | "else" | "while"
+                | "until" | "do",
+            ) => {}
+            Some("{") => open += 1,
+            Some("}") => open = open.saturating_sub(1),
+            // `repeat 2 if [[ -n a ]] b`
+            Some("[[") => i = next(i, "]]") + 1,
+            Some("function") => i = next(i, "{"),
+            _ => {
+                let end = if open > 0 { next(i, "}") } else { words.len() };
+                found.push(&words[i - 1..end]);
+                i = end;
+            }
+        }
+    }
+    found
+}
+
+/// The program that a command starts, as far as its words show.
+enum Starts<'a> {
+    Nothing,
+    /// The word is not literal.
+    Unknown,
+    /// One of `RUNNERS`, with its arguments.
+    Runner(Words<'a>),
+    /// Its base name, where its arguments start, and if one of `WRAPPERS` starts it.
+    Program(&'a str, usize, bool),
+}
+
 struct Guard<'a> {
     cwd: Option<PathBuf>,
     /// The words are final (after expansion) and the current directory is the real one.
@@ -398,8 +458,8 @@ impl List<'_> {
     fn commands(&self, f: &mut dyn FnMut(Words, bool)) {
         match self {
             List::Program(p) => {
-                any_simple(p, &mut |sc, in_function| {
-                    let words: Vec<Option<String>> = sc.words.iter().map(literal).collect();
+                any_simple(p, &mut |words, in_function| {
+                    let words: Vec<Option<String>> = words.iter().map(literal).collect();
                     f(&words, in_function);
                     false
                 });
@@ -887,12 +947,23 @@ impl<'a> Guard<'a> {
     }
 
     fn program_words(&self, words: Words, indirect: bool, all_env: bool) -> Verdict {
+        match Self::starts(words, all_env) {
+            Starts::Nothing => Verdict::Allow,
+            Starts::Unknown => Verdict::Opaque,
+            Starts::Runner(args) => self.scan(args),
+            Starts::Program(program, i, wrapped) => self.after_wrappers(&words[..i], || {
+                self.one_program(program, &words[i..], wrapped, indirect)
+            }),
+        }
+    }
+
+    fn starts(words: Words<'_>, all_env: bool) -> Starts<'_> {
         let mut i = 0;
         let mut wrapped = false;
-        let program = loop {
+        loop {
             let word = match words.get(i) {
-                None => return Verdict::Allow,
-                Some(None) => return Verdict::Opaque,
+                None => return Starts::Nothing,
+                Some(None) => return Starts::Unknown,
                 Some(Some(w)) => w.as_str(),
             };
             i += 1;
@@ -901,10 +972,10 @@ impl<'a> Guard<'a> {
             }
             let name = base(word);
             if RUNNERS.contains(&name) {
-                return self.scan(&words[i..]);
+                return Starts::Runner(&words[i..]);
             }
             if !WRAPPERS.contains(&name) {
-                break name;
+                return Starts::Program(name, i, wrapped);
             }
             wrapped = true;
             // options of the wrapper, and the value of an option that takes one
@@ -917,7 +988,6 @@ impl<'a> Guard<'a> {
                     (name, opt.as_str()),
                     ("env", "-u" | "-C" | "-P" | "-S")
                         | ("nice", "-n")
-                        | ("exec", "-a")
                         | (
                             "timeout" | "gtimeout",
                             "-s" | "-k" | "--signal" | "--kill-after"
@@ -925,7 +995,9 @@ impl<'a> Guard<'a> {
                         | ("caffeinate", "-t" | "-w")
                         | ("stdbuf", "-i" | "-o" | "-e")
                         | ("arch", "-arch" | "-e" | "-d")
-                ) || (all_env && name == "env" && env_value_follows(opt));
+                ) || (all_env && name == "env" && env_value_follows(opt))
+                    // `exec -la NAME`
+                    || (name == "exec" && opt.find('a') == Some(opt.len() - 1));
                 if takes_value {
                     i += 1;
                 }
@@ -936,11 +1008,7 @@ impl<'a> Guard<'a> {
             if matches!(name, "timeout" | "gtimeout") {
                 i += 1; // the duration
             }
-        };
-        let args = &words[i..];
-        self.after_wrappers(&words[..i], || {
-            self.one_program(program, args, wrapped, indirect)
-        })
+        }
     }
 
     fn one_program(&self, program: &str, args: Words, wrapped: bool, indirect: bool) -> Verdict {
@@ -1923,23 +1991,11 @@ impl<'a> Guard<'a> {
                     v = v.join(self.word(w));
                 }
                 v = v.join(self.redirs(&sc.redirs));
-                let words: Vec<Option<String>> = sc.words.iter().map(literal).collect();
-                if piped {
-                    // `... | sh`: the shell runs what the pipe gives it
-                    if let Some(Some(name)) = words.first() {
-                        let script = words[1..].iter().any(|a| {
-                            a.as_ref()
-                                .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
-                        });
-                        if SHELLS.contains(&base(name)) && !script {
-                            return Verdict::Deny(format!(
-                                "`{name}' runs what the pipe gives it; the guard cannot check it"
-                            ));
-                        }
-                    }
+                v = v.join(self.simple(&sc.words, piped));
+                for words in after_reserved(&sc.words) {
+                    v = v.join(self.simple(words, piped));
                 }
-                v = v.join(self.words(&words, false)).join(self.sourced(&words));
-                v.join(self.other_words(&sc.words, &words))
+                v
             }
             Command::FuncDef(_, body, _) => {
                 let here = self.moves.get();
@@ -1987,6 +2043,29 @@ impl<'a> Guard<'a> {
                 })
             }
         }
+    }
+
+    /// The words of a simple command.
+    fn simple(&self, source: &[Word], piped: bool) -> Verdict {
+        let words: Vec<Option<String>> = source.iter().map(literal).collect();
+        if piped {
+            // `... | sh`: the shell runs what the pipe gives it
+            if let Starts::Program(name, i, _) = Self::starts(&words, false) {
+                let script = words[i..].iter().any(|a| {
+                    a.as_ref()
+                        .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
+                });
+                if SHELLS.contains(&name) && !script {
+                    let name = words[i - 1].as_deref().unwrap_or(name);
+                    return Verdict::Deny(format!(
+                        "`{name}' runs what the pipe gives it; the guard cannot check it"
+                    ));
+                }
+            }
+        }
+        self.words(&words, false)
+            .join(self.sourced(&words))
+            .join(self.other_words(source, &words))
     }
 
     /// What only another shell than rush would make of the words.
@@ -2094,8 +2173,8 @@ impl<'a> Guard<'a> {
 
 /// True if a command of the list can change the current directory.
 fn changes_dir(p: &Program) -> bool {
-    any_simple(p, &mut |sc, _| {
-        let mut words = sc.words.iter().map(literal);
+    any_simple(p, &mut |words, _| {
+        let mut words = words.iter().map(literal);
         let mut first = words.next();
         while matches!(&first, Some(Some(n)) if THIS_SHELL.contains(&n.as_str())) {
             first = words.by_ref().find(|w| !is_prefix_word(w));
@@ -2108,17 +2187,20 @@ fn changes_dir(p: &Program) -> bool {
     })
 }
 
-/// True if `f` is true for a simple command of the list, also in a compound command or
-/// the body of a function (then its second argument is true). The order is that of the
+/// True if `f` is true for the words of a simple command of the list, also after a
+/// reserved word, in a compound command or in the body of a function (then its second
+/// argument is true). The order is that of the
 /// text.
-fn any_simple(p: &Program, f: &mut dyn FnMut(&SimpleCmd, bool) -> bool) -> bool {
+fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
     list_any(p, false, f)
 }
 
-fn list_any(p: &Program, func: bool, f: &mut dyn FnMut(&SimpleCmd, bool) -> bool) -> bool {
-    fn cmd(c: &Command, func: bool, f: &mut dyn FnMut(&SimpleCmd, bool) -> bool) -> bool {
+fn list_any(p: &Program, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
+    fn cmd(c: &Command, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
         match c {
-            Command::Simple(sc) => f(sc, func),
+            Command::Simple(sc) => {
+                f(&sc.words, func) || after_reserved(&sc.words).into_iter().any(|w| f(w, func))
+            }
             Command::FuncDef(_, body, _) => cmd(body, true, f),
             Command::Compound(comp, _) => match comp {
                 Compound::Brace(p) | Compound::Subshell(p) => list_any(p, func, f),
