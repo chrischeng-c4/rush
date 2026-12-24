@@ -580,15 +580,17 @@ fn clean_message(paragraphs: &[String]) -> String {
     out
 }
 
-/// Git stops for a message without content, where a sign-off does not count. It converts a
-/// message with a noncharacter of Unicode, which is not valid UTF-8 for git.
-fn is_message_for_git(message: &str) -> bool {
+/// Git stops for a message without content, where a sign-off does not count.
+fn is_empty_message(message: &str) -> bool {
     message
         .lines()
         .all(|line| line.is_empty() || line.starts_with("Signed-off-by:"))
-        || message
-            .chars()
-            .any(|c| matches!(c as u32, 0xfdd0..=0xfdef) || c as u32 & 0xfffe == 0xfffe)
+}
+
+/// Git converts a commit with a noncharacter of Unicode, which is not valid UTF-8 for git.
+fn has_noncharacter(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0xfdd0..=0xfdef) || c as u32 & 0xfffe == 0xfffe)
 }
 
 /// Settings that change the message or its encoding, or that can be an error.
@@ -693,7 +695,7 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     }
 
     let full_msg = clean_message(&messages);
-    if is_message_for_git(&full_msg) {
+    if is_empty_message(&full_msg) || has_noncharacter(&full_msg) {
         return None;
     }
 
@@ -710,6 +712,15 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     let (author_name, author_email, author_ts, author_tz) = resolve_identity(repo, env, true)?;
     let (committer_name, committer_email, committer_ts, committer_tz) =
         resolve_identity(repo, env, false)?;
+    let names = [
+        &author_name,
+        &author_email,
+        &committer_name,
+        &committer_email,
+    ];
+    if names.iter().any(|name| has_noncharacter(name)) {
+        return None;
+    }
 
     let wt = repo.work_tree.as_ref()?;
     let index = GitIndex::load(&repo.git_dir).ok()?;
