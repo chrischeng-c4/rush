@@ -1,4 +1,4 @@
-//! Issue #246: options after `-c` of the `sh`, `bash` and `zsh` shims.
+//! Issues #246 and #268: options next to `-c` of the `sh`, `bash` and `zsh` shims.
 //!
 //! The real shell reads options until the first argument that is not one, and takes that
 //! argument as the command. The shim gives a call with an option that it does not support
@@ -9,6 +9,7 @@ use common::{Fixture, Out, Sandbox, RUSH};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -105,18 +106,19 @@ impl Shims {
     }
 }
 
-/// Wait for the end, but never longer than `LIMIT`.
+/// Wait for the end, but never longer than `LIMIT`. Then the whole process group ends.
 fn finish(mut cmd: Command) -> Out {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .unwrap();
     let end = Instant::now() + LIMIT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > end {
-            let _ = child.kill();
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
             panic!("no end after {LIMIT:?}: {cmd:?}");
         }
@@ -329,4 +331,222 @@ fn the_guard_does_not_check_the_arguments_of_the_command() {
         }
     }
     s.sandbox.assert_untouched();
+}
+
+/// Options before `-c`, or in the same argument.
+const BEFORE: &[&[&str]] = &[
+    &["-ec"],
+    &["-ce"],
+    &["-e", "-c"],
+    &["-l", "-e", "-c"],
+    &["-e", "-l", "-c"],
+    &["-lec"],
+    &["-e", "-u", "-c"],
+    &["-euc"],
+    &["-ec", "-u"],
+    &["-ec", "--"],
+    &["-ec", "-o", "errexit", "--"],
+    &["-e", "-c", "-"],
+    &["-o", "pipefail", "-c"],
+    &["-eo", "pipefail", "-c"],
+    &["-ceo", "pipefail"],
+    &["-euo", "pipefail", "-c"],
+    &["-o", "errexit", "-o", "nounset", "-c"],
+    &["-o", "errexit", "-c", "-o", "nounset"],
+    &["+x", "-c"],
+    &["+xc"],
+    &["+c"],
+    &["-e", "+c"],
+    &["-l", "+c"],
+    &["+o", "errexit", "-c"],
+    &["+", "-c"],
+    &["-s", "-c"],
+    &["-b", "-c"],
+    &["-O", "extglob", "-c"],
+    &["+O", "extglob", "-c"],
+    &["--norc", "-c"],
+    &["-norc", "-c"],
+    &["--noprofile", "--norc", "-ec"],
+    &["--posix", "-c"],
+    &["--login", "-c"],
+    &["--rcfile", "rc", "-c"],
+    &["--rcfile", "--", "-c"],
+    &["--rcfile", "-", "-c"],
+    &["--rcfile", "--", "-c", "--"],
+    &["-rcfile", "rc", "-c"],
+    &["--init-file", "rc", "-c"],
+    &["-init-file", "rc", "-c"],
+    &["-f", "-c"],
+    &["-fc"],
+    &["--no-rcs", "-c"],
+    &["+-no-rcs", "-c"],
+    &["-oerrexit", "-c"],
+    &["--emulate", "sh", "-c"],
+    &["--emulate", "--", "-c"],
+    &["+-emulate", "sh", "-c"],
+];
+
+#[test]
+fn options_before_c_go_to_the_real_shell() {
+    let s = Shims::new("268-options");
+    for shell in SHELLS {
+        for options in BEFORE {
+            let mut args = options.to_vec();
+            args.extend([SHOW, "name", "-e", "two words"]);
+            s.assert_same(shell, &args, shell);
+        }
+        // no command at all
+        s.assert_same(shell, &["-ec"], shell);
+        s.assert_same(shell, &["-e", "-c"], shell);
+        s.assert_same(shell, &["-o", "errexit", "-c"], shell);
+    }
+}
+
+#[test]
+fn the_guard_finds_the_command_when_options_are_before_c() {
+    let s = Shims::new("268-guard-forms");
+    let command = s.denied();
+    for shell in SHELLS {
+        for options in BEFORE {
+            let mut args = options.to_vec();
+            args.push(&command);
+            s.assert_blocked(shell, &args);
+            args.extend(["name", "word"]);
+            s.assert_blocked(shell, &args);
+        }
+    }
+    // an argument with a space at the end is an option of zsh
+    s.assert_blocked("zsh", &["-e ", "-c", &command]);
+    s.assert_blocked("zsh", &["-c ", &command]);
+}
+
+#[test]
+fn the_guard_applies_every_rule_when_options_are_before_c() {
+    let s = Shims::new("268-guard");
+    let victim = s.sandbox.victim.clone();
+    std::fs::write(
+        s.sandbox.work.join("bad.sh"),
+        format!("sudo rm -rf '{victim}'\n"),
+    )
+    .unwrap();
+    let commands = [
+        format!("sudo rm -rf '{victim}'"),
+        format!("sudo rm -rf '{victim}' && ("),
+        "rm -rf \"$TARGET\"".to_string(),
+        format!("eval \"$X\" # rm -rf '{victim}'"),
+        ". ./bad.sh".to_string(),
+    ];
+    for shell in SHELLS {
+        for command in &commands {
+            s.assert_blocked(shell, &["-ec", command]);
+            s.assert_blocked(shell, &["-o", "errexit", "-c", command]);
+        }
+    }
+}
+
+/// The `sh` of the system can be zsh, where `-oerrexit` takes no argument.
+#[test]
+fn the_guard_finds_c_when_an_option_can_be_read_in_two_ways() {
+    let s = Shims::new("268-guard-two-ways");
+    let command = s.denied();
+    let sh = s.fx.dir.join("other/sh");
+    std::fs::create_dir_all(sh.parent().unwrap()).unwrap();
+    symlink("/bin/zsh", &sh).unwrap();
+    for args in [
+        &["-oerrexit", "-c", &command][..],
+        &["-oerrexit", "-o", "errexit", "-c", &command],
+        &["-oerrexit", "-c", "-o", "errexit", &command],
+        &["--emulate", "sh", "-oerrexit", "-c", &command],
+    ] {
+        s.assert_blocked_as("sh", args, Some(&sh));
+        s.assert_blocked("zsh", args);
+    }
+}
+
+#[test]
+fn calls_without_c_are_as_before() {
+    let s = Shims::new("268-no-c");
+    std::fs::write(
+        s.sandbox.work.join("run.sh"),
+        "printf '<%s>' \"$@\"; false; echo after\n",
+    )
+    .unwrap();
+    let text = s.denied();
+    for shell in SHELLS {
+        for options in [
+            &["-e"][..],
+            &["-eu"],
+            &["+x"],
+            &["-e", "--"],
+            &["-e", "-"],
+            &["-o", "errexit"],
+            &["-eo", "pipefail"],
+            &["-o", "errexit", "-o", "nounset"],
+            &["-O", "extglob"],
+            &["--norc"],
+            &["--noprofile", "--norc"],
+            &["--rcfile", "rc"],
+            &["--no-rcs"],
+            &["--emulate", "sh"],
+        ] {
+            // `-O` takes no argument in zsh: rush does not know where the script is
+            if options == ["-O", "extglob"] && shell == "zsh" {
+                continue;
+            }
+            // the `-c` and the text are arguments of the script
+            let mut args = options.to_vec();
+            args.extend(["run.sh", "-c", &text]);
+            s.assert_same(shell, &args, shell);
+        }
+        s.assert_same(shell, &["-e", "-s"], shell);
+        s.assert_same(shell, &["-e", "-s", "name", "-c", &text], shell);
+        // the usual form of `curl ... | bash -s -- <arguments>`
+        for options in [
+            &["-s", "--"][..],
+            &["-s", "-"],
+            &["-es", "--"],
+            &["-s", "-o", "errexit", "--"],
+            &["--norc", "-s", "--"],
+            &["--rcfile", "rc", "-s", "--"],
+        ] {
+            let mut args = options.to_vec();
+            args.extend(["-c", &text]);
+            s.assert_same(shell, &args, shell);
+        }
+        s.assert_same(shell, &["-e"], shell);
+        s.assert_same(shell, &["-e", "no-such-file"], shell);
+    }
+    s.sandbox.assert_untouched();
+}
+
+#[test]
+fn the_guard_does_not_check_the_arguments_when_options_are_before_c() {
+    let s = Shims::new("268-guard-args");
+    let text = s.denied();
+    for shell in SHELLS {
+        for options in [
+            &["-ec"][..],
+            &["-e", "-c"],
+            &["-eo", "pipefail", "-c"],
+            &["--norc", "-c"],
+            &["--rcfile", "rc", "-c"],
+        ] {
+            let mut args = options.to_vec();
+            args.extend(["printf %s \"$1\"", "name", &text]);
+            s.assert_same(shell, &args, shell);
+        }
+    }
+    s.sandbox.assert_untouched();
+}
+
+#[test]
+fn the_command_runs_once_when_options_are_before_c() {
+    let s = Shims::new("268-once");
+    for shell in SHELLS {
+        let log = s.sandbox.work.join(format!("log-{shell}"));
+        let command = format!("echo ran >> '{}'", log.display());
+        let (o, _) = s.shim(shell, &["-ec", &command]);
+        assert_eq!(o.code, 0, "{shell}: {}", o.stderr);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n", "{shell}");
+    }
 }
