@@ -33,7 +33,12 @@ pub fn report(
     for pid in sampled {
         let args = [pid, "1", "-mayDie", "-file"].map(String::from);
         match output(sampler, &args, Some(()), limit) {
-            Some(stack) => say(&stack),
+            Some(stack) => {
+                say(&stack);
+                if !stack.contains("Call graph") {
+                    say(&format!("沒有取樣：sample 沒有給出堆疊（行程 {pid}）\n"));
+                }
+            }
             // the next one would most likely not end either
             None => {
                 say(&format!("sample 沒有結束（行程 {pid}）\n"));
