@@ -88,11 +88,21 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     all
 }
 
-/// The refs of both repositories, the reflogs of the remote, and what a hook wrote.
+/// The refs of all repositories, the reflogs of the remote, and what a hook wrote.
 fn state(root: &Path) -> String {
     let format = "--format=%(refname) %(objectname) %(symref)";
-    let (code, mut all) = run(root, "r.git", &GIT, &["for-each-ref", format], false);
-    assert_eq!(code, 0, "{all}");
+    let names = fs::read_dir(root).unwrap().flatten();
+    let mut remotes: Vec<String> = names
+        .map(|e| e.file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".git"))
+        .collect();
+    remotes.sort();
+    let mut all = String::new();
+    for remote in remotes {
+        let (code, refs) = run(root, &remote, &GIT, &["for-each-ref", format], false);
+        assert_eq!(code, 0, "{refs}");
+        all += &format!("--- {remote}\n{refs}");
+    }
     for dir in ["r.git/logs", "w/.git/refs", "hook"] {
         for (path, content) in files(&root.join(dir)) {
             let name = path.strip_prefix(root).unwrap().display();
@@ -106,6 +116,7 @@ struct Case {
     setup: &'static str,
     /// Where the push runs.
     dir: &'static str,
+    /// The arguments. `%/` is the directory of the fixture.
     push: &'static str,
     native: bool,
 }
@@ -169,7 +180,7 @@ fn compare(fixture: &Path, dir: &Path, case: &Case) -> Option<String> {
     let push = |program: &str, strict: bool| {
         let _ = fs::remove_dir_all(&root);
         copy(&ready, &root);
-        let words = case.push.replace('%', root.to_str().unwrap());
+        let words = case.push.replace("%/", &format!("{}/", root.display()));
         let mut args = vec!["push"];
         if program == common::RUSH {
             args.splice(0..0, ["-c", "git \"$@\"", "git"]);
@@ -520,4 +531,146 @@ fn relative_remote_in_a_subdirectory() {
         case.dir = "w/sub";
     }
     check("subdir", &list);
+}
+
+/// Issue 290: git decodes `%XX` in a `file://` URL. `%72.git` is `r.git`, also when a directory
+/// with the name `%72.git` exists.
+#[test]
+fn file_urls_with_a_percent_sign() {
+    let both = "cp -R r.git %72.git; git -C w remote add p \"file://$PWD/%72.git\"";
+    let origin = "cp -R r.git %72.git; git -C w remote set-url origin \"file://$PWD/%72.git\"";
+    check(
+        "percent",
+        &cases(
+            false,
+            &[
+                (both, "p main"),
+                (both, "p main:z"),
+                (both, "-q p main:z"),
+                (both, "file://%/%72.git main:z"),
+                (origin, ""),
+                (origin, "origin"),
+                (origin, "origin main"),
+                // lower case, and a character that is not a letter
+                (
+                    "cp -R r.git r%2egit; git -C w remote add p \"file://$PWD/r%2egit\"",
+                    "p main:z",
+                ),
+                // in a directory above the repository
+                (
+                    "mkdir d %64; cp -R r.git d; cp -R r.git %64
+                    git -C w remote add p \"file://$PWD/%64/r.git\"",
+                    "p main:z",
+                ),
+                // only one of the two exists
+                ("git -C w remote add p \"file://$PWD/%72.git\"", "p main:z"),
+                (
+                    "cp -R r.git p%41.git; git -C w remote add p \"file://$PWD/p%41.git\"",
+                    "p main:z",
+                ),
+                // `%25` is a percent sign, and is decoded once
+                (
+                    "cp -R r.git %72.git; cp -R r.git %2572.git
+                    git -C w remote add p \"file://$PWD/%2572.git\"",
+                    "p main:z",
+                ),
+                // git does not decode these
+                (
+                    "cp -R r.git p%zz.git; git -C w remote add p \"file://$PWD/p%zz.git\"",
+                    "p main:z",
+                ),
+                (
+                    "cp -R r.git p%00.git; git -C w remote add p \"file://$PWD/p%00.git\"",
+                    "p main:z",
+                ),
+                // the URL comes from another setting
+                (
+                    "cp -R r.git %72.git; git init -q --bare o.git
+                    git -C w remote add p \"file://$PWD/o.git\"
+                    git -C w config remote.p.pushurl \"file://$PWD/%72.git\"",
+                    "p main:z",
+                ),
+                (
+                    "cp -R r.git %72.git
+                    git -C w config \"url.file://$PWD/%72.git.insteadOf\" there:
+                    git -C w remote add p there:",
+                    "p main:z",
+                ),
+            ],
+        ),
+    );
+}
+
+/// Git does not decode a path that is not a URL, and only `%` has a meaning in a URL.
+#[test]
+fn other_special_characters_stay_native() {
+    let both = "cp -R r.git %72.git; git -C w remote add p \"$PWD/%72.git\"";
+    check(
+        "literal",
+        &cases(
+            true,
+            &[
+                (both, "p main:z"),
+                (both, "%/%72.git main:z"),
+                (both, "../%72.git main:z"),
+                (
+                    "cp -R r.git 'a?b#c+d@e.git'; cp -R r.git a
+                    git -C w remote add p \"file://$PWD/a?b#c+d@e.git\"",
+                    "p main:z",
+                ),
+            ],
+        ),
+    );
+}
+
+/// The other commands that take the same URL read from the decoded path too.
+#[test]
+fn other_commands_with_a_percent_sign_in_the_url() {
+    let name = format!("rush-push-{}-commands", std::process::id());
+    let tmp = TempDir(std::env::temp_dir().join(name));
+    let _ = fs::remove_dir_all(&tmp.0);
+    let ready = tmp.0.join("ready");
+    fs::create_dir_all(ready.join("w")).unwrap();
+    // `r.git` and `%72.git` have another commit in `main`.
+    sh(
+        &ready,
+        "git init -q --template= --bare -b main r.git
+        cp -R r.git %72.git
+        cd w
+        git init -q --template= -b main
+        git commit -q --allow-empty -m c1
+        git push -q ../r.git main
+        git commit -q --allow-empty -m c2
+        git push -q ../%72.git main
+        git reset -q --hard HEAD^",
+    );
+    let root = tmp.0.join("t");
+    let run_copy = |program: &str, words: &str| {
+        let _ = fs::remove_dir_all(&root);
+        copy(&ready, &root);
+        let url = format!("file://{}/%72.git", root.display());
+        sh(&root, &format!("git -C w remote add origin '{url}'"));
+        let mut args: Vec<&str> = words.split(' ').collect();
+        if program == common::RUSH {
+            args.splice(0..0, ["-c", "git \"$@\"", "git"]);
+        }
+        let result = run(&root, "w", program, &args, false);
+        let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let dir = if root.join("c").exists() { "c" } else { "w" };
+        let refs = run(&root, dir, &GIT, &refs, false);
+        let head = fs::read_to_string(root.join("w/.git/FETCH_HEAD")).ok();
+        (result, refs, head)
+    };
+    for words in [
+        "fetch origin",
+        "pull -q --ff-only origin main",
+        "ls-remote origin",
+        "clone -q %72.git ../c",
+    ] {
+        let url = format!("file://{}/%72.git", root.display());
+        let words = words.replace("%72.git", &url);
+        let want = run_copy(&GIT, &words);
+        assert_eq!(want.0 .0, 0, "{words}: {want:?}");
+        assert_eq!(want, run_copy(common::RUSH, &words), "{words}");
+    }
 }
