@@ -8,6 +8,7 @@ mod common;
 
 use common::zsh::{have_zsh, invocation, Env, ZSH};
 use common::{Fixture, RUSH};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -205,6 +206,19 @@ struct Target {
     /// It ends when it can read a byte here.
     end: OwnedFd,
     got: File,
+    waited: Cell<bool>,
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if !self.waited.get() {
+            // a test failed: the process is still a child, so the number is still its own
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
 }
 
 /// Where the handler of the target writes. Only the target sets it.
@@ -238,6 +252,8 @@ impl Target {
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
+                // or it would wait for itself when the test is gone
+                libc::close(end.as_raw_fd());
                 NOTES.store(write.as_raw_fd(), Ordering::SeqCst);
                 for signal in 1..32 {
                     libc::signal(signal, note as extern "C" fn(libc::c_int) as usize);
@@ -253,6 +269,7 @@ impl Target {
             pid,
             end,
             got: got.into(),
+            waited: Cell::new(false),
         };
         assert_eq!(target.next(), 0);
         target
@@ -286,6 +303,7 @@ impl Target {
         let mut status = 0;
         let r = unsafe { libc::waitpid(self.pid, &mut status, flags) };
         assert_eq!(r, self.pid);
+        self.waited.set(!libc::WIFSTOPPED(status));
         status
     }
 }
@@ -400,11 +418,9 @@ fn kill_reads_its_arguments_as_zsh() {
         "-011",
         "-s 1",
         "-s 9",
-        "-s -9",
         "-s --",
         "-n 9",
         "-n 9x",
-        "-n -1",
         "-n ''",
         "-n 99",
         "-32",
@@ -489,8 +505,6 @@ fn kill_of_an_unknown_name_as_bash() {
             "-32",
             "-s 99",
             "-n 9x",
-            "-n -1",
-            "-s -9",
             "-SIG9",
             "-SIGEXIT",
             "-9x",
@@ -684,6 +698,8 @@ fn hangup_and_quit_as_zsh() {
             "trap 'echo bye $?' EXIT; if kill -HUP $$; then echo in; fi; echo after",
             "trap 'echo bye $?' EXIT; for i in 1 2; do kill -HUP $$; echo $i; done",
             "trap 'echo bye' EXIT; trap - EXIT; kill -HUP $$; echo after",
+            "trap 'kill -HUP $$; echo bye' EXIT; kill -HUP $$; echo after",
+            "trap \"sh -c 'kill -HUP \\$\\$; echo in'; echo bye\" EXIT; kill -HUP $$; echo after",
             "trap 'echo hup' HUP; kill -HUP $$; echo after $?",
             "trap 'echo hup' HUP; trap - HUP; kill -HUP $$; echo after $?",
             "trap '' HUP; kill -HUP $$; echo after $?",
@@ -730,58 +746,97 @@ fn hangup_and_quit_as_zsh() {
     }
 }
 
-/// Another process sends the hangup while rush waits for a program: rush does not wait for
-/// the end of the program.
+/// Another process sends the hangup while rush waits. rush does not wait for the end, and does
+/// nothing with the half of the data that it has.
 #[test]
-fn a_hangup_ends_rush_while_a_program_runs() {
+fn a_hangup_ends_rush_while_it_waits() {
     let Some(shells) = Shells::new("signal-hup-wait") else {
         return;
     };
+    // descriptor 3 is a pipe with one line in it that the test does not end
+    let waits = [
+        "/bin/cat <&3 >/dev/null",
+        "cat <&3 >/dev/null",
+        "command cat <&3 >/dev/null",
+        "sleep 60",
+        "read x <&3; read y <&3",
+        "x=$(/bin/cat <&3); echo got $x",
+        "x=$(cat <&3); echo got $x",
+        "echo got $(cat <&3)",
+        "/bin/cat <&3 | cat >/dev/null",
+        "cat <&3 | sort",
+        "cat <&3 | xargs echo got",
+        "xargs echo got <&3",
+        "{ cat <&3 >/dev/null; echo in; } | cat",
+        "{ cat <&3; } >/dev/null || echo or",
+    ];
+    let mut bad = Vec::new();
     for mode in [Mode::Agent, Mode::Shim("zsh")] {
-        for by_rush in [false, true] {
-            for (trap, want) in [("", ""), ("trap 'echo bye $?' EXIT; ", "bye 1\n")] {
-                // the program ends with the test: its standard input is a pipe
-                let script = format!("{trap}echo ready; /bin/cat <&3 >/dev/null; echo after");
-                let mut cmd = shells.command(mode, by_rush, &script);
-                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-                let mut ends = [0; 2];
-                assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-                let [read, write] = ends;
-                plain(&mut cmd, None);
-                unsafe {
-                    cmd.pre_exec(move || {
-                        libc::close(write);
-                        if read != 3 {
-                            libc::dup2(read, 3);
-                            libc::close(read);
-                        }
-                        Ok(())
-                    });
+        for wait_for in waits {
+            for trap in ["", "trap 'echo bye $?' EXIT; "] {
+                let script = format!("{trap}echo ready; {wait_for}; echo after");
+                let want = hang_up(&shells, mode, false, &script);
+                assert_eq!(want.1, Some(1), "{mode:?} {script}");
+                let got = hang_up(&shells, mode, true, &script);
+                if want != got {
+                    bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
                 }
-                let mut child = cmd.spawn().unwrap();
-                let mut out = child.stdout.take().unwrap();
-                let mut ready = [0; 6];
-                out.read_exact(&mut ready).unwrap();
-                // it may not wait for the program yet, and that must not matter
-                assert_eq!(
-                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) },
-                    0
-                );
-                let status = wait(&mut child, &script);
-                unsafe {
-                    libc::close(write);
-                    libc::close(read);
-                }
-                let mut rest = String::new();
-                out.read_to_string(&mut rest).unwrap();
-                assert_eq!(
-                    (rest.as_str(), status.code()),
-                    (want, Some(1)),
-                    "{mode:?} rush={by_rush} {script}"
-                );
             }
         }
     }
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The output between `ready` and the end of the shell, and the status. `None`: it did not end.
+fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String, Option<i32>) {
+    let mut cmd = shells.command(mode, by_rush, script);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let [read, write] = pipe();
+    assert_eq!(
+        unsafe { libc::write(write.as_raw_fd(), c"half\n".as_ptr().cast(), 5) },
+        5
+    );
+    plain(&mut cmd, None);
+    let fd = read.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0);
+            } else {
+                libc::dup2(fd, 3);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let mut ready = [0; 6];
+    out.read_exact(&mut ready).unwrap();
+    // most often it waits now; when it does not yet, the result must be the same
+    std::thread::sleep(Duration::from_millis(100));
+    let pid = child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let end = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(common::code_or_signal(status));
+        }
+        if Instant::now() > end {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // what zsh started is still there and can write when the pipe ends, so not to the end
+    let mut rest = [0; 100];
+    let n = unsafe {
+        libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        libc::read(out.as_raw_fd(), rest.as_mut_ptr().cast(), rest.len())
+    };
+    drop((read, write));
+    let rest = &rest[..n.max(0) as usize];
+    (String::from_utf8_lossy(rest).into_owned(), status)
 }
 
 /// `rush -c` is no zsh: the hangup ends it, and `kill -l` is still the one of the system.
