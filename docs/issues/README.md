@@ -33,6 +33,7 @@
 | [027](027-lighthouse-native.md) | P0 | 內建完整的 Lighthouse CLI（含效能分數），不需 Node.js | 規格，進度見 GitHub [#162](https://github.com/chrischeng-c4/rush/issues/162) | 010 |
 | [028](028-git-native.md) | P0 | git 完整原生支援，分階段，最後不需官方 git | 規格，進度見 GitHub [#230](https://github.com/chrischeng-c4/rush/issues/230) | 014、015 |
 | [029](029-non-utf8-bytes.md) | P0 | 不是 UTF-8 的參數、環境變數與輸出原樣傳遞 | GitHub [#237](https://github.com/chrischeng-c4/rush/issues/237) | — |
+| [030](030-guard-sourced-files.md) | P0 | guard 檢查 `source` 的檔案 | GitHub [#245](https://github.com/chrischeng-c4/rush/issues/245) | — |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |
