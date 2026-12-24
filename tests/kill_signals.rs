@@ -60,7 +60,7 @@ fn plain(cmd: &mut Command, ignored: Option<libc::c_int>) {
     }
 }
 
-fn wait(child: &mut Child, what: &str) -> ExitStatus {
+fn wait(child: &mut Child, what: std::fmt::Arguments) -> ExitStatus {
     let end = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -169,7 +169,8 @@ impl Shells {
             .stdout(File::create(&out).unwrap())
             .stderr(File::create(&err).unwrap());
         plain(&mut cmd, ignored);
-        let status = wait(&mut cmd.spawn().unwrap(), script);
+        let what = format_args!("{mode:?} rush={by_rush} {script}");
+        let status = wait(&mut cmd.spawn().unwrap(), what);
         if by_rush {
             let route = std::fs::read_to_string(&trace).unwrap_or_default();
             assert!(route.starts_with("rush"), "{mode:?} {script}: {route}");
@@ -781,6 +782,12 @@ fn a_hangup_ends_rush_while_it_waits() {
         "cat <fifo",
         "cat fifo",
         "echo a >fifo",
+        "x=$(cat <fifo)",
+        "x=$(<fifo)",
+        // the pipe is descriptor 1 of the shell while it waits
+        "/bin/cat <fifo | cat",
+        "/bin/echo $(cat <&3) | cat",
+        "/bin/echo a $(/bin/cat <fifo) | cat",
     ];
     let mut bad = Vec::new();
     for mode in [Mode::Agent, Mode::Shim("zsh")] {
@@ -818,11 +825,14 @@ fn a_trapped_hangup_does_not_end_the_shell() {
             "trap 'echo bye $?' EXIT; trap '' HUP",
         ] {
             // longer than the time after which a hangup ends the shell without its trap
-            for wait_for in ["sleep 1.3", "/bin/sleep 0.3", "x=$(/bin/sleep 0.3; echo v)"] {
+            for wait_for in ["sleep 1.3", "/bin/sleep 1.3", "x=$(/bin/sleep 1.3; echo v)"] {
                 let script = format!("{traps}; echo ready; {wait_for}; echo after $? $x");
-                let want = hang_up(shells, mode, false, &script);
+                let (want, got) = std::thread::scope(|scope| {
+                    let want = scope.spawn(|| hang_up(shells, mode, false, &script));
+                    let got = hang_up(shells, mode, true, &script);
+                    (want.join().unwrap(), got)
+                });
                 assert_eq!(want.1, Some(0), "{mode:?} {script}");
-                let got = hang_up(shells, mode, true, &script);
                 if want != got {
                     bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
                 }

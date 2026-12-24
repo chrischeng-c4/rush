@@ -3117,6 +3117,37 @@ fn rush_external_enabled(vars: &HashMap<String, Var>, temp: &[(String, String)])
 mod tests {
     use super::*;
 
+    /// A hangup can come after the last look at it and before `fork`. The child must do its
+    /// work to the end: the next stage of the pipeline would take the half for all of it.
+    #[test]
+    fn a_child_does_not_have_the_hangup_of_its_parent() {
+        let mut sh = Shell::new();
+        // in a process of its own: the actions and the marks belong to the process
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_IGN);
+                signal::set_exit_trap(true);
+                signal::reset(libc::SIGHUP, true);
+                libc::raise(libc::SIGHUP);
+                let pid = sh.fork();
+                if pid == 0 {
+                    let mut blocked: libc::sigset_t = std::mem::zeroed();
+                    libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+                    let hangup = libc::sigismember(&blocked, libc::SIGHUP) == 1;
+                    let alarm = libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_IGN;
+                    libc::_exit((signal::hung_up() || hangup || !alarm) as i32);
+                }
+                let mut status = 0;
+                while libc::waitpid(pid, &mut status, 0) < 0 {}
+                libc::_exit((status != 0) as i32 + 2 * !signal::hung_up() as i32);
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(libc::WEXITSTATUS(status), 0, "{status}");
+    }
+
     #[test]
     fn shell_vars_jobs_traps_pipes_and_external_helpers() {
         let mut sh = Shell::new();
