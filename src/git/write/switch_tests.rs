@@ -109,11 +109,21 @@ impl Repo {
 
     /// Native git, in the folder `dir` of `w`. `None`: it leaves the command to the official git.
     pub(super) fn native(&self, dir: &str, args: &[&str]) -> Option<GitExecResult> {
+        self.native_with(dir, args, &[])
+    }
+
+    /// With more variables.
+    pub(super) fn native_with(
+        &self,
+        dir: &str,
+        args: &[&str],
+        temp: &[(String, String)],
+    ) -> Option<GitExecResult> {
         let mut exported = vec![("HOME".to_string(), self.0.display().to_string())];
         exported.extend(VARS.map(|(k, v)| (k.to_string(), v.to_string())));
         let env = EnvView {
             exported: &exported,
-            temp: &[],
+            temp,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         dispatch(&args[0], &args[1..], &self.work().join(dir), &env)

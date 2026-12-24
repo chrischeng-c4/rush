@@ -208,10 +208,34 @@ fn messages_that_git_refuses_or_converts_are_left_to_git_before_any_change() {
     }
 }
 
+/// Git checks the whole commit, and converts all of it.
+#[test]
+fn names_that_git_converts_are_left_to_git_before_any_change() {
+    let repo = Repo::new("", "");
+    for name in [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
+        let temp = [(name.to_string(), "a\u{fffe}".to_string())];
+        let before = files(&repo);
+        let ran = repo.native_with("", &commit(&[], &["m"]), &temp);
+        assert!(ran.is_none(), "{name}");
+        assert_eq!(files(&repo), before, "{name}");
+    }
+}
+
 #[test]
 fn an_old_message_is_left_to_git_before_any_change() {
     let repo = Repo::new("", "");
-    for name in ["SQUASH_MSG", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+    for name in [
+        "SQUASH_MSG",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_RR",
+        "AUTO_MERGE",
+    ] {
         let path = repo.work().join(".git").join(name);
         fs::write(&path, "old\n").unwrap();
         left_to_git(&repo, &commit(&[], &["m"]), "state");
