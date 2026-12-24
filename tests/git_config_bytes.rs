@@ -292,7 +292,7 @@ fn the_name_of_a_section_keeps_its_bytes() {
 fn an_upstream_that_is_not_the_usual_one_is_left_to_git() {
     const UP: &str = "git config branch.main.remote origin
         git config remote.origin.url ../r.git
-        for b in x 中文; do git update-ref refs/remotes/origin/$b HEAD; done\n";
+        for b in x y 中文; do git update-ref refs/remotes/origin/$b HEAD; done\n";
     const FETCH: &str = "git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n";
     let with = |parts: &[&str]| -> &'static str { parts.concat().leak() };
     let mut cases = Vec::new();
@@ -300,6 +300,12 @@ fn an_upstream_that_is_not_the_usual_one_is_left_to_git() {
         let set = with(&["git config branch.main.merge refs/heads/", merge, "\n"]);
         let one =
             with(&["git config remote.origin.fetch +refs/heads/main:refs/remotes/origin/main"]);
+        let single = with(&[
+            "git config remote.origin.fetch +refs/heads/",
+            merge,
+            ":refs/remotes/origin/",
+            merge,
+        ]);
         let other = with(&[
             "git config remote.origin.fetch '+refs/heads/*:refs/remotes/o2/*'
             git update-ref refs/remotes/o2/",
@@ -310,6 +316,23 @@ fn an_upstream_that_is_not_the_usual_one_is_left_to_git() {
             Case(with(&[UP, FETCH, set]), "git status -sb", true),
             Case(with(&[UP, set]), "git status -sb", false),
             Case(with(&[UP, set, one]), "git status -sb", false),
+            // what `git clone --single-branch` and `--depth` write
+            Case(with(&[UP, set, single]), "git status -sb", true),
+            Case(
+                with(&[
+                    UP,
+                    FETCH,
+                    set,
+                    "git config --add remote.origin.fetch ^refs/heads/y",
+                ]),
+                "git status -sb",
+                false,
+            ),
+            Case(
+                with(&[UP, FETCH, set, "git config --add branch.main.remote ."]),
+                "git status -sb",
+                false,
+            ),
             Case(with(&[UP, set, other]), "git status -sb", false),
             Case(
                 with(&[
