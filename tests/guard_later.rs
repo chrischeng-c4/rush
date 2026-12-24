@@ -91,6 +91,50 @@ fn shell_in_a_string_behind_a_pipe() {
     ]);
 }
 
+/// `+c` is `-c`, some options before it have a value, and bash also takes a long option
+/// with one `-`.
+#[test]
+fn command_string_after_other_options() {
+    let env = Env::new("later-options");
+    env.denied(&[
+        "bash +c 'sudo true'",
+        "sh +c 'sudo true'",
+        "zsh +c 'sudo true'",
+        "bash +ec 'sudo true'",
+        "bash +ce 'sudo true'",
+        "bash -e +c 'sudo true'",
+        "bash +c -e 'sudo true'",
+        "bash +c +o posix 'sudo true'",
+        "bash +oc posix 'sudo true'",
+        "bash -s +c 'sudo true'",
+        "bash --norc +c 'sudo true'",
+        "bash -norc -c 'sudo true'",
+        "bash -rcfile /dev/null -c 'sudo true'",
+        "zsh -f +c 'sudo true'",
+        "zsh -o errexit +c 'sudo true'",
+        "zsh --emulate sh -c 'sudo true'",
+        "zsh --emulate sh +c 'sudo true'",
+        "zsh --emulate zsh -fc 'sudo true'",
+        "zsh --emulate zsh -c 'git push --force origin feat'",
+        "env bash +c 'sudo true'",
+        "echo 'sudo true' | { bash +c sh; }",
+        "echo 'sudo true' | bash +s x",
+        "echo 'sudo true' | bash -norc",
+        "echo 'sudo true' | bash -rcfile /dev/null",
+    ]);
+    env.as_zsh(&[
+        "bash +c 'echo a'",
+        "bash +ec 'echo a'",
+        "bash +c -e 'echo a'",
+        "bash +x -c 'echo a'",
+        "bash -norc -c 'echo a'",
+        "zsh --emulate sh -c 'echo a'",
+        "zsh --emulate sh -c 'git status'",
+        "echo a | bash +c cat",
+        "echo a | zsh --emulate sh -c cat",
+    ]);
+}
+
 /// Options that contain a `c` or have a value do not make a script.
 #[test]
 fn shell_with_options_behind_a_pipe() {
