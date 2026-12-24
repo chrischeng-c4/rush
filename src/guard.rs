@@ -312,6 +312,8 @@ struct Guard<'a> {
     /// Where relative file names start when that is not `cwd` (`env -C`); `None`
     /// inside if it is not known. Only for the files that `gh`/`glab` read.
     files: RefCell<Option<Option<PathBuf>>>,
+    /// `files` holds although the list can change the directory.
+    files_stay: bool,
     /// The files that `source` reads are judged with the list; `None`: they are not.
     sources: Option<Sources<'a>>,
 }
@@ -725,11 +727,10 @@ fn is_claude_snapshot(path: &Path) -> bool {
 /// quotes cannot be told (a here-document, or one that is not closed), each line is read
 /// for itself too.
 fn text_commands(text: &str) -> Vec<Vec<Option<String>>> {
-    let text = text.replace("\\\n", "");
     let mut all = Vec::new();
-    let closed = add_text_commands(&text, &mut all);
+    let closed = add_text_commands(text, &mut all);
     if !closed || text.contains("<<") {
-        for line in text.lines() {
+        for line in text.replace("\\\n", "").lines() {
             add_text_commands(line, &mut all);
         }
     }
@@ -746,7 +747,12 @@ fn add_text_commands(text: &str, all: &mut Vec<Vec<Option<String>>>) -> bool {
     // `None` is one in backticks
     let mut inside: Vec<Option<u32>> = Vec::new();
     let mut chars = text.chars().peekable();
+    let mut before = ' ';
     while let Some(c) = chars.next() {
+        let previous = std::mem::replace(&mut before, c);
+        if c == '\\' && quote != Some('\'') && chars.next_if_eq(&'\n').is_some() {
+            continue;
+        }
         let substitution =
             quote == Some('"') && (c == '`' || (c == '$' && chars.next_if_eq(&'(').is_some()));
         if substitution {
@@ -768,7 +774,8 @@ fn add_text_commands(text: &str, all: &mut Vec<Vec<Option<String>>>) -> bool {
             if ends {
                 inside.pop();
                 quote = Some('"');
-            } else if c == '#' && word.is_none() {
+            } else if c == '#' && word.is_none() && previous != '(' {
+                // zsh: `(#i)` is a part of a pattern
                 while chars.next_if(|c| *c != '\n').is_some() {}
                 continue;
             } else if !c.is_whitespace() && !";|&()<>`".contains(c) {
@@ -819,6 +826,7 @@ impl<'a> Guard<'a> {
             unrun,
             unverified: Cell::new(None),
             files: RefCell::new(None),
+            files_stay: false,
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
         }
     }
@@ -1332,7 +1340,7 @@ impl<'a> Guard<'a> {
             Some(dir) => dir.clone(),
             None => self.cwd.clone(),
         };
-        dir.filter(|_| self.runtime || !self.moves.get())
+        dir.filter(|_| self.runtime || self.files_stay || !self.moves.get())
     }
 
     /// Judge with other places for the files that `gh`/`glab` read.
@@ -1650,6 +1658,7 @@ impl<'a> Guard<'a> {
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
+            files_stay: false,
             sources: Some(Sources {
                 called_elsewhere,
                 ..Sources::new(list, start, open, sources.shared.clone())
@@ -1709,7 +1718,9 @@ impl<'a> Guard<'a> {
             depth: self.depth,
             unrun: self.unrun,
             unverified: Cell::new(None),
-            files: self.files.clone(),
+            // as without the substitution: better a wrong file than none
+            files: RefCell::new(Some(self.file_dir())),
+            files_stay: true,
             sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
         };
         let v = inner.program(prog);
@@ -1742,6 +1753,7 @@ impl<'a> Guard<'a> {
                             unrun: true,
                             unverified: Cell::new(None),
                             files: RefCell::new(None),
+                            files_stay: false,
                             sources: Some(sources),
                         };
                         match inner.sourced_by(List::Text(text)) {
@@ -1766,6 +1778,7 @@ impl<'a> Guard<'a> {
                 Some(_) if self.files.borrow().is_none() => None,
                 dir => Some(dir),
             }),
+            files_stay: false,
             sources: self
                 .sources
                 .as_ref()
@@ -2737,6 +2750,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         unrun: true,
         unverified: Cell::new(None),
         files: RefCell::new(None),
+        files_stay: false,
         sources: None,
     };
     match g.words(&words, false) {
@@ -2992,6 +3006,7 @@ mod tests {
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
+            files_stay: false,
             sources: None,
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
