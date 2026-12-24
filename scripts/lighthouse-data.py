@@ -20,7 +20,12 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "src/lighthouse/data"
 SUFFIX_LIST = ROOT / "third_party/ported/public-suffix-list-12c041c/public_suffix_list.dat"
 LANGUAGES = ROOT / "third_party/ported/axe-core-valid-langs/valid-langs.js"
-VERSIONS = {"lighthouse": "13.9.1", "third-party-web": "0.30.0", "tldts-icann": "7.6.10"}
+VERSIONS = {
+    "lighthouse": "13.9.1",
+    "third-party-web": "0.30.0",
+    "tldts-icann": "7.6.10",
+    "js-library-detector": "6.7.0",
+}
 
 
 def ascii_rule(rule):
@@ -106,6 +111,9 @@ def main():
     made = json.loads(subprocess.run(["node", script], check=True, capture_output=True).stdout)
     report = json.dumps(made["report"], ensure_ascii=False, separators=(",", ":")).encode()
     items.append(("report", f"scripts/{script.name}", script.read_bytes(), report))
+    script = Path(__file__).with_name("lighthouse-page-js.mjs")
+    page = subprocess.run(["node", script], check=True, capture_output=True).stdout
+    items.append(("page", f"scripts/{script.name}", script.read_bytes(), page))
     # The list of axe-core is MPL-2.0: its source goes with rush.
     source = modules / "lighthouse/third-party/axe/valid-langs.js"
     if source.read_bytes() != LANGUAGES.read_bytes():

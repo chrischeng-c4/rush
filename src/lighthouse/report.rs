@@ -231,7 +231,7 @@ fn path_text(path: &[String]) -> Result<String, String> {
 }
 
 /// An object without the fields that JavaScript would leave undefined.
-fn object<const N: usize>(fields: [(&str, Option<Json>); N]) -> Json {
+pub(super) fn object<const N: usize>(fields: [(&str, Option<Json>); N]) -> Json {
     Json::Object(
         fields
             .into_iter()
@@ -253,14 +253,14 @@ pub(super) struct Source<'a> {
     pub start: Instant,
 }
 
-/// The times of this run, after those of the artifacts.
-struct Timing {
-    start: Instant,
-    entries: Vec<Json>,
+/// The times of a phase: gathering, or the audits.
+pub(super) struct Timing {
+    pub start: Instant,
+    pub entries: Vec<Json>,
 }
 
 impl Timing {
-    fn add(&mut self, name: &str, from: Instant) {
+    pub fn add(&mut self, name: &str, from: Instant) {
         let ms = |time: std::time::Duration| Json::Float(time.as_secs_f64() * 1000.0);
         self.entries.push(object([
             ("startTime", Some(ms(from - self.start))),

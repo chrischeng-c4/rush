@@ -1,0 +1,10 @@
+project: js-library-detector 6.7.0
+version: 6.7.0
+source: https://github.com/johnmichel/Library-Detector-for-Chrome, tag v6.7.0
+commit: 418aeb7
+copyright: Copyright (c) 2010-2016 Andrew Bredow, John Michel, and other contributors
+license: MIT
+notice-file: none
+modifications: library/libraries.js, unchanged, is in the JavaScript that Lighthouse runs in a page (page.z, in zlib format).
+files:
+src/lighthouse/data/page.z
