@@ -37,8 +37,9 @@ shell 沒有腳本，標準輸入又是管線時，執行的內容來自管線�
 找出內層 shell 的命令字串，以及判斷有沒有腳本，用的是同一套選項規則：
 
 - `+` 開頭的選項和 `-` 相同，`bash +c '…'` 也會執行字串。
-- `--rcfile`、`--init-file` 與 zsh 的 `--emulate` 後面有一個值。bash 也接受單一 `-` 的長選項，例如 `-norc`、`-rcfile 檔案`。
+- `--rcfile`、`--init-file` 與 zsh 的 `--emulate` 後面有一個值。bash 也接受單一 `-` 的長選項，例如 `-norc`、`-rcfile 檔案`；zsh 接受 `+-emulate`。
 - 合寫的選項裡，bash 的每個 `o`、`O` 各取後面一個值。zsh 的 `o` 後面的字母是選項名稱，沒有時才取下一個。
+- 單獨的 `+` 在 zsh 結束選項，在 bash 不結束。
 
 ### `trap`
 
