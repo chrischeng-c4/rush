@@ -28,7 +28,7 @@ mod remote;
 use crate::ast::*;
 use crate::parser;
 use remote::Host;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -295,7 +295,7 @@ fn pattern_name(words: &[Word]) -> bool {
     false
 }
 
-struct Guard {
+struct Guard<'a> {
     cwd: Option<PathBuf>,
     /// The words are final (after expansion) and the current directory is the real one.
     runtime: bool,
@@ -310,11 +310,204 @@ struct Guard {
     /// Where relative file names start when that is not `cwd` (`env -C`); `None`
     /// inside if it is not known. Only for the files that `gh`/`glab` read.
     files: RefCell<Option<Option<PathBuf>>>,
+    /// The files that `source` reads are judged with the list; `None`: they are not.
+    sources: Option<Sources<'a>>,
+}
+
+/// What finds the files that a command list reads with `source` or `.`.
+struct Sources<'a> {
+    list: &'a Program,
+    /// Where the list can be when it starts.
+    start: Travel,
+    /// Where it can be at any of its commands. Only a list with a `source` needs it.
+    travel: OnceCell<Travel>,
+    /// The files that are being read, the outermost first.
+    open: Vec<PathBuf>,
+}
+
+/// The directories that a command list can be in, as far as its text shows.
+#[derive(Clone, Default)]
+struct Travel {
+    dirs: Vec<PathBuf>,
+    /// It can also be in others than the first.
+    moves: bool,
+}
+
+/// The largest file that `source` can read in rush. The guard does not read more either.
+pub(crate) const SOURCE_MAX_BYTES: u64 = 65_536;
+const SOURCE_MAX_DEPTH: usize = 8;
+const TRAVEL_MAX_DIRS: usize = 16;
+
+impl<'a> Sources<'a> {
+    fn new(list: &'a Program, start: Travel, open: Vec<PathBuf>) -> Sources<'a> {
+        Sources {
+            list,
+            start,
+            travel: OnceCell::new(),
+            open,
+        }
+    }
+
+    fn travel(&self) -> &Travel {
+        self.travel.get_or_init(|| {
+            let mut t = self.start.clone();
+            t.follow(self.list, &mut self.open.clone());
+            t
+        })
+    }
+}
+
+impl Travel {
+    fn follow(&mut self, list: &Program, open: &mut Vec<PathBuf>) {
+        any_simple(list, &mut |sc| {
+            for w in sc.words.iter().chain(sc.assigns.iter().map(|(_, w)| w)) {
+                self.follow_substitutions(w, open);
+            }
+            let words: Vec<Option<String>> = sc.words.iter().map(literal).collect();
+            let words = in_this_shell(&words);
+            match words.first() {
+                Some(Some(n)) if matches!(n.as_str(), "cd" | "chdir" | "pushd") => {
+                    self.moves = true;
+                    let to = words[1..].iter().flatten().find(|a| !a.starts_with('-'));
+                    if let Some(to) = to {
+                        for k in 0..self.dirs.len() {
+                            let dir = self.dirs[k].join(crate::raw::os(to));
+                            if self.dirs.len() < TRAVEL_MAX_DIRS
+                                && !self.dirs.contains(&dir)
+                                && dir.is_dir()
+                            {
+                                self.dirs.push(dir);
+                            }
+                        }
+                    }
+                }
+                Some(Some(n)) if matches!(n.as_str(), "popd" | "eval") => self.moves = true,
+                Some(None) => self.moves = true,
+                _ => {
+                    let Some(file) = source_operand(words) else {
+                        return false;
+                    };
+                    let files = file.map(|f| source_files(f, &self.dirs));
+                    let files = files.unwrap_or_default();
+                    // a file that is not read can do anything
+                    self.moves |= files.is_empty();
+                    for (path, _) in files {
+                        if open.contains(&path) {
+                            continue;
+                        }
+                        let text = read_source(&path);
+                        match text.as_deref().map(parse_source) {
+                            Some(Ok(prog)) if open.len() < SOURCE_MAX_DEPTH => {
+                                open.push(path);
+                                self.follow(&prog, open);
+                                open.pop();
+                            }
+                            _ => self.moves = true,
+                        }
+                    }
+                }
+            }
+            false
+        });
+    }
+
+    /// `$(cd x && . ./f)`: only a substitution that reads a file is of interest.
+    fn follow_substitutions(&mut self, parts: &[Part], open: &mut Vec<PathBuf>) {
+        for p in parts {
+            match p {
+                Part::DQ(inner) => self.follow_substitutions(inner, open),
+                Part::CmdSub(list) => {
+                    let reads = any_simple(list, &mut |sc| {
+                        let words: Vec<_> = sc.words.iter().take(3).map(literal).collect();
+                        source_operand(in_this_shell(&words)).is_some()
+                    });
+                    if reads {
+                        self.follow(list, open);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The words after `builtin` and `command`, which run a builtin in this shell.
+fn in_this_shell(words: Words) -> Words {
+    let skip = words
+        .iter()
+        .take_while(|w| matches!(w.as_deref(), Some("builtin" | "command")))
+        .count();
+    &words[skip..]
+}
+
+/// The file of a command that is `source` or `.`; `Some(None)` if it is not written
+/// literally.
+fn source_operand(words: Words<'_>) -> Option<Option<&str>> {
+    let name = words.first()?.as_deref()?;
+    if !matches!(name, "source" | ".") {
+        return None;
+    }
+    let mut rest = &words[1..];
+    if rest.first().is_some_and(|w| w.as_deref() == Some("--")) {
+        rest = &rest[1..];
+    }
+    Some(rest.first().and_then(|w| w.as_deref()))
+}
+
+/// The files that `source file` can read, each with the directory in which its relative
+/// path was found.
+fn source_files(file: &str, dirs: &[PathBuf]) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let os = crate::raw::os(file);
+    let path = Path::new(&*os);
+    let there = |p: &Path| p.is_file();
+    if path.is_absolute() {
+        let found = there(path).then(|| (path.to_path_buf(), None));
+        return found.into_iter().collect();
+    }
+    let mut found: Vec<_> = dirs
+        .iter()
+        .map(|d| (d.join(path), Some(d.clone())))
+        .filter(|(p, _)| there(p))
+        .collect();
+    if !file.contains('/') {
+        // the shells do not agree on the order, or on the current directory for `.`
+        let in_path = std::env::var_os("PATH").and_then(|all| {
+            std::env::split_paths(&all)
+                .map(|d| d.join(path))
+                .find(|p| there(p))
+        });
+        found.extend(in_path.map(|p| (p, None)));
+    }
+    found
+}
+
+/// The text of a file for `source`, if it is one that rush would read.
+fn read_source(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > SOURCE_MAX_BYTES || is_claude_snapshot(path) {
+        return None;
+    }
+    std::fs::read(path).ok().map(crate::raw::string)
+}
+
+/// Claude Code writes this file and reads it before each command of bash. It defines the
+/// functions of the user and runs none of them.
+fn is_claude_snapshot(path: &Path) -> bool {
+    let name = |p: Option<&Path>| Some(p?.file_name()?.to_string_lossy().into_owned());
+    name(path.parent()).is_some_and(|d| d == "shell-snapshots")
+        && name(Some(path)).is_some_and(|f| f.starts_with("snapshot-"))
+}
+
+/// zsh or another shell reads the file: what one of them can parse is judged.
+fn parse_source(text: &str) -> Result<Program, String> {
+    parser::parse_zsh(text)
+        .or_else(|_| parser::parse(text))
+        .map_err(|e| e.msg.to_string())
 }
 
 type Words<'a> = &'a [Option<String>];
 
-impl Guard {
+impl Guard<'_> {
     fn words(&self, words: Words, indirect: bool) -> Verdict {
         let mut v = self.program_words(words, indirect, false);
         // `env` has options whose value the first reading takes for the program. A
@@ -365,7 +558,7 @@ impl Guard {
             }
             // `env -C dir -S '...'`: the files of the string are below `dir`
             let before = all.iter().position(|w| w.as_deref() == Some(opt));
-            return self.after_wrappers(&all[..before.unwrap_or(0)], || self.nested(&text));
+            return self.after_wrappers(&all[..before.unwrap_or(0)], || self.nested(&text, false));
         }
         Verdict::Allow
     }
@@ -454,7 +647,7 @@ impl Guard {
                         None => return Verdict::Opaque,
                     }
                 }
-                self.nested(&text)
+                self.nested(&text, true)
             }
             "rg" | "sort" => {
                 for (k, a) in args.iter().enumerate() {
@@ -1022,7 +1215,7 @@ impl Guard {
             }
         }
         match args.get(i) {
-            Some(Some(script)) if command => self.nested(script),
+            Some(Some(script)) if command => self.nested(script, false),
             _ => Verdict::Allow,
         }
     }
@@ -1043,7 +1236,7 @@ impl Guard {
             }
             if a.contains('c') {
                 return match args.get(i) {
-                    Some(Some(script)) => self.nested(script),
+                    Some(Some(script)) => self.nested(script, false),
                     Some(None) => Verdict::Opaque,
                     None => Verdict::Allow,
                 };
@@ -1060,8 +1253,86 @@ impl Guard {
         Verdict::Allow
     }
 
-    /// A command string that another shell runs.
-    fn nested(&self, text: &str) -> Verdict {
+    /// What a `source` in the words reads, judged as a part of the command list.
+    fn sourced(&self, words: Words) -> Verdict {
+        let Some(sources) = &self.sources else {
+            return Verdict::Allow;
+        };
+        let Some(Some(file)) = source_operand(in_this_shell(words)) else {
+            return Verdict::Allow;
+        };
+        let travel = sources.travel();
+        let mut v = Verdict::Allow;
+        for (path, dir) in source_files(file, &travel.dirs) {
+            if sources.open.contains(&path) {
+                continue;
+            }
+            let Some(text) = read_source(&path) else {
+                continue;
+            };
+            if sources.open.len() >= SOURCE_MAX_DEPTH {
+                if deny_unread(&text, Unread::Name).is_some() {
+                    v = v.join(Verdict::Runtime(format!(
+                        "`{file}' is too many files deep to check"
+                    )));
+                }
+                continue;
+            }
+            v = v.join(self.sourced_text(file, path, dir, &text, travel));
+        }
+        v
+    }
+
+    fn sourced_text(
+        &self,
+        file: &str,
+        path: PathBuf,
+        dir: Option<PathBuf>,
+        text: &str,
+        travel: &Travel,
+    ) -> Verdict {
+        let prog = match parse_source(text) {
+            Ok(p) => p,
+            Err(msg) => {
+                return deny_unread(text, Unread::Syntax(&msg))
+                    .map_or(Verdict::Allow, Verdict::Deny)
+            }
+        };
+        // a relative path was found in `dir`, so that is where the command is
+        let start = match &dir {
+            Some(d) => Travel {
+                dirs: vec![d.clone()],
+                moves: false,
+            },
+            None => travel.clone(),
+        };
+        let mut open = self.sources.as_ref().map_or(Vec::new(), |s| s.open.clone());
+        open.push(path);
+        let inner = Guard {
+            cwd: dir.or_else(|| self.cwd.clone()),
+            runtime: false,
+            moves: start.moves || changes_dir(&prog),
+            depth: self.depth,
+            unrun: true,
+            unverified: Cell::new(None),
+            files: RefCell::new(None),
+            sources: Some(Sources::new(&prog, start, open)),
+        };
+        match inner.whole(&prog) {
+            Verdict::Runtime(what) if what.contains(" (in `") => Verdict::Runtime(what),
+            Verdict::Runtime(what) => Verdict::Runtime(format!("{what} (in `{file}')")),
+            Verdict::Opaque => match deny_unread(text, Unread::Name) {
+                Some(_) => Verdict::Runtime(format!(
+                    "a command name in `{file}' is known only when it runs"
+                )),
+                None => Verdict::Allow,
+            },
+            v => v,
+        }
+    }
+
+    /// A command string that another shell runs, or this one (`eval`).
+    fn nested(&self, text: &str, this_shell: bool) -> Verdict {
         if self.depth >= 4 {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
@@ -1084,6 +1355,11 @@ impl Guard {
                 Some(_) if self.files.borrow().is_none() => None,
                 dir => Some(dir),
             }),
+            sources: self
+                .sources
+                .as_ref()
+                .filter(|_| this_shell)
+                .map(|s| Sources::new(&prog, s.travel().clone(), s.open.clone())),
         };
         match inner.whole(&prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
@@ -1238,7 +1514,7 @@ impl Guard {
                         }
                     }
                 }
-                v = v.join(self.words(&words, false));
+                v = v.join(self.words(&words, false)).join(self.sourced(&words));
                 v.join(self.other_words(&sc.words, &words))
             }
             Command::FuncDef(_, body, _) => self.command(body, false),
@@ -1387,33 +1663,44 @@ impl Guard {
 
 /// True if a command of the list can change the current directory.
 fn changes_dir(p: &Program) -> bool {
-    fn cmd(c: &Command) -> bool {
+    any_simple(p, &mut |sc| match sc.words.first().map(literal) {
+        Some(Some(n)) => matches!(
+            n.as_str(),
+            "cd" | "chdir" | "pushd" | "popd" | "eval" | "." | "source"
+        ),
+        Some(None) => true,
+        None => false,
+    })
+}
+
+/// True if `f` is true for a simple command of the list, also in a compound command or
+/// the body of a function. The order is that of the text.
+fn any_simple(p: &Program, f: &mut dyn FnMut(&SimpleCmd) -> bool) -> bool {
+    fn cmd(c: &Command, f: &mut dyn FnMut(&SimpleCmd) -> bool) -> bool {
         match c {
-            Command::Simple(sc) => match sc.words.first().map(literal) {
-                Some(Some(n)) => matches!(
-                    n.as_str(),
-                    "cd" | "chdir" | "pushd" | "popd" | "eval" | "." | "source"
-                ),
-                Some(None) => true,
-                None => false,
-            },
-            Command::FuncDef(_, body, _) => cmd(body),
+            Command::Simple(sc) => f(sc),
+            Command::FuncDef(_, body, _) => cmd(body, f),
             Command::Compound(comp, _) => match comp {
-                Compound::Brace(p) | Compound::Subshell(p) => changes_dir(p),
+                Compound::Brace(p) | Compound::Subshell(p) => any_simple(p, f),
                 Compound::If { conds, els } => {
-                    conds.iter().any(|(c, b)| changes_dir(c) || changes_dir(b))
-                        || els.as_ref().is_some_and(changes_dir)
+                    conds
+                        .iter()
+                        .any(|(c, b)| any_simple(c, f) || any_simple(b, f))
+                        || els.as_ref().is_some_and(|p| any_simple(p, f))
                 }
-                Compound::While { cond, body, .. } => changes_dir(cond) || changes_dir(body),
-                Compound::For { body, .. } => changes_dir(body),
-                Compound::Case { arms, .. } => arms.iter().any(|(_, b)| changes_dir(b)),
+                Compound::While { cond, body, .. } => any_simple(cond, f) || any_simple(body, f),
+                Compound::For { body, .. } => any_simple(body, f),
+                Compound::Case { arms, .. } => arms.iter().any(|(_, b)| any_simple(b, f)),
                 Compound::Cond { .. } => false,
             },
         }
     }
     p.items.iter().any(|i| {
-        i.andor.first.cmds.iter().any(cmd)
-            || i.andor.rest.iter().any(|(_, pl)| pl.cmds.iter().any(cmd))
+        i.andor.first.cmds.iter().any(|c| cmd(c, f))
+            || i.andor
+                .rest
+                .iter()
+                .any(|(_, pl)| pl.cmds.iter().any(|c| cmd(c, f)))
     })
 }
 
@@ -1861,22 +2148,29 @@ pub fn check(prog: &Program) -> Verdict {
     check_as(prog, false)
 }
 
-/// The check of a sourced file: it goes to another shell as a whole when rush does not
-/// run it, and nothing looks at its words again.
+/// The check of a sourced file that rush is about to take, without the files that it
+/// reads in turn. `check` has judged it as a part of the command too.
 pub fn check_source(prog: &Program) -> Verdict {
     check_as(prog, true)
 }
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
+    let cwd = std::env::current_dir().ok();
+    let start = Travel {
+        dirs: cwd.iter().cloned().collect(),
+        moves: false,
+    };
     let g = Guard {
         unrun,
-        cwd: std::env::current_dir().ok(),
+        cwd,
         runtime: false,
         moves: changes_dir(prog),
         depth: 0,
         unverified: Cell::new(None),
         files: RefCell::new(None),
+        // the caller of `check_source` looks at the files that the file reads
+        sources: (!unrun).then(|| Sources::new(prog, start, Vec::new())),
     };
     g.whole(prog)
 }
@@ -2003,6 +2297,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         unrun: true,
         unverified: Cell::new(None),
         files: RefCell::new(None),
+        sources: None,
     };
     match g.words(&words, false) {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
@@ -2257,6 +2552,7 @@ mod tests {
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
+            sources: None,
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)

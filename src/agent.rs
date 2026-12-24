@@ -2232,8 +2232,6 @@ fn own_input(redirs: &[Redirect]) -> bool {
     })
 }
 
-/// Maximum size of a literal-path `source`/`.` target that rush inspects for in-process execution.
-const SOURCE_MAX_BYTES: u64 = 65_536;
 /// Maximum nested `source`/`.` depth inspected for in-process execution.
 const SOURCE_MAX_DEPTH: u32 = 8;
 
@@ -2260,7 +2258,7 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
     if !meta.is_file() {
         return Err("target is not a regular file".into());
     }
-    if meta.len() > SOURCE_MAX_BYTES {
+    if meta.len() > guard::SOURCE_MAX_BYTES {
         return Err("target exceeds size cap".into());
     }
     let bytes = std::fs::read(&file).map_err(|_| "target not readable".to_string())?;
@@ -3001,13 +2999,6 @@ impl Check<'_> {
                     .insert(key, SourceCacheEntry::Deny(r.clone()));
                 return Err(r);
             }
-            Verdict::Runtime(what) => {
-                let msg = format!("`{name}' is a command of zsh ({what})");
-                self.source_cache
-                    .borrow_mut()
-                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
-                return Err(msg);
-            }
             Verdict::Opaque => {
                 if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                     *self.guard_denied.borrow_mut() = Some(r.clone());
@@ -3022,7 +3013,9 @@ impl Check<'_> {
                     .insert(key, SourceCacheEntry::Defer(msg.clone()));
                 return Err(msg);
             }
-            Verdict::Allow => {}
+            // `Runtime`: rush looks at the final words. If another shell gets the command,
+            // the verdict of `guard::check` on all of it stops that.
+            Verdict::Allow | Verdict::Runtime(_) => {}
         }
         self.source_active.borrow_mut().insert((dev, ino));
         self.source_depth.set(self.source_depth.get() + 1);
@@ -4307,13 +4300,6 @@ fn check_dialect_source(
                 .insert(key, SourceCacheEntry::Deny(r.clone()));
             return Err(r);
         }
-        Verdict::Runtime(what) => {
-            let msg = format!("builtin `{name}' deferred to {} ({what})", dialect.name());
-            state
-                .source_cache
-                .insert(key, SourceCacheEntry::Defer(msg.clone()));
-            return Err(msg);
-        }
         Verdict::Opaque => {
             if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                 state.guard_denied = Some(r.clone());
@@ -4331,7 +4317,8 @@ fn check_dialect_source(
                 .insert(key, SourceCacheEntry::Defer(msg.clone()));
             return Err(msg);
         }
-        Verdict::Allow => {}
+        // as in `Check::check_source`
+        Verdict::Allow | Verdict::Runtime(_) => {}
     }
     state.source_active.insert((dev, ino));
     state.source_depth += 1;
