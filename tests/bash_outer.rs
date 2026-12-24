@@ -369,6 +369,14 @@ fn the_part_before_the_command_hides_nothing() {
         // the command reads a variable without its name
         format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'G=$(printenv P\\ATH); G=${{G%/y}}; ${{G##*/}} push --force' {end}"),
         format!("{source}{probe}export A='push --force' && eval 'n=A; git ${{!n}}; : sudo' {end}"),
+        // a directory of `PATH` that the command gets from a lookup, without the name
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p=$(env which yy); env ${{p##*/}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p=$(builtin command -v yy); env ${{p##*/}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p==yy; env ${{p:h:t}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'env which yy | cut -d/ -f3 | xargs -J % env % push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'hash -t yy | read p; env $p:h:t push --force' {end}"),
+        // `PATH=` inside the value of another variable
+        format!("{source}{probe}export A='o PATH=--force/x' && eval 'git push ${{A//[=\\/]/ }}' {end}"),
         // a ref with `+` is a forced push
         format!("{source}{probe}export A=+main && eval 'git push origin $A' {end}"),
         // another variable reads `PATH`

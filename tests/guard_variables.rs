@@ -308,3 +308,35 @@ fn many_values_are_fast() {
     assert_eq!(env.run("zsh", &script).code, Some(0));
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
+
+/// The look at the values of variables is one more reason to deny: it takes nothing away
+/// from the rules for the words as they are written.
+#[test]
+fn values_take_nothing_from_the_judgement_of_the_words() {
+    let env = Env::new("variables-second-look");
+    denied_when_handed_over(
+        &env,
+        &[
+            "Q=$(cat <<'E'\nmutation { projectDestroy(input:{}){errors} }\nE\n)\n\
+             glab api graphql -f query=\"$Q\"\nA=api; false && gh $A graphql -f query=\"$Z\"",
+        ],
+    );
+    let mutation = "mutation { deleteRepository(input:{repositoryId:\"x\"}){clientMutationId} }";
+    std::fs::write(env.sb.work.join("del.graphql"), mutation).unwrap();
+    std::fs::write(env.sb.work.join("big"), "x".repeat(17 << 20)).unwrap();
+    let read = "gh api graphql -F query=@$B\n".repeat(4);
+    denied_when_handed_over(
+        &env,
+        &[&format!(
+            "B=big\n{read}gh api graphql -F query=@del.graphql"
+        )],
+    );
+}
+
+#[test]
+fn a_sourced_file_with_a_value_is_judged_by_its_text() {
+    let env = Env::new("variables-sourced");
+    let file = "cmd=git; \"$cmd\" status\nif false; then A=--force; git push $A; fi\n";
+    std::fs::write(env.sb.work.join("f.sh"), file).unwrap();
+    env.denied(&[". ./f.sh"]);
+}
