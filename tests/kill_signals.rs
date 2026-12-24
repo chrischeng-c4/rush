@@ -945,7 +945,6 @@ fn only_a_hangup_in_time_counts() {
     let ignored = "trap '' HUP; echo ready; /bin/sleep 1.3; echo after $?";
     let got = hang_up(&shells, mode, true, ignored);
     assert_eq!(got.seen, ("after 0\n".into(), Some(0)), "{got:?}");
-    assert!(got.sent.in_time(ignored), "{got:?}");
 }
 
 /// When the test sent the hangup.

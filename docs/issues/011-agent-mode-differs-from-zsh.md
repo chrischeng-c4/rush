@@ -172,6 +172,6 @@ trap 執行中改變自己時，之後的 signal 依新的設定處理，除了�
 ### 測試
 
 - `tests/agent_zsh.rs`：和 zsh（或 bash）比對固定的指令。
-- `tests/kill_signals.rs`：每個 signal 名稱的 `kill` 與 `trap`，和 zsh、bash、sh 比對。目標只有測試自己啟動的程式。HUP 的測試會記錄送出的時間：電腦太忙、送出時命令可能已經結束的那一次不算，重新執行，最多 5 次。準時送出的結果一律要相同（#281）。
+- `tests/kill_signals.rs`：每個 signal 名稱的 `kill` 與 `trap`，和 zsh、bash、sh 比對。目標只有測試自己啟動的程式。HUP 的測試會記錄送出的時間：電腦太忙、送出時命令可能已經結束的那一次不算，重新執行，連第一次最多共 5 次。準時送出的結果不會因為不同而重跑 Rush（#281）。
 - `tests/agent_zsh_random.rs`：依 seed 產生指令，比對 stdout、stderr、結束狀態、目前資料夾與檔案。短版在一般測試與 CI；長版 `ZSH_SEED=<n> ZSH_CASES=<n> cargo test --release --test agent_zsh_random -- --ignored --nocapture`。rush 自己執行的比例約 45%（其餘是產生器刻意放進的 zsh 形式）。
 
