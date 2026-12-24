@@ -405,7 +405,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         "kill" => {
             io.flush();
             if sh.opts.zsh {
-                return Ok(zsh_kill(args));
+                return Ok(zsh_kill(sh, args));
             }
             let (sig, rest) = match kill_signal(args, sh.opts.sh_echo) {
                 Ok(found) => found,
@@ -536,7 +536,7 @@ fn zsh_kill_signal(args: &[String]) -> Result<(i32, &[String]), String> {
 }
 
 /// `kill` as the builtin of zsh, with no job: Check gives `%n` to zsh.
-fn zsh_kill(args: &[String]) -> i32 {
+fn zsh_kill(sh: &mut Shell, args: &[String]) -> i32 {
     let say = |m: String| zsh::err(Some("kill"), &m, &format!("kill: {m}"));
     let (sig, mut rest) = match zsh_kill_signal(args) {
         Ok(found) => found,
@@ -565,7 +565,12 @@ fn zsh_kill(args: &[String]) -> i32 {
             continue;
         }
         let error = match t.parse::<i32>() {
-            Ok(pid) if unsafe { libc::kill(pid, sig) } == 0 => continue,
+            Ok(pid) if unsafe { libc::kill(pid, sig) } == 0 => {
+                if pid == std::process::id() as i32 {
+                    sh.sent_to_itself(sig);
+                }
+                continue;
+            }
             Ok(_) => sys::errno(),
             // no process has a number that is so large
             Err(_) => libc::ESRCH,
@@ -2567,8 +2572,8 @@ mod tests {
             1
         );
         assert_eq!(ok(run(&mut sh, "kill", &sv(&["999999", "%1"]), &mut io)), 1);
-        assert_eq!(zsh_kill(&sv(&["-s", "CONT", &pid_s])), 0);
-        assert_eq!(zsh_kill(&sv(&["-CONT", "--", &pid_s])), 0);
+        assert_eq!(zsh_kill(&mut sh, &sv(&["-s", "CONT", &pid_s])), 0);
+        assert_eq!(zsh_kill(&mut sh, &sv(&["-CONT", "--", &pid_s])), 0);
 
         // `export`, `readonly`, `set`, `local`, `typeset`, `setopt`
         assert_eq!(ok(run(&mut sh, "export", &sv(&["1bad=x"]), &mut io)), 1);
