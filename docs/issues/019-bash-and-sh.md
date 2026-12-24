@@ -59,6 +59,28 @@ GitHub [#246](https://github.com/chrischeng-c4/rush/issues/246)。真正的 shel
 
 這項檢查只在有不支援的選項時執行。`-c <cmd>`、`-lc <cmd>`、`-c -l <cmd>` 不做額外的解析。
 
+## `-c` 之前或同一個參數裡的選項
+
+GitHub [#268](https://github.com/chrischeng-c4/rush/issues/268)。`bash -ec <cmd>`、`-ce`、`-e -c`、`-o pipefail -c`、`+x -c`、`--norc -c` 和上一節一樣，先經過 guard，再整條交給真正的 shell。以前看到第一個不支援的選項就直接交出去，命令沒有被檢查。
+
+**會多拒絕的命令。** 這些形式由真正的 shell 執行，rush 不能在執行時檢查。所以除了 guard 本來就拒絕的命令，下面兩種也從執行變成拒絕（狀態 126），規則和語法回退相同：
+
+- 執行時才知道目標的刪除，例如 `bash -ec 'rm -rf "$tmp"'`。
+- 讀不懂而且含有受管制字詞的命令，例如 `bash -ec 'eval "$X" # rm -rf dir'`。
+
+**怎麼判斷有沒有 `-c`。** 從第一個不支援的選項開始，用上一節的方法往後讀所有可能是選項的參數：
+
+| 參數 | 讀法 |
+|---|---|
+| `-` 或 `+` 開頭，含有 `c` | 當成有 `-c`。`+c` 在 bash、zsh、dash 都和 `-c` 相同 |
+| `--` 或 `+-` 開頭的長選項，如 `--norc` | 裡面的 `c`、`o` 不是 `-c`、`-o` |
+| `--rcfile`、`--init-file`、`--emulate` | 用掉下一個參數。bash 也接受 `-rcfile`、`-init-file`，zsh 也接受 `+-emulate` |
+| `--`、`-`、`+` | 後面仍可能有選項：`bash --rcfile -- -c <cmd>` 的 `--` 是檔名，`+` 在 bash 不結束選項 |
+
+找到 `-c` 時，從它的下一個參數檢查到最遠可能是命令的參數。找不到時是腳本檔、互動或 `-s`，和以前相同，直接交出去。例如 `bash -e run.sh -c <文字>` 的 `-c` 是腳本的參數，不檢查。
+
+少數沒有 `-c` 的形式有兩種讀法，也會被檢查，例如 `bash -norc run.sh <參數>` 和 `zsh -oerrexit run.sh -c <文字>`。只有這些參數含有受管制的命令時才會被拒絕。
+
 ## 不在範圍
 
 - 新增 in-process 工具（那是 004 至 007）。
