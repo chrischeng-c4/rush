@@ -1101,6 +1101,14 @@ pub fn set_layer(layer: Layer) {
     LAYER.store(pid << 2 | layer as u64, Ordering::Relaxed);
 }
 
+/// The guard stops the command. In the outer shell this is the end of the request: the
+/// prefix does not start.
+pub fn end_outer() {
+    if layer_name(unsafe { libc::getpid() } as u32) == Some("outer") {
+        set_layer(Layer::Request);
+    }
+}
+
 /// `None` in a forked child: its records are not one more request.
 fn layer_name(pid: u32) -> Option<&'static str> {
     let v = LAYER.load(Ordering::Relaxed);
