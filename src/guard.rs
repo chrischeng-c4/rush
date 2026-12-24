@@ -2079,14 +2079,19 @@ impl<'a> Guard<'a> {
     fn simple(&self, source: &[Word], piped: bool) -> Verdict {
         let words: Vec<Option<String>> = source.iter().map(literal).collect();
         if piped {
-            // `... | sh`: the shell runs what the pipe gives it
-            if let Starts::Program {
-                name,
-                args,
-                printed: false,
-                ..
-            } = Self::starts(&words, false)
-            {
+            // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
+            // read in both ways, as in `words`.
+            let env = words.iter().flatten().any(|w| base(w) == "env");
+            for all_env in [false, true] {
+                let Starts::Program {
+                    name,
+                    args,
+                    printed: false,
+                    ..
+                } = Self::starts(&words, all_env)
+                else {
+                    continue;
+                };
                 let script = words[args..].iter().any(|a| {
                     a.as_ref()
                         .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
@@ -2096,6 +2101,9 @@ impl<'a> Guard<'a> {
                     return Verdict::Deny(format!(
                         "`{name}' runs what the pipe gives it; the guard cannot check it"
                     ));
+                }
+                if !env {
+                    break;
                 }
             }
         }
