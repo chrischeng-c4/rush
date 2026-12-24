@@ -3173,6 +3173,39 @@ mod tests {
         assert_eq!(libc::WEXITSTATUS(status), 0, "{status}");
     }
 
+    /// While a file is in the place of descriptor 1, the `EXIT` trap must not write to it.
+    #[test]
+    fn the_trap_after_a_hangup_writes_to_the_output_of_the_shell() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        for value in [false, true] {
+            let mut sh = Shell::new();
+            sh.opts.zsh = true;
+            sh.traps.insert(0, "echo bye".into());
+            let (r, w) = sys::pipe_cloexec().unwrap();
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                sys::dup2(w, 1);
+                signal::set_exit_trap(true);
+                signal::reset(libc::SIGHUP, true);
+                unsafe { libc::raise(libc::SIGHUP) };
+                if value {
+                    sh.zsh_value(":", &[]);
+                } else {
+                    sh.capture(&["/usr/bin/true".into()], &[]);
+                }
+                unsafe { libc::_exit(9) };
+            }
+            sys::close(w);
+            let mut out = String::new();
+            let mut read = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(r) });
+            read.read_to_string(&mut out).unwrap();
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert_eq!((&*out, libc::WEXITSTATUS(status)), ("bye\n", 1), "{value}");
+        }
+    }
+
     #[test]
     fn shell_vars_jobs_traps_pipes_and_external_helpers() {
         let mut sh = Shell::new();

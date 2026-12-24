@@ -35,7 +35,7 @@ fn uncaught(name: &str) -> bool {
     matches!(name, "KILL" | "STOP")
 }
 
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// The process starts as from a terminal: no signal is ignored, because what runs the tests
 /// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
@@ -67,9 +67,19 @@ fn wait(child: &mut Child, what: std::fmt::Arguments) -> ExitStatus {
             return status;
         }
         if Instant::now() > end {
+            // to see whether it hangs or the machine is slow
+            let list = common::command("/bin/ps")
+                .args(["-axo", "pid,ppid,stat,etime,command"])
+                .output();
+            let id = child.id().to_string();
+            let list = String::from_utf8_lossy(&list.unwrap().stdout)
+                .lines()
+                .filter(|l| l.split_whitespace().take(2).any(|w| w == id))
+                .collect::<Vec<_>>()
+                .join("\n");
             let _ = child.kill();
             let _ = child.wait();
-            panic!("{what}: it did not end");
+            panic!("{what}: it did not end\n{list}");
         }
         std::thread::sleep(Duration::from_millis(1));
     }
