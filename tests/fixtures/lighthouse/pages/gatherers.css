@@ -1,2 +1,4 @@
+/* The default font is not the same on all machines, and with it where the elements are. */
+* { font: 16px/20px Arial !important; text-size-adjust: none; }
 .background { width: 100px; height: 50px; background-image: url("/large.png?background"); }
 .never-used { color: red; }

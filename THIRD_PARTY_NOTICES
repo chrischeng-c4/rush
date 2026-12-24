@@ -2308,6 +2308,8 @@ Files in rush:
   src/lighthouse/data/zh-TW.z
   src/lighthouse/driver.rs
   src/lighthouse/gatherers.rs
+  src/lighthouse/images.rs
+  src/lighthouse/instruments.rs
   src/lighthouse/messages.rs
   src/lighthouse/navigation.rs
   src/lighthouse/network.rs
