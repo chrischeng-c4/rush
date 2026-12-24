@@ -25,7 +25,8 @@ fn a_sampler_that_does_not_end_does_not_hold_the_report() {
     std::thread::spawn(move || {
         let mut said = String::new();
         let two = [own.clone(), own.clone()];
-        let limit = Duration::from_secs(2);
+        // wide: on a busy machine `ps` and a new script can take seconds
+        let limit = Duration::from_secs(10);
         report(
             "pid,stat,command",
             &two,
@@ -60,4 +61,20 @@ fn a_sampler_that_does_not_end_does_not_hold_the_report() {
     assert_eq!(pids.len(), 1, "{said}");
     assert!(said.contains("STAT"), "{said}");
     assert!(said.contains("sample 沒有結束"), "{said}");
+}
+
+/// `sample` can also fail at once, for example without the right to read the process.
+#[test]
+fn a_sampler_that_fails_is_named() {
+    let own = std::process::id().to_string();
+    let none = "no-such-program".as_ref();
+    for sampler in ["/usr/bin/false".as_ref(), none] {
+        let mut said = String::new();
+        let one = std::slice::from_ref(&own);
+        let limit = Duration::from_secs(30);
+        report("pid,stat", one, one, Some(sampler), limit, &mut |s| {
+            said.push_str(s)
+        });
+        assert!(said.contains("沒有取樣"), "{sampler:?}: {said}");
+    }
 }
