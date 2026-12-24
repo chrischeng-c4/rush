@@ -39,6 +39,7 @@ mod regex;
 mod rollout;
 mod shell;
 mod sys;
+mod sysgrep;
 mod text;
 mod tools;
 mod zlib_ffi;

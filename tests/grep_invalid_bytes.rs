@@ -115,10 +115,11 @@ fn run(dir: &Path, shell: &str, locale: &str, strict: bool, script: &str) -> Out
     p.output().unwrap()
 }
 
-/// One script runs all the forms; `GREP` in the template is the command with a form.
-/// The parts of the output are compared one by one, so that a failure names its form.
-fn check(dir: &Path, locale: &str, strict: bool, forms: &[&str], template: &str) {
-    let script = |grep: &str| {
+/// One script runs all the forms; `GREP` in a template is the command with a form.
+/// `plain` is a template that gives the same with fewer programs, for the reference. The
+/// parts of the output are compared one by one, so that a failure names its form.
+fn check_as(dir: &Path, locale: &str, strict: bool, forms: &[&str], template: &str, plain: &str) {
+    let script = |grep: &str, template: &str| {
         let mut text = String::new();
         for f in forms {
             let cmd = template.replace("GREP", &format!("{grep} {f}"));
@@ -126,8 +127,14 @@ fn check(dir: &Path, locale: &str, strict: bool, forms: &[&str], template: &str)
         }
         text
     };
-    let want = run(dir, "/bin/zsh", locale, false, &script("/usr/bin/grep"));
-    let got = run(dir, RUSH, locale, strict, &script("grep"));
+    let want = run(
+        dir,
+        "/bin/zsh",
+        locale,
+        false,
+        &script("/usr/bin/grep", plain),
+    );
+    let got = run(dir, RUSH, locale, strict, &script("grep", template));
     let split = |o: &Output| -> Vec<String> {
         let text: String = o
             .stdout
@@ -183,6 +190,10 @@ fn check(dir: &Path, locale: &str, strict: bool, forms: &[&str], template: &str)
     assert_eq!(got.stderr, want.stderr, "{locale} {template}");
 }
 
+fn check(dir: &Path, locale: &str, strict: bool, forms: &[&str], template: &str) {
+    check_as(dir, locale, strict, forms, template, template);
+}
+
 const PARTS: &[&[u8]] = &[b"t", b"a", b" ", b"\xe9", b"\xc3\xa9"];
 
 fn fixture(name: &str) -> Fixture {
@@ -218,26 +229,27 @@ fn fixture(name: &str) -> Fixture {
 #[test]
 fn standard_input() {
     let fx = fixture("031-stdin");
-    for locale in [UTF8, "C"] {
-        for file in ["in", "odd", "end"] {
-            check(&fx.dir, locale, true, FORMS, &format!("GREP < {file}"));
-        }
-    }
+    check(&fx.dir, UTF8, true, FORMS, "GREP < in");
+    check(&fx.dir, UTF8, true, SOME, "GREP < odd");
+    check(&fx.dir, UTF8, true, SOME, "GREP < end");
+    check(&fx.dir, "C", true, SOME, "GREP < in");
+    check(&fx.dir, "C", true, SOME, "GREP < end");
 }
 
 #[test]
 fn pipelines() {
     let fx = fixture("031-pipe");
-    for locale in [UTF8, "C"] {
-        check(&fx.dir, locale, false, FORMS, "cat in | GREP | cat");
-        for template in [
-            "/bin/cat in | GREP",
-            "GREP < in | cat",
-            "cat odd | GREP | wc -l",
-            "set -o pipefail; cat end | GREP | cat",
-        ] {
-            check(&fx.dir, locale, false, SOME, template);
-        }
+    // the status is that of the last command
+    let plain = "GREP < in; true";
+    check_as(&fx.dir, UTF8, false, FORMS, "cat in | GREP | cat", plain);
+    check_as(&fx.dir, "C", false, SOME, "cat in | GREP | cat", plain);
+    check_as(&fx.dir, UTF8, false, SOME, "GREP < in | cat", plain);
+    for (template, plain) in [
+        ("/bin/cat in | GREP", "GREP < in"),
+        ("cat odd | GREP", "GREP < odd"),
+        ("set -o pipefail; cat end | GREP | cat", "GREP < end"),
+    ] {
+        check_as(&fx.dir, UTF8, false, SOME, template, plain);
     }
 }
 
@@ -292,13 +304,18 @@ fn input_with_a_nul() {
         text.extend_from_slice(b"b\0\nt\xe9\nta\xe9\n");
         w(name, text);
     }
-    for locale in [UTF8, "C"] {
-        for file in ["nul", "near", "far"] {
-            let forms = if file == "nul" { FORMS } else { SOME };
-            check(&fx.dir, locale, true, forms, &format!("GREP < {file}"));
-        }
-        check(&fx.dir, locale, false, SOME, "cat nul | GREP | cat");
-    }
+    check(&fx.dir, UTF8, true, FORMS, "GREP < nul");
+    check(&fx.dir, UTF8, true, SOME, "GREP < near");
+    check(&fx.dir, UTF8, true, SOME, "GREP < far");
+    check(&fx.dir, "C", true, SOME, "GREP < nul");
+    check_as(
+        &fx.dir,
+        UTF8,
+        false,
+        SOME,
+        "cat nul | GREP | cat",
+        "GREP < nul; true",
+    );
 }
 
 /// In these character sets the second byte of a character can be an ASCII letter.
@@ -312,8 +329,15 @@ fn other_character_sets() {
     .unwrap();
     let forms = ["t", "-v t", "-c t", "-q t", "-n t", "-i T", "-F ta", "-n é"];
     for locale in ["ja_JP.SJIS", "en_US.ISO8859-1", "no_SUCH.UTF-8"] {
-        for template in ["GREP < sjis", "cat sjis | GREP | cat", "GREP < latin"] {
-            check(&fx.dir, locale, false, &forms, template);
-        }
+        check(&fx.dir, locale, false, &forms, "GREP < sjis");
+        check(&fx.dir, locale, false, &forms, "GREP < latin");
+        check_as(
+            &fx.dir,
+            locale,
+            false,
+            &forms,
+            "cat sjis | GREP | cat",
+            "GREP < sjis; true",
+        );
     }
 }

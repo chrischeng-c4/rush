@@ -6,6 +6,7 @@
 use crate::captools;
 use crate::fs_tools;
 use crate::sys::{self, Io};
+use crate::sysgrep::{self, Judge, Source};
 use crate::text;
 
 const TOOLS: &[&str] = &[
@@ -186,7 +187,7 @@ pub fn stdin_filter(
                 Some(Box::new(move |data, eof, out| {
                     if first {
                         first = false;
-                        g.binary = !g.count && !g.quiet && data.contains(&0);
+                        g.start(data);
                     }
                     let end = cursor.complete(data, eof);
                     g.feed(&data[..end], out);
@@ -1173,6 +1174,7 @@ pub fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
 
 struct Grep {
     needle: Vec<u8>,
+    judge: Judge,
     ci: bool,
     invert: bool,
     count: bool,
@@ -1191,7 +1193,18 @@ impl Grep {
         } else {
             find(line, &self.needle).is_some()
         };
-        m != self.invert
+        (m && self.judge.confirm(line)) != self.invert
+    }
+
+    /// Look at the first piece of the input.
+    fn start(&mut self, data: &[u8]) {
+        if !sysgrep::is_binary(data) {
+            return;
+        }
+        self.binary = !self.count && !self.quiet;
+        if self.judge.binary() {
+            self.needle = sysgrep::literal_of_bytes(&self.needle);
+        }
     }
 
     fn select(&mut self, line: &[u8], io: &mut Io) {
@@ -1235,7 +1248,9 @@ impl Grep {
                     pos = end + 1;
                     continue;
                 }
-                self.select(&data[start..end], io);
+                if self.judge.confirm(&data[start..end]) {
+                    self.select(&data[start..end], io);
+                }
                 pos = end + 1;
             }
             return;
@@ -1262,6 +1277,7 @@ fn grep_args(args: &[String]) -> Option<(Grep, Option<&String>)> {
     }
     let mut g = Grep {
         needle: Vec::new(),
+        judge: Judge::default(),
         ci: false,
         invert: false,
         count: false,
@@ -1305,8 +1321,12 @@ fn grep_args(args: &[String]) -> Option<(Grep, Option<&String>)> {
     if !fixed && pat.bytes().any(|c| b"\\^$.[]*+?(){}|".contains(&c)) {
         return None;
     }
-    if g.ci && !pat.is_ascii() {
+    let locale = text::locale("LC_CTYPE");
+    if !pat.is_ascii() && (g.ci || locale == text::Locale::Other) {
         return None;
+    }
+    if locale != text::Locale::C {
+        g.judge = Judge::new(locale, vec![Source::literal(pat)], g.ci, false);
     }
     g.needle = if g.ci {
         pat.to_ascii_lowercase().into_bytes()
@@ -1314,7 +1334,7 @@ fn grep_args(args: &[String]) -> Option<(Grep, Option<&String>)> {
         pat.clone().into_bytes()
     };
     let file = rest.first();
-    if file.is_some() && text::locale("LC_CTYPE") != text::Locale::C {
+    if file.is_some() && locale != text::Locale::C {
         // the full form checks that the file is in the character set of the locale
         return None;
     }
@@ -1361,14 +1381,12 @@ fn grep(args: &[String], io: &mut Io) -> Option<i32> {
         let got = &chunk[..n as usize];
         if first {
             first = false;
-            if got.contains(&0) {
-                if fd != 0 {
-                    // a binary file: the real grep handles it
-                    sys::close(fd);
-                    return None;
-                }
-                g.binary = !g.count && !g.quiet;
+            if fd != 0 && got.contains(&0) {
+                // a binary file: the real grep handles it
+                sys::close(fd);
+                return None;
             }
+            g.start(got);
         }
         buf.extend_from_slice(got);
         if let Some(p) = got.iter().rposition(|c| *c == b'\n') {
