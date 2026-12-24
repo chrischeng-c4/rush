@@ -3,24 +3,54 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// The names of `kill -l` on macOS. The first one has the number 1.
-const NAMES: [&str; 31] = [
-    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS",
-    "PIPE", "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU",
-    "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2",
+/// The names of `kill -l` on macOS. Linux has other numbers, and no EMT or INFO.
+const SIGNALS: &[(&str, i32)] = &[
+    ("HUP", libc::SIGHUP),
+    ("INT", libc::SIGINT),
+    ("QUIT", libc::SIGQUIT),
+    ("ILL", libc::SIGILL),
+    ("TRAP", libc::SIGTRAP),
+    ("ABRT", libc::SIGABRT),
+    #[cfg(target_os = "macos")]
+    ("EMT", libc::SIGEMT),
+    ("FPE", libc::SIGFPE),
+    ("KILL", libc::SIGKILL),
+    ("BUS", libc::SIGBUS),
+    ("SEGV", libc::SIGSEGV),
+    ("SYS", libc::SIGSYS),
+    ("PIPE", libc::SIGPIPE),
+    ("ALRM", libc::SIGALRM),
+    ("TERM", libc::SIGTERM),
+    ("URG", libc::SIGURG),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("CONT", libc::SIGCONT),
+    ("CHLD", libc::SIGCHLD),
+    ("TTIN", libc::SIGTTIN),
+    ("TTOU", libc::SIGTTOU),
+    ("IO", libc::SIGIO),
+    ("XCPU", libc::SIGXCPU),
+    ("XFSZ", libc::SIGXFSZ),
+    ("VTALRM", libc::SIGVTALRM),
+    ("PROF", libc::SIGPROF),
+    ("WINCH", libc::SIGWINCH),
+    #[cfg(target_os = "macos")]
+    ("INFO", libc::SIGINFO),
+    ("USR1", libc::SIGUSR1),
+    ("USR2", libc::SIGUSR2),
 ];
 
 /// The number of a name in capitals and without `SIG`.
 pub fn number(name: &str) -> Option<i32> {
-    let i = NAMES.iter().position(|n| *n == name)?;
-    Some(i as i32 + 1)
+    SIGNALS.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
 }
 
 /// The name of a number, without `SIG`. The number 0 is the end of the shell.
-pub fn name(signal: i32) -> &'static str {
-    match signal {
-        1..=31 => NAMES[signal as usize - 1],
-        _ => "EXIT",
+pub fn name(signal: i32) -> String {
+    match SIGNALS.iter().find(|(_, i)| *i == signal) {
+        Some((n, _)) => n.to_string(),
+        None if signal == 0 => "EXIT".into(),
+        None => signal.to_string(),
     }
 }
 
@@ -163,44 +193,21 @@ pub fn take_all() -> impl Iterator<Item = i32> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn the_names_have_the_numbers_of_the_system() {
-        for (n, want) in [
-            ("HUP", libc::SIGHUP),
-            ("INT", libc::SIGINT),
-            ("QUIT", libc::SIGQUIT),
-            ("ILL", libc::SIGILL),
-            ("TRAP", libc::SIGTRAP),
-            ("ABRT", libc::SIGABRT),
-            ("EMT", libc::SIGEMT),
-            ("FPE", libc::SIGFPE),
-            ("KILL", libc::SIGKILL),
-            ("BUS", libc::SIGBUS),
-            ("SEGV", libc::SIGSEGV),
-            ("SYS", libc::SIGSYS),
-            ("PIPE", libc::SIGPIPE),
-            ("ALRM", libc::SIGALRM),
-            ("TERM", libc::SIGTERM),
-            ("URG", libc::SIGURG),
-            ("STOP", libc::SIGSTOP),
-            ("TSTP", libc::SIGTSTP),
-            ("CONT", libc::SIGCONT),
-            ("CHLD", libc::SIGCHLD),
-            ("TTIN", libc::SIGTTIN),
-            ("TTOU", libc::SIGTTOU),
-            ("IO", libc::SIGIO),
-            ("XCPU", libc::SIGXCPU),
-            ("XFSZ", libc::SIGXFSZ),
-            ("VTALRM", libc::SIGVTALRM),
-            ("PROF", libc::SIGPROF),
-            ("WINCH", libc::SIGWINCH),
-            ("INFO", libc::SIGINFO),
-            ("USR1", libc::SIGUSR1),
-            ("USR2", libc::SIGUSR2),
-        ] {
-            assert_eq!(number(n), Some(want));
-            assert_eq!(name(want), n);
+    fn the_names_are_those_of_the_system() {
+        let list = std::process::Command::new("/bin/kill").arg("-l").output();
+        let list = String::from_utf8(list.unwrap().stdout).unwrap();
+        let names: Vec<&str> = list.split_whitespace().collect();
+        assert_eq!(names.len(), 31);
+        for (n, i) in names.into_iter().zip(1..) {
+            assert_eq!(number(n), Some(i));
+            assert_eq!(name(i), n);
         }
+    }
+
+    #[test]
+    fn numbers_and_names_at_the_edge() {
         assert_eq!(number("EXIT"), None);
         assert_eq!(name(0), "EXIT");
         for (text, want) in [("0", Some(0)), ("011", Some(11)), ("31", Some(31))] {
