@@ -89,6 +89,26 @@ const [metrics, frames, nodes, isolated, ...rest] = await programs(driver =>
   new FullPageScreenshot().getArtifact({driver: {...driver, networkMonitor}, settings}), () => sizes);
 if (rest.length || nodes !== isolated) throw new Error('unknown screenshot');
 
+const Doctype = await gatherer('dobetterweb/doctype');
+const Inputs = await gatherer('inputs');
+const IFrameElements = await gatherer('iframe-elements');
+const ViewportDimensions = await gatherer('viewport-dimensions');
+const CSSUsage = await gatherer('css-usage');
+const ImageElements = await gatherer('image-elements');
+const inPage = (Gatherer, answer) => one(driver => new Gatherer().getArtifact({driver}), answer);
+// One image that needs no CSS rules and one whose size only the page can tell.
+const image = {
+  src: 'URL', srcset: 'URL 1x', isPicture: false, isCss: false, isInShadowDOM: true,
+  computedStyles: {position: 'static'}, displayedWidth: 1, displayedHeight: 1,
+  node: {boundingRect: {width: 1, height: 1}},
+};
+const [images, naturalSizes, ...more] = await programs(
+  driver => new ImageElements().getArtifact({driver: {...driver, defaultSession: {
+    ...driver.defaultSession, setNextProtocolTimeout() {},
+  }}}),
+  params => (params.expression?.includes('determineNaturalSizes(["URL"]') ? [] : [image]));
+if (more.length || naturalSizes.split('(["URL"],250)').length !== 2) throw new Error('unknown images');
+
 process.stdout.write(JSON.stringify({
   wrapper,
   onNewDocument: {natives, idle: idle.replace(CPU, '<CPU>')},
@@ -104,5 +124,13 @@ process.stdout.write(JSON.stringify({
     metrics,
     frames,
     nodes,
+    doctype: await inPage(Doctype),
+    inputs: await inPage(Inputs),
+    iframes: await inPage(IFrameElements),
+    viewport: await inPage(ViewportDimensions, () => ({})),
+    reflow: (await programs(driver => new CSSUsage().getArtifact({driver}),
+      () => ({ruleUsage: []})))[0],
+    images,
+    naturalSizes,
   },
 }));

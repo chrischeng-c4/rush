@@ -7,32 +7,42 @@
 //! rewritten in Rust for rush.
 
 use super::driver::{none, text, Error, COMMAND};
+use super::instruments::{self, Instruments};
 use super::navigation::{unless_fatal, Page};
 use super::report::object;
 use super::url::Url;
 use super::wait::Quiet;
-use super::{js, link_header, network};
+use super::{images, js, link_header, network};
 use crate::ipc::Json;
 use std::time::{Duration, Instant};
 
-/// In the order of official Lighthouse. The last three are in every report.
-const NAMES: [&str; 7] = [
+/// In the order of official Lighthouse. `NetworkUserAgent`, `Stacks` and
+/// `FullPageScreenshot` are in every report.
+const NAMES: [&str; 19] = [
     "RobotsTxt",
     "AnchorElements",
+    "ConsoleMessages",
+    "CSSUsage",
+    "Doctype",
+    "Inputs",
+    "IFrameElements",
+    "ImageElements",
+    "InspectorIssues",
+    "JsUsage",
     "LinkElements",
+    "MainDocumentContent",
     "MetaElements",
     "NetworkUserAgent",
     "Stacks",
+    "Stylesheets",
+    "ViewportDimensions",
     "FullPageScreenshot",
+    // It leaves the page.
+    "BFCacheFailures",
 ];
 
-/// The artifacts that these audits need. One that fails is an error; its audits fail, and
-/// the run goes on.
-pub(super) fn collect(
-    page: &mut Page,
-    audits: &[String],
-    log: &Json,
-) -> Result<Vec<(String, Json)>, Error> {
+/// The artifacts that a run collects.
+pub(super) fn chosen(page: &Page, audits: &[String]) -> Vec<&'static str> {
     let known = page.texts.data.get("audits");
     let needed = |name: &str| {
         audits.iter().any(|id| {
@@ -42,18 +52,28 @@ pub(super) fn collect(
             needs.iter().any(|need| need.as_str() == Some(name))
         })
     };
-    let names: Vec<&str> = NAMES
+    NAMES
         .into_iter()
         .filter(|name| match *name {
-            "NetworkUserAgent" | "Stacks" => true,
             "FullPageScreenshot" => !page.is_on("disableFullPageScreenshot"),
-            name => needed(name),
+            "NetworkUserAgent" | "Stacks" => true,
+            name => page.takes_all || needed(name),
         })
-        .collect();
+        .collect()
+}
+
+/// The artifacts that these audits need. One that fails is an error; its audits fail, and
+/// the run goes on.
+pub(super) fn collect(
+    page: &mut Page,
+    names: &[&str],
+    heard: &mut Instruments,
+    log: &Json,
+) -> Result<Vec<(String, Json)>, Error> {
     let mut out = Vec::new();
     // A page that is gone or does not answer: nothing more can be collected.
     let mut fatal: Option<Json> = None;
-    for name in names {
+    for &name in names {
         if let Some(error) = &fatal {
             out.push((name.to_string(), error.clone()));
             continue;
@@ -64,12 +84,19 @@ pub(super) fn collect(
             "RobotsTxt" => robots_txt(page),
             "AnchorElements" => anchors(page),
             "LinkElements" => links(page, log),
-            "MetaElements" => {
-                let program = page.driver.programs.program("metas").to_string();
-                page.driver.evaluate(&program)
-            }
+            "MetaElements" => in_page(page, "metas"),
             "NetworkUserAgent" => Ok(user_agent(log)),
             "Stacks" => stacks(page),
+            "ConsoleMessages" | "InspectorIssues" | "JsUsage" => heard.artifact(name, log),
+            "CSSUsage" => instruments::css_usage(page),
+            "Doctype" => in_page(page, "doctype"),
+            "Inputs" => in_page(page, "inputs"),
+            "IFrameElements" => in_page(page, "iframes"),
+            "ImageElements" => images::collect(page),
+            "MainDocumentContent" => instruments::main_document_content(page, log),
+            "Stylesheets" => instruments::stylesheets(page),
+            "ViewportDimensions" => viewport(page),
+            "BFCacheFailures" => instruments::bf_cache_failures(page, log),
             _ => screenshot(page),
         };
         page.timing
@@ -107,6 +134,25 @@ pub(super) fn collect(
         out.push((name.to_string(), artifact));
     }
     Ok(out)
+}
+
+/// What a recorded program of official Lighthouse finds, apart from the JavaScript of the
+/// page.
+fn in_page(page: &mut Page, name: &str) -> Result<Json, Error> {
+    let program = page.driver.programs.program(name).to_string();
+    page.driver.evaluate(&program)
+}
+
+fn viewport(page: &mut Page) -> Result<Json, Error> {
+    let found = in_page(page, "viewport")?;
+    let parts = found.as_object().unwrap_or_default();
+    if parts.iter().any(|(_, part)| part.as_f64().is_none()) {
+        let found = found.to_json_string();
+        return Err(Error::other(format!(
+            "ViewportDimensions results were not numeric: {found}"
+        )));
+    }
+    Ok(found)
 }
 
 fn robots_txt(page: &mut Page) -> Result<Json, Error> {

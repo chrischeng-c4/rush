@@ -125,6 +125,11 @@ pub(super) struct Driver<'a> {
     /// No answer comes later than this.
     pub deadline: Option<Instant>,
     pub context: Context,
+    /// The events of the tab that somebody listens for, and those that came.
+    watched: Vec<&'static str>,
+    heard: Vec<Json>,
+    /// Stacks go on through timers and promises.
+    is_following_async: bool,
     /// What the user should know: a title and a text.
     pub notes: Vec<(&'static str, String)>,
 }
@@ -171,6 +176,9 @@ impl<'a> Driver<'a> {
             load: None,
             deadline: None,
             context: Context::default(),
+            watched: Vec::new(),
+            heard: Vec::new(),
+            is_following_async: false,
             notes: Vec::new(),
         };
         for method in ["Page.enable", "Runtime.enable", "Network.enable"] {
@@ -249,6 +257,61 @@ impl<'a> Driver<'a> {
         Ok(true)
     }
 
+    /// Keep the events of the tab with these names from now on.
+    pub fn watch(&mut self, methods: &[&'static str]) {
+        self.watched.extend(methods);
+    }
+
+    /// Those that came, in their order; they are not kept any more.
+    pub fn unwatch(&mut self, methods: &[&str]) -> Vec<Json> {
+        self.watched.retain(|method| !methods.contains(method));
+        let is_one = |event: &mut Json| methods.contains(&event.get_str("method").unwrap_or(""));
+        self.heard.extract_if(.., is_one).collect()
+    }
+
+    /// Drop those that came so far.
+    pub fn forget(&mut self, method: &str) {
+        self.heard
+            .retain(|event| event.get_str("method") != Some(method));
+    }
+
+    /// The first event with this name that is watched, also one that came before.
+    pub fn wait_for_event(&mut self, method: &str) -> Result<Json, Error> {
+        let until = Instant::now() + COMMAND;
+        loop {
+            let found = self
+                .heard
+                .iter()
+                .find(|e| e.get_str("method") == Some(method));
+            if let Some(event) = found {
+                return Ok(event.clone());
+            }
+            self.check()?;
+            if !self.pump(until)? || Instant::now() >= until {
+                return Err(cdp::Error::Timeout(method.into()).into());
+            }
+        }
+    }
+
+    /// Take the events for this long.
+    pub fn pause(&mut self, time: Duration) -> Result<(), Error> {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            self.check()?;
+            self.pump(until)?;
+        }
+        Ok(())
+    }
+
+    /// `enableAsyncStacks`.
+    pub fn follow_async(&mut self) -> Result<(), Error> {
+        self.is_following_async = true;
+        for (method, params) in async_stacks() {
+            self.call(method, params)?;
+        }
+        Ok(())
+    }
+
     /// Like the crash promise of official Lighthouse.
     pub fn check(&self) -> Result<(), Error> {
         match self.is_crashed {
@@ -267,7 +330,13 @@ impl<'a> Driver<'a> {
         let method = event.get_str("method").unwrap_or_default();
         let params = event.get("params").unwrap_or(&null);
         let is_page = session == self.session;
+        if is_page && self.watched.contains(&method) {
+            self.heard.push(event.clone());
+        }
         match method {
+            "Debugger.paused" if is_page && self.is_following_async => {
+                self.tell("Debugger.resume", none());
+            }
             "Target.attachedToTarget" => self.attached(params),
             "Page.frameNavigated" if is_page => {
                 self.context.id = None;
@@ -281,6 +350,12 @@ impl<'a> Driver<'a> {
                         self.navigations.push(url.into());
                     }
                     self.tell("Target.setAutoAttach", attach());
+                    // Chrome forgets to skip pauses with each navigation.
+                    if self.is_following_async {
+                        for (method, params) in async_stacks() {
+                            self.tell(method, params);
+                        }
+                    }
                 }
             }
             "Page.navigatedWithinDocument" if is_page => {
@@ -463,6 +538,16 @@ impl<'a> Driver<'a> {
             }
         }
     }
+}
+
+fn async_stacks() -> [(&'static str, Json); 3] {
+    let skip = object([("skip", Some(Json::Bool(true)))]);
+    let depth = object([("maxDepth", Some(Json::Int(8)))]);
+    [
+        ("Debugger.enable", none()),
+        ("Debugger.setSkipAllPauses", skip),
+        ("Debugger.setAsyncCallStackDepth", depth),
+    ]
 }
 
 /// Stop every new frame and worker until rush listens to it.
