@@ -74,19 +74,28 @@ impl Request {
     }
 }
 
-/// Is this a log that `requests` can read? If not, official Lighthouse makes no report.
+/// Is this a log that the audits can read? If not, official Lighthouse makes no report.
 pub(super) fn is_log(log: &Json) -> bool {
     let is_event = |event: &Json| {
-        let method = event.get_str("method").unwrap_or_default();
+        let there = |value: Option<&Json>| value.is_some_and(|value| *value != Json::Null);
         let params = event.get("params");
-        let has = |key: &str| params.is_some_and(|params| params.get(key).is_some());
-        event.as_object().is_some()
-            && match method {
-                "Network.requestWillBeSent" => has("request"),
-                "Network.responseReceived" => has("response"),
-                "Page.frameDetached" | "Target.detachedFromTarget" => params.is_some(),
-                _ => !method.starts_with("Network.") || params.is_some(),
+        let part = |name: &str| params.and_then(|params| params.get(name));
+        match event.get_str("method").unwrap_or_default() {
+            "Network.requestWillBeSent" => there(part("request")) && there(part("initiator")),
+            "Network.responseReceived" => there(part("response").and_then(|r| r.get("headers"))),
+            "Runtime.executionContextCreated" => {
+                there(part("context").and_then(|context| context.get("origin")))
             }
+            "Network.requestServedFromCache"
+            | "Network.responseReceivedExtraInfo"
+            | "Network.dataReceived"
+            | "Network.loadingFinished"
+            | "Network.loadingFailed"
+            | "Network.resourceChangedPriority"
+            | "Page.frameDetached"
+            | "Target.detachedFromTarget" => there(params),
+            _ => *event != Json::Null,
+        }
     };
     log.as_array()
         .is_some_and(|events| events.iter().all(is_event))

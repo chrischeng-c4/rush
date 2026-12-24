@@ -83,7 +83,7 @@ pub(super) fn is_error(value: &Json) -> bool {
 }
 
 /// Is there an error with a code that this version does not have? Official Lighthouse cannot
-/// read such artifacts.
+/// read such artifacts. The log is not searched: a server chooses the names of its headers.
 pub(super) fn has_unknown_error(value: &Json, texts: &Texts) -> bool {
     match value {
         Json::Array(items) => items.iter().any(|item| has_unknown_error(item, texts)),
@@ -96,7 +96,7 @@ pub(super) fn has_unknown_error(value: &Json, texts: &Texts) -> bool {
                     .is_none())
                 || entries
                     .iter()
-                    .any(|(_, item)| has_unknown_error(item, texts))
+                    .any(|(name, item)| name != "DevtoolsLog" && has_unknown_error(item, texts))
         }
         _ => false,
     }

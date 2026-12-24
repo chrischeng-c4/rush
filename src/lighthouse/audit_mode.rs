@@ -62,7 +62,7 @@ impl Log {
 /// Without what could act on a terminal.
 fn printable(text: &str) -> String {
     text.chars()
-        .filter(|&c| matches!(c, '\r' | '\n' | '\t') || !js::is_control(c))
+        .filter(|&c| matches!(c, '\n' | '\t') || !js::is_control(c))
         .collect()
 }
 
@@ -79,7 +79,10 @@ pub(super) fn run(run: &Run, cwd: &Path, terminal: bool, env: &[(String, String)
     };
     if terminal {
         stdout = match run.outputs == ["csv"] {
-            true => printable(&stdout),
+            true => {
+                let rows: Vec<String> = stdout.split("\r\n").map(printable).collect();
+                rows.join("\r\n")
+            }
             false => js::for_terminal(&stdout),
         };
     }
@@ -242,11 +245,12 @@ fn load(dir: &Path, log: &mut Log) -> Result<Json, String> {
         .any(|name| dir.join(name).exists())
     {
         let log = read("devtoolslog.json")?;
-        if !network::is_log(&log) {
-            return Err("devtoolslog.json is not a list of DevTools events".into());
-        }
         artifacts.retain(|(name, _)| name != "DevtoolsLog");
         artifacts.push(("DevtoolsLog".into(), log));
+    }
+    let log = artifacts.iter().find(|(name, _)| name == "DevtoolsLog");
+    if log.is_some_and(|(_, log)| !report::is_error(log) && !network::is_log(log)) {
+        return Err("the DevTools log is not a list of the events of a page".into());
     }
     Ok(Json::Object(artifacts))
 }

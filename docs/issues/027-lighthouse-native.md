@@ -319,7 +319,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 **讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。同名的 `.gz` 檔存在時優先讀它（官方的 API 會寫這種檔案）。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。差異在 `extraHeaders` 時不顯示標頭的值。
 
-**損壞的 artifacts。** 報告只有完整與不寫兩種。`artifacts.json` 沒有 `URL` 或 `GatherContext`、`devtoolslog.json` 不是事件的列表，或 artifacts 內有這一版不認得的錯誤代碼時，exit 1，不寫報告；官方在這些情況也會失敗，但訊息是 JavaScript 的 `TypeError`。單一 artifact 缺少 audit 要讀的內容時，只有該 audit 是 `error`，和官方相同，訊息不同；列表中的個別項目缺少欄位（例如 robots 的 `meta` 沒有 `node`）時官方也是 `error`，rush 照常檢查。網頁文字可能含半個字元（單獨的 surrogate），Rust 的字串放不下，換成 U+FFFD。
+**損壞的 artifacts。** 報告只有完整與不寫兩種。`artifacts.json` 沒有 `URL` 或 `GatherContext`、`devtoolslog.json` 不是事件的列表或事件缺少要讀的內容，或 artifacts 內有這一版不認得的錯誤代碼時，exit 1，不寫報告；官方在這些情況幾乎都會失敗，但訊息是 JavaScript 的 `TypeError`；少數它用不到的殘缺事件不影響官方，rush 仍拒絕。Chrome 產生的紀錄不會有這種事件。單一 artifact 缺少 audit 要讀的內容時，只有該 audit 是 `error`，和官方相同，訊息不同；列表中的個別項目缺少欄位（例如 robots 的 `meta` 沒有 `node`）時官方也是 `error`，rush 照常檢查。網頁文字可能含半個字元（單獨的 surrogate），Rust 的字串放不下，換成 U+FFFD。
 
 **輸出。** 與官方相同：
 
