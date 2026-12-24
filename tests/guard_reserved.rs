@@ -307,6 +307,8 @@ fn shell_behind_a_prefix_in_a_pipe() {
         "echo 'sudo true' | time ! sh",
         "echo 'sudo true' | env A=b sh",
         "echo 'sudo true' | env -u command -v sh",
+        "echo 'sudo true' | env -vu command -v sh",
+        "echo 'sudo true' | env -vu X sh",
         "echo 'sudo true' | repeat 1 sh",
         "echo 'sudo true' | coproc sh",
     ]);
