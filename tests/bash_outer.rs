@@ -355,6 +355,8 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{source}{probe}export A=\"${{NONE:-{sudo}}}\" && eval '$A' {end}"),
         // `/git` at the end of a path is a program
         format!("{source}{probe}export PATH=/a/b:{} && eval '${{PATH##*:}} push --force' {end}", c.path("bin/git")),
+        // a command that reads `PATH` can take a directory out of it
+        format!("{source}{probe}export PATH=$PATH:/git/x && eval 'P=${{PATH%/x}}; ${{P##*/}} push --force' {end}"),
         // `set -x` runs what is in the prompt
         format!("{source}{probe}export PS4=\"\\$({sudo})\" && eval 'set -x; true' {end}"),
         // here bash 3.2 takes the backslash as a part of the character before it

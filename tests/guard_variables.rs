@@ -162,6 +162,11 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
     denied_when_handed_over(&env, &scripts);
     env.denied(&scripts);
     // another shell always runs an `eval`
+    env.denied(&[
+        "eval 'cd ..'; sh -c 'rm -f outside/victim'",
+        "d=..; eval \"cd $d\"; sh -c 'rm -f outside/victim'",
+        "emulate zsh -c 'cd ..; sh -c \"rm -f outside/victim\"'",
+    ]);
     env.denied(&["mkdir -p sub; cd sub; eval 'rm -f old'"]);
     // rush knows the directory when it starts the shell
     std::fs::create_dir_all(env.sb.work.join("sub")).unwrap();
@@ -171,6 +176,9 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
         &[
             ("cd sub; sh -c 'rm -f old'", "RAN rm -f old\n"),
             ("cd sub; sh -c 'git rm old'", "RAN git rm old\n"),
+            // the string is no change of the directory by itself
+            ("eval 'rm -f old'", "RAN rm -f old\n"),
+            ("eval 'echo a >/dev/null'; sh -c 'rm -f old'", "RAN rm -f old\n"),
             (
                 "cd sub; sh -c 'git rm old'; typeset -i q=1",
                 "RAN git rm old\n",
@@ -249,7 +257,7 @@ fn many_values_are_fast() {
     for name in &names {
         script.push_str(&format!("for {name} in a b c d e f; do true; done; "));
     }
-    script.push_str(&"git log $");
+    script.push_str("git log $");
     script.push_str(&names.join(" $"));
     script.push_str("; typeset -i q=1");
     let start = std::time::Instant::now();
