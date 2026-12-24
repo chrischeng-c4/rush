@@ -774,6 +774,10 @@ fn child_that_gets_a_signal() {
         );
         libc::umask(0o027);
     }
+    if how.starts_with("zsh") {
+        crate::signal::set_exit_trap(how == "zsh-trap");
+        crate::signal::reset(signal, true);
+    }
     let a = repo.work().join("a");
     let hook = move |_: &str, _: &str| {
         if left == 0 {
@@ -787,6 +791,20 @@ fn child_that_gets_a_signal() {
     };
     let ran = hook::with(hook, || repo.native("", SWITCH)).expect("native");
     assert_eq!(ran.status, 0);
+}
+
+/// A shell that stands for zsh has a handler of its own for the hangup (issue 215).
+#[test]
+fn a_hangup_in_zsh_changes_nothing() {
+    let repo = Repo::new(STEPS, "");
+    let before = repo.exact();
+    let last = steps().len() - 1;
+    let out = signal_at(&repo, last, libc::SIGHUP, "zsh");
+    assert_eq!(repo.exact(), before);
+    assert_eq!(out.status.code(), Some(1), "{}", out.status);
+    // the shell ends later, after its `EXIT` trap
+    signal_at(&repo, last, libc::SIGHUP, "zsh-trap");
+    assert_eq!(repo.exact(), before);
 }
 
 #[test]

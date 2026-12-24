@@ -14,7 +14,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -69,12 +69,12 @@ fn wait(child: &mut Child, what: std::fmt::Arguments) -> ExitStatus {
         if Instant::now() > end {
             // to see whether it hangs or the machine is slow
             let list = common::command("/bin/ps")
-                .args(["-axo", "pid,ppid,stat,etime,command"])
+                .args(["-axo", "pid,ppid,pgid,stat,etime,command"])
                 .output();
             let id = child.id().to_string();
             let list = String::from_utf8_lossy(&list.unwrap().stdout)
                 .lines()
-                .filter(|l| l.split_whitespace().take(2).any(|w| w == id))
+                .filter(|l| l.split_whitespace().take(3).any(|w| w == id))
                 .collect::<Vec<_>>()
                 .join("\n");
             let _ = child.kill();
@@ -807,11 +807,14 @@ fn a_hangup_ends_rush_while_it_waits() {
             if wait_for == "x=$(<fifo)" && mode != Mode::Agent {
                 continue;
             }
+            // not every macOS has it, and then rush does not know it either
+            if wait_for.starts_with("timeout") && !Path::new("/usr/bin/timeout").exists() {
+                common::skipped("no /usr/bin/timeout");
+                continue;
+            }
             for trap in ["", "trap 'echo bye $?' EXIT; "] {
                 let script = format!("{trap}echo ready; {wait_for}; echo after");
-                // not every macOS has `timeout`
-                let zsh = script.replace("timeout 60 ", "");
-                let want = hang_up(shells, mode, false, &zsh);
+                let want = hang_up(shells, mode, false, &script);
                 assert_eq!(want.1, Some(1), "{mode:?} {script}");
                 let got = hang_up(shells, mode, true, &script);
                 if want != got {
@@ -854,9 +857,15 @@ fn a_trapped_hangup_does_not_end_the_shell() {
                     let got = hang_up(shells, mode, true, &script);
                     (want.join().unwrap(), got)
                 });
-                assert_eq!(want.1, Some(0), "{mode:?} {script}");
-                if want != got {
-                    bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
+                // bash is not the same each time: a signal near its `fork` can also run the
+                // trap in the child. So rush, which runs once, must do what the shell can do.
+                let mut wants = vec![want];
+                while !wants.contains(&got) && wants.len() < 3 {
+                    wants.push(hang_up(shells, mode, false, &script));
+                }
+                assert!(wants.iter().all(|w| w.1 == Some(0)), "{mode:?} {script}");
+                if !wants.contains(&got) {
+                    bad.push(format!("{mode:?} {script}: {wants:?} {got:?}"));
                 }
             }
         }
