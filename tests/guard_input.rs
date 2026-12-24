@@ -170,7 +170,7 @@ fn harmless_input_of_a_shell() {
 fn here_document_for_another_program() {
     let env = Env::new("input-data");
     env.as_zsh(&[
-        "cat <<'EOF'\nsudo true\nrm -rf /tmp/x\nEOF",
+        "cat <<'EOF'\nsudo true\nrm -rf ../outside/victim\nEOF",
         "cat <<EOF\nsudo true $HOME\nEOF",
         "cat <<'EOF' > out.sh\nsudo true\nEOF\ncat out.sh",
         "cat <<< 'sudo true'",
