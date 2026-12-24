@@ -53,7 +53,7 @@ pub(crate) struct Invocation {
 }
 
 /// One shell word: bare (no quote, no space) or in single quotes.
-fn take_word(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     if let Some(rest) = s.strip_prefix('\'') {
         let end = rest.find('\'')?;
         return Some((rest[..end].to_string(), &rest[end + 1..]));
@@ -74,7 +74,7 @@ fn take_word(s: &str) -> Option<(String, &str)> {
 }
 
 /// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
-fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = s;
     loop {
@@ -511,7 +511,7 @@ fn strip_stdin_null_suffix(s: &str) -> Option<&str> {
         .or_else(|| s.strip_prefix(" </dev/null"))
 }
 
-fn parse_invocation(s: &str) -> Option<Invocation> {
+pub(crate) fn parse_invocation(s: &str) -> Option<Invocation> {
     let trimmed = s.trim_end_matches([' ', '\t', '\r', '\n']);
     let mut rest = trimmed;
     let mut snapshot = None;
@@ -4823,177 +4823,6 @@ fn starts_prefix(text: &str) -> bool {
 
 const OUTER_REASON: &str = "the outer shell of a tool request";
 
-/// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
-const OUTER_RESTORE: [&str; 2] = [
-    r#"${BASH_VERSINFO+false}${ZSH_VERSION+false} || { \builtin [ "$PWD" = "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin [ ! -d "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin cd -P -- "$__CLAUDE_CC_RETURN_TO" >/dev/null || \builtin exit 126; \builtin unset -v __CLAUDE_CC_RETURN_TO; }; "#,
-    r#"\builtin [ "$PWD" = "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin [ ! -d "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin cd -P -- "$__CLAUDE_CC_RETURN_TO" >/dev/null || \builtin exit 126; \builtin unset -v __CLAUDE_CC_RETURN_TO; "#,
-];
-
-/// The text only restores the directory and starts this rush as the prefix, with a request
-/// that `run` gives to the guard. So the shim need not look at it, and the guard's rules
-/// for a text cannot: they see the `rm` of the probe in the quotes, next to `"$PWD"`.
-///
-/// Every byte of the text must be known. Anything else has the usual rules.
-fn is_known_outer(text: &str) -> bool {
-    let rest = OUTER_RESTORE
-        .iter()
-        .find_map(|r| text.strip_prefix(r))
-        .unwrap_or(text);
-    if !rest.starts_with(['/', '\'']) {
-        return false;
-    }
-    let quoted = rest.starts_with('\'');
-    let Some((program, rest)) = take_word(rest) else {
-        return false;
-    };
-    // a word without quotes can be a pattern
-    if !program.starts_with('/') || !(quoted || program.bytes().all(is_plain_byte)) {
-        return false;
-    }
-    let request = if program.ends_with("/rush-agent") {
-        rest.strip_prefix(' ')
-    } else {
-        rest.strip_prefix(" --agent-prefix ")
-    };
-    let Some((request, "")) = request.and_then(take_eval_arg) else {
-        return false;
-    };
-    is_checked_request(&request)
-        && std::env::current_exe().is_ok_and(|exe| same_file(&program, &raw::os_string(exe)))
-}
-
-/// `run` knows the form of the request, so the guard checks its command. It takes the
-/// part before the command more loosely than a shell does, and may give it to bash with
-/// no look at it. So here that part must be plain: it starts nothing, a shell finds the
-/// same command after it, and the guard sees the directory and home that the command has.
-fn is_checked_request(text: &str) -> bool {
-    let Some(parsed) = parse_invocation(text) else {
-        return false;
-    };
-    if let Some(file) = &parsed.snapshot {
-        let named = file
-            .rsplit_once("/shell-snapshots/")
-            .is_some_and(|(_, name)| name.starts_with("snapshot-") && !name.contains('/'));
-        // without quotes the word can be a pattern, a list or a comment
-        let one_file = file.bytes().all(is_plain_byte)
-            || text.matches(file.as_str()).count() == text.matches(&format!("'{file}'")).count();
-        if !(named && file.starts_with('/') && one_file) {
-            return false;
-        }
-    }
-    parsed.preamble.iter().all(|item| {
-        if let Some(body) = item
-            .strip_prefix("export ")
-            .or_else(|| item.strip_prefix("unset "))
-        {
-            return is_plain_variables(body);
-        }
-        // the rm-guard, whose every word `strip_rm_guard_preamble` knows, or a default
-        // value: `{ test -n "${A-}" || export A=...; }`
-        match item.split_once(" || export ") {
-            Some((_, body)) => body.strip_suffix("; }").is_some_and(is_plain_variables),
-            None => item.starts_with("{ ") && item.contains("/rm' "),
-        }
-    })
-}
-
-/// A byte that means itself in a word without quotes, at any place in it.
-fn is_plain_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"/_.-+@%,".contains(&b)
-}
-
-/// The arguments of `export` or `unset`: names, and values that start no command. No name
-/// changes where the guard finds a file.
-fn is_plain_variables(body: &str) -> bool {
-    let b = body.as_bytes();
-    let name_end = |mut i: usize| {
-        while b
-            .get(i)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-        {
-            i += 1;
-        }
-        i
-    };
-    let mut i = 0;
-    while i < b.len() {
-        if matches!(b[i], b' ' | b'\t') {
-            i += 1;
-            continue;
-        }
-        if b[i..].starts_with(b"-v ") {
-            i += 3;
-            continue;
-        }
-        let end = name_end(i);
-        let name = &body[i..end];
-        if !parser::is_name(name) || matches!(name, "HOME" | "CDPATH") {
-            return false;
-        }
-        i = end;
-        match b.get(i) {
-            None | Some(b' ' | b'\t') => continue,
-            Some(b'=') => i += 1,
-            Some(_) => return false,
-        }
-        let mut quoted = false;
-        // in `${NAME-...}`
-        let mut nested = false;
-        while let Some(&c) = b.get(i) {
-            match c {
-                b' ' | b'\t' if !quoted => break,
-                b'"' if !nested => quoted = !quoted,
-                b'\'' if !quoted => match body[i + 1..].find('\'') {
-                    Some(n) => i += n + 1,
-                    None => return false,
-                },
-                b'\\' if !nested => match b.get(i + 1) {
-                    Some(n) if *n != b'\n' && n.is_ascii() => i += 1,
-                    _ => return false,
-                },
-                b'}' if nested => nested = false,
-                b'$' => {
-                    let brace = b.get(i + 1) == Some(&b'{');
-                    let start = i + 1 + usize::from(brace);
-                    let end = name_end(start);
-                    if !parser::is_name(&body[start..end]) {
-                        return false;
-                    }
-                    i = end;
-                    if brace {
-                        // a value inside a value has no use, and an unquoted one has a
-                        // word that this does not read
-                        if nested || !quoted {
-                            return false;
-                        }
-                        let op = &body[end..];
-                        let Some(n) = [":-", ":+", "-", "+"].iter().find(|o| op.starts_with(**o))
-                        else {
-                            if !op.starts_with('}') {
-                                return false;
-                            }
-                            i += 1;
-                            continue;
-                        };
-                        nested = true;
-                        i += n.len();
-                    }
-                    continue;
-                }
-                b'"' | b'`' | b'\\' => return false,
-                b'\'' if nested => return false,
-                _ if quoted || is_plain_byte(c) || matches!(c, b':' | b'=' | b'~') => {}
-                _ => return false,
-            }
-            i += 1;
-        }
-        if quoted || nested {
-            return false;
-        }
-    }
-    true
-}
-
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         crate::ipc::set_layer(Layer::Bypass);
@@ -5031,7 +4860,8 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
     let cmd_str = &*raw::text(raw[i].as_bytes());
-    if dialect != Dialect::Zsh && raw.get(i + 1).is_none() && is_known_outer(cmd_str) {
+    if dialect != Dialect::Zsh && raw.get(i + 1).is_none() && crate::agent_outer::is_known(cmd_str)
+    {
         crate::ipc::set_layer(Layer::Outer);
         exec_real_shell(dialect, raw, OUTER_REASON);
     }

@@ -173,20 +173,23 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 
 `SHELL` 是 rush 的 bash shim 時，外層以前用一般規則檢查。外層的 `"$PWD"` 等部分不是固定文字，引號裡的內層又有 rm-guard 自測的 `rm`，所以 guard 認為讀不懂而拒絕，狀態 126。連 `true` 也不能執行。0.8.1 就有這個問題，sh shim 也一樣。
 
-現在 bash 與 sh shim 認得外層，直接交給真正的 shell，由 `rush-agent` 檢查請求。跳過檢查的條件是整段文字完全符合，而且 `rush-agent` 一定會檢查命令：
+現在 bash 與 sh shim 認得外層，直接交給真正的 shell，由 `rush-agent` 檢查請求。[程式](../../src/agent_outer.rs)從第一個 byte 讀到最後一個，每一段都要是下表的形式，而且讀出的命令要和 `rush-agent` 檢查的相同：
 
 | 部分 | 條件 |
 |---|---|
 | 還原工作目錄 | 和 Claude Code 2.1.348 或 2.1.358 的文字逐字相同，或沒有這一段 |
 | prefix | 絕對路徑，和這個 shim 是同一個執行檔。名稱是 `rush-agent`，或後面有 `--agent-prefix` |
-| 內層 | 一個引號字串，`rush-agent` 認得它的形式 |
+| 內層的固定部分 | bash 版本檢查、關閉選項、移除名稱、rm-guard、`eval`、寫回目錄，都和 Claude Code 的文字相同。選項只限它關閉的那幾個 |
 | snapshot | 有引號或只有一般字元的絕對路徑，在 `shell-snapshots` 裡，名稱以 `snapshot-` 開頭 |
-| 內層的變數 | `export`、`unset` 只有名稱和固定形式的值：引號字串、一般字元、`$NAME`、引號裡的 `"${NAME-…}"` 等。不能有註解、`$(…)`、反引號或重導，也不能改 `HOME`、`CDPATH` |
-| 內層的 `cd` | 不能有，因為 guard 會用錯誤的目錄判斷命令 |
+| `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`BASH_ENV`、`RUSH_*` |
+| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡 |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
-內層的條件比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後整段文字交給 bash，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解會讓兩邊讀到不同的命令。
+這比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後可能把整段文字交給 bash 或 zsh，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解，或 `export` 之後的換行，會讓兩邊讀到不同的命令。
 
-任何一項不符就照一般規則檢查，和以前相同。因此 `CLAUDE_ENV_FILE` 有行尾註解或 `$(…)` 時，bash 的請求仍會被拒絕。Claude Code 改變外層的文字時，bash 會再次拒絕這些請求，需要更新這裡的文字。
+任何一項不符就照一般規則檢查，和以前相同，有 rm-guard 時就是拒絕。因此下列情況 bash 的請求仍不能執行：
+
+- Claude Code 改變了外層或內層的文字。這時要更新這裡的形式。
+- `CLAUDE_ENV_FILE` 有上表以外的內容，例如行尾註解、`$(…)`、小寫的名稱，或沒有引號的 `?` 與非 ASCII 文字。
 
 **限制。** 內層交給 bash 執行的請求（有 bash snapshot），刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。rush 沒有 bash 的規則，不能在執行時檢查，這和以前相同。沒有 snapshot 時，內層和 zsh 外層一樣由 rush 執行，檔案移到垃圾桶。
