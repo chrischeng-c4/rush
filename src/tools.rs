@@ -1124,6 +1124,15 @@ fn touch(args: &[String], io: &mut Io) -> Option<i32> {
 
 // ---------- grep ----------
 
+/// The first place of a byte. `memchr` of the system is much faster than a loop.
+pub fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
+    let p = unsafe { libc::memchr(hay.as_ptr().cast(), byte.into(), hay.len()) };
+    (!p.is_null()).then(|| p as usize - hay.as_ptr() as usize)
+}
+
+/// The bytes that `find` looks at one by one before it calls `memchr`.
+const NEAR: usize = 16;
+
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 {
@@ -1136,7 +1145,12 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let last_start = hay.len() - n;
     let mut i = 0;
     while i <= last_start {
-        let p = hay[i..=last_start].iter().position(|c| *c == first)?;
+        // a call for each place costs more than a loop if the byte is frequent
+        let (near, far) = hay[i..=last_start].split_at(NEAR.min(last_start - i + 1));
+        let p = match near.iter().position(|c| *c == first) {
+            Some(p) => p,
+            None => near.len() + find_byte(far, first)?,
+        };
         i += p;
         if hay[i + 1..i + n] == needle[1..] {
             return Some(i);
@@ -1238,11 +1252,7 @@ impl Grep {
                     .rposition(|c| *c == b'\n')
                     .map(|p| pos + p + 1)
                     .unwrap_or(pos);
-                let end = data[k..]
-                    .iter()
-                    .position(|c| *c == b'\n')
-                    .map(|p| k + p)
-                    .unwrap_or(data.len());
+                let end = find_byte(&data[k..], b'\n').map_or(data.len(), |p| k + p);
                 if end < k + self.needle.len() {
                     // the match crosses a line end: it is not a match
                     pos = end + 1;
@@ -1256,11 +1266,7 @@ impl Grep {
             return;
         }
         while pos < data.len() && !self.stop {
-            let end = data[pos..]
-                .iter()
-                .position(|c| *c == b'\n')
-                .map(|p| pos + p)
-                .unwrap_or(data.len());
+            let end = find_byte(&data[pos..], b'\n').map_or(data.len(), |p| pos + p);
             self.lineno += 1;
             let line = &data[pos..end];
             if self.hit(line) {

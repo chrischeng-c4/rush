@@ -6,7 +6,8 @@
 //! for `grep` such a line does not match. How far it reads depends on the engine, so the
 //! engine itself answers here. It is asked only for a line that the search of rush takes
 //! for a match: a line with no match there has none in `grep` either. The exception is a
-//! named set such as `[[:alpha:]]`, which has only ASCII in rush.
+//! set that has more characters in the system than in rush, where it has only ASCII:
+//! `[[:alpha:]]`, and with `-i` each set (`[k]` has the Kelvin sign too).
 
 use crate::text::Locale;
 use std::cell::OnceCell;
@@ -54,8 +55,8 @@ pub struct Judge {
     icase: bool,
     /// `-o`: `regexec` gives the place of the match, and reads on to find it.
     places: bool,
-    /// A pattern has a named set.
-    named: bool,
+    /// A set of a pattern can have more characters than in rush.
+    wider: bool,
     sources: Vec<Source>,
     engine: OnceCell<Option<engine::Engine>>,
 }
@@ -66,7 +67,9 @@ impl Judge {
             locale: Some(locale),
             icase,
             places,
-            named: sources.iter().any(|s| !s.literal && s.text.contains("[:")),
+            wider: sources
+                .iter()
+                .any(|s| !s.literal && s.text.contains(if icase { "[" } else { "[:" })),
             sources,
             engine: OnceCell::new(),
         }
@@ -81,15 +84,10 @@ impl Judge {
     /// of rush.
     pub fn engine(&self, line: &[u8], found: bool) -> Option<&engine::Engine> {
         let locale = self.locale?;
-        if !found && !self.named {
+        if (!found && !self.wider) || line.is_ascii() {
             return None;
         }
-        let sure = if locale == Locale::Utf8 && !self.named {
-            std::str::from_utf8(line).is_ok()
-        } else {
-            line.is_ascii()
-        };
-        if sure {
+        if locale == Locale::Utf8 && !self.wider && std::str::from_utf8(line).is_ok() {
             return None;
         }
         self.engine

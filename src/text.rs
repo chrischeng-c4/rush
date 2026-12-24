@@ -9,7 +9,7 @@
 use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
 use crate::sysgrep::{self, Judge, Source};
-use crate::tools::{find as find_bytes, find_ci, is_dir, is_reg, msg, open_read, stat};
+use crate::tools::{find as find_bytes, find_byte, find_ci, is_dir, is_reg, msg, open_read, stat};
 use std::collections::VecDeque;
 use std::ffi::CString;
 
@@ -454,11 +454,7 @@ impl Grep {
     fn lines(&mut self, st: &mut GrepFile, data: &[u8], io: &mut Io) {
         let mut pos = 0;
         while pos < data.len() && !st.stop && !io.failed {
-            let end = data[pos..]
-                .iter()
-                .position(|c| *c == b'\n')
-                .map(|p| pos + p)
-                .unwrap_or(data.len());
+            let end = find_byte(&data[pos..], b'\n').map_or(data.len(), |p| pos + p);
             self.line(st, &data[pos..end], io);
             pos = end + 1;
         }
