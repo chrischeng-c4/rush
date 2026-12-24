@@ -101,6 +101,11 @@ impl Fixture {
         c
     }
 
+    /// 寫入命令的副本從這裡複製。
+    fn source(&self) -> PathBuf {
+        self.root.join("fx")
+    }
+
     /// 寫入之後的 index、refs、worktree 與檔案，由官方 git 讀出。
     fn state(&self, dir: &Path) -> Vec<u8> {
         let mut all = b"\n--- state\n".to_vec();
@@ -140,7 +145,7 @@ impl Fixture {
         );
         let dir = self.root.join(if writes { slot } else { "fx" });
         if writes {
-            copy(&self.root.join("fx"), &dir);
+            copy(&self.source(), &dir);
         }
         let mut c = if rush {
             let mut c = self.command(Path::new(common::RUSH));
@@ -170,6 +175,34 @@ fn copy(from: &Path, to: &Path) {
             std::fs::copy(e.path(), next).unwrap();
         }
     }
+}
+
+/// 每個檔案與目錄的修改時間。目錄中建了又刪的檔案（例如 `index.lock`）也看得出來。
+fn modified(path: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    let mut all = vec![(path.to_path_buf(), meta.modified().unwrap())];
+    if meta.is_dir() {
+        for e in std::fs::read_dir(path).unwrap() {
+            all.extend(modified(&e.unwrap().path()));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// 複製的來源在測試期間不能有任何改動，否則同時進行的複製會讀到做到一半的內容。
+fn assert_untouched(path: &Path, before: &[(PathBuf, std::time::SystemTime)]) {
+    let after = modified(path);
+    let changed: BTreeSet<&PathBuf> = before
+        .iter()
+        .filter(|e| !after.contains(e))
+        .chain(after.iter().filter(|e| !before.contains(e)))
+        .map(|e| &e.0)
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "a command changed what is copied: {changed:#?}"
+    );
 }
 
 /// 依序分給多個執行緒，回傳不是空的訊息。
@@ -260,6 +293,7 @@ fn every_command_has_a_scope_and_every_claim_is_in_the_inventory() {
 #[test]
 fn every_claimed_form_runs_in_rush_and_matches_official_git() {
     let f = Fixture::new("claims");
+    let source = modified(&f.source());
     let wrong = check(&table::claims(), |i, c| {
         let args: Vec<&str> = c.example.split(' ').collect();
         let rush = f.run(&format!("c{i}"), &args, true);
@@ -276,6 +310,7 @@ fn every_claimed_form_runs_in_rush_and_matches_official_git() {
         }
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_untouched(&f.source(), &source);
 }
 
 /// 16 個命令的基本形式，逐一加上清單中的參數。
@@ -331,6 +366,7 @@ fn every_option_that_rush_runs_is_claimed() {
     let claims = table::claims();
     let claimed: BTreeSet<table::Key> = claims.iter().map(|c| c.key.clone()).collect();
     let f = Fixture::new("reverse");
+    let source = modified(&f.source());
     let mut forms: Vec<(table::Key, String)> = Vec::new();
     for example in BASES {
         let path = example.split(' ').take(if example.starts_with("worktree") {
@@ -376,6 +412,7 @@ fn every_option_that_rush_runs_is_claimed() {
         "not in claims.tsv:\n{}",
         missing.join("\n")
     );
+    assert_untouched(&f.source(), &source);
 }
 
 #[test]
