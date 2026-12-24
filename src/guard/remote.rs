@@ -320,7 +320,8 @@ fn read(file: &str, dir: Option<&Path>) -> Option<Content> {
     if file == "-" || file.is_empty() {
         return None;
     }
-    let path = Path::new(file);
+    let file = crate::raw::os(file);
+    let path = Path::new(&*file);
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {

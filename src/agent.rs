@@ -28,6 +28,7 @@ use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::parser;
 use crate::pattern;
+use crate::raw;
 use crate::shell::{flow_status, Flow, Shell};
 use crate::sys;
 use crate::zsh;
@@ -977,8 +978,7 @@ fn removes_grep_alias(text: &str) -> bool {
 }
 
 fn cache_dir() -> Option<String> {
-    let base = std::env::var("TMPDIR")
-        .ok()
+    let base = raw::var("TMPDIR")
         .filter(|d| d.starts_with('/'))
         .unwrap_or_else(|| "/tmp".into());
     let dir = format!("{}/rush-agent-{}", base.trim_end_matches('/'), unsafe {
@@ -1028,12 +1028,11 @@ fn load_index(snapshot: &str) -> Index {
         // zsh goes on without the snapshot (`source ... || true`)
         return Index::empty();
     }
-    let home = std::env::var("HOME")
-        .ok()
+    let home = raw::var("HOME")
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 9 {} {} {} {} {} {home}",
+        "rush-agent-index 10 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -1097,7 +1096,7 @@ fn load_index(snapshot: &str) -> Index {
         }
     }
     let text = match read_file(snapshot, false) {
-        Some((data, _)) => String::from_utf8_lossy(&data).into_owned(),
+        Some((data, _)) => raw::string(data),
         None => return Index::empty(),
     };
     let idx = build_index(&text, &home);
@@ -1299,7 +1298,7 @@ pub fn print_grep_hash(snapshot: &str) -> i32 {
 
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
     let stat = |p: &str| {
-        let c = sys::cstr(p);
+        let c = sys::plain(p);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::stat(c.as_ptr(), &mut st) } == 0 {
             Some((st.st_dev, st.st_ino))
@@ -1317,7 +1316,7 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 /// Returns the file bytes and true if all of it is ASCII.
 fn text_file_data(path: &str) -> Option<(Vec<u8>, bool)> {
     const MAX: i64 = 16 << 20;
-    let c = sys::cstr(path);
+    let c = sys::plain(path);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0
         || st.st_mode & libc::S_IFMT != libc::S_IFREG
@@ -1867,7 +1866,7 @@ pub(crate) const GREP_STDIN_WAIT_MS: u64 = 100;
 
 /// A file with no name, for reading and writing.
 pub(crate) fn temp_file() -> Option<i32> {
-    let name = CString::new(format!("{}/grep-XXXXXX", cache_dir()?)).ok()?;
+    let name = sys::cstr(&format!("{}/grep-XXXXXX", cache_dir()?));
     let mut raw = name.into_bytes_with_nul();
     let fd = unsafe { libc::mkstemp(raw.as_mut_ptr() as *mut libc::c_char) };
     if fd < 0 {
@@ -1908,6 +1907,9 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
         trace("grep", &format!("zsh: {why}"));
         GrepRun::Zsh(None)
     };
+    if words.iter().any(|w| raw::has(w)) {
+        return zsh("an argument is not UTF-8");
+    }
     let mut a = match grep_args(&words) {
         Some(a) => a,
         None => return zsh("the flags"),
@@ -2244,7 +2246,7 @@ enum SourceCacheEntry {
     Deny(String),
 }
 
-/// Stat and read a static literal `source`/`.` target if it is a small regular UTF-8 file.
+/// Stat and read a static literal `source`/`.` target if it is a small regular file.
 fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, String), String> {
     if path.is_empty() || path.starts_with('-') {
         return Err("unsupported source path".into());
@@ -2253,15 +2255,16 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
     if name == "." && !path.contains('/') {
         return Err("`.' without slash searches PATH".into());
     }
-    let meta = std::fs::metadata(path).map_err(|_| "target not readable".to_string())?;
+    let file = raw::os(path);
+    let meta = std::fs::metadata(&file).map_err(|_| "target not readable".to_string())?;
     if !meta.is_file() {
         return Err("target is not a regular file".into());
     }
     if meta.len() > SOURCE_MAX_BYTES {
         return Err("target exceeds size cap".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| "target not readable".to_string())?;
-    let src = String::from_utf8(bytes).map_err(|_| "target is not UTF-8".to_string())?;
+    let bytes = std::fs::read(&file).map_err(|_| "target not readable".to_string())?;
+    let src = raw::string(bytes);
     Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), src))
 }
 
@@ -3692,7 +3695,7 @@ impl Check<'_> {
 
 pub(crate) fn trace(route: &str, reason: &str) {
     if let Ok(file) = std::env::var("RUSH_AGENT_TRACE") {
-        let fd = sys::open(
+        let fd = sys::open_plain(
             &file,
             libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
             0o600,
@@ -3700,7 +3703,7 @@ pub(crate) fn trace(route: &str, reason: &str) {
         if fd >= 0 {
             sys::write_all(
                 fd,
-                format!("{route}\t{}\n", reason.replace('\n', " ")).as_bytes(),
+                &raw::bytes(&format!("{route}\t{}\n", reason.replace('\n', " "))),
             );
             sys::close(fd);
         }
@@ -3738,7 +3741,10 @@ impl Diagnostic<'_> {
             let _ = write!(out, ",\"line\":{}", place.line);
         }
         let _ = write!(out, ",\"{field}\":");
-        crate::ipc::write_json_str(&crate::ipc::redact_secrets(value), &mut out);
+        // JSON is text: a byte that is not UTF-8 cannot be in it
+        let value = raw::bytes(value);
+        let value = String::from_utf8_lossy(&value);
+        crate::ipc::write_json_str(&crate::ipc::redact_secrets(&value), &mut out);
         out.push_str("}\n");
         sys::write_all(2, out.as_bytes());
         true
@@ -3824,8 +3830,8 @@ fn zsh_path(inv: &str) -> String {
     } else {
         "zsh"
     };
-    match std::env::var("SHELL") {
-        Ok(s) if s.starts_with('/') && s.rsplit('/').next() == Some(want) => s,
+    match raw::var("SHELL") {
+        Some(s) if s.starts_with('/') && s.rsplit('/').next() == Some(want) => s,
         _ => format!("/bin/{want}"),
     }
 }
@@ -3859,10 +3865,11 @@ fn write_cwd(file: &str) -> i32 {
 }
 
 fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
-    let (cmd_str, fallback_inv): (&str, &OsStr) = match text.trim_start().strip_prefix("! ") {
-        Some(rest) => (rest, OsStr::new(rest)),
-        None => (text, inv),
+    let (cmd_str, fallback_inv) = match text.trim_start().strip_prefix("! ") {
+        Some(rest) => (rest, raw::os(rest)),
+        None => (text, inv.into()),
     };
+    let fallback_inv = &*fallback_inv;
     let prog = match parser::parse(cmd_str) {
         Ok(p) => p,
         Err(e) => {
@@ -3946,8 +3953,9 @@ pub(crate) fn execute_rush_prog(
     if let Some(ref path) = index.path {
         // Apply snapshot PATH to the process environment before Shell::new() so
         // Shell::env_pristine remains true (enabling captools and zero-alloc envp).
-        if std::env::var("PATH").ok().as_deref() != Some(path.as_str()) {
-            std::env::set_var("PATH", path);
+        let path = raw::os(path);
+        if std::env::var_os("PATH").as_deref() != Some(&*path) {
+            std::env::set_var("PATH", &*path);
         }
     }
     let mut sh = Shell::new();
@@ -4003,10 +4011,8 @@ pub(crate) fn execute_rush_prog(
 }
 
 pub fn run(inv: &OsStr) -> ! {
-    let text = match inv.to_str() {
-        Some(t) => t,
-        None => hand_over("/bin/zsh", inv, "the invocation is not UTF-8"),
-    };
+    // `text` is for rush and its guard; another shell always gets `inv` itself
+    let text = &*raw::text(inv.as_bytes());
     if !is_bash_invocation(text) {
         run_direct_sh(text, inv);
     }
@@ -4130,7 +4136,7 @@ fn strip_shim_dir_from_path() {
 
 fn real_shell_for(dialect: Dialect) -> String {
     let want = dialect.name();
-    if let Ok(login) = std::env::var("RUSH_LOGIN_SHELL") {
+    if let Some(login) = raw::var("RUSH_LOGIN_SHELL") {
         if login.starts_with('/') && login.rsplit('/').next() == Some(want) {
             return login;
         }
@@ -4731,9 +4737,8 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     let mut i = 1;
     let mut has_c = false;
     while i < raw.len() {
-        let Some(a) = raw[i].to_str() else {
-            exec_real_shell(dialect, raw, "non-UTF-8 arg");
-        };
+        // the command itself also comes by here: it is no reason to leave rush
+        let a = &*raw::text(raw[i].as_bytes());
         if a == "--" {
             i += 1;
             break;
@@ -4758,9 +4763,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if !has_c || i >= raw.len() {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
-    let Some(cmd_str) = raw[i].to_str() else {
-        exec_real_shell(dialect, raw, "non-UTF-8 command");
-    };
+    let cmd_str = &*raw::text(raw[i].as_bytes());
     if dialect == Dialect::Zsh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
         run_shim_claude_zsh(raw, cmd_str);
     }
@@ -4807,11 +4810,8 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     sh.opts.guard = true;
     sh.arg0 = dialect.name().to_string();
     if let Some(name) = raw.get(i + 1) {
-        sh.arg0 = name.to_string_lossy().into_owned();
-        sh.positional = raw[i + 2..]
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        sh.arg0 = raw::os_string(name);
+        sh.positional = raw[i + 2..].iter().map(raw::os_string).collect();
     }
     let f = crate::form::classify_program(&prog);
     sh.start_telem("rush_inproc", "", &f);
@@ -4855,11 +4855,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         }
     };
 
-    let Some(text) = inv.to_str() else {
-        emit("zsh", "non-utf8-invocation", None, None);
-        sys::write_all(1, out.as_bytes());
-        return 0;
-    };
+    let text = &*raw::text(inv.as_bytes());
     if !is_bash_invocation(text) {
         let prog = parser::parse(text).ok();
         emit("sh", "not-bash-tool-invocation", prog.as_ref(), None);

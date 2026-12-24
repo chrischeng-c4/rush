@@ -1,6 +1,7 @@
 //! Lexer and recursive-descent parser for the supported POSIX sh subset.
 
 use crate::ast::*;
+use crate::raw;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -664,13 +665,25 @@ impl<'a> Parser<'a> {
                             let mut b = [0u8; 4];
                             out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
                         }
-                        other => out.push(other),
+                        other => self.push_source(other, &mut out),
                     }
                 }
-                c => out.push(c),
+                c => self.push_source(c, &mut out),
             }
         }
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        Ok(raw::string(out))
+    }
+
+    /// The byte `c` of the source, with the cursor after it. `out` holds real bytes, so a
+    /// character that stands for a byte (see `raw`) becomes that byte.
+    fn push_source(&mut self, c: u8, out: &mut Vec<u8>) {
+        match raw::byte_at(&self.s[self.pos - 1..]) {
+            Some(b) => {
+                out.push(b);
+                self.pos += 3;
+            }
+            None => out.push(c),
+        }
     }
 
     /// The cursor is after `${`.
