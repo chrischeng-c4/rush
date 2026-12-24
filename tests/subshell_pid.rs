@@ -448,6 +448,11 @@ fn a_trap_that_changes_itself_loses_no_signal() {
     shells.check(&bash, &[(&removed, "t\nz\n")], true);
     shells.check(&[SHIMS[0]], &[(&removed, "t\nz\na\n")], true);
 
+    // the same with a hangup, which ends zsh by its `EXIT` trap: no command runs before that
+    let hangup = "trap 'echo bye' EXIT\n\
+                  trap 'echo h; kill -HUP $$; trap - HUP; echo z' HUP; kill -HUP $$; echo a";
+    shells.check(&MODES[..2], &[(hangup, "h\nz\nbye\n")], true);
+
     // the trap ends the function in which the signal came
     let end = "n=0; trap 'n=$((n+1)); echo t$n; test $n -lt 2 && kill -TERM $$; return 1' TERM\n\
                f() { kill -TERM $$; echo in; }; f; echo a; echo b";
