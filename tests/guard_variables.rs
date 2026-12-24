@@ -178,7 +178,10 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
             ("cd sub; sh -c 'git rm old'", "RAN git rm old\n"),
             // the string is no change of the directory by itself
             ("eval 'rm -f old'", "RAN rm -f old\n"),
-            ("eval 'echo a >/dev/null'; sh -c 'rm -f old'", "RAN rm -f old\n"),
+            (
+                "eval 'echo a >/dev/null'; sh -c 'rm -f old'",
+                "RAN rm -f old\n",
+            ),
             (
                 "cd sub; sh -c 'git rm old'; typeset -i q=1",
                 "RAN git rm old\n",
