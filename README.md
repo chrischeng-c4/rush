@@ -348,6 +348,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 | agent 直接刪除，同一條指令混合工作區內外的可移動目標 | 一次判斷整組參數，整組走垃圾桶處理。 |
 | agent 嘗試刪除受保護的目標，例如 Git 根目錄本身、家目錄本身或垃圾桶內容 | guard 拒絕，狀態 126。 |
 | `git rm` 和 `git rm --cached` | 原生 Git 處理 index。通常 `git rm` 也移除工作區檔案，`--cached` 只取消追蹤。兩者均不經 Rush 垃圾桶。 |
+| 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，工作區外的檔案移到垃圾桶。命令必須由其他 shell 執行時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
 | 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 不能依賴 Rush 的垃圾桶保護。 |
 
 [Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。Guard 無法檢查任意腳本或其他程式內部的行為。
