@@ -64,14 +64,17 @@ jobs:
         run: cargo run --locked --example git_suite -- prepare
       # every test binary runs, also after one fails
       - run: cargo test --locked --no-fail-fast
-      # The guard tests give the same result in a session of rush, whose variables turn the
-      # guard of a shim off (#70, #71). Only here, on a machine that is thrown away.
-      - run: cargo test --locked --no-fail-fast --test multi_agent_shims --test agent_guard
+      # The tests that start a shim give the same result in a session of rush, where
+      # RUSH_SHIM_BYPASS=1 turns the guard of a shim off (#70, #71). Only here, on a machine
+      # that is thrown away: with a hole in the helper, a guard case could reach a real shell.
+      - run: >-
+          cargo test --locked --no-fail-fast --test multi_agent_shims --test agent_guard
+          --test cov_cli_and_shims --test agent_diagnostics --test zsh_fallbacks_parity
         env:
           RUSH_SHIM_BYPASS: "1"
           RUSH_SHIM_DIR: /nonexistent/shims
           RUSH_DAEMON_DIR: /nonexistent/daemon
-          RUSH_LOGIN_SHELL: /nonexistent/shell
+          RUSH_LOGIN_SHELL: /nonexistent/zsh
 
   # Linux only has to compile; the tests are not run there.
   test-linux-build:
