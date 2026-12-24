@@ -187,7 +187,7 @@ Claude Code starts one tool request through several shells, and each start of ru
 | `layer` | Process | Record |
 |---|---|---|
 | `request` | `rush-agent`, or a `zsh` or `bash` shim when `CLAUDE_CODE_SHELL_PREFIX` does not name rush, that gets the command of a tool request. Also the shim that `rush-agent` hands it to when no outer shell set the bypass: same PID, so still one request | One for each request |
-| `outer` | The `zsh` or `bash` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell; the `bash` shim looks at it with its usual rules | At most one for each request |
+| `outer` | The `zsh`, `bash` or `sh` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell. The `bash` and `sh` shims do so when [the whole text is known](issues/020-claude-prefix-fallbacks.md#2026-12-24外層是-bash-或-sh284), and look at any other text with their usual rules | At most one for each request |
 | `bypass` | A shim that sees `RUSH_SHIM_BYPASS=1`. Mostly the second half of a fallback, when `SHELL` is the shim | None, or one or more |
 | absent | All other starts: a hook, the status line, a script, a shim that a tool starts, and every client before this field | |
 
