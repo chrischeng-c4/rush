@@ -376,7 +376,7 @@ pub(crate) const SOURCE_MAX_BYTES: u64 = 65_536;
 /// Files that read each other end by themselves (`Shared::verdicts`); this is for the stack.
 const SOURCE_MAX_DEPTH: usize = 32;
 const SOURCE_MAX_FILES: u32 = 1000;
-const TRAVEL_MAX_DIRS: usize = 64;
+const TRAVEL_MAX_DIRS: usize = 256;
 
 /// Words that run what follows them in this shell.
 const THIS_SHELL: &[&str] = &[
@@ -403,15 +403,21 @@ impl List<'_> {
                 });
             }
             List::Text(text) => {
+                // where a function ends is not known
+                let function = text.contains("()") || text.contains("function ");
                 for words in text_commands(text) {
                     if words.first().is_some_and(Option::is_none) {
-                        f(&words, false);
+                        f(&words, function);
                     }
                     for (k, w) in words.iter().enumerate() {
-                        if w.as_deref()
-                            .is_some_and(|w| changes_dir_name(w) || matches!(w, "source" | "."))
-                        {
-                            f(&words[k..], false);
+                        let starts = match w.as_deref() {
+                            // `grep x .`: the last word, so no file
+                            Some("source" | ".") => k + 1 < words.len(),
+                            Some(w) => changes_dir_name(w),
+                            None => false,
+                        };
+                        if starts {
+                            f(&words[k..], function);
                         }
                     }
                 }
@@ -419,9 +425,14 @@ impl List<'_> {
         }
     }
 
+    /// True if a command of the list can read a file with `source`.
     fn reads_files(&self) -> bool {
         let mut reads = false;
-        self.commands(&mut |words, _| reads |= source_operand(in_this_shell(words)).is_some());
+        self.commands(&mut |words, _| {
+            let words = in_this_shell(words);
+            let eval = matches!(words.first(), Some(Some(n)) if n == "eval");
+            reads |= eval || source_operand(words).is_some();
+        });
         reads
     }
 }
@@ -619,6 +630,11 @@ fn is_option(word: &Option<String>) -> bool {
     word.as_deref().is_some_and(|w| w.starts_with('-'))
 }
 
+/// What can stand between a word of `THIS_SHELL` and the command.
+fn is_prefix_word(word: &Option<String>) -> bool {
+    is_option(word) || word.as_deref().is_some_and(is_assignment)
+}
+
 /// The words after those of `THIS_SHELL` and their options.
 fn in_this_shell(words: Words) -> Words {
     let mut rest = words;
@@ -626,7 +642,7 @@ fn in_this_shell(words: Words) -> Words {
         if !THIS_SHELL.contains(&first.as_str()) {
             break;
         }
-        let options = tail.iter().take_while(|w| is_option(w)).count();
+        let options = tail.iter().take_while(|w| is_prefix_word(w)).count();
         rest = &tail[options..];
     }
     rest
@@ -705,40 +721,87 @@ fn is_claude_snapshot(path: &Path) -> bool {
 }
 
 /// The words of a text that rush cannot parse, in groups that a separator ends. A word
-/// with an expansion or a pattern is `None`.
+/// with an expansion or a pattern is `None`. The text is only searched, so where the
+/// quotes cannot be told (a here-document, or one that is not closed), each line is read
+/// for itself too.
 fn text_commands(text: &str) -> Vec<Vec<Option<String>>> {
+    let text = text.replace("\\\n", "");
     let mut all = Vec::new();
+    let closed = add_text_commands(&text, &mut all);
+    if !closed || text.contains("<<") {
+        for line in text.lines() {
+            add_text_commands(line, &mut all);
+        }
+    }
+    all
+}
+
+/// False if a quote is open at the end.
+fn add_text_commands(text: &str, all: &mut Vec<Vec<Option<String>>>) -> bool {
     let mut words: Vec<Option<String>> = Vec::new();
     // the word so far, and if all of it is known
     let mut word: Option<(String, bool)> = None;
     let mut quote = None;
-    let mut chars = text.chars();
+    // the substitutions in double quotes that are open, each with its open brackets;
+    // `None` is one in backticks
+    let mut inside: Vec<Option<u32>> = Vec::new();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if quote.is_none() && (c.is_whitespace() || ";|&()<>`".contains(c)) {
-            words.extend(word.take().map(|(w, known)| known.then_some(w)));
-            if !matches!(c, ' ' | '\t') && !words.is_empty() {
-                all.push(std::mem::take(&mut words));
+        let substitution =
+            quote == Some('"') && (c == '`' || (c == '$' && chars.next_if_eq(&'(').is_some()));
+        if substitution {
+            inside.push((c == '$').then_some(0));
+            quote = None;
+        } else if quote.is_none() {
+            let ends = match (c, inside.last_mut()) {
+                ('(', Some(Some(open))) => {
+                    *open += 1;
+                    false
+                }
+                (')', Some(Some(0))) | ('`', Some(None)) => true,
+                (')', Some(Some(open))) => {
+                    *open -= 1;
+                    false
+                }
+                _ => false,
+            };
+            if ends {
+                inside.pop();
+                quote = Some('"');
+            } else if c == '#' && word.is_none() {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            } else if !c.is_whitespace() && !";|&()<>`".contains(c) {
+                let (w, known) = word.get_or_insert_with(|| (String::new(), true));
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '\\' => w.extend(chars.next()),
+                    '$' | '*' | '?' | '~' => *known = false,
+                    c => w.push(c),
+                }
+                continue;
+            }
+        } else {
+            let (w, known) = word.get_or_insert_with(|| (String::new(), true));
+            match c {
+                c if quote == Some(c) => quote = None,
+                '\\' if quote == Some('"') => w.extend(chars.next()),
+                '$' if quote == Some('"') => *known = false,
+                c => w.push(c),
             }
             continue;
         }
-        let (w, known) = word.get_or_insert_with(|| (String::new(), true));
-        match (c, quote) {
-            ('\'' | '"', None) => quote = Some(c),
-            (c, Some(q)) if c == q => quote = None,
-            (c, Some('\'')) => w.push(c),
-            ('\\', _) => match chars.next() {
-                Some('\n') | None => {}
-                Some(c) => w.push(c),
-            },
-            ('$' | '`', _) | ('*' | '?' | '~', None) => *known = false,
-            (c, _) => w.push(c),
+        // `c` ends the word, and most often the command
+        words.extend(word.take().map(|(w, known)| known.then_some(w)));
+        if !matches!(c, ' ' | '\t') && !words.is_empty() {
+            all.push(std::mem::take(&mut words));
         }
     }
     words.extend(word.map(|(w, known)| known.then_some(w)));
     if !words.is_empty() {
         all.push(words);
     }
-    all
+    quote.is_none() && inside.is_empty()
 }
 
 type Words<'a> = &'a [Option<String>];
@@ -1515,7 +1578,7 @@ impl<'a> Guard<'a> {
         };
         let travel = sources.travel();
         let files = source_files(file, &travel.dirs);
-        if files.is_empty() && travel.full && !file.starts_with('/') {
+        if travel.full && !file.starts_with('/') {
             return Verdict::Runtime(format!("the directory of `{file}' is not known"));
         }
         let mut v = Verdict::Allow;
@@ -1554,8 +1617,10 @@ impl<'a> Guard<'a> {
             || travel.in_function
             || travel.read.get(&path).is_none_or(|n| *n < travel.changes);
         // a relative path was found in `dir`, so that is where the command is
+        let dir_there = dir.as_ref().filter(|d| d.is_dir());
         let mut start = match &dir {
-            Some(d) => Travel::at(vec![d.clone()], false),
+            // the command makes it, so what is in it is not known
+            Some(d) => Travel::at(vec![d.clone()], dir_there.is_none()),
             None => travel.as_start(),
         };
         if called_elsewhere && dir.is_some() {
@@ -1578,7 +1643,7 @@ impl<'a> Guard<'a> {
         open.push(path);
         let list = source.list();
         let inner = Guard {
-            cwd: dir.or_else(|| self.cwd.clone()),
+            cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
             depth: self.depth,
@@ -1618,7 +1683,14 @@ impl<'a> Guard<'a> {
     fn sourced_by(&self, list: List) -> Verdict {
         let mut v = Verdict::Allow;
         list.commands(&mut |words, _| {
-            let judged = self.sourced(words);
+            let words = in_this_shell(words);
+            let judged = match words.first() {
+                Some(Some(n)) if n == "eval" => {
+                    let text: Option<Vec<&str>> = words[1..].iter().map(|w| w.as_deref()).collect();
+                    text.map_or(Verdict::Allow, |t| self.nested(&t.join(" "), true))
+                }
+                _ => self.sourced(words),
+            };
             v = std::mem::replace(&mut v, Verdict::Allow).join(judged);
         });
         v
@@ -1626,19 +1698,19 @@ impl<'a> Guard<'a> {
 
     /// `$(cd x && . ./f)`: a list of its own, with its own changes of the directory.
     fn substitution(&self, prog: &Program) -> Verdict {
-        let list = List::Program(prog);
-        let Some(sources) = self.sources.as_ref().filter(|_| list.reads_files()) else {
+        // true for a `source` too
+        if self.runtime || !changes_dir(prog) {
             return self.program(prog);
-        };
+        }
         let inner = Guard {
             cwd: self.cwd.clone(),
             runtime: self.runtime,
-            moves: self.moves.clone(),
+            moves: Cell::new(true),
             depth: self.depth,
             unrun: self.unrun,
             unverified: Cell::new(None),
             files: self.files.clone(),
-            sources: Some(sources.within(list)),
+            sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
         };
         let v = inner.program(prog);
         if let Some(host) = inner.unverified.get() {
@@ -1697,7 +1769,7 @@ impl<'a> Guard<'a> {
             sources: self
                 .sources
                 .as_ref()
-                .filter(|_| this_shell && list.reads_files())
+                .filter(|_| this_shell)
                 .map(|s| s.within(list)),
         };
         match inner.whole(&prog) {
@@ -2013,7 +2085,7 @@ fn changes_dir(p: &Program) -> bool {
         let mut words = sc.words.iter().map(literal);
         let mut first = words.next();
         while matches!(&first, Some(Some(n)) if THIS_SHELL.contains(&n.as_str())) {
-            first = words.by_ref().find(|w| !is_option(w));
+            first = words.by_ref().find(|w| !is_prefix_word(w));
         }
         match first {
             Some(Some(n)) => changes_dir_name(&n) || matches!(n.as_str(), "." | "source"),
