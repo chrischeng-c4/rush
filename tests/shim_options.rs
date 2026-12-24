@@ -345,6 +345,7 @@ const BEFORE: &[&[&str]] = &[
     &["-euc"],
     &["-ec", "-u"],
     &["-ec", "--"],
+    &["-ec", "-o", "errexit", "--"],
     &["-e", "-c", "-"],
     &["-o", "pipefail", "-c"],
     &["-eo", "pipefail", "-c"],
@@ -370,6 +371,8 @@ const BEFORE: &[&[&str]] = &[
     &["--login", "-c"],
     &["--rcfile", "rc", "-c"],
     &["--rcfile", "--", "-c"],
+    &["--rcfile", "-", "-c"],
+    &["--rcfile", "--", "-c", "--"],
     &["-rcfile", "rc", "-c"],
     &["--init-file", "rc", "-c"],
     &["-init-file", "rc", "-c"],
@@ -441,7 +444,7 @@ fn the_guard_applies_every_rule_when_options_are_before_c() {
     }
 }
 
-/// The `sh` of the system can be zsh, where `-oerrexit` and `-O` take no argument.
+/// The `sh` of the system can be zsh, where `-oerrexit` takes no argument.
 #[test]
 fn the_guard_finds_c_when_an_option_can_be_read_in_two_ways() {
     let s = Shims::new("268-guard-two-ways");
@@ -497,6 +500,19 @@ fn calls_without_c_are_as_before() {
         }
         s.assert_same(shell, &["-e", "-s"], shell);
         s.assert_same(shell, &["-e", "-s", "name", "-c", &text], shell);
+        // the usual form of `curl ... | bash -s -- <arguments>`
+        for options in [
+            &["-s", "--"][..],
+            &["-s", "-"],
+            &["-es", "--"],
+            &["-s", "-o", "errexit", "--"],
+            &["--norc", "-s", "--"],
+            &["--rcfile", "rc", "-s", "--"],
+        ] {
+            let mut args = options.to_vec();
+            args.extend(["-c", &text]);
+            s.assert_same(shell, &args, shell);
+        }
         s.assert_same(shell, &["-e"], shell);
         s.assert_same(shell, &["-e", "no-such-file"], shell);
     }
