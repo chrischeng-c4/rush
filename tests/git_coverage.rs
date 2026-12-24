@@ -79,6 +79,7 @@ impl Fixture {
         for hooks in ["fx/w/.git/hooks", "fx/r.git/hooks"] {
             std::fs::remove_dir_all(f.root.join(hooks)).unwrap();
         }
+        copy(&f.root.join("fx"), &f.source());
         f
     }
 
@@ -101,9 +102,10 @@ impl Fixture {
         c
     }
 
-    /// 寫入命令的副本從這裡複製。
+    /// 寫入命令的副本從這裡複製。沒有命令在這裡執行：讀取的命令用 `fx`，而
+    /// `status` 與 `diff` 也會在其中建立 `index.lock`、換掉 `index`。
     fn source(&self) -> PathBuf {
-        self.root.join("fx")
+        self.root.join("source")
     }
 
     /// 寫入之後的 index、refs、worktree 與檔案，由官方 git 讀出。
@@ -134,7 +136,7 @@ impl Fixture {
         all
     }
 
-    /// 會寫入的命令在 repo 的新副本執行，兩邊的路徑相同；讀取的命令共用一份。
+    /// 會寫入的命令在 `source` 的新副本執行，兩邊的路徑相同；讀取的命令共用 `fx`。
     fn run(&self, slot: &str, args: &[&str], rush: bool) -> Output {
         let writes = matches!(
             args,
