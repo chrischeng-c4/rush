@@ -253,6 +253,9 @@ fn each_reason_is_named() {
         ),
         ("core.checkStat", "minimal", "status", "config-stat"),
         ("branch.sort", "refname", "branch", "config-branch-sort"),
+        ("column.ui", "always", "branch", "config-column"),
+        ("column.branch", "row", "branch", "config-column"),
+        ("column.ui", "nosuchmode", "status --short", "config-column"),
         ("grep.lineNumber", "true", "grep x", "config-grep"),
         (
             "core.abbrev",
@@ -269,6 +272,12 @@ fn each_reason_is_named() {
         let want = [format!("{name} {reason}")];
         assert_eq!(reason_of(&f, &format!("git {command}")), want, "{key}");
     }
+    // the output is no terminal, so `auto` changes nothing and rush keeps the command
+    let f = Fixture::new();
+    f.config("column.ui", "auto");
+    assert!(reason_of(&f, "git branch").is_empty());
+    f.config("column.ui", "always");
+    assert!(reason_of(&f, "git status --short").is_empty());
     // a setting that has no effect on this command is not the reason
     let f = Fixture::new();
     f.config("core.abbrev", "9");
