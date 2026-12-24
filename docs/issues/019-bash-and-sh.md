@@ -39,6 +39,27 @@ rush 替換 agent 的 zsh、bash 與 sh（2026-12-13，使用者決定）。本�
 - 原本 `run` 對所有 agent 呼叫設定 `sh.opts.zsh = true`。bash 呼叫可能得到 zsh 的結果，而且沒有錯誤訊息。
 - [011](011-agent-mode-differs-from-zsh.md) 第 6 點已將 prefix 的 `snapshot-bash-` 呼叫交給 bash。shell shim 則依入口名稱選擇方言，無法確認相容時保留原 shell。
 
+## Claude Code 的請求使用 bash 的規則
+
+GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有名稱含 `snapshot-bash-` 的請求用 bash 的規則。沒有 snapshot 的請求即使 `SHELL` 是 bash，也用 zsh 的規則執行，例如 `$v` 不分詞，而且沒有訊息。
+
+| 請求的 snapshot | 使用的規則 |
+|---|---|
+| `snapshot-bash-…` | bash。整個請求交給 bash，和以前相同，因為 rush 不讀 bash snapshot 的 alias 和函式 |
+| 其他 snapshot | zsh |
+| 沒有 | `SHELL` 的檔名是 `bash` 時用 bash，否則用 zsh |
+
+**沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-24 決定）。** rush 能確認結果相同的命令由 rush 執行，所以刪除工作區外的檔案仍移到垃圾桶。其他命令交給 bash。這時 rush 不能在執行時檢查，所以工作區外的刪除和執行時才知道目標的刪除會被拒絕，狀態 126。
+
+判斷方法和 `bash -c` 的 shim 相同，另外下列情況也交給 bash，因為請求是用 `eval` 執行，結果不同或隨 bash 的版本改變：
+
+- 函式外的 `return`、迴圈外的 `break` 與 `continue`
+- `${X?…}`、`${X:?…}`
+- `set` 改變 `pipefail` 以外的選項，例如 `set -e`、`set -u`
+- 環境裡有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT`，或 bash 匯出的函式
+
+**和 bash 的差別。** stdout、狀態和工作目錄相同。rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。`bash -c` 的 shim 本來就是這樣。
+
 ## `-c` 後面的選項
 
 GitHub [#246](https://github.com/chrischeng-c4/rush/issues/246)。真正的 shell 看到 `-c` 後會繼續讀選項，第一個不是選項的參數才是命令。以前 shim 遇到不支援的選項就停下，把選項當成命令，得到 `rush: -e: command not found` 和狀態 127。

@@ -322,7 +322,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 - `set -e` 在 zsh 的呼叫裡沒有作用（`EXIT` trap 裡除外），rush 相同。
 - stdout 與 stderr 是同一個檔案或 pipe 時（Claude Code 就是如此），`wc`、`head`、`grep`、`cut`、`sed`、`cat -n` 遇到可讀檔案之後的缺檔，改用系統程式，行的順序才會相同。
 - `a && b &`、`a || b &` 交給 zsh：zsh 在 shell 本身執行前面的部分。
-- 名稱含 `snapshot-bash-` 的呼叫交給 bash。
+- 名稱含 `snapshot-bash-` 的呼叫交給 bash。沒有 snapshot 而 `SHELL` 是 bash 時，用 bash 的規則執行，不能確認結果相同的命令交給 bash，見 [019](docs/issues/019-bash-and-sh.md#claude-code-的請求使用-bash-的規則)。
 - 收到 SIGHUP 時以狀態 1 結束，SIGQUIT 沒有作用，和 zsh 相同；Rush 啟動的程式仍是系統預設。
 
 - `.zshenv` 有註解與 `. "$HOME/.cargo/env"` 以外的敘述時，整個呼叫交給 zsh。

@@ -192,4 +192,4 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 - Claude Code 改變了外層或內層的文字。這時要更新這裡的形式。
 - `CLAUDE_ENV_FILE` 有上表以外的內容，例如行尾註解、`$(…)`、小寫的名稱、受管制的字詞，或沒有引號的 `?` 與非 ASCII 文字。
 
-**限制。** 內層交給 bash 執行的請求（有 bash snapshot），刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。rush 沒有 bash 的規則，不能在執行時檢查，這和以前相同。沒有 snapshot 時，內層和 zsh 外層一樣由 rush 執行，檔案移到垃圾桶。
+**限制。** 有 bash snapshot 的請求由 bash 執行，刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。沒有 snapshot 時，rush 能確認結果相同的命令由 rush 用 bash 的規則執行，檔案移到垃圾桶，其他情況也是狀態 126。見 [019](019-bash-and-sh.md#claude-code-的請求使用-bash-的規則)。
