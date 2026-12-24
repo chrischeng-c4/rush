@@ -21,6 +21,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import statistics
 import struct
 import subprocess
@@ -266,9 +267,17 @@ class Pages(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
 
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Not that of HTTPServer: it looks up the name of the address, which takes about
+        # 35 seconds on the macOS machines of CI.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 @contextlib.contextmanager
 def serve(port, has_font=False):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Pages)
+    server = Server(("127.0.0.1", port), Pages)
     server.generated = generated()
     server.has_font = has_font
     server.daemon_threads = True
