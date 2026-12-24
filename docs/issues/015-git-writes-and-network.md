@@ -77,6 +77,7 @@
 - 寫入與刪除只在工作目錄內：`switch`、`worktree add`、`add` 經過的每一層都必須是真的目錄（不是 symlink），新檔案的位置不能已有任何項目（包括懸空的連結）；路徑含 `.git`（不分大小寫）時也交給 `git`。
 - `add`：新檔案依 git 的所有 ignore 來源判斷（全域 excludes 檔、`info/exclude`、每一層 `.gitignore`），不分大小寫。只讀簡單的規則（名稱、`*` 加後綴、開頭或結尾的 `/`）；其他規則交給 `git`。
 - `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
+- `file://` URL 含 `%`（[#290](https://github.com/chrischeng-c4/rush/issues/290)）：在寫入任何東西之前交給 `git`。git 會解碼 `file://` URL 的 `%XX`，所以 `file:///…/p%41.git` 是 `pA.git`；兩個資料夾都存在時，不解碼就會推到錯的 repo，而訊息看不出來。git 2.54.0 有不解碼的形式（`%zz`、`%00`、結尾不足兩位），rush 不自己分辨，一律交出去。一般路徑（`/…/p%41.git`）git 不解碼，仍由 rush 執行。`fetch` 用同一個判斷；`pull`、`clone`、`ls-remote` 沒有原生實作。
 - `push` 的 ref 名稱（[#228](https://github.com/chrischeng-c4/rush/issues/228)）：rush 只把本機的 `refs/heads/<來源>` 推到 remote 的 `refs/heads/<目的地>`。git 還會在其他位置找這兩個名稱、跟隨 symref、拒絕某些更新，並寫 remote 的 reflog。下列情況都在寫入任何物件或 ref 之前交給 `git`：
   - 來源或目的地以 `refs/` 開頭。
   - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。
