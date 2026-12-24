@@ -254,7 +254,8 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
                     continue;
                 }
                 if buf.is_empty() {
-                    hidden = l.starts_with([' ', '\t']);
+                    // a paste may start with empty lines, which are not a part of the command
+                    hidden = l.trim_start_matches('\n').starts_with([' ', '\t']);
                 }
                 let line = if buf.is_empty() {
                     match l.trim_start().strip_prefix("! ") {

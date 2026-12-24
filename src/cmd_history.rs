@@ -1,7 +1,8 @@
 //! The command history of the interactive shell (docs/issues/034-command-history.md).
 //!
 //! The history file holds one line for each command, as older versions of rush read it.
-//! A second file beside it holds the project, the directory and the text as it was typed.
+//! A second file beside it holds the projects, and the text of a command of several lines.
+//! Of a command of one line it holds only a hash, so no second copy of a secret.
 //! Each string here is text of the shell ([`raw`]).
 
 use crate::raw;
@@ -39,8 +40,6 @@ pub struct History {
     near: Vec<usize>,
     /// The project that `near` is for. `None` after a change of the entries.
     near_for: Option<String>,
-    /// The line that was added last to the history file.
-    last_line: String,
 }
 
 /// What is stored of a command: the text without the line breaks and blanks at its end.
@@ -105,6 +104,39 @@ fn read_text(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// FNV-1a 64 of the bytes that the history file holds for a line. The value is stored,
+/// so the algorithm must stay the same.
+fn line_hash(line: &str) -> u64 {
+    raw::bytes(line)
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Whether the file ends with `end`, at the start of a line if `whole_line` is set.
+fn ends_with(path: &str, end: &[u8], whole_line: bool) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<bool> {
+        let path = raw::os(path);
+        // a pipe or a device has no end to look at
+        if !std::fs::metadata(&path)?.is_file() {
+            return Ok(false);
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let len = file.seek(SeekFrom::End(0))?;
+        let want = end.len() as u64 + u64::from(whole_line);
+        file.seek(SeekFrom::Start(len.saturating_sub(want)))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        Ok(match tail.strip_suffix(end) {
+            Some(before) => !whole_line || before.is_empty() || before == b"\n",
+            None => false,
+        })
+    };
+    read().unwrap_or(false)
+}
+
 fn append(path: &str, text: &str) -> bool {
     let fd = sys::open(
         path,
@@ -120,14 +152,17 @@ fn append(path: &str, text: &str) -> bool {
     true
 }
 
+fn empty(path: &str) {
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(raw::os(path));
+}
+
 /// Empties both files.
 pub fn clear(path: &str) {
-    for p in [path.to_string(), dirs_path(path)] {
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(raw::os(&p));
-    }
+    empty(path);
+    empty(&dirs_path(path));
 }
 
 /// The project of a directory: the git directory that all worktrees of its repository
@@ -156,6 +191,37 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         Err(_) => git,
     };
     Some(std::fs::canonicalize(&common).unwrap_or(common))
+}
+
+/// Writes a command to the history file and its record to the file beside it.
+fn write(path: &str, cmd: &str, project: &str) {
+    let line = format!("{}\n", joined(cmd));
+    // Ask the file and not the memory: another shell may have cleared it.
+    if !ends_with(path, &raw::bytes(&line), true) && !append(path, &line) {
+        return;
+    }
+    // no second file beside `/dev/null` or a pipe
+    if !std::fs::metadata(raw::os(path)).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let dirs = dirs_path(path);
+    let mut record = String::new();
+    // a record that was written in part must not take this one with it
+    if std::fs::metadata(raw::os(&dirs)).is_ok_and(|m| m.len() > 0)
+        && !ends_with(&dirs, b"\n", false)
+    {
+        record.push('\n');
+    }
+    record.push_str(if cmd.contains('\n') { "m\t" } else { "h\t" });
+    escape(project, &mut record);
+    record.push('\t');
+    if cmd.contains('\n') {
+        escape(cmd, &mut record);
+    } else {
+        record.push_str(&format!("{:016x}", line_hash(cmd)));
+    }
+    record.push('\n');
+    append(&dirs, &record);
 }
 
 impl History {
@@ -263,21 +329,7 @@ impl History {
         self.near_for = None;
         let project = project_of(dir);
         if let Some(path) = &self.path {
-            let line = joined(cmd);
-            let repeated = self.last_line == line.as_ref();
-            if repeated || append(path, &format!("{line}\n")) {
-                // no second file beside `/dev/null` or a pipe
-                if std::fs::metadata(raw::os(path)).is_ok_and(|m| m.is_file()) {
-                    let mut record = String::from("1");
-                    for field in [project.as_str(), dir, cmd] {
-                        record.push('\t');
-                        escape(field, &mut record);
-                    }
-                    record.push('\n');
-                    append(&dirs_path(path), &record);
-                }
-                self.last_line = line.into_owned();
-            }
+            write(path, cmd, &project);
         }
         self.push(cmd.to_string(), vec![project]);
     }
@@ -290,22 +342,25 @@ impl History {
         let Some(path) = self.path.clone() else {
             return;
         };
+        // Without the history file there is nothing that a record could belong to.
+        let gone = match std::fs::metadata(raw::os(&path)) {
+            Ok(m) => m.is_file() && m.len() == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone {
+            empty(&dirs_path(&path));
+        }
         let text = read_text(&path);
         let records = read_text(&dirs_path(&path));
 
-        if self.last_line.is_empty() {
-            let last = text.lines().next_back().unwrap_or_default();
-            self.last_line = last.to_string();
-        }
-
         // the lines to keep: the newest first, each once
         let mut lines: Vec<&str> = Vec::new();
-        let mut slots: HashMap<&str, usize> = HashMap::with_capacity(HIST_MAX);
+        let mut slots: HashMap<u64, usize> = HashMap::with_capacity(HIST_MAX);
         for line in text.lines().rev().filter(|l| !l.is_empty()) {
             if lines.len() >= HIST_MAX {
                 break;
             }
-            if let Slot::Vacant(slot) = slots.entry(line) {
+            if let Slot::Vacant(slot) = slots.entry(line_hash(line)) {
                 slot.insert(lines.len());
                 lines.push(line);
             }
@@ -315,15 +370,27 @@ impl History {
         let mut known: Vec<Commands> = vec![Vec::new(); lines.len()];
         for record in records.lines().rev() {
             let mut fields = record.split('\t');
-            let (Some("1"), Some(project), Some(_dir), Some(cmd)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
+            let (Some(tag), Some(project), Some(last)) =
+                (fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
-            let cmd = unescape(cmd);
-            let Some(&at) = slots.get(joined(&cmd).as_ref()) else {
+            // the slot of the line, and the text if it is not the line itself
+            let found = match tag {
+                "h" => u64::from_str_radix(last, 16)
+                    .ok()
+                    .and_then(|h| Some((*slots.get(&h)?, None))),
+                "m" => {
+                    let cmd = unescape(last);
+                    let at = slots.get(&line_hash(&joined(&cmd)));
+                    at.map(|&at| (at, Some(cmd)))
+                }
+                _ => None,
+            };
+            let Some((at, cmd)) = found else {
                 continue;
             };
+            let cmd = cmd.unwrap_or(Cow::Borrowed(lines[at]));
             let project = unescape(project);
             let commands = &mut known[at];
             match commands.iter_mut().find(|(c, _)| *c == cmd) {
@@ -337,7 +404,7 @@ impl History {
         }
 
         let mut found: Vec<Entry> = Vec::with_capacity(lines.len());
-        for (line, commands) in lines.into_iter().zip(known) {
+        for (line, commands) in lines.iter().zip(known) {
             if commands.is_empty() {
                 found.push(Entry {
                     cmd: line.to_string(),
