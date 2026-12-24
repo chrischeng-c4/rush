@@ -363,7 +363,7 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
-    use super::{spent, BUDGET, MAX};
+    use super::{reads, spent, spent_bytes, BUDGET, BYTES, MAX};
     use crate::guard::{check, Verdict};
 
     fn judged(script: &str) -> (Verdict, usize) {
@@ -392,5 +392,83 @@ mod tests {
     fn unknown_values_cost_nothing() {
         let script = format!("git add {} \"$x\" $(date)", "f ".repeat(6000));
         assert_eq!(judged(&script).1, 0);
+    }
+
+    /// The size of the values is the work, not only the number of references.
+    #[test]
+    fn long_values_end_at_the_limit_of_bytes() {
+        let a = format!("A='{}'", "a ".repeat(5000));
+        for script in [
+            format!("{a}; git log{}", " $A".repeat(5000)),
+            format!("{a}; git log {}", "$A".repeat(5000)),
+            format!("{a}; {}", "git log $A; ".repeat(3000)),
+        ] {
+            let (verdict, _) = judged(&script);
+            assert!(verdict != Verdict::Allow, "{verdict:?}");
+            let bytes = spent_bytes();
+            assert!(bytes > BYTES && bytes <= BYTES + 64 * 20_000, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn forms_that_read_a_variable_without_its_name() {
+        for command in [
+            "printenv X",
+            "x=$(env)",
+            "cat <(printenv)",
+            "export -p",
+            "export",
+            "declare -p X",
+            "declare -n r=X",
+            "readonly",
+            "set",
+            "compgen -v",
+            "n=A; echo ${!n}",
+            "cat /proc/self/environ",
+            ". ./f",
+            "source f",
+            "eval \"echo \\$$n\"",
+            "eval 'x=$(printenv)'",
+            "sh -c 'export -p'",
+            "bash s.sh",
+            "exec bash s.sh",
+            "bash <<'E'\necho\nE",
+            "python3 -c 'import os; print(os.environ)'",
+            "ruby -e 'puts ENV.to_h'",
+            "jq -n 'env | keys'",
+            "awk 'BEGIN { for (k in ENVIRON) print k }'",
+            "ps eww",
+            "\"$cmd\" x",
+            "a=(1); echo",
+        ] {
+            assert!(reads(command).all, "{command}");
+        }
+        for command in [
+            "git commit -m \"docs: set the env, source and export of git push --force\"",
+            "set -euo pipefail; echo ok",
+            "export A=1; declare -a b; local c=1",
+            "eval 'echo a'; sh -c 'echo b'; bash -c 'git status'",
+            "cat <<E\nprintenv and set\nE",
+            "grep -rn \"git clean\" .; true",
+        ] {
+            assert!(!reads(command).all, "{command}");
+        }
+    }
+
+    #[test]
+    fn long_scripts_stay_below_the_limits() {
+        let files: Vec<String> = (0..500).map(|n| format!("src/file-{n}.rs")).collect();
+        let many: Vec<String> = (0..6000).map(|n| format!("src/file-{n}.rs")).collect();
+        for script in [
+            format!("for f in {}; do git add \"$f\"; done", files.join(" ")),
+            format!("B='--oneline -5'\n{}", "git log $B\n".repeat(800)),
+            format!(
+                "A=x; cat <<E\n{}E\ngit log $A",
+                "a line of text $A\n".repeat(5000)
+            ),
+            format!("x=--all; git add {} $x", many.join(" ")),
+        ] {
+            assert_eq!(judged(&script).0, Verdict::Allow, "{}", &script[..40]);
+        }
     }
 }

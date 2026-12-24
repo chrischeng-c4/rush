@@ -154,6 +154,8 @@ fn value_assigned_in_a_test_or_in_arithmetic() {
         &[
             "[[ -n ${A:=--force} ]]; git push $A origin feat",
             ": $(( ${A:=--force} )); git push $A origin feat",
+            "case x in ${A:=--force}) ;; esac; git push $A origin feat",
+            "cat <<E\n${A:=--force}\nE\ngit push $A origin feat",
         ],
     );
 }

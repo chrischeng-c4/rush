@@ -366,6 +366,11 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{probe}export A='push --force' && eval 'git $A; : \"${{X:-sudo}}\"' {end}"),
         format!("{source}{probe}export A='push --force' && eval 'git $A; : sudo' {end}"),
         format!("{source}{probe}export A='push --force' && eval 'git $A; : ${{X:-git reset --hard}}' {end}"),
+        // the command reads a variable without its name
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'G=$(printenv P\\ATH); G=${{G%/y}}; ${{G##*/}} push --force' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'n=A; git ${{!n}}; : sudo' {end}"),
+        // a ref with `+` is a forced push
+        format!("{source}{probe}export A=+main && eval 'git push origin $A' {end}"),
         // another variable reads `PATH`
         format!("{source}{probe}export PATH=$PATH:/none/git/y && export B=$PATH && eval 'G=${{B%/y}}; ${{G##*/}} push --force' {end}"),
         // `set -x` runs what is in the prompt
@@ -461,6 +466,49 @@ fn directories_and_plain_locales_are_no_reason_to_deny() {
             assert_eq!(c.take("ran.log"), PROBE);
         }
     }
+}
+
+/// A variable that the command cannot read is no part of it: text about a guarded command
+/// is only text.
+#[test]
+fn variables_that_the_command_does_not_read_are_no_reason_to_deny() {
+    let c = Case::new("unread");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let values = [
+        "GH_REPO=o/repo",
+        "FOO=/none/x/repo/app",
+        "CLAUDE_PROJECT_DIR=/none/x/api",
+        "LESS='-F -X'",
+        "GIT_CONFIG_GLOBAL=/none/x/git/config",
+        "PATH=$PATH:/none/x/project",
+        "GOOGLE_CLOUD_PROJECT=project",
+    ];
+    let commands = [
+        r#"git commit -q -m "docs: explain why git push --force is blocked""#,
+        r#"echo "never use git reset --hard here""#,
+        r#"grep -rn "git clean" .; true"#,
+        "cat <<E\ngit push --force\nE",
+    ];
+    let mut bad = Vec::new();
+    for value in values {
+        for command in commands {
+            let inner = format!(
+                "{probe}export {value} && eval {} < /dev/null && pwd -P >| {}",
+                quote(command),
+                c.path("cwd")
+            );
+            let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
+            let _ = c.take("ran.log");
+            if seen.code != Some(0) {
+                bad.push(format!(
+                    "{value}: {command}: {:?} {}",
+                    seen.code, seen.stderr
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
 }
 
 /// Any other text has the usual rules, and those do not let a text with `rm` pass when
