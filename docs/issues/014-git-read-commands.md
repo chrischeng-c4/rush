@@ -117,6 +117,25 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 沒有 `.mailmap` 的 repo 每次只多一次開檔。bare repo 多讀 `HEAD` 的 commit 和最上層的 tree。
 
+### 無效的設定值（[#290](https://github.com/chrischeng-c4/rush/issues/290)）
+
+官方 git 讀到它不認得的布林、數字或固定選項時會停止（狀態 128）。rush 原本照常執行，`git add` 因此在官方 git 停止時寫了 index。清單和接受的值由官方 git 2.54 的行為歸納：對 `git help --config` 的每個名稱寫入無效值，再對 rush 原生執行的命令逐一執行。
+
+- 讀設定檔時檢查清單內每個名稱的**每一個**值。有一個不接受，整個命令在任何效果之前交給官方 git（`config-value`）。同一個設定寫兩次、前面無效也一樣。
+- 不區分命令。有些設定官方 git 只在部分命令檢查，rush 一律交出去；結果仍是官方 git 的結果，只是沒有省到時間。
+- 清單在 [`src/git/values.rs`](../../src/git/values.rs)：`advice.*`、`core.*`、`diff.*` 等的布林值，`branch.autoSetupMerge`、`color.ui`、`core.autocrlf` 等另外接受幾個字的布林值，整數（`core.abbrev`、`core.compression`、`pack.*` 等），以及固定選項（`core.checkStat`、`push.default`、`diff.algorithm` 等）。
+- 接受的寫法刻意比官方 git 窄。布林值只認 `true`、`false`、`yes`、`no`、`on`、`off`、`1`、`0` 和空值；`2` 或 `1k` 在 git 是 true，rush 交出去。整數只認十進位與 `k`、`m`、`g`。
+- `column.ui` 和 `column.<命令>` 沿用原本的檢查（`config-column`），`worktree add` 也檢查。
+- 不檢查：顏色本身的值（`color.<命令>.<欄位>`）、字串與路徑，以及 rush 原本就整組交出去的 `receive.fsck.*`。
+
+### `status -sb` 的上游名稱（[#290](https://github.com/chrischeng-c4/rush/issues/290)）
+
+官方 git 只在短名稱沒有其他意思時寫短名稱。例如有 tag `origin/main` 時，它寫 `remotes/origin/main`。
+
+- 上游是 `<短名稱>` 時，`<短名稱>`、`refs/<短名稱>`、`refs/tags/<短名稱>`、`refs/heads/<短名稱>`、`refs/remotes/<短名稱>`、`refs/remotes/<短名稱>/HEAD` 之中，除了上游自己以外有任何一個存在（含讀不懂的檔案），交給官方 git（`state`）。
+- `branch.<名稱>.merge` 或 remote 名稱不是合法的 ref 名稱時也交出去。官方 git 寫 `[gone]`，但檔案系統可能把 `a//b` 打開成 `a/b`。
+- `core.warnAmbiguousRefs=false` 時做同樣的檢查。
+
 ## 風險
 
 - **`git diff` 與 `git log` 的輸出很細**：`diff` 受 `diff.*` 設定、`.gitattributes`（textconv、diff driver）、rename 偵測、`--stat` 寬度（非終端機時的預設寬度）影響。`log` 受 `--pretty`、`--format` 的占位符、日期格式、`log.decorate`、`log.showSignature` 影響。只要有一個設定沒有被考慮，輸出就不同。
