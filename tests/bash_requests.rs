@@ -340,3 +340,164 @@ fn a_deletion_goes_to_the_trash_or_is_denied() {
         }
     }
 }
+
+/// Each command has the stdout, status and directory of bash, whoever runs it.
+fn as_in_bash(name: &str, commands: &[&str]) {
+    let c = Case::new(name);
+    let mut wrong = Vec::new();
+    for command in commands {
+        for locale in LOCALES {
+            let env = [("LC_ALL", locale)];
+            let request = c.request(command);
+            let bash = c.run("/bin/bash", &["-c", &request], &env);
+            let want = c.outcome(&bash);
+            let rush = c.agent(&request, &env);
+            let got = c.outcome(&rush);
+            if got != want {
+                wrong.push(format!(
+                    "{locale} {command}\n  bash {want:?}\n  rush {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn printf_into_a_variable() {
+    as_in_bash(
+        "printf-v",
+        &[
+            "printf -v out '%s' x; echo \"[$out]\"",
+            "printf -v d '%s' sub; cd \"$d\"; pwd",
+            "o=-v; printf $o out x; echo \"[$out]\"",
+            "printf -- '%s\\n' -v",
+        ],
+    );
+}
+
+#[test]
+fn a_tilde_after_a_colon_or_equals() {
+    as_in_bash(
+        "tilde",
+        &[
+            "x=~/a:~; echo $x",
+            "x=a:~/b; echo \"$x\"",
+            "x=a:~ ; echo $x",
+            "f() { local x=a:~; echo $x; }; f",
+            "echo a=~ b:~",
+        ],
+    );
+}
+
+#[test]
+fn arithmetic_in_brackets() {
+    as_in_bash(
+        "brackets",
+        &[
+            "echo $[1+2]",
+            "echo \"v=$[2*3]\"",
+            "x=$[4-1]; echo $x",
+            "cat <<X\n$[1+1]\nX",
+        ],
+    );
+}
+
+#[test]
+fn ifs_has_a_value() {
+    as_in_bash(
+        "ifs",
+        &[
+            "o=$IFS; IFS=:; IFS=$o; v=\"a b\"; printf '<%s>' $v",
+            "[ -n \"$IFS\" ] && echo set",
+            "printf '%s' \"$IFS\" | od -c",
+            "echo ${#IFS} ${IFS+set}",
+            "unset IFS; v=\"a b\"; printf '<%s>' $v",
+        ],
+    );
+}
+
+#[test]
+fn the_length_of_a_value() {
+    as_in_bash(
+        "length",
+        &[
+            "v=é; echo ${#v}",
+            "v='a é'; echo ${#v}",
+            "set -- é; echo ${#1}",
+        ],
+    );
+}
+
+#[test]
+fn unset_of_a_function() {
+    as_in_bash(
+        "unset",
+        &[
+            "f(){ echo hi; }; unset f; f",
+            "f(){ echo hi; }; unset -f f; f",
+            "f=1; f(){ echo hi; }; unset f; f; echo \"[$f]\"",
+            "printf '%s\\n' 'g(){ echo g; }' > g.sh; . ./g.sh; unset g; g",
+        ],
+    );
+}
+
+#[test]
+fn an_indirect_parameter() {
+    as_in_bash(
+        "indirect",
+        &["set -- a b c; echo ${!#}", "x=y; y=z; echo ${!x}"],
+    );
+}
+
+/// Forms that were not compared go to bash.
+#[test]
+fn only_known_forms_are_run_by_rush() {
+    let c = Case::new("known");
+    for command in [
+        "printf -v out x",
+        "printf \"$FROM_ENV\"",
+        "echo ~+",
+        "umask -S",
+        "[ -o errexit ]",
+        "[ -v FROM_ENV ]",
+        "export",
+        "hash",
+        "getopts ab o -a",
+        "exec 2>&1; echo a",
+        "trap -p",
+        "command -V cd",
+        "cd -P sub /",
+        "unset -n x",
+        "kill -l",
+    ] {
+        let (route, ..) = c.same(command, &[]);
+        assert!(route.starts_with("bash\t"), "{command}: {route}");
+    }
+    for command in [
+        "printf -- '%s %d %%\\n' a 1",
+        "command -v cd",
+        "cd -P sub && pwd",
+        "umask",
+        "umask 022; umask",
+        "x=1; unset x; unset -v FROM_ENV; echo \"[$x$FROM_ENV]\"",
+        "set -- a b c; shift; shift 1; echo $1",
+        "sleep 0 & wait $!; echo $?",
+        "kill -0 $$; echo $?",
+        "f() { echo $#; }; f a b",
+    ] {
+        let (route, rush, bash) = c.same(command, &[]);
+        assert_eq!(route, "rush\t\n", "{command}");
+        assert_eq!(rush, bash, "{command}");
+    }
+}
+
+#[test]
+fn a_shell_that_is_not_there() {
+    let c = Case::new("no-shell");
+    for command in ["set -e; echo a", "echo {a,b}"] {
+        let seen = c.agent(&c.request(command), &[("SHELL", "/opt/none/bash")]);
+        assert_eq!(seen.code, Some(0), "{command}: {}", seen.stderr);
+        assert!(seen.stdout.starts_with('a'), "{command}: {}", seen.stdout);
+    }
+}
