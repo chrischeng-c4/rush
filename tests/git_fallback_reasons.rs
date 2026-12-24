@@ -279,6 +279,12 @@ fn each_reason_is_named() {
     assert_eq!(reason_of(&f, "git log --format=%h"), ["log config-abbrev"]);
     let f = Fixture::new();
     assert_eq!(reason_of(&f, "git log nonesuch..HEAD"), ["log arguments"]);
+    // a path that rush does not read is an argument in every command
+    for command in ["diff --", "ls-files", "grep x --"] {
+        let name = command.split(' ').next().unwrap();
+        let want = [format!("{name} arguments")];
+        assert_eq!(reason_of(&f, &format!("git {command} ':!a'")), want);
+    }
     fs::write(f.repo.join(".git/config"), "[core\n").unwrap();
     assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
 }
