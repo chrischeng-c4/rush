@@ -60,7 +60,6 @@ impl Drop for Hold {
 /// The signal that asks to stop: one that `Hold` holds, or one that the shell caught.
 pub(super) fn received() -> Option<libc::c_int> {
     match RECEIVED.load(Ordering::SeqCst) {
-        0 if crate::signal::hung_up() => Some(libc::SIGHUP),
         0 => SIGNALS
             .into_iter()
             .find(|&signal| crate::signal::pending(signal)),

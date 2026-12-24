@@ -341,9 +341,9 @@ pub fn take(signal: i32) -> bool {
     PENDING[signal as usize].swap(false, Ordering::Relaxed)
 }
 
-/// Whether the signal arrived and its trap has not run yet.
+/// Whether the signal arrived and its trap, or the `EXIT` trap after a hangup, has not run yet.
 pub fn pending(signal: i32) -> bool {
-    PENDING[signal as usize].load(Ordering::Relaxed)
+    PENDING[signal as usize].load(Ordering::Relaxed) || signal == libc::SIGHUP && hung_up()
 }
 
 pub fn any_pending() -> bool {

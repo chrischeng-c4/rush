@@ -70,6 +70,8 @@ fn signal_set() -> libc::sigset_t {
         for signal in SIGNALS {
             libc::sigaddset(&mut set, signal);
         }
+        // after a hangup it ends a shell that stands for zsh: see `signal::on_tick`
+        libc::sigaddset(&mut set, libc::SIGALRM);
         set
     }
 }
@@ -105,14 +107,19 @@ impl HeldSignals {
     }
 
     /// Whether a signal waits that ends rush when it is let through. Not one that is ignored or
-    /// trapped. A lock must be held: then the handler shows which ones end rush.
+    /// trapped, or that was held back before, as in the `EXIT` trap after a hangup. A lock must
+    /// be held: then the handler shows which ones end rush.
     pub(crate) fn will_end_rush(&self) -> bool {
+        if crate::signal::hung_up() {
+            return true;
+        }
         unsafe {
             let mut waiting: libc::sigset_t = std::mem::zeroed();
             libc::sigpending(&mut waiting);
             SIGNALS.into_iter().any(|signal| {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 libc::sigismember(&waiting, signal) == 1
+                    && libc::sigismember(&self.0, signal) == 0
                     && libc::sigaction(signal, std::ptr::null(), &mut action) == 0
                     && (action.sa_sigaction == handler()
                         || crate::signal::is_hangup(action.sa_sigaction))

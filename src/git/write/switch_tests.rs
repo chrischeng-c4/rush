@@ -779,6 +779,16 @@ fn child_that_gets_a_signal() {
         crate::signal::reset(signal, true);
     }
     let early = how == "zsh-early";
+    if early {
+        // rush has one thread. Here another one would get the signal of the timer, so go on in
+        // a process that has only this one.
+        let pid = unsafe { libc::fork() };
+        if pid != 0 {
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            std::process::exit(libc::WEXITSTATUS(status));
+        }
+    }
     if early || how == "zsh-in-trap" {
         unsafe { libc::raise(signal) };
     }
