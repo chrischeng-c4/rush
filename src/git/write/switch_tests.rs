@@ -520,6 +520,58 @@ fn a_file_that_cannot_be_put_back_is_kept_and_named() {
     assert_eq!(repo.sh("git status --porcelain"), " M a\n");
 }
 
+/// Also the way back stays in the work tree.
+#[test]
+fn nothing_is_put_back_through_a_link() {
+    let on_b = "git rm -q a\necho kk > k/k\nmkdir k/n\necho x > k/n/x\necho z > z";
+    let repo = Repo::new(on_b, "mkdir -p ../out/n");
+    let ran = act_at(&repo, "place", "z", |w| {
+        fs::rename(w.join("k"), w.join("../old"))?;
+        std::os::unix::fs::symlink("../out", w.join("k"))?;
+        Err(io_error())
+    });
+    assert_eq!(ran.status, 128);
+    let mut out = Vec::new();
+    walk(&repo.0, &repo.0.join("out"), false, &mut out);
+    assert_eq!(out, ["out/n 40755"]);
+    let stderr = String::from_utf8(ran.stderr).unwrap();
+    assert!(!stderr.contains("The switch was undone"), "{stderr}");
+    let kept = stderr.lines().find_map(|l| l.split_once("w/k/k is in "));
+    assert_eq!(fs::read(kept.expect(&stderr).1).unwrap(), b"k\n");
+    assert_eq!(repo.read("a"), b"a\n");
+}
+
+#[test]
+fn a_new_file_that_was_changed_or_cannot_be_removed_stays() {
+    // another program writes into the new files, and then the switch fails
+    let repo = Repo::new(STEPS, "");
+    let ran = act_at(&repo, "head", "HEAD", |w| {
+        fs::write(w.join("z"), "mine\n")?;
+        fs::write(w.join("n/o/p"), "mine too\n")?;
+        Err(io_error())
+    });
+    assert_eq!(ran.status, 128);
+    assert_eq!(repo.read("z"), b"mine\n");
+    assert_eq!(repo.read("n/o/p"), b"mine too\n");
+    assert_eq!(
+        repo.sh("git status --porcelain --branch"),
+        "## main\n?? n/\n?? z\n"
+    );
+    // the folder of a new file gets read-only
+    let repo = Repo::new(STEPS, "");
+    let ran = act_at(&repo, "head", "HEAD", |w| {
+        fs::set_permissions(w.join("n/o"), fs::Permissions::from_mode(0o555))?;
+        Err(io_error())
+    });
+    let stderr = String::from_utf8(ran.stderr).unwrap();
+    assert!(stderr.contains("w/n/o/p was added"), "{stderr}");
+    assert!(!stderr.contains("The switch was undone"), "{stderr}");
+    assert_eq!(
+        repo.sh("git status --porcelain --branch"),
+        "## main\n?? n/\n"
+    );
+}
+
 /// The time of a file counts in seconds for git, and the index is written in a later one here.
 #[test]
 fn a_change_of_the_same_size_during_the_switch_is_seen_by_git() {
@@ -627,6 +679,7 @@ fn settings_that_rush_does_not_follow_are_left_to_git_before_any_change() {
             "git replace $(git rev-parse b:k/t.t) $(git rev-parse main:a)",
         ),
         ("tag with the name", "git tag b"),
+        ("file of git with the name", "git rev-parse main > .git/b"),
         ("shared", "git config core.sharedRepository group"),
         ("read-only reflog", "chmod 444 .git/logs/HEAD"),
     ] {
