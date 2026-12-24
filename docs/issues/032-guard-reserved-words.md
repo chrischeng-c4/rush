@@ -42,11 +42,8 @@ bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 su
 
 ## 不處理的情況
 
-前兩項見 [#263](https://github.com/chrischeng-c4/rush/issues/263)，第三項見 [#264](https://github.com/chrischeng-c4/rush/issues/264)。
-
-- 內容是字串、之後才執行：`trap '…' EXIT`、`emulate zsh -c '…'`。
-- 管線後面是複合命令或 `eval`：`… | { sh; }`、`… | (sh)`、`… | eval sh`。
-- `{ …; } always { …; }` 由 zsh shim 執行時，rush 不會執行 `always` 的部分。這是執行結果的錯誤，不會繞過 guard。
+- 內容是字串、之後才執行，以及管線後面是複合命令或 `eval`：見 [033](033-guard-later-commands.md)。
+- `{ …; } always { …; }` 由 zsh shim 執行時，rush 不會執行 `always` 的部分（[#264](https://github.com/chrischeng-c4/rush/issues/264)）。這是執行結果的錯誤，不會繞過 guard。
 
 ## 驗證
 
