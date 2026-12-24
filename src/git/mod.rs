@@ -81,19 +81,17 @@ impl GitRepo {
                         let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                         let config = load_config(&common_dir, env)?;
                         let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
-                        if is_not_the_work_tree(&work_tree, &git_dir, &common_dir, &config) {
-                            return Err(());
-                        }
+                        let work_tree = checked(work_tree, &git_dir, &common_dir, &config)?;
                         let store = ObjectStore::new(git_dir.clone(), common_dir.clone())
                             .map_err(|_| ())?;
-                        let prefix = compute_prefix(&work_tree, &canon_cwd);
+                        let prefix = compute_prefix(work_tree.as_deref(), &canon_cwd);
                         let display_git_dir = logical_git_dir(&logical_cwd, &prefix, &git_dir);
                         return Ok(Some(GitRepo {
                             git_dir,
                             display_git_dir,
                             common_dir,
                             gitfile_target: None,
-                            work_tree: Some(work_tree),
+                            work_tree,
                             cwd: canon_cwd,
                             prefix,
                             config,
@@ -119,23 +117,24 @@ impl GitRepo {
                     let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                     let config = load_config(&common_dir, env)?;
                     let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
-                    if is_not_the_work_tree(&work_tree, &git_dir, &common_dir, &config) {
-                        return Err(());
-                    }
+                    let work_tree = checked(work_tree, &git_dir, &common_dir, &config)?;
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
-                    let prefix = compute_prefix(&work_tree, &canon_cwd);
+                    let prefix = compute_prefix(work_tree.as_deref(), &canon_cwd);
                     return Ok(Some(GitRepo {
                         git_dir: git_dir.clone(),
                         display_git_dir: git_dir,
                         common_dir,
-                        gitfile_target: Some(raw_target),
-                        work_tree: Some(work_tree),
+                        gitfile_target: work_tree.is_some().then_some(raw_target),
+                        work_tree,
                         cwd: canon_cwd,
                         prefix,
                         config,
                         store,
                     }));
+                } else {
+                    // A link: not followed here, and the repository around it is another one.
+                    return Err(());
                 }
             }
 
@@ -185,22 +184,49 @@ fn load_config(common_dir: &Path, env: &EnvView) -> Result<GitConfig, ()> {
     Ok(config)
 }
 
-/// Whether git has another work tree than `dir`, the folder with the `.git`, or none
-/// (issue 285). A linked worktree does not look at these settings.
-fn is_not_the_work_tree(dir: &Path, git_dir: &Path, common_dir: &Path, config: &GitConfig) -> bool {
+/// The work tree (issue 285): `dir`, which has the `.git`, or `None` for a bare repository.
+/// An error if git has another one. A linked worktree does not look at the settings.
+fn checked(
+    dir: PathBuf,
+    git_dir: &Path,
+    common_dir: &Path,
+    config: &GitConfig,
+) -> Result<Option<PathBuf>, ()> {
     if git_dir != common_dir {
-        return false;
+        return Ok(Some(dir));
     }
-    if gate(config.bare, "bare") {
-        return true;
+    let work_tree = config.get(WORK_TREE);
+    let bare = config.get("core.bare").map(config::parse_bool);
+    if !matches!(bare, None | Some(Some(false))) {
+        // A value that rush does not know can be a number. Git warns if both are set, and
+        // leaves the name `.git` out of what it prints.
+        let unknown = bare == Some(None) || git_dir.ends_with(".git");
+        if gate(work_tree.is_some(), "config-core-worktree") || gate(unknown, "bare") {
+            return Err(());
+        }
+        return Ok(None);
     }
-    let Some(value) = config.get(WORK_TREE) else {
-        return false;
-    };
-    // Git stops at a setting without a value, also when a later one has a value.
-    let other = config.repeated.contains(WORK_TREE)
-        || std::fs::canonicalize(git_dir.join(value)).ok().as_deref() != Some(dir);
-    gate(other, "config-core-worktree")
+    let same = work_tree.is_none_or(|value| {
+        is_same_by_name(&dir, git_dir, value)
+            || std::fs::canonicalize(git_dir.join(value)).ok().as_ref() == Some(&dir)
+    });
+    if gate(!same, "config-core-worktree") {
+        return Err(());
+    }
+    Ok(Some(dir))
+}
+
+/// Whether `value`, seen from `git_dir`, is `dir`, without a look at the disk: this is how git
+/// writes it for each submodule. Both folders have no link in their path.
+fn is_same_by_name(dir: &Path, git_dir: &Path, value: &str) -> bool {
+    let (mut from, mut rest) = (git_dir, Path::new(value));
+    while let Ok(next) = rest.strip_prefix("..") {
+        let Some(parent) = from.parent() else {
+            return false;
+        };
+        (from, rest) = (parent, next);
+    }
+    from.join(rest) == dir
 }
 
 fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
@@ -219,8 +245,8 @@ fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
     Some(git_dir.to_path_buf())
 }
 
-fn compute_prefix(work_tree: &Path, cwd: &Path) -> String {
-    if let Ok(rel) = cwd.strip_prefix(work_tree) {
+fn compute_prefix(work_tree: Option<&Path>, cwd: &Path) -> String {
+    if let Some(Ok(rel)) = work_tree.map(|top| cwd.strip_prefix(top)) {
         let s = rel.to_string_lossy();
         if s.is_empty() {
             String::new()

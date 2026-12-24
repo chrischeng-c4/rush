@@ -183,7 +183,6 @@ impl GitConfig {
 
         // 3. Repository config. Git reads the work tree only from this one.
         cfg.entries.remove(WORK_TREE);
-        cfg.repeated.remove(WORK_TREE);
         let repo_cfg = common_dir.join("config");
         cfg.parse_optional_file(&repo_cfg)?;
 
@@ -319,6 +318,10 @@ impl GitConfig {
             } else if pos >= bytes.len() || matches!(bytes[pos], b'\n' | b'\r' | b'#' | b';') {
                 while pos < bytes.len() && bytes[pos] != b'\n' {
                     pos += 1;
+                }
+                // Git needs a value here, also if it does not use this work tree.
+                if section == "core" && subsection.is_none() && key == "worktree" {
+                    return None;
                 }
                 "true".to_string()
             } else {

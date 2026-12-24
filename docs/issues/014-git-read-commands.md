@@ -94,10 +94,12 @@ bare repo 沒有工作目錄，不檢查同名的檔案。
 rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.worktree` 可以指到別的地方，rush 原本不看這個設定，`git add` 會把錯的檔案內容加入 index，狀態是 0。現在先確認兩者相同，不同就在產生任何效果之前交給官方 git。這個檢查在開啟 repo 時做，所以讀取和寫入的命令都適用。規則由官方 git 2.54 的行為歸納：
 
 - 相對路徑從 git 目錄算起，symlink 要解開後再比較。指到同一個資料夾時由 rush 執行；submodule 都是這樣。
-- 指到別的資料夾、不存在的路徑、檔案或空的值，交給官方 git（`config-core-worktree`）。同一個檔案寫了兩次也交給官方 git，因為其中一個沒有值時官方 git 會報錯。
+- 指到別的資料夾、不存在的路徑、檔案或空的值，交給官方 git（`config-core-worktree`）。只寫名稱、沒有 `=` 時，官方 git 會報錯，rush 當成讀不懂的設定檔（`config-file`）。
 - 只看 repo 自己的設定檔。官方 git 不看全域與系統設定裡的 `core.worktree`。
-- linked worktree 不看 `core.worktree` 和 `core.bare`，工作目錄就是它自己的資料夾。
-- 不是 linked worktree，而 `core.bare` 是 true 時，`.git` 旁邊的資料夾不是工作目錄，交給官方 git（`bare`）。真正的 bare repo 仍由 rush 執行，除非它也設定了 `core.worktree`，因為官方 git 會印警告。
+- linked worktree 不看 `core.worktree` 和 `core.bare` 的值，工作目錄就是它自己的資料夾。
+- 不是 linked worktree，而 `core.bare` 是 true 時，`.git` 旁邊的資料夾不是工作目錄。git 目錄叫 `.git`，或值是 rush 不認得的寫法（例如 `2`）時，交給官方 git（`bare`）。`.git` 是檔案、指到 `.bare` 之類的 bare repo 時（常見的多 worktree 配置），當成 bare repo 執行：`log`、`branch`、`worktree list` 等由 rush 處理，需要工作目錄的命令交給官方 git。
+- bare repo 又設定了 `core.worktree` 時交給官方 git，因為它會印警告。
+- `.git` 是 symlink 時交給官方 git（`repository`）。rush 原本會略過它，改用外層的 repo，`git add` 因此寫到外層的 index。
 - `extensions.worktreeConfig`、`GIT_DIR`、`GIT_WORK_TREE` 和 `--work-tree` 原本就交給官方 git。
 
 ## 風險
