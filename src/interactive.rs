@@ -218,6 +218,8 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     env_boot::pin_shim_dir(sh);
     let mut ed = Editor::new(sh);
     let mut buf = String::new();
+    // the command starts with a blank, so no file keeps it
+    let mut hidden = false;
     loop {
         signal::take(libc::SIGINT);
         reap_jobs(sh);
@@ -251,6 +253,9 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
                 if buf.is_empty() && l.trim().is_empty() {
                     continue;
                 }
+                if buf.is_empty() {
+                    hidden = l.starts_with([' ', '\t']);
+                }
                 let line = if buf.is_empty() {
                     match l.trim_start().strip_prefix("! ") {
                         Some(rest) => rest,
@@ -270,9 +275,12 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
                     }
                 }
                 let src = std::mem::take(&mut buf);
-                ed.add_history(&src);
-                let src = crate::raw::string(src.into_bytes());
-                sh.record_history(&src);
+                if hidden {
+                    ed.add_hidden(&src);
+                } else {
+                    ed.add_history(&src);
+                    sh.record_history(&src);
+                }
                 sh.cur_line.clear();
                 sh.cur_line.push_str(src.trim());
                 let osc_cmd = sys::isatty(1);

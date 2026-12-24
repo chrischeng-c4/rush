@@ -1710,11 +1710,11 @@ fn history_multiline_recall_keeps_cursor_and_draft_in_a_narrow_window() {
         "中文寬字元中文寬字元中文寬END"
     );
     // `↓` gives the draft back.
-    p.send("printf D");
+    p.send("printf ");
     p.send(UP);
     p.expect("END >> w.txt");
     p.send("\x1b[B");
-    p.send("RAFT > d.txt\r");
+    p.send("DRAFT > d.txt\r");
     p.expect(DONE);
     p.expect(READY);
     assert_eq!(

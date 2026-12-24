@@ -1,6 +1,8 @@
 //! A small raw-mode line editor: cursor movement, history, search, paste, autosuggestions and completion.
 
+use crate::cmd_history::{self, History};
 use crate::complete;
+use crate::raw;
 use crate::shell::Shell;
 use crate::sys;
 use std::collections::VecDeque;
@@ -41,14 +43,15 @@ enum Key {
     Ignore,
 }
 
-const HIST_MAX: usize = 2000;
 const PASTE_MAX_BYTES: usize = 1024 * 1024;
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 pub struct Editor {
-    hist: Vec<String>,
-    hist_loaded: bool,
-    hist_path: Option<String>,
+    hist: History,
+    /// The directory of the shell, where the next command runs.
+    dir: String,
+    /// The project of `dir`, once it has been asked for.
+    project: Option<String>,
     queue: VecDeque<u8>,
     /// The size of the terminal changed while the editor waited for a key.
     resized: bool,
@@ -211,6 +214,25 @@ fn put_text(mut pos: (usize, usize), text: &str, cols: usize) -> (usize, usize) 
     pos
 }
 
+/// Writes to the terminal. A byte that is not UTF-8 shows as one `U+FFFD`.
+fn show(out: &str) {
+    if raw::has(out) {
+        let shown: String = out
+            .chars()
+            .map(|c| {
+                if raw::byte(c).is_some() {
+                    '\u{FFFD}'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        sys::write_all(1, shown.as_bytes());
+    } else {
+        sys::write_all(1, out.as_bytes());
+    }
+}
+
 struct State<'a> {
     prompt: &'a str,
     /// The lines of a multi-line prompt before its last line. Ctrl-L prints them again.
@@ -292,7 +314,7 @@ impl<'a> State<'a> {
         if ccol > 0 {
             out.push_str(&format!("\x1b[{ccol}C"));
         }
-        sys::write_all(1, out.as_bytes());
+        show(&out);
         self.row = crow;
         self.dirty = false;
         self.ghost_shown = ghost.is_some();
@@ -332,7 +354,7 @@ impl<'a> State<'a> {
         if ccol > 0 {
             out.push_str(&format!("\x1b[{ccol}C"));
         }
-        sys::write_all(1, out.as_bytes());
+        show(&out);
         self.row = crow;
         self.dirty = false;
         self.ghost_shown = false;
@@ -387,61 +409,44 @@ impl Editor {
             None => sh.get_var("HOME").map(|h| format!("{h}/.rush_history")),
         };
         Editor {
-            hist: Vec::new(),
-            hist_loaded: false,
-            hist_path,
+            hist: History::new(hist_path),
+            dir: String::new(),
+            project: None,
             queue: VecDeque::new(),
             resized: false,
         }
     }
 
     fn load_history(&mut self) {
-        if self.hist_loaded {
-            return;
-        }
-        self.hist_loaded = true;
-        if let Some(p) = &self.hist_path {
-            if let Ok(b) = std::fs::read(p) {
-                let text = String::from_utf8_lossy(&b);
-                let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
-                let start = lines.len().saturating_sub(HIST_MAX);
-                // the file already holds the lines of this session
-                self.hist = lines[start..].iter().map(|s| s.to_string()).collect();
-            }
-        }
+        self.hist.load();
+    }
+
+    /// Loads the history and sorts it for `↑` and the suggestion.
+    fn order_history(&mut self) {
+        self.hist.load();
+        let project = self
+            .project
+            .get_or_insert_with(|| cmd_history::project_of(&self.dir));
+        self.hist.order(project);
     }
 
     pub fn add_history(&mut self, line: &str) {
-        let line = line.trim();
-        if line.is_empty() || line.contains('\n') && line.len() > 4096 {
-            return;
-        }
-        let one = line.replace('\n', "; ");
-        if self.hist.last().map(|s| s.as_str()) == Some(one.as_str()) {
-            return;
-        }
-        if let Some(p) = &self.hist_path {
-            let fd = sys::open(
-                p,
-                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC,
-                0o600,
-            );
-            if fd >= 0 {
-                sys::write_all(fd, format!("{one}\n").as_bytes());
-                sys::close(fd);
-            }
-        }
-        self.hist.push(one);
+        self.hist.add(line, &self.dir);
+    }
+
+    /// Keeps a command that starts with a blank: it is not written to a file.
+    pub fn add_hidden(&mut self, line: &str) {
+        self.hist.add_hidden(line);
     }
 
     fn ghost_suffix(&mut self, st: &State) -> Option<String> {
         if st.cur != st.buf.len() || st.buf.is_empty() || st.buf.contains(&'\n') {
             return None;
         }
-        self.load_history();
+        self.order_history();
         let cur: String = st.buf.iter().collect();
-        for h in self.hist.iter().rev() {
-            if let Some(rest) = h.strip_prefix(&cur) {
+        for i in (0..self.hist.len()).rev() {
+            if let Some(rest) = self.hist.near(i).and_then(|h| h.strip_prefix(&cur)) {
                 if !rest.is_empty() && !rest.contains('\n') {
                     return Some(rest.to_string());
                 }
@@ -450,12 +455,20 @@ impl Editor {
         None
     }
 
+    /// The index of a command in the order of time, the newest first.
     fn find_history_substr(&self, query: &str, max_idx: usize) -> Option<usize> {
         if self.hist.is_empty() {
             return None;
         }
         let end = max_idx.min(self.hist.len() - 1);
-        (0..=end).rev().find(|&i| self.hist[i].contains(query))
+        (0..=end)
+            .rev()
+            .find(|&i| self.hist.get(i).is_some_and(|h| h.contains(query)))
+    }
+
+    /// Whether the command `i` in the order of `↑` starts with `prefix`.
+    fn near_starts_with(&self, i: usize, prefix: &str) -> bool {
+        self.hist.near(i).is_some_and(|h| h.starts_with(prefix))
     }
 
     fn find_history_prefix_prev(&self, prefix: &str, max_idx: usize) -> Option<usize> {
@@ -463,13 +476,15 @@ impl Editor {
             return None;
         }
         let end = max_idx.min(self.hist.len() - 1);
-        (0..=end)
-            .rev()
-            .find(|&i| prefix.is_empty() || self.hist[i].starts_with(prefix))
+        (0..=end).rev().find(|&i| self.near_starts_with(i, prefix))
     }
 
     fn find_history_prefix_next(&self, prefix: &str, min_idx: usize) -> Option<usize> {
-        (min_idx..self.hist.len()).find(|&i| prefix.is_empty() || self.hist[i].starts_with(prefix))
+        (min_idx..self.hist.len()).find(|&i| self.near_starts_with(i, prefix))
+    }
+
+    fn history_at(&self, i: usize) -> String {
+        self.hist.get(i).unwrap_or_default().to_string()
     }
 
     fn fill(&mut self) -> bool {
@@ -538,7 +553,7 @@ impl Editor {
                 None => break,
             }
         }
-        let text = String::from_utf8_lossy(&raw);
+        let text = raw::text(&raw);
         let mut out = String::with_capacity(text.len());
         let mut it = text.chars().peekable();
         while let Some(c) = it.next() {
@@ -603,6 +618,7 @@ impl Editor {
                     .ok()
                     .and_then(|s| s.chars().next())
                 {
+                    Some(c) if raw::byte(c).is_some() => Key::Paste(raw::text(&bytes).into_owned()),
                     Some(c) => Key::Char(c),
                     None => Key::Ignore,
                 }
@@ -708,11 +724,7 @@ impl Editor {
     }
 
     fn draw_search(&self, st: &mut State, rs: &ReverseSearch) {
-        let matched = rs
-            .match_idx
-            .and_then(|i| self.hist.get(i))
-            .map(|s| s.as_str())
-            .unwrap_or("");
+        let matched = rs.match_idx.and_then(|i| self.hist.get(i)).unwrap_or("");
         let prefix = format!("(reverse-i-search)'{}': ", rs.query);
         let cursor_bytes = "(reverse-i-search)'".len() + rs.query.len();
         let full = format!("{prefix}{matched}");
@@ -726,6 +738,8 @@ impl Editor {
             None => (String::new(), prompt),
         };
         sys::write_all(1, head.as_bytes());
+        self.dir = sh.var_str("PWD").to_string();
+        self.project = None;
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
         let have_tty = unsafe { libc::tcgetattr(0, &mut orig) } == 0;
         if have_tty {
@@ -826,7 +840,7 @@ impl Editor {
                     }
                     Key::Enter => {
                         if let Some(idx) = rs.match_idx {
-                            let matched = self.hist[idx].clone();
+                            let matched = self.history_at(idx);
                             st.set(&matched);
                         } else if rs.query.is_empty() {
                             st.buf = rs.saved_buf;
@@ -841,7 +855,7 @@ impl Editor {
                     }
                     Key::Right | Key::End | Key::Esc => {
                         if let Some(idx) = rs.match_idx {
-                            let matched = self.hist[idx].clone();
+                            let matched = self.history_at(idx);
                             st.set(&matched);
                         } else {
                             st.buf = rs.saved_buf;
@@ -852,7 +866,7 @@ impl Editor {
                     }
                     Key::Left => {
                         if let Some(idx) = rs.match_idx {
-                            let matched = self.hist[idx].clone();
+                            let matched = self.history_at(idx);
                             st.set(&matched);
                             if st.cur > 0 {
                                 st.cur -= 1;
@@ -866,7 +880,7 @@ impl Editor {
                     }
                     Key::Home => {
                         if let Some(idx) = rs.match_idx {
-                            let matched = self.hist[idx].clone();
+                            let matched = self.history_at(idx);
                             st.set(&matched);
                             st.cur = 0;
                         } else {
@@ -1103,7 +1117,7 @@ impl Editor {
                     st.dirty = true;
                 }
                 Key::Up => {
-                    self.load_history();
+                    self.order_history();
                     if self.hist.is_empty() {
                         continue;
                     }
@@ -1125,7 +1139,7 @@ impl Editor {
                         _ => continue,
                     };
                     hist_pos = Some(pos);
-                    let text = self.hist[pos].clone();
+                    let text = self.hist.near(pos).unwrap_or_default().to_string();
                     st.set(&text);
                 }
                 Key::Down => {
@@ -1133,7 +1147,7 @@ impl Editor {
                         match self.find_history_prefix_next(&stash, p + 1) {
                             Some(next) => {
                                 hist_pos = Some(next);
-                                let text = self.hist[next].clone();
+                                let text = self.hist.near(next).unwrap_or_default().to_string();
                                 st.set(&text);
                             }
                             None => {
@@ -1379,7 +1393,7 @@ mod tests {
         assert!(matches!(ed2.read_line("$ ", &sh, None), Line::Text(_)));
         // Empty-history reverse search: Backspace, Enter with empty query (restores saved buf), Enter with non-empty query
         let mut ed_empty = Editor::new(&sh);
-        ed_empty.hist_loaded = true;
+        ed_empty.hist.set_loaded();
         ed_empty.hist.clear();
         ed_empty.queue.extend(b"saved\x12\x7f\r");
         assert!(matches!(ed_empty.read_line("$ ", &sh, None), Line::Text(ref s) if s == "saved"));
