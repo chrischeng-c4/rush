@@ -1,0 +1,1 @@
+{"extends": "lighthouse:default", "settings": {"maxWaitForFcp": 3000}}

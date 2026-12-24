@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><title>Rush fixture: a frame that comes back to a process</title><meta name="viewport" content="width=device-width"></head>
+<body>
+<h1>Moving</h1>
+<script>
+// Frame 1 and 3 are of another site, so Chrome attaches them twice with one id.
+const step = Number(new URLSearchParams(location.search).get('step') || 0);
+const url = (host, path) => `http://${host}:${location.port}/${path}`;
+if (step === 0) {
+    const frame = document.createElement('iframe');
+    frame.src = url('a.test', 'moving.html?step=1');
+    document.body.append(frame);
+} else if (step < 3) {
+    const host = step === 1 ? '127.0.0.1' : 'a.test';
+    setTimeout(() => location = url(host, `moving.html?step=${step + 1}`), 100);
+} else {
+    new Image().src = url('c.test', 'large.png');
+}
+</script>
+</body>
+</html>

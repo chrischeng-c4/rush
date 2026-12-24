@@ -34,7 +34,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 | 來源 | 版本 | 授權 | 內容 |
 |---|---|---|---|
 | Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace.rs`、`src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
-| Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2022 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析、訊息格式、`-A`、SEO 的 9 項與報告，以及 `src/lighthouse/data/` 的官方輸出、報告資料與兩個語言檔。上游沒有 NOTICE 檔。 |
+| Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2022 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析、訊息格式、載入頁面與收集資料、`-A`、SEO 的 9 項與報告，以及 `src/lighthouse/data/` 的官方輸出、報告資料、在頁面執行的 JavaScript（`page.z`）與兩個語言檔。上游沒有 NOTICE 檔。 |
 | trace_engine（Chrome DevTools） | 0.0.72 | **BSD-3-Clause**，Copyright 2014、2024 The Chromium Authors | `src/lighthouse/data/en-US.z`、`zh-TW.z` 內的 349 條訊息，以及 `src/lighthouse/network.rs` 中尋找主要文件的一段（#172）。 |
 | lighthouse-stack-packs | 1.12.3（commit `0dd6b19`） | Apache-2.0，The Chromium Authors | 同上兩個檔案內的 157 條訊息，以及 `report.z` 內的名稱、圖示與英文說明（#172）。上游沒有 NOTICE 檔。 |
 | third-party-web | 0.30.0（commit `a631d7a`） | MIT，Copyright (c) 2019 Patrick Hulce | `src/lighthouse/domains.rs` 的查找與 `src/lighthouse/data/entities.z`（#172）。 |
@@ -42,6 +42,8 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 | Public Suffix List | commit `12c041c` | **MPL-2.0** | `src/lighthouse/data/suffixes.z`（#172）。原始清單 `public_suffix_list.dat` 放在同一個 `third_party/ported/` 目錄，隨原始碼散布。 |
 | axe-core 的 `valid-langs.js` | Lighthouse 13.9.1 內的複本 | **MPL-2.0**，Deque Systems, Inc. | `src/lighthouse/data/langs.z`（#172）：`hreflang` 用的語言代碼。原檔放在同一個 `third_party/ported/` 目錄，隨原始碼散布。 |
 | robots-parser | 3.0.1（commit `dd032ec`） | MIT，Copyright (c) 2014 Sam Clarke | `src/lighthouse/robots.rs`（#172）。 |
+| http-link-header | 1.1.4（commit `c0e0471`） | MIT，Copyright (c) 2016-2026 Jonas Hermsmeier, and contributors | `src/lighthouse/link_header.rs`（#172）。 |
+| js-library-detector | 6.7.0（commit `418aeb7`） | MIT，Copyright (c) 2010-2016 Andrew Bredow, John Michel, and other contributors | `src/lighthouse/data/page.z` 內的 `library/libraries.js`，未修改（#172）。 |
 | V8 | 14.6.202.34（commit `f9116f3`） | **BSD-3-Clause**，the V8 project authors | `src/lighthouse/date.rs`：`Date.parse`（#172）。 |
 | chrome-launcher | 1.2.3（commit `0f9a637`） | Apache-2.0，Google Inc. | `src/lighthouse/chrome.rs`：預設旗標、參數順序與尋找 Chrome 的順序。上游沒有 NOTICE 檔。 |
 | yargs-parser | 22.0.0（commit `553c808`） | ISC，Copyright (c) 2016, Contributors | `src/lighthouse/chrome_flags.rs`：拆解 `--chrome-flags`。 |
@@ -53,7 +55,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 **所有列出的移植檔都已修改。** 列入的 Rust 檔都用 rush 自己的模組重寫，沒有一個和上游檔案逐字相同（`shared.md` 只把版本欄位換成 `__VERSION__`，也算修改）。Apache-2.0 第 4(b) 條要求標示修改過的檔案，這一點由 `ORIGIN` 的 `modifications:` 與 Rust 檔的檔頭一起做到。`src/google/workspace/shared.md` 會原樣印給使用者，檔案內不加檔頭，修改只寫在 `ORIGIN`。
 
-例外是 `src/lighthouse/data/` 的檔案。`en-US.z`、`zh-TW.z`、`entities.z` 是**未修改的上游檔案**，只是壓縮成 zlib 格式；`suffixes.z` 由 PSL 產生，`langs.z` 由 `valid-langs.js` 產生，`report.z` 是執行官方套件得到的資料。它們的來源與雜湊在 `src/lighthouse/data/sources.tsv`。其他 6 個：它們不是上游的原始檔，而是執行官方 Lighthouse 得到的輸出（說明文字與清單），以及由預設設定產生的 audit 表。輸出照原樣保存，檔案內不能加檔頭，所以來源只寫在 `ORIGIN`。以後新增「未修改的上游檔案複本」時，也要在 `ORIGIN` 寫明沒有修改。
+例外是 `src/lighthouse/data/` 的檔案。`en-US.z`、`zh-TW.z`、`entities.z` 是**未修改的上游檔案**，只是壓縮成 zlib 格式；`suffixes.z` 由 PSL 產生，`langs.z` 由 `valid-langs.js` 產生，`report.z` 是執行官方套件得到的資料，`page.z` 是官方送到頁面執行的程式碼，照原樣保存。它們的來源與雜湊在 `src/lighthouse/data/sources.tsv`。其他 6 個：它們不是上游的原始檔，而是執行官方 Lighthouse 得到的輸出（說明文字與清單），以及由預設設定產生的 audit 表。輸出照原樣保存，檔案內不能加檔頭，所以來源只寫在 `ORIGIN`。以後新增「未修改的上游檔案複本」時，也要在 `ORIGIN` 寫明沒有修改。
 
 **測試只能偵測有標示來源的檔案。** `tests/licenses.rs` 掃描 `src/` 每個檔案的前 12 行，找 `Ported `、`Generated from`、`adapted from` 或 `Copyright `。沒有這些字樣的檔案，測試不知道它來自別處，所以移植卻沒有寫檔頭的程式碼不會被發現。新增移植的檔案時，必須先在檔頭標示來源，再更新 `ORIGIN`。測試也不能判斷「標示是否足夠」，那要靠審查。
 

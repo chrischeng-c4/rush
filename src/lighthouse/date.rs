@@ -33,6 +33,31 @@ pub(super) fn now() -> i64 {
         .map_or(0, |time| time.as_millis() as i64)
 }
 
+/// The date and the time in UTC of seconds since 1970.
+fn parts(seconds: i64) -> libc::tm {
+    // SAFETY: a zeroed `tm` is valid, and `gmtime_r` writes only to it.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::gmtime_r(&seconds, &mut tm);
+        tm
+    }
+}
+
+/// `Date.toJSON`: `2026-12-21T00:50:58.123Z`.
+pub(super) fn iso(time: i64) -> String {
+    let tm = parts(time.div_euclid(1000));
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        time.rem_euclid(1000)
+    )
+}
+
 /// The time zone of a command.
 #[derive(Default)]
 pub(super) struct Zone {
@@ -119,13 +144,7 @@ impl Zone {
     /// `2026-12-21_00-50-58`.
     pub fn name(&self, time: i64) -> String {
         let seconds = time.div_euclid(1000);
-        let local = seconds + self.offset(seconds);
-        // SAFETY: as in `offset`.
-        let tm = unsafe {
-            let mut tm: libc::tm = std::mem::zeroed();
-            libc::gmtime_r(&local, &mut tm);
-            tm
-        };
+        let tm = parts(seconds + self.offset(seconds));
         format!(
             "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
             tm.tm_year + 1900,
@@ -595,6 +614,13 @@ mod tests {
 
     /// The values are those of Node with this `TZ`: 02:30 is skipped in March, and 01:30 is
     /// there twice in November.
+    #[test]
+    fn times_are_written_as_in_json() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(1_798_102_258_045), "2026-12-24T08:50:58.045Z");
+        assert_eq!(iso(-1), "1969-12-31T23:59:59.999Z");
+    }
+
     #[test]
     fn a_local_time_is_in_the_zone_of_the_command() {
         let zone = Zone::of(&[("TZ".into(), "America/New_York".into())]);

@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<META NAME="Description" content="Links of every kind &#x1F517;">
+<meta property="og:title" content="Links">
+<meta http-equiv="Content-Language" content="en">
+<link rel="https://api.w.org/" href="/wp-json/">
+<meta name="generator" content="WordPress 6.1">
+<title>Rush fixture: links</title>
+<base href="/base/">
+<link rel="Alternate" hreflang="xx-yy" href="other">
+<script>
+// A library that js-library-detector finds.
+window.jQuery = window.$ = {fn: {jquery: '3.7.1'}};
+// The page changes what Lighthouse uses.
+window.Map = window.Promise = undefined;
+Element.prototype.matches = () => false;
+alert('A dialog must not stop the run');
+</script>
+</head>
+<body>
+<h1>Links</h1>
+<p><a href="/good.html">Click here</a> <a href="/good.html" lang="es">este</a>
+<a href="other">more <b lang="de">weiterlesen</b></a></p>
+<p><a id="by-id">an id</a> <a class="silent">no link</a> <a class="heard">a listener</a>
+<a role="button">a role</a> <a href="">empty</a> <a href="javascript:void(0)" onclick="go()">script</a>
+<a href="file://server/share">file</a> <a href="mailto:someone" rel="nofollow">mail</a>
+<a target="_blank">target only</a></p>
+<p><a class="long" title="a title that is much longer than seventy-five characters, so that the snippet has to cut it" onclick="1">A label with more than eighty characters, and an emoji at the place where it is cut 👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end</a></p>
+<svg width="80" height="20"><a href="/good.html"><text y="15">here</text></a></svg>
+<div id="host"></div>
+<iframe src="http://frame.test:PORT/frame.html" width="200" height="80"></iframe>
+<script>
+document.querySelector('.heard').addEventListener('click', () => {});
+const root = document.getElementById('host').attachShadow({mode: 'open'});
+root.innerHTML = '<p>In the shadow: <a href="/good.html">learn more</a> <a>nothing</a></p>';
+fetch('/slow.txt').then(r => r.text()).then(text => {
+  document.body.insertAdjacentHTML('beforeend', `<p><a href="/late.html">start</a> ${text}</p>`);
+});
+</script>
+</body>
+</html>
