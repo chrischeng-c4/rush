@@ -7,7 +7,7 @@
 mod common;
 
 use common::zsh::{have_zsh, invocation, Env, ZSH};
-use common::{Fixture, RUSH};
+use common::{stuck, Fixture, RUSH};
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -65,16 +65,14 @@ impl Watch {
 /// Says where the command is, ends what it started and ends the test process: a thread that
 /// waits in the system cannot be told to stop.
 fn stuck(what: &str) -> ! {
-    fn output(program: &str, args: &[&str]) -> String {
-        match common::command(program).args(args).output() {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-            Err(e) => format!("{program}: {e}\n"),
-        }
-    }
     // not `eprintln`, which the test harness holds back
     let say = |text: &str| _ = writeln!(std::io::stderr(), "{text}");
     say(&format!("did not end: {what}"));
-    let table = output("/bin/ps", &["-axo", "pid=,ppid="]);
+    let table = common::command("/bin/ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
     let mut tree = vec![std::process::id().to_string()];
     let mut next = 0;
     while next < tree.len() {
@@ -94,50 +92,16 @@ fn stuck(what: &str) -> ! {
         std::thread::sleep(MOST);
         end(&started)
     });
-    say(&output(
-        "/bin/ps",
-        &["-o", "pid,ppid,stat,etime,command", "-p", &tree.join(",")],
-    ));
-    if cfg!(target_os = "macos") {
-        for pid in tree.iter().take(30) {
-            match stack(pid) {
-                Some(stack) => say(&stack),
-                None => {
-                    say(&format!("sample of {pid} did not end"));
-                    break;
-                }
-            }
-        }
-    }
+    let sampled = &tree[..tree.len().min(30)];
+    stuck::report(
+        "pid,ppid,stat,etime,command",
+        &tree,
+        sampled,
+        stuck::sampler(),
+        stuck::LIMIT,
+        &mut |text| say(text),
+    );
     end(&tree[1..])
-}
-
-/// The stack of the process. `None`: `sample` did not end, as it can on a busy machine.
-fn stack(pid: &str) -> Option<String> {
-    let file =
-        std::env::temp_dir().join(format!("kill-signals-stack-{}-{pid}", std::process::id()));
-    let mut sample = common::command("/usr/bin/sample")
-        .args([pid, "1", "-mayDie", "-file"])
-        .arg(&file)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let limit = Instant::now() + Duration::from_secs(30);
-    let ended = loop {
-        if !matches!(sample.try_wait(), Ok(None)) {
-            break true;
-        }
-        if Instant::now() > limit {
-            let _ = sample.kill();
-            let _ = sample.wait();
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
-    let _ = std::fs::remove_file(&file);
-    ended.then_some(text)
 }
 
 /// Ends these processes and the test process.
@@ -1339,11 +1303,9 @@ fn a_command_that_does_not_end_is_named() {
     for part in ["did not end: the command that stays", "STAT", "sleep 600"] {
         assert!(report.contains(part), "no `{part}` in {report}");
     }
-    if cfg!(target_os = "macos") {
-        // the stacks, or that the system could not give them
-        let stacks = report.contains("Call graph") || report.contains("did not end\n");
-        assert!(stacks, "{report}");
-    }
+    // the stacks, or why there are none
+    let stacks = ["Call graph", "沒有取樣", "sample 沒有結束"];
+    assert!(stacks.iter().any(|s| report.contains(s)), "{report}");
 }
 
 /// Issue 319: the system killed the copy just after `fork`, and the test waited for ever for

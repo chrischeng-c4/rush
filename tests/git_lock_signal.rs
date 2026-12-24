@@ -10,7 +10,7 @@ use std::process::{Child, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::RUSH;
+use common::{stuck, RUSH};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
@@ -157,11 +157,15 @@ impl Repo {
             read("ready"),
             self.locks()
         );
-        report.push_str(&output(
-            "/bin/ps",
-            &["-o", "pid,ppid,stat,time,wchan,command", "-p", &pids],
-        ));
-        report.push_str(&output("/usr/bin/sample", &[&pid, "1", "-mayDie"]));
+        let shown: Vec<String> = pids.split(',').map(String::from).collect();
+        stuck::report(
+            "pid,ppid,stat,time,wchan,command",
+            &shown,
+            std::slice::from_ref(&pid),
+            stuck::sampler(),
+            stuck::LIMIT,
+            &mut |text| report.push_str(text),
+        );
         // those first: they hold the pipes of rush
         for other in started {
             unsafe { libc::kill(other, libc::SIGKILL) };
@@ -389,15 +393,12 @@ fn a_wait_without_a_lock_says_where_rush_was() {
         .wait_for_lock(child, "the script", Duration::from_secs(1))
         .unwrap_err();
     assert!(report.starts_with("the script: no lock"), "{report}");
-    for part in [
-        "at: index.lock",
-        "stderr: started",
-        "STAT",
-        "sleep 300",
-        "Call graph",
-    ] {
+    for part in ["at: index.lock", "stderr: started", "STAT", "sleep 300"] {
         assert!(report.contains(part), "no `{part}` in {report}");
     }
+    // the stack, or why there is none
+    let stacks = ["Call graph", "沒有取樣", "sample 沒有結束"];
+    assert!(stacks.iter().any(|s| report.contains(s)), "{report}");
     assert!(start.elapsed() < Duration::from_secs(120), "{report}");
     // rush is gone and reaped
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);

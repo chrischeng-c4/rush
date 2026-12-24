@@ -26,9 +26,14 @@ fn a_sampler_that_does_not_end_does_not_hold_the_report() {
         let mut said = String::new();
         let two = [own.clone(), own.clone()];
         let limit = Duration::from_secs(2);
-        report("pid,stat,command", &two, &two, &sampler, limit, &mut |s| {
-            said.push_str(s)
-        });
+        report(
+            "pid,stat,command",
+            &two,
+            &two,
+            Some(&sampler),
+            limit,
+            &mut |s| said.push_str(s),
+        );
         let _ = done.send(said);
     });
     let said = wait.recv_timeout(Duration::from_secs(60));
