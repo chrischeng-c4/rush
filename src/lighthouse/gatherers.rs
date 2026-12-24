@@ -3,7 +3,8 @@
 //! Ported from Lighthouse 13.9.1 (`core/gather/runner-helpers.js`, `core/gather/fetcher.js`,
 //! `core/gather/driver/dom.js` and `core/gather/gatherers/`: `seo/robots-txt.js`,
 //! `anchor-elements.js`, `link-elements.js`, `meta-elements.js`, `network-user-agent.js`,
-//! `stacks.js`, `full-page-screenshot.js`), Apache-2.0, Copyright 2016-2024 Google LLC;
+//! `stacks.js`, `full-page-screenshot.js`, `dobetterweb/doctype.js`, `inputs.js`,
+//! `iframe-elements.js`, `viewport-dimensions.js`), Apache-2.0, Copyright 2016-2024 Google LLC;
 //! rewritten in Rust for rush.
 
 use super::driver::{none, text, Error, COMMAND};

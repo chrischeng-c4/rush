@@ -540,15 +540,24 @@ IDS = {
 PLACES = {"top", "bottom", "left", "right", "width", "height", "x", "y"}
 
 
-def settled(name, value, port):
+def settled(name, value, port, major):
     """An artifact without what depends on the run, the machine and the version of Chrome."""
     text = json.dumps(value, ensure_ascii=False).replace(f":{port}", f":{PORT}")
-    text = re.sub(r"Chrome/(\d+)\.[\d.]+", r"Chrome/\1", text)
+    # Another version than that of the browser of the run is a difference.
+    text = re.sub(rf"Chrome/{major}\.[\d.]+", "Chrome/N", text)
     value = json.loads(text)
+    if name == "JsUsage":
+        value = {
+            key: {**script, "isUnderItsId": key == script.get("scriptId")}
+            if isinstance(script, dict) and "url" in script
+            else script
+            for key, script in value.items()
+        }
 
     def strip(item):
         if isinstance(item, dict):
-            return {k: strip(v) for k, v in item.items() if k not in IDS}
+            # An id must be there, whatever it is.
+            return {k: "an id" if k in IDS else strip(v) for k, v in item.items()}
         if isinstance(item, list):
             return [strip(v) for v in item]
         return item
@@ -574,6 +583,9 @@ def settled(name, value, port):
 def compare_artifacts(expected, actual, port=PORT):
     """Every difference between the artifacts of two runs."""
     out = []
+    majors = [
+        re.search(r"Chrome/(\d+)", run.get("HostProduct", ""))[1] for run in (expected, actual)
+    ]
 
     def walk(path, a, b):
         key = path.rsplit(".", 1)[-1]
@@ -603,7 +615,7 @@ def compare_artifacts(expected, actual, port=PORT):
         a, b = expected[name], actual[name]
         if name == "LighthouseRunWarnings":
             a, b = ([w for w in x if w.get("i18nId") not in OF_THE_MACHINE] for x in (a, b))
-        walk(name, settled(name, a, PORT), settled(name, b, port))
+        walk(name, settled(name, a, PORT, majors[0]), settled(name, b, port, majors[1]))
     return sorted(out)
 
 

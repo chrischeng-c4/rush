@@ -573,8 +573,8 @@ fn every_artifact_of_this_issue_is_compared_or_has_a_reason() {
 
 /// What `compare-artifacts` says of a recorded run and a copy that `change` (Python, on
 /// `text`, the JSON) made of it.
-fn compared_with(change: &str) -> Output {
-    let fx = Fixture::new("lha-compare");
+fn compared_with(name: &str, change: &str) -> Output {
+    let fx = Fixture::new(name);
     let recorded = format!("{FIXTURES}/official/gatherers/gatherers/artifacts/artifacts.json.gz");
     let copy = fx.dir.join("copy.json");
     let program = format!(
@@ -593,7 +593,7 @@ fn compared_with(change: &str) -> Output {
 /// The Chrome of a machine can be newer than the recorded one.
 #[test]
 fn artifacts_of_a_newer_chrome_compare_equal() {
-    let out = compared_with("text.replace('Chrome/159.', 'Chrome/160.')");
+    let out = compared_with("lha-newer", "text.replace('Chrome/159.', 'Chrome/160.')");
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
 
@@ -601,7 +601,10 @@ fn artifacts_of_a_newer_chrome_compare_equal() {
 #[test]
 fn artifacts_without_their_ids_compare_different() {
     for key in ["lhId", "scriptId", "styleSheetId", "nodeId"] {
-        let out = compared_with(&format!("re.sub(r'\"{key}\":', '\"uniqueId\":', text)"));
+        let out = compared_with(
+            "lha-ids",
+            &format!("re.sub(r'\"{key}\":', '\"uniqueId\":', text)"),
+        );
         assert!(!out.status.success(), "{key}");
     }
 }

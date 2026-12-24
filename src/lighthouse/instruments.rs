@@ -11,7 +11,7 @@ use super::navigation::Page;
 use super::network;
 use super::report::object;
 use crate::ipc::Json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Those that start before the page loads, in the order of official Lighthouse.
 const EARLY: [&str; 3] = ["ConsoleMessages", "InspectorIssues", "JsUsage"];
@@ -103,7 +103,7 @@ impl Instruments {
             };
             self.wanted[at].1 = fatal(stopped)?;
         }
-        Ok(())
+        page.driver.stop_following()
     }
 
     fn stop_console(&mut self, page: &mut Page) -> Result<(), Error> {
@@ -327,6 +327,8 @@ pub(super) fn stylesheets(page: &mut Page) -> Result<Json, Error> {
             page.driver.send("CSS.getStyleSheetText", id)
         })
         .collect();
+    // One time limit for all of them, not one after the other.
+    page.driver.deadline = Some(Instant::now() + COMMAND);
     let mut sheets: Vec<(String, Json)> = Vec::new();
     for (header, id) in headers.into_iter().zip(ids) {
         // One that is gone is left out.
@@ -348,6 +350,7 @@ pub(super) fn stylesheets(page: &mut Page) -> Result<Json, Error> {
             None => sheets.push((content, sheet)),
         }
     }
+    page.driver.deadline = None;
     page.driver.call("CSS.disable", none())?;
     page.driver.call("DOM.disable", none())?;
     Ok(Json::Array(

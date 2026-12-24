@@ -34,7 +34,15 @@ pub(super) fn collect(page: &mut Page) -> Result<Json, Error> {
                 page.driver.answer(id, method, COMMAND)?;
             }
         }
-        details(page, &mut images)
+        let skipped = details(page, &mut images)?;
+        if skipped > 0 {
+            let note = format!(
+                "Reached gathering budget of 5s. Skipped extra details for {skipped}/{}",
+                images.len()
+            );
+            page.say("ImageElements:warn", &note);
+        }
+        Ok::<_, Error>(())
     })();
     if needs_rules {
         unless_fatal(page.driver.call("CSS.disable", none()))?;
@@ -44,8 +52,9 @@ pub(super) fn collect(page: &mut Page) -> Result<Json, Error> {
     Ok(Json::Array(images))
 }
 
-/// Ask for the natural sizes and the CSS rules, as far as the time goes.
-fn details(page: &mut Page, images: &mut [Json]) -> Result<(), Error> {
+/// Ask for the natural sizes and the CSS rules, as far as the time goes: the number of
+/// images that it did not get to.
+fn details(page: &mut Page, images: &mut [Json]) -> Result<usize, Error> {
     let deadline = Instant::now() + BUDGET;
     let first: Vec<usize> = (0..images.len())
         .filter(|&at| {
@@ -54,8 +63,10 @@ fn details(page: &mut Page, images: &mut [Json]) -> Result<(), Error> {
         })
         .collect();
     let mut sizes = Sizes::default();
-    for chunk in first.chunks(CHUNK) {
+    let mut skipped = HashSet::new();
+    for (at, chunk) in first.chunks(CHUNK).enumerate() {
         if Instant::now() >= deadline {
+            skipped.extend(&first[at * CHUNK..]);
             break;
         }
         let unsized_ones: Vec<usize> = chunk
@@ -63,18 +74,19 @@ fn details(page: &mut Page, images: &mut [Json]) -> Result<(), Error> {
             .copied()
             .filter(|&at| needs_natural_size(&images[at]))
             .collect();
-        sizes.fetch(page, images, &unsized_ones, deadline)?;
+        sizes.fetch(page, images, &unsized_ones, deadline, &mut skipped)?;
         let ruled: Vec<usize> = chunk
             .iter()
             .copied()
             .filter(|&at| needs_source_rules(&images[at]) && !is_last(&images[at]))
             .collect();
-        source_rules(page, images, &ruled, deadline)?;
+        source_rules(page, images, &ruled, deadline, &mut skipped)?;
     }
     let last: Vec<usize> = (0..images.len())
         .filter(|&at| needs_source_rules(&images[at]) && is_last(&images[at]))
         .collect();
-    source_rules(page, images, &last, deadline)
+    source_rules(page, images, &last, deadline, &mut skipped)?;
+    Ok(skipped.len())
 }
 
 /// The natural sizes that are known, and the URLs that were asked for.
@@ -91,6 +103,7 @@ impl Sizes {
         images: &mut [Json],
         places: &[usize],
         deadline: Instant,
+        skipped: &mut HashSet<usize>,
     ) -> Result<(), Error> {
         let src = |image: &Json| image.get_str("src").unwrap_or_default().to_string();
         let mut urls: Vec<(String, Vec<usize>)> = Vec::new();
@@ -111,9 +124,11 @@ impl Sizes {
                 None => urls.push((url, vec![at])),
             }
         }
-        for batch in urls.chunks(CHUNK) {
+        for (at, batch) in urls.chunks(CHUNK).enumerate() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left < Duration::from_millis(NATURAL_SIZE) {
+                let rest = urls[at * CHUNK..].iter().flat_map(|(_, places)| places);
+                skipped.extend(rest);
                 break;
             }
             let list = batch.iter().map(|(url, _)| Json::Str(url.clone()));
@@ -165,11 +180,14 @@ fn source_rules(
     images: &mut [Json],
     places: &[usize],
     deadline: Instant,
+    skipped: &mut HashSet<usize>,
 ) -> Result<(), Error> {
-    for places in places.chunks(AT_ONCE) {
+    for (at, chunk) in places.chunks(AT_ONCE).enumerate() {
         if Instant::now() >= deadline {
+            skipped.extend(&places[at * AT_ONCE..]);
             break;
         }
+        let places = chunk;
         let asked: Vec<i64> = places
             .iter()
             .map(|&at| {

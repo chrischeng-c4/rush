@@ -312,6 +312,17 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    /// Turn `Debugger` off again.
+    pub fn stop_following(&mut self) -> Result<(), Error> {
+        if !std::mem::take(&mut self.is_following_async) {
+            return Ok(());
+        }
+        match self.call("Debugger.disable", none()) {
+            Err(error @ Error::Chrome(_)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Like the crash promise of official Lighthouse.
     pub fn check(&self) -> Result<(), Error> {
         match self.is_crashed {
@@ -390,7 +401,9 @@ impl<'a> Driver<'a> {
         }
         if let Some(log) = &mut self.log {
             let domains = ["Page.", "Network.", "Target.", "Runtime."];
-            if domains.iter().any(|domain| method.starts_with(domain)) {
+            // Official Lighthouse has no `Runtime` events of workers in its log.
+            let is_of_worker = kind == "worker" && method.starts_with("Runtime.");
+            if !is_of_worker && domains.iter().any(|domain| method.starts_with(domain)) {
                 log.push(object([
                     ("method", text(method)),
                     ("params", event.get("params").cloned()),
@@ -417,6 +430,10 @@ impl<'a> Driver<'a> {
         if matches!(kind, "page" | "iframe" | "worker") && self.seen.insert(id.into()) {
             self.targets.insert(session.into(), kind.into());
             self.cdp.send(Some(session), "Network.enable", none());
+            // Without it, Chrome tells no stack of what a worker throws.
+            if kind == "worker" && self.watched.contains(&"Runtime.consoleAPICalled") {
+                self.cdp.send(Some(session), "Runtime.enable", none());
+            }
             self.cdp
                 .send(Some(session), "Target.setAutoAttach", attach());
         }

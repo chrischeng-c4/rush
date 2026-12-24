@@ -375,9 +375,9 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 | `CSSUsage`、`Doctype`、`Inputs`、`IFrameElements`、`ImageElements`、`MainDocumentContent`、`Stylesheets`、`ViewportDimensions` | 導覽後 | 見附錄 B |
 | `BFCacheFailures` | 最後 | 前往 `chrome://terms` 再返回；`usePassiveGathering` 時只讀紀錄 |
 
-需要這三個「導覽前」的 artifact 時，才開 `Debugger`（非同步呼叫堆疊，深度 8，略過暫停），和官方一樣。`ImageElements` 查 CSS 規則與原始尺寸最多花 5 秒，超過就略過其餘的圖片。`DOM.getDocument` 和 `AnchorElements` 一樣只要最上層。
+需要這三個「導覽前」的 artifact 時，才開 `Debugger`（非同步呼叫堆疊，深度 8，略過暫停），停止它們之後關閉（官方一律開）。要 `ConsoleMessages` 時，worker 也開 `Runtime`，否則 Chrome 不給 worker 例外的堆疊；worker 的 `Runtime` 事件不寫入紀錄。`ImageElements` 查 CSS 規則與原始尺寸最多花 5 秒，超過就略過其餘的圖片。`DOM.getDocument` 和 `AnchorElements` 一樣只要最上層。
 
-**比對這些 artifacts。** 還沒有指令能輸出它們（`-G` 是 #181），所以 debug 版有測試開關 `RUSH_TEST_LIGHTHOUSE_ARTIFACTS=<檔案>`：收集全部不需 trace 的 artifacts，並把 artifacts 寫到該檔案；release 版沒有。`tests/lighthouse_navigation` 用它對固定頁面執行，再以 `lighthouse-fixtures.py compare-artifacts` 和 `official/runs/*/artifacts` 比對。不比每次執行會變的部分：各種 id（`lhId`、`scriptId`、`styleSheetId`、`requestId`、`frameId`、backend node id、execution context id）、時間戳、port、Chrome 修訂版號，以及官方自己的 Puppeteer 程式（`pptr:`）。元素位置同樣容許 2 px。樣式表、CSS 規則與主控台訊息的順序每次不同，不比順序；機器忙碌造成的警告（清除快取或儲存資料逾時、機器太慢）不比。
+**比對這些 artifacts。** 還沒有指令能輸出它們（`-G` 是 #181），所以 debug 版有測試開關 `RUSH_TEST_LIGHTHOUSE_ARTIFACTS=<檔案>`：收集全部不需 trace 的 artifacts，並把 artifacts 寫到該檔案；release 版沒有。`tests/lighthouse_navigation` 用它對固定頁面執行，再以 `lighthouse-fixtures.py compare-artifacts` 和 `official/runs/*/artifacts`、`official/gatherers/*/artifacts` 比對。不比每次執行會變的部分：各種 id 的值（`lhId`、`scriptId`、`styleSheetId`、`requestId`、`frameId`、backend node id、execution context id；鍵仍要在）、時間戳、port、Chrome 修訂版號，以及官方自己的 Puppeteer 程式（`pptr:`）。元素位置同樣容許 2 px。樣式表、CSS 規則、主控台訊息、`InspectorIssues` 與 `JsUsage` 不比順序；機器忙碌造成的警告（清除快取或儲存資料逾時、機器太慢）不比。
 
 **和官方不同，但不影響結果：**
 
