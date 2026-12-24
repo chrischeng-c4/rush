@@ -2232,8 +2232,6 @@ fn own_input(redirs: &[Redirect]) -> bool {
     })
 }
 
-/// Maximum size of a literal-path `source`/`.` target that rush inspects for in-process execution.
-const SOURCE_MAX_BYTES: u64 = 65_536;
 /// Maximum nested `source`/`.` depth inspected for in-process execution.
 const SOURCE_MAX_DEPTH: u32 = 8;
 
@@ -2257,10 +2255,10 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
     }
     let file = raw::os(path);
     let meta = std::fs::metadata(&file).map_err(|_| "target not readable".to_string())?;
-    if !meta.is_file() {
+    if !meta.is_file() || guard::is_open_file(std::path::Path::new(&*file)) {
         return Err("target is not a regular file".into());
     }
-    if meta.len() > SOURCE_MAX_BYTES {
+    if meta.len() > guard::SOURCE_MAX_BYTES {
         return Err("target exceeds size cap".into());
     }
     let bytes = std::fs::read(&file).map_err(|_| "target not readable".to_string())?;
@@ -3001,13 +2999,6 @@ impl Check<'_> {
                     .insert(key, SourceCacheEntry::Deny(r.clone()));
                 return Err(r);
             }
-            Verdict::Runtime(what) => {
-                let msg = format!("`{name}' is a command of zsh ({what})");
-                self.source_cache
-                    .borrow_mut()
-                    .insert(key, SourceCacheEntry::Defer(msg.clone()));
-                return Err(msg);
-            }
             Verdict::Opaque => {
                 if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                     *self.guard_denied.borrow_mut() = Some(r.clone());
@@ -3022,7 +3013,9 @@ impl Check<'_> {
                     .insert(key, SourceCacheEntry::Defer(msg.clone()));
                 return Err(msg);
             }
-            Verdict::Allow => {}
+            // `Runtime`: rush looks at the final words. If another shell gets the command,
+            // the verdict of `guard::check` on all of it stops that.
+            Verdict::Allow | Verdict::Runtime(_) => {}
         }
         self.source_active.borrow_mut().insert((dev, ino));
         self.source_depth.set(self.source_depth.get() + 1);
@@ -3873,7 +3866,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     let prog = match parser::parse(cmd_str) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
+            if let Some(reason) = guard::deny_unparsed(cmd_str, &e.msg) {
                 blocked(&reason);
             }
             hand_over(
@@ -4033,8 +4026,7 @@ pub fn run(inv: &OsStr) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
-            {
+            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
                 blocked(&reason);
             }
             hand_over(
@@ -4307,13 +4299,6 @@ fn check_dialect_source(
                 .insert(key, SourceCacheEntry::Deny(r.clone()));
             return Err(r);
         }
-        Verdict::Runtime(what) => {
-            let msg = format!("builtin `{name}' deferred to {} ({what})", dialect.name());
-            state
-                .source_cache
-                .insert(key, SourceCacheEntry::Defer(msg.clone()));
-            return Err(msg);
-        }
         Verdict::Opaque => {
             if let Some(r) = guard::deny_unread(&src, guard::Unread::Name) {
                 state.guard_denied = Some(r.clone());
@@ -4331,7 +4316,8 @@ fn check_dialect_source(
                 .insert(key, SourceCacheEntry::Defer(msg.clone()));
             return Err(msg);
         }
-        Verdict::Allow => {}
+        // as in `Check::check_source`
+        Verdict::Allow | Verdict::Runtime(_) => {}
     }
     state.source_active.insert((dev, ino));
     state.source_depth += 1;
@@ -4675,8 +4661,7 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
     let prog = match parser::parse_zsh(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
-            {
+            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
                 blocked(&reason);
             }
             exec_real_shell(
@@ -4774,7 +4759,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
+            if let Some(reason) = guard::deny_unparsed(cmd_str, &e.msg) {
                 blocked(&reason);
             }
             exec_real_shell(dialect, raw, &format!("parse error: {}", e.msg));
@@ -4884,7 +4869,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
     } {
         Ok(p) => p,
         Err(_) => {
-            if guard::deny_text(&parsed.command).is_some() {
+            if guard::deny_unparsed(&parsed.command, "").is_some() {
                 emit("blocked", "guard-deny-text", None, None);
             } else {
                 emit(target_shell, "parse-error", None, None);
@@ -5375,7 +5360,9 @@ mod tests {
             let p_od = parser::parse_zsh(&format!("source '{}'", opaque_deny_s.display())).unwrap();
             assert!(chk.program(&p_od).is_err());
             let p_rt = parser::parse_zsh(&format!("source '{}'", rt_only_s.display())).unwrap();
-            assert!(chk.program(&p_rt).is_err());
+            // rush runs it and looks at the final words; another shell must not get it (#245)
+            assert!(chk.program(&p_rt).is_ok());
+            assert!(matches!(guard::check(&p_rt), Verdict::Runtime(_)));
         }
         {
             let mut dst = DialectCheckState::default();
@@ -5385,7 +5372,8 @@ mod tests {
             let p_od = parser::parse(&format!("source '{}'", opaque_deny_s.display())).unwrap();
             assert!(check_dialect_prog(&p_od, Dialect::Bash, &mut dst).is_err());
             let p_rt = parser::parse(&format!("source '{}'", rt_only_s.display())).unwrap();
-            assert!(check_dialect_prog(&p_rt, Dialect::Bash, &mut dst).is_err());
+            assert!(check_dialect_prog(&p_rt, Dialect::Bash, &mut dst).is_ok());
+            assert!(matches!(guard::check(&p_rt), Verdict::Runtime(_)));
         }
         // Wave L + P: `check_dialect_parts` & `coverage()` full routing matrix
         for sh_cmd in [
