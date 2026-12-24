@@ -1649,10 +1649,7 @@ fn history_cmd(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
         if arg == "-c" {
             sh.history_entries.clear();
             if let Some(p) = history_file_path(sh) {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(raw::os(&p));
+                crate::cmd_history::clear(&p);
             }
             return Ok(0);
         }

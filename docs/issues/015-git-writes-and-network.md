@@ -78,6 +78,7 @@
 - `add`：新檔案依 git 的所有 ignore 來源判斷（全域 excludes 檔、`info/exclude`、每一層 `.gitignore`），不分大小寫。只讀簡單的規則（名稱、`*` 加後綴、開頭或結尾的 `/`）；其他規則交給 `git`。
 - `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
 - `file://` URL 含 `%`（[#290](https://github.com/chrischeng-c4/rush/issues/290)）：在寫入任何東西之前交給 `git`。git 會解碼 `file://` URL 的 `%XX`，所以 `file:///…/p%41.git` 是 `pA.git`；兩個資料夾都存在時，不解碼就會推到錯的 repo，而訊息看不出來。git 2.54.0 有不解碼的形式（`%zz`、`%00`、結尾不足兩位），rush 不自己分辨，一律交出去。一般路徑（`/…/p%41.git`）git 不解碼，仍由 rush 執行。`fetch` 用同一個判斷；`pull`、`clone`、`ls-remote` 沒有原生實作。
+- remote 資料夾本身是 repo、裡面又有 `.git`（[#302](https://github.com/chrischeng-c4/rush/issues/302)）：在寫入任何東西之前交給 `git`。git 先看 `<路徑>/.git`，可用時用它而不是外層，所以先看外層會推到另一個 repo，訊息卻一樣。`.git` 可以是 repo、symlink 或 `gitdir:` 檔案，也可能是壞的（git 依情況改用外層或失敗），rush 不自己分辨，只要有這個項目就交出去。`fetch` 用同一個判斷。其他 remote 的成本不變，只有外層是 repo 時多一次 `lstat`。
 - `push` 的 ref 名稱（[#228](https://github.com/chrischeng-c4/rush/issues/228)）：rush 只把本機的 `refs/heads/<來源>` 推到 remote 的 `refs/heads/<目的地>`。git 還會在其他位置找這兩個名稱、跟隨 symref、拒絕某些更新，並寫 remote 的 reflog。下列情況都在寫入任何物件或 ref 之前交給 `git`：
   - 來源或目的地以 `refs/` 開頭。
   - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。
@@ -102,7 +103,7 @@
 - **`SIGKILL`、當機和斷電無法處理**，lock 會留下，和官方 git 相同。`SIGQUIT` 等其他 signal 也不處理。
 - 清掉的只有 lock 檔。已寫入的 loose object、`worktree add` 做到一半的目錄不在此範圍。
 
-測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。
+測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。寫不出 `<目錄>/ready` 時，rush 在 stderr 說明並繼續執行，不停住。測試等不到 lock 時，在失敗訊息裡附上暫停目錄、lock、子行程的狀態與堆疊、stderr，然後停掉子行程（[#315](https://github.com/chrischeng-c4/rush/issues/315)）。
 
 ## `switch` 的寫入順序（[#48](https://github.com/chrischeng-c4/rush/issues/48)）
 

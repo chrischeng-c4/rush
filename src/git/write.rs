@@ -2025,14 +2025,29 @@ fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
     }
 }
 
+/// The URL that the argument `name` stands for, and whether `name` is a configured remote.
+fn local_remote_url(repo: &GitRepo, name: &str) -> (String, bool) {
+    match repo.config.get(&format!("remote.{name}.url")) {
+        Some(url) => (url.to_string(), true),
+        None => (name.to_string(), false),
+    }
+}
+
 fn open_local_remote_store(
     remote_path: &Path,
     env: &EnvView,
 ) -> Option<(PathBuf, GitConfig, ObjectStore)> {
-    let git_dir = if remote_path.join("HEAD").is_file() && remote_path.join("objects").is_dir() {
+    let is_repo = |dir: &Path| dir.join("HEAD").is_file() && dir.join("objects").is_dir();
+    let dot_git = remote_path.join(".git");
+    let git_dir = if is_repo(remote_path) {
+        // Git looks at `<path>/.git` first, and takes it, fails on it or passes over it
+        // (issue 302). Whatever is there is left to git.
+        if gate(dot_git.symlink_metadata().is_ok(), "repository") {
+            return None;
+        }
         std::fs::canonicalize(remote_path).ok()?
-    } else if remote_path.join(".git/HEAD").is_file() && remote_path.join(".git/objects").is_dir() {
-        std::fs::canonicalize(remote_path.join(".git")).ok()?
+    } else if is_repo(&dot_git) {
+        std::fs::canonicalize(&dot_git).ok()?
     } else {
         return None;
     };
@@ -2069,11 +2084,7 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
         }
     }
 
-    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url"))
-    {
-        Some(u) => (u.to_string(), true),
-        None => (remote_name.to_string(), false),
-    };
+    let (remote_url, is_named_remote) = local_remote_url(repo, remote_name);
     let remote_path = resolve_local_remote_path(&remote_url)?;
     let (_, _, remote_store) = open_local_remote_store(&remote_path, env)?;
 
@@ -2414,11 +2425,7 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         return None;
     }
 
-    let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url"))
-    {
-        Some(u) => (u.to_string(), true),
-        None => (remote_name.clone(), false),
-    };
+    let (remote_url, is_named_remote) = local_remote_url(repo, &remote_name);
     // Git can change the form of a letter that is not ASCII in an argument
     // (`core.precomposeUnicode`), but not in the settings. The settings are left to git until
     // the tracking ref gets all that git does with it (issue 259).
