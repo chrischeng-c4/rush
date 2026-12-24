@@ -285,6 +285,11 @@ fn the_part_before_the_command_hides_nothing() {
     let probe = &probe[..probe.find("eval ").unwrap()];
     let end = format!("< /dev/null && pwd -P >| {}", c.path("cwd"));
     // for `#`: the guard sees words of `echo`, bash sees a second line
+    let plain = c.path("bin/sudo");
+    let g = c.path("rm-guard/0123456789abcdef");
+    let readable = format!(
+        r#"{{ {{ \builtin test -x {g}/rm && \builtin test -r {g}/rm && \builtin test -x /bin/sh && \builtin export PATH={g}"${{PATH:+:$PATH}}" && \builtin shopt -s checkhash; }} 2>/dev/null || :; }}"#
+    );
     let two_lines = format!("eval 'echo \"\n{sudo} #\"' {end}");
     let ok = format!("eval 'true' {end}");
     let inners = [
@@ -315,6 +320,30 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{source}{probe}export A=$'\\'' B=$({sudo}) C='' && {ok}"),
         format!("{source}{probe}export A[$({sudo})]=1 && {ok}"),
         format!("{source}{probe}export A=1 > {} && {ok}", c.path("written")),
+        // a new line where only a blank is expected
+        format!("{source}{probe}export \n{sudo} && {ok}"),
+        format!("{source}{probe}export \neval A='1; {sudo}' && {ok}"),
+        format!("{source}{probe}export \r\neval A='1; {sudo}' && {ok}"),
+        format!("{source}{probe}\\builtin unset \neval A='1; {sudo}' && {ok}"),
+        format!("{source}{probe}export A=1 \neval B='1; {sudo}' && {ok}"),
+        format!("{probe}export \neval A='1; {sudo}' && eval 'zmodload zsh/datetime' {end}"),
+        format!("{source}{probe}{{ \\builtin unalias \n{plain}; }} >/dev/null 2>&1 || true && {ok}"),
+        format!("{source}{probe}{{ \\builtin unset -f -- \n{plain}; }} >/dev/null 2>&1 || true && {ok}"),
+        format!("{source}{} && {ok}", readable.replacen("test -x ", "test -x \n", 1)),
+        // names that are more than a value for bash or zsh
+        format!("{source}{probe}export OPTIND='a[$({sudo})]' && {ok}"),
+        format!("{source}{probe}export HISTCMD='a[$({sudo})]' && {ok}"),
+        format!("{source}{probe}export BASH_ENV={evil} && eval '/bin/bash -c true' {end}"),
+        format!("{probe}export COLUMNS='a[$({sudo})]' && eval 'zmodload zsh/datetime' {end}"),
+        format!("{probe}export histchars='!^%' && eval 'zmodload zsh/datetime; echo a # ; {sudo}' {end}"),
+        format!("{probe}export HISTCHARS='!^%' && eval 'zmodload zsh/datetime; echo a # ; {sudo}' {end}"),
+        format!("{probe}export READNULLCMD={plain} && eval 'zmodload zsh/datetime; < {evil}' {end}"),
+        // two words after `\builtin` in bash 3.2
+        format!("{source}{probe}\\builtin export B='x HOME={root}' && \\builtin export A=$B && {ok}"),
+        // not the file that the text names
+        format!("source '{}'2>/dev/null || true && {probe}{ok}", c.path("shell-snapshots/snapshot-bash-1-r.sh")),
+        // options that change how the command is read
+        format!("{{ \\builtin shopt -u extglob || \\builtin setopt RC_QUOTES; }} >/dev/null 2>&1 || true && {probe}{ok}"),
     ];
     let mut bad = Vec::new();
     for shell in ["bash", "sh"] {
@@ -344,8 +373,12 @@ fn plain_variables_before_the_command_are_known() {
             "0||d rm\n",
         ),
         (
-            "export A='x # $(y) `z`'\nexport B=\"$A;\\\"\"\n\nexport D=/a:$A\\ b\n: && ",
-            "x # $(y) `z`|x # $(y) `z`;\"|/a:x # $(y) `z` b rm\n",
+            "export A='x # ;'\nexport B=\"$A;\\\"\"\n\nexport D=/a:$A\\ b\n: && ",
+            "x # ;|x # ;;\"|/a:x # ; b rm\n",
+        ),
+        (
+            "export A=${NONE}/x\nexport B=https://a.b/c D=~\nexport D=\"é\"\n: && ",
+            "/x|https://a.b/c|é rm\n",
         ),
         (
             r#"\builtin unset -v A && { \builtin test -n "${B-}" || \builtin export B=b; } && "#,
