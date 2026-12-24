@@ -1348,10 +1348,13 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     }
     let start = std::time::Instant::now();
     loop {
+        // Read before the attempt too: a switch can end between a refused attempt
+        // and the look at the marker, which `activate` has removed by then.
+        let switching = upgrade_in_progress(&dir);
         let result = try_gate(tool, &dir);
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !upgrade_in_progress(&dir)
+            || !(switching || upgrade_in_progress(&dir))
         {
             return result;
         }
