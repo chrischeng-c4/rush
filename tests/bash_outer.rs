@@ -55,6 +55,7 @@ impl Case {
             "bin/rm",
             "bin/rmdir",
             "bin/sudo",
+            "bin/git",
             "other/rush-agent",
         ] {
             let file = c.fx.dir.join(name);
@@ -342,6 +343,19 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{source}{probe}\\builtin export B='x HOME={root}' && \\builtin export A=$B && {ok}"),
         // not the file that the text names
         format!("source '{}'2>/dev/null || true && {probe}{ok}", c.path("shell-snapshots/snapshot-bash-1-r.sh")),
+        // the guarded word is in a value, and the command only names the variable
+        format!("{source}{probe}export A={plain} && eval '$A true' {end}"),
+        format!("{source}{probe}export A='{sudo}' && eval 'eval \"$A\"' {end}"),
+        format!("{source}{probe}export A=1\nexport RM_CMD='{rm} -f'\n: && eval '$RM_CMD ../marker' {end}"),
+        format!("{source}{probe}{{ \\builtin test -n \"${{A-}}\" || \\builtin export A={plain}; }} && eval '\"$A\" true' {end}"),
+        format!("{probe}export A={plain} && eval '$A true' {end}"),
+        format!("{source}{probe}export A={}/git && eval '$A push --force' {end}", c.path("bin")),
+        format!("{source}{probe}export A='push --force' && eval '{}/git $A' {end}", c.path("bin")),
+        // `set -x` runs what is in the prompt
+        format!("{source}{probe}export PS4=\"\\$({sudo})\" && eval 'set -x; true' {end}"),
+        // here bash 3.2 takes the backslash as a part of the character before it
+        format!("{source}{probe}export LC_ALL=ja_JP.SJIS && eval 'echo \"あ\\\" ; {sudo} #\"' {end}"),
+        format!("{source}{probe}export LANG=\"$A.UTF-8\" && {ok}"),
         // options that change how the command is read
         format!("{{ \\builtin shopt -u extglob || \\builtin setopt RC_QUOTES; }} >/dev/null 2>&1 || true && {probe}{ok}"),
     ];
@@ -375,6 +389,10 @@ fn plain_variables_before_the_command_are_known() {
         (
             "export A='x # ;'\nexport B=\"$A;\\\"\"\n\nexport D=/a:$A\\ b\n: && ",
             "x # ;|x # ;;\"|/a:x # ; b rm\n",
+        ),
+        (
+            r#"export LC_ALL=en_US.UTF-8 LANG='C' A="${NONE:+$NONE:}"/plugin/bin && "#,
+            "/plugin/bin|| rm\n",
         ),
         (
             "export A=${NONE}/x\nexport B=https://a.b/c D=~\nexport D=\"é\"\n: && ",
