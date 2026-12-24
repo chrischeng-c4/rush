@@ -1264,6 +1264,8 @@ pub(crate) fn maybe_shadow_compare(
             sys::dup2(err_w, 2);
             sys::close(err_w);
         }
+        // this child runs the request, and the parent sends no record
+        crate::ipc::set_layer(crate::ipc::Layer::Request);
         let st = agent::execute_rush_prog(prog, parsed, index, zsh);
         sys::exit_process(st & 0xff)
     }

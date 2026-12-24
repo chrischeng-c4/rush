@@ -40,8 +40,17 @@ fn history_cli(
     }
     fn summary(j: &Json) -> String {
         let n = |k: &str| j.get_u64(k).unwrap_or_default();
-        let pct = |k: &str| j.get_f64(k).map_or("N/A".into(), |p| format!("{p:.1}%"));
+        let pct = |k: &str| percent_text(j, k);
         format!("{} invocations · M1 {} · M2 {} · external {} · blocked {} · fallback {} · CPU {:.3}s · wall {:.3}s · gate {:.3}s",n("calls"),pct("m1"),pct("m2"),n("rush_ext"),n("blocked"),n("fallbacks"),n("cpu_us") as f64/1e6,n("wall_us") as f64/1e6,n("gate_wait_us") as f64/1e6)
+    }
+    fn requests(j: &Json) -> Option<String> {
+        let r = j.get("requests")?;
+        let n = |k: &str| r.get_u64(k).unwrap_or_default();
+        Some(format!(
+            "requests {} · M1 {} · M2 {} · external {} · blocked {} · fallback {} · outer {} · bypass {}",
+            n("total"), percent_text(r, "m1"), percent_text(r, "m2"), n("rush_ext"),
+            n("blocked"), n("fallback"), n("outer"), n("bypass")
+        ))
     }
     let mut out = String::new();
     for key in ["current", "previous"] {
@@ -50,10 +59,11 @@ fn history_cli(
         }
         let Some(j) = resp.get(key) else { return 1 };
         out += &format!(
-            "{key} · coverage {}/{} min\n{}\n",
+            "{key} · coverage {}/{} min\n{}\n{}\n",
             j.get_u64("covered").unwrap_or_default(),
             j.get_u64("minutes").unwrap_or_default(),
-            summary(j)
+            summary(j),
+            requests(j).unwrap_or("requests N/A".into())
         );
         if let Some(rows) = j.get("versions").and_then(Json::as_array) {
             for row in rows {
@@ -64,7 +74,10 @@ fn history_cli(
                 );
                 if versions || rows.len() > 1 {
                     if let Some(v) = row.get("stats") {
-                        out += &format!(" · {}", summary(v))
+                        out += &format!(" · {}", summary(v));
+                        if let Some(r) = requests(v) {
+                            out += &format!(" · {r}")
+                        }
                     }
                 }
                 out.push('\n');
@@ -81,6 +94,10 @@ fn history_cli(
                 resp.get("previous").and_then(|j| j.get_f64(k)),
             ) {
                 out += &format!("{k} {:+.1} pp\n", a - b)
+            }
+            let share = |window: &str| resp.get(window)?.get("requests")?.get_f64(k);
+            if let (Some(a), Some(b)) = (share("current"), share("previous")) {
+                out += &format!("requests {k} {:+.1} pp\n", a - b)
             }
         }
     }
