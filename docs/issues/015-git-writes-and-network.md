@@ -179,7 +179,7 @@
 | 含 U+FDD0–U+FDEF，或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換內容並印出警告 | `arguments` |
 | `commit.cleanup` 不是 `default`、`whitespace` 或 `scissors`，或設定了不只一次 | `strip` 會刪除註解行，`verbatim` 不清理，其他值是錯誤。`scissors` 沒有編輯器時和 `whitespace` 相同 | `config-commit` |
 | 有 `core.commentChar` 或 `core.commentString` | 有效的值不影響 `whitespace`；`auto` 會印出警告，空的值是錯誤 | `config-commit` |
-| `i18n.commitEncoding` 或 `i18n.logOutputEncoding` 不是 UTF-8 | 前者在 commit 物件加一行 `encoding`，後者轉換標準輸出的標題 | `config-commit` |
+| `i18n.commitEncoding` 或 `i18n.logOutputEncoding` 不是 `UTF-8`、`utf-8`、`UTF8` 或 `utf8`，或設定了不只一次 | 前者在 commit 物件加一行 `encoding`，後者轉換標準輸出的標題 | `config-commit` |
 | 有 `SQUASH_MSG`、`MERGE_MSG`、`MERGE_MODE`、`MERGE_RR` 或 `AUTO_MERGE` | commit 後刪除其中的檔案（`MERGE_RR` 除外），以免下一次 commit 用到舊的訊息 | `state` |
 
 不是 UTF-8 的參數在更早的地方就交給官方 git（[029](029-non-utf8-bytes.md)）。

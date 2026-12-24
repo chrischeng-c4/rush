@@ -120,7 +120,7 @@ impl Repo {
     }
 
     /// Everything that a failed switch must not change, with the identity of each file.
-    pub(super) fn exact(&self) -> Vec<String> {
+    fn exact(&self) -> Vec<String> {
         let mut out = Vec::new();
         walk(&self.0, &self.work(), true, &mut out);
         for file in ["index", "HEAD", "logs/HEAD"] {
@@ -160,7 +160,7 @@ impl Repo {
     }
 }
 
-fn walk(root: &Path, dir: &Path, exact: bool, out: &mut Vec<String>) {
+pub(super) fn walk(root: &Path, dir: &Path, exact: bool, out: &mut Vec<String>) {
     let mut paths: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())

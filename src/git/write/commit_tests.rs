@@ -4,7 +4,7 @@
 use std::fs;
 use std::process::Output;
 
-use super::switch_tests::Repo;
+use super::switch_tests::{walk, Repo};
 use crate::git::fallback::{reason, stage};
 
 /// The official git: the one that `git_suite prepare` built, or the one of the system.
@@ -24,19 +24,33 @@ fn commit<'a>(options: &[&'a str], messages: &[&'a str]) -> Vec<&'a str> {
     options.chain(messages).collect()
 }
 
-/// What a commit leaves: the files, the refs, the reflogs, every object, and the message.
+/// What a commit leaves: the files, the refs, the reflogs and every object.
 fn state(repo: &Repo) -> Vec<String> {
     let mut out = repo.state();
     out.extend(repo.git_dir());
     out.push(
-        repo.sh("cat .git/logs/refs/heads/main\ngit cat-file commit HEAD\n\
-         git cat-file --batch-all-objects --batch-check\n\
-         ! test -f .git/COMMIT_EDITMSG || cat .git/COMMIT_EDITMSG"),
+        repo.sh("cat .git/logs/refs/heads/main\ngit cat-file --batch-all-objects --batch-check"),
     );
     out
 }
 
-/// Runs the command natively in `a` and with the official git in `b`, and compares.
+/// Every file of the repository, with its content and identity.
+fn files(repo: &Repo) -> Vec<String> {
+    let mut out = Vec::new();
+    walk(&repo.work(), &repo.work(), true, &mut out);
+    walk(&repo.work(), &repo.work().join(".git"), true, &mut out);
+    out
+}
+
+/// Runs the commands natively in `a` and with the official git in `b`, and compares. A commit
+/// has the hash of the one before, so the whole state is compared only at the end.
+fn same_all(a: &Repo, b: &Repo, commands: &[Vec<&str>]) {
+    for args in commands {
+        same(a, b, args);
+    }
+    assert_eq!(state(a), state(b));
+}
+
 fn same(a: &Repo, b: &Repo, args: &[&str]) {
     let ran = a.native("", args);
     let ran = ran.unwrap_or_else(|| panic!("{args:?}: left to git, {}", reason()));
@@ -54,23 +68,26 @@ fn same(a: &Repo, b: &Repo, args: &[&str]) {
         ),
         "{args:?}"
     );
-    assert_eq!(state(a), state(b), "{args:?}");
+    for file in ["COMMIT_EDITMSG", "refs/heads/main", "logs/HEAD"] {
+        let read = |repo: &Repo| String::from_utf8(repo.read(&format!(".git/{file}"))).unwrap();
+        assert_eq!(read(a), read(b), "{args:?}");
+    }
 }
 
 /// Rush leaves the command to the official git for this reason, and changes nothing before.
 fn left_to_git(repo: &Repo, args: &[&str], why: &str) {
-    let before = (repo.exact(), state(repo));
+    let before = files(repo);
     stage("none");
     assert!(repo.native("", args).is_none(), "{args:?}");
     assert_eq!(reason(), why, "{args:?}");
-    assert_eq!((repo.exact(), state(repo)), before, "{args:?}");
+    assert_eq!(files(repo), before, "{args:?}");
 }
 
 #[test]
 fn a_message_is_cleaned_as_git_does() {
     let a = Repo::new("", "");
     let b = a.copy();
-    for messages in [
+    let mut commands: Vec<_> = [
         &["subject   ", "", "body  "][..],
         &["plain"],
         &["\n\n \t\n  subject \n\n\n\nbody\t\n \n\n"],
@@ -89,26 +106,28 @@ fn a_message_is_cleaned_as_git_does() {
         &["s", "Signed-off-by: A <a@b>"],
         &[" Signed-off-by: A <a@b>"],
         &["signed-off-by: A <a@b>"],
-    ] {
-        same(&a, &b, &commit(&[], messages));
-    }
-    same(&a, &b, &commit(&["-q"], &["quiet  ", "b"]));
-    same(&a, &b, &["commit", "--allow-empty", "-mjoined  \n\n\nb"]);
-    same(&a, &b, &["commit", "--allow-empty", "--message=long  "]);
+    ]
+    .iter()
+    .map(|messages| commit(&[], messages))
+    .collect();
+    commands.push(commit(&["-q"], &["quiet  ", "b"]));
+    commands.push(commit(&["-mjoined  \n\n\nb"], &[]));
+    commands.push(commit(&["--message=long  "], &[]));
+    same_all(&a, &b, &commands);
 }
 
 #[test]
 fn a_reflog_has_the_first_line_only() {
     let a = Repo::new("", "");
     let b = a.copy();
-    for message in [
+    let commands = [
         "one\ntwo  \n\nbody",
         "  a   b\tc  \n d",
         "a \r b",
         "a \u{b} \u{a0}  b",
-    ] {
-        same(&a, &b, &commit(&[], &[message]));
-    }
+    ]
+    .map(|message| commit(&[], &[message]));
+    same_all(&a, &b, &commands);
 }
 
 #[test]
@@ -122,6 +141,7 @@ fn a_first_commit_and_a_commit_of_files_have_the_result_of_git() {
         repo.sh("echo more >> a\ngit add a");
     }
     same(&a, &b, &["commit", "-m", "second  ", "-m", "", "-m", "b "]);
+    assert_eq!(state(&a), state(&b));
 }
 
 #[test]
@@ -164,14 +184,8 @@ fn settings_that_change_the_message_are_left_to_git_before_any_change() {
     ] {
         let with = [&config, text.as_bytes(), b"\n"].concat();
         let path = repo.work().join(".git/config");
-        // an invalid setting stops also the git that reads the state
-        let before = state(&repo);
         fs::write(&path, with).unwrap();
-        stage("none");
-        assert!(repo.native("", &commit(&[], &["m"])).is_none(), "{text}");
-        assert_eq!(reason(), "config-commit", "{text}");
-        fs::write(&path, &config).unwrap();
-        assert_eq!(state(&repo), before, "{text}");
+        left_to_git(&repo, &commit(&[], &["m"]), "config-commit");
     }
 }
 
