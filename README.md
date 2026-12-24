@@ -352,7 +352,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 | 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，工作區外的檔案移到垃圾桶。命令必須由其他 shell 執行時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
 | 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 不能依賴 Rush 的垃圾桶保護。 |
 
-[Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
+[Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。命令名稱或參數來自 `${NAME:-…}` 的預設值，或同一段命令裡指派的變數時，也會用那個值判斷，見 [034](docs/issues/034-guard-variables.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
 
 **遠端刪除。** 除了 `gh api` 與 `glab api` 的 `DELETE` 方法，下列形式也會被拒絕，要執行的話由使用者自己執行：
 
