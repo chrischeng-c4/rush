@@ -90,6 +90,8 @@ enum Mode {
     Agent,
     /// A link with the name of the shell.
     Shim(&'static str),
+    /// `rush -c`, compared with bash.
+    Own,
 }
 
 const MODES: [Mode; 4] = [
@@ -133,6 +135,10 @@ impl Shells {
                 } else {
                     (ZSH.into(), ["-c".into(), script])
                 }
+            }
+            Mode::Own => {
+                let program = if by_rush { RUSH } else { "/bin/bash" };
+                (program.into(), ["-c".to_string(), script.to_string()])
             }
             Mode::Shim(shell) => {
                 let program = if by_rush {
@@ -769,13 +775,29 @@ fn a_hangup_ends_rush_while_it_waits() {
         "xargs echo got <&3",
         "{ cat <&3 >/dev/null; echo in; } | cat",
         "{ cat <&3; } >/dev/null || echo or",
+        "timeout 60 /bin/cat <&3 >/dev/null",
+        // nobody writes to the fifo
+        "/bin/cat <fifo",
+        "cat <fifo",
+        "cat fifo",
+        "echo a >fifo",
     ];
+    assert_eq!(
+        unsafe {
+            let fifo = shells.env.fx.dir.join("fifo");
+            let fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            libc::mkfifo(fifo.as_ptr(), 0o600)
+        },
+        0
+    );
     let mut bad = Vec::new();
     for mode in [Mode::Agent, Mode::Shim("zsh")] {
         for wait_for in waits {
             for trap in ["", "trap 'echo bye $?' EXIT; "] {
                 let script = format!("{trap}echo ready; {wait_for}; echo after");
-                let want = hang_up(&shells, mode, false, &script);
+                // not every macOS has `timeout`
+                let zsh = script.replace("timeout 60 ", "");
+                let want = hang_up(&shells, mode, false, &zsh);
                 assert_eq!(want.1, Some(1), "{mode:?} {script}");
                 let got = hang_up(&shells, mode, true, &script);
                 if want != got {
@@ -785,6 +807,66 @@ fn a_hangup_ends_rush_while_it_waits() {
         }
     }
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// A trap for the hangup itself: the shell goes on, with and without an `EXIT` trap.
+#[test]
+fn a_trapped_hangup_does_not_end_the_shell() {
+    let Some(shells) = Shells::new("signal-hup-trap") else {
+        return;
+    };
+    let shells = &shells;
+    let differ = |mode: Mode| {
+        let mut bad = Vec::new();
+        for traps in [
+            "trap 'echo hup' HUP",
+            "trap 'echo hup' HUP; trap 'echo bye $?' EXIT",
+            "trap 'echo bye $?' EXIT; trap 'echo hup' HUP",
+            "trap 'echo clean' EXIT HUP INT TERM",
+            "trap 'echo bye $?' EXIT; trap '' HUP",
+        ] {
+            // longer than the time after which a hangup ends the shell without its trap
+            for wait_for in ["sleep 1.3", "/bin/sleep 0.3", "x=$(/bin/sleep 0.3; echo v)"] {
+                let script = format!("{traps}; echo ready; {wait_for}; echo after $? $x");
+                let want = hang_up(shells, mode, false, &script);
+                assert_eq!(want.1, Some(0), "{mode:?} {script}");
+                let got = hang_up(shells, mode, true, &script);
+                if want != got {
+                    bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
+                }
+            }
+        }
+        bad
+    };
+    // most of the time is `sleep`
+    let bad: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = MODES
+            .into_iter()
+            .chain([Mode::Own])
+            .map(|mode| scope.spawn(move || differ(mode)))
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// rush uses SIGALRM until the `EXIT` trap runs. Then the signal is as the script left it.
+#[test]
+fn a_hangup_keeps_the_trap_of_sigalrm() {
+    let Some(shells) = Shells::new("signal-hup-alarm") else {
+        return;
+    };
+    for script in [
+        "trap 'echo al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 60",
+        "trap '' ALRM; trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo bye\" EXIT; \
+         echo ready; sleep 60",
+        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 60",
+    ] {
+        let mode = Mode::Shim("zsh");
+        let want = hang_up(&shells, mode, false, script);
+        assert_eq!(hang_up(&shells, mode, true, script), want, "{script}");
+        assert_eq!(want.1, Some(1), "{script}");
+    }
 }
 
 /// The output between `ready` and the end of the shell, and the status. `None`: it did not end.
@@ -835,6 +917,15 @@ fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String,
         libc::read(out.as_raw_fd(), rest.as_mut_ptr().cast(), rest.len())
     };
     drop((read, write));
+    // the same for what waits for the other end of the fifo
+    let fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(shells.env.fx.dir.join("fifo"));
+    if fifo.is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(fifo);
     let rest = &rest[..n.max(0) as usize];
     (String::from_utf8_lossy(rest).into_owned(), status)
 }
