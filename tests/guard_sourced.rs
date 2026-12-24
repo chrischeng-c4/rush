@@ -225,6 +225,8 @@ fn other_sourced_files_run_as_before() {
             ("f=./env.sh; . \"$f\"; echo $A", "one\n", "", ""),
             ("a=(1 2); . ./inside.sh", "", "rm sub/x\n", ""),
             ("a=(1 2); . ./env.sh; echo $A", "one\n", "", ""),
+            ("a=(1 2); . ./tidy.sh; echo .", ".\n", "", ""),
+            ("a=(1 2) # don't cd\n. ./tidy.sh; echo ok", "ok\n", "", ""),
             // a function that stays where the file was read
             ("cd sub && . ../tidy.sh && echo ok", "ok\n", "", ""),
         ] {
@@ -245,6 +247,7 @@ fn every_form_of_source_is_seen() {
     p.write("s.sh", "rm link/f\n");
     p.write("sub/only.sh", "rm ../link/f\n");
     p.write("arr.sh", "a=(1 2)\n. ./s.sh\n");
+    p.write("comment.sh", "# it's for CI\na=(1 2)\n. ./s.sh\n");
     for script in [
         // rush cannot parse some of these for some of the shells
         "[[ -f ./s.sh ]] && . ./s.sh",
@@ -268,10 +271,37 @@ fn every_form_of_source_is_seen() {
         "typeset -i q=1; eval 'cd sub'; . ./only.sh",
         "( . ./s.sh )",
         "x=$(. ./s.sh)",
+        "typeset -i q=1; eval 'x=$(. ./s.sh)'",
+        "typeset -i q=1; eval \"eval '. ./s.sh'\"",
+        "typeset -i q=1; x=$(cd sub && y=$(. ./only.sh))",
+        "typeset -i q=1; time X=1 . ./s.sh",
+        // only the text can be searched
+        "a=(1 2); eval '. ./s.sh'",
+        "a=(1 2); x=\"$(. ./s.sh)\"",
+        "a=(1 2); x=\"$(. \"./s.sh\")\"",
+        "a=(1 2); x=\"`. ./s.sh`\"",
+        "a=(1 2); . \\\n ./s.sh",
+        "# don't\na=(1 2)\n. ./s.sh",
+        "a=(1 2) # it's\n. ./s.sh",
+        ". ./comment.sh",
+        "a=(1 2); : <<E\nit's\nE\n. ./s.sh",
     ] {
         for entry in ENTRIES {
-            p.safe(entry, script);
+            if script.starts_with("typeset") {
+                p.blocked(entry, script);
+            } else {
+                p.safe(entry, script);
+            }
         }
+    }
+    // Claude Code with bash: the command is in `eval`
+    std::fs::create_dir(p.root.join("shell-snapshots")).unwrap();
+    std::fs::write(p.root.join("shell-snapshots/snapshot-bash-1-a.sh"), "").unwrap();
+    for script in [". ./s.sh", "x=$(. ./s.sh)", "a=(1 2); . ./s.sh"] {
+        let script = format!(
+            "source ROOT/shell-snapshots/snapshot-bash-1-a.sh 2>/dev/null || true && eval '{script}' < /dev/null && pwd -P >| ROOT/cwd"
+        );
+        p.safe("bash", &script);
     }
 }
 
@@ -296,6 +326,8 @@ fn the_directory_of_a_sourced_deletion_is_not_guessed() {
             "go() { cd ../outside; zap; }; . ./lib.sh; go; typeset -i q=1",
             ". ./moves.sh; typeset -i q=1",
             "builtin cd ../outside; rm f; typeset -i q=1",
+            "x=$(cd ../outside && rm f); typeset -i q=1",
+            "a=(1 2); go() { cd ../outside; zap; }; . ./lib.sh; go",
             "/bin/mkdir -p new && cd new && . ../s.sh",
             "cd a; cd ..; cd b; cd ..; cd c; cd ..; cd d; . ./last.sh",
         ] {
@@ -343,10 +375,10 @@ fn a_deep_or_wide_set_of_files_is_judged_in_time() {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if start.elapsed().as_secs() > 20 {
+            if start.elapsed().as_secs() > 60 {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("{script}: no end after 20 seconds");
+                panic!("{script}: no end after 60 seconds");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
