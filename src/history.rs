@@ -46,9 +46,72 @@ fn day(m: u64) -> String {
 fn number(n: u64) -> Json {
     Json::Int(n.min(i64::MAX as u64) as i64)
 }
+/// The position in `KEYS` of the counter for a route.
+fn route_index(route: &str) -> usize {
+    let route = match route {
+        "rush_daemon_auth" => "rush_daemon",
+        route => route,
+    };
+    KEYS[..7].iter().position(|r| *r == route).unwrap_or(2)
+}
+fn percent(part: u64, total: u64) -> Json {
+    if total == 0 {
+        Json::Null
+    } else {
+        Json::Float((1000. * part as f64 / total as f64).round() / 10.)
+    }
+}
+/// The records that have a layer. The first five are how a request ended, and their sum is
+/// the number of requests.
+#[derive(Default, Clone, Copy)]
+struct Requests([u64; 7]);
+impl Requests {
+    const KEYS: [&'static str; 7] = [
+        "rush_inproc",
+        "rush_daemon",
+        "rush_ext",
+        "blocked",
+        "fallback",
+        "outer",
+        "bypass",
+    ];
+    fn record(&mut self, cmd: &ActiveCmd) {
+        let at = match cmd.layer {
+            None => return,
+            Some(Layer::Request) => route_index(&cmd.route).min(4),
+            Some(Layer::Outer) => 5,
+            Some(Layer::Bypass) => 6,
+        };
+        self.0[at] = self.0[at].saturating_add(1);
+    }
+    fn add(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a = a.saturating_add(b)
+        }
+    }
+    /// `requests` in `fields`, when there is anything to show.
+    fn write(&self, fields: &mut Vec<(String, Json)>) {
+        if self.0 == [0; 7] {
+            return;
+        }
+        let sum = |end: usize| self.0[..end].iter().fold(0u64, |a, b| a.saturating_add(*b));
+        let mut own = vec![("total".into(), number(sum(5)))];
+        let counts = Self::KEYS.iter().zip(self.0);
+        own.extend(counts.map(|(k, n)| ((*k).into(), number(n))));
+        let shares = [("m1", 4), ("m2", 2)].map(|(k, end)| (k.into(), percent(sum(end), sum(5))));
+        own.splice(6..6, shares);
+        fields.push(("requests".into(), Json::Object(own)));
+    }
+    /// All zero when `j` is from a version without the field.
+    fn read(j: &Json) -> Self {
+        let count = |k| j.get("requests").and_then(|r| r.get_u64(k)).unwrap_or(0);
+        Requests(Self::KEYS.map(count))
+    }
+}
 #[derive(Default, Clone)]
 struct Counts {
     n: [u64; 10],
+    requests: Requests,
     reasons: BTreeMap<String, u64>,
 }
 impl Counts {
@@ -56,6 +119,7 @@ impl Counts {
         for (a, b) in self.n.iter_mut().zip(c.n) {
             *a = a.saturating_add(b)
         }
+        self.requests.add(&c.requests);
         for (k, v) in &c.reasons {
             *self.reasons.entry(k.clone()).or_default() += v
         }
@@ -64,14 +128,7 @@ impl Counts {
         self.n[..7].iter().sum()
     }
     fn pct(&self, end: usize) -> Json {
-        if self.calls() == 0 {
-            Json::Null
-        } else {
-            Json::Float(
-                (1000. * self.n[..end].iter().sum::<u64>() as f64 / self.calls() as f64).round()
-                    / 10.,
-            )
-        }
+        percent(self.n[..end].iter().sum(), self.calls())
     }
     fn json(&self) -> Json {
         let mut fields: Vec<_> = KEYS
@@ -96,10 +153,14 @@ impl Counts {
                 ),
             ),
         ]);
+        self.requests.write(&mut fields);
         Json::Object(fields)
     }
     fn read(j: &Json) -> Self {
-        let mut c = Self::default();
+        let mut c = Self {
+            requests: Requests::read(j),
+            ..Self::default()
+        };
         for (k, n) in KEYS.iter().zip(&mut c.n) {
             *n = j.get_u64(k).unwrap_or(0)
         }
@@ -135,12 +196,9 @@ impl History {
             .or_default()
             .entry((cmd.build.clone(), env!("RUSH_BUILD_ID").into()))
             .or_default();
-        let route = match cmd.route.as_str() {
-            "rush_daemon_auth" => "rush_daemon",
-            route => route,
-        };
-        let idx = KEYS[..7].iter().position(|r| *r == route).unwrap_or(2);
+        let idx = route_index(&cmd.route);
         c.n[idx] += 1;
+        c.requests.record(cmd);
         c.n[7] += cpu;
         c.n[8] += wall;
         c.n[9] += wait;
@@ -392,6 +450,7 @@ fn time_windows() {
         reason: String::new(),
         form: String::new(),
         exec_handoff: false,
+        layer: None,
     };
     h.record(14370, &c, 1, 1, 0);
     h.record(14399, &c, 1, 1, 0);
