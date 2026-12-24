@@ -146,10 +146,10 @@ zsh 自己收到 signal：
 
 Rush 和上表相同（`rush -c` 和 bash 相同），不會巢狀執行。每次都再送的 trap 在 bash 會結束，次數由它檢查 signal 的時機決定，Rush 也會結束，次數不保證相同；trap 自己每次都直接送時，zsh 不會結束，Rush 的 zsh 模式也不會。zsh 的 `x=$(kill … $$)` 有時會再執行，次數不固定，Rush 一律忽略。
 
-trap 執行中改變自己時，之後的 signal 依新的設定處理，三個 shell 和 Rush 相同：
+trap 執行中改變自己時，之後的 signal 依新的設定處理，除了註明的地方，Rush 和原本的 shell 相同：
 
 - 換成新的 trap（例如第一次 TERM 慢慢收尾，第二次強制結束）：bash 和 sh 等舊的 trap 結束才執行新的；zsh 對其他程序送的 signal 立刻執行新的，對 trap 自己送的則等結束。
-- 移除（`trap - TERM`）：等待中的 signal 恢復預設效果，結束 shell。互動模式的 Ctrl-C 則停止目前的命令。
+- 移除（`trap - TERM`）：等待中的 signal 恢復預設效果，結束 shell。互動模式的 Ctrl-C 則停止目前的命令（bash 停不下只有內建指令的迴圈，Rush 和 zsh 可以）。
 - 以 `return` 結束：等待中的 signal 仍會執行 trap，然後才離開函式。
 
 相關的參數：

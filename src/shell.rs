@@ -1183,6 +1183,7 @@ impl Shell {
             if !self.traps.contains_key(&sig) {
                 // the trap has removed itself: the signal has its usual effect
                 unsafe { libc::raise(sig) };
+                self.check_hangup();
                 break;
             }
             runs += 1;
