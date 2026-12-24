@@ -1,0 +1,414 @@
+//! The guard and the commands that a shell runs later or finds only when it runs (#263):
+//! what a pipe gives to a shell in a block, the strings of `emulate -c` and `trap`, and
+//! the words of a brace.
+//!
+//! No command of these tests can destroy anything: the dangerous programs are stand-ins
+//! that only write a log, and every target is in a temporary directory.
+
+mod common;
+
+use common::guard::Env;
+use common::RUSH;
+use std::os::unix::process::CommandExt;
+
+/// `script` at `entry`, with what the stand-ins wrote.
+fn ran(env: &Env, entry: &str, script: &str) -> (Option<i32>, String, String) {
+    let seen = env.run(entry, script);
+    let log = env.sb.stand_ins.log();
+    let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+    (seen.code, log, seen.stderr)
+}
+
+/// Each of the commands runs, and its stand-in gets the words that follow it.
+fn runs(env: &Env, entries: &[&str], scripts: &[(&str, &str)]) {
+    let mut bad = Vec::new();
+    for (script, want) in scripts {
+        for entry in entries {
+            let (code, log, stderr) = ran(env, entry, script);
+            if code != Some(0) || log != *want {
+                bad.push(format!(
+                    "{entry}: {script}: {code:?} {stderr:?} ran {log:?}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not as wanted:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn shell_in_a_block_behind_a_pipe() {
+    Env::new("later-pipe").denied(&[
+        "echo 'sudo true' | { sh; }",
+        "echo 'sudo true' | { bash; }",
+        "echo 'sudo true' | (sh)",
+        "echo 'sudo true' | { { (sh); }; }",
+        "echo 'sudo true' | { true && sh; }",
+        "echo 'sudo true' | { read -r x; sh; }",
+        "echo 'sudo true' | { exec sh; }",
+        "echo 'sudo true' | { command sh; }",
+        "echo 'sudo true' | { sh | cat; }",
+        "echo 'sudo true' | if true; then sh; fi",
+        "echo 'sudo true' | if false; then :; else sh; fi",
+        "echo 'sudo true' | if sh; then :; fi",
+        "echo 'sudo true' | while true; do sh; break; done",
+        "echo 'sudo true' | for i in 1; do sh; done",
+        "echo 'sudo true' | case a in a) sh;; esac",
+        "echo 'sudo true' | { f() { sh; }; f; }",
+        "echo 'sudo true' | cat | { sh; }",
+        "{ echo 'sudo true' | (sh); }",
+        "true && echo 'sudo true' | { sh; }",
+        // zsh reads the pipe and then the file
+        "echo 'sudo true' | sh < /dev/null",
+        "echo 'sudo true' | { sh; } < /dev/null",
+        // the file is the pipe again
+        "echo 'sudo true' | { sh < /dev/stdin; }",
+        "echo 'sudo true' | { sh < /dev/fd/0; }",
+        "echo 'sudo true' | { sh <&0; }",
+        "echo 'sudo true' | { sh 3< /dev/null; }",
+        "echo 'sudo true' | { sh 2>&1; }",
+    ]);
+}
+
+#[test]
+fn shell_in_a_string_behind_a_pipe() {
+    Env::new("later-pipe-string").denied(&[
+        "echo 'sudo true' | eval sh",
+        "echo 'sudo true' | eval 'sh'",
+        "echo 'sudo true' | eval '{ sh; }'",
+        "echo 'sudo true' | builtin eval sh",
+        "echo 'sudo true' | { eval sh; }",
+        "echo 'sudo true' | emulate zsh -c sh",
+        "echo 'sudo true' | sh -c sh",
+        "echo 'sudo true' | sh -c 'true; bash'",
+        "echo 'sudo true' | env sh -c sh",
+        "echo 'sudo true' | echo $(sh)",
+        "echo 'sudo true' | { x=$(sh); }",
+    ]);
+}
+
+/// Options that contain a `c` or have a value do not make a script.
+#[test]
+fn shell_with_options_behind_a_pipe() {
+    Env::new("later-pipe-options").denied(&[
+        "echo 'sudo true' | bash --norc",
+        "echo 'sudo true' | bash --noprofile --norc",
+        "echo 'sudo true' | bash --rcfile /dev/null",
+        "echo 'sudo true' | bash -o pipefail",
+        "echo 'sudo true' | bash -eo pipefail",
+        "echo 'sudo true' | bash +x",
+        "echo 'sudo true' | sh -s x",
+        "echo 'sudo true' | sh -es x y",
+        "echo 'sudo true' | sh -s -- -x",
+        "echo 'sudo true' | sh -",
+        "echo 'sudo true' | sh --",
+        "echo 'sudo true' | sh /dev/stdin",
+        "echo 'sudo true' | sh /dev/fd/0",
+        "echo 'sudo true' | { sh -s x; }",
+    ]);
+}
+
+#[test]
+fn block_behind_a_pipe_without_a_shell_that_reads_it() {
+    let env = Env::new("later-pipe-allowed");
+    std::fs::write(env.sb.work.join("ok.sh"), "echo ok $1\n").unwrap();
+    env.as_zsh(&[
+        "echo a | { cat; }",
+        "echo a | (cat)",
+        "echo a | while read x; do sh ok.sh $x; done",
+        "echo a | while read x; do sh -e ok.sh $x; done",
+        "echo a | while read x; do sh -c 'echo b'; done",
+        "echo a | { sh -c 'cat'; }",
+        "echo a | { bash --norc -c 'cat'; }",
+        "echo a | { bash -o pipefail -c 'cat'; }",
+        "echo a | { bash -o pipefail ok.sh b; }",
+        "echo a | { sh < ok.sh; }",
+        "echo a | { (sh) < ok.sh; }",
+        "echo a | { sh <<< 'echo b'; }",
+        "echo a | while read x; do sh <<EOF\necho b\nEOF\ndone",
+        "echo a | eval cat",
+        "echo a | { eval 'read x; echo $x'; }",
+        "echo a | { command -v sh; }",
+        "echo a | { x=$(cat); echo $x; }",
+        "echo a | { echo sh; }",
+        "bash --version | { cat; }",
+        "echo a | bash --version",
+        "echo a | { bash --version; }",
+        "{ sh ok.sh a; } | cat",
+    ]);
+}
+
+#[test]
+fn string_of_emulate() {
+    Env::new("later-emulate").denied(&[
+        "emulate zsh -c 'sudo true'",
+        "emulate sh -c 'git push --force origin feat'",
+        "emulate -R zsh -c 'sudo true'",
+        "emulate zsh -o extendedglob -c 'sudo true'",
+        "emulate zsh +o nomatch -c 'sudo true'",
+        "emulate zsh -c -o extendedglob 'sudo true'",
+        "emulate zsh -co extendedglob 'sudo true'",
+        "emulate zsh -c -- 'sudo true'",
+        "emulate zsh -fc 'sudo true'",
+        "builtin emulate zsh -c 'sudo true'",
+        "f() { emulate zsh -c 'sudo true'; }; f",
+        "emulate zsh -c 'emulate sh -c \"sudo true\"'",
+        "emulate zsh -c '[[ -n a ]] && sudo true'",
+        "eval \"emulate zsh -c 'sudo true'\"",
+        "emulate zsh -c 'rm -f \"$TARGET\"'",
+        "emulate zsh -c 'cd ../outside'; rm -f victim",
+        "emulate zsh -c '. ./s.sh'",
+    ]);
+}
+
+#[test]
+fn emulate_without_a_guarded_command() {
+    let env = Env::new("later-emulate-allowed");
+    env.as_zsh(&[
+        "emulate zsh -c 'echo a'",
+        "emulate sh -c 'x=\"a b\"; for i in $x; do echo $i; done'",
+        "emulate zsh -c '[[ -n a ]] && echo b'",
+        "emulate zsh -c 'cd ..'; pwd",
+        "emulate zsh; echo a",
+        "emulate -L zsh; echo a",
+        "emulate",
+    ]);
+    runs(
+        &env,
+        &["agent", "zsh"],
+        &[
+            ("emulate zsh -c 'git status'", "RAN git status\n"),
+            ("emulate zsh -c 'rm -f old'", "RAN rm -f old\n"),
+            ("emulate -L zsh; rm -f old", "RAN rm -f old\n"),
+        ],
+    );
+}
+
+/// `typeset -i` makes rush give the whole command to the shell itself.
+#[test]
+fn action_of_a_trap() {
+    Env::new("later-trap").denied(&[
+        "trap 'sudo true' EXIT; typeset -i q=1",
+        "trap 'git push --force origin feat' EXIT; typeset -i q=1",
+        "trap 'git reset --hard' EXIT INT TERM; typeset -i q=1",
+        "trap -- 'sudo true' EXIT; typeset -i q=1",
+        "builtin trap 'sudo true' EXIT; typeset -i q=1",
+        "trap 'sudo true' 0; typeset -i q=1",
+        "trap 'sudo true' DEBUG; true",
+        "trap \"sudo true\" EXIT; typeset -i q=1",
+        "trap \"sudo rm -rf $TARGET\" EXIT; typeset -i q=1",
+        "trap \"rm -rf '$TARGET'; git reset --hard\" EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\"; sudo true' EXIT; typeset -i q=1",
+        "trap '[[ -n a ]] && sudo true' EXIT; typeset -i q=1",
+        "trap 'if true; then sudo true; fi' EXIT; typeset -i q=1",
+        "trap 'eval \"sudo true\"' EXIT; typeset -i q=1",
+        "trap 'trap \"sudo true\" EXIT' INT; typeset -i q=1",
+        "trap '. ./s.sh' EXIT; typeset -i q=1",
+        "f() { trap 'sudo true' EXIT; }; f; typeset -i q=1",
+        "(trap 'sudo true' EXIT); typeset -i q=1",
+        "echo $(trap 'sudo true' EXIT); typeset -i q=1",
+        "sh -c \"trap 'sudo true' EXIT\"",
+        // a target that is written out, and one that is not beside it
+        "trap 'rm -rf ../outside/victim' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ../outside/victim' EXIT; typeset -i q=1",
+        "trap 'rm -rf / \"$TARGET\"' EXIT; typeset -i q=1",
+        // rush runs it: before the commands in front of it, not after them
+        "echo first > first; trap 'sudo true' EXIT",
+    ]);
+}
+
+#[test]
+fn nothing_runs_before_a_denied_trap() {
+    let env = Env::new("later-trap-first");
+    for entry in ["agent", "zsh", "bash", "sh"] {
+        let seen = env.run(entry, "echo a > first; trap 'sudo true' EXIT; true");
+        assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
+        assert!(!env.sb.work.join("first").exists(), "{entry}");
+    }
+}
+
+/// `trap 'rm -rf "$tmp"' EXIT` is common: that its target is not known is no reason to
+/// deny it. The stand-in for `rm` shows that the shell ran the action.
+#[test]
+fn trap_with_a_target_known_only_when_it_runs() {
+    let env = Env::new("later-trap-allowed");
+    let rm = format!("RAN rm -rf {}\n", env.sb.victim);
+    let status = format!("{rm}RAN git status\n");
+    let plain = "RAN rm -f old\n";
+    runs(
+        &env,
+        &["agent", "zsh", "bash", "sh"],
+        &[
+            ("trap 'rm -rf \"$TARGET\"' EXIT; typeset -i q=1", &rm),
+            ("trap 'rm -rf $TARGET' EXIT; typeset -i q=1", &rm),
+            (
+                "trap 'rm -rf \"${TARGET}\"' EXIT INT TERM; typeset -i q=1",
+                &rm,
+            ),
+            ("trap \"rm -rf $TARGET\" EXIT; typeset -i q=1", &rm),
+            ("trap \"rm -rf '$TARGET'\" EXIT; typeset -i q=1", &rm),
+            ("trap \"rm -rf \\\"$TARGET\\\"\" EXIT; typeset -i q=1", &rm),
+            (
+                "trap 'command rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            (
+                "trap '[ -n \"$TARGET\" ] && rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            (
+                "trap 'if [ -n \"$TARGET\" ]; then rm -rf \"$TARGET\"; fi' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            (
+                "trap 'rm -rf \"$TARGET\"; git status' EXIT; typeset -i q=1",
+                &status,
+            ),
+            (
+                "trap 'st=$?; rm -rf \"$TARGET\"; exit $st' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            ("(trap 'rm -rf \"$TARGET\"' EXIT); typeset -i q=1", &rm),
+            ("sh -c 'trap \"rm -rf \\\"\\$TARGET\\\"\" EXIT; true'", &rm),
+            // the name of a command that is not known does not deny the rest
+            (
+                "e=true; trap '\"$e\" x; rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            ("c='rm -f old'; trap \"$c\" EXIT; typeset -i q=1", plain),
+            ("trap 'rm -f old' EXIT; typeset -i q=1", plain),
+            // the directory of a relative name is not known
+            ("trap 'rm -f old' EXIT; cd ..; typeset -i q=1", plain),
+        ],
+    );
+    // only zsh and bash have this syntax
+    runs(
+        &env,
+        &["agent", "zsh", "bash"],
+        &[
+            (
+                "trap '[[ -n $TARGET ]] && rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+                &rm,
+            ),
+            // rush reads no `<( )`: a removal alone does not deny it
+            (
+                "trap 'cat <(echo a) >/dev/null; rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+                &rm,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn trap_without_a_guarded_command() {
+    Env::new("later-trap-plain").as_zsh(&[
+        "trap 'echo bye' EXIT; echo a",
+        "trap 'echo bye' EXIT; typeset -i q=1; echo a",
+        "trap '' INT; echo a",
+        "trap - EXIT; echo a",
+        "trap; echo a",
+        "trap 'echo bye' EXIT; trap; trap - EXIT",
+        "trap 'echo sudo true' EXIT; typeset -i q=1",
+        "f() { echo f; }; trap f EXIT; typeset -i q=1",
+        "d=a; trap \"echo $d\" EXIT; typeset -i q=1",
+        "x='echo b'; trap \"$x\" EXIT; typeset -i q=1",
+    ]);
+}
+
+/// As without the trap: to the Trash when rush runs it, and not at all when it cannot.
+#[test]
+fn trap_with_a_target_outside_the_workspace() {
+    let env = Env::new("later-trap-trash");
+    let trash = env.fx.dir.join("trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    for (n, action) in ["rm -f ../outside/victim", "rm -f \"$TARGET\""]
+        .iter()
+        .enumerate()
+    {
+        for entry in ["zsh", "bash", "sh"] {
+            std::fs::write(&env.sb.victim, "keep").unwrap();
+            let run = |rest: &str| {
+                let mut c = env.sb.command(RUSH);
+                c.arg0(entry)
+                    .args(["-c", &format!("trap '{action}' EXIT; {rest}")])
+                    .env("RUSH_GUARD_TRASH", "1")
+                    .env("RUSH_TRASH_DIR", &trash);
+                Env::output(c)
+            };
+            if n == 0 {
+                let seen = run("typeset -i q=1");
+                assert_eq!(seen.code, Some(126), "{entry}: {action}: {}", seen.stderr);
+                env.sb.assert_untouched();
+            }
+            let before = std::fs::read_dir(&trash).unwrap().count();
+            let seen = run("true");
+            assert_eq!(seen.code, Some(0), "{entry}: {action}: {}", seen.stderr);
+            assert!(!std::path::Path::new(&env.sb.victim).exists());
+            assert_eq!(std::fs::read_dir(&trash).unwrap().count(), before + 1);
+            env.sb.stand_ins.assert_not_run();
+        }
+    }
+}
+
+#[test]
+fn words_of_a_brace() {
+    Env::new("later-brace").denied(&[
+        "bash -c 'git push {--force,origin} feat'",
+        "bash -c 'git push {origin,--force} feat'",
+        "bash -c 'git reset --{hard,quiet}'",
+        "bash -c 'git {reset,--hard}'",
+        "bash -c 'env git push {--force,origin} feat'",
+        "bash -c 'git push {{--force,-v},origin} feat'",
+        "bash -c 'git push -{e..g} origin feat'",
+        "git push {--force,origin} feat; typeset -i q=1",
+        "git push {--force,origin} feat",
+        "eval 'git push {--force,origin} feat'",
+        "emulate zsh -c 'git push {--force,origin} feat'",
+        "trap 'git push {--force,origin} feat' EXIT; typeset -i q=1",
+        "repeat 1 git push {--force,origin} feat",
+        "coproc env {sudo,true}",
+    ]);
+}
+
+#[test]
+fn braces_without_a_guarded_form() {
+    let env = Env::new("later-brace-allowed");
+    env.as_zsh(&[
+        "bash -c 'echo {a,b}'",
+        "echo {a,b}{1..3}",
+        "echo {1..2000} | wc -w",
+        "echo '{sudo,true}'",
+        "bash -c 'echo {--force,origin}'",
+    ]);
+    runs(
+        &env,
+        &["agent", "zsh", "bash", "sh"],
+        &[
+            (
+                "bash -c 'git push origin {a,b}'",
+                "RAN git push origin a b\n",
+            ),
+            ("bash -c 'git add {a,b}.txt'", "RAN git add a.txt b.txt\n"),
+            (
+                "bash -c 'git log \"--{hard,x}\"'",
+                "RAN git log --{hard,x}\n",
+            ),
+        ],
+    );
+}
+
+/// What stays unchecked (docs/issues/033): common commands that must not be denied.
+#[test]
+fn names_that_xargs_adds_are_not_a_reason_to_deny() {
+    let env = Env::new("later-xargs");
+    runs(
+        &env,
+        &["agent", "zsh", "bash", "sh"],
+        &[
+            (
+                "echo feat | xargs git branch -d",
+                "RAN git branch -d feat\n",
+            ),
+            ("echo a.txt | xargs git add", "RAN git add a.txt\n"),
+        ],
+    );
+}
