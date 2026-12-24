@@ -64,6 +64,9 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     // A shim of the session that runs the tests must not take part in them.
     let path = std::env::var("PATH").unwrap_or_default();
     let shell = std::env::var("SHELL").unwrap_or_default();
+    // A request without a snapshot has the rules of `SHELL`, and a CI runner has bash there.
+    // The tests compare with zsh unless they set it themselves.
+    cmd.env("SHELL", "/bin/zsh");
     let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
     let mut dirs = shim_dirs(&path, shim_dir.as_deref());
     if let Some(parent) = Path::new(&shell).parent() {
@@ -73,9 +76,6 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     if !dirs.is_empty() {
         cmd.env("PATH", without(&path, &dirs));
-        if !shell.is_empty() {
-            cmd.env("SHELL", real_shell(&shell, &dirs));
-        }
     }
     cmd
 }
