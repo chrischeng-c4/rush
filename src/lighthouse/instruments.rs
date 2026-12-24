@@ -527,4 +527,40 @@ mod tests {
         let wanted = r#"{"notRestoredReasonsTree":{"Circumstantial":{},"PageSupportNeeded":{"Z":[]},"SupportPending":{}}}"#;
         assert_eq!(tree(&list).to_json_string(), wanted);
     }
+
+    #[test]
+    fn an_issue_of_a_request_that_is_not_known_is_left_out() {
+        let log = parsed(
+            r#"[{"method":"Network.requestWillBeSent","params":{"requestId":"1",
+            "request":{"url":"http://a/"},"timestamp":1}}]"#,
+        );
+        let issue = |details: &str| {
+            parsed(&format!(
+                r#"{{"params":{{"issue":{{"details":{details}}}}}}}"#
+            ))
+        };
+        let events = [
+            issue(r#"{"cookieIssueDetails":{"request":{"requestId":"1"}}}"#),
+            issue(r#"{"cookieIssueDetails":{"request":{"requestId":"2"}}}"#),
+            issue(r#"{"genericIssueDetails":{"a":1}}"#),
+            issue(r#"{}"#),
+        ];
+        let wanted = r#"{"cookieIssue":[{"request":{"requestId":"1"}}],"genericIssue":[{"a":1}]}"#;
+        assert_eq!(issues(&events, &log).to_json_string(), wanted);
+    }
+
+    #[test]
+    fn messages_without_anything_to_say_are_not_kept() {
+        for event in [
+            r#"{"method":"Runtime.consoleAPICalled","params":{"type":"log","args":[]}}"#,
+            r#"{"method":"Runtime.consoleAPICalled","params":{"type":"error","args":[]}}"#,
+            r#"{"method":"Runtime.exceptionThrown","params":{"exceptionDetails":{"text":""}}}"#,
+        ] {
+            assert!(message(&parsed(event)).is_none(), "{event}");
+        }
+        let thrown = r#"{"method":"Runtime.exceptionThrown","params":{"timestamp":1,
+        "exceptionDetails":{"text":"Uncaught"}}}"#;
+        let kept = message(&parsed(thrown)).unwrap();
+        assert_eq!(kept.get_str("text"), Some("Uncaught"));
+    }
 }
