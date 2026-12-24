@@ -10,13 +10,16 @@ use common::zsh::{have_zsh, invocation, Env, ZSH};
 use common::{Fixture, RUSH};
 use std::cell::Cell;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+#[cfg(target_os = "macos")]
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// `kill -l` of macOS, in the order of the numbers.
@@ -36,22 +39,104 @@ fn uncaught(name: &str) -> bool {
 }
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// For a whole command, also for `spawn` and for reads that have no limit of their own.
+const MOST: Duration = Duration::from_secs(180);
 
 /// Ends the test process when a command is not done in time, and says which one.
-struct Watch;
+struct Watch {
+    /// The thread waits until this is dropped.
+    _done: Sender<()>,
+}
 
 impl Watch {
-    fn new(_what: String, _limit: Duration) -> Watch {
-        Watch
+    fn new(what: String, limit: Duration) -> Watch {
+        let (done, wait) = channel();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                stuck(&what);
+            }
+        });
+        Watch { _done: done }
     }
+}
+
+/// Says where the command is, ends what it started and ends the test process: a thread that
+/// waits in the system cannot be told to stop.
+fn stuck(what: &str) -> ! {
+    fn output(program: &str, args: &[&str]) -> String {
+        match common::command(program).args(args).output() {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+            Err(e) => format!("{program}: {e}\n"),
+        }
+    }
+    // not `eprintln`, which the test harness holds back
+    let say = |text: &str| _ = writeln!(std::io::stderr(), "{text}");
+    say(&format!("did not end: {what}"));
+    let table = output("/bin/ps", &["-axo", "pid=,ppid="]);
+    let mut tree = vec![std::process::id().to_string()];
+    let mut next = 0;
+    while next < tree.len() {
+        for line in table.lines() {
+            let mut words = line.split_whitespace();
+            if let (Some(pid), Some(parent)) = (words.next(), words.next()) {
+                if parent == tree[next] {
+                    tree.push(pid.to_string());
+                }
+            }
+        }
+        next += 1;
+    }
+    say(&output(
+        "/bin/ps",
+        &["-o", "pid,ppid,stat,etime,command", "-p", &tree.join(",")],
+    ));
+    if cfg!(target_os = "macos") {
+        for pid in tree.iter().take(6) {
+            say(&output("/usr/bin/sample", &[pid, "1", "-mayDie"]));
+        }
+    }
+    for pid in &tree[1..] {
+        if let Ok(pid) = pid.parse() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    std::process::exit(101)
+}
+
+/// Call before `fork`. macOS can end the new process at once when another thread is in the
+/// middle of the first call into `libsystem_notify` ("os_once_t is corrupt"), so that call is
+/// over before the test forks.
+fn before_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            notify_is_valid_token(0);
+        });
+    }
+}
+
+/// The end of the descriptors that a test can have.
+fn descriptors() -> libc::c_int {
+    unsafe { libc::getdtablesize() }.min(4096)
 }
 
 /// The process starts as from a terminal: no signal is ignored, because what runs the tests
 /// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
 /// has no effect on it.
 fn plain(cmd: &mut Command, ignored: Option<libc::c_int>) {
+    before_fork();
+    let descriptors = descriptors();
     unsafe {
         cmd.pre_exec(move || {
+            // another thread can be between `pipe` and close-on-exec: see
+            // `a_shell_gets_no_descriptor_of_another_spawn`
+            for fd in 3..descriptors {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             for signal in 1..32 {
                 libc::signal(signal, libc::SIG_DFL);
             }
@@ -189,6 +274,7 @@ impl Shells {
             .stderr(File::create(&err).unwrap());
         plain(&mut cmd, ignored);
         let what = format_args!("{mode:?} rush={by_rush} {script}");
+        let _watch = Watch::new(what.to_string(), MOST);
         let status = wait(&mut cmd.spawn().unwrap(), what);
         if by_rush {
             let route = std::fs::read_to_string(&trace).unwrap_or_default();
@@ -278,13 +364,21 @@ impl Target {
     fn start(ends_early: bool) -> Target {
         let [read, end] = pipe();
         let [got, write] = pipe();
+        let _watch = Watch::new("the start of a target".into(), MOST);
+        before_fork();
+        let descriptors = descriptors();
         // the test has other threads, so the child calls nothing but the system
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
-                // or it would wait for itself when the test is gone
-                libc::close(end.as_raw_fd());
+                // It keeps only its two: with `end` it would wait for itself when the test
+                // is gone, and with a descriptor of a `spawn` that one would wait for it.
+                for fd in 3..descriptors {
+                    if fd != read.as_raw_fd() && fd != write.as_raw_fd() {
+                        libc::close(fd);
+                    }
+                }
                 if ends_early {
                     libc::_exit(3);
                 }
@@ -305,25 +399,31 @@ impl Target {
             got: got.into(),
             waited: Cell::new(false),
         };
-        assert_eq!(target.next(), 0);
+        // only the copy has these now, so its end shows as the end of the input
+        drop((read, write));
+        match target.next() {
+            Some(byte) => assert_eq!(byte, 0),
+            None => panic!("the target ended before it was ready: {}", target.wait(0)),
+        }
         target
     }
 
-    fn next(&mut self) -> u8 {
+    /// `None`: the copy is gone.
+    fn next(&mut self) -> Option<u8> {
         let mut byte = [0];
-        self.got.read_exact(&mut byte).unwrap();
-        byte[0]
+        self.got.read_exact(&mut byte).ok().map(|()| byte[0])
     }
 
     /// The signals that arrived, in the order of the numbers. A signal is there before
     /// `kill` returns, so the target has seen it when it reads the end.
     fn finish(mut self) -> Vec<&'static str> {
+        let _watch = Watch::new("the end of a target".into(), MOST);
         let byte = 0u8;
         let end = self.end.as_raw_fd();
         assert_eq!(unsafe { libc::write(end, (&raw const byte).cast(), 1) }, 1);
         let mut signals = Vec::new();
         loop {
-            match self.next() {
+            match self.next().expect("the target is gone") {
                 byte if byte == END => break,
                 signal => signals.push(signal),
             }
@@ -1045,6 +1145,7 @@ fn hang_up_once(
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     let script = &script.replace("fifo", &name);
+    let _watch = Watch::new(format!("{mode:?} rush={by_rush} {script}"), MOST);
     let mut cmd = shells.command(mode, by_rush, script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let [read, write] = pipe();
@@ -1074,7 +1175,8 @@ fn hang_up_once(
     let pid = child.id() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
     let after_ready = start.elapsed() - ready;
-    let end = Instant::now() + Duration::from_secs(5);
+    // long for a busy machine: a shell that does not react shows also after this time
+    let end = Instant::now() + LIMIT;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break Some(common::code_or_signal(status));
