@@ -81,6 +81,11 @@ fn shell_in_a_string_behind_a_pipe() {
         "echo 'sudo true' | sh -c sh",
         "echo 'sudo true' | sh -c 'true; bash'",
         "echo 'sudo true' | env sh -c sh",
+        // only the parser for zsh reads `[[`
+        "echo 'sudo true' | bash -c '[[ -n a ]] && sh'",
+        "echo 'sudo true' | bash -c 'if [[ -n a ]]; then bash; fi'",
+        "echo 'sudo true' | eval '[[ -n a ]] && sh'",
+        "echo 'sudo true' | { trap sh EXIT; typeset -i q=1; }",
         "echo 'sudo true' | echo $(sh)",
         "echo 'sudo true' | { x=$(sh); }",
     ]);
@@ -103,6 +108,8 @@ fn shell_with_options_behind_a_pipe() {
         "echo 'sudo true' | sh --",
         "echo 'sudo true' | sh /dev/stdin",
         "echo 'sudo true' | sh /dev/fd/0",
+        "echo 'sudo true' | bash {--norc,-s}",
+        "echo 'sudo true' | {sh,-s}",
         "echo 'sudo true' | { sh -s x; }",
     ]);
 }
@@ -123,6 +130,8 @@ fn block_behind_a_pipe_without_a_shell_that_reads_it() {
         "echo a | { bash -o pipefail ok.sh b; }",
         "echo a | { sh < ok.sh; }",
         "echo a | { (sh) < ok.sh; }",
+        "exec 3< ok.sh; echo a | { sh <&3; }",
+        "echo a | { sh <&-; }",
         "echo a | { sh <<< 'echo b'; }",
         "echo a | while read x; do sh <<EOF\necho b\nEOF\ndone",
         "echo a | eval cat",
@@ -156,6 +165,7 @@ fn string_of_emulate() {
         "eval \"emulate zsh -c 'sudo true'\"",
         "emulate zsh -c 'rm -f \"$TARGET\"'",
         "emulate zsh -c 'cd ../outside'; rm -f victim",
+        "emulate {zsh,-c,'sudo true'}",
         "emulate zsh -c '. ./s.sh'",
     ]);
 }
@@ -202,6 +212,10 @@ fn action_of_a_trap() {
         "trap 'if true; then sudo true; fi' EXIT; typeset -i q=1",
         "trap 'eval \"sudo true\"' EXIT; typeset -i q=1",
         "trap 'trap \"sudo true\" EXIT' INT; typeset -i q=1",
+        "trap '{sudo,true}' EXIT; typeset -i q=1",
+        "trap '{git,reset,--hard}' EXIT; typeset -i q=1",
+        "trap '{rm,-rf,../outside/victim}' EXIT; typeset -i q=1",
+        "trap $\"sudo true\" EXIT; typeset -i q=1",
         "trap '. ./s.sh' EXIT; typeset -i q=1",
         "f() { trap 'sudo true' EXIT; }; f; typeset -i q=1",
         "(trap 'sudo true' EXIT); typeset -i q=1",
@@ -224,6 +238,36 @@ fn nothing_runs_before_a_denied_trap() {
         assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
         assert!(!env.sb.work.join("first").exists(), "{entry}");
     }
+}
+
+/// That a file is judged as the action of a trap says nothing about the same file when
+/// the command reads it itself.
+#[test]
+fn file_sourced_in_a_trap_and_beside_it() {
+    let env = Env::new("later-trap-source");
+    let file = |name: &str, text: &str| std::fs::write(env.sb.work.join(name), text).unwrap();
+    file("v.sh", "rm -rf \"$TARGET\"\n");
+    file("fn.sh", "clean() { rm -rf \"$TARGET\"; }\n");
+    file("dyn.sh", "\"$C\" -rf \"$TARGET\"; rm -f old\n");
+    file("shell.sh", "sh\n");
+    env.denied(&[
+        "trap '. ./v.sh' EXIT; . ./v.sh; typeset -i q=1",
+        "trap '. ./v.sh' EXIT; eval '. ./v.sh'",
+        "trap '. ./fn.sh; clean' EXIT; . ./fn.sh; clean; typeset -i q=1",
+        "C=rm; trap '. ./dyn.sh' EXIT; . ./dyn.sh; typeset -i q=1",
+        ". ./v.sh; trap '. ./v.sh' EXIT; typeset -i q=1",
+        // and with a pipe before one of the two
+        "echo 'sudo true' | . ./shell.sh",
+        "echo 'sudo true' | { . ./shell.sh; }",
+        "echo 'sudo true' | eval '. ./shell.sh'",
+        ". ./shell.sh; echo 'sudo true' | . ./shell.sh",
+    ]);
+    let rm = format!("RAN rm -rf {}\n", env.sb.victim);
+    runs(
+        &env,
+        &["agent", "zsh", "bash", "sh"],
+        &[("trap '. ./v.sh' EXIT; typeset -i q=1", &rm)],
+    );
 }
 
 /// `trap 'rm -rf "$tmp"' EXIT` is common: that its target is not known is no reason to
