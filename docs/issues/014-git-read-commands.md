@@ -132,7 +132,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 官方 git 只在短名稱沒有其他意思時寫短名稱。例如有 tag `origin/main` 時，它寫 `remotes/origin/main`。
 
-- 上游是 `<短名稱>` 時，`<短名稱>`、`refs/<短名稱>`、`refs/tags/<短名稱>`、`refs/heads/<短名稱>`、`refs/remotes/<短名稱>`、`refs/remotes/<短名稱>/HEAD` 之中，除了上游自己以外有任何一個存在（含讀不懂的檔案），交給官方 git（`state`）。
+- 官方 git 只看排在上游前面的位置：`<短名稱>`、`refs/<短名稱>`、`refs/tags/<短名稱>`，上游在 `refs/remotes/` 時還有 `refs/heads/<短名稱>`。任何一個存在（含讀不懂的檔案），交給官方 git（`state`）。
 - `branch.<名稱>.merge` 或 remote 名稱不是合法的 ref 名稱時也交出去。官方 git 寫 `[gone]`，但檔案系統可能把 `a//b` 打開成 `a/b`。
 - `core.warnAmbiguousRefs=false` 時做同樣的檢查。
 
