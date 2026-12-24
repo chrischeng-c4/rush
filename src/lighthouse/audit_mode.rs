@@ -7,6 +7,7 @@
 use super::audits;
 use super::date::{self, Zone};
 use super::js;
+use super::network;
 use super::report::{self, Source, Texts};
 use super::url::Url;
 use super::{Output, Run};
@@ -61,11 +62,12 @@ impl Log {
 /// Without what could act on a terminal.
 fn printable(text: &str) -> String {
     text.chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| matches!(c, '\r' | '\n' | '\t') || !js::is_control(c))
         .collect()
 }
 
-pub(super) fn run(run: &Run, cwd: &Path, env: &[(String, String)]) -> Output {
+/// `terminal`: stdout is a terminal.
+pub(super) fn run(run: &Run, cwd: &Path, terminal: bool, env: &[(String, String)]) -> Output {
     let mut log = Log {
         text: String::new(),
         quiet: run.quiet,
@@ -75,6 +77,12 @@ pub(super) fn run(run: &Run, cwd: &Path, env: &[(String, String)]) -> Output {
         Ok(runtime_error) => runtime_error,
         Err(error) => Some(error),
     };
+    if terminal {
+        stdout = match run.outputs == ["csv"] {
+            true => printable(&stdout),
+            false => js::for_terminal(&stdout),
+        };
+    }
     let mut stderr = log.text;
     if let Some(error) = &error {
         stderr.push_str(&format!(
@@ -106,7 +114,7 @@ fn report(
     }
     let dir = cwd.join(run.settings.get_str("auditMode").unwrap_or("latest-run"));
     let artifacts = load(&dir, log)?;
-    if let Some(saved) = artifacts.get("settings") {
+    if let Some(saved) = artifacts.get("settings").filter(|s| **s != Json::Null) {
         same_settings(saved, &run.settings)?;
     }
 
@@ -126,6 +134,9 @@ fn report(
     }
     let mut texts = Texts::load(locale)?;
     texts.zone = Zone::of(env);
+    if report::has_unknown_error(&artifacts, &texts) {
+        return Err("the artifacts have an error of another version of Lighthouse".into());
+    }
 
     log.line("status", "Analyzing and running audits...");
     for id in &run.audits {
@@ -151,12 +162,14 @@ fn report(
         _ => json.clone(),
     };
     let given = run.output_path.as_deref();
-    let to_stdout = given == Some("stdout") || (given.is_none() && run.outputs == ["json"]);
+    let is_dir = given.is_some_and(|path| cwd.join(path).is_dir());
+    let to_stdout =
+        (given == Some("stdout") && !is_dir) || (given.is_none() && run.outputs == ["json"]);
     if let ([output], true) = (&run.outputs[..], to_stdout) {
         *stdout = make(output) + "\n";
     } else {
-        let is_dir = given.is_some_and(|path| cwd.join(path).is_dir());
-        let given = given.filter(|path| *path != "stdout" || is_dir);
+        // Official Lighthouse never writes into a directory of this name.
+        let given = given.filter(|path| *path != "stdout");
         let prefix = match given {
             Some(path) if !is_dir => cwd.join(without_extension(path)),
             _ => cwd
@@ -201,8 +214,13 @@ fn load(dir: &Path, log: &mut Log) -> Result<Json, String> {
     }
     let read = |name: &str| {
         let path = shown.join(name);
-        std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
+        let packed = shown.join(format!("{name}.gz"));
+        let bytes = match packed.exists() {
+            true => unpacked(&packed),
+            false => std::fs::read(&path).map_err(|e| e.to_string()),
+        };
+        bytes
+            .map(|bytes| js::whole_characters(String::from_utf8_lossy(&bytes).into_owned()))
             .and_then(|text| Json::parse(&text))
             .map_err(|e| format!("cannot read {}: {e}", path.display()))
     };
@@ -212,11 +230,40 @@ fn load(dir: &Path, log: &mut Log) -> Result<Json, String> {
             shown.join("artifacts.json").display()
         ));
     };
-    if dir.join("devtoolslog.json").exists() {
+    // Official Lighthouse throws a `TypeError` for each of these, and then makes no report.
+    for name in ["URL", "GatherContext"] {
+        let is_there = |(key, value): &(String, Json)| key == name && value.as_object().is_some();
+        if !artifacts.iter().any(is_there) {
+            return Err(format!("the artifacts have no {name}"));
+        }
+    }
+    if ["devtoolslog.json", "devtoolslog.json.gz"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+    {
+        let log = read("devtoolslog.json")?;
+        if !network::is_log(&log) {
+            return Err("devtoolslog.json is not a list of DevTools events".into());
+        }
         artifacts.retain(|(name, _)| name != "DevtoolsLog");
-        artifacts.push(("DevtoolsLog".into(), read("devtoolslog.json")?));
+        artifacts.push(("DevtoolsLog".into(), log));
     }
     Ok(Json::Object(artifacts))
+}
+
+/// The content of a `.gz` file. Only the API of official Lighthouse writes them, so this is
+/// left to the program of macOS.
+fn unpacked(path: &Path) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("/usr/bin/gzip")
+        .arg("-dc")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    match out.status.success() {
+        true => Ok(out.stdout),
+        false => Err("it is not a gzip file".into()),
+    }
 }
 
 /// `isEqual`: the order of keys does not count.

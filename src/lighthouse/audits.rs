@@ -12,6 +12,7 @@ use super::report::{failure, is_error, Failure, Texts};
 use super::robots::Robots;
 use super::url::Url;
 use crate::ipc::Json;
+use std::collections::HashSet;
 
 /// The audits that rush can run.
 pub(super) const IDS: [&str; 9] = [
@@ -76,7 +77,7 @@ pub(super) fn run(id: &str, artifacts: &Json, texts: &Texts) -> Json {
         .get("audits")
         .and_then(|audits| audits.get(id))
         .unwrap_or(&null);
-    let product = required(meta, artifacts, texts).and_then(|()| {
+    let product = required(id, meta, artifacts, texts).and_then(|()| {
         let product = match id {
             "canonical" => canonical(artifacts, texts),
             "crawlable-anchors" => Ok(crawlable_anchors(artifacts, texts)),
@@ -134,7 +135,7 @@ pub(super) fn run(id: &str, artifacts: &Json, texts: &Texts) -> Json {
 }
 
 /// The page did not load, or an artifact is missing or is an error.
-fn required(meta: &Json, artifacts: &Json, texts: &Texts) -> Result<(), Failure> {
+fn required(id: &str, meta: &Json, artifacts: &Json, texts: &Texts) -> Result<(), Failure> {
     if let Some(error) = artifacts
         .get("PageLoadError")
         .and_then(|e| failure(e, texts))
@@ -146,6 +147,13 @@ fn required(meta: &Json, artifacts: &Json, texts: &Texts) -> Result<(), Failure>
         let artifact = artifacts.get(name);
         let (code, cause) = match artifact {
             None => ("MISSING_REQUIRED_ARTIFACT", false),
+            Some(artifact) if !is_usable(id, name, artifact) => {
+                let message = format!("the artifact {name} does not have its data");
+                return Err(Failure {
+                    stack: Some(format!("Error: {message}")),
+                    message: string(message),
+                });
+            }
             Some(artifact) if is_error(artifact) => ("ERRORED_REQUIRED_ARTIFACT", true),
             Some(_) => continue,
         };
@@ -165,6 +173,23 @@ fn required(meta: &Json, artifacts: &Json, texts: &Texts) -> Result<(), Failure>
         });
     }
     Ok(())
+}
+
+/// Does an artifact have what the audits read? Official Lighthouse throws a `TypeError` later.
+fn is_usable(id: &str, name: &str, artifact: &Json) -> bool {
+    is_error(artifact)
+        || match name {
+            "AnchorElements" | "LinkElements" | "MetaElements" => artifact.as_array().is_some(),
+            // Its content is read only after a good answer.
+            "RobotsTxt" if id == "robots-txt" => {
+                let status = artifact.get_f64("status").unwrap_or(0.0);
+                artifact.get("content").is_some()
+                    || status == 0.0
+                    || status >= 400.0
+                    || !text(artifact, "errorMessage").is_empty()
+            }
+            _ => true,
+        }
 }
 
 fn items<'a>(artifacts: &'a Json, name: &str) -> &'a [Json] {
@@ -222,6 +247,7 @@ fn canonical(artifacts: &Json, texts: &Texts) -> Result<Product, String> {
         let id = format!("core/audits/seo/canonical.js | {name}");
         Ok(Product::explained(texts.message(&id, values)))
     };
+    let mut seen = HashSet::new();
     let mut absolute: Vec<&str> = Vec::new();
     let mut alternates: Vec<&str> = Vec::new();
     let mut invalid = None;
@@ -237,7 +263,7 @@ fn canonical(artifacts: &Json, texts: &Texts) -> Result<Product, String> {
                 invalid = Some(raw);
             }
             "canonical" if Url::parse(raw).is_none() => relative = Some(raw),
-            "canonical" if !absolute.contains(&href) => absolute.push(href),
+            "canonical" if seen.insert(href) => absolute.push(href),
             "alternate" if !href.is_empty() && !text(link, "hreflang").is_empty() => {
                 alternates.push(href);
             }
@@ -335,7 +361,12 @@ fn crawlable_anchors(artifacts: &Json, texts: &Texts) -> Product {
 
 /// `isValidLang` of axe-core: a code of two or three letters. `codes` is `Data::Langs`.
 fn is_language(lang: &str, codes: &str) -> bool {
-    if !lang.is_ascii() || !(2..=3).contains(&lang.len()) {
+    // axe-core fills a code of two letters up with this sign.
+    let lang = lang
+        .strip_suffix('`')
+        .filter(|l| l.len() == 2)
+        .unwrap_or(lang);
+    if !lang.bytes().all(|b| b.is_ascii_lowercase()) || !(2..=3).contains(&lang.len()) {
         return false;
     }
     let (start, third) = lang.split_at(2);
@@ -439,11 +470,11 @@ fn blocks(directives: &str, zone: &Zone) -> bool {
     directives.split(',').any(|directive| {
         let directive = directive.to_lowercase();
         let directive = js::trim(&directive);
-        let expired = || {
-            let date = directive.strip_prefix("unavailable_after:")?;
-            Some(date::parse(date, |local| zone.utc(local))? < date::now())
-        };
-        directive == "noindex" || directive == "none" || expired() == Some(true)
+        directive == "noindex"
+            || directive == "none"
+            || directive
+                .strip_prefix("unavailable_after:")
+                .is_some_and(|date| zone.is_past(date, date::now()))
     })
 }
 
@@ -526,7 +557,7 @@ fn is_crawlable(artifacts: &Json, texts: &Texts) -> Result<Product, String> {
         .get("RobotsTxt")
         .and_then(|robots| robots.get_str("content"))
         .filter(|content| !content.is_empty())
-        .map(Robots::parse);
+        .map(|content| Robots::parse(content, &ROBOTS));
     let metas = items(artifacts, "MetaElements");
     let mut generic = Vec::new();
     let mut blocked = Vec::new();

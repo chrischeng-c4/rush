@@ -2,7 +2,9 @@
 //!
 //! Ported from Lighthouse 13.9.1 (`core/lib/network-recorder.js`, `network-request.js`,
 //! `core/computed/main-resource.js`, `entity-classification.js`, `core/lib/url-utils.js`),
-//! Apache-2.0, Copyright 2016-2022 Google LLC; rewritten in Rust for rush.
+//! Apache-2.0, Copyright 2016-2022 Google LLC, and from trace_engine 0.0.72
+//! (`models/trace/lantern/core/NetworkAnalyzer.js`: the last document of a URL), BSD-3-Clause,
+//! Copyright 2024 The Chromium Authors; rewritten in Rust for rush.
 
 use super::domains::{Entities, Entity, Suffixes};
 use super::url::Url;
@@ -70,6 +72,24 @@ impl Request {
             self.failed = true;
         }
     }
+}
+
+/// Is this a log that `requests` can read? If not, official Lighthouse makes no report.
+pub(super) fn is_log(log: &Json) -> bool {
+    let is_event = |event: &Json| {
+        let method = event.get_str("method").unwrap_or_default();
+        let params = event.get("params");
+        let has = |key: &str| params.is_some_and(|params| params.get(key).is_some());
+        event.as_object().is_some()
+            && match method {
+                "Network.requestWillBeSent" => has("request"),
+                "Network.responseReceived" => has("response"),
+                "Page.frameDetached" | "Target.detachedFromTarget" => params.is_some(),
+                _ => !method.starts_with("Network.") || params.is_some(),
+            }
+    };
+    log.as_array()
+        .is_some_and(|events| events.iter().all(is_event))
 }
 
 /// `NetworkRecorder.recordsFromLogs`: the requests in the order they started.
@@ -166,9 +186,13 @@ pub(super) fn main_resource(artifacts: &Json) -> Result<Request, String> {
             request.is_document
                 && !request.failed
                 && url.starts_with(&request.url)
-                && equal_without_fragments(&request.url, url)
+                && without_fragment(&request.url) == without_fragment(url)
         })
         .ok_or("Unable to identify the main resource".into())
+}
+
+fn without_fragment(url: &str) -> Option<String> {
+    Some(Url::parse(url)?.without_fragment().href())
 }
 
 /// `UrlUtils.equalWithExcludedFragments`.
@@ -179,11 +203,7 @@ pub(super) fn equal_without_fragments(one: &str, other: &str) -> bool {
             let rest = rest.strip_suffix('/').unwrap_or(rest);
             format!("chrome://{}", rest.strip_prefix("chrome/").unwrap_or(rest))
         });
-        Some(
-            Url::parse(own.as_deref().unwrap_or(url))?
-                .without_fragment()
-                .href(),
-        )
+        without_fragment(own.as_deref().unwrap_or(url))
     };
     match (href(one), href(other)) {
         (Some(one), Some(other)) => one == other,
@@ -201,12 +221,12 @@ enum Party<'a> {
     Made(usize),
 }
 
-impl PartialEq for Party<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Party::Known(a), Party::Known(b)) => std::ptr::eq(*a, *b),
-            (Party::Made(a), Party::Made(b)) => a == b,
-            _ => false,
+impl Party<'_> {
+    /// Not the same for two parties.
+    fn key(&self) -> (bool, usize) {
+        match self {
+            Party::Known(entity) => (true, std::ptr::from_ref(*entity) as usize),
+            Party::Made(at) => (false, *at),
         }
     }
 }
@@ -300,6 +320,8 @@ pub(super) fn entities(artifacts: &Json, suffixes: &Suffixes, known: &Entities) 
 
     let mut seen = HashSet::new();
     let mut found: Vec<(Party, Vec<String>)> = Vec::new();
+    let mut places = HashMap::new();
+    let mut origins = HashSet::new();
     for request in requests(log) {
         if !seen.insert(request.url.clone()) {
             continue;
@@ -307,17 +329,13 @@ pub(super) fn entities(artifacts: &Json, suffixes: &Suffixes, known: &Entities) 
         let Some(party) = parties.of(&request.url) else {
             continue;
         };
-        let at = match found.iter().position(|(p, _)| *p == party) {
-            Some(at) => at,
-            None => {
-                found.push((party, Vec::new()));
-                found.len() - 1
-            }
-        };
-        let origins = &mut found[at].1;
+        let at = *places.entry(party.key()).or_insert(found.len());
+        if at == found.len() {
+            found.push((party, Vec::new()));
+        }
         if let Some(origin) = Url::parse(&request.url).as_ref().and_then(origin) {
-            if !origins.contains(&origin) {
-                origins.push(origin);
+            if origins.insert((at, origin.clone())) {
+                found[at].1.push(origin);
             }
         }
     }
@@ -356,7 +374,7 @@ pub(super) fn entities(artifacts: &Json, suffixes: &Suffixes, known: &Entities) 
         };
         let origins = origins.into_iter().map(Json::Str).collect();
         out.push(("origins".into(), Json::Array(origins)));
-        if first == Some(party) {
+        if first.is_some_and(|first| first.key() == party.key()) {
             out.push(("isFirstParty".into(), Json::Bool(true)));
         }
         if is_unrecognized {

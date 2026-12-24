@@ -13,14 +13,23 @@ struct Rule {
     line: usize,
 }
 
-#[derive(Default)]
 pub(super) struct Robots {
-    rules: HashMap<String, Vec<Rule>>,
+    rules: Vec<Rule>,
+    /// The rules of each robot that has a group: places in `rules`.
+    groups: HashMap<String, Vec<usize>>,
 }
 
 impl Robots {
-    pub fn parse(content: &str) -> Robots {
-        let mut robots = Robots::default();
+    /// Only the groups of `wanted` and of `*` are kept: a file can name any number of robots.
+    pub fn parse(content: &str, wanted: &[Option<&str>]) -> Robots {
+        let mut robots = Robots {
+            rules: Vec::new(),
+            groups: HashMap::new(),
+        };
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|w| agent_name(w.unwrap_or("*")))
+            .collect();
         let mut agents: Vec<String> = Vec::new();
         let mut in_agents = false;
         for (at, line) in js::lines(content).into_iter().enumerate() {
@@ -37,8 +46,9 @@ impl Robots {
                 if !in_agents {
                     agents.clear();
                 }
-                if !value.is_empty() {
-                    agents.push(agent_name(value));
+                let agent = agent_name(value);
+                if !value.is_empty() && wanted.contains(&agent) && !agents.contains(&agent) {
+                    agents.push(agent);
                 }
             }
             in_agents = is_agent;
@@ -46,15 +56,17 @@ impl Robots {
             if !matches!(name.as_str(), "disallow" | "allow" | "crawl-delay") {
                 continue;
             }
+            let is_rule = name != "crawl-delay" && !value.is_empty();
             for agent in &agents {
-                let rules = robots.rules.entry(agent.clone()).or_default();
-                if name != "crawl-delay" && !value.is_empty() {
-                    rules.push(Rule {
-                        pattern: encoded(value),
-                        allow: name == "allow",
-                        line: at + 1,
-                    });
-                }
+                let group = robots.groups.entry(agent.clone()).or_default();
+                group.extend(is_rule.then_some(robots.rules.len()));
+            }
+            if is_rule && !agents.is_empty() {
+                robots.rules.push(Rule {
+                    pattern: encoded(value),
+                    allow: name == "allow",
+                    line: at + 1,
+                });
             }
         }
         robots
@@ -63,10 +75,10 @@ impl Robots {
     /// The rule for a URL of the site of this file.
     fn rule(&self, url: &Url, agent: Option<&str>) -> Option<&Rule> {
         let name = agent_name(agent.unwrap_or("*"));
-        let rules = self.rules.get(&name).or_else(|| self.rules.get("*"))?;
+        let group = self.groups.get(&name).or_else(|| self.groups.get("*"))?;
         let path = upper((url.pathname() + &url.search()).into_bytes());
         let mut best: Option<&Rule> = None;
-        for rule in rules {
+        for rule in group.iter().filter_map(|at| self.rules.get(*at)) {
             let better = best.is_none_or(|best| {
                 rule.pattern.len() > best.pattern.len()
                     || (rule.pattern.len() == best.pattern.len() && rule.allow && !best.allow)
@@ -141,4 +153,23 @@ fn matches(pattern: &[u8], path: &[u8]) -> bool {
         lengths.iter_mut().for_each(|length| *length += 1);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_robots_do_not_multiply_the_rules() {
+        let agents: String = (0..500).map(|n| format!("User-agent: r{n}\n")).collect();
+        let rules: String = (0..500).map(|n| format!("Disallow: /{n}\n")).collect();
+        let text = format!("{agents}User-agent: *\nUser-agent: *\nUser-agent: Bot/2\n{rules}");
+        let robots = Robots::parse(&text, &[None, Some("bot"), Some("other")]);
+        assert_eq!((robots.rules.len(), robots.groups.len()), (500, 2));
+        let url = Url::parse("http://x/499").unwrap();
+        for agent in [None, Some("Bot"), Some("other")] {
+            assert!(!robots.is_allowed(&url, agent));
+            assert_eq!(robots.line(&url, agent), Some(1003));
+        }
+    }
 }

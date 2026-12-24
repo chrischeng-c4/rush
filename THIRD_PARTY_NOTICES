@@ -3161,13 +3161,14 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTH
 
 ### @paulirish/trace_engine 0.0.72 (the trace engine of Chrome DevTools)
 Source: https://www.npmjs.com/package/@paulirish/trace_engine/v/0.0.72, made from https://github.com/ChromeDevTools/devtools-frontend
-Copyright: Copyright 2014 The Chromium Authors
+Copyright: Copyright 2014 The Chromium Authors; Copyright 2024 The Chromium Authors (NetworkAnalyzer.js)
 License: BSD-3-Clause
 Notice file: none
-Changes: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/@paulirish/trace_engine/). No code of it is in rush.
+Changes: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/@paulirish/trace_engine/). The lookup of the last document of a URL (models/trace/lantern/core/NetworkAnalyzer.js) is rewritten in Rust.
 Files in rush:
   src/lighthouse/data/en-US.z
   src/lighthouse/data/zh-TW.z
+  src/lighthouse/network.rs
 
 #### trace-engine-0.0.72/LICENSE
 ----- BEGIN LICENSE FILE -----

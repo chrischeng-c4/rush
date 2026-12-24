@@ -42,6 +42,62 @@ pub(super) fn number(n: f64) -> String {
     }
 }
 
+/// JSON text whose strings Rust can hold: half of a character, which JavaScript allows and
+/// writes as `\ud83d`, becomes U+FFFD.
+pub(super) fn whole_characters(text: String) -> String {
+    let bytes = text.as_bytes();
+    let half = |at: usize| {
+        let hex = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        let code = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        (0xd800..0xe000).contains(&code).then_some(code)
+    };
+    let mut out = String::new();
+    let (mut done, mut at) = (0, 0);
+    while let Some(next) = text[at..].find('\\') {
+        at += next;
+        match (half(at), half(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..)) => at += 12,
+            (Some(_), _) => {
+                out.push_str(&text[done..at]);
+                out.push_str("\\ufffd");
+                at += 6;
+                done = at;
+            }
+            // The character after the backslash can be longer than a byte only in bad JSON.
+            _ => {
+                at = (at + 2..)
+                    .find(|at| text.is_char_boundary(*at) || *at >= text.len())
+                    .unwrap_or(at)
+            }
+        }
+        if at >= text.len() {
+            break;
+        }
+    }
+    if done == 0 {
+        return text;
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// Can `c` control a terminal, or change the order of the text on it?
+pub(super) fn is_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The same JSON without characters that could control a terminal.
+pub(super) fn for_terminal(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            c if c != '\n' && is_control(c) => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `JSON.stringify(value, null, 2)`.
 pub(super) fn pretty(value: &Json) -> String {
     let mut out = String::new();

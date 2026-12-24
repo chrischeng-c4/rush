@@ -126,7 +126,7 @@ pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool, env: &[(String, S
             }
             let missing = audit_mode::unsupported(&run);
             if missing.is_empty() {
-                return audit_mode::run(&run, cwd, env);
+                return audit_mode::run(&run, cwd, terminal, env);
             }
             // A report is whole or it is not written.
             fail(format!(

@@ -317,7 +317,9 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - `--output` 只有 `json`、`csv`。預設的 `html` 還不支援（#176）。
 - 沒有 `--save-assets`、`--lantern-data-output-path`、`--precomputed-lantern-data-path`。
 
-**讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。差異在 `extraHeaders` 時不顯示標頭的值。
+**讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。同名的 `.gz` 檔存在時優先讀它（官方的 API 會寫這種檔案）。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。差異在 `extraHeaders` 時不顯示標頭的值。
+
+**損壞的 artifacts。** 報告只有完整與不寫兩種。`artifacts.json` 沒有 `URL` 或 `GatherContext`、`devtoolslog.json` 不是事件的列表，或 artifacts 內有這一版不認得的錯誤代碼時，exit 1，不寫報告；官方在這些情況也會失敗，但訊息是 JavaScript 的 `TypeError`。單一 artifact 缺少 audit 要讀的內容時，只有該 audit 是 `error`，和官方相同，訊息不同；列表中的個別項目缺少欄位（例如 robots 的 `meta` 沒有 `node`）時官方也是 `error`，rush 照常檢查。網頁文字可能含半個字元（單獨的 surrogate），Rust 的字串放不下，換成 U+FFFD。
 
 **輸出。** 與官方相同：
 
@@ -326,6 +328,8 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 檔名的時間用該命令的 `TZ`。
 - 有 `runtimeError` 時報告照樣輸出，之後 stderr 印 `Runtime error encountered: …`，exit 1。
 - `--quiet` 時不寫紀錄。
+- stdout 是終端機時，JSON 的控制字元與改變文字方向的字元寫成 `\u009b` 的形式（內容不變），CSV 則去掉。寫檔或接到管線時和官方相同。
+- 刻意不同：`--output-path=.json` 配多種格式時，官方寫到工作目錄旁邊的 `<工作目錄>.report.*`，rush 寫在工作目錄內。`timing` 沒有 `lh:config*` 與 `lh:computed:*`。`textLang` 是 `constructor` 這類 JavaScript 內建屬性名稱時，官方的 `link-text` 會失敗，rush 照常檢查。
 
 **LHR。**
 
@@ -336,7 +340,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 語言不是英文（`en-US`、`en`）或 `zh-TW` 時，報告用英文，`configSettings.locale` 是 `en-US`，`runWarnings` 多一條說明（D1）。
 - `environment.credits` 有 `rush-native`（D11）。
 
-**`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。沒有時區的時間用該命令的 `TZ`。
+**`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。沒有時區的時間用該命令的 `TZ`；它和 rush 行程的 `TZ` 不同時由 `/bin/date` 回答。日期來自網頁，所以只問現在前後四天內的時差：距離現在超過兩天的日期不需要時區就能判斷。
 
 **內嵌資料。** `report.z`：9 個 audit 的標題與說明、類別、群組、錯誤定義、stack packs、`link-text` 的字詞，由 `scripts/lighthouse-report-data.mjs` 執行官方套件產生。`langs.z`：axe-core 的語言代碼清單（`hreflang` 用）。
 
@@ -357,7 +361,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 ## 9. 安全
 
 - 受測頁面是不可信的內容。rush 只把它當資料：不執行它回傳的字串、輸出到終端機時清理控制字元、檔名不由頁面內容決定。
-- `--extra-headers` 可能含 cookie 或 token：不寫入 stats、trace、debug log。LHR 與 HTML 報告比照官方遮蔽標頭的值（`core/runner.js`）；`--save-assets`、`-G` 的 artifacts 可能含原值，比照官方寫出。
+- `--extra-headers` 可能含 cookie 或 token：不寫入 stats、trace、debug log。檔案內容不是物件（列表、字串）時也遮蔽。LHR 與 HTML 報告比照官方遮蔽標頭的值（`core/runner.js`）；`--save-assets`、`-G` 的 artifacts 可能含原值，比照官方寫出。
 - `--chrome-flags` 中的 `--renderer-cmd-prefix`、`--utility-cmd-prefix`、`--gpu-launcher` 等能執行任意程式，會繞過 agent guard。原生版拒絕這類旗標（列入刻意差異）。清單對照 Chromium 159.0.8154.110 的原始碼與已安裝的 Chrome 執行檔內的旗標名稱：
 
   | 旗標 | 原因 |

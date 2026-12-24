@@ -13,6 +13,7 @@ use super::js;
 use super::messages::Catalog;
 use super::network;
 use crate::ipc::Json;
+use std::collections::HashSet;
 use std::time::Instant;
 
 type Fields = Vec<(String, Json)>;
@@ -79,6 +80,26 @@ pub(super) fn is_error(value: &Json) -> bool {
         value.get_str("sentinel"),
         Some("__LighthouseErrorSentinel" | "__ErrorSentinel")
     )
+}
+
+/// Is there an error with a code that this version does not have? Official Lighthouse cannot
+/// read such artifacts.
+pub(super) fn has_unknown_error(value: &Json, texts: &Texts) -> bool {
+    match value {
+        Json::Array(items) => items.iter().any(|item| has_unknown_error(item, texts)),
+        Json::Object(entries) => {
+            let known = texts.data.get("errors");
+            (value.get_str("sentinel") == Some("__LighthouseErrorSentinel")
+                && value
+                    .get_str("code")
+                    .and_then(|code| known?.get(code))
+                    .is_none())
+                || entries
+                    .iter()
+                    .any(|(_, item)| has_unknown_error(item, texts))
+        }
+        _ => false,
+    }
 }
 
 /// The error that a saved artifact stands for, if it is one.
@@ -251,22 +272,30 @@ impl Timing {
 
     /// `Runner._getTiming`.
     fn result(self, artifacts: &Json) -> Json {
-        let hundredths = |entry: &Json, key: &str| {
-            let n = entry.get_f64(key).unwrap_or(0.0);
-            Json::Float((n * 100.0).round() / 100.0)
+        // `parseFloat(n.toFixed(2))`: from the exact value, and up from the middle.
+        let hundredths = |n: f64| {
+            let eighths = n * 8.0;
+            Json::Float(match eighths.fract() == 0.0 && eighths % 2.0 != 0.0 {
+                true => (n.abs() * 100.0 + 0.5).floor() / 100.0 * n.signum(),
+                false => format!("{n:.2}").parse().unwrap_or(n),
+            })
         };
         let saved = artifacts.get("Timing").and_then(Json::as_array);
         let mut entries: Vec<Json> = Vec::new();
+        let mut seen = HashSet::new();
         for entry in saved.unwrap_or_default().iter().chain(&self.entries) {
-            let entry = object([
-                ("startTime", Some(hundredths(entry, "startTime"))),
-                ("name", entry.get("name").cloned()),
-                ("duration", Some(hundredths(entry, "duration"))),
-                ("entryType", entry.get("entryType").cloned()),
-            ]);
-            if !entries.contains(&entry) {
-                entries.push(entry);
+            let time = |key: &str| entry.get_f64(key).unwrap_or(0.0);
+            let (start, duration) = (time("startTime"), time("duration"));
+            let name = entry.get_str("name").unwrap_or_default();
+            if !seen.insert((start.to_bits(), name, duration.to_bits())) {
+                continue;
             }
+            entries.push(object([
+                ("startTime", Some(hundredths(start))),
+                ("name", entry.get("name").cloned()),
+                ("duration", Some(hundredths(duration))),
+                ("entryType", entry.get("entryType").cloned()),
+            ]));
         }
         let start = |entry: &Json| entry.get_f64("startTime").unwrap_or(0.0);
         entries.sort_by(|a, b| start(a).total_cmp(&start(b)));
@@ -309,7 +338,10 @@ pub(super) fn result(source: Source) -> Result<Json, String> {
 
     let urls = artifacts.get("URL");
     let url = |key: &str| urls.and_then(|urls| urls.get(key)).cloned();
-    let known = |name: &str| artifacts.get(name).filter(|value| !is_error(value));
+    let known = |name: &str| {
+        let artifact = artifacts.get(name);
+        artifact.filter(|value| !is_error(value) && **value != Json::Null)
+    };
     let mut warnings = source.warnings;
     let saved = artifacts.get("LighthouseRunWarnings");
     warnings.extend_from_slice(saved.and_then(Json::as_array).unwrap_or_default());
@@ -466,13 +498,23 @@ fn runtime_error(artifacts: &Json, texts: &Texts) -> Option<Json> {
     ]))
 }
 
-/// Headers can hold secrets: only their names are in a report.
+/// Headers can hold secrets: only their names are in a report. A file can also give JSON that
+/// is not an object: `Object.keys` counts the parts of a list or a text, and a number has none.
 pub(super) fn redacted(settings: &Json) -> Json {
     let mut settings = settings.clone();
-    if let Some(Json::Object(headers)) = field(&mut settings, "extraHeaders") {
-        for (_, value) in headers {
-            *value = Json::Str("[REDACTED]".into());
-        }
+    if let Some(headers) = field(&mut settings, "extraHeaders") {
+        let count = |n: usize| (0..n).map(|at| at.to_string()).collect();
+        let names: Vec<String> = match headers {
+            Json::Object(headers) => headers.iter().map(|(name, _)| name.clone()).collect(),
+            Json::Array(items) => count(items.len()),
+            Json::Str(text) if !text.is_empty() => count(text.encode_utf16().count()),
+            Json::Bool(true) => Vec::new(),
+            Json::Int(n) if *n != 0 => Vec::new(),
+            Json::Float(n) if *n != 0.0 => Vec::new(),
+            _ => return settings,
+        };
+        let hidden = |name| (name, Json::Str("[REDACTED]".into()));
+        *headers = Json::Object(names.into_iter().map(hidden).collect());
     }
     settings
 }

@@ -3,7 +3,28 @@
 //! Ported from V8 (`src/date/dateparser.h`, `dateparser-inl.h`, `dateparser.cc`),
 //! BSD-3-Clause, Copyright 2011 the V8 project authors; rewritten in Rust for rush.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
 const DAY: i64 = 86_400_000;
+
+/// Four days in seconds.
+const NEAR: i64 = 4 * 86_400;
+
+/// The offset of another time zone, from the program that knows it.
+fn ask(zone: &Option<String>, seconds: i64) -> i64 {
+    let mut date = std::process::Command::new("/bin/date");
+    date.args(["-r", &seconds.to_string(), "+%z"])
+        .stdin(std::process::Stdio::null())
+        .env_remove("TZ");
+    if let Some(zone) = zone {
+        date.env("TZ", zone);
+    }
+    // `+0800`
+    let out = date.output().map(|out| out.stdout).unwrap_or_default();
+    let number = String::from_utf8_lossy(&out).trim().parse().unwrap_or(0i64);
+    (number / 100 * 60 + number % 100) * 60
+}
 
 /// Milliseconds since 1970.
 pub(super) fn now() -> i64 {
@@ -18,6 +39,8 @@ pub(super) struct Zone {
     /// The `TZ` of the command, when it is not that of this process: libc knows only one, and
     /// a change of the environment is not safe with threads.
     other: Option<Option<String>>,
+    /// Answers for `other`, by quarter of an hour: clocks change only between two of them.
+    known: RefCell<BTreeMap<i64, i64>>,
 }
 
 impl Zone {
@@ -27,6 +50,7 @@ impl Zone {
         let own = std::env::var("TZ").ok();
         Zone {
             other: (given != own).then_some(given),
+            known: RefCell::default(),
         }
     }
 
@@ -42,17 +66,42 @@ impl Zone {
                 }
             };
         };
-        let mut date = std::process::Command::new("/bin/date");
-        date.args(["-r", &seconds.to_string(), "+%z"])
-            .stdin(std::process::Stdio::null())
-            .env_remove("TZ");
-        if let Some(zone) = zone {
-            date.env("TZ", zone);
+        let quarter = seconds.div_euclid(900);
+        let mut known = self.known.borrow_mut();
+        let ends = |known: &BTreeMap<i64, i64>| {
+            let (from, before) = known.range(..=quarter).next_back()?;
+            let (to, after) = known.range(quarter..).next()?;
+            (to - from <= 2 * NEAR / 900).then_some((*from, *before, *to, *after))
+        };
+        // Between two near times with the same offset it does not change.
+        while let Some((from, before, to, after)) = ends(&known) {
+            if before == after || from == quarter {
+                return before;
+            }
+            let middle = match to - from {
+                1 => quarter,
+                _ => (from + to) / 2,
+            };
+            known.insert(middle, ask(zone, middle * 900));
         }
-        // `+0800`
-        let out = date.output().map(|out| out.stdout).unwrap_or_default();
-        let number = String::from_utf8_lossy(&out).trim().parse().unwrap_or(0i64);
-        (number / 100 * 60 + number % 100) * 60
+        let offset = ask(zone, seconds);
+        known.insert(quarter, offset);
+        offset
+    }
+
+    /// Is the date before `now`? The text comes from a page, so it must not cost a process
+    /// for each date: two days from now, the zone changes nothing.
+    pub fn is_past(&self, text: &str, now: i64) -> bool {
+        let time = parse(text, |local| {
+            if (local - now).abs() > 2 * DAY {
+                return local;
+            }
+            // Every other question is between these two.
+            self.offset(now / 1000 - NEAR);
+            self.offset(now / 1000 + NEAR);
+            self.utc(local)
+        });
+        time.is_some_and(|time| time < now)
     }
 
     /// Local milliseconds in UTC. A time that the clock skips or shows twice counts as before
@@ -563,6 +612,43 @@ mod tests {
         assert_eq!(zone.name(1_772_953_199_999), "2026-03-08_01-59-59");
         let zone = Zone::of(&[("TZ".into(), "Asia/Kolkata".into())]);
         assert_eq!(zone.name(0), "1970-01-01_05-30-00");
+    }
+
+    /// Another `TZ` costs a process for each question, and a page can ask as often as it likes.
+    #[test]
+    fn a_page_cannot_make_many_questions_about_the_zone() {
+        let zone = Zone::of(&[("TZ".into(), "America/New_York".into())]);
+        // The clock goes back at 02:00 on November 1; 01:30 counts as the first one.
+        let new_york = |local: i64| match local < 1_793_498_400_000 {
+            true => local + 4 * 3_600_000,
+            false => local + 5 * 3_600_000,
+        };
+        let now = 1_793_512_000_000;
+        for hour in 0..200 {
+            for minute in ["00", "01", "30"] {
+                let day = 1 + hour / 24;
+                let text = format!("{day} nov 2026 {}:{minute}", hour % 24);
+                let local = parse(&text, |local| local).unwrap();
+                assert_eq!(zone.is_past(&text, now), new_york(local) < now, "{text}");
+            }
+        }
+        for year in 1000..3000 {
+            assert_eq!(
+                zone.is_past(&format!("1 jan {year} 00:00"), now),
+                year < 2027
+            );
+        }
+        assert!(!zone.is_past("never", now));
+        let asked = zone.known.borrow().len();
+        assert!((3..20).contains(&asked), "{asked}");
+        let zone = Zone::of(&[("TZ".into(), "America/New_York".into())]);
+        for second in 0..3000 {
+            zone.is_past(
+                &format!("1 jan {} 00:00:{}", 1000 + second, second % 60),
+                now,
+            );
+        }
+        assert!(zone.known.borrow().is_empty());
     }
 
     #[test]
