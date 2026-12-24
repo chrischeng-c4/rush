@@ -191,7 +191,7 @@ fn parse(input: &str, base: Option<&Url>) -> Option<Url> {
     let rest = &rest[colon + 1..];
     let is_special = special(&scheme).is_some();
     if scheme == "file" {
-        return Some(file(rest, fragment, base.filter(|b| b.scheme == "file"))?);
+        return file(rest, fragment, base.filter(|b| b.scheme == "file"));
     }
     if is_special {
         // `http:x` is relative to a base of the same scheme.
@@ -545,6 +545,7 @@ fn host(text: &[char], is_special: bool) -> Option<String> {
     let name = percent_decoded(text);
     let name = match name.is_ascii() {
         true => name.to_ascii_lowercase(),
+        false if name.len() > MAX_IDNA => return None,
         false => idna(&name)?,
     };
     if name.is_empty()
@@ -556,6 +557,10 @@ fn host(text: &[char], is_special: bool) -> Option<String> {
     }
     ipv4(&name)
 }
+
+/// The longest name that is not ASCII, in bytes. It is the limit of Node, and it matters: the
+/// time of the system ICU grows with the square of the length.
+const MAX_IDNA: usize = 16384;
 
 fn percent_decoded(text: &[char]) -> String {
     let text: String = text.iter().collect();

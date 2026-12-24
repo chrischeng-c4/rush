@@ -33,7 +33,14 @@ impl Suffixes {
     /// `getDomain` of tldts for the host of a URL, which is in lower case and ASCII.
     fn domain<'a>(&self, host: &'a str) -> Option<&'a str> {
         let host = host.trim_end_matches('.');
-        if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() || !valid(host) {
+        // A host that ends in a number is an address or is not valid, for tldts too. The URL
+        // parser lets it through only with several dots at the end.
+        let last = host.rsplit('.').next().unwrap_or(host);
+        let number = match last.strip_prefix("0x") {
+            Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
+        };
+        if host.starts_with('[') || number || !valid(host) {
             return None;
         }
         let suffix = self.suffix(host);

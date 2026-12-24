@@ -276,15 +276,15 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 | `axe.min.js` | 653,780 | 182,211 |
 | `standalone.js` | 191,830 | 49,757 |
 | 報告 CSS 與樣板 | 104,312 | 24,256 |
-| `en-US.json`（Lighthouse） | 253,426 | 44,250 |
-| zh-TW（Lighthouse 與 trace_engine） | 326,056 | 63,427 |
-| Public Suffix List 的 ICANN 規則 | 77,650 | 27,600（zlib） |
+| `en-US.json`（含 trace_engine 與 stack packs 的訊息） | 253,426 | 44,227（zlib） |
+| `zh-TW.json`（同上） | 247,949 | 49,438（zlib） |
+| Public Suffix List 的 ICANN 規則 | 77,749 | 27,648（zlib） |
 | 授權與聲明文字（`--licenses` 要未壓縮） | — | 約 50,000（估計，不壓縮） |
 | third-party-web `entities-nostats.json` | 205,264 | 41,406（zlib） |
-| stack packs、library 偵測 | — | 約 32,500 |
-| 其他（trace_engine 字串、baseline、頁面函式） | — | 約 40,000（估計） |
+| stack packs 的圖示與設定、library 偵測 | — | 約 32,500 |
+| 其他（trace_engine 的其他字串、baseline、頁面函式） | — | 約 40,000（估計） |
 
-資料合計約 570 KB（含 zh-TW、PSL、聲明）。1.4 版以前把 third-party-web 寫成 107,902 bytes，那是官方沒有用到的 `entities-httparchive-nostats.json`。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。上限 +4 MB（[D7](#12-決定)）。
+資料合計約 540 KB（含 zh-TW、PSL、聲明）；最後兩列的估計可能有一部分和語言檔重複。1.4 版以前把 third-party-web 寫成 107,902 bytes，那是官方沒有用到的 `entities-httparchive-nostats.json`。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。上限 +4 MB（[D7](#12-決定)）。
 
 - **程式量（估計）**：CLI 與設定 2,500、CDP 與 Chrome 2,000、gatherer 3,500、非 insight 的 audit 6,000、insight 4,000、trace 處理 5,000、Lantern 3,500、Speed Index 與影像 1,000、ICU 與語系 1,000、報告 1,500，約 30,000 行 Rust（範圍 25,000–35,000），`tests/` 的測試另計。現有 `src/` 有 103 個 `.rs` 檔、95,924 行（含檔內的測試），約增加三成。依據是官方 `core/` 約 45,000 行 JS 加上實際會用到的 trace_engine。
 
@@ -304,7 +304,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 ### 7.3 URL
 
 - 依 [WHATWG URL](https://url.spec.whatwg.org/) 實作，結果和官方用的 `URL` 相同。固定案例由 Node 產生（`scripts/lighthouse-unit-cases.mjs`）。
-- 主機名稱含非 ASCII 字元時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換；全部是 ASCII 時只轉小寫，不檢查 `xn--`（Node 也是這樣）。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。
+- 主機名稱含非 ASCII 字元時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換；全部是 ASCII 時只轉小寫，不檢查 `xn--`（Node 也是這樣）。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。這種名稱解碼後超過 16,384 bytes 時和 Node 一樣視為無效；系統 ICU 的時間隨長度的平方增加，所以先檢查長度。單一標籤超過約 1,000 個字元時，系統 ICU 不接受而 Node 接受；這種主機無法解析，不處理。
 - 根網域照 `tldts` 的 `getDomain`；主機是 IP 或沒有根網域時用主機名稱本身。
 
 ## 8. 安裝了官方版時

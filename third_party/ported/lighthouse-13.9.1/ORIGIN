@@ -5,7 +5,7 @@ commit: a6af78f
 copyright: Copyright 2016-2021 Google LLC
 license: Apache-2.0
 notice-file: none
-modifications: cli/bin.js, cli/cli-flags.js, parseChromeFlags of cli/run.js and core/config/{constants,config-helpers,config,filters,validation}.js and shared/localization/format.js are rewritten in Rust. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z). No NOTICE file in the npm package or the tag.
+modifications: cli/bin.js, cli/cli-flags.js, parseChromeFlags of cli/run.js and core/config/{constants,config-helpers,config,filters,validation}.js and shared/localization/format.js are rewritten in Rust. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z; the messages in them that come from other packages have their own entries). No NOTICE file in the npm package or the tag.
 files:
 src/lighthouse.rs
 src/lighthouse/args.rs

@@ -35,6 +35,8 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 |---|---|---|---|
 | Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace.rs`、`src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
 | Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2021 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析、訊息格式，以及 `src/lighthouse/data/` 的官方輸出與兩個語言檔。上游沒有 NOTICE 檔。 |
+| trace_engine（Chrome DevTools） | 0.0.72 | **BSD-3-Clause**，Copyright 2014 The Chromium Authors | `src/lighthouse/data/en-US.z`、`zh-TW.z` 內的 349 條訊息（#172）。還沒有移植程式碼。 |
+| lighthouse-stack-packs | 1.12.3（commit `0dd6b19`） | Apache-2.0，The Chromium Authors | 同上兩個檔案內的 157 條訊息（#172）。上游沒有 NOTICE 檔。 |
 | third-party-web | 0.30.0（commit `a631d7a`） | MIT，Copyright (c) 2019 Patrick Hulce | `src/lighthouse/domains.rs` 的查找與 `src/lighthouse/data/entities.z`（#172）。 |
 | tldts | 7.6.10（commit `2dba77d`） | MIT，Copyright (c) 2017 Thomas Parisot, 2018 Rémi Berson | `src/lighthouse/domains.rs` 的根網域（#172）。 |
 | Public Suffix List | commit `12c041c` | **MPL-2.0** | `src/lighthouse/data/suffixes.z`（#172）。原始清單 `public_suffix_list.dat` 放在同一個 `third_party/ported/` 目錄，隨原始碼散布。 |

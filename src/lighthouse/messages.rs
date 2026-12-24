@@ -50,9 +50,10 @@ impl Catalog {
 
 /// Put `values` into `message`, which is in ICU syntax.
 fn format(message: &str, values: &[(String, Json)]) -> Result<String, String> {
+    let message = &escape(message);
     let mut parser = Parser {
         message,
-        text: escape(message).chars().collect(),
+        text: message.chars().collect(),
         at: 0,
         values,
         used: Vec::new(),
@@ -90,7 +91,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn wrong<T>(&self, what: &str) -> Result<T, String> {
-        Err(format!("ICU Message \"{}\": {what}", self.message))
+        Err(format!("ICU Message \"{}\" {what}", self.message))
     }
 
     fn peek(&self) -> Option<char> {
@@ -199,7 +200,8 @@ impl Parser<'_> {
             self.at += 1;
             return Ok(match value {
                 Json::Str(text) => text.clone(),
-                number => number.to_json_string(),
+                Json::Float(number) => javascript(*number),
+                other => other.to_json_string(),
             });
         }
         self.expect(',')?;
@@ -262,6 +264,24 @@ impl Parser<'_> {
             (_, None) => self.wrong("a plural without 'other'"),
             (exact, Some(other)) => Ok(exact.unwrap_or(other)),
         }
+    }
+}
+
+/// `String(n)`.
+fn javascript(n: f64) -> String {
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if n == 0.0 {
+        return "0".into();
+    }
+    if n.is_nan() || (1e-6..1e21).contains(&n.abs()) {
+        return n.to_string();
+    }
+    let text = format!("{n:e}");
+    match text.contains("e-") {
+        true => text,
+        false => text.replace('e', "e+"),
     }
 }
 
