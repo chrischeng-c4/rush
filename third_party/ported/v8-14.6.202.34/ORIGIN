@@ -1,0 +1,10 @@
+project: V8 14.6.202.34
+version: 14.6.202.34
+source: https://github.com/v8/v8, tag 14.6.202.34 (the V8 of Node 26.14.0)
+commit: f9116f3
+copyright: Copyright 2011 the V8 project authors (the files); Copyright 2014, the V8 project authors (LICENSE)
+license: BSD-3-Clause
+notice-file: none
+modifications: src/date/dateparser.h, dateparser-inl.h and dateparser.cc (Date.parse) are rewritten in Rust. LICENSE also names libraries inside V8; no code of them is in rush.
+files:
+src/lighthouse/date.rs

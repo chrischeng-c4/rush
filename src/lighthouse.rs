@@ -1,36 +1,29 @@
-//! Native `lighthouse` (issues #170 and #171): command line, config, presets, and how Chrome
-//! starts and ends. See docs/issues/027-lighthouse-native.md. rush does not audit a page yet:
-//! a run names what is missing, starts no Chrome and writes no report.
+//! Native `lighthouse` (issues #170, #171 and #172): command line, config, presets, how Chrome
+//! starts and ends, and reports from saved artifacts (`-A`). See
+//! docs/issues/027-lighthouse-native.md. rush does not load a page yet: such a run names what
+//! is missing, starts no Chrome and writes no report.
 //!
 //! Ported from Lighthouse 13.9.1 (`cli/bin.js`, `cli/cli-flags.js`), Apache-2.0,
 //! Copyright 2016-2017 Google LLC; rewritten in Rust for rush.
 
 mod args;
-#[cfg_attr(not(test), allow(dead_code))]
+mod audit_mode;
 mod audits;
 mod cdp;
 mod chrome;
 mod chrome_flags;
 mod config;
-// The base of the reports. `-A` uses them next (#172).
-#[cfg_attr(not(test), allow(dead_code))]
 mod data;
-#[cfg_attr(not(test), allow(dead_code))]
 mod date;
-#[cfg_attr(not(test), allow(dead_code))]
 mod domains;
-#[cfg_attr(not(test), allow(dead_code))]
 mod js;
-#[cfg_attr(not(test), allow(dead_code))]
 mod messages;
-#[cfg_attr(not(test), allow(dead_code))]
 mod network;
-#[cfg_attr(not(test), allow(dead_code))]
 mod report;
+mod robots;
 mod signals;
 #[cfg(test)]
 mod tests;
-#[cfg_attr(not(test), allow(dead_code))]
 mod url;
 
 use crate::ipc::Json;
@@ -74,7 +67,26 @@ pub(crate) struct Run {
     pub settings: Json,
     /// Category id and number of its audits, in report order.
     pub categories: Vec<(String, usize)>,
-    pub audits: usize,
+    /// Ids, in the order of the config.
+    pub audits: Vec<String>,
+    /// `--output`, and the file or directory for it.
+    pub outputs: Vec<String>,
+    pub output_path: Option<String>,
+    pub quiet: bool,
+    /// Flags for files that rush does not write or read yet.
+    pub extras: Vec<&'static str>,
+}
+
+impl Run {
+    /// `-A` without `-G`: no page is loaded.
+    fn audit_only(&self) -> bool {
+        let is_set = |key: &str| match self.settings.get(key) {
+            Some(Json::Bool(on)) => *on,
+            Some(Json::Str(dir)) => !dir.is_empty(),
+            _ => false,
+        };
+        is_set("auditMode") && !is_set("gatherMode")
+    }
 }
 
 pub(crate) struct Output {
@@ -112,7 +124,16 @@ pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool, env: &[(String, S
                     return only_launch(&run, cwd, env, how);
                 }
             }
-            fail(unsupported(&run))
+            let missing = audit_mode::unsupported(&run);
+            if missing.is_empty() {
+                return audit_mode::run(&run, cwd, env);
+            }
+            // A report is whole or it is not written.
+            fail(format!(
+                "rush: lighthouse: the native version cannot run this yet: {}. No report was \
+                 written. To run it, install Lighthouse (npm install -g lighthouse).\n",
+                missing.join("; ")
+            ))
         }
     }
 }
@@ -153,20 +174,6 @@ fn only_launch(run: &Run, cwd: &Path, env: &[(String, String)], how: &str) -> Ou
     }
 }
 
-/// No category is audited yet: say which ones, and write nothing.
-fn unsupported(run: &Run) -> String {
-    let what = if run.categories.is_empty() {
-        "these audits".to_string()
-    } else {
-        let names: Vec<&str> = run.categories.iter().map(|(n, _)| n.as_str()).collect();
-        format!("these categories: {}", names.join(", "))
-    };
-    format!(
-        "rush: lighthouse: the native version cannot run {what} yet. No report was written. \
-         To run them, install Lighthouse (npm install -g lighthouse).\n"
-    )
-}
-
 pub(crate) fn plan(args: &[String], cwd: &Path) -> Plan {
     let mut parsed = args::scan(args);
     // `help` and `--version` come before every error.
@@ -201,6 +208,7 @@ pub(crate) fn plan(args: &[String], cwd: &Path) -> Plan {
 /// The flags after `coerce`, choices and the check of `yargs`.
 struct Flags {
     urls: Vec<String>,
+    output_path: Option<String>,
     settings: Vec<(String, Json)>,
 }
 
@@ -460,7 +468,7 @@ impl Flags {
                         .into(),
                 );
             }
-            if output_path.is_some_and(|p| !cwd.join(p).is_dir()) {
+            if output_path.as_ref().is_some_and(|p| !cwd.join(p).is_dir()) {
                 return Err(
                     "--output-path must be an existing directory when auditing multiple URLs"
                         .into(),
@@ -503,7 +511,11 @@ impl Flags {
         }
         // `cli/run.js` overrides what `--channel` says.
         set("channel", Json::Str("cli".into()));
-        Ok(Flags { urls, settings })
+        Ok(Flags {
+            urls,
+            output_path,
+            settings,
+        })
     }
 }
 
@@ -631,8 +643,29 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
         Ok(args) => args,
         Err(m) => return Plan::Refused(m),
     };
+    let extras = [
+        ("saveAssets", "--save-assets"),
+        ("lanternDataOutputPath", "--lantern-data-output-path"),
+        (
+            "precomputedLanternDataPath",
+            "--precomputed-lantern-data-path",
+        ),
+    ];
+    let is_given = |name: &str| match parsed.single(name) {
+        Some(Value::Bool(on)) => *on,
+        Some(value) => !text(value).is_empty(),
+        None => false,
+    };
     Plan::Run(Box::new(Run {
         urls: flags.urls,
+        output_path: flags.output_path,
+        outputs: audit_mode::outputs(&settings),
+        quiet: parsed.flag("quiet") && !parsed.flag("verbose"),
+        extras: extras
+            .into_iter()
+            .filter(|(name, _)| is_given(name))
+            .map(|(_, flag)| flag)
+            .collect(),
         chrome_flags,
         chrome_args,
         ignore_default_flags: parsed.flag("chromeIgnoreDefaultFlags"),

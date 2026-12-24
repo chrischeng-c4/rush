@@ -1,0 +1,10 @@
+project: robots-parser 3.0.1
+version: 3.0.1
+source: https://github.com/samclarke/robots-parser, tag v3.0.1
+commit: dd032ec
+copyright: Copyright (c) 2014 Sam Clarke
+license: MIT
+notice-file: none
+modifications: Robots.js is rewritten in Rust, without the host, the sitemaps and the crawl delays.
+files:
+src/lighthouse/robots.rs

@@ -154,7 +154,7 @@ impl Entities {
         Ok(out)
     }
 
-    /// `thirdPartyWeb.getEntity`.
+    /// `thirdPartyWeb.getEntity`. The same party is always the same reference.
     pub fn find(&self, url: &str) -> Option<&Entity> {
         let domain = domain_in(url)?;
         let root = match is_ip(domain) {

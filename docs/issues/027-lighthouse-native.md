@@ -115,7 +115,8 @@
 | `core/lib/cdt` 的包裝檔（`Common.js`、`Platform.js`、`SDK.js`） | — | Apache-2.0（Google LLC，SPDX 檔頭） | 若改寫 | 同 Apache-2.0 |
 | `core/lib/cdt/generated/ParsedURL.js`、`SourceMap.js` | — | BSD-3-Clause（檔內全文；Google Inc. 2012、Chromium Authors 2021），含不得用 Google 名義背書的條款 | 若改寫 | 附版權行與條文 |
 | [axe-core](https://github.com/dequelabs/axe-core/tree/v4.14.1) | 4.14.1 | **MPL-2.0**；另有 `LICENSE-3RD-PARTY.txt`（MIT 等） | 原檔內嵌 | 見 4.1 |
-| Lighthouse 的 `third-party/axe/valid-langs.js` | — | MPL-2.0 | 改寫或原檔 | 改寫後該檔維持 MPL-2.0 |
+| Lighthouse 的 `third-party/axe/valid-langs.js` | — | MPL-2.0 | 內嵌由它產生的代碼清單（7.4） | 與 axe-core 相同的 MPL 義務（4.1） |
+| V8 的 `Date.parse`（`src/date/dateparser*`） | 14.6.202.34 | BSD-3-Clause | 改寫（7.4） | 附聲明 |
 | Lighthouse 的 `third-party/ard` | — | Apache-2.0（上游 [ards-project/ard-spec](https://github.com/ards-project/ard-spec) 也是） | 改寫 | 同 Apache-2.0 |
 | `third-party-web`（第三方網站清單） | 0.30.0 | MIT | 內嵌 `dist/entities-nostats.json` 原檔、改寫查找 | 附聲明 |
 | `js-library-detector` | 6.7.0 | MIT | 原檔注入頁面 | 附聲明 |
@@ -156,7 +157,7 @@
    - MIT：colorjs.io（Lea Verou、Chris Lilley）、core-js-pure（Denis Pushkarev）、css-selector-parser（Dulin Marat）、doT.js（Laura Doktorova，含 aefxx 的 jQote2 部分）、emoji-regex（Mathias Bynens）、es6-iterator、event-emitter、lru-queue（Mariusz Nowak）、es6-promise（Yehuda Katz、Tom Dale、Stefan Penner 與貢獻者）、is-promise（Forbes Lindesay）、typedarray（Linden Research、Joshua Bell）、weakmap-polyfill（polygonplanet）。
    - ISC：d、es5-ext、es6-symbol、es6-weak-map、ext、memoizee、next-tick、timers-ext、type（Mariusz Nowak／@medikoo）。
 
-PSL 同樣處理：所用版本的原始清單放在 `third_party/ported/public-suffix-list-12c041c/`，隨原始碼散布，聲明 MPL-2.0。
+PSL 同樣處理：所用版本的原始清單放在 `third_party/ported/public-suffix-list-12c041c/`，隨原始碼散布，聲明 MPL-2.0。`valid-langs.js` 也是，放在 `third_party/ported/axe-core-valid-langs/`。
 
 **採用注入原版。** 設定比照 `core/gather/gatherers/accessibility.js`（`wcag2a`、`wcag2aa` 加指定開關，`noHtml`、`elementRef`）。
 
@@ -316,12 +317,13 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - `--output` 只有 `json`、`csv`。預設的 `html` 還不支援（#176）。
 - 沒有 `--save-assets`、`--lantern-data-output-path`、`--precomputed-lantern-data-path`。
 
-**讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。
+**讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。差異在 `extraHeaders` 時不顯示標頭的值。
 
 **輸出。** 與官方相同：
 
 - 只有一種輸出且是 `json`，又沒有 `--output-path` 時寫到 stdout；其他情況寫檔。檔名是 `<主機><路徑>_<本地時間>.report.<格式>`；`--output-path` 是目錄時放在其中，只有一種輸出時直接用該檔名，多種時去掉副檔名當前綴。
 - `-A` 另外把 LHR 寫到 artifacts 目錄的 `lhr.report.json`。
+- 檔名的時間用該命令的 `TZ`。
 - 有 `runtimeError` 時報告照樣輸出，之後 stderr 印 `Runtime error encountered: …`，exit 1。
 - `--quiet` 時不寫紀錄。
 
@@ -330,10 +332,11 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 訊息先以官方的物件形式（`i18nId`、`values`、`formattedDefault`）放在報告裡，最後一次換成文字，並記下 `i18n.icuMessagePaths`。artifacts 內官方寫的訊息用同一段程式處理。
 - 第三方與網域依 7.3 分類，寫入 `entities`。
 - rush 自己產生的錯誤，`errorStack` 只有錯誤名稱與訊息，沒有 JavaScript 的呼叫堆疊。artifacts 內的錯誤保留原本的 `errorStack`。
-- 語言不是 `en-US` 或 `zh-TW` 時，報告用英文，`configSettings.locale` 是 `en-US`，`runWarnings` 多一條說明（D1）。
+- audit 依官方設定檔的順序排列。
+- 語言不是英文（`en-US`、`en`）或 `zh-TW` 時，報告用英文，`configSettings.locale` 是 `en-US`，`runWarnings` 多一條說明（D1）。
 - `environment.credits` 有 `rush-native`（D11）。
 
-**`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。
+**`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。沒有時區的時間用該命令的 `TZ`。
 
 **內嵌資料。** `report.z`：9 個 audit 的標題與說明、類別、群組、錯誤定義、stack packs、`link-text` 的字詞，由 `scripts/lighthouse-report-data.mjs` 執行官方套件產生。`langs.z`：axe-core 的語言代碼清單（`hreflang` 用）。
 
@@ -378,7 +381,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 自動測試、CI 與比對腳本啟動真的 Chrome 時一律明確傳 `--chrome-flags=--headless`。測試的共用輔助函式在啟動前檢查 argv，沒有就讓測試失敗。測試程式不得在桌面開視窗。
 - 「沒有指定時不加 `--headless`」用假的 Chrome 檢查：`CHROME_PATH` 指向只記錄 argv 的程式，清掉 `HEADLESS`，確認 argv 沒有 `--headless`；再分別確認指定旗標與設定 `HEADLESS` 時有。
 - 需要真視窗才能確認的行為，執行前先取得維護者同意。
-- 在有類別可以稽核之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號；`,panic` 測 panic。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
+- 在 rush 會載入頁面之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號；`,panic` 測 panic。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
 
 **A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除 `auditMode`、`gatherMode`、`output`、`precomputedLanternData`、`precomputedLanternDataPath`、`lanternDataOutputPath`）。`channel` 要比：官方 CLI 固定是 `cli`。這一層不需要 Chrome 與 Node，CI 可跑。
 

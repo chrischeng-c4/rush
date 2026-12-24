@@ -13,6 +13,19 @@ const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/scripts/lighthouse-fixtures.py"
 );
+/// The changes that `scripts/lighthouse-audit-cases.mjs` makes to `full` for `changed`.
+const CHANGES: &str = r#"
+        a["Stacks"] = [{"detector": "js", "id": i, "name": i} for i in ["react", "x", "wordpress", "react"]]
+        error = {"sentinel": "__ErrorSentinel"}
+        a["MetaElements"] = {
+            "sentinel": "__LighthouseErrorSentinel", "code": "NO_FCP",
+            "stack": "LighthouseError: NO_FCP\n    at x", "properties": {},
+            "cause": {**error, "message": "inner", "stack": "Error: inner\n    at y"}}
+        a["AnchorElements"] = {
+            **error, "message": 'Protocol error (Runtime.evaluate): "gone"', "stack": "Error: gone\n    at z"}
+        del a["RobotsTxt"]
+        a["Accessibility"] = {**error, "message": "axe", "stack": "Error: axe"}
+        a["settings"]["disableFullPageScreenshot"] = True"#;
 const RUNS: [&str; 6] = [
     "devtools", "full", "good", "insecure", "notfound", "redirect",
 ];
@@ -62,6 +75,7 @@ fn text(bytes: &[u8]) -> String {
 fn flags(run: &str) -> &'static str {
     match run {
         "devtools" => "--throttling-method=devtools --preset=desktop",
+        "changed" => "--disable-full-page-screenshot",
         _ => "",
     }
 }
@@ -92,7 +106,11 @@ fn setup(name: &str, run: &str, audits: &str) -> (Fixture, PathBuf) {
     let fx = Fixture::new(name);
     let dir = fx.dir.join("work");
     std::fs::create_dir_all(&dir).unwrap();
-    artifacts(run, &dir.join("artifacts"), audits, "pass");
+    let (run, change) = match run {
+        "changed" => ("full", CHANGES),
+        _ => (run, "pass"),
+    };
+    artifacts(run, &dir.join("artifacts"), audits, change);
     (fx, dir)
 }
 
@@ -115,7 +133,7 @@ assert list(a) == list(b), (list(a), list(b))
 
 #[test]
 fn reports_are_those_of_official_lighthouse() {
-    for run in RUNS {
+    for run in RUNS.into_iter().chain(["changed"]) {
         for locale in ["en-US", "zh-TW"] {
             let (_fx, dir) = setup("lh-report", run, NINE);
             let out = lighthouse(
@@ -126,7 +144,7 @@ fn reports_are_those_of_official_lighthouse() {
                     flags(run)
                 ),
             );
-            let failed = i32::from(run == "notfound");
+            let failed = i32::from(["notfound", "changed"].contains(&run));
             assert_eq!(
                 out.status.code(),
                 Some(failed),
@@ -367,6 +385,16 @@ fn the_values_of_extra_headers_are_not_in_the_report() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let report = text(&out.stdout);
     assert!(report.contains("\"Cookie\": \"[REDACTED]\""), "{report}");
+    // Also when they are not those that the page was loaded with.
+    let other = lighthouse(
+        &dir,
+        "-A=artifacts --only-audits=canonical --output=json \
+         --extra-headers='{\"Cookie\":\"other-value\"}'",
+    );
+    assert_eq!(other.status.code(), Some(1));
+    let error = text(&other.stderr);
+    assert!(error.contains("`extraHeaders`"), "{error}");
+    assert!(!error.contains("-value"), "{error}");
     let saved = std::fs::read_to_string(dir.join("artifacts/lhr.report.json")).unwrap();
     for made in [report, saved, text(&out.stderr)] {
         assert!(!made.contains("secret-value"));

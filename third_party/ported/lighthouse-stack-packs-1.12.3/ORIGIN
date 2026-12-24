@@ -5,7 +5,8 @@ commit: 0dd6b19
 copyright: The Chromium Authors (the author in package.json; the LICENSE file names none)
 license: Apache-2.0
 notice-file: none
-modifications: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/lighthouse-stack-packs/). No NOTICE file in the npm package.
+modifications: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/lighthouse-stack-packs/). report.z has its packs: ids, titles, icons and English texts. No NOTICE file in the npm package.
 files:
 src/lighthouse/data/en-US.z
+src/lighthouse/data/report.z
 src/lighthouse/data/zh-TW.z

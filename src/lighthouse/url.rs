@@ -59,6 +59,13 @@ impl Url {
         out
     }
 
+    pub fn without_fragment(&self) -> Url {
+        Url {
+            fragment: None,
+            ..self.clone()
+        }
+    }
+
     pub fn origin(&self) -> String {
         match self.scheme.as_str() {
             "blob" => match Url::parse(&self.pathname()) {
@@ -77,10 +84,12 @@ impl Url {
         format!("{}:", self.scheme)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests compare it with Node.
     pub fn username(&self) -> &str {
         &self.username
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests compare it with Node.
     pub fn password(&self) -> &str {
         &self.password
     }
@@ -97,6 +106,7 @@ impl Url {
         self.host.as_deref().unwrap_or_default()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests compare it with Node.
     pub fn port(&self) -> String {
         self.port.map(|p| p.to_string()).unwrap_or_default()
     }
@@ -120,6 +130,7 @@ impl Url {
         marked('?', &self.query)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests compare it with Node.
     /// With the number sign, or empty.
     pub fn hash(&self) -> String {
         marked('#', &self.fragment)

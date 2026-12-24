@@ -8,7 +8,7 @@
 //   unit-cases/audits.json  one audit on made-up artifacts
 //   unit-cases/dates.json   `Date.parse` of Node, with the time zone UTC
 //   official/seo/           whole reports of the 9 SEO audits, from the recorded artifacts
-// With `--random=<dir>`, many random robots.txt files and dates to <dir> instead.
+// With `--random=<dir>`, many random artifacts and dates to <dir> instead.
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -73,6 +73,9 @@ const LOGS = [
   [sent('1', 'http://example.com/old'), sent('1', PAGE, {redirectResponse: response('http://example.com/old', 301)}),
     received('1', PAGE, 403, {}), finished('1')],
   [sent('1', PAGE), sent('1', 'http://example.com/new', {redirectResponse: response(PAGE, 301)}), finished('1')],
+  // The events after a redirect to an invalid URL are not about the first request.
+  [sent('1', PAGE), received('1', PAGE, 200, {}), sent('1', 'http://', {redirectResponse: response('http://other.test/', 301)}),
+    received('1', PAGE, 200, {}), finished('1')],
   // The same id again without a redirect is ignored.
   [sent('1', PAGE), sent('1', 'http://example.com/new'), received('1', PAGE, 404, {})],
   [sent('1', PAGE), {method: 'Page.frameDetached', params: {frameId: 'F', reason: 'remove'}}],
@@ -218,7 +221,7 @@ const DATES = [
   '25 jun 2010 15:00:00 pst', 'fri, 25 jun 2010 15:00:00 gmt', 'jun 25 2010', 'june 25 2010', '25-jun-2010', '25-jun-10 15:00:00 utc', '25 jun', 'jun', '25 junk 2010', '25 foo 2010', 'jun 25 2010 3 pm', 'jun 25 2010 3:00 pm',
   'jun 25 2010 13:00 pm', 'jun 25 2010 12:00 am', 'jun 25 2010 3:00pm', 'jun 25 2010 10:20:30.456', 'jun 25 2010 10:20:30.4567', 'jun 25 2010 10::20', 'jun 25 2010 gmt+8', 'jun 25 2010 10:00 gmt+0800', 'jun 25 2010 10:00 gmt-08:30',
   'jun 25 2010 (comment) 10:00', 'jun 25 2010 (nested (c)) 10:00', 'jun 25 2010 )', '(only)', '+012010-06-25', '-002010-06-25', '-000000-01-01', '+12010-06-25', '99 jan 1', '1 jan 49', '1 jan 50', '1 jan 99', '1 jan 100', '1 2 3', '1 2 3 4',
-  '32 jan 2010', '2010 jan 5', '123456789012345678901234567890', '1/2/99999999', '271821-04-20', '+275760-09-13t00:00:00.001z', '+275760-09-13', '2010-06-25z', '2010-06-25 z', '2010.06.25', '25.06.2010', '2010-06-25t15:00:00 z',
+  '32 jan 2010', '2010 jan 5', '123456789012345678901234567890', '1/2/99999999', '271821-04-20', '+275760-09-13t00:00:00.001z', '+275760-09-13', '2010-06-25z', '2010-06-25 z', '2010.06.25', '25.06.2010', 'x-08:10:20:30.5jan 1 99', '10:00-5010:00 1 1', '10:00-5010199:00 1 1', '1/1/99999999999', '999999999', '2010-06-25t15:00:00 z',
   '2010-06-25t15:00:00z x', 'x 2010-06-25', 'x2010', 'now', '12:00', '2010-06-25t', '2010 est', '2010 est 5', 'jun 25 2010 10:00 est', 'jun 25 2010 10:00 -5', 'jun 25 2010 10:00 -05:30', 'jun 25 2010 10:00 -123456', 'jun 25, 2010', 'jun\t25\n2010',
   '２０１０', '2010-06-25é', 'é 2010', '25 июн 2010',
 ];
@@ -246,6 +249,48 @@ if (random) {
     add('robots-txt', robots(content));
     add('is-crawlable', {...robots(content), URL: {...URLS, mainDocumentUrl: url}, DevtoolsLog: load(url)});
   }
+  const many = (most, make) => Array.from({length: below(most + 1)}, make);
+  const some = (from, make) => from.filter(() => below(2)).map(make);
+  const urls = ['', PAGE, `${PAGE}#x`, 'http://example.com/', 'https://example.com/', 'https://example.com', 'HTTP://Example.com/A b', '/', '//x.y/z', 'a/b', '#', '?q', 'http://', 'http://[::1', 'https:', 'mailto:a@b', ' MailTo: a', 'javascript:void(0)', 'javascript: void( 0 )', 'JavaScript:x', 'file:///a', 'file: x', 'tel:1', 'data:,x', 'about:blank', 'chrome://version', 'chrome://chrome/version/', 'http://a.b\u00fc/\u4e2d?\u4e2d', 'https://www.youtube.com/x', 'https://cdn.example.co.uk/x', 'chrome-extension://abc/x.js', 'blob:http://a.b/c', 'http://localhost:3/', 'http://1.2.3.4/', 'https://a.github.io/', 'ws://x.y/', '\u00a0', '\ufeff', '\u0085'];
+  const directives = ['noindex', 'NoIndex ', 'none', 'index', 'all', 'nofollow', '', 'unavailable_after: 25 Jun 2010 15:00:00 PST', 'unavailable_after:2999-01-01', 'unavailable_after', 'Unavailable_After: 2010-01-01', 'googlebot: noindex', 'Googlebot: none', 'Googlebot:noindex', 'bingbot: nofollow', ': noindex', 'x: noindex', 'noindex: x'];
+  const listed = () => many(3, () => pick(directives)).join(pick([',', ', ', ' ']));
+  const links = ['click here', 'Click Here ', 'more', '\u9019\u88e1', 'aqu\u00ed', 'x', '', ' ', 'http://a.b/c', 'HTTPS://a.b', 'http://a b', 'https://', 'ici', '\u3053\u3061\u3089', 'mais informa\u00e7\u00f5es'];
+  for (let i = 0; i < 4000; i++) {
+    const link = () => ({
+      rel: pick(['canonical', 'alternate', 'alternate', 'x']), href: pick(urls), hrefRaw: pick(urls),
+      hreflang: pick(['', 'en', 'EN-us', 'x-default', 'X-Default', 'xx', 'zh-Hant-TW', 'aaa', 'zzz', 'e', 'nope', '-', 'en ', '\u00e9n', 'es-419', 'qaa', 'cmn']),
+      source: pick(['head', 'headers', 'body']), node: pick([null, node('link')]),
+    });
+    add('canonical', {LinkElements: many(4, link)});
+    add('hreflang', {LinkElements: many(4, link)});
+    const anchor = () => ({
+      rel: pick(['', '', 'nofollow', 'x nofollowx', 'NOFOLLOW']), href: pick(urls), rawHref: pick(urls), text: pick(links), role: pick(['', '', '', ' ', 'button']),
+      name: pick(['', '', '', ' ', 'x']), id: pick(['', '', 'x']), listeners: pick([undefined, [], [{type: 'click'}]]), textLang: pick([undefined, '', 'en', 'en-US', 'es', 'ja', 'zh', 'xx', 'EN']),
+      attributeNames: some(['href', 'target', 'download', 'ping', 'rel', 'hreflang', 'type', 'referrerpolicy', 'class'], x => x), node: node('a'),
+    });
+    const at = {...URLS, finalDisplayedUrl: pick([PAGE, PAGE, 'about:blank', 'chrome://version/', 'http://example.com/'])};
+    add('crawlable-anchors', {AnchorElements: many(3, anchor), URL: at});
+    add('link-text', {AnchorElements: many(3, anchor), URL: at});
+    const meta = () => ({name: pick(['robots', 'googlebot', 'bingbot', 'description', 'Robots', 'duckduckbot', 'archive.org_bot']), content: pick([undefined, listed(), listed(), ' x ']), property: '', node: node('meta')});
+    const headers = Object.fromEntries(some(['X-Robots-Tag', 'x-robots-tag', 'x'], name => [name, [listed(), listed()].slice(below(2)).join('\n')]));
+    const metas = many(4, meta);
+    add('meta-description', {MetaElements: metas});
+    add('is-crawlable', {MetaElements: metas, RobotsTxt: {status: 404, content: null}, DevtoolsLog: load(PAGE, 200, headers)});
+    // Requests in any order, also with events that do not fit.
+    const id = () => String(below(3));
+    const event = () => pick([
+      () => sent(id(), pick(urls), {type: pick(['Document', 'Document', 'Script', undefined]), frameId: pick(['F', 'G'])}),
+      () => sent(id(), pick(urls), {redirectResponse: response(pick(urls), 302)}),
+      () => received(id(), pick([PAGE, PAGE, ...urls]), pick([200, 404, 503]), {}),
+      () => finished(id()), () => failed(id()),
+      () => ({method: 'Page.frameDetached', params: {frameId: pick(['F', 'G']), reason: pick(['remove', 'swap'])}}),
+      () => ({method: 'Target.detachedFromTarget', params: {sessionId: 'S'}}),
+      () => ({method: 'Runtime.executionContextCreated', params: {context: {origin: pick(urls), name: pick(['', 'Ext'])}}}),
+    ])();
+    const log = [...(below(2) ? load() : []), ...many(9, () => ({...event(), ...(below(4) ? {} : {sessionId: 'S'})}))];
+    add('http-status-code', {DevtoolsLog: log});
+    add('entities', {DevtoolsLog: log, URL: {...URLS, mainDocumentUrl: pick(urls)}});
+  }
 }
 const audits = [];
 for (const {audit, artifacts} of cases) {
@@ -260,31 +305,58 @@ write('dates.json', DATES.map(text => ({text, time: Date.parse(text)})));
 // Whole reports. The settings of the artifacts must be those of the run, so a copy says that
 // these audits were asked for.
 const ONLY = ['canonical', 'crawlable-anchors', 'hreflang', 'http-status-code', 'is-crawlable', 'link-text', 'meta-description', 'robots-txt', 'structured-data'];
+// The run `changed` is `full` with these changes: frameworks, artifacts that are errors or
+// missing, no screenshot, and a page with a name of its own. `tests/lighthouse_audit.rs` has a
+// copy of them.
+const CHANGES = {
+  Stacks: ['react', 'x', 'wordpress', 'react'].map(id => ({detector: 'js', id, name: id})),
+  MetaElements: {
+    sentinel: '__LighthouseErrorSentinel', code: 'NO_FCP', stack: 'LighthouseError: NO_FCP\n    at x', properties: {},
+    cause: {sentinel: '__ErrorSentinel', message: 'inner', stack: 'Error: inner\n    at y'},
+  },
+  AnchorElements: {sentinel: '__ErrorSentinel', message: 'Protocol error (Runtime.evaluate): "gone"', stack: 'Error: gone\n    at z'},
+  RobotsTxt: undefined,
+  Accessibility: {sentinel: '__ErrorSentinel', message: 'axe', stack: 'Error: axe'},
+};
 if (!random) {
   const runs = path.join(fixtures, 'official/runs');
   const seo = path.join(fixtures, 'official/seo');
   fs.mkdirSync(seo, {recursive: true});
-  for (const name of fs.readdirSync(runs)) {
+  for (const name of [...fs.readdirSync(runs), 'changed']) {
+    const source = path.join(runs, name === 'changed' ? 'full' : name);
     for (const locale of ['en-US', 'zh-TW']) {
       const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-lighthouse-'));
       try {
         fs.mkdirSync(path.join(work, 'artifacts'));
-        for (const file of fs.readdirSync(path.join(runs, name, 'artifacts'))) {
-          let bytes = zlib.gunzipSync(fs.readFileSync(path.join(runs, name, 'artifacts', file)));
+        for (const file of fs.readdirSync(path.join(source, 'artifacts'))) {
+          let bytes = zlib.gunzipSync(fs.readFileSync(path.join(source, 'artifacts', file)));
           if (file === 'artifacts.json.gz') {
             const artifacts = JSON.parse(bytes);
             artifacts.settings.onlyAudits = ONLY;
+            if (name === 'changed') {
+              Object.assign(artifacts, CHANGES);
+              artifacts.settings.disableFullPageScreenshot = true;
+            }
             bytes = JSON.stringify(artifacts);
           }
           fs.writeFileSync(path.join(work, 'artifacts', file.replace(/\.gz$/, '')), bytes);
         }
-        const {url, flags, status} = JSON.parse(fs.readFileSync(path.join(runs, name, 'run.json')));
+        const {url, flags, status} = JSON.parse(fs.readFileSync(path.join(source, 'run.json')));
+        if (name === 'changed') flags.push('--disable-full-page-screenshot');
         const run = spawnSync(process.execPath, [path.join(lighthouse, 'cli/index.js'), url, ...flags,
           '-A=artifacts', `--only-audits=${ONLY}`, '--output=json', '--output=csv', '--output-path=out', `--locale=${locale}`],
         {cwd: work, env: {PATH: process.env.PATH, HOME: work, TZ: 'UTC'}, encoding: 'utf8'});
-        if (run.status !== status) throw new Error(`${name}: ${run.stderr}`);
+        if (run.status !== (name === 'changed' ? 1 : status)) throw new Error(`${name}: ${run.stderr}`);
         for (const kind of ['json', 'csv']) {
-          const bytes = fs.readFileSync(path.join(work, `out.report.${kind}`));
+          let bytes = fs.readFileSync(path.join(work, `out.report.${kind}`));
+          if (kind === 'json') {
+            // The calls of an error of this run name local files; rush has none (027 section 7.4).
+            const report = JSON.parse(bytes);
+            for (const audit of Object.values(report.audits)) {
+              if (audit.errorStack?.includes('file://')) audit.errorStack = audit.errorStack.split('\n')[0];
+            }
+            bytes = JSON.stringify(report, null, 2);
+          }
           fs.writeFileSync(path.join(seo, `${name}.${locale}.${kind}.gz`), zlib.gzipSync(bytes, {level: 9}));
         }
       } finally {
