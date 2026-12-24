@@ -72,15 +72,24 @@ impl<'a> Values<'a> {
         }
     }
 
-    fn of(&self, name: &str) -> Vec<&str> {
-        let found = self.found.get_or_init(|| {
+    fn has_values(&self) -> bool {
+        let own = !self.found().is_empty();
+        own || self.outer.is_some_and(Values::has_values)
+    }
+
+    fn found(&self) -> &HashMap<String, Vec<String>> {
+        self.found.get_or_init(|| {
             let mut found = Found::default();
             if let Some(list) = self.list {
                 found.program(list);
             }
             found.values
-        });
-        let mut values: Vec<&str> = found
+        })
+    }
+
+    fn of(&self, name: &str) -> Vec<&str> {
+        let mut values: Vec<&str> = self
+            .found()
             .get(name)
             .into_iter()
             .flatten()
@@ -93,6 +102,11 @@ impl<'a> Values<'a> {
     /// The words with the values in them, once for each combination. Nothing if no value
     /// is known. As in bash, a value without quotes is split at blanks.
     pub fn readings(&self, source: &[Word]) -> Vec<Vec<Option<String>>> {
+        if !ON.get() {
+            let more = self.has_values() || source.iter().any(|w| has_other(w));
+            WANTED.set(WANTED.get() || more);
+            return Vec::new();
+        }
         if over() {
             return Vec::new();
         }
@@ -278,6 +292,18 @@ impl Fields {
     fn words(self) -> Vec<Option<String>> {
         self.done.into_iter().chain(self.open).map(Some).collect()
     }
+}
+
+/// True if a word has another value in it, as in `${X:-word}`.
+fn has_other(parts: &[Part]) -> bool {
+    parts.iter().any(|part| match part {
+        Part::DQ(inner) => has_other(inner),
+        Part::Param(param) => matches!(
+            param.op,
+            ParamOp::Default { .. } | ParamOp::Assign { .. } | ParamOp::Alt { .. }
+        ),
+        _ => false,
+    })
 }
 
 /// Collects the values that are written literally.
@@ -580,6 +606,32 @@ fn program_word(word: &Word) -> Option<String> {
             _ => None,
         }
     })
+}
+
+thread_local! {
+    /// The judgement of the words as they are written comes first, without values.
+    static ON: Cell<bool> = const { Cell::new(true) };
+    static WANTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Judge without the values, and then with them if there were any to put in. The values
+/// are only one more reason to deny: with them on, what the guard reads and remembers on
+/// the way is not the same, so the first judgement must not see them.
+pub(super) fn second_look(judge: impl Fn() -> super::Verdict) -> super::Verdict {
+    let first = without(&judge);
+    if matches!(first, super::Verdict::Deny(_)) || !WANTED.get() {
+        return first;
+    }
+    first.join(judge())
+}
+
+/// `judge` with no values put in.
+pub(super) fn without<T>(judge: impl FnOnce() -> T) -> T {
+    let on = ON.replace(false);
+    WANTED.set(false);
+    let out = judge();
+    ON.set(on);
+    out
 }
 
 #[cfg(test)]

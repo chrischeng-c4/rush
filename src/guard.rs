@@ -3457,8 +3457,11 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
     if !list.reads_files() {
         return None;
     }
-    remote::new_judgement();
-    match Guard::first(list, false).sourced_by(list) {
+    let judge = || {
+        remote::new_judgement();
+        Guard::first(list, false).sourced_by(list)
+    };
+    match values::second_look(judge) {
         Verdict::Deny(why) => Some(why),
         Verdict::Runtime(what) => Some(format!(
             "{what}, and the command has syntax that rush cannot read ({}), so the guard cannot check it when it runs",
@@ -3469,6 +3472,14 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
 }
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
+    // the caller of `check_source` takes a `Runtime` for an `Allow`
+    if unrun {
+        return values::without(|| judge(prog, true));
+    }
+    values::second_look(|| judge(prog, false))
+}
+
+fn judge(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));

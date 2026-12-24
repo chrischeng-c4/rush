@@ -132,7 +132,7 @@ fn hides_word(set: String, command: &str) -> bool {
     let read = read_names(&assigned(&set), command, reads);
     let path = reads.path || read.contains("PATH");
     // a command that reads `PATH` can take such a name out of it
-    let set = if reads.all || path {
+    let set = if reads.all || path || takes_apart(command) {
         set
     } else {
         without_directories(&set)
@@ -156,11 +156,11 @@ fn hides_word(set: String, command: &str) -> bool {
     guard::completes_command(&readable, command)
 }
 
-/// The names and values of the assignments in `set`.
-fn assigned(set: &str) -> Vec<(&str, &str)> {
+/// The words of `set`, with their quoting.
+fn words(set: &str) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut escaped = false;
-    let words = set.split(|c: char| {
+    set.split(move |c: char| {
         if std::mem::take(&mut escaped) {
             return false;
         }
@@ -172,8 +172,12 @@ fn assigned(set: &str) -> Vec<(&str, &str)> {
             (None, _) => return matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|'),
         }
         false
-    });
-    words
+    })
+}
+
+/// The names and values of the assignments in `set`.
+fn assigned(set: &str) -> Vec<(&str, &str)> {
+    words(set)
         .filter_map(|word| word.split_once('='))
         .filter(|(name, _)| parser::is_name(name))
         .collect()
@@ -212,22 +216,61 @@ fn read_names(assigned: &[(&str, &str)], command: &str, reads: guard::Reads) -> 
 /// `set` without the names in `PATH` that have a `/` behind them. Such a name is no program:
 /// `/opt/git/bin` is not the `git` of a `make clean`.
 fn without_directories(set: &str) -> String {
-    let word = |word: &str| match word.strip_prefix("PATH=") {
-        Some(value) => {
-            let names = value.split('/').enumerate();
-            let last = value.matches('/').count();
-            // `a:/b/`: what is before the `:` ends another path
-            let kept = names.map(|(k, name)| match name.rsplit_once(':') {
-                Some((end, _)) if k < last => end,
-                None if k < last => "",
-                _ => name,
-            });
-            format!("PATH={}", kept.collect::<Vec<_>>().join("/"))
+    let mut out = String::new();
+    let mut done = 0;
+    for word in words(set) {
+        // the word of an assignment only: `PATH=` in a value of another is a part of that
+        let Some(value) = word.strip_prefix("PATH=") else {
+            continue;
+        };
+        let start = word.as_ptr() as usize - set.as_ptr() as usize;
+        let names = value.split('/').enumerate();
+        let last = value.matches('/').count();
+        // `a:/b/`: what is before the `:` ends another path
+        let kept = names.map(|(k, name)| match name.rsplit_once(':') {
+            Some((end, _)) if k < last => end,
+            None if k < last => "",
+            _ => name,
+        });
+        out.push_str(&set[done..start]);
+        out.push_str("PATH=");
+        out.push_str(&kept.collect::<Vec<_>>().join("/"));
+        done = start + word.len();
+    }
+    out.push_str(&set[done..]);
+    out
+}
+
+/// True if the command can get a name out of `PATH` without the name `PATH`: it can ask
+/// where a program is, or it can take a part of a value.
+fn takes_apart(command: &str) -> bool {
+    const LOOKUPS: &[&str] = &[
+        "which", "type", "whence", "where", "hash", "command", "commands", "path", "ENV",
+    ];
+    let looks_up = names(command)
+        .iter()
+        .any(|name| LOOKUPS.contains(&name.as_str()));
+    // `=name` is the file of a program in zsh
+    let equals = command
+        .split(|c: char| c.is_ascii_whitespace() || ";&|(){},<>".contains(c))
+        .any(|word| word.starts_with('='));
+    looks_up || equals || command.contains('`') || has_part_of_a_value(command)
+}
+
+/// `$(...)`, or an expansion that is more than the whole value: `${a%/x}`, `$a:h`, `$a[1]`.
+fn has_part_of_a_value(command: &str) -> bool {
+    command.match_indices('$').any(|(at, _)| {
+        let rest = &command[at + 1..];
+        let (braced, rest) = match rest.strip_prefix('{') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let after = &rest[name_len(rest)..];
+        match braced {
+            true => name_len(rest) == 0 || !after.starts_with('}'),
+            false => after.starts_with(['(', ':', '[']),
         }
-        None => word.to_string(),
-    };
-    let words: Vec<String> = set.split(' ').map(word).collect();
-    words.join(" ")
+    })
 }
 
 /// `s` after the first of `forms` that it starts with.
