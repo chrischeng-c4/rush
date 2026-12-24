@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::git::config::{has_executable_hook, EnvView};
+use crate::git::fallback::gate;
 use crate::git::index::{FileStat, IndexEntry, IndexFile};
 use crate::git::write::IndexLock;
 use crate::git::GitRepo;
@@ -127,9 +128,15 @@ impl Refresh {
             return Some(());
         }
         if file.index.has_untracked_cache
-            || repo.config.has_hooks_path
-            || repo.config.entries.contains_key("core.sharedrepository")
-            || has_executable_hook(&repo.common_dir, &["post-index-change"])
+            || gate(repo.config.has_hooks_path, "config-hooks-path")
+            || gate(
+                repo.config.entries.contains_key("core.sharedrepository"),
+                "config-shared",
+            )
+            || gate(
+                has_executable_hook(&repo.common_dir, &["post-index-change"]),
+                "hook",
+            )
             || !file.is_plain_file(&repo.git_dir)
         {
             // if git does not write, the next status would be given to it again

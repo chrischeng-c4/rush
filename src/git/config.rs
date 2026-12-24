@@ -6,6 +6,7 @@
 //! `log.showSignature=true`, `core.quotePath=false`, unknown `GIT_*` env vars,
 //! risky `.gitattributes`, etc.).
 
+use crate::git::fallback::gate;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -180,12 +181,12 @@ impl GitConfig {
 
         cfg.finalize();
 
-        if cfg.has_include
-            || cfg.has_fsmonitor
-            || cfg.has_diff_external
-            || cfg.log_show_signature
-            || cfg.quote_path_false
-            || cfg.has_unsupported_extensions
+        if gate(cfg.has_include, "config-include")
+            || gate(cfg.has_fsmonitor, "config-fsmonitor")
+            || gate(cfg.has_diff_external, "config-diff-external")
+            || gate(cfg.log_show_signature, "config-show-signature")
+            || gate(cfg.quote_path_false, "config-quote-path")
+            || gate(cfg.has_unsupported_extensions, "config-extensions")
         {
             return None;
         }
