@@ -514,6 +514,44 @@ fn an_audit_without_its_data_is_an_error() {
     );
 }
 
+/// Only `robots-txt` needs the content of robots.txt, and only after a good answer.
+#[test]
+fn a_missing_robots_txt_content_is_an_error_of_one_audit() {
+    for (change, errors) in [
+        ("", "{'robots-txt'}"),
+        ("; a['RobotsTxt']['status'] = 404", "set()"),
+        ("; a['RobotsTxt']['status'] = 503", "set()"),
+        ("; a['RobotsTxt']['status'] = None", "set()"),
+        ("; a['RobotsTxt']['errorMessage'] = 'x'", "set()"),
+    ] {
+        let (_fx, dir) = setup("lh-robots", "full", "is-crawlable,robots-txt");
+        damage(
+            &dir,
+            &format!(
+                "a['RobotsTxt'] = {{'status': 200}}; \
+                 a['Timing'] = [{{'name': 'x', 'startTime': 0.125, 'duration': -0.125, \
+                 'entryType': 'measure'}}]{change}"
+            ),
+        );
+        let out = lighthouse(
+            &dir,
+            "-A=artifacts --only-audits=is-crawlable,robots-txt --output=json --output-path=o.json",
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        python(
+            &format!(
+                "import json, sys\n\
+                 r = json.load(open(sys.argv[1]))\n\
+                 bad = {{k for k, a in r['audits'].items() if a['scoreDisplayMode'] == 'error'}}\n\
+                 assert bad == {errors}, bad\n\
+                 e = [e for e in r['timing']['entries'] if e['name'] == 'x'][0]\n\
+                 assert (e['startTime'], e['duration']) == (0.13, -0.13), e"
+            ),
+            &[&dir.join("o.json")],
+        );
+    }
+}
+
 /// JavaScript can cut a character in two, and so can any page.
 #[test]
 fn half_a_character_does_not_stop_the_report() {
