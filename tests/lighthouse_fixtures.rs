@@ -400,8 +400,15 @@ fn compare_reports_the_same_artifacts() {
     );
     // Where the files were read and written does not change a result.
     passes(compare(
-        "c=r['configSettings']; c['auditMode']='a'; c['gatherMode']='b'; c['output']=['json']",
+        "c=r['configSettings']; c['auditMode']='a'; c['gatherMode']='b'; c['output']=['json']; \
+         c['precomputedLanternData']={}; c['precomputedLanternDataPath']='c'; \
+         c['lanternDataOutputPath']='d'",
     ));
+    // Official Lighthouse on the command line always says `cli`.
+    fails_with(
+        compare("r['configSettings']['channel']='node'"),
+        "configSettings: channel",
+    );
     // `true` is not the number 1, on either side.
     fails_with(
         compare("r['audits']['is-on-https']['score']=True"),
@@ -449,4 +456,69 @@ fn compare_medians_uses_the_tolerances_of_the_spec() {
         compare("r['audits']['meta-description']['score']=1"),
         "meta-description",
     );
+}
+
+/// #172: rush audits a part of a report first.
+#[test]
+fn compare_can_look_at_some_audits_only() {
+    let fx = Fixture::new("lh-compare-only");
+    let official = Path::new(FIXTURES).join("official/runs/full/report.json.gz");
+    let report = gunzip(&official);
+    let other = fx.dir.join("other.json");
+    let compare_with = |only: &str, python: &str| {
+        // What a run with `--only-audits=canonical,link-text` has.
+        let part = "keep=['canonical','link-text']\n\
+            r['audits']={k:v for k,v in r['audits'].items() if k in keep}\n\
+            seo=r['categories']['seo']; seo['score']=0.5\n\
+            seo['auditRefs']=[a for a in seo['auditRefs'] if a['id'] in keep]\n\
+            r['categories']={'seo':seo}\n\
+            r['configSettings']['onlyAudits']=keep\n";
+        edited(&report, &other, &format!("{part}{python}"));
+        script(&[
+            "compare",
+            &format!("--only-audits={only}"),
+            official.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ])
+    };
+    let compare = |python: &str| compare_with("canonical,link-text", python);
+
+    passes(compare("pass"));
+    passes(compare(
+        "c=r['configSettings']; c['onlyCategories']=['seo']; c['skipAudits']=['x']",
+    ));
+    for (change, needle) in [
+        ("r['audits']['canonical']['score']=1", "canonical: score"),
+        (
+            "r['audits']['link-text']['details']={}",
+            "link-text: details",
+        ),
+        (
+            "del r['audits']['link-text']",
+            "link-text: only on one side",
+        ),
+        (
+            "r['categories']['seo']['auditRefs'][0]['weight']=9",
+            "category seo: auditRefs",
+        ),
+        ("del r['categories']['seo']", "category seo"),
+        (
+            "r['categories']['pwa']={'auditRefs':[{'id':'canonical'}]}",
+            "category pwa",
+        ),
+        ("r['runWarnings']=['x']", "runWarnings"),
+        (
+            "r['configSettings']['formFactor']='desktop'",
+            "configSettings",
+        ),
+        ("r['finalDisplayedUrl']='x'", "finalDisplayedUrl"),
+    ] {
+        fails_with(compare(change), needle);
+    }
+    // A name that neither side has is a mistake, not a success.
+    fails_with(
+        compare_with("canonical,no-such-audit", "pass"),
+        "no-such-audit",
+    );
+    fails_with(compare_with("", "pass"), "--only-audits");
 }
