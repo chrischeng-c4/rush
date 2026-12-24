@@ -752,4 +752,10 @@ mod tests {
             assert_eq!(judged(&script).0, Verdict::Allow, "{}", &script[..40]);
         }
     }
+
+    #[test]
+    fn a_long_chain_of_eval_ends() {
+        let chain = format!("{}:", "eval ".repeat(20_000));
+        assert!(super::reads(&chain).all);
+    }
 }
