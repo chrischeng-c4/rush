@@ -30,8 +30,9 @@
 語法樹不變。guard 遇到這些保留字時，找出後面真正的命令，用一般規則再判斷一次。原來的判斷保留，兩者取較嚴的結果。以前拒絕、現在放行的只有 `exec -la sudo true` 這種寫法：`sudo` 在這裡是 `true` 的顯示名稱，不會執行。
 
 - 只有沒加引號的字算保留字。`"repeat" 1 sudo` 在 zsh 裡是名為 `repeat` 的程式。
-- `{` 後面的命令到下一個 `}` 為止。`}` 後面是 `always`、`else`、`elif` 或大括號時繼續找，否則 `}` 可能只是參數（例如 bash 的 `echo } a`）。
-- 語法樹會在 `[[ a && b ]]` 的 `&&` 切開命令，所以 `]]` 後面的字也當成命令再判斷一次。
+- `{` 後面的命令到下一個 `}` 為止，再從 `}` 後面繼續找。
+- 語法樹會在 `if [[ a && b ]] 命令` 的 `&&`，以及 `if { a; b } 命令` 的 `;` 切開命令。所以 `]]` 與 `}` 後面的字也當成命令再判斷一次。
+- 上一項有一種誤擋：bash 與 sh 裡 `}` 可以只是參數，但 `echo } sudo true` 也會被拒絕，因為只看字面分不出來。緊接在 `}` 或 `]]` 後面的不是受管制的命令時，不受影響。
 - 換目錄與 `source` 的判斷也看得到這些命令，例如 `repeat 2 cd ..; rm f` 與 `repeat 1 . ./s.sh`。
 - 管線後面的 shell 先略過前綴（`command`、`exec`、`time`、`env` 等）再判斷。`command -v sh` 只印出名稱，不受影響。
 
@@ -40,6 +41,8 @@
 bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 sudo true` 在這兩個 shim 也會被拒絕。
 
 ## 不處理的情況
+
+前兩項見 [#263](https://github.com/chrischeng-c4/rush/issues/263)，第三項見 [#264](https://github.com/chrischeng-c4/rush/issues/264)。
 
 - 內容是字串、之後才執行：`trap '…' EXIT`、`emulate zsh -c '…'`。
 - 管線後面是複合命令或 `eval`：`… | { sh; }`、`… | (sh)`、`… | eval sh`。

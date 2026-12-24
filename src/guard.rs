@@ -302,10 +302,11 @@ fn pattern_name(words: &[Word]) -> bool {
 /// The commands that zsh finds in the words of a simple command and the parser does not:
 /// - after a reserved word that it does not know: `repeat 2 { a b }`, `time ! a`;
 /// - after a `}`: in `{ a } always { b; }` it takes the last one for the end of the
-///   first `{`;
+///   first `{`, and in `repeat 2 if { a; b } c` it ends a command at the `;`;
 /// - after a `]]`: in `repeat 2 if [[ x && y ]] a` it ends a command at the `&&`.
 ///
 /// The words as they are must be judged too: another shell can read them as arguments.
+/// Nothing here tells `echo } a` from the end of a block, so `a` is judged there too.
 fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
     fn bare(w: &Word) -> Option<&str> {
         match w.as_slice() {
@@ -318,9 +319,11 @@ fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
         let at = words.iter().skip(from).position(named);
         at.map_or(words.len(), |at| from + at)
     };
+    // the ends of what the parser has cut; a second `]]` is only an argument
+    let mut ends: &[&str] = &["}", "]]"];
     let mut i = match words.first().and_then(bare) {
         Some("coproc" | "repeat" | "time" | "nocorrect") => 0,
-        _ => next(0, &["}", "]]"]),
+        _ => next(0, ends),
     };
     // a brace so far: from there on only zsh can have these commands
     let mut braces = false;
@@ -335,27 +338,18 @@ fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
             }
             Some(
                 "coproc" | "nocorrect" | "!" | "always" | "if" | "then" | "elif" | "else" | "while"
-                | "until" | "do" | "]]",
+                | "until" | "do",
             ) => {}
-            Some("{") => braces = true,
-            Some("}") => {
-                let goes_on = matches!(
-                    words.get(i).and_then(bare),
-                    Some("always" | "elif" | "else" | "{" | "}")
-                );
-                if !braces && !goes_on {
-                    break; // an argument: `echo } a`
-                }
-                braces = true;
-            }
+            Some("]]") => ends = &["}"],
+            Some("{" | "}") => braces = true,
             // `repeat 2 if [[ x ]] a`
             Some("[[") => i = next(i, &["]]"]),
             Some("function") => i = next(i, &["{"]),
             _ => {
-                let end = next(i, &["}"]);
                 // without a brace before it, a `}` can be an argument in bash
-                found.push(&words[i - 1..if braces { end } else { words.len() }]);
-                i = end;
+                let end = if braces { next(i, &["}"]) } else { words.len() };
+                found.push(&words[i - 1..end]);
+                i = next(i, ends);
             }
         }
     }
@@ -369,8 +363,16 @@ enum Starts<'a> {
     Unknown,
     /// One of `RUNNERS`, with its arguments.
     Runner(Words<'a>),
-    /// Its base name, where its arguments start, and if one of `WRAPPERS` starts it.
-    Program(&'a str, usize, bool),
+    Program {
+        /// Its base name.
+        name: &'a str,
+        /// Where its arguments start.
+        args: usize,
+        /// One of `WRAPPERS` starts it.
+        wrapped: bool,
+        /// `command -v` only prints what the name stands for.
+        printed: bool,
+    },
 }
 
 struct Guard<'a> {
@@ -700,17 +702,6 @@ impl Travel {
     }
 }
 
-/// `command -v` and `command -V` only print what the name stands for.
-fn only_names(wrappers: Words) -> bool {
-    let command = wrappers
-        .iter()
-        .position(|w| w.as_deref() == Some("command"));
-    command.is_some_and(|at| {
-        let options = wrappers[at + 1..].iter().take_while(|w| is_option(w));
-        options.flatten().any(|o| o.contains(['v', 'V']))
-    })
-}
-
 fn changes_dir_name(name: &str) -> bool {
     matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval")
 }
@@ -978,8 +969,13 @@ impl<'a> Guard<'a> {
             Starts::Nothing => Verdict::Allow,
             Starts::Unknown => Verdict::Opaque,
             Starts::Runner(args) => self.scan(args),
-            Starts::Program(program, i, wrapped) => self.after_wrappers(&words[..i], || {
-                self.one_program(program, &words[i..], wrapped, indirect)
+            Starts::Program {
+                name,
+                args,
+                wrapped,
+                ..
+            } => self.after_wrappers(&words[..args], || {
+                self.one_program(name, &words[args..], wrapped, indirect)
             }),
         }
     }
@@ -987,6 +983,7 @@ impl<'a> Guard<'a> {
     fn starts(words: Words<'_>, all_env: bool) -> Starts<'_> {
         let mut i = 0;
         let mut wrapped = false;
+        let mut printed = false;
         loop {
             let word = match words.get(i) {
                 None => return Starts::Nothing,
@@ -1002,7 +999,12 @@ impl<'a> Guard<'a> {
                 return Starts::Runner(&words[i..]);
             }
             if !WRAPPERS.contains(&name) {
-                return Starts::Program(name, i, wrapped);
+                return Starts::Program {
+                    name,
+                    args: i,
+                    wrapped,
+                    printed,
+                };
             }
             wrapped = true;
             // options of the wrapper, and the value of an option that takes one
@@ -1011,6 +1013,7 @@ impl<'a> Guard<'a> {
                     break;
                 }
                 i += 1;
+                printed |= name == "command" && opt.contains(['v', 'V']);
                 let takes_value = matches!(
                     (name, opt.as_str()),
                     ("env", "-u" | "-C" | "-P" | "-S")
@@ -2077,13 +2080,19 @@ impl<'a> Guard<'a> {
         let words: Vec<Option<String>> = source.iter().map(literal).collect();
         if piped {
             // `... | sh`: the shell runs what the pipe gives it
-            if let Starts::Program(name, i, _) = Self::starts(&words, false) {
-                let script = words[i..].iter().any(|a| {
+            if let Starts::Program {
+                name,
+                args,
+                printed: false,
+                ..
+            } = Self::starts(&words, false)
+            {
+                let script = words[args..].iter().any(|a| {
                     a.as_ref()
                         .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
                 });
-                if SHELLS.contains(&name) && !script && !only_names(&words[..i]) {
-                    let name = words[i - 1].as_deref().unwrap_or(name);
+                if SHELLS.contains(&name) && !script {
+                    let name = words[args - 1].as_deref().unwrap_or(name);
                     return Verdict::Deny(format!(
                         "`{name}' runs what the pipe gives it; the guard cannot check it"
                     ));
