@@ -1,6 +1,6 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.4 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.5 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
 本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；rush 還不能稽核任何類別，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
 
@@ -117,17 +117,17 @@
 | [axe-core](https://github.com/dequelabs/axe-core/tree/v4.14.1) | 4.14.1 | **MPL-2.0**；另有 `LICENSE-3RD-PARTY.txt`（MIT 等） | 原檔內嵌 | 見 4.1 |
 | Lighthouse 的 `third-party/axe/valid-langs.js` | — | MPL-2.0 | 改寫或原檔 | 改寫後該檔維持 MPL-2.0 |
 | Lighthouse 的 `third-party/ard` | — | Apache-2.0（上游 [ards-project/ard-spec](https://github.com/ards-project/ard-spec) 也是） | 改寫 | 同 Apache-2.0 |
-| `third-party-web`（第三方網站清單） | 0.30.0 | MIT | 內嵌 nostats 資料 | 附聲明 |
+| `third-party-web`（第三方網站清單） | 0.30.0 | MIT | 內嵌 `dist/entities-nostats.json` 原檔、改寫查找 | 附聲明 |
 | `js-library-detector` | 6.7.0 | MIT | 原檔注入頁面 | 附聲明 |
 | `lighthouse-stack-packs` | 1.12.3 | Apache-2.0 | 內嵌 | 同 Apache-2.0 |
 | `speedline-core`、`image-ssim` | 1.5.0、0.2.0 | MIT | 改寫（Speed Index） | 附聲明 |
 | `jpeg-js` | 0.4.4 | BSD-3-Clause | 改寫或改用系統解碼 | 改寫時附聲明 |
 | `csp_evaluator` | 1.1.8 | Apache-2.0 | 改寫 | 同 Apache-2.0 |
 | `robots-parser`、`http-link-header` | 3.0.1、1.1.4 | MIT | 改寫 | 附聲明 |
-| `intl-messageformat`、`@formatjs/*` | 12.2.2、3.5.23 | BSD-3-Clause、MIT | 改寫 ICU 子集 | 附聲明 |
+| `intl-messageformat`、`@formatjs/*` | 12.2.2、3.5.23 | BSD-3-Clause、MIT | 只參考行為，不取用程式碼（7.2） | 不需要 |
 | web-features（`core/lib/baseline` 的資料） | 2026-12-03 的資料 | 套件內只有日期，沒有授權檔；[上游 repo](https://github.com/web-platform-dx/web-features) 是 Apache-2.0 | 內嵌 | 同 Apache-2.0 |
 | `tldts-icann`（判斷根網域，用於第三方分類與 `resource-summary`） | 7.6.10 | MIT | 內嵌資料、改寫查找 | 附聲明 |
-| `tldts-icann` 內的 [Public Suffix List](https://github.com/publicsuffix/list) 資料 | — | **MPL-2.0** | 內嵌 | 與 axe-core 相同的 MPL 義務（4.1） |
+| `tldts-icann` 內的 [Public Suffix List](https://github.com/publicsuffix/list) 資料 | commit `12c041c`（tldts v7.6.10 的 submodule） | **MPL-2.0** | 內嵌 ICANN 段的規則（7.1） | 與 axe-core 相同的 MPL 義務（4.1） |
 | `trace_engine/third_party/legacy-javascript` | — | 目錄內沒有授權檔；資料對照 core-js／Babel | 若改寫 | 移植前確認，確認不了就自行產生 |
 | `devtools-protocol` | 0.0.1774225 | BSD-3-Clause | 只有用它產生 CDP 型別時 | 附聲明 |
 | web-vitals | — | 13.9.1 **沒有用到**（原始碼與相依都沒有） | — | — |
@@ -156,7 +156,7 @@
    - MIT：colorjs.io（Lea Verou、Chris Lilley）、core-js-pure（Denis Pushkarev）、css-selector-parser（Dulin Marat）、doT.js（Laura Doktorova，含 aefxx 的 jQote2 部分）、emoji-regex（Mathias Bynens）、es6-iterator、event-emitter、lru-queue（Mariusz Nowak）、es6-promise（Yehuda Katz、Tom Dale、Stefan Penner 與貢獻者）、is-promise（Forbes Lindesay）、typedarray（Linden Research、Joshua Bell）、weakmap-polyfill（polygonplanet）。
    - ISC：d、es5-ext、es6-symbol、es6-weak-map、ext、memoizee、next-tick、timers-ext、type（Mariusz Nowak／@medikoo）。
 
-PSL 同樣處理：附上所用版本的原始清單，聲明 MPL-2.0。
+PSL 同樣處理：所用版本的原始清單放在 `third_party/ported/public-suffix-list-12c041c/`，隨原始碼散布，聲明 MPL-2.0。
 
 **採用注入原版。** 設定比照 `core/gather/gatherers/accessibility.js`（`wcag2a`、`wcag2aa` 加指定開關，`noHtml`、`elementRef`）。
 
@@ -278,15 +278,34 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 | 報告 CSS 與樣板 | 104,312 | 24,256 |
 | `en-US.json`（Lighthouse） | 253,426 | 44,250 |
 | zh-TW（Lighthouse 與 trace_engine） | 326,056 | 63,427 |
-| Public Suffix List（`tldts-icann` 的 trie） | 89,535 | 27,952 |
+| Public Suffix List 的 ICANN 規則 | 77,650 | 27,600（zlib） |
 | 授權與聲明文字（`--licenses` 要未壓縮） | — | 約 50,000（估計，不壓縮） |
-| third-party-web nostats | 107,902 | 23,355 |
+| third-party-web `entities-nostats.json` | 205,264 | 41,406（zlib） |
 | stack packs、library 偵測 | — | 約 32,500 |
 | 其他（trace_engine 字串、baseline、頁面函式） | — | 約 40,000（估計） |
 
-資料合計約 550 KB（含 zh-TW、PSL、聲明）。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。上限 +4 MB（[D7](#12-決定)）。
+資料合計約 570 KB（含 zh-TW、PSL、聲明）。1.4 版以前把 third-party-web 寫成 107,902 bytes，那是官方沒有用到的 `entities-httparchive-nostats.json`。全部 48 個語系檔合併約 2.5 MB（gzip）。程式碼估計 +1.5–2.5 MB。**合計 +2–3 MB**，含 en-US 與 zh-TW。上限 +4 MB（[D7](#12-決定)）。
 
 - **程式量（估計）**：CLI 與設定 2,500、CDP 與 Chrome 2,000、gatherer 3,500、非 insight 的 audit 6,000、insight 4,000、trace 處理 5,000、Lantern 3,500、Speed Index 與影像 1,000、ICU 與語系 1,000、報告 1,500，約 30,000 行 Rust（範圍 25,000–35,000），`tests/` 的測試另計。現有 `src/` 有 103 個 `.rs` 檔、95,924 行（含檔內的測試），約增加三成。依據是官方 `core/` 約 45,000 行 JS 加上實際會用到的 trace_engine。
+
+### 7.1 內嵌資料
+
+- 檔案在 `src/lighthouse/data/*.z`，由 `scripts/lighthouse-data.py` 產生並直接 commit。`src/lighthouse/data/sources.tsv` 每行記錄：檔名、來源、來源檔的 SHA-256、解壓後的 SHA-256。測試解壓後比對雜湊；沒有改過的檔案兩個雜湊相同。
+- `en-US.z`、`zh-TW.z`、`entities.z` 是上游原檔，沒有修改。
+- `suffixes.z` 是 PSL 的 ICANN 段：去掉註解、非 ASCII 的規則改成 punycode（查找的主機名稱已是 ASCII）、排序、一行一條。`*.X` 另加一條 `X`，和 `tldts-icann` 相同（例如 `kawasaki.jp` 本身也是公共後綴）。產生時和 `tldts-icann` 7.6.10 的規則比對，兩者要相同。
+- 只在用到時解壓；沒有執行 `lighthouse` 時不讀取。
+
+### 7.2 訊息與語言
+
+- 訊息以官方的鍵（`路徑 | 名稱`）查找。目前的語言沒有該訊息時用英文。zh-TW 比英文少 10 條，這時的結果和官方相同。
+- 只做官方訊息用到的 ICU 語法：`{名稱}`、`{名稱, number, bytes｜milliseconds｜seconds}`、`{名稱, plural, =N {…} other {…}}`、`#` 與引號。遇到其他語法時報錯，不輸出錯的文字；測試檢查兩個語言檔的每一條都能處理。
+- 數字格式在英文與繁體中文相同：千分位逗號，照最短的十進位表示四捨五入（`Intl.NumberFormat` 的行為）。
+
+### 7.3 URL
+
+- 依 [WHATWG URL](https://url.spec.whatwg.org/) 實作，結果和官方用的 `URL` 相同。固定案例由 Node 產生（`scripts/lighthouse-unit-cases.mjs`）。
+- 主機名稱含非 ASCII 字元或 `xn--` 時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。
+- 根網域照 `tldts` 的 `getDomain`；主機是 IP 或沒有根網域時用主機名稱本身。
 
 ## 8. 安裝了官方版時
 
@@ -331,7 +350,11 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 需要真視窗才能確認的行為，執行前先取得維護者同意。
 - 在有類別可以稽核之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號；`,panic` 測 panic。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
 
-**A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除輸入輸出路徑與 `output`）。這一層不需要 Chrome 與 Node，CI 可跑。
+**A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除 `auditMode`、`gatherMode`、`output`、`precomputedLanternData`、`precomputedLanternDataPath`、`lanternDataOutputPath`）。`channel` 要比：官方 CLI 固定是 `cli`。這一層不需要 Chrome 與 Node，CI 可跑。
+
+只比部分 audit 時用 `compare --only-audits=<清單>`：只比清單中的 audit；類別只比清單中的 `auditRefs`（含權重與群組），不比類別分數，因為兩邊的項目不同。`onlyAudits`、`onlyCategories`、`skipAudits` 也不比。清單中的 audit 必須兩邊都有，否則失敗。
+
+官方在 `-A` 時會檢查 artifacts 的設定和這次的設定相同（含 `onlyAudits`），不同就報錯。固定資料是完整收集的，所以部分比對前，測試在暫存複本把 `settings.onlyAudits` 改成同一份清單。
 
 **B. 端到端（發布前）。** 固定的本機頁面與本機伺服器，雙方都用 `--chrome-flags=--headless`；Lighthouse 13.9.1 與固定版本的 Chrome for Testing；同一台機器、交錯執行各 5 次、比中位數。要在閒置的機器上量：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
