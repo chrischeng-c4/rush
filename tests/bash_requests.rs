@@ -813,6 +813,8 @@ fn deletes_after_cd(
         fs::write(c.path(file), "keep").unwrap();
     }
     let link = |to: &str, at: &str| std::os::unix::fs::symlink(c.path(to), c.path(at)).unwrap();
+    fs::create_dir_all(c.path("work/work-dir")).unwrap();
+    fs::write(c.path("work/.git/index"), "keep").unwrap();
     link("outside/deep", "work/out-link");
     link("work/sub/deep", "work/in-link");
     link("outside", "work/sub/away");
@@ -905,5 +907,71 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
             let (ran, seen) = deletes_after_cd(runner, shell, target, rest, &[], "");
             assert!(ran, "{runner}: cd {target}; {rest}: {}", seen.stderr);
         }
+    }
+}
+
+#[test]
+fn a_cd_of_the_preamble_goes_where_it_goes_in_bash() {
+    let c = Case::new("cd-where");
+    for dir in [
+        "work/.hid",
+        "outside/.hid",
+        "outside/work-sub",
+        "work/work-sub",
+    ] {
+        fs::create_dir_all(c.path(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink(c.path("work"), c.path("outside/link")).unwrap();
+    let cdpath = c.path("outside");
+    let link = c.path("outside/link");
+    for (target, env) in [
+        (".hid", ("CDPATH", cdpath.as_str())),
+        ("work-sub", ("CDPATH", cdpath.as_str())),
+        ("../work-sub", ("PWD", link.as_str())),
+        ("./sub", ("PWD", link.as_str())),
+    ] {
+        let request = format!(
+            "cd {target} && eval '/bin/pwd -P' < /dev/null && pwd -P >| {}",
+            c.path("cwd")
+        );
+        let bash = c.run("/bin/bash", &["-c", &request], &[env]);
+        let want = c.outcome(&bash);
+        let rush = c.agent(&request, &[env]);
+        assert_eq!(
+            c.outcome(&rush),
+            want,
+            "cd {target} {env:?}: {}",
+            rush.stderr
+        );
+    }
+}
+
+#[test]
+fn only_a_snapshot_that_is_understood_leaves_cd_certain() {
+    // what a snapshot of Claude Code has: a hook word is only in the body of a function
+    let plain = "# Snapshot file\nunalias -a 2>/dev/null || true\n\
+                 add-zsh-hook () {\n\thooktypes=(chpwd precmd)\n}\n\
+                 alias -- ll='ls -l'\nsetopt nohashdirs\n";
+    let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", "rm ../a.txt", &[], plain);
+    assert!(ran, "{}", seen.stderr);
+    for snapshot in [
+        "'cd'() { builtin cd {T}/outside }",
+        "function foo cd { builtin cd {T}/outside }",
+        "functions[cd]='builtin cd {T}/outside'",
+        "if true; then cd() { builtin cd {T}/outside; }; fi",
+        "  source {T}/defs",
+        "alias -g XX={T}/outside/a",
+        "alias -- ll=ls; cd() { builtin cd {T}/outside }",
+    ] {
+        for runner in ["zsh", "shim"] {
+            let (ran, seen) =
+                deletes_after_cd(runner, "/bin/zsh", "sub", "rm ../a.txt", &[], snapshot);
+            assert!(!ran, "{runner}: {snapshot}: {}", seen.stderr);
+        }
+    }
+    // only files of the workspace, not a directory and not the files of git
+    for rest in ["rm -r ../work-dir", "rm ../.git/index", "rm ../.GIT/index"] {
+        let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", rest, &[], "");
+        assert!(!ran, "{rest}: {}", seen.stderr);
     }
 }
