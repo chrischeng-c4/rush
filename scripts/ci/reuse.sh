@@ -56,7 +56,7 @@ jq -e '
 checks=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=test%3A%20macOS&filter=all&per_page=100") ||
   run "cannot list the check runs of $head"
 check=$(jq -er '
-  select(.total_count <= 100)
+  select((.total_count | type) == "number" and .total_count <= 100)
   | [.check_runs[] | select(.app.id == 15368 and .name == "test: macOS")]
   | select(length > 0)
   | max_by(.id)
