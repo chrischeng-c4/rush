@@ -81,8 +81,10 @@
   - 來源或目的地以 `refs/` 開頭。
   - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。
   - 來源或目的地的分支是 symref。
-  - remote 已有的分支名稱和目的地衝突，例如已有 `a/b` 時推 `a`。
-  - remote 有 linked worktree（git 拒絕更新正在使用的分支）、有 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `transfer.hideRefs`、`receive.hideRefs`。全域設定也算。
+  - remote 已有的分支名稱和目的地衝突，例如已有 `a/b` 時推 `a`，或只有大小寫不同（`main` 與 `MAIN`、`Main/x`）。來源的大小寫也要和實際的分支相同。
+  - 名稱含非 ASCII 字元。git 依 `core.precomposeUnicode` 轉換後才使用。
+  - remote 有 linked worktree（git 拒絕更新正在使用的分支）或 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `core.sharedRepository`、任何 `receive.*` 或 `transfer.*`。全域設定也算。
+- `push` 的其他條件：remote 有 `post-update` 或 `reference-transaction` hook、本機有 `reference-transaction` hook、設定了 `protocol.allow` 或 `protocol.<名稱>.allow`、本機是 shallow clone 或有 `git replace` 與 grafts，以及不在工作目錄最上層而 remote 是相對路徑（git 從最上層算起），都交給 `git`。
 - 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
 ## 持有 lock 時收到 signal（[#197](https://github.com/chrischeng-c4/rush/issues/197)）
