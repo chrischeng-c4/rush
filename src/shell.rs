@@ -948,6 +948,7 @@ impl Shell {
     /// The value is the new exit status, if the action gives one.
     pub fn run_exit_trap(&mut self) -> Option<i32> {
         let cmd = self.traps.remove(&0)?;
+        signal::take_hangup();
         signal::set_exit_trap(false);
         let st = self.last_status;
         // zsh runs the action outside `eval`: `set -e` has its effect there, and a
@@ -987,8 +988,7 @@ impl Shell {
 
     /// End the shell if a hangup waits for the `EXIT` trap. See `signal::on_hangup`.
     fn check_hangup(&mut self) {
-        let hup = libc::SIGHUP;
-        if self.opts.zsh && signal::pending(hup) && !self.traps.contains_key(&hup) {
+        if signal::hung_up() {
             self.hang_up();
         }
     }
@@ -1186,7 +1186,11 @@ impl Shell {
     fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<bool, Flow> {
         let open_to =
             |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
-                let src = sys::open(path, flags | libc::O_CLOEXEC, 0o666);
+                let open = || sys::open(path, flags | libc::O_CLOEXEC, 0o666);
+                let Ok(src) = signal::interruptible(open) else {
+                    sh.restore(std::mem::take(saved));
+                    sh.hang_up()
+                };
                 if src < 0 {
                     zsh::file_err(None, path, sys::errno());
                     return false;

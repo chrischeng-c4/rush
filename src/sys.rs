@@ -59,6 +59,9 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
             crate::signal::leave_if_hung_up();
             continue;
         }
+        if n == 0 {
+            crate::signal::leave_if_hung_up();
+        }
         return n;
     }
 }

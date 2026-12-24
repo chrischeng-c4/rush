@@ -100,16 +100,28 @@ extern "C" fn on_signal(signal: libc::c_int) {
     note(signal);
 }
 
-extern "C" fn on_hangup(signal: libc::c_int) {
+/// A hangup came to a shell that stands for zsh and has no trap for it, so the shell ends as
+/// soon as it can run its `EXIT` trap. A signal with a trap of its own is only in `PENDING`.
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
+/// What the script did with SIGALRM, while a hangup needs the signal.
+static mut ALARM: std::mem::MaybeUninit<libc::sigaction> = std::mem::MaybeUninit::uninit();
+
+extern "C" fn on_hangup(_: libc::c_int) {
     if !EXIT_TRAP.load(Ordering::Relaxed) {
         end_now();
     }
-    if !pending(signal) {
-        note(signal);
+    if !hung_up() {
+        unsafe { libc::sigaction(libc::SIGALRM, std::ptr::null(), (&raw mut ALARM).cast()) };
+        HUNG_UP.store(true, Ordering::Relaxed);
+        wake();
         TICKS.store(0, Ordering::Relaxed);
         set(libc::SIGALRM, on_tick as extern "C" fn(_) as usize, 0);
         set_timer(TICK_MICROSECONDS);
     }
+}
+
+pub fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::Relaxed)
 }
 
 fn end_now() -> ! {
@@ -129,6 +141,8 @@ extern "C" fn on_tick(_: libc::c_int) {
     if TICKS.fetch_add(1, Ordering::Relaxed) >= MOST_TICKS {
         end_now();
     }
+    // the shell could be in `take_all` when the hangup came
+    wake();
 }
 
 fn set_timer(microseconds: libc::suseconds_t) {
@@ -143,18 +157,25 @@ fn set_timer(microseconds: libc::suseconds_t) {
     unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) };
 }
 
-/// The shell runs the `EXIT` trap for the hangup now. The trap has the time that it needs, and
+/// The shell runs the `EXIT` trap now. If a hangup came, the trap has the time that it needs, and
 /// another hangup ends neither it nor, as in zsh, a program that it starts.
 pub fn take_hangup() {
+    if !hung_up() {
+        return;
+    }
     set_timer(0);
     unsafe {
-        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::sigaction(
+            libc::SIGALRM,
+            (&raw const ALARM).cast(),
+            std::ptr::null_mut(),
+        );
         let mut hangup: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut hangup);
         libc::sigaddset(&mut hangup, libc::SIGHUP);
         libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, std::ptr::null_mut());
     }
-    take(libc::SIGHUP);
+    HUNG_UP.store(false, Ordering::Relaxed);
 }
 
 /// What `interruptible` was doing did not end: a hangup came.
@@ -181,9 +202,10 @@ pub fn interruptible<T>(run: impl FnOnce() -> T) -> Result<T, HungUp> {
     })
 }
 
-/// For a system call that a signal interrupted, before it starts again.
+/// For a system call that a signal interrupted, before it starts again, and for the end of the
+/// input: the hangup can have ended the program that wrote it.
 pub fn leave_if_hung_up() {
-    if LEAVES.get() && pending(libc::SIGHUP) && EXIT_TRAP.load(Ordering::Relaxed) {
+    if hung_up() && LEAVES.get() {
         resume_unwind(Box::new(HungUp));
     }
 }

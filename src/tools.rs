@@ -2607,6 +2607,8 @@ fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
             tv_nsec: sleep_ns.max(200_000),
         };
         unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+        // as in zsh, the program goes on
+        crate::signal::leave_if_hung_up();
     }
 }
 

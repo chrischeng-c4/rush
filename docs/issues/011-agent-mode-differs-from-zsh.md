@@ -105,9 +105,11 @@ zsh 自己收到 signal：
 
 - 啟動時已經被忽略的 HUP（例如 `nohup`）仍然忽略。
 - `trap - HUP` 恢復成狀態 1；`trap - QUIT` 恢復成系統預設。
-- 沒有 `EXIT` trap 時立刻結束。有的時候，Rush 停下正在等待的事（外部程式、`read`、`sleep`、`$( )`、內建工具的輸入），還原重導後執行 trap。內建工具不會拿讀到一半的資料繼續做事，例如 `xargs rm`。
-- HUP 到達後 1 秒內還不能執行 trap 時（例如內建工具正在做很久的計算），直接以狀態 1 結束，不執行 trap。zsh 會立刻執行。
-- HUP 觸發的 `EXIT` trap 執行時，HUP 被封鎖，trap 啟動的程式也是。
+- 沒有 `EXIT` trap 時立刻結束。有的時候，Rush 停下正在等待的事（外部程式、`read`、`sleep`、`timeout`、`$( )`、內建工具的輸入、開啟 fifo 的重導），還原重導後執行 trap。內建工具不會拿讀到一半的資料繼續做事，例如 `xargs rm`。
+- HUP 到達後 1 秒內還不能執行 trap 時（例如內建工具正在做很久的計算，或寫入沒有人讀的 pipe），直接以狀態 1 結束，不執行 trap。zsh 會立刻執行。
+- HUP 觸發的 `EXIT` trap 執行時，HUP 被封鎖，trap 啟動的程式也是。這時其他 signal 的 trap 在 zsh 不執行，在 Rush 會執行；一般的 `EXIT` trap 裡兩者都會執行。
+- 內建工具讀到但還沒輸出的資料不會寫出，例如 `cat` 讀 pipe 到一半；zsh 已經寫出。
+- 使用者自己的 `HUP` trap 和其他 signal 的 trap 一樣：目前的指令做完後執行，shell 繼續。
 - 原生 git 持有 lock 時收到 HUP，先移除 lock 再結束（#197）。
 - subshell 不沿用外層的 trap，signal 恢復成上表的處理。原本 Rush 的 subshell 會吃掉這些 signal。
 

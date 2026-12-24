@@ -782,14 +782,6 @@ fn a_hangup_ends_rush_while_it_waits() {
         "cat fifo",
         "echo a >fifo",
     ];
-    assert_eq!(
-        unsafe {
-            let fifo = shells.env.fx.dir.join("fifo");
-            let fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-            libc::mkfifo(fifo.as_ptr(), 0o600)
-        },
-        0
-    );
     let mut bad = Vec::new();
     for mode in [Mode::Agent, Mode::Shim("zsh")] {
         for wait_for in waits {
@@ -857,7 +849,8 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
         return;
     };
     for script in [
-        "trap 'echo al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 60",
+        // zsh runs no other trap in this one after a hangup, and rush does: no output there
+        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 60",
         "trap '' ALRM; trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo bye\" EXIT; \
          echo ready; sleep 60",
         "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 60",
@@ -871,6 +864,15 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
 
 /// The output between `ready` and the end of the shell, and the status. `None`: it did not end.
 fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String, Option<i32>) {
+    // one of its own: what the last shell started can still wait for the other end
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("fifo{}", RUNS.fetch_add(1, Ordering::Relaxed));
+    let fifo = shells.env.fx.dir.join(&name);
+    if script.contains("fifo") {
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    let script = &script.replace("fifo", &name);
     let mut cmd = shells.command(mode, by_rush, script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let [read, write] = pipe();
@@ -917,15 +919,12 @@ fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String,
         libc::read(out.as_raw_fd(), rest.as_mut_ptr().cast(), rest.len())
     };
     drop((read, write));
-    // the same for what waits for the other end of the fifo
-    let fifo = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(shells.env.fx.dir.join("fifo"));
-    if fifo.is_ok() {
-        std::thread::sleep(Duration::from_millis(20));
+    if fifo.exists() {
+        // The same for what waits for the other end of the fifo. Not closed before the test ends:
+        // what zsh started can be late.
+        let both = File::options().read(true).write(true).open(&fifo).unwrap();
+        std::mem::forget(both);
     }
-    drop(fifo);
     let rest = &rest[..n.max(0) as usize];
     (String::from_utf8_lossy(rest).into_owned(), status)
 }
