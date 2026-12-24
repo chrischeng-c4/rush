@@ -762,13 +762,12 @@ fn in_this_shell(words: Words) -> Words {
     rest
 }
 
-/// Options of `bash` and `zsh` that are a word. `bash` takes them with one `-` too.
+/// Options of `bash` that are a word. It takes them with one `-` too.
 const LONG_OPTIONS: &[&str] = &[
     "debug",
     "debugger",
     "dump-po-strings",
     "dump-strings",
-    "emulate",
     "help",
     "init-file",
     "login",
@@ -798,8 +797,18 @@ struct ShellOptions {
 }
 
 /// The options can be between `-c` and its string (`sh -c -e -- 'a'`), and `+c` is `-c`.
+/// A word that only looks like a long option is letters: `-rcfile` has a `c` in zsh, and
+/// in bash after a short option.
 fn shell_options(shell: &str, args: Words) -> ShellOptions {
+    let bash = matches!(shell, "bash" | "sh");
+    let named = matches!(shell, "zsh" | "ksh");
+    // zsh: a name for `-s`
+    let is_input_name = |name: &str| {
+        let name = name.replace('_', "");
+        shell == "zsh" && name.eq_ignore_ascii_case("shinstdin")
+    };
     let mut found = ShellOptions::default();
+    let mut short = false;
     while let Some(Some(a)) = args.get(found.operand) {
         if !a.starts_with(['-', '+']) {
             break;
@@ -808,30 +817,39 @@ fn shell_options(shell: &str, args: Words) -> ShellOptions {
         if a == "-" || a == "--" || (a == "+" && shell == "zsh") {
             break;
         }
-        // zsh also has `+-emulate`
-        let long = a.strip_prefix("--").or_else(|| a.strip_prefix("+-"));
-        let name = long.or_else(|| {
-            let name = &a[1..];
-            LONG_OPTIONS.contains(&name).then_some(name)
-        });
-        if let Some(name) = name {
+        let mut letters = &a[1..];
+        let long = match a.strip_prefix("--") {
+            Some(name) => Some(name),
+            None if shell == "zsh" => a.strip_prefix("+-"),
+            None => (bash && !short && a.starts_with('-') && LONG_OPTIONS.contains(&letters))
+                .then_some(letters),
+        };
+        if let Some(name) = long {
             found.prints |= matches!(name, "version" | "help");
             // `fish --command`
             found.command |= name.starts_with("command");
+            found.input |= is_input_name(name);
             found.operand += usize::from(matches!(name, "rcfile" | "init-file" | "emulate"));
             continue;
         }
-        let mut letters = &a[1..];
-        if shell == "zsh" {
+        short = true;
+        if named {
             // the rest of the word is the name of the option, if there is any
             if let Some((before, name)) = letters.split_once('o') {
                 letters = before;
+                let next = args.get(found.operand).and_then(Option::as_deref);
+                found.input |= is_input_name(if name.is_empty() {
+                    next.unwrap_or_default()
+                } else {
+                    name
+                });
                 found.operand += usize::from(name.is_empty());
             }
         } else {
             found.operand += letters.matches(['o', 'O']).count();
         }
-        found.command |= letters.contains('c');
+        // ksh has no `+c`
+        found.command |= letters.contains('c') && (shell != "ksh" || a.starts_with('-'));
         found.input |= letters.contains('s');
     }
     found
@@ -853,7 +871,9 @@ fn emulate_script(args: Words<'_>) -> Option<&Option<String>> {
 /// input gives it.
 fn reads_input(shell: &str, args: Words) -> bool {
     let options = shell_options(shell, args);
-    if options.command || options.prints {
+    // dash runs the string and then its input
+    let string_only = options.command && !(shell == "dash" && options.input);
+    if string_only || options.prints {
         return false;
     }
     match args.get(options.operand) {
