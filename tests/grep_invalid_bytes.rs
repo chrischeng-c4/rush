@@ -292,6 +292,31 @@ fn files_and_folders() {
     }
 }
 
+/// A named set has letters that are not ASCII, so rush alone would miss a match.
+#[test]
+fn named_sets() {
+    let fx = fixture("031-sets");
+    let forms = [
+        "-n '[[:alpha:]]'",
+        "-c '[[:alpha:]]a'",
+        "-v 't[[:alpha:]]'",
+        "-on 't[[:alpha:]]'",
+        "-onE '[[:alnum:]]+t'",
+        "-nE '[^[:alpha:]]a|^[[:space:]]'",
+        "-iq 'T[[:lower:]]a'",
+    ];
+    check(&fx.dir, UTF8, true, &forms, "GREP < in");
+    check(&fx.dir, "C", true, &forms, "GREP < in");
+    check_as(
+        &fx.dir,
+        UTF8,
+        false,
+        &forms,
+        "cat in | GREP | cat",
+        "GREP < in; true",
+    );
+}
+
 /// With a NUL in the first 32 KB, `grep` takes each byte for one character.
 #[test]
 fn input_with_a_nul() {
