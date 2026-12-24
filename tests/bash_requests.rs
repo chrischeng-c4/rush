@@ -553,3 +553,43 @@ fn a_cd_of_the_preamble_counts_when_zsh_runs_the_command() {
         }
     }
 }
+
+#[test]
+fn the_c_locale_counts_bytes_in_every_form() {
+    as_in_bash(
+        "bytes",
+        &[
+            "v=é; printf %s \"${v:0:1}\" | od -An -tx1",
+            "v=é; printf %s \"${v:1}\" | od -An -tx1",
+            "v=é; printf %s \"${v#?}\" | od -An -tx1",
+            "v=é; printf %s \"${v%?}\" | od -An -tx1",
+            "v=aé; printf %s \"${v##a?}\" | od -An -tx1",
+            "v=éa; printf %s \"${v%%?a}\" | od -An -tx1",
+            "v=é; printf %s \"${v/?/x}\" | od -An -tx1",
+            "v=é; printf %s \"${v//?/x}\"",
+            "v=中文; echo \"[${v:$((${#v}-3))}]\"",
+            "v=aébéc; echo \"${v#*é}\" \"${v%é*}\" \"${v/é/e}\"",
+        ],
+    );
+    // the bash shim has the same unit
+    let c = Case::new("bytes-shim");
+    fs::create_dir_all(c.path("shims")).unwrap();
+    std::os::unix::fs::symlink(RUSH, c.path("shims/bash")).unwrap();
+    for command in [
+        "v=中文; echo \"[${v:$((${#v}-3))}]\"",
+        "v=é; printf %s \"${v#?}\" | od -An -tx1",
+    ] {
+        let want = c.run("/bin/bash", &["-c", command], &[]);
+        let got = c.run(&c.path("shims/bash"), &["-c", command], &[]);
+        assert_eq!(
+            (got.code, got.stdout),
+            (want.code, want.stdout),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_in_a_variable_is_left_to_bash() {
+    as_in_bash("cd-word", &["x=-; cd $x; pwd", "x=-; cd \"$x\"; pwd"]);
+}
