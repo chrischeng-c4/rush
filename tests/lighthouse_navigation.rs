@@ -169,8 +169,23 @@ fn same_as_official(name: &str) {
     let server = Server::start();
     let args = arguments(name, &server.port);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let began = std::time::Instant::now();
     let out = e.lighthouse(&args).output().unwrap();
+    let took = began.elapsed().as_millis();
     let stdout = text(&out.stdout);
+    let times: String = stdout
+        .split("\"timing\"")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .filter(|l| {
+            ["startTime", "\"name\"", "duration"]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .map(|l| l.trim().to_string() + " ")
+        .collect();
+    common::skipped(&format!("TIMES {name} {took} {times}"));
     assert!(
         stdout.starts_with('{'),
         "{name}: no report: {}",
