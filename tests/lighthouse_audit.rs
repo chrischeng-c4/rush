@@ -453,7 +453,8 @@ os.chdir(sys.argv[1])
 a, log = (json.load(open(n)) for n in ("artifacts.json", "devtoolslog.json"))
 {change}
 json.dump(a, open("artifacts.json", "w"))
-json.dump(log, open("devtoolslog.json", "w"))
+if log is not None:
+    json.dump(log, open("devtoolslog.json", "w"))
 "#
     );
     python(&program, &[&dir.join("artifacts")]);
@@ -473,6 +474,11 @@ fn damaged_artifacts_write_no_report() {
         "log = [None]",
         "log = [{'method': 'Network.requestWillBeSent'}]",
         "log = [{'method': 'Network.requestWillBeSent', 'params': {'requestId': '1'}}]",
+        "[e['params'].pop('initiator') for e in log if e['method'] == 'Network.requestWillBeSent']",
+        "[e['params'].update(response=None) for e in log if e['method'] == 'Network.responseReceived']",
+        "log += [{'method': 'Network.dataReceived', 'params': None}]",
+        "log += [{'method': 'Runtime.executionContextCreated', 'params': {'context': {}}}]",
+        "a['DevtoolsLog'] = {}; os.remove('devtoolslog.json'); log = None",
         "a['PageLoadError'] = {'sentinel': '__LighthouseErrorSentinel', 'code': 'FROM_THE_FUTURE'}",
         "a['X'] = {'y': [{'sentinel': '__LighthouseErrorSentinel', 'code': 'FROM_THE_FUTURE'}]}",
     ] {
@@ -488,6 +494,40 @@ fn damaged_artifacts_write_no_report() {
         assert_eq!(names(&dir), ["artifacts"], "{change}");
         assert!(!dir.join("artifacts/lhr.report.json").exists(), "{change}");
     }
+}
+
+/// What official Lighthouse does not read in the log cannot stop the report. A server chooses
+/// the names of its headers, so they can look like a saved error.
+#[test]
+fn a_log_with_unknown_events_is_read() {
+    for change in [
+        "log += [{'method': 'Network.policyUpdated'}, 'x', 1, [], {}]",
+        "[e['params']['response']['headers'].update(sentinel='__LighthouseErrorSentinel', code='X') \
+         for e in log if e['method'] == 'Network.responseReceived']",
+    ] {
+        let (_fx, dir) = setup("lh-events", "full", "canonical");
+        damage(&dir, change);
+        let out = lighthouse(&dir, CANONICAL);
+        assert_eq!(out.status.code(), Some(0), "{change}: {}", text(&out.stderr));
+    }
+}
+
+/// Without this a page could write over the start of a line of the log.
+#[test]
+fn a_message_cannot_return_to_the_start_of_its_line() {
+    let (_fx, dir) = setup("lh-return", "full", "canonical");
+    damage(
+        &dir,
+        "a['PageLoadError'] = {'sentinel': '__LighthouseErrorSentinel', 'code': 'NOT_HTML', \
+         'stack': 's', 'properties': {'mimeType': 'x\\rFAKE'}}",
+    );
+    let out = lighthouse(&dir, CANONICAL);
+    assert_eq!(out.status.code(), Some(1));
+    let error = text(&out.stderr);
+    assert!(
+        error.contains("xFAKE") && !error.contains('\r'),
+        "{error:?}"
+    );
 }
 
 /// An artifact without what its audit reads: the audit is an error, as in official Lighthouse.
