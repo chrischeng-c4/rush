@@ -109,13 +109,15 @@ const READS: &[&str] = &[
     "git diff",
     "git grep in",
 ];
+/// Older versions of git put one space more between the columns.
+const LIST: &str = "git worktree list | tr -s ' '";
 /// The last ones change the repository, so that the commands before see it as it was.
 const WRITES: &[&str] = &[
     "git add f",
     "git diff --name-only",
     "git push -q ../r.git main",
     "git worktree add -q -b new ../new",
-    "git worktree list",
+    LIST,
 ];
 
 /// A name, what is done before, the folder of the commands, and what is before each command.
@@ -187,7 +189,8 @@ fn results(
         return all;
     }
     // the settings can be broken, so the index is read with others
-    let script = "for dir in w/.git p/.git/modules/sub; do
+    let script = "for dir in w/.git p/.git/modules/sub real o/.bare; do
+            test -d $dir || continue
             cp -R $dir plain; rm -f plain/config.worktree
             printf '[core]\\n\\tbare = false\\n' >plain/config
             GIT_DIR=$PWD/plain git ls-files -s; rm -rf plain
@@ -286,6 +289,13 @@ fn every_way_to_name_another_work_tree_is_left_to_git() {
                 "",
             ),
             Case(
+                "no value, in a linked worktree",
+                "git worktree add -q ../lw; echo in lw >../lw/f
+                printf '[core]\\n\\tworktree\\n' >>.git/config",
+                "lw",
+                "",
+            ),
+            Case(
                 "no value, then the same folder",
                 "printf '[core]\\n\\tworktree\\n\\tWorkTree = ..\\n' >>.git/config",
                 "w",
@@ -305,6 +315,14 @@ fn every_way_to_name_another_work_tree_is_left_to_git() {
                 "",
             ),
             Case("bare", "git config core.bare true", "w", ""),
+            Case("bare as a number", "git config core.bare 2", "w", ""),
+            Case(
+                "a file that names a bare .git",
+                "git config core.bare true; mkdir ../o; echo 'gitdir: ../w/.git' >../o/.git
+                echo in o >../o/f",
+                "o",
+                "",
+            ),
             Case(
                 "bare with a work tree",
                 "git config core.worktree ..; git config core.bare true",
@@ -359,6 +377,74 @@ fn a_bare_repository_with_a_work_tree_is_left_to_git() {
         &["git log --format=%s", "git branch"],
         true,
         &[Case("without", "git push -q ../r.git main", "r.git", "")],
+    );
+}
+
+/// Rush does not follow the link, and must not go on to the repository around it.
+#[test]
+fn a_link_to_the_repository_is_left_to_git() {
+    check(
+        "link",
+        SHORT,
+        false,
+        &[Case(
+            "in another repository",
+            "mkdir in; echo in in >in/f; mv ../p/.git ../real; ln -s ../../real in/.git",
+            "w/in",
+            "",
+        )],
+    );
+}
+
+/// `.bare` with the repository, a `.git` that names it, and the work trees next to them.
+#[test]
+fn a_folder_around_a_bare_repository_has_no_work_tree() {
+    let setup = "git push -q ../r.git main; mkdir ../o ../o/d; echo in o >../o/f
+        mv ../r.git ../o/.bare; echo 'gitdir: ./.bare' >../o/.git
+        git -C ../o worktree add -q main main; echo in main >../o/main/f";
+    for (tag, dir) in [("around-bare", "o"), ("below-bare", "o/d")] {
+        check(
+            tag,
+            &[
+                "git rev-parse HEAD",
+                "git rev-parse --git-dir",
+                "git rev-parse --git-common-dir",
+                "git rev-parse --is-inside-work-tree",
+                "git rev-parse --is-bare-repository",
+                "git branch",
+                // also the name of a folder, but there are no files without a work tree
+                "git log --format=%s main",
+                "git show --stat --format=%s HEAD",
+                "git ls-tree HEAD",
+                LIST,
+            ],
+            true,
+            &[Case("native", setup, dir, "")],
+        );
+        check(
+            &format!("{tag}-git"),
+            &[
+                "git rev-parse --show-toplevel",
+                "git status --short",
+                "git diff",
+                "git diff HEAD",
+                "git grep in",
+                "git add f",
+            ],
+            false,
+            &[Case("left to git", setup, dir, "")],
+        );
+    }
+    check(
+        "beside-bare",
+        &[
+            "git rev-parse --show-toplevel",
+            "git diff",
+            "git branch",
+            LIST,
+        ],
+        true,
+        &[Case("in a work tree", setup, "o/main", "")],
     );
 }
 
@@ -420,6 +506,7 @@ fn the_same_folder_stays_native() {
             "git diff --name-only",
         ],
         true,
+        // the other commands: issue 292
         &[Case(
             "linked worktree of a bare repository",
             "git worktree add -q ../lw; echo in lw >../lw/f; git config core.bare true",
@@ -432,7 +519,7 @@ fn the_same_folder_stays_native() {
 #[test]
 fn a_submodule_stays_native() {
     // Left out: the text of these two is not the one of git, see issue 292.
-    let known = ["git rev-parse --git-dir", "git worktree list"];
+    let known = ["git rev-parse --git-dir", LIST];
     // Left out: the submodule has a remote of its own.
     let all = [READS, WRITES].concat().into_iter();
     let commands: Vec<&str> = all
@@ -452,6 +539,7 @@ fn a_submodule_stays_native() {
             ),
         ],
     );
+    // clean, because rush has another letter than git for a change in it, see issue 292
     check(
         "around",
         &["git status --short", "git log --format=%s"],
