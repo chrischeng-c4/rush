@@ -91,9 +91,13 @@ impl Fixture {
     /// A whole tool request: the outer shell, then the prefix. The login shell sets
     /// `PATH`, so the stand-ins may not be first: no command here may need the guard.
     fn request(&self, command: &str) -> Output {
+        let args = ["-c", "-l", &self.outer(command)];
+        self.run(&self.path("shims/zsh"), &args, &[])
+    }
+
+    fn outer(&self, command: &str) -> String {
         let prefix = quote(&self.path("shims/rush-agent"));
-        let outer = format!("{RESTORE}{prefix} {}", quote(&self.inner(command)));
-        self.run(&self.path("shims/zsh"), &["-c", "-l", &outer], &[])
+        format!("{RESTORE}{prefix} {}", quote(&self.inner(command)))
     }
 
     /// Only the inner layer, with the stand-ins first in `PATH`.
@@ -249,7 +253,37 @@ fn each_process_names_its_layer() {
     let (rows, _) = starts(&f, || {
         f.run(&f.path("shims/rush-agent"), &[&unknown], &[]);
     });
-    assert_eq!(rows[0], "fallback_zsh request");
+    assert_eq!(rows, ["fallback_zsh request", "fallback_zsh request"]);
+}
+
+/// The bash shim looks at the outer shell with its usual rules.
+#[test]
+fn a_bash_outer_shell_is_not_a_request() {
+    let f = Fixture::new();
+    let daemon = f.start();
+    let request = |command: &str| {
+        let args = ["-c", "-l", &f.outer(command)];
+        f.run(&f.path("shims/bash"), &args, &[])
+    };
+    assert_eq!(request("echo a").stdout, b"a\n");
+    wait_requests(&f, "total=1 rush_inproc=1 outer=1");
+    // the guard stops it there, for a word that it cannot check: the prefix never starts
+    let out = request("echo rm");
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    wait_requests(&f, "total=2 rush_inproc=1 blocked=1 outer=1");
+    daemon.stop();
+}
+
+/// The comparison of a trial runs the request in a child, and once more in zsh.
+#[test]
+fn a_compared_request_is_counted_once() {
+    let f = Fixture::new();
+    let daemon = f.start();
+    let args = ["-c", "-l", &f.outer("echo a")];
+    let out = f.run(&f.path("shims/zsh"), &args, &[("RUSH_AGENT_COMPARE", "1")]);
+    assert_eq!(out.stdout, b"a\n");
+    wait_requests(&f, "total=1 rush_inproc=1 outer=1 bypass=1");
+    daemon.stop();
 }
 
 #[test]
@@ -376,13 +410,16 @@ fn a_blocked_command_is_one_request() {
 fn a_request_that_goes_to_the_shim_is_counted_once() {
     let f = Fixture::new();
     let daemon = f.start();
-    let inv = f.inner("typeset -u v=a; echo $v");
-    for prefix in [f.path("shims/rush-agent"), String::new()] {
-        let vars = [("CLAUDE_CODE_SHELL_PREFIX", prefix.as_str())];
-        f.run(&f.path("shims/rush-agent"), &[&inv], &vars);
+    let unsupported = f.inner("typeset -u v=a; echo $v");
+    let unknown = format!("nosuch; {}", f.inner("echo a"));
+    for inv in [unsupported, unknown] {
+        for prefix in [f.path("shims/rush-agent"), String::new()] {
+            let vars = [("CLAUDE_CODE_SHELL_PREFIX", prefix.as_str())];
+            f.run(&f.path("shims/rush-agent"), &[&inv], &vars);
+        }
     }
-    wait(|| field(&f.stats(&["--json"]), "total_calls") == 4.0);
-    assert_eq!(f.requests(&["--json"]), "total=2 fallback=2");
+    wait(|| field(&f.stats(&["--json"]), "total_calls") == 8.0);
+    assert_eq!(f.requests(&["--json"]), "total=4 fallback=4");
     daemon.stop();
 }
 

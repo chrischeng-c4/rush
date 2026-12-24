@@ -187,7 +187,7 @@ Claude Code starts one tool request through several shells, and each start of ru
 | `layer` | Process | Record |
 |---|---|---|
 | `request` | `rush-agent`, or a `zsh` or `bash` shim when `CLAUDE_CODE_SHELL_PREFIX` does not name rush, that gets the command of a tool request | One for each request |
-| `outer` | The `zsh` or `bash` shim that only starts `rush-agent`. It restores the working directory and always goes to the login shell | At most one for each request |
+| `outer` | The `zsh` or `bash` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell; the `bash` shim looks at it with its usual rules | At most one for each request |
 | `bypass` | A shim that sees `RUSH_SHIM_BYPASS=1`. Mostly the second half of a fallback, when `SHELL` is the shim | None, or one or more |
 | absent | All other starts: a hook, the status line, a script, a shim that a tool starts, and every client before this field | |
 
@@ -200,9 +200,11 @@ Claude Code starts one tool request through several shells, and each start of ru
 - `total` is the sum of the five fields after it. `m1` and `m2` are the same shares as M1 and M2, but of `total`. `outer` and `bypass` are not in `total`. The login shell of the outer layer still starts for a request that counts as `rush_ext`.
 - The object is absent when the window has no record with a layer, for example with an old client or an old daemon. `rush stats` then shows `requests: N/A`. An old client is never counted as a request, so in a mixed period the shares are those of the new clients only.
 - M1, M2 and all other fields are as before. They still count every record.
-- A request that replaces itself keeps its PID. If a second record with `request` arrives for a PID whose first one is still open, the last one counts. A forked child, such as a subshell, sends no layer.
+- A request that replaces itself keeps its PID. If a second record with `request` arrives for a PID whose first one is still open, the last one counts. A forked child, such as a subshell, sends no layer. The child that runs the request for `RUSH_AGENT_COMPARE=1` does.
+- When the guard stops the outer shell, the prefix never starts, so that record is a `blocked` request and not an `outer` one.
+- Two setups that Claude Code and Rusterm do not make count a request twice: a prefix that is another program and starts `rush-agent` as a child, and `RUSH_AGENT_COMPARE=1` without an outer shell while `SHELL` is the shim.
 - The field has one of three fixed names. The daemon ignores any other value. No command, path or argument is added.
-- The reason of the outer record is `the outer shell of a tool request`. Before, it was `the form of the invocation is not known`, which now only means a form that rush cannot read.
+- The reason of the outer record of the `zsh` shim is `the outer shell of a tool request`. Before, it was `the form of the invocation is not known`. That one now means a form that rush cannot read, or an outer shell whose prefix is not rush.
 
 ### Interpreting CPU and route counters
 

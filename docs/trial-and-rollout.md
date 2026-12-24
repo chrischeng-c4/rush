@@ -71,7 +71,7 @@ Use the [route counters](daemon.md#interpreting-cpu-and-route-counters) to pick 
 
 ## 4. Snapshot Version Check (After Claude Code Upgrades)
 
-Check the invocation format separately from snapshot contents. If `the form of the invocation is not known` increases, compare the outer login shell and inner prefix independently. The outer shell has its own reason, `the outer shell of a tool request`, so the first reason now means a form that rush cannot read ([records of one tool request](daemon.md#records-of-one-tool-request)). The [Claude Code 2.1.348 example](issues/020-claude-prefix-fallbacks.md) uses `--agent-coverage` on synthetic inputs and shows how one request can appear in multiple fallback counters.
+Check the invocation format separately from snapshot contents. If `the form of the invocation is not known` increases, compare the outer login shell and inner prefix independently. The outer `zsh` has its own reason, `the outer shell of a tool request`, so the first reason now means a form that rush cannot read ([records of one tool request](daemon.md#records-of-one-tool-request)). The [Claude Code 2.1.348 example](issues/020-claude-prefix-fallbacks.md) uses `--agent-coverage` on synthetic inputs and shows how one request can appear in multiple fallback counters.
 
 When Claude Code updates, `~/.claude/shell-snapshots/snapshot-zsh-*.sh` may update its `function grep`. Run:
 
