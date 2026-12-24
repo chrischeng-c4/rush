@@ -40,13 +40,19 @@ impl Held {
     }
 }
 
-/// Removes the locks, and then lets the signal end rush as it does without a handler.
-extern "C" fn on_signal(signal: libc::c_int) {
+/// For a handler that ends rush. The handler here is set only where the action is the default.
+/// Async-signal-safe.
+pub fn remove_held_locks() {
     for slot in &HELD {
         if let Some(held) = unsafe { slot.load(Ordering::SeqCst).as_ref() } {
             held.remove();
         }
     }
+}
+
+/// Removes the locks, and then lets the signal end rush as it does without a handler.
+extern "C" fn on_signal(signal: libc::c_int) {
+    remove_held_locks();
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         // the signal is blocked until the handler returns

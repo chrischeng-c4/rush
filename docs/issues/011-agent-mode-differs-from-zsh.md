@@ -94,7 +94,7 @@ rush 能得到完全相同結果的形式就自己執行。其他形式在任何
 
 - zsh 的名稱要大寫，可以有 `SIG`；bash 和 sh 不分大小寫。bash 列出時有 `SIG`，zsh 和 sh 沒有。
 - `KILL`、`STOP` 可以設定，但不會執行。`CHLD` 在這三個 shell 都不會因前景程式結束而執行，所以 Rush 只記下來，不改 signal 的處理方式。`WINCH` 在 zsh 也是。
-- 由錯誤的記憶體存取等造成的 SEGV、BUS、ILL、FPE、TRAP 不執行 trap，直接以該 signal 結束。handler 返回後會重複同一個錯誤，不會停。
+- Rush 自己的錯誤造成 SEGV、BUS、ILL、FPE、TRAP 時，handler 一返回就會重複同一個錯誤。macOS 的 `siginfo_t` 分不出這是錯誤還是 `kill` 送的，所以同一個 signal 在 trap 執行前重複超過 1000 次時，恢復系統預設，讓 Rush 以該 signal 結束。
 
 zsh 自己收到 signal：
 
@@ -112,6 +112,7 @@ zsh 自己收到 signal：
 還不相同的：
 
 - zsh 在 `trap 'x' CHLD` 後用 `wait` 等背景工作時會執行 trap；Rush 不會。
+- `trap '' X` 之後，zsh 的 `( )`、`$( )` 和 `&` 不再忽略 X，pipeline 裡的 `{ }` 仍然忽略。Rush 和 bash 一樣都繼續忽略。
 - agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
 
 ### 已知的限制

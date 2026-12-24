@@ -8,6 +8,7 @@ use crate::builtins;
 use crate::parser;
 use crate::pattern;
 use crate::raw;
+use crate::signal;
 use crate::sys::{self, Io};
 use crate::tools;
 use crate::zsh;
@@ -15,7 +16,6 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStringExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum Flow {
     Break(u32),
@@ -82,40 +82,6 @@ pub struct Opts {
 
 pub type Saved = Vec<(i32, i32)>;
 
-const NSIG: usize = 32;
-#[allow(clippy::declare_interior_mutable_const)]
-const FALSE: AtomicBool = AtomicBool::new(false);
-static PENDING: [AtomicBool; NSIG] = [FALSE; NSIG];
-static ANY_PENDING: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(sig: libc::c_int) {
-    if (sig as usize) < NSIG {
-        PENDING[sig as usize].store(true, Ordering::Relaxed);
-        ANY_PENDING.store(true, Ordering::Relaxed);
-    }
-}
-
-pub fn catch_signal(sig: i32) {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        libc::sigaction(sig, &sa, std::ptr::null_mut());
-    }
-}
-
-/// True once for each time the signal arrived since the last call.
-pub fn take_signal(sig: i32) -> bool {
-    PENDING[sig as usize].swap(false, Ordering::Relaxed)
-}
-
-/// Whether the signal arrived and its trap has not run yet.
-#[cfg(target_os = "macos")]
-pub fn signal_pending(sig: i32) -> bool {
-    PENDING[sig as usize].load(Ordering::Relaxed)
-}
-
 /// A job of the interactive shell: one process group.
 pub struct Job {
     pub id: usize,
@@ -126,10 +92,6 @@ pub struct Job {
     pub stopped: bool,
     /// Terminal modes of the job at the time it stopped.
     tmodes: Option<libc::termios>,
-}
-
-pub fn clear_sigint() {
-    PENDING[libc::SIGINT as usize].store(false, Ordering::Relaxed);
 }
 
 struct EnvP {
@@ -714,13 +676,18 @@ impl Shell {
                         // reads from (command substitution) must not stop: the shell would wait for ever.
                         libc::signal(libc::SIGTSTP, libc::SIG_DFL);
                     }
-                    for sig in self.traps.keys() {
-                        if *sig > 0 {
-                            libc::signal(*sig, libc::SIG_DFL);
-                        }
-                    }
                 }
             }
+            if self.opts.zsh {
+                signal::reset(libc::SIGQUIT, true);
+            }
+            for (sig, action) in &self.traps {
+                let keep = action.is_empty() && !self.reset_sigs;
+                if *sig > 0 && !keep {
+                    signal::reset(*sig, self.opts.zsh);
+                }
+            }
+            signal::set_exit_trap(false);
             self.traps.clear();
             self.jobs.clear();
             self.job_table.clear();
@@ -824,7 +791,7 @@ impl Shell {
             self.job_table.push(job);
             // the rest of the command list does not run
             self.pending_stop = true;
-            ANY_PENDING.store(true, Ordering::Relaxed);
+            signal::wake();
         } else if let Some(j) = self.job_table.iter_mut().find(|j| j.pids.contains(&pid)) {
             if !j.stopped {
                 j.stopped = true;
@@ -981,6 +948,7 @@ impl Shell {
     /// The value is the new exit status, if the action gives one.
     pub fn run_exit_trap(&mut self) -> Option<i32> {
         let cmd = self.traps.remove(&0)?;
+        signal::set_exit_trap(false);
         let st = self.last_status;
         // zsh runs the action outside `eval`: `set -e` has its effect there, and a
         // message names no line of `eval`
@@ -1002,6 +970,25 @@ impl Shell {
             Err(Flow::Exit(s)) => Some(s),
             Err(Flow::Abort(s)) if self.opts.zsh => Some(s),
             _ => None,
+        }
+    }
+
+    /// SIGHUP in a shell that stands for zsh: the `EXIT` trap runs, and no other command.
+    fn hang_up(&mut self) -> ! {
+        self.last_status = 1;
+        // the trap runs inside `eval`, where the shell was
+        self.exits_in_eval = true;
+        let st = self.run_exit_trap().unwrap_or(1);
+        self.finish_telem(st);
+        sys::exit_process(st & 0xff)
+    }
+
+    /// End the shell if a hangup waits for the `EXIT` trap. See `signal::on_hangup`.
+    fn check_hangup(&mut self) {
+        let hup = libc::SIGHUP;
+        if self.opts.zsh && signal::pending(hup) && !self.traps.contains_key(&hup) {
+            signal::take(hup);
+            self.hang_up();
         }
     }
 
@@ -1030,6 +1017,7 @@ impl Shell {
         let mut st: libc::c_int = 0;
         let mut nudged = 0;
         loop {
+            self.check_hangup();
             let flags = if self.interactive { libc::WUNTRACED } else { 0 };
             let r = unsafe { libc::waitpid(pid, &mut st, flags) };
             if r < 0 {
@@ -1084,8 +1072,7 @@ impl Shell {
             if self.interactive && sig == libc::SIGINT {
                 // the terminal showed `^C` with no line break
                 sys::write_all(2, b"\n");
-                PENDING[libc::SIGINT as usize].store(true, Ordering::Relaxed);
-                ANY_PENDING.store(true, Ordering::Relaxed);
+                signal::note(libc::SIGINT);
             }
             128 + sig
         } else {
@@ -1093,20 +1080,20 @@ impl Shell {
         }
     }
 
+    /// Run the traps of the signals that arrived.
     fn check_traps(&mut self) -> Result<(), Flow> {
-        ANY_PENDING.store(false, Ordering::Relaxed);
+        self.check_hangup();
+        let arrived = signal::take_all();
         if std::mem::take(&mut self.pending_stop) {
             return Err(Flow::Abort(128 + libc::SIGTSTP));
         }
-        for (sig, pending) in PENDING.iter().enumerate().skip(1) {
-            if pending.swap(false, Ordering::Relaxed) {
-                if let Some(cmd) = self.traps.get(&(sig as i32)).cloned() {
-                    let st = self.last_status;
-                    self.eval_str(&cmd)?;
-                    self.last_status = st;
-                } else if sig as i32 == libc::SIGINT && self.interactive {
-                    return Err(Flow::Abort(130));
-                }
+        for sig in arrived {
+            if let Some(cmd) = self.traps.get(&sig).cloned() {
+                let st = self.last_status;
+                self.eval_str(&cmd)?;
+                self.last_status = st;
+            } else if sig == libc::SIGINT && self.interactive {
+                return Err(Flow::Abort(130));
             }
         }
         Ok(())
@@ -1364,7 +1351,7 @@ impl Shell {
         let mut st = 0;
         for item in &prog.items {
             st = self.run_item(item)?;
-            if ANY_PENDING.load(Ordering::Relaxed) {
+            if signal::any_pending() {
                 self.check_traps()?;
             }
         }
@@ -1373,6 +1360,10 @@ impl Shell {
 
     /// Like `run_program`, but the last command may replace this process.
     pub fn run_program_tail(&mut self, prog: &Program) -> R {
+        if self.opts.zsh {
+            // the shim of zsh starts here, and the agent mode in `zsh::start`
+            signal::start_zsh();
+        }
         let n = prog.items.len();
         let mut st = 0;
         for (i, item) in prog.items.iter().enumerate() {
@@ -1381,7 +1372,7 @@ impl Shell {
             } else {
                 st = self.run_item(item)?;
             }
-            if ANY_PENDING.load(Ordering::Relaxed) {
+            if signal::any_pending() {
                 self.check_traps()?;
             }
         }
@@ -1481,6 +1472,9 @@ impl Shell {
         let mut last_ran = false;
         let mut neg = false;
         for (i, (is_and, p)) in ao.rest.iter().enumerate() {
+            if signal::any_pending() {
+                self.check_traps()?;
+            }
             if (st == 0) == *is_and {
                 let is_last = i + 1 == n;
                 if !is_last {

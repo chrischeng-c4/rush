@@ -38,6 +38,7 @@ mod raw;
 mod regex;
 mod rollout;
 mod shell;
+mod signal;
 mod sys;
 mod text;
 mod tools;

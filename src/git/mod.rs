@@ -9,6 +9,7 @@ pub mod config;
 pub mod fallback;
 pub mod index;
 mod lock;
+pub use lock::remove_held_locks;
 pub mod objects;
 pub mod read;
 pub mod refresh;

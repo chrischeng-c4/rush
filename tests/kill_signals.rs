@@ -450,6 +450,13 @@ fn kill_reads_its_arguments_as_zsh() {
             "kill -0 01000000; echo $?",
             "kill -0 0x5f5e100; echo $?",
             "kill -0 1000000 abc 1000001; echo $?",
+            "kill -0 99999999999999; echo $?",
+            "kill -0 -; echo $?",
+            "kill -0 -1000000; echo $?",
+            "kill -0 -- -1000000; echo $?",
+            "kill -n +0 1000000; echo $?",
+            "kill -n ' 0' 1000000; echo $?",
+            "kill -n 0 --; echo $?",
             "kill 1000000 -SEGV; echo $?",
         ]
         .map(String::from),
@@ -576,6 +583,14 @@ fn trap_knows_every_signal() {
             "trap 'echo x' IOT; echo $?; trap",
             "trap 'echo x' CLD; echo $?; trap",
             "trap - NOSUCH; echo $?",
+            "trap 'echo x' SIGEXIT; echo $?; trap - EXIT",
+            "trap 'echo x' exit; echo $?; trap - EXIT",
+            "trap 'echo x' 01; echo $?; trap",
+            "trap 'echo x' -1; echo $?; trap",
+            "trap 'echo x' ''; echo $?; trap",
+            "trap 'echo x' SIG; echo $?; trap",
+            "trap 'echo x' SIG1; echo $?; trap",
+            "trap 'echo x' 99; echo $?; trap",
             "trap 'echo x' segv int SIGusr1; echo $?; trap",
             "trap 'echo x' 11 10 6; echo $?; trap",
             "trap 'echo x' USR2; trap - USR2; kill -USR2 $$; echo $?",
@@ -596,13 +611,18 @@ fn trap_knows_every_signal() {
             "trap '' USR1; sh -c 'kill -USR1 $$; echo in'; echo $?",
             // a subshell does not have the trap
             "trap 'echo x' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?",
-            "trap '' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?",
             "trap 'echo x' USR1; (sh -c 'kill -USR1 $PPID; sleep 0.2'; echo in); echo $?",
         ]
         .map(String::from),
     );
     let scripts: Vec<&str> = scripts.iter().map(|s| s.as_str()).collect();
     shells.compare(&MODES[1..], &scripts, None);
+    // bash and sh keep on ignoring a signal in a subshell
+    shells.compare(
+        &[Mode::Shim("bash"), Mode::Shim("sh")],
+        &["trap '' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?"],
+        None,
+    );
 }
 
 /// One word that is a name resets the signal. sh takes only a number there.
