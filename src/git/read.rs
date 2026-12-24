@@ -1653,37 +1653,36 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
-    if mailmap_needs_git(repo, format.as_ref()) {
+    let path_spec = rev_arg.filter(|s| s.contains(':') && !s.contains("^{") && !s.contains("@{"));
+    if mailmap_needs_git(repo, path_spec.is_none() && prints_names(format.as_ref())) {
         return None;
     }
 
     // Case 1: `git show <rev>:<path>` (with no diff/format flags)
-    if let Some(spec) = rev_arg {
-        if spec.contains(':') && !spec.contains("^{") && !spec.contains("@{") {
-            if no_patch || stat || name_only || format.is_some() {
-                return None;
-            }
-            let oid = repo.store.resolve_rev(spec).ok()??;
-            let obj = repo.store.read_object(&oid).ok()?;
-            match obj.kind {
-                ObjType::Blob => return ok_result(obj.data),
-                ObjType::Tree => {
-                    let entries = parse_tree(&obj.data).ok()?;
-                    let mut out = Vec::new();
-                    out.extend_from_slice(b"tree ");
-                    out.extend_from_slice(spec.as_bytes());
-                    out.extend_from_slice(b"\n\n");
-                    for e in entries {
-                        out.extend_from_slice(&e.name);
-                        if e.is_tree() {
-                            out.push(b'/');
-                        }
-                        out.push(b'\n');
+    if let Some(spec) = path_spec {
+        if no_patch || stat || name_only || format.is_some() {
+            return None;
+        }
+        let oid = repo.store.resolve_rev(spec).ok()??;
+        let obj = repo.store.read_object(&oid).ok()?;
+        match obj.kind {
+            ObjType::Blob => return ok_result(obj.data),
+            ObjType::Tree => {
+                let entries = parse_tree(&obj.data).ok()?;
+                let mut out = Vec::new();
+                out.extend_from_slice(b"tree ");
+                out.extend_from_slice(spec.as_bytes());
+                out.extend_from_slice(b"\n\n");
+                for e in entries {
+                    out.extend_from_slice(&e.name);
+                    if e.is_tree() {
+                        out.push(b'/');
                     }
-                    return ok_result(out);
+                    out.push(b'\n');
                 }
-                _ => return None,
+                return ok_result(out);
             }
+            _ => return None,
         }
     }
 
@@ -3014,10 +3013,18 @@ impl PrettySpec {
     }
 }
 
-/// Whether git has to run `log` or `show` because of a mailmap (issue 297). It changes only
-/// the names of the formats that are not a line of `%`, but git reads it for each of them, and
+/// A mailmap changes the names of the formats that are not a line of `%`.
+fn prints_names(format: Option<&PrettySpec>) -> bool {
+    matches!(
+        format,
+        None | Some(PrettySpec::Short | PrettySpec::Medium | PrettySpec::Full | PrettySpec::Fuller)
+    )
+}
+
+/// Whether git has to run `log` or `show` because of a mailmap (issue 297). `names` tells
+/// whether the command prints a name that it changes. Git reads it before every command, and
 /// tells when it cannot.
-fn mailmap_needs_git(repo: &GitRepo, format: Option<&PrettySpec>) -> bool {
+fn mailmap_needs_git(repo: &GitRepo, names: bool) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     let mut settings = ["mailmap.file", "mailmap.blob"].iter();
     if gate(
@@ -3026,10 +3033,6 @@ fn mailmap_needs_git(repo: &GitRepo, format: Option<&PrettySpec>) -> bool {
     ) {
         return true;
     }
-    let names = matches!(
-        format,
-        None | Some(PrettySpec::Short | PrettySpec::Medium | PrettySpec::Full | PrettySpec::Fuller)
-    );
     let needs_git = match &repo.work_tree {
         Some(top) => {
             // Git does not follow a link here.
@@ -3164,7 +3167,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         i += 1;
     }
 
-    if mailmap_needs_git(repo, format.as_ref()) {
+    if mailmap_needs_git(repo, prints_names(format.as_ref())) {
         return None;
     }
 
