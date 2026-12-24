@@ -4714,38 +4714,37 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
 }
 
 /// Give a call with an option after `-c` that rush does not support to the real shell:
-/// `raw[at]` is the first one. The guard looks at every argument from there to the
-/// command, so an option that the real shell reads in another way hides nothing.
+/// `raw[at]` is the first one. The guard looks at every argument from there to the last
+/// one that can be the command.
 #[cold]
 fn exec_with_options(dialect: Dialect, raw: &[std::ffi::OsString], at: usize) -> ! {
     let reason = "unsupported shell flag after -c";
-    let last = command_after_options(dialect, raw, at);
+    let last = last_possible_command(raw, at);
     for arg in raw.iter().take(last + 1).skip(at + 1) {
         check_unrun(dialect, &raw::text(arg.as_bytes()), reason);
     }
     exec_real_shell(dialect, raw, reason);
 }
 
-/// Where the real shell finds the command, when `raw[i]` is an option. It can be past the
-/// end: then there is no command.
-fn command_after_options(dialect: Dialect, raw: &[std::ffi::OsString], mut i: usize) -> usize {
-    while let Some(arg) = raw.get(i) {
+/// The last argument that a shell can take as the command, when `raw[at]` is an option.
+/// It can be past the end. Shells differ in which options take the next argument
+/// (`-oNAME` is one option in zsh and has an `o` for bash, `-O` is a switch in zsh), and
+/// the `sh` of the system can be any of them. So an option may take from none to one
+/// argument for each `o` and `O` in it, and every argument in reach is read as an option
+/// if it looks like one.
+fn last_possible_command(raw: &[std::ffi::OsString], at: usize) -> usize {
+    let mut last = at;
+    let mut i = at;
+    while i <= last {
+        let Some(arg) = raw.get(i) else { break };
         let a = arg.as_bytes();
-        if a == b"-" || a == b"--" {
-            return i + 1;
-        }
-        if !matches!(a.first(), Some(b'-' | b'+')) {
-            break;
+        if matches!(a.first(), Some(b'-' | b'+')) {
+            let names = a.iter().filter(|c| matches!(c, b'o' | b'O')).count();
+            last = last.max(i + 1 + names);
         }
         i += 1;
-        // the names of `-o` and `-O` are arguments of their own; in zsh only that of an
-        // `-o` at the end is one
-        i += match dialect {
-            Dialect::Zsh => usize::from(a.ends_with(b"o") && a.get(1) != Some(&b'-')),
-            Dialect::Sh | Dialect::Bash => a.iter().filter(|c| matches!(c, b'o' | b'O')).count(),
-        };
     }
-    i
+    last
 }
 
 /// The guard's rules for a command that goes to the real shell without a look at what
