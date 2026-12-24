@@ -11,3 +11,7 @@ navigator.locks.request('held', () => new Promise(() => {}));
 new SharedWorker(URL.createObjectURL(new Blob([''], {type: 'text/javascript'})));
 new RTCPeerConnection().createDataChannel('held');
 addEventListener('unload', () => {});
+// A worker that fails: its stack is part of the console messages.
+new Worker('/worker.js');
+// With `no-store`, this gives the reason why the page is not kept.
+new WebSocket('ws://127.0.0.1:1/');

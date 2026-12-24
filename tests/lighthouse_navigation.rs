@@ -570,3 +570,38 @@ fn every_artifact_of_this_issue_is_compared_or_has_a_reason() {
         assert!(owned.contains(name), "{name}");
     }
 }
+
+/// What `compare-artifacts` says of a recorded run and a copy that `change` (Python, on
+/// `text`, the JSON) made of it.
+fn compared_with(change: &str) -> Output {
+    let fx = Fixture::new("lha-compare");
+    let recorded = format!("{FIXTURES}/official/gatherers/gatherers/artifacts/artifacts.json.gz");
+    let copy = fx.dir.join("copy.json");
+    let program = format!(
+        "import gzip, re, sys\ntext = gzip.open(sys.argv[1], 'rt').read()\nnew = {change}\n\
+         assert new != text\nopen(sys.argv[2], 'w').write(new)"
+    );
+    let made = command("/usr/bin/python3")
+        .args(["-I", "-c", &program, &recorded])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    python(&["compare-artifacts", &recorded, copy.to_str().unwrap()])
+}
+
+/// The Chrome of a machine can be newer than the recorded one.
+#[test]
+fn artifacts_of_a_newer_chrome_compare_equal() {
+    let out = compared_with("text.replace('Chrome/159.', 'Chrome/160.')");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// The values of ids differ from run to run; that there are ids does not.
+#[test]
+fn artifacts_without_their_ids_compare_different() {
+    for key in ["lhId", "scriptId", "styleSheetId", "nodeId"] {
+        let out = compared_with(&format!("re.sub(r'\"{key}\":', '\"uniqueId\":', text)"));
+        assert!(!out.status.success(), "{key}");
+    }
+}
