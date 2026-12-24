@@ -370,7 +370,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 不開 `Debugger`。官方用它取得非同步的呼叫堆疊，這 9 項沒有用到；需要它的 artifact 加入時再開。
 - `DOM.getDocument` 只要最上層。官方要整棵樹，但只是為了讓之後的路徑查詢能用。DOM 太深（約 1,500 層）時 Chrome 回不了整棵樹，官方的 `crawlable-anchors`、`link-text` 因此是 `error`；rush 有結果。
 - 收集完不再清除一次儲存資料：暫存設定檔會整個刪除。
-- 頁面不停送出大量 `console` 訊息時，官方可能處理不完而失敗；rush 有結果。
+- 頁面不停送出大量 `console` 訊息時，官方可能處理不完或用盡記憶體，沒有報告；rush 仍會產生報告，但訊息太多時，後面的 artifacts 可能失敗（`PAGE_HUNG`，exit 1）。
 - 紀錄在執行結束時一次寫到 stderr，不是逐行即時顯示。
 - `Page.navigate` 的回應最多等到 `--max-wait-for-load`；官方沒有期限。伺服器收下連線卻一直不回應時，rush 約 90 秒後給 `NO_FCP` 的報告；官方實測 453 秒後以未處理的例外結束，沒有報告。
 
@@ -461,7 +461,7 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 - Crashpad 資料庫與 Chrome 的 socket 目錄放在暫存目錄，並停用 `MacAppCodeSignClone`（第 6.2 節）。
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
 - `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
-- `--debug-navigation`：exit 1 並說明（D13）。
+- `--debug-navigation` 與設定檔的 `debugNavigation: true`：exit 1 並說明（D13）。
 - `--help` 輸出到終端機時固定用官方 80 欄的排版，不依實際寬度換行。輸出到管線時與官方相同（不換行）。
 - `.json` 設定檔目前只支援 `extends: "lighthouse:default"` 與 `settings`；其他鍵 exit 1 並說明。沒有 `extends` 的設定檔也 exit 1。
 - 下列旗標給了兩次時 exit 1 並說明（官方把它們當陣列，之後才出錯或忽略其中一個值）：`--cli-flags-path`、`--config-path`、`--preset`、`--form-factor`（官方在解析階段就報錯的情況，訊息相同）、`--throttling-method`、`--max-wait-for-load`、`--additional-trace-categories`、`--port`、`--hostname`、`--extra-headers`、`--precomputed-lantern-data-path`、`--lantern-data-output-path`。

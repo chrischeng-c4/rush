@@ -159,7 +159,16 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    /// Take an event of the log. The result says whether a request started or finished.
+    pub fn of(log: &[Json]) -> Recorder {
+        let mut recorder = Recorder::default();
+        for event in log {
+            recorder.record(event);
+        }
+        recorder
+    }
+
+    /// Take an event of the log. The result says whether a request started, finished, or
+    /// became important or unimportant.
     pub fn record(&mut self, event: &Json) -> bool {
         let (Some(method), Some(params)) = (event.get_str("method"), event.get("params")) else {
             return false;
@@ -224,7 +233,13 @@ impl Recorder {
                 request.frame = params.get_str("frameId").map(str::to_string);
             }
             "Network.resourceChangedPriority" => {
-                request.priority = params.get_str("newPriority").unwrap_or_default().into();
+                let priority = params
+                    .get_str("newPriority")
+                    .unwrap_or_default()
+                    .to_string();
+                let was_idle = self.is_critical_idle();
+                self.all[at].priority = priority;
+                return self.is_critical_idle() != was_idle;
             }
             "Network.loadingFinished" => {
                 request.finished = true;
@@ -340,10 +355,7 @@ impl Recorder {
 
 /// `NetworkRecorder.recordsFromLogs`.
 pub(super) fn requests(log: &Json) -> Vec<Request> {
-    let mut recorder = Recorder::default();
-    for event in log.as_array().unwrap_or_default() {
-        recorder.record(event);
-    }
+    let mut recorder = Recorder::of(log.as_array().unwrap_or_default());
     recorder.all.retain(|request| request.is_valid);
     recorder.all
 }

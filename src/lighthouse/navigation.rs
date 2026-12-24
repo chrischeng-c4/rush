@@ -150,10 +150,12 @@ impl Page<'_> {
         self.warnings.extend(urls.warnings);
         self.main_document_url = urls.main_document;
         self.final_displayed_url = self.driver.url.clone();
-        let log = Json::Array(self.driver.log.take().unwrap_or_default());
+        let log = self.driver.log.take().unwrap_or_default();
         self.stop_throttling()?;
 
-        let failure = self.page_error(error);
+        // Only what was recorded counts, not the events since then.
+        let failure = self.page_error(&Recorder::of(&log), error);
+        let log = Json::Array(log);
         let is_failed = failure.is_some();
         if let Some(failure) = &failure {
             let message = failure.get("friendlyMessage").cloned();
@@ -593,14 +595,7 @@ impl Page<'_> {
     }
 
     /// `getPageLoadError`.
-    fn page_error(&mut self, navigation: Option<Json>) -> Option<Json> {
-        let recorder = self.driver.recorder.take().unwrap_or_default();
-        let result = self.page_error_of(&recorder, navigation);
-        self.driver.recorder = Some(recorder);
-        result
-    }
-
-    fn page_error_of(&mut self, recorder: &Recorder, navigation: Option<Json>) -> Option<Json> {
+    fn page_error(&mut self, recorder: &Recorder, navigation: Option<Json>) -> Option<Json> {
         let Some((main, last)) = recorder.document(&self.main_document_url) else {
             return navigation;
         };

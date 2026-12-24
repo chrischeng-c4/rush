@@ -11,7 +11,7 @@ use super::network::Recorder;
 use super::report::object;
 use super::wait::Load;
 use crate::ipc::Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// `DEFAULT_PROTOCOL_TIMEOUT`, and that of JavaScript in the page.
@@ -105,6 +105,8 @@ pub(super) struct Driver<'a> {
     session: String,
     /// The type of the target of each session that counts.
     targets: HashMap<String, String>,
+    /// All targets so far. Official Lighthouse does not listen to one that comes again.
+    seen: HashSet<String>,
     answers: HashMap<i64, Json>,
     /// Answers that somebody waits for.
     wanted: Vec<i64>,
@@ -141,6 +143,7 @@ impl<'a> Driver<'a> {
         let url = "about:blank";
         let made = cdp.call("Target.createTarget", object([("url", text(url))]), COMMAND)?;
         let target = made.get("targetId").cloned();
+        let id = made.get_str("targetId").unwrap_or_default().to_string();
         let attached = cdp.call(
             "Target.attachToTarget",
             object([("targetId", target), ("flatten", Some(Json::Bool(true)))]),
@@ -155,6 +158,7 @@ impl<'a> Driver<'a> {
             programs,
             targets: HashMap::from([(session.clone(), "page".to_string())]),
             session,
+            seen: HashSet::from([id]),
             answers: HashMap::new(),
             wanted: Vec::new(),
             main_frame: String::new(),
@@ -332,10 +336,10 @@ impl<'a> Driver<'a> {
         let Some(session) = params.get_str("sessionId") else {
             return;
         };
-        let kind = params
-            .get("targetInfo")
-            .and_then(|info| info.get_str("type"));
-        if let Some(kind @ ("page" | "iframe" | "worker")) = kind {
+        let info = params.get("targetInfo").unwrap_or(&Json::Null);
+        let kind = info.get_str("type").unwrap_or_default();
+        let id = info.get_str("targetId").unwrap_or_default();
+        if matches!(kind, "page" | "iframe" | "worker") && self.seen.insert(id.into()) {
             self.targets.insert(session.into(), kind.into());
             self.cdp.send(Some(session), "Network.enable", none());
             self.cdp
@@ -414,8 +418,17 @@ impl<'a> Driver<'a> {
             let why = thrown.or(exception.get_str("text")).unwrap_or_default();
             let start: String = program.split_whitespace().collect::<Vec<_>>().join(" ");
             let start: String = start.chars().take(100).collect();
+            let place = |name: &str| exception.get_i64(name).unwrap_or(0) + 1;
+            let place = match exception.get("stackTrace") {
+                Some(_) => String::new(),
+                None => format!(
+                    "Parse error at: {}:{}\n",
+                    place("lineNumber"),
+                    place("columnNumber")
+                ),
+            };
             return Err(Error::other(format!(
-                "Runtime.evaluate exception\nExpression: {start}\n---- (elided)\n{why}"
+                "Runtime.evaluate exception\nExpression: {start}\n---- (elided)\n{place}{why}"
             )));
         }
         let result = answer.get("result").ok_or_else(|| {

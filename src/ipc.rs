@@ -28,21 +28,28 @@ pub enum Json {
 
 impl Json {
     pub fn parse(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, false)
+        Self::parse_with_mode(input, false, 64)
+    }
+
+    /// For a program whose messages can be nested deeper. The parser calls itself for each
+    /// level, so there must be a limit.
+    pub(crate) fn parse_deep(input: &str, deepest: usize) -> Result<Json, String> {
+        Self::parse_with_mode(input, false, deepest)
     }
 
     /// API clients must be able to render the decoded number without
     /// losing integer precision or changing a numeric field's type.
     pub(crate) fn parse_exact(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, true)
+        Self::parse_with_mode(input, true, 64)
     }
 
-    fn parse_with_mode(input: &str, exact: bool) -> Result<Json, String> {
+    fn parse_with_mode(input: &str, exact: bool, deepest: usize) -> Result<Json, String> {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             exact,
             pos: 0,
             depth: 0,
+            deepest,
         };
         p.skip_ws();
         let v = p.parse_value()?;
@@ -224,6 +231,7 @@ struct JsonParser<'a> {
     exact: bool,
     pos: usize,
     depth: usize,
+    deepest: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -241,7 +249,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Json, String> {
-        if self.depth > 64 {
+        if self.depth > self.deepest {
             return Err("json nesting too deep".into());
         }
         self.skip_ws();

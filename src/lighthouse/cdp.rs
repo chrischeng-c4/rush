@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 /// More than Chrome sends in one message; without a limit it could fill the memory.
 const MAX_MESSAGE: usize = 512 << 20;
 
+/// How deep a message can be nested. Chrome itself cannot send more than 300 levels.
+const DEEPEST: usize = 512;
+
 #[derive(Debug)]
 pub(super) enum Error {
     /// A signal asks to stop.
@@ -166,7 +169,7 @@ impl Cdp {
         let end = self.searched + at;
         let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
         // A page can have half of a character in its texts.
-        let message = Json::parse(&js::whole_characters(text));
+        let message = Json::parse_deep(&js::whole_characters(text), DEEPEST);
         self.input.drain(..=end);
         self.searched = 0;
         message
@@ -216,7 +219,8 @@ impl Cdp {
                     Err(_) => return Err(Error::Closed),
                 }
             }
-            if fds[1].revents != 0 && !moved {
+            // Also when there is input: a page can send without an end.
+            if fds[1].revents != 0 {
                 match self.to.write(&self.output) {
                     Ok(n) => {
                         self.output.drain(..n);
@@ -270,6 +274,28 @@ fn ended(pid: libc::pid_t) -> bool {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+
+    /// A frame in 100 frames has 200 levels.
+    #[test]
+    fn messages_are_nested_as_deep_as_chrome_can_send_them() {
+        let (_chrome_reads, to) = pipe();
+        let (from, mut chrome_writes) = pipe();
+        let mut cdp = Cdp::new(to, from, unsafe { libc::getpid() });
+        let nested = |n| {
+            format!(
+                "{{\"id\":1,\"result\":{}{}}}\0",
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        chrome_writes
+            .write_all(nested(DEEPEST - 1).as_bytes())
+            .unwrap();
+        assert!(cdp.receive(until).unwrap().is_some());
+        chrome_writes.write_all(nested(5000).as_bytes()).unwrap();
+        assert!(matches!(cdp.receive(until), Err(Error::Failed(_))));
+    }
 
     fn pipe() -> (std::fs::File, std::fs::File) {
         let (read, write) = std::io::pipe().unwrap();

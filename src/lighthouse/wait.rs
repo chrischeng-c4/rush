@@ -156,8 +156,8 @@ impl Load {
         self.start + self.limits.load
     }
 
-    /// Take an event of the page; `recorder` already has it. `changed`: a request started or
-    /// finished.
+    /// Take an event of the page; `recorder` already has it. `changed`: the result
+    /// of `record`.
     pub fn event(&mut self, event: &Json, changed: bool, recorder: &Recorder, now: Instant) {
         self.pass(now);
         let name = event.get("params").and_then(|p| p.get_str("name"));
