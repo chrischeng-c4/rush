@@ -10,6 +10,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -66,8 +67,11 @@ fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap().flatten() {
         let next = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
             copy(&e.path(), &next);
+        } else if kind.is_symlink() {
+            symlink(fs::read_link(e.path()).unwrap(), next).unwrap();
         } else {
             fs::copy(e.path(), next).unwrap();
         }
@@ -78,8 +82,12 @@ fn copy(from: &Path, to: &Path) {
 fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut all = Vec::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_type().unwrap().is_dir() {
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
             all.extend(files(&e.path()));
+        } else if kind.is_symlink() {
+            let target = fs::read_link(e.path()).unwrap().into_os_string();
+            all.push((e.path(), target.into_encoded_bytes()));
         } else {
             all.push((e.path(), fs::read(e.path()).unwrap()));
         }
@@ -99,9 +107,15 @@ fn state(root: &Path) -> String {
     remotes.sort();
     let mut all = String::new();
     for remote in remotes {
-        let (code, refs) = run(root, &remote, &GIT, &["for-each-ref", format], false);
-        assert_eq!(code, 0, "{refs}");
-        all += &format!("--- {remote}\n{refs}");
+        // Without `--git-dir`, git would read `.git` in the folder in place of the folder.
+        let inner = root.join(&remote).join(".git/HEAD").is_file();
+        for dir in [".", ".git"].iter().take(1 + usize::from(inner)) {
+            let git_dir = format!("--git-dir={dir}");
+            let args = [git_dir.as_str(), "for-each-ref", format];
+            let (code, refs) = run(root, &remote, &GIT, &args, false);
+            assert_eq!(code, 0, "{refs}");
+            all += &format!("--- {remote}/{dir}\n{refs}");
+        }
     }
     for dir in ["r.git/logs", "w/.git/refs", "hook"] {
         for (path, content) in files(&root.join(dir)) {
@@ -673,4 +687,41 @@ fn other_commands_with_a_percent_sign_in_the_url() {
         assert_eq!(want.0 .0, 0, "{words}: {want:?}");
         assert_eq!(want, run_copy(common::RUSH, &words), "{words}");
     }
+}
+
+/// Issue 302: git takes `<path>/.git` before `<path>`, also when `<path>` is a repository.
+#[test]
+fn a_dot_git_inside_the_remote() {
+    let both = "cp -R r.git n.git; cp -R r.git n.git/.git";
+    let named = "cp -R r.git n.git; cp -R r.git n.git/.git
+        git -C w remote set-url origin ../n.git";
+    let other = "cp -R r.git n.git; cp -R r.git other.git";
+    let gitfile = format!("{other}; echo 'gitdir: ../other.git' >n.git/.git");
+    let link = format!("{other}; ln -s ../other.git n.git/.git");
+    check(
+        "dot-git",
+        &cases(
+            false,
+            &[
+                (both, "../n.git main:z"),
+                (both, "%/n.git main:z"),
+                (both, "file://%/n.git main:z"),
+                (both, "-q ../n.git main:z"),
+                (named, "origin main"),
+                (named, "origin"),
+                (gitfile.leak(), "../n.git main:z"),
+                (link.leak(), "../n.git main:z"),
+                // git does not use these, or fails on them
+                ("cp -R r.git n.git; mkdir n.git/.git", "../n.git main:z"),
+                (
+                    "cp -R r.git n.git; ln -s ../none n.git/.git",
+                    "../n.git main:z",
+                ),
+                (
+                    "cp -R r.git n.git; echo junk >n.git/.git",
+                    "../n.git main:z",
+                ),
+            ],
+        ),
+    );
 }
