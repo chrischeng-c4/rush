@@ -431,7 +431,7 @@ fn the_same_folder_stays_native() {
 
 #[test]
 fn a_submodule_stays_native() {
-    // Left out: the text of these two is not the one of git, also before issue 285.
+    // Left out: the text of these two is not the one of git, see issue 292.
     let known = ["git rev-parse --git-dir", "git worktree list"];
     // Left out: the submodule has a remote of its own.
     let all = [READS, WRITES].concat().into_iter();

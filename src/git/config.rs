@@ -81,6 +81,9 @@ impl<'a> EnvView<'a> {
     }
 }
 
+/// The setting that puts the work tree in another folder.
+pub const WORK_TREE: &str = "core.worktree";
+
 #[derive(Debug, Default)]
 pub struct GitConfig {
     /// Flattened keys: `section.key` or `section.subsection.key` (section & key lowercase).
@@ -178,7 +181,9 @@ impl GitConfig {
             }
         }
 
-        // 3. Repository config
+        // 3. Repository config. Git reads the work tree only from this one.
+        cfg.entries.remove(WORK_TREE);
+        cfg.repeated.remove(WORK_TREE);
         let repo_cfg = common_dir.join("config");
         cfg.parse_optional_file(&repo_cfg)?;
 

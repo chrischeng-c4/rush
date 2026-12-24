@@ -19,7 +19,7 @@ pub mod write;
 use std::path::{Path, PathBuf};
 
 use crate::sys;
-use config::{EnvView, GitConfig};
+use config::{EnvView, GitConfig, WORK_TREE};
 use fallback::{gate, stage};
 use objects::ObjectStore;
 
@@ -80,9 +80,12 @@ impl GitRepo {
                         }
                         let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                         let config = load_config(&common_dir, env)?;
+                        let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
+                        if is_not_the_work_tree(&work_tree, &git_dir, &common_dir, &config) {
+                            return Err(());
+                        }
                         let store = ObjectStore::new(git_dir.clone(), common_dir.clone())
                             .map_err(|_| ())?;
-                        let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                         let prefix = compute_prefix(&work_tree, &canon_cwd);
                         let display_git_dir = logical_git_dir(&logical_cwd, &prefix, &git_dir);
                         return Ok(Some(GitRepo {
@@ -115,9 +118,12 @@ impl GitRepo {
                     }
                     let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                     let config = load_config(&common_dir, env)?;
+                    let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
+                    if is_not_the_work_tree(&work_tree, &git_dir, &common_dir, &config) {
+                        return Err(());
+                    }
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
-                    let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                     let prefix = compute_prefix(&work_tree, &canon_cwd);
                     return Ok(Some(GitRepo {
                         git_dir: git_dir.clone(),
@@ -142,6 +148,10 @@ impl GitRepo {
                 let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                 let config = load_config(&common_dir, env)?;
                 if config.bare {
+                    // Git warns that the two settings do not go together.
+                    if gate(config.get(WORK_TREE).is_some(), "config-core-worktree") {
+                        return Err(());
+                    }
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
                     return Ok(Some(GitRepo {
@@ -173,6 +183,24 @@ fn load_config(common_dir: &Path, env: &EnvView) -> Result<GitConfig, ()> {
     let config = GitConfig::load(common_dir, env).ok_or(())?;
     stage("repository");
     Ok(config)
+}
+
+/// Whether git has another work tree than `dir`, the folder with the `.git`, or none
+/// (issue 285). A linked worktree does not look at these settings.
+fn is_not_the_work_tree(dir: &Path, git_dir: &Path, common_dir: &Path, config: &GitConfig) -> bool {
+    if git_dir != common_dir {
+        return false;
+    }
+    if gate(config.bare, "bare") {
+        return true;
+    }
+    let Some(value) = config.get(WORK_TREE) else {
+        return false;
+    };
+    // Git stops at a setting without a value, also when a later one has a value.
+    let other = config.repeated.contains(WORK_TREE)
+        || std::fs::canonicalize(git_dir.join(value)).ok().as_deref() != Some(dir);
+    gate(other, "config-core-worktree")
 }
 
 fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
