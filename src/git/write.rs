@@ -27,12 +27,14 @@ use crate::git::index::{GitIndex, IndexEntry};
 use crate::git::lock::LockFile;
 use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid, RefTarget};
 use crate::git::read::{
-    buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, myers_diff,
-    normalize_simple_pathspec, quote_path, split_lines, walk_untracked, worktree_status_for_entry,
-    EditOp, GitIgnoreStack, UntrackedMode,
+    buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, message_line,
+    myers_diff, normalize_simple_pathspec, quote_path, split_lines, walk_untracked,
+    worktree_status_for_entry, EditOp, GitIgnoreStack, UntrackedMode,
 };
 use crate::git::{GitExecResult, GitRepo};
 
+#[cfg(test)]
+mod commit_tests;
 mod switch;
 #[cfg(test)]
 mod switch_tests;
@@ -133,6 +135,19 @@ fn has_in_progress_state(git_dir: &Path) -> bool {
         || git_dir.join("BISECT_LOG").exists()
         || git_dir.join("rebase-merge").exists()
         || git_dir.join("rebase-apply").exists()
+}
+
+/// A merge or a similar command left a message. Git removes it in a commit and in a switch:
+/// the next commit would use it.
+fn has_old_message(git_dir: &Path) -> bool {
+    const FILES: &[&str] = &[
+        "SQUASH_MSG",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_RR",
+        "AUTO_MERGE",
+    ];
+    FILES.iter().any(|name| git_dir.join(name).exists())
 }
 
 fn is_valid_branch_name(name: &str) -> bool {
@@ -545,13 +560,73 @@ fn is_path_possibly_ignored(
 // 2. `git commit -m <msg> [--allow-empty] [--no-verify] [-q]`
 // ===========================================================================
 
+/// The message as git cleans it when there is no editor: a line between the paragraphs, no
+/// white space at the end of a line, no empty lines at the start, at the end or in a row.
+fn clean_message(paragraphs: &[String]) -> String {
+    let mut out = String::new();
+    let mut has_gap = false;
+    for line in paragraphs.join("\n\n").split('\n').map(message_line) {
+        if line.is_empty() {
+            has_gap = !out.is_empty();
+            continue;
+        }
+        if has_gap {
+            out.push('\n');
+            has_gap = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Git stops for a message without content, where a sign-off does not count.
+fn is_empty_message(message: &str) -> bool {
+    message
+        .lines()
+        .all(|line| line.is_empty() || line.starts_with("Signed-off-by:"))
+}
+
+/// Git converts a commit with a noncharacter of Unicode, which is not valid UTF-8 for git.
+fn has_noncharacter(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0xfdd0..=0xfdef) || c as u32 & 0xfffe == 0xfffe)
+}
+
+/// Settings that change the message or its encoding, or that can be an error.
+fn has_message_config(config: &GitConfig) -> bool {
+    let is_other = |key: &str, same: &[&str]| {
+        config.repeated.contains(key) || config.get(key).is_some_and(|value| !same.contains(&value))
+    };
+    // `scissors` needs an editor
+    is_other("commit.cleanup", &["default", "whitespace", "scissors"])
+        || is_other("core.commentchar", &[])
+        || is_other("core.commentstring", &[])
+        || ["i18n.commitencoding", "i18n.logoutputencoding"]
+            .iter()
+            .any(|key| is_other(key, &["UTF-8", "utf-8", "UTF8", "utf8"]))
+}
+
+/// The first line of the message, with one space for each run of white space.
+fn reflog_subject(message: &str) -> String {
+    let line = message.lines().next().unwrap_or_default();
+    let words = line
+        .split([' ', '\t', '\r'])
+        .filter(|word| !word.is_empty());
+    words.collect::<Vec<_>>().join(" ")
+}
+
 pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
         || gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.commit_gpgsign, "config-commit")
         || gate(repo.config.has_commit_template, "config-commit")
+        || gate(has_message_config(&repo.config), "config-commit")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
-        || has_in_progress_state(&repo.git_dir)
+        || gate(
+            has_in_progress_state(&repo.git_dir) || has_old_message(&repo.git_dir),
+            "state",
+        )
     {
         return None;
     }
@@ -619,21 +694,12 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
         return None;
     }
 
-    // Build commit message (git cleans up trailing whitespace/newlines and joins `-m` paragraphs).
-    let mut full_msg = String::new();
-    for (idx, m) in messages.iter().enumerate() {
-        let cleaned = m.trim_end_matches('\n');
-        if idx > 0 {
-            full_msg.push_str("\n\n");
-        }
-        full_msg.push_str(cleaned);
-    }
-    if full_msg.trim().is_empty() {
-        // Empty message -> fall back to real git for exact abort stderr.
+    let full_msg = clean_message(&messages);
+    if is_empty_message(&full_msg) || has_noncharacter(&full_msg) {
         return None;
     }
-    full_msg.push('\n');
 
+    stage("state");
     // Require symbolic HEAD (detached HEAD -> fallback).
     let head_ref = repo.store.read_head().ok()?;
     let refname = match head_ref {
@@ -646,6 +712,15 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     let (author_name, author_email, author_ts, author_tz) = resolve_identity(repo, env, true)?;
     let (committer_name, committer_email, committer_ts, committer_tz) =
         resolve_identity(repo, env, false)?;
+    let names = [
+        &author_name,
+        &author_email,
+        &committer_name,
+        &committer_email,
+    ];
+    if names.iter().any(|name| has_noncharacter(name)) {
+        return None;
+    }
 
     let wt = repo.work_tree.as_ref()?;
     let index = GitIndex::load(&repo.git_dir).ok()?;
@@ -699,6 +774,9 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
         Err(LockErr::Other) => return None,
     };
 
+    // Git keeps the message here. If this fails, nothing was written and git reports it.
+    std::fs::write(repo.git_dir.join("COMMIT_EDITMSG"), &full_msg).ok()?;
+
     // Build hierarchical tree objects from index entries and write them as loose objects.
     let tree_oid = write_tree_from_index(&repo.store, &index.entries).ok()?;
 
@@ -733,10 +811,11 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
 
     // Append reflogs (`logs/HEAD` and `logs/<refname>`).
     let subject = commit_subject(&full_msg);
+    let reflog_subject = reflog_subject(&full_msg);
     let reflog_msg = if parent_oid.is_none() {
-        format!("commit (initial): {subject}")
+        format!("commit (initial): {reflog_subject}")
     } else {
-        format!("commit: {subject}")
+        format!("commit: {reflog_subject}")
     };
     let old_oid = parent_oid.unwrap_or(Oid::ZERO);
     append_reflog(

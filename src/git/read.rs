@@ -3284,7 +3284,7 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
 }
 
 /// White space at the end of a line of a commit message does not count.
-fn message_line(line: &str) -> &str {
+pub(crate) fn message_line(line: &str) -> &str {
     line.trim_end_matches([' ', '\t', '\r', '\n'])
 }
 

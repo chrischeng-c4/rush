@@ -156,14 +156,6 @@ pub(super) fn is_for_git(repo: &GitRepo, env: &EnvView) -> bool {
         "post-index-change",
         "reference-transaction",
     ];
-    // git removes these: the next commit would use an old message
-    const OF_A_MERGE: &[&str] = &[
-        "SQUASH_MSG",
-        "MERGE_MSG",
-        "MERGE_MODE",
-        "MERGE_RR",
-        "AUTO_MERGE",
-    ];
     let config = &repo.config;
     let has_config_hook = || config.entries.keys().any(|key| key.starts_with("hook."));
     let is_sparse = config
@@ -189,7 +181,7 @@ pub(super) fn is_for_git(repo: &GitRepo, env: &EnvView) -> bool {
     let log = repo.git_dir.join("logs/HEAD");
     is_sparse
         || has_in_progress_state(&repo.git_dir)
-        || OF_A_MERGE.iter().any(|f| repo.git_dir.join(f).exists())
+        || has_old_message(&repo.git_dir)
         || !matches!(repo.store.list_refs("refs/replace/"), Ok(refs) if refs.is_empty())
         || (log.exists() && !has_access(&log, libc::W_OK))
 }
