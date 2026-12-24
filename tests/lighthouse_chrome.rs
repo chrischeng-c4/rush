@@ -22,18 +22,21 @@ const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chro
 /// Writes its arguments, its environment and the processes that it starts to `$FAKE_LOG.*`.
 /// One of those processes leaves the process group, like Chrome's crash handler, and has the
 /// profile in its arguments. Then it does what `$FAKE_MODE` says; without it, it answers each
-/// message until the pipe closes.
+/// message until the pipe closes. `alone`: it answers, and starts no process.
 const FAKE: &str = r##"#!/bin/bash
 for a in "$@"; do case $a in --user-data-dir=*) dir=${a#*=};; esac; done
 /usr/bin/env > "$FAKE_LOG.env"
 /usr/bin/stat -f '%Lp' "$dir" > "$FAKE_LOG.mode"
-sleep 300 & pids="$$ $!"
-/usr/bin/perl -MPOSIX -e 'exit if fork; setsid(); open F, ">", $ARGV[1]; print F $$; close F; sleep 300' "$dir" "$FAKE_LOG.away"
+if [ "$FAKE_MODE" = alone ]; then printf '%s\0' "$@" > "$FAKE_LOG.args"; else
+sleep 300 3<&- 4>&- & pids="$$ $!"
+/usr/bin/perl -MPOSIX -e 'exit if fork; setsid(); open F, ">", $ARGV[1]; print F $$; close F; sleep 300' -- "--database=$dir/Crashpad" "$FAKE_LOG.away" 3<&- 4>&-
 until [ -s "$FAKE_LOG.away" ]; do sleep 0.01; done
 echo "$pids $(cat "$FAKE_LOG.away")" > "$FAKE_LOG.pids"
 printf '%s\0' "$@" > "$FAKE_LOG.tmp"; mv "$FAKE_LOG.tmp" "$FAKE_LOG.args"
+fi
 case $FAKE_MODE in
-  exit) echo "first line" >&2; echo "no display here" >&2; exit 3;;
+  # A process that is still there keeps the pipe open.
+  exit) sleep 300 & echo "first line" >&2; echo "no display here" >&2; exit 3;;
   silent) sleep 300;;
   close) exec 3<&- 4>&-; sleep 300;;
   garbage) printf 'not json\0' >&4; sleep 300;;
@@ -351,7 +354,12 @@ fn chrome_flags_are_split_as_official_lighthouse_does() {
         }
         script.push('\n');
     }
-    let out = e.sh(&script);
+    // rush gives a process that left the group a second to end: too long for so many runs.
+    let out = e
+        .command("20000", &script)
+        .env("FAKE_MODE", "alone")
+        .output()
+        .unwrap();
     assert_eq!(text(&out.stderr), "");
     let mut failures = Vec::new();
     for (i, (values, flags)) in cases.iter().enumerate() {
@@ -619,10 +627,47 @@ fn a_trapped_signal_ends_lighthouse_and_not_the_shell() {
 }
 
 #[test]
+fn a_panic_cleans_up_too() {
+    let e = Env::new("lhc-panic");
+    let out = e
+        .command("20000,panic", "lighthouse http://a.test/")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(e.log("args").exists());
+    e.assert_clean();
+}
+
+/// Only processes of the Chrome that rush started end, not one that reads its log.
+#[test]
+fn a_process_that_only_reads_the_log_is_left_alone() {
+    let e = Env::new("lhc-reader");
+    let child = e
+        .command("20000,hold", "lighthouse http://a.test/")
+        .spawn()
+        .unwrap();
+    wait_for("Chrome", || e.log("args").exists());
+    let log = e.tmp().join(&names(&e.tmp())[0]).join("chrome-err.log");
+    let mut reader = command("/usr/bin/tail")
+        .arg("-f")
+        .arg(&log)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = stop(child, libc::SIGINT);
+    let running = reader.try_wait().unwrap().is_none();
+    reader.kill().unwrap();
+    reader.wait().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(running, "the reader ended");
+    e.assert_clean();
+}
+
+#[test]
 fn an_ignored_signal_stays_ignored() {
     let e = Env::new("lhc-ignored");
     let child = e
-        .command("3000,hold", "trap '' TERM; lighthouse u; echo after")
+        .command("6000,hold", "trap '' TERM; lighthouse u; echo after")
         .spawn()
         .unwrap();
     wait_for("Chrome", || e.log("args").exists());

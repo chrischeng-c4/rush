@@ -1,12 +1,16 @@
-//! Native `lighthouse` (issue #170): command line, config and presets. See
-//! docs/issues/027-lighthouse-native.md. rush does not audit a page yet: a run
-//! names what is missing and writes no report.
+//! Native `lighthouse` (issues #170 and #171): command line, config, presets, and how Chrome
+//! starts and ends. See docs/issues/027-lighthouse-native.md. rush does not audit a page yet:
+//! a run names what is missing, starts no Chrome and writes no report.
 //!
 //! Ported from Lighthouse 13.9.1 (`cli/bin.js`, `cli/cli-flags.js`), Apache-2.0,
 //! Copyright 2016-2017 Google LLC; rewritten in Rust for rush.
 
 mod args;
+mod cdp;
+mod chrome;
+mod chrome_flags;
 mod config;
+mod signals;
 #[cfg(test)]
 mod tests;
 
@@ -41,10 +45,13 @@ pub(crate) enum Plan {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // Read by the gathering of #171 and later.
+#[cfg_attr(not(test), allow(dead_code))] // Read by the gathering of #172 and later.
 pub(crate) struct Run {
     pub urls: Vec<String>,
+    /// The values of `--chrome-flags`, and the arguments for Chrome that they make.
     pub chrome_flags: Vec<String>,
+    pub chrome_args: Vec<String>,
+    pub ignore_default_flags: bool,
     pub settings: Json,
     /// Category id and number of its audits, in report order.
     pub categories: Vec<(String, usize)>,
@@ -57,8 +64,9 @@ pub(crate) struct Output {
     pub status: i32,
 }
 
-/// Run the command line of `lighthouse`; `terminal`: stdout is a terminal.
-pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool) -> Output {
+/// Run the command line of `lighthouse`; `terminal`: stdout is a terminal, `env`: the
+/// environment of the command.
+pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool, env: &[(String, String)]) -> Output {
     let out = |stdout: &str| Output {
         stdout: stdout.to_string(),
         stderr: String::new(),
@@ -79,7 +87,50 @@ pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool) -> Output {
         Plan::Usage(m) => fail(format!("{m}\n\nSpecify --help for available options\n")),
         Plan::Config(m) => fail(format!("Runtime error encountered: {m}\n")),
         Plan::Refused(m) => fail(format!("rush: lighthouse: {m}\n")),
-        Plan::Run(run) => fail(unsupported(&run)),
+        Plan::Run(run) => {
+            if cfg!(debug_assertions) {
+                if let Some(how) = chrome::var(env, "RUSH_TEST_LIGHTHOUSE_LAUNCH") {
+                    return only_launch(&run, cwd, env, how);
+                }
+            }
+            fail(unsupported(&run))
+        }
+    }
+}
+
+/// For the tests of #171, in a debug build: start Chrome, print its version and end it. `how`
+/// is `<ms>`, the time that Chrome has to start, and then maybe `,hold`: wait until Chrome is
+/// quiet for that time, or `,panic`.
+fn only_launch(run: &Run, cwd: &Path, env: &[(String, String)], how: &str) -> Output {
+    let (ms, then) = how.split_once(',').unwrap_or((how, ""));
+    let limit = std::time::Duration::from_millis(ms.parse().unwrap_or(0));
+    let launch = || {
+        let mut chrome = chrome::Chrome::launch(&chrome::Options {
+            flags: &run.chrome_args,
+            ignore_default_flags: run.ignore_default_flags,
+            env,
+            cwd,
+            startup: limit,
+        })?;
+        assert!(then != "panic", "RUSH_TEST_LIGHTHOUSE_LAUNCH");
+        if then == "hold" {
+            while chrome.cdp.event(limit)?.is_some() {}
+        }
+        Ok(format!("{}\n", chrome.product))
+    };
+    let (stdout, stderr, status) = match launch() {
+        Ok(product) => (product, String::new(), 0),
+        Err(cdp::Error::Interrupted(signal)) => (String::new(), String::new(), 128 + signal),
+        Err(e) => (
+            String::new(),
+            format!("Runtime error encountered: {e}\n"),
+            1,
+        ),
+    };
+    Output {
+        stdout,
+        stderr,
+        status,
     }
 }
 
@@ -549,7 +600,7 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
         Ok(selection) => selection,
         Err(m) => return Plan::Config(m),
     };
-    let chrome_flags = parsed
+    let chrome_flags: Vec<String> = parsed
         .values("chromeFlags")
         .unwrap_or_default()
         .iter()
@@ -557,9 +608,15 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
         .map(text)
         .filter(|f| !f.is_empty())
         .collect();
+    let chrome_args = match chrome_flags::split(&chrome_flags) {
+        Ok(args) => args,
+        Err(m) => return Plan::Refused(m),
+    };
     Plan::Run(Box::new(Run {
         urls: flags.urls,
         chrome_flags,
+        chrome_args,
+        ignore_default_flags: parsed.flag("chromeIgnoreDefaultFlags"),
         settings,
         categories: selection.categories,
         audits: selection.audits,

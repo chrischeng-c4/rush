@@ -12,6 +12,7 @@
 | `official/inventory.json` | 從官方套件取出的旗標、audit、artifact 清單 |
 | `official/cli/` | `--help`（80 欄）、`--version`、`--list-*` 與參數錯誤的輸出和結束狀態 |
 | `official/cli/cases.json` | 官方如何讀各種命令列：錯誤訊息，或解析出的設定、類別與 audit 數。由 `scripts/lighthouse-cli-cases.mjs` 錄製 |
+| `official/cli/chrome-flags.json` | 官方把 `--chrome-flags` 的值拆成哪些 Chrome 參數（含 `cli/bin.js` 加的 `--enable-features`）。同一個腳本加 `--chrome-flags` 時只錄這個檔 |
 | `official/cli/help-pipe.txt` | `--help` 輸出到管線時的內容 |
 | `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
@@ -26,7 +27,7 @@
 
 `LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-cli-cases.mjs` 重錄。它只呼叫官方的 `getFlags` 與 `initializeConfig`，不啟動 Chrome。
 
-`cases.json` **不**涵蓋 `cli/bin.js` 與 `cli/run.js` 才做的事：讀 `--precomputed-lantern-data-path`（檔案不存在時官方報錯，案例記成 run）、在 Chrome 旗標加 `--enable-features=DevToolsWebMCPSupport`、拆解 `--chrome-flags`、`--port` 與 `--hostname` 的連線，以及錯誤的 stderr 格式。
+`cases.json` **不**涵蓋 `cli/bin.js` 與 `cli/run.js` 才做的事：讀 `--precomputed-lantern-data-path`（檔案不存在時官方報錯，案例記成 run）、`--port` 與 `--hostname` 的連線，以及錯誤的 stderr 格式。`--chrome-flags` 的拆解另見 `chrome-flags.json`。
 
 ## 情境
 

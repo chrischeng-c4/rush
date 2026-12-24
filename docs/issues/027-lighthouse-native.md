@@ -132,7 +132,7 @@
 | `devtools-protocol` | 0.0.1774225 | BSD-3-Clause | 只有用它產生 CDP 型別時 | 附聲明 |
 | web-vitals | — | 13.9.1 **沒有用到**（原始碼與相依都沒有） | — | — |
 
-`chrome-launcher`（Apache-2.0）與 `puppeteer-core`（Apache-2.0）的工作由 rush 自己做，只參考行為。「Lighthouse」是 Google 的專案名稱，商標使用限制未查證。
+`puppeteer-core`（Apache-2.0）的工作由 rush 自己做，只參考行為。`chrome-launcher` 1.2.3（Apache-2.0）的預設旗標與尋找順序、`yargs-parser` 22.0.0（ISC）拆解旗標的部分是改寫，已附聲明（#171）。「Lighthouse」是 Google 的專案名稱，商標使用限制未查證。
 
 **現有缺口。** rush 已相依 `ring`（macOS）與 `libc`，repo 只有 `LICENSE`，沒有 `THIRD_PARTY_NOTICES`。補上它是獨立的先行工作（第 13 節項目 0），不屬於本文件的 PR。
 
@@ -227,9 +227,9 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 - **當機回報的資料庫也放進暫存目錄。** 只給 `--user-data-dir` 時，Chrome 在 macOS 上仍把 Crashpad 資料庫開在使用者平常的設定檔（`~/Library/Application Support/Google/Chrome/Crashpad`；實測 159，官方版也是這樣）。rush 設定 `BREAKPAD_DUMP_LOCATION=<暫存目錄>/Crashpad`（`chrome/app/chrome_crash_reporter_client.cc`）。`--disable-crashpad-for-testing` 在 macOS 上沒有作用。
 - **Chrome 自己另建的暫存目錄也放進去。** Chrome 把 SingletonSocket 放在系統暫存區的 `com.google.Chrome.XXXXXX`，被 SIGKILL 時不會刪除（官方版會這樣留下目錄）。rush 設定 `MAC_CHROMIUM_TMPDIR=<暫存目錄>`（`base/files/file_util_apple.mm`），所以會一起刪除。
 - Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP 都要終止整個 group 並刪除暫存目錄。
-- 終止的順序：對 group 送 SIGKILL（與官方相同），回收 Chrome，等到沒有任何行程屬於這個 group、也沒有任何行程的參數含暫存目錄的路徑，再刪除目錄。後一個條件是因為 `chrome_crashpad_handler` 呼叫 `setsid`，不在 group 內；它在 Chrome 結束後自行結束。1 秒後還在的，依 PID 個別終止。實測 headless 從 SIGKILL 到全部消失約 0.4 秒。
+- 終止的順序：對 group 送 SIGKILL（與官方相同），回收 Chrome，等到沒有任何行程屬於這個 group、也沒有任何行程有 `--<名稱>=<暫存目錄>…` 形式的參數，再刪除目錄。後一個條件是因為 `chrome_crashpad_handler` 呼叫 `setsid`，不在 group 內；它在 Chrome 結束後自行結束。1 秒後還在的，依 PID 個別終止；只是開著目錄內檔案的行程（例如 `tail`）不算在內。實測 headless 從 SIGKILL 到全部消失約 0.4 秒。
 - 訊號原本是預設處置時，rush 清理後以 130（SIGINT）、143（SIGTERM）、129（SIGHUP）結束，命令列後面的命令不執行。原本忽略的訊號照樣忽略。shell 有 trap 或在互動模式時，`lighthouse` 結束並回傳同樣的狀態，之後由 shell 處理。
-- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次；開視窗模式待實測）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有行程的參數含這個目錄。
+- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次；開視窗模式待實測）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有上述形式的行程在用它。
 - 因此正常路徑不能依賴 EOF：rush 要主動終止整個 process group 並等它結束。
 
 ### 6.3 連線：pipe
@@ -320,7 +320,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 自動測試、CI 與比對腳本啟動真的 Chrome 時一律明確傳 `--chrome-flags=--headless`。測試的共用輔助函式在啟動前檢查 argv，沒有就讓測試失敗。測試程式不得在桌面開視窗。
 - 「沒有指定時不加 `--headless`」用假的 Chrome 檢查：`CHROME_PATH` 指向只記錄 argv 的程式，清掉 `HEADLESS`，確認 argv 沒有 `--headless`；再分別確認指定旗標與設定 `HEADLESS` 時有。
 - 需要真視窗才能確認的行為，執行前先取得維護者同意。
-- 在有類別可以稽核之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
+- 在有類別可以稽核之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號；`,panic` 測 panic。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
 
 **A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除輸入輸出路徑與 `output`）。這一層不需要 Chrome 與 Node，CI 可跑。
 
