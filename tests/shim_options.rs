@@ -72,7 +72,11 @@ impl Shims {
         let (o, route) = self.shim(shell, args);
         assert_eq!(o.code, 126, "{shell} {args:?}: {}", o.stderr);
         assert_eq!(route, "blocked", "{shell} {args:?}");
-        assert!(o.stderr.starts_with("guard: not run: "), "{}", o.stderr);
+        assert!(
+            o.stderr.starts_with("rush: guard: not run: "),
+            "{}",
+            o.stderr
+        );
         self.sandbox.assert_untouched();
     }
 }

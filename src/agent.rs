@@ -4713,6 +4713,66 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
     sys::exit_process(st & 0xff)
 }
 
+/// Give a call with an option after `-c` that rush does not support to the real shell:
+/// `raw[at]` is the first one. The guard looks at every argument from there to the
+/// command, so an option that the real shell reads in another way hides nothing.
+#[cold]
+fn exec_with_options(dialect: Dialect, raw: &[std::ffi::OsString], at: usize) -> ! {
+    let reason = "unsupported shell flag after -c";
+    let last = command_after_options(dialect, raw, at);
+    for arg in raw.iter().take(last + 1).skip(at + 1) {
+        check_unrun(dialect, &raw::text(arg.as_bytes()), reason);
+    }
+    exec_real_shell(dialect, raw, reason);
+}
+
+/// Where the real shell finds the command, when `raw[i]` is an option. It can be past the
+/// end: then there is no command.
+fn command_after_options(dialect: Dialect, raw: &[std::ffi::OsString], mut i: usize) -> usize {
+    while let Some(arg) = raw.get(i) {
+        let a = arg.as_bytes();
+        if a == b"-" || a == b"--" {
+            return i + 1;
+        }
+        if !matches!(a.first(), Some(b'-' | b'+')) {
+            break;
+        }
+        i += 1;
+        // the names of `-o` and `-O` are arguments of their own; in zsh only that of an
+        // `-o` at the end is one
+        i += match dialect {
+            Dialect::Zsh => usize::from(a.ends_with(b"o") && a.get(1) != Some(&b'-')),
+            Dialect::Sh | Dialect::Bash => a.iter().filter(|c| matches!(c, b'o' | b'O')).count(),
+        };
+    }
+    i
+}
+
+/// The guard's rules for a command that goes to the real shell without a look at what
+/// rush could run of it.
+fn check_unrun(dialect: Dialect, text: &str, reason: &str) {
+    let parsed = if dialect == Dialect::Zsh {
+        parser::parse_zsh(text)
+    } else {
+        parser::parse(text)
+    };
+    let denied = match parsed {
+        Err(e) => guard::deny_unparsed(text, &e.msg),
+        Ok(prog) => match guard::check(&prog) {
+            Verdict::Deny(why) => Some(why),
+            Verdict::Runtime(what) => Some(format!(
+                "{what}, and {} runs this command ({reason}), so the guard cannot check it then",
+                dialect.name()
+            )),
+            Verdict::Opaque => guard::deny_unread(text, guard::Unread::Name),
+            Verdict::Allow => None,
+        },
+    };
+    if let Some(why) = denied {
+        blocked(&why);
+    }
+}
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
@@ -4724,17 +4784,20 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     while i < raw.len() {
         // the command itself also comes by here: it is no reason to leave rush
         let a = &*raw::text(raw[i].as_bytes());
-        if a == "--" {
+        if a == "--" || a == "-" {
             i += 1;
             break;
         }
-        if !a.starts_with('-') || a.len() < 2 {
+        if !a.starts_with('-') {
+            if has_c && a.starts_with('+') {
+                exec_with_options(dialect, raw, i);
+            }
             break;
         }
         let all_supported = a[1..].chars().all(|ch| matches!(ch, 'c' | 'l'));
         if !all_supported {
             if has_c {
-                break;
+                exec_with_options(dialect, raw, i);
             }
             exec_real_shell(dialect, raw, "unsupported shell flag");
         }
