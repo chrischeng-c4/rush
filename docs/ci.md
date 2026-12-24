@@ -35,7 +35,7 @@ GitHub 把跳過的 job 當成通過：「A job that is skipped will report its 
 
 有 `needs` 的 job 要等前面的 job 完成才會建立（這點是在本 repo 觀察到的，文件沒寫），所以轉 ready 後的前十幾分鐘，新的執行還沒有 `gate`。這段時間不論 GitHub 看的是舊的或新的，都不能合併：舊的是失敗，新的不存在。
 
-草稿轉 ready、又轉回草稿、再轉 ready，且中間沒有新 commit 時，舊的綠色 `gate` 仍在；那是同一份內容的完整測試結果。
+ready 的 PR 轉回草稿（`converted_to_draft`）也會啟動一次執行：它取消還在跑的完整測試，`gate` 變成失敗。再轉 ready 時重新完整測試。
 
 ### 手動執行
 
@@ -71,7 +71,9 @@ fork 的 PR 可以改自己那次執行的 workflow，寫出任意的 annotation
 
 2026-12-24 的 40 次 macOS job：中位數 718 秒，其中 `cargo test` 663 秒（編譯約 62 秒），git 快取全部命中。
 
-快取的 key 由上面第 4 點的檔案決定，所以 key 一變，`main` 就照跑並寫入新快取。超過 7 天沒有讀取的快取會被刪除；PR 每次讀取都算一次，所以不需要另外的排程。
+快取的 key 由上面第 4 點的檔案決定，所以 key 一變，`main` 就照跑並嘗試寫入新快取。超過 7 天沒有讀取的快取會被刪除，超過容量上限也會；PR 讀取 `main` 的快取會讓它保留。
+
+`main` 的快取仍可能不見（被刪除，或該寫入的那次執行失敗）。之後的 PR 各自重建，直到 `main` 上有一次 macOS job 成功，例如 `gh workflow run ci.yml --ref main`。代價如上表，接受，不另外排程。
 
 ## concurrency
 
