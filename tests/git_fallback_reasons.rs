@@ -276,8 +276,23 @@ fn each_reason_is_named() {
     let f = Fixture::new();
     f.config("column.ui", "auto");
     assert!(reason_of(&f, "git branch").is_empty());
+    // also when the global and the repository's settings both say so
+    let global = f.root.join("global");
+    fs::write(&global, "[column]\nui = auto\n").unwrap();
+    let with_global = |command: &str| {
+        let command = format!("GIT_CONFIG_GLOBAL='{}' {command}", global.display());
+        reason_of(&f, &command)
+    };
+    assert!(with_global("git branch").is_empty());
     f.config("column.ui", "always");
-    assert!(reason_of(&f, "git status --short").is_empty());
+    for command in ["git status --short", "git branch --show-current"] {
+        assert!(with_global(command).is_empty(), "{command}");
+    }
+    fs::write(&global, "[column]\nui = nosuchmode\n").unwrap();
+    f.config("column.ui", "never");
+    for (command, name) in [("git status --short", "status"), ("git branch", "branch")] {
+        assert_eq!(with_global(command), [format!("{name} config-column")]);
+    }
     // a setting that has no effect on this command is not the reason
     let f = Fixture::new();
     f.config("core.abbrev", "9");
