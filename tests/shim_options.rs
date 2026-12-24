@@ -39,6 +39,15 @@ impl Shims {
 
     /// The result, and the route of the trace (empty for the real shell).
     fn run(&self, program: &Path, args: &[impl AsRef<OsStr>]) -> (Out, String) {
+        self.run_as(program, args, None)
+    }
+
+    fn run_as(
+        &self,
+        program: &Path,
+        args: &[impl AsRef<OsStr>],
+        login: Option<&Path>,
+    ) -> (Out, String) {
         let trace = self.fx.dir.join("trace");
         let _ = std::fs::remove_file(&trace);
         let mut cmd = self.sandbox.command(program);
@@ -48,6 +57,9 @@ impl Shims {
             .env_remove("ENV")
             .env_remove("BASH_ENV")
             .env_remove("ZDOTDIR");
+        if let Some(login) = login {
+            cmd.env("RUSH_LOGIN_SHELL", login);
+        }
         let out = finish(cmd);
         let text = std::fs::read_to_string(&trace).unwrap_or_default();
         let route = text.split('\t').next().unwrap_or("").to_string();
@@ -68,8 +80,20 @@ impl Shims {
         assert_eq!(shim.stderr, real.stderr, "stderr of {shell} {shown:?}");
     }
 
+    /// A command that the guard denies. The path of the stand-in is written out, because
+    /// a login shell can put the system directories first in `PATH`.
+    fn denied(&self) -> String {
+        let sudo = self.sandbox.stand_ins.dir().join("sudo");
+        format!("'{}' rm -rf '{}'", sudo.display(), self.sandbox.victim)
+    }
+
     fn assert_blocked(&self, shell: &str, args: &[&str]) {
-        let (o, route) = self.shim(shell, args);
+        self.assert_blocked_as(shell, args, None);
+    }
+
+    /// `login` is the program that the shim takes as the real shell.
+    fn assert_blocked_as(&self, shell: &str, args: &[&str], login: Option<&Path>) {
+        let (o, route) = self.run_as(&self.dir.join(shell), args, login);
         assert_eq!(o.code, 126, "{shell} {args:?}: {}", o.stderr);
         assert_eq!(route, "blocked", "{shell} {args:?}");
         assert!(
@@ -220,7 +244,7 @@ fn the_guard_checks_the_command_before_the_real_shell_gets_it() {
 #[test]
 fn the_guard_finds_the_command_behind_every_form_of_options() {
     let s = Shims::new("246-guard-forms");
-    let command = format!("sudo rm -rf '{}'", s.sandbox.victim);
+    let command = s.denied();
     for shell in SHELLS {
         for options in [
             &["-c", "-l", "-e"][..],
@@ -263,6 +287,33 @@ fn the_guard_finds_the_command_behind_every_form_of_options() {
         &["-c", "-e-", &dashed],
     ] {
         s.assert_blocked("zsh", args);
+    }
+}
+
+/// An option that rush reads in another way than the real shell must not move the place
+/// where the guard stops to a point before the command.
+#[test]
+fn the_guard_finds_the_command_when_an_option_can_be_read_in_two_ways() {
+    let s = Shims::new("246-guard-two-ways");
+    let command = s.denied();
+    for first in [
+        "-oevallineno",
+        "-obsdecho",
+        "+ofunctionargzero",
+        "-oerrexit",
+    ] {
+        s.assert_blocked("zsh", &["-c", first, "-o", "errexit", &command]);
+    }
+    // the `sh` of the system can be zsh
+    let sh = s.fx.dir.join("other/sh");
+    std::fs::create_dir_all(sh.parent().unwrap()).unwrap();
+    symlink("/bin/zsh", &sh).unwrap();
+    for args in [
+        &["-c", "-oerrexit", "-o", "errexit", &command][..],
+        &["-c", "-O", "-o", "errexit", &command],
+        &["-c", "-oevallineno", "-o", "errexit", "-u", &command],
+    ] {
+        s.assert_blocked_as("sh", args, Some(&sh));
     }
 }
 
