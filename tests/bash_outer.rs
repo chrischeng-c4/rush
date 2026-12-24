@@ -351,6 +351,10 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{probe}export A={plain} && eval '$A true' {end}"),
         format!("{source}{probe}export A={}/git && eval '$A push --force' {end}", c.path("bin")),
         format!("{source}{probe}export A='push --force' && eval '{}/git $A' {end}", c.path("bin")),
+        format!("{source}{probe}export A={plain}/x && eval '${{A%/x}} true' {end}"),
+        format!("{source}{probe}export A=\"${{NONE:-{sudo}}}\" && eval '$A' {end}"),
+        // `/git` at the end of a path is a program
+        format!("{source}{probe}export PATH=/a/b:{} && eval '${{PATH##*:}} push --force' {end}", c.path("bin/git")),
         // `set -x` runs what is in the prompt
         format!("{source}{probe}export PS4=\"\\$({sudo})\" && eval 'set -x; true' {end}"),
         // here bash 3.2 takes the backslash as a part of the character before it
@@ -412,6 +416,35 @@ fn plain_variables_before_the_command_are_known() {
             let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
             assert_eq!(seen.stdout, want, "{before}: {}", seen.stderr);
             assert_eq!(seen.code, Some(0));
+            assert_eq!(c.take("ran.log"), PROBE);
+        }
+    }
+}
+
+/// A directory in `PATH` is no program, and these locales change nothing in how a shell
+/// reads the command (#298).
+#[test]
+fn directories_and_plain_locales_are_no_reason_to_deny() {
+    let c = Case::new("plain-values");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    for before in [
+        r#"export PATH="/none/opt/git/bin:$PATH" && "#,
+        "export PATH=/none/opt/git/bin:$PATH\nexport A=1\n: && ",
+        "export LC_ALL= && ",
+        "export LC_ALL='' LANG=\"\" && ",
+        "export LC_ALL=en_US.utf8 LC_CTYPE=en_US.UTF8 && ",
+    ] {
+        for shell in ["bash", "sh"] {
+            let show = r#"eval 'x=a; echo clean "$x" --force push' < /dev/null && pwd -P >| "#;
+            let inner = format!("{probe}{before}{show}{}", c.path("cwd"));
+            let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
+            assert_eq!(
+                (seen.code, seen.stdout.as_str()),
+                (Some(0), "clean a --force push\n"),
+                "{shell}: {before}: {}",
+                seen.stderr
+            );
             assert_eq!(c.take("ran.log"), PROBE);
         }
     }

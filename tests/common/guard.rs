@@ -127,3 +127,22 @@ impl Env {
         }
     }
 }
+
+/// Each of the commands runs, and the stand-ins log what follows it.
+pub fn runs(env: &Env, entries: &[&str], scripts: &[(&str, &str)]) {
+    let mut bad = Vec::new();
+    for (script, want) in scripts {
+        for entry in entries {
+            let seen = env.run(entry, script);
+            let log = env.sb.stand_ins.log();
+            let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+            if seen.code != Some(0) || log != *want {
+                bad.push(format!(
+                    "{entry}: {script}: {:?} {:?} ran {log:?}",
+                    seen.code, seen.stderr
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not as wanted:\n{}", bad.join("\n"));
+}
