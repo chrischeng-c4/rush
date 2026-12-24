@@ -20,14 +20,15 @@
 //!   program that rush starts ([`deny_argv`]). `rm "$file"` is decided there.
 //!
 //! The guard looks into `env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`,
-//! `xargs`, `find -exec`, `sh -c` and `eval`, and behind the reserved words that the
-//! parser takes for a command name (`coproc`, `repeat`; [`after_reserved`]). It cannot
-//! look into a script file or into a program that starts other programs. It prevents
-//! accidents; it is not a sandbox.
+//! `xargs`, `find -exec`, `sh -c`, `eval`, `emulate -c` and `trap`, and behind the
+//! reserved words that the parser takes for a command name (`coproc`, `repeat`;
+//! [`after_reserved`]). It cannot look into a script file or into a program that starts
+//! other programs. It prevents accidents; it is not a sandbox.
 
 mod remote;
 
 use crate::ast::*;
+use crate::expand::{brace_check, expand_braces};
 use crate::parser;
 use remote::Host;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -381,7 +382,15 @@ struct Guard<'a> {
     runtime: bool,
     /// The command list can change the current directory before a command runs.
     moves: Cell<bool>,
+    /// The standard input of the commands is a pipe, also in a block or a string.
+    piped: Cell<bool>,
     depth: u32,
+    /// The commands are not in a string that another shell or `eval` runs, so rush can
+    /// move the targets of an `rm` to the Trash.
+    direct: bool,
+    /// The commands are the action of a `trap`: what is known only when they run is no
+    /// reason to deny them.
+    trap: bool,
     /// Rush runs none of these commands itself, so no check of the expanded words
     /// follows this one.
     unrun: bool,
@@ -426,8 +435,17 @@ struct Shared {
     left: Cell<u32>,
 }
 
-/// A file, where it can be read, and if that can change.
-type JudgedAs = (PathBuf, Vec<PathBuf>, bool, bool);
+/// A file, where it can be read, and all else that its verdict depends on.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct JudgedAs {
+    path: PathBuf,
+    dirs: Vec<PathBuf>,
+    moves: bool,
+    called_elsewhere: bool,
+    piped: bool,
+    direct: bool,
+    trap: bool,
+}
 
 struct SourceFile {
     text: String,
@@ -457,6 +475,16 @@ pub(crate) const SOURCE_MAX_BYTES: u64 = 65_536;
 const SOURCE_MAX_DEPTH: usize = 32;
 const SOURCE_MAX_FILES: u32 = 1000;
 const TRAVEL_MAX_DIRS: usize = 256;
+/// Command strings in command strings.
+const STRING_MAX_DEPTH: u32 = 4;
+const BRACE_MAX_WORDS: usize = 1000;
+
+type Parse = fn(&str) -> Result<Program, parser::ParseError>;
+
+/// The syntax of zsh, or else that of another shell.
+fn parse_any(text: &str) -> Result<Program, parser::ParseError> {
+    parser::parse_zsh(text).or_else(|_| parser::parse(text))
+}
 
 /// Words that run what follows them in this shell.
 const THIS_SHELL: &[&str] = &[
@@ -510,8 +538,8 @@ impl List<'_> {
         let mut reads = false;
         self.commands(&mut |words, _| {
             let words = in_this_shell(words);
-            let eval = matches!(words.first(), Some(Some(n)) if n == "eval");
-            reads |= eval || source_operand(words).is_some();
+            let string = matches!(words.first(), Some(Some(n)) if matches!(n.as_str(), "eval" | "emulate" | "trap"));
+            reads |= string || source_operand(words).is_some();
         });
         reads
     }
@@ -540,9 +568,7 @@ impl Shared {
         }
         let file = read_source(path).map(|text| {
             // zsh or another shell reads it: what one of them can parse is judged
-            let list = parser::parse_zsh(&text)
-                .or_else(|_| parser::parse(&text))
-                .map_err(|e| e.msg.to_string());
+            let list = parse_any(&text).map_err(|e| e.msg.to_string());
             Rc::new(SourceFile { text, list })
         });
         self.files
@@ -651,11 +677,19 @@ impl Travel {
                     }
                 }
                 Some(Some(n)) if n == "popd" => self.change(in_function),
-                Some(Some(n)) if n == "eval" => {
-                    let text: Option<Vec<&str>> = words[1..].iter().map(|w| w.as_deref()).collect();
+                Some(Some(n)) if n == "eval" || n == "emulate" => {
+                    let text = if n == "eval" {
+                        let words: Option<Vec<&str>> =
+                            words[1..].iter().map(|w| w.as_deref()).collect();
+                        words.map(|words| words.join(" "))
+                    } else if let Some(script) = emulate_script(&words[1..]) {
+                        script.clone()
+                    } else {
+                        return;
+                    };
                     match text {
                         Some(text) if open.len() < SOURCE_MAX_DEPTH && shared.take() => {
-                            self.follow(List::Text(&text.join(" ")), in_function, open, shared);
+                            self.follow(List::Text(&text), in_function, open, shared);
                         }
                         _ => self.change(in_function),
                     }
@@ -726,6 +760,139 @@ fn in_this_shell(words: Words) -> Words {
         rest = &tail[options..];
     }
     rest
+}
+
+/// The command string of a shell, or `None` without `-c`. It is the first operand: more
+/// options can be between the two (`sh -c -e -- 'a'`, `bash -O extglob -c 'a'`).
+fn operand_script(args: Words<'_>) -> Option<&Option<String>> {
+    let mut i = 0;
+    let mut command = false;
+    while let Some(Some(a)) = args.get(i) {
+        if a == "--" || a == "-" {
+            i += 1;
+            break;
+        }
+        if a.starts_with("--") {
+            i += if matches!(a.as_str(), "--rcfile" | "--init-file") {
+                2
+            } else {
+                1
+            };
+        } else if a.len() > 1 && a.starts_with(['-', '+']) {
+            command |= a.starts_with('-') && a.contains('c');
+            i += if a.ends_with(['o', 'O']) { 2 } else { 1 };
+        } else {
+            break;
+        }
+    }
+    args.get(i).filter(|_| command)
+}
+
+/// The string that `emulate MODE -c` runs, from the arguments of `emulate`.
+fn emulate_script(args: Words<'_>) -> Option<&Option<String>> {
+    let mode = args.iter().position(|a| !is_option(a))?;
+    operand_script(&args[mode + 1..])
+}
+
+/// True if a shell with these arguments has no script, so that it runs what its standard
+/// input gives it.
+fn reads_input(args: Words) -> bool {
+    let mut i = 0;
+    let mut input = false;
+    while let Some(Some(a)) = args.get(i) {
+        i += 1;
+        match a.as_str() {
+            "-" | "--" => break,
+            "--version" | "--help" => return false,
+            "--rcfile" | "--init-file" | "--emulate" => i += 1,
+            // `fish --command`
+            a if a.starts_with("--") => {
+                if a.starts_with("--command") {
+                    return false;
+                }
+            }
+            a if a.len() > 1 && a.starts_with(['-', '+']) => {
+                if a.starts_with('-') && a.contains('c') {
+                    return false;
+                }
+                input |= a.starts_with('-') && a.contains('s');
+                i += usize::from(a.ends_with(['o', 'O']));
+            }
+            _ => {
+                i -= 1;
+                break;
+            }
+        }
+    }
+    match args.get(i) {
+        None => true,
+        Some(script) => input || script.as_deref().is_some_and(is_input),
+    }
+}
+
+/// The path is the standard input itself.
+fn is_input(path: &str) -> bool {
+    matches!(path, "/dev/stdin" | "/dev/fd/0")
+}
+
+/// A redirection gives a command another standard input than that of its block.
+fn replaces_input(redirs: &[Redirect]) -> bool {
+    redirs.iter().any(|r| {
+        r.fd.unwrap_or(0) == 0
+            && match r.op {
+                RedirOp::In => !literal(&r.word).is_some_and(|w| is_input(&w)),
+                RedirOp::DupIn => literal(&r.word).as_deref() != Some("0"),
+                RedirOp::HereDoc | RedirOp::HereStr => true,
+                _ => false,
+            }
+    })
+}
+
+/// The action of a `trap` as text. What an expansion gives is not known; a `*` stands for
+/// it, which no rule takes for a name or an option.
+fn action_text(parts: &[Part], out: &mut String) {
+    for (k, p) in parts.iter().enumerate() {
+        match p {
+            // `$"..."` is the string alone in bash
+            Part::Lit(t) if matches!(parts.get(k + 1), Some(Part::DQ(_))) => {
+                out.push_str(t.strip_suffix('$').unwrap_or(t))
+            }
+            Part::Lit(t) | Part::Quoted(t) => out.push_str(t),
+            Part::DQ(inner) => action_text(inner, out),
+            _ => out.push('*'),
+        }
+    }
+}
+
+/// `text` without the names of the programs that remove files.
+fn without_removals(text: &str) -> String {
+    text.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !is_remove(w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())))
+        .collect()
+}
+
+/// The words after the braces are expanded, if there are any: another shell gets the
+/// command with them in it.
+fn brace_words(source: &[Word]) -> Option<Vec<Option<String>>> {
+    let brace = |w: &Word| {
+        w.iter()
+            .any(|p| matches!(p, Part::Lit(t) if t.contains('{')))
+    };
+    if !source.iter().any(brace) {
+        return None;
+    }
+    let mut words = Vec::new();
+    for w in source {
+        if brace(w) && brace_check(w).is_ok() {
+            words.extend(expand_braces(w).iter().map(literal));
+        } else {
+            words.push(literal(w));
+        }
+        if words.len() > BRACE_MAX_WORDS {
+            return None;
+        }
+    }
+    Some(words)
 }
 
 /// The file of a command that is `source` or `.`; `Some(None)` if it is not written
@@ -900,7 +1067,10 @@ impl<'a> Guard<'a> {
             cwd,
             runtime: false,
             moves: Cell::new(true),
+            piped: Cell::new(false),
             depth: 0,
+            direct: true,
+            trap: false,
             unrun,
             unverified: Cell::new(None),
             files: RefCell::new(None),
@@ -1070,6 +1240,12 @@ impl<'a> Guard<'a> {
                 }
                 self.nested(&text, true)
             }
+            "emulate" => match emulate_script(args) {
+                // zsh runs it, whatever the mode
+                Some(Some(script)) => self.string(script, true, parse_any),
+                Some(None) => Verdict::Opaque,
+                None => Verdict::Allow,
+            },
             "rg" | "sort" => {
                 for (k, a) in args.iter().enumerate() {
                     let a = match a {
@@ -1608,37 +1784,11 @@ impl<'a> Guard<'a> {
     }
 
     fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
-        self.first_script(program, args, indirect)
-            .join(self.operand_script(args))
-    }
-
-    /// With `-c`, the command string is the first operand: more options can be
-    /// between the two (`sh -c -e -- 'a'`, `bash -O extglob -c 'a'`).
-    fn operand_script(&self, args: Words) -> Verdict {
-        let mut i = 0;
-        let mut command = false;
-        while let Some(Some(a)) = args.get(i) {
-            if a == "--" || a == "-" {
-                i += 1;
-                break;
-            }
-            if a.starts_with("--") {
-                i += if matches!(a.as_str(), "--rcfile" | "--init-file") {
-                    2
-                } else {
-                    1
-                };
-            } else if a.len() > 1 && a.starts_with(['-', '+']) {
-                command |= a.starts_with('-') && a.contains('c');
-                i += if a.ends_with(['o', 'O']) { 2 } else { 1 };
-            } else {
-                break;
-            }
-        }
-        match args.get(i) {
-            Some(Some(script)) if command => self.nested(script, false),
+        let operand = match operand_script(args) {
+            Some(Some(script)) => self.nested(script, false),
             _ => Verdict::Allow,
-        }
+        };
+        self.first_script(program, args, indirect).join(operand)
     }
 
     fn first_script(&self, program: &str, args: Words, indirect: bool) -> Verdict {
@@ -1732,12 +1882,15 @@ impl<'a> Guard<'a> {
         if called_elsewhere && dir.is_some() {
             start.dirs.extend(travel.dirs.iter().cloned());
         }
-        let key = (
-            path.clone(),
-            start.dirs.clone(),
-            start.moves,
+        let key = JudgedAs {
+            path: path.clone(),
+            dirs: start.dirs.clone(),
+            moves: start.moves,
             called_elsewhere,
-        );
+            piped: self.piped.get(),
+            direct: self.direct,
+            trap: self.trap,
+        };
         if let Some(known) = sources.shared.verdicts.borrow().get(&key) {
             return known.clone();
         }
@@ -1752,7 +1905,10 @@ impl<'a> Guard<'a> {
             cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
+            piped: self.piped.clone(),
             depth: self.depth,
+            direct: self.direct,
+            trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
@@ -1774,6 +1930,7 @@ impl<'a> Guard<'a> {
                 Verdict::Runtime(what)
             }
             Verdict::Runtime(what) => Verdict::Runtime(format!("{what} (in `{file}')")),
+            Verdict::Opaque if self.trap => Verdict::Allow,
             Verdict::Opaque => match deny_unread(&source.text, Unread::Name) {
                 Some(_) => Verdict::Runtime(format!(
                     "a command name in `{file}' is known only when it runs"
@@ -1813,7 +1970,10 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: self.runtime,
             moves: Cell::new(true),
+            piped: self.piped.clone(),
             depth: self.depth,
+            direct: self.direct,
+            trap: self.trap,
             unrun: self.unrun,
             unverified: Cell::new(None),
             // as without the substitution: better a wrong file than none
@@ -1830,24 +1990,36 @@ impl<'a> Guard<'a> {
 
     /// A command string that another shell runs, or this one (`eval`).
     fn nested(&self, text: &str, this_shell: bool) -> Verdict {
-        if self.depth >= 4 {
+        self.string(text, this_shell, parser::parse)
+    }
+
+    fn string(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
+        if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
-        let prog = match parser::parse(text) {
-            Ok(p) => p,
+        match parse(text) {
+            Ok(prog) => self.string_list(text, &prog, this_shell),
             Err(e) => {
                 if let Some(why) = deny_unread(text, Unread::Syntax(&e.msg)) {
                     return Verdict::Deny(why);
                 }
+                // bash has syntax that only the parser for zsh reads (`[[`)
+                let v = match parser::parse_zsh(text) {
+                    Ok(prog) => self.string_list(text, &prog, this_shell),
+                    Err(_) => Verdict::Allow,
+                };
                 // the list is only a text: look at the files that it reads
                 let sources = self.sources.as_ref().filter(|_| this_shell);
-                return match sources.map(|s| s.within(List::Text(text))) {
+                v.join(match sources.map(|s| s.within(List::Text(text))) {
                     Some(sources) => {
                         let inner = Guard {
                             cwd: self.cwd.clone(),
                             runtime: false,
                             moves: Cell::new(true),
+                            piped: self.piped.clone(),
                             depth: self.depth + 1,
+                            direct: false,
+                            trap: self.trap,
                             unrun: true,
                             unverified: Cell::new(None),
                             files: RefCell::new(None),
@@ -1860,15 +2032,22 @@ impl<'a> Guard<'a> {
                         }
                     }
                     None => Verdict::Allow,
-                };
+                })
             }
-        };
-        let list = List::Program(&prog);
+        }
+    }
+
+    /// The list that `text` is.
+    fn string_list(&self, text: &str, prog: &Program, this_shell: bool) -> Verdict {
+        let list = List::Program(prog);
         let inner = Guard {
             cwd: self.cwd.clone(),
             runtime: false,
-            moves: Cell::new(changes_dir(&prog)),
+            moves: Cell::new(changes_dir(prog)),
+            piped: self.piped.clone(),
             depth: self.depth + 1,
+            direct: false,
+            trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
             // `cd x && sh -c ...`: the string runs in another directory
@@ -1883,13 +2062,64 @@ impl<'a> Guard<'a> {
                 .filter(|_| this_shell)
                 .map(|s| s.within(list)),
         };
-        match inner.whole(&prog) {
+        match inner.whole(prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
                 "{what} (in a command string; the guard cannot check it when it runs)"
             )),
             Verdict::Opaque => {
                 deny_unread(text, Unread::Name).map_or(Verdict::Allow, Verdict::Deny)
             }
+            v => v,
+        }
+    }
+
+    /// The action of a `trap`, which this shell runs later. Most are for clean-up
+    /// (`rm -rf "$tmp"`), so only what is written out in it is judged.
+    fn trap(&self, source: &[Word], words: Words) -> Verdict {
+        let rest = in_this_shell(words);
+        if !matches!(rest.first(), Some(Some(n)) if n == "trap") {
+            return Verdict::Allow;
+        }
+        let mut args = &source[words.len() - rest.len() + 1..];
+        if args.first().and_then(literal).as_deref() == Some("--") {
+            args = &args[1..];
+        }
+        // with one word, that is a signal
+        let [action, _, ..] = args else {
+            return Verdict::Allow;
+        };
+        if self.depth >= STRING_MAX_DEPTH {
+            return Verdict::Deny("too many levels of commands in commands".into());
+        }
+        let mut text = String::new();
+        action_text(action, &mut text);
+        let prog = match parse_any(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                return deny_unread(&without_removals(&text), Unread::Syntax(&e.msg))
+                    .map_or(Verdict::Allow, Verdict::Deny)
+            }
+        };
+        let called_elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
+        let inner = Guard {
+            cwd: self.cwd.clone(),
+            runtime: false,
+            moves: Cell::new(self.moves.get() || called_elsewhere || changes_dir(&prog)),
+            piped: self.piped.clone(),
+            depth: self.depth + 1,
+            direct: self.direct,
+            trap: true,
+            unrun: self.unrun,
+            unverified: Cell::new(None),
+            files: RefCell::new(Some(self.file_dir())),
+            files_stay: false,
+            sources: self
+                .sources
+                .as_ref()
+                .map(|s| s.within(List::Program(&prog))),
+        };
+        match inner.whole(&prog) {
+            Verdict::Opaque => Verdict::Allow,
             v => v,
         }
     }
@@ -1913,24 +2143,22 @@ impl<'a> Guard<'a> {
             return Verdict::Allow;
         }
         if !self.runtime {
-            for op in &operands {
-                let fixed = match op {
-                    // a word that the shell can still change: a pattern, a brace, `~`, `=name`
-                    Some(t) => {
-                        !t.contains(['*', '?', '[', ']', '{', '}', '~']) && !t.starts_with('=')
-                    }
-                    None => false,
-                };
-                if !fixed {
-                    return Verdict::Runtime(format!(
-                        "the targets of `{program}' are known only when it runs"
-                    ));
-                }
-                if self.moves.get() && !op.as_ref().is_some_and(|t| t.starts_with('/')) {
-                    return Verdict::Runtime(format!(
-                        "the directory of `{program}' is known only when it runs"
-                    ));
-                }
+            // what about an operand is known only when the command runs
+            let unknown = |op: &Option<String>| match op {
+                // a word that the shell can still change: a pattern, a brace, `~`, `=name`
+                Some(t) if t.contains(['*', '?', '[', ']', '{', '}', '~']) => Some("targets"),
+                Some(t) if t.starts_with('=') => Some("targets"),
+                None => Some("targets"),
+                Some(t) if self.moves.get() && !t.starts_with('/') => Some("directory"),
+                Some(_) => None,
+            };
+            if self.trap {
+                operands.retain(|op| unknown(op).is_none());
+            } else if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
+                let verb = if what == "targets" { "are" } else { "is" };
+                return Verdict::Runtime(format!(
+                    "the {what} of `{program}' {verb} known only when it runs"
+                ));
             }
         }
         let cwd = match self
@@ -1944,7 +2172,7 @@ impl<'a> Guard<'a> {
             }
         };
         let root = workspace_root(&cwd);
-        let can_trash = trash_mode_enabled() && !wrapped && self.depth == 0;
+        let can_trash = trash_mode_enabled() && !wrapped && self.direct;
         let mut needs_trash = root.is_none();
 
         for op in &operands {
@@ -2005,12 +2233,21 @@ impl<'a> Guard<'a> {
     fn pipeline(&self, pl: &Pipeline) -> Verdict {
         let mut v = Verdict::Allow;
         for (k, c) in pl.cmds.iter().enumerate() {
+            let block = self.piped.replace(self.piped.get() || k > 0);
             v = v.join(self.command(c, k > 0));
+            self.piped.set(block);
         }
         v
     }
 
-    fn command(&self, c: &Command, piped: bool) -> Verdict {
+    /// `behind`: the pipe is that of the command itself, not of a block around it.
+    fn command(&self, c: &Command, behind: bool) -> Verdict {
+        // zsh reads both in `... | sh < file`
+        let own_input = |redirs: &[Redirect]| {
+            if self.piped.get() && !behind && replaces_input(redirs) {
+                self.piped.set(false);
+            }
+        };
         match c {
             Command::Simple(sc) => {
                 let mut v = Verdict::Allow;
@@ -2021,9 +2258,10 @@ impl<'a> Guard<'a> {
                     v = v.join(self.word(w));
                 }
                 v = v.join(self.redirs(&sc.redirs));
-                v = v.join(self.simple(&sc.words, piped));
+                own_input(&sc.redirs);
+                v = v.join(self.simple(&sc.words));
                 for words in after_reserved(&sc.words) {
-                    v = v.join(self.simple(words, piped));
+                    v = v.join(self.simple(words));
                 }
                 v
             }
@@ -2037,6 +2275,7 @@ impl<'a> Guard<'a> {
             }
             Command::Compound(comp, redirs) => {
                 let v = self.redirs(redirs);
+                own_input(redirs);
                 v.join(match comp {
                     Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
                     Compound::If { conds, els } => {
@@ -2075,57 +2314,65 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// The words of a simple command.
-    fn simple(&self, source: &[Word], piped: bool) -> Verdict {
-        let words: Vec<Option<String>> = source.iter().map(literal).collect();
-        if piped {
-            // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
-            // read in both ways, as in `words`.
-            let env = words.iter().flatten().any(|w| base(w) == "env");
-            for all_env in [false, true] {
-                let Starts::Program {
-                    name,
-                    args,
-                    printed: false,
-                    ..
-                } = Self::starts(&words, all_env)
-                else {
-                    continue;
-                };
-                let script = words[args..].iter().any(|a| {
-                    a.as_ref()
-                        .is_none_or(|a| !a.starts_with('-') || a.contains('c'))
-                });
-                if SHELLS.contains(&name) && !script {
-                    let name = words[args - 1].as_deref().unwrap_or(name);
-                    return Verdict::Deny(format!(
-                        "`{name}' runs what the pipe gives it; the guard cannot check it"
-                    ));
-                }
-                if !env {
-                    break;
-                }
+    /// `... | sh`: the shell runs what the pipe gives it.
+    fn shell_of_pipe(&self, words: Words) -> Verdict {
+        if !self.piped.get() {
+            return Verdict::Allow;
+        }
+        // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
+        // read in both ways, as in `words`.
+        let env = words.iter().flatten().any(|w| base(w) == "env");
+        for all_env in [false, true] {
+            let Starts::Program {
+                name,
+                args,
+                printed: false,
+                ..
+            } = Self::starts(words, all_env)
+            else {
+                continue;
+            };
+            if SHELLS.contains(&name) && reads_input(&words[args..]) {
+                let name = words[args - 1].as_deref().unwrap_or(name);
+                return Verdict::Deny(format!(
+                    "`{name}' runs what the pipe gives it; the guard cannot check it"
+                ));
+            }
+            if !env {
+                break;
             }
         }
-        self.words(&words, false)
+        Verdict::Allow
+    }
+
+    /// The words of a simple command.
+    fn simple(&self, source: &[Word]) -> Verdict {
+        let words: Vec<Option<String>> = source.iter().map(literal).collect();
+        self.shell_of_pipe(&words)
+            .join(self.words(&words, false))
             .join(self.sourced(&words))
+            .join(self.trap(source, &words))
             .join(self.other_words(source, &words))
     }
 
     /// What only another shell than rush would make of the words.
     fn other_words(&self, source: &[Word], words: Words) -> Verdict {
         let mut v = Verdict::Allow;
-        if !self.runtime && pattern_name(source) {
+        if !self.runtime && !self.trap && pattern_name(source) {
             v = Verdict::Runtime("the command name is a pattern".into());
         }
         // most programs: no more work than this
         let relevant = match words.first() {
-            Some(Some(n)) => {
-                let n = base(n);
+            Some(Some(word)) => {
+                let n = base(word);
                 is_guarded(n)
                     || WRAPPERS.contains(&n)
                     || RUNNERS.contains(&n)
-                    || matches!(n, "find" | "gfind" | "bfs" | "rg" | "sort" | "eval")
+                    || matches!(
+                        n,
+                        "find" | "gfind" | "bfs" | "rg" | "sort" | "eval" | "emulate"
+                    )
+                    || word.contains('{')
                     || n.starts_with(['=', '$'])
                     || n.contains('\0')
                     || is_assignment(n)
@@ -2134,6 +2381,11 @@ impl<'a> Guard<'a> {
         };
         if !relevant {
             return v;
+        }
+        if let Some(expanded) = brace_words(source) {
+            v = v
+                .join(self.shell_of_pipe(&expanded))
+                .join(self.words(&expanded, false));
         }
         let mut respelled = false;
         let other: Vec<Option<String>> = source
@@ -2151,7 +2403,8 @@ impl<'a> Guard<'a> {
                 })
             })
             .collect();
-        if other != words {
+        // in a trap, an expansion that is taken as empty is one that is not known
+        if other != words && (respelled || !self.trap) {
             v = v.join(match self.words(&other, false) {
                 // only an expansion taken as empty: the words are checked again
                 // when rush runs the command, and another shell does not get it
@@ -2224,6 +2477,7 @@ fn changes_dir(p: &Program) -> bool {
             first = words.by_ref().find(|w| !is_prefix_word(w));
         }
         match first {
+            Some(Some(n)) if n == "emulate" => emulate_script(&words.collect::<Vec<_>>()).is_some(),
             Some(Some(n)) => changes_dir_name(&n) || matches!(n.as_str(), "." | "source"),
             Some(None) => true,
             None => false,
@@ -2871,7 +3125,10 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         cwd: std::env::current_dir().ok(),
         runtime: true,
         moves: Cell::new(false),
+        piped: Cell::new(false),
         depth: 0,
+        direct: true,
+        trap: false,
         unrun: true,
         unverified: Cell::new(None),
         files: RefCell::new(None),
@@ -3127,7 +3384,10 @@ mod tests {
             cwd: Some(cwd.to_path_buf()),
             runtime: true,
             moves: Cell::new(false),
+            piped: Cell::new(false),
             depth: 0,
+            direct: true,
+            trap: false,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),

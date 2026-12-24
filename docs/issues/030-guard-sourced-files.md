@@ -35,7 +35,7 @@ guard 是盡力而為的檢查，不是沙箱。下列情況維持原樣，交�
 - 路徑要展開才知道（`. "$f"`、`. ~/x.sh`），或在執行時才知道的目錄裡（`cd "$d" && . ./x.sh`，或在迴圈裡重複 `cd ..`）。
 - 檔案超過 64 KiB、不是一般檔案、讀不到，或在同一條命令裡才建立。
 - 檔案裡的函式，只在後面的 `$(cd <目錄> && <函式>)` 裡呼叫時，相對路徑仍以讀檔時的目錄判斷。
-- 其他程式執行的腳本，例如 `sh s.sh` 和 `sh -c '. ./s.sh'`，以及 `trap '. ./s.sh' EXIT` 和 zsh 的 `emulate sh -c '...'`。
+- 其他程式執行的腳本，例如 `sh s.sh` 和 `sh -c '. ./s.sh'`。`trap '. ./s.sh' EXIT` 和 zsh 的 `emulate sh -c '...'` 會檢查，見 [033](033-guard-later-commands.md)。
 - Claude Code 的 snapshot（`shell-snapshots/snapshot-*`）。它由 Claude Code 產生，只定義函式與別名。把使用者函式裡的 `rm` 算進來，會讓每條交給 bash 的命令都被拒絕。
 
 ## 影響
