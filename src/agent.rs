@@ -4734,22 +4734,30 @@ fn exec_with_options(dialect: Dialect, raw: &[std::ffi::OsString], at: usize, ha
 /// Shells differ in which options take the next argument (`-oNAME` is one option in zsh
 /// and has an `o` for bash, `-O` is a switch in zsh), and the `sh` of the system can be
 /// any of them. So an option may take from none to one argument for each `o` and `O` in
-/// it, and every argument in reach is read as an option if it looks like one. That
-/// includes the arguments after `--`, which can be the value of `--rcfile`.
+/// it, and every argument in reach is read as an option if it looks like one. `--` and
+/// `-` end the options, unless they can be the value of `--rcfile` or the like (the name
+/// that `-o` takes is never one of them: that is an error in every shell).
 fn possible_commands(raw: &[std::ffi::OsString], at: usize, has_c: bool) -> Option<(usize, usize)> {
     let mut first = has_c.then_some(at + 1);
     let mut last = at;
     let mut i = at;
+    let mut after_long = false;
     while i <= last {
         let Some(arg) = raw.get(i) else { break };
         let a = arg.as_bytes();
+        if matches!(a, b"--" | b"-") && !after_long {
+            last = last.max(i + 1);
+            break;
+        }
+        after_long = false;
         if let [b'-' | b'+', letters @ ..] = a {
             // bash also takes a long option with one `-`, zsh also with `+-`
             let long = letters.strip_prefix(b"-");
-            let mut takes = usize::from(matches!(
+            after_long = matches!(
                 long.unwrap_or(letters),
                 b"rcfile" | b"init-file" | b"emulate"
-            ));
+            );
+            let mut takes = usize::from(after_long);
             if long.is_none() {
                 takes += letters.iter().filter(|c| matches!(c, b'o' | b'O')).count();
                 // `+c` is the same as `-c`

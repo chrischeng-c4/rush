@@ -75,11 +75,14 @@ GitHub [#268](https://github.com/chrischeng-c4/rush/issues/268)。`bash -ec <cmd
 | `-` 或 `+` 開頭，含有 `c` | 當成有 `-c`。`+c` 在 bash、zsh、dash 都和 `-c` 相同 |
 | `--` 或 `+-` 開頭的長選項，如 `--norc` | 裡面的 `c`、`o` 不是 `-c`、`-o` |
 | `--rcfile`、`--init-file`、`--emulate` | 用掉下一個參數。bash 也接受 `-rcfile`、`-init-file`，zsh 也接受 `+-emulate` |
-| `--`、`-`、`+` | 後面仍可能有選項：`bash --rcfile -- -c <cmd>` 的 `--` 是檔名，`+` 在 bash 不結束選項 |
+| `--`、`-` | 選項結束，所以 `bash -s -- -c <文字>` 沒有 `-c`。例外是 `bash --rcfile -- -c <cmd>`，這裡的 `--` 是檔名 |
+| `+` | 後面仍可能有選項。它在 zsh 結束選項，在 bash 和 dash 不結束 |
 
 找到 `-c` 時，從它的下一個參數檢查到最遠可能是命令的參數。找不到時是腳本檔、互動或 `-s`，和以前相同，直接交出去。例如 `bash -e run.sh -c <文字>` 的 `-c` 是腳本的參數，不檢查。
 
-少數沒有 `-c` 的形式有兩種讀法，也會被檢查，例如 `bash -norc run.sh <參數>` 和 `zsh -oerrexit run.sh -c <文字>`。只有這些參數含有受管制的命令時才會被拒絕。
+少數沒有 `-c` 的形式有兩種讀法，也會被檢查，例如 `bash -norc run.sh <參數>` 和 `zsh -oerrexit run.sh -c <文字>`。這些參數含有受管制的命令，或者讀不懂而且含有受管制的字詞時，才會被拒絕。
+
+**已知限制。** macOS 的 bash 3.2 有 `--wordexp` 選項，會執行參數裡的 `$(…)`。它沒有 `-c`，目前直接交出去，guard 不檢查。
 
 ## 不在範圍
 
