@@ -443,3 +443,223 @@ fn what_is_not_supported_yet_writes_no_report() {
     assert_eq!(names(&dir), ["artifacts"]);
     assert!(!dir.join("artifacts/lhr.report.json").exists());
 }
+
+/// Runs Python in the directory of the artifacts; `a` is `artifacts.json`, `log` the log.
+fn damage(dir: &Path, change: &str) {
+    let program = format!(
+        r#"
+import json, os, sys
+os.chdir(sys.argv[1])
+a, log = (json.load(open(n)) for n in ("artifacts.json", "devtoolslog.json"))
+{change}
+json.dump(a, open("artifacts.json", "w"))
+json.dump(log, open("devtoolslog.json", "w"))
+"#
+    );
+    python(&program, &[&dir.join("artifacts")]);
+}
+
+const CANONICAL: &str = "-A=artifacts --only-audits=canonical --output=json --output-path=o.json";
+
+/// Official Lighthouse fails on these too. A report is whole or it is not written.
+#[test]
+fn damaged_artifacts_write_no_report() {
+    for change in [
+        "a = {}",
+        "del a['URL']",
+        "a['URL'] = None",
+        "del a['GatherContext']",
+        "log = {}",
+        "log = [None]",
+        "log = [{'method': 'Network.requestWillBeSent'}]",
+        "log = [{'method': 'Network.requestWillBeSent', 'params': {'requestId': '1'}}]",
+        "a['PageLoadError'] = {'sentinel': '__LighthouseErrorSentinel', 'code': 'FROM_THE_FUTURE'}",
+        "a['X'] = {'y': [{'sentinel': '__LighthouseErrorSentinel', 'code': 'FROM_THE_FUTURE'}]}",
+    ] {
+        let (_fx, dir) = setup("lh-damaged", "full", "canonical");
+        damage(&dir, change);
+        let out = lighthouse(&dir, CANONICAL);
+        assert_eq!(out.status.code(), Some(1), "{change}");
+        assert!(
+            text(&out.stderr).contains("Runtime error encountered: "),
+            "{change}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(names(&dir), ["artifacts"], "{change}");
+        assert!(!dir.join("artifacts/lhr.report.json").exists(), "{change}");
+    }
+}
+
+/// An artifact without what its audit reads: the audit is an error, as in official Lighthouse.
+#[test]
+fn an_audit_without_its_data_is_an_error() {
+    let (_fx, dir) = setup("lh-fields", "full", NINE);
+    damage(
+        &dir,
+        "del a['RobotsTxt']['content']; a['AnchorElements'] = None; a['LinkElements'] = {}; \
+         a['MetaElements'] = 1; a['AgentResourceDiscovery'] = None; a['settings'] = None",
+    );
+    let out = lighthouse(
+        &dir,
+        &format!("-A=artifacts --only-audits={NINE} --output=json --output-path=o.json"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    python(
+        "import json, sys\n\
+         r = json.load(open(sys.argv[1]))\n\
+         bad = {k for k, a in r['audits'].items() if a['scoreDisplayMode'] == 'error'}\n\
+         assert bad == set(r['audits']) - {'http-status-code', 'structured-data'}, bad\n\
+         assert 'ard' not in r['environment']['credits']",
+        &[&dir.join("o.json")],
+    );
+}
+
+/// JavaScript can cut a character in two, and so can any page.
+#[test]
+fn half_a_character_does_not_stop_the_report() {
+    let (_fx, dir) = setup("lh-surrogate", "full", "link-text");
+    python(
+        r#"
+import json, sys
+name = sys.argv[1]
+a = json.load(open(name))
+a["AnchorElements"] = [{"href": "http://x/", "rel": "", "text": t} for t in
+    ["http://x/\ud83d", "http://x/\ude00\ud83d", "http://x/\U0001f600", "http://x/\\ud83d", "http://x/BYTE"]]
+data = json.dumps(a).encode().replace(b"BYTE", b"\xff")
+open(name, "wb").write(data)
+"#,
+        &[&dir.join("artifacts/artifacts.json")],
+    );
+    let out = lighthouse(
+        &dir,
+        "-A=artifacts --only-audits=link-text --output=json --output-path=o.json",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    python(
+        r#"
+import json, sys
+items = json.load(open(sys.argv[1]))["audits"]["link-text"]["details"]["items"]
+got = [i["text"] for i in items]
+# A backslash is not in a URL that is a text of its own, but this one still parses.
+want = ["\ufffd", "\ufffd\ufffd", "\U0001f600", "\\ud83d", "\ufffd"]
+assert got == ["http://x/" + w for w in want], got
+"#,
+        &[&dir.join("o.json")],
+    );
+}
+
+#[test]
+fn compressed_artifacts_are_read_first() {
+    for keep in [false, true] {
+        let (_fx, dir) = setup("lh-gz", "full", "canonical");
+        python(
+            r#"
+import gzip, os, sys
+os.chdir(sys.argv[1])
+for name in ("artifacts.json", "devtoolslog.json"):
+    with gzip.open(name + ".gz", "wb") as f:
+        f.write(open(name, "rb").read())
+    os.remove(name)
+    if sys.argv[2] == "true":
+        open(name, "w").write("{")
+"#,
+            &[&dir.join("artifacts"), Path::new(&keep.to_string())],
+        );
+        let out = lighthouse(&dir, CANONICAL);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        python(
+            "import json, sys\n\
+             r = json.load(open(sys.argv[1]))\n\
+             assert r['audits']['canonical']['scoreDisplayMode'] != 'error'\n\
+             assert r['entities']",
+            &[&dir.join("o.json")],
+        );
+    }
+}
+
+/// The file of `--extra-headers` can hold any JSON.
+#[test]
+fn headers_that_are_not_an_object_are_hidden_too() {
+    for (value, shown) in [
+        ("[\"Cookie: secret-value\"]", "{'0': '[REDACTED]'}"),
+        ("\"se\"", "{'0': '[REDACTED]', '1': '[REDACTED]'}"),
+        ("12345", "{}"),
+        ("null", "None"),
+    ] {
+        let fx = Fixture::new("lh-headers-file");
+        let dir = fx.dir.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("h.json"), value).unwrap();
+        let change = format!("a['settings']['extraHeaders'] = json.loads('{value}')");
+        artifacts("full", &dir.join("artifacts"), "canonical", &change);
+        let out = lighthouse(&dir, &format!("{CANONICAL} --extra-headers=h.json"));
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        python(
+            &format!(
+                "import json, sys\n\
+                 h = json.load(open(sys.argv[1]))['configSettings']['extraHeaders']\n\
+                 assert h == {shown}, h"
+            ),
+            &[&dir.join("o.json")],
+        );
+        std::fs::write(dir.join("h.json"), "[\"other-value\"]").unwrap();
+        let out = lighthouse(&dir, &format!("{CANONICAL} --extra-headers=h.json"));
+        assert_eq!(out.status.code(), Some(1));
+        let error = text(&out.stderr);
+        assert!(
+            !error.contains("-value") && !error.contains("12345"),
+            "{error}"
+        );
+    }
+}
+
+/// On a terminal, what a page wrote cannot control it; the JSON has the same meaning.
+#[test]
+fn a_terminal_gets_no_control_characters() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (_fx, dir) = setup("lh-control", "full", "link-text");
+    damage(
+        &dir,
+        "a['AnchorElements'] = [{'href': 'http://x/', 'rel': '', 'text': 'http://x/\\x9b2J\\x7f\\u202e'}]",
+    );
+    for output in ["json", "csv"] {
+        let (mut leader, mut follower) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: `openpty` writes two descriptors, which are owned from here on.
+        let (leader, follower) = unsafe {
+            assert_eq!(
+                libc::openpty(&mut leader, &mut follower, null, null.cast(), null.cast()),
+                0
+            );
+            (OwnedFd::from_raw_fd(leader), OwnedFd::from_raw_fd(follower))
+        };
+        let mut child = command(RUSH)
+            .args([
+                "-c",
+                &format!(
+                    "lighthouse -A=artifacts --only-audits=link-text --output={output} \
+                     --output-path=stdout --quiet"
+                ),
+            ])
+            .current_dir(&dir)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(follower)
+            .spawn()
+            .unwrap();
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut leader = std::fs::File::from(leader);
+        while let Ok(n @ 1..) = leader.read(&mut chunk) {
+            out.extend_from_slice(&chunk[..n]);
+        }
+        assert!(child.wait().unwrap().success());
+        let out = text(&out);
+        let bad = |c: char| (c.is_control() && !"\r\n".contains(c)) || c == '\u{202e}';
+        assert!(!out.contains(bad), "{output}");
+        if output == "json" {
+            assert!(out.contains(r"http://x/\u009b2J\u007f\u202e"));
+        }
+    }
+}

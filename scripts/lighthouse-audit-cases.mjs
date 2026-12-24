@@ -65,6 +65,10 @@ const add = (audit, artifacts) =>
 
 // http-status-code and the main resource.
 for (const status of [200, 304, 399, 400, 404, 503, 599, 600]) add('http-status-code', {DevtoolsLog: load(PAGE, status)});
+// The main resource is looked up without the special rules for `chrome://`.
+for (const [main, url] of [['chrome://version/', 'chrome://version'], ['chrome://version/#a', 'chrome://version/'], ['chrome://chrome/version/', 'chrome://version/']]) {
+  add('http-status-code', {URL: {...URLS, mainDocumentUrl: main}, DevtoolsLog: load(url)});
+}
 const LOGS = [
   // The last document that loaded counts.
   [...load(PAGE, 500), sent('2', PAGE), received('2', PAGE, 200, {}), finished('2')],
@@ -130,6 +134,7 @@ const link = (extra = {}) => ({rel: 'alternate', href: 'https://example.com/', h
 for (const hreflang of ['en', 'EN-gb', 'zh-Hant-TW', 'x-default', 'X-Default', 'x-other', 'xx', 'zz', 'e', 'eng', 'engl', '', '-en', 'en_US', ' en', 'é', 'cmn', 'aaa', 'aa']) {
   add('hreflang', {LinkElements: [link({hreflang})]});
 }
+for (const hreflang of ['en.', 'aa.', 'zh.-TW', 'en`', 'aaa`', 'a', 'a``', '..', '.', 'e.n']) add('hreflang', {LinkElements: [link({hreflang})]});
 add('hreflang', {LinkElements: [
   link({hrefRaw: '/x'}), link({hrefRaw: 'HTTPS:x'}), link({hrefRaw: '//x/'}), link({hrefRaw: 'http://x', hreflang: 'bad'}), link({hrefRaw: '', hreflang: 'bad'}),
   link({source: 'headers', node: null, hreflang: 'bad'}), link({source: 'headers', hrefRaw: '/h'}), link({source: 'body', hreflang: 'bad'}), link({source: 'other', hreflang: 'bad'}),
@@ -258,7 +263,7 @@ if (random) {
   for (let i = 0; i < 4000; i++) {
     const link = () => ({
       rel: pick(['canonical', 'alternate', 'alternate', 'x']), href: pick(urls), hrefRaw: pick(urls),
-      hreflang: pick(['', 'en', 'EN-us', 'x-default', 'X-Default', 'xx', 'zh-Hant-TW', 'aaa', 'zzz', 'e', 'nope', '-', 'en ', '\u00e9n', 'es-419', 'qaa', 'cmn']),
+      hreflang: pick(['', 'en', 'EN-us', 'x-default', 'X-Default', 'xx', 'zh-Hant-TW', 'aaa', 'zzz', 'e', 'nope', '-', 'en ', '\u00e9n', 'es-419', 'qaa', 'cmn', 'en.', 'en`', 'z.', '`', 'ja.-JP']),
       source: pick(['head', 'headers', 'body']), node: pick([null, node('link')]),
     });
     add('canonical', {LinkElements: many(4, link)});
