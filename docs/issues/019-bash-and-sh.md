@@ -51,21 +51,30 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 
 **沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-24 決定）。** rush 能確認結果相同的命令由 rush 執行，所以刪除工作區外的檔案仍移到垃圾桶。其他命令交給 bash。這時 rush 不能在執行時檢查，所以工作區外的刪除和執行時才知道目標的刪除會被拒絕，狀態 126。
 
-判斷方法和 `bash -c` 的 shim 相同，另外下列情況也交給 bash，因為請求是用 `eval` 執行，結果不同或隨 bash 的版本改變：
+rush 只執行確認過和 bash 相同的形式，其他交給 bash。內建命令採用允許清單（`src/agent.rs` 的 `check_request_cmd`），不在清單上的內建命令或選項一律交給 bash：
 
-- 函式外的 `return`、迴圈外的 `break` 與 `continue`
-- `${X?…}`、`${X:?…}`、`$OLDPWD`、`cd -`、`$"…"`
-- `set` 改變 `pipefail` 以外的選項，例如 `set -e`、`set -u`
-- `trap` 使用 `ERR`、`DEBUG`、`RETURN` 或少見的 signal
-- `export`、`readonly` 的選項、`+=`、`:~`，或前面有 `command`、`builtin` 而值沒有加引號
-- `printf` 的 `%q`、`exit` 後面不是一個數字
-- 變數設定後面是特殊的內建命令，例如 `D=1 :`，因為 bash 執行後不保留變數
-- 命令名稱是變數，而且不是路徑，例如 `$c`
-- 環境裡有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT`，或 bash 匯出的函式
+| 內建命令 | rush 執行的形式 |
+|---|---|
+| `:`、`true`、`false`、`.`、`source` | 所有形式（source 的檔案另外檢查） |
+| `echo` | 沒有 `\u`、`\U` |
+| `printf` | 格式寫在命令裡、沒有選項（`--` 除外），轉換是 `%s %d %i %o %u %x %X %f %e %g %c %b %%` |
+| `test`、`[` | 沒有 `-v`、`-R`，也沒有單元運算子 `-o` |
+| `pwd`、`cd` | 選項只有 `-P`、`-L`；`cd` 最多一個目錄 |
+| `exit`、`return`、`break`、`continue`、`shift` | 沒有參數，或一個數字或變數；`return` 在函式內，`break`、`continue` 在迴圈內 |
+| `export`、`readonly` | 至少一個參數，沒有選項和 `+=` |
+| `unset` | 名稱、`-v`、`-f`；命令同時定義函式時只接受 `-v` |
+| `set` | `--` 開頭，或只改 `pipefail` |
+| `trap` | 動作加上 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`、`PIPE` |
+| `wait`、`kill`、`umask` | `wait` 不帶選項；`kill` 的 signal 用數字或 `HUP`、`INT`、`TERM`、`KILL`；`umask` 不帶參數或一個八進位值 |
+| `command` | `command -v`，或不帶選項 |
+
+展開形式另外交給 bash 的：`$[…]`；賦值或單字裡的 `:~`、`=~`；`~+`、`~-`、`~使用者`；`${X?…}`、`${X:?…}`、`${!#}`、`$OLDPWD`、`$"…"`。命令名稱是變數而且不是路徑（例如 `$c`）、變數設定後面是特殊的內建命令（例如 `D=1 :`），以及環境裡有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT` 或 bash 匯出的函式時，也交給 bash。
+
+和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的 `${#v}` 計算位元組。`SHELL` 指到不存在的 bash 時改用 `/bin/bash`。guard 檢查請求時會連同前置的 `cd` 一起判斷。
 
 `export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。rush 以前會分詞，`bash -c` 的 shim 也有這個錯，這次一起修正。
 
-**和 bash 的差別。** 用 177 個命令和 `/bin/bash` 3.2 比對（2026-12-24），rush 執行的命令 stdout、狀態和工作目錄都相同，例外是環境變數 `SHLVL`：bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
+**和 bash 的差別。** `tests/bash_requests.rs` 逐項和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。這不代表 rush 執行的命令一定相同：只有比對過的形式有保證，展開、重導和變數仍有已知的差別，例如 `$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`echo .*`、`cat <<< $v` 的空白、`CDPATH`、`>&-`，以及 C locale 的 `${v:0:1}`。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
 
 - rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。
 - 程式被 signal 結束時，bash 會多印一行，例如 `Terminated: 15`，rush 不印。

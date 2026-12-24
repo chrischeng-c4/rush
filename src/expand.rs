@@ -566,7 +566,7 @@ impl Shell {
                         unset_err(self)?;
                     }
                     let v = val.unwrap_or_default();
-                    if self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name)) {
+                    if zsh::c_ctype(&|name| self.get_var(name)) {
                         raw::bytes(&v).len()
                     } else {
                         v.chars().count()

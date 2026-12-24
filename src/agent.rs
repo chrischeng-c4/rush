@@ -3845,7 +3845,13 @@ fn shell_is(name: &str) -> bool {
 fn request_shell(dialect: Dialect) -> String {
     let name = dialect.name();
     match raw::var("SHELL") {
-        Some(s) if shell_is(name) => s,
+        // a `SHELL` that is not there would end each command that bash has to run
+        Some(s)
+            if shell_is(name)
+                && (dialect != Dialect::Bash || std::path::Path::new(&s).is_file()) =>
+        {
+            s
+        }
         _ => format!("/bin/{name}"),
     }
 }
@@ -3873,11 +3879,36 @@ fn check_bash_request(prog: &Program, parsed: &Invocation, denied: &mut Option<S
     check_plain_preamble(&parsed.preamble)?;
     let mut state = DialectCheckState {
         request: true,
+        // a relative path of a sourced file is not the one that the check would read
+        cwd_changed: changes_dir_first(&parsed.preamble),
         ..DialectCheckState::default()
     };
     let res = check_dialect_prog(prog, Dialect::Bash, &mut state);
     *denied = state.guard_denied;
+    // `unset f` removes the function `f` if there is no variable of that name
+    if res.is_ok() && state.defines_function && state.unsets_name {
+        return Err("`unset' can remove a function in bash".into());
+    }
     res
+}
+
+fn changes_dir_first(preamble: &[String]) -> bool {
+    preamble.iter().any(|p| p.starts_with("cd "))
+}
+
+/// The guard looks at the command with the preamble in front of it, because a `cd` there
+/// changes what the command reaches.
+fn check_with_preamble(prog: &Program, preamble: &[String]) -> Verdict {
+    if !changes_dir_first(preamble) {
+        return guard::check(prog);
+    }
+    match parser::parse(&preamble.join(" && ")) {
+        Ok(mut all) => {
+            all.items.extend(prog.items.iter().cloned());
+            guard::check(&all)
+        }
+        Err(_) => Verdict::Runtime("the current directory changes before the command".into()),
+    }
 }
 
 /// Runs a request that has no snapshot with the rules of bash, or gives it to bash.
@@ -3892,7 +3923,7 @@ fn run_bash_request(parsed: &Invocation, inv: &OsStr, shell: &str) -> ! {
             hand_over(shell, inv, &reason)
         }
     };
-    let verdict = guard::check(&prog);
+    let verdict = check_with_preamble(&prog, &parsed.preamble);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -4074,6 +4105,10 @@ pub(crate) fn execute_rush_prog(
         }
     } else {
         sh.arg0 = shell.to_string();
+        // bash sets it, and does not take it from the environment
+        if sh.get_var("IFS").is_none() {
+            let _ = sh.set_var("IFS", " \t\n".into());
+        }
     }
     // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
     sh.noerrexit = 1;
@@ -4159,7 +4194,7 @@ pub fn run(inv: &OsStr) -> ! {
             )
         }
     };
-    let verdict = guard::check(&prog);
+    let verdict = check_with_preamble(&prog, &parsed.preamble);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -4347,6 +4382,9 @@ struct DialectCheckState {
     in_function: u32,
     in_loop: u32,
     cwd_changed: bool,
+    defines_function: bool,
+    /// An `unset` that is not only of variables.
+    unsets_name: bool,
     source_depth: u32,
     source_active: HashSet<(u64, u64)>,
     source_cache: HashMap<SourceCacheKey, SourceCacheEntry>,
@@ -4544,8 +4582,130 @@ const SPECIAL_BUILTINS: &[&str] = &[
     "return", "set", "shift", "times", "trap", "unset",
 ];
 
-/// What ends in another way in the `eval` of a request, or differs in bash.
-fn check_request_cmd(sc: &SimpleCmd, state: &DialectCheckState) -> Reason {
+/// The builtins of bash. In a request, rush runs one of them only in a form that
+/// `check_request_cmd` knows to be the same there.
+const BASH_BUILTINS: &[&str] = &[
+    ".",
+    ":",
+    "[",
+    "alias",
+    "bg",
+    "bind",
+    "break",
+    "builtin",
+    "caller",
+    "cd",
+    "command",
+    "compgen",
+    "complete",
+    "compopt",
+    "continue",
+    "declare",
+    "dirs",
+    "disown",
+    "echo",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "jobs",
+    "kill",
+    "let",
+    "local",
+    "logout",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "suspend",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "wait",
+];
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A format that is in the command, with conversions that rush and bash have.
+fn plain_request_printf(args: &[Word]) -> bool {
+    let mut args = args.iter().map(literal);
+    let format = match args.next() {
+        Some(Some(a)) if a == "--" => args.next().flatten(),
+        Some(Some(a)) if !a.starts_with('-') => Some(a),
+        _ => None,
+    };
+    let Some(format) = format else {
+        return false;
+    };
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        match chars.find(|c| !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9')) {
+            Some(c) if "%sdiouxXfeEgGcb".contains(c) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `-o` and `-v` of `test` ask for things of bash that rush does not have.
+fn plain_request_test(args: &[Word]) -> bool {
+    let mut starts = true;
+    args.iter().map(literal).all(|a| {
+        let a = a.as_deref();
+        let ok = !matches!(a, Some("-v" | "-R")) && !(starts && a == Some("-o"));
+        starts = matches!(a, Some("!" | "(" | "-a" | "-o"));
+        ok
+    })
+}
+
+fn plain_request_export(args: &[Word], wrapped: bool) -> bool {
+    !args.is_empty()
+        && args.iter().all(|w| {
+            let appends = matches!(w.first(), Some(Part::Lit(s))
+                if s.split_once('=').is_some_and(|(n, _)| n.ends_with('+')));
+            let option = literal(w).is_some_and(|s| s.starts_with('-'));
+            let expands = w
+                .iter()
+                .any(|p| matches!(p, Part::Param(_) | Part::CmdSub(_)));
+            // a word without `=` can give an option
+            let assigns = w
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('=')));
+            !(appends || option || expands && (wrapped || !assigns))
+        })
+}
+
+/// What ends in another way in the `eval` of a request, or was not compared with bash.
+fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
     let mut words = &sc.words[..];
     let name = loop {
         let Some((first, args)) = words.split_first() else {
@@ -4553,7 +4713,17 @@ fn check_request_cmd(sc: &SimpleCmd, state: &DialectCheckState) -> Reason {
         };
         words = args;
         match literal(first) {
-            Some(name) if matches!(name.as_str(), "builtin" | "command") => {}
+            Some(name) if name == "builtin" => {}
+            Some(name) if name == "command" => {
+                let option = words.first().and_then(literal);
+                match option.as_deref() {
+                    Some("-v") => return Ok(()),
+                    Some(o) if o.starts_with('-') => {
+                        return Err("an option of `command' can differ in bash".into())
+                    }
+                    _ => {}
+                }
+            }
             Some(name) => break name,
             // a path is no builtin
             None if first
@@ -4578,59 +4748,118 @@ fn check_request_cmd(sc: &SimpleCmd, state: &DialectCheckState) -> Reason {
     }
     // after `command` or `builtin`, the version of bash decides if a value is split
     let wrapped = args.len() + 1 < sc.words.len();
-    let ends = match name.as_str() {
-        "return" => state.in_function == 0,
-        "break" | "continue" => state.in_loop == 0,
-        "" => true,
-        "exit" => match args {
-            [] => false,
-            [w] => literal(w).is_some_and(|s| !s.bytes().all(|b| b.is_ascii_digit())),
-            _ => true,
-        },
-        "export" | "readonly" => args.iter().any(|w| {
-            let appends = matches!(w.first(), Some(Part::Lit(s))
-                if s.split_once('=').is_some_and(|(n, _)| n.ends_with('+')));
-            literal(w).is_some_and(|s| s.starts_with('-'))
-                || appends
-                || w.iter()
-                    .any(|p| matches!(p, Part::Lit(s) if s.contains(":~")))
-                || (wrapped
-                    && w.iter()
-                        .any(|p| matches!(p, Part::Param(_) | Part::CmdSub(_))))
-        }),
-        "printf" => args
-            .first()
-            .and_then(literal)
-            .is_some_and(|s| s.contains('%') && s.contains('q')),
-        // not every bash takes `OLDPWD` from its environment
-        "cd" => args.iter().any(|w| literal(w).as_deref() == Some("-")),
-        // `ERR`, `DEBUG` and `RETURN` are not signals
-        "trap" => !args.iter().skip(1).all(|w| {
-            literal(w).is_some_and(|s| {
-                let s = s.strip_prefix("SIG").unwrap_or(&s);
-                matches!(s, "EXIT" | "0" | "HUP" | "INT" | "QUIT" | "TERM" | "PIPE")
+    let n = name.as_str();
+    // the caller gives these to bash, with its own words for them
+    if !wrapped
+        && !matches!(n, "." | "source")
+        && (SHIM_UNSUPPORTED_CMDS.contains(&n) || ZSH_COMMANDS.contains(&n))
+    {
+        return Ok(());
+    }
+    let lits = || args.iter().map(literal);
+    let number = |w: &Word| literal(w).is_none_or(|s| is_digits(&s));
+    let same = match name.as_str() {
+        "" => false,
+        ":" | "true" | "false" | "." | "source" => true,
+        "echo" => !lits()
+            .flatten()
+            .any(|a| a.contains("\\u") || a.contains("\\U")),
+        "printf" => plain_request_printf(args),
+        "test" | "[" => plain_request_test(args),
+        "pwd" => lits().all(|a| matches!(a.as_deref(), Some("-P" | "-L"))),
+        // not every bash takes `OLDPWD` from its environment, so `-` is left to bash
+        "cd" => {
+            let operands: Vec<_> = lits()
+                .filter(|a| !matches!(a.as_deref(), Some("-P" | "-L" | "--")))
+                .collect();
+            operands.len() <= 1 && !operands.iter().flatten().any(|a| a.starts_with('-'))
+        }
+        "exit" => args.len() <= 1 && args.iter().all(number),
+        "return" => state.in_function > 0 && args.len() <= 1 && args.iter().all(number),
+        "break" | "continue" => state.in_loop > 0 && args.len() <= 1 && args.iter().all(number),
+        "shift" => args.len() <= 1 && args.iter().all(number),
+        "export" | "readonly" => plain_request_export(args, wrapped),
+        "unset" => {
+            let args: Vec<_> = lits().collect();
+            let variables = args.first().is_some_and(|a| a.as_deref() == Some("-v"));
+            state.unsets_name |= !variables;
+            args.iter().enumerate().all(|(i, a)| {
+                a.as_deref()
+                    .is_some_and(|a| !a.starts_with('-') || i == 0 && matches!(a, "-v" | "-f"))
             })
-        }),
+        }
+        // `ERR`, `DEBUG` and `RETURN` are not signals
+        "trap" => {
+            let action = args.first().and_then(literal);
+            args.len() >= 2
+                && !action.is_some_and(|a| a.starts_with('-') && a != "-" && a != "--")
+                && args.iter().skip(1).all(|w| {
+                    literal(w).is_some_and(|s| {
+                        let s = s.strip_prefix("SIG").unwrap_or(&s);
+                        matches!(s, "EXIT" | "0" | "HUP" | "INT" | "QUIT" | "TERM" | "PIPE")
+                    })
+                })
+        }
         "set" => {
-            let args: Option<Vec<String>> = args.iter().map(literal).collect();
-            !args.is_some_and(|args| match args.first().map(String::as_str) {
+            let args: Option<Vec<String>> = lits().collect();
+            args.is_some_and(|args| match args.first().map(String::as_str) {
                 Some("--") => true,
                 Some("-o" | "+o") => args.len() == 2 && args[1] == "pipefail",
                 _ => false,
             })
         }
-        _ => false,
+        "wait" => !lits().flatten().any(|a| a.starts_with('-')),
+        "kill" => lits().enumerate().all(|(i, a)| match a {
+            None => true,
+            Some(a) if a.starts_with('%') => false,
+            Some(a) => match a.strip_prefix('-') {
+                None => true,
+                Some(signal) => {
+                    i == 0
+                        && (is_digits(signal) || matches!(signal, "HUP" | "INT" | "TERM" | "KILL"))
+                }
+            },
+        }),
+        "umask" => args.len() <= 1 && lits().all(|a| a.is_some_and(|a| is_digits(&a))),
+        other => !BASH_BUILTINS.contains(&other),
     };
-    if ends {
+    if !same {
         return Err(format!("`{name}' can differ in a request of bash"));
     }
     Ok(())
+}
+
+/// The forms of a word that bash expands and rush does not expand in the same way.
+fn check_request_part(part: &Part, quoted: bool) -> Reason {
+    match part {
+        // the old form of `$((...))`
+        Part::Lit(s) if s.contains("$[") => Err("$[...] is arithmetic in bash".into()),
+        Part::Lit(s) if !quoted && (s.contains(":~") || s.contains("=~")) => {
+            Err("bash expands `~' after `:' and `='".into())
+        }
+        Part::Tilde(user) if !user.is_empty() => Err("`~' with a name can differ in bash".into()),
+        // `~+` and `~-` are read as text
+        Part::Lit(s) if !quoted && (s.starts_with("~+") || s.starts_with("~-")) => {
+            Err("bash expands `~+' and `~-'".into())
+        }
+        // `${!#}` is read as `$!` without a prefix
+        Part::Param(pe) if pe.name == "!" && !matches!(pe.op, ParamOp::Plain) => {
+            Err("indirect expansion".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match cmd {
         Command::Simple(sc) => {
             for (_, w) in &sc.assigns {
+                if state.request
+                    && w.iter()
+                        .any(|p| matches!(p, Part::Lit(s) if s.contains(":~")))
+                {
+                    return Err("bash expands `~' after `:'".into());
+                }
                 check_dialect_parts(w, true, dialect, state)?;
             }
             for w in &sc.words {
@@ -4721,6 +4950,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
             }
         },
         Command::FuncDef(_, body, _) => {
+            state.defines_function = true;
             check_dialect_function(state, |state| check_dialect_cmd(body, dialect, state))
         }
     }
@@ -4769,6 +4999,9 @@ fn check_dialect_parts(
         crate::expand::brace_check(&w)?;
     }
     for (i, p) in parts.iter().enumerate() {
+        if state.request {
+            check_request_part(p, quoted)?;
+        }
         match p {
             Part::Lit(s)
                 if state.request
@@ -4947,7 +5180,7 @@ fn run_shim_claude_zsh(
             );
         }
     };
-    let verdict = guard::check(&prog);
+    let verdict = check_with_preamble(&prog, &parsed.preamble);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
@@ -5260,7 +5493,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
             return 0;
         }
     };
-    let verdict = guard::check(&prog);
+    let verdict = check_with_preamble(&prog, &parsed.preamble);
     if matches!(verdict, Verdict::Deny(_)) {
         emit("blocked", "guard-deny", Some(&prog), Some(&eff_index));
         sys::write_all(1, out.as_bytes());

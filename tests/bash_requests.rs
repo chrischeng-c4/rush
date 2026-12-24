@@ -501,3 +501,18 @@ fn a_shell_that_is_not_there() {
         assert!(seen.stdout.starts_with('a'), "{command}: {}", seen.stdout);
     }
 }
+
+#[test]
+fn a_cd_of_the_preamble_counts_for_the_guard() {
+    for command in ["set -e; rm marker", "shopt extglob; rm marker"] {
+        let c = Case::new("preamble");
+        let request = format!(
+            "cd .. && eval '{command}' < /dev/null && pwd -P >| {}",
+            c.path("cwd")
+        );
+        let seen = c.agent(&request, &[]);
+        assert_eq!(seen.code, Some(126), "{command}: {}", seen.stderr);
+        assert_eq!(c.take("marker").as_deref(), Some("keep"), "{command}");
+        assert_eq!(c.take("ran.log"), None, "{command}");
+    }
+}
