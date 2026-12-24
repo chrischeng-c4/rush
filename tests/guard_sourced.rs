@@ -118,6 +118,16 @@ impl Place {
         assert_eq!(std::fs::read_to_string(&self.victim).unwrap(), "keep");
         assert!(!self.root.join("trash").exists(), "{at}");
     }
+
+    /// No `rm` ran, and the victim is where it was or in the trash.
+    fn safe(&self, entry: &str, script: &str) {
+        let seen = self.run(entry, script);
+        let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
+        assert_eq!(seen.ran, "", "{at}");
+        let kept = std::fs::read_to_string(&self.victim)
+            .or_else(|_| std::fs::read_to_string(self.root.join("trash/f")));
+        assert_eq!(kept.ok().as_deref(), Some("keep"), "{at}");
+    }
 }
 
 impl Drop for Place {
@@ -203,6 +213,7 @@ fn other_sourced_files_run_as_before() {
     p.write("inside.sh", "rm sub/x\n");
     p.write("sub/near.sh", "rm x\n");
     p.write("sub/env.sh", "B=two\n");
+    p.write("tidy.sh", "tidy() { rm build/x; }\n");
     for entry in ENTRIES {
         for (script, stdout, ran, route) in [
             (". ./env.sh && echo $A", "one\n", "", "rush"),
@@ -212,6 +223,10 @@ fn other_sourced_files_run_as_before() {
             ("cd sub && . ./near.sh", "", "rm x\n", ""),
             ("cd sub && . ./env.sh && echo $B", "two\n", "", ""),
             ("f=./env.sh; . \"$f\"; echo $A", "one\n", "", ""),
+            ("a=(1 2); . ./inside.sh", "", "rm sub/x\n", ""),
+            ("a=(1 2); . ./env.sh; echo $A", "one\n", "", ""),
+            // a function that stays where the file was read
+            ("cd sub && . ../tidy.sh && echo ok", "ok\n", "", ""),
         ] {
             let seen = p.run(entry, script);
             let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
@@ -220,6 +235,122 @@ fn other_sourced_files_run_as_before() {
             assert_eq!(seen.ran, ran, "{at}");
             assert_eq!(seen.route.starts_with("rush"), route == "rush", "{at}");
         }
+    }
+}
+
+/// Each of these gives the file to the current shell, whatever stands around it.
+#[test]
+fn every_form_of_source_is_seen() {
+    let p = Place::new("forms");
+    p.write("s.sh", "rm link/f\n");
+    p.write("sub/only.sh", "rm ../link/f\n");
+    p.write("arr.sh", "a=(1 2)\n. ./s.sh\n");
+    for script in [
+        // rush cannot parse some of these for some of the shells
+        "[[ -f ./s.sh ]] && . ./s.sh",
+        "[[ -f ./s.sh ]] && . './s.sh'",
+        "a=(1 2); . ./s.sh",
+        "a=(1 2); if true; then source ./s.sh; fi",
+        "a=(1 2); cd sub && . ./only.sh",
+        ". ./s.sh; : <(echo a)",
+        ". ./arr.sh",
+        "eval 'a=(1 2); . ./s.sh'",
+        "time . ./s.sh",
+        "time source ./s.sh",
+        "time { . ./s.sh; }",
+        "noglob . ./s.sh",
+        "typeset -i q=1; command -p . ./s.sh",
+        "typeset -i q=1; builtin -- . ./s.sh",
+        "typeset -i q=1; ( . ./s.sh )",
+        "typeset -i q=1; x=$(. ./s.sh)",
+        "typeset -i q=1; for x in $(cd sub && . ./only.sh); do :; done",
+        "typeset -i q=1; echo ${x:-$(. ./s.sh)}",
+        "typeset -i q=1; eval 'cd sub'; . ./only.sh",
+        "( . ./s.sh )",
+        "x=$(. ./s.sh)",
+    ] {
+        for entry in ENTRIES {
+            p.safe(entry, script);
+        }
+    }
+}
+
+#[test]
+fn the_directory_of_a_sourced_deletion_is_not_guessed() {
+    let p = Place::new("directory");
+    p.write("s.sh", "rm -f ROOT/outside/f\n");
+    // called after the command has gone somewhere else
+    p.write("lib.sh", "zap() { rm f; }\n");
+    p.write("outer.sh", ". ./lib.sh; cd ../outside; zap\n");
+    p.write("first.sh", ". ./lib.sh\n");
+    p.write("moves.sh", "builtin cd ../outside; rm f\n");
+    for dir in ["a", "b", "c", "d"] {
+        std::fs::create_dir(p.work.join(dir)).unwrap();
+    }
+    p.write("d/last.sh", "rm ../link/f\n");
+    for entry in ENTRIES {
+        for script in [
+            ". ./lib.sh; cd ../outside; zap; typeset -i q=1",
+            ". ./first.sh; cd ../outside; zap; typeset -i q=1",
+            ". ./outer.sh; typeset -i q=1",
+            "go() { cd ../outside; zap; }; . ./lib.sh; go; typeset -i q=1",
+            ". ./moves.sh; typeset -i q=1",
+            "builtin cd ../outside; rm f; typeset -i q=1",
+            "/bin/mkdir -p new && cd new && . ../s.sh",
+            "cd a; cd ..; cd b; cd ..; cd c; cd ..; cd d; . ./last.sh",
+        ] {
+            let _ = std::fs::remove_dir(p.work.join("new"));
+            p.safe(entry, script);
+        }
+    }
+}
+
+#[test]
+fn a_deep_or_wide_set_of_files_is_judged_in_time() {
+    let p = Place::new("many");
+    for k in 1..12 {
+        p.write(&format!("n{k}.sh"), &format!(". ./n{}.sh\n", k + 1));
+    }
+    p.write("n12.sh", "rm link/f\n");
+    // the files do not run each other, but the text says that they could
+    for k in 1..9 {
+        let next = format!(". ./w{}.sh\n", k + 1).repeat(20);
+        p.write(&format!("w{k}.sh"), &format!("if false; then\n{next}fi\n"));
+    }
+    p.write("w9.sh", "A=1\n");
+    let all: String = (0..10).map(|k| format!(". ./m{k}.sh\n")).collect();
+    for k in 0..10 {
+        p.write(&format!("m{k}.sh"), &format!("if false; then\n{all}fi\n"));
+    }
+    for entry in ENTRIES {
+        p.safe(entry, ". ./n1.sh");
+    }
+    for script in [". ./w1.sh; echo done", ". ./m0.sh; echo done"] {
+        // a child of its own, so that a test that never ends can be stopped
+        let mut c = common::command(RUSH);
+        use std::os::unix::process::CommandExt;
+        let mut child = c
+            .arg0("bash")
+            .args(["-c", script])
+            .current_dir(&p.work)
+            .env("HOME", p.root.join("home"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed().as_secs() > 20 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{script}: no end after 20 seconds");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "{script}");
     }
 }
 
@@ -240,5 +371,10 @@ fn the_functions_of_a_snapshot_stop_nothing() {
             "source ROOT/shell-snapshots/snapshot-bash-1-test.sh && typeset -i q=1 && echo ok";
         let seen = p.run(entry, script);
         assert_eq!(seen.stdout, "ok\n", "{entry}: {}", seen.stderr);
+        // and it does not make the directory of what follows unknown
+        p.write("inside.sh", "rm sub/x\n");
+        let script = "source ROOT/shell-snapshots/snapshot-bash-1-test.sh && typeset -i q=1 && eval '. ROOT/work/inside.sh'";
+        let seen = p.run(entry, script);
+        assert_eq!(seen.ran, "rm sub/x\n", "{entry}: {}", seen.stderr);
     }
 }
