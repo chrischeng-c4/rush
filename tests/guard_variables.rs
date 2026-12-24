@@ -82,6 +82,10 @@ fn other_value_in_a_command_that_rush_cannot_parse() {
         "a=(1 2); \"${SUDO:-\"sudo\"}\" true",
         "a=(1 2); ${a[3]-sudo} true",
         "a=(1 2); ${a[3]:-sudo} true",
+        "a=(1 2); ${a[$X]:-sudo} true",
+        "a=(1 2); \"${${SUDO:-sudo}}\" true",
+        "a=(1 2); \"${${SUDO}:-sudo}\" true",
+        "a=(1 2); \"${(L)SUDO:-sudo}\" true",
         "a=(1 2); git reset ${M:---hard}",
         "a=(1 2); git reset ${M---hard}",
         "a=(1 2); git push ${F:--f} origin feat",
@@ -157,6 +161,8 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
     ];
     denied_when_handed_over(&env, &scripts);
     env.denied(&scripts);
+    // another shell always runs an `eval`
+    env.denied(&["mkdir -p sub; cd sub; eval 'rm -f old'"]);
     // rush knows the directory when it starts the shell
     std::fs::create_dir_all(env.sb.work.join("sub")).unwrap();
     runs(
@@ -164,7 +170,6 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
         &ENTRIES,
         &[
             ("cd sub; sh -c 'rm -f old'", "RAN rm -f old\n"),
-            ("cd sub; eval 'rm -f old'", "RAN rm -f old\n"),
             ("cd sub; sh -c 'git rm old'", "RAN git rm old\n"),
             (
                 "cd sub; sh -c 'git rm old'; typeset -i q=1",

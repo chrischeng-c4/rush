@@ -128,8 +128,30 @@ fn hides_word(mut set: String, command: &str) -> bool {
         return true;
     }
     // the words of `git push --force` can be in both
+    set = without_directories(&set);
     set.push_str(command);
     guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
+}
+
+/// `set` without the names in `PATH` that have a `/` behind them. Such a name is no program:
+/// `/opt/git/bin` is not the `git` of a `make clean`.
+fn without_directories(set: &str) -> String {
+    let word = |word: &str| match word.strip_prefix("PATH=") {
+        Some(value) => {
+            let names = value.split('/').enumerate();
+            let last = value.matches('/').count();
+            // `a:/b/`: what is before the `:` ends another path
+            let kept = names.map(|(k, name)| match name.rsplit_once(':') {
+                Some((end, _)) if k < last => end,
+                None if k < last => "",
+                _ => name,
+            });
+            format!("PATH={}", kept.collect::<Vec<_>>().join("/"))
+        }
+        None => word.to_string(),
+    };
+    let words: Vec<String> = set.split(' ').map(word).collect();
+    words.join(" ")
 }
 
 /// `s` after the first of `forms` that it starts with.
@@ -286,7 +308,11 @@ fn assignments(mut s: &str, splits: bool) -> Option<&str> {
 /// In some character sets a backslash or a quote is a part of the character before it.
 fn is_safe_locale(value: &str) -> bool {
     let name = value.trim_matches(['"', '\'']);
-    matches!(name, "C" | "POSIX") || (name.ends_with(".UTF-8") && name.bytes().all(is_plain))
+    let utf8 = name.rsplit_once('.').is_some_and(|(_, set)| {
+        set.eq_ignore_ascii_case("UTF-8") || set.eq_ignore_ascii_case("UTF8")
+    });
+    // without a value the variable counts as not set
+    matches!(name, "" | "C" | "POSIX") || (utf8 && name.bytes().all(is_plain))
 }
 
 fn name_len(s: &str) -> usize {

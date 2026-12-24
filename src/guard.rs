@@ -27,6 +27,7 @@
 //! sandbox.
 
 mod remote;
+mod values;
 
 use crate::ast::*;
 use crate::expand::{brace_check, expand_braces};
@@ -36,6 +37,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use values::Values;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -464,6 +466,8 @@ struct Guard<'a> {
     files_stay: bool,
     /// The files that `source` reads are judged with the list; `None`: they are not.
     sources: Option<Sources<'a>>,
+    /// What the command gives its variables.
+    values: Values<'a>,
 }
 
 /// What finds the files that a command list reads with `source` or `.`.
@@ -559,7 +563,14 @@ const THIS_SHELL: &[&str] = &[
     "{",
 ];
 
-impl List<'_> {
+impl<'a> List<'a> {
+    fn program(self) -> Option<&'a Program> {
+        match self {
+            List::Program(p) => Some(p),
+            List::Text(_) => None,
+        }
+    }
+
     /// Call `f` with the words of each simple command, and if it is in a function. For a
     /// text these are guesses: a word that could be a command starts one.
     fn commands(&self, f: &mut dyn FnMut(Words, bool)) {
@@ -1252,6 +1263,7 @@ impl<'a> Guard<'a> {
             files: RefCell::new(None),
             files_stay: false,
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
+            values: Values::new(list.program(), None),
         }
     }
 
@@ -1270,6 +1282,7 @@ impl<'a> Guard<'a> {
             files: RefCell::new(None),
             files_stay: false,
             sources: None,
+            values: Values::default(),
         }
     }
 
@@ -1436,7 +1449,7 @@ impl<'a> Guard<'a> {
             }
             "emulate" => match emulate_script(args) {
                 // zsh runs it, whatever the mode
-                Some(Some(script)) => self.string(script, true, parse_any, false),
+                Some(Some(script)) => self.string_here(script, true, parse_any),
                 Some(None) => Verdict::Opaque,
                 None => Verdict::Allow,
             },
@@ -2142,6 +2155,8 @@ impl<'a> Guard<'a> {
                 called_elsewhere,
                 ..Sources::new(list, start, open, sources.shared.clone())
             }),
+            // not those of the command: the verdict is kept for the file
+            values: Values::new(list.program(), None),
         };
         let judged = match &source.list {
             Ok(prog) => inner.whole(prog),
@@ -2205,6 +2220,7 @@ impl<'a> Guard<'a> {
             files: RefCell::new(Some(self.file_dir())),
             files_stay: true,
             sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
+            values: Values::new(None, Some(&self.values)),
         };
         let v = inner.program(prog);
         if let Some(host) = inner.unverified.get() {
@@ -2215,7 +2231,20 @@ impl<'a> Guard<'a> {
 
     /// A command string that another shell runs, or this one (`eval`).
     fn nested(&self, text: &str, this_shell: bool) -> Verdict {
-        self.string(text, this_shell, parser::parse, false)
+        self.string_here(text, this_shell, parser::parse)
+    }
+
+    /// A string that starts where the command is. After a `cd` that is another directory,
+    /// which only rush knows when it runs the command.
+    fn string_here(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
+        let v = self.string(text, this_shell, parse, false);
+        if !self.moves.get() || matches!(v, Verdict::Deny(_)) {
+            return v;
+        }
+        v.join(match self.string(text, this_shell, parse, true) {
+            Verdict::Deny(why) => Verdict::Runtime(why),
+            moved => moved,
+        })
     }
 
     /// `moved`: the directory in which the string starts is not known.
@@ -2251,6 +2280,7 @@ impl<'a> Guard<'a> {
                             files: RefCell::new(None),
                             files_stay: false,
                             sources: Some(sources),
+                            values: Values::new(None, Some(&self.values)),
                         };
                         match inner.sourced_by(List::Text(text)) {
                             Verdict::Runtime(what) => Verdict::Deny(what),
@@ -2287,6 +2317,7 @@ impl<'a> Guard<'a> {
                 .as_ref()
                 .filter(|_| this_shell)
                 .map(|s| s.within(list)),
+            values: Values::new(Some(prog), Some(&self.values)),
         };
         match inner.whole(prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
@@ -2344,6 +2375,7 @@ impl<'a> Guard<'a> {
                 .sources
                 .as_ref()
                 .map(|s| s.within(List::Program(&prog))),
+            values: Values::default(),
         };
         match inner.whole(&prog) {
             Verdict::Opaque => Verdict::Allow,
@@ -2637,6 +2669,21 @@ impl<'a> Guard<'a> {
             v = v
                 .join(self.shell_of_input(&expanded))
                 .join(self.words(&expanded, false));
+        }
+        // in a trap, a value is known only when it runs
+        if !self.trap && words.contains(&None) {
+            for reading in self.values.readings(source) {
+                let judged = self
+                    .shell_of_input(&reading)
+                    .join(self.words(&reading, false));
+                v = v.join(match judged {
+                    // the words are checked again when rush runs the command
+                    Verdict::Deny(why) => Verdict::Runtime(format!(
+                        "with a value that the command has for a variable, {why}"
+                    )),
+                    v => v,
+                });
+            }
         }
         let mut respelled = false;
         let other: Vec<Option<String>> = source
@@ -2969,6 +3016,7 @@ pub fn deny_text(text: &str) -> Option<String> {
 /// The words for which [`deny_text`] blocks `text`: those of the text as written, or
 /// of the text with the quoting of a shell taken out. Each step only adds denials.
 fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
+    let guarded_in = |text: &str| guarded_in(text).or_else(|| guarded_in(&other_values(text)?));
     guarded_in(text).or_else(|| {
         if !text.contains(['\\', '\'', '"', '$', '`']) {
             return None;
@@ -2979,6 +3027,39 @@ fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
             .flat_map(|d| [(d, false), (d, true)])
             .find_map(|(decode, empty)| guarded_in(&unquoted(&joined, decode, empty)))
     })
+}
+
+/// `text` with a blank for the `-` of `${NAME:-word}` and `${NAME-word}`, which would be
+/// read as a part of the word. The other signs, as in `${NAME:=word}`, are never one.
+fn other_values(text: &str) -> Option<String> {
+    let mut rest = &text[text.find("${")?..];
+    let mut out = text[..text.len() - rest.len()].to_string();
+    let mut any = false;
+    while let Some(at) = rest.find("${") {
+        let name = &rest[at + 2..];
+        // the name can have flags before it (`(L)`) and an index behind it
+        let end = name.find(|c: char| !c.is_ascii_alphanumeric() && !"_()[]@*#!?=~^".contains(c));
+        let (name, tail) = name.split_at(end.unwrap_or(name.len()));
+        out.push_str(&rest[..at + 2]);
+        out.push_str(name);
+        rest = match tail.strip_prefix(":-").or_else(|| tail.strip_prefix('-')) {
+            Some(word) => {
+                any = true;
+                out.push(' ');
+                word
+            }
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    // `${${A}:-word}`, `${a[$i]:-word}`
+    for end in ["}:-", "]:-"] {
+        if out.contains(end) {
+            any = true;
+            out = out.replace(end, " ");
+        }
+    }
+    any.then_some(out)
 }
 
 /// Which backslash escapes [`unquoted`] turns into their characters.
@@ -3662,6 +3743,7 @@ mod tests {
             files: RefCell::new(None),
             files_stay: false,
             sources: None,
+            values: Values::default(),
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
