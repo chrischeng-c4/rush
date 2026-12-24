@@ -840,8 +840,10 @@ impl Guard {
         match remote::env_chdir(wrappers) {
             Some(to) => {
                 let dir = match (to, self.file_dir()) {
-                    (Some(to), Some(dir)) => Some(dir.join(to)),
-                    (to, _) => to.map(PathBuf::from).filter(|to| to.is_absolute()),
+                    (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
+                    (to, _) => to
+                        .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
+                        .filter(|to| to.is_absolute()),
                 };
                 self.with_files(dir, judge)
             }
@@ -1168,7 +1170,7 @@ impl Guard {
                     if !can_trash {
                         return Verdict::Deny(format!(
                             "`{program}' target `{op}' is not below the Git root `{}'",
-                            r.display()
+                            crate::raw::os_string(r)
                         ));
                     }
                     needs_trash = true;
@@ -1176,7 +1178,7 @@ impl Guard {
             } else if !can_trash {
                 return Verdict::Deny(format!(
                     "`{program}' outside a Git repository: `{}' has no Git root",
-                    cwd.display()
+                    crate::raw::os_string(cwd)
                 ));
             }
         }
@@ -1424,11 +1426,12 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
 fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
-    let raw = Path::new(operand);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
+    let operand_os = crate::raw::os(operand);
+    let path = Path::new(&*operand_os);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        cwd.join(raw)
+        cwd.join(path)
     };
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
     if operand.ends_with('/') {
@@ -1907,7 +1910,7 @@ fn is_catastrophic_target(
         if target == root {
             return Some(format!(
                 "`{program}' target `{raw_op}' is the Git root `{}'",
-                root.display()
+                crate::raw::os_string(root)
             ));
         }
     }
@@ -1927,7 +1930,7 @@ fn is_catastrophic_target(
         if target == trash || target.starts_with(&trash) {
             return Some(format!(
                 "`{program}' target `{raw_op}' is inside Trash `{}'",
-                trash.display()
+                crate::raw::os_string(&trash)
             ));
         }
     }

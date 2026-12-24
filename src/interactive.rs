@@ -208,8 +208,8 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     env_boot::bootstrap_env(sh, login, true);
     if sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME") {
-            if let Ok(b) = std::fs::read(format!("{home}/.rushrc")) {
-                let src = String::from_utf8_lossy(&b).into_owned();
+            if let Ok(b) = std::fs::read(crate::raw::os(&format!("{home}/.rushrc"))) {
+                let src = crate::raw::string(b);
                 if let Some(st) = run_source(sh, &src, true).filter(|_| false) {
                     return st;
                 }
@@ -223,7 +223,10 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
         clear_sigint();
         reap_jobs(sh);
         let continuation = !buf.is_empty();
-        let p = prompt(sh, continuation);
+        let mut p = prompt(sh, continuation);
+        if crate::raw::has(&p) {
+            p = String::from_utf8_lossy(&crate::raw::bytes(&p)).into_owned();
+        }
         let osc = sys::isatty(1);
         if osc && !continuation && !has_osc_133_mark(&p, 'A') {
             sys::write_all(1, OSC_PROMPT_START.as_bytes());
@@ -269,6 +272,7 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
                 }
                 let src = std::mem::take(&mut buf);
                 ed.add_history(&src);
+                let src = crate::raw::string(src.into_bytes());
                 sh.record_history(&src);
                 sh.cur_line.clear();
                 sh.cur_line.push_str(src.trim());
@@ -312,7 +316,7 @@ pub fn run_stream(sh: &mut Shell) -> i32 {
             buf.clear();
             continue;
         }
-        let src = String::from_utf8_lossy(&buf).into_owned();
+        let src = crate::raw::text(&buf).into_owned();
         if !eof {
             if let Err(e) = parser::parse(&src) {
                 if e.incomplete {

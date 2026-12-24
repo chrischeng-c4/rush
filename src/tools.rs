@@ -291,6 +291,10 @@ pub fn run_inproc_direct(
     io: &mut Io,
     guard_active: bool,
 ) -> Option<i32> {
+    // the tools do not know a byte that is not UTF-8: the program gets it unchanged
+    if args.iter().any(|a| crate::raw::has(a)) {
+        return None;
+    }
     let had_output = !io.buf.is_empty();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_tool(name, args, io, guard_active)
@@ -356,11 +360,17 @@ fn run_tool(name: &str, args: &[String], io: &mut Io, guard_active: bool) -> Opt
 
 pub fn msg(io: &mut Io, text: &str) {
     io.flush();
+    sys::write_all(2, format!("{text}\n").as_bytes());
+}
+
+/// `msg` with text of the shell, such as an argument (see `raw`).
+pub fn msg_text(io: &mut Io, text: &str) {
+    io.flush();
     sys::err_raw(text);
 }
 
 pub fn open_read(path: &str) -> Result<i32, i32> {
-    let fd = sys::open(path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+    let fd = sys::open_plain(path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
     if fd < 0 {
         Err(sys::errno())
     } else {
@@ -380,7 +390,7 @@ fn fstat(fd: i32) -> Option<libc::stat> {
 }
 
 pub fn stat(path: &str) -> Option<libc::stat> {
-    let c = sys::cstr(path);
+    let c = sys::plain(path);
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::stat(c.as_ptr(), &mut st) == 0 {
@@ -1021,7 +1031,7 @@ fn mkdir(args: &[String], io: &mut Io) -> Option<i32> {
         return None;
     }
     let make = |p: &str| -> i32 {
-        let c = sys::cstr(p);
+        let c = sys::plain(p);
         if unsafe { libc::mkdir(c.as_ptr(), 0o777) } == 0 {
             0
         } else {
@@ -1093,11 +1103,11 @@ fn touch(args: &[String], io: &mut Io) -> Option<i32> {
     }
     let mut st = 0;
     for a in args {
-        let c = sys::cstr(a);
+        let c = sys::plain(a);
         let mut ok =
             unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) == 0 };
         if !ok && sys::errno() == libc::ENOENT {
-            let fd = sys::open(a, libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC, 0o666);
+            let fd = sys::open_plain(a, libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC, 0o666);
             if fd >= 0 {
                 sys::close(fd);
                 ok = true;
@@ -1844,7 +1854,7 @@ fn cp_tool(args: &[String], io: &mut Io) -> Option<i32> {
         }
     };
     let mode = (src_st.st_mode & 0o777) as u32;
-    let out_fd = sys::open(
+    let out_fd = sys::open_plain(
         &target,
         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
         mode,
@@ -1902,7 +1912,7 @@ fn date_tool(args: &[String], io: &mut Io) -> Option<i32> {
         io.write(b"\n");
         return Some(0);
     }
-    let cfmt = sys::cstr(fmt);
+    let cfmt = sys::plain(fmt);
     let mut buf = vec![0u8; 256];
     let n = unsafe {
         libc::strftime(
@@ -2096,7 +2106,7 @@ fn tee_tool(args: &[String], io: &mut Io) -> Option<i32> {
     let mut fds: Vec<(i32, &str)> = Vec::with_capacity(files.len());
     let mut st = 0;
     for f in files {
-        let fd = sys::open(f, flags, 0o666);
+        let fd = sys::open_plain(f, flags, 0o666);
         if fd < 0 {
             msg(io, &format!("tee: {f}: {}", sys::strerror(sys::errno())));
             st = 1;
@@ -2513,7 +2523,7 @@ fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
             } else {
                 format!("{dir}/{cmd}")
             };
-            let c = sys::cstr(&full);
+            let c = sys::plain(&full);
             unsafe {
                 let mut st: libc::stat = std::mem::zeroed();
                 if libc::stat(c.as_ptr(), &mut st) == 0
@@ -2528,8 +2538,8 @@ fn timeout_tool(args: &[String], io: &mut Io) -> Option<i32> {
         found?
     };
     io.flush();
-    let cpath = sys::cstr(&resolved);
-    let cargs: Vec<std::ffi::CString> = args[1..].iter().map(|a| sys::cstr(a)).collect();
+    let cpath = sys::plain(&resolved);
+    let cargs: Vec<std::ffi::CString> = args[1..].iter().map(|a| sys::plain(a)).collect();
     let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
     let mut pid: libc::pid_t = 0;

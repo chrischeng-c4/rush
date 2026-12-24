@@ -183,7 +183,7 @@ impl Walk<'_> {
         for item in &self.items[from..] {
             match item {
                 Item::File(name) => {
-                    if unsafe { libc::access(sys::cstr(name).as_ptr(), libc::R_OK) } != 0 {
+                    if unsafe { libc::access(sys::plain(name).as_ptr(), libc::R_OK) } != 0 {
                         let why = sys::strerror(sys::errno());
                         *failed = true;
                         if !silent {
@@ -839,7 +839,7 @@ fn is_null(meta: &std::fs::Metadata) -> bool {
 fn input_is_null() -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let mut null: libc::stat = unsafe { std::mem::zeroed() };
-    let name = sys::cstr("/dev/null");
+    let name = sys::plain("/dev/null");
     unsafe {
         libc::fstat(0, &mut st) == 0
             && libc::stat(name.as_ptr(), &mut null) == 0

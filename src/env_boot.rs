@@ -1,6 +1,7 @@
 //! Zero-subprocess login and developer environment bootstrap.
 
 use crate::parser;
+use crate::raw;
 use crate::shell::Shell;
 use crate::sys;
 use std::ffi::CStr;
@@ -111,13 +112,13 @@ fn read_paths_file(path: &Path, out: &mut Vec<String>) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
-    let text = String::from_utf8_lossy(&bytes);
-    for raw in text.lines() {
-        let line = raw.trim();
+    let text = raw::string(bytes);
+    for line in text.lines() {
+        let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if !contains_path(out, line) && Path::new(line).is_dir() {
+        if !contains_path(out, line) && Path::new(&*raw::os(line)).is_dir() {
             out.push(line.to_string());
         }
     }
@@ -160,7 +161,7 @@ fn build_path(sh: &mut Shell) {
     }
 
     let mut add_candidate = |p: String| {
-        if !contains_path(&out, &p) && (in_incoming(&p) || Path::new(&p).is_dir()) {
+        if !contains_path(&out, &p) && (in_incoming(&p) || Path::new(&*raw::os(&p)).is_dir()) {
             out.push(p);
         }
     };
@@ -251,8 +252,8 @@ pub fn bootstrap_env(sh: &mut Shell, is_login: bool, is_interactive: bool) {
     build_path(sh);
     if is_login && sh.get_var("RUSH_NO_RC").is_none() {
         if let Some(home) = sh.get_var("HOME").filter(|h| !h.is_empty()) {
-            if let Ok(bytes) = std::fs::read(format!("{home}/.rush_profile")) {
-                let src = String::from_utf8_lossy(&bytes).into_owned();
+            if let Ok(bytes) = std::fs::read(raw::os(&format!("{home}/.rush_profile"))) {
+                let src = raw::string(bytes);
                 match parser::parse(&src) {
                     Ok(prog) => {
                         let _ = sh.run_program(&prog);

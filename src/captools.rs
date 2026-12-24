@@ -346,7 +346,7 @@ pub fn printenv(args: &[String], io: &mut Io) -> Option<i32> {
 
 /// A regular file that this user can execute, as `/usr/bin/which` tests it.
 fn is_program(path: &str) -> bool {
-    let c = crate::sys::cstr(path);
+    let c = crate::sys::plain(path);
     if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
         return false;
     }
