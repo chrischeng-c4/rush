@@ -40,6 +40,7 @@ mod rollout;
 mod shell;
 mod signal;
 mod sys;
+mod sysgrep;
 mod text;
 mod tools;
 mod zlib_ffi;
