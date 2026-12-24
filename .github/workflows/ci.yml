@@ -64,6 +64,15 @@ jobs:
         run: cargo run --locked --example git_suite -- prepare
       # every test binary runs, also after one fails
       - run: cargo test --locked --no-fail-fast
+      # Temporary, for #315: remove before the merge. Stops at the first failure.
+      - run: |
+          n=0
+          end=$((SECONDS+420))
+          while [ $SECONDS -lt $end ]; do
+            cargo test --locked -q --test git_lock_signal
+            n=$((n+1))
+          done
+          echo "runs=$n"
       # The tests that start a shim give the same result in a session of rush, where
       # RUSH_SHIM_BYPASS=1 turns the guard of a shim off (#70, #71). Only here, on a machine
       # that is thrown away: with a hole in the helper, a guard case could reach a real shell.
