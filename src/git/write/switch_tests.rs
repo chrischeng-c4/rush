@@ -445,7 +445,7 @@ fn a_failure_at_any_step_changes_nothing() {
         assert_eq!((ran.status, &*ran.stdout), (128, &b""[..]), "{name}");
         assert!(stderr.starts_with("fatal: "), "{name}: {stderr}");
         assert!(stderr.contains("Input/output error"), "{name}: {stderr}");
-        assert!(stderr.contains("Nothing was changed"), "{name}: {stderr}");
+        assert!(stderr.contains("The switch was undone"), "{name}: {stderr}");
     }
     assert_eq!(repo.native("", SWITCH).expect("native").status, 0);
     assert_eq!(repo.sh("git status --porcelain"), "");
@@ -514,20 +514,184 @@ fn a_file_that_cannot_be_put_back_is_kept_and_named() {
     assert_eq!(ran.status, 128);
     assert_eq!(repo.read("a"), b"mine\n");
     let stderr = String::from_utf8(ran.stderr).unwrap();
-    assert!(!stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(!stderr.contains("The switch was undone"), "{stderr}");
     let kept = stderr.trim_end().rsplit_once("w/a is in ").unwrap().1;
     assert_eq!(fs::read(kept).unwrap(), b"a\n", "{stderr}");
     assert_eq!(repo.sh("git status --porcelain"), " M a\n");
 }
 
+/// The time of a file counts in seconds for git, and the index is written in a later one here.
+#[test]
+fn a_change_of_the_same_size_during_the_switch_is_seen_by_git() {
+    for (path, text) in [("m", "xx\n"), ("k/k", "x\n")] {
+        let repo = Repo::new("git rm -q a\necho mm > m", "touch k/k\ngit status -s");
+        let ran = act_at(&repo, "index", "index", move |w| {
+            fs::write(w.join(path), text)?;
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            Ok(())
+        });
+        assert_eq!(ran.status, 0);
+        assert_eq!(repo.sh("git status --porcelain"), format!(" M {path}\n"));
+        assert_eq!(repo.read(path), text.as_bytes());
+    }
+}
+
+/// Another git must not see or change a switch that is half done.
+#[test]
+fn the_index_is_locked_until_everything_is_put_back() {
+    let repo = Repo::new(STEPS, "");
+    let before = repo.exact();
+    let undone = Rc::new(Cell::new(0));
+    let (seen, lock) = (undone.clone(), repo.work().join(".git/index.lock"));
+    let hook = move |name: &str, _: &str| {
+        assert!(lock.exists(), "{name}");
+        match name {
+            "undo" => seen.set(seen.get() + 1),
+            "head" => return Err(io_error()),
+            _ => {}
+        }
+        Ok(())
+    };
+    let ran = hook::with(hook, || repo.native("", SWITCH)).expect("native");
+    assert_eq!(ran.status, 128);
+    assert!(undone.get() > 5, "{}", undone.get());
+    assert_eq!(repo.exact(), before);
+}
+
+#[test]
+fn a_rename_that_really_fails_and_a_panic_change_nothing() {
+    let repo = Repo::new(STEPS, "");
+    let before = repo.exact();
+    let ran = act_at(&repo, "place", "n/o/p", |w| {
+        fs::set_permissions(w.join("n/o"), fs::Permissions::from_mode(0o555))
+    });
+    assert_eq!(ran.status, 128);
+    let stderr = String::from_utf8(ran.stderr).unwrap();
+    assert!(stderr.contains("n/o/p: Permission denied"), "{stderr}");
+    assert_eq!(repo.exact(), before);
+    // and git does not run after it
+    let ran = act_at(&repo, "place", "z", |_| panic!("a fault of rush"));
+    assert_eq!(ran.status, 128);
+    assert_eq!(repo.exact(), before);
+}
+
+#[test]
+fn the_files_of_a_switch_that_was_killed_are_kept() {
+    let repo = Repo::new(STEPS, "");
+    let old = format!(".git/rush-switch-{}", std::process::id());
+    repo.sh(&format!("mkdir {old}\necho kept > {old}/old-0"));
+    assert_eq!(repo.native("", SWITCH).expect("native").status, 0);
+    assert_eq!(repo.read(&format!("{old}/old-0")), b"kept\n");
+    assert_eq!(repo.sh("git status --porcelain --branch"), "## b\n");
+}
+
+#[test]
+fn a_switch_in_a_linked_worktree_has_the_result_of_git() {
+    let new = || {
+        Repo::new(
+            STEPS,
+            "git switch -q --detach\ngit worktree add -q ../side main",
+        )
+    };
+    let (a, b) = (new(), new());
+    same_in("linked worktree", &a, &b, "../side", SWITCH, true);
+    let files = |repo: &Repo| {
+        let mut out = Vec::new();
+        walk(&repo.0, &repo.0.join("side"), false, &mut out);
+        out.push(repo.sh(
+            "cd ../side\ngit status --porcelain --branch\ngit ls-files --stage\n\
+             cat ../w/.git/worktrees/side/HEAD ../w/.git/worktrees/side/logs/HEAD\n\
+             ls ../w/.git/worktrees/side",
+        ));
+        out
+    };
+    assert_eq!(files(&a), files(&b));
+}
+
+/// Settings and files that change what git does in a switch.
+#[test]
+fn settings_that_rush_does_not_follow_are_left_to_git_before_any_change() {
+    let text = "echo t > k/t.t";
+    for (case, then) in [
+        ("untracked attributes", "echo '*.t eol=crlf' > k/.gitattributes"),
+        (
+            "hook in the settings",
+            "git config hook.x.event post-checkout\ngit config hook.x.command 'echo hook'",
+        ),
+        (
+            "sparse checkout",
+            "git config core.sparseCheckout true\nmkdir -p .git/info\necho /m > .git/info/sparse-checkout",
+        ),
+        (
+            "replaced object",
+            "git replace $(git rev-parse b:k/t.t) $(git rev-parse main:a)",
+        ),
+        ("tag with the name", "git tag b"),
+        ("shared", "git config core.sharedRepository group"),
+        ("read-only reflog", "chmod 444 .git/logs/HEAD"),
+    ] {
+        same(case, text, then, "", SWITCH, false);
+    }
+    // `copy` leaves out what is not in the repository
+    let global = "mkdir -p ../.config/git\necho '*.t eol=crlf' > ../.config/git/attributes";
+    let new = || Repo::new(text, global);
+    same_in("global attributes", &new(), &new(), "", SWITCH, false);
+}
+
+/// Git removes these files in a switch: the next commit would use an old message.
+#[test]
+fn messages_of_an_old_merge_are_left_to_git() {
+    let then = "echo x > .git/SQUASH_MSG";
+    same("squash", "", then, "", SWITCH, false);
+    same("new branch", "", then, "", &["switch", "-c", "new"], false);
+    let repo = Repo::new("", "");
+    for name in [
+        "SQUASH_MSG",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_RR",
+        "AUTO_MERGE",
+    ] {
+        let path = repo.work().join(".git").join(name);
+        fs::write(&path, "x\n").unwrap();
+        assert!(repo.native("", SWITCH).is_none(), "{name}");
+        assert!(
+            repo.native("", &["switch", "-c", "new"]).is_none(),
+            "{name}"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+    let hook = ".git/hooks/reference-transaction";
+    repo.sh(&format!(
+        "mkdir -p .git/hooks\nprintf '#!/bin/sh\\n' > {hook}\nchmod +x {hook}"
+    ));
+    assert!(repo.native("", &["switch", "-c", "new"]).is_none());
+}
+
+#[test]
+fn a_signal_names_the_files_that_cannot_be_put_back() {
+    let repo = Repo::new(STEPS, "");
+    let last = steps().len() - 1;
+    let out = signal_at(&repo, last, libc::SIGTERM, "blocks-a");
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{}", out.status);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let line = stderr
+        .lines()
+        .find(|l| l.contains("w/a is in "))
+        .expect(&stderr);
+    let kept = line.rsplit_once("w/a is in ").unwrap().1;
+    assert_eq!(fs::read(kept).unwrap(), b"a\n");
+    assert_eq!(repo.read("a"), b"mine\n");
+}
+
 const CHILD: &str = "git::write::switch_tests::child_that_gets_a_signal";
 
 /// Runs the switch in a process of its own, which gets the signal at the step with this number.
-fn signal_at(repo: &Repo, at: usize, signal: libc::c_int, ignored: bool) -> Output {
+fn signal_at(repo: &Repo, at: usize, signal: libc::c_int, how: &str) -> Output {
     Command::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD, "--ignored", "--nocapture"])
         .env("RUSH_TEST_SWITCH_CHILD", repo.0.as_os_str())
-        .env("RUSH_TEST_SWITCH_AT", format!("{at} {signal} {ignored}"))
+        .env("RUSH_TEST_SWITCH_AT", format!("{at} {signal} {how}"))
         .output()
         .unwrap()
 }
@@ -542,7 +706,8 @@ fn child_that_gets_a_signal() {
     let mut at = at.split(' ');
     let mut left: usize = at.next().unwrap().parse().unwrap();
     let signal: libc::c_int = at.next().unwrap().parse().unwrap();
-    let ignored = at.next() == Some("true");
+    let how = at.next().unwrap();
+    let (ignored, blocks_a) = (how == "ignored", how == "blocks-a");
     // the parent removes the folder
     let repo = std::mem::ManuallyDrop::new(Repo(root.into()));
     unsafe {
@@ -556,8 +721,12 @@ fn child_that_gets_a_signal() {
         );
         libc::umask(0o027);
     }
+    let a = repo.work().join("a");
     let hook = move |_: &str, _: &str| {
         if left == 0 {
+            if blocks_a {
+                fs::write(&a, "mine\n")?;
+            }
             unsafe { libc::raise(signal) };
         }
         left = left.wrapping_sub(1);
@@ -574,13 +743,13 @@ fn a_signal_at_any_step_changes_nothing() {
     let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
     for (at, name) in steps().iter().enumerate() {
         let signal = signals[at % 3];
-        let out = signal_at(&repo, at, signal, false);
+        let out = signal_at(&repo, at, signal, "ends");
         assert_eq!(repo.exact(), before, "{name}");
         assert_eq!(out.status.signal(), Some(signal), "{name}: {}", out.status);
     }
     // the last step is the one of HEAD
     let last = steps().len() - 1;
-    let out = signal_at(&repo, last, libc::SIGTERM, true);
+    let out = signal_at(&repo, last, libc::SIGTERM, "ignored");
     assert!(out.status.success(), "{}", out.status);
     assert_eq!(
         repo.sh("git status --porcelain --branch"),
