@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod daemon;
+pub mod guard;
 pub mod mock;
 pub mod zsh;
 

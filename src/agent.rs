@@ -4713,38 +4713,63 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
     sys::exit_process(st & 0xff)
 }
 
-/// Give a call with an option after `-c` that rush does not support to the real shell:
-/// `raw[at]` is the first one. The guard looks at every argument from there to the last
-/// one that can be the command.
+/// Give a call with an option that rush does not support to the real shell: `raw[at]` is
+/// the first one, and `has_c` says if a `-c` came before it. If the call has a `-c`, the
+/// guard looks at every argument that can be the command.
 #[cold]
-fn exec_with_options(dialect: Dialect, raw: &[std::ffi::OsString], at: usize) -> ! {
-    let reason = "unsupported shell flag after -c";
-    let last = last_possible_command(raw, at);
-    for arg in raw.iter().take(last + 1).skip(at + 1) {
+fn exec_with_options(dialect: Dialect, raw: &[std::ffi::OsString], at: usize, has_c: bool) -> ! {
+    let Some((first, last)) = possible_commands(raw, at, has_c) else {
+        exec_real_shell(dialect, raw, "unsupported shell flag");
+    };
+    let reason = "unsupported shell flag with -c";
+    for arg in raw.iter().take(last + 1).skip(first) {
         check_unrun(dialect, &raw::text(arg.as_bytes()), reason);
     }
     exec_real_shell(dialect, raw, reason);
 }
 
-/// The last argument that a shell can take as the command, when `raw[at]` is an option.
-/// It can be past the end. Shells differ in which options take the next argument
-/// (`-oNAME` is one option in zsh and has an `o` for bash, `-O` is a switch in zsh), and
-/// the `sh` of the system can be any of them. So an option may take from none to one
-/// argument for each `o` and `O` in it, and every argument in reach is read as an option
-/// if it looks like one.
-fn last_possible_command(raw: &[std::ffi::OsString], at: usize) -> usize {
+/// The first and the last argument that a shell can take as the command, when `raw[at]`
+/// is an option. The last one can be past the end. `None` if no shell finds a `-c`.
+///
+/// Shells differ in which options take the next argument (`-oNAME` is one option in zsh
+/// and has an `o` for bash, `-O` is a switch in zsh), and the `sh` of the system can be
+/// any of them. So an option may take from none to one argument for each `o` and `O` in
+/// it, and every argument in reach is read as an option if it looks like one. `--` and
+/// `-` end the options, unless they can be the value of `--rcfile` or the like (the name
+/// that `-o` takes is never one of them: that is an error in every shell).
+fn possible_commands(raw: &[std::ffi::OsString], at: usize, has_c: bool) -> Option<(usize, usize)> {
+    let mut first = has_c.then_some(at + 1);
     let mut last = at;
     let mut i = at;
+    let mut after_long = false;
     while i <= last {
         let Some(arg) = raw.get(i) else { break };
         let a = arg.as_bytes();
-        if matches!(a.first(), Some(b'-' | b'+')) {
-            let names = a.iter().filter(|c| matches!(c, b'o' | b'O')).count();
-            last = last.max(i + 1 + names);
+        if matches!(a, b"--" | b"-") && !after_long {
+            last = last.max(i + 1);
+            break;
+        }
+        after_long = false;
+        if let [b'-' | b'+', letters @ ..] = a {
+            // bash also takes a long option with one `-`, zsh also with `+-`
+            let long = letters.strip_prefix(b"-");
+            after_long = matches!(
+                long.unwrap_or(letters),
+                b"rcfile" | b"init-file" | b"emulate"
+            );
+            let mut takes = usize::from(after_long);
+            if long.is_none() {
+                takes += letters.iter().filter(|c| matches!(c, b'o' | b'O')).count();
+                // `+c` is the same as `-c`
+                if letters.contains(&b'c') {
+                    first.get_or_insert(i + 1);
+                }
+            }
+            last = last.max(i + 1 + takes);
         }
         i += 1;
     }
-    last
+    Some((first?, last))
 }
 
 /// The guard's rules for a command that goes to the real shell without a look at what
@@ -4788,17 +4813,14 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
             break;
         }
         if !a.starts_with('-') {
-            if has_c && a.starts_with('+') {
-                exec_with_options(dialect, raw, i);
+            if a.starts_with('+') {
+                exec_with_options(dialect, raw, i, has_c);
             }
             break;
         }
         let all_supported = a[1..].chars().all(|ch| matches!(ch, 'c' | 'l'));
         if !all_supported {
-            if has_c {
-                exec_with_options(dialect, raw, i);
-            }
-            exec_real_shell(dialect, raw, "unsupported shell flag");
+            exec_with_options(dialect, raw, i, has_c);
         }
         for ch in a[1..].chars() {
             if ch == 'c' {
