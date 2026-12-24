@@ -1828,3 +1828,27 @@ fn history_ctrl_r_shows_a_command_once() {
     p.send("\x07");
     leave_after_interrupt(p);
 }
+
+#[test]
+fn history_dirs_is_kept_when_the_history_file_is_a_dangling_link() {
+    let d = history_home("hist-dangling");
+    let records = "m\t/p\techo a\\nb\n";
+    d.write(".rush_history.dirs", records);
+    // As with a disk that is not mounted: the link is there, its target is not.
+    std::os::unix::fs::symlink(d.path.join("unmounted/hist"), d.path.join(".rush_history"))
+        .unwrap();
+    let p = history_shell(&d, "one", 80);
+    leave(p);
+    assert_eq!(dirs_text(&d), records);
+}
+
+#[test]
+fn history_file_without_a_last_newline_is_not_glued() {
+    let d = history_home("hist-no-newline");
+    d.write(".rush_history", ": a");
+    history_session(&d, "one", &[": a"]);
+    assert_eq!(hist_text(&d), ": a\n: a\n");
+    d.write(".rush_history", ": a");
+    history_session(&d, "one", &[": b"]);
+    assert_eq!(hist_text(&d), ": a\n: b\n");
+}

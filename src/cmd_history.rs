@@ -434,6 +434,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lines_with_the_same_hash_stay_apart() {
+        // a published collision of FNV-1a 64; the same suffix keeps it
+        let (a, b) = ("8yn0iYCKYHlIj4-BwPqk", "GReLUrM4wMqfg9yzV3KQ");
+        assert_eq!(line_hash(a), line_hash(b));
+        let root = std::env::temp_dir().join(format!("rush-unit-collide-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = raw::os_string(root.join("hist"));
+
+        std::fs::write(&file, format!("{a}\n{b}\n")).unwrap();
+        let mut h = History::new(Some(file.clone()));
+        h.load();
+        assert_eq!((h.len(), h.get(0), h.get(1)), (2, Some(a), Some(b)));
+
+        // the record of another command of several lines is not used for the line
+        std::fs::write(&file, format!("{b}; x\n")).unwrap();
+        std::fs::write(dirs_path(&file), format!("m\t/p\t{a}\\nx\n")).unwrap();
+        let mut h = History::new(Some(file));
+        h.load();
+        assert_eq!(h.get(0), Some(format!("{b}; x").as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stored_text_fields_projects_and_limits() {
         assert_eq!(stored("\necho a  \n\n"), "echo a");
         assert_eq!(stored("echo a\\ \n"), "echo a\\ ");
