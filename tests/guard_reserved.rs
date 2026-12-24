@@ -180,6 +180,13 @@ fn compound_commands_after_a_reserved_word() {
         "repeat 1 if [[ -n a ]] { true } else { sudo true }",
         // ends after one run, should the guard let it through
         "repeat 1 while [[ ! -e ../stand-ins/ran.log ]] { sudo true }",
+        // the parser ends a command at the `&&` in `[[ ]]`
+        "repeat 1 if [[ -n a && -n b ]] sudo true",
+        "repeat 1 if [[ -n a && -n b ]] git push --force origin feat",
+        "repeat 1 if [[ -n a && -z b ]] { true } else { sudo true }",
+        "repeat 1 until [[ -z a && -n b ]] { sudo true; break }",
+        "coproc if [[ -z a || -n b ]] sudo true",
+        "time if [[ -n a && -n b ]] sudo true",
         "repeat 1 function { sudo true }",
         "repeat 1 function f { sudo true }; f",
         "repeat 1 function f g { sudo true }; g",
@@ -212,6 +219,13 @@ fn always_block() {
         "{ true } always { repeat 1 sudo true; }",
         "{ true } always { git push --force origin feat; }",
         "eval '{ true } always { sudo true; }'",
+        "{ time true } always { sudo true; }",
+        "{ repeat 1 true } always { sudo true; }",
+        "{ coproc true } always { sudo true; }",
+        "{ nocorrect true } always { sudo true; }",
+        "{ true && repeat 1 true } always { sudo true; }",
+        "{ time git status } always { git reset --hard; }",
+        "time { true; repeat 1 true } always { sudo true }",
     ]);
 }
 
@@ -308,6 +322,31 @@ fn without_a_guarded_command_nothing_changes() {
         "echo a | time cat",
         "echo 'echo b' | command sh -c 'cat'",
         "repeat 1 cd ..; pwd",
+        "echo a | command -v cat",
+        "echo a | command -v sh",
+        "echo a | command -pV sh",
+        "{ time true } always { echo b; }; autoload x",
+        "repeat 1 if [[ -n a && -n b ]] echo c",
+    ]);
+}
+
+/// In `sh` and `bash` a `}` that is an argument ends nothing.
+#[test]
+fn a_brace_as_an_argument() {
+    let env = Env::new("reserved-brace");
+    for entry in ["bash", "sh"] {
+        let seen = env.run(entry, "echo } sudo true");
+        assert_eq!(
+            (seen.code, seen.stdout.as_str()),
+            (Some(0), "} sudo true\n"),
+            "{entry}: {}",
+            seen.stderr
+        );
+    }
+    // bash 4 has `coproc`: all of the words are the targets
+    env.denied(&[
+        "coproc rm -f a } \"$TARGET\"",
+        "coproc rm -f a } ../outside/victim",
     ]);
 }
 
