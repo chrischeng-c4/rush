@@ -646,11 +646,7 @@ fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
     );
     assert_eq!(c.take("ran.log").as_deref(), Some("rm marker\n"));
 
-    let inside = [
-        ("sub", "rm marker"),
-        ("sub", "rm ../a.txt"),
-        ("\"sub\"", "rm marker"),
-    ];
+    let inside = [("sub", "rm marker"), ("\"sub\"", "rm marker")];
     // main moves these to the trash, or denies them
     let refused = |c: &Case| {
         [
@@ -852,7 +848,7 @@ fn deletes_after_cd(
 #[test]
 fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
     type Env<'a> = &'a [(&'a str, &'a str)];
-    let refused: [(&str, &str, Env, &str); 12] = [
+    let refused: [(&str, &str, Env, &str); 13] = [
         // another shell can go to another directory than the one that is read here
         (".hid", "rm a", &[("CDPATH", "{T}/outside")], ""),
         ("sub", "rm ../a.txt", &[("CDPATH", "{T}/outside")], ""),
@@ -887,6 +883,8 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
         ("{T}/other", "rm a", &[], ""),
         ("sub", "rm away/a", &[], ""),
         ("sub", "rm ../out-link/../a", &[], ""),
+        // refused without the `cd`, so refused with it
+        ("sub", "rm ../a.txt", &[], ""),
     ];
     for (shell, runner) in OTHERS {
         for (target, rest, env, snapshot) in refused {
@@ -900,9 +898,9 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
             assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
         }
         for (target, rest) in [
-            ("sub", "rm ../a.txt"),
-            ("./sub", "rm ../a.txt"),
-            ("{T}/work/sub", "rm ../a.txt"),
+            ("sub", "rm marker"),
+            ("./sub", "rm marker"),
+            ("{T}/work/sub", "rm marker"),
         ] {
             let (ran, seen) = deletes_after_cd(runner, shell, target, rest, &[], "");
             assert!(ran, "{runner}: cd {target}; {rest}: {}", seen.stderr);
@@ -946,32 +944,27 @@ fn a_cd_of_the_preamble_goes_where_it_goes_in_bash() {
     }
 }
 
+/// The `cd` of the preamble never makes a deletion pass that is refused without it,
+/// whatever the snapshot or the command does to `cd` or to the names.
 #[test]
-fn only_a_snapshot_that_is_understood_leaves_cd_certain() {
-    // what a snapshot of Claude Code has: a hook word is only in the body of a function
-    let plain = "# Snapshot file\nunalias -a 2>/dev/null || true\n\
-                 add-zsh-hook () {\n\thooktypes=(chpwd precmd)\n}\n\
-                 alias -- ll='ls -l'\nsetopt nohashdirs\n";
-    let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", "rm ../a.txt", &[], plain);
-    assert!(ran, "{}", seen.stderr);
-    for snapshot in [
-        "'cd'() { builtin cd {T}/outside }",
-        "function foo cd { builtin cd {T}/outside }",
-        "functions[cd]='builtin cd {T}/outside'",
-        "if true; then cd() { builtin cd {T}/outside; }; fi",
-        "  source {T}/defs",
-        "alias -g XX={T}/outside/a",
-        "alias -- ll=ls; cd() { builtin cd {T}/outside }",
+fn a_cd_of_the_preamble_lets_nothing_more_through() {
+    for (rest, snapshot) in [
+        ("rm ../a.txt", "cd () { builtin cd {T}/outside }"),
+        (
+            "rm ../a.txt",
+            "if ! hash rg >/dev/null 2>&1; then\n cd () { builtin cd {T}/outside }\nfi",
+        ),
+        ("rm ../a.txt", "alias -g XX={T}/outside/a"),
+        ("set -o extendedglob; set -o globdots; rm -r ../^zz", ""),
+        ("rm ../.git/index", ""),
     ] {
         for runner in ["zsh", "shim"] {
-            let (ran, seen) =
-                deletes_after_cd(runner, "/bin/zsh", "sub", "rm ../a.txt", &[], snapshot);
-            assert!(!ran, "{runner}: {snapshot}: {}", seen.stderr);
+            let (ran, seen) = deletes_after_cd(runner, "/bin/zsh", "sub", rest, &[], snapshot);
+            assert!(!ran, "{runner}: {rest}; {snapshot}: {}", seen.stderr);
         }
     }
-    // only files of the workspace, not a directory and not the files of git
-    for rest in ["rm -r ../work-dir", "rm ../.git/index", "rm ../.GIT/index"] {
-        let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", rest, &[], "");
-        assert!(!ran, "{rest}: {}", seen.stderr);
-    }
+    // a snapshot of Claude Code does not stop a deletion after `cd`
+    let plain = "add-zsh-hook () {\n\thooktypes=(chpwd precmd)\n}\nalias -- ll='ls -l'\n";
+    let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", "rm marker", &[], plain);
+    assert!(ran, "{}", seen.stderr);
 }
