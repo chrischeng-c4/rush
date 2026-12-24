@@ -43,8 +43,23 @@ bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 su
 ## 不處理的情況
 
 - 內容是字串、之後才執行，以及管線後面是複合命令或 `eval`：見 [033](033-guard-later-commands.md)。
-- `{ …; } always { …; }` 由 zsh shim 執行時，rush 不會執行 `always` 的部分（[#264](https://github.com/chrischeng-c4/rush/issues/264)）。這是執行結果的錯誤，不會繞過 guard。
+- `{ …; } always { …; }` 由 zsh shim 執行時的 `always` 部分，見下面「zsh shim 與沒有對應的 `}`」。那是執行結果的問題，另外處理。
+
+## zsh shim 與沒有對應的 `}`（[#264](https://github.com/chrischeng-c4/rush/issues/264)）
+
+zsh 把單獨的 `}` 當成區塊結束，即使它寫在參數的位置。Rush 的語法樹當它是一般的字，所以 `{ echo a } always { echo b; }` 由 rush 執行時，`} always { echo b` 成了 `echo a` 的參數：`always` 沒有執行，狀態是 0。同樣的原因，zsh 視為語法錯誤的 `echo }` 也會被 rush 印出來。`--agent-prefix` 的 Claude 呼叫形式已經把這類參數交給 zsh。
+
+zsh shim 一般的 `zsh -c` 也要交給 zsh，rush 不自己實作 `always`：
+
+- 命令的參數、`for` 的清單、`case` 的主詞與樣式、`[[ ]]` 的運算元、重導的目標（含函式本體的重導）。
+- `trap` 的字面動作。動作要到執行時才讀取，那時已經不能交給 zsh，所以事先檢查。
+
+bash 與 sh 把 `}` 當成一般參數，行為不變。
+
+不涵蓋：命令名稱或 `trap` 的動作是變數時，內容在執行時才知道。
 
 ## 驗證
 
 `tests/guard_reserved.rs` 用暫存目錄與假程式，涵蓋三個 shim 與 `--agent-prefix`，並檢查假程式沒有被呼叫。沒有受管制命令時，也檢查結果和真正的 zsh 相同。
+
+`tests/zsh_stray_brace.rs` 比對 zsh shim 與 `/bin/zsh` 的輸出與狀態，以及 bash、sh shim 與原 shell。
