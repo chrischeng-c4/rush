@@ -56,7 +56,7 @@
 
 | 命令 | 恢復原生前要完成 |
 |---|---|
-| `switch`、`checkout` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併）、[#48](https://github.com/chrischeng-c4/rush/issues/48)；有已暫存的檔案時，`switch <既有分支>` 要和官方 git 一樣列出它們（例如 `A	b.txt`），原生目前不印 |
+| `switch`、`checkout` | [#189](https://github.com/chrischeng-c4/rush/issues/189)、[#48](https://github.com/chrischeng-c4/rush/issues/48) 已修正（見 [`switch` 的寫入順序](#switch-的寫入順序48)）；還要由維護者決定是否啟用。有未提交的修改或已暫存的檔案時交給官方 git，由它列出這些檔案 |
 | `worktree remove` | [#189](https://github.com/chrischeng-c4/rush/issues/189)（已合併） |
 | `commit` | [#49](https://github.com/chrischeng-c4/rush/issues/49)、[#50](https://github.com/chrischeng-c4/rush/issues/50)、[#51](https://github.com/chrischeng-c4/rush/issues/51) |
 | `fetch` | [#52](https://github.com/chrischeng-c4/rush/issues/52) |
@@ -71,7 +71,7 @@
 
 - `add`：明確字面一般檔案路徑，寫入 loose blob 並以 `index.lock` + `rename` 原子更新 `.git/index` v2。
 - `commit`：`-m <msg>`（單一或多個 `-m`）、`--allow-empty`、`--no-verify`、`-q`；建構 canonical tree 與 commit 物件並原子更新 ref 與 reflog。
-- `switch` / `checkout`：明確無歧義形式（`switch <branch>`、`switch -c <new>`、`checkout -b <new>`），先驗證 index 與 worktree 乾淨且無 untracked 衝突。
+- `switch` / `checkout`：明確無歧義形式（`switch <branch>`、`switch -c <new>`、`checkout -b <new>`），先驗證 index 與 worktree 乾淨且無 untracked 衝突，全部成功或全部不動，見[下文](#switch-的寫入順序48)。
 - `worktree`：`worktree list`、`worktree add <path> <branch>`、`worktree add -b <new> <path>`、`worktree remove <path>`（無 `--force`）。
 - `fetch` / `push`：本機 `file://` / bare repo 路徑之 object 複製、fast-forward 檢查（非 fast-forward 傳回相同錯誤與 exit 1）、`FETCH_HEAD` 與原子 ref 更新。
 - 寫入與刪除只在工作目錄內：`switch`、`worktree add`、`add` 經過的每一層都必須是真的目錄（不是 symlink），新檔案的位置不能已有任何項目（包括懸空的連結）；路徑含 `.git`（不分大小寫）時也交給 `git`。
@@ -102,6 +102,54 @@
 - 清掉的只有 lock 檔。已寫入的 loose object、`worktree add` 做到一半的目錄不在此範圍。
 
 測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。
+
+## `switch` 的寫入順序（[#48](https://github.com/chrischeng-c4/rush/issues/48)）
+
+原本的實作先刪除檔案、再逐一寫入，任何一步失敗就把只做一半的工作目錄交給官方 git。現在 `git switch <既有分支>` 不是全部完成，就是工作目錄、index、`HEAD` 都不變。實作在 `src/git/write/switch.rs`。
+
+**順序：**
+
+1. 取得 `index.lock`，之後才讀 `HEAD` 和 index，檢查全部路徑。不能接手的情況在這裡交給官方 git。
+2. 取得 `HEAD.lock`。
+3. 把所有新內容寫到 git 目錄裡的 `rush-switch-<pid>/`。讀不到物件時交給官方 git，此時工作目錄還沒有改變。
+4. 改工作目錄，檔案只用 rename：舊檔案移到 `rush-switch-<pid>/`，新檔案移到定位。每一步都記下來。
+5. 新的 index 也先寫在 `rush-switch-<pid>/`，用 rename 換掉舊的，再換掉 `HEAD`。
+6. 寫 reflog，刪除 `rush-switch-<pid>/`，最後放掉 `index.lock`。
+
+`index.lock` 從頭持有到完成或還原結束，其他 git 不會在切換途中寫入。不需要 lock 的命令（例如 `git status`）仍可能讀到中間的狀態。所以新的 index 不經過 lock 檔寫入。
+
+**失敗。** 第 3 步的寫入錯誤、第 4、5 步的任何錯誤和 rush 本身的 panic，都依記錄反向還原，再回報錯誤（128）。不交給官方 git，也不重跑（[028](028-git-native.md#43-交給官方-git-的規則)）。還原後的檔案是原本的檔案，不是重寫的內容。放不回去的檔案（例如同時有別的程式在原處建立了檔案）留在 `rush-switch-<pid>/`，錯誤訊息列出位置。
+
+**不蓋掉別人的修改。**
+
+- 新檔案用「目的地已存在就失敗」的 rename 放置（macOS 的 `RENAME_EXCL`；其他系統是先檢查再 rename，中間有很短的空窗）。
+- 舊檔案移走後再比對一次 inode、大小、修改時間和權限，和檢查時不同就還原。還原時移走新檔案也同樣比對。
+- 每次移動前重新確認上層都是真的目錄，不是 symlink，還原時也一樣。
+- 新 index 的修改時間設成取得 `index.lock` 的時間。git 只比對到秒，並且只對不早於 index 的檔案比對內容。這樣切換期間才發生、大小又相同的修改不會被當成沒有變更。
+
+**交給官方 git 的情況**（都在改變任何檔案之前判斷）：
+
+- index 或工作目錄有修改；要寫入的位置已經有東西，包括未追蹤或被忽略的檔案、懸空的 symlink；檔案和資料夾互換；兩個版本中有 symlink 或 submodule。
+- 不分大小寫的檔案系統上會碰在一起的名稱。判斷時不看檔案系統，只要有變動的路徑只差大小寫就交出去。
+- 目錄或檔案不能寫（權限或 `chflags uchg`），或和 git 目錄不在同一個磁碟區；`logs/HEAD` 不能寫。官方 git 在目錄不能寫時仍會切換分支，留下警告和沒有更新的檔案。
+- 分支已在另一個 worktree 使用；有同名的 tag、其他 ref 或 git 目錄裡的檔案；沒有設定身分。
+- `.gitattributes` 有變動，或會改變內容的規則，包括未追蹤的 `.gitattributes`；有全域的 `~/.config/git/attributes`。
+- `reference-transaction`、`post-index-change` 或 `post-checkout` hook，或設定檔中的 `hook.*`；`core.sparseCheckout`、`core.sharedRepository`、`git replace`。
+- 有 `SQUASH_MSG`、`MERGE_MSG`、`MERGE_MODE`、`MERGE_RR` 或 `AUTO_MERGE`：官方 git 切換時會刪除它們。
+- 目標分支有 upstream 而且沒有 `-q`：官方 git 會多印一行和 upstream 的差距。
+
+**signal。** 第 3 步起擋下 `SIGINT`、`SIGTERM`、`SIGHUP`，每一步之前檢查。會終止 rush 的 signal 讓它先還原，再照常被 signal 結束；有放不回去的檔案時，先印出位置。被忽略或有 `trap` 的 signal 不影響執行。`SIGKILL`、當機和斷電無法處理：可能停在第 4 步的中間，`index.lock` 和 `rush-switch-<pid>/` 會留下；換掉的都是已提交的內容，可以從物件庫取回。之後的切換不使用也不刪除留下的資料夾。
+
+**和官方 git 的差異：**
+
+- `HEAD.lock` 已存在時，官方 git 先換好工作目錄和 index 才失敗，`HEAD` 留在原分支。rush 印出相同的錯誤和狀態（128），但什麼都不改。這是刻意的。
+- 事先看不出來的失敗，rush 還原並回 128，官方 git 會切換並回 0：ACL 禁止刪除，以及兩個名稱只差 Unicode 正規化。
+- 新檔案在 git 目錄建立再移到定位，不會繼承目標資料夾的 ACL。還原時重建的空資料夾只有原本的權限，沒有 ACL 和 xattr。
+- 沒有檢查系統層級的 `gitattributes`（git 安裝目錄的 `etc/`）。
+
+`switch -c` 和 `checkout -b` 不動工作目錄。它們先取得 `HEAD.lock` 才建立分支；拿不到就交給官方 git。
+
+測試在 `src/git/write/switch_tests.rs`，因為命令停用時無法從命令列執行原生實作。測試在每一步各注入一次錯誤和一次 signal，並和官方 git 比對。
 
 ## 風險
 
