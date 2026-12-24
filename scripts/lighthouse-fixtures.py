@@ -534,7 +534,7 @@ NOT_COMPARED = {
 # Numbers that Chrome gives to things of one run.
 IDS = {
     "lhId", "scriptId", "styleSheetId", "requestId", "frameId", "loaderId", "executionContextId",
-    "backendNodeId", "violatingNodeId", "frontendNodeId", "ownerNode", "timestamp", "parentId",
+    "backendNodeId", "nodeId", "violatingNodeId", "frontendNodeId", "ownerNode", "timestamp", "parentId",
     "issueId", "uniqueId",
 }
 PLACES = {"top", "bottom", "left", "right", "width", "height", "x", "y"}
@@ -563,7 +563,8 @@ def settled(name, value, port):
     elif name == "JsUsage":
         # Official Lighthouse also measures the programs of Puppeteer.
         value = ordered(v for v in value.values() if not v["url"].startswith("pptr:"))
-    elif name in ("CSSUsage", "ConsoleMessages"):
+    elif name in ("CSSUsage", "ConsoleMessages", "Stylesheets"):
+        # Chrome gives these in an order that changes from run to run.
         value = ordered(value)
     elif name == "InspectorIssues":
         value = {kind: ordered(items) for kind, items in sorted(value.items())}
@@ -601,8 +602,7 @@ def compare_artifacts(expected, actual, port=PORT):
             continue
         a, b = expected[name], actual[name]
         if name == "LighthouseRunWarnings":
-            # The warning about a slow machine.
-            a, b = ([w for w in x if SLOW_CPU not in json.dumps(w)] for x in (a, b))
+            a, b = ([w for w in x if w.get("i18nId") not in OF_THE_MACHINE] for x in (a, b))
         walk(name, settled(name, a, PORT), settled(name, b, port))
     return sorted(out)
 
@@ -859,6 +859,12 @@ def record_navigations(out, names):
 
 SLOW_CPU = "core/gather/driver/environment.js | warningSlowHostCpu"
 RECT = {"top", "bottom", "left", "right", "width", "height"}
+# Warnings about a machine that is slow or busy.
+OF_THE_MACHINE = {
+    SLOW_CPU,
+    "core/gather/driver/storage.js | warningCacheTimeout",
+    "core/gather/driver/storage.js | warningOriginDataTimeout",
+}
 
 
 def comparable(run, port=PORT):
