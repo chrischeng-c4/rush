@@ -132,8 +132,8 @@ pub struct Shell {
     env_cache: Option<Vec<CString>>,
     env_pristine: bool,
     pub internal_fds: Vec<i32>,
-    /// Copies of descriptors 0 and 1 while a pipe is in their place in this process, to start
-    /// a program with it. The first is the outermost. See `hang_up`.
+    /// Copies of descriptors 0 and 1 while a pipe or a file of the shell is in their place in
+    /// this process, to start a program with it. The first is the outermost. See `hang_up`.
     pub replaced: Vec<[Option<i32>; 2]>,
     pub locals: Vec<Vec<(String, Option<Var>)>>,
     pub traps: HashMap<i32, String>,
@@ -653,7 +653,7 @@ impl Shell {
         let held = signal::hold_hangup();
         let pid = unsafe { libc::fork() };
         if pid != 0 {
-            signal::release_hangup(held, false);
+            signal::release_hangup(held);
         }
         if pid == 0 {
             self.replaced.clear();
@@ -690,6 +690,8 @@ impl Shell {
             if self.opts.zsh {
                 signal::reset(libc::SIGQUIT, true);
             }
+            // before the loop: it resets SIGALRM when that has a trap
+            signal::forget_hangup();
             for (sig, action) in &self.traps {
                 let keep = action.is_empty() && !self.reset_sigs;
                 if *sig > 0 && !keep {
@@ -697,7 +699,7 @@ impl Shell {
                 }
             }
             signal::set_exit_trap(false);
-            signal::release_hangup(held, true);
+            signal::release_hangup(held);
             self.traps.clear();
             self.jobs.clear();
             self.job_table.clear();
@@ -2866,7 +2868,9 @@ impl Shell {
         }
         self.internal_fds.push(keep);
         sys::dup2(file, 1);
+        self.replaced.push([None, Some(keep)]);
         let status = self.in_zsh(script, &[], vars);
+        self.replaced.pop();
         sys::dup2(keep, 1);
         self.internal_fds.retain(|f| *f != keep);
         sys::close(keep);
@@ -2917,10 +2921,12 @@ impl Shell {
         }
         self.internal_fds.push(keep);
         sys::dup2(file, 1);
+        self.replaced.push([None, Some(keep)]);
         let status = match self.spawn_external(argv, temp, Mode::Wait) {
             Launch::Pid(p) => self.wait_pid(p),
             Launch::Done(status) => status,
         };
+        self.replaced.pop();
         sys::dup2(keep, 1);
         self.internal_fds.pop();
         sys::close(keep);
@@ -3181,6 +3187,7 @@ mod tests {
         for value in [false, true] {
             let mut sh = Shell::new();
             sh.opts.zsh = true;
+            sh.opts.shell = "/bin/zsh".into();
             sh.traps.insert(0, "echo bye".into());
             let (r, w) = sys::pipe_cloexec().unwrap();
             let child = unsafe { libc::fork() };

@@ -148,6 +148,7 @@ extern "C" fn on_tick(_: libc::c_int) {
 /// A tool looks at `hung_up` itself and must clean up, however long that takes.
 static CLEANS_UP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")] // for `lighthouse`
 pub fn set_cleans_up(on: bool) {
     CLEANS_UP.store(on, Ordering::Relaxed);
 }
@@ -201,27 +202,32 @@ pub fn hold_hangup() -> Option<libc::sigset_t> {
     }
 }
 
-/// After `fork`. The hangup of the parent is none of the child: it must do its work to the end,
-/// or the next stage of a pipeline would take the half of the data for all of it.
-pub fn release_hangup(held: Option<libc::sigset_t>, child: bool) {
-    let Some(old) = held else {
-        return;
-    };
-    unsafe {
-        if child && HUNG_UP.swap(false, Ordering::Relaxed) {
-            // the timer stays with the parent
+/// After `fork`, in both processes.
+pub fn release_hangup(held: Option<libc::sigset_t>) {
+    if let Some(old) = held {
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    }
+}
+
+/// In the child after `fork`, before `release_hangup`. The hangup of the parent is none of the
+/// child: it must do its work to the end, or the next stage of a pipeline would take the half
+/// of the data for all of it.
+pub fn forget_hangup() {
+    if HUNG_UP.swap(false, Ordering::Relaxed) {
+        // the timer stays with the parent
+        unsafe {
             libc::sigaction(
                 libc::SIGALRM,
                 (&raw const ALARM).cast(),
                 std::ptr::null_mut(),
-            );
-        }
-        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            )
+        };
     }
 }
 
 /// Whether the shell itself does what the default action does: for a tool that must clean up
 /// first. Not when it runs an `EXIT` trap: `hung_up` tells the tool about that.
+#[cfg(target_os = "macos")] // for `lighthouse`
 pub fn is_default(action: libc::sighandler_t) -> bool {
     action == libc::SIG_DFL
         || action == on_quit as extern "C" fn(_) as usize
