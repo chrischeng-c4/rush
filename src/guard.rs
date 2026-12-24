@@ -1436,7 +1436,7 @@ impl<'a> Guard<'a> {
             }
             "emulate" => match emulate_script(args) {
                 // zsh runs it, whatever the mode
-                Some(Some(script)) => self.string(script, true, parse_any),
+                Some(Some(script)) => self.string(script, true, parse_any, false),
                 Some(None) => Verdict::Opaque,
                 None => Verdict::Allow,
             },
@@ -1987,8 +1987,8 @@ impl<'a> Guard<'a> {
             .join(self.ksh_operand(program, args))
     }
 
-    /// ksh runs its first operand as a command when there is no such file. A file name
-    /// alone is not looked at.
+    /// ksh runs its operands as a command when the first one is no file: it reads the
+    /// first one as shell text and puts the others behind it as they are.
     fn ksh_operand(&self, program: &str, args: Words) -> Verdict {
         if program != "ksh" {
             return Verdict::Allow;
@@ -1997,15 +1997,23 @@ impl<'a> Guard<'a> {
         if options.command || options.input {
             return Verdict::Allow;
         }
-        match args.get(options.operand) {
-            Some(Some(text))
-                if text
-                    .contains([' ', '\t', '\n', ';', '|', '&', '$', '`', '(', '<', '>', '{']) =>
-            {
-                self.nested(text, false)
-            }
-            _ => Verdict::Allow,
+        let Some([Some(first), rest @ ..]) = args.get(options.operand..) else {
+            return Verdict::Allow;
+        };
+        // `ksh ./t*.sh`: a file
+        let file = first.contains(['*', '?', '[', '~'])
+            && !first.contains([' ', '\t', '\n', ';', '|', '&', '$', '`', '(', '<', '>', '{']);
+        if file {
+            return Verdict::Allow;
         }
+        let mut text = first.clone();
+        for word in rest {
+            match word {
+                Some(w) => text.push_str(&format!(" '{}'", w.replace('\'', "'\\''"))),
+                None => text.push_str(" \"$x\""),
+            }
+        }
+        self.nested(&text, false)
     }
 
     fn first_script(&self, program: &str, args: Words, indirect: bool) -> Verdict {
@@ -2207,22 +2215,23 @@ impl<'a> Guard<'a> {
 
     /// A command string that another shell runs, or this one (`eval`).
     fn nested(&self, text: &str, this_shell: bool) -> Verdict {
-        self.string(text, this_shell, parser::parse)
+        self.string(text, this_shell, parser::parse, false)
     }
 
-    fn string(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
+    /// `moved`: the directory in which the string starts is not known.
+    fn string(&self, text: &str, this_shell: bool, parse: Parse, moved: bool) -> Verdict {
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
         match parse(text) {
-            Ok(prog) => self.string_list(text, &prog, this_shell),
+            Ok(prog) => self.string_list(text, &prog, this_shell, moved),
             Err(e) => {
                 if let Some(why) = deny_unread(text, Unread::Syntax(&e.msg)) {
                     return Verdict::Deny(why);
                 }
                 // bash has syntax that only the parser for zsh reads (`[[`)
                 let v = match parser::parse_zsh(text) {
-                    Ok(prog) => self.string_list(text, &prog, this_shell),
+                    Ok(prog) => self.string_list(text, &prog, this_shell, moved),
                     Err(_) => deny_pipe(text, &e.msg).map_or(Verdict::Allow, Verdict::Deny),
                 };
                 // the list is only a text: look at the files that it reads
@@ -2255,12 +2264,12 @@ impl<'a> Guard<'a> {
     }
 
     /// The list that `text` is.
-    fn string_list(&self, text: &str, prog: &Program, this_shell: bool) -> Verdict {
+    fn string_list(&self, text: &str, prog: &Program, this_shell: bool, moved: bool) -> Verdict {
         let list = List::Program(prog);
         let inner = Guard {
             cwd: self.cwd.clone(),
             runtime: false,
-            moves: Cell::new(changes_dir(prog)),
+            moves: Cell::new(moved || changes_dir(prog)),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: false,
@@ -2565,22 +2574,26 @@ impl<'a> Guard<'a> {
         if !here.known {
             return match deny_unread(&here.text, Unread::Name) {
                 Some(why) if !later => Verdict::Deny(why),
+                // `check_source`: rush runs the commands of the file itself. If another
+                // shell gets them, the verdict on the whole command stops that.
+                _ if later && self.depth == 0 && self.unrun && self.sources.is_none() => {
+                    Verdict::Allow
+                }
                 _ => Verdict::Opaque,
             };
         }
         // a shell in the text reads the rest of it, which is looked at here
         let outer = self.input.take();
-        let v = self.nested(&here.text, this_shell);
-        self.input.replace(outer);
-        if !self.moves.get() || without_removals(&here.text) == *here.text {
-            return v;
+        let judge = |moved| self.string(&here.text, this_shell, parser::parse, moved);
+        let mut v = judge(false);
+        if self.moves.get() && !matches!(v, Verdict::Deny(_)) {
+            v = match judge(true) {
+                Verdict::Deny(why) if later => Verdict::Runtime(why),
+                moved => moved,
+            };
         }
-        let what = "the current directory of a removal in a here-document is not known";
-        v.join(if later {
-            Verdict::Runtime(what.into())
-        } else {
-            Verdict::Deny(format!("{what}; the guard cannot check it"))
-        })
+        self.input.replace(outer);
+        v
     }
 
     /// The words of a simple command.

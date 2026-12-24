@@ -324,7 +324,8 @@ fn here_document_in_a_file_that_this_shell_reads() {
     let env = Env::new("input-file");
     let file = |name: &str, text: &str| std::fs::write(env.sb.work.join(name), text).unwrap();
     file("home.sh", "bash <<EOF\necho $HOME\nEOF\n");
-    file("x.sh", "bash <<< \"$x\"\n");
+    // `sh` has no `<<<`: another shell would get the command (a limit in docs/issues/033)
+    file("x.sh", "bash <<EOF\n$x\nEOF\n");
     file("doc.sh", "bash <<'EOF'\nsudo true\nEOF\n");
     runs(
         &env,
