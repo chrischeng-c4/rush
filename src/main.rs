@@ -12,6 +12,7 @@ mod ast;
 mod awk_xargs;
 mod builtins;
 mod captools;
+mod cmd_history;
 mod complete;
 #[cfg(target_os = "macos")]
 mod curl_ffi;
