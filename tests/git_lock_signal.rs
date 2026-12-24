@@ -127,10 +127,56 @@ impl Repo {
                 return Err(format!("{script}: rush ended without a lock: {status}"));
             }
             if Instant::now() >= end {
-                return Err(format!("{script}: no lock"));
+                return Err(format!("{script}: no lock\n{}", self.stuck(child)));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Where a rush that did not reach its lock is. Ends it and what it started.
+    fn stuck(&self, child: Child) -> String {
+        fn output(program: &str, args: &[&str]) -> String {
+            match common::command(program).args(args).output() {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+                Err(e) => format!("{program}: {e}\n"),
+            }
+        }
+        let pid = child.id().to_string();
+        let started: Vec<libc::pid_t> = output("/usr/bin/pgrep", &["-P", &pid])
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .collect();
+        let mut pids = pid.clone();
+        for other in &started {
+            pids.push_str(&format!(",{other}"));
+        }
+        let read = |name| fs::read_to_string(self.pause().join(name)).unwrap_or_default();
+        let mut report = format!(
+            "at: {}\nready: {}\nlocks: {:?}\n",
+            read("at"),
+            read("ready"),
+            self.locks()
+        );
+        report.push_str(&output(
+            "/bin/ps",
+            &["-o", "pid,ppid,stat,time,wchan,command", "-p", &pids],
+        ));
+        report.push_str(&output("/usr/bin/sample", &[&pid, "1", "-mayDie"]));
+        // those first: they hold the pipes of rush
+        for other in started {
+            unsafe { libc::kill(other, libc::SIGKILL) };
+        }
+        let mut child = child;
+        let _ = child.kill();
+        match child.wait_with_output() {
+            Ok(out) => report.push_str(&format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(e) => report.push_str(&format!("wait: {e}")),
+        }
+        report
     }
 
     /// Sends the signal and lets rush go on.
