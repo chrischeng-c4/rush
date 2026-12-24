@@ -417,6 +417,53 @@ fn a_signal_during_its_own_trap_does_not_nest() {
     }
 }
 
+/// What the trap changes while it runs counts for the signal that comes meanwhile.
+#[test]
+fn a_trap_that_changes_itself_loses_no_signal() {
+    let Some(shells) = Shells::new("subshell-pid-change") else {
+        return;
+    };
+    // "first the slow end, the second time at once": `{}` sends the signal
+    let change = |send: &str| {
+        format!(
+            "trap 'echo t; trap \"echo u\" TERM; {send}; echo z' TERM\n\
+             kill -TERM $$; echo a; kill -TERM $$; echo b"
+        )
+    };
+    let [direct, sub] = ["kill -TERM $$", "(kill -TERM $$; true)"].map(change);
+    let later = "t\nz\nu\na\nu\nb\n";
+    let bash = [SHIMS[1], SHIMS[2], Mode::Own];
+    shells.check(&SHIMS, &[(&direct, later)], true);
+    shells.check(&bash, &[(&sub, later)], true);
+    let zsh = [(sub.as_str(), "t\nu\nz\na\nu\nb\n")];
+    shells.check(&[SHIMS[0]], &zsh, true);
+    shells.check(&[Mode::Agent], &zsh, false);
+
+    // the trap is gone when the signal has its effect
+    let removed = "trap 'echo t; kill -TERM $$; trap - TERM; echo z' TERM; kill -TERM $$; echo a";
+    let ignored =
+        "trap 'echo t; kill -TERM $$; trap \"\" TERM; echo z' TERM; kill -TERM $$; echo a";
+    shells.check(&SHIMS, &[(removed, "t\nz\n"), (ignored, "t\nz\na\n")], true);
+    let removed = removed.replace("kill -TERM $$; trap", "(kill -TERM $$; true); trap");
+    shells.check(&bash, &[(&removed, "t\nz\n")], true);
+    shells.check(&[SHIMS[0]], &[(&removed, "t\nz\na\n")], true);
+
+    // the trap ends the function in which the signal came
+    let end = "n=0; trap 'n=$((n+1)); echo t$n; test $n -lt 2 && kill -TERM $$; return 1' TERM\n\
+               f() { kill -TERM $$; echo in; }; f; echo a; echo b";
+    shells.check(&SHIMS, &[(end, "t1\nt2\na\nb\n")], false);
+    shells.check(&[Mode::Own], &[(end, "t1\nt2\na\nb\n")], true);
+
+    // a signal that waits is not one of the subshell
+    let script =
+        "n=0; trap 'n=$((n+1)); test $n -lt 9 && kill -TERM $$; true' TERM; kill -TERM $$\n\
+                  (trap 'echo sub' TERM; echo in; true); echo a";
+    for mode in [SHIMS[0], SHIMS[1], SHIMS[2], Mode::Own] {
+        let seen = shells.run(mode, true, script, false);
+        assert_eq!((&*seen.stdout, seen.code), ("in\na\n", 0), "{mode:?}");
+    }
+}
+
 /// A long here-document is in a file for a moment. Its name must not come from `$$`: two
 /// processes with the same `$$` can make one at the same time.
 #[test]
