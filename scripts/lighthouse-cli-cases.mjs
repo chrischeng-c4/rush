@@ -231,21 +231,23 @@ async function main() {
     {cwd: cases, env, encoding: 'utf-8'});
   fs.writeFileSync(path.join(fixtures, 'official/cli/help-pipe.txt'), help);
 
-  // category, audit id, manual (1 or 0), for the default config plus `experimental`.
+  // category, audit id, manual (1 or 0) and the place of the audit in the config, which is
+  // its place in a report. This is the default config plus `experimental`.
   const {initializeConfig} = await load('core/config/config.js');
   const experimental = (await load('core/config/experimental-config.js')).default;
   const {resolvedConfig} = await initializeConfig('navigation', experimental, {});
   const meta = new Map(resolvedConfig.audits.map((a) => [a.implementation.meta.id,
     a.implementation.meta]));
+  const order = [...meta.keys()];
   const rows = [];
   for (const [category, c] of Object.entries(resolvedConfig.categories)) {
     for (const ref of c.auditRefs) {
       const manual = meta.get(ref.id).scoreDisplayMode === 'manual' ? 1 : 0;
-      rows.push(`${category}\t${ref.id}\t${manual}`);
+      rows.push(`${category}\t${ref.id}\t${manual}\t${order.indexOf(ref.id)}`);
     }
   }
   const inCategory = new Set(rows.map((r) => r.split('\t')[1]));
-  for (const id of meta.keys()) if (!inCategory.has(id)) rows.push(`-\t${id}\t0`);
+  for (const id of order) if (!inCategory.has(id)) rows.push(`-\t${id}\t0\t${order.indexOf(id)}`);
   fs.mkdirSync(path.join(root, 'src/lighthouse/data'), {recursive: true});
   fs.writeFileSync(path.join(root, 'src/lighthouse/data/audits.tsv'), rows.join('\n') + '\n');
   fs.rmSync(home, {recursive: true});

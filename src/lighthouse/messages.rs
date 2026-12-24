@@ -5,12 +5,15 @@
 //! syntax that the messages use is written from its documentation.
 
 use super::data::{self, Data};
+use super::js;
 use crate::ipc::Json;
 use std::collections::HashMap;
 
 /// The messages of one language.
 pub(super) struct Catalog {
-    messages: HashMap<String, String>,
+    /// Ids and messages, in the order of the file.
+    messages: Vec<(String, String)>,
+    places: HashMap<String, usize>,
 }
 
 impl Catalog {
@@ -24,19 +27,23 @@ impl Catalog {
         let Json::Object(entries) = Json::parse(&data::text(data)?)? else {
             return Err(format!("the messages of {locale} are not an object"));
         };
-        let messages = entries
+        let messages: Vec<(String, String)> = entries
             .into_iter()
             .filter_map(|(id, entry)| Some((id, entry.get_str("message")?.to_string())))
             .collect();
-        Ok(Catalog { messages })
+        let places = messages.iter().enumerate();
+        Ok(Catalog {
+            places: places.map(|(at, (id, _))| (id.clone(), at)).collect(),
+            messages,
+        })
     }
 
     /// The message of `id` (`path | name`) with its values, or `None` when this language
     /// does not have it.
     pub fn format(&self, id: &str, values: &[(String, Json)]) -> Result<Option<String>, String> {
-        self.messages
+        self.places
             .get(id)
-            .map(|message| format(message, values))
+            .map(|at| format(&self.messages[*at].1, values))
             .transpose()
     }
 
@@ -200,7 +207,7 @@ impl Parser<'_> {
             self.at += 1;
             return Ok(match value {
                 Json::Str(text) => text.clone(),
-                Json::Float(number) => javascript(*number),
+                Json::Float(number) => js::number(*number),
                 other => other.to_json_string(),
             });
         }
@@ -264,24 +271,6 @@ impl Parser<'_> {
             (_, None) => self.wrong("a plural without 'other'"),
             (exact, Some(other)) => Ok(exact.unwrap_or(other)),
         }
-    }
-}
-
-/// `String(n)`.
-fn javascript(n: f64) -> String {
-    if n.is_infinite() {
-        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if n == 0.0 {
-        return "0".into();
-    }
-    if n.is_nan() || (1e-6..1e21).contains(&n.abs()) {
-        return n.to_string();
-    }
-    let text = format!("{n:e}");
-    match text.contains("e-") {
-        true => text,
-        false => text.replace('e', "e+"),
     }
 }
 

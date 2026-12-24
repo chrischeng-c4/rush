@@ -1,5 +1,5 @@
 //! Issue #170: `rush` as `lighthouse`: output, errors, exit status and routing.
-//! No test here starts Chrome or opens a window: rush does not start Chrome yet, and
+//! No test here starts Chrome or opens a window: rush does not load a page yet, and
 //! the `lighthouse` programs on `PATH` are stand-in scripts.
 #![cfg(target_os = "macos")]
 

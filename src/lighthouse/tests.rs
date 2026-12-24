@@ -139,8 +139,8 @@ fn command_lines_resolve_as_official_lighthouse() {
                 if run.categories != categories {
                     failures.push(format!("{args:?}: categories {:?}", run.categories));
                 }
-                if run.audits as u64 != case.get_u64("audits").unwrap() {
-                    failures.push(format!("{args:?}: {} audits", run.audits));
+                if run.audits.len() as u64 != case.get_u64("audits").unwrap() {
+                    failures.push(format!("{args:?}: {} audits", run.audits.len()));
                 }
             }
             _ => {}
@@ -169,6 +169,9 @@ fn settings_match_the_recorded_reports() {
             panic!("{name}: {args:?}");
         };
         assert_eq!(run.settings.get_str("channel"), Some("cli"));
+        let audits = report.get("audits").and_then(Json::as_object).unwrap();
+        let order: Vec<&String> = audits.iter().map(|(id, _)| id).collect();
+        assert_eq!(run.audits.iter().collect::<Vec<_>>(), order, "{name}");
         for (key, value) in official.as_object().unwrap() {
             // The report was made with `-A`; output and modes are those of that run.
             if ["output", "auditMode", "gatherMode"].contains(&key.as_str()) {

@@ -10,6 +10,11 @@ pub(super) enum Data {
     Entities,
     /// The ICANN rules of the Public Suffix List, sorted, one on a line.
     Suffixes,
+    /// Titles, categories, errors and stack packs of the reports.
+    Report,
+    /// The language codes of axe-core: a line for each first two letters, then the third
+    /// letters, and `.` for the code of two.
+    Langs,
 }
 
 /// The unpacked data.
@@ -19,6 +24,8 @@ pub(super) fn text(data: Data) -> Result<String, String> {
         Data::ZhTw => include_bytes!("data/zh-TW.z"),
         Data::Entities => include_bytes!("data/entities.z"),
         Data::Suffixes => include_bytes!("data/suffixes.z"),
+        Data::Report => include_bytes!("data/report.z"),
+        Data::Langs => include_bytes!("data/langs.z"),
     };
     let bytes = crate::zlib_ffi::zlib_decompress(packed)
         .map_err(|e| format!("cannot unpack the data {data:?}: {e}"))?;
@@ -51,11 +58,13 @@ mod tests {
                 "zh-TW" => Data::ZhTw,
                 "entities" => Data::Entities,
                 "suffixes" => Data::Suffixes,
+                "report" => Data::Report,
+                "langs" => Data::Langs,
                 _ => panic!("{line}"),
             };
             assert_eq!(sha256(text(data).unwrap().as_bytes()), hash, "{name}");
             // A source in this repository can be checked too; the others are not changed.
-            match source.starts_with("third_party/") {
+            match source.starts_with("third_party/") || source.starts_with("scripts/") {
                 true => {
                     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
                     assert_eq!(sha256(&std::fs::read(path).unwrap()), original, "{source}");
@@ -64,6 +73,6 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 4);
+        assert_eq!(seen, 6);
     }
 }

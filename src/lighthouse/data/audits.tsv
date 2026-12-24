@@ -1,166 +1,166 @@
-performance	first-contentful-paint	0
-performance	largest-contentful-paint	0
-performance	total-blocking-time	0
-performance	cumulative-layout-shift	0
-performance	speed-index	0
-performance	cache-insight	0
-performance	cls-culprits-insight	0
-performance	document-latency-insight	0
-performance	dom-size-insight	0
-performance	duplicated-javascript-insight	0
-performance	font-display-insight	0
-performance	forced-reflow-insight	0
-performance	image-delivery-insight	0
-performance	inp-breakdown-insight	0
-performance	lcp-breakdown-insight	0
-performance	lcp-discovery-insight	0
-performance	legacy-javascript-insight	0
-performance	modern-http-insight	0
-performance	network-dependency-tree-insight	0
-performance	render-blocking-insight	0
-performance	third-parties-insight	0
-performance	viewport-insight	0
-performance	interactive	0
-performance	max-potential-fid	0
-performance	unminified-css	0
-performance	unminified-javascript	0
-performance	unused-css-rules	0
-performance	unused-javascript	0
-performance	total-byte-weight	0
-performance	user-timings	0
-performance	bootup-time	0
-performance	mainthread-work-breakdown	0
-performance	long-tasks	0
-performance	non-composited-animations	0
-performance	unsized-images	0
-performance	bf-cache	0
-performance	network-requests	0
-performance	network-rtt	0
-performance	network-server-latency	0
-performance	main-thread-tasks	0
-performance	diagnostics	0
-performance	metrics	0
-performance	screenshot-thumbnails	0
-performance	final-screenshot	0
-performance	script-treemap-data	0
-performance	resource-summary	0
-performance	redirects	0
-performance	server-response-time	0
-performance	layout-shifts	0
-accessibility	accesskeys	0
-accessibility	aria-allowed-attr	0
-accessibility	aria-command-name	0
-accessibility	aria-conditional-attr	0
-accessibility	aria-deprecated-role	0
-accessibility	aria-dialog-name	0
-accessibility	aria-hidden-body	0
-accessibility	aria-hidden-focus	0
-accessibility	aria-input-field-name	0
-accessibility	aria-meter-name	0
-accessibility	aria-progressbar-name	0
-accessibility	aria-prohibited-attr	0
-accessibility	aria-required-attr	0
-accessibility	aria-required-children	0
-accessibility	aria-required-parent	0
-accessibility	aria-roles	0
-accessibility	aria-text	0
-accessibility	aria-toggle-field-name	0
-accessibility	aria-tooltip-name	0
-accessibility	aria-treeitem-name	0
-accessibility	aria-valid-attr-value	0
-accessibility	aria-valid-attr	0
-accessibility	button-name	0
-accessibility	bypass	0
-accessibility	color-contrast	0
-accessibility	definition-list	0
-accessibility	dlitem	0
-accessibility	document-title	0
-accessibility	duplicate-id-aria	0
-accessibility	form-field-multiple-labels	0
-accessibility	frame-title	0
-accessibility	frame-title-unique	0
-accessibility	heading-order	0
-accessibility	html-has-lang	0
-accessibility	html-lang-valid	0
-accessibility	html-xml-lang-mismatch	0
-accessibility	image-alt	0
-accessibility	input-button-name	0
-accessibility	input-image-alt	0
-accessibility	label	0
-accessibility	link-in-text-block	0
-accessibility	link-name	0
-accessibility	list	0
-accessibility	listitem	0
-accessibility	meta-refresh	0
-accessibility	meta-viewport	0
-accessibility	object-alt	0
-accessibility	select-name	0
-accessibility	skip-link	0
-accessibility	tabindex	0
-accessibility	target-size	0
-accessibility	td-headers-attr	0
-accessibility	th-has-data-cells	0
-accessibility	valid-lang	0
-accessibility	video-caption	0
-accessibility	landmark-one-main	0
-accessibility	autocomplete-valid	0
-accessibility	presentation-role-conflict	0
-accessibility	svg-img-alt	0
-accessibility	focusable-controls	1
-accessibility	interactive-element-affordance	1
-accessibility	logical-tab-order	1
-accessibility	visual-order-follows-dom	1
-accessibility	focus-traps	1
-accessibility	managed-focus	1
-accessibility	use-landmarks	1
-accessibility	offscreen-content-hidden	1
-accessibility	custom-controls-labels	1
-accessibility	custom-controls-roles	1
-accessibility	table-duplicate-name	0
-accessibility	empty-heading	0
-accessibility	aria-allowed-role	0
-accessibility	image-redundant-alt	0
-accessibility	identical-links-same-purpose	0
-accessibility	label-content-name-mismatch	0
-accessibility	table-fake-caption	0
-accessibility	td-has-header	0
-best-practices	is-on-https	0
-best-practices	redirects-http	0
-best-practices	geolocation-on-start	0
-best-practices	notification-on-start	0
-best-practices	csp-xss	0
-best-practices	has-hsts	0
-best-practices	origin-isolation	0
-best-practices	clickjacking-mitigation	0
-best-practices	trusted-types-xss	0
-best-practices	paste-preventing-inputs	0
-best-practices	image-aspect-ratio	0
-best-practices	image-size-responsive	0
-best-practices	doctype	0
-best-practices	charset	0
-best-practices	baseline	0
-best-practices	js-libraries	0
-best-practices	deprecations	0
-best-practices	third-party-cookies	0
-best-practices	errors-in-console	0
-best-practices	valid-source-maps	0
-best-practices	inspector-issues	0
-best-practices	autocomplete	0
-seo	is-crawlable	0
-seo	document-title	0
-seo	meta-description	0
-seo	http-status-code	0
-seo	link-text	0
-seo	crawlable-anchors	0
-seo	robots-txt	0
-seo	image-alt	0
-seo	hreflang	0
-seo	canonical	0
-seo	structured-data	1
-agentic-browsing	agent-accessibility-tree	0
-agentic-browsing	webmcp-form-coverage	0
-agentic-browsing	webmcp-registered-tools	0
-agentic-browsing	webmcp-schema-validity	0
-agentic-browsing	cumulative-layout-shift	0
-agentic-browsing	llms-txt	0
-agentic-browsing	ard-schema	0
+performance	first-contentful-paint	0	2
+performance	largest-contentful-paint	0	3
+performance	total-blocking-time	0	7
+performance	cumulative-layout-shift	0	9
+performance	speed-index	0	4
+performance	cache-insight	0	145
+performance	cls-culprits-insight	0	146
+performance	document-latency-insight	0	147
+performance	dom-size-insight	0	148
+performance	duplicated-javascript-insight	0	149
+performance	font-display-insight	0	150
+performance	forced-reflow-insight	0	151
+performance	image-delivery-insight	0	152
+performance	inp-breakdown-insight	0	153
+performance	lcp-breakdown-insight	0	154
+performance	lcp-discovery-insight	0	155
+performance	legacy-javascript-insight	0	156
+performance	modern-http-insight	0	157
+performance	network-dependency-tree-insight	0	158
+performance	render-blocking-insight	0	159
+performance	third-parties-insight	0	160
+performance	viewport-insight	0	161
+performance	interactive	0	12
+performance	max-potential-fid	0	8
+performance	unminified-css	0	117
+performance	unminified-javascript	0	118
+performance	unused-css-rules	0	119
+performance	unused-javascript	0	120
+performance	total-byte-weight	0	116
+performance	user-timings	0	13
+performance	bootup-time	0	20
+performance	mainthread-work-breakdown	0	19
+performance	long-tasks	0	29
+performance	non-composited-animations	0	30
+performance	unsized-images	0	31
+performance	bf-cache	0	144
+performance	network-requests	0	22
+performance	network-rtt	0	23
+performance	network-server-latency	0	24
+performance	main-thread-tasks	0	25
+performance	diagnostics	0	21
+performance	metrics	0	26
+performance	screenshot-thumbnails	0	5
+performance	final-screenshot	0	6
+performance	script-treemap-data	0	38
+performance	resource-summary	0	27
+performance	redirects	0	14
+performance	server-response-time	0	11
+performance	layout-shifts	0	28
+accessibility	accesskeys	0	39
+accessibility	aria-allowed-attr	0	40
+accessibility	aria-command-name	0	42
+accessibility	aria-conditional-attr	0	43
+accessibility	aria-deprecated-role	0	44
+accessibility	aria-dialog-name	0	45
+accessibility	aria-hidden-body	0	46
+accessibility	aria-hidden-focus	0	47
+accessibility	aria-input-field-name	0	48
+accessibility	aria-meter-name	0	49
+accessibility	aria-progressbar-name	0	50
+accessibility	aria-prohibited-attr	0	51
+accessibility	aria-required-attr	0	52
+accessibility	aria-required-children	0	53
+accessibility	aria-required-parent	0	54
+accessibility	aria-roles	0	55
+accessibility	aria-text	0	56
+accessibility	aria-toggle-field-name	0	57
+accessibility	aria-tooltip-name	0	58
+accessibility	aria-treeitem-name	0	59
+accessibility	aria-valid-attr-value	0	60
+accessibility	aria-valid-attr	0	61
+accessibility	button-name	0	62
+accessibility	bypass	0	63
+accessibility	color-contrast	0	64
+accessibility	definition-list	0	65
+accessibility	dlitem	0	66
+accessibility	document-title	0	67
+accessibility	duplicate-id-aria	0	68
+accessibility	form-field-multiple-labels	0	70
+accessibility	frame-title	0	71
+accessibility	frame-title-unique	0	72
+accessibility	heading-order	0	73
+accessibility	html-has-lang	0	74
+accessibility	html-lang-valid	0	75
+accessibility	html-xml-lang-mismatch	0	76
+accessibility	image-alt	0	78
+accessibility	input-button-name	0	80
+accessibility	input-image-alt	0	81
+accessibility	label	0	83
+accessibility	link-in-text-block	0	86
+accessibility	link-name	0	85
+accessibility	list	0	87
+accessibility	listitem	0	88
+accessibility	meta-refresh	0	89
+accessibility	meta-viewport	0	90
+accessibility	object-alt	0	91
+accessibility	select-name	0	92
+accessibility	skip-link	0	93
+accessibility	tabindex	0	94
+accessibility	target-size	0	97
+accessibility	td-headers-attr	0	99
+accessibility	th-has-data-cells	0	100
+accessibility	valid-lang	0	101
+accessibility	video-caption	0	102
+accessibility	landmark-one-main	0	84
+accessibility	autocomplete-valid	0	113
+accessibility	presentation-role-conflict	0	114
+accessibility	svg-img-alt	0	115
+accessibility	focusable-controls	1	106
+accessibility	interactive-element-affordance	1	107
+accessibility	logical-tab-order	1	108
+accessibility	visual-order-follows-dom	1	112
+accessibility	focus-traps	1	105
+accessibility	managed-focus	1	109
+accessibility	use-landmarks	1	111
+accessibility	offscreen-content-hidden	1	110
+accessibility	custom-controls-labels	1	103
+accessibility	custom-controls-roles	1	104
+accessibility	table-duplicate-name	0	95
+accessibility	empty-heading	0	69
+accessibility	aria-allowed-role	0	41
+accessibility	image-redundant-alt	0	79
+accessibility	identical-links-same-purpose	0	77
+accessibility	label-content-name-mismatch	0	82
+accessibility	table-fake-caption	0	96
+accessibility	td-has-header	0	98
+best-practices	is-on-https	0	0
+best-practices	redirects-http	0	1
+best-practices	geolocation-on-start	0	123
+best-practices	notification-on-start	0	126
+best-practices	csp-xss	0	33
+best-practices	has-hsts	0	34
+best-practices	origin-isolation	0	35
+best-practices	clickjacking-mitigation	0	36
+best-practices	trusted-types-xss	0	37
+best-practices	paste-preventing-inputs	0	127
+best-practices	image-aspect-ratio	0	15
+best-practices	image-size-responsive	0	16
+best-practices	doctype	0	121
+best-practices	charset	0	122
+best-practices	baseline	0	128
+best-practices	js-libraries	0	125
+best-practices	deprecations	0	17
+best-practices	third-party-cookies	0	18
+best-practices	errors-in-console	0	10
+best-practices	valid-source-maps	0	32
+best-practices	inspector-issues	0	124
+best-practices	autocomplete	0	162
+seo	is-crawlable	0	133
+seo	document-title	0	67
+seo	meta-description	0	129
+seo	http-status-code	0	130
+seo	link-text	0	131
+seo	crawlable-anchors	0	132
+seo	robots-txt	0	134
+seo	image-alt	0	78
+seo	hreflang	0	135
+seo	canonical	0	136
+seo	structured-data	1	137
+agentic-browsing	agent-accessibility-tree	0	138
+agentic-browsing	webmcp-form-coverage	0	140
+agentic-browsing	webmcp-registered-tools	0	139
+agentic-browsing	webmcp-schema-validity	0	141
+agentic-browsing	cumulative-layout-shift	0	9
+agentic-browsing	llms-txt	0	142
+agentic-browsing	ard-schema	0	143

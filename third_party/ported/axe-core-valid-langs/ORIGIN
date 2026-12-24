@@ -1,0 +1,10 @@
+project: valid-langs of axe-core, as Lighthouse 13.9.1 has it
+version: Lighthouse 13.9.1
+source: https://github.com/GoogleChrome/lighthouse/blob/v13.9.1/third-party/axe/valid-langs.js, copied there from lib/core/utils/valid-langs.js of https://github.com/dequelabs/axe-core
+commit: a6af78f
+copyright: Deque Systems, Inc. (the author of axe-core; the file names none)
+license: MPL-2.0
+notice-file: none
+modifications: langs.z has the language codes of valid-langs.js as a list, in zlib format, made by scripts/lighthouse-data.py. The Source Code Form is the unchanged valid-langs.js: https://github.com/GoogleChrome/lighthouse/blob/v13.9.1/third-party/axe/valid-langs.js, also in third_party/ported/axe-core-valid-langs of the source archive of this release of rush.
+files:
+src/lighthouse/data/langs.z

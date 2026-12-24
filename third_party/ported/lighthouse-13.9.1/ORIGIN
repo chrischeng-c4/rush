@@ -2,13 +2,15 @@ project: Lighthouse 13.9.1
 version: 13.9.1
 source: https://github.com/GoogleChrome/lighthouse (annotated tag v13.9.1, tag object 9f38e86)
 commit: a6af78f
-copyright: Copyright 2016-2021 Google LLC
+copyright: Copyright 2016-2022 Google LLC
 license: Apache-2.0
 notice-file: none
-modifications: cli/bin.js, cli/cli-flags.js, parseChromeFlags of cli/run.js and core/config/{constants,config-helpers,config,filters,validation}.js and shared/localization/format.js are rewritten in Rust. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z; the messages in them that come from other packages have their own entries). No NOTICE file in the npm package or the tag.
+modifications: cli/{bin,cli-flags,printer,run}.js, core/config/{constants,config-helpers,config,filters,validation}.js, core/{runner,scoring}.js, core/audits/audit.js, 9 audits of core/audits/seo, core/computed/{main-resource,entity-classification}.js, core/lib/{asset-saver,lh-error,network-recorder,network-request,stack-packs,url-utils}.js, shared/localization/format.js and report/generator/{file-namer,report-generator}.js are rewritten in Rust, in part. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, the texts and tables of its reports (report.z, made by scripts/lighthouse-report-data.mjs), and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z; the messages in them that come from other packages have their own entries). No NOTICE file in the npm package or the tag.
 files:
 src/lighthouse.rs
 src/lighthouse/args.rs
+src/lighthouse/audit_mode.rs
+src/lighthouse/audits.rs
 src/lighthouse/chrome_flags.rs
 src/lighthouse/config.rs
 src/lighthouse/data/audits.tsv
@@ -18,5 +20,8 @@ src/lighthouse/data/help-pipe.txt
 src/lighthouse/data/list-all-audits.json
 src/lighthouse/data/list-locales.txt
 src/lighthouse/data/list-trace-categories.txt
+src/lighthouse/data/report.z
 src/lighthouse/data/zh-TW.z
 src/lighthouse/messages.rs
+src/lighthouse/network.rs
+src/lighthouse/report.rs

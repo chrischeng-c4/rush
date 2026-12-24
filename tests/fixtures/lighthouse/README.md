@@ -15,12 +15,13 @@
 | `official/cli/chrome-flags.json` | 官方把 `--chrome-flags` 的值拆成哪些 Chrome 參數（含 `cli/bin.js` 加的 `--enable-features`）。同一個腳本加 `--chrome-flags` 時只錄這個檔 |
 | `official/cli/help-pipe.txt` | `--help` 輸出到管線時的內容 |
 | `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
-| `unit-cases/` | 官方的訊息格式（`messages.json`）、根網域與第三方分類（`domains.json`），以及 Node 的 URL 解析（`urls.json`） |
+| `unit-cases/` | 官方的訊息格式（`messages.json`）、根網域與第三方分類（`domains.json`），以及 Node 的 URL 解析（`urls.json`）；單項 audit 對假的 artifacts 的結果（`audits.json`）與 Node 的 `Date.parse`（`dates.json`） |
+| `official/seo/` | SEO 9 項的完整報告：官方 `-A` 讀 `official/runs/` 的 artifacts，JSON 與 CSV，英文與繁體中文。`changed` 是改過的 `full`：有框架、出錯與缺少的 artifacts、關閉截圖。由 `scripts/lighthouse-audit-cases.mjs` 錄製；本次執行的錯誤堆疊只留第一行，因為其他行是本機路徑 |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
 
-固定資料約 1.2 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。trace 另含錄製機器的硬體型號、系統與 GPU 版本，這些不是個人資料。
+固定資料約 2.2 MB（壓縮後的 trace、LHR 與一份 HTML 報告）。官方寫進檔案的兩種本機路徑在錄製時取代：Chrome 暫存設定檔（trace）與套件安裝目錄（錯誤堆疊，改成 `lighthouse:`）。其他本機路徑會讓錄製失敗。trace 另含錄製機器的硬體型號、系統與 GPU 版本，這些不是個人資料。
 
 覆蓋表的旗標不另列 `--no-*`：負向旗標和它的正向旗標由同一個 sub-issue 負責。audit 有 167 個，比預設設定多 4 個，名稱見規格附錄 A。
 
@@ -34,12 +35,15 @@
 
 ```
 LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-unit-cases.mjs
+LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-audit-cases.mjs
 LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse python3 scripts/lighthouse-data.py
 ```
 
-第一個重錄 `unit-cases/`。加 `--random=<資料夾>` 時改寫到該資料夾：4 萬個隨機 URL，以及全部已知的網域；再用 `LIGHTHOUSE_UNIT_CASES=<資料夾> cargo test --bin rush lighthouse::` 比對。改動 `src/lighthouse/url.rs` 或 `domains.rs` 時跑一次。`SEED=<數字>` 換一組。
+第一個重錄 `messages.json`、`domains.json` 與 `urls.json`。加 `--random=<資料夾>` 時改寫到該資料夾：4 萬個隨機 URL，以及全部已知的網域；再用 `LIGHTHOUSE_UNIT_CASES=<資料夾> cargo test --bin rush lighthouse::` 比對。改動 `src/lighthouse/url.rs` 或 `domains.rs` 時跑一次。`SEED=<數字>` 換一組。
 
-第二個產生 `src/lighthouse/data/*.z` 與 `sources.tsv`。
+第二個重錄 `audits.json`、`dates.json` 與 `official/seo/`。加 `--random=<資料夾>` 時改寫 5 萬多份隨機 artifacts 與 6 萬個日期到該資料夾，用 `LIGHTHOUSE_UNIT_CASES=<資料夾> cargo test --bin rush -- dates_are_those results_are_those` 比對。改動 `audits.rs`、`network.rs`、`robots.rs` 或 `date.rs` 時跑一次。
+
+第三個產生 `src/lighthouse/data/*.z` 與 `sources.tsv`。
 
 ## 情境
 

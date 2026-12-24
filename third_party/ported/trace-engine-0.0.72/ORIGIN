@@ -2,10 +2,11 @@ project: @paulirish/trace_engine 0.0.72 (the trace engine of Chrome DevTools)
 version: 0.0.72
 source: https://www.npmjs.com/package/@paulirish/trace_engine/v/0.0.72, made from https://github.com/ChromeDevTools/devtools-frontend
 commit: not named in the npm package
-copyright: Copyright 2014 The Chromium Authors
+copyright: Copyright 2014 The Chromium Authors; Copyright 2024 The Chromium Authors (NetworkAnalyzer.js)
 license: BSD-3-Clause
 notice-file: none
-modifications: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/@paulirish/trace_engine/). No code of it is in rush.
+modifications: The message files of Lighthouse, embedded unchanged in zlib format, hold the messages of this package (the ids that start with node_modules/@paulirish/trace_engine/). The lookup of the last document of a URL (models/trace/lantern/core/NetworkAnalyzer.js) is rewritten in Rust.
 files:
+src/lighthouse/network.rs
 src/lighthouse/data/en-US.z
 src/lighthouse/data/zh-TW.z
