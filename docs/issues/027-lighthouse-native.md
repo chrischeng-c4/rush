@@ -364,6 +364,7 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 - 拒絕能執行任意程式的 Chrome 旗標，以及覆寫 `--user-data-dir`（第 6、9 節）。
 - 其他拒絕的 Chrome 旗標見第 9 節的表。
 - `--chrome-flags` 中只有一個 `-` 的旗標（`-headless`）與名稱含 `.` 的旗標：exit 1 並說明。官方把前者拆成單一字母，後者變成 `[object Object]`，Chrome 都不認得，結果是旗標悄悄失效。
+- `--chrome-flags` 中重複的旗標，後面的值是 `1` 時照樣用逗號接起來（`--a=1 --a=1` 是 `--a=1,1`）。官方的 yargs-parser 把這個 `1` 當成計數，得到 `--a=2`。
 - 不掃描 LaunchServices 找 Chrome（第 6.1 節）；裝在其他位置時用 `CHROME_PATH`。
 - Crashpad 資料庫與 Chrome 的 socket 目錄放在暫存目錄，並停用 `MacAppCodeSignClone`（第 6.2 節）。
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。

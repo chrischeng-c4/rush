@@ -805,8 +805,9 @@ fn real_chrome_answers_and_leaves_nothing() {
     e.assert_clean();
 }
 
-/// The copies of the app are not in a directory that rush can choose. Another Chrome can make
-/// one at the same time, so one run of three without a new copy is enough.
+/// The copies of the app are in one directory for all of the machine, and any other Chrome
+/// adds to it. So one run of three without a new copy is enough, and where another Chrome may
+/// be busy, three with one prove nothing. The flag itself is checked with the stand-in.
 #[test]
 fn real_chrome_leaves_no_copy_of_the_app() {
     let e = Env::new("lhc-real-copy");
@@ -816,16 +817,23 @@ fn real_chrome_leaves_no_copy_of_the_app() {
         .unwrap();
     let copies =
         Path::new(text(&base.stdout).trim()).join("../X/com.google.Chrome.code_sign_clone");
-    let count = || std::fs::read_dir(&copies).map_or(0, |entries| entries.count());
+    let list = || match copies.exists() {
+        true => names(&copies),
+        false => Vec::new(),
+    };
     for flags in ["--headless", "--headless --disable-features=Translate"] {
         let clean = (0..3).any(|_| {
             let Some(mut cmd) = e.real_chrome("25000", flags, "") else {
                 return true;
             };
-            let before = count();
+            let before = list();
             assert!(cmd.output().unwrap().status.success());
-            count() <= before
+            list().iter().all(|name| before.contains(name))
         });
+        if !clean && std::env::var_os("CI").is_none() {
+            common::skipped("new copies of Chrome, maybe of another one that runs");
+            return;
+        }
         assert!(clean, "{flags}: a copy stays in {}", copies.display());
     }
 }
