@@ -185,6 +185,14 @@ fn compound_commands_after_a_reserved_word() {
         "repeat 1 if [[ -n a && -n b ]] git push --force origin feat",
         "repeat 1 if [[ -n a && -z b ]] { true } else { sudo true }",
         "repeat 1 until [[ -z a && -n b ]] { sudo true; break }",
+        "repeat 1 if [[ -n a && time == time ]] sudo true",
+        // and at the `;` or `&&` in a condition in braces
+        "repeat 1 if { true; true } sudo true",
+        "repeat 1 if { true && true } sudo true",
+        "repeat 1 if { true; time true } sudo true",
+        "repeat 1 if { true; true } git push --force origin feat",
+        "time if { true; true } sudo true",
+        "coproc if { true; true } sudo true",
         "coproc if [[ -z a || -n b ]] sudo true",
         "time if [[ -n a && -n b ]] sudo true",
         "repeat 1 function { sudo true }",
@@ -270,6 +278,7 @@ fn sourced_file_after_a_reserved_word() {
         "time { . ./s.sh }",
         "{ true } always { . ./s.sh; }",
         "repeat 1 eval '. ./s.sh'",
+        "repeat 1 if { true; true } . ./s.sh",
     ]);
 }
 
@@ -297,6 +306,7 @@ fn shell_behind_a_prefix_in_a_pipe() {
         "echo 'sudo true' | time sh",
         "echo 'sudo true' | time ! sh",
         "echo 'sudo true' | env A=b sh",
+        "echo 'sudo true' | env -u command -v sh",
         "echo 'sudo true' | repeat 1 sh",
         "echo 'sudo true' | coproc sh",
     ]);
@@ -330,23 +340,31 @@ fn without_a_guarded_command_nothing_changes() {
     ]);
 }
 
-/// In `sh` and `bash` a `}` that is an argument ends nothing.
+/// In `sh` and `bash` a `}` can be an argument. What follows it is judged too, as nothing
+/// tells `echo } sudo` from the end of a block; other words change nothing.
 #[test]
 fn a_brace_as_an_argument() {
     let env = Env::new("reserved-brace");
     for entry in ["bash", "sh"] {
-        let seen = env.run(entry, "echo } sudo true");
-        assert_eq!(
-            (seen.code, seen.stdout.as_str()),
-            (Some(0), "} sudo true\n"),
-            "{entry}: {}",
-            seen.stderr
-        );
+        for (script, want) in [
+            ("echo } true", "} true\n"),
+            ("echo a ]] b } c", "a ]] b } c\n"),
+            ("echo } a sudo", "} a sudo\n"),
+        ] {
+            let seen = env.run(entry, script);
+            assert_eq!(
+                (seen.code, seen.stdout.as_str()),
+                (Some(0), want),
+                "{entry}: {script}: {}",
+                seen.stderr
+            );
+        }
     }
     // bash 4 has `coproc`: all of the words are the targets
     env.denied(&[
         "coproc rm -f a } \"$TARGET\"",
         "coproc rm -f a } ../outside/victim",
+        "time { rm -f a ]] ../outside/victim }",
     ]);
 }
 
