@@ -91,6 +91,15 @@ fn a_number_or_a_word_that_git_does_not_know() {
                 ("fetch.negotiationAlgorithm", "maybe"),
                 ("diff.algorithm", "maybe"),
                 ("diff.context", "-1"),
+                // more than an `int` of git can hold
+                ("index.threads", "3g"),
+                ("diff.context", "2g"),
+                ("diff.renameLimit", "2147483648"),
+                (
+                    "diff.colorMovedWS",
+                    "ignore-all-space,allow-indentation-change",
+                ),
+                ("diff.wsErrorHighlight", "old,,new"),
             ],
             false,
         ),
@@ -152,6 +161,17 @@ fn a_value_that_git_accepts_stays_native() {
             ("pack.threads", "0"),
             ("receive.denyCurrentBranch", "updateInstead"),
             ("color.status.added", "green bold"),
+            ("diff.context", "1000000000"),
+            ("core.packedGitLimit", "1024m"),
+            ("core.packedGitWindowSize", "2047m"),
+            ("core.bigFileThreshold", "10g"),
+            ("diff.algorithm", "Histogram"),
+            ("diff.renames", "Copies"),
+            ("diff.wsErrorHighlight", "old,new"),
+            (
+                "diff.colorMovedWS",
+                "ignore-space-change,ignore-space-at-eol",
+            ),
         ],
         true,
     );
@@ -221,6 +241,20 @@ fn an_upstream_with_a_second_meaning() {
             status(&[LOCAL, "git update-ref refs/remotes/main HEAD"], true),
             status(&[UP, "git update-ref refs/main HEAD"], true),
         ],
+    );
+}
+
+/// A clone of an empty repository follows a branch that has no commit yet.
+#[test]
+fn an_upstream_of_a_branch_without_commits() {
+    const EMPTY: &str = "git switch -q --orphan new\n";
+    const FOLLOW: &str =
+        "git config branch.new.remote origin; git config branch.new.merge refs/heads/new
+        git config remote.origin.url ../r.git
+        git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n";
+    check(
+        "unborn",
+        &[status(&[EMPTY], true), status(&[EMPTY, FOLLOW], false)],
     );
 }
 
