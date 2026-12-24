@@ -33,6 +33,7 @@ impl Json {
 
     /// For a program whose messages can be nested deeper. The parser calls itself for each
     /// level, so there must be a limit.
+    #[cfg(target_os = "macos")] // Only `lighthouse` needs it.
     pub(crate) fn parse_deep(input: &str, deepest: usize) -> Result<Json, String> {
         Self::parse_with_mode(input, false, deepest)
     }
