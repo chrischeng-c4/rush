@@ -13,7 +13,7 @@
 
 use crate::agent::{parse_invocation, same_file, take_eval_arg, take_word};
 use crate::{guard, parser, raw};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
 const RESTORE: [&str; 2] = [
@@ -202,12 +202,16 @@ fn read_names(assigned: &[(&str, &str)], command: &str, reads: guard::Reads) -> 
     if reads.path {
         todo.push("PATH".to_string());
     }
+    // one look for each word, however many assignments there are
+    let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in assigned {
+        values.entry(name).or_default().push(value);
+    }
     let mut read = HashSet::new();
     while let Some(name) = todo.pop() {
-        let values = assigned.iter().filter(|(n, _)| *n == name);
-        let values: Vec<&str> = values.map(|(_, value)| *value).collect();
-        if !values.is_empty() && read.insert(name) {
-            todo.extend(values.into_iter().flat_map(names));
+        if let Some((name, of_name)) = values.remove_entry(name.as_str()) {
+            read.insert(name.to_string());
+            todo.extend(of_name.into_iter().flat_map(names));
         }
     }
     read

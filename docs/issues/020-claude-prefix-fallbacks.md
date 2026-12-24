@@ -182,7 +182,7 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 | 內層的固定部分 | bash 版本檢查、關閉選項、移除名稱、rm-guard、`eval`、寫回目錄，都和 Claude Code 的文字相同。選項只限它關閉的那幾個 |
 | snapshot | 有引號或只有一般字元的絕對路徑，在 `shell-snapshots` 裡，名稱以 `snapshot-` 開頭 |
 | `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`PS4`、`BASH_ENV`、`RUSH_*`。`LANG`、`LC_*` 只能是空白、`C`、`POSIX` 或 UTF-8（也可以寫成 `utf8`） |
-| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'`。`PATH` 裡的資料夾名稱不算，見 [034](034-guard-variables.md) |
+| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'`。`PATH` 裡的資料夾名稱不算，見 [035](035-guard-variables.md) |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
 這比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後可能把整段文字交給 bash 或 zsh，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解，或 `export` 之後的換行，會讓兩邊讀到不同的命令。

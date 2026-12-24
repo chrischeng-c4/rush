@@ -2806,6 +2806,10 @@ fn changes_dir(p: &Program) -> bool {
 /// [`changes_dir`], but an `eval` or `emulate -c` with a literal string changes it only if
 /// the string does.
 fn leaves_dir(p: &Program) -> bool {
+    leaves_within(p, 0)
+}
+
+fn leaves_within(p: &Program, depth: u32) -> bool {
     any_simple(p, &mut |words, _| {
         let mut words = words.iter().map(literal);
         let mut first = words.next();
@@ -2825,8 +2829,11 @@ fn leaves_dir(p: &Program) -> bool {
             Some(None) => return true,
             None => return false,
         };
-        // the string is shorter than the command, so this ends
-        string.is_none_or(|s| parse_any(&s).map_or(true, |p| leaves_dir(&p)))
+        // past the depth that the guard reads, the directory counts as left
+        string.is_none_or(|s| {
+            depth >= STRING_MAX_DEPTH
+                || parse_any(&s).map_or(true, |p| leaves_within(&p, depth + 1))
+        })
     })
 }
 

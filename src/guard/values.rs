@@ -466,6 +466,7 @@ pub(crate) struct Reads {
     pub all: bool,
     /// The directories of `PATH`, from the programs that it finds.
     pub path: bool,
+    depth: u32,
 }
 
 /// Text with which a program reads its environment.
@@ -490,7 +491,18 @@ pub(crate) fn reads(command: &str) -> Reads {
 }
 
 impl Reads {
+    /// A string in a string, deeper than the guard reads them: all the variables then.
     fn look(&mut self, text: &str) {
+        if self.depth >= super::STRING_MAX_DEPTH {
+            self.all = true;
+            return;
+        }
+        self.depth += 1;
+        self.look_here(text);
+        self.depth -= 1;
+    }
+
+    fn look_here(&mut self, text: &str) {
         let plain = text.replace(['\\', '\'', '"'], "");
         let prog = crate::parser::parse(text);
         let Ok(prog) = prog else {
