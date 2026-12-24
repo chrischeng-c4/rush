@@ -391,6 +391,23 @@ mod tests {
         }
     }
 
+    /// A tool that waits looks for the signal, and must also see the hangup that ends the shell.
+    #[test]
+    fn a_hangup_is_pending_until_the_exit_trap_runs() {
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            set_exit_trap(true);
+            reset(libc::SIGHUP, true);
+            unsafe { libc::raise(libc::SIGHUP) };
+            let before = pending(libc::SIGHUP);
+            take_hangup();
+            unsafe { libc::_exit((!before || pending(libc::SIGHUP)) as i32) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+    }
+
     /// A trap must not keep a rush alive that has a fault. In a child process, because it
     /// ends by the signal.
     #[test]
