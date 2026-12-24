@@ -311,6 +311,8 @@ fn each_reason_is_named() {
     }
     fs::write(f.repo.join(".git/config"), "[core\n").unwrap();
     assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
+    fs::write(f.repo.join(".git/config"), b"# \xe9\n").unwrap();
+    assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
 }
 
 /// Native git does not run with a byte that is not UTF-8 (issue 237). The reason of the

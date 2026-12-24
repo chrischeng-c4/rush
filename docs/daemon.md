@@ -177,7 +177,7 @@ When native git gives a command to the official git, the client sends one more d
 | `bare`, `hook`, `attributes` | A bare repository; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree`, `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, `receive.*` or `transfer.*`); `config-file` is a file that rush cannot read |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree`, `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, `receive.*` or `transfer.*`); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
 | `panic` | A fault in native git |
 
 ### Records of one tool request
