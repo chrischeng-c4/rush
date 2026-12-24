@@ -764,6 +764,7 @@ fn in_this_shell(words: Words) -> Words {
 
 /// Options of `bash` and `zsh` that are a word. `bash` takes them with one `-` too.
 const LONG_OPTIONS: &[&str] = &[
+    "debug",
     "debugger",
     "dump-po-strings",
     "dump-strings",
@@ -800,14 +801,16 @@ struct ShellOptions {
 fn shell_options(shell: &str, args: Words) -> ShellOptions {
     let mut found = ShellOptions::default();
     while let Some(Some(a)) = args.get(found.operand) {
-        if !a.starts_with(['-', '+']) || a == "+" {
+        if !a.starts_with(['-', '+']) {
             break;
         }
         found.operand += 1;
-        if a == "-" || a == "--" {
+        if a == "-" || a == "--" || (a == "+" && shell == "zsh") {
             break;
         }
-        let name = a.strip_prefix("--").or_else(|| {
+        // zsh also has `+-emulate`
+        let long = a.strip_prefix("--").or_else(|| a.strip_prefix("+-"));
+        let name = long.or_else(|| {
             let name = &a[1..];
             LONG_OPTIONS.contains(&name).then_some(name)
         });
