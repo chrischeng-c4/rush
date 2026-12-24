@@ -141,6 +141,8 @@ pub struct Shell {
     running_traps: u32,
     /// Those of them whose trap must run once more when it is over.
     repeat_traps: u32,
+    /// Those that got another action while they run.
+    replaced_traps: u32,
     pub cmdsub_ran: bool,
     /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
@@ -244,6 +246,7 @@ impl Shell {
             traps: HashMap::new(),
             running_traps: 0,
             repeat_traps: 0,
+            replaced_traps: 0,
             cmdsub_ran: false,
             pid: unsafe { libc::getpid() },
             reset_sigs: false,
@@ -705,11 +708,16 @@ impl Shell {
                     signal::reset(*sig, self.opts.zsh);
                 }
             }
+            if signal::any_pending() {
+                // they came to the parent, which runs its traps itself
+                signal::take_all().for_each(drop);
+            }
             signal::set_exit_trap(false);
             signal::release_hangup(held);
             self.traps.clear();
             self.running_traps = 0;
             self.repeat_traps = 0;
+            self.replaced_traps = 0;
             self.jobs.clear();
             self.job_table.clear();
             self.cur_pids.clear();
@@ -1118,12 +1126,10 @@ impl Shell {
             return Err(Flow::Abort(128 + libc::SIGTSTP));
         }
         for sig in arrived {
-            if self.running_traps & 1 << sig != 0 {
-                // zsh drops it: see `sent_to_itself`
-                if !self.opts.zsh {
-                    self.repeat_traps |= 1 << sig;
+            if self.traps.contains_key(&sig) {
+                if self.trap_waits(sig) {
+                    continue;
                 }
-            } else if self.traps.contains_key(&sig) {
                 self.run_trap(sig)?;
             } else if sig == libc::SIGINT && self.interactive {
                 return Err(Flow::Abort(130));
@@ -1132,23 +1138,51 @@ impl Shell {
         Ok(())
     }
 
-    /// Run the trap of a signal, and again if the signal came meanwhile. It never starts
-    /// inside itself: a trap that sends its own signal would fill the stack.
+    /// The trap of the signal runs already. It never starts inside itself: a trap that sends
+    /// its own signal would fill the stack. bash runs it once more when it is over. zsh does
+    /// that only for its own `kill` (`sent_to_itself`). It drops a signal of another process,
+    /// but for a new action that the trap has set, which starts at once.
+    fn trap_waits(&mut self, sig: i32) -> bool {
+        let bit = 1 << sig;
+        if self.running_traps & bit == 0 {
+            return false;
+        }
+        if !self.opts.zsh {
+            self.repeat_traps |= bit;
+        }
+        self.repeat_traps & bit != 0 || self.replaced_traps & bit == 0
+    }
+
+    /// Run the trap of a signal, and again if the signal came meanwhile.
     fn run_trap(&mut self, sig: i32) -> Result<(), Flow> {
         let bit = 1 << sig;
+        // zsh can run a new action inside the old one
+        let outer = (self.running_traps & bit, self.replaced_traps & bit);
         let mut runs = 0;
+        // `return` in a trap ends the function in which the signal came, after the last run
+        let mut end = Ok(());
         while let Some(cmd) = self.traps.get(&sig).cloned() {
             let st = self.last_status;
             self.running_traps |= bit;
+            self.replaced_traps &= !bit;
             let r = self.eval_str(&cmd);
-            self.running_traps &= !bit;
-            let repeat = self.repeat_traps & bit != 0;
-            self.repeat_traps &= !bit;
-            r?;
-            self.last_status = st;
+            self.running_traps = self.running_traps & !bit | outer.0;
+            self.replaced_traps = self.replaced_traps & !bit | outer.1;
             // it can also have come after the last command of the trap
             let late = signal::take(sig) && !self.opts.zsh;
-            if !repeat && !late {
+            let repeat = late || self.repeat_traps & bit != 0;
+            self.repeat_traps &= !bit;
+            match r {
+                Ok(_) => self.last_status = st,
+                Err(Flow::Exit(st)) => return Err(Flow::Exit(st)),
+                Err(flow) => end = Err(flow),
+            }
+            if !repeat {
+                break;
+            }
+            if !self.traps.contains_key(&sig) {
+                // the trap has removed itself: the signal has its usual effect
+                unsafe { libc::raise(sig) };
                 break;
             }
             runs += 1;
@@ -1158,13 +1192,17 @@ impl Shell {
                 break;
             }
         }
-        Ok(())
+        end
     }
 
-    /// The `kill` of the shell sent the signal to the shell. Only then zsh runs a trap again
-    /// that runs already; it drops the signal when another process sent it.
+    /// The `kill` of the shell sent the signal to the shell.
     pub fn sent_to_itself(&mut self, sig: i32) {
         self.repeat_traps |= self.running_traps & 1 << sig;
+    }
+
+    /// `trap` gave the signal another action.
+    pub fn trap_replaced(&mut self, sig: i32) {
+        self.replaced_traps |= self.running_traps & 1 << sig;
     }
 
     // ---------- redirections ----------

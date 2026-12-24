@@ -2198,6 +2198,7 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
             Some(cmd) => sh.traps.insert(n, cmd.to_string()),
             None => sh.traps.remove(&n),
         };
+        sh.trap_replaced(n);
         act_on_signal(sh, n, action);
     }
     Ok(st)
