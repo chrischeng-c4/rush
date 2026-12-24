@@ -762,71 +762,123 @@ fn in_this_shell(words: Words) -> Words {
     rest
 }
 
-/// The command string of a shell, or `None` without `-c`. It is the first operand: more
-/// options can be between the two (`sh -c -e -- 'a'`, `bash -O extglob -c 'a'`).
-fn operand_script(args: Words<'_>) -> Option<&Option<String>> {
-    let mut i = 0;
-    let mut command = false;
-    while let Some(Some(a)) = args.get(i) {
-        if a == "--" || a == "-" {
-            i += 1;
+/// Options of `bash` that are a word. It takes them with one `-` too.
+const LONG_OPTIONS: &[&str] = &[
+    "debug",
+    "debugger",
+    "dump-po-strings",
+    "dump-strings",
+    "help",
+    "init-file",
+    "login",
+    "noediting",
+    "noprofile",
+    "norc",
+    "posix",
+    "protected",
+    "rcfile",
+    "restricted",
+    "verbose",
+    "version",
+    "wordexp",
+];
+
+/// What the options of a shell say, and where they end.
+#[derive(Default)]
+struct ShellOptions {
+    /// `-c`: the first operand is a command string.
+    command: bool,
+    /// `-s`: the commands come from the standard input.
+    input: bool,
+    /// The shell prints its version or help, and ends.
+    prints: bool,
+    /// The place of the first operand. It can be past the end.
+    operand: usize,
+}
+
+/// The options can be between `-c` and its string (`sh -c -e -- 'a'`), and `+c` is `-c`.
+/// A word that only looks like a long option is letters: `-rcfile` has a `c` in zsh, and
+/// in bash after a short option.
+fn shell_options(shell: &str, args: Words) -> ShellOptions {
+    let bash = matches!(shell, "bash" | "sh");
+    let named = matches!(shell, "zsh" | "ksh");
+    // zsh: a name for `-s`
+    let is_input_name = |name: &str| {
+        let name = name.replace('_', "");
+        shell == "zsh" && name.eq_ignore_ascii_case("shinstdin")
+    };
+    let mut found = ShellOptions::default();
+    let mut short = false;
+    while let Some(Some(a)) = args.get(found.operand) {
+        if !a.starts_with(['-', '+']) {
             break;
         }
-        if a.starts_with("--") {
-            i += if matches!(a.as_str(), "--rcfile" | "--init-file") {
-                2
-            } else {
-                1
-            };
-        } else if a.len() > 1 && a.starts_with(['-', '+']) {
-            command |= a.starts_with('-') && a.contains('c');
-            i += if a.ends_with(['o', 'O']) { 2 } else { 1 };
+        found.operand += 1;
+        if a == "-" || a == "--" || (a == "+" && shell == "zsh") {
+            break;
+        }
+        let mut letters = &a[1..];
+        let long = match a.strip_prefix("--") {
+            Some(name) => Some(name),
+            None if shell == "zsh" => a.strip_prefix("+-"),
+            None => (bash && !short && a.starts_with('-') && LONG_OPTIONS.contains(&letters))
+                .then_some(letters),
+        };
+        if let Some(name) = long {
+            found.prints |= matches!(name, "version" | "help");
+            // `fish --command`
+            found.command |= name.starts_with("command");
+            found.input |= is_input_name(name);
+            found.operand += usize::from(matches!(name, "rcfile" | "init-file" | "emulate"));
+            continue;
+        }
+        short = true;
+        if named {
+            // the rest of the word is the name of the option, if there is any
+            if let Some((before, name)) = letters.split_once('o') {
+                letters = before;
+                let next = args.get(found.operand).and_then(Option::as_deref);
+                found.input |= is_input_name(if name.is_empty() {
+                    next.unwrap_or_default()
+                } else {
+                    name
+                });
+                found.operand += usize::from(name.is_empty());
+            }
         } else {
-            break;
+            found.operand += letters.matches(['o', 'O']).count();
         }
+        // ksh has no `+c`
+        found.command |= letters.contains('c') && (shell != "ksh" || a.starts_with('-'));
+        found.input |= letters.contains('s');
     }
-    args.get(i).filter(|_| command)
+    found
+}
+
+/// The command string of a shell, or `None` without `-c`.
+fn operand_script<'a>(shell: &str, args: Words<'a>) -> Option<&'a Option<String>> {
+    let options = shell_options(shell, args);
+    args.get(options.operand).filter(|_| options.command)
 }
 
 /// The string that `emulate MODE -c` runs, from the arguments of `emulate`.
 fn emulate_script(args: Words<'_>) -> Option<&Option<String>> {
     let mode = args.iter().position(|a| !is_option(a))?;
-    operand_script(&args[mode + 1..])
+    operand_script("zsh", &args[mode + 1..])
 }
 
 /// True if a shell with these arguments has no script, so that it runs what its standard
 /// input gives it.
-fn reads_input(args: Words) -> bool {
-    let mut i = 0;
-    let mut input = false;
-    while let Some(Some(a)) = args.get(i) {
-        i += 1;
-        match a.as_str() {
-            "-" | "--" => break,
-            "--version" | "--help" => return false,
-            "--rcfile" | "--init-file" | "--emulate" => i += 1,
-            // `fish --command`
-            a if a.starts_with("--") => {
-                if a.starts_with("--command") {
-                    return false;
-                }
-            }
-            a if a.len() > 1 && a.starts_with(['-', '+']) => {
-                if a.starts_with('-') && a.contains('c') {
-                    return false;
-                }
-                input |= a.starts_with('-') && a.contains('s');
-                i += usize::from(a.ends_with(['o', 'O']));
-            }
-            _ => {
-                i -= 1;
-                break;
-            }
-        }
+fn reads_input(shell: &str, args: Words) -> bool {
+    let options = shell_options(shell, args);
+    // dash runs the string and then its input
+    let string_only = options.command && !(shell == "dash" && options.input);
+    if string_only || options.prints {
+        return false;
     }
-    match args.get(i) {
+    match args.get(options.operand) {
         None => true,
-        Some(script) => input || script.as_deref().is_some_and(is_input),
+        Some(script) => options.input || script.as_deref().is_some_and(is_input),
     }
 }
 
@@ -1784,7 +1836,7 @@ impl<'a> Guard<'a> {
     }
 
     fn shell(&self, program: &str, args: Words, indirect: bool) -> Verdict {
-        let operand = match operand_script(args) {
+        let operand = match operand_script(program, args) {
             Some(Some(script)) => self.nested(script, false),
             _ => Verdict::Allow,
         };
@@ -2332,7 +2384,7 @@ impl<'a> Guard<'a> {
             else {
                 continue;
             };
-            if SHELLS.contains(&name) && reads_input(&words[args..]) {
+            if SHELLS.contains(&name) && reads_input(name, &words[args..]) {
                 let name = words[args - 1].as_deref().unwrap_or(name);
                 return Verdict::Deny(format!(
                     "`{name}' runs what the pipe gives it; the guard cannot check it"

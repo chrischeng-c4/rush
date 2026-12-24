@@ -91,6 +91,108 @@ fn shell_in_a_string_behind_a_pipe() {
     ]);
 }
 
+/// `+c` is `-c`, some options before it have a value, and bash also takes a long option
+/// with one `-`.
+#[test]
+fn command_string_after_other_options() {
+    let env = Env::new("later-options");
+    env.denied(&[
+        "bash +c 'sudo true'",
+        "sh +c 'sudo true'",
+        "zsh +c 'sudo true'",
+        "bash +ec 'sudo true'",
+        "bash +ce 'sudo true'",
+        "bash -e +c 'sudo true'",
+        "bash +c -e 'sudo true'",
+        "bash +c +o posix 'sudo true'",
+        "bash +oc posix 'sudo true'",
+        "bash -s +c 'sudo true'",
+        "bash --norc +c 'sudo true'",
+        "bash -norc -c 'sudo true'",
+        "bash -rcfile /dev/null -c 'sudo true'",
+        "zsh -f +c 'sudo true'",
+        "zsh -o errexit +c 'sudo true'",
+        "zsh --emulate sh -c 'sudo true'",
+        "zsh --emulate sh +c 'sudo true'",
+        "zsh --emulate zsh -fc 'sudo true'",
+        "zsh --emulate zsh -c 'git push --force origin feat'",
+        "zsh +-emulate sh -c 'sudo true'",
+        "bash --rcfile -- -c 'sudo true'",
+        "bash + -c 'sudo true'",
+        "echo 'sudo true' | zsh +",
+        "env bash +c 'sudo true'",
+        "echo 'sudo true' | { bash +c sh; }",
+        "echo 'sudo true' | bash +s x",
+        "echo 'sudo true' | bash -norc",
+        "echo 'sudo true' | bash -rcfile /dev/null",
+    ]);
+    env.as_zsh(&[
+        "bash +c 'echo a'",
+        "bash +ec 'echo a'",
+        "bash +c -e 'echo a'",
+        "bash +x -c 'echo a'",
+        "bash -norc -c 'echo a'",
+        "zsh --emulate sh -c 'echo a'",
+        "zsh --emulate sh -c 'git status'",
+        "echo a | bash +c cat",
+        "echo a | zsh --emulate sh -c cat",
+    ]);
+}
+
+/// A long option with one `-` is one only in bash, and only before the first short option.
+/// Everywhere else it is letters, often with a `c`.
+///
+/// The letters often have an `l` too. A login shell puts the system programs before the
+/// stand-ins, so what these would run is a removal in the temporary directory.
+#[test]
+fn letters_that_look_like_a_long_option() {
+    let command = "rm -f ../outside/victim";
+    let scripts: Vec<String> = [
+        "bash +e -rcfile 'CMD'",
+        "sh +x -rcfile 'CMD'",
+        "bash -ec -rcfile 'CMD'",
+        "bash +x -emulate -c 'CMD'",
+        "bash -emulate +c 'CMD'",
+        "bash +rcfile 'CMD'",
+        "zsh +x -rcfile 'CMD'",
+        "zsh +rcfile 'CMD'",
+        "zsh +x -restricted 'CMD'",
+        "zsh -restricted +s 'CMD'",
+        "zsh +x -emulate -c 'CMD'",
+        "zsh -ec -r -f -emulate 'CMD'",
+        "emulate zsh -emulate -c 'CMD'",
+        "emulate zsh -c -emulate 'CMD'",
+        "emulate zsh -c -rcfile 'CMD'",
+        "emulate zsh -rcfile 'CMD'",
+        "ksh +oerrexit -c 'CMD'",
+        "echo 'CMD' | zsh -help",
+        "echo 'CMD' | zsh +help",
+        "echo 'CMD' | bash -e -help",
+        "echo 'CMD' | bash -s -help",
+        "echo 'CMD' | sh -e -help",
+        "echo 'CMD' | bash +help",
+        "echo 'CMD' | bash +version",
+        "echo 'CMD' | ksh -help",
+        "echo 'CMD' | ksh +c",
+        "echo 'CMD' | zsh -oshinstdin x",
+        "echo 'CMD' | zsh -o SH_IN_STDIN x",
+        "echo 'CMD' | zsh --shinstdin x",
+        "echo 'CMD' | dash -cs :",
+    ]
+    .iter()
+    .map(|s| s.replace("CMD", command))
+    .collect();
+    let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let env = Env::new("later-letters");
+    env.denied(&scripts);
+    env.as_zsh(&[
+        "echo a | bash -help | head -1 | wc -l",
+        "echo a | bash -norc -c cat",
+        "echo a | zsh -oerrexit -c cat",
+        "zsh -f -o errexit -c 'echo a'",
+    ]);
+}
+
 /// Options that contain a `c` or have a value do not make a script.
 #[test]
 fn shell_with_options_behind_a_pipe() {
