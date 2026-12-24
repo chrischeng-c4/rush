@@ -20,10 +20,11 @@
 //!   program that rush starts ([`deny_argv`]). `rm "$file"` is decided there.
 //!
 //! The guard looks into `env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`,
-//! `xargs`, `find -exec`, `sh -c`, `eval`, `emulate -c` and `trap`, and behind the
-//! reserved words that the parser takes for a command name (`coproc`, `repeat`;
-//! [`after_reserved`]). It cannot look into a script file or into a program that starts
-//! other programs. It prevents accidents; it is not a sandbox.
+//! `xargs`, `find -exec`, `sh -c`, `eval`, `emulate -c` and `trap`, into a here-document
+//! that a shell reads ([`Input`]), and behind the reserved words that the parser takes for
+//! a command name (`coproc`, `repeat`; [`after_reserved`]). It cannot look into a script
+//! file or into a program that starts other programs. It prevents accidents; it is not a
+//! sandbox.
 
 mod remote;
 
@@ -376,14 +377,74 @@ enum Starts<'a> {
     },
 }
 
+/// What the standard input of a command is, as far as its text shows.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+enum Input {
+    #[default]
+    Other,
+    Pipe,
+    Here(Here),
+}
+
+/// The text of a here-document or a `<<<`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Here {
+    /// What an expansion gives is a `*`, see [`action_text`].
+    text: Rc<str>,
+    /// There is no expansion in it.
+    known: bool,
+    /// It is at the command itself, not at a block around it or a string.
+    own: bool,
+}
+
+impl Input {
+    /// The input that the redirections of a command give it, if they change it. The text
+    /// of a here-document counts also beside a file: zsh reads both.
+    fn of(redirs: &[Redirect], own: bool) -> Option<Input> {
+        let mut text = String::new();
+        let (mut here, mut known, mut other) = (false, true, false);
+        for r in redirs.iter().filter(|r| r.fd.unwrap_or(0) == 0) {
+            let mut add = |word: &Word| {
+                here = true;
+                known &= literal(word).is_some();
+                action_text(word, &mut text);
+            };
+            match r.op {
+                RedirOp::HereDoc => add(&r.here.as_ref()?.borrow()),
+                RedirOp::HereStr => {
+                    add(&r.word);
+                    text.push('\n');
+                }
+                RedirOp::In => other |= !literal(&r.word).is_some_and(|w| is_input(&w)),
+                RedirOp::DupIn => other |= literal(&r.word).as_deref() != Some("0"),
+                _ => {}
+            }
+        }
+        if here {
+            let text = text.into();
+            return Some(Input::Here(Here { text, known, own }));
+        }
+        other.then_some(Input::Other)
+    }
+
+    /// The same input for the commands of a string or a file.
+    fn inside(&self) -> RefCell<Input> {
+        let mut input = self.clone();
+        if let Input::Here(here) = &mut input {
+            here.own = false;
+        }
+        RefCell::new(input)
+    }
+}
+
 struct Guard<'a> {
     cwd: Option<PathBuf>,
     /// The words are final (after expansion) and the current directory is the real one.
     runtime: bool,
     /// The command list can change the current directory before a command runs.
     moves: Cell<bool>,
-    /// The standard input of the commands is a pipe, also in a block or a string.
-    piped: Cell<bool>,
+    /// The standard input of the commands, also in a block or a string.
+    input: RefCell<Input>,
     depth: u32,
     /// The commands are not in a string that another shell or `eval` runs, so rush can
     /// move the targets of an `rm` to the Trash.
@@ -442,7 +503,7 @@ struct JudgedAs {
     dirs: Vec<PathBuf>,
     moves: bool,
     called_elsewhere: bool,
-    piped: bool,
+    input: Input,
     direct: bool,
     trap: bool,
 }
@@ -513,7 +574,7 @@ impl List<'_> {
             List::Text(text) => {
                 // where a function ends is not known
                 let function = text.contains("()") || text.contains("function ");
-                for words in text_commands(text) {
+                for TextCommand { words, .. } in text_commands(text) {
                     if words.first().is_some_and(Option::is_none) {
                         f(&words, function);
                     }
@@ -887,17 +948,38 @@ fn is_input(path: &str) -> bool {
     matches!(path, "/dev/stdin" | "/dev/fd/0")
 }
 
-/// A redirection gives a command another standard input than that of its block.
-fn replaces_input(redirs: &[Redirect]) -> bool {
-    redirs.iter().any(|r| {
-        r.fd.unwrap_or(0) == 0
-            && match r.op {
-                RedirOp::In => !literal(&r.word).is_some_and(|w| is_input(&w)),
-                RedirOp::DupIn => literal(&r.word).as_deref() != Some("0"),
-                RedirOp::HereDoc | RedirOp::HereStr => true,
-                _ => false,
-            }
-    })
+/// The shell that the words start, if it runs what its standard input gives it.
+fn reading_shell(words: Words<'_>) -> Option<&str> {
+    // the options of `env` are read in both ways, as in `Guard::words`
+    let env = words.iter().flatten().any(|w| base(w) == "env");
+    [false, true]
+        .into_iter()
+        .take(1 + usize::from(env))
+        .find_map(|all_env| match Guard::starts(words, all_env) {
+            Starts::Program {
+                name,
+                args,
+                printed: false,
+                ..
+            } if SHELLS.contains(&name) && reads_input(name, &words[args..]) => Some(name),
+            _ => None,
+        })
+}
+
+/// The shell that a pipe gives its commands, in a text that rush cannot parse. Only the
+/// first command behind a pipe is looked at.
+fn shell_behind_pipe(text: &str) -> Option<&'static str> {
+    if !text.contains('|') {
+        return None;
+    }
+    text_commands(text)
+        .iter()
+        .filter(|c| c.piped)
+        .find_map(|c| {
+            let block = c.words.iter().take_while(|w| w.as_deref() == Some("{"));
+            let name = reading_shell(&c.words[block.count()..])?;
+            SHELLS.iter().find(|s| **s == name).copied()
+        })
 }
 
 /// The action of a `trap` as text. What an expansion gives is not known; a `*` stands for
@@ -1019,11 +1101,18 @@ fn is_claude_snapshot(path: &Path) -> bool {
         && name(Some(path)).is_some_and(|f| f.starts_with("snapshot-"))
 }
 
+/// A group of words in a text that rush cannot parse.
+struct TextCommand {
+    words: Vec<Option<String>>,
+    /// It is the first one behind a `|`.
+    piped: bool,
+}
+
 /// The words of a text that rush cannot parse, in groups that a separator ends. A word
 /// with an expansion or a pattern is `None`. The text is only searched, so where the
 /// quotes cannot be told (a here-document, or one that is not closed), each line is read
 /// for itself too.
-fn text_commands(text: &str) -> Vec<Vec<Option<String>>> {
+fn text_commands(text: &str) -> Vec<TextCommand> {
     let mut all = Vec::new();
     let closed = add_text_commands(text, &mut all);
     if !closed || text.contains("<<") {
@@ -1035,7 +1124,11 @@ fn text_commands(text: &str) -> Vec<Vec<Option<String>>> {
 }
 
 /// False if a quote is open at the end.
-fn add_text_commands(text: &str, all: &mut Vec<Vec<Option<String>>>) -> bool {
+fn add_text_commands(text: &str, all: &mut Vec<TextCommand>) -> bool {
+    // a `|` is before the words
+    let mut piped = false;
+    // the first group of those that a `|` without a blank after it joins (`a|b|c`)
+    let mut joined: Option<usize> = None;
     let mut words: Vec<Option<String>> = Vec::new();
     // the word so far, and if all of it is known
     let mut word: Option<(String, bool)> = None;
@@ -1096,14 +1189,45 @@ fn add_text_commands(text: &str, all: &mut Vec<Vec<Option<String>>>) -> bool {
             continue;
         }
         // `c` ends the word, and most often the command
+        let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+        if matches!(c, '<' | '>') && word.as_ref().is_some_and(|(w, _)| digits(w)) {
+            // `2>`: not a word
+            word = None;
+        }
         words.extend(word.take().map(|(w, known)| known.then_some(w)));
-        if !matches!(c, ' ' | '\t') && !words.is_empty() {
-            all.push(std::mem::take(&mut words));
+        if matches!(c, ' ' | '\t') {
+            continue;
+        }
+        if !words.is_empty() {
+            all.push(TextCommand {
+                words: std::mem::take(&mut words),
+                piped,
+            });
+            piped = false;
+        }
+        let first = joined.take();
+        match c {
+            // not `||` and `>|`
+            '|' => {
+                piped = !matches!(previous, '|' | '>');
+                if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                    joined = first.or(Some(all.len()));
+                }
+            }
+            '&' if previous == '|' => {}
+            '\n' | '(' => {}
+            ')' => {
+                // `case x in bash|sh)`, `(bash|sh)`: most often a pattern
+                let pattern = first.map_or(all.len(), |k| k.min(all.len()));
+                all[pattern..].iter_mut().for_each(|c| c.piped = false);
+                piped = false;
+            }
+            _ => piped = false,
         }
     }
     words.extend(word.map(|(w, known)| known.then_some(w)));
     if !words.is_empty() {
-        all.push(words);
+        all.push(TextCommand { words, piped });
     }
     quote.is_none() && inside.is_empty()
 }
@@ -1119,7 +1243,7 @@ impl<'a> Guard<'a> {
             cwd,
             runtime: false,
             moves: Cell::new(true),
-            piped: Cell::new(false),
+            input: RefCell::default(),
             depth: 0,
             direct: true,
             trap: false,
@@ -1128,6 +1252,24 @@ impl<'a> Guard<'a> {
             files: RefCell::new(None),
             files_stay: false,
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
+        }
+    }
+
+    /// The guard of one program that rush is about to start.
+    fn at_run() -> Guard<'static> {
+        Guard {
+            cwd: std::env::current_dir().ok(),
+            runtime: true,
+            moves: Cell::new(false),
+            input: RefCell::default(),
+            depth: 0,
+            direct: true,
+            trap: false,
+            unrun: true,
+            unverified: Cell::new(None),
+            files: RefCell::new(None),
+            files_stay: false,
+            sources: None,
         }
     }
 
@@ -1840,7 +1982,30 @@ impl<'a> Guard<'a> {
             Some(Some(script)) => self.nested(script, false),
             _ => Verdict::Allow,
         };
-        self.first_script(program, args, indirect).join(operand)
+        self.first_script(program, args, indirect)
+            .join(operand)
+            .join(self.ksh_operand(program, args))
+    }
+
+    /// ksh runs its first operand as a command when there is no such file. A file name
+    /// alone is not looked at.
+    fn ksh_operand(&self, program: &str, args: Words) -> Verdict {
+        if program != "ksh" {
+            return Verdict::Allow;
+        }
+        let options = shell_options(program, args);
+        if options.command || options.input {
+            return Verdict::Allow;
+        }
+        match args.get(options.operand) {
+            Some(Some(text))
+                if text
+                    .contains([' ', '\t', '\n', ';', '|', '&', '$', '`', '(', '<', '>', '{']) =>
+            {
+                self.nested(text, false)
+            }
+            _ => Verdict::Allow,
+        }
     }
 
     fn first_script(&self, program: &str, args: Words, indirect: bool) -> Verdict {
@@ -1939,7 +2104,7 @@ impl<'a> Guard<'a> {
             dirs: start.dirs.clone(),
             moves: start.moves,
             called_elsewhere,
-            piped: self.piped.get(),
+            input: self.input.borrow().clone(),
             direct: self.direct,
             trap: self.trap,
         };
@@ -1957,7 +2122,7 @@ impl<'a> Guard<'a> {
             cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
-            piped: self.piped.clone(),
+            input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
             trap: self.trap,
@@ -2022,7 +2187,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: self.runtime,
             moves: Cell::new(true),
-            piped: self.piped.clone(),
+            input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
             trap: self.trap,
@@ -2058,7 +2223,7 @@ impl<'a> Guard<'a> {
                 // bash has syntax that only the parser for zsh reads (`[[`)
                 let v = match parser::parse_zsh(text) {
                     Ok(prog) => self.string_list(text, &prog, this_shell),
-                    Err(_) => Verdict::Allow,
+                    Err(_) => deny_pipe(text, &e.msg).map_or(Verdict::Allow, Verdict::Deny),
                 };
                 // the list is only a text: look at the files that it reads
                 let sources = self.sources.as_ref().filter(|_| this_shell);
@@ -2068,7 +2233,7 @@ impl<'a> Guard<'a> {
                             cwd: self.cwd.clone(),
                             runtime: false,
                             moves: Cell::new(true),
-                            piped: self.piped.clone(),
+                            input: self.input.borrow().inside(),
                             depth: self.depth + 1,
                             direct: false,
                             trap: self.trap,
@@ -2096,7 +2261,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(changes_dir(prog)),
-            piped: self.piped.clone(),
+            input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: false,
             trap: self.trap,
@@ -2149,6 +2314,7 @@ impl<'a> Guard<'a> {
             Ok(p) => p,
             Err(e) => {
                 return deny_unread(&without_removals(&text), Unread::Syntax(&e.msg))
+                    .or_else(|| deny_pipe(&text, &e.msg))
                     .map_or(Verdict::Allow, Verdict::Deny)
             }
         };
@@ -2157,7 +2323,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(self.moves.get() || called_elsewhere || changes_dir(&prog)),
-            piped: self.piped.clone(),
+            input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: self.direct,
             trap: true,
@@ -2285,9 +2451,12 @@ impl<'a> Guard<'a> {
     fn pipeline(&self, pl: &Pipeline) -> Verdict {
         let mut v = Verdict::Allow;
         for (k, c) in pl.cmds.iter().enumerate() {
-            let block = self.piped.replace(self.piped.get() || k > 0);
+            let block = self.input.borrow().clone();
+            if k > 0 {
+                self.input.replace(Input::Pipe);
+            }
             v = v.join(self.command(c, k > 0));
-            self.piped.set(block);
+            self.input.replace(block);
         }
         v
     }
@@ -2295,9 +2464,12 @@ impl<'a> Guard<'a> {
     /// `behind`: the pipe is that of the command itself, not of a block around it.
     fn command(&self, c: &Command, behind: bool) -> Verdict {
         // zsh reads both in `... | sh < file`
-        let own_input = |redirs: &[Redirect]| {
-            if self.piped.get() && !behind && replaces_input(redirs) {
-                self.piped.set(false);
+        let own_input = |redirs: &[Redirect], own: bool| {
+            if behind || redirs.is_empty() {
+                return;
+            }
+            if let Some(input) = Input::of(redirs, own) {
+                self.input.replace(input);
             }
         };
         match c {
@@ -2310,7 +2482,7 @@ impl<'a> Guard<'a> {
                     v = v.join(self.word(w));
                 }
                 v = v.join(self.redirs(&sc.redirs));
-                own_input(&sc.redirs);
+                own_input(&sc.redirs, true);
                 v = v.join(self.simple(&sc.words));
                 for words in after_reserved(&sc.words) {
                     v = v.join(self.simple(words));
@@ -2327,7 +2499,7 @@ impl<'a> Guard<'a> {
             }
             Command::Compound(comp, redirs) => {
                 let v = self.redirs(redirs);
-                own_input(redirs);
+                own_input(redirs, false);
                 v.join(match comp {
                     Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
                     Compound::If { conds, els } => {
@@ -2366,41 +2538,55 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// `... | sh`: the shell runs what the pipe gives it.
-    fn shell_of_pipe(&self, words: Words) -> Verdict {
-        if !self.piped.get() {
+    /// `... | sh`, `sh <<EOF`: the shell runs what its input gives it.
+    fn shell_of_input(&self, words: Words) -> Verdict {
+        let input = self.input.borrow().clone();
+        if input == Input::Other {
             return Verdict::Allow;
         }
-        // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
-        // read in both ways, as in `words`.
-        let env = words.iter().flatten().any(|w| base(w) == "env");
-        for all_env in [false, true] {
-            let Starts::Program {
-                name,
-                args,
-                printed: false,
-                ..
-            } = Self::starts(words, all_env)
-            else {
-                continue;
-            };
-            if SHELLS.contains(&name) && reads_input(name, &words[args..]) {
-                let name = words[args - 1].as_deref().unwrap_or(name);
-                return Verdict::Deny(format!(
-                    "`{name}' runs what the pipe gives it; the guard cannot check it"
-                ));
-            }
-            if !env {
-                break;
+        if let Input::Here(here) = &input {
+            if matches!(source_operand(in_this_shell(words)), Some(Some(file)) if is_input(file)) {
+                return self.here(here, true);
             }
         }
-        Verdict::Allow
+        match (reading_shell(words), input) {
+            (Some(name), Input::Pipe) => Verdict::Deny(format!(
+                "`{name}' runs what the pipe gives it; the guard cannot check it"
+            )),
+            (Some(_), Input::Here(here)) => self.here(&here, false),
+            _ => Verdict::Allow,
+        }
+    }
+
+    /// The text of a here-document that a shell runs, by the rules for `sh -c` and `eval`.
+    fn here(&self, here: &Here, this_shell: bool) -> Verdict {
+        // rush checks what the shell gets when it starts it (`deny_input`)
+        let later = here.own && !this_shell;
+        if !here.known {
+            return match deny_unread(&here.text, Unread::Name) {
+                Some(why) if !later => Verdict::Deny(why),
+                _ => Verdict::Opaque,
+            };
+        }
+        // a shell in the text reads the rest of it, which is looked at here
+        let outer = self.input.take();
+        let v = self.nested(&here.text, this_shell);
+        self.input.replace(outer);
+        if !self.moves.get() || without_removals(&here.text) == *here.text {
+            return v;
+        }
+        let what = "the current directory of a removal in a here-document is not known";
+        v.join(if later {
+            Verdict::Runtime(what.into())
+        } else {
+            Verdict::Deny(format!("{what}; the guard cannot check it"))
+        })
     }
 
     /// The words of a simple command.
     fn simple(&self, source: &[Word]) -> Verdict {
         let words: Vec<Option<String>> = source.iter().map(literal).collect();
-        self.shell_of_pipe(&words)
+        self.shell_of_input(&words)
             .join(self.words(&words, false))
             .join(self.sourced(&words))
             .join(self.trap(source, &words))
@@ -2436,7 +2622,7 @@ impl<'a> Guard<'a> {
         }
         if let Some(expanded) = brace_words(source) {
             v = v
-                .join(self.shell_of_pipe(&expanded))
+                .join(self.shell_of_input(&expanded))
                 .join(self.words(&expanded, false));
         }
         let mut respelled = false;
@@ -2752,6 +2938,15 @@ pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
     })
 }
 
+/// `... | sh` in a text that rush cannot parse: denied as in one that it can.
+fn deny_pipe(text: &str, msg: &str) -> Option<String> {
+    let name = shell_behind_pipe(text)?;
+    Some(format!(
+        "`{name}' runs what the pipe gives it, and the command has syntax that rush cannot read ({}), so the guard cannot check it",
+        syntax_reason(msg)
+    ))
+}
+
 /// The rule for a command that rush cannot read: block it if a guarded word is in it.
 /// This is how cap reads every command with shell syntax.
 pub fn deny_text(text: &str) -> Option<String> {
@@ -3030,8 +3225,9 @@ pub fn check_source(prog: &Program) -> Verdict {
 /// The check of a command that rush cannot parse, so that another shell gets it: its
 /// own text, and the files that it reads.
 pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
-    if let Some(why) = deny_unread(text, Unread::Syntax(msg)) {
-        return Some(why);
+    let why = deny_unread(text, Unread::Syntax(msg)).or_else(|| deny_pipe(text, msg));
+    if why.is_some() {
+        return why;
     }
     let list = List::Text(text);
     if !list.reads_files() {
@@ -3173,21 +3369,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         return ArgvAction::Allow;
     }
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
-    let g = Guard {
-        cwd: std::env::current_dir().ok(),
-        runtime: true,
-        moves: Cell::new(false),
-        piped: Cell::new(false),
-        depth: 0,
-        direct: true,
-        trap: false,
-        unrun: true,
-        unverified: Cell::new(None),
-        files: RefCell::new(None),
-        files_stay: false,
-        sources: None,
-    };
-    match g.words(&words, false) {
+    match Guard::at_run().words(&words, false) {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
         Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
@@ -3198,6 +3380,28 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
 pub fn deny_argv(argv: &[String]) -> Option<String> {
     match check_argv(argv) {
         ArgvAction::Deny(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// True if the program is a shell that runs what its standard input gives it.
+pub fn runs_input(argv: &[String]) -> bool {
+    // most programs: no more work than this
+    if !argv
+        .first()
+        .is_some_and(|a| SHELLS.contains(&base(a)) || WRAPPERS.contains(&base(a)))
+    {
+        return false;
+    }
+    let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
+    reading_shell(&words).is_some()
+}
+
+/// The check of the here-document that such a shell is about to read, after expansion.
+pub fn deny_input(text: &str) -> Option<String> {
+    remote::new_judgement();
+    match Guard::at_run().nested(text, false) {
+        Verdict::Deny(reason) => Some(reason),
         _ => None,
     }
 }
@@ -3436,7 +3640,7 @@ mod tests {
             cwd: Some(cwd.to_path_buf()),
             runtime: true,
             moves: Cell::new(false),
-            piped: Cell::new(false),
+            input: RefCell::default(),
             depth: 0,
             direct: true,
             trap: false,
