@@ -310,7 +310,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
   - 非 Bash tool invocation（例如 Claude Code `! <cmd>` 直接指令、hook 等）由 `run_direct_sh` 處理：自動剝除開頭的 `! `（若存在），經過 parser 與 guard 檢查後直接以 `rush` 執行（保留真實結束狀態），不支援才交給 `/bin/sh`。
 - **多 Agent Shell Shims（`sh` / `bash` / `zsh` -> `rush`）**：
   - 將 `sh`、`bash`、`zsh` symlink 指向 `rush` 並置於 `RUSH_SHIM_DIR`（由 Rusterm 自動建立與固定在 `PATH` 最前端）時，透過 `argv[0]` 自動進入 `run_shim` 路由模式。
-  - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。
+  - 明確支援 `-c`、`-lc`、`-cl`、`-l -c`、**`-c -l`**（Claude Code 會以 `zsh -c -l <cmd>` / `bash -c -l <cmd>` 呼叫）及 `--`、`-` 參數終止符；經 guard 與對應方言相容性檢查後直接以 `rush` 執行，遇到不支援的旗標／語法或設了 `RUSH_SHIM_BYPASS=1` 時會 `exec` 交還真實的 `/bin/{sh,bash,zsh}`。`-c` 後面有其他選項時（如 `bash -c -e <cmd>`、`-c +e`、`-c -o pipefail`），guard 先檢查命令，再整條交還，見 [019](docs/issues/019-bash-and-sh.md#-c-後面的選項)。
 
 ### 和 zsh 的結果
 
