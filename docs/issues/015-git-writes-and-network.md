@@ -116,7 +116,7 @@
 5. 新的 index 也先寫在 `rush-switch-<pid>/`，用 rename 換掉舊的，再換掉 `HEAD`。
 6. 寫 reflog，刪除 `rush-switch-<pid>/`，最後放掉 `index.lock`。
 
-`index.lock` 從頭持有到完成或還原結束，其他 git 不會讀寫到只做一半的狀態。所以新的 index 不經過 lock 檔寫入。
+`index.lock` 從頭持有到完成或還原結束，其他 git 不會在切換途中寫入。不需要 lock 的命令（例如 `git status`）仍可能讀到中間的狀態。所以新的 index 不經過 lock 檔寫入。
 
 **失敗。** 第 3 步的寫入錯誤、第 4、5 步的任何錯誤和 rush 本身的 panic，都依記錄反向還原，再回報錯誤（128）。不交給官方 git，也不重跑（[028](028-git-native.md#43-交給官方-git-的規則)）。還原後的檔案是原本的檔案，不是重寫的內容。放不回去的檔案（例如同時有別的程式在原處建立了檔案）留在 `rush-switch-<pid>/`，錯誤訊息列出位置。
 
@@ -124,7 +124,7 @@
 
 - 新檔案用「目的地已存在就失敗」的 rename 放置（macOS 的 `RENAME_EXCL`；其他系統是先檢查再 rename，中間有很短的空窗）。
 - 舊檔案移走後再比對一次 inode、大小、修改時間和權限，和檢查時不同就還原。還原時移走新檔案也同樣比對。
-- 每次移動前重新確認上層都是真的目錄，不是 symlink。
+- 每次移動前重新確認上層都是真的目錄，不是 symlink，還原時也一樣。
 - 新 index 的修改時間設成取得 `index.lock` 的時間。git 只比對到秒，並且只對不早於 index 的檔案比對內容。這樣切換期間才發生、大小又相同的修改不會被當成沒有變更。
 
 **交給官方 git 的情況**（都在改變任何檔案之前判斷）：
@@ -132,7 +132,7 @@
 - index 或工作目錄有修改；要寫入的位置已經有東西，包括未追蹤或被忽略的檔案、懸空的 symlink；檔案和資料夾互換；兩個版本中有 symlink 或 submodule。
 - 不分大小寫的檔案系統上會碰在一起的名稱。判斷時不看檔案系統，只要有變動的路徑只差大小寫就交出去。
 - 目錄或檔案不能寫（權限或 `chflags uchg`），或和 git 目錄不在同一個磁碟區；`logs/HEAD` 不能寫。官方 git 在目錄不能寫時仍會切換分支，留下警告和沒有更新的檔案。
-- 分支已在另一個 worktree 使用；有同名的 tag 或其他 ref；沒有設定身分。
+- 分支已在另一個 worktree 使用；有同名的 tag、其他 ref 或 git 目錄裡的檔案；沒有設定身分。
 - `.gitattributes` 有變動，或會改變內容的規則，包括未追蹤的 `.gitattributes`；有全域的 `~/.config/git/attributes`。
 - `reference-transaction`、`post-index-change` 或 `post-checkout` hook，或設定檔中的 `hook.*`；`core.sparseCheckout`、`core.sharedRepository`、`git replace`。
 - 有 `SQUASH_MSG`、`MERGE_MSG`、`MERGE_MODE`、`MERGE_RR` 或 `AUTO_MERGE`：官方 git 切換時會刪除它們。

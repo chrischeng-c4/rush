@@ -43,7 +43,10 @@ pub(super) fn switch_existing_branch(
     let target_ref = format!("refs/heads/{target_branch}");
     let target_oid = repo.store.resolve_ref(&target_ref).ok()??;
     // git warns about another ref with the name
-    if is_more_than_a_branch(&repo.store, target_branch) {
+    if is_more_than_a_branch(&repo.store, target_branch)
+        || repo.git_dir.join(target_branch).exists()
+        || repo.common_dir.join(target_branch).exists()
+    {
         return None;
     }
     let wt = repo.work_tree.as_ref()?;
@@ -107,14 +110,14 @@ pub(super) fn switch_existing_branch(
         Err(_) => Some("a fault in rush".to_string()),
     };
     if let Some(why) = why {
-        let kept = work.put_back();
+        let left = work.put_back();
         let mut message = format!("fatal: cannot switch to '{target_branch}': {why}\n");
-        if kept.is_empty() {
+        if left.is_empty() {
             message += "The switch was undone.\n";
         } else {
-            message += "These files could not be put back. Their content is kept:\n";
-            for (path, kept) in &kept {
-                let _ = writeln!(message, "\t{} is in {}", path.display(), kept.display());
+            message += "These files could not be put back:\n";
+            for line in &left {
+                let _ = writeln!(message, "\t{line}");
             }
             if work.signals.will_end_rush() {
                 // rush ends before it prints the result
@@ -661,31 +664,42 @@ impl<'a> Work<'a> {
         Ok(())
     }
 
-    /// Undoes the steps, the last one first. The result has the files that could not be put
-    /// back, and where they are.
-    fn put_back(&mut self) -> Vec<(PathBuf, PathBuf)> {
+    /// Whether no folder above the path was replaced by a link since the step.
+    fn is_inside(&self, path: &Path) -> bool {
+        let rel = path.strip_prefix(self.wt).ok().and_then(Path::to_str);
+        rel.is_some_and(|rel| leading_dirs_are_real(self.wt, rel))
+    }
+
+    /// Undoes the steps, the last one first. The result says which files could not be put back.
+    fn put_back(&mut self) -> Vec<String> {
         let mut left = Vec::new();
+        let is_in =
+            |path: &Path, kept: &Path| format!("{} is in {}", path.display(), kept.display());
         while let Some(undo) = self.undo.pop() {
             // only to look: an error does not stop this
             let _ = hook_step("undo", "");
             match undo {
                 Undo::Moved { path, kept } => {
-                    if move_new(&kept, &path).is_err() {
-                        left.push((path, kept));
+                    if !self.is_inside(&path) || move_new(&kept, &path).is_err() {
+                        left.push(is_in(&path, &kept));
                     }
                 }
                 Undo::Placed { path, id } => {
                     // away first: another program can change it until then
                     let gone = self.stage.join(format!("undone-{}", self.undo.len()));
-                    if move_new(&path, &gone).is_err() {
+                    if !self.is_inside(&path) || move_new(&path, &gone).is_err() {
+                        if !is_absent(&path) {
+                            left.push(format!("{} was added and is still there", path.display()));
+                        }
                         continue;
                     }
                     if fs::symlink_metadata(&gone).is_ok_and(|now| file_id(&now) == id) {
                         let _ = fs::remove_file(&gone);
                     } else if move_new(&gone, &path).is_err() {
-                        left.push((path, gone));
+                        left.push(is_in(&path, &gone));
                     }
                 }
+                Undo::MadeDir(dir) | Undo::RemovedDir(dir, _) if !self.is_inside(&dir) => {}
                 Undo::MadeDir(dir) => {
                     let _ = fs::remove_dir(&dir);
                 }
@@ -697,7 +711,7 @@ impl<'a> Work<'a> {
                 Undo::Index(kept) => {
                     let index = self.repo.git_dir.join("index");
                     if fs::rename(&kept, &index).is_err() {
-                        left.push((index, kept));
+                        left.push(is_in(&index, &kept));
                     }
                 }
             }
