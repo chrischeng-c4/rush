@@ -2,8 +2,9 @@
 //! The outer text has the rm-guard probe of the request in quotes. The shim must know the
 //! text, and leave the look at the request to `rush-agent`.
 //!
-//! Every guarded program is a stand-in that writes a log. `-l` sets `PATH` anew, so it is
-//! only used for requests that start none.
+//! Every guarded program is a stand-in that writes a log. A login shell (`-l`) sets `PATH`
+//! anew, so the real program would come first: `-l` is only used for requests that start
+//! none, and `sudo` is always the path of the stand-in.
 
 mod common;
 
@@ -219,7 +220,7 @@ fn the_result_is_that_of_bash() {
 fn the_guard_checks_the_request() {
     for (command, code, moved) in [
         ("rm ../marker", 0, true),
-        ("sudo true", 126, false),
+        ("../bin/sudo true", 126, false),
         ("rm ../trash/saved", 126, false),
         ("typeset -u v=a; rm \"$HOME/marker\"", 126, false),
         ("eval \"$X\" # rm", 126, false),
@@ -255,7 +256,7 @@ fn the_guard_checks_the_request() {
 /// rush has no rules of bash, so it cannot move the file while bash runs the request.
 #[test]
 fn a_deletion_that_bash_would_run_is_denied() {
-    for command in ["rm ../marker", "rmdir \"$HOME/start\"", "sudo true"] {
+    for command in ["rm ../marker", "rmdir ../start", "../bin/sudo true"] {
         let c = Case::new("snapshot");
         let inner = c.with_snapshot("bash", command);
         let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
@@ -445,7 +446,7 @@ fn a_text_that_is_not_the_outer_shell_has_the_usual_rules() {
             assert_eq!(c.take("ran.log"), "");
         }
         // a plain command is still read by the shim
-        let seen = c.run(shell, &["-c", "sudo true"]);
+        let seen = c.run(shell, &["-c", &sudo]);
         assert_eq!(seen.code, Some(126));
         let _ = c.take("trace");
         let seen = c.run(shell, &["-c", "echo a"]);
