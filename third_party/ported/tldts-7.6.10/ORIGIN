@@ -1,0 +1,10 @@
+project: tldts 7.6.10
+version: 7.6.10
+source: https://github.com/remusao/tldts, tag v7.6.10
+commit: 2dba77d
+copyright: Copyright (c) 2017 Thomas Parisot, 2018 Rémi Berson
+license: MIT
+notice-file: none
+modifications: getDomain of the packages tldts-core and tldts-icann is rewritten in Rust, for hosts that a URL parser already read.
+files:
+src/lighthouse/domains.rs

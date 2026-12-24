@@ -10,9 +10,18 @@ mod cdp;
 mod chrome;
 mod chrome_flags;
 mod config;
+// The base of the reports. `-A` uses them next (#172).
+#[cfg_attr(not(test), allow(dead_code))]
+mod data;
+#[cfg_attr(not(test), allow(dead_code))]
+mod domains;
+#[cfg_attr(not(test), allow(dead_code))]
+mod messages;
 mod signals;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(not(test), allow(dead_code))]
+mod url;
 
 use crate::ipc::Json;
 use args::{text, Parsed, Value};
