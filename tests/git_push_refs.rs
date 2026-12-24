@@ -82,12 +82,12 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     all
 }
 
-/// The refs of both repositories, and the reflogs of the remote.
+/// The refs of both repositories, the reflogs of the remote, and what a hook wrote.
 fn state(root: &Path) -> String {
     let format = "--format=%(refname) %(objectname) %(symref)";
     let (code, mut all) = run(root, "r.git", GIT, &["for-each-ref", format], false);
     assert_eq!(code, 0, "{all}");
-    for dir in ["r.git/logs", "w/.git/refs"] {
+    for dir in ["r.git/logs", "w/.git/refs", "hook"] {
         for (path, content) in files(&root.join(dir)) {
             let name = path.strip_prefix(root).unwrap().display();
             all += &format!("--- {name}\n{}", String::from_utf8_lossy(&content));
@@ -98,6 +98,8 @@ fn state(root: &Path) -> String {
 
 struct Case {
     setup: &'static str,
+    /// Where the push runs.
+    dir: &'static str,
     push: &'static str,
     native: bool,
 }
@@ -167,7 +169,7 @@ fn compare(fixture: &Path, dir: &Path, case: &Case) -> Option<String> {
             args.splice(0..0, ["-c", "git \"$@\"", "git"]);
         }
         args.extend(words.split(' ').filter(|w| !w.is_empty()));
-        run(&root, "w", program, &args, strict)
+        run(&root, case.dir, program, &args, strict)
     };
 
     let (want, want_state) = (push(GIT, false), state(&root));
@@ -199,6 +201,7 @@ fn compare(fixture: &Path, dir: &Path, case: &Case) -> Option<String> {
 fn cases(native: bool, list: &[(&'static str, &'static str)]) -> Vec<Case> {
     let case = |&(setup, push)| Case {
         setup,
+        dir: "w",
         push,
         native,
     };
@@ -274,6 +277,32 @@ fn full_ref_names() {
                     "git -C w update-ref refs/heads/refs/heads/main old",
                     "origin refs/heads/main",
                 ),
+            ],
+        ),
+    );
+}
+
+/// The file system may ignore the case of a name, and stores a decomposed letter as it is.
+#[test]
+fn names_that_differ_in_case_or_form() {
+    let packed = "git -C r.git pack-refs --all";
+    check(
+        "case",
+        &cases(
+            false,
+            &[
+                ("", "origin main:MAIN"),
+                ("", "origin main:Main/x"),
+                (packed, "origin main:Main/x"),
+                ("git -C r.git branch a/b main", "origin main:A"),
+                ("git -C r.git branch a/b main", "origin main:A/B"),
+                ("", "origin MAIN"),
+                ("", "origin MAIN:z"),
+                ("", "origin FEAT/x"),
+                ("", "origin feat/X:z"),
+                ("git -C w pack-refs --all", "origin MAIN"),
+                ("", "origin main:e\u{301}"),
+                ("git -C r.git branch \u{e9} main", "origin main:e\u{301}"),
             ],
         ),
     );
@@ -409,4 +438,80 @@ fn remotes_that_need_git() {
             ],
         ),
     );
+}
+
+/// Hooks, settings and histories that git looks at before or after it moves the ref.
+#[test]
+fn hooks_settings_and_histories() {
+    macro_rules! hook {
+        ($repo:literal, $name:literal) => {
+            concat!(
+                "mkdir -p hook ",
+                $repo,
+                "/hooks; printf '#!/bin/sh\\necho ran >%s/hook/ran\\n' \"$PWD\" >",
+                $repo,
+                "/hooks/",
+                $name,
+                "; chmod +x ",
+                $repo,
+                "/hooks/",
+                $name
+            )
+        };
+    }
+    check(
+        "settings",
+        &cases(
+            false,
+            &[
+                (hook!("r.git", "post-update"), "origin main"),
+                (hook!("r.git", "reference-transaction"), "origin main"),
+                (hook!("w/.git", "reference-transaction"), "origin main"),
+                (
+                    "git -C r.git config receive.updateServerInfo true",
+                    "origin main",
+                ),
+                ("git -C r.git config receive.maxInputSize 1", "origin main"),
+                (
+                    "git -C r.git config receive.procReceiveRefs refs/heads",
+                    "origin main",
+                ),
+                (
+                    "git -C r.git config transfer.fsckObjects true",
+                    "origin main",
+                ),
+                (
+                    "git -C r.git config core.sharedRepository group",
+                    "origin main:z",
+                ),
+                ("git -C w config protocol.allow never", "origin main"),
+                ("git -C w config protocol.file.allow never", "../r.git main"),
+                (
+                    "mv w full; git clone -q --depth=1 \"file://$PWD/full\" w
+                    git -C w remote set-url origin ../r.git",
+                    "origin main:z",
+                ),
+                ("git -C w replace --graft main", "origin main"),
+            ],
+        ),
+    );
+}
+
+/// Git resolves a relative path from the top of the worktree.
+#[test]
+fn relative_remote_in_a_subdirectory() {
+    let setup = "mkdir w/sub; git init -q --bare -b main w/r.git";
+    let mut list = cases(
+        false,
+        &[
+            (setup, "origin main:z"),
+            (setup, "../r.git main:z"),
+            (setup, "../../r.git main:z"),
+        ],
+    );
+    list.extend(cases(true, &[(setup, "%/r.git main:z")]));
+    for case in &mut list {
+        case.dir = "w/sub";
+    }
+    check("subdir", &list);
 }
