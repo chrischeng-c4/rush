@@ -256,21 +256,28 @@ fn each_process_names_its_layer() {
     assert_eq!(rows, ["fallback_zsh request", "fallback_zsh request"]);
 }
 
-/// The bash shim looks at the outer shell with its usual rules.
+/// The bash and sh shims know the outer shell. They look at any other text with their
+/// usual rules.
 #[test]
-fn a_bash_outer_shell_is_not_a_request() {
+fn a_bash_or_sh_outer_shell_is_not_a_request() {
+    for shell in ["bash", "sh"] {
+        let f = Fixture::new();
+        let daemon = f.start();
+        let run = |text: &str| f.run(&f.path(&format!("shims/{shell}")), &["-c", "-l", text], &[]);
+        assert_eq!(run(&f.outer("echo a")).stdout, b"a\n");
+        wait_requests(&f, "total=1 rush_inproc=1 outer=1");
+        // a word that the guard cannot check in the outer text
+        assert_eq!(run(&f.outer("echo rm")).stdout, b"rm\n");
+        wait_requests(&f, "total=2 rush_inproc=2 outer=2");
+        daemon.stop();
+    }
+    // the guard stops a text with more in it: the prefix never starts
     let f = Fixture::new();
     let daemon = f.start();
-    let request = |command: &str| {
-        let args = ["-c", "-l", &f.outer(command)];
-        f.run(&f.path("shims/bash"), &args, &[])
-    };
-    assert_eq!(request("echo a").stdout, b"a\n");
-    wait_requests(&f, "total=1 rush_inproc=1 outer=1");
-    // the guard stops it there, for a word that it cannot check: the prefix never starts
-    let out = request("echo rm");
+    let args = ["-c", "-l", &format!("{}; true", f.outer("echo rm"))];
+    let out = f.run(&f.path("shims/bash"), &args, &[]);
     assert_eq!(out.status.code(), Some(126), "{out:?}");
-    wait_requests(&f, "total=2 rush_inproc=1 blocked=1 outer=1");
+    wait_requests(&f, "total=1 blocked=1");
     daemon.stop();
 }
 
