@@ -6,6 +6,7 @@
 //! `.gitattributes`, or unknown `GIT_*` env var transparently falls back to real `git`.
 
 pub mod config;
+pub mod fallback;
 pub mod index;
 mod lock;
 pub mod objects;
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::sys;
 use config::{EnvView, GitConfig};
+use fallback::{gate, stage};
 use objects::ObjectStore;
 
 pub struct GitExecResult {
@@ -52,6 +54,7 @@ impl GitRepo {
     /// - `Ok(None)` when not inside any Git repository.
     /// - `Err(())` when we must fall back to real `git` (risky config, inside `.git`, etc.).
     pub fn discover(cwd: &Path, env: &EnvView) -> Result<Option<Self>, ()> {
+        stage("repository");
         let canon_cwd = std::fs::canonicalize(cwd).map_err(|_| ())?;
         // Preserve logical PWD prefix if PWD points to the same canonical directory as cwd.
         let logical_cwd = env
@@ -75,7 +78,7 @@ impl GitRepo {
                             return Err(());
                         }
                         let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                        let config = GitConfig::load(&common_dir, env).ok_or(())?;
+                        let config = load_config(&common_dir, env)?;
                         let store = ObjectStore::new(git_dir.clone(), common_dir.clone())
                             .map_err(|_| ())?;
                         let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
@@ -110,7 +113,7 @@ impl GitRepo {
                         return Err(());
                     }
                     let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                    let config = GitConfig::load(&common_dir, env).ok_or(())?;
+                    let config = load_config(&common_dir, env)?;
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
                     let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
@@ -136,7 +139,7 @@ impl GitRepo {
             {
                 let git_dir = std::fs::canonicalize(dir).map_err(|_| ())?;
                 let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                let config = GitConfig::load(&common_dir, env).ok_or(())?;
+                let config = load_config(&common_dir, env)?;
                 if config.bare {
                     let store =
                         ObjectStore::new(git_dir.clone(), common_dir.clone()).map_err(|_| ())?;
@@ -162,6 +165,13 @@ impl GitRepo {
             }
         }
     }
+}
+
+fn load_config(common_dir: &Path, env: &EnvView) -> Result<GitConfig, ()> {
+    stage("config-file");
+    let config = GitConfig::load(common_dir, env).ok_or(())?;
+    stage("repository");
+    Ok(config)
 }
 
 fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
@@ -228,25 +238,30 @@ pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
 }
 
 /// Attempt to run a proven `git` command in-process.
-/// Returns `None` to fall back transparently to real `git`.
+/// Returns `None` to fall back transparently to real `git`, for `fallback::reason()`.
 pub fn try_run_git(
     argv: &[String],
     cwd: &str,
     exported: &[(String, String)],
     temp: &[(String, String)],
 ) -> Option<GitExecResult> {
+    stage("command");
     if argv.len() < 2 {
         return None;
     }
 
     let env = EnvView { exported, temp };
-    if env.get("RUSH_EXTERNAL").as_deref() == Some("1") {
+    if gate(
+        env.get("RUSH_EXTERNAL").as_deref() == Some("1"),
+        "external-env",
+    ) {
         return None;
     }
-    if env.has_unknown_git_env() {
+    if gate(env.has_unknown_git_env(), "git-env") {
         return None;
     }
 
+    stage("global-option");
     // Parse supported global git options before the subcommand (`-C <dir>`, `--no-pager`).
     let mut effective_cwd = PathBuf::from(cwd);
     let mut idx = 1usize;
@@ -288,16 +303,14 @@ pub fn try_run_git(
     let subcmd = argv.get(idx)?.as_str();
     let sub_args = &argv[idx + 1..];
 
-    if left_to_git(subcmd, sub_args.first().map(String::as_str)) {
+    if gate(
+        left_to_git(subcmd, sub_args.first().map(String::as_str)),
+        "paused",
+    ) {
         return None;
     }
 
-    let is_worktree_add =
-        subcmd == "worktree" && sub_args.first().map(|s| s.as_str()) == Some("add");
-    if !is_worktree_add && sys::isatty(1) {
-        return None;
-    }
-
+    stage("command");
     // Quick subcommand gate before doing any filesystem I/O.
     if !matches!(
         subcmd,
@@ -321,11 +334,20 @@ pub fn try_run_git(
         return None;
     }
 
+    let is_worktree_add =
+        subcmd == "worktree" && sub_args.first().map(|s| s.as_str()) == Some("add");
+    if gate(!is_worktree_add && sys::isatty(1), "terminal") {
+        return None;
+    }
+
     // Issue 010 safety: panics inside in-process git never abort the shell.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(subcmd, sub_args, &effective_cwd, &env)
     }));
-    res.unwrap_or_default()
+    res.unwrap_or_else(|_| {
+        stage("panic");
+        None
+    })
 }
 
 fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<GitExecResult> {
@@ -333,11 +355,13 @@ fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<
         Ok(Some(r)) => r,
         Ok(None) => {
             // Outside any git repository -> fall back to real git for exact stderr/exit code.
+            stage("no-repository");
             return None;
         }
         Err(()) => return None,
     };
 
+    stage("arguments");
     match subcmd {
         "rev-parse" => read::cmd_rev_parse(&repo, args),
         "ls-files" => read::cmd_ls_files(&repo, args),

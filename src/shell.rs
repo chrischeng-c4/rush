@@ -2412,6 +2412,10 @@ impl Shell {
                     .collect();
                 let utf8 =
                     !raw::has(&cwd) && !exported.iter().chain(&temp).any(|(_, v)| raw::has(v));
+                if !utf8 {
+                    // native git is not asked, so the reason of the command before is still set
+                    crate::git::fallback::stage("bytes");
+                }
                 if let Some(res) = utf8
                     .then(|| crate::git::try_run_git(&argv, &cwd, &exported, &temp))
                     .flatten()
@@ -2434,6 +2438,7 @@ impl Shell {
                     self.restore(saved);
                     return Ok(Launch::Done(125));
                 }
+                crate::git::fallback::report(&argv);
             }
         }
         if client
