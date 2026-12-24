@@ -14,7 +14,7 @@
 | 合併到 `main`，其他情況 | 跑 | 跑 | macOS 成功才通過 |
 | 手動執行（`workflow_dispatch`） | 跑 | 跑 | 名稱是 `gate (manual)` |
 
-`gate` 的判斷在 [`scripts/ci/gate.sh`](../scripts/ci/gate.sh)：lint 與 Linux build 必須是 `success`；`test: macOS` 也必須是 `success`，唯一例外是 `main` 的 push 且 `plan` job 成功判定「已測過」。其他的 `failure`、`cancelled`、`skipped` 或缺少結果都不通過。測試在 [`tests/ci_gate.rs`](../tests/ci_gate.rs)。
+`gate` 的判斷在 [`scripts/ci/gate.sh`](../scripts/ci/gate.sh)：lint 與 Linux build 必須是 `success`；`test: macOS` 也必須是 `success`，唯一例外是 `main` 的 push 且 `plan` job 成功判定「已測過」。其他的 `failure`、`cancelled`、`skipped` 或缺少結果都不通過。`gate` 的 `needs` 裡有腳本不認得的 job 時，它必須是 `success`。`plan` job 失敗時 macOS 照跑，但 `main` 的 `gate` 仍是紅的。測試在 [`tests/ci_gate.rs`](../tests/ci_gate.rs)。
 
 ## 草稿 PR
 
@@ -33,7 +33,12 @@ GitHub 把跳過的 job 當成通過：「A job that is skipped will report its 
 
 同一個 commit 上可能有多個叫 `gate` 的檢查（草稿那次和轉 ready 那次）。官方文件：「required status checks only evaluate the latest check suite for each workflow」（[Troubleshooting required status checks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)）。
 
-有 `needs` 的 job 要等前面的 job 完成才會建立（這點是在本 repo 觀察到的，文件沒寫），所以轉 ready 後的前十幾分鐘，新的執行還沒有 `gate`。這段時間不論 GitHub 看的是舊的或新的，都不能合併：舊的是失敗，新的不存在。
+有 `needs` 的 job 要等前面的 job 完成才會建立（這點是在本 repo 觀察到的，文件沒寫），所以轉 ready 後的前十幾分鐘，新的執行還沒有 `gate`。這段時間不能合併，原因分兩種：
+
+- 舊的 `gate` 是紅的（草稿那次）：不論 GitHub 看舊的或新的都不通過。
+- 同一個 commit 已經有綠的 `gate`（例如 ready → 草稿 → ready，中間的草稿執行沒有完成）：只靠 GitHub 只評估最新的 check suite（[上面那份文件](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)）。
+
+不要對同一個 head 開多個 PR。它們的檢查掛在同一個 commit 上，另一個 ready PR 的綠 `gate` 可能被算進來。
 
 ready 的 PR 轉回草稿（`converted_to_draft`）也會啟動一次執行：它取消還在跑的完整測試，`gate` 變成失敗。再轉 ready 時重新完整測試。
 
