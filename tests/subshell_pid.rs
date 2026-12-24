@@ -1,0 +1,374 @@
+//! Issue 273: `$$` is the process id of the outermost shell, in a subshell too.
+//!
+//! A signal goes only to the shell that a test started, by its own process id: never to a
+//! group, `0` or `-1`.
+
+mod common;
+
+use common::zsh::{have_zsh, invocation, Env, ZSH};
+use common::RUSH;
+use std::fs::File;
+use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How a command reaches rush, and the shell that it is compared with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// `rush --agent-prefix` with the invocation of Claude Code.
+    Agent,
+    /// A link with the name of the shell.
+    Shim(&'static str),
+    /// `rush -c`, compared with bash.
+    Own,
+}
+
+const SHIMS: [Mode; 3] = [Mode::Shim("zsh"), Mode::Shim("bash"), Mode::Shim("sh")];
+const MODES: [Mode; 5] = [Mode::Agent, SHIMS[0], SHIMS[1], SHIMS[2], Mode::Own];
+
+#[derive(PartialEq, Debug)]
+struct Seen {
+    stdout: String,
+    stderr: String,
+    /// The status, or the number of the signal as a negative number.
+    code: i32,
+}
+
+struct Shells {
+    env: Env,
+    dir: PathBuf,
+    runs: AtomicUsize,
+}
+
+impl Shells {
+    fn new(name: &str) -> Option<Shells> {
+        if !have_zsh() {
+            return None;
+        }
+        let env = Env::new(name, "");
+        let dir = env.fx.dir.join("shims");
+        std::fs::create_dir_all(&dir).unwrap();
+        for shell in ["sh", "bash", "zsh"] {
+            symlink(RUSH, dir.join(shell)).unwrap();
+        }
+        Some(Shells {
+            env,
+            dir,
+            runs: AtomicUsize::new(0),
+        })
+    }
+
+    /// Run `script` in a new folder. In the output `<shell>` is the process id of the shell,
+    /// and `<parent>` is the one of the test. `native`: rush must run the script itself.
+    fn run(&self, mode: Mode, by_rush: bool, script: &str, native: bool) -> Seen {
+        let base = self
+            .dir
+            .join(self.runs.fetch_add(1, Ordering::Relaxed).to_string());
+        let work = base.join("w");
+        let temp = base.join("tmp");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let (program, script) = match (mode, by_rush) {
+            (Mode::Agent, _) => (
+                PathBuf::from(if by_rush { RUSH } else { ZSH }),
+                invocation(&self.env.snapshot, script, &base.join("cwd")),
+            ),
+            (Mode::Shim(shell), true) => (self.dir.join(shell), script.to_string()),
+            (Mode::Shim(shell), false) => (PathBuf::from("/bin").join(shell), script.to_string()),
+            (Mode::Own, true) => (RUSH.into(), script.to_string()),
+            (Mode::Own, false) => ("/bin/bash".into(), script.to_string()),
+        };
+        let agent = mode == Mode::Agent && by_rush;
+        let [out, err, trace] = ["out", "err", "trace"].map(|f| base.join(f));
+        let mut cmd = common::command(program);
+        cmd.args([if agent { "--agent-prefix" } else { "-c" }, &script])
+            .current_dir(&work)
+            .env("HOME", &work)
+            .env("TMPDIR", &temp)
+            .env("RUSH_TRASH_DIR", base.join("trash"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("RUSH_AGENT_TRACE", &trace)
+            .stdin(Stdio::null())
+            // files, not pipes: a process that stays in the background would hold a pipe open
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap());
+        unsafe {
+            // what runs the tests may ignore a signal
+            cmd.pre_exec(|| {
+                for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGUSR1] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                // a script that hangs ends by itself
+                libc::alarm(60);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let status = child.wait().unwrap();
+        // `rush -c` has no trace: there is no other shell to give the script to
+        if by_rush && native && mode != Mode::Own {
+            let route = std::fs::read_to_string(&trace).unwrap_or_default();
+            assert!(
+                route.starts_with("rush"),
+                "{mode:?} {script:.200}: {route:?}"
+            );
+        }
+        let text = |p| {
+            String::from_utf8_lossy(&std::fs::read(p).unwrap())
+                .split_inclusive(|c: char| !c.is_ascii_digit())
+                .map(|part| {
+                    let digits = part.trim_end_matches(|c: char| !c.is_ascii_digit());
+                    let rest = &part[digits.len()..];
+                    match digits.parse::<u32>() {
+                        Ok(n) if n == child.id() => format!("<shell>{rest}"),
+                        Ok(n) if n == std::process::id() => format!("<parent>{rest}"),
+                        _ => part.to_string(),
+                    }
+                })
+                .collect::<String>()
+        };
+        Seen {
+            stdout: text(&out),
+            stderr: text(&err),
+            code: common::code_or_signal(status),
+        }
+    }
+
+    /// The output is `want`, from the shell itself and from rush.
+    fn check(&self, modes: &[Mode], cases: &[(&str, &str)], native: bool) {
+        let mut bad = Vec::new();
+        for &mode in modes {
+            for (script, want) in cases {
+                let shell = self.run(mode, false, script, native);
+                assert_eq!(shell.stdout, *want, "{mode:?} {script:.200}: {shell:?}");
+                let mut rush = self.run(mode, true, script, native);
+                if mode != Mode::Agent && !shell.stderr.is_empty() {
+                    // bash and sh name the shell and the line in a message
+                    rush.stderr.clone_from(&shell.stderr);
+                }
+                if rush != shell {
+                    bad.push(format!(
+                        "{mode:?} {script:.200}\n  want {shell:?}\n  got  {rush:?}"
+                    ));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    }
+}
+
+/// Every place that runs in a process of its own.
+#[test]
+fn the_pid_is_the_one_of_the_outermost_shell() {
+    let Some(shells) = Shells::new("subshell-pid") else {
+        return;
+    };
+    shells.check(
+        &MODES,
+        &[
+            ("echo $$; (echo $$)", "<shell>\n<shell>\n"),
+            ("(echo $$; true); true", "<shell>\n"),
+            ("echo $(echo $$)", "<shell>\n"),
+            // more than one command, so that rush needs a process
+            ("echo $(echo $$; true) `true; echo $$`", "<shell> <shell>\n"),
+            ("x=$(true; echo $$); echo $x", "<shell>\n"),
+            // the first, a middle and the last stage
+            ("{ echo $$; true; } | cat", "<shell>\n"),
+            ("true | { echo $$; true; } | cat", "<shell>\n"),
+            ("true | { echo $$; true; }", "<shell>\n"),
+            ("true | echo $$", "<shell>\n"),
+            (
+                "for i in 1 2; do echo $i $$; done | cat",
+                "1 <shell>\n2 <shell>\n",
+            ),
+            ("echo $$ & wait", "<shell>\n"),
+            ("(echo $$; true) & wait", "<shell>\n"),
+            ("{ (echo $$; true) | cat; } & wait", "<shell>\n"),
+            // one in another
+            (
+                "(echo $$; (echo $$; (echo $$; echo $(true; echo $$)); true); true); echo $$",
+                "<shell>\n<shell>\n<shell>\n<shell>\n<shell>\n",
+            ),
+            // the other ways to write it
+            (
+                "(echo ${$} \"$$\" $(($$ + 0)) ${x:-$$}; true)",
+                "<shell> <shell> <shell> <shell>\n",
+            ),
+            ("(cat <<X\n$$\nX\ntrue)", "<shell>\n"),
+            (
+                "(test $$ = $(sh -c 'echo $PPID') || echo other; true); true",
+                "other\n",
+            ),
+        ],
+        true,
+    );
+    // the agent mode gives these to zsh
+    let cases = [
+        ("(trap 'echo in $$' EXIT; true); true", "in <shell>\n"),
+        ("f() { echo $$; }; (f; true); f | cat", "<shell>\n<shell>\n"),
+        ("(eval 'echo $$'; true); true", "<shell>\n"),
+    ];
+    shells.check(&[Mode::Agent, Mode::Own], &cases, false);
+    shells.check(&SHIMS, &cases, false);
+}
+
+/// A shell that a subshell starts is another shell, and `$PPID` there is the subshell.
+#[test]
+fn another_shell_has_its_own_pid() {
+    let Some(shells) = Shells::new("subshell-pid-other") else {
+        return;
+    };
+    shells.check(
+        &MODES,
+        &[
+            (
+                "(test $(sh -c 'echo $$') = $$ || echo other; true); true",
+                "other\n",
+            ),
+            (
+                "(sh -c 'test $PPID = '$$ || echo other; true); true",
+                "other\n",
+            ),
+            ("sh -c 'test $PPID = '$$ && echo same; true", "same\n"),
+        ],
+        true,
+    );
+}
+
+/// What gives the ids of the parent and of the subshell itself. rush has none of them, so
+/// the original shell runs the call.
+#[test]
+fn the_other_parameters_with_a_pid() {
+    let Some(shells) = Shells::new("subshell-pid-params") else {
+        return;
+    };
+    shells.check(
+        &MODES[..4],
+        &[(
+            "echo $PPID; (echo $PPID; true); echo $(true; echo $PPID); { echo $PPID; } | cat",
+            "<parent>\n<parent>\n<parent>\n<parent>\n",
+        )],
+        false,
+    );
+    shells.check(
+        &MODES[..2],
+        &[(
+            "zmodload zsh/system; echo $sysparams[pid] $sysparams[ppid]\n\
+             (test $sysparams[pid] = $$ || echo other; true); true",
+            "<shell> <parent>\nother\n",
+        )],
+        false,
+    );
+    // bash 3.2 of macOS does not have it, a later one does
+    let script = "test \"$BASHPID\" = $$ && echo same; (test \"$BASHPID\" = $$ && echo same; true)";
+    let [bash, rush] = [false, true].map(|r| shells.run(Mode::Shim("bash"), r, script, false));
+    assert_eq!(bash, rush);
+}
+
+/// The usual way to name a temporary file.
+#[test]
+fn a_file_with_the_pid_in_its_name_is_the_same_in_a_subshell() {
+    let Some(shells) = Shells::new("subshell-pid-file") else {
+        return;
+    };
+    shells.check(
+        &MODES,
+        &[
+            (
+                "echo a > f.$$; (cat f.$$; echo b >> f.$$); cat f.$$; ls",
+                "a\na\nb\nf.<shell>\n",
+            ),
+            (
+                "(echo a > f.$$; true); { cat f.$$; true; } | cat; echo $(cat f.$$; true); ls",
+                "a\na\nf.<shell>\n",
+            ),
+            (
+                "(echo a > f.$$; true) & wait; cat f.$$; ls",
+                "a\nf.<shell>\n",
+            ),
+        ],
+        true,
+    );
+}
+
+/// The signal goes to the outermost shell, not to the subshell that sends it.
+#[test]
+fn kill_in_a_subshell_reaches_the_outermost_shell() {
+    let Some(shells) = Shells::new("subshell-pid-kill") else {
+        return;
+    };
+    for signal in ["HUP", "TERM"] {
+        let script = |s: &str| s.replace("KILL", &format!("kill -{signal} $$"));
+        let scripts = [
+            "(KILL; true); echo after",
+            "( (KILL; true); true); echo after",
+            "x=$(KILL; true); echo after",
+            "{ KILL; true; } | cat; echo after",
+            "true | { KILL; true; } | cat; echo after",
+            "{ KILL; true; } & wait; echo after",
+        ]
+        .map(script);
+        let cases: Vec<(&str, &str)> = scripts.iter().map(|s| (s.as_str(), "")).collect();
+        shells.check(&MODES, &cases, true);
+    }
+    // the trap of the outermost shell runs, and the subshell goes on
+    let cases = [
+        (
+            "trap 'echo got' USR1; (kill -USR1 $$; echo in); echo after $?",
+            "in\ngot\nafter 0\n",
+        ),
+        (
+            "trap 'echo got' USR1; x=$(kill -USR1 $$; echo in); echo $x after",
+            "got\nin after\n",
+        ),
+        (
+            "trap 'echo got' USR1; { kill -USR1 $$; true; } | cat; echo after",
+            "got\nafter\n",
+        ),
+        (
+            "trap 'echo got' USR1; { kill -USR1 $$; true; } & wait; echo after",
+            "got\nafter\n",
+        ),
+    ];
+    shells.check(&SHIMS, &cases, true);
+    // the agent mode gives the trap to zsh
+    shells.check(&[Mode::Agent, Mode::Own], &cases, false);
+    shells.check(
+        &MODES[..2],
+        &[(
+            "trap 'echo bye' EXIT; (kill -HUP $$; echo in); echo after",
+            "in\nbye\n",
+        )],
+        true,
+    );
+}
+
+/// A long here-document is in a file for a moment. Its name must not come from `$$`: two
+/// processes with the same `$$` can make one at the same time.
+#[test]
+fn long_here_documents_of_subshells_do_not_share_a_file() {
+    let Some(shells) = Shells::new("subshell-pid-here") else {
+        return;
+    };
+    let text = "0123456789abcde\n".repeat(1000);
+    // the names that the outermost shell would take
+    let taken = format!(
+        "for i in 1 2 3; do echo x > $TMPDIR/rush-here-$$-$i; done\n\
+         (wc -c <<X\n{text}X\ntrue)\ncat $TMPDIR/rush-here-$$-1"
+    );
+    let stage = format!("(cat; cat <<X\n{text}X\n)");
+    let many = format!(
+        "for i in 1 2 3 4 5; do\ntrue | {}\ndone | wc -c",
+        [stage.as_str(); 6].join(" | ")
+    );
+    let size = text.len();
+    let cases = [
+        (taken, format!("{size:8}\nx\n")),
+        (many, format!("{:8}\n", size * 6 * 5)),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(s, w)| (&**s, &**w)).collect();
+    shells.check(&MODES, &cases, true);
+}

@@ -625,6 +625,14 @@ fn interactive_session_on_a_pty() {
     p.send("echo status=$?\r");
     p.expect("status=130");
     p.expect(P);
+    // `$$` is the shell of the session in a subshell, in each stage and in the background
+    let pid = p.pid;
+    p.send("(echo sub=$$; true); { echo stage=$$; true; } | cat; x=$(true; echo $$); echo x=$x\r");
+    p.expect(&format!("sub={pid}\r\nstage={pid}\r\nx={pid}\r\n"));
+    p.expect(P);
+    p.send("(echo bg=$$; true) & wait\r");
+    p.expect(&format!("bg={pid}\r\n"));
+    p.expect(P);
     // a syntax error does not end the session
     p.send("echo a | | b\r");
     p.expect("rush: ");
