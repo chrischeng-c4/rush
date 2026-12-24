@@ -25,7 +25,7 @@
 shell 沒有腳本，標準輸入又是管線時，執行的內容來自管線，guard 看不到。下列情況不受影響：
 
 - 有腳本：`… | while read f; do sh build.sh "$f"; done`、`… | { sh -c 'cat'; }`。
-- 區塊裡的 shell 有自己的輸入：`… | { sh < s.sh; }`、`… | while read h; do sh <<EOF … EOF; done`。
+- 區塊裡的 shell 有自己的輸入：`… | { sh < s.sh; }`、`… | { sh <&3; }`、`… | while read h; do sh <<EOF … EOF; done`。
 - 只印出說明或版本：`bash --version`、`bash --help`。
 
 重導寫在管線的那一段本身時（`… | sh < f`、`… | { sh; } < f`）仍然拒絕，因為 zsh 會把管線和檔案接在一起讀（`MULTIOS`）。
@@ -54,6 +54,8 @@ guard 是盡力而為的檢查，不是沙箱。下列情況不檢查：
 - **`xargs` 從輸入補上的參數。** 內容要到執行時才知道。一律拒絕會擋下 `git branch --merged | xargs git branch -d`、`… | xargs git add` 等常見寫法，而 git 的分支名稱不能以 `-` 開頭，誤用的機會很低。`… | xargs rm` 與 `… | xargs sh` 照舊拒絕。
 - **同一段命令先寫出檔案，再用 `source` 或 `sh` 執行。** 檔案在檢查時還不存在，內容可以由任何程式產生。只認得 `echo` 的話，換一種寫法就看不到，而 `sh s.sh` 執行的檔案本來就不檢查。
 - **函式裡的 shell。** 函式定義在管線外面、在管線後面呼叫時，guard 不追蹤呼叫關係。
+- **rush 無法解析的語法裡的 shell。** 例如 `bash -c` 的字串含有 `<(…)`。這種文字只比對受管制的字，而 `sh` 不算。
+- **把管線複製到別的檔案描述符，再由 shell 讀取。** guard 不追蹤描述符從哪裡來。
 - **`… | . /dev/stdin`。** 常用來載入工具的補全設定，例如 `工具 completion zsh | source /dev/stdin`。
 - **`trap` 裡執行時才知道的部分，** 理由見上文。`trap` 動作裡的 `cd` 也不影響後面命令的判斷。
 
@@ -61,6 +63,7 @@ guard 是盡力而為的檢查，不是沙箱。下列情況不檢查：
 
 - 管線後面的區塊先用 `exec < 檔案` 換掉輸入，再執行沒有腳本的 shell。
 - `emulate zsh -c 'rm "$f"'` 會被拒絕，和 `eval 'rm "$f"'` 相同，因為一定由 zsh 執行。
+- `trap 'rm -rf /tmp/x' EXIT` 直接寫出工作區外的路徑，整段又要由其他 shell 執行時會被拒絕，和直接輸入 `rm` 相同。目標改用變數就不受影響。
 - `… | bash -s 參數` 會被拒絕，和 `… | bash` 相同。
 
 ## 驗證

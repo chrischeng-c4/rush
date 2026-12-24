@@ -435,8 +435,17 @@ struct Shared {
     left: Cell<u32>,
 }
 
-/// A file, where it can be read, and if that can change.
-type JudgedAs = (PathBuf, Vec<PathBuf>, bool, bool);
+/// A file, where it can be read, and all else that its verdict depends on.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct JudgedAs {
+    path: PathBuf,
+    dirs: Vec<PathBuf>,
+    moves: bool,
+    called_elsewhere: bool,
+    piped: bool,
+    direct: bool,
+    trap: bool,
+}
 
 struct SourceFile {
     text: String,
@@ -832,6 +841,7 @@ fn replaces_input(redirs: &[Redirect]) -> bool {
         r.fd.unwrap_or(0) == 0
             && match r.op {
                 RedirOp::In => !literal(&r.word).is_some_and(|w| is_input(&w)),
+                RedirOp::DupIn => literal(&r.word).as_deref() != Some("0"),
                 RedirOp::HereDoc | RedirOp::HereStr => true,
                 _ => false,
             }
@@ -841,8 +851,12 @@ fn replaces_input(redirs: &[Redirect]) -> bool {
 /// The action of a `trap` as text. What an expansion gives is not known; a `*` stands for
 /// it, which no rule takes for a name or an option.
 fn action_text(parts: &[Part], out: &mut String) {
-    for p in parts {
+    for (k, p) in parts.iter().enumerate() {
         match p {
+            // `$"..."` is the string alone in bash
+            Part::Lit(t) if matches!(parts.get(k + 1), Some(Part::DQ(_))) => {
+                out.push_str(t.strip_suffix('$').unwrap_or(t))
+            }
             Part::Lit(t) | Part::Quoted(t) => out.push_str(t),
             Part::DQ(inner) => action_text(inner, out),
             _ => out.push('*'),
@@ -1868,12 +1882,15 @@ impl<'a> Guard<'a> {
         if called_elsewhere && dir.is_some() {
             start.dirs.extend(travel.dirs.iter().cloned());
         }
-        let key = (
-            path.clone(),
-            start.dirs.clone(),
-            start.moves,
+        let key = JudgedAs {
+            path: path.clone(),
+            dirs: start.dirs.clone(),
+            moves: start.moves,
             called_elsewhere,
-        );
+            piped: self.piped.get(),
+            direct: self.direct,
+            trap: self.trap,
+        };
         if let Some(known) = sources.shared.verdicts.borrow().get(&key) {
             return known.clone();
         }
@@ -1888,7 +1905,7 @@ impl<'a> Guard<'a> {
             cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
-            piped: Cell::new(false),
+            piped: self.piped.clone(),
             depth: self.depth,
             direct: self.direct,
             trap: self.trap,
@@ -1980,15 +1997,20 @@ impl<'a> Guard<'a> {
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
-        let prog = match parse(text) {
-            Ok(p) => p,
+        match parse(text) {
+            Ok(prog) => self.string_list(text, &prog, this_shell),
             Err(e) => {
                 if let Some(why) = deny_unread(text, Unread::Syntax(&e.msg)) {
                     return Verdict::Deny(why);
                 }
+                // bash has syntax that only the parser for zsh reads (`[[`)
+                let v = match parser::parse_zsh(text) {
+                    Ok(prog) => self.string_list(text, &prog, this_shell),
+                    Err(_) => Verdict::Allow,
+                };
                 // the list is only a text: look at the files that it reads
                 let sources = self.sources.as_ref().filter(|_| this_shell);
-                return match sources.map(|s| s.within(List::Text(text))) {
+                v.join(match sources.map(|s| s.within(List::Text(text))) {
                     Some(sources) => {
                         let inner = Guard {
                             cwd: self.cwd.clone(),
@@ -2010,14 +2032,18 @@ impl<'a> Guard<'a> {
                         }
                     }
                     None => Verdict::Allow,
-                };
+                })
             }
-        };
-        let list = List::Program(&prog);
+        }
+    }
+
+    /// The list that `text` is.
+    fn string_list(&self, text: &str, prog: &Program, this_shell: bool) -> Verdict {
+        let list = List::Program(prog);
         let inner = Guard {
             cwd: self.cwd.clone(),
             runtime: false,
-            moves: Cell::new(changes_dir(&prog)),
+            moves: Cell::new(changes_dir(prog)),
             piped: self.piped.clone(),
             depth: self.depth + 1,
             direct: false,
@@ -2036,7 +2062,7 @@ impl<'a> Guard<'a> {
                 .filter(|_| this_shell)
                 .map(|s| s.within(list)),
         };
-        match inner.whole(&prog) {
+        match inner.whole(prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
                 "{what} (in a command string; the guard cannot check it when it runs)"
             )),
@@ -2079,7 +2105,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(self.moves.get() || called_elsewhere || changes_dir(&prog)),
-            piped: Cell::new(false),
+            piped: self.piped.clone(),
             depth: self.depth + 1,
             direct: self.direct,
             trap: true,
@@ -2288,35 +2314,42 @@ impl<'a> Guard<'a> {
         }
     }
 
+    /// `... | sh`: the shell runs what the pipe gives it.
+    fn shell_of_pipe(&self, words: Words) -> Verdict {
+        if !self.piped.get() {
+            return Verdict::Allow;
+        }
+        // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
+        // read in both ways, as in `words`.
+        let env = words.iter().flatten().any(|w| base(w) == "env");
+        for all_env in [false, true] {
+            let Starts::Program {
+                name,
+                args,
+                printed: false,
+                ..
+            } = Self::starts(words, all_env)
+            else {
+                continue;
+            };
+            if SHELLS.contains(&name) && reads_input(&words[args..]) {
+                let name = words[args - 1].as_deref().unwrap_or(name);
+                return Verdict::Deny(format!(
+                    "`{name}' runs what the pipe gives it; the guard cannot check it"
+                ));
+            }
+            if !env {
+                break;
+            }
+        }
+        Verdict::Allow
+    }
+
     /// The words of a simple command.
     fn simple(&self, source: &[Word]) -> Verdict {
         let words: Vec<Option<String>> = source.iter().map(literal).collect();
-        if self.piped.get() {
-            // `... | sh`: the shell runs what the pipe gives it. The options of `env` are
-            // read in both ways, as in `words`.
-            let env = words.iter().flatten().any(|w| base(w) == "env");
-            for all_env in [false, true] {
-                let Starts::Program {
-                    name,
-                    args,
-                    printed: false,
-                    ..
-                } = Self::starts(&words, all_env)
-                else {
-                    continue;
-                };
-                if SHELLS.contains(&name) && reads_input(&words[args..]) {
-                    let name = words[args - 1].as_deref().unwrap_or(name);
-                    return Verdict::Deny(format!(
-                        "`{name}' runs what the pipe gives it; the guard cannot check it"
-                    ));
-                }
-                if !env {
-                    break;
-                }
-            }
-        }
-        self.words(&words, false)
+        self.shell_of_pipe(&words)
+            .join(self.words(&words, false))
             .join(self.sourced(&words))
             .join(self.trap(source, &words))
             .join(self.other_words(source, &words))
@@ -2330,12 +2363,16 @@ impl<'a> Guard<'a> {
         }
         // most programs: no more work than this
         let relevant = match words.first() {
-            Some(Some(n)) => {
-                let n = base(n);
+            Some(Some(word)) => {
+                let n = base(word);
                 is_guarded(n)
                     || WRAPPERS.contains(&n)
                     || RUNNERS.contains(&n)
-                    || matches!(n, "find" | "gfind" | "bfs" | "rg" | "sort" | "eval")
+                    || matches!(
+                        n,
+                        "find" | "gfind" | "bfs" | "rg" | "sort" | "eval" | "emulate"
+                    )
+                    || word.contains('{')
                     || n.starts_with(['=', '$'])
                     || n.contains('\0')
                     || is_assignment(n)
@@ -2346,7 +2383,9 @@ impl<'a> Guard<'a> {
             return v;
         }
         if let Some(expanded) = brace_words(source) {
-            v = v.join(self.words(&expanded, false));
+            v = v
+                .join(self.shell_of_pipe(&expanded))
+                .join(self.words(&expanded, false));
         }
         let mut respelled = false;
         let other: Vec<Option<String>> = source
