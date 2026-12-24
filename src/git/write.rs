@@ -20,7 +20,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::git::config::{
-    has_executable_hook, has_risky_gitattributes, parse_bool, EnvView, GitConfig,
+    has_executable_hook, has_risky_gitattributes, is_blank, parse_bool, EnvView, GitConfig,
+    WORK_TREE,
 };
 use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
@@ -316,13 +317,13 @@ fn resolve_identity(
     };
     let name = env
         .get(name_env)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_matches(is_blank).is_empty())
         .or_else(|| repo.config.get("user.name").map(|s| s.to_string()))?;
     let email = env
         .get(email_env)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_matches(is_blank).is_empty())
         .or_else(|| repo.config.get("user.email").map(|s| s.to_string()))?;
-    if name.trim().is_empty() || email.trim().is_empty() {
+    if name.trim_matches(is_blank).is_empty() || email.trim_matches(is_blank).is_empty() {
         return None;
     }
     let (ts, tz) = if let Some(raw_date) = env.get(date_env).filter(|s| !s.trim().is_empty()) {
@@ -1445,7 +1446,7 @@ enum WorktreeBranchAction {
 
 fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
     if let Some(v) = repo.config.get("branch.autosetupmerge") {
-        let low = v.trim().to_ascii_lowercase();
+        let low = v.trim_matches(is_blank).to_ascii_lowercase();
         if !matches!(
             low.as_str(),
             "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
@@ -1454,7 +1455,7 @@ fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
         }
     }
     if let Some(v) = repo.config.get("branch.autosetuprebase") {
-        let low = v.trim().to_ascii_lowercase();
+        let low = v.trim_matches(is_blank).to_ascii_lowercase();
         if !matches!(low.as_str(), "never" | "") {
             return true;
         }
@@ -2314,6 +2315,7 @@ fn conflicts_with_a_branch(store: &ObjectStore, name: &str) -> bool {
 fn push_needs_remote_config(git_dir: &Path, cfg: &GitConfig) -> bool {
     (cfg.entries.contains_key("core.logallrefupdates") && cfg.log_all_ref_updates != Some(false))
         || git_dir.join("logs").exists()
+        || cfg.get(WORK_TREE).is_some()
         || cfg
             .entries
             .keys()
@@ -2416,6 +2418,12 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         Some(u) => (u.to_string(), true),
         None => (remote_name.clone(), false),
     };
+    // Git can change the form of a letter that is not ASCII in an argument
+    // (`core.precomposeUnicode`), but not in the settings. The settings are left to git until
+    // the tracking ref gets all that git does with it (issue 259).
+    if !remote_name.is_ascii() || !remote_url.is_ascii() {
+        return None;
+    }
     // Git resolves a relative path from the top of the worktree.
     if !remote_url.starts_with("file://")
         && !remote_url.starts_with('/')

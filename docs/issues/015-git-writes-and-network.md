@@ -83,7 +83,7 @@
   - 來源或目的地的分支是 symref。
   - remote 已有的分支名稱和目的地衝突，例如已有 `a/b` 時推 `a`，或只有大小寫不同（`main` 與 `MAIN`、`Main/x`）。來源的大小寫也要和實際的分支相同。
   - 名稱含非 ASCII 字元。git 依 `core.precomposeUnicode` 轉換後才使用。
-  - remote 有 linked worktree（git 拒絕更新正在使用的分支）或 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `core.sharedRepository`、任何 `receive.*` 或 `transfer.*`。全域設定也算。
+  - remote 有 linked worktree（git 拒絕更新正在使用的分支）或 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `core.sharedRepository`、任何 `receive.*` 或 `transfer.*`。全域設定也算。remote 自己設定了 `core.worktree` 時也是，因為 git 會印警告。
 - `push` 的其他條件：remote 有 `post-update` 或 `reference-transaction` hook、本機有 `reference-transaction` hook、設定了 `protocol.allow` 或 `protocol.<名稱>.allow`、本機是 shallow clone 或有 `git replace` 與 grafts，以及不在工作目錄最上層而 remote 是相對路徑（git 從最上層算起），都交給 `git`。
 - 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
 
@@ -176,7 +176,7 @@
 | 情況 | 官方 git 的行為 | 原因 |
 |---|---|---|
 | 清理後是空的，或每行都以 `Signed-off-by:` 開頭 | 停止，狀態 1。`Signed-off-by:` 後面沒有內容時仍會 commit，rush 不另外區分 | `arguments` |
-| 訊息，或作者、提交者的名稱與信箱，含 U+FDD0–U+FDEF 或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換整個 commit 並印出警告 | 訊息是 `arguments`，其餘是 `state`。設定檔中的名稱要先修好[亂碼](#啟用-commit-前還有的差異)才會判斷正確 |
+| 訊息，或作者、提交者的名稱與信箱，含 U+FDD0–U+FDEF 或每個平面最後兩個字元（例如 U+FFFE） | 當成不是 UTF-8：轉換整個 commit 並印出警告 | 訊息是 `arguments`，其餘是 `state`。設定檔中的名稱也一樣 |
 | `commit.cleanup` 不是 `default`、`whitespace` 或 `scissors`，或設定了不只一次 | `strip` 會刪除註解行，`verbatim` 不清理，其他值是錯誤。`scissors` 沒有編輯器時和 `whitespace` 相同 | `config-commit` |
 | 有 `core.commentChar` 或 `core.commentString` | 有效的值不影響 `whitespace`；`auto` 會印出警告，空的值是錯誤 | `config-commit` |
 | `i18n.commitEncoding` 或 `i18n.logOutputEncoding` 不是 `UTF-8`、`utf-8`、`UTF8` 或 `utf8`，或設定了不只一次 | 前者在 commit 物件加一行 `encoding`，後者轉換標準輸出的標題 | `config-commit` |
@@ -188,7 +188,7 @@
 
 2026-12-24 審查時和官方 git 比對得到，修改前就有。不含 #50 和 #51：
 
-- 設定檔的 `user.name` 含非 ASCII 字元時變成亂碼，commit hash 也不同。原因在 `src/git/config.rs` 的 `parse_value`，已啟用的 `worktree add` 寫 reflog 時也會遇到。
+- 名稱與信箱前後的空白和部分標點（例如 `,`、`:`、`;`、`'`、`"`、`\`），以及其中的 `<`、`>` 和換行，沒有像官方 git 那樣去掉。已啟用的 `worktree add` 寫 reflog 時也會遇到；名稱含換行時，一筆紀錄會變成兩行。
 - 設定檔中的 hook（`hook.<名稱>.command`）沒有執行，也沒有交給官方 git。
 - 作者和提交者不同時，標準輸出少一行 ` Author:`。
 - 已有 `HEAD.lock`，或已暫存的物件不存在時，官方 git 停止，rush 仍會 commit。

@@ -815,9 +815,9 @@ fn a_hangup_ends_rush_while_it_waits() {
             for trap in ["", "trap 'echo bye $?' EXIT; "] {
                 let script = format!("{trap}echo ready; {wait_for}; echo after");
                 let want = hang_up(shells, mode, false, &script);
-                assert_eq!(want.1, Some(1), "{mode:?} {script}");
+                assert_eq!(want.seen.1, Some(1), "{mode:?} {script}: {want:?}");
                 let got = hang_up(shells, mode, true, &script);
-                if want != got {
+                if want.seen != got.seen {
                     bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
                 }
             }
@@ -860,11 +860,15 @@ fn a_trapped_hangup_does_not_end_the_shell() {
                 // bash is not the same each time: a signal near its `fork` can also run the
                 // trap in the child. So rush, which runs once, must do what the shell can do.
                 let mut wants = vec![want];
-                while !wants.contains(&got) && wants.len() < 3 {
+                let same = |wants: &[HangUp]| wants.iter().any(|w| w.seen == got.seen);
+                while !same(&wants) && wants.len() < 3 {
                     wants.push(hang_up(shells, mode, false, &script));
                 }
-                assert!(wants.iter().all(|w| w.1 == Some(0)), "{mode:?} {script}");
-                if !wants.contains(&got) {
+                assert!(
+                    wants.iter().all(|w| w.seen.1 == Some(0)),
+                    "{mode:?} {script}: {wants:?}"
+                );
+                if !same(&wants) {
                     bad.push(format!("{mode:?} {script}: {wants:?} {got:?}"));
                 }
             }
@@ -898,13 +902,123 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
     ] {
         let mode = Mode::Shim("zsh");
         let want = hang_up(&shells, mode, false, script);
-        assert_eq!(hang_up(&shells, mode, true, script), want, "{script}");
-        assert_eq!(want.1, Some(1), "{script}");
+        let got = hang_up(&shells, mode, true, script);
+        assert_eq!(got.seen, want.seen, "{script}: {want:?} {got:?}");
+        assert_eq!(want.seen.1, Some(1), "{script}: {want:?}");
     }
 }
 
-/// The output between `ready` and the end of the shell, and the status. `None`: it did not end.
-fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String, Option<i32>) {
+/// A hangup that the test sends too late says nothing about the shell, so the command runs
+/// again. One that is in time counts, whatever the shell does with it.
+#[test]
+fn only_a_hangup_in_time_counts() {
+    let Some(shells) = Shells::new("signal-hup-late") else {
+        return;
+    };
+    let (soon, late) = (Duration::from_millis(100), Duration::from_millis(1500));
+    let mode = Mode::Shim("zsh");
+    let trapped = "trap 'echo hup' HUP; echo ready; /bin/sleep 1.3; echo after $?";
+    for by_rush in [false, true] {
+        let pauses = Cell::new(0);
+        let first_late = || {
+            pauses.set(pauses.get() + 1);
+            if pauses.get() == 1 {
+                late
+            } else {
+                soon
+            }
+        };
+        let got = hang_up_after(&shells, mode, by_rush, trapped, first_late).unwrap();
+        assert_eq!(got.seen, ("hup\nafter 0\n".into(), Some(0)), "{got:?}");
+        assert!(pauses.get() > 1, "the late one counted: {got:?}");
+    }
+    // always too late: no result, and not for ever
+    let pauses = Cell::new(0);
+    let always_late = || {
+        pauses.set(pauses.get() + 1);
+        late
+    };
+    let sent = hang_up_after(&shells, mode, true, trapped, always_late).unwrap_err();
+    assert_eq!((sent.len(), pauses.get()), (TRIES, TRIES), "{sent:?}");
+    assert!(sent.iter().all(|s| s.after_ready >= late), "{sent:?}");
+    // a shell that does not react: the result is there, for the test to compare
+    let ignored = "trap '' HUP; echo ready; /bin/sleep 1.3; echo after $?";
+    let got = hang_up(&shells, mode, true, ignored);
+    assert_eq!(got.seen, ("after 0\n".into(), Some(0)), "{got:?}");
+}
+
+/// When the test sent the hangup.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    /// From the start of the shell until the test read `ready`.
+    ready: Duration,
+    /// From then until `kill` returned.
+    after_ready: Duration,
+}
+
+impl Sent {
+    /// The shell waited for its `sleep` when the signal came. The time counts from the start of
+    /// the shell: a busy machine can also delay the test before it reads `ready`. A command
+    /// without `sleep` waits until the signal comes.
+    fn in_time(&self, script: &str) -> bool {
+        let Some((_, rest)) = script.split_once("sleep ") else {
+            return true;
+        };
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.');
+        let secs = rest[..end.unwrap_or(rest.len())].parse().unwrap();
+        let margin = Duration::from_millis(200);
+        self.ready + self.after_ready + margin < Duration::from_secs_f64(secs)
+    }
+}
+
+#[derive(Debug)]
+struct HangUp {
+    /// The output between `ready` and the end of the shell, and the status. `None`: it did not
+    /// end.
+    seen: (String, Option<i32>),
+    sent: Sent,
+}
+
+/// How often a command runs when the hangup is too late.
+const TRIES: usize = 5;
+
+fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> HangUp {
+    // most often it waits now; when it does not yet, the result must be the same
+    let pause = || Duration::from_millis(100);
+    hang_up_after(shells, mode, by_rush, script, pause).unwrap_or_else(|sent| {
+        panic!(
+            "{mode:?} rush={by_rush} {script}: the test is too slow, no hangup in time: {sent:?}"
+        )
+    })
+}
+
+/// The first run with the hangup in time, or the times of all runs. Only the time decides:
+/// a result that is wrong is never a reason to run again.
+fn hang_up_after(
+    shells: &Shells,
+    mode: Mode,
+    by_rush: bool,
+    script: &str,
+    pause: impl Fn() -> Duration,
+) -> Result<HangUp, Vec<Sent>> {
+    let mut late = Vec::new();
+    while late.len() < TRIES {
+        let run = hang_up_once(shells, mode, by_rush, script, pause());
+        if run.sent.in_time(script) {
+            return Ok(run);
+        }
+        late.push(run.sent);
+    }
+    Err(late)
+}
+
+fn hang_up_once(
+    shells: &Shells,
+    mode: Mode,
+    by_rush: bool,
+    script: &str,
+    pause: Duration,
+) -> HangUp {
     // one of its own: what the last shell started can still wait for the other end
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let name = format!("fifo{}", RUNS.fetch_add(1, Ordering::Relaxed));
@@ -933,14 +1047,16 @@ fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String,
             Ok(())
         });
     }
+    let start = Instant::now();
     let mut child = cmd.spawn().unwrap();
     let mut out = child.stdout.take().unwrap();
     let mut ready = [0; 6];
     out.read_exact(&mut ready).unwrap();
-    // most often it waits now; when it does not yet, the result must be the same
-    std::thread::sleep(Duration::from_millis(100));
+    let ready = start.elapsed();
+    std::thread::sleep(pause);
     let pid = child.id() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let after_ready = start.elapsed() - ready;
     let end = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -967,7 +1083,10 @@ fn hang_up(shells: &Shells, mode: Mode, by_rush: bool, script: &str) -> (String,
         std::mem::forget(both);
     }
     let rest = &rest[..n.max(0) as usize];
-    (String::from_utf8_lossy(rest).into_owned(), status)
+    HangUp {
+        seen: (String::from_utf8_lossy(rest).into_owned(), status),
+        sent: Sent { ready, after_ready },
+    }
 }
 
 /// `rush -c` is no zsh: the hangup ends it, and `kill -l` is still the one of the system.

@@ -625,6 +625,23 @@ fn interactive_session_on_a_pty() {
     p.send("echo status=$?\r");
     p.expect("status=130");
     p.expect(P);
+    // `$$` is the shell of the session in a subshell, in each stage and in the background
+    let pid = p.pid;
+    p.send("(echo sub=$$; true); { echo stage=$$; true; } | cat; x=$(true; echo $$); echo x=$x\r");
+    p.expect(&format!("sub={pid}\r\nstage={pid}\r\nx={pid}\r\n"));
+    p.expect(P);
+    p.send("(echo bg=$$; true) & wait\r");
+    p.expect(&format!("bg={pid}\r\n"));
+    p.expect(P);
+    // Ctrl-C stops the trap of Ctrl-C when the trap has removed itself
+    p.send("trap 'echo in-trap; trap - INT; while :; do sleep 0.1; done' INT\r");
+    p.expect(P);
+    p.send("sh -c 'echo waiting; sleep 30'\r");
+    p.expect("\r\n\x1b]133;C\x07waiting");
+    p.send("\x03");
+    p.expect("in-trap\r\n");
+    p.send("\x03");
+    p.expect(P);
     // a syntax error does not end the session
     p.send("echo a | | b\r");
     p.expect("rush: ");

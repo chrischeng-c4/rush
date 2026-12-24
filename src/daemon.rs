@@ -28,7 +28,7 @@ mod imp {
     use crate::gcloud;
     use crate::gh;
     use crate::glab;
-    use crate::ipc::{self, Json};
+    use crate::ipc::{self, Json, Layer};
     use crate::sys;
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -107,6 +107,7 @@ mod imp {
         form: String,
         #[allow(dead_code)]
         exec_handoff: bool,
+        layer: Option<Layer>,
     }
 
     #[derive(Default)]
@@ -311,6 +312,7 @@ mod imp {
         fallback_bash_calls: u64,
         fallback_sh_calls: u64,
         blocked_calls: u64,
+        requests: Requests,
         total_cpu_us: u64,
         total_wall_us: u64,
         estimated_saved_cpu_us: u64,
@@ -357,6 +359,7 @@ mod imp {
                 fallback_bash_calls: 0,
                 fallback_sh_calls: 0,
                 blocked_calls: 0,
+                requests: Requests::default(),
                 total_cpu_us: 0,
                 total_wall_us: 0,
                 estimated_saved_cpu_us: 0,
@@ -527,8 +530,11 @@ mod imp {
                 ("top_fallbacks".into(), Json::Array(top_fallbacks_json)),
                 ("git_fallbacks".into(), Json::Array(git_fallbacks_json)),
             ]);
-            if let (Json::Object(fields), Some(result)) = (&mut summary, self.import) {
-                fields.push(("import".into(), Json::Str(result.into())));
+            if let Json::Object(fields) = &mut summary {
+                self.requests.write(fields);
+                if let Some(result) = self.import {
+                    fields.push(("import".into(), Json::Str(result.into())));
+                }
             }
             summary
         }
@@ -603,9 +609,15 @@ mod imp {
             let reason = ipc::redact_secrets(msg.get_str("reason").unwrap_or(""));
             let form = ipc::redact_secrets(msg.get_str("form").unwrap_or(""));
             let exec_handoff = msg.get_bool("exec").unwrap_or(false);
+            let layer = msg.get_str("layer").and_then(Layer::from_name);
 
             // If an earlier command for the same pid was never closed, finalize it first.
-            if let Some(prev) = self.active_cmds.remove(&pid) {
+            if let Some(mut prev) = self.active_cmds.remove(&pid) {
+                // The same request again: the process gave it to another shell, or the
+                // guard stopped it. How it ends is in the new record.
+                if layer == Some(Layer::Request) && prev.layer == layer {
+                    prev.layer = None;
+                }
                 self.finalize_cmd(prev, ts, 0, 0);
             }
 
@@ -640,6 +652,7 @@ mod imp {
                 reason,
                 form,
                 exec_handoff,
+                layer,
             };
 
             if exec_handoff {
@@ -749,6 +762,7 @@ mod imp {
                 }
             }
 
+            self.requests.record(&cmd);
             self.total_calls = self.total_calls.saturating_add(1);
             match cmd.route.as_str() {
                 "rush_inproc" => {
@@ -973,6 +987,7 @@ mod imp {
                     self.fallback_bash_calls = 0;
                     self.fallback_sh_calls = 0;
                     self.blocked_calls = 0;
+                    self.requests = Requests::default();
                     self.total_cpu_us = 0;
                     self.total_wall_us = 0;
                     self.estimated_saved_cpu_us = 0;
@@ -1093,6 +1108,7 @@ mod imp {
                     self.fallback_bash_calls = 0;
                     self.fallback_sh_calls = 0;
                     self.blocked_calls = 0;
+                    self.requests = Requests::default();
                     self.total_cpu_us = 0;
                     self.total_wall_us = 0;
                     self.estimated_saved_cpu_us = 0;

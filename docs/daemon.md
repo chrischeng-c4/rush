@@ -174,26 +174,52 @@ When native git gives a command to the official git, the client sends one more d
 | `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
-| `bare`, `hook`, `attributes` | A bare repository; a hook that git must run; a `.gitattributes` rule that can change the result |
+| `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree`, `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, `receive.*` or `transfer.*`); `config-file` is a file that rush cannot read |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
 | `panic` | A fault in native git |
+
+### Records of one tool request
+
+Claude Code starts one tool request through several shells, and each start of rush is one record. So `total_calls`, M1 and M2 count starts of rush, not requests ([#262](https://github.com/chrischeng-c4/rush/issues/262)). The client marks the start event with the part that the process has in the request, in the field `layer`:
+
+| `layer` | Process | Record |
+|---|---|---|
+| `request` | `rush-agent`, or a `zsh` or `bash` shim when `CLAUDE_CODE_SHELL_PREFIX` does not name rush, that gets the command of a tool request. Also the shim that `rush-agent` hands it to when no outer shell set the bypass: same PID, so still one request | One for each request |
+| `outer` | The `zsh`, `bash` or `sh` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell. The `bash` and `sh` shims do so when [the whole text is known](issues/020-claude-prefix-fallbacks.md#2026-12-24外層是-bash-或-sh284), and look at any other text with their usual rules | At most one for each request |
+| `bypass` | A shim that sees `RUSH_SHIM_BYPASS=1`. Mostly the second half of a fallback, when `SHELL` is the shim | None, or one or more |
+| absent | All other starts: a hook, the status line, a script, a shim that a tool starts, and every client before this field | |
+
+`status` and each window of `history` return the counts as `requests`:
+
+```json
+{"total":10,"rush_inproc":2,"rush_daemon":0,"rush_ext":6,"blocked":1,"fallback":1,"m1":90.0,"m2":20.0,"outer":10,"bypass":1}
+```
+
+- `total` is the sum of the five fields after it. `m1` and `m2` are the same shares as M1 and M2, but of `total`. `outer` and `bypass` are not in `total`. The login shell of the outer layer still starts for a request that counts as `rush_ext`.
+- The object is absent when the window has no record with a layer, for example with an old client or an old daemon. `rush stats` then shows `requests: N/A`. An old client is never counted as a request, so in a mixed period the shares are those of the new clients only.
+- M1, M2 and all other fields are as before. They still count every record.
+- A request that replaces itself keeps its PID. If a second record with `request` arrives for a PID whose first one is still open, the last one counts. A forked child, such as a subshell, sends no layer. The child that runs the request for `RUSH_AGENT_COMPARE=1` does.
+- When the guard stops the outer shell, the prefix never starts, so that record is a `blocked` request and not an `outer` one.
+- Two setups that Claude Code and Rusterm do not make count a request twice: a prefix that is another program and starts `rush-agent` as a child, and `RUSH_AGENT_COMPARE=1` without an outer shell while `SHELL` is the shim.
+- The field has one of three fixed names. The daemon ignores any other value. No command, path or argument is added.
+- The reason of the outer record of the `zsh` shim is `the outer shell of a tool request`. Before, it was `the form of the invocation is not known`. That one now means a form that rush cannot read, or an outer shell whose prefix is not rush.
 
 ### Interpreting CPU and route counters
 
 Use these counters to find work worth measuring under the [P0 agent performance policy](performance.md). Compare deltas over the same interval and check for daemon restarts or counter resets.
 
-- `total_calls` counts finalized Rush invocations. If another start arrives for the same PID, `record_start` finalizes the previous entry with zero CPU. A [single Claude request](issues/020-claude-prefix-fallbacks.md) can therefore produce three fallback entries while executing its command once. Session counters advance at start, so their sum can include calls still in progress.
+- `total_calls` counts finalized Rush invocations. If another start arrives for the same PID, `record_start` finalizes the previous entry with zero CPU. A [single Claude request](issues/020-claude-prefix-fallbacks.md) can therefore produce three fallback entries while executing its command once; [`requests`](#records-of-one-tool-request) counts it once. Session counters advance at start, so their sum can include calls still in progress.
 - `total_cpu_us` can include work done by child processes or the program that replaced Rush. It cannot isolate shell overhead. `total_wall_us` sums overlapping durations and can exceed the elapsed observation time.
 - `estimated_saved_cpu_us` uses fixed allowances per route in [`finalize_cmd`](../src/daemon.rs). Validate savings by measuring the same workload before and after a change. Include daemon CPU when work moves into the service.
 - Both daemon coverage percentages use `total_calls` as the denominator. M1 includes `rush_inproc`, `rush_daemon`, `rush_ext` and `blocked`. M2 includes `rush_inproc` and `rush_daemon`. The [roadmap](roadmap.md) also reports coverage over eligible command forms, which excludes some external tools.
-- Prioritize shell fallbacks. A direct call to Git or jq is a valid outcome. A `rush_ext` entry alone cannot identify every stage or child in a pipeline. Check the outer request, nested shims and blocked calls separately before reporting how many requests completed without a shell fallback.
+- Prioritize shell fallbacks. A direct call to Git or jq is a valid outcome. A `rush_ext` entry alone cannot identify every stage or child in a pipeline. To report how many requests completed without a shell, use [`requests`](#records-of-one-tool-request), not M1.
 
 ### RPC Schema (`rpc.sock` / `rpc.fifo`)
 
 - `{"op":"status"}` returns single-line JSON. The original fields are listed below. Protocol 2 adds build, state_ok, legacy, candidate, upgrading, active_commands and http_pending.
-  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`), [`git_fallbacks`](#why-native-git-left-a-command-to-git).
+  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`), [`git_fallbacks`](#why-native-git-left-a-command-to-git), and [`requests`](#records-of-one-tool-request) when there are any.
   A daemon that was started with `--import-state` also reports [`import`](#import-the-state-of-an-old-installation). Without the option the field is absent. Clients ignore unknown fields.
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.

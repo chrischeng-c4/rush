@@ -11,6 +11,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use common::daemon::wait_for_reply;
 use common::{run_in, Out, RUSH};
 
 const GIT: &str = "/usr/bin/git";
@@ -87,14 +88,16 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let daemon = Daemon(child);
-        wait(|| self.stats(&["--json"]).contains("\"active_commands\""));
+        let mut daemon = Daemon(child);
+        wait_for_reply(&mut daemon.0, &self.daemon);
         daemon
     }
 
     fn stats(&self, args: &[&str]) -> String {
         let args = [&["stats", "--dir", self.daemon.to_str().unwrap()], args].concat();
-        self.run(RUSH, &args, &[]).stdout
+        let out = self.run(RUSH, &args, &[]);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        out.stdout
     }
 
     /// The counts as `command reason count`, sorted.
@@ -264,6 +267,9 @@ fn each_reason_is_named() {
             "config-abbrev",
         ),
         ("filter.x.clean", "cat", "add .", "config-filter"),
+        ("core.worktree", "../..", "add .", "config-core-worktree"),
+        ("core.worktree", "none", "log", "config-core-worktree"),
+        ("core.bare", "true", "log", "bare"),
     ];
     for (key, value, command, reason) in cases {
         let f = Fixture::new();
@@ -272,6 +278,10 @@ fn each_reason_is_named() {
         let want = [format!("{name} {reason}")];
         assert_eq!(reason_of(&f, &format!("git {command}")), want, "{key}");
     }
+    // the folder of the `.git`, as in a submodule
+    let f = Fixture::new();
+    f.config("core.worktree", "..");
+    assert!(reason_of(&f, "git status --short").is_empty());
     // the output is no terminal, so `auto` changes nothing and rush keeps the command
     let f = Fixture::new();
     f.config("column.ui", "auto");
@@ -310,6 +320,8 @@ fn each_reason_is_named() {
         assert_eq!(reason_of(&f, &format!("git {command} ':!a'")), want);
     }
     fs::write(f.repo.join(".git/config"), "[core\n").unwrap();
+    assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
+    fs::write(f.repo.join(".git/config"), b"# \xe9\n").unwrap();
     assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
 }
 

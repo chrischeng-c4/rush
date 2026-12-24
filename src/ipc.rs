@@ -1077,6 +1077,55 @@ pub fn identity() -> Json {
         ("state_schema_version".into(), Json::Int(1)),
     ])
 }
+
+/// The part that a process has in a tool request of Claude Code. See "Records of one tool
+/// request" in docs/daemon.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// Gets the command of the request.
+    Request,
+    /// The shell that only starts the prefix.
+    Outer,
+    /// A shim that `RUSH_SHIM_BYPASS=1` tells to step aside.
+    Bypass,
+}
+
+impl Layer {
+    const ALL: [(Layer, &'static str); 3] = [
+        (Layer::Request, "request"),
+        (Layer::Outer, "outer"),
+        (Layer::Bypass, "bypass"),
+    ];
+
+    /// Only the daemon reads a layer, and it runs only on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn from_name(name: &str) -> Option<Layer> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(l, _)| *l)
+    }
+}
+
+/// The process that has a layer, and the index of the layer in its last two bits.
+static LAYER: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_layer(layer: Layer) {
+    let pid = unsafe { libc::getpid() } as u64;
+    LAYER.store(pid << 2 | layer as u64, Ordering::Relaxed);
+}
+
+/// The guard stops the command. In the outer shell this is the end of the request: the
+/// prefix does not start.
+pub fn end_outer() {
+    if layer_name(unsafe { libc::getpid() } as u32) == Some("outer") {
+        set_layer(Layer::Request);
+    }
+}
+
+/// `None` in a forked child: its records are not one more request.
+fn layer_name(pid: u32) -> Option<&'static str> {
+    let v = LAYER.load(Ordering::Relaxed);
+    (v >> 2 == u64::from(pid)).then(|| Layer::ALL[(v & 3) as usize].1)
+}
+
 pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: bool) -> u64 {
     let ts = mono_ns();
     let dir = daemon_dir(None);
@@ -1094,6 +1143,9 @@ pub fn send_telem_start(route: &str, reason: &str, form: &str, exec_handoff: boo
         ("form".into(), Json::Str(redact_secrets(form))),
         ("exec".into(), Json::Bool(exec_handoff)),
     ]);
+    if let (Json::Object(fields), Some(layer)) = (&mut msg, layer_name(pid)) {
+        fields.push(("layer".into(), Json::Str(layer.into())));
+    }
     let mut wire = msg.to_json_string();
     for key in ["form", "reason", "sid"] {
         if wire.len() < 512 {
@@ -1543,6 +1595,11 @@ pub fn run_stats_cli(args: &[String]) -> i32 {
     0
 }
 
+/// A share, or `N/A` when there was nothing to count.
+fn percent_text(j: &Json, key: &str) -> String {
+    j.get_f64(key).map_or("N/A".into(), |p| format!("{p:.1}%"))
+}
+
 pub fn empty_status_json() -> Json {
     Json::Object(vec![
         ("ok".into(), Json::Bool(true)),
@@ -1600,6 +1657,17 @@ fn print_human_stats(st: &Json) {
         "calls: total={total} inproc={inproc} daemon={daemon} ext={ext} fallback=(zsh:{fz} bash:{fb} sh:{fs}) blocked={blocked}"
     );
     let _ = writeln!(out, "rates: M1(no-shell)={m1:.1}%  M2(in-proc)={m2:.1}%");
+    if let Some(r) = st.get("requests") {
+        let n = |key: &str| r.get_u64(key).unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "requests: total={} inproc={} daemon={} ext={} fallback={} blocked={}  M1(no-shell)={}  M2(in-proc)={}  outer={} bypass={}",
+            n("total"), n("rush_inproc"), n("rush_daemon"), n("rush_ext"), n("fallback"),
+            n("blocked"), percent_text(r, "m1"), percent_text(r, "m2"), n("outer"), n("bypass")
+        );
+    } else {
+        out.push_str("requests: N/A\n");
+    }
     let _ = writeln!(
         out,
         "time:  cpu={cpu_ms:.1}ms  wall={wall_ms:.1}ms  est_saved_cpu={saved_ms:.1}ms"

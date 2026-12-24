@@ -54,7 +54,7 @@ rush 開箱即用：需要的設定越少越好，agent 不需要知道 rush 的
 
 效能工作按**同一期間受影響的呼叫次數 × 每次平均節省的 CPU time**排序，扣除其他路徑新增的成本。主機有多少核心會影響完成時間，累積 CPU 秒仍逐次加總。量測時分開記錄 CPU time、wall time 與吞吐量，方法見[量測與驗收](performance.md)。
 
-M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agent 請求或命令形式評估，daemon 的 `rush stats` 則按 Rush 呼叫計算。巢狀 shim 和被拒絕的命令要另查，見[統計口徑](daemon.md#interpreting-cpu-and-route-counters)。
+M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agent 請求或命令形式評估，daemon 的 `rush stats` 裡，M1、M2 按 Rush 啟動次數計算，`requests` 按工具請求計算，見[一次請求的紀錄](daemon.md#records-of-one-tool-request)。
 
 **M1 · 整條 agent 請求無須回退到 zsh、bash 或 sh 的比例。目標 100%，99% 是原試行里程碑。**
 - 2026-12-13 的歷史估計為 **≥ 58.3%**（6,000 筆 Bash call，只做路由、不執行，只算 zsh 路線）。測試資料夾裡缺的檔案被算成「未接手」。bash 與 sh 的路線當時未量測（見 019）。

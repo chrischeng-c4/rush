@@ -26,6 +26,7 @@
 use crate::agent_grep;
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
+use crate::ipc::Layer;
 use crate::parser;
 use crate::pattern;
 use crate::raw;
@@ -52,7 +53,7 @@ pub(crate) struct Invocation {
 }
 
 /// One shell word: bare (no quote, no space) or in single quotes.
-fn take_word(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     if let Some(rest) = s.strip_prefix('\'') {
         let end = rest.find('\'')?;
         return Some((rest[..end].to_string(), &rest[end + 1..]));
@@ -73,7 +74,7 @@ fn take_word(s: &str) -> Option<(String, &str)> {
 }
 
 /// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
-fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = s;
     loop {
@@ -510,7 +511,7 @@ fn strip_stdin_null_suffix(s: &str) -> Option<&str> {
         .or_else(|| s.strip_prefix(" </dev/null"))
 }
 
-fn parse_invocation(s: &str) -> Option<Invocation> {
+pub(crate) fn parse_invocation(s: &str) -> Option<Invocation> {
     let trimmed = s.trim_end_matches([' ', '\t', '\r', '\n']);
     let mut rest = trimmed;
     let mut snapshot = None;
@@ -3760,6 +3761,7 @@ pub fn blocked(reason: &str) -> ! {
 
 fn refuse(reason: &str, message: &str) -> ! {
     trace("blocked", reason);
+    crate::ipc::end_outer();
     crate::ipc::send_telem_start("blocked", reason, "", false);
     crate::ipc::send_telem_end(Some("blocked"), 0, 126);
     if !Diagnostic::GuardDenied(message).emit() {
@@ -4009,6 +4011,7 @@ pub fn run(inv: &OsStr) -> ! {
     if !is_bash_invocation(text) {
         run_direct_sh(text, inv);
     }
+    crate::ipc::set_layer(Layer::Request);
     let zsh = zsh_path(text);
     let parsed = match parse_invocation(text) {
         Some(p) => p,
@@ -4639,11 +4642,21 @@ fn check_dialect_parts(
 /// `parse_invocation` -> `load_index` -> `guard::check` -> `Check::whole` -> `execute_rush_prog`
 /// pipeline, falling back via `exec_real_shell` (never `hand_over`) so `RUSH_SHIM_BYPASS=1`
 /// and `"fallback_zsh"` telemetry are always preserved without recursion.
-fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
+///
+/// `outer` if the command only starts the prefix, which looks at the request itself.
+fn run_shim_claude_zsh(
+    raw: &[std::ffi::OsString],
+    text: &str,
+    parsed: Option<Invocation>,
+    outer: bool,
+) -> ! {
+    if outer {
+        exec_real_shell(Dialect::Zsh, raw, OUTER_REASON);
+    }
     if text.contains("/shell-snapshots/snapshot-bash-") {
         exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
     }
-    let Some(parsed) = parse_invocation(text) else {
+    let Some(parsed) = parsed else {
         exec_real_shell(Dialect::Zsh, raw, "the form of the invocation is not known");
     };
     if parsed
@@ -4797,8 +4810,22 @@ fn check_unrun(dialect: Dialect, text: &str, reason: &str) {
     }
 }
 
+/// The command starts rush as the prefix of Claude Code, so rush sees the tool request
+/// again after this shim.
+fn starts_prefix(text: &str) -> bool {
+    std::env::var_os("CLAUDE_CODE_SHELL_PREFIX").is_some_and(|p| {
+        let p = p.to_string_lossy();
+        ["rush-agent", "--agent-prefix"]
+            .iter()
+            .any(|name| p.contains(name) && text.contains(name))
+    })
+}
+
+const OUTER_REASON: &str = "the outer shell of a tool request";
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
+        crate::ipc::set_layer(Layer::Bypass);
         exec_real_shell(dialect, raw, "RUSH_SHIM_BYPASS=1");
     }
     // Parse `-c <cmd>`, `-lc <cmd>`, `-cl <cmd>`, `-l -c <cmd>`, or `-c -l <cmd>`
@@ -4833,8 +4860,18 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
     let cmd_str = &*raw::text(raw[i].as_bytes());
-    if dialect == Dialect::Zsh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
-        run_shim_claude_zsh(raw, cmd_str);
+    if dialect != Dialect::Zsh && raw.get(i + 1).is_none() && crate::agent_outer::is_known(cmd_str)
+    {
+        crate::ipc::set_layer(Layer::Outer);
+        exec_real_shell(dialect, raw, OUTER_REASON);
+    }
+    if dialect != Dialect::Sh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
+        let parsed = parse_invocation(cmd_str);
+        let outer = parsed.is_none() && starts_prefix(cmd_str);
+        crate::ipc::set_layer(if outer { Layer::Outer } else { Layer::Request });
+        if dialect == Dialect::Zsh {
+            run_shim_claude_zsh(raw, cmd_str, parsed, outer);
+        }
     }
     let prog = match if dialect == Dialect::Zsh {
         parser::parse_zsh(cmd_str)

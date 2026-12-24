@@ -137,7 +137,14 @@ pub struct Shell {
     pub replaced: Vec<[Option<i32>; 2]>,
     pub locals: Vec<Vec<(String, Option<Var>)>>,
     pub traps: HashMap<i32, String>,
+    /// The signals whose trap runs now, one bit for each.
+    running_traps: u32,
+    /// Those of them whose trap must run once more when it is over.
+    repeat_traps: u32,
+    /// Those that got another action while they run.
+    replaced_traps: u32,
     pub cmdsub_ran: bool,
+    /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
     pub reset_sigs: bool,
     pub optoff: usize,
@@ -237,6 +244,9 @@ impl Shell {
             replaced: Vec::new(),
             locals: Vec::new(),
             traps: HashMap::new(),
+            running_traps: 0,
+            repeat_traps: 0,
+            replaced_traps: 0,
             cmdsub_ran: false,
             pid: unsafe { libc::getpid() },
             reset_sigs: false,
@@ -698,15 +708,21 @@ impl Shell {
                     signal::reset(*sig, self.opts.zsh);
                 }
             }
+            if signal::any_pending() {
+                // they came to the parent, which runs its traps itself
+                signal::take_all().for_each(drop);
+            }
             signal::set_exit_trap(false);
             signal::release_hangup(held);
             self.traps.clear();
+            self.running_traps = 0;
+            self.repeat_traps = 0;
+            self.replaced_traps = 0;
             self.jobs.clear();
             self.job_table.clear();
             self.cur_pids.clear();
             self.interactive = false;
             self.job_ctl = false;
-            self.pid = unsafe { libc::getpid() };
         } else if pid < 0 {
             sys::err(&format!("fork: {}", sys::strerror(sys::errno())));
         } else if job {
@@ -1110,15 +1126,84 @@ impl Shell {
             return Err(Flow::Abort(128 + libc::SIGTSTP));
         }
         for sig in arrived {
-            if let Some(cmd) = self.traps.get(&sig).cloned() {
-                let st = self.last_status;
-                self.eval_str(&cmd)?;
-                self.last_status = st;
+            if self.traps.contains_key(&sig) {
+                if self.trap_waits(sig) {
+                    continue;
+                }
+                self.run_trap(sig)?;
             } else if sig == libc::SIGINT && self.interactive {
                 return Err(Flow::Abort(130));
             }
         }
         Ok(())
+    }
+
+    /// The trap of the signal runs already. It never starts inside itself: a trap that sends
+    /// its own signal would fill the stack. bash runs it once more when it is over. zsh does
+    /// that only for its own `kill` (`sent_to_itself`). It drops a signal of another process,
+    /// but for a new action that the trap has set, which starts at once.
+    fn trap_waits(&mut self, sig: i32) -> bool {
+        let bit = 1 << sig;
+        if self.running_traps & bit == 0 {
+            return false;
+        }
+        if !self.opts.zsh {
+            self.repeat_traps |= bit;
+        }
+        self.repeat_traps & bit != 0 || self.replaced_traps & bit == 0
+    }
+
+    /// Run the trap of a signal, and again if the signal came meanwhile.
+    fn run_trap(&mut self, sig: i32) -> Result<(), Flow> {
+        let bit = 1 << sig;
+        // zsh can run a new action inside the old one
+        let outer = (self.running_traps & bit, self.replaced_traps & bit);
+        let mut runs = 0;
+        // `return` in a trap ends the function in which the signal came, after the last run
+        let mut end = Ok(());
+        while let Some(cmd) = self.traps.get(&sig).cloned() {
+            let st = self.last_status;
+            self.running_traps |= bit;
+            self.replaced_traps &= !bit;
+            let r = self.eval_str(&cmd);
+            self.running_traps = self.running_traps & !bit | outer.0;
+            self.replaced_traps = self.replaced_traps & !bit | outer.1;
+            // it can also have come after the last command of the trap
+            let late = signal::take(sig) && !self.opts.zsh;
+            let repeat = late || self.repeat_traps & bit != 0;
+            self.repeat_traps &= !bit;
+            match r {
+                Ok(_) => self.last_status = st,
+                Err(Flow::Exit(st)) => return Err(Flow::Exit(st)),
+                Err(flow) => end = Err(flow),
+            }
+            if !repeat {
+                break;
+            }
+            if !self.traps.contains_key(&sig) {
+                // the trap has removed itself: the signal has its usual effect
+                unsafe { libc::raise(sig) };
+                self.check_hangup();
+                break;
+            }
+            runs += 1;
+            if runs == 3 && !self.opts.zsh {
+                // as bash: the next command runs first, so that the script comes to its end
+                signal::note(sig);
+                break;
+            }
+        }
+        end
+    }
+
+    /// The `kill` of the shell sent the signal to the shell.
+    pub fn sent_to_itself(&mut self, sig: i32) {
+        self.repeat_traps |= self.running_traps & 1 << sig;
+    }
+
+    /// `trap` gave the signal another action.
+    pub fn trap_replaced(&mut self, sig: i32) {
+        self.replaced_traps |= self.running_traps & 1 << sig;
     }
 
     // ---------- redirections ----------
@@ -1163,7 +1248,8 @@ impl Shell {
         let path = format!(
             "{}/rush-here-{}-{}",
             dir.trim_end_matches('/'),
-            self.pid,
+            // not `self.pid`: two subshells can be here at the same time
+            std::process::id(),
             self.heredoc_seq
         );
         let fd = sys::open(
@@ -1187,9 +1273,30 @@ impl Shell {
 
     /// Apply redirections. `Ok(None)` means one failed and the message is already printed.
     pub fn apply_redirs(&mut self, redirs: &[Redirect], save: bool) -> Result<Option<Saved>, Flow> {
+        self.apply_all(redirs, save, false)
+    }
+
+    /// `apply_redirs` for a program: the guard checks a here-document that a shell runs.
+    fn apply_redirs_of(
+        &mut self,
+        argv: &[String],
+        redirs: &[Redirect],
+        save: bool,
+    ) -> Result<Option<Saved>, Flow> {
+        let runs = self.opts.guard && !redirs.is_empty() && crate::guard::runs_input(argv);
+        self.apply_all(redirs, save, runs)
+    }
+
+    /// `runs`: the command runs what its standard input gives it.
+    fn apply_all(
+        &mut self,
+        redirs: &[Redirect],
+        save: bool,
+        runs: bool,
+    ) -> Result<Option<Saved>, Flow> {
         let mut saved: Saved = Vec::new();
         for r in redirs {
-            let ok = match self.apply_one(r, save, &mut saved) {
+            let ok = match self.apply_one(r, save, &mut saved, runs) {
                 Ok(ok) => ok,
                 Err(f) => {
                     self.restore(saved);
@@ -1204,7 +1311,13 @@ impl Shell {
         Ok(Some(saved))
     }
 
-    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<bool, Flow> {
+    fn apply_one(
+        &mut self,
+        r: &Redirect,
+        save: bool,
+        saved: &mut Saved,
+        runs: bool,
+    ) -> Result<bool, Flow> {
         let open_to =
             |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
                 let open = || sys::open(path, flags | libc::O_CLOEXEC, 0o666);
@@ -1347,6 +1460,11 @@ impl Shell {
                     zsh::put(outer);
                     text?
                 };
+                if runs && r.fd.unwrap_or(0) == 0 {
+                    if let Some(reason) = crate::guard::deny_input(&text) {
+                        crate::agent::blocked_at_run(&reason);
+                    }
+                }
                 let src = self.here_fd(&text);
                 if src < 0 {
                     sys::err("cannot create here-document");
@@ -2227,7 +2345,7 @@ impl Shell {
         }
         let save = mode != Mode::Exec;
         if argv[0] == "exec" {
-            if self.apply_redirs(&sc.redirs, false)?.is_none() {
+            if self.apply_redirs_of(&argv, &sc.redirs, false)?.is_none() {
                 return Ok(Launch::Done(1));
             }
             if argv.len() == 1 {
@@ -2306,7 +2424,7 @@ impl Shell {
             } else {
                 self.push_temp(&sc.assigns)?
             };
-            let saved = match self.apply_redirs(&sc.redirs, save) {
+            let saved = match self.apply_redirs_of(&argv, &sc.redirs, save) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.pop_temp(temp);
@@ -2329,7 +2447,7 @@ impl Shell {
         for (n, w) in &sc.assigns {
             temp.push((n.clone(), self.expand_str(w)?));
         }
-        let saved = match self.apply_redirs(&sc.redirs, save) {
+        let saved = match self.apply_redirs_of(&argv, &sc.redirs, save) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(Launch::Done(1)),
             // an error in a word of a redirection stops only an external command in zsh

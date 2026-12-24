@@ -133,6 +133,7 @@ impl DaemonState {
                 fallback_sh_calls,
                 fallback_bash_calls
             );
+            self.requests = Requests::read(&j);
             for f in rows(&j, "top_forms") {
                 let (Some(form), Some(route)) = (f.get_str("form"), f.get_str("route")) else {
                     continue;
