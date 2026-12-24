@@ -3,7 +3,8 @@
 use crate::arith::parse_int;
 use crate::parser;
 use crate::raw;
-use crate::shell::{catch_signal, Flow, Shell, Var, R};
+use crate::shell::{Flow, Shell, Var, R};
+use crate::signal;
 use crate::sys::{self, Io};
 use crate::zsh;
 use std::os::unix::ffi::OsStrExt;
@@ -406,10 +407,15 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             if sh.opts.zsh {
                 return Ok(zsh_kill(args));
             }
-            if !args.iter().any(|a| a.starts_with('%')) {
+            let (sig, rest) = match kill_signal(args, sh.opts.sh_echo) {
+                Ok(found) => found,
+                Err(e) => return fail("kill", &e),
+            };
+            if !rest.iter().any(|a| a.starts_with('%')) {
                 // no job is named: the system program does the work
                 let mut argv = vec!["kill".to_string()];
-                argv.extend(args.iter().cloned());
+                argv.extend(sig.map(|n| format!("-{n}")));
+                argv.extend(rest.iter().cloned());
                 return Ok(
                     match sh.spawn_external(&argv, &[], crate::shell::Mode::Wait) {
                         crate::shell::Launch::Done(s) => s,
@@ -417,25 +423,7 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
                     },
                 );
             }
-            let mut sig = libc::SIGTERM;
-            let mut rest = args;
-            if let Some(first) = rest.first() {
-                let name = if first == "-s" {
-                    rest = &rest[1..];
-                    rest.first().map(|s| s.as_str())
-                } else if first.starts_with('-') && first.len() > 1 {
-                    Some(&first[1..])
-                } else {
-                    None
-                };
-                if let Some(n) = name {
-                    sig = match kill_signal(n) {
-                        Some(s) => s,
-                        None => return fail("kill", &format!("{n}: unknown signal")),
-                    };
-                    rest = &rest[1..];
-                }
-            }
+            let sig = sig.unwrap_or(libc::SIGTERM);
             let mut st = 0;
             for t in rest {
                 let r = if t.starts_with('%') {
@@ -465,37 +453,104 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     }
 }
 
+/// The signal of `kill` as bash reads it, and the other arguments. `None`: no signal is
+/// named. `sh`: a name cannot have `SIG`.
+fn kill_signal(args: &[String], sh: bool) -> Result<(Option<i32>, &[String]), String> {
+    let (spec, rest) = match args {
+        [option, rest @ ..] if option == "-s" || option == "-n" => match rest {
+            [spec, rest @ ..] => (spec.as_str(), rest),
+            [] => return Err(format!("{option}: option requires an argument")),
+        },
+        [first, rest @ ..] if first != "-l" && first != "--" => match first.strip_prefix('-') {
+            Some(spec) => (spec, rest),
+            None => return Ok((None, args)),
+        },
+        _ => return Ok((None, args)),
+    };
+    let upper = spec.to_ascii_uppercase();
+    let name = match upper.strip_prefix("SIG") {
+        Some(name) if !sh => name,
+        _ => &upper,
+    };
+    let found = match upper.as_str() {
+        "EXIT" => Some(0),
+        _ => signal::digits(spec).or_else(|| signal::number(name)),
+    };
+    match found {
+        Some(n) => Ok((Some(n), rest)),
+        None => Err(format!("{spec}: invalid signal specification")),
+    }
+}
+
+/// The signal of `kill` as zsh reads it, and the other arguments. The number can be one that
+/// does not exist: the system tells that for each process.
+fn zsh_kill_signal(args: &[String]) -> Result<(i32, &[String]), String> {
+    let number = |digits: &str| {
+        let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        plain.then(|| digits.parse().unwrap_or(i32::MAX))
+    };
+    let (name, rest) = match args {
+        [option, rest @ ..] if option == "-s" || option == "-n" => {
+            let Some((value, rest)) = rest.split_first() else {
+                return Err(format!("{option}: argument expected"));
+            };
+            if option == "-n" {
+                let text = value.trim_start();
+                let sent = match text.strip_prefix('-') {
+                    // no signal has a number below 0
+                    Some(digits) => number(digits).map(|n| -n),
+                    None if text.is_empty() => Some(0),
+                    None => number(text.strip_prefix('+').unwrap_or(text)),
+                };
+                return match sent {
+                    Some(n) => Ok((n, rest)),
+                    None => Err(format!("invalid signal number: {value}")),
+                };
+            }
+            (value.as_str(), rest)
+        }
+        [first, rest @ ..] if first != "--" => match first.strip_prefix('-') {
+            Some(digits) if digits.starts_with(|c: char| c.is_ascii_digit()) => {
+                return match number(digits) {
+                    Some(n) => Ok((n, rest)),
+                    None => Err(format!("invalid signal number: {first}")),
+                };
+            }
+            Some(name) => (name, rest),
+            None => return Ok((libc::SIGTERM, args)),
+        },
+        _ => return Ok((libc::SIGTERM, args)),
+    };
+    if name.is_empty() {
+        return Err("-: signal name expected".into());
+    }
+    let upper = name.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match name {
+        "0" => Ok((0, rest)),
+        _ => match signal::number(name) {
+            Some(n) => Ok((n, rest)),
+            None => Err(format!("unknown signal: SIG{name}")),
+        },
+    }
+}
+
 /// `kill` as the builtin of zsh, with no job: Check gives `%n` to zsh.
 fn zsh_kill(args: &[String]) -> i32 {
-    let say = |m: String| zsh::say(Some("kill"), &m);
-    let mut sig = libc::SIGTERM;
-    let mut rest = args;
-    if let Some(first) = rest.first().map(|s| s.as_str()) {
-        let name = match first {
-            "--" => None,
-            "-s" | "-n" => {
-                rest = &rest[1..];
-                rest.first().map(|s| s.as_str())
+    let say = |m: String| zsh::err(Some("kill"), &m, &format!("kill: {m}"));
+    let (sig, mut rest) = match zsh_kill_signal(args) {
+        Ok(found) => found,
+        Err(e) => {
+            let unknown = e.starts_with("unknown signal");
+            say(e);
+            if unknown {
+                say("type kill -l for a list of signals".into());
             }
-            a if a.len() > 1 && a.starts_with('-') => Some(&a[1..]),
-            _ => None,
-        };
-        if let Some(n) = name {
-            sig = match kill_signal(n) {
-                Some(s) => s,
-                None => {
-                    let n = n.to_ascii_uppercase();
-                    let n = n.strip_prefix("SIG").unwrap_or(&n);
-                    say(format!("unknown signal: SIG{n}"));
-                    say("type kill -l for a list of signals".into());
-                    return 1;
-                }
-            };
-            rest = &rest[1..];
+            return 1;
         }
-        if rest.first().is_some_and(|a| a == "--") {
-            rest = &rest[1..];
-        }
+    };
+    if rest.first().is_some_and(|a| a == "--" || a == "-") {
+        rest = &rest[1..];
     }
     if rest.is_empty() {
         say("not enough arguments".into());
@@ -503,19 +558,20 @@ fn zsh_kill(args: &[String]) -> i32 {
     }
     let mut failed = 0;
     for t in rest {
-        match t.parse::<i32>() {
-            Ok(pid) => {
-                if unsafe { libc::kill(pid, sig) } != 0 {
-                    let e = zsh::errno_text(sys::errno());
-                    say(format!("kill {pid} failed: {e}"));
-                    failed += 1;
-                }
-            }
-            Err(_) => {
-                say(format!("illegal pid: {t}"));
-                failed += 1;
-            }
+        let digits = t.strip_prefix('-').unwrap_or(t);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            say(format!("illegal pid: {t}"));
+            failed += 1;
+            continue;
         }
+        let error = match t.parse::<i32>() {
+            Ok(pid) if unsafe { libc::kill(pid, sig) } == 0 => continue,
+            Ok(_) => sys::errno(),
+            // no process has a number that is so large
+            Err(_) => libc::ESRCH,
+        };
+        say(format!("kill {t} failed: {}", zsh::errno_text(error)));
+        failed += 1;
     }
     failed
 }
@@ -2067,50 +2123,32 @@ fn read(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
 
 // ---------- trap ----------
 
-/// A signal for `kill`: the names `trap` knows, and the ones that act on jobs.
-fn kill_signal(s: &str) -> Option<i32> {
-    let up = s.to_ascii_uppercase();
-    match up.strip_prefix("SIG").unwrap_or(&up) {
-        "KILL" => Some(libc::SIGKILL),
-        "STOP" => Some(libc::SIGSTOP),
-        "TSTP" => Some(libc::SIGTSTP),
-        "CONT" => Some(libc::SIGCONT),
-        _ => sig_number(s).filter(|n| *n > 0),
+/// The signal that `trap` names. zsh takes only capital letters.
+fn trap_signal(s: &str, zsh: bool) -> Option<i32> {
+    let upper = s.to_ascii_uppercase();
+    let s = if zsh { s } else { &upper };
+    match s {
+        "EXIT" => Some(0),
+        "SIGEXIT" if zsh => Some(0),
+        _ => signal::digits(s).or_else(|| signal::number(s.strip_prefix("SIG").unwrap_or(s))),
     }
 }
 
-fn sig_number(s: &str) -> Option<i32> {
-    if let Ok(n) = s.parse::<i32>() {
-        return if (0..32).contains(&n) { Some(n) } else { None };
-    }
-    let up = s.to_ascii_uppercase();
-    let n = up.strip_prefix("SIG").unwrap_or(&up);
-    Some(match n {
-        "EXIT" => 0,
-        "HUP" => libc::SIGHUP,
-        "INT" => libc::SIGINT,
-        "QUIT" => libc::SIGQUIT,
-        "TERM" => libc::SIGTERM,
-        "USR1" => libc::SIGUSR1,
-        "USR2" => libc::SIGUSR2,
-        "PIPE" => libc::SIGPIPE,
-        "ALRM" => libc::SIGALRM,
-        _ => return None,
-    })
-}
-
-fn sig_name(n: i32) -> String {
-    match n {
-        0 => "EXIT".into(),
-        libc::SIGHUP => "HUP".into(),
-        libc::SIGINT => "INT".into(),
-        libc::SIGQUIT => "QUIT".into(),
-        libc::SIGTERM => "TERM".into(),
-        libc::SIGUSR1 => "USR1".into(),
-        libc::SIGUSR2 => "USR2".into(),
-        libc::SIGPIPE => "PIPE".into(),
-        libc::SIGALRM => "ALRM".into(),
-        n => n.to_string(),
+/// Make the system do with the signal what its trap says. `None`: there is no trap.
+fn act_on_signal(sh: &Shell, n: i32, action: Option<&str>) {
+    let zsh = sh.opts.zsh;
+    match (n, action) {
+        (0, _) => signal::set_exit_trap(action.is_some()),
+        // The shell must see its children end, and no trap runs for one that it waits for.
+        (libc::SIGCHLD, _) => {}
+        // the actions for the keys belong to the control of the jobs
+        (_, _) if sh.interactive && signal::IGNORED_AT_THE_PROMPT[1..].contains(&n) => {}
+        (_, Some("")) => signal::ignore(n),
+        (libc::SIGWINCH, Some(_)) if zsh => {}
+        (_, Some(_)) => signal::catch(n),
+        (libc::SIGINT | libc::SIGWINCH, None) if sh.interactive => signal::catch(n),
+        (libc::SIGQUIT, None) if sh.interactive => signal::ignore(n),
+        (_, None) => signal::reset(n, zsh),
     }
 }
 
@@ -2122,8 +2160,11 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     if args.is_empty() || args[0] == "-p" {
         let mut list: Vec<(&i32, &String)> = sh.traps.iter().collect();
         list.sort();
+        // bash writes `SIG`, and zsh and sh do not
+        let bash = !sh.opts.zsh && !sh.opts.sh_echo;
         for (n, c) in list {
-            io.text(&format!("trap -- {} {}\n", quote(c), sig_name(*n)));
+            let sig = if bash && *n > 0 { "SIG" } else { "" };
+            io.text(&format!("trap -- {} {sig}{}\n", quote(c), signal::name(*n)));
         }
         return Ok(0);
     }
@@ -2137,40 +2178,22 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     };
     let mut st = 0;
     for s in sigs {
-        let n = match sig_number(s) {
-            Some(n) => n,
-            None => {
-                sys::err(&format!("trap: {s}: signal not supported"));
-                st = 1;
-                continue;
+        let Some(n) = trap_signal(s, sh.opts.zsh) else {
+            if sh.opts.zsh {
+                // zsh stops here
+                let m = format!("undefined signal: {s}");
+                zsh::err(Some("trap"), &m, &format!("trap: {m}"));
+                return Ok(1);
             }
+            sys::err(&format!("trap: {s}: invalid signal specification"));
+            st = 1;
+            continue;
         };
         match action {
-            Some(cmd) => {
-                sh.traps.insert(n, cmd.to_string());
-                if n > 0 {
-                    if cmd.is_empty() {
-                        unsafe {
-                            libc::signal(n, libc::SIG_IGN);
-                        }
-                    } else {
-                        catch_signal(n);
-                    }
-                }
-            }
-            None => {
-                sh.traps.remove(&n);
-                if n > 0 {
-                    if sh.interactive && n == libc::SIGINT {
-                        catch_signal(n);
-                    } else {
-                        unsafe {
-                            libc::signal(n, libc::SIG_DFL);
-                        }
-                    }
-                }
-            }
-        }
+            Some(cmd) => sh.traps.insert(n, cmd.to_string()),
+            None => sh.traps.remove(&n),
+        };
+        act_on_signal(sh, n, action);
     }
     Ok(st)
 }
@@ -2567,6 +2590,30 @@ mod tests {
         assert_eq!(ok(setopt_zsh(&mut sh, &sv(&["no_such_opt"]))), 1);
     }
 
+    /// Forms that no test may run: read wrongly, they would name a group or every process.
+    #[test]
+    fn a_negative_number_is_a_signal_and_no_process() {
+        let args = sv(&["-n", "-1", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((-1, &args[2..])));
+        assert_eq!(
+            kill_signal(&args, false),
+            Err("-1: invalid signal specification".into())
+        );
+        let args = sv(&["-s", "-9", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Err("unknown signal: SIG-9".into()));
+        assert_eq!(
+            kill_signal(&args, true),
+            Err("-9: invalid signal specification".into())
+        );
+        let args = sv(&["-1", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((1, &args[1..])));
+        assert_eq!(kill_signal(&args, false), Ok((Some(1), &args[1..])));
+        // without a signal every word is a process
+        let args = sv(&["--", "-1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((libc::SIGTERM, &args[..])));
+        assert_eq!(kill_signal(&args, false), Ok((None, &args[..])));
+    }
+
     #[test]
     fn builtins_printf_test_dirs_history_source_type_trap_getopts_and_which() {
         let dir = temp_dir("misc");
@@ -2729,7 +2776,7 @@ mod tests {
         let _ = sh.set_var("PATH", ":/:/bin".into());
         assert_eq!(ok(zsh_which(&sh, &sv(&["sh"]), &mut io)), 0);
 
-        // `trap` & `sig_name`
+        // `trap` & `signal::name`
         for s in [
             0,
             libc::SIGHUP,
@@ -2742,7 +2789,7 @@ mod tests {
             libc::SIGALRM,
             99,
         ] {
-            assert!(!sig_name(s).is_empty());
+            assert!(!signal::name(s).is_empty());
         }
         assert_eq!(
             ok(run(

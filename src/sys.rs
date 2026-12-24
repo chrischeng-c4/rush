@@ -56,7 +56,11 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n < 0 && errno() == libc::EINTR {
+            crate::signal::leave_if_hung_up();
             continue;
+        }
+        if n == 0 {
+            crate::signal::leave_if_hung_up();
         }
         return n;
     }
@@ -150,6 +154,8 @@ fn open_c(c: &CStr, flags: i32, mode: u32) -> i32 {
     loop {
         let fd = unsafe { libc::open(c.as_ptr(), flags, mode as libc::c_uint) };
         if fd < 0 && errno() == libc::EINTR {
+            // the other end of a fifo
+            crate::signal::leave_if_hung_up();
             continue;
         }
         return fd;
@@ -271,7 +277,8 @@ impl Io {
                 (link.filter)(&mut self.buf, eof, &mut link.out)
             })) {
                 Ok(status) => status,
-                Err(_) => {
+                Err(panic) => {
+                    crate::signal::pass_on(panic);
                     err("pipeline: internal error");
                     Some(1)
                 }

@@ -120,8 +120,9 @@ pub(super) fn switch_existing_branch(
                 let _ = writeln!(message, "\t{line}");
             }
             if work.signals.will_end_rush() {
-                // rush ends before it prints the result
+                // rush can end before it prints the result
                 let _ = std::io::stderr().write_all(message.as_bytes());
+                message.clear();
             }
         }
         return err_res(128, Vec::new(), message.into_bytes());
