@@ -11,6 +11,7 @@ use std::process::{Child, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use common::daemon::wait_for_reply;
 use common::{StandIns, DANGEROUS, RUSH};
 
 /// In every argument, path and name that must not be recorded.
@@ -115,20 +116,17 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        // before it listens, `stats` shows the last snapshot of the daemon before it
-        let pid = format!("\"daemon_pid\":{},", child.id());
-        let daemon = Daemon(child);
-        wait(|| {
-            let json = self.stats(&["--json"]);
-            json.contains(&pid) && json.contains("\"active_commands\"")
-        });
+        let mut daemon = Daemon(child);
+        wait_for_reply(&mut daemon.0, &self.root.join("d"));
         daemon
     }
 
     fn stats(&self, args: &[&str]) -> String {
         let dir = self.path("d");
         let args = [&["stats", "--dir", &dir], args].concat();
-        String::from_utf8(self.run(RUSH, &args, &[]).stdout).unwrap()
+        let out = self.run(RUSH, &args, &[]);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 
     /// The counts of `requests` that are not zero, as `name=count`.
