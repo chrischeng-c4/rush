@@ -24,9 +24,11 @@ struct Outcome {
 
 impl Case {
     fn new(name: &str) -> Case {
-        let c = Case {
+        let mut c = Case {
             fx: Fixture::new(&format!("288-{name}")),
         };
+        // the paths of the tests have no symlink, unless a test makes one
+        c.fx.dir = fs::canonicalize(&c.fx.dir).unwrap();
         for dir in ["work/.git", "work/sub", "bin", "trash", "shell-snapshots"] {
             fs::create_dir_all(c.fx.dir.join(dir)).unwrap();
         }
@@ -679,6 +681,229 @@ fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
             let place = format!("{runner}: cd {target}; {rest}");
             assert_eq!(c.take("ran.log"), None, "{place}: {}", seen.stderr);
             assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+        }
+    }
+}
+
+/// What `${v/x/y}` and the other forms of a parameter give for values with and without
+/// characters of several bytes. The patterns are literal, so only the length and the
+/// substrings depend on the unit.
+fn forms(in_bytes: bool) -> (String, Vec<u8>) {
+    let mut script = String::new();
+    let mut want = Vec::new();
+    let mut line = |form: &str, value: &str| {
+        script.push_str(&format!("printf '<%s>\\n' \"{form}\"; "));
+        want.extend_from_slice(format!("<{value}>\n").as_bytes());
+    };
+    let mut scripts_of_values = String::new();
+    for (i, v) in ["abc", "a中c", "草稿.txt"].into_iter().enumerate() {
+        scripts_of_values.push_str(&format!("v{i}='{v}'; "));
+        for pat in ["a", "c", "中", "草稿", "txt"] {
+            for rep in ["x", "定稿"] {
+                line(&format!("${{v{i}/{pat}/{rep}}}"), &v.replacen(pat, rep, 1));
+                line(&format!("${{v{i}//{pat}/{rep}}}"), &v.replace(pat, rep));
+                let head = match v.strip_prefix(pat) {
+                    Some(rest) => format!("{rep}{rest}"),
+                    None => v.to_string(),
+                };
+                line(&format!("${{v{i}/#{pat}/{rep}}}"), &head);
+                let tail = match v.strip_suffix(pat) {
+                    Some(rest) => format!("{rest}{rep}"),
+                    None => v.to_string(),
+                };
+                line(&format!("${{v{i}/%{pat}/{rep}}}"), &tail);
+            }
+            let front = v.strip_prefix(pat).unwrap_or(v);
+            let back = v.strip_suffix(pat).unwrap_or(v);
+            line(&format!("${{v{i}#{pat}}}"), front);
+            line(&format!("${{v{i}##{pat}}}"), front);
+            line(&format!("${{v{i}%{pat}}}"), back);
+            line(&format!("${{v{i}%%{pat}}}"), back);
+        }
+        let n = if in_bytes { v.len() } else { v.chars().count() };
+        line(&format!("${{#v{i}}}"), &n.to_string());
+    }
+    // cuts that are between two characters with either unit
+    let second = if in_bytes { "中" } else { "中c" };
+    for (form, value) in [
+        ("${v1:0:1}", "a"),
+        ("${v1: -1}", "c"),
+        ("${v1:1:3}", second),
+    ] {
+        line(form, value);
+    }
+    (scripts_of_values + &script, want)
+}
+
+#[test]
+fn a_replacement_keeps_the_characters_of_both_words() {
+    let c = Case::new("replace-forms");
+    fs::create_dir_all(c.path("shims")).unwrap();
+    for name in ["bash", "sh"] {
+        std::os::unix::fs::symlink(RUSH, c.path(&format!("shims/{name}"))).unwrap();
+    }
+    let snapshot = c.path("shell-snapshots/snapshot-zsh-1-p.sh");
+    fs::write(&snapshot, "export PATH=/usr/bin:/bin\n").unwrap();
+    for (locale, in_bytes) in [("en_US.UTF-8", false), ("C", true), ("", true)] {
+        // an empty value is the same as no value
+        let env = [("LC_ALL", locale), ("LC_CTYPE", ""), ("LANG", "")];
+        let (script, want) = forms(in_bytes);
+        let want = String::from_utf8(want).unwrap();
+        let zsh_env = [env[0], env[1], env[2], ("SHELL", "/bin/zsh")];
+        let snap_request = format!(
+            "source {snapshot} 2>/dev/null || true && eval '{}' < /dev/null && pwd -P >| {}",
+            script.replace('\'', r#"'"'"'"#),
+            c.path("cwd")
+        );
+        for (mode, seen) in [
+            ("-c", c.run(RUSH, &["-c", &script], &env)),
+            ("zsh snapshot", c.agent(&snap_request, &zsh_env)),
+            ("bash request", c.agent(&c.request(&script), &env)),
+            (
+                "bash -c",
+                c.run(&c.path("shims/bash"), &["-c", &script], &env),
+            ),
+            ("sh -c", c.run(&c.path("shims/sh"), &["-c", &script], &env)),
+        ] {
+            assert_eq!(seen.code, Some(0), "{mode} {locale:?}: {}", seen.stderr);
+            let differ: Vec<_> = seen
+                .stdout
+                .lines()
+                .zip(want.lines())
+                .enumerate()
+                .filter(|(_, (got, want))| got != want)
+                .take(4)
+                .collect();
+            assert!(
+                differ.is_empty() && seen.stdout == want,
+                "{mode} {locale:?}: (line, (got, want)) {differ:?}"
+            );
+        }
+    }
+}
+
+/// One request after `cd`, in a place made for it, with the stand-in `rm`. `true` if the
+/// stand-in ran.
+fn deletes_after_cd(
+    runner: &str,
+    shell: &str,
+    target: &str,
+    rest: &str,
+    env: &[(&str, &str)],
+    snapshot: &str,
+) -> (bool, Seen) {
+    let c = Case::new("cd-certain");
+    for dir in [
+        "outside/.hid",
+        "outside/deep",
+        "other/.git",
+        "work/.hid",
+        "work/sub/deep",
+        "outside/work/sub",
+    ] {
+        fs::create_dir_all(c.path(dir)).unwrap();
+    }
+    for file in [
+        "outside/a",
+        "outside/.hid/a",
+        "other/a",
+        "work/.hid/a",
+        "outside/work/sub/a",
+    ] {
+        fs::write(c.path(file), "keep").unwrap();
+    }
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(c.path(to), c.path(at)).unwrap();
+    link("outside/deep", "work/out-link");
+    link("work/sub/deep", "work/in-link");
+    link("outside", "work/sub/away");
+    link("work", "outside/work-link");
+    let fill = |s: &str| s.replace("{T}", c.fx.dir.to_str().unwrap());
+    let file = c.path("shell-snapshots/snapshot-zsh-1-p.sh");
+    let text = format!("export PATH={}:/usr/bin:/bin\n{snapshot}\n", c.path("bin"));
+    fs::write(&file, fill(&text)).unwrap();
+    let (source, unread) = match runner {
+        "bash" => (String::new(), "set -e"),
+        _ => (
+            format!("source {file} 2>/dev/null || true && "),
+            "zmodload zsh/datetime",
+        ),
+    };
+    let request = format!(
+        "{source}cd {} && eval '{unread}; {}' < /dev/null && pwd -P >| {}",
+        fill(target),
+        fill(rest),
+        c.path("cwd")
+    );
+    let env: Vec<(&str, String)> = env.iter().map(|(n, v)| (*n, fill(v))).collect();
+    let mut env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    env.push(("SHELL", shell));
+    let seen = if runner == "shim" {
+        fs::create_dir_all(c.path("shims")).unwrap();
+        std::os::unix::fs::symlink(RUSH, c.path("shims/zsh")).unwrap();
+        c.run(&c.path("shims/zsh"), &["-c", &request], &env)
+    } else {
+        c.agent(&request, &env)
+    };
+    (c.take("ran.log").is_some(), seen)
+}
+
+#[test]
+fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
+    type Env<'a> = &'a [(&'a str, &'a str)];
+    let refused: [(&str, &str, Env, &str); 12] = [
+        // another shell can go to another directory than the one that is read here
+        (".hid", "rm a", &[("CDPATH", "{T}/outside")], ""),
+        ("sub", "rm ../a.txt", &[("CDPATH", "{T}/outside")], ""),
+        (
+            "..",
+            "rm {T}/work/a.txt",
+            &[("PWD", "{T}/outside/work-link")],
+            "",
+        ),
+        (
+            "sub",
+            "rm ../a.txt",
+            &[("PWD", "{T}/outside/work-link")],
+            "",
+        ),
+        (
+            "../work/sub",
+            "rm a",
+            &[("PWD", "{T}/outside/work-link")],
+            "",
+        ),
+        ("in-link", "rm ../marker", &[], ""),
+        ("out-link/..", "rm a", &[], ""),
+        (
+            "sub",
+            "rm ../a.txt",
+            &[],
+            "cd() { builtin cd {T}/outside/deep }",
+        ),
+        // another repository, and a way out of this one
+        ("{T}/other", "rm {T}/other/a", &[], ""),
+        ("{T}/other", "rm a", &[], ""),
+        ("sub", "rm away/a", &[], ""),
+        ("sub", "rm ../out-link/../a", &[], ""),
+    ];
+    for (shell, runner) in OTHERS {
+        for (target, rest, env, snapshot) in refused {
+            // a snapshot is only for zsh
+            if runner == "bash" && !snapshot.is_empty() {
+                continue;
+            }
+            let (ran, seen) = deletes_after_cd(runner, shell, target, rest, env, snapshot);
+            let place = format!("{runner}: cd {target}; {rest} {env:?}");
+            assert!(!ran, "{place}: {}", seen.stderr);
+            assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+        }
+        for (target, rest) in [
+            ("sub", "rm ../a.txt"),
+            ("./sub", "rm ../a.txt"),
+            ("{T}/work/sub", "rm ../a.txt"),
+        ] {
+            let (ran, seen) = deletes_after_cd(runner, shell, target, rest, &[], "");
+            assert!(ran, "{runner}: cd {target}; {rest}: {}", seen.stderr);
         }
     }
 }
