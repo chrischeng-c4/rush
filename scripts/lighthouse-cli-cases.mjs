@@ -194,6 +194,8 @@ const chromeFlagCases = [
   ['--a=true'], ['--a=false'], ['--a true'], ['--a false'], ['--no-sandbox'], ['--no-a --a'],
   ['--window-size=1350,940'], ['--camelCase=1 --kebab-case=2'], ['--headless=false'],
   ['--_=x --a'], ['--a=1 --b=2 --a=3'], ['--lang=\u4e2d\u6587'],
+  // `.` of a regular expression ends at a line break.
+  ['--headless\n--no-sandbox'], ['--a\nb=c x'], ['--a=x\ny'], ["'--a\n--b'"], ['--\na'], ['---\n'],
 ];
 
 async function chromeFlags() {

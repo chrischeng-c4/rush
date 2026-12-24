@@ -76,5 +76,11 @@
 {"values":["--headless=false"],"flags":["--headless=false","--enable-features=DevToolsWebMCPSupport"]},
 {"values":["--_=x --a"],"flags":["--a","--enable-features=DevToolsWebMCPSupport"]},
 {"values":["--a=1 --b=2 --a=3"],"flags":["--a=1,3","--b=2","--enable-features=DevToolsWebMCPSupport"]},
-{"values":["--lang=中文"],"flags":["--lang=中文","--enable-features=DevToolsWebMCPSupport"]}
+{"values":["--lang=中文"],"flags":["--lang=中文","--enable-features=DevToolsWebMCPSupport"]},
+{"values":["--headless\n--no-sandbox"],"flags":["--headless","--enable-features=DevToolsWebMCPSupport"]},
+{"values":["--a\nb=c x"],"flags":["--a=x","--enable-features=DevToolsWebMCPSupport"]},
+{"values":["--a=x\ny"],"flags":["--a=x\ny","--enable-features=DevToolsWebMCPSupport"]},
+{"values":["'--a\n--b'"],"flags":["--enable-features=DevToolsWebMCPSupport"]},
+{"values":["--\na"],"flags":["--enable-features=DevToolsWebMCPSupport"]},
+{"values":["---\n"],"flags":["--enable-features=DevToolsWebMCPSupport"]}
 ]

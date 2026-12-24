@@ -227,3 +227,50 @@ pub(super) fn exit_of(pid: libc::pid_t) -> Option<String> {
 fn ended(pid: libc::pid_t) -> bool {
     exit_of(pid).is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+
+    fn pipe() -> (std::fs::File, std::fs::File) {
+        let (read, write) = std::io::pipe().unwrap();
+        (OwnedFd::from(read).into(), OwnedFd::from(write).into())
+    }
+
+    /// Official Lighthouse goes on after some timeouts, so the pipe must stay usable.
+    #[test]
+    fn a_command_that_timed_out_half_sent_does_not_break_the_next_one() {
+        let (mut chrome_reads, to) = pipe();
+        let (from, mut chrome_writes) = pipe();
+        // Not a child of this process: it counts as running.
+        let mut cdp = Cdp::new(to, from, unsafe { libc::getpid() });
+        let long = "x".repeat(1 << 20);
+        let params = Json::Object(vec![("s".into(), Json::Str(long.clone()))]);
+        let first = cdp.call("First", params, Duration::from_millis(100));
+        assert!(matches!(first, Err(Error::Timeout(m)) if m == "First"));
+        let chrome = std::thread::spawn(move || {
+            let mut input = Vec::new();
+            let mut chunk = [0u8; 65536];
+            while input.iter().filter(|&&b| b == 0).count() < 2 {
+                let n = chrome_reads.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                input.extend_from_slice(&chunk[..n]);
+            }
+            chrome_writes
+                .write_all(b"{\"id\":1,\"result\":1}\0{\"id\":2,\"result\":2}\0")
+                .unwrap();
+            input
+        });
+        let second = cdp.call("Second", Json::Null, Duration::from_secs(20));
+        assert_eq!(second.unwrap(), Json::Int(2));
+        let sent = chrome.join().unwrap();
+        let sent: Vec<Json> = sent
+            .split(|&b| b == 0)
+            .filter(|m| !m.is_empty())
+            .map(|m| Json::parse(std::str::from_utf8(m).unwrap()).unwrap())
+            .collect();
+        assert_eq!(sent[0].get("params").unwrap().get_str("s"), Some(&*long));
+        assert_eq!(sent[1].get_str("method"), Some("Second"));
+    }
+}

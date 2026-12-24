@@ -217,9 +217,13 @@ fn fails(out: &Output, needle: &str) {
     assert!(stderr.contains(needle), "{stderr}");
 }
 
-/// `DEFAULT_FLAGS` of chrome-launcher 1.2.3.
+/// Chrome makes a copy of its app that it removes only when it closes by itself, so rush adds
+/// this to the `--disable-features` that counts: the last one.
+const NO_CLONE: &str = ",MacAppCodeSignClone";
+
+/// `DEFAULT_FLAGS` of chrome-launcher 1.2.3, and the feature of `NO_CLONE`.
 const DEFAULTS: &[&str] = &[
-    "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,CertificateTransparencyComponentUpdater,AutofillServerCommunication,PrivacySandboxSettings4",
+    "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,CertificateTransparencyComponentUpdater,AutofillServerCommunication,PrivacySandboxSettings4,MacAppCodeSignClone",
     "--disable-extensions",
     "--disable-component-extensions-with-background-pages",
     "--disable-background-networking",
@@ -307,6 +311,7 @@ fn the_default_flags_can_be_left_out() {
         [
             "--remote-debugging-pipe",
             "--user-data-dir=<DIR>",
+            "--disable-features=MacAppCodeSignClone",
             "--a",
             WEBMCP,
             "about:blank"
@@ -368,7 +373,16 @@ fn chrome_flags_are_split_as_official_lighthouse_does() {
         let args: Vec<&str> = args.split_terminator('\0').collect();
         let from = args.iter().position(|a| a.starts_with("--user-data-dir="));
         let got = from.map(|from| &args[from + 1..args.len() - 1]);
-        if got.map(|g| g.iter().map(|a| a.to_string()).collect::<Vec<_>>()) != Some(flags.clone()) {
+        let last = args
+            .iter()
+            .rfind(|a| a.starts_with("--disable-features"))
+            .is_some_and(|a| a.ends_with(NO_CLONE));
+        let plain = got.map(|g| {
+            g.iter()
+                .map(|a| a.strip_suffix(NO_CLONE).unwrap_or(a).to_string())
+                .collect::<Vec<_>>()
+        });
+        if !last || plain != Some(flags.clone()) {
             failures.push(format!("{values:?}: {got:?}, want {flags:?}"));
         }
     }
@@ -405,6 +419,14 @@ fn dangerous_flags_are_refused_and_nothing_starts() {
         (
             "--native-messaging-connect-host=x".into(),
             "--native-messaging-connect-host",
+        ),
+        (
+            "--native-messaging-connect-extension=x".into(),
+            "--native-messaging-connect-extension",
+        ),
+        (
+            "--native-messaging-connect-id=x".into(),
+            "--native-messaging-connect-id",
         ),
         (
             "--clear-key-cdm-path-for-testing=x".into(),
@@ -552,6 +574,29 @@ fn chrome_that_cannot_start_is_an_error() {
     assert!(!e.log("args").exists());
 }
 
+/// The shell can have another `TMPDIR` than its own process. Without one, macOS says where.
+#[test]
+fn without_tmpdir_the_directory_of_the_system_is_used() {
+    let e = Env::new("lhc-no-tmpdir");
+    let system = command("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .unwrap();
+    let system = Path::new(text(&system.stdout).trim())
+        .canonicalize()
+        .unwrap();
+    for script in ["unset TMPDIR; lighthouse u", "TMPDIR= lighthouse u"] {
+        e.sh(script);
+        let args = std::fs::read_to_string(e.log("args")).unwrap();
+        let dir = args
+            .split('\0')
+            .find_map(|a| a.strip_prefix("--user-data-dir="))
+            .unwrap();
+        assert_eq!(Path::new(dir).parent(), Some(&*system), "{script}");
+        assert!(!Path::new(dir).exists(), "{script}");
+    }
+}
+
 /// `--headless` in case the search reaches an installed Chrome.
 #[test]
 fn a_chrome_path_that_does_not_exist_is_passed_over() {
@@ -581,6 +626,7 @@ fn a_signal_ends_chrome_and_removes_its_files() {
         (libc::SIGINT, 130),
         (libc::SIGTERM, 143),
         (libc::SIGHUP, 129),
+        (libc::SIGQUIT, 131),
     ] {
         // While rush waits for the first answer, and after it.
         for mode in ["silent", ""] {
@@ -752,6 +798,31 @@ fn real_chrome_answers_and_leaves_nothing() {
         text(&out.stderr)
     );
     e.assert_clean();
+}
+
+/// The copies of the app are not in a directory that rush can choose. Another Chrome can make
+/// one at the same time, so one run of three without a new copy is enough.
+#[test]
+fn real_chrome_leaves_no_copy_of_the_app() {
+    let e = Env::new("lhc-real-copy");
+    let base = command("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .unwrap();
+    let copies =
+        Path::new(text(&base.stdout).trim()).join("../X/com.google.Chrome.code_sign_clone");
+    let count = || std::fs::read_dir(&copies).map_or(0, |entries| entries.count());
+    for flags in ["--headless", "--headless --disable-features=Translate"] {
+        let clean = (0..3).any(|_| {
+            let Some(mut cmd) = e.real_chrome("25000", flags, "") else {
+                return true;
+            };
+            let before = count();
+            assert!(cmd.output().unwrap().status.success());
+            count() <= before
+        });
+        assert!(clean, "{flags}: a copy stays in {}", copies.display());
+    }
 }
 
 #[test]
