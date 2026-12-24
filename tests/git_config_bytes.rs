@@ -264,11 +264,14 @@ fn the_name_of_a_section_keeps_its_bytes() {
         git config remote.遠端.url ../r.git
         git config remote.遠端.fetch '+refs/heads/*:refs/remotes/遠端/*'
         git config branch.中文.remote 遠端; git config branch.中文.merge refs/heads/中文";
-    // a quote in the name, and a section that only looks like the one of the branch
-    const OTHER: &str = "git switch -qc é
+    // an escaped quote, and a backslash that is not needed
+    const QUOTE: &str = "git switch -qc '中\"文'
+        printf '[branch \"\\\\中\\\\\"文\"]\\n\\tremote = .\\n\\tmerge = refs/heads/main\\n' \
+        >>.git/config";
+    // a section that only looks like the one of the branch
+    const FORM: &str = "git switch -qc \u{e9}
         printf '[branch \"e\\314\\201\"]\\n\\tremote = .\\n\\tmerge = refs/heads/main\\n' \
-        >>.git/config
-        printf '[branch \"\\\\中\\\\\"文\"]\\n\\tremote = .\\n' >>.git/config";
+        >>.git/config";
     const AHEAD: &str = "git switch -qc 中文; git branch 上游
         git commit -q --allow-empty -m c2
         git config branch.中文.remote .; git config branch.中文.merge refs/heads/上游";
@@ -277,14 +280,61 @@ fn the_name_of_a_section_keeps_its_bytes() {
         &[
             Case(FOLLOW, "git status -sb", true),
             Case(FOLLOW, "git status --porcelain -b", true),
-            Case(OTHER, "git status -sb", true),
+            Case(QUOTE, "git status -sb", true),
+            Case(FORM, "git status -sb", true),
             Case(AHEAD, "git status -sb", false),
         ],
     );
 }
 
+/// The upstream of a branch is where `remote.<name>.fetch` puts it, if there is such a setting.
 #[test]
-fn a_push_finds_the_remote_of_the_settings() {
+fn an_upstream_that_is_not_the_usual_one_is_left_to_git() {
+    const UP: &str = "git config branch.main.remote origin
+        git config remote.origin.url ../r.git
+        for b in x 中文; do git update-ref refs/remotes/origin/$b HEAD; done\n";
+    const FETCH: &str = "git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n";
+    let with = |parts: &[&str]| -> &'static str { parts.concat().leak() };
+    let mut cases = Vec::new();
+    for merge in ["x", "中文"] {
+        let set = with(&["git config branch.main.merge refs/heads/", merge, "\n"]);
+        let one =
+            with(&["git config remote.origin.fetch +refs/heads/main:refs/remotes/origin/main"]);
+        let other = with(&[
+            "git config remote.origin.fetch '+refs/heads/*:refs/remotes/o2/*'
+            git update-ref refs/remotes/o2/",
+            merge,
+            " HEAD",
+        ]);
+        cases.extend([
+            Case(with(&[UP, FETCH, set]), "git status -sb", true),
+            Case(with(&[UP, set]), "git status -sb", false),
+            Case(with(&[UP, set, one]), "git status -sb", false),
+            Case(with(&[UP, set, other]), "git status -sb", false),
+            Case(
+                with(&[
+                    UP,
+                    FETCH,
+                    set,
+                    "git config --add branch.main.merge refs/heads/y",
+                ]),
+                "git status -sb",
+                false,
+            ),
+        ]);
+    }
+    cases.push(Case(
+        "git tag 標; git config branch.main.remote .; git config branch.main.merge refs/tags/標",
+        "git status -sb",
+        false,
+    ));
+    check("upstream", &cases);
+}
+
+/// Git can change the form of a letter in an argument, and native push does not yet do all that
+/// git does with the tracking ref (issue 259), so official git keeps these pushes.
+#[test]
+fn a_push_to_a_remote_that_is_not_ascii_is_left_to_git() {
     const REMOTE: &str = "git config remote.遠端.url ../r.git
         git config remote.遠端.fetch '+refs/heads/*:refs/remotes/遠端/*'
         git config branch.main.remote 遠端; git config branch.main.merge refs/heads/main";
@@ -297,13 +347,26 @@ fn a_push_finds_the_remote_of_the_settings() {
     check(
         "push",
         &[
-            Case(REMOTE, "git push", true),
-            Case(URL, "git push origin main", true),
-            // git can change the form of an argument, but not of a setting
+            Case(REMOTE, "git push", false),
+            Case(URL, "git push origin main", false),
             Case(REMOTE, "git push 遠端 main", false),
             Case(DECOMPOSED, "git push e\u{301} main", false),
             Case(DECOMPOSED, "git push \u{e9} main", false),
         ],
+    );
+}
+
+/// A vertical tab after a value is not a part of what rush compares, as before issue 277: git
+/// refuses such a value.
+#[test]
+fn a_setting_with_a_vertical_tab_is_left_to_git() {
+    check(
+        "tab",
+        &[Case(
+            "printf '[core]\\n\\tfilemode = false\\013\\n' >>.git/config",
+            "git status -s",
+            false,
+        )],
     );
 }
 
