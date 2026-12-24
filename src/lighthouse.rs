@@ -6,6 +6,8 @@
 //! Copyright 2016-2017 Google LLC; rewritten in Rust for rush.
 
 mod args;
+#[cfg_attr(not(test), allow(dead_code))]
+mod audits;
 mod cdp;
 mod chrome;
 mod chrome_flags;
@@ -14,9 +16,17 @@ mod config;
 #[cfg_attr(not(test), allow(dead_code))]
 mod data;
 #[cfg_attr(not(test), allow(dead_code))]
+mod date;
+#[cfg_attr(not(test), allow(dead_code))]
 mod domains;
 #[cfg_attr(not(test), allow(dead_code))]
+mod js;
+#[cfg_attr(not(test), allow(dead_code))]
 mod messages;
+#[cfg_attr(not(test), allow(dead_code))]
+mod network;
+#[cfg_attr(not(test), allow(dead_code))]
+mod report;
 mod signals;
 #[cfg(test)]
 mod tests;

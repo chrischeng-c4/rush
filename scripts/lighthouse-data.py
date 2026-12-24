@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "src/lighthouse/data"
 SUFFIX_LIST = ROOT / "third_party/ported/public-suffix-list-12c041c/public_suffix_list.dat"
+LANGUAGES = ROOT / "third_party/ported/axe-core-valid-langs/valid-langs.js"
 VERSIONS = {"lighthouse": "13.9.1", "third-party-web": "0.30.0", "tldts-icann": "7.6.10"}
 
 
@@ -66,6 +68,15 @@ def tldts_rules(text):
     return {rule for rule in rules if rule.isascii()}
 
 
+def language_codes(codes):
+    """A line for each first two letters: the third letters, and `.` for the code of two."""
+    lines = {}
+    for code in codes:
+        assert len(code) in (2, 3), code
+        lines.setdefault(code[:2], []).append(code[2:] or ".")
+    return "".join(f"{two} {''.join(sorted(third))}\n" for two, third in sorted(lines.items()))
+
+
 def main():
     lighthouse = Path(os.environ.get("LIGHTHOUSE_DIR", ""))
     modules = lighthouse.parent
@@ -91,6 +102,16 @@ def main():
     items.append(
         ("suffixes", str(SUFFIX_LIST.relative_to(ROOT)), SUFFIX_LIST.read_bytes(), suffixes)
     )
+    script = Path(__file__).with_name("lighthouse-report-data.mjs")
+    made = json.loads(subprocess.run(["node", script], check=True, capture_output=True).stdout)
+    report = json.dumps(made["report"], ensure_ascii=False, separators=(",", ":")).encode()
+    items.append(("report", f"scripts/{script.name}", script.read_bytes(), report))
+    # The list of axe-core is MPL-2.0: its source goes with rush.
+    source = modules / "lighthouse/third-party/axe/valid-langs.js"
+    if source.read_bytes() != LANGUAGES.read_bytes():
+        return f"{LANGUAGES} is not the file of Lighthouse"
+    codes = language_codes(made["langs"]).encode()
+    items.append(("langs", str(LANGUAGES.relative_to(ROOT)), source.read_bytes(), codes))
     table = []
     for name, source, original, data in items:
         (DATA / f"{name}.z").write_bytes(zlib.compress(data, 9))
