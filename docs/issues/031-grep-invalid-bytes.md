@@ -68,5 +68,5 @@ CPU time（user + sys）的中位數，同一台電腦的 release 版，修改�
 
 ## 已知差別（這次之前就有）
 
-- 行內有 NUL 時，`/usr/bin/grep` 的 `$` 也符合 NUL 之前的位置，rush 不符合。
-- C locale 下，`grep -q 樣式 檔案 不存在的檔案` 在找到符合後，`/usr/bin/grep` 仍會回報不存在的檔案，rush 不會。
+- 行內有 NUL 時，`/usr/bin/grep` 的 `$` 也符合 NUL 之前的位置，rush 不符合（[#257](https://github.com/chrischeng-c4/rush/issues/257)）。
+- stdout 和 stderr 分開導向時，`grep -q 樣式 檔案 不存在的檔案` 找到符合後，`/usr/bin/grep` 仍會回報不存在的檔案，rush 不會（[#258](https://github.com/chrischeng-c4/rush/issues/258)）。
