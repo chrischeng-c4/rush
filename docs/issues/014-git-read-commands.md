@@ -108,7 +108,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 有 `.mailmap` 時交給官方 git，不原生套用。原生套用要重做對應規則、多個來源的合併和錯誤訊息，只對少數 repo 有用。規則由官方 git 2.54 的行為歸納：
 
-- 會套用的格式是 `short`、`medium`、`full`、`fuller`，以及沒有指定格式時（含 `--stat`、`--name-only`、`-s`）。有 `.mailmap` 時交出去（`mailmap`）。`--oneline`、`%s`、`%an`、`%cn` 等不套用，仍由 rush 執行。`%aN`、`%aE`、`%cN`、`%cE`、`--use-mailmap`、`--no-mailmap` 原本就交給官方 git。
+- 會套用的格式是 `short`、`medium`、`full`、`fuller`，以及沒有指定格式時（含 `--stat`、`--name-only`、`-s`）。有 `.mailmap` 時交出去（`mailmap`）。`--oneline`、`%s`、`%an`、`%cn` 等不套用，仍由 rush 執行。`show <rev>:<path>` 不印姓名，也仍由 rush 執行。`%aN`、`%aE`、`%cN`、`%cE`、`--use-mailmap`、`--no-mailmap` 原本就交給官方 git。
 - 看的是工作目錄最上層的檔案，在子資料夾執行時也一樣。linked worktree 看自己的那份。只在子資料夾，或已提交但工作目錄沒有時，不套用。
 - bare repo 看 `HEAD:.mailmap`，不看資料夾裡的檔案。
 - `.mailmap` 是 symlink 或無法讀取，或 bare repo 的 `HEAD:.mailmap` 不是 blob 時，官方 git 不論格式都印錯誤訊息，所以全部交出去，包括 `show HEAD:path`。
