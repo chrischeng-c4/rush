@@ -261,7 +261,10 @@ class Pages(http.server.BaseHTTPRequestHandler):
         name = path.lstrip("/")
         files = {p.name: p for p in PAGES.iterdir() if p.name != "missing.html"}
         if name in files:
-            return self.send(200, self.types[files[name].suffix], files[name].read_bytes())
+            # Such a page stays out of the back and forward cache.
+            headers = [("Cache-Control", "no-store")] if name == "gatherers.html" else []
+            kind = self.types[files[name].suffix]
+            return self.send(200, kind, files[name].read_bytes(), headers)
         self.send(404, self.types[".html"], (PAGES / "missing.html").read_bytes())
 
     do_HEAD = do_GET
@@ -458,6 +461,150 @@ def record(out):
         if out.exists():
             shutil.rmtree(out)
         shutil.copytree(stage, out)
+
+
+# Runs whose artifacts only are kept: pages for what the runs above do not show.
+GATHERER_RUNS = {"gatherers": "/gatherers.html", "clobber": "/clobber.html"}
+
+
+# An audit of official Lighthouse that is not in its default configuration. Without it,
+# nothing reads `IFrameElements`, and it is not gathered.
+# An audit that is in no category is left out, so it gets one.
+GATHERER_CONFIG = {
+    "extends": "lighthouse:default",
+    "audits": ["oopif-iframe-test-audit"],
+    "categories": {
+        "frames": {"title": "Frames", "auditRefs": [{"id": "oopif-iframe-test-audit", "weight": 0}]}
+    },
+}
+
+
+def record_gatherers(out, names):
+    """The artifacts of official Lighthouse for the pages of GATHERER_RUNS."""
+    with tempfile.TemporaryDirectory(prefix="lighthouse-record.") as temp:
+        temp = Path(temp)
+        (temp / "home").mkdir()
+        lighthouse, env = tools(temp / "home")
+        with serve(PORT) as port:
+            for name in names:
+                work = temp / name
+                work.mkdir()
+                url = f"http://127.0.0.1:{port}{GATHERER_RUNS[name]}"
+                flags = [HEADLESS, "--no-enable-error-reporting", "--quiet"]
+                (work / "config.json").write_text(json.dumps(GATHERER_CONFIG))
+                config = "--config-path=config.json"
+                argv = [lighthouse, url, "-G=artifacts", config, *flags]
+                status, _, stderr = run(argv, work, env)
+                if not (work / "artifacts/artifacts.json").is_file():
+                    raise Failure(f"{name}: no artifacts: {stderr}")
+                stage = temp / "official" / name
+                (stage / "artifacts").mkdir(parents=True)
+                data = scrub((work / "artifacts/artifacts.json").read_bytes(), lighthouse)
+                write_gz(stage / "artifacts/artifacts.json.gz", data)
+                about = {"url": url, "flags": flags, "gatherStatus": status}
+                (stage / "run.json").write_text(json.dumps(about, indent=1) + "\n")
+                check_privacy([stage], local_names=True)
+                if (out / name).exists():
+                    shutil.rmtree(out / name)
+                shutil.copytree(stage, out / name)
+                print(f"recorded {name}", flush=True)
+
+
+# --- the artifacts that need no trace ---------------------------------------
+
+
+# What `compare-artifacts` compares.
+ARTIFACTS = [
+    "AnchorElements", "BFCacheFailures", "CSSUsage", "ConsoleMessages", "Doctype",
+    "GatherContext", "HostDPR", "HostFormFactor", "HostProduct", "HostUserAgent",
+    "IFrameElements", "ImageElements", "Inputs", "InspectorIssues", "JsUsage",
+    "LighthouseRunWarnings", "LinkElements", "MainDocumentContent", "MetaElements",
+    "NetworkUserAgent", "PageLoadError", "RobotsTxt", "Stacks", "Stylesheets", "URL",
+    "ViewportDimensions",
+]
+# What it cannot compare, and why.
+NOT_COMPARED = {
+    "BenchmarkIndex": "the speed of the machine",
+    "DevtoolsLog": "events; the reports of the navigations are made from them",
+    "FullPageScreenshot": "a picture; the reports of the navigations compare it",
+    "Timing": "times",
+    "fetchTime": "a time",
+    "settings": "layer A compares them",
+}
+# Numbers that Chrome gives to things of one run.
+IDS = {
+    "lhId", "scriptId", "styleSheetId", "requestId", "frameId", "loaderId", "executionContextId",
+    "backendNodeId", "violatingNodeId", "frontendNodeId", "ownerNode", "timestamp", "parentId",
+    "issueId", "uniqueId",
+}
+PLACES = {"top", "bottom", "left", "right", "width", "height", "x", "y"}
+
+
+def settled(name, value, port):
+    """An artifact without what depends on the run, the machine and the version of Chrome."""
+    text = json.dumps(value, ensure_ascii=False).replace(f":{port}", f":{PORT}")
+    text = re.sub(r"Chrome/(\d+)\.[\d.]+", r"Chrome/\1", text)
+    value = json.loads(text)
+
+    def strip(item):
+        if isinstance(item, dict):
+            return {k: strip(v) for k, v in item.items() if k not in IDS}
+        if isinstance(item, list):
+            return [strip(v) for v in item]
+        return item
+
+    def ordered(items):
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
+
+    value = strip(value)
+    # An error has a stack of JavaScript.
+    if isinstance(value, dict) and "sentinel" in value:
+        value.pop("stack", None)
+    elif name == "JsUsage":
+        # Official Lighthouse also measures the programs of Puppeteer.
+        value = ordered(v for v in value.values() if not v["url"].startswith("pptr:"))
+    elif name in ("CSSUsage", "ConsoleMessages"):
+        value = ordered(value)
+    elif name == "InspectorIssues":
+        value = {kind: ordered(items) for kind, items in sorted(value.items())}
+    return value
+
+
+def compare_artifacts(expected, actual, port=PORT):
+    """Every difference between the artifacts of two runs."""
+    out = []
+
+    def walk(path, a, b):
+        key = path.rsplit(".", 1)[-1]
+        numbers = all(type(v) in (int, float) for v in (a, b))
+        if numbers and key in PLACES:
+            if abs(a - b) > 2:
+                out.append(f"{path}: {a} != {b}")
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                out.append(f"{path}: keys {sorted(a)} != {sorted(b)}")
+            for name in a.keys() & b.keys():
+                walk(f"{path}.{name}", a[name], b[name])
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                out.append(f"{path}: length {len(a)} != {len(b)}")
+            for at, (one, other) in enumerate(zip(a, b)):
+                walk(f"{path}.{at}", one, other)
+        elif a != b:
+            out.append(f"{path}: {a!r:.200} != {b!r:.200}")
+
+    for name in ARTIFACTS:
+        if name not in expected:
+            continue
+        if name not in actual:
+            out.append(f"{name}: missing")
+            continue
+        a, b = expected[name], actual[name]
+        if name == "LighthouseRunWarnings":
+            # The warning about a slow machine.
+            a, b = ([w for w in x if SLOW_CPU not in json.dumps(w)] for x in (a, b))
+        walk(name, settled(name, a, PORT), settled(name, b, port))
+    return sorted(out)
 
 
 # --- verify -----------------------------------------------------------------
@@ -933,6 +1080,15 @@ def main():
     p.add_argument("--out", type=Path, default=FIXTURES / "official/navigation")
     p.add_argument("name", nargs="*", default=list(NAVIGATIONS))
     p = sub.add_parser("serve", help="print the port; end when stdin does")
+    p.add_argument("--no-font", action="store_true", help="as the runs of `record`")
+    p = sub.add_parser("record-gatherers")
+    p.add_argument("--out", type=Path, default=FIXTURES / "official/gatherers")
+    p.add_argument("name", nargs="*", default=list(GATHERER_RUNS))
+    p = sub.add_parser("compare-artifacts")
+    p.add_argument("--port", type=int, default=PORT)
+    p.add_argument("expected")
+    p.add_argument("actual")
+    sub.add_parser("artifacts", help="print what compare-artifacts compares and what not")
     p = sub.add_parser("navigation", help="print the arguments of a run, as JSON")
     p.add_argument("name")
     p.add_argument("port", type=int)
@@ -957,8 +1113,12 @@ def main():
             record(args.out.resolve())
         elif args.command == "record-navigations":
             record_navigations(args.out.resolve(), args.name)
+        elif args.command == "record-gatherers":
+            record_gatherers(args.out.resolve(), args.name)
+        elif args.command == "artifacts":
+            print("\n".join([*ARTIFACTS, *NOT_COMPARED]))
         elif args.command == "serve":
-            with serve(0, has_font=True) as port:
+            with serve(0, has_font=not args.no_font) as port:
                 print(port, flush=True)
                 sys.stdin.read()
         elif args.command == "navigation":
@@ -972,6 +1132,9 @@ def main():
                 found = compare_reports(
                     read_json(args.expected), read_json(args.actual), args.only_audits
                 )
+            elif args.command == "compare-artifacts":
+                expected, actual = read_json(args.expected), read_json(args.actual)
+                found = compare_artifacts(expected, actual, args.port)
             elif args.command == "compare-navigation":
                 found = compare_navigation(
                     read_json(args.expected), read_json(args.actual), args.port

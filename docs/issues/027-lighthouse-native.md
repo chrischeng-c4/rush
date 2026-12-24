@@ -1,6 +1,6 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.6 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.7 · 2026-12-25 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
 本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；只選 SEO 的 9 項時可以載入頁面並產生 json／csv 報告（[7.5](#75-導覽與收集)），也可以用 `-A` 從已有的 artifacts 產生（[7.4](#74-報告與--a)）；其他要求還不能執行，會說明缺什麼，不啟動 Chrome。工作進度只記在 GitHub。
 
@@ -365,16 +365,30 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 **`Link` 標頭。** 改寫 `http-link-header` 1.1.4，錯誤訊息相同（會出現在 `runWarnings`）。
 
+**其他不需 trace 的 artifacts。** 下列 12 個由本項實作，但這 9 項用不到，所以現在沒有指令會收集它們；用到它們的 audit 加入時（#175、#176 之後的各項）照 `requiredArtifacts` 收集。順序與階段照官方（`core/gather/runner-helpers.js`）：
+
+| artifact | 何時開始 | 內容 |
+|---|---|---|
+| `ConsoleMessages` | 導覽前 | `Log`（含 `discouragedAPIUse`）與 `Runtime` 的訊息、例外；導覽結束、解除節流後停止 |
+| `InspectorIssues` | 導覽前 | `Audits.issueAdded`，依種類分組；指向紀錄裡沒有的請求者略過 |
+| `JsUsage` | 導覽前 | `Profiler` 的函式覆蓋率，停止時取得 |
+| `CSSUsage`、`Doctype`、`Inputs`、`IFrameElements`、`ImageElements`、`MainDocumentContent`、`Stylesheets`、`ViewportDimensions` | 導覽後 | 見附錄 B |
+| `BFCacheFailures` | 最後 | 前往 `chrome://terms` 再返回；`usePassiveGathering` 時只讀紀錄 |
+
+需要這三個「導覽前」的 artifact 時，才開 `Debugger`（非同步呼叫堆疊，深度 8，略過暫停），和官方一樣。`ImageElements` 查 CSS 規則與原始尺寸最多花 5 秒，超過就略過其餘的圖片。`DOM.getDocument` 和 `AnchorElements` 一樣只要最上層。
+
+**比對這些 artifacts。** 還沒有指令能輸出它們（`-G` 是 #181），所以 debug 版有測試開關 `RUSH_TEST_LIGHTHOUSE_ARTIFACTS=<檔案>`：收集全部不需 trace 的 artifacts，並把 artifacts 寫到該檔案；release 版沒有。`tests/lighthouse_navigation` 用它對固定頁面執行，再以 `lighthouse-fixtures.py compare-artifacts` 和 `official/runs/*/artifacts` 比對。不比每次執行會變的部分：各種 id（`lhId`、`scriptId`、`styleSheetId`、`requestId`、`frameId`、backend node id、execution context id）、時間戳、port、Chrome 修訂版號，以及官方自己的 Puppeteer 程式（`pptr:`）。元素位置同樣容許 2 px。
+
 **和官方不同，但不影響結果：**
 
-- 不開 `Debugger`。官方用它取得非同步的呼叫堆疊，這 9 項沒有用到；需要它的 artifact 加入時再開。
+- 只跑這 9 項時不開 `Debugger`。官方一律開，用它取得非同步的呼叫堆疊，這 9 項沒有用到。
 - `DOM.getDocument` 只要最上層。官方要整棵樹，但只是為了讓之後的路徑查詢能用。DOM 太深（約 1,500 層）時 Chrome 回不了整棵樹，官方的 `crawlable-anchors`、`link-text` 因此是 `error`；rush 有結果。
 - 收集完不再清除一次儲存資料：暫存設定檔會整個刪除。
 - 頁面不停送出大量 `console` 訊息時，官方可能處理不完或用盡記憶體，沒有報告；rush 仍會產生報告，但訊息太多時，後面的 artifacts 可能失敗（`PAGE_HUNG`，exit 1）。
 - 紀錄在執行結束時一次寫到 stderr，不是逐行即時顯示。
 - `Page.navigate` 的回應最多等到 `--max-wait-for-load`；官方沒有期限。伺服器收下連線卻一直不回應時，rush 約 90 秒後給 `NO_FCP` 的報告；官方實測 453 秒後以未處理的例外結束，沒有報告。
 
-**比對。** `scripts/lighthouse-fixtures.py` 用官方版對固定頁面錄下只選這 9 項的完整報告（`official/navigation/`），測試用真的 Chrome（headless）執行 rush 再比整份報告。測試的伺服器用任意的 port，比對前換成錄製時的 port。不比時間、版本字串、`benchmarkIndex` 與截圖的內容。
+**比對。** `scripts/lighthouse-fixtures.py` 用官方版對固定頁面錄下只選這 9 項的完整報告（`official/navigation/`），測試用真的 Chrome（headless）執行 rush 再比整份報告。測試的伺服器用任意的 port，比對前換成錄製時的 port。不比時間、版本字串、`benchmarkIndex`、截圖的內容與 `errorStack`（JavaScript 的呼叫堆疊）；元素位置（`top`、`bottom`、`left`、`right`、`width`、`height`）容許差 2 px。
 
 ## 8. 安裝了官方版時
 
@@ -461,7 +475,7 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 - Crashpad 資料庫與 Chrome 的 socket 目錄放在暫存目錄，並停用 `MacAppCodeSignClone`（第 6.2 節）。
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
 - `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
-- `--debug-navigation` 與設定檔的 `debugNavigation: true`：exit 1 並說明（D13）。
+- `--debug-navigation` 與設定檔的 `debugNavigation`（任何 truthy 值，例如 `1`、`"false"`）：exit 1 並說明（D13）。
 - `--help` 輸出到終端機時固定用官方 80 欄的排版，不依實際寬度換行。輸出到管線時與官方相同（不換行）。
 - `.json` 設定檔目前只支援 `extends: "lighthouse:default"` 與 `settings`；其他鍵 exit 1 並說明。沒有 `extends` 的設定檔也 exit 1。
 - 下列旗標給了兩次時 exit 1 並說明（官方把它們當陣列，之後才出錯或忽略其中一個值）：`--cli-flags-path`、`--config-path`、`--preset`、`--form-factor`（官方在解析階段就報錯的情況，訊息相同）、`--throttling-method`、`--max-wait-for-load`、`--additional-trace-categories`、`--port`、`--hostname`、`--extra-headers`、`--precomputed-lantern-data-path`、`--lantern-data-output-path`。
