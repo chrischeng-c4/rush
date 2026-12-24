@@ -80,6 +80,52 @@ rush 能得到完全相同結果的形式就自己執行。其他形式在任何
 - **`snapshot-bash-`**：整個呼叫交給 bash。
 - **`.zshenv`**：`/etc/zshenv` 或 `${ZDOTDIR:-$HOME}/.zshenv` 有註解與 `. "$HOME/.cargo/env"` 以外的敘述時，整個呼叫交給 zsh（rush 不讀這些檔案）。
 
+### signal（2026-12-24，#215）
+
+以 `/bin/zsh`、`/bin/bash`、`/bin/sh` 實測，macOS 的 `kill -l` 有 31 個名稱。原本 `kill` 只認得 12 個，`kill -0` 也被當成不認得的 signal。
+
+`kill`（zsh）：
+
+- 名稱不分大小寫，可以有 `SIG`。`-s` 只收名稱和 `0`；`-n` 和 `-數字` 收編號，超出範圍時由系統回報 `invalid argument`。
+- `IOT`、`CLD`、`POLL`、`EXIT` 不是 zsh 的名稱。
+- pid 只能是十進位數字，前面可以有 `-`。
+
+`trap`：
+
+- zsh 的名稱要大寫，可以有 `SIG`；bash 和 sh 不分大小寫。bash 列出時有 `SIG`，zsh 和 sh 沒有。
+- `KILL`、`STOP` 可以設定，但不會執行。`CHLD` 在這三個 shell 都不會因前景程式結束而執行，所以 Rush 只記下來，不改 signal 的處理方式。`WINCH` 在 zsh 也是。
+- Rush 自己的錯誤造成 SEGV、BUS、ILL、FPE、TRAP 時，handler 一返回就會重複同一個錯誤。macOS 的 `siginfo_t` 分不出這是錯誤還是 `kill` 送的，所以同一個 signal 在 trap 執行前重複超過 1000 次時，恢復系統預設，讓 Rush 以該 signal 結束。
+
+zsh 自己收到 signal：
+
+| | shell | `( )`、`$( )` | 啟動的程式 |
+|---|---|---|---|
+| HUP | 執行 `EXIT` trap，狀態 1 | 狀態 1 | 系統預設 |
+| QUIT | 忽略 | 被 signal 終止 | 系統預設 |
+
+- 啟動時已經被忽略的 HUP（例如 `nohup`）仍然忽略。
+- `trap - HUP` 恢復成狀態 1；`trap - QUIT` 恢復成系統預設。
+- 沒有 `EXIT` trap 時立刻結束。有的時候，Rush 停下正在等待的事（外部程式、`read`、`sleep`、`timeout`、`$( )`、內建工具的輸入、開啟 fifo 的重導），還原重導後執行 trap。內建工具不會拿讀到一半的資料繼續做事，例如 `xargs rm`。
+- HUP 到達後 1 秒內還不能執行 trap 時（例如內建工具正在做很久的計算，或寫入沒有人讀的 pipe），直接以狀態 1 結束，不執行 trap。zsh 會立刻執行。
+- HUP 觸發的 `EXIT` trap 執行時，HUP 被封鎖，trap 啟動的程式也是。這時其他 signal 的 trap 在 zsh 不執行，在 Rush 會執行；一般的 `EXIT` trap 裡兩者都會執行。
+- 內建工具讀到但還沒輸出的資料不會寫出，例如 `cat` 讀 pipe 到一半；zsh 已經寫出。
+- `timeout` 是內建工具，HUP 結束 Rush 後就沒有時間限制，被限時的程式會繼續執行；zsh 啟動的 `timeout` 還在，時間到仍會停止它。
+- HUP 在 fork 前到達時，子程序不繼承這個狀態，會把工作做完。否則 `… | xargs rm` 的下游會把一半的資料當成全部。
+- `lighthouse` 執行中收到 HUP 或 QUIT 時，先結束 Chrome 並刪除暫存檔，狀態是 129 或 131（027）。有 `EXIT` trap 時，HUP 清理後執行 trap，狀態 1。
+- `x=$(<fifo)` 等待時收到 HUP：zsh 只有在 `eval` 裡（agent 的呼叫方式）才執行 `EXIT` trap，Rush 都會執行。
+- 函式執行中收到 HUP：zsh 不執行外層的 `EXIT` trap，Rush 會執行。兩者狀態都是 1。
+- 原生 `git switch` 進行中收到 HUP 時，先還原做到一半的工作，再結束。
+- 使用者自己的 `HUP` trap 和其他 signal 的 trap 一樣：目前的指令做完後執行，shell 繼續。
+- 原生 git 持有 lock 時收到 HUP，先移除 lock 再結束（#197）。
+- subshell 不沿用外層的 trap，signal 恢復成上表的處理。原本 Rush 的 subshell 會吃掉這些 signal。
+
+還不相同的：
+
+- zsh 在 `trap 'x' CHLD` 後用 `wait` 等背景工作時會執行 trap；Rush 不會。
+- `trap '' X` 之後，zsh 的 `( )`、`$( )` 和 `&` 不再忽略 X，pipeline 裡的 `{ }` 仍然忽略。Rush 和 bash 一樣都繼續忽略。啟動時就被忽略的 HUP、TERM 也是如此。
+- 背景工作（`&`）：zsh 和 bash 忽略 INT 和 QUIT，Rush 沒有。
+- agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
+
 ### 已知的限制
 
 - 同時執行的 process 寫出訊息的先後（pipeline 的兩端、背景工作）不保證相同；zsh 自己兩次執行也可能不同。
@@ -93,5 +139,6 @@ rush 能得到完全相同結果的形式就自己執行。其他形式在任何
 ### 測試
 
 - `tests/agent_zsh.rs`：和 zsh（或 bash）比對固定的指令。
+- `tests/kill_signals.rs`：每個 signal 名稱的 `kill` 與 `trap`，和 zsh、bash、sh 比對。目標只有測試自己啟動的程式。
 - `tests/agent_zsh_random.rs`：依 seed 產生指令，比對 stdout、stderr、結束狀態、目前資料夾與檔案。短版在一般測試與 CI；長版 `ZSH_SEED=<n> ZSH_CASES=<n> cargo test --release --test agent_zsh_random -- --ignored --nocapture`。rush 自己執行的比例約 45%（其餘是產生器刻意放進的 zsh 形式）。
 

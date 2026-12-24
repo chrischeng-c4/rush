@@ -237,7 +237,7 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 - **不留下 app 複本。** Chrome 啟動時在 `$(getconf DARWIN_USER_TEMP_DIR)../X/com.google.Chrome.code_sign_clone/` 建一份自己的 app 複本，只有自行關閉時才刪除，被 SIGKILL 就留下（`chrome/browser/mac/code_sign_clone_manager.mm`；實測 159）。這個位置無法指定，所以 rush 把 `MacAppCodeSignClone` 加進最後一個 `--disable-features`（Chrome 只看最後一個），沒有就自己加一個。
 - Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP、SIGQUIT 都要終止整個 group 並刪除暫存目錄。
 - 終止的順序：對 group 送 SIGKILL（與官方相同），回收 Chrome，等到沒有任何行程屬於這個 group、也沒有任何行程有 `--<名稱>=<暫存目錄>…` 形式的參數，再刪除目錄。後一個條件是因為 `chrome_crashpad_handler` 呼叫 `setsid`，不在 group 內；它在 Chrome 結束後自行結束。1 秒後還在的，依 PID 個別終止；只是開著目錄內檔案的行程（例如 `tail`）不算在內。實測 headless 從 SIGKILL 到全部消失約 0.4 秒。
-- 訊號原本是預設處置時，rush 清理後以 130（SIGINT）、143（SIGTERM）、129（SIGHUP）、131（SIGQUIT）結束，命令列後面的命令不執行。原本忽略的訊號照樣忽略。shell 有 trap 或在互動模式時，`lighthouse` 結束並回傳同樣的狀態，之後由 shell 處理。
+- 訊號原本是預設處置時，rush 清理後以 130（SIGINT）、143（SIGTERM）、129（SIGHUP）、131（SIGQUIT）結束，命令列後面的命令不執行。原本忽略的訊號照樣忽略。zsh 模式（agent、zsh shim）自己處理 SIGHUP 和 SIGQUIT，這裡視為預設處置；有 `EXIT` trap 時，SIGHUP 清理後執行 trap，以狀態 1 結束（#215，見 011）。SIGQUIT 即使有 `EXIT` trap，也是清理後直接以 131 結束，不執行 trap。shell 有 trap 或在互動模式時，`lighthouse` 結束並回傳同樣的狀態，之後由 shell 處理。
 - rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。不加 `--headless` 時（上表的三種環境各 1 次）0.3–2.4 秒內全部消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有上述形式的行程在用它。
 - 因此正常路徑不能依賴 EOF：rush 要主動終止整個 process group 並等它結束。
 

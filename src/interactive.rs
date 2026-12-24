@@ -3,7 +3,8 @@
 use crate::editor::{Editor, Line};
 use crate::env_boot;
 use crate::parser;
-use crate::shell::{catch_signal, clear_sigint, Flow, Shell};
+use crate::shell::{Flow, Shell};
+use crate::signal;
 use crate::sys;
 
 fn git_branch(pwd: &str) -> Option<String> {
@@ -183,12 +184,10 @@ pub fn run(sh: &mut Shell, login: bool) -> i32 {
     sh.reset_sigs = true;
     // A person can interrupt or stop any command only if it is a process of its own.
     sh.opts.tools = false;
-    catch_signal(libc::SIGINT);
-    catch_signal(libc::SIGWINCH);
-    unsafe {
-        for sig in [libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
-            libc::signal(sig, libc::SIG_IGN);
-        }
+    signal::catch(libc::SIGINT);
+    signal::catch(libc::SIGWINCH);
+    for sig in signal::IGNORED_AT_THE_PROMPT {
+        signal::ignore(sig);
     }
     let before = start_job_control(sh);
     let st = run_loop(sh, login);
@@ -220,7 +219,7 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
     let mut ed = Editor::new(sh);
     let mut buf = String::new();
     loop {
-        clear_sigint();
+        signal::take(libc::SIGINT);
         reap_jobs(sh);
         let continuation = !buf.is_empty();
         let mut p = prompt(sh, continuation);

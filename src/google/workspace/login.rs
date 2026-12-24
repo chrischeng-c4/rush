@@ -384,7 +384,7 @@ fn wait(
         // A trapped signal does not end the process, so it must end the wait.
         if [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
             .into_iter()
-            .any(crate::shell::signal_pending)
+            .any(crate::signal::pending)
         {
             return Err("interrupted".into());
         }

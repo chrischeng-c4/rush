@@ -760,7 +760,7 @@ fn child_that_gets_a_signal() {
     let mut left: usize = at.next().unwrap().parse().unwrap();
     let signal: libc::c_int = at.next().unwrap().parse().unwrap();
     let how = at.next().unwrap();
-    let (ignored, blocks_a) = (how == "ignored", how == "blocks-a");
+    let (ignored, blocks_a) = (how == "ignored", how.ends_with("blocks-a"));
     // the parent removes the folder
     let repo = std::mem::ManuallyDrop::new(Repo(root.into()));
     unsafe {
@@ -774,19 +774,87 @@ fn child_that_gets_a_signal() {
         );
         libc::umask(0o027);
     }
+    if how.starts_with("zsh") {
+        crate::signal::set_exit_trap(how != "zsh");
+        crate::signal::reset(signal, true);
+    }
+    let early = how == "zsh-early";
+    if early {
+        // rush has one thread. Here another one would get the signal of the timer, so go on in
+        // a process that has only this one.
+        let pid = unsafe { libc::fork() };
+        if pid != 0 {
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            std::process::exit(libc::WEXITSTATUS(status));
+        }
+    }
+    if early || how == "zsh-in-trap" {
+        unsafe { libc::raise(signal) };
+    }
+    if how == "zsh-in-trap" {
+        crate::signal::take_hangup();
+    }
     let a = repo.work().join("a");
     let hook = move |_: &str, _: &str| {
         if left == 0 {
             if blocks_a {
                 fs::write(&a, "mine\n")?;
             }
-            unsafe { libc::raise(signal) };
+            if early {
+                // longer than the shell waits for its `EXIT` trap
+                std::thread::sleep(std::time::Duration::from_millis(1300));
+            } else {
+                unsafe { libc::raise(signal) };
+            }
         }
         left = left.wrapping_sub(1);
         Ok(())
     };
     let ran = hook::with(hook, || repo.native("", SWITCH)).expect("native");
-    assert_eq!(ran.status, 0);
+    eprint!("{}", String::from_utf8_lossy(&ran.stderr));
+    std::process::exit(ran.status);
+}
+
+/// A shell that stands for zsh has a handler of its own for the hangup (issue 215).
+#[test]
+fn a_hangup_in_zsh_changes_nothing() {
+    let repo = Repo::new(STEPS, "");
+    let before = repo.exact();
+    let last = steps().len() - 1;
+    let out = signal_at(&repo, last, libc::SIGHUP, "zsh");
+    assert_eq!(repo.exact(), before);
+    assert_eq!(out.status.code(), Some(1), "{}", out.status);
+    // The shell ends later, after its `EXIT` trap. `early`: the hangup came before the switch
+    // held the signals back.
+    for (at, how) in [(last, "zsh-trap"), (0, "zsh-early")] {
+        let out = signal_at(&repo, at, libc::SIGHUP, how);
+        assert_eq!(repo.exact(), before, "{how}");
+        assert_eq!(out.status.code(), Some(128), "{how}: {}", out.status);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        for text in ["interrupted", "The switch was undone."] {
+            assert_eq!(stderr.matches(text).count(), 1, "{how}: {stderr}");
+        }
+    }
+}
+
+/// The `EXIT` trap can switch too. Another hangup waits until it is done and ends nothing.
+#[test]
+fn another_hangup_does_not_stop_a_switch_in_the_trap() {
+    let repo = Repo::new(STEPS, "");
+    let last = steps().len() - 1;
+    let out = signal_at(&repo, last, libc::SIGHUP, "zsh-in-trap");
+    assert!(out.status.success(), "{}", out.status);
+    assert_eq!(repo.sh("git status --porcelain --branch"), "## b\n");
+}
+
+#[test]
+fn files_that_cannot_be_put_back_are_named_once() {
+    let repo = Repo::new(STEPS, "");
+    let last = steps().len() - 1;
+    let out = signal_at(&repo, last, libc::SIGHUP, "zsh-trap-blocks-a");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches("w/a is in ").count(), 1, "{stderr}");
 }
 
 #[test]
