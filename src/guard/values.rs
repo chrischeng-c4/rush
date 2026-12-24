@@ -2,7 +2,7 @@
 //! expands them, so the guard tries each value that is written in the command. It does not
 //! follow the order of the commands, and what comes from elsewhere is not known.
 
-use super::literal;
+use super::{base, in_this_shell, literal};
 use crate::ast::*;
 use crate::parser::is_name;
 use std::cell::{Cell, OnceCell};
@@ -14,23 +14,39 @@ const MAX: usize = 64;
 /// How many words with values in them one judgement makes, in all of its strings.
 const BUDGET: usize = 8192;
 
+/// How many bytes of words with values in them one judgement copies.
+const BYTES: usize = 4 << 20;
+
 thread_local! {
     static SPENT: Cell<usize> = const { Cell::new(0) };
+    static COPIED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A new judgement starts.
 pub(super) fn reset() {
     SPENT.set(0);
+    COPIED.set(0);
 }
 
 /// True if the judgement had more combinations than are tried.
 pub(super) fn over() -> bool {
-    SPENT.get() > BUDGET
+    SPENT.get() > BUDGET || COPIED.get() > BYTES
 }
 
 #[cfg(test)]
 fn spent() -> usize {
     SPENT.get()
+}
+
+#[cfg(test)]
+fn spent_bytes() -> usize {
+    COPIED.get()
+}
+
+/// Before a copy of `bytes`: false if it is one too many.
+fn charge_bytes(bytes: usize) -> bool {
+    COPIED.set(COPIED.get().saturating_add(bytes));
+    !over()
 }
 
 fn charge(work: usize) -> bool {
@@ -62,7 +78,7 @@ impl<'a> Values<'a> {
             if let Some(list) = self.list {
                 found.program(list);
             }
-            found.0
+            found.values
         });
         let mut values: Vec<&str> = found
             .get(name)
@@ -109,24 +125,33 @@ impl<'a> Values<'a> {
         if !charge(count) {
             return Vec::new();
         }
-        (0..count)
-            .map(|n| {
-                let pick = ways.iter().zip(&strides);
-                pick.flat_map(|(of_word, stride)| of_word[n / stride % of_word.len()].clone())
-                    .collect()
-            })
-            .collect()
+        let mut readings = Vec::with_capacity(count);
+        for n in 0..count {
+            let pick = || {
+                let of_words = ways.iter().zip(&strides);
+                of_words.map(move |(of_word, stride)| &of_word[n / stride % of_word.len()])
+            };
+            let bytes = pick()
+                .flatten()
+                .map(|w| 1 + w.as_ref().map_or(0, String::len));
+            if !charge_bytes(bytes.sum()) {
+                return Vec::new();
+            }
+            readings.push(pick().flatten().cloned().collect());
+        }
+        readings
     }
 
     /// Adds what `parts` can be to each of `ways`. `None` if a part is not known.
     fn expand(&self, parts: &[Part], quotes: Quotes, mut ways: Vec<Fields>) -> Option<Vec<Fields>> {
         for part in parts {
             match part {
-                Part::Lit(text) if quotes == Quotes::Split => {
-                    ways.iter_mut().for_each(|way| way.push_split(text));
-                }
                 Part::Lit(text) | Part::Quoted(text) => {
-                    ways.iter_mut().for_each(|way| way.push(text));
+                    if !charge_bytes(ways.len() * (text.len() + 1)) {
+                        return None;
+                    }
+                    let split = quotes == Quotes::Split && matches!(part, Part::Lit(_));
+                    ways.iter_mut().for_each(|way| way.add(text, split));
                 }
                 Part::DQ(inner) => {
                     ways.iter_mut().for_each(|way| way.push(""));
@@ -148,17 +173,16 @@ impl<'a> Values<'a> {
                     } else {
                         Vec::new()
                     };
-                    let add = |way: &mut Fields, value: &str| {
-                        if quoted {
-                            way.push(value);
-                        } else {
-                            way.push_split(value);
-                        }
-                    };
+                    if over() {
+                        return None;
+                    }
                     let work = match (other, &values[..]) {
                         // one possibility: no copy of what is there
                         (None, [value]) => {
-                            ways.iter_mut().for_each(|way| add(way, value));
+                            if !charge_bytes(ways.len() * (value.len() + 1)) {
+                                return None;
+                            }
+                            ways.iter_mut().for_each(|way| way.add(value, !quoted));
                             ways.len()
                         }
                         (Some(word), []) => {
@@ -169,13 +193,19 @@ impl<'a> Values<'a> {
                             let mut next = Vec::new();
                             // the other value first: it is the one that is always possible
                             if let Some(word) = other {
+                                if !charge_bytes(ways.iter().map(Fields::size).sum()) {
+                                    return None;
+                                }
                                 let other = self.expand(word, inside, ways.clone());
                                 next.extend(other.unwrap_or_default());
                             }
                             for value in values {
                                 for way in ways.iter().take(MAX.saturating_sub(next.len())) {
+                                    if !charge_bytes(way.size() + value.len() + 1) {
+                                        return None;
+                                    }
                                     let mut way = way.clone();
-                                    add(&mut way, value);
+                                    way.add(value, !quoted);
                                     next.push(way);
                                 }
                             }
@@ -208,10 +238,25 @@ enum Quotes {
 struct Fields {
     done: Vec<String>,
     open: Option<String>,
+    bytes: usize,
 }
 
 impl Fields {
+    /// What a copy costs.
+    fn size(&self) -> usize {
+        self.bytes + self.done.len() + 1
+    }
+
+    fn add(&mut self, text: &str, split: bool) {
+        if split {
+            self.push_split(text);
+        } else {
+            self.push(text);
+        }
+    }
+
     fn push(&mut self, text: &str) {
+        self.bytes += text.len();
         self.open.get_or_insert_with(String::new).push_str(text);
     }
 
@@ -237,14 +282,18 @@ impl Fields {
 
 /// Collects the values that are written literally.
 #[derive(Default)]
-struct Found(HashMap<String, Vec<String>>);
+struct Found {
+    values: HashMap<String, Vec<String>>,
+    /// The words of each simple command, if they are wanted.
+    commands: Option<Vec<Vec<Option<String>>>>,
+}
 
 impl Found {
     fn add(&mut self, name: &str, value: &[Part]) {
         let Some(value) = literal(&value.to_vec()) else {
             return;
         };
-        let values = self.0.entry(name.to_string()).or_default();
+        let values = self.values.entry(name.to_string()).or_default();
         if values.len() < MAX && !values.contains(&value) {
             values.push(value);
         }
@@ -262,6 +311,9 @@ impl Found {
     fn command(&mut self, c: &Command) {
         match c {
             Command::Simple(sc) => {
+                if let Some(commands) = &mut self.commands {
+                    commands.push(sc.words.iter().map(literal).collect());
+                }
                 for (name, value) in &sc.assigns {
                     self.add(name, value);
                     self.word(value);
@@ -299,7 +351,10 @@ impl Found {
                     }
                     Compound::Case { word, arms, .. } => {
                         self.word(word);
-                        arms.iter().for_each(|(_, body)| self.program(body));
+                        for (patterns, body) in arms {
+                            patterns.iter().for_each(|p| self.word(p));
+                            self.program(body);
+                        }
                     }
                     Compound::Cond { expr, .. } => self.cond(expr),
                 }
@@ -338,7 +393,12 @@ impl Found {
     }
 
     fn redirs(&mut self, redirs: &[Redirect]) {
-        redirs.iter().for_each(|r| self.word(&r.word));
+        for r in redirs {
+            self.word(&r.word);
+            if let Some(here) = &r.here {
+                self.word(&here.borrow());
+            }
+        }
     }
 
     /// `${A:=b}` and the commands of a `$(...)`.
@@ -352,9 +412,137 @@ impl Found {
                         self.add(&param.name, word);
                         self.word(word);
                     }
-                    ParamOp::Default { word, .. } | ParamOp::Alt { word, .. } => self.word(word),
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Alt { word, .. }
+                    | ParamOp::Error { word, .. }
+                    | ParamOp::TrimPrefix { word, .. }
+                    | ParamOp::TrimSuffix { word, .. } => self.word(word),
+                    ParamOp::Replace { pat, rep, .. } => {
+                        self.word(pat);
+                        self.word(rep);
+                    }
                     _ => {}
                 },
+                _ => {}
+            }
+        }
+    }
+}
+
+/// How a command can read a variable without its name.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Reads {
+    /// Any variable.
+    pub all: bool,
+    /// The directories of `PATH`, from the programs that it finds.
+    pub path: bool,
+}
+
+/// Text with which a program reads its environment.
+const ENVIRONMENT: &[&str] = &[
+    "${!",
+    "/proc",
+    "environ",
+    "ENVIRON",
+    "getenv",
+    "ENV[",
+    "ENV{",
+    "$ENV",
+    "ENV.",
+    "env[",
+    "process.env",
+];
+
+pub(crate) fn reads(command: &str) -> Reads {
+    let mut reads = Reads::default();
+    reads.look(command);
+    reads
+}
+
+impl Reads {
+    fn look(&mut self, text: &str) {
+        let plain = text.replace(['\\', '\'', '"'], "");
+        let prog = crate::parser::parse(text);
+        let Ok(prog) = prog else {
+            self.all = true;
+            return;
+        };
+        self.all |= ENVIRONMENT.iter().any(|s| plain.contains(s));
+        let mut found = Found {
+            commands: Some(Vec::new()),
+            ..Found::default()
+        };
+        found.program(&prog);
+        for words in found.commands.unwrap_or_default() {
+            if self.all {
+                return;
+            }
+            self.command(&words);
+        }
+    }
+
+    fn command(&mut self, words: &[Option<String>]) {
+        let rest = in_this_shell(words);
+        let looks_up = |w: &Option<String>| matches!(w.as_deref(), Some("-v" | "-V"));
+        self.path |= words.first().and_then(|w| w.as_deref()) == Some("command")
+            && words.iter().any(looks_up);
+        let Some((first, args)) = rest.split_first() else {
+            return;
+        };
+        let Some(name) = first.as_deref().map(base) else {
+            // a command whose name is not known
+            self.all = true;
+            return;
+        };
+        let literal: Option<Vec<&str>> = args.iter().map(|a| a.as_deref()).collect();
+        let option = |a: &Option<String>| a.as_deref().is_some_and(|a| a.starts_with(['-', '+']));
+        match name {
+            // `ps` can print the environment of a process
+            "source" | "." | "ps" => self.all = true,
+            "jq" => {
+                let env = |a: &Option<String>| a.as_deref().is_some_and(|a| a.contains("env"));
+                self.all |= args.iter().any(env);
+            }
+            "set" => self.all |= args.is_empty(),
+            "which" | "type" | "whence" => self.path = true,
+            // they print the variables, or give one the name of another
+            "export" | "declare" | "typeset" | "readonly" | "local" => {
+                let prints = args.iter().all(option);
+                let asked =
+                    |a: &Option<String>| option(a) && a.iter().any(|a| a.contains(['p', 'n']));
+                self.all |= prints || args.iter().any(asked);
+            }
+            "eval" | "trap" => match literal {
+                Some(args) => {
+                    let args = args.strip_prefix(&["--"]).unwrap_or(&args);
+                    let count = if name == "eval" {
+                        args.len()
+                    } else {
+                        args.len().min(1)
+                    };
+                    self.look(&args[..count].join(" "));
+                }
+                None => self.all = true,
+            },
+            _ => {}
+        }
+        for (k, word) in rest.iter().enumerate() {
+            match word.as_deref().map(base) {
+                Some("printenv" | "env" | "compgen") => self.all = true,
+                Some("sh" | "bash" | "zsh" | "dash" | "ksh") => {
+                    let after = &rest[k + 1..];
+                    let string = after.iter().position(|a| {
+                        a.as_deref().is_some_and(|a| {
+                            a.starts_with('-') && !a.starts_with("--") && a.contains('c')
+                        })
+                    });
+                    match string.and_then(|c| after.get(c + 1)) {
+                        Some(Some(script)) => self.look(script),
+                        Some(None) => self.all = true,
+                        // it reads a script, which can read anything
+                        None => self.all = true,
+                    }
+                }
                 _ => {}
             }
         }

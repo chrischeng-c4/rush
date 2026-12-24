@@ -13,6 +13,7 @@
 
 use crate::agent::{parse_invocation, same_file, take_eval_arg, take_word};
 use crate::{guard, parser, raw};
+use std::collections::HashSet;
 
 /// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
 const RESTORE: [&str; 2] = [
@@ -120,32 +121,92 @@ fn command(request: &str) -> Option<String> {
 
 /// A guarded word that is not in the command, but in a variable that the command can name.
 /// `agent::run` looks for such a word only in the command.
-fn hides_word(mut set: String, command: &str) -> bool {
+fn hides_word(set: String, command: &str) -> bool {
     if set.is_empty() {
         return false;
     }
     if guard::deny_text(&set).is_some() {
         return true;
     }
+    let reads = guard::reads(command);
+    let read = read_names(&assigned(&set), command, reads);
+    let path = reads.path || read.contains("PATH");
+    // a command that reads `PATH` can take such a name out of it
+    let set = if reads.all || path {
+        set
+    } else {
+        without_directories(&set)
+    };
     // the words of `git push --force` can be in both
-    // a command that reads `PATH`, or a variable that does, can take such a name out of it
-    if !command.contains("PATH") && !reads_path(&set) {
-        set = without_directories(&set);
-    }
-    // a guarded word of the command itself is no reason to stop here
-    if guard::completes_command(&set, command) {
+    let both = format!("{set}{command}");
+    if (guard::deny_text(&both).is_some() && guard::deny_text(command).is_none())
+        || (guard::denies_as_written(&both) && !guard::denies_as_written(command))
+    {
         return true;
     }
-    set.push_str(command);
-    guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
+    // A guarded word of the command itself is no reason to stop here. But only the
+    // variables that it can read can be a part of what it does.
+    let mut readable = String::new();
+    for (name, value) in assigned(&set) {
+        if reads.all || read.contains(name) || (reads.path && name == "PATH") {
+            // the value on its own too: a `+` at its start says something to `git push`
+            readable.push_str(&format!("{name}={value} ; {value} "));
+        }
+    }
+    guard::completes_command(&readable, command)
 }
 
-/// True if `PATH` is named at another place than in its own value.
-fn reads_path(set: &str) -> bool {
-    let name = |c: char| !c.is_ascii_alphanumeric() && c != '_';
-    set.split(' ')
-        .filter(|word| !word.starts_with("PATH="))
-        .any(|word| word.split(name).any(|n| n == "PATH"))
+/// The names and values of the assignments in `set`.
+fn assigned(set: &str) -> Vec<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let words = set.split(|c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None | Some('"'), '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, _) => return matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|'),
+        }
+        false
+    });
+    words
+        .filter_map(|word| word.split_once('='))
+        .filter(|(name, _)| parser::is_name(name))
+        .collect()
+}
+
+/// What can be a name in a text, with the quoting of a shell taken out.
+fn names(text: &str) -> Vec<String> {
+    let plain = text.replace(['\\', '\'', '"'], "");
+    plain
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(String::from)
+        .collect()
+}
+
+/// The variables of `assigned` that the command names, and those that their values name.
+fn read_names(assigned: &[(&str, &str)], command: &str, reads: guard::Reads) -> HashSet<String> {
+    let mut todo = names(command);
+    // `~` is `HOME`
+    if command.contains('~') {
+        todo.push("HOME".to_string());
+    }
+    if reads.path {
+        todo.push("PATH".to_string());
+    }
+    let mut read = HashSet::new();
+    while let Some(name) = todo.pop() {
+        let values = assigned.iter().filter(|(n, _)| *n == name);
+        let values: Vec<&str> = values.map(|(_, value)| *value).collect();
+        if !values.is_empty() && read.insert(name) {
+            todo.extend(values.into_iter().flat_map(names));
+        }
+    }
+    read
 }
 
 /// `set` without the names in `PATH` that have a `/` behind them. Such a name is no program:

@@ -29,6 +29,8 @@
 mod remote;
 mod values;
 
+pub(crate) use values::{reads, Reads};
+
 use crate::ast::*;
 use crate::expand::{brace_check, expand_braces};
 use crate::parser;
@@ -3061,20 +3063,29 @@ pub fn deny_text(text: &str) -> Option<String> {
 /// The words for which [`deny_text`] blocks `text`: those of the text as written, or
 /// of the text with the quoting of a shell taken out. Each step only adds denials.
 fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
-    any_reading(text, |text| guarded_in(text, true))
+    any_reading(text, true, |text| guarded_in(text, true))
+}
+
+/// [`deny_text`] without the other values of `${NAME:-word}`.
+pub fn denies_as_written(text: &str) -> bool {
+    any_reading(text, false, |text| guarded_in(text, true)).is_some()
 }
 
 /// True if `set` has a word that a guarded command of several words needs, and such a
 /// command is in `set` and `command` together. A word that is guarded by itself (`rm`) is
 /// then in `command` only, which its own check judges.
 pub fn completes_command(set: &str, command: &str) -> bool {
-    any_reading(set, |set| is_part(set).then_some(())).is_some()
-        && any_reading(&format!("{set} {command}"), |text| guarded_in(text, false)).is_some()
+    let combined = format!("{set} {command}");
+    any_reading(set, true, |set| is_part(set).then_some(())).is_some()
+        && any_reading(&combined, true, |text| guarded_in(text, false)).is_some()
 }
 
 /// The first result of `f` for the ways in which `text` can be read.
-fn any_reading<T>(text: &str, f: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let guarded_in = |text: &str| f(text).or_else(|| f(&other_values(text)?));
+fn any_reading<T>(text: &str, defaults: bool, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let guarded_in = |text: &str| {
+        let other = || f(&other_values(text).filter(|_| defaults)?);
+        f(text).or_else(other)
+    };
     guarded_in(text).or_else(|| {
         if !text.contains(['\\', '\'', '"', '$', '`']) {
             return None;
