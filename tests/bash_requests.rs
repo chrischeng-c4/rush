@@ -124,6 +124,7 @@ fn rush_runs_what_is_the_same_in_bash() {
         "false",
         "exit 3",
         "exit 0",
+        "false; exit $?",
         "(exit 4); echo $?",
         r#"v="a b"; for i in $v; do echo "<$i>"; done"#,
         "printf '<%s>\\n' $FROM_ENV \"$FROM_ENV\"",
@@ -141,7 +142,6 @@ fn rush_runs_what_is_the_same_in_bash() {
         "f() { for i in 1 2; do return $i; done; }; f; echo $?",
         "cd sub && pwd -P",
         "cd sub; cd ..; echo $?",
-        "cd - >/dev/null; pwd -P",
         "trap 'echo bye' EXIT; echo hi",
         "trap 'echo bye' EXIT; exit 2",
         ". ./lib.sh; echo $V",
@@ -153,17 +153,25 @@ fn rush_runs_what_is_the_same_in_bash() {
         "echo ${NONE:-d} ${FROM_ENV#a} ${#FROM_ENV}",
         "echo b >out.txt; cat out.txt",
         "set -- a b; echo $2 $#",
+        "D=/bin; \"$D/echo\" a; $D/echo b",
+        "export D=$FROM_ENV E=x$FROM_ENV\\ z; echo \"$D|$E\"",
+        "export D=$(echo 'p  q'); echo \"$D\"",
+        "readonly D=$FROM_ENV; echo \"$D\"",
+        "touch D=a; export D=*; echo \"$D\"",
+        "'export' D=$FROM_ENV; echo \"$D\"",
+        "n=D; export $n=$FROM_ENV; echo \"$D\"",
+        "command echo a; builtin echo b",
     ] {
         for locale in LOCALES {
             let (route, rush, bash) = c.same(command, &[("LC_ALL", locale)]);
-            assert_eq!(route, "rush\tbash\n", "{command}");
+            assert_eq!(route, "rush\t\n", "{command}");
             assert_eq!(rush, bash, "{command}");
         }
     }
     // the words of an error are those of rush
     for command in ["nosuchcmd", "cd nodir", "echo a; echo $((1/0)); echo b"] {
         let (route, rush, bash) = c.same(command, &[]);
-        assert_eq!(route, "rush\tbash\n", "{command}");
+        assert_eq!(route, "rush\t\n", "{command}");
         assert!(rush.starts_with("rush: ") && !bash.is_empty(), "{command}");
     }
 }
@@ -184,6 +192,27 @@ fn bash_runs_what_can_differ() {
         "set -eu; echo $NOPE; echo after",
         "set -o errexit; false; echo after",
         "O=-e; set $O; false; echo after",
+        "builtin set -e; false; echo after",
+        "command return 2; echo after",
+        "\\return 2; echo after",
+        "c='set -e'; $c; false; echo after",
+        "trap 'echo err' ERR; false; echo after",
+        "export -f nosuch; echo $?",
+        "exit x; echo after",
+        "command export D=$FROM_ENV; echo \"$D\"",
+        "builtin export D=$FROM_ENV; echo \"$D\"",
+        "D=a; export D+=b; echo $D",
+        "export D=a:~; echo $D",
+        "D=1 export E=2; echo \"[$D]\"",
+        "D=1 :; echo \"[$D]\"",
+        "exit 1 2; echo after",
+        "'' ; echo $?",
+        "printf '%q\\n' 'a b'",
+        "echo $\"hi\"",
+        "echo a\\",
+        "cd - >/dev/null; pwd -P",
+        "cd sub; cd -",
+        "echo \"[$OLDPWD]\"",
         "a=(x y); echo ${a[1]}",
         "echo $BASH_VERSION",
         "[[ a == a* ]] && echo yes",
@@ -199,7 +228,7 @@ fn bash_runs_what_can_differ() {
     }
     // `return` in a file ends the file, in rush too
     let (route, rush, bash) = c.same(". ./early.sh; echo $? $V", &[]);
-    assert_eq!((route.as_str(), rush), ("rush\tbash\n", bash));
+    assert_eq!((route.as_str(), rush), ("rush\t\n", bash));
 }
 
 /// bash reads these before the command, or takes functions from them.
@@ -220,7 +249,7 @@ fn bash_runs_a_request_with_its_own_variables() {
         assert_eq!(rush, bash, "{name}");
     }
     let (route, ..) = c.same("echo a", &[("BASH_ENV", "")]);
-    assert_eq!(route, "rush\tbash\n");
+    assert_eq!(route, "rush\t\n");
 }
 
 #[test]
