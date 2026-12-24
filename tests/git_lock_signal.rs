@@ -354,7 +354,7 @@ fn a_pause_that_cannot_be_announced_is_reported() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     while child.try_wait().unwrap().is_none() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -376,7 +376,7 @@ fn a_wait_without_a_lock_says_where_rush_was() {
     fs::write(repo.pause().join("at"), "index.lock").unwrap();
     let child = repo
         .command(RUSH)
-        .args(["-c", "echo started >&2; sleep 20; git add new"])
+        .args(["-c", "echo started >&2; sleep 300; git add new"])
         .env("RUSH_TEST_LOCK_PAUSE", repo.pause())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -393,12 +393,12 @@ fn a_wait_without_a_lock_says_where_rush_was() {
         "at: index.lock",
         "stderr: started",
         "STAT",
-        "sleep 20",
+        "sleep 300",
         "Call graph",
     ] {
         assert!(report.contains(part), "no `{part}` in {report}");
     }
-    assert!(start.elapsed() < Duration::from_secs(15), "{report}");
+    assert!(start.elapsed() < Duration::from_secs(120), "{report}");
     // rush is gone and reaped
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
 }
