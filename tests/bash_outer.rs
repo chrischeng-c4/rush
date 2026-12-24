@@ -192,17 +192,17 @@ fn the_result_is_that_of_bash() {
         "exit 3",
         "echo rm; echo err >&2; false",
         r#"v="a b"; for i in $v; do echo "$i"; done"#,
-        "a=(x y); echo ${a[1]} rm",
+        "a=(x y); echo ${a[1]}",
         "cd .. && echo 'it'\"'\"'s' rm",
     ] {
         let inner = c.with_snapshot("bash", command);
-        let want = c.run_as("/bin/bash", "bash", &["-c", &inner]);
-        // without the outer text nothing restores the directory
+        let there = r#"cd "$__CLAUDE_CC_RETURN_TO"; unset -v __CLAUDE_CC_RETURN_TO; "#;
+        let want = c.run_as("/bin/bash", "bash", &["-c", &format!("{there}{inner}")]);
         let want_cwd = c.take("cwd");
         assert_eq!(c.take("ran.log"), PROBE);
         for shell in ["bash", "sh"] {
             let _ = c.take("trace");
-            let seen = c.run(shell, &["-c", &c.outer("", &inner)]);
+            let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
             assert_eq!(
                 (seen.code, &seen.stdout, &seen.stderr),
                 (want.code, &want.stdout, &want.stderr),

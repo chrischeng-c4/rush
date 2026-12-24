@@ -4651,7 +4651,7 @@ fn run_shim_claude_zsh(
     outer: bool,
 ) -> ! {
     if outer {
-        exec_real_shell(Dialect::Zsh, raw, "the outer shell of a tool request");
+        exec_real_shell(Dialect::Zsh, raw, OUTER_REASON);
     }
     if text.contains("/shell-snapshots/snapshot-bash-") {
         exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
@@ -4821,6 +4821,64 @@ fn starts_prefix(text: &str) -> bool {
     })
 }
 
+const OUTER_REASON: &str = "the outer shell of a tool request";
+
+/// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
+const OUTER_RESTORE: [&str; 2] = [
+    r#"${BASH_VERSINFO+false}${ZSH_VERSION+false} || { \builtin [ "$PWD" = "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin [ ! -d "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin cd -P -- "$__CLAUDE_CC_RETURN_TO" >/dev/null || \builtin exit 126; \builtin unset -v __CLAUDE_CC_RETURN_TO; }; "#,
+    r#"\builtin [ "$PWD" = "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin [ ! -d "${__CLAUDE_CC_RETURN_TO-}" ] || \builtin cd -P -- "$__CLAUDE_CC_RETURN_TO" >/dev/null || \builtin exit 126; \builtin unset -v __CLAUDE_CC_RETURN_TO; "#,
+];
+
+/// The text only restores the directory and starts this rush as the prefix, with a request
+/// that `run` gives to the guard. So the shim need not look at it, and the guard's rules
+/// for a text cannot: they see the `rm` of the probe in the quotes, next to `"$PWD"`.
+///
+/// Every byte of the text must be known. Anything else has the usual rules.
+fn is_known_outer(text: &str) -> bool {
+    let rest = OUTER_RESTORE
+        .iter()
+        .find_map(|r| text.strip_prefix(r))
+        .unwrap_or(text);
+    if !rest.starts_with(['/', '\'']) {
+        return false;
+    }
+    let quoted = rest.starts_with('\'');
+    let Some((program, rest)) = take_word(rest) else {
+        return false;
+    };
+    // a word without quotes can be a pattern
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/_.-+@%,".contains(&b);
+    if !program.starts_with('/') || !(quoted || program.bytes().all(plain)) {
+        return false;
+    }
+    let request = if program.ends_with("/rush-agent") {
+        rest.strip_prefix(' ')
+    } else {
+        rest.strip_prefix(" --agent-prefix ")
+    };
+    let Some((request, "")) = request.and_then(take_eval_arg) else {
+        return false;
+    };
+    is_checked_request(&request)
+        && std::env::current_exe().is_ok_and(|exe| same_file(&program, &raw::os_string(exe)))
+}
+
+/// `run` knows the form of the request, so the guard checks its command. `run` does not
+/// check the rest before it gives the request to bash, so that is done here.
+fn is_checked_request(text: &str) -> bool {
+    let Some(parsed) = parse_invocation(text) else {
+        return false;
+    };
+    let snapshot = parsed.snapshot.as_deref().is_none_or(|file| {
+        file.rsplit_once("/shell-snapshots/")
+            .is_some_and(|(_, name)| name.starts_with("snapshot-") && !name.contains('/'))
+    });
+    snapshot
+        && (parsed.preamble.is_empty()
+            || parser::parse(&parsed.preamble.join(" && "))
+                .is_ok_and(|prog| matches!(guard::check(&prog), Verdict::Allow)))
+}
+
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if std::env::var("RUSH_SHIM_BYPASS").as_deref() == Ok("1") {
         crate::ipc::set_layer(Layer::Bypass);
@@ -4858,6 +4916,10 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
         exec_real_shell(dialect, raw, "non -c invocation");
     }
     let cmd_str = &*raw::text(raw[i].as_bytes());
+    if dialect != Dialect::Zsh && raw.get(i + 1).is_none() && is_known_outer(cmd_str) {
+        crate::ipc::set_layer(Layer::Outer);
+        exec_real_shell(dialect, raw, OUTER_REASON);
+    }
     if dialect != Dialect::Sh && raw.get(i + 1).is_none() && is_bash_invocation(cmd_str) {
         let parsed = parse_invocation(cmd_str);
         let outer = parsed.is_none() && starts_prefix(cmd_str);
