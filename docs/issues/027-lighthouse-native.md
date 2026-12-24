@@ -124,7 +124,7 @@
 | `speedline-core`、`image-ssim` | 1.5.0、0.2.0 | MIT | 改寫（Speed Index） | 附聲明 |
 | `jpeg-js` | 0.4.4 | BSD-3-Clause | 改寫或改用系統解碼 | 改寫時附聲明 |
 | `csp_evaluator` | 1.1.8 | Apache-2.0 | 改寫 | 同 Apache-2.0 |
-| `robots-parser`、`http-link-header` | 3.0.1、1.1.4 | MIT | 改寫 | 附聲明 |
+| `robots-parser`、`http-link-header` | 3.0.1、1.1.4 | MIT | 改寫（7.4、7.5） | 附聲明 |
 | `intl-messageformat`、`@formatjs/*` | 12.2.2、3.5.23 | BSD-3-Clause、MIT | 只參考行為，不取用程式碼（7.2） | 不需要 |
 | web-features（`core/lib/baseline` 的資料） | 2026-12-03 的資料 | 套件內只有日期，沒有授權檔；[上游 repo](https://github.com/web-platform-dx/web-features) 是 Apache-2.0 | 內嵌 | 同 Apache-2.0 |
 | `tldts-icann`（判斷根網域，用於第三方分類與 `resource-summary`） | 7.6.10 | MIT | 內嵌資料、改寫查找 | 附聲明 |
@@ -312,7 +312,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 **目前的支援範圍。** 下列條件都成立時由 rush 產生報告；否則 exit 1，說明缺什麼，不輸出報告：
 
-- 有 `-A`，沒有 `-G`。
+- 只有一個 URL，沒有 `-A` 也沒有 `-G`（7.5）；或有 `-A`，沒有 `-G`。多個 URL 與 `-G` 還不支援（#181）。
 - 選到的 audit 都在這 9 項內：`canonical`、`crawlable-anchors`、`hreflang`、`http-status-code`、`is-crawlable`、`link-text`、`meta-description`、`robots-txt`、`structured-data`。
 - `--output` 只有 `json`、`csv`。預設的 `html` 還不支援（#176）。
 - 沒有 `--save-assets`、`--lantern-data-output-path`、`--precomputed-lantern-data-path`。
@@ -343,6 +343,35 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 **`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。沒有時區的時間用該命令的 `TZ`；它和 rush 行程的 `TZ` 不同時由 `/bin/date` 回答。日期來自網頁，所以只問現在前後四天內的時差：距離現在超過兩天的日期不需要時區就能判斷。
 
 **內嵌資料。** `report.z`：9 個 audit 的標題與說明、類別、群組、錯誤定義、stack packs、`link-text` 的字詞，由 `scripts/lighthouse-report-data.mjs` 執行官方套件產生。`langs.z`：axe-core 的語言代碼清單（`hreflang` 用）。
+
+### 7.5 導覽與收集
+
+只收集選到的 audit 需要的 artifacts，加上官方一定會收集的 `Stacks`、`NetworkUserAgent`、`FullPageScreenshot`（`--disable-full-page-screenshot` 時沒有最後一個）。收集完就停止 Chrome，再用 7.4 的同一段程式產生報告。
+
+**流程**（`core/gather/navigation-runner.js`）：
+
+1. URL 不是 `http:`、`https:`、`chrome:`、`chrome-extension:` 時報 `INVALID_URL`，不啟動 Chrome。
+2. 開一個新分頁並附加（flatten session）。子 target（`page`、`iframe`、`worker`）自動附加，開啟 `Network`，讓它繼續執行。
+3. 到 `about:blank`，量 `BenchmarkIndex` 與裝置像素比。
+4. 模擬裝置與 User-Agent、自動關閉對話框、保留原生函式、清除該來源的儲存資料與快取、設定節流、封鎖的 URL 與額外的標頭。
+5. 開始記錄 `Page`、`Network`、`Target`、`Runtime` 事件，導覽到 URL。
+6. 等到以下都成立：FCP 後與 `load` 後各過了設定的時間、DOMContentLoaded 之後同時進行的請求不超過 2 個並持續設定的時間、主框架沒有重要的請求、CPU 閒置 1 秒。超過 `--max-wait-for-load` 就停止等待並加警告；超過 30 秒沒有 FCP 是 `NO_FCP`。
+7. 判斷頁面是否載入失敗（`core/lib/navigation-error.js`）：DNS、連線、狀態碼、憑證、不是 HTML、分頁當掉、沒有回應。失敗時所有 audit 是 `error`，報告有 `runtimeError`，exit 1。
+8. 依官方順序執行 gatherer。單一 gatherer 失敗時，只有用到它的 audit 是 `error`；頁面沒有回應或當掉時，其餘的都失敗。
+
+**單一執行緒。** 命令與事件共用一個迴圈：等任何一個回應時，照樣處理對話框、子 target 與網路事件。每次等待都有期限（6.5），也會檢查訊號。
+
+**頁面 JS。** 在頁面執行的函式沿用官方原文：`scripts/lighthouse-page-js.mjs` 執行官方的 gatherer，錄下它送給 Chrome 的程式碼，放進 `page.z`。`Stacks` 用的 `js-library-detector` 也在其中。頁面回傳的字串只當資料。
+
+**`Link` 標頭。** 改寫 `http-link-header` 1.1.4，錯誤訊息相同（會出現在 `runWarnings`）。
+
+**和官方不同，但不影響結果：**
+
+- 不開 `Debugger`。官方用它取得非同步的呼叫堆疊，這 9 項沒有用到；需要它的 artifact 加入時再開。
+- `DOM.getDocument` 只要最上層。官方要整棵樹，但只是為了讓之後的路徑查詢能用。
+- `Page.navigate` 的回應最多等到 `--max-wait-for-load`；官方沒有期限。
+
+**比對。** `scripts/lighthouse-fixtures.py` 用官方版對固定頁面錄下只選這 9 項的完整報告（`official/navigation/`），測試用真的 Chrome（headless）執行 rush 再比整份報告。測試的伺服器用任意的 port，比對前換成錄製時的 port。不比時間、版本字串、`benchmarkIndex` 與截圖的內容。
 
 ## 8. 安裝了官方版時
 
