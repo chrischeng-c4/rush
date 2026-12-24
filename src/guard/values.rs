@@ -628,6 +628,11 @@ mod tests {
             "ps eww",
             "\"$cmd\" x",
             "a=(1); echo",
+            "env -0",
+            "env -u B",
+            "env A=1",
+            "\"$P/printenv\" x",
+            "python3 -c 'from os import environ'",
         ] {
             assert!(reads(command).all, "{command}");
         }
@@ -638,6 +643,9 @@ mod tests {
             "eval 'echo a'; sh -c 'echo b'; bash -c 'git status'",
             "cat <<E\nprintenv and set\nE",
             "grep -rn \"git clean\" .; true",
+            "echo the environment and /processes",
+            "env A=1 make",
+            "\"$S/bin/tool\" x; $HOME/.cargo/bin/cargo test",
         ] {
             assert!(!reads(command).all, "{command}");
         }
