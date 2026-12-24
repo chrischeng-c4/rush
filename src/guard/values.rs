@@ -312,7 +312,11 @@ impl Found {
         match c {
             Command::Simple(sc) => {
                 if let Some(commands) = &mut self.commands {
-                    commands.push(sc.words.iter().map(literal).collect());
+                    let mut words: Vec<Option<String>> = sc.words.iter().map(literal).collect();
+                    if let (Some(first), Some(word)) = (words.first_mut(), sc.words.first()) {
+                        *first = program_word(word);
+                    }
+                    commands.push(words);
                 }
                 for (name, value) in &sc.assigns {
                     self.add(name, value);
@@ -441,10 +445,7 @@ pub(crate) struct Reads {
 /// Text with which a program reads its environment.
 const ENVIRONMENT: &[&str] = &[
     "${!",
-    "/proc",
-    "environ",
-    "ENVIRON",
-    "getenv",
+    "/proc/",
     "ENV[",
     "ENV{",
     "$ENV",
@@ -452,6 +453,9 @@ const ENVIRONMENT: &[&str] = &[
     "env[",
     "process.env",
 ];
+
+/// The same as a whole name.
+const ENVIRONMENT_NAMES: &[&str] = &["environ", "ENVIRON", "getenv"];
 
 pub(crate) fn reads(command: &str) -> Reads {
     let mut reads = Reads::default();
@@ -468,6 +472,8 @@ impl Reads {
             return;
         };
         self.all |= ENVIRONMENT.iter().any(|s| plain.contains(s));
+        let name = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        self.all |= plain.split(name).any(|w| ENVIRONMENT_NAMES.contains(&w));
         let mut found = Found {
             commands: Some(Vec::new()),
             ..Found::default()
@@ -528,7 +534,9 @@ impl Reads {
         }
         for (k, word) in rest.iter().enumerate() {
             match word.as_deref().map(base) {
-                Some("printenv" | "env" | "compgen") => self.all = true,
+                Some("printenv" | "compgen") => self.all = true,
+                // with a program behind it, `env` only starts that program
+                Some("env") => self.all |= prints_environment(&rest[k + 1..]),
                 Some("sh" | "bash" | "zsh" | "dash" | "ksh") => {
                     let after = &rest[k + 1..];
                     let string = after.iter().position(|a| {
@@ -547,6 +555,31 @@ impl Reads {
             }
         }
     }
+}
+
+/// True if `env` with these words writes the variables, or changes which ones it writes.
+fn prints_environment(args: &[Option<String>]) -> bool {
+    args.iter().all(|a| {
+        a.as_deref()
+            .is_some_and(|a| a.starts_with('-') || a.contains('='))
+    }) || args.iter().any(|a| a.as_deref() == Some("-u"))
+}
+
+/// The command name. In `"$DIR/bin/tool"` the program is known, and only its directory
+/// is not.
+fn program_word(word: &Word) -> Option<String> {
+    literal(word).or_else(|| {
+        let end = match word.last()? {
+            Part::DQ(inner) => inner.last()?,
+            part => part,
+        };
+        match end {
+            Part::Lit(text) | Part::Quoted(text) => {
+                text.rfind('/').map(|slash| text[slash..].to_string())
+            }
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
