@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><title>Rush fixture: frames in frames</title><meta name="viewport" content="width=device-width"></head>
+<body>
+<h1>Frame</h1>
+<a href="/good.html">click here</a>
+<script>
+const depth = new URLSearchParams(location.search).get('depth') - 1;
+if (depth > 0) {
+    const frame = document.createElement('iframe');
+    frame.src = `/nested.html?depth=${depth}`;
+    document.body.append(frame);
+}
+</script>
+</body>
+</html>

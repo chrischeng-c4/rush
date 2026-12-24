@@ -1,7 +1,7 @@
 //! The Chrome DevTools Protocol over `--remote-debugging-pipe`: JSON messages, each with a
 //! NUL after it (027 section 6.3). No wait is without an end.
 
-use super::signals;
+use super::{js, signals};
 use crate::ipc::{set_nonblock, Json};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 /// More than Chrome sends in one message; without a limit it could fill the memory.
 const MAX_MESSAGE: usize = 512 << 20;
+
+/// How deep a message can be nested. Chrome itself cannot send more than 300 levels.
+const DEEPEST: usize = 512;
 
 #[derive(Debug)]
 pub(super) enum Error {
@@ -68,29 +71,62 @@ impl Cdp {
         }
     }
 
-    /// Send a command and wait for its result. Events that arrive before it are kept.
-    pub fn call(&mut self, method: &str, params: Json, limit: Duration) -> Result<Json, Error> {
+    /// Send a command to the browser, or to the target of a session. It goes out while rush
+    /// waits for something. The result is the `id` of its answer.
+    pub fn send(&mut self, session: Option<&str>, method: &str, params: Json) -> i64 {
         self.last_id += 1;
-        let message = Json::Object(vec![
+        let mut message = vec![
             ("id".into(), Json::Int(self.last_id)),
             ("method".into(), Json::Str(method.into())),
             ("params".into(), params),
-        ]);
+        ];
+        if let Some(session) = session {
+            message.push(("sessionId".into(), Json::Str(session.into())));
+        }
         self.output
-            .extend_from_slice(message.to_json_string().as_bytes());
+            .extend_from_slice(Json::Object(message).to_json_string().as_bytes());
         self.output.push(0);
+        self.last_id
+    }
+
+    /// The next message, an answer or an event, or `None` when the time is up.
+    pub fn receive(&mut self, until: Instant) -> Result<Option<Json>, Error> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            if let Some(message) = self.message()? {
+                return Ok(Some(message));
+            }
+            if !self.exchange(until)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// What an answer to `method` says.
+    pub fn answer(mut message: Json, method: &str) -> Result<Json, Error> {
+        if let Some(error) = message.get("error") {
+            let why = error.get_str("message").unwrap_or("unknown error");
+            let data = error.get("data").and_then(Json::as_str);
+            let data = data.map_or(String::new(), |data| format!(" {data}"));
+            return Err(Error::Failed(format!(
+                "Protocol error ({method}): {why}{data}"
+            )));
+        }
+        Ok(take(&mut message, "result"))
+    }
+
+    /// Send a command to the browser and wait for its result. Events that arrive before it
+    /// are kept.
+    pub fn call(&mut self, method: &str, params: Json, limit: Duration) -> Result<Json, Error> {
+        let sent = self.send(None, method, params);
         let until = Instant::now() + limit;
         loop {
-            while let Some(mut message) = self.message()? {
+            while let Some(message) = self.message()? {
                 match message.get_i64("id") {
                     None => self.events.push_back(message),
-                    Some(id) if id == self.last_id => {
-                        if let Some(error) = message.get("error") {
-                            let why = error.get_str("message").unwrap_or("unknown error");
-                            return Err(Error::Failed(format!("Protocol error ({method}): {why}")));
-                        }
-                        return Ok(take(&mut message, "result"));
-                    }
+                    Some(id) if id == sent => return Cdp::answer(message, method),
                     // The late answer to a command that timed out.
                     Some(_) => {}
                 }
@@ -131,7 +167,9 @@ impl Cdp {
             return Ok(None);
         };
         let end = self.searched + at;
-        let message = Json::parse(&String::from_utf8_lossy(&self.input[..end]));
+        let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
+        // A page can have half of a character in its texts.
+        let message = Json::parse_deep(&js::whole_characters(text), DEEPEST);
         self.input.drain(..=end);
         self.searched = 0;
         message
@@ -181,7 +219,8 @@ impl Cdp {
                     Err(_) => return Err(Error::Closed),
                 }
             }
-            if fds[1].revents != 0 && !moved {
+            // Also when there is input: a page can send without an end.
+            if fds[1].revents != 0 {
                 match self.to.write(&self.output) {
                     Ok(n) => {
                         self.output.drain(..n);
@@ -235,6 +274,28 @@ fn ended(pid: libc::pid_t) -> bool {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+
+    /// A frame in 100 frames has 200 levels.
+    #[test]
+    fn messages_are_nested_as_deep_as_chrome_can_send_them() {
+        let (_chrome_reads, to) = pipe();
+        let (from, mut chrome_writes) = pipe();
+        let mut cdp = Cdp::new(to, from, unsafe { libc::getpid() });
+        let nested = |n| {
+            format!(
+                "{{\"id\":1,\"result\":{}{}}}\0",
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        chrome_writes
+            .write_all(nested(DEEPEST - 1).as_bytes())
+            .unwrap();
+        assert!(cdp.receive(until).unwrap().is_some());
+        chrome_writes.write_all(nested(5000).as_bytes()).unwrap();
+        assert!(matches!(cdp.receive(until), Err(Error::Failed(_))));
+    }
 
     fn pipe() -> (std::fs::File, std::fs::File) {
         let (read, write) = std::io::pipe().unwrap();

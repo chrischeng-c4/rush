@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><title>Rush fixture: a picture that comes late</title><meta name="viewport" content="width=device-width"></head>
+<body>
+<h1>Later</h1>
+<script>
+// The picture becomes important only after the page places it. Its link says what the page
+// learns of the browser.
+const link = async () => {
+    const all = ['architecture', 'model', 'platformVersion', 'uaFullVersion'];
+    const data = JSON.stringify(await navigator.userAgentData.getHighEntropyValues(all));
+    const major = navigator.userAgent.match(/Chrome\/(\d+)/)[1];
+    const a = document.createElement('a');
+    a.href = '/?' + data.replaceAll(major, 'N');
+    a.textContent = 'click here';
+    document.body.append(a);
+};
+addEventListener('load', () => setTimeout(() => {
+    const picture = new Image(300, 300);
+    picture.alt = '';
+    picture.onload = link;
+    document.body.append(picture);
+    picture.src = '/late.png';
+}, 300));
+</script>
+</body>
+</html>

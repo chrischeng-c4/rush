@@ -2230,16 +2230,69 @@ Files in rush:
    limitations under the License.
 ----- END LICENSE FILE -----
 
+### http-link-header 1.1.4
+Source: https://codeberg.org/jhermsmeier/node-http-link-header, tag v1.1.4
+Copyright: Copyright (c) 2016-2026 Jonas Hermsmeier, and contributors
+License: MIT
+Notice file: none
+Changes: lib/link.js (parse and what it needs) is rewritten in Rust. The first line of LICENSE.md is here without its Markdown heading mark.
+Files in rush:
+  src/lighthouse/link_header.rs
+
+#### http-link-header-1.1.4/LICENSE
+----- BEGIN LICENSE FILE -----
+The MIT License (MIT)
+Copyright (c) 2016-2026 Jonas Hermsmeier, and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+----- END LICENSE FILE -----
+
+### js-library-detector 6.7.0
+Source: https://github.com/johnmichel/Library-Detector-for-Chrome, tag v6.7.0
+Copyright: Copyright (c) 2010-2016 Andrew Bredow, John Michel, and other contributors
+License: MIT
+Notice file: none
+Changes: library/libraries.js, unchanged, is in the JavaScript that Lighthouse runs in a page (page.z, in zlib format).
+Files in rush:
+  src/lighthouse/data/page.z
+
+#### js-library-detector-6.7.0/LICENSE
+----- BEGIN LICENSE FILE -----
+The MIT License (MIT)
+Copyright (c) 2010-2016 Andrew Bredow, John Michel, and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+----- END LICENSE FILE -----
+
 ### Lighthouse 13.9.1
 Source: https://github.com/GoogleChrome/lighthouse (annotated tag v13.9.1, tag object 9f38e86)
 Copyright: Copyright 2016-2022 Google LLC
 License: Apache-2.0
 Notice file: none
-Changes: cli/{bin,cli-flags,printer,run}.js, core/config/{constants,config-helpers,config,filters,validation}.js, core/{runner,scoring}.js, core/audits/audit.js, 9 audits of core/audits/seo, core/computed/{main-resource,entity-classification}.js, core/lib/{asset-saver,lh-error,network-recorder,network-request,stack-packs,url-utils}.js, shared/localization/format.js and report/generator/{file-namer,report-generator}.js are rewritten in Rust, in part. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, the texts and tables of its reports (report.z, made by scripts/lighthouse-report-data.mjs), and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z; the messages in them that come from other packages have their own entries). No NOTICE file in the npm package or the tag.
+Changes: cli/{bin,cli-flags,printer,run}.js, core/config/{constants,config-helpers,config,filters,validation}.js, core/{runner,scoring}.js, core/audits/audit.js, 9 audits of core/audits/seo, core/computed/{main-resource,entity-classification}.js, core/gather/{base-artifacts,driver,fetcher,navigation-runner,runner-helpers,session}.js, core/gather/driver/{dom,environment,execution-context,navigation,network-monitor,prepare,storage,target-manager,wait-for-condition}.js, 7 gatherers of core/gather/gatherers, core/lib/{asset-saver,emulation,lh-error,navigation-error,network-recorder,network-request,stack-packs,url-utils}.js, shared/localization/format.js and report/generator/{file-namer,report-generator}.js are rewritten in Rust, in part. src/lighthouse/data holds output of the program (help texts and lists), a table of the audits of its default config, the texts and tables of its reports (report.z, made by scripts/lighthouse-report-data.mjs), the JavaScript that it runs in a page (page.z, unchanged, recorded by scripts/lighthouse-page-js.mjs), and unchanged copies of shared/localization/locales/en-US.json and zh-TW.json in zlib format (en-US.z, zh-TW.z; the messages in them that come from other packages have their own entries). No NOTICE file in the npm package or the tag.
 Files in rush:
   src/lighthouse.rs
   src/lighthouse/args.rs
-  src/lighthouse/audit_mode.rs
   src/lighthouse/audits.rs
   src/lighthouse/chrome_flags.rs
   src/lighthouse/config.rs
@@ -2250,11 +2303,17 @@ Files in rush:
   src/lighthouse/data/list-all-audits.json
   src/lighthouse/data/list-locales.txt
   src/lighthouse/data/list-trace-categories.txt
+  src/lighthouse/data/page.z
   src/lighthouse/data/report.z
   src/lighthouse/data/zh-TW.z
+  src/lighthouse/driver.rs
+  src/lighthouse/gatherers.rs
   src/lighthouse/messages.rs
+  src/lighthouse/navigation.rs
   src/lighthouse/network.rs
   src/lighthouse/report.rs
+  src/lighthouse/run.rs
+  src/lighthouse/wait.rs
 
 #### lighthouse-13.9.1/LICENSE
 ----- BEGIN LICENSE FILE -----

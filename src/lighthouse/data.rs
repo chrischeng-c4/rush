@@ -15,6 +15,8 @@ pub(super) enum Data {
     /// The language codes of axe-core: a line for each first two letters, then the third
     /// letters, and `.` for the code of two.
     Langs,
+    /// The JavaScript that Lighthouse runs in a page, and that of js-library-detector.
+    Page,
 }
 
 /// The unpacked data.
@@ -26,6 +28,7 @@ pub(super) fn text(data: Data) -> Result<String, String> {
         Data::Suffixes => include_bytes!("data/suffixes.z"),
         Data::Report => include_bytes!("data/report.z"),
         Data::Langs => include_bytes!("data/langs.z"),
+        Data::Page => include_bytes!("data/page.z"),
     };
     let bytes = crate::zlib_ffi::zlib_decompress(packed)
         .map_err(|e| format!("cannot unpack the data {data:?}: {e}"))?;
@@ -60,6 +63,7 @@ mod tests {
                 "suffixes" => Data::Suffixes,
                 "report" => Data::Report,
                 "langs" => Data::Langs,
+                "page" => Data::Page,
                 _ => panic!("{line}"),
             };
             assert_eq!(sha256(text(data).unwrap().as_bytes()), hash, "{name}");
@@ -73,6 +77,6 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 6);
+        assert_eq!(seen, 7);
     }
 }

@@ -1,13 +1,12 @@
 //! Native `lighthouse` (issues #170, #171 and #172): command line, config, presets, how Chrome
-//! starts and ends, and reports from saved artifacts (`-A`). See
-//! docs/issues/027-lighthouse-native.md. rush does not load a page yet: such a run names what
-//! is missing, starts no Chrome and writes no report.
+//! starts and ends, how it loads a page, and reports of a page or of saved artifacts (`-A`).
+//! See docs/issues/027-lighthouse-native.md. A run that rush cannot do yet names what is
+//! missing, starts no Chrome and writes no report.
 //!
 //! Ported from Lighthouse 13.9.1 (`cli/bin.js`, `cli/cli-flags.js`), Apache-2.0,
 //! Copyright 2016-2017 Google LLC; rewritten in Rust for rush.
 
 mod args;
-mod audit_mode;
 mod audits;
 mod cdp;
 mod chrome;
@@ -16,15 +15,21 @@ mod config;
 mod data;
 mod date;
 mod domains;
+mod driver;
+mod gatherers;
 mod js;
+mod link_header;
 mod messages;
+mod navigation;
 mod network;
 mod report;
 mod robots;
+mod run;
 mod signals;
 #[cfg(test)]
 mod tests;
 mod url;
+mod wait;
 
 use crate::ipc::Json;
 use args::{text, Parsed, Value};
@@ -57,10 +62,10 @@ pub(crate) enum Plan {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // Read by the gathering of #172 and later.
 pub(crate) struct Run {
     pub urls: Vec<String>,
     /// The values of `--chrome-flags`, and the arguments for Chrome that they make.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub chrome_flags: Vec<String>,
     pub chrome_args: Vec<String>,
     pub ignore_default_flags: bool,
@@ -78,14 +83,13 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// `-A` without `-G`: no page is loaded.
-    fn audit_only(&self) -> bool {
-        let is_set = |key: &str| match self.settings.get(key) {
+    /// `auditMode` (`-A`): use saved artifacts. `gatherMode` (`-G`): save them.
+    fn has_mode(&self, key: &str) -> bool {
+        match self.settings.get(key) {
             Some(Json::Bool(on)) => *on,
             Some(Json::Str(dir)) => !dir.is_empty(),
             _ => false,
-        };
-        is_set("auditMode") && !is_set("gatherMode")
+        }
     }
 }
 
@@ -124,9 +128,9 @@ pub(crate) fn run(args: &[String], cwd: &Path, terminal: bool, env: &[(String, S
                     return only_launch(&run, cwd, env, how);
                 }
             }
-            let missing = audit_mode::unsupported(&run);
+            let missing = run::unsupported(&run);
             if missing.is_empty() {
-                return audit_mode::run(&run, cwd, terminal, env);
+                return run::run(&run, cwd, terminal, env);
             }
             // A report is whole or it is not written.
             fail(format!(
@@ -624,6 +628,15 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
         Ok(settings) => settings,
         Err(m) => return Plan::Config(m),
     };
+    // The flag is refused before; a config file can ask for it too.
+    let is_debugged = match settings.get("debugNavigation") {
+        None | Some(Json::Null | Json::Bool(false) | Json::Int(0)) => false,
+        Some(Json::Str(text)) => !text.is_empty(),
+        Some(_) => true,
+    };
+    if is_debugged {
+        return Plan::Refused("the setting 'debugNavigation' is not supported.".into());
+    }
     if parsed.values("formFactor").is_some_and(|v| v.len() > 1) {
         return Plan::Refused("--form-factor was given more than once.".into());
     }
@@ -659,7 +672,7 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
     Plan::Run(Box::new(Run {
         urls: flags.urls,
         output_path: flags.output_path,
-        outputs: audit_mode::outputs(&settings),
+        outputs: run::outputs(&settings),
         quiet: parsed.flag("quiet") && !parsed.flag("verbose"),
         extras: extras
             .into_iter()

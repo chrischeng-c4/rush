@@ -46,7 +46,8 @@ pub const RUSH_VARS: &[&str] = &[
 ];
 
 /// The only way a test starts a process: it inherits no variable of rush, whatever the
-/// session that runs the tests has set. A test sets the values it needs.
+/// session that runs the tests has set, and cannot start the installed Chrome. A test sets
+/// the values it needs.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     for name in RUSH_VARS {
@@ -61,6 +62,8 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
             cmd.env_remove(name);
         }
     }
+    // `lighthouse` opens a window of the installed Chrome, unless a test names another one.
+    cmd.env("CHROME_PATH", "/usr/bin/false");
     // A shim of the session that runs the tests must not take part in them.
     let path = std::env::var("PATH").unwrap_or_default();
     let shell = std::env::var("SHELL").unwrap_or_default();
@@ -192,6 +195,8 @@ pub fn isolated(cmd: &mut Command) -> &mut Command {
     cmd.env_clear();
     // Not a loopback address, so no gws request can leave the test.
     cmd.env("RUSH_GWS_API_BASE", "refused");
+    // As in `command`: no test may open a window.
+    cmd.env("CHROME_PATH", "/usr/bin/false");
     if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", file);
     }
