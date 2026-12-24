@@ -283,6 +283,29 @@ fn each_reason_is_named() {
     assert_eq!(reason_of(&f, "git status"), ["status config-file"]);
 }
 
+/// Native git does not run with a byte that is not UTF-8 (issue 237). The reason of the
+/// command before must not count again.
+#[test]
+fn a_byte_that_is_not_utf8_is_named() {
+    let f = Fixture::new();
+    let bad = r"$'\xe9'";
+    assert_eq!(
+        reason_of(
+            &f,
+            &format!("git stash list; X={bad} git status; git log --long")
+        ),
+        ["stash command", "status bytes", "log arguments"]
+    );
+    assert_eq!(
+        reason_of(&f, &format!("export X={bad}; git status --short")),
+        ["status bytes"]
+    );
+    // the variable is not exported, so native git runs
+    assert!(reason_of(&f, &format!("X={bad}; git status --short")).is_empty());
+    // in an argument: the command goes to git before native git is asked
+    assert!(reason_of(&f, &format!("git log {bad}")).is_empty());
+}
+
 /// What is in the repository, not in the settings.
 #[test]
 fn the_state_of_the_repository_is_named() {
