@@ -244,6 +244,19 @@ fn a_name_of_a_wide_space_is_a_name() {
     );
 }
 
+/// The same for a path: a file with such a name is a file.
+#[test]
+fn a_path_of_a_wide_space_is_a_path() {
+    check(
+        "path",
+        &[Case(
+            "echo '*.log' >'\u{3000}'; echo >x.log; git config core.excludesFile '\u{3000}'",
+            "git status --short",
+            false,
+        )],
+    );
+}
+
 #[test]
 fn the_name_of_a_section_keeps_its_bytes() {
     // the branch `中文` follows the branch of the same name on the remote `遠端`

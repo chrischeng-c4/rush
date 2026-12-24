@@ -257,21 +257,19 @@ impl GitConfig {
                 }
                 if pos < bytes.len() && bytes[pos] == b'"' {
                     pos += 1;
-                    let mut sub = String::new();
+                    let mut sub = Vec::new();
                     while pos < bytes.len() && bytes[pos] != b'"' {
                         if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
                             pos += 1;
-                            sub.push(bytes[pos] as char);
-                        } else {
-                            sub.push(bytes[pos] as char);
                         }
+                        sub.push(bytes[pos]);
                         pos += 1;
                     }
                     if pos >= bytes.len() || bytes[pos] != b'"' {
                         return None;
                     }
                     pos += 1;
-                    subsection = Some(sub);
+                    subsection = Some(String::from_utf8(sub).ok()?);
                 }
                 while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
                     pos += 1;
@@ -363,13 +361,13 @@ impl GitConfig {
 
     fn finalize(&mut self) {
         if let Some(v) = self.entries.get("core.fsmonitor") {
-            let trimmed = v.trim();
+            let trimmed = v.trim_ascii();
             if !trimmed.is_empty() && parse_bool(trimmed) != Some(false) {
                 self.has_fsmonitor = true;
             }
         }
         if let Some(v) = self.entries.get("diff.external") {
-            if !v.trim().is_empty() {
+            if !v.trim_ascii().is_empty() {
                 self.has_diff_external = true;
             }
         }
@@ -384,7 +382,7 @@ impl GitConfig {
             }
         }
         if let Some(v) = self.entries.get("core.hookspath") {
-            if !v.trim().is_empty() {
+            if !v.trim_ascii().is_empty() {
                 self.has_hooks_path = true;
             }
         }
@@ -399,7 +397,7 @@ impl GitConfig {
             }
         }
         if let Some(v) = self.entries.get("commit.template") {
-            if !v.trim().is_empty() {
+            if !v.trim_ascii().is_empty() {
                 self.has_commit_template = true;
             }
         }
@@ -409,7 +407,7 @@ impl GitConfig {
             }
         }
         if let Some(v) = self.entries.get("core.logallrefupdates") {
-            let low = v.trim().to_ascii_lowercase();
+            let low = v.trim_ascii().to_ascii_lowercase();
             if low == "always" {
                 self.log_all_ref_updates = Some(true);
             } else {
@@ -425,12 +423,12 @@ impl GitConfig {
         let trust_ctime = self.entries.get("core.trustctime");
         let check_stat = self.entries.get("core.checkstat");
         if trust_ctime.is_some_and(|v| parse_bool(v) != Some(true))
-            || check_stat.is_some_and(|v| !v.trim().eq_ignore_ascii_case("default"))
+            || check_stat.is_some_and(|v| !v.trim_ascii().eq_ignore_ascii_case("default"))
         {
             self.has_weak_stat_config = true;
         }
         if let Some(v) = self.entries.get("core.autocrlf") {
-            let low = v.trim().to_ascii_lowercase();
+            let low = v.trim_ascii().to_ascii_lowercase();
             if low == "true" || low == "input" {
                 self.has_crlf_config = true;
             }
@@ -439,29 +437,29 @@ impl GitConfig {
             self.has_crlf_config = true;
         }
         if let Some(v) = self.entries.get("core.excludesfile") {
-            if !v.trim().is_empty() {
+            if !v.trim_ascii().is_empty() {
                 self.has_excludes_file = true;
             }
         }
         if let Some(v) = self.entries.get("core.attributesfile") {
-            if !v.trim().is_empty() {
+            if !v.trim_ascii().is_empty() {
                 self.has_attributes_file = true;
             }
         }
         if let Some(v) = self.entries.get("core.abbrev") {
-            if !v.trim().is_empty() && v.trim() != "auto" {
+            if !v.trim_ascii().is_empty() && v.trim_ascii() != "auto" {
                 self.has_core_abbrev = true;
             }
         }
         if let Some(v) = self.entries.get("core.repositoryformatversion") {
-            if let Ok(ver) = v.trim().parse::<u32>() {
+            if let Ok(ver) = v.trim_ascii().parse::<u32>() {
                 if ver > 1 {
                     self.has_unsupported_extensions = true;
                 }
             }
         }
         if let Some(v) = self.entries.get("extensions.objectformat") {
-            if !v.trim().eq_ignore_ascii_case("sha1") {
+            if !v.trim_ascii().eq_ignore_ascii_case("sha1") {
                 self.has_unsupported_extensions = true;
             }
         }
@@ -480,7 +478,7 @@ impl GitConfig {
         let is_always = |k: &str| {
             self.entries
                 .get(k)
-                .map(|v| v.trim().eq_ignore_ascii_case("always"))
+                .map(|v| v.trim_ascii().eq_ignore_ascii_case("always"))
                 .unwrap_or(false)
         };
         self.color_always_all = is_always("color.ui");
@@ -509,7 +507,7 @@ impl GitConfig {
             {
                 self.has_log_config = true;
             } else if k == "log.decorate" {
-                let low = v.trim().to_ascii_lowercase();
+                let low = v.trim_ascii().to_ascii_lowercase();
                 if !low.is_empty() && low != "auto" && low != "no" && low != "false" {
                     self.has_log_config = true;
                 }
@@ -522,8 +520,10 @@ impl GitConfig {
     }
 }
 
+/// The value from `pos` on. A character can have more than one byte, so the bytes are collected
+/// and become text only at the end.
 fn parse_value(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut in_quote = false;
     // Skip leading spaces/tabs after '='
     while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t') {
@@ -571,11 +571,10 @@ fn parse_value(bytes: &[u8], pos: &mut usize) -> Option<String> {
                 }
                 return None;
             }
+            out.push(b);
             if b == b' ' || b == b'\t' {
-                out.push(b as char);
                 trailing_ws += 1;
             } else {
-                out.push(b as char);
                 trailing_ws = 0;
             }
             *pos += 1;
@@ -605,7 +604,7 @@ fn parse_value(bytes: &[u8], pos: &mut usize) -> Option<String> {
             if b == b'\n' {
                 return None;
             }
-            out.push(b as char);
+            out.push(b);
             *pos += 1;
         }
     }
@@ -615,22 +614,23 @@ fn parse_value(bytes: &[u8], pos: &mut usize) -> Option<String> {
     if trailing_ws > 0 {
         out.truncate(out.len() - trailing_ws);
     }
-    Some(out)
+    String::from_utf8(out).ok()
 }
 
-fn unescape_char(b: u8) -> Option<char> {
+fn unescape_char(b: u8) -> Option<u8> {
     match b {
-        b'n' => Some('\n'),
-        b't' => Some('\t'),
-        b'b' => Some('\x08'),
-        b'"' => Some('"'),
-        b'\\' => Some('\\'),
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'b' => Some(b'\x08'),
+        b'"' => Some(b'"'),
+        b'\\' => Some(b'\\'),
         _ => None,
     }
 }
 
+/// Only spaces of ASCII are left out, here and above: for git the others are a part of the value.
 pub fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    match s.trim_ascii().to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Some(true),
         "false" | "no" | "off" | "0" | "" => Some(false),
         _ => None,

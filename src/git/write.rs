@@ -314,15 +314,17 @@ fn resolve_identity(
             "GIT_COMMITTER_DATE",
         )
     };
+    // For git a space that is not ASCII is a character of the name.
+    let is_blank = |s: &str| s.trim_ascii().is_empty();
     let name = env
         .get(name_env)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !is_blank(s))
         .or_else(|| repo.config.get("user.name").map(|s| s.to_string()))?;
     let email = env
         .get(email_env)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !is_blank(s))
         .or_else(|| repo.config.get("user.email").map(|s| s.to_string()))?;
-    if name.trim().is_empty() || email.trim().is_empty() {
+    if is_blank(&name) || is_blank(&email) {
         return None;
     }
     let (ts, tz) = if let Some(raw_date) = env.get(date_env).filter(|s| !s.trim().is_empty()) {
@@ -1445,7 +1447,7 @@ enum WorktreeBranchAction {
 
 fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
     if let Some(v) = repo.config.get("branch.autosetupmerge") {
-        let low = v.trim().to_ascii_lowercase();
+        let low = v.trim_ascii().to_ascii_lowercase();
         if !matches!(
             low.as_str(),
             "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
@@ -1454,7 +1456,7 @@ fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
         }
     }
     if let Some(v) = repo.config.get("branch.autosetuprebase") {
-        let low = v.trim().to_ascii_lowercase();
+        let low = v.trim_ascii().to_ascii_lowercase();
         if !matches!(low.as_str(), "never" | "") {
             return true;
         }
@@ -2357,6 +2359,15 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         }
     }
     if positional.len() > 2 {
+        return None;
+    }
+
+    // Git can change the form of a letter that is not ASCII in an argument
+    // (`core.precomposeUnicode`), but not in the settings.
+    if gate(
+        positional.first().is_some_and(|remote| !remote.is_ascii()),
+        "arguments",
+    ) {
         return None;
     }
 
