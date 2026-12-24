@@ -115,8 +115,13 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // before it listens, `stats` shows the last snapshot of the daemon before it
+        let pid = format!("\"daemon_pid\":{},", child.id());
         let daemon = Daemon(child);
-        wait(|| self.stats(&["--json"]).contains("\"active_commands\""));
+        wait(|| {
+            let json = self.stats(&["--json"]);
+            json.contains(&pid) && json.contains("\"active_commands\"")
+        });
         daemon
     }
 
