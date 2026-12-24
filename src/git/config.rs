@@ -87,6 +87,9 @@ pub struct GitConfig {
     pub entries: HashMap<String, String>,
     /// Keys that are set more than once (multi-valued); `entries` keeps the last value.
     pub repeated: HashSet<String>,
+    /// Every value of the `column.*` settings: git reads all of them, so one that it does
+    /// not know is an error also when a later one is valid.
+    pub columns: Vec<(String, String)>,
     /// Immediate-fallback flags for global hazards.
     pub has_include: bool,
     pub has_fsmonitor: bool,
@@ -323,6 +326,9 @@ impl GitConfig {
                 Some(sub) => format!("{section}.{sub}.{key}"),
                 None => format!("{section}.{key}"),
             };
+            if section == "column" {
+                self.columns.push((full_key.clone(), val.clone()));
+            }
             if self.entries.insert(full_key.clone(), val).is_some() {
                 self.repeated.insert(full_key);
             }
@@ -332,8 +338,7 @@ impl GitConfig {
     }
 
     /// True if `column.ui` or `column.<command>` has a value that git does not know, so that
-    /// it stops with an error. A key that is set again counts too: only its last value is
-    /// kept here, and git reads all of them.
+    /// it stops with an error.
     pub fn has_bad_column(&self, command: &str) -> bool {
         const MODES: &[&str] = &[
             "", "always", "never", "auto", "plain", "column", "row", "dense", "nodense",
@@ -350,10 +355,9 @@ impl GitConfig {
     }
 
     fn column_is(&self, command: &str, test: impl Fn(&str) -> bool) -> bool {
-        ["ui", command].iter().any(|key| {
-            let key = format!("column.{key}");
-            let value = self.entries.get(&key);
-            value.is_some_and(|v| test(v) || self.repeated.contains(&key))
+        self.columns.iter().any(|(key, value)| {
+            let name = key.strip_prefix("column.");
+            name.is_some_and(|n| n == "ui" || n == command) && test(value)
         })
     }
 

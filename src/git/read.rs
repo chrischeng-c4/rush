@@ -749,7 +749,7 @@ fn emit_tree_entry(
 pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     if gate(repo.config.color_always_branch, "config-color")
         || gate(repo.config.has_branch_sort, "config-branch-sort")
-        || gate(repo.config.has_columns("branch"), "config-column")
+        || gate(repo.config.has_bad_column("branch"), "config-column")
     {
         return None;
     }
@@ -793,6 +793,9 @@ pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         return ok_result(out);
     }
 
+    if gate(repo.config.has_columns("branch"), "config-column") {
+        return None;
+    }
     stage("state");
     let head = repo.store.read_head().ok()?;
     let current_branch = match &head {

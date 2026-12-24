@@ -59,7 +59,7 @@ CPU（中位數，2026-12-13，repo 有 247 個檔案）：`git --version` 8.4 m
 1. `rev-parse`：`git rev-parse HEAD`、`--short[=N]`、`--show-toplevel`、`--git-dir`、`--git-common-dir`、`--is-inside-work-tree`、`--is-bare-repository`、`--abbrev-ref`、`--verify [-q]`。
 2. `ls-files`：`git ls-files`、`-z`、`--cached`、`--stage`。
 3. `ls-tree`：`git ls-tree --name-only -r -t -l -z HEAD [path...]`。
-4. `branch`（唯讀）：`git branch`、`--show-current`、`--list`、`-a`、`-r`。`column.ui` 或 `column.branch` 不是 `auto` 或 `never` 時交給官方 git，因為清單可能要排成多欄，或設定值無效。原生處理只在輸出不是終端機時執行，這時 `auto` 沒有作用。`status` 只在 `column.ui` 或 `column.status` 的值無效時交出去（[#238](https://github.com/chrischeng-c4/rush/issues/238)）。
+4. `branch`（唯讀）：`git branch`、`--show-current`、`--list`、`-a`、`-r`。`column.ui` 或 `column.branch` 不是 `auto` 或 `never` 時交給官方 git，因為清單可能要排成多欄，或設定值無效。原生處理只在輸出不是終端機時執行，這時 `auto` 沒有作用。同一個設定出現多次時，每個值都要符合。`--show-current` 和 `status` 只在 值無效時交出去（`status` 看的是 `column.ui` 和 `column.status`）（[#238](https://github.com/chrischeng-c4/rush/issues/238)）。
 5. `status`：`git status --short`、`--porcelain[=v1]`、`-sb`、`-uno`/`--untracked-files=...`。
 6. `show`：`git show HEAD:path`、`--stat`、`--name-only`、`--no-patch`/`-s --format=...`。
 7. `diff`：`git diff --name-only`、`--name-status`、`--stat`、純文字 Myers unified diff（遇 binary、rename、CRLF、`.gitattributes` 或不確定縮排 heuristic 時回退）。
