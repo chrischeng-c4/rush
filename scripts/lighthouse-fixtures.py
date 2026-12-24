@@ -736,7 +736,7 @@ def compare_navigation(expected, actual, port=PORT):
     def walk(path, a, b):
         key = path.rsplit(".", 1)[-1]
         if key in RECT and isinstance(a, int) and isinstance(b, int):
-            if abs(a - b) > max(4, abs(a) / 10):
+            if abs(a - b) > 2:
                 out.append(f"{path}: {a} != {b}")
         elif isinstance(a, dict) and isinstance(b, dict):
             if list(a) != list(b):

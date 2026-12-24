@@ -629,8 +629,13 @@ fn resolve(parsed: &Parsed, flags: Flags, cwd: &Path) -> Plan {
         Err(m) => return Plan::Config(m),
     };
     // The flag is refused before; a config file can ask for it too.
-    if settings.get_bool("debugNavigation") == Some(true) {
-        return Plan::Refused("--debug-navigation is not supported.".into());
+    let is_debugged = match settings.get("debugNavigation") {
+        None | Some(Json::Null | Json::Bool(false) | Json::Int(0)) => false,
+        Some(Json::Str(text)) => !text.is_empty(),
+        Some(_) => true,
+    };
+    if is_debugged {
+        return Plan::Refused("the setting 'debugNavigation' is not supported.".into());
     }
     if parsed.values("formFactor").is_some_and(|v| v.len() > 1) {
         return Plan::Refused("--form-factor was given more than once.".into());
