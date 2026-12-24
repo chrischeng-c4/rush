@@ -1,0 +1,10 @@
+project: yargs-parser 22.0.0
+version: 22.0.0
+source: https://github.com/yargs/yargs-parser, tag yargs-parser-v22.0.0
+commit: 553c808
+copyright: Copyright (c) 2016, Contributors
+license: ISC
+notice-file: none
+modifications: The part of tokenize-arg-string.js and yargs-parser.js that Lighthouse needs to split --chrome-flags is rewritten in Rust.
+files:
+src/lighthouse/chrome_flags.rs

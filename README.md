@@ -92,7 +92,7 @@ rush -l / -rush                       Login shell（零子行程環境啟動，�
 | `wc` | `-l -c -w` 的組合。有 `-w` 且 locale 不是 C 時：只處理檔案，而且內容必須全是 ASCII | 無選項、`-m`、非 C locale 的 stdin 等交給 `/usr/bin/wc` |
 | `head` | `-n N`、`-nN`、`-N`；stdin 或任意個檔案 | `-c` 等交給外部程式 |
 | `tail` | `-n N`、`-N`、`-n +N`；stdin 或任意個檔案，每個檔案不超過 8 MiB | `-f`、`-c` 等交給外部程式 |
-| `grep` | 選項為 `-i -v -c -n -q -F -E -l -o -h -H -r -R`、`-e 樣式`（可多個）、`-A/-B/-C N` 的組合；BRE 與 ERE（見下方 regex 的範圍）；stdin、多個檔案、`-r` 加目錄 | `-w -x -m -L -f`、長選項、`\{n\}`（BRE）、back reference、binary 檔、沒有 `-r` 的目錄、`-r` 遇到 symlink 或特殊檔、UTF-8 locale 下內容不是合法 UTF-8 的檔案、設了 `GREP_OPTIONS`、總大小超過 64 MiB：交給 `/usr/bin/grep` |
+| `grep` | 選項為 `-i -v -c -n -q -F -E -l -o -h -H -r -R`、`-e 樣式`（可多個）、`-A/-B/-C N` 的組合；BRE 與 ERE（見下方 regex 的範圍）；stdin、多個檔案、`-r` 加目錄 | `-w -x -m -L -f`、長選項、`\{n\}`（BRE）、back reference、binary 檔、沒有 `-r` 的目錄、`-r` 遇到 symlink 或特殊檔、UTF-8 locale 下內容不是合法 UTF-8 的檔案、設了 `GREP_OPTIONS`、總大小超過 64 MiB：交給 `/usr/bin/grep`。stdin 含無效的 UTF-8 時仍在 process 內，結果相同，見 [031](docs/issues/031-grep-invalid-bytes.md) |
 | `sed` | 選項 `-n -E -e`；位址 `N`、`N,M`、`N,$`、`$`、`/regex/`；指令 `p d q`、`s/re/替換/[g][p]`（替換字串可用 `&`、`\&`、`\\`），以 `;` 或多個 `-e` 連接 | `-i -f`、`{}`、`!`、`0` 位址、`\1`、替換字串裡的 `\n`、數字旗標、可匹配空字串的 `s` 樣式、其他指令：交給 `/usr/bin/sed` |
 | `ls` | 輸出不是終端機；選項為 `-1 -a -A -l` 的組合；最多一個目錄 | 檔案運算元加 `-l`、其他選項、裝置檔、設了 `BLOCKSIZE`、`LC_TIME` 不是 C 或 `en_*`、終端機輸出：交給 `/bin/ls` |
 | `find` | 需有起點。支援 `-name`、`-iname`、`-type f/d/l`、`-maxdepth N`、`-mindepth N` 和結尾的 `-print` 或 `-print0` | 其他形式可執行原生 find。agent 的 `-delete` 受 guard 限制。Claude 函式另見下文 |

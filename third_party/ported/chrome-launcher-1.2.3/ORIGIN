@@ -1,0 +1,10 @@
+project: chrome-launcher 1.2.3
+version: 1.2.3
+source: https://github.com/GoogleChrome/chrome-launcher, tag v1.2.3
+commit: 0f9a637
+copyright: Copyright 2016-2017 Google Inc.; the LICENSE file says Copyright 2014 Google Inc.
+license: Apache-2.0
+notice-file: none
+modifications: The list DEFAULT_FLAGS, the order of the arguments of Chrome and the search for Chrome on macOS are taken over; the rest is written anew in Rust for rush. No NOTICE file in the npm package.
+files:
+src/lighthouse/chrome.rs

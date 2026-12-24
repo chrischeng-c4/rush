@@ -8,7 +8,8 @@
 
 use crate::regex::{self, Regex};
 use crate::sys::{self, Io};
-use crate::tools::{find as find_bytes, find_ci, is_dir, is_reg, msg, open_read, stat};
+use crate::sysgrep::{self, Judge, Source};
+use crate::tools::{find as find_bytes, find_byte, find_ci, is_dir, is_reg, msg, open_read, stat};
 use std::collections::VecDeque;
 use std::ffi::CString;
 
@@ -289,6 +290,7 @@ impl Pat {
 
 struct Grep {
     pats: Vec<Pat>,
+    judge: Judge,
     invert: bool,
     count: bool,
     number: bool,
@@ -331,6 +333,22 @@ impl<'a> GrepFile<'a> {
 }
 
 impl Grep {
+    /// Look at the first piece of standard input.
+    fn start(&mut self, st: &mut GrepFile, data: &[u8]) {
+        if !sysgrep::is_binary(data) {
+            return;
+        }
+        st.binary = !self.count && !self.quiet && !self.list;
+        if self.judge.binary() {
+            for p in &mut self.pats {
+                match p {
+                    Pat::Fixed(needle, _) => *needle = sysgrep::literal_of_bytes(needle),
+                    Pat::Re(re) => re.match_bytes(),
+                }
+            }
+        }
+    }
+
     fn emit(&self, name: &str, n: u64, sep: u8, text: &[u8], io: &mut Io) {
         if self.show_name {
             io.str(name);
@@ -345,7 +363,9 @@ impl Grep {
 
     fn line(&mut self, st: &mut GrepFile, line: &[u8], io: &mut Io) {
         st.lineno += 1;
-        let hit = self.pats.iter().any(|p| p.is_match(line)) != self.invert;
+        let found = self.pats.iter().any(|p| p.is_match(line));
+        let engine = self.judge.engine(line, found);
+        let hit = engine.map_or(found, |e| e.is_match(line)) != self.invert;
         if hit {
             st.matched += 1;
             self.matched_any = true;
@@ -373,8 +393,12 @@ impl Grep {
                 while pos < line.len() {
                     // the leftmost match of all patterns, and the longest of those
                     let mut best: Option<(usize, usize)> = None;
-                    for p in &mut finders {
-                        if let Some((s, e)) = p.find(line, pos) {
+                    for (i, p) in finders.iter_mut().enumerate() {
+                        let next = match engine {
+                            Some(engine) => engine.find(i, line, pos),
+                            None => p.find(line, pos),
+                        };
+                        if let Some((s, e)) = next {
                             if best.is_none_or(|(bs, be)| s < bs || (s == bs && e > be)) {
                                 best = Some((s, e));
                             }
@@ -430,11 +454,7 @@ impl Grep {
     fn lines(&mut self, st: &mut GrepFile, data: &[u8], io: &mut Io) {
         let mut pos = 0;
         while pos < data.len() && !st.stop && !io.failed {
-            let end = data[pos..]
-                .iter()
-                .position(|c| *c == b'\n')
-                .map(|p| pos + p)
-                .unwrap_or(data.len());
+            let end = find_byte(&data[pos..], b'\n').map_or(data.len(), |p| pos + p);
             self.line(st, &data[pos..end], io);
             pos = end + 1;
         }
@@ -481,6 +501,7 @@ fn grep_args(args: &[String]) -> Option<(Grep, &[String], bool)> {
         (false, false, false, false, false, false);
     let mut g = Grep {
         pats: Vec::new(),
+        judge: Judge::default(),
         invert: false,
         count: false,
         number: false,
@@ -595,6 +616,14 @@ fn grep_args(args: &[String]) -> Option<(Grep, &[String], bool)> {
             g.pats.push(Pat::Re(re));
         }
     }
+    if loc != Locale::C {
+        let source = |s: &&str| Source {
+            text: s.to_string(),
+            literal: fixed,
+            ere,
+        };
+        g.judge = Judge::new(loc, sources.iter().map(source).collect(), ci, g.only);
+    }
 
     g.show_name = !no_name && (with_name || recursive || files.len() > 1);
     Some((g, files, recursive))
@@ -613,7 +642,7 @@ pub fn grep_filter(args: &[String], pipefail: bool) -> Option<sys::Filter> {
     Some(Box::new(move |data, eof, io| {
         if first {
             first = false;
-            st.binary = !g.count && !g.quiet && !g.list && data.contains(&0);
+            g.start(&mut st, data);
         }
         let end = cursor.complete(data, eof);
         g.lines(&mut st, &data[..end], io);
@@ -725,7 +754,7 @@ fn grep_stdin(g: &mut Grep, io: &mut Io) -> i32 {
         let got = &chunk[..n as usize];
         if first {
             first = false;
-            st.binary = got.contains(&0) && !g.count && !g.quiet && !g.list;
+            g.start(&mut st, got);
         }
         buf.extend_from_slice(got);
         if let Some(p) = got.iter().rposition(|c| *c == b'\n') {
