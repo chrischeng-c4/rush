@@ -105,14 +105,17 @@ zsh 自己收到 signal：
 
 - 啟動時已經被忽略的 HUP（例如 `nohup`）仍然忽略。
 - `trap - HUP` 恢復成狀態 1；`trap - QUIT` 恢復成系統預設。
-- `EXIT` trap 會等內建工具做完目前的指令才執行；等待外部程式時立刻執行。沒有 `EXIT` trap 時立刻結束。
+- 沒有 `EXIT` trap 時立刻結束。有的時候，Rush 停下正在等待的事（外部程式、`read`、`sleep`、`$( )`、內建工具的輸入），還原重導後執行 trap。內建工具不會拿讀到一半的資料繼續做事，例如 `xargs rm`。
+- HUP 到達後 1 秒內還不能執行 trap 時（例如內建工具正在做很久的計算），直接以狀態 1 結束，不執行 trap。zsh 會立刻執行。
+- HUP 觸發的 `EXIT` trap 執行時，HUP 被封鎖，trap 啟動的程式也是。
 - 原生 git 持有 lock 時收到 HUP，先移除 lock 再結束（#197）。
 - subshell 不沿用外層的 trap，signal 恢復成上表的處理。原本 Rush 的 subshell 會吃掉這些 signal。
 
 還不相同的：
 
 - zsh 在 `trap 'x' CHLD` 後用 `wait` 等背景工作時會執行 trap；Rush 不會。
-- `trap '' X` 之後，zsh 的 `( )`、`$( )` 和 `&` 不再忽略 X，pipeline 裡的 `{ }` 仍然忽略。Rush 和 bash 一樣都繼續忽略。
+- `trap '' X` 之後，zsh 的 `( )`、`$( )` 和 `&` 不再忽略 X，pipeline 裡的 `{ }` 仍然忽略。Rush 和 bash 一樣都繼續忽略。啟動時就被忽略的 HUP、TERM 也是如此。
+- 背景工作（`&`）：zsh 和 bash 忽略 INT 和 QUIT，Rush 沒有。
 - agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
 
 ### 已知的限制

@@ -974,7 +974,9 @@ impl Shell {
     }
 
     /// SIGHUP in a shell that stands for zsh: the `EXIT` trap runs, and no other command.
-    fn hang_up(&mut self) -> ! {
+    /// The redirections of the command that the hangup stopped must be undone.
+    pub(crate) fn hang_up(&mut self) -> ! {
+        signal::take_hangup();
         self.last_status = 1;
         // the trap runs inside `eval`, where the shell was
         self.exits_in_eval = true;
@@ -987,7 +989,6 @@ impl Shell {
     fn check_hangup(&mut self) {
         let hup = libc::SIGHUP;
         if self.opts.zsh && signal::pending(hup) && !self.traps.contains_key(&hup) {
-            signal::take(hup);
             self.hang_up();
         }
     }
@@ -2286,10 +2287,11 @@ impl Shell {
                 }
             };
             let mut io = Io::fd();
-            let r = builtins::run(self, &argv[0], &argv[1..], &mut io);
+            let r = signal::interruptible(|| builtins::run(self, &argv[0], &argv[1..], &mut io));
             io.flush();
             self.restore(saved);
             self.pop_temp(temp);
+            let Ok(r) = r else { self.hang_up() };
             return r.map(Launch::Done);
         }
         let mut temp = Vec::with_capacity(sc.assigns.len());
@@ -2381,8 +2383,16 @@ impl Shell {
                 }
             }
             let mut io = Io::fd();
-            if let Some(st) = tools::run_with_guard(&argv[0], &argv[1..], &mut io, self.opts.guard)
-            {
+            let guard = self.opts.guard;
+            let done = signal::interruptible(|| {
+                tools::run_with_guard(&argv[0], &argv[1..], &mut io, guard)
+            });
+            let Ok(done) = done else {
+                self.restore_stdin(keep0);
+                self.restore(saved);
+                self.hang_up()
+            };
+            if let Some(st) = done {
                 io.flush();
                 self.restore_stdin(keep0);
                 self.restore(saved);

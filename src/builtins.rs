@@ -2590,6 +2590,30 @@ mod tests {
         assert_eq!(ok(setopt_zsh(&mut sh, &sv(&["no_such_opt"]))), 1);
     }
 
+    /// Forms that no test may run: read wrongly, they would name a group or every process.
+    #[test]
+    fn a_negative_number_is_a_signal_and_no_process() {
+        let args = sv(&["-n", "-1", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((-1, &args[2..])));
+        assert_eq!(
+            kill_signal(&args, false),
+            Err("-1: invalid signal specification".into())
+        );
+        let args = sv(&["-s", "-9", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Err("unknown signal: SIG-9".into()));
+        assert_eq!(
+            kill_signal(&args, true),
+            Err("-9: invalid signal specification".into())
+        );
+        let args = sv(&["-1", "1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((1, &args[1..])));
+        assert_eq!(kill_signal(&args, false), Ok((Some(1), &args[1..])));
+        // without a signal every word is a process
+        let args = sv(&["--", "-1000000"]);
+        assert_eq!(zsh_kill_signal(&args), Ok((libc::SIGTERM, &args[..])));
+        assert_eq!(kill_signal(&args, false), Ok((None, &args[..])));
+    }
+
     #[test]
     fn builtins_printf_test_dirs_history_source_type_trap_getopts_and_which() {
         let dir = temp_dir("misc");

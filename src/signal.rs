@@ -1,6 +1,9 @@
 //! The names of the signals, and what the shell does when it gets one.
 //! What zsh, bash and sh do is in docs/issues/011-agent-mode-differs-from-zsh.md (issue 215).
 
+use std::any::Any;
+use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The names of `kill -l` on macOS. Linux has other numbers, and no EMT or INFO.
@@ -98,15 +101,102 @@ extern "C" fn on_signal(signal: libc::c_int) {
 }
 
 extern "C" fn on_hangup(signal: libc::c_int) {
-    if EXIT_TRAP.load(Ordering::Relaxed) {
-        note(signal);
-        return;
+    if !EXIT_TRAP.load(Ordering::Relaxed) {
+        end_now();
     }
+    if !pending(signal) {
+        note(signal);
+        TICKS.store(0, Ordering::Relaxed);
+        set(libc::SIGALRM, on_tick as extern "C" fn(_) as usize, 0);
+        set_timer(TICK_MICROSECONDS);
+    }
+}
+
+fn end_now() -> ! {
     crate::git::remove_held_locks();
     unsafe { libc::_exit(1) }
 }
 
-/// zsh ignores SIGQUIT. This is a handler and not `SIG_IGN`, because a program that the
+/// A hangup interrupts what the shell waits for. It can come just before the shell waits, so
+/// it interrupts again and again until the shell gets to the `EXIT` trap.
+const TICK_MICROSECONDS: libc::suseconds_t = 20_000;
+/// After this time (1 second) the shell ends without the trap. It would have to wait for
+/// something that cannot be interrupted, and a hangup must end it.
+const MOST_TICKS: u32 = 50;
+static TICKS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_tick(_: libc::c_int) {
+    if TICKS.fetch_add(1, Ordering::Relaxed) >= MOST_TICKS {
+        end_now();
+    }
+}
+
+fn set_timer(microseconds: libc::suseconds_t) {
+    let every = libc::timeval {
+        tv_sec: 0,
+        tv_usec: microseconds,
+    };
+    let timer = libc::itimerval {
+        it_interval: every,
+        it_value: every,
+    };
+    unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) };
+}
+
+/// The shell runs the `EXIT` trap for the hangup now. The trap has the time that it needs, and
+/// another hangup ends neither it nor, as in zsh, a program that it starts.
+pub fn take_hangup() {
+    set_timer(0);
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        let mut hangup: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut hangup);
+        libc::sigaddset(&mut hangup, libc::SIGHUP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, std::ptr::null_mut());
+    }
+    take(libc::SIGHUP);
+}
+
+/// What `interruptible` was doing did not end: a hangup came.
+pub struct HungUp;
+
+thread_local! {
+    /// This thread is in `interruptible`.
+    static LEAVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run something of the shell that can wait. After a hangup, `leave_if_hung_up` stops it where
+/// it is: it must not go on with the half of its input, such as `xargs rm`.
+pub fn interruptible<T>(run: impl FnOnce() -> T) -> Result<T, HungUp> {
+    if !EXIT_TRAP.load(Ordering::Relaxed) {
+        // the handler ends the shell
+        return Ok(run());
+    }
+    let outer = LEAVES.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(run));
+    LEAVES.set(outer);
+    result.or_else(|panic| match panic.downcast::<HungUp>() {
+        Ok(_) => Err(HungUp),
+        Err(panic) => resume_unwind(panic),
+    })
+}
+
+/// For a system call that a signal interrupted, before it starts again.
+pub fn leave_if_hung_up() {
+    if LEAVES.get() && pending(libc::SIGHUP) && EXIT_TRAP.load(Ordering::Relaxed) {
+        resume_unwind(Box::new(HungUp));
+    }
+}
+
+/// For code that goes on after a panic: this is none.
+pub fn pass_on(panic: Box<dyn Any + Send>) -> Box<dyn Any + Send> {
+    if panic.is::<HungUp>() {
+        resume_unwind(panic);
+    }
+    panic
+}
+
+/// For SIGQUIT, which zsh ignores. This is a handler and not `SIG_IGN`, because a program that the
 /// shell starts must have the default action.
 extern "C" fn on_quit(_: libc::c_int) {}
 
