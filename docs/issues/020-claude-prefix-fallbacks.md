@@ -181,8 +181,8 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 | prefix | 絕對路徑，和這個 shim 是同一個執行檔。名稱是 `rush-agent`，或後面有 `--agent-prefix` |
 | 內層的固定部分 | bash 版本檢查、關閉選項、移除名稱、rm-guard、`eval`、寫回目錄，都和 Claude Code 的文字相同。選項只限它關閉的那幾個 |
 | snapshot | 有引號或只有一般字元的絕對路徑，在 `shell-snapshots` 裡，名稱以 `snapshot-` 開頭 |
-| `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`BASH_ENV`、`RUSH_*` |
-| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡 |
+| `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`PS4`、`BASH_ENV`、`RUSH_*`。`LANG`、`LC_*` 只能是 `C`、`POSIX` 或 UTF-8 |
+| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'` |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
 這比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後可能把整段文字交給 bash 或 zsh，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解，或 `export` 之後的換行，會讓兩邊讀到不同的命令。
@@ -190,6 +190,6 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 任何一項不符就照一般規則檢查，和以前相同，有 rm-guard 時就是拒絕。因此下列情況 bash 的請求仍不能執行：
 
 - Claude Code 改變了外層或內層的文字。這時要更新這裡的形式。
-- `CLAUDE_ENV_FILE` 有上表以外的內容，例如行尾註解、`$(…)`、小寫的名稱，或沒有引號的 `?` 與非 ASCII 文字。
+- `CLAUDE_ENV_FILE` 有上表以外的內容，例如行尾註解、`$(…)`、小寫的名稱、受管制的字詞，或沒有引號的 `?` 與非 ASCII 文字。
 
 **限制。** 內層交給 bash 執行的請求（有 bash snapshot），刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。rush 沒有 bash 的規則，不能在執行時檢查，這和以前相同。沒有 snapshot 時，內層和 zsh 外層一樣由 rush 執行，檔案移到垃圾桶。

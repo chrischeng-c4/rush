@@ -12,7 +12,7 @@
 //! byte is in a form of Claude Code or in a plain value. Any other text has the usual rules.
 
 use crate::agent::{parse_invocation, same_file, take_eval_arg, take_word};
-use crate::{parser, raw};
+use crate::{guard, parser, raw};
 
 /// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
 const RESTORE: [&str; 2] = [
@@ -51,6 +51,7 @@ const SPECIAL: &[&str] = &[
     "READNULLCMD",
     "POSIXLY_CORRECT",
     "SHELLOPTS",
+    "PS4",
 ];
 
 /// The text only restores the directory and starts this rush as the prefix, with a request
@@ -95,18 +96,40 @@ fn command(request: &str) -> Option<String> {
         }
         rest = quiet(r)?;
     }
-    while let Some(r) = options(rest)
-        .or_else(|| removed_names(rest))
-        .or_else(|| rm_guard(rest))
-        .or_else(|| default_value(rest))
-        .or_else(|| variables(rest))
-    {
-        rest = r;
+    let mut set = String::new();
+    loop {
+        if let Some(r) = options(rest)
+            .or_else(|| removed_names(rest))
+            .or_else(|| rm_guard(rest))
+        {
+            rest = r;
+        } else if let Some(r) = default_value(rest).or_else(|| variables(rest)) {
+            set.push_str(&rest[..rest.len() - r.len()]);
+            rest = r;
+        } else {
+            break;
+        }
     }
     let (command, rest) = take_eval_arg(one_of(rest, &["eval ", "\\builtin eval "])?)?;
     let rest = one_of(rest, &[" < /dev/null", " </dev/null"]).unwrap_or(rest);
-    let (_, rest) = path(one_of(rest, &[" && pwd -P >| ", " && pwd -P > "])?)?;
-    rest.is_empty().then_some(command)
+    let rest = rest.strip_prefix(" && pwd -P")?;
+    let rest = rest.strip_prefix(" 2>/dev/null").unwrap_or(rest);
+    let (_, rest) = path(one_of(rest, &[" >| ", " > "])?)?;
+    (rest.is_empty() && !hides_word(set, &command)).then_some(command)
+}
+
+/// A guarded word that is not in the command, but in a variable that the command can name.
+/// `agent::run` looks for such a word only in the command.
+fn hides_word(mut set: String, command: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if guard::deny_text(&set).is_some() {
+        return true;
+    }
+    // the words of `git push --force` can be in both
+    set.push_str(command);
+    guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
 }
 
 /// `s` after the first of `forms` that it starts with.
@@ -248,12 +271,22 @@ fn assignments(mut s: &str, splits: bool) -> Option<&str> {
         s = &s[name.len()..];
         if let Some(v) = s.strip_prefix('=') {
             s = value(v, splits)?;
+            let set = &v[..v.len() - s.len()];
+            if (name == "LANG" || name.starts_with("LC_")) && !is_safe_locale(set) {
+                return None;
+            }
         }
         match s.strip_prefix(' ') {
             Some(next) if name_len(next) > 0 => s = next,
             _ => return Some(s),
         }
     }
+}
+
+/// In some character sets a backslash or a quote is a part of the character before it.
+fn is_safe_locale(value: &str) -> bool {
+    let name = value.trim_matches(['"', '\'']);
+    matches!(name, "C" | "POSIX") || (name.ends_with(".UTF-8") && name.bytes().all(is_plain))
 }
 
 fn name_len(s: &str) -> usize {
@@ -288,7 +321,7 @@ fn value(s: &str, splits: bool) -> Option<&str> {
                 Some(_) => return None,
             },
             b'}' if nested => nested = false,
-            b'$' if !nested => {
+            b'$' => {
                 let brace = b.get(i + 1) == Some(&b'{');
                 let start = i + 1 + usize::from(brace);
                 let name = &s[start..start + name_len(&s[start..])];
@@ -299,6 +332,9 @@ fn value(s: &str, splits: bool) -> Option<&str> {
                 if !brace {
                     continue;
                 }
+                if nested {
+                    return None;
+                }
                 let rest = &s[i..];
                 if !rest.starts_with('}') {
                     let other = one_of(rest, &[":-", ":+", "-", "+"]).filter(|_| quoted)?;
@@ -307,7 +343,7 @@ fn value(s: &str, splits: bool) -> Option<&str> {
                     continue;
                 }
             }
-            b'"' | b'\'' | b'\\' | b'$' if nested => return None,
+            b'"' | b'\'' | b'\\' if nested => return None,
             _ if quoted || is_plain(c) || matches!(c, b':' | b'=' | b'~') => {}
             // the end, if what follows is known
             _ => break,
@@ -340,6 +376,7 @@ mod tests {
             "prefix-quotes",
             "v21-bash-versinfo-guard",
             "v21-claude-env-multiline",
+            "v21-dot-source-and-quotes",
             "v21-export-preamble",
             "v21-rm-guard-wrapper",
             "v21-snapshotless-unset",
