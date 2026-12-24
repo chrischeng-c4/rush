@@ -5,11 +5,38 @@
 use super::literal;
 use crate::ast::*;
 use crate::parser::is_name;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
 /// How many combinations of values are tried for one command.
 const MAX: usize = 64;
+
+/// How many words with values in them one judgement makes, in all of its strings.
+const BUDGET: usize = 8192;
+
+thread_local! {
+    static SPENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A new judgement starts.
+pub(super) fn reset() {
+    SPENT.set(0);
+}
+
+/// True if the judgement had more combinations than are tried.
+pub(super) fn over() -> bool {
+    SPENT.get() > BUDGET
+}
+
+#[cfg(test)]
+fn spent() -> usize {
+    SPENT.get()
+}
+
+fn charge(work: usize) -> bool {
+    SPENT.set(SPENT.get().saturating_add(work));
+    !over()
+}
 
 /// The values in a command list, and in the lists around it. They are only looked for when
 /// a command needs one.
@@ -50,30 +77,45 @@ impl<'a> Values<'a> {
     /// The words with the values in them, once for each combination. Nothing if no value
     /// is known. As in bash, a value without quotes is split at blanks.
     pub fn readings(&self, source: &[Word]) -> Vec<Vec<Option<String>>> {
-        let mut readings = vec![Vec::new()];
-        let mut any = false;
-        for word in source {
-            let ways: Vec<Vec<Option<String>>> = match literal(word) {
-                Some(text) => vec![vec![Some(text)]],
-                None => match self.expand(word, Quotes::None, vec![Fields::default()]) {
-                    Some(ways) => {
-                        any = true;
-                        ways.into_iter().map(Fields::words).collect()
-                    }
-                    None => vec![vec![None]],
-                },
-            };
-            readings = readings
-                .iter()
-                .flat_map(|before| ways.iter().map(move |way| [&before[..], way].concat()))
-                .take(MAX)
-                .collect();
+        if over() {
+            return Vec::new();
         }
-        if any {
-            readings
-        } else {
-            Vec::new()
+        // most commands have no word with a known value: nothing is copied for them
+        let expanded: Vec<Option<Vec<Fields>>> = source
+            .iter()
+            .map(|word| match literal(word) {
+                Some(_) => None,
+                None => self.expand(word, Quotes::None, vec![Fields::default()]),
+            })
+            .collect();
+        if over() || expanded.iter().all(Option::is_none) {
+            return Vec::new();
         }
+        let ways: Vec<Vec<Vec<Option<String>>>> = source
+            .iter()
+            .zip(expanded)
+            .map(|(word, expanded)| match expanded {
+                Some(ways) => ways.into_iter().map(Fields::words).collect(),
+                None => vec![vec![literal(word)]],
+            })
+            .collect();
+        // the last word changes fastest
+        let mut strides = vec![0; ways.len()];
+        let mut count = 1;
+        for (k, of_word) in ways.iter().enumerate().rev() {
+            strides[k] = count;
+            count = (count * of_word.len()).min(MAX);
+        }
+        if !charge(count) {
+            return Vec::new();
+        }
+        (0..count)
+            .map(|n| {
+                let pick = ways.iter().zip(&strides);
+                pick.flat_map(|(of_word, stride)| of_word[n / stride % of_word.len()].clone())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Adds what `parts` can be to each of `ways`. `None` if a part is not known.
@@ -101,27 +143,50 @@ impl<'a> Values<'a> {
                     };
                     let quoted = quotes == Quotes::Double;
                     let inside = if quoted { quotes } else { Quotes::Split };
-                    let mut next = Vec::new();
-                    // the other value first: it is the one that is always possible
-                    if let Some(word) = other {
-                        next.extend(self.expand(word, inside, ways.clone()).unwrap_or_default());
-                    }
-                    for value in own.then(|| self.of(&param.name)).into_iter().flatten() {
-                        for way in ways.iter().take(MAX.saturating_sub(next.len())) {
-                            let mut way = way.clone();
-                            if quoted {
-                                way.push(value);
-                            } else {
-                                way.push_split(value);
-                            }
-                            next.push(way);
+                    let values = if own {
+                        self.of(&param.name)
+                    } else {
+                        Vec::new()
+                    };
+                    let add = |way: &mut Fields, value: &str| {
+                        if quoted {
+                            way.push(value);
+                        } else {
+                            way.push_split(value);
                         }
-                    }
-                    if next.is_empty() {
+                    };
+                    let work = match (other, &values[..]) {
+                        // one possibility: no copy of what is there
+                        (None, [value]) => {
+                            ways.iter_mut().for_each(|way| add(way, value));
+                            ways.len()
+                        }
+                        (Some(word), []) => {
+                            ways = self.expand(word, inside, ways)?;
+                            ways.len()
+                        }
+                        _ => {
+                            let mut next = Vec::new();
+                            // the other value first: it is the one that is always possible
+                            if let Some(word) = other {
+                                let other = self.expand(word, inside, ways.clone());
+                                next.extend(other.unwrap_or_default());
+                            }
+                            for value in values {
+                                for way in ways.iter().take(MAX.saturating_sub(next.len())) {
+                                    let mut way = way.clone();
+                                    add(&mut way, value);
+                                    next.push(way);
+                                }
+                            }
+                            next.truncate(MAX);
+                            ways = next;
+                            ways.iter().map(|way| 1 + way.done.len()).sum()
+                        }
+                    };
+                    if ways.is_empty() || !charge(work) {
                         return None;
                     }
-                    next.truncate(MAX);
-                    ways = next;
                 }
                 _ => return None,
             }
@@ -236,8 +301,24 @@ impl Found {
                         self.word(word);
                         arms.iter().for_each(|(_, body)| self.program(body));
                     }
-                    Compound::Cond { .. } => {}
+                    Compound::Cond { expr, .. } => self.cond(expr),
                 }
+            }
+        }
+    }
+
+    /// The words of a `[[ ... ]]`.
+    fn cond(&mut self, expr: &CondExpr) {
+        match expr {
+            CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
+            CondExpr::Binary(l, _, r) => {
+                self.word(l);
+                self.word(r);
+            }
+            CondExpr::Not(e) => self.cond(e),
+            CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+                self.cond(a);
+                self.cond(b);
             }
         }
     }
@@ -264,7 +345,7 @@ impl Found {
     fn word(&mut self, parts: &[Part]) {
         for part in parts {
             match part {
-                Part::DQ(inner) => self.word(inner),
+                Part::DQ(inner) | Part::Arith(inner) => self.word(inner),
                 Part::CmdSub(list) => self.program(list),
                 Part::Param(param) => match &param.op {
                     ParamOp::Assign { word, .. } => {

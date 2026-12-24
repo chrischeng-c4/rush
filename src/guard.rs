@@ -1252,6 +1252,7 @@ impl<'a> Guard<'a> {
     fn first(list: List<'a>, unrun: bool) -> Guard<'a> {
         let cwd = std::env::current_dir().ok();
         let start = Travel::at(cwd.iter().cloned().collect(), false);
+        values::reset();
         Guard {
             cwd,
             runtime: false,
@@ -2694,6 +2695,13 @@ impl<'a> Guard<'a> {
                     v => v,
                 });
             }
+            if values::over() {
+                v = v.join(Verdict::Runtime(
+                    "the command has too many combinations of variable values to check them all; \
+                     write the words literally"
+                        .into(),
+                ));
+            }
         }
         let mut respelled = false;
         let other: Vec<Option<String>> = source
@@ -2803,9 +2811,10 @@ fn leaves_dir(p: &Program) -> bool {
             first = words.by_ref().find(|w| !is_prefix_word(w));
         }
         let string = match first {
-            Some(Some(n)) if n == "eval" => {
-                words.collect::<Option<Vec<_>>>().map(|args| args.join(" "))
-            }
+            Some(Some(n)) if n == "eval" => words.collect::<Option<Vec<_>>>().map(|args| {
+                let skip = usize::from(args.first().is_some_and(|a| a == "--"));
+                args[skip..].join(" ")
+            }),
             Some(Some(n)) if n == "emulate" => match emulate_script(&words.collect::<Vec<_>>()) {
                 Some(script) => script.clone(),
                 None => return false,
@@ -3052,7 +3061,20 @@ pub fn deny_text(text: &str) -> Option<String> {
 /// The words for which [`deny_text`] blocks `text`: those of the text as written, or
 /// of the text with the quoting of a shell taken out. Each step only adds denials.
 fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
-    let guarded_in = |text: &str| guarded_in(text).or_else(|| guarded_in(&other_values(text)?));
+    any_reading(text, |text| guarded_in(text, true))
+}
+
+/// True if `set` has a word that a guarded command of several words needs, and such a
+/// command is in `set` and `command` together. A word that is guarded by itself (`rm`) is
+/// then in `command` only, which its own check judges.
+pub fn completes_command(set: &str, command: &str) -> bool {
+    any_reading(set, |set| is_part(set).then_some(())).is_some()
+        && any_reading(&format!("{set} {command}"), |text| guarded_in(text, false)).is_some()
+}
+
+/// The first result of `f` for the ways in which `text` can be read.
+fn any_reading<T>(text: &str, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let guarded_in = |text: &str| f(text).or_else(|| f(&other_values(text)?));
     guarded_in(text).or_else(|| {
         if !text.contains(['\\', '\'', '"', '$', '`']) {
             return None;
@@ -3231,21 +3253,84 @@ fn escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<char> {
 }
 
 /// The rules for one reading of a text.
-fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+fn word_list(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// A `+ref` for `git push`.
+fn has_plus_word(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|w| w.trim_start_matches(['\'', '"']).starts_with('+'))
+}
+
+/// A word that a rule of several words in [`guarded_in`] can need.
+fn is_part(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "find",
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "git",
+        "clean",
+        "push",
+        "-f",
+        "-d",
+        "-D",
+        "checkout",
+        "branch",
+        "switch",
+        "worktree",
+        "remove",
+        "gh",
+        "glab",
+        "api",
+        "-X",
+        "-XDELETE",
+        "--method",
+        "repo",
+        "project",
+        "-y",
+        "--yes",
+        "--confirm",
+        "graphql",
+        "mutation",
+    ];
+    const LONG: &[&str] = &[
+        "hard",
+        "force",
+        "force-with-lease",
+        "delete",
+        "mirror",
+        "prune",
+        "discard-changes",
+    ];
+    has_plus_word(text)
+        || word_list(text).into_iter().any(|w| {
+            WORDS.contains(&w)
+                || LONG.iter().any(|name| git_long(w, name))
+                || w.eq_ignore_ascii_case("-XDELETE")
+                || Host::GitHub.deletes(w)
+                || Host::GitLab.deletes(w)
+        })
+}
+
+/// `singles`: also the words that are guarded by themselves.
+fn guarded_in(text: &str, singles: bool) -> Option<Vec<&'static str>> {
+    let words = word_list(text);
     let has = |w: &str| words.contains(&w);
     let long = |name: &str| words.iter().any(|w| git_long(w, name));
     let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
         .iter()
-        .find(|w| has(w))
+        .find(|w| singles && has(w))
         .map(|w| vec![*w])
         .or_else(|| {
             words
                 .iter()
-                .any(|w| w.starts_with("mkfs"))
+                .any(|w| singles && w.starts_with("mkfs"))
                 .then(|| vec!["mkfs*"])
         })
         .or_else(|| {
@@ -3266,9 +3351,7 @@ fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
                             || has("-d")
                             || long("mirror")
                             || long("prune")
-                            || text
-                                .split_whitespace()
-                                .any(|w| w.trim_start_matches(['\'', '"']).starts_with('+'))))
+                            || has_plus_word(text)))
                     || (has("checkout") && (has("-f") || long("force")))
                     || (has("branch") && has("-D"))
                     || (has("switch") && (long("discard-changes") || has("-f") || long("force")))

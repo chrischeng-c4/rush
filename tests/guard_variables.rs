@@ -200,8 +200,12 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
         "d=..; eval \"cd $d\"; sh -c 'rm -f outside/victim'",
         "emulate zsh -c 'cd ..; sh -c \"rm -f outside/victim\"'",
         "eval -- 'cd ..'; sh -c 'rm -f outside/victim'",
-        "command eval -- 'cd ..'; sh -c 'rm -f outside/victim'",
     ]);
+    // only bash has `command eval`; rush sees the real directory when it runs the command
+    denied_when_handed_over(
+        &env,
+        &["command eval -- 'cd ..'; sh -c 'rm -f outside/victim'"],
+    );
     env.denied(&["mkdir -p sub; cd sub; eval 'rm -f old'"]);
     // rush knows the directory when it starts the shell
     std::fs::create_dir_all(env.sb.work.join("sub")).unwrap();

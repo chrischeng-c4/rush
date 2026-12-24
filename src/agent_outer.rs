@@ -128,12 +128,24 @@ fn hides_word(mut set: String, command: &str) -> bool {
         return true;
     }
     // the words of `git push --force` can be in both
-    // a command that reads `PATH` can take such a name out of it
-    if !command.contains("PATH") {
+    // a command that reads `PATH`, or a variable that does, can take such a name out of it
+    if !command.contains("PATH") && !reads_path(&set) {
         set = without_directories(&set);
+    }
+    // a guarded word of the command itself is no reason to stop here
+    if guard::completes_command(&set, command) {
+        return true;
     }
     set.push_str(command);
     guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
+}
+
+/// True if `PATH` is named at another place than in its own value.
+fn reads_path(set: &str) -> bool {
+    let name = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+    set.split(' ')
+        .filter(|word| !word.starts_with("PATH="))
+        .any(|word| word.split(name).any(|n| n == "PATH"))
 }
 
 /// `set` without the names in `PATH` that have a `/` behind them. Such a name is no program:
