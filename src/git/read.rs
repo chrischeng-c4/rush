@@ -1653,33 +1653,36 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
+    let path_spec = rev_arg.filter(|s| s.contains(':') && !s.contains("^{") && !s.contains("@{"));
+    if mailmap_needs_git(repo, path_spec.is_none() && prints_names(format.as_ref())) {
+        return None;
+    }
+
     // Case 1: `git show <rev>:<path>` (with no diff/format flags)
-    if let Some(spec) = rev_arg {
-        if spec.contains(':') && !spec.contains("^{") && !spec.contains("@{") {
-            if no_patch || stat || name_only || format.is_some() {
-                return None;
-            }
-            let oid = repo.store.resolve_rev(spec).ok()??;
-            let obj = repo.store.read_object(&oid).ok()?;
-            match obj.kind {
-                ObjType::Blob => return ok_result(obj.data),
-                ObjType::Tree => {
-                    let entries = parse_tree(&obj.data).ok()?;
-                    let mut out = Vec::new();
-                    out.extend_from_slice(b"tree ");
-                    out.extend_from_slice(spec.as_bytes());
-                    out.extend_from_slice(b"\n\n");
-                    for e in entries {
-                        out.extend_from_slice(&e.name);
-                        if e.is_tree() {
-                            out.push(b'/');
-                        }
-                        out.push(b'\n');
+    if let Some(spec) = path_spec {
+        if no_patch || stat || name_only || format.is_some() {
+            return None;
+        }
+        let oid = repo.store.resolve_rev(spec).ok()??;
+        let obj = repo.store.read_object(&oid).ok()?;
+        match obj.kind {
+            ObjType::Blob => return ok_result(obj.data),
+            ObjType::Tree => {
+                let entries = parse_tree(&obj.data).ok()?;
+                let mut out = Vec::new();
+                out.extend_from_slice(b"tree ");
+                out.extend_from_slice(spec.as_bytes());
+                out.extend_from_slice(b"\n\n");
+                for e in entries {
+                    out.extend_from_slice(&e.name);
+                    if e.is_tree() {
+                        out.push(b'/');
                     }
-                    return ok_result(out);
+                    out.push(b'\n');
                 }
-                _ => return None,
+                return ok_result(out);
             }
+            _ => return None,
         }
     }
 
@@ -3010,6 +3013,49 @@ impl PrettySpec {
     }
 }
 
+/// A mailmap changes the names of the formats that are not a line of `%`.
+fn prints_names(format: Option<&PrettySpec>) -> bool {
+    matches!(
+        format,
+        None | Some(PrettySpec::Short | PrettySpec::Medium | PrettySpec::Full | PrettySpec::Fuller)
+    )
+}
+
+/// Whether git has to run `log` or `show` because of a mailmap (issue 297). `names` tells
+/// whether the command prints a name that it changes. Git reads it before every command, and
+/// tells when it cannot.
+fn mailmap_needs_git(repo: &GitRepo, names: bool) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut settings = ["mailmap.file", "mailmap.blob"].iter();
+    if gate(
+        settings.any(|key| repo.config.get(key).is_some()),
+        "config-mailmap",
+    ) {
+        return true;
+    }
+    let needs_git = match &repo.work_tree {
+        Some(top) => {
+            // Git does not follow a link here.
+            let mut options = std::fs::File::options();
+            options.read(true);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            match options.open(top.join(".mailmap")) {
+                Ok(_) => names,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        }
+        None => match repo.store.resolve_rev("HEAD:.mailmap") {
+            Ok(None) => false,
+            Ok(Some(oid)) => {
+                let object = repo.store.read_object(&oid);
+                names || !object.is_ok_and(|o| o.kind == ObjType::Blob)
+            }
+            Err(_) => true,
+        },
+    };
+    gate(needs_git, "mailmap")
+}
+
 fn parse_pretty_spec(raw: &str) -> Option<PrettySpec> {
     if let Some(f) = raw.strip_prefix("tformat:") {
         validate_format_placeholders(f)?;
@@ -3119,6 +3165,10 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
         }
         i += 1;
+    }
+
+    if mailmap_needs_git(repo, prints_names(format.as_ref())) {
+        return None;
     }
 
     // Check if core.abbrev could affect output
