@@ -268,6 +268,103 @@ fn a_deletion_that_bash_would_run_is_denied() {
     }
 }
 
+/// bash gets the first part of the request too, so each byte of it must be known. In these
+/// texts bash starts something, or deletes a file, that a look at the command alone misses.
+#[test]
+fn the_part_before_the_command_hides_nothing() {
+    let c = Case::new("before");
+    let sudo = format!("{} true", c.path("bin/sudo"));
+    let rm = c.path("bin/rm");
+    let root = c.path("");
+    let snapshot = c.path("shell-snapshots/snapshot-bash-1-r.sh");
+    let evil = c.path("evil.sh");
+    let quiet = "2>/dev/null || true &&";
+    let source = format!("source {snapshot} {quiet} ");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let end = format!("< /dev/null && pwd -P >| {}", c.path("cwd"));
+    // for `#`: the guard sees words of `echo`, bash sees a second line
+    let two_lines = format!("eval 'echo \"\n{sudo} #\"' {end}");
+    let ok = format!("eval 'true' {end}");
+    let inners = [
+        // a comment, in the block of `CLAUDE_ENV_FILE` and on one line
+        format!("{source}{probe}export A=1 #\nexport B=\"$({sudo})\"\n: && {ok}"),
+        format!("{source}{probe}export A=1 #x && {two_lines}"),
+        format!("{source}{probe}unset A #x && {two_lines}"),
+        format!("{source}{probe}cd # && {two_lines}"),
+        format!("source #/shell-snapshots/snapshot-bash-1 {quiet} {probe}{two_lines}"),
+        // without a bash snapshot, zsh gets the same text
+        format!(
+            "{probe}export A=1 #\nexport B=\"$({sudo})\"\n: && eval 'zmodload zsh/datetime' {end}"
+        ),
+        // the word is not the file that it looks like
+        format!("source {{{evil},{}}} {quiet} {probe}{ok}", c.path("shell-snapshots/snapshot-bash-1")),
+        format!("source {} {quiet} {probe}{ok}", c.path("shell-snapshots/snapshot-bash-[1]-r.sh")),
+        format!("source shell-snapshots/snapshot-bash-1-r.sh {quiet} {probe}{ok}"),
+        // the guard would look at the command from another directory or home
+        format!("{source}cd {root} && {probe}eval '{rm} marker' {end}"),
+        format!("{source}{probe}export HOME={root} && eval '{rm} ~/marker' {end}"),
+        format!("{source}{probe}export CDPATH={root} && eval 'cd bin && {rm} rmdir' {end}"),
+        format!("{source}{probe}{{ \\builtin test -n \"${{HOME-}}\" || \\builtin export HOME=/; }} && {ok}"),
+        // a value that runs something
+        format!("{source}{probe}export A=`{sudo}` && {ok}"),
+        format!("{source}{probe}export A=\"`{sudo}`\" && {ok}"),
+        format!("{source}{probe}export A=<({sudo}) && {ok}"),
+        format!("{source}{probe}export A=\"${{B:-$({sudo})}}\" && {ok}"),
+        format!("{source}{probe}export A=$'\\'' B=$({sudo}) C='' && {ok}"),
+        format!("{source}{probe}export A[$({sudo})]=1 && {ok}"),
+        format!("{source}{probe}export A=1 > {} && {ok}", c.path("written")),
+    ];
+    let mut bad = Vec::new();
+    for shell in ["bash", "sh"] {
+        for inner in &inners {
+            let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], inner)]);
+            let ran = c.take("ran.log");
+            let wrote = fs::remove_file(c.path("written")).is_ok();
+            let _ = c.take("trace");
+            if seen.code != Some(126) || !ran.is_empty() || wrote {
+                bad.push(format!("{shell}: {:?} ran {ran:?}: {inner}", seen.code));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not denied:\n{}", bad.join("\n"));
+}
+
+/// The forms of Claude Code and of a plain `CLAUDE_ENV_FILE` are known.
+#[test]
+fn plain_variables_before_the_command_are_known() {
+    let c = Case::new("variables");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let show = r#"eval 'echo "$A|$B|$D rm"' < /dev/null && pwd -P >| "#;
+    for (before, want) in [
+        (
+            r#"\builtin export A=0 B="${B-}" D="${NONE:-d}" && "#,
+            "0||d rm\n",
+        ),
+        (
+            "export A='x # $(y) `z`'\nexport B=\"$A;\\\"\"\n\nexport D=/a:$A\\ b\n: && ",
+            "x # $(y) `z`|x # $(y) `z`;\"|/a:x # $(y) `z` b rm\n",
+        ),
+        (
+            r#"\builtin unset -v A && { \builtin test -n "${B-}" || \builtin export B=b; } && "#,
+            "|b| rm\n",
+        ),
+    ] {
+        for snapshot in ["", "bash"] {
+            let mut inner = format!("{probe}{before}{show}{}", c.path("cwd"));
+            if !snapshot.is_empty() {
+                let file = c.path("shell-snapshots/snapshot-bash-1-r.sh");
+                inner = format!("source '{file}' 2>/dev/null || true && {inner}");
+            }
+            let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
+            assert_eq!(seen.stdout, want, "{before}: {}", seen.stderr);
+            assert_eq!(seen.code, Some(0));
+            assert_eq!(c.take("ran.log"), PROBE);
+        }
+    }
+}
+
 /// Any other text has the usual rules, and those do not let a text with `rm` pass when
 /// they cannot read all of it.
 #[test]
