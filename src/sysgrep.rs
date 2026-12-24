@@ -5,7 +5,8 @@
 //! another, and an invalid byte is an error if it is read before the result is known;
 //! for `grep` such a line does not match. How far it reads depends on the engine, so the
 //! engine itself answers here. It is asked only for a line that the search of rush takes
-//! for a match: a line with no match there has none in `grep` either.
+//! for a match: a line with no match there has none in `grep` either. The exception is a
+//! named set such as `[[:alpha:]]`, which has only ASCII in rush.
 
 use crate::text::Locale;
 use std::cell::OnceCell;
@@ -53,6 +54,8 @@ pub struct Judge {
     icase: bool,
     /// `-o`: `regexec` gives the place of the match, and reads on to find it.
     places: bool,
+    /// A pattern has a named set.
+    named: bool,
     sources: Vec<Source>,
     engine: OnceCell<Option<engine::Engine>>,
 }
@@ -63,6 +66,7 @@ impl Judge {
             locale: Some(locale),
             icase,
             places,
+            named: sources.iter().any(|s| !s.literal && s.text.contains("[:")),
             sources,
             engine: OnceCell::new(),
         }
@@ -73,14 +77,19 @@ impl Judge {
         self.locale.take().is_some()
     }
 
-    /// The engine of the system, if it has to answer for this line.
-    pub fn engine(&self, line: &[u8]) -> Option<&engine::Engine> {
-        let valid = match self.locale {
-            None | Some(Locale::C) => true,
-            Some(Locale::Utf8) => std::str::from_utf8(line).is_ok(),
-            Some(Locale::Other) => line.is_ascii(),
+    /// The engine of the system, if it has to answer for this line. `found`: the answer
+    /// of rush.
+    pub fn engine(&self, line: &[u8], found: bool) -> Option<&engine::Engine> {
+        let locale = self.locale?;
+        if !found && !self.named {
+            return None;
+        }
+        let sure = if locale == Locale::Utf8 && !self.named {
+            std::str::from_utf8(line).is_ok()
+        } else {
+            line.is_ascii()
         };
-        if valid {
+        if sure {
             return None;
         }
         self.engine
@@ -90,7 +99,7 @@ impl Judge {
 
     /// The answer for a line that the search of rush takes for a match.
     pub fn confirm(&self, line: &[u8]) -> bool {
-        self.engine(line).is_none_or(|e| e.is_match(line))
+        self.engine(line, true).is_none_or(|e| e.is_match(line))
     }
 }
 

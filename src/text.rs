@@ -364,7 +364,7 @@ impl Grep {
     fn line(&mut self, st: &mut GrepFile, line: &[u8], io: &mut Io) {
         st.lineno += 1;
         let found = self.pats.iter().any(|p| p.is_match(line));
-        let engine = found.then(|| self.judge.engine(line)).flatten();
+        let engine = self.judge.engine(line, found);
         let hit = engine.map_or(found, |e| e.is_match(line)) != self.invert;
         if hit {
             st.matched += 1;
