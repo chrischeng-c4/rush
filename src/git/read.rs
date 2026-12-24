@@ -1653,6 +1653,10 @@ pub fn cmd_show(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         }
     }
 
+    if mailmap_needs_git(repo, format.as_ref()) {
+        return None;
+    }
+
     // Case 1: `git show <rev>:<path>` (with no diff/format flags)
     if let Some(spec) = rev_arg {
         if spec.contains(':') && !spec.contains("^{") && !spec.contains("@{") {
@@ -3010,6 +3014,45 @@ impl PrettySpec {
     }
 }
 
+/// Whether git has to run `log` or `show` because of a mailmap (issue 297). It changes only
+/// the names of the formats that are not a line of `%`, but git reads it for each of them, and
+/// tells when it cannot.
+fn mailmap_needs_git(repo: &GitRepo, format: Option<&PrettySpec>) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut settings = ["mailmap.file", "mailmap.blob"].iter();
+    if gate(
+        settings.any(|key| repo.config.get(key).is_some()),
+        "config-mailmap",
+    ) {
+        return true;
+    }
+    let names = matches!(
+        format,
+        None | Some(PrettySpec::Short | PrettySpec::Medium | PrettySpec::Full | PrettySpec::Fuller)
+    );
+    let needs_git = match &repo.work_tree {
+        Some(top) => {
+            // Git does not follow a link here.
+            let mut options = std::fs::File::options();
+            options.read(true);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            match options.open(top.join(".mailmap")) {
+                Ok(_) => names,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        }
+        None => match repo.store.resolve_rev("HEAD:.mailmap") {
+            Ok(None) => false,
+            Ok(Some(oid)) => {
+                let object = repo.store.read_object(&oid);
+                names || !object.is_ok_and(|o| o.kind == ObjType::Blob)
+            }
+            Err(_) => true,
+        },
+    };
+    gate(needs_git, "mailmap")
+}
+
 fn parse_pretty_spec(raw: &str) -> Option<PrettySpec> {
     if let Some(f) = raw.strip_prefix("tformat:") {
         validate_format_placeholders(f)?;
@@ -3119,6 +3162,10 @@ pub fn cmd_log(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
             }
         }
         i += 1;
+    }
+
+    if mailmap_needs_git(repo, format.as_ref()) {
+        return None;
     }
 
     // Check if core.abbrev could affect output
