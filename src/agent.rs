@@ -2255,7 +2255,7 @@ fn stat_regular_source(name: &str, path: &str) -> Result<(u64, u64, i64, i64, St
     }
     let file = raw::os(path);
     let meta = std::fs::metadata(&file).map_err(|_| "target not readable".to_string())?;
-    if !meta.is_file() {
+    if !meta.is_file() || guard::is_open_file(std::path::Path::new(&*file)) {
         return Err("target is not a regular file".into());
     }
     if meta.len() > guard::SOURCE_MAX_BYTES {
@@ -3866,7 +3866,7 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     let prog = match parser::parse(cmd_str) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
+            if let Some(reason) = guard::deny_unparsed(cmd_str, &e.msg) {
                 blocked(&reason);
             }
             hand_over(
@@ -4026,8 +4026,7 @@ pub fn run(inv: &OsStr) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
-            {
+            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
                 blocked(&reason);
             }
             hand_over(
@@ -4662,8 +4661,7 @@ fn run_shim_claude_zsh(raw: &[std::ffi::OsString], text: &str) -> ! {
     let prog = match parser::parse_zsh(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(&parsed.command, guard::Unread::Syntax(&e.msg))
-            {
+            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
                 blocked(&reason);
             }
             exec_real_shell(
@@ -4761,7 +4759,7 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unread(cmd_str, guard::Unread::Syntax(&e.msg)) {
+            if let Some(reason) = guard::deny_unparsed(cmd_str, &e.msg) {
                 blocked(&reason);
             }
             exec_real_shell(dialect, raw, &format!("parse error: {}", e.msg));
@@ -4871,7 +4869,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
     } {
         Ok(p) => p,
         Err(_) => {
-            if guard::deny_text(&parsed.command).is_some() {
+            if guard::deny_unparsed(&parsed.command, "").is_some() {
                 emit("blocked", "guard-deny-text", None, None);
             } else {
                 emit(target_shell, "parse-error", None, None);
