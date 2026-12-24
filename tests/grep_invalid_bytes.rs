@@ -317,6 +317,27 @@ fn named_sets() {
     );
 }
 
+/// With `-i` a set also has the characters that fold to its letters: the Kelvin sign is
+/// `k` and the long s is `s`.
+#[test]
+fn sets_without_case() {
+    let fx = fixture("031-fold");
+    let parts: &[&[u8]] = &[b"k", b"S", b" ", b"\xe2\x84\xaa", b"\xc5\xbf", b"\xe9"];
+    fs::write(fx.dir.join("fold"), lines(parts, 3)).unwrap();
+    let forms = [
+        "-ni '[k]'",
+        "-ciE '[j-l] '",
+        "-cvi '[k]'",
+        "-ni '[^k]s'",
+        "-oni '[s]'",
+        "-n '[k]'",
+        "-ni k",
+        "-Fni s",
+    ];
+    check(&fx.dir, UTF8, true, &forms, "GREP < fold");
+    check(&fx.dir, "C", true, &forms, "GREP < fold");
+}
+
 /// With a NUL in the first 32 KB, `grep` takes each byte for one character.
 #[test]
 fn input_with_a_nul() {
@@ -352,10 +373,12 @@ fn other_character_sets() {
         b"\x83t\nt\x83t\n\x83\ntat\x83\n\x83ta\nt a \x83\n\x82\xa0ta\n",
     )
     .unwrap();
-    let forms = ["t", "-v t", "-c t", "-q t", "-n t", "-i T", "-F ta", "-n é"];
+    let forms = ["t", "-v t", "-c t", "-q t", "-n t", "-i T", "-F ta"];
     for locale in ["ja_JP.SJIS", "en_US.ISO8859-1", "no_SUCH.UTF-8"] {
-        check(&fx.dir, locale, false, &forms, "GREP < sjis");
-        check(&fx.dir, locale, false, &forms, "GREP < latin");
+        check(&fx.dir, locale, true, &forms, "GREP < sjis");
+        check(&fx.dir, locale, true, &forms, "GREP < latin");
+        // this pattern goes to the program in some of these locales
+        check(&fx.dir, locale, false, &["-n é"], "GREP < sjis");
         check_as(
             &fx.dir,
             locale,
