@@ -139,6 +139,60 @@ fn command_string_after_other_options() {
     ]);
 }
 
+/// A long option with one `-` is one only in bash, and only before the first short option.
+/// Everywhere else it is letters, often with a `c`.
+///
+/// The letters often have an `l` too. A login shell puts the system programs before the
+/// stand-ins, so what these would run is a removal in the temporary directory.
+#[test]
+fn letters_that_look_like_a_long_option() {
+    let command = "rm -f ../outside/victim";
+    let scripts: Vec<String> = [
+        "bash +e -rcfile 'CMD'",
+        "sh +x -rcfile 'CMD'",
+        "bash -ec -rcfile 'CMD'",
+        "bash +x -emulate -c 'CMD'",
+        "bash -emulate +c 'CMD'",
+        "bash +rcfile 'CMD'",
+        "zsh +x -rcfile 'CMD'",
+        "zsh +rcfile 'CMD'",
+        "zsh +x -restricted 'CMD'",
+        "zsh -restricted +s 'CMD'",
+        "zsh +x -emulate -c 'CMD'",
+        "zsh -ec -r -f -emulate 'CMD'",
+        "emulate zsh -emulate -c 'CMD'",
+        "emulate zsh -c -emulate 'CMD'",
+        "emulate zsh -c -rcfile 'CMD'",
+        "emulate zsh -rcfile 'CMD'",
+        "ksh +oerrexit -c 'CMD'",
+        "echo 'CMD' | zsh -help",
+        "echo 'CMD' | zsh +help",
+        "echo 'CMD' | bash -e -help",
+        "echo 'CMD' | bash -s -help",
+        "echo 'CMD' | sh -e -help",
+        "echo 'CMD' | bash +help",
+        "echo 'CMD' | bash +version",
+        "echo 'CMD' | ksh -help",
+        "echo 'CMD' | ksh +c",
+        "echo 'CMD' | zsh -oshinstdin x",
+        "echo 'CMD' | zsh -o SH_IN_STDIN x",
+        "echo 'CMD' | zsh --shinstdin x",
+        "echo 'CMD' | dash -cs :",
+    ]
+    .iter()
+    .map(|s| s.replace("CMD", command))
+    .collect();
+    let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let env = Env::new("later-letters");
+    env.denied(&scripts);
+    env.as_zsh(&[
+        "echo a | bash -help | head -1 | wc -l",
+        "echo a | bash -norc -c cat",
+        "echo a | zsh -oerrexit -c cat",
+        "zsh -f -o errexit -c 'echo a'",
+    ]);
+}
+
 /// Options that contain a `c` or have a value do not make a script.
 #[test]
 fn shell_with_options_behind_a_pipe() {
