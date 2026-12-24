@@ -3,6 +3,7 @@
 
 `verify` and `compare` need neither Node nor Chrome. `record` and `e2e` need the
 official Lighthouse (LIGHTHOUSE) and Chrome (CHROME_PATH) at the pinned versions.
+`serve` gives the pages to the tests of `lighthouse <url>`.
 See tests/fixtures/lighthouse/README.md.
 """
 
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import termios
 import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -187,12 +189,21 @@ def generated():
     }
 
 
+LINKS = [
+    ("Link", '</first>; rel=canonical, <style.css>; rel="preload stylesheet"; as=style'),
+    ("Link", '<https://example.com/fr>; REL=alternate; hreflang="fr"; title*=UTF-8\'en\'a%20b'),
+    ("Link", "<no end"),
+    ("Link", "no start"),
+]
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     server_version = "fixture"
     sys_version = ""
     protocol_version = "HTTP/1.1"
     types = {
         ".html": "text/html; charset=utf-8",
+        ".xhtml": "application/xhtml+xml",
         ".css": "text/css",
         ".js": "text/javascript",
         ".txt": "text/plain",
@@ -204,12 +215,12 @@ class Pages(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, status, kind=None, body=b"", location=None):
+    def send(self, status, kind=None, body=b"", headers=()):
         self.send_response(status)
         if kind:
             self.send_header("Content-Type", kind)
-        if location:
-            self.send_header("Location", location)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -218,9 +229,23 @@ class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/redirect":
-            return self.send(302, location="/good.html")
+            return self.send(302, headers=[("Location", "/good.html")])
         if path == "/favicon.ico":
             return self.send(204)
+        if path == "/limited":
+            return self.send(429, self.types[".html"], b"<h1>Too many requests</h1>")
+        if path == "/slow.txt":
+            time.sleep(1.2)
+            return self.send(200, "text/plain", b"late")
+        if path == "/never.png":
+            # The browser gives up first.
+            time.sleep(30)
+            return self.close_connection
+        if path == "/links.html":
+            body = (PAGES / "links.html").read_text().replace("PORT", str(self.server.server_port))
+            robots = self.headers.get("X-Fixture")
+            headers = LINKS + ([("X-Robots-Tag", robots)] if robots else [])
+            return self.send(200, self.types[".html"], body.encode(), headers)
         if path in self.server.generated:
             return self.send(200, *self.server.generated[path])
         name = path.lstrip("/")
@@ -572,6 +597,148 @@ def verify(part, root, local_names=False):
 # --- compare ----------------------------------------------------------------
 
 
+# The SEO audits that need no axe-core (#172).
+NINE = [
+    "canonical",
+    "crawlable-anchors",
+    "hreflang",
+    "http-status-code",
+    "is-crawlable",
+    "link-text",
+    "meta-description",
+    "robots-txt",
+    "structured-data",
+]
+HOSTS = (
+    '--chrome-flags=--host-resolver-rules="MAP *.test 127.0.0.1, MAP nowhere.invalid ~NOTFOUND"'
+)
+SHORT_FCP = f"--config-path={FIXTURES / 'cli-cases/short-fcp.json'}"
+DEVTOOLS = ["--throttling-method=devtools", "--preset=desktop"]
+
+# Whole runs with the 9 audits: name -> URL (PORT is that of the server), extra flags
+NAVIGATIONS = {
+    "good": ("http://127.0.0.1:PORT/good.html", []),
+    "full": ("http://127.0.0.1:PORT/full.html", []),
+    "links": ("http://127.0.0.1:PORT/links.html#here", []),
+    "links-zh-TW": ("http://127.0.0.1:PORT/links.html", ["--locale=zh-TW"]),
+    "links-devtools": ("http://127.0.0.1:PORT/links.html", DEVTOOLS),
+    "links-options": (
+        "http://127.0.0.1:PORT/links.html",
+        [
+            "--throttling-method=provided",
+            "--screenEmulation.disabled",
+            "--no-emulatedUserAgent",
+            "--disable-storage-reset",
+            "--disable-full-page-screenshot",
+            "--blocked-url-patterns=*/frame.html",
+            '--extra-headers={"X-Fixture": "noindex"}',
+        ],
+    ),
+    "insecure": ("http://insecure.test:PORT/insecure.html", []),
+    "redirect": ("http://127.0.0.1:PORT/redirect", []),
+    "notfound": ("http://127.0.0.1:PORT/missing", []),
+    "notfound-ignored": ("http://127.0.0.1:PORT/missing", ["--ignore-status-code"]),
+    "limited": ("http://127.0.0.1:PORT/limited", []),
+    "not-html": ("http://127.0.0.1:PORT/slow.txt", []),
+    "xhtml": ("http://127.0.0.1:PORT/page.xhtml", []),
+    "unsafe-port": ("http://127.0.0.1:1/", []),
+    "no-host": ("http://nowhere.invalid/", []),
+    "blank": ("http://127.0.0.1:PORT/blank.html", [SHORT_FCP]),
+    "hung": ("http://127.0.0.1:PORT/hung.html", ["--max-wait-for-load=6000"]),
+    "pending": ("http://127.0.0.1:PORT/pending.html", ["--max-wait-for-load=6000"]),
+}
+
+
+def navigation(name, port):
+    """The URL and the flags of a run."""
+    url, flags = NAVIGATIONS[name]
+    flags = [HEADLESS, HOSTS, f"--only-audits={','.join(NINE)}", *flags]
+    return [url.replace("PORT", str(port)), *flags, "--output=json", "--quiet"]
+
+
+def record_navigations(out, names):
+    """The whole reports of official Lighthouse. Each run is done twice: what differs cannot
+    be compared."""
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="lighthouse-record.") as temp:
+        temp = Path(temp)
+        (temp / "home").mkdir()
+        lighthouse, env = tools(temp / "home")
+        with serve(PORT) as port:
+            for name in names:
+                runs = []
+                for _ in range(2):
+                    argv = [lighthouse, *navigation(name, port), "--no-enable-error-reporting"]
+                    status, stdout, stderr = run(argv, temp, env)
+                    if not stdout:
+                        raise Failure(f"{name}: no report: {stderr}")
+                    stdout = scrub(stdout.encode(), lighthouse).decode()
+                    runs.append({"status": status, "stderr": stderr, "report": json.loads(stdout)})
+                differences = compare_navigation(*runs)
+                if differences:
+                    raise Failure(f"{name}: two runs differ: {differences[:8]}")
+                result = runs[0]
+                result["report"].pop("timing")
+                picture = result["report"].get("fullPageScreenshot", {}).get("screenshot", {})
+                if picture:
+                    picture["data"] = picture["data"].split(",")[0]
+                data = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+                write_gz(out / f"{name}.json.gz", data.encode())
+                print(f"{name}: exit {result['status']}", flush=True)
+
+
+SLOW_CPU = "core/gather/driver/environment.js | warningSlowHostCpu"
+RECT = {"top", "bottom", "left", "right", "width", "height"}
+
+
+def comparable(run, port=PORT):
+    """A run without what depends on the time, the machine and the version of Chrome."""
+    text = json.dumps(run["report"], ensure_ascii=False).replace(f":{port}", f":{PORT}")
+    report = json.loads(re.sub(r"Chrome/[\d.]+", "Chrome/N", text))
+    for key in ("timing", "fetchTime"):
+        report.pop(key, None)
+    report["environment"].pop("benchmarkIndex")
+    report["environment"]["credits"].pop("rush-native", None)
+    # The place of the warning about a slow machine is the last one.
+    paths = report["i18n"]["icuMessagePaths"]
+    if paths.pop(SLOW_CPU, None):
+        report["runWarnings"].pop()
+    # Stacks are those of JavaScript.
+    for item in [*report["audits"].values(), report.get("runtimeError", {})]:
+        item.pop("errorStack", None)
+    picture = report.get("fullPageScreenshot", {}).get("screenshot", {})
+    if picture:
+        picture["data"] = picture["data"].split(",")[0]
+    stderr = re.sub(r"\n +at .*", "", run["stderr"]).replace(f":{port}", f":{PORT}")
+    return {"status": run["status"], "stderr": stderr, "report": report}
+
+
+def compare_navigation(expected, actual, port=PORT):
+    """Every difference between two runs, with a tolerance for places on the page."""
+    out = []
+
+    def walk(path, a, b):
+        key = path.rsplit(".", 1)[-1]
+        if key in RECT and isinstance(a, int) and isinstance(b, int):
+            if abs(a - b) > max(4, abs(a) / 10):
+                out.append(f"{path}: {a} != {b}")
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if list(a) != list(b):
+                out.append(f"{path}: keys {list(a)} != {list(b)}")
+            for name in a.keys() & b.keys():
+                walk(f"{path}.{name}", a[name], b[name])
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                out.append(f"{path}: length {len(a)} != {len(b)}")
+            for at, (one, other) in enumerate(zip(a, b)):
+                walk(f"{path}.{at}", one, other)
+        elif a != b or type(a) is not type(b):
+            out.append(f"{path}: {a!r} != {b!r}")
+
+    walk("run", comparable(expected), comparable(actual, port))
+    return sorted(out)
+
+
 def same(a, b):
     """Equal, with a relative error of 0.1% for numbers."""
     if isinstance(a, bool) or isinstance(b, bool):
@@ -737,6 +904,17 @@ def main():
     p.add_argument("--only-audits", type=audit_list)
     p.add_argument("expected")
     p.add_argument("actual")
+    p = sub.add_parser("record-navigations")
+    p.add_argument("--out", type=Path, default=FIXTURES / "official/navigation")
+    p.add_argument("name", nargs="*", default=list(NAVIGATIONS))
+    p = sub.add_parser("serve", help="print the port; end when stdin does")
+    p = sub.add_parser("navigation", help="print the arguments of a run, as JSON")
+    p.add_argument("name")
+    p.add_argument("port", type=int)
+    p = sub.add_parser("compare-navigation")
+    p.add_argument("--port", type=int, default=PORT)
+    p.add_argument("expected")
+    p.add_argument("actual")
     p = sub.add_parser("compare-medians")
     p.add_argument("--expected", nargs="+", required=True)
     p.add_argument("--actual", nargs="+", required=True)
@@ -752,6 +930,14 @@ def main():
             verify(args.part, args.dir, args.local_names)
         elif args.command == "record":
             record(args.out.resolve())
+        elif args.command == "record-navigations":
+            record_navigations(args.out.resolve(), args.name)
+        elif args.command == "serve":
+            with serve(0) as port:
+                print(port, flush=True)
+                sys.stdin.read()
+        elif args.command == "navigation":
+            print(json.dumps(navigation(args.name, args.port)))
         elif args.command == "check-argv":
             check_argv(args.argv[args.argv[:1] == ["--"] :])
         elif args.command == "e2e":
@@ -760,6 +946,10 @@ def main():
             if args.command == "compare":
                 found = compare_reports(
                     read_json(args.expected), read_json(args.actual), args.only_audits
+                )
+            elif args.command == "compare-navigation":
+                found = compare_navigation(
+                    read_json(args.expected), read_json(args.actual), args.port
                 )
             else:
                 found = compare_medians(

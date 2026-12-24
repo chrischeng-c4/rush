@@ -17,6 +17,8 @@ mod data;
 mod date;
 mod domains;
 mod js;
+#[cfg(test)]
+mod link_header;
 mod messages;
 mod network;
 mod report;
