@@ -1,0 +1,313 @@
+//! Issue 288: a tool request without a snapshot has the rules of `SHELL`. For bash, rush
+//! runs what it knows to be the same there, and bash runs the rest.
+//!
+//! No run here is a login shell, and `sudo` and `rm` are stand-ins that write a log.
+
+mod common;
+
+use common::guard::{Env, Seen};
+use common::{Fixture, RUSH};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+struct Case {
+    fx: Fixture,
+}
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    /// The file of `pwd -P`, if the request wrote it.
+    cwd: Option<String>,
+}
+
+impl Case {
+    fn new(name: &str) -> Case {
+        let c = Case {
+            fx: Fixture::new(&format!("288-{name}")),
+        };
+        for dir in ["work/.git", "work/sub", "bin", "trash", "shell-snapshots"] {
+            fs::create_dir_all(c.fx.dir.join(dir)).unwrap();
+        }
+        for name in ["rm", "sudo"] {
+            let file = c.fx.dir.join("bin").join(name);
+            let log = c.path("ran.log");
+            fs::write(&file, format!("#!/bin/sh\necho {name} \"$@\" >> {log}\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(c.fx.dir.join("marker"), "keep").unwrap();
+        fs::write(c.fx.dir.join("work/a.txt"), "a\nb\n").unwrap();
+        fs::write(c.fx.dir.join("work/b.txt"), "c\n").unwrap();
+        fs::write(c.fx.dir.join("work/lib.sh"), "V=lib\n").unwrap();
+        fs::write(c.fx.dir.join("work/early.sh"), "V=1; return 3; V=2\n").unwrap();
+        c
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.fx.dir.join(name).to_str().unwrap().to_string()
+    }
+
+    fn request(&self, command: &str) -> String {
+        let command = command.replace('\'', r#"'"'"'"#);
+        format!(
+            "{{ \\builtin shopt -u extglob failglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && \
+             export FROM_ENV='a  b' && eval '{command}' < /dev/null && pwd -P >| {}",
+            self.path("cwd")
+        )
+    }
+
+    fn run(&self, program: &str, args: &[&str], env: &[(&str, &str)]) -> Seen {
+        let mut c = common::command(program);
+        c.args(args)
+            .current_dir(self.path("work"))
+            .env("HOME", &self.fx.dir)
+            .env("ZDOTDIR", &self.fx.dir)
+            .env("PWD", self.path("work"))
+            .env("OLDPWD", self.path("trash"))
+            .env("LC_ALL", "C")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.path("bin")))
+            .env("SHELL", "/bin/bash")
+            .env("RUSH_DAEMON_DIR", self.path("none"))
+            .env("RUSH_TRASH_DIR", self.path("trash"))
+            .env("RUSH_AGENT_TRACE", self.path("trace"))
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .envs(env.iter().copied());
+        Env::output(c)
+    }
+
+    fn agent(&self, request: &str, env: &[(&str, &str)]) -> Seen {
+        self.run(RUSH, &["--agent-prefix", request], env)
+    }
+
+    /// Reads a file and removes it, for the next run.
+    fn take(&self, name: &str) -> Option<String> {
+        let text = fs::read_to_string(self.path(name)).ok();
+        let _ = fs::remove_file(self.path(name));
+        text
+    }
+
+    fn outcome(&self, seen: &Seen) -> Outcome {
+        Outcome {
+            code: seen.code,
+            stdout: seen.stdout.clone(),
+            cwd: self.take("cwd"),
+        }
+    }
+
+    /// Runs the command in bash and as a request. Returns the route of rush, and what
+    /// rush and bash wrote to standard error.
+    fn same(&self, command: &str, env: &[(&str, &str)]) -> (String, String, String) {
+        let request = self.request(command);
+        let bash = self.run("/bin/bash", &["-c", &request], env);
+        let want = self.outcome(&bash);
+        let _ = self.take("trace");
+        let rush = self.agent(&request, env);
+        assert_eq!(
+            self.outcome(&rush),
+            want,
+            "{command} {env:?}: {}",
+            rush.stderr
+        );
+        (self.take("trace").unwrap(), rush.stderr, bash.stderr)
+    }
+}
+
+const LOCALES: [&str; 2] = ["C", "en_US.UTF-8"];
+
+#[test]
+fn rush_runs_what_is_the_same_in_bash() {
+    let c = Case::new("same");
+    for command in [
+        "true",
+        "false",
+        "exit 3",
+        "exit 0",
+        "(exit 4); echo $?",
+        r#"v="a b"; for i in $v; do echo "<$i>"; done"#,
+        "printf '<%s>\\n' $FROM_ENV \"$FROM_ENV\"",
+        "echo *.none; echo *.txt",
+        "ls *.none; echo $?",
+        "x='*.txt'; echo $x \"$x\"",
+        "IFS=:; v=a:b; echo $v",
+        "echo a | { v=1; cat; }; echo \"[$v]\"",
+        "echo -e 'a\\tb'; echo 'a\\tb'",
+        "false | true; echo $?",
+        "set -o pipefail; false | true; echo $?",
+        "f() { echo in $1; return 5; }; f x; echo $?",
+        "for i in 1 2 3; do [ $i = 2 ] && continue; echo $i; done",
+        "while :; do echo once; break; done",
+        "f() { for i in 1 2; do return $i; done; }; f; echo $?",
+        "cd sub && pwd -P",
+        "cd sub; cd ..; echo $?",
+        "cd - >/dev/null; pwd -P",
+        "trap 'echo bye' EXIT; echo hi",
+        "trap 'echo bye' EXIT; exit 2",
+        ". ./lib.sh; echo $V",
+        "cat a.txt | grep b | wc -l",
+        "cat <<X\nhi $((1+2)) $FROM_ENV\nX",
+        "echo a\necho 'é ü' | tr -d a",
+        "[ -f a.txt ] && test 1 -lt 2 && echo yes",
+        "x=$(cat b.txt; exit 3); echo $? $x",
+        "echo ${NONE:-d} ${FROM_ENV#a} ${#FROM_ENV}",
+        "echo b >out.txt; cat out.txt",
+        "set -- a b; echo $2 $#",
+    ] {
+        for locale in LOCALES {
+            let (route, rush, bash) = c.same(command, &[("LC_ALL", locale)]);
+            assert_eq!(route, "rush\tbash\n", "{command}");
+            assert_eq!(rush, bash, "{command}");
+        }
+    }
+    // the words of an error are those of rush
+    for command in ["nosuchcmd", "cd nodir", "echo a; echo $((1/0)); echo b"] {
+        let (route, rush, bash) = c.same(command, &[]);
+        assert_eq!(route, "rush\tbash\n", "{command}");
+        assert!(rush.starts_with("rush: ") && !bash.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn bash_runs_what_can_differ() {
+    let c = Case::new("differ");
+    for command in [
+        "return 2; echo after",
+        "(return 2); echo $?",
+        "break; echo after",
+        "if true; then continue; fi; echo after",
+        "f() { break; }; for i in 1 2; do f; echo $i; done",
+        "for i in 1 2; do (break); echo $i; done",
+        "echo ${X?unset}; echo after",
+        "f() { echo ${1:?no}; }; f; echo after",
+        "set -e; false; echo after",
+        "set -eu; echo $NOPE; echo after",
+        "set -o errexit; false; echo after",
+        "O=-e; set $O; false; echo after",
+        "a=(x y); echo ${a[1]}",
+        "echo $BASH_VERSION",
+        "[[ a == a* ]] && echo yes",
+        "echo {a,b}",
+        "echo a | read v; echo \"[$v]\"",
+        "shopt extglob; echo $?",
+    ] {
+        for locale in LOCALES {
+            let (route, rush, bash) = c.same(command, &[("LC_ALL", locale)]);
+            assert!(route.starts_with("bash\t"), "{command}: {route}");
+            assert_eq!(rush, bash, "{command}");
+        }
+    }
+    // `return` in a file ends the file, in rush too
+    let (route, rush, bash) = c.same(". ./early.sh; echo $? $V", &[]);
+    assert_eq!((route.as_str(), rush), ("rush\tbash\n", bash));
+}
+
+/// bash reads these before the command, or takes functions from them.
+#[test]
+fn bash_runs_a_request_with_its_own_variables() {
+    let c = Case::new("environment");
+    fs::write(c.path("start.sh"), "echo started\n").unwrap();
+    let start = c.path("start.sh");
+    for (name, value) in [
+        ("BASH_ENV", start.as_str()),
+        ("SHELLOPTS", "nounset"),
+        ("POSIXLY_CORRECT", "1"),
+        ("BASH_FUNC_echo%%", "() { builtin echo mine; }"),
+        ("BASH_FUNC_echo()", "() { builtin echo mine; }"),
+    ] {
+        let (route, rush, bash) = c.same("echo a", &[(name, value)]);
+        assert!(route.starts_with("bash\t"), "{name}: {route}");
+        assert_eq!(rush, bash, "{name}");
+    }
+    let (route, ..) = c.same("echo a", &[("BASH_ENV", "")]);
+    assert_eq!(route, "rush\tbash\n");
+}
+
+#[test]
+fn the_snapshot_or_shell_selects_the_rules() {
+    let c = Case::new("select");
+    for kind in ["zsh", "bash"] {
+        let file = c.path(&format!("shell-snapshots/snapshot-{kind}-1-r.sh"));
+        fs::write(file, "").unwrap();
+    }
+    for (snapshot, shell, want) in [
+        ("", "/bin/bash", "<a><b>"),
+        ("", "/opt/none/bash", "<a><b>"),
+        ("", "/bin/zsh", "<a b>"),
+        ("", "/bin/sh", "<a b>"),
+        ("", "", "<a b>"),
+        ("zsh", "/bin/bash", "<a b>"),
+        ("bash", "/bin/zsh", "<a><b>"),
+    ] {
+        let source = match snapshot {
+            "" => String::new(),
+            kind => format!(
+                "source {} 2>/dev/null || true && ",
+                c.path(&format!("shell-snapshots/snapshot-{kind}-1-r.sh"))
+            ),
+        };
+        let env = [("SHELL", shell)];
+        let place = format!("snapshot {snapshot:?} SHELL {shell:?}");
+        // the name of a snapshot in the command does not count
+        let split = "v=\"a b\"; printf '<%s>' $v; : /shell-snapshots/snapshot-zsh-1 /shell-snapshots/snapshot-bash-1";
+        let request = format!("{source}{}", c.request(split));
+        let seen = c.agent(&request, &env);
+        assert_eq!(seen.stdout, want, "{place}: {}", seen.stderr);
+        // the dry run gives the same answer, and runs nothing
+        let bash = want == "<a><b>";
+        for (command, in_rush) in [(split, snapshot != "bash"), ("echo {a,b}", !bash)] {
+            let request = format!("{source}{}", c.request(command));
+            let dry = c.run(RUSH, &["--agent-coverage", &request], &env).stdout;
+            let route = if in_rush { "rush" } else { "bash" };
+            assert!(
+                dry.starts_with(&format!("route={route}\n")),
+                "{place}: {command}: {dry}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_deletion_goes_to_the_trash_or_is_denied() {
+    let trashed = [
+        "rm ../marker",
+        "rm \"$HOME/marker\"",
+        "v=../marker; rm -f $v",
+        "for i in 1; do rm ../marker; done",
+        "x=$(rm ../marker)",
+    ];
+    // bash would run these, so rush cannot look at the words when they are known
+    let denied = [
+        "set -e; rm ../marker",
+        "a=(1); rm ../marker",
+        "[[ a == a ]] && rm \"$HOME/marker\"",
+        "return 0; rm ../marker",
+        "shopt extglob; $CMD # rm",
+        "sudo true",
+        "rm ../trash/saved",
+    ];
+    for (command, moved) in trashed
+        .iter()
+        .map(|c| (c, true))
+        .chain(denied.iter().map(|c| (c, false)))
+    {
+        let c = Case::new("delete");
+        fs::write(c.path("trash/saved"), "saved").unwrap();
+        let seen = c.agent(&c.request(command), &[]);
+        let trash = c.take("trash/marker").is_some();
+        assert_eq!(trash, moved, "{command}: {}", seen.stderr);
+        assert_eq!(c.take("marker").is_some(), !moved, "{command}");
+        assert_eq!(c.take("trash/saved").as_deref(), Some("saved"), "{command}");
+        // no program ran, neither from rush nor from bash
+        assert_eq!(c.take("ran.log"), None, "{command}");
+        let code = if moved { 0 } else { 126 };
+        assert_eq!(seen.code, Some(code), "{command}: {}", seen.stderr);
+        if !moved {
+            assert!(
+                seen.stderr.starts_with("rush: guard: not run: "),
+                "{command}: {}",
+                seen.stderr
+            );
+        }
+    }
+}
