@@ -126,6 +126,24 @@ zsh 自己收到 signal：
 - 背景工作（`&`）：zsh 和 bash 忽略 INT 和 QUIT，Rush 沒有。
 - agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
 
+### `$$`（2026-12-24，#273）
+
+以 `/bin/zsh`、`/bin/bash`、`/bin/sh` 實測，`$$` 都是最外層 shell 的 pid。`( )`、`$( )`、`&`、pipeline 各段和巢狀的 subshell 都一樣，subshell 裡的 `EXIT` trap 也是。原本 Rush 每次 fork 都把 `$$` 換成子程序的 pid，後果有兩種：
+
+- `(kill -HUP $$)` 把 signal 送給 subshell，外層繼續執行。
+- 外層寫 `f.$$`，`( )` 裡讀 `f.$$` 時找不到檔案。
+
+現在 fork 不再改變 `$$`，agent 模式、三個 shim、`rush -c` 和互動模式都相同。`sh -c 'echo $$'` 是另一個 shell，仍是它自己的 pid。
+
+超過 8192 個位元組的 here-document 會用暫存檔，檔名需要每個程序不同的編號，所以用當下程序自己的 pid，不用 `$$`。否則 pipeline 兩段同時建立時會用到同一個檔名，其中一段讀不到內容。
+
+相關的參數：
+
+- `$PPID` 在 subshell 裡也是最外層 shell 的上層。agent 模式和 shim 把有 `$PPID` 的呼叫交給原本的 shell，結果相同。
+- 要取得 subshell 自己的 pid，zsh 用 `$sysparams[pid]`，bash 4 以上用 `$BASHPID`（macOS 的 `/bin/bash` 是 3.2，沒有）。Rush 沒有這兩個參數，agent 模式和 shim 交給原本的 shell。三個 shell 都可以用 `sh -c 'echo $PPID'`，Rush 也相同。
+
+還不相同的（和 subshell 無關，外層也一樣）：`$((PPID))` 在 Rush 是 0；`rush -c` 和互動模式沒有 `$PPID`。
+
 ### 已知的限制
 
 - 同時執行的 process 寫出訊息的先後（pipeline 的兩端、背景工作）不保證相同；zsh 自己兩次執行也可能不同。
