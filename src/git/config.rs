@@ -331,6 +331,32 @@ impl GitConfig {
         Some(())
     }
 
+    /// True if `column.ui` or `column.<command>` has a value that git does not know, so that
+    /// it stops with an error. A key that is set again counts too: only its last value is
+    /// kept here, and git reads all of them.
+    pub fn has_bad_column(&self, command: &str) -> bool {
+        const MODES: &[&str] = &[
+            "", "always", "never", "auto", "plain", "column", "row", "dense", "nodense",
+        ];
+        self.column_is(command, |v| {
+            v.split([' ', ',']).any(|w| !MODES.contains(&w))
+        })
+    }
+
+    /// True if these settings can put a list in columns, or are not valid. Native git runs
+    /// only when the output is no terminal, and then `auto` does nothing.
+    pub fn has_columns(&self, command: &str) -> bool {
+        self.column_is(command, |v| !matches!(v, "auto" | "never"))
+    }
+
+    fn column_is(&self, command: &str, test: impl Fn(&str) -> bool) -> bool {
+        ["ui", command].iter().any(|key| {
+            let key = format!("column.{key}");
+            let value = self.entries.get(&key);
+            value.is_some_and(|v| test(v) || self.repeated.contains(&key))
+        })
+    }
+
     fn finalize(&mut self) {
         if let Some(v) = self.entries.get("core.fsmonitor") {
             let trimmed = v.trim();

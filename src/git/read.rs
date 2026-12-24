@@ -749,6 +749,7 @@ fn emit_tree_entry(
 pub fn cmd_branch(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
     if gate(repo.config.color_always_branch, "config-color")
         || gate(repo.config.has_branch_sort, "config-branch-sort")
+        || gate(repo.config.has_columns("branch"), "config-column")
     {
         return None;
     }
@@ -887,6 +888,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     let may_lock = optional_locks(env)?;
     if gate(repo.config.bare, "bare")
         || gate(repo.config.has_status_config, "config-status")
+        || gate(repo.config.has_bad_column("status"), "config-column")
         || gate(repo.config.has_crlf_config, "config-crlf")
         || gate(repo.config.has_attributes_file, "config-attributes")
         || gate(repo.config.has_weak_stat_config, "config-stat")
