@@ -516,3 +516,40 @@ fn a_cd_of_the_preamble_counts_for_the_guard() {
         assert_eq!(c.take("ran.log"), None, "{command}");
     }
 }
+
+/// The same for the requests that zsh runs: with a zsh snapshot or none, given to
+/// `--agent-prefix` or to the zsh shim.
+#[test]
+fn a_cd_of_the_preamble_counts_when_zsh_runs_the_command() {
+    for snapshot in [true, false] {
+        for shim in [false, true] {
+            let c = Case::new("preamble-zsh");
+            // the program that zsh would find is the stand-in
+            let file = c.path("shell-snapshots/snapshot-zsh-1-p.sh");
+            let path = format!("export PATH={}:/usr/bin:/bin\n", c.path("bin"));
+            fs::write(&file, path).unwrap();
+            let source = if snapshot {
+                format!("source {file} 2>/dev/null || true && ")
+            } else {
+                String::new()
+            };
+            // zsh has to run `zmodload`, so rush cannot look at the command when it runs
+            let request = format!(
+                "{source}cd .. && eval 'zmodload zsh/datetime; rm marker' < /dev/null && pwd -P >| {}",
+                c.path("cwd")
+            );
+            let place = format!("snapshot {snapshot} shim {shim}");
+            let env = [("SHELL", "/bin/zsh")];
+            let seen = if shim {
+                fs::create_dir_all(c.path("shims")).unwrap();
+                std::os::unix::fs::symlink(RUSH, c.path("shims/zsh")).unwrap();
+                c.run(&c.path("shims/zsh"), &["-c", &request], &env)
+            } else {
+                c.agent(&request, &env)
+            };
+            assert_eq!(c.take("ran.log"), None, "{place}");
+            assert_eq!(c.take("marker").as_deref(), Some("keep"), "{place}");
+            assert_eq!(seen.code, Some(126), "{place}: {}", seen.stderr);
+        }
+    }
+}
