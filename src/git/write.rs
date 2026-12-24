@@ -93,6 +93,11 @@ impl IndexLock {
         self.lock.metadata().map_err(|_| ())
     }
 
+    /// When the lock was taken, if nothing was written into it.
+    fn time(&self) -> std::io::Result<std::time::SystemTime> {
+        self.lock.metadata()?.modified()
+    }
+
     /// Makes the lock file the index.
     pub(crate) fn finish(self) -> Result<(), ()> {
         self.lock.rename(&self.index_path).map_err(|_| ())
@@ -1070,17 +1075,7 @@ fn create_and_switch_branch(
     quiet: bool,
     env: &EnvView,
 ) -> Option<GitExecResult> {
-    if has_write_config_hazards(repo)
-        || gate(repo.config.has_hooks_path, "config-hooks-path")
-        || has_in_progress_state(&repo.git_dir)
-        || gate(
-            has_executable_hook(&repo.common_dir, &["post-checkout"]),
-            "hook",
-        )
-    {
-        return None;
-    }
-    if !is_valid_branch_name(new_branch) {
+    if switch::is_for_git(repo, env) || !is_valid_branch_name(new_branch) {
         return None;
     }
 
@@ -1109,7 +1104,7 @@ fn create_and_switch_branch(
     write_ref_atomic(&ref_path, format!("{}\n", head_oid.to_hex()).as_bytes()).ok()?;
     if head_lock.rename(&head_path).is_err() {
         let _ = std::fs::remove_file(&ref_path);
-        return None;
+        return err_res(128, Vec::new(), b"fatal: unable to update HEAD\n".to_vec());
     }
 
     if let Some((cname, cemail, cts, ctz)) = resolve_identity(repo, env, false) {

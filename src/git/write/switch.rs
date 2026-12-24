@@ -5,6 +5,8 @@ use std::fs;
 use std::io::{Error, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::SystemTime;
 
 use super::*;
 use crate::fs_tools::atomic_move_no_overwrite;
@@ -35,23 +37,15 @@ pub(super) fn switch_existing_branch(
     quiet: bool,
     env: &EnvView,
 ) -> Option<GitExecResult> {
-    const HOOKS: &[&str] = &[
-        "post-checkout",
-        "post-index-change",
-        "reference-transaction",
-    ];
-    if has_write_config_hazards(repo)
-        || gate(repo.config.has_hooks_path, "config-hooks-path")
-        || gate(has_executable_hook(&repo.common_dir, HOOKS), "hook")
-    {
-        return None;
-    }
-    stage("state");
-    if has_in_progress_state(&repo.git_dir) || !is_valid_branch_name(target_branch) {
+    if is_for_git(repo, env) || !is_valid_branch_name(target_branch) {
         return None;
     }
     let target_ref = format!("refs/heads/{target_branch}");
     let target_oid = repo.store.resolve_ref(&target_ref).ok()??;
+    // git warns about another ref with the name
+    if is_more_than_a_branch(&repo.store, target_branch) {
+        return None;
+    }
     let wt = repo.work_tree.as_ref()?;
     // git finds a name for the reflog when there is none
     let identity = resolve_identity(repo, env, false)?;
@@ -64,7 +58,7 @@ pub(super) fn switch_existing_branch(
         return None;
     }
 
-    // HEAD and the index are read under the lock. Every `return None` below releases it.
+    // HEAD and the index are read under the lock. It is held until all is done or put back.
     let index_lock = match IndexLock::acquire(&repo.git_dir) {
         Ok(lock) => lock,
         Err(LockErr::AlreadyExists) => return index_lock_conflict_result(repo),
@@ -88,10 +82,8 @@ pub(super) fn switch_existing_branch(
     }
     let changes = find_changes(repo, wt, &index, &cur_oid, &target_oid)?;
 
-    // Dropped before the locks, so that a signal which waited finds them and removes them.
-    let mut work = Work::new(repo, wt);
-    let head_lock = match LockFile::create(&repo.git_dir.join("HEAD.lock")) {
-        Ok(lock) => lock,
+    let mut head_lock = match LockFile::create(&repo.git_dir.join("HEAD.lock")) {
+        Ok(lock) => Some(lock),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return head_lock_conflict_result(repo),
         Err(_) => return None,
     };
@@ -99,24 +91,34 @@ pub(super) fn switch_existing_branch(
     if !matches!(repo.store.read_head(), Ok(HeadRef::Symbolic(r)) if r == cur_ref) {
         return None;
     }
-
-    let done = match work.stage_files(&changes) {
-        Err(Stop::LeaveToGit) => return None,
-        Err(Stop::Failed(why)) => Err(why),
-        Ok(staged) => work.move_files(&changes, &staged).and_then(|entries| {
-            let head = format!("ref: {target_ref}\n");
-            work.commit(&changes, &index, entries, index_lock, head_lock, &head)
-        }),
+    // After the locks, so that it is dropped first: a signal that waited then removes them.
+    let mut work = Work::new(repo, wt, index_lock.time().ok()?);
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        let staged = work.stage_files(&changes)?;
+        let entries = work.move_files(&changes, &staged)?;
+        work.commit(&changes, &index, entries, &mut head_lock, &target_ref)?;
+        Ok(())
+    }));
+    // after a panic too: git must not run once something has changed
+    let why = match done {
+        Ok(Ok(())) => None,
+        Ok(Err(Stop::LeaveToGit)) => return None,
+        Ok(Err(Stop::Failed(why))) => Some(why),
+        Err(_) => Some("a fault in rush".to_string()),
     };
-    if let Err(why) = done {
+    if let Some(why) = why {
         let kept = work.put_back();
         let mut message = format!("fatal: cannot switch to '{target_branch}': {why}\n");
         if kept.is_empty() {
-            message += "Nothing was changed.\n";
+            message += "The switch was undone.\n";
         } else {
             message += "These files could not be put back. Their content is kept:\n";
-            for (path, kept) in kept {
+            for (path, kept) in &kept {
                 let _ = writeln!(message, "\t{} is in {}", path.display(), kept.display());
+            }
+            if work.signals.will_end_rush() {
+                // rush ends before it prints the result
+                let _ = std::io::stderr().write_all(message.as_bytes());
             }
         }
         return err_res(128, Vec::new(), message.into_bytes());
@@ -143,6 +145,51 @@ pub(super) fn switch_existing_branch(
     ok_res(Vec::new(), stderr.into_bytes())
 }
 
+/// Settings and files that change what git does in a switch, also to a new branch.
+pub(super) fn is_for_git(repo: &GitRepo, env: &EnvView) -> bool {
+    const HOOKS: &[&str] = &[
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ];
+    // git removes these: the next commit would use an old message
+    const OF_A_MERGE: &[&str] = &[
+        "SQUASH_MSG",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_RR",
+        "AUTO_MERGE",
+    ];
+    let config = &repo.config;
+    let has_config_hook = || config.entries.keys().any(|key| key.starts_with("hook."));
+    let is_sparse = config
+        .get("core.sparsecheckout")
+        .is_some_and(|value| parse_bool(value) != Some(false));
+    let has_global_attributes =
+        || default_excludes_file(env).is_none_or(|f| f.with_file_name("attributes").exists());
+    if has_write_config_hazards(repo)
+        || gate(config.has_hooks_path, "config-hooks-path")
+        || gate(
+            has_executable_hook(&repo.common_dir, HOOKS) || has_config_hook(),
+            "hook",
+        )
+        || gate(
+            config.entries.contains_key("core.sharedrepository"),
+            "config-shared",
+        )
+        || gate(has_global_attributes(), "attributes")
+    {
+        return true;
+    }
+    stage("state");
+    let log = repo.git_dir.join("logs/HEAD");
+    is_sparse
+        || has_in_progress_state(&repo.git_dir)
+        || OF_A_MERGE.iter().any(|f| repo.git_dir.join(f).exists())
+        || !matches!(repo.store.list_refs("refs/replace/"), Ok(refs) if refs.is_empty())
+        || (log.exists() && !has_access(&log, libc::W_OK))
+}
+
 fn head_lock_conflict_result(repo: &GitRepo) -> Option<GitExecResult> {
     let msg = format!(
         "error: cannot lock ref 'HEAD': Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale\nfatal: unable to update HEAD\n",
@@ -164,13 +211,6 @@ fn find_changes(
     cur: &Oid,
     target: &Oid,
 ) -> Option<Vec<Change>> {
-    let tracked: Vec<&[u8]> = index.entries.iter().map(|e| e.path.as_slice()).collect();
-    if gate(
-        has_risky_gitattributes(Some(wt), &repo.common_dir, &tracked),
-        "attributes",
-    ) {
-        return None;
-    }
     let cur = repo.store.resolve_tree(cur).ok()?;
     let target = repo.store.resolve_tree(target).ok()?;
     let cur_files = repo.store.flatten_tree(&cur).ok()?;
@@ -217,6 +257,24 @@ fn find_changes(
                 new: Some(*new),
             });
         }
+    }
+
+    // also the files that are not tracked, in the folders of the changes
+    let mut attributes: HashSet<Vec<u8>> = HashSet::new();
+    for change in &changes {
+        for (end, _) in change.path.match_indices('/') {
+            attributes.insert([&change.path.as_bytes()[..end], b"/.gitattributes"].concat());
+        }
+    }
+    let tracked = index.entries.iter().map(|e| e.path.as_slice());
+    let paths: Vec<&[u8]> = tracked
+        .chain(attributes.iter().map(Vec::as_slice))
+        .collect();
+    if gate(
+        has_risky_gitattributes(Some(wt), &repo.common_dir, &paths),
+        "attributes",
+    ) {
+        return None;
     }
 
     let dev = fs::metadata(&repo.git_dir).ok()?.dev();
@@ -267,7 +325,9 @@ fn dir_takes_changes(file: &Path, dev: u64, seen: &mut HashSet<PathBuf>) -> bool
         }
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
-                let ok = meta.dev() == dev && !is_locked(&meta) && may_change(dir);
+                let ok = meta.dev() == dev
+                    && !is_locked(&meta)
+                    && has_access(dir, libc::W_OK | libc::X_OK);
                 if ok {
                     seen.insert(dir.to_path_buf());
                 }
@@ -280,9 +340,9 @@ fn dir_takes_changes(file: &Path, dev: u64, seen: &mut HashSet<PathBuf>) -> bool
     false
 }
 
-fn may_change(dir: &Path) -> bool {
-    std::ffi::CString::new(dir.as_os_str().as_bytes())
-        .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
+fn has_access(path: &Path, how: libc::c_int) -> bool {
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), how) == 0 })
 }
 
 /// Whether two names can be one file where `A` and `a` are the same.
@@ -304,8 +364,15 @@ fn names_collide(changes: &[Change]) -> bool {
 // ===========================================================================
 
 enum Stop {
+    /// Only while nothing has changed.
     LeaveToGit,
     Failed(String),
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Stop::Failed(why)
+    }
 }
 
 /// Which file it is, and in which state. A rename does not change these values.
@@ -346,6 +413,8 @@ struct Work<'a> {
     /// A folder in the git directory: first for the new files, then for the old ones.
     stage: PathBuf,
     has_stage: bool,
+    /// When the index lock was taken.
+    started: SystemTime,
     undo: Vec<Undo>,
     /// Dropped last: then a signal that waited ends rush.
     signals: HeldSignals,
@@ -374,14 +443,22 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl<'a> Work<'a> {
-    fn new(repo: &'a GitRepo, wt: &'a Path) -> Self {
+    fn new(repo: &'a GitRepo, wt: &'a Path, started: SystemTime) -> Self {
+        // a switch that was killed can have left files, and a process number comes back
+        let pid = std::process::id();
+        let mut stage = repo.git_dir.join(format!("rush-switch-{pid}"));
+        for n in 1.. {
+            if is_absent(&stage) {
+                break;
+            }
+            stage.set_file_name(format!("rush-switch-{pid}-{n}"));
+        }
         Work {
             repo,
             wt,
-            stage: repo
-                .git_dir
-                .join(format!("rush-switch-{}", std::process::id())),
+            stage,
             has_stage: false,
+            started,
             undo: Vec::new(),
             signals: HeldSignals::new(),
         }
@@ -407,7 +484,7 @@ impl<'a> Work<'a> {
             return Ok(Vec::new());
         }
         let io = |e: Error| Stop::Failed(failed(&self.stage, &e));
-        self.step("stage", "").map_err(Stop::Failed)?;
+        self.step("stage", "")?;
         fs::create_dir(&self.stage).map_err(io)?;
         self.has_stage = true;
         // not every file system can link, or rename without overwriting
@@ -421,7 +498,7 @@ impl<'a> Work<'a> {
                 staged.push(None);
                 continue;
             };
-            self.step("write", &change.path).map_err(Stop::Failed)?;
+            self.step("write", &change.path)?;
             let object = self.repo.store.read_object(&oid);
             let object = object.map_err(|_| Stop::LeaveToGit)?;
             if object.kind != ObjType::Blob {
@@ -545,9 +622,8 @@ impl<'a> Work<'a> {
         changes: &[Change],
         index: &GitIndex,
         mut entries: Vec<IndexEntry>,
-        mut index_lock: IndexLock,
-        head_lock: LockFile,
-        head: &str,
+        head_lock: &mut Option<LockFile>,
+        target_ref: &str,
     ) -> Result<(), String> {
         if !changes.is_empty() {
             let changed: HashSet<&[u8]> = changes.iter().map(|c| c.path.as_bytes()).collect();
@@ -560,15 +636,26 @@ impl<'a> Work<'a> {
             }
             .serialize_v2();
             self.step("index", "index")?;
-            let cannot_write = |()| "cannot write the index".to_string();
-            index_lock.write(&data).map_err(cannot_write)?;
-            index_lock.finish().map_err(cannot_write)?;
+            // not through the lock file: the lock must stay until HEAD is written
+            let (new, path) = (
+                self.stage.join("new-index"),
+                self.repo.git_dir.join("index"),
+            );
+            fs::File::create_new(&new)
+                .and_then(|mut file| {
+                    file.write_all(&data)?;
+                    // Git compares the content of a file that is not older than the index. With
+                    // this time it does so for all that changed since the check.
+                    file.set_modified(self.started)
+                })
+                .and_then(|()| fs::rename(&new, &path))
+                .map_err(|e| failed("index", &e))?;
             self.undo.push(Undo::Index(self.stage.join("index")));
         }
         self.step("head", "HEAD")?;
-        head_lock
-            .write(head.as_bytes())
-            .and_then(|()| head_lock.rename(&self.repo.git_dir.join("HEAD")))
+        let lock = head_lock.take().ok_or("HEAD: not locked")?;
+        lock.write(format!("ref: {target_ref}\n").as_bytes())
+            .and_then(|()| lock.rename(&self.repo.git_dir.join("HEAD")))
             .map_err(|e| failed("HEAD", &e))?;
         self.undo.clear();
         Ok(())
@@ -579,6 +666,8 @@ impl<'a> Work<'a> {
     fn put_back(&mut self) -> Vec<(PathBuf, PathBuf)> {
         let mut left = Vec::new();
         while let Some(undo) = self.undo.pop() {
+            // only to look: an error does not stop this
+            let _ = hook_step("undo", "");
             match undo {
                 Undo::Moved { path, kept } => {
                     if move_new(&kept, &path).is_err() {
@@ -586,9 +675,15 @@ impl<'a> Work<'a> {
                     }
                 }
                 Undo::Placed { path, id } => {
-                    // not if another program has changed it
-                    if fs::symlink_metadata(&path).is_ok_and(|now| file_id(&now) == id) {
-                        let _ = fs::remove_file(&path);
+                    // away first: another program can change it until then
+                    let gone = self.stage.join(format!("undone-{}", self.undo.len()));
+                    if move_new(&path, &gone).is_err() {
+                        continue;
+                    }
+                    if fs::symlink_metadata(&gone).is_ok_and(|now| file_id(&now) == id) {
+                        let _ = fs::remove_file(&gone);
+                    } else if move_new(&gone, &path).is_err() {
+                        left.push((path, gone));
                     }
                 }
                 Undo::MadeDir(dir) => {
