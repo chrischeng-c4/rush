@@ -28,21 +28,29 @@ pub enum Json {
 
 impl Json {
     pub fn parse(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, false)
+        Self::parse_with_mode(input, false, 64)
+    }
+
+    /// For a program whose messages can be nested deeper. The parser calls itself for each
+    /// level, so there must be a limit.
+    #[cfg(target_os = "macos")] // Only `lighthouse` needs it.
+    pub(crate) fn parse_deep(input: &str, deepest: usize) -> Result<Json, String> {
+        Self::parse_with_mode(input, false, deepest)
     }
 
     /// API clients must be able to render the decoded number without
     /// losing integer precision or changing a numeric field's type.
     pub(crate) fn parse_exact(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, true)
+        Self::parse_with_mode(input, true, 64)
     }
 
-    fn parse_with_mode(input: &str, exact: bool) -> Result<Json, String> {
+    fn parse_with_mode(input: &str, exact: bool, deepest: usize) -> Result<Json, String> {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             exact,
             pos: 0,
             depth: 0,
+            deepest,
         };
         p.skip_ws();
         let v = p.parse_value()?;
@@ -224,6 +232,7 @@ struct JsonParser<'a> {
     exact: bool,
     pos: usize,
     depth: usize,
+    deepest: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -241,7 +250,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Json, String> {
-        if self.depth > 64 {
+        if self.depth > self.deepest {
             return Err("json nesting too deep".into());
         }
         self.skip_ws();
@@ -1348,22 +1357,58 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     }
     let start = std::time::Instant::now();
     loop {
+        // Read before the attempt too: a switch can end between a refused attempt
+        // and the look at the marker, which `activate` has removed by then.
+        let switching = upgrade_in_progress(&dir);
         let result = try_gate(tool, &dir);
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !dir.join("upgrading").symlink_metadata().is_ok_and(|m| {
-                m.is_file()
-                    && m.modified()
-                        .ok()
-                        .and_then(|stamp| stamp.elapsed().ok())
-                        .is_some_and(|age| age < std::time::Duration::from_secs(10))
-            })
+            || !(switching || upgrade_in_progress(&dir))
         {
             return result;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+/// Whether the `upgrading` marker is still valid. A daemon that was killed cannot
+/// remove its marker, so the age alone is not enough (docs/daemon.md).
+fn upgrade_in_progress(dir: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("upgrading"))
+    else {
+        return false;
+    };
+    let Some((true, Ok(age))) = file
+        .metadata()
+        .ok()
+        .and_then(|m| Some((m.is_file(), m.modified().ok()?.elapsed())))
+    else {
+        return false;
+    };
+    let mut content = String::new();
+    let _ = file.take(32).read_to_string(&mut content);
+    if age >= std::time::Duration::from_secs(10) {
+        false
+    } else if content == MARKER_HANDOFF {
+        // No daemon runs between the old one and the candidate.
+        age < std::time::Duration::from_secs(2)
+    } else if let Some(pid) = content
+        .strip_prefix(MARKER_PID)
+        .and_then(|p| p.parse::<libc::pid_t>().ok())
+        .filter(|&p| p > 0)
+    {
+        (unsafe { libc::kill(pid, 0) }) == 0 || sys::errno() == libc::EPERM
+    } else {
+        true
+    }
+}
+/// Content of `upgrading`: the daemon that holds the switch, or the time between two.
+pub(crate) const MARKER_PID: &str = "pid ";
+pub(crate) const MARKER_HANDOFF: &str = "handoff";
 fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
     let sid = session_id();

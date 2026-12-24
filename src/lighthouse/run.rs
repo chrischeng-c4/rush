@@ -1,12 +1,16 @@
-//! `-A` without `-G`: a report from saved artifacts, without Chrome (027 section 7.4).
+//! A run: the artifacts of a page or, with `-A`, saved ones, and the report from them (027
+//! section 7.4).
 //!
 //! Ported from Lighthouse 13.9.1 (`cli/run.js`, `cli/printer.js`, `core/runner.js`,
 //! `core/lib/asset-saver.js` and `report/generator/file-namer.js`), Apache-2.0,
 //! Copyright 2016-2017 Google LLC; rewritten in Rust for rush.
 
 use super::audits;
+use super::cdp;
 use super::date::{self, Zone};
+use super::driver::Error;
 use super::js;
+use super::navigation;
 use super::network;
 use super::report::{self, Source, Texts};
 use super::url::Url;
@@ -18,8 +22,10 @@ use std::time::Instant;
 /// What rush cannot do of this run yet.
 pub(super) fn unsupported(run: &Run) -> Vec<String> {
     let mut out = Vec::new();
-    if !run.audit_only() {
-        out.push("load a page (only -A without -G works)".to_string());
+    if run.has_mode("gatherMode") {
+        out.push("save the artifacts (-G)".to_string());
+    } else if run.urls.len() > 1 && !run.has_mode("auditMode") {
+        out.push("test more than one URL".into());
     }
     let other = |id: &&String| !audits::IDS.contains(&id.as_str());
     let missing: Vec<&str> = run
@@ -75,7 +81,14 @@ pub(super) fn run(run: &Run, cwd: &Path, terminal: bool, env: &[(String, String)
     let mut stdout = String::new();
     let error = match report(run, cwd, env, &mut log, &mut stdout) {
         Ok(runtime_error) => runtime_error,
-        Err(error) => Some(error),
+        Err(Stop::Signal(signal)) => {
+            return Output {
+                stdout: String::new(),
+                stderr: log.text,
+                status: 128 + signal,
+            }
+        }
+        Err(Stop::Error(error)) => Some(error),
     };
     if terminal {
         stdout = match run.outputs == ["csv"] {
@@ -100,6 +113,24 @@ pub(super) fn run(run: &Run, cwd: &Path, terminal: bool, env: &[(String, String)
     }
 }
 
+/// Why there is no report.
+enum Stop {
+    Signal(i32),
+    Error(String),
+}
+
+impl From<String> for Stop {
+    fn from(error: String) -> Stop {
+        Stop::Error(error)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(error: &str) -> Stop {
+        Stop::Error(error.into())
+    }
+}
+
 /// Make and write the report. The result is the error of the page, if it has one.
 fn report(
     run: &Run,
@@ -107,19 +138,25 @@ fn report(
     env: &[(String, String)],
     log: &mut Log,
     stdout: &mut String,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Stop> {
     let start = Instant::now();
-    if !run.urls.is_empty() {
-        log.line(
-            "CLI:warn",
-            "URL parameter is ignored if -A flag is used without -G flag",
-        );
-    }
-    let dir = cwd.join(run.settings.get_str("auditMode").unwrap_or("latest-run"));
-    let artifacts = load(&dir, log)?;
-    if let Some(saved) = artifacts.get("settings").filter(|s| **s != Json::Null) {
-        same_settings(saved, &run.settings)?;
-    }
+    let saved = run
+        .has_mode("auditMode")
+        .then(|| cwd.join(run.settings.get_str("auditMode").unwrap_or("latest-run")));
+    let artifacts = saved.as_deref().map(|dir| {
+        if !run.urls.is_empty() {
+            log.line(
+                "CLI:warn",
+                "URL parameter is ignored if -A flag is used without -G flag",
+            );
+        }
+        let artifacts = load(dir, log)?;
+        if let Some(saved) = artifacts.get("settings").filter(|s| **s != Json::Null) {
+            same_settings(saved, &run.settings)?;
+        }
+        Ok::<_, String>(artifacts)
+    });
+    let artifacts = artifacts.transpose()?;
 
     // Every language but two is English (D1).
     let locale = run.settings.get_str("locale").unwrap_or("en-US");
@@ -137,6 +174,10 @@ fn report(
     }
     let mut texts = Texts::load(locale)?;
     texts.zone = Zone::of(env);
+    let artifacts = match artifacts {
+        Some(artifacts) => artifacts,
+        None => gather(run, cwd, env, &texts, start, log)?,
+    };
     if report::has_unknown_error(&artifacts, &texts) {
         return Err("the artifacts have an error of another version of Lighthouse".into());
     }
@@ -158,7 +199,9 @@ fn report(
     })?;
     log.line("status", "Generating results...");
     let json = js::pretty(&lhr);
-    write(&dir.join("lhr.report.json"), &json)?;
+    if let Some(dir) = &saved {
+        write(&dir.join("lhr.report.json"), &json)?;
+    }
 
     let make = |output: &str| match output {
         "csv" => report::csv(&lhr),
@@ -199,6 +242,28 @@ fn report(
     }
     let error = lhr.get("runtimeError");
     Ok(error.and_then(|e| e.get_str("message")).map(str::to_string))
+}
+
+/// The artifacts of the page.
+fn gather(
+    run: &Run,
+    cwd: &Path,
+    env: &[(String, String)],
+    texts: &Texts,
+    start: Instant,
+    log: &mut Log,
+) -> Result<Json, Stop> {
+    let mut say = |title: &str, text: &str| log.line(title, text);
+    navigation::gather(run, cwd, env, texts, start, &mut say).map_err(|error| match error {
+        Error::Chrome(cdp::Error::Interrupted(signal)) => Stop::Signal(signal),
+        Error::Chrome(error) => Stop::Error(error.to_string()),
+        Error::Known(code, properties) => {
+            let message = texts.error(code, properties);
+            let message = report::formatted(&message, texts).ok().flatten();
+            Stop::Error(message.unwrap_or_else(|| code.into()))
+        }
+        Error::Other(message, _) => Stop::Error(message),
+    })
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {

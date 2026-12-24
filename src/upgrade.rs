@@ -1,5 +1,10 @@
 // The event loop owns admission. Preparing never tears down a live request.
 impl DaemonState {
+    /// Writes the `upgrading` marker in the name of this process.
+    fn claim_marker(&self) -> io::Result<()> {
+        let content = format!("{}{}", ipc::MARKER_PID, self.pid);
+        atomic(&self.dir.join("upgrading"), content.as_bytes())
+    }
     fn busy(&self) -> bool {
         !self.active_cmds.is_empty()
             || self.gate_active != 0
@@ -56,7 +61,7 @@ impl DaemonState {
                     return Some(fail("stale"));
                 }
                 self.flush_stats_atomic();
-                if !self.state_ok || atomic(&self.dir.join("upgrading"), b"1").is_err() {
+                if !self.state_ok || self.claim_marker().is_err() {
                     return Some(fail("checkpoint"));
                 }
                 self.prepared = Some(now);
@@ -74,6 +79,7 @@ impl DaemonState {
                     self.cancel();
                     return Some(fail("checkpoint"));
                 }
+                self.handoff = true;
                 SHUTDOWN.store(true, Ordering::SeqCst);
             }
             "gate_acquire" | "gh_read" | "gh_write" | "glab_read" | "glab_write"
