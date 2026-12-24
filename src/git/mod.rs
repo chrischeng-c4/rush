@@ -993,7 +993,8 @@ mod tests {
         let _ = run_clean(&["add", "branch_file.txt", "deep/a/b/c.txt"]);
         let _ = run_clean(&["commit", "-m", "branch commit"]);
         // Switch back to main -> removes deep/a/b/c.txt and prunes deep/a/b, deep/a, deep
-        assert_eq!(run_clean(&["switch", "main"]).unwrap().status, 0);
+        // `-q': `main' has an upstream, and real git prints a line about it
+        assert_eq!(run_clean(&["switch", "-q", "main"]).unwrap().status, 0);
         assert!(!clean_repo.join("deep").exists());
         // Switch back to sw-new and back to main via checkout -q
         assert_eq!(run_clean(&["switch", "sw-new"]).unwrap().status, 0);
