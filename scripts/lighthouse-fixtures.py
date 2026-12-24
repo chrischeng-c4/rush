@@ -589,12 +589,43 @@ def same(a, b):
 
 
 # Settings that only say where files are read and written.
-PATH_SETTINGS = {"auditMode", "gatherMode", "output"}
+PATH_SETTINGS = {
+    "auditMode",
+    "gatherMode",
+    "output",
+    "precomputedLanternData",
+    "precomputedLanternDataPath",
+    "lanternDataOutputPath",
+}
+# Settings that say which audits run. Without `--only-audits` they are compared.
+FILTER_SETTINGS = {"onlyAudits", "onlyCategories", "skipAudits"}
 
 
-def compare_reports(expected, actual):
-    """Layer A: two results of the same artifacts. Times of the run are not compared."""
+def only(report, audits):
+    """The report with these audits only. The score of a category depends on all of its
+    audits, so it is left out."""
+    categories = {}
+    for name, category in report["categories"].items():
+        refs = [ref for ref in category.get("auditRefs", []) if ref["id"] in audits]
+        if refs:
+            categories[name] = {"auditRefs": refs}
+    settings = report.get("configSettings", {})
+    return {
+        **report,
+        "audits": {k: v for k, v in report["audits"].items() if k in audits},
+        "categories": categories,
+        "configSettings": {k: v for k, v in settings.items() if k not in FILTER_SETTINGS},
+    }
+
+
+def compare_reports(expected, actual, audits=None):
+    """Layer A: two results of the same artifacts. Times of the run are not compared.
+    With `audits`, only these are, and both sides must have all of them."""
     out = []
+    if audits is not None:
+        expected, actual = only(expected, audits), only(actual, audits)
+        neither = set(audits) - expected["audits"].keys() - actual["audits"].keys()
+        out += [f"{audit}: on neither side" for audit in sorted(neither)]
 
     def check(label, a, b):
         if not same(a, b):
@@ -686,6 +717,13 @@ def end_to_end(candidate, names, runs=5):
         raise Failure("\n".join(problems))
 
 
+def audit_list(value):
+    audits = [name for name in value.split(",") if name]
+    if not audits:
+        raise Failure("--only-audits needs the names of audits")
+    return audits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -696,6 +734,7 @@ def main():
     p = sub.add_parser("record")
     p.add_argument("--out", type=Path, default=FIXTURES / "official")
     p = sub.add_parser("compare")
+    p.add_argument("--only-audits", type=audit_list)
     p.add_argument("expected")
     p.add_argument("actual")
     p = sub.add_parser("compare-medians")
@@ -706,9 +745,9 @@ def main():
     p.add_argument("--scenario", action="append", choices=list(SCENARIOS))
     p = sub.add_parser("check-argv")
     p.add_argument("argv", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
 
     try:
+        args = parser.parse_args()
         if args.command == "verify":
             verify(args.part, args.dir, args.local_names)
         elif args.command == "record":
@@ -719,7 +758,9 @@ def main():
             end_to_end(args.candidate, args.scenario or list(SCENARIOS))
         else:
             if args.command == "compare":
-                found = compare_reports(read_json(args.expected), read_json(args.actual))
+                found = compare_reports(
+                    read_json(args.expected), read_json(args.actual), args.only_audits
+                )
             else:
                 found = compare_medians(
                     [read_json(p) for p in args.expected], [read_json(p) for p in args.actual]

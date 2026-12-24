@@ -13,8 +13,16 @@ pub(super) enum Data {
 }
 
 /// The unpacked data.
-pub(super) fn text(_data: Data) -> Result<String, String> {
-    Err("not implemented".into())
+pub(super) fn text(data: Data) -> Result<String, String> {
+    let packed: &[u8] = match data {
+        Data::EnUs => include_bytes!("data/en-US.z"),
+        Data::ZhTw => include_bytes!("data/zh-TW.z"),
+        Data::Entities => include_bytes!("data/entities.z"),
+        Data::Suffixes => include_bytes!("data/suffixes.z"),
+    };
+    let bytes = crate::zlib_ffi::zlib_decompress(packed)
+        .map_err(|e| format!("cannot unpack the data {data:?}: {e}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("the data {data:?} is not UTF-8: {e}"))
 }
 
 #[cfg(test)]

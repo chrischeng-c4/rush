@@ -1,0 +1,10 @@
+project: Public Suffix List
+version: 12c041c
+source: https://github.com/publicsuffix/list, commit 12c041cdee5e0c1f58bbb79e9b5bb8866d556023
+commit: 12c041c
+copyright: This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+license: MPL-2.0
+notice-file: none
+modifications: suffixes.z has the rules of the ICANN part of public_suffix_list.dat, without comments, sorted, in ASCII, in zlib format, made by scripts/lighthouse-data.py. The Source Code Form is the unchanged public_suffix_list.dat in https://github.com/chrischeng-c4/rush/tree/main/third_party/ported/public-suffix-list-12c041c and in the source archive of each release of rush.
+files:
+src/lighthouse/data/suffixes.z

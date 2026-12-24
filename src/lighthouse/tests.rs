@@ -5,9 +5,12 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lighthouse")
 }
 
-/// Cases that `scripts/lighthouse-unit-cases.mjs` recorded.
+/// Cases that `scripts/lighthouse-unit-cases.mjs` recorded, or the random ones that its
+/// `--random` made in `LIGHTHOUSE_UNIT_CASES`.
 pub(super) fn unit_cases(name: &str) -> Vec<Json> {
-    let path = fixtures().join("unit-cases").join(name);
+    let dir = std::env::var_os("LIGHTHOUSE_UNIT_CASES")
+        .map_or_else(|| fixtures().join("unit-cases"), PathBuf::from);
+    let path = dir.join(name);
     match Json::parse(&std::fs::read_to_string(path).unwrap()) {
         Ok(Json::Array(cases)) if !cases.is_empty() => cases,
         other => panic!("{name}: {other:?}"),

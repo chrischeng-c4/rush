@@ -1,0 +1,11 @@
+project: third-party-web 0.30.0
+version: 0.30.0
+source: https://github.com/patrickhulce/third-party-web, tag v0.30.0
+commit: a631d7a
+copyright: Copyright (c) 2019 Patrick Hulce
+license: MIT
+notice-file: none
+modifications: getEntity of lib/create-entity-finder-api.js is rewritten in Rust. entities.z is an unchanged copy of dist/entities-nostats.json of the npm package in zlib format.
+files:
+src/lighthouse/data/entities.z
+src/lighthouse/domains.rs

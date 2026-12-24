@@ -3,7 +3,9 @@
 //
 //   LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-unit-cases.mjs
 //
-// Writes tests/fixtures/lighthouse/unit-cases/{messages,urls,domains}.json.
+// Writes tests/fixtures/lighthouse/unit-cases/{messages,urls,domains}.json. With
+// `--random=<dir>`, it writes many random URLs and every known domain to <dir> instead;
+// LIGHTHOUSE_UNIT_CASES=<dir> makes the tests of src/lighthouse read them.
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -17,7 +19,8 @@ const format = await official('shared/localization/format.js');
 const {default: UrlUtils} = await official('core/lib/url-utils.js');
 const {default: thirdPartyWeb} = await official('core/lib/third-party-web.js');
 
-const out = path.join(root, 'tests/fixtures/lighthouse/unit-cases');
+const random = process.argv.find(a => a.startsWith('--random='))?.slice('--random='.length);
+const out = random ?? path.join(root, 'tests/fixtures/lighthouse/unit-cases');
 fs.mkdirSync(out, {recursive: true});
 const write = (name, cases) =>
   fs.writeFileSync(path.join(out, name), `[\n${cases.map(c => JSON.stringify(c)).join(',\n')}\n]\n`);
@@ -91,6 +94,34 @@ for (const [input, base] of [
   ['../../x', 'file://h/C:/a/b'], ['//i/x', 'file://h/a'], ['C|/x', 'file://h/a'], ['?x', 'http://a.test/b?c#d'],
   ['http:x', 'http://a.test/b/c'], ['http:x', 'https://a.test/b/c'], ['x', 'not a url'], ['//x', 'https://a.test'],
 ]) urls.push({input, base, url: parse(input, base)});
+
+if (random) {
+  // The same seed gives the same cases.
+  let seed = Number(process.env.SEED ?? 1);
+  const below = n => {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    return (seed >>> 8) % n;
+  };
+  const pick = list => list[below(list.length)];
+  const pieces = [
+    'http:', 'https:', 'file:', 'foo:', 'ws:', 'ftp:', 'blob:', 'data:', 'javascript:', '/', '//', '///', '\\',
+    '.', '..', '%2e', '%2E%2e', '?', '#', '@', ':', ':80', ':443', '8080', 'a', 'b.c', 'example.com', 'EX.com',
+    'C:', 'C|', 'c:', '|', '[::1]', '[', ']', '[1:2::3]', '[::ffff:1.2.3.4]', '1.2.3.4', '0x10', '010', '1',
+    '256', '%', '%41', '%zz', '%c3%bc', 'ü', '日本', '。', 'ß', 'xn--bcher-kva', 'xn--', ' ', '\t', '\n', '<',
+    '>', '"', '`', '{', '}', '^', "'", '&', '=', '-', '_', '~', '\u{1f600}', '\0', '\x7f', '\u00ad', '\u200d',
+    'é', 'e\u0301', 'א', 'localhost',
+  ];
+  const bases = [
+    'http://example.com/a/b?c#d', 'https://u:p@h:81/x/', 'file://h/C:/a/b', 'file://h/a/b?q', 'foo://h/a/b',
+    'foo:/a/b', 'foo:opaque', 'about:blank', 'ws://a/', 'blob:x',
+  ];
+  urls.length = 0;
+  for (let i = 0; i < 40000; i++) {
+    const input = Array.from({length: 1 + below(8)}, () => pick(pieces)).join('');
+    const base = below(2) ? pick(bases) : undefined;
+    urls.push({input, base, url: parse(input, base)});
+  }
+}
 write('urls.json', urls);
 
 const DOMAINS = [
@@ -112,7 +143,23 @@ const DOMAINS = [
   'data:text/html,https://www.facebook.com/', 'blob:https://www.facebook.com/1', 'about:blank', 'https://amazonaws.com/',
   'https://bucket.s3.amazonaws.com/x', 'https://d1.cloudfront.net/x', 'https://1.2.3.4/', 'https://u:p@h/',
 ];
-write('domains.json', DOMAINS.map(url => {
+
+if (random) {
+  DOMAINS.length = 0;
+  const entities = fs.readFileSync(path.join(lighthouse, '../third-party-web/dist/entities-nostats.json'), 'utf8');
+  const list = path.join(root, 'third_party/ported/public-suffix-list-12c041c/public_suffix_list.dat');
+  const known = [
+    ...JSON.parse(entities).flatMap(entity => entity.domains),
+    ...fs.readFileSync(list, 'utf8').split('\n').filter(line => line && !line.startsWith('//')),
+  ];
+  for (const name of known) {
+    const host = name.replace(/^(\*\.|!)/, '');
+    for (const prefix of ['', 'x.', 'y.x.']) DOMAINS.push(`https://${prefix}${host}/p?q`);
+  }
+  // Lighthouse asks for the root domain of http and https URLs only.
+  DOMAINS.push(...urls.map(c => c.url?.href ?? '').filter(url => /^https?:/.test(url)));
+}
+write('domains.json', DOMAINS.filter(url => URL.canParse(url)).map(url => {
   const entity = thirdPartyWeb.getEntity(url);
   return {
     url,

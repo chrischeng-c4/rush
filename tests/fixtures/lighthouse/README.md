@@ -15,6 +15,7 @@
 | `official/cli/chrome-flags.json` | 官方把 `--chrome-flags` 的值拆成哪些 Chrome 參數（含 `cli/bin.js` 加的 `--enable-features`）。同一個腳本加 `--chrome-flags` 時只錄這個檔 |
 | `official/cli/help-pipe.txt` | `--help` 輸出到管線時的內容 |
 | `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
+| `unit-cases/` | 官方的訊息格式（`messages.json`）、根網域與第三方分類（`domains.json`），以及 Node 的 URL 解析（`urls.json`） |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
@@ -28,6 +29,17 @@
 `LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-cli-cases.mjs` 重錄。它只呼叫官方的 `getFlags` 與 `initializeConfig`，不啟動 Chrome。
 
 `cases.json` **不**涵蓋 `cli/bin.js` 與 `cli/run.js` 才做的事：讀 `--precomputed-lantern-data-path`（檔案不存在時官方報錯，案例記成 run）、`--port` 與 `--hostname` 的連線，以及錯誤的 stderr 格式。`--chrome-flags` 的拆解另見 `chrome-flags.json`。
+
+## 單元案例與內嵌資料
+
+```
+LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-unit-cases.mjs
+LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse python3 scripts/lighthouse-data.py
+```
+
+第一個重錄 `unit-cases/`。加 `--random=<資料夾>` 時改寫到該資料夾：4 萬個隨機 URL，以及全部已知的網域；再用 `LIGHTHOUSE_UNIT_CASES=<資料夾> cargo test --bin rush lighthouse::` 比對。改動 `src/lighthouse/url.rs` 或 `domains.rs` 時跑一次。`SEED=<數字>` 換一組。
+
+第二個產生 `src/lighthouse/data/*.z` 與 `sources.tsv`。
 
 ## 情境
 
@@ -58,7 +70,7 @@ cargo test --locked --test lighthouse_fixtures
 
 ## 比對
 
-- A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數、`runtimeError`、`runWarnings` 與 `configSettings`（不比輸入輸出路徑與 `output`）。忽略時間戳與耗時。可讀 `.gz`。
+- A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數、`runtimeError`、`runWarnings` 與 `configSettings`（不比 `output`、輸入輸出與 Lantern 資料的路徑）。忽略時間戳與耗時。可讀 `.gz`。加 `--only-audits=<清單>` 時只比這些 audit，不比類別分數（規格第 10 節）。
 - B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。要在閒置的機器上跑：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
 ## 重錄
