@@ -34,6 +34,7 @@ pub fn literal_of_bytes(needle: &[u8]) -> Vec<u8> {
 pub struct Source {
     pub text: String,
     pub literal: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub ere: bool,
 }
 
@@ -75,9 +76,10 @@ impl Judge {
         }
     }
 
-    /// The input is binary: from now on no byte is invalid. True if some were before.
+    /// The input is binary: from now on no byte is invalid. True if some were before, and
+    /// the patterns must change to those of bytes.
     pub fn binary(&mut self) -> bool {
-        self.locale.take().is_some()
+        cfg!(target_os = "macos") && self.locale.take().is_some()
     }
 
     /// The engine of the system, if it has to answer for this line. `found`: the answer

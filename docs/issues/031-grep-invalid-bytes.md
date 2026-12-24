@@ -42,6 +42,8 @@ UTF-8 與 C 以外的 locale（例如 `ja_JP.SJIS`）用同一個方法檢查符
 
 ## 不受影響的部分
 
+這些規則只在 macOS 量過，其他系統維持原本的行為。
+
 Claude snapshot 裡的 `grep` 函式執行 ugrep。標準輸入不是有效的 UTF-8 時，rush 照舊交給 zsh，不使用這裡的規則。
 
 ## 驗證
