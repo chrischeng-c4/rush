@@ -1088,6 +1088,8 @@ impl Layer {
         (Layer::Bypass, "bypass"),
     ];
 
+    /// Only the daemon reads a layer, and it runs only on macOS.
+    #[cfg(target_os = "macos")]
     pub fn from_name(name: &str) -> Option<Layer> {
         Self::ALL.iter().find(|(_, n)| *n == name).map(|(l, _)| *l)
     }
