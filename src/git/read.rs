@@ -3803,12 +3803,12 @@ pub fn cmd_grep(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         let re = rush_regex::compile(&pat, ere, icase, utf8)?;
         GrepMatcher::Regex(re)
     };
-    stage("state");
 
     let mut pathspecs = Vec::with_capacity(raw_paths.len());
     for p in raw_paths {
         pathspecs.push(read_pathspec(repo, p)?);
     }
+    stage("state");
 
     let wt = repo.work_tree.as_ref()?;
     let index = GitIndex::load(&repo.git_dir).ok()?;
