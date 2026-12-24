@@ -51,3 +51,5 @@ guard 是盡力而為的檢查，不是沙箱。下列情況維持原樣，交�
 ## 驗證
 
 `tests/guard_sourced.rs` 用暫存目錄、獨立的 `RUSH_TRASH_DIR` 與假程式，涵蓋三個 shim 與 `--agent-prefix`。
+
+`--agent-prefix` 每次呼叫的執行指令數（release 版，同一台電腦，各 30 次取中位數）：`echo hi` 增加 0.14%，含 `$(...)` 的命令增加 0.06%，`. ./env.sh` 因為多讀一次檔案增加 1.4%。前兩項小於各次執行之間的變動。
