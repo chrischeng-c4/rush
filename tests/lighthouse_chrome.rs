@@ -1,9 +1,9 @@
 //! Issue #171: how `lighthouse` starts Chrome, talks to it over a pipe and cleans up
 //! (docs/issues/027-lighthouse-native.md section 6).
 //!
-//! rush cannot load a page yet, so a run does not start Chrome. A debug build does with
-//! `RUSH_TEST_LIGHTHOUSE_LAUNCH=<ms>`: it starts Chrome, prints its version, cleans up and
-//! ends; `<ms>,hold` waits after the connection. Most tests use a stand-in for Chrome.
+//! The URLs here need audits that rush does not have, so a run does not start Chrome. A debug
+//! build does with `RUSH_TEST_LIGHTHOUSE_LAUNCH=<ms>`: it starts Chrome, prints its version,
+//! cleans up and ends; `<ms>,hold` waits after the connection. Most tests use a stand-in for Chrome.
 //! Real Chrome starts only through `Env::real_chrome`, which demands `--headless`: no test
 //! may open a window.
 #![cfg(all(target_os = "macos", debug_assertions))]
@@ -475,7 +475,7 @@ fn dangerous_flags_are_refused_and_nothing_starts() {
     assert_eq!(names(&e.tmp()), Vec::<String>::new());
 }
 
-/// rush cannot load a page yet: such a run must not start Chrome.
+/// A run that needs audits that rush does not have must not start Chrome.
 #[test]
 fn a_run_that_cannot_audit_starts_no_chrome() {
     let e = Env::new("lhc-none");
