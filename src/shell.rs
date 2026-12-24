@@ -1273,9 +1273,30 @@ impl Shell {
 
     /// Apply redirections. `Ok(None)` means one failed and the message is already printed.
     pub fn apply_redirs(&mut self, redirs: &[Redirect], save: bool) -> Result<Option<Saved>, Flow> {
+        self.apply_all(redirs, save, false)
+    }
+
+    /// `apply_redirs` for a program: the guard checks a here-document that a shell runs.
+    fn apply_redirs_of(
+        &mut self,
+        argv: &[String],
+        redirs: &[Redirect],
+        save: bool,
+    ) -> Result<Option<Saved>, Flow> {
+        let runs = self.opts.guard && !redirs.is_empty() && crate::guard::runs_input(argv);
+        self.apply_all(redirs, save, runs)
+    }
+
+    /// `runs`: the command runs what its standard input gives it.
+    fn apply_all(
+        &mut self,
+        redirs: &[Redirect],
+        save: bool,
+        runs: bool,
+    ) -> Result<Option<Saved>, Flow> {
         let mut saved: Saved = Vec::new();
         for r in redirs {
-            let ok = match self.apply_one(r, save, &mut saved) {
+            let ok = match self.apply_one(r, save, &mut saved, runs) {
                 Ok(ok) => ok,
                 Err(f) => {
                     self.restore(saved);
@@ -1290,7 +1311,13 @@ impl Shell {
         Ok(Some(saved))
     }
 
-    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<bool, Flow> {
+    fn apply_one(
+        &mut self,
+        r: &Redirect,
+        save: bool,
+        saved: &mut Saved,
+        runs: bool,
+    ) -> Result<bool, Flow> {
         let open_to =
             |sh: &mut Shell, path: &str, flags: i32, fds: &[i32], saved: &mut Saved| -> bool {
                 let open = || sys::open(path, flags | libc::O_CLOEXEC, 0o666);
@@ -1433,6 +1460,11 @@ impl Shell {
                     zsh::put(outer);
                     text?
                 };
+                if runs && r.fd.unwrap_or(0) == 0 {
+                    if let Some(reason) = crate::guard::deny_input(&text) {
+                        crate::agent::blocked_at_run(&reason);
+                    }
+                }
                 let src = self.here_fd(&text);
                 if src < 0 {
                     sys::err("cannot create here-document");
@@ -2313,7 +2345,7 @@ impl Shell {
         }
         let save = mode != Mode::Exec;
         if argv[0] == "exec" {
-            if self.apply_redirs(&sc.redirs, false)?.is_none() {
+            if self.apply_redirs_of(&argv, &sc.redirs, false)?.is_none() {
                 return Ok(Launch::Done(1));
             }
             if argv.len() == 1 {
@@ -2392,7 +2424,7 @@ impl Shell {
             } else {
                 self.push_temp(&sc.assigns)?
             };
-            let saved = match self.apply_redirs(&sc.redirs, save) {
+            let saved = match self.apply_redirs_of(&argv, &sc.redirs, save) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.pop_temp(temp);
@@ -2415,7 +2447,7 @@ impl Shell {
         for (n, w) in &sc.assigns {
             temp.push((n.clone(), self.expand_str(w)?));
         }
-        let saved = match self.apply_redirs(&sc.redirs, save) {
+        let saved = match self.apply_redirs_of(&argv, &sc.redirs, save) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(Launch::Done(1)),
             // an error in a word of a redirection stops only an external command in zsh
