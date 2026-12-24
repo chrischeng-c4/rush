@@ -765,7 +765,7 @@ fn a_hangup_ends_rush_while_it_waits() {
         "/bin/cat <&3 >/dev/null",
         "cat <&3 >/dev/null",
         "command cat <&3 >/dev/null",
-        "sleep 60",
+        "sleep 6",
         "read x <&3; read y <&3",
         "x=$(/bin/cat <&3); echo got $x",
         "x=$(cat <&3); echo got $x",
@@ -789,22 +789,34 @@ fn a_hangup_ends_rush_while_it_waits() {
         "/bin/echo $(cat <&3) | cat",
         "/bin/echo a $(/bin/cat <fifo) | cat",
     ];
-    let mut bad = Vec::new();
-    for mode in [Mode::Agent, Mode::Shim("zsh")] {
+    let shells = &shells;
+    let differ = |mode: Mode| {
+        let mut bad = Vec::new();
         for wait_for in waits {
+            // zsh runs the trap here only when the command is in `eval`, and rush always does
+            if wait_for == "x=$(<fifo)" && mode != Mode::Agent {
+                continue;
+            }
             for trap in ["", "trap 'echo bye $?' EXIT; "] {
                 let script = format!("{trap}echo ready; {wait_for}; echo after");
                 // not every macOS has `timeout`
                 let zsh = script.replace("timeout 60 ", "");
-                let want = hang_up(&shells, mode, false, &zsh);
+                let want = hang_up(shells, mode, false, &zsh);
                 assert_eq!(want.1, Some(1), "{mode:?} {script}");
-                let got = hang_up(&shells, mode, true, &script);
+                let got = hang_up(shells, mode, true, &script);
                 if want != got {
                     bad.push(format!("{mode:?} {script}: {want:?} {got:?}"));
                 }
             }
         }
-    }
+        bad
+    };
+    let bad: Vec<String> = std::thread::scope(|scope| {
+        let agent = scope.spawn(|| differ(Mode::Agent));
+        let mut bad = differ(Mode::Shim("zsh"));
+        bad.extend(agent.join().unwrap());
+        bad
+    });
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }
 
@@ -860,10 +872,10 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
     };
     for script in [
         // zsh runs no other trap in this one after a hangup, and rush does: no output there
-        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 60",
+        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 6",
         "trap '' ALRM; trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo bye\" EXIT; \
-         echo ready; sleep 60",
-        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 60",
+         echo ready; sleep 6",
+        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 6",
     ] {
         let mode = Mode::Shim("zsh");
         let want = hang_up(&shells, mode, false, script);

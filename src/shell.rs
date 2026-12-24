@@ -132,6 +132,9 @@ pub struct Shell {
     env_cache: Option<Vec<CString>>,
     env_pristine: bool,
     pub internal_fds: Vec<i32>,
+    /// Copies of descriptors 0 and 1 while a pipe is in their place in this process, to start
+    /// a program with it. The first is the outermost. See `hang_up`.
+    pub replaced: Vec<[Option<i32>; 2]>,
     pub locals: Vec<Vec<(String, Option<Var>)>>,
     pub traps: HashMap<i32, String>,
     pub cmdsub_ran: bool,
@@ -231,6 +234,7 @@ impl Shell {
             env_cache: None,
             env_pristine: true,
             internal_fds: Vec::new(),
+            replaced: Vec::new(),
             locals: Vec::new(),
             traps: HashMap::new(),
             cmdsub_ran: false,
@@ -646,8 +650,13 @@ impl Shell {
 
     fn fork_impl(&mut self, job: bool) -> i32 {
         let job = job && self.job_on();
+        let held = signal::hold_hangup();
         let pid = unsafe { libc::fork() };
+        if pid != 0 {
+            signal::release_hangup(held, false);
+        }
         if pid == 0 {
+            self.replaced.clear();
             if job {
                 // Both the parent and the child do this, so the order they run in does not matter.
                 unsafe {
@@ -688,6 +697,7 @@ impl Shell {
                 }
             }
             signal::set_exit_trap(false);
+            signal::release_hangup(held, true);
             self.traps.clear();
             self.jobs.clear();
             self.job_table.clear();
@@ -978,6 +988,15 @@ impl Shell {
     /// The redirections of the command that the hangup stopped must be undone.
     pub(crate) fn hang_up(&mut self) -> ! {
         signal::take_hangup();
+        if let Some(fds) = self.replaced.first() {
+            for (fd, copy) in (0..).zip(fds) {
+                match copy {
+                    Some(copy) if *copy >= 0 => _ = sys::dup2(*copy, fd),
+                    Some(_) => sys::close(fd),
+                    None => {}
+                }
+            }
+        }
         self.last_status = 1;
         // the trap runs inside `eval`, where the shell was
         self.exits_in_eval = true;
@@ -1683,6 +1702,11 @@ impl Shell {
                 }
                 _ => None,
             };
+            // the last stage runs with these descriptors, also in zsh
+            let depth = self.replaced.len();
+            if !last {
+                self.replaced.push([Some(saved0), Some(saved1)]);
+            }
             let launch = if let Some(g) = group.take() {
                 Ok(self.launch_group(g, &cmds[start..=i], last))
             } else if let Some(argv) = external_first.filter(|_| start == 0) {
@@ -1692,6 +1716,7 @@ impl Shell {
             } else {
                 self.launch_stage(&cmds[start], last)
             };
+            self.replaced.truncate(depth);
             match launch {
                 Ok(Launch::Pid(p)) => pids.push((i, p, direct_find.is_some())),
                 Ok(Launch::Done(s)) => statuses[i] = s,

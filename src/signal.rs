@@ -138,11 +138,18 @@ const MOST_TICKS: u32 = 50;
 static TICKS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_tick(_: libc::c_int) {
-    if TICKS.fetch_add(1, Ordering::Relaxed) >= MOST_TICKS {
+    if !CLEANS_UP.load(Ordering::Relaxed) && TICKS.fetch_add(1, Ordering::Relaxed) >= MOST_TICKS {
         end_now();
     }
     // the shell could be in `take_all` when the hangup came
     wake();
+}
+
+/// A tool looks at `hung_up` itself and must clean up, however long that takes.
+static CLEANS_UP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_cleans_up(on: bool) {
+    CLEANS_UP.store(on, Ordering::Relaxed);
 }
 
 fn set_timer(microseconds: libc::suseconds_t) {
@@ -176,6 +183,49 @@ pub fn take_hangup() {
         libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, std::ptr::null_mut());
     }
     HUNG_UP.store(false, Ordering::Relaxed);
+}
+
+/// Before `fork` in a shell with an `EXIT` trap: hold a hangup back, so that each process
+/// knows whether one came to it. The value is for `release_hangup`.
+pub fn hold_hangup() -> Option<libc::sigset_t> {
+    if !EXIT_TRAP.load(Ordering::Relaxed) {
+        return None;
+    }
+    unsafe {
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        let mut hangup: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut hangup);
+        libc::sigaddset(&mut hangup, libc::SIGHUP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, &mut old);
+        Some(old)
+    }
+}
+
+/// After `fork`. The hangup of the parent is none of the child: it must do its work to the end,
+/// or the next stage of a pipeline would take the half of the data for all of it.
+pub fn release_hangup(held: Option<libc::sigset_t>, child: bool) {
+    let Some(old) = held else {
+        return;
+    };
+    unsafe {
+        if child && HUNG_UP.swap(false, Ordering::Relaxed) {
+            // the timer stays with the parent
+            libc::sigaction(
+                libc::SIGALRM,
+                (&raw const ALARM).cast(),
+                std::ptr::null_mut(),
+            );
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+}
+
+/// Whether the shell itself does what the default action does: for a tool that must clean up
+/// first. Not when it runs an `EXIT` trap: `hung_up` tells the tool about that.
+pub fn is_default(action: libc::sighandler_t) -> bool {
+    action == libc::SIG_DFL
+        || action == on_quit as extern "C" fn(_) as usize
+        || action == on_hangup as extern "C" fn(_) as usize && !EXIT_TRAP.load(Ordering::Relaxed)
 }
 
 /// What `interruptible` was doing did not end: a hangup came.

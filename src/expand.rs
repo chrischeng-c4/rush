@@ -759,7 +759,10 @@ impl Shell {
             let r = &sc.redirs[0];
             if r.op == RedirOp::In && r.fd.is_none() && pure_word(&r.word) {
                 let path = self.expand_str(&r.word)?;
-                let fd = sys::open(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+                let open = || sys::open(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+                let Ok(fd) = signal::interruptible(open) else {
+                    self.hang_up()
+                };
                 if fd < 0 {
                     zsh::file_err(None, &path, sys::errno());
                     self.last_status = 1;
@@ -899,7 +902,9 @@ impl Shell {
         let tools_on = self.opts.tools;
         self.opts.tools = false;
         self.nojob += 1;
+        self.replaced.push([None, Some(saved1)]);
         let launched = self.run_simple(sc, Mode::NoWait);
+        self.replaced.pop();
         self.nojob -= 1;
         self.opts.tools = tools_on;
         if saved1 >= 0 {

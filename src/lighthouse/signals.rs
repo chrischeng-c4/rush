@@ -24,12 +24,13 @@ impl Hold {
     /// A signal that is ignored, or that the shell catches, keeps its handler.
     pub fn new() -> Hold {
         RECEIVED.store(0, Ordering::SeqCst);
+        crate::signal::set_cleans_up(true);
         let mut old = Vec::new();
         for signal in SIGNALS {
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(signal, std::ptr::null(), &mut action) != 0
-                    || action.sa_sigaction != libc::SIG_DFL
+                    || !crate::signal::is_default(action.sa_sigaction)
                 {
                     continue;
                 }
@@ -48,6 +49,7 @@ impl Drop for Hold {
         for (signal, action) in &self.old {
             unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
         }
+        crate::signal::set_cleans_up(false);
         let signal = RECEIVED.swap(0, Ordering::SeqCst);
         if signal != 0 {
             sys::exit_process(128 + signal);
@@ -58,6 +60,7 @@ impl Drop for Hold {
 /// The signal that asks to stop: one that `Hold` holds, or one that the shell caught.
 pub(super) fn received() -> Option<libc::c_int> {
     match RECEIVED.load(Ordering::SeqCst) {
+        0 if crate::signal::hung_up() => Some(libc::SIGHUP),
         0 => SIGNALS
             .into_iter()
             .find(|&signal| crate::signal::pending(signal)),

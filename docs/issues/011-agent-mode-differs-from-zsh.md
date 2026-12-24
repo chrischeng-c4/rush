@@ -109,6 +109,10 @@ zsh 自己收到 signal：
 - HUP 到達後 1 秒內還不能執行 trap 時（例如內建工具正在做很久的計算，或寫入沒有人讀的 pipe），直接以狀態 1 結束，不執行 trap。zsh 會立刻執行。
 - HUP 觸發的 `EXIT` trap 執行時，HUP 被封鎖，trap 啟動的程式也是。這時其他 signal 的 trap 在 zsh 不執行，在 Rush 會執行；一般的 `EXIT` trap 裡兩者都會執行。
 - 內建工具讀到但還沒輸出的資料不會寫出，例如 `cat` 讀 pipe 到一半；zsh 已經寫出。
+- `timeout` 是內建工具，HUP 結束 Rush 後就沒有時間限制，被限時的程式會繼續執行；zsh 啟動的 `timeout` 還在，時間到仍會停止它。
+- HUP 在 fork 前到達時，子程序不繼承這個狀態，會把工作做完。否則 `… | xargs rm` 的下游會把一半的資料當成全部。
+- `lighthouse` 執行中收到 HUP 或 QUIT 時，先結束 Chrome 並刪除暫存檔，狀態是 129 或 131（027）。有 `EXIT` trap 時，HUP 清理後執行 trap，狀態 1。
+- `x=$(<fifo)` 等待時收到 HUP：zsh 只有在 `eval` 裡（agent 的呼叫方式）才執行 `EXIT` trap，Rush 都會執行。
 - 使用者自己的 `HUP` trap 和其他 signal 的 trap 一樣：目前的指令做完後執行，shell 繼續。
 - 原生 git 持有 lock 時收到 HUP，先移除 lock 再結束（#197）。
 - subshell 不沿用外層的 trap，signal 恢復成上表的處理。原本 Rush 的 subshell 會吃掉這些 signal。
