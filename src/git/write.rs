@@ -25,7 +25,7 @@ use crate::git::config::{
 use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
 use crate::git::lock::LockFile;
-use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid};
+use crate::git::objects::{write_ref_atomic, HeadRef, ObjType, ObjectStore, Oid, RefTarget};
 use crate::git::read::{
     buffer_has_crlf, buffer_is_binary, build_tracked_dirs, commit_subject, myers_diff,
     normalize_simple_pathspec, quote_path, split_lines, walk_untracked, worktree_status_for_entry,
@@ -127,12 +127,14 @@ fn has_in_progress_state(git_dir: &Path) -> bool {
 fn is_valid_branch_name(name: &str) -> bool {
     if name.is_empty()
         || name == "HEAD"
+        || name == "@"
         || name.starts_with('-')
         || name.starts_with('/')
         || name.ends_with('/')
         || name.starts_with('.')
         || name.ends_with('.')
         || name.ends_with(".lock")
+        || name.contains(".lock/")
         || name.contains("..")
         || name.contains("//")
         || name.contains("@{")
@@ -2414,6 +2416,39 @@ fn push_target_is_plain(
     true
 }
 
+/// Whether git finds `name` in another place than `refs/heads/<name>`, or finds a symbolic ref
+/// there. It then pushes another ref than rush would, or refuses the push.
+fn is_more_than_a_branch(store: &ObjectStore, name: &str) -> bool {
+    let is_free = |full: String| matches!(store.read_ref_raw(&full), Ok(None));
+    !(is_free(format!("refs/{name}"))
+        && is_free(format!("refs/tags/{name}"))
+        && is_free(format!("refs/remotes/{name}"))
+        && is_free(format!("refs/remotes/{name}/HEAD")))
+        || matches!(
+            store.read_ref_raw(&format!("refs/heads/{name}")),
+            Err(_) | Ok(Some(RefTarget::Symbolic(_)))
+        )
+}
+
+/// Whether an existing branch takes the place of a parent of `name`, or is below `name`.
+/// The files alone do not show it: the branch can be in `packed-refs`.
+fn conflicts_with_a_branch(store: &ObjectStore, name: &str) -> bool {
+    name.match_indices('/').any(|(end, _)| {
+        let parent = format!("refs/heads/{}", &name[..end]);
+        !matches!(store.read_ref_raw(&parent), Ok(None))
+    }) || !matches!(store.list_refs(&format!("refs/heads/{name}/")), Ok(below) if below.is_empty())
+}
+
+/// Whether the settings of the remote make git write a reflog there or refuse a hidden ref.
+/// Git also adds to a reflog that exists, whatever the setting is.
+fn push_needs_remote_config(git_dir: &Path, cfg: &GitConfig) -> bool {
+    let set = |key: &str| cfg.entries.contains_key(key);
+    (set("core.logallrefupdates") && cfg.log_all_ref_updates != Some(false))
+        || git_dir.join("logs").exists()
+        || set("transfer.hiderefs")
+        || set("receive.hiderefs")
+}
+
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
@@ -2476,6 +2511,13 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         let b = cur_branch?;
         (b.clone(), b)
     };
+    // Below, both names are branches without `refs/heads/`.
+    if gate(
+        src_branch.starts_with("refs/") || dst_branch.starts_with("refs/"),
+        "arguments",
+    ) {
+        return None;
+    }
 
     let (remote_url, is_named_remote) = match repo.config.get(&format!("remote.{remote_name}.url"))
     {
@@ -2492,6 +2534,20 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
             &remote_git_dir,
             &["pre-receive", "update", "post-receive", "proc-receive"],
         )
+    {
+        return None;
+    }
+    if gate(
+        push_needs_remote_config(&remote_git_dir, &remote_cfg),
+        "config-push",
+    ) {
+        return None;
+    }
+    // Git refuses to update a branch that a linked worktree of the remote uses.
+    if remote_git_dir.join("worktrees").exists()
+        || is_more_than_a_branch(&repo.store, &src_branch)
+        || is_more_than_a_branch(&remote_store, &dst_branch)
+        || conflicts_with_a_branch(&remote_store, &dst_branch)
     {
         return None;
     }
@@ -2704,6 +2760,8 @@ mod tests {
         assert!(!is_valid_branch_name("a."));
         assert!(!is_valid_branch_name("a//b"));
         assert!(!is_valid_branch_name("HEAD"));
+        assert!(!is_valid_branch_name("@"));
+        assert!(!is_valid_branch_name("a.lock/b"));
         let (now_ts, tz) = current_unix_and_tz();
         assert!(now_ts > 1_000_000_000);
         assert_eq!(tz.len(), 5);
