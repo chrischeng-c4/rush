@@ -244,6 +244,26 @@ same_as_official! {
     a_frame_that_is_attached_again: "moving",
 }
 
+/// `HTTPServer` looks up the name of the address that it listens on. On the macOS machines
+/// of CI that lookup takes about 35 seconds, and every test here starts a server.
+#[test]
+fn the_server_of_the_pages_starts_without_a_name_lookup() {
+    let program = r#"
+import socket, sys
+def lookup(*a): raise SystemExit("the server looked up a name")
+socket.getfqdn = socket.gethostbyaddr = lookup
+script = {"__name__": "fixtures", "__file__": sys.argv[1]}
+exec(compile(open(sys.argv[1]).read(), sys.argv[1], "exec"), script)
+with script["serve"](0) as port:
+    socket.create_connection(("127.0.0.1", port), timeout=5).close()
+"#;
+    let out = command("python3")
+        .args(["-c", program, SCRIPT])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
 #[test]
 fn every_recorded_run_is_compared() {
     let mut recorded = names(&Path::new(FIXTURES).join("official/navigation"));
