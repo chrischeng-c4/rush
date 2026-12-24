@@ -102,6 +102,21 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 - `.git` 是 symlink 時交給官方 git（`repository`）。rush 原本會略過它，改用外層的 repo，`git add` 因此寫到外層的 index。
 - `extensions.worktreeConfig`、`GIT_DIR`、`GIT_WORK_TREE` 和 `--work-tree` 原本就交給官方 git。
 
+### `.mailmap`（[#297](https://github.com/chrischeng-c4/rush/issues/297)）
+
+`.mailmap` 讓 git 印出改過的姓名與信箱。rush 原本不看它，`git log` 和 `git show` 的作者因此和官方 git 不同。原生執行的命令裡只有這兩個會印作者或提交者。
+
+有 `.mailmap` 時交給官方 git，不原生套用。原生套用要重做對應規則、多個來源的合併和錯誤訊息，只對少數 repo 有用。規則由官方 git 2.54 的行為歸納：
+
+- 會套用的格式是 `short`、`medium`、`full`、`fuller`，以及沒有指定格式時（含 `--stat`、`--name-only`、`-s`）。有 `.mailmap` 時交出去（`mailmap`）。`--oneline`、`%s`、`%an`、`%cn` 等不套用，仍由 rush 執行。`%aN`、`%aE`、`%cN`、`%cE`、`--use-mailmap`、`--no-mailmap` 原本就交給官方 git。
+- 看的是工作目錄最上層的檔案，在子資料夾執行時也一樣。linked worktree 看自己的那份。只在子資料夾，或已提交但工作目錄沒有時，不套用。
+- bare repo 看 `HEAD:.mailmap`，不看資料夾裡的檔案。
+- `.mailmap` 是 symlink 或無法讀取，或 bare repo 的 `HEAD:.mailmap` 不是 blob 時，官方 git 不論格式都印錯誤訊息，所以全部交出去，包括 `show HEAD:path`。
+- 設定了 `mailmap.file` 或 `mailmap.blob` 時，`log` 和 `show` 全部交出去（`config-mailmap`），不看值。只寫名稱沒有值時，官方 git 會報錯。
+- `log.mailmap` 不論是什麼值都交出去（`config-log`）。
+
+沒有 `.mailmap` 的 repo 每次只多一次開檔。bare repo 多讀 `HEAD` 的 commit 和最上層的 tree。
+
 ## 風險
 
 - **`git diff` 與 `git log` 的輸出很細**：`diff` 受 `diff.*` 設定、`.gitattributes`（textconv、diff driver）、rename 偵測、`--stat` 寬度（非終端機時的預設寬度）影響。`log` 受 `--pretty`、`--format` 的占位符、日期格式、`log.decorate`、`log.showSignature` 影響。只要有一個設定沒有被考慮，輸出就不同。
