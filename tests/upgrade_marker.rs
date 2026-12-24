@@ -7,7 +7,7 @@ mod common;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::thread::sleep;
@@ -225,4 +225,30 @@ fn a_stale_handoff_is_ignored() {
     rt.write_marker("handoff", Duration::from_secs(3));
     let took = rt.cargo_alone();
     assert!(took < NO_WAIT, "{took:?}");
+}
+
+/// 假的 daemon 在回覆 `upgrading` 之前移除標記：切換剛好在 client 檢查標記前完成。
+#[test]
+fn a_switch_that_ends_during_an_attempt_is_tried_again() {
+    let rt = Runtime::new("race");
+    rt.write_marker("1", Duration::ZERO);
+    let listener = UnixListener::bind(rt.dir.join("rpc.sock")).unwrap();
+    let marker = rt.marker();
+    let daemon = std::thread::spawn(move || {
+        for reply in [
+            r#"{"ok":false,"error":"upgrading"}"#,
+            r#"{"ok":true,"wait_us":0}"#,
+        ] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = fs::remove_file(&marker);
+            writeln!(reader.get_mut(), "{reply}").unwrap();
+            // 拿到 gate 的 client 持有連線到指令結束
+            let _ = reader.read_line(&mut line);
+        }
+    });
+    assert_gated(rt.cargo());
+    daemon.join().unwrap();
 }
