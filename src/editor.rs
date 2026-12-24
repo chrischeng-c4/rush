@@ -774,6 +774,8 @@ impl Editor {
         }
         // the cursor is on the row where the prompt ends, which may be below its first row
         st.row = put_text((0, 0), st.prompt, st.cols).0;
+        // Read and sort the history while the user looks at the prompt, not at the first key.
+        self.order_history();
         let mut hist_pos: Option<usize> = None;
         let mut stash = String::new();
         let mut search: Option<ReverseSearch> = None;

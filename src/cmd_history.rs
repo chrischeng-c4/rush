@@ -7,6 +7,7 @@
 use crate::raw;
 use crate::sys;
 use std::borrow::Cow;
+use std::collections::hash_map::Entry as Slot;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ struct Entry {
 }
 
 /// The commands that one line of the history file stands for, each with its projects.
-type Commands<'a> = Vec<(Cow<'a, str>, Vec<String>)>;
+type Commands<'a> = Vec<(Cow<'a, str>, Vec<Cow<'a, str>>)>;
 
 #[derive(Default)]
 pub struct History {
@@ -297,8 +298,21 @@ impl History {
             self.last_line = last.to_string();
         }
 
-        // For each line of the history file, the commands that it stands for.
-        let mut known: HashMap<Cow<str>, Commands> = HashMap::new();
+        // the lines to keep: the newest first, each once
+        let mut lines: Vec<&str> = Vec::new();
+        let mut slots: HashMap<&str, usize> = HashMap::with_capacity(HIST_MAX);
+        for line in text.lines().rev().filter(|l| !l.is_empty()) {
+            if lines.len() >= HIST_MAX {
+                break;
+            }
+            if let Slot::Vacant(slot) = slots.entry(line) {
+                slot.insert(lines.len());
+                lines.push(line);
+            }
+        }
+
+        // For each of them, the commands that it stands for.
+        let mut known: Vec<Commands> = vec![Vec::new(); lines.len()];
         for record in records.lines().rev() {
             let mut fields = record.split('\t');
             let (Some("1"), Some(project), Some(_dir), Some(cmd)) =
@@ -306,44 +320,36 @@ impl History {
             else {
                 continue;
             };
-            let (project, cmd) = (unescape(project), unescape(cmd));
-            let key = match joined(&cmd) {
-                Cow::Borrowed(_) => cmd.clone(),
-                Cow::Owned(line) => Cow::Owned(line),
+            let cmd = unescape(cmd);
+            let Some(&at) = slots.get(joined(&cmd).as_ref()) else {
+                continue;
             };
-            let commands = known.entry(key).or_default();
+            let project = unescape(project);
+            let commands = &mut known[at];
             match commands.iter_mut().find(|(c, _)| *c == cmd) {
                 Some((_, projects)) => {
-                    if !projects.iter().any(|p| *p == project) {
-                        projects.push(project.into_owned());
+                    if !projects.contains(&project) {
+                        projects.push(project);
                     }
                 }
-                None => commands.push((cmd, vec![project.into_owned()])),
+                None => commands.push((cmd, vec![project])),
             }
         }
 
-        // the newest first, each command once
-        let mut found: Vec<Entry> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for line in text.lines().rev().filter(|l| !l.is_empty()) {
-            if found.len() >= HIST_MAX {
-                break;
-            }
-            if !seen.insert(line) {
-                continue;
-            }
-            match known.remove(line) {
-                Some(commands) => found.extend(commands.into_iter().map(|(cmd, projects)| Entry {
-                    cmd: cmd.into_owned(),
-                    projects,
-                    session: false,
-                })),
-                None => found.push(Entry {
+        let mut found: Vec<Entry> = Vec::with_capacity(lines.len());
+        for (line, commands) in lines.into_iter().zip(known) {
+            if commands.is_empty() {
+                found.push(Entry {
                     cmd: line.to_string(),
                     projects: Vec::new(),
                     session: false,
-                }),
+                });
             }
+            found.extend(commands.into_iter().map(|(cmd, projects)| Entry {
+                cmd: cmd.into_owned(),
+                projects: projects.into_iter().map(Cow::into_owned).collect(),
+                session: false,
+            }));
         }
         found.reverse();
 
@@ -353,5 +359,63 @@ impl History {
             self.push(e.cmd, e.projects);
         }
         self.near_for = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_text_fields_projects_and_limits() {
+        assert_eq!(stored("\necho a  \n\n"), "echo a");
+        assert_eq!(stored("echo a\\ \n"), "echo a\\ ");
+        assert_eq!(stored("echo a\\\\ \n"), "echo a\\\\");
+        assert_eq!(stored("echo a\\\n"), "echo a\\");
+
+        let mut field = String::new();
+        escape("a\\n\tb\n", &mut field);
+        assert_eq!(field, "a\\\\n\\tb\\n");
+        assert_eq!(unescape(&field), "a\\n\tb\n");
+        assert_eq!(unescape("end\\"), "end\\");
+
+        let root = std::env::temp_dir().join(format!("rush-unit-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // a submodule has its own git directory and no `commondir`
+        std::fs::create_dir_all(root.join("main/.git/modules/sub")).unwrap();
+        std::fs::create_dir_all(root.join("main/sub")).unwrap();
+        std::fs::write(root.join("main/.git/HEAD"), "ref: x\n").unwrap();
+        std::fs::write(root.join("main/sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        std::os::unix::fs::symlink(root.join("main"), root.join("link")).unwrap();
+        let of = |p: &str| project_of(&raw::os_string(root.join(p)));
+        assert_ne!(of("main/sub"), of("main"));
+        assert_eq!(of("link"), of("main"));
+        assert_eq!(project_of(""), "");
+
+        // no second file beside something that is not a regular file
+        let mut h = History::new(Some("/dev/null".to_string()));
+        h.add("echo x", "/");
+        assert_eq!(h.get(0), Some("echo x"));
+        assert!(!Path::new("/dev/null.dirs").exists());
+
+        // a long command of several lines is not kept, a long line is
+        let mut h = History::new(None);
+        h.add(&format!("a\n{}", "b".repeat(MULTILINE_MAX)), "/");
+        assert!(h.is_empty());
+        h.add(&"b".repeat(MULTILINE_MAX + 1), "/");
+        assert_eq!(h.len(), 1);
+
+        // a record that is damaged or has no line in the history file is not used
+        let file = raw::os_string(root.join("hist"));
+        std::fs::write(&file, "echo kept\n").unwrap();
+        std::fs::write(
+            dirs_path(&file),
+            "torn\n1\t/p\n1\t/p\t/p\techo gone\n1\t/p\t/p\techo kept\n",
+        )
+        .unwrap();
+        let mut h = History::new(Some(file));
+        h.load();
+        assert_eq!((h.len(), h.get(0)), (1, Some("echo kept")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
