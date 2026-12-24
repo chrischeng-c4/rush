@@ -103,7 +103,7 @@
 - **`SIGKILL`、當機和斷電無法處理**，lock 會留下，和官方 git 相同。`SIGQUIT` 等其他 signal 也不處理。
 - 清掉的只有 lock 檔。已寫入的 loose object、`worktree add` 做到一半的目錄不在此範圍。
 
-測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。
+測試在 `tests/git_lock_signal.rs`。debug build 可用 `RUSH_TEST_LOCK_PAUSE=<目錄>` 讓 rush 在取得 lock 後停住（release build 沒有這段）。寫不出 `<目錄>/ready` 時，rush 在 stderr 說明並繼續執行，不停住。測試等不到 lock 時，在失敗訊息裡附上暫停目錄、lock、子行程的狀態與堆疊、stderr，然後停掉子行程（[#315](https://github.com/chrischeng-c4/rush/issues/315)）。
 
 ## `switch` 的寫入順序（[#48](https://github.com/chrischeng-c4/rush/issues/48)）
 
