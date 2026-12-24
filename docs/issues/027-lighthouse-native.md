@@ -2,7 +2,7 @@
 
 **版本 1.5 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
-本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；rush 還不能稽核任何類別，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
+本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；`-A` 可以從已有的 artifacts 稽核 SEO 的 9 項（[7.4](#74-報告與--a)）；其他要求還不能執行，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
 
 ## 結論
 
@@ -306,6 +306,36 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 依 [WHATWG URL](https://url.spec.whatwg.org/) 實作，結果和官方用的 `URL` 相同。固定案例由 Node 產生（`scripts/lighthouse-unit-cases.mjs`）。
 - 主機名稱含非 ASCII 字元時，用系統的 ICU（`libicucore` 的 `uidna_nameToASCII_UTF8`，`dlopen`，SDK 有公開標頭）轉換；全部是 ASCII 時只轉小寫，不檢查 `xn--`（Node 也是這樣）。各版本的 Unicode 資料不同，罕用字元的結果可能和 Node 不同。這種名稱解碼後超過 16,384 bytes 時和 Node 一樣視為無效；系統 ICU 的時間隨長度的平方增加，所以先檢查長度。單一標籤超過約 1,000 個字元時，系統 ICU 不接受而 Node 接受；這種主機無法解析，不處理。
 - 根網域照 `tldts` 的 `getDomain`；主機是 IP 或沒有根網域時用主機名稱本身。
+
+### 7.4 報告與 `-A`
+
+**目前的支援範圍。** 下列條件都成立時由 rush 產生報告；否則 exit 1，說明缺什麼，不輸出報告：
+
+- 有 `-A`，沒有 `-G`。
+- 選到的 audit 都在這 9 項內：`canonical`、`crawlable-anchors`、`hreflang`、`http-status-code`、`is-crawlable`、`link-text`、`meta-description`、`robots-txt`、`structured-data`。
+- `--output` 只有 `json`、`csv`。預設的 `html` 還不支援（#176）。
+- 沒有 `--save-assets`、`--lantern-data-output-path`、`--precomputed-lantern-data-path`。
+
+**讀取。** `-A[=目錄]` 讀 `artifacts.json` 與 `devtoolslog.json`，預設目錄是 `latest-run`。這 9 項不需要 `trace.json`，所以不讀。artifacts 記錄的設定和這次不同時報錯，和官方相同（忽略 `locale`、`gatherMode`、`auditMode`、`output`、`channel`）。
+
+**輸出。** 與官方相同：
+
+- 只有一種輸出且是 `json`，又沒有 `--output-path` 時寫到 stdout；其他情況寫檔。檔名是 `<主機><路徑>_<本地時間>.report.<格式>`；`--output-path` 是目錄時放在其中，只有一種輸出時直接用該檔名，多種時去掉副檔名當前綴。
+- `-A` 另外把 LHR 寫到 artifacts 目錄的 `lhr.report.json`。
+- 有 `runtimeError` 時報告照樣輸出，之後 stderr 印 `Runtime error encountered: …`，exit 1。
+- `--quiet` 時不寫紀錄。
+
+**LHR。**
+
+- 訊息先以官方的物件形式（`i18nId`、`values`、`formattedDefault`）放在報告裡，最後一次換成文字，並記下 `i18n.icuMessagePaths`。artifacts 內官方寫的訊息用同一段程式處理。
+- 第三方與網域依 7.3 分類，寫入 `entities`。
+- rush 自己產生的錯誤，`errorStack` 只有錯誤名稱與訊息，沒有 JavaScript 的呼叫堆疊。artifacts 內的錯誤保留原本的 `errorStack`。
+- 語言不是 `en-US` 或 `zh-TW` 時，報告用英文，`configSettings.locale` 是 `en-US`，`runWarnings` 多一條說明（D1）。
+- `environment.credits` 有 `rush-native`（D11）。
+
+**`unavailable_after`。** 官方用 V8 的 `Date.parse`，它接受的格式比標準多。rush 依 V8 的規則解析（ISO 8601 與舊格式），固定案例由 Node 產生。
+
+**內嵌資料。** `report.z`：9 個 audit 的標題與說明、類別、群組、錯誤定義、stack packs、`link-text` 的字詞，由 `scripts/lighthouse-report-data.mjs` 執行官方套件產生。`langs.z`：axe-core 的語言代碼清單（`hreflang` 用）。
 
 ## 8. 安裝了官方版時
 
