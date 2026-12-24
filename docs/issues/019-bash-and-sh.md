@@ -75,7 +75,7 @@ GitHub [#268](https://github.com/chrischeng-c4/rush/issues/268)。`bash -ec <cmd
 | `-` 或 `+` 開頭，含有 `c` | 當成有 `-c`。`+c` 在 bash、zsh、dash 都和 `-c` 相同 |
 | `--` 或 `+-` 開頭的長選項，如 `--norc` | 裡面的 `c`、`o` 不是 `-c`、`-o` |
 | `--rcfile`、`--init-file`、`--emulate` | 用掉下一個參數。bash 也接受 `-rcfile`、`-init-file`，zsh 也接受 `+-emulate` |
-| `--`、`-` | 選項結束，所以 `bash -s -- -c <文字>` 沒有 `-c`。例外是 `bash --rcfile -- -c <cmd>`，這裡的 `--` 是檔名 |
+| `--`、`-` | 選項結束，所以 `bash -s -- -c <文字>` 沒有 `-c`。例外是接在 `--rcfile`、`--init-file` 或 `--emulate` 後面時，它是那個選項的值，例如 `bash --rcfile -- -c <cmd>` 的 `--` 是檔名 |
 | `+` | 後面仍可能有選項。它在 zsh 結束選項，在 bash 和 dash 不結束 |
 
 找到 `-c` 時，從它的下一個參數檢查到最遠可能是命令的參數。找不到時是腳本檔、互動或 `-s`，和以前相同，直接交出去。例如 `bash -e run.sh -c <文字>` 的 `-c` 是腳本的參數，不檢查。

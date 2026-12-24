@@ -34,6 +34,12 @@ Unix 的參數、環境變數和檔名是任意位元組。Rush 內部的字串�
 
 這些 CLI 沒有安裝原版時，回報參數或變數不是 UTF-8，狀態為 2，不送出被改過的內容。
 
+原生 `git` 的設定檔是工具自己讀到的資料，不經過 `raw`（[#277](https://github.com/chrischeng-c4/rush/issues/277)）：
+
+- 有效的 UTF-8：值與區段名稱（例如 `[branch "中文"]`）的位元組不變。
+- 檔案裡有任何無效的位元組，註解也算：在寫入前把整個命令交給官方 git，原因記為 `config-file`；`git push` 對象的設定檔則記為 `state`。這和參數的規則一致，不必判斷哪個值會用到。
+- `git push` 的 remote 名稱或 URL 含非 ASCII 字元：交給官方 git，原因記為 `state`。官方 git 在 macOS 會先轉換參數的 Unicode 形式（`core.precomposeUnicode`），設定檔裡的名稱則不轉換。寫在設定檔裡的，等原生 `push` 處理追蹤 ref 的結果和官方 git 相同（[#259](https://github.com/chrischeng-c4/rush/issues/259)）再由 rush 執行。
+
 工具讀到的檔案內容不受影響，仍以位元組處理。UTF-8 locale 下，`grep` 讀到無效位元組時的規則見 [031](031-grep-invalid-bytes.md)。
 
 ## 命令字串

@@ -126,6 +126,39 @@ zsh 自己收到 signal：
 - 背景工作（`&`）：zsh 和 bash 忽略 INT 和 QUIT，Rush 沒有。
 - agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
 
+### `$$`（2026-12-24，#273）
+
+以 `/bin/zsh`、`/bin/bash`、`/bin/sh` 實測，`$$` 都是最外層 shell 的 pid。`( )`、`$( )`、`&`、pipeline 各段和巢狀的 subshell 都一樣，subshell 裡的 `EXIT` trap 也是。原本 Rush 每次 fork 都把 `$$` 換成子程序的 pid，後果有兩種：
+
+- `(kill -HUP $$)` 把 signal 送給 subshell，外層繼續執行。
+- 外層寫 `f.$$`，`( )` 裡讀 `f.$$` 時找不到檔案。
+
+現在 fork 不再改變 `$$`，agent 模式、三個 shim、`rush -c` 和互動模式都相同。例外是診斷用的 `RUSH_AGENT_COMPARE=1`：它在另一個程序執行 Rush，`$$` 是那個程序的 pid，所以有 `$$` 的命令會記成不同。`sh -c 'echo $$'` 是另一個 shell，仍是它自己的 pid。
+
+超過 8192 個位元組的 here-document 會用暫存檔，檔名需要每個程序不同的編號，所以用當下程序自己的 pid，不用 `$$`。否則 pipeline 兩段同時建立時會用到同一個檔名，其中一段讀不到內容。
+
+`kill … $$` 現在會從 subshell 送到外層，所以 trap 執行中可能再收到同一個 signal，例如 `trap 'echo t; (kill -TERM $$; true)' TERM`。原本 Rush 會在 trap 裡再執行同一個 trap，一直重複到 stack overflow。實測各 30 次：
+
+| trap 執行中收到同一個 signal | zsh | bash、sh |
+|---|---|---|
+| trap 自己執行 `kill … $$` | 結束後再執行一次 | 結束後再執行一次 |
+| 由 trap 啟動的程序送出（`( )`、pipeline、`sh -c`） | 忽略 | 結束後再執行一次 |
+
+Rush 和上表相同（`rush -c` 和 bash 相同），不會巢狀執行。每次都再送的 trap 在 bash 會結束，次數由它檢查 signal 的時機決定，Rush 也會結束，次數不保證相同；trap 自己每次都直接送時，zsh 不會結束，Rush 的 zsh 模式也不會。zsh 的 `x=$(kill … $$)` 有時會再執行，次數不固定，Rush 一律忽略。
+
+trap 執行中改變自己時，之後的 signal 依新的設定處理，除了註明的地方，Rush 和原本的 shell 相同：
+
+- 換成新的 trap（例如第一次 TERM 慢慢收尾，第二次強制結束）：bash 和 sh 等舊的 trap 結束才執行新的；zsh 對其他程序送的 signal 立刻執行新的，對 trap 自己送的則等結束。
+- 移除（`trap - TERM`）：等待中的 signal 恢復預設效果，結束 shell。互動模式的 Ctrl-C 則停止目前的命令（bash 停不下只有內建指令的迴圈，Rush 和 zsh 可以）。
+- 以 `return` 結束：等待中的 signal 仍會執行 trap，然後才離開函式。
+
+相關的參數：
+
+- `$PPID` 在 subshell 裡也是最外層 shell 的上層。agent 模式和 shim 把有 `$PPID` 的呼叫交給原本的 shell，結果相同。
+- 要取得 subshell 自己的 pid，zsh 用 `$sysparams[pid]`，bash 4 以上用 `$BASHPID`（macOS 的 `/bin/bash` 是 3.2，沒有）。Rush 沒有這兩個參數，agent 模式和 shim 交給原本的 shell。三個 shell 都可以用 `sh -c 'echo $PPID'`，Rush 也相同。
+
+還不相同的（和 subshell 無關，外層也一樣）：`$((PPID))` 在 Rush 是 0；`rush -c` 和互動模式沒有 `$PPID`。
+
 ### 已知的限制
 
 - 同時執行的 process 寫出訊息的先後（pipeline 的兩端、背景工作）不保證相同；zsh 自己兩次執行也可能不同。

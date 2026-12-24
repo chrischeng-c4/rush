@@ -208,6 +208,26 @@ fn messages_that_git_refuses_or_converts_are_left_to_git_before_any_change() {
     }
 }
 
+/// The name of the settings is in the commit, so another name is another hash (issue 277).
+#[test]
+fn a_name_of_the_settings_keeps_its_bytes() {
+    let a = Repo::new(
+        "",
+        "git config user.name 鄭é\ngit config user.email 鄭@例.invalid",
+    );
+    let b = a.copy();
+    let vars = ["AUTHOR", "COMMITTER"]
+        .map(|who| ["NAME", "EMAIL"].map(|part| (format!("GIT_{who}_{part}"), String::new())));
+    let args = commit(&[], &["m"]);
+    let ran = a.native_with("", &args, vars.as_flattened()).unwrap();
+    assert_eq!(ran.status, 0);
+    b.sh(
+        "unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL\n\
+          git commit -q --allow-empty -m m",
+    );
+    assert_eq!(state(&a), state(&b));
+}
+
 /// Git checks the whole commit, and converts all of it.
 #[test]
 fn names_that_git_converts_are_left_to_git_before_any_change() {
