@@ -168,6 +168,23 @@ fn gate_needs_the_skip_of_the_plan_for_a_skipped_macos_job() {
     }
 }
 
+/// A job that is added to `needs` without a change of the script still counts.
+#[test]
+fn gate_counts_a_job_that_it_does_not_know() {
+    let known = needs("success", "success", "false", "success", "success");
+    let known = known.strip_suffix('}').unwrap();
+    for event in [READY, PUSH_MAIN, MANUAL] {
+        for result in RESULTS {
+            let results = format!(r#"{known},"new-job":{{"result":"{result}","outputs":{{}}}}}}"#);
+            assert_eq!(
+                gate(event, &results),
+                result == "success",
+                "{event:?} new-job={result}"
+            );
+        }
+    }
+}
+
 #[test]
 fn gate_fails_without_a_result() {
     for results in [
@@ -544,6 +561,8 @@ fn workflow_starts_on_ready_and_by_hand() {
 fn workflow_skips_macos_for_a_draft_and_for_tested_content() {
     let macos = job(&workflow(), "test-macos");
     for part in [
+        // reuse.sh asks for the check run of this name
+        "    name: \"test: macOS\"\n",
         "needs: [lint, plan]",
         "!cancelled()",
         "needs.lint.result == 'success'",
@@ -568,6 +587,9 @@ fn workflow_gate_uses_the_script_and_keeps_its_name() {
         "name: ${{ github.event_name == 'workflow_dispatch' && 'gate (manual)' || 'gate' }}",
         "if: always()",
         "needs: [lint, plan, test-macos, test-linux-build]",
+        "RESULTS: ${{ toJSON(needs) }}",
+        "EVENT_NAME: ${{ github.event_name }}",
+        "REF: ${{ github.ref }}",
         "DRAFT: ${{ github.event.pull_request.draft }}",
         "scripts/ci/gate.sh",
     ] {
@@ -587,6 +609,10 @@ fn workflow_grants_the_read_access_to_the_plan_job_only() {
         "scripts/ci/reuse.sh",
         "id: reuse\n",
         "skip: ${{ steps.reuse.outputs.skip }}",
+        "GH_TOKEN: ${{ github.token }}",
+        "EVENT_NAME: ${{ github.event_name }}",
+        "REF: ${{ github.ref }}",
+        "REPO: ${{ github.repository }}",
         "SHA: ${{ github.sha }}",
         "BEFORE: ${{ github.event.before }}",
     ] {
