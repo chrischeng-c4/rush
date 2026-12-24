@@ -1,8 +1,8 @@
 # 027 內建 Lighthouse CLI
 
-**版本 1.3 · 2026-12-21 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
+**版本 1.4 · 2026-12-24 · P0**　GitHub epic [#162](https://github.com/chrischeng-c4/rush/issues/162) · 本文件 [#163](https://github.com/chrischeng-c4/rush/issues/163) · [索引](README.md)
 
-本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)）；rush 還不能稽核任何類別。工作進度只記在 GitHub。
+本文件是規格與設計。命令列、設定與 preset 解析、`--list-*`、`--help` 和路由已實作（[#170](https://github.com/chrischeng-c4/rush/issues/170)），Chrome 的啟動、連線與清理也已實作（[#171](https://github.com/chrischeng-c4/rush/issues/171)）；rush 還不能稽核任何類別，所以一般執行還不會啟動 Chrome。工作進度只記在 GitHub。
 
 ## 結論
 
@@ -132,7 +132,7 @@
 | `devtools-protocol` | 0.0.1774225 | BSD-3-Clause | 只有用它產生 CDP 型別時 | 附聲明 |
 | web-vitals | — | 13.9.1 **沒有用到**（原始碼與相依都沒有） | — | — |
 
-`chrome-launcher`（Apache-2.0）與 `puppeteer-core`（Apache-2.0）的工作由 rush 自己做，只參考行為。「Lighthouse」是 Google 的專案名稱，商標使用限制未查證。
+`puppeteer-core`（Apache-2.0）的工作由 rush 自己做，只參考行為。`chrome-launcher` 1.2.3（Apache-2.0）的預設旗標與尋找順序、`yargs-parser` 22.0.0（ISC）拆解旗標的部分是改寫，已附聲明（#171）。「Lighthouse」是 Google 的專案名稱，商標使用限制未查證。
 
 **現有缺口。** rush 已相依 `ring`（macOS）與 `libc`，repo 只有 `LICENSE`，沒有 `THIRD_PARTY_NOTICES`。補上它是獨立的先行工作（第 13 節項目 0），不屬於本文件的 PR。
 
@@ -212,17 +212,33 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 
 ### 6.1 尋找與啟動
 
-- 順序比照 `chrome-launcher` 1.2.3：`CHROME_PATH`，再來是已安裝的 Chrome Canary／Stable；找不到就錯誤、exit 1。偵測順序的細節由實作 issue 對照原始碼。
-- 旗標比照 `chrome-launcher` 的 `DEFAULT_FLAGS`（停用擴充、同步、背景網路、元件更新，`--password-store=basic`、`--use-mock-keychain`、`--no-first-run` 等），再加 `--chrome-flags` 與 `--enable-features=DevToolsWebMCPSupport`。
+- 順序比照 `chrome-launcher` 1.2.3 的 `darwinFast`：`CHROME_PATH`、`LIGHTHOUSE_CHROMIUM_PATH`、`/Applications` 的 Chrome Canary、`/Applications` 的 Chrome。取第一個存在的路徑。之後官方掃描 LaunchServices 的整份登錄（`lsregister -dump`）；rush 只再看 `~/Applications` 的 Canary 與 Chrome。都沒有時印 `Runtime error encountered: No Chrome installations found.`、exit 1。
+- 上述變數、`HEADLESS`、`TMPDIR` 與 Chrome 的環境，都取自該命令的環境（含 `CHROME_PATH=... lighthouse` 的寫法）。
+- 旗標比照 `chrome-launcher` 的 `DEFAULT_FLAGS`（停用擴充、同步、背景網路、元件更新，`--password-store=basic`、`--use-mock-keychain`、`--no-first-run` 等），再加 `--chrome-flags` 與 `--enable-features=DevToolsWebMCPSupport`。`--chrome-ignore-default-flags` 時不加 `DEFAULT_FLAGS`。
+- 順序：`DEFAULT_FLAGS`、`--remote-debugging-pipe`、`--user-data-dir`、`--headless`（有 `HEADLESS` 時）、`--chrome-flags`、`about:blank`。
+- `--chrome-flags` 的拆解比照 `cli/run.js` 的 `parseChromeFlags`：每一個值先去掉包住整串的引號，再全部用空白接起來拆解。同一個旗標給多次時，值用逗號接成一個（使用者的 `--enable-features=X` 因此與 `DevToolsWebMCPSupport` 合併）；沒有值又重複的旗標變成 `--x=true,true`。不是旗標的字忽略。固定結果在 `tests/fixtures/lighthouse/official/cli/chrome-flags.json`。
 - 和官方一樣，預設開視窗（[D3](#12-決定)）。要 headless 時用 `--chrome-flags="--headless"`（或 `=new`）。比照 `chrome-launcher`，環境變數 `HEADLESS` 有值時也加上 `--headless`。rush 不自行加這個旗標。
 - Chromium 159 只看有沒有 `headless` 開關，不看值（[`headless_mode_util.cc`](https://github.com/chromium/chromium/blob/159.0.8154.110/chrome/browser/headless/headless_mode_util.cc) 的 `HasSwitch`），所以 `--headless=false` **仍是 headless**；rush 原樣傳給 Chrome，沒有特殊約定。
-- 沒有畫面的環境（SSH、CI 沒有桌面工作階段）不加 `--headless` 時，比照官方：rush 照樣啟動，Chrome 的結果就是結果；啟動或連線失敗時 exit 1。Chrome 在 macOS 上這種情況會失敗、卡住還是照常執行，**待實測**（項目 3）。不論哪一種，逾時都不得卡住。
+- 沒有畫面的環境（SSH、CI 沒有桌面工作階段）不加 `--headless` 時，比照官方：rush 照樣啟動，Chrome 的結果就是結果；啟動或連線失敗時 exit 1。不論哪一種，逾時都不得卡住。實測（2026-12-24，GitHub 的 macOS 26.7.3 主機，Chrome 159.0.8154.59，各 3 次，從啟動到讀出版本並清理完）：**照常執行，沒有失敗或卡住，也沒有殘留行程。**
+
+  | 環境 | `launchctl managername` | 不加 `--headless` | `--headless` |
+  |---|---|---|---|
+  | 一般 CI 步驟（主機其實有桌面工作階段） | Aqua | 0.9–3.3 秒 | 0.7–0.9 秒 |
+  | 背景服務，使用者同時有桌面工作階段 | System | 1.0 秒 | 0.7 秒 |
+  | 背景服務，使用者從未登入桌面 | System | 9.2–10.9 秒 | 0.6–1.0 秒 |
+
+  最後一種最接近沒有人登入的 SSH；SSH 連線本身沒有另外測。它比 headless 慢約 10 秒，仍在 25 秒的上限內。只量到啟動與連線，還沒量稽核頁面。
 
 ### 6.2 暫存設定檔與清理
 
-- 每次執行用 `mkdtemp` 建 `lighthouse.XXXXXXX`（0700），傳 `--user-data-dir`。rush **不接受** `--chrome-flags` 覆寫它，也不讀使用者的 Chrome 設定檔、cookie 或登入狀態。
-- Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP 都要終止整個 group 並刪除暫存目錄。
-- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次；開視窗模式待實測）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。暫存目錄留著，由下次執行清理（只清自己建立、且紀錄的行程已不存在的）。
+- 每次執行用 `mkdtemp` 在 `TMPDIR` 建 `lighthouse.XXXXXXX`（0700），傳 `--user-data-dir`。Chrome 的 stdout 與 stderr 寫到其中的 `chrome-out.log`、`chrome-err.log`。rush **不接受** `--chrome-flags` 覆寫它，也不讀使用者的 Chrome 設定檔、cookie 或登入狀態。
+- **當機回報的資料庫也放進暫存目錄。** 只給 `--user-data-dir` 時，Chrome 在 macOS 上仍把 Crashpad 資料庫開在使用者平常的設定檔（`~/Library/Application Support/Google/Chrome/Crashpad`；實測 159，官方版也是這樣）。rush 設定 `BREAKPAD_DUMP_LOCATION=<暫存目錄>/Crashpad`（`chrome/app/chrome_crash_reporter_client.cc`）。`--disable-crashpad-for-testing` 在 macOS 上沒有作用。
+- **Chrome 自己另建的暫存目錄也放進去。** Chrome 把 SingletonSocket 放在系統暫存區的 `com.google.Chrome.XXXXXX`，被 SIGKILL 時不會刪除（官方版會這樣留下目錄）。rush 設定 `MAC_CHROMIUM_TMPDIR=<暫存目錄>`（`base/files/file_util_apple.mm`），所以會一起刪除。
+- **不留下 app 複本。** Chrome 啟動時在 `$(getconf DARWIN_USER_TEMP_DIR)../X/com.google.Chrome.code_sign_clone/` 建一份自己的 app 複本，只有自行關閉時才刪除，被 SIGKILL 就留下（`chrome/browser/mac/code_sign_clone_manager.mm`；實測 159）。這個位置無法指定，所以 rush 把 `MacAppCodeSignClone` 加進最後一個 `--disable-features`（Chrome 只看最後一個），沒有就自己加一個。
+- Chrome 放在自己的 process group。正常結束、錯誤、逾時、panic、SIGINT、SIGTERM、SIGHUP、SIGQUIT 都要終止整個 group 並刪除暫存目錄。
+- 終止的順序：對 group 送 SIGKILL（與官方相同），回收 Chrome，等到沒有任何行程屬於這個 group、也沒有任何行程有 `--<名稱>=<暫存目錄>…` 形式的參數，再刪除目錄。後一個條件是因為 `chrome_crashpad_handler` 呼叫 `setsid`，不在 group 內；它在 Chrome 結束後自行結束。1 秒後還在的，依 PID 個別終止；只是開著目錄內檔案的行程（例如 `tail`）不算在內。實測 headless 從 SIGKILL 到全部消失約 0.4 秒。
+- 訊號原本是預設處置時，rush 清理後以 130（SIGINT）、143（SIGTERM）、129（SIGHUP）、131（SIGQUIT）結束，命令列後面的命令不執行。原本忽略的訊號照樣忽略。shell 有 trap 或在互動模式時，`lighthouse` 結束並回傳同樣的狀態，之後由 shell 處理。
+- rush 被 `SIGKILL` 時：實測（Chrome 159.0.8154.110、macOS、headless、只開 `about:blank`、3 次）pipe 兩端關閉後 Chrome 約 12–13 秒自行結束。結束後 1 秒仍有一個 utility 子行程，之後消失。不加 `--headless` 時（上表的三種環境各 1 次）0.3–2.4 秒內全部消失。暫存目錄留著，由下次啟動 Chrome 前清理。只清同時符合這些條件的 `lighthouse.*`：是真的目錄、擁有者是自己、權限 0700、含 rush 寫的 `rush.pid`、其中的行程已不存在，而且沒有上述形式的行程在用它。
 - 因此正常路徑不能依賴 EOF：rush 要主動終止整個 process group 並等它結束。
 
 ### 6.3 連線：pipe
@@ -232,7 +248,7 @@ desktop preset 用 `desktopDense4G`（RTT 40 ms），畫面 1350×940；mobile �
 | 需要 | `pipe(2)`、把 fd 3／4 交給子行程、以 NUL 分隔的 JSON。`libc` 就夠 | TCP、HTTP upgrade、frame 與 masking，要自己寫（rush 沒有 WebSocket 相依；系統 libcurl 是否支援未查證） |
 | 安全 | 不開本機 port | 本機任何行程可連 |
 
-**採用 pipe。** `--port`／`--hostname`（連到已開的 Chrome）依 [D4](#12-決定) 處理。
+**採用 pipe。** 連線後先送 `Browser.getVersion`，有回應才算啟動完成。`--port`／`--hostname`（連到已開的 Chrome）依 [D4](#12-決定) 處理。
 
 子 target（iframe、worker）用 `Target.setAutoAttach` 的 flatten session。用到的 domain：`Page`、`Network`、`Runtime`、`DOM`、`CSS`、`Debugger`、`Profiler`、`Tracing`、`IO`、`Emulation`、`Audits`、`Storage`、`Target`、`Log`、`Animation`、`Browser`、`DOMDebugger`、`WebMCP`。
 
@@ -244,7 +260,9 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 ### 6.5 逾時
 
-`--max-wait-for-load` 預設 45,000 ms，FCP 30,000 ms，網路與 CPU 靜止各 1,000 ms（第 5.2 節）。每個 CDP 命令另有逾時（預設 30,000 ms，`core/gather/session.js`；個別 gatherer 會改），逾時回報 `PROTOCOL_TIMEOUT`，不得卡住。
+`--max-wait-for-load` 預設 45,000 ms，FCP 30,000 ms，網路與 CPU 靜止各 1,000 ms（第 5.2 節）。每個 CDP 命令另有逾時（預設 30,000 ms，`core/gather/session.js`；個別 gatherer 會改），逾時回報 `PROTOCOL_TIMEOUT`（`Waiting for DevTools protocol response has exceeded the allotted time. (Method: …)`），不得卡住。
+
+啟動的上限是 25 秒（官方是每 500 ms 試一次，共 50 次）。Chrome 提早結束時不等到上限，立刻失敗並附上 `chrome-err.log` 的最後幾行。
 
 ## 7. 對 agent 路徑與執行檔的影響
 
@@ -288,7 +306,18 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 
 - 受測頁面是不可信的內容。rush 只把它當資料：不執行它回傳的字串、輸出到終端機時清理控制字元、檔名不由頁面內容決定。
 - `--extra-headers` 可能含 cookie 或 token：不寫入 stats、trace、debug log。LHR 與 HTML 報告比照官方遮蔽標頭的值（`core/runner.js`）；`--save-assets`、`-G` 的 artifacts 可能含原值，比照官方寫出。
-- `--chrome-flags` 中的 `--renderer-cmd-prefix`、`--utility-cmd-prefix`、`--gpu-launcher` 等能執行任意程式，會繞過 agent guard。原生版拒絕這類旗標（列入刻意差異）。清單由實作 issue 對照 Chrome 原始碼。
+- `--chrome-flags` 中的 `--renderer-cmd-prefix`、`--utility-cmd-prefix`、`--gpu-launcher` 等能執行任意程式，會繞過 agent guard。原生版拒絕這類旗標（列入刻意差異）。清單對照 Chromium 159.0.8154.110 的原始碼與已安裝的 Chrome 執行檔內的旗標名稱：
+
+  | 旗標 | 原因 |
+  |---|---|
+  | 名稱以 `-cmd-prefix` 結尾（`renderer`、`utility`；Linux 另有 `zygote`）、`gpu-launcher`、`browser-subprocess-path` | 用指定的程式啟動子行程 |
+  | `type` | 行程不再是瀏覽器；`--type=relauncher` 會啟動別的程式 |
+  | `native-messaging-connect-host`、`-extension`、`-id` | 啟動時執行 native messaging 程式 |
+  | `clear-key-cdm-path-for-testing`、`translate-kit-binary-path` | 載入指定的函式庫 |
+  | `user-data-dir`、`profile-directory` | 會離開暫存設定檔（後者的值可含 `..`） |
+  | `remote-debugging-` 開頭 | 會改變 rush 使用的 pipe，或開本機 port |
+
+  檢查的是拆解後、實際要傳給 Chrome 的旗標。這是已知清單，不保證涵蓋未來的 Chrome；更換對照的 Chrome 版本時要重查。
 - 不送任何資料到 Google：沒有錯誤回報，不詢問，`--enable-error-reporting` 接受但忽略；不讀寫 `~/.config/configstore/lighthouse.json`。
 
 ## 10. 比對方法
@@ -300,6 +329,7 @@ WebMCP 的 API 在 Chrome 150–161 之間搬了位置（`core/gather/gatherers/
 - 自動測試、CI 與比對腳本啟動真的 Chrome 時一律明確傳 `--chrome-flags=--headless`。測試的共用輔助函式在啟動前檢查 argv，沒有就讓測試失敗。測試程式不得在桌面開視窗。
 - 「沒有指定時不加 `--headless`」用假的 Chrome 檢查：`CHROME_PATH` 指向只記錄 argv 的程式，清掉 `HEADLESS`，確認 argv 沒有 `--headless`；再分別確認指定旗標與設定 `HEADLESS` 時有。
 - 需要真視窗才能確認的行為，執行前先取得維護者同意。
+- 在有類別可以稽核之前，debug 版可用 `RUSH_TEST_LIGHTHOUSE_LAUNCH=<毫秒>` 讓 rush 只啟動 Chrome、讀出版本、清理後結束；加上 `,hold` 時停在連線後，用來測訊號；`,panic` 測 panic。release 版沒有這段。測試在 `tests/lighthouse_chrome.rs`。
 
 **A. 同一份 artifacts（主要）。** 用官方 `-G` 對固定頁面收集一次，commit 到 `tests/fixtures/lighthouse/`（檢查不含本機路徑與個人資料）。rush `-A` 讀同一份，比較 LHR：分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`，以及類別分數、`runtimeError`、`runWarnings` 與 `configSettings`。排除時間戳、執行耗時、路徑（`configSettings` 排除輸入輸出路徑與 `output`）。這一層不需要 Chrome 與 Node，CI 可跑。
 
@@ -332,6 +362,11 @@ simulate 單次約 6–7 秒。這是小型本機頁面，真實網站波動大�
 
 - 不做錯誤回報與詢問（第 9 節）。
 - 拒絕能執行任意程式的 Chrome 旗標，以及覆寫 `--user-data-dir`（第 6、9 節）。
+- 其他拒絕的 Chrome 旗標見第 9 節的表。
+- `--chrome-flags` 中只有一個 `-` 的旗標（`-headless`）與名稱含 `.` 的旗標：exit 1 並說明。官方把前者拆成單一字母，後者變成 `[object Object]`，Chrome 都不認得，結果是旗標悄悄失效。
+- `--chrome-flags` 中重複的旗標，後面的值是 `1` 時照樣用逗號接起來（`--a=1 --a=1` 是 `--a=1,1`）。官方的 yargs-parser 把這個 `1` 當成計數，得到 `--a=2`。
+- 不掃描 LaunchServices 找 Chrome（第 6.1 節）；裝在其他位置時用 `CHROME_PATH`。
+- Crashpad 資料庫與 Chrome 的 socket 目錄放在暫存目錄，並停用 `MacAppCodeSignClone`（第 6.2 節）。
 - `.js` 設定檔與 `--plugins`：exit 1 並說明（D2）。
 - `--port` 非 0、非本機 `--hostname`：exit 1 並說明（D4）。
 - `--debug-navigation`：exit 1 並說明（D13）。

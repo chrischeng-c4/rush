@@ -3,8 +3,9 @@
 //   LIGHTHOUSE_DIR=<prefix>/node_modules/lighthouse node scripts/lighthouse-cli-cases.mjs
 //
 // It parses the flags and resolves the config with the official modules. It starts no Chrome.
-// Output: tests/fixtures/lighthouse/official/cli/{cases.json,help-pipe.txt} and
-// src/lighthouse/data/audits.tsv.
+// Output: tests/fixtures/lighthouse/official/cli/{cases.json,chrome-flags.json,help-pipe.txt}
+// and src/lighthouse/data/audits.tsv. With `--chrome-flags` it writes only chrome-flags.json
+// (issue #171).
 
 import {execFileSync, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
@@ -172,7 +173,42 @@ const list = [
   ['--list-locales', '--list-all-audits'], ['--list-trace-categories', '--list-locales'],
 ];
 
+// The values of `--chrome-flags`, each case one command line.
+const chromeFlagCases = [
+  [], [''], ['--headless'], ['--headless=new'], ['--headless', '--host-resolver-rules=MAP a.test 127.0.0.1'],
+  ['--headless', "--host-resolver-rules='MAP a.test 127.0.0.1'"],
+  ['--headless --no-sandbox'], ['"--headless --no-sandbox"'], ["'--headless --no-sandbox'"],
+  [' "--headless" '], ["--user-agent='My Agent' --headless"], ['--user-agent="My Agent"'],
+  ['--user-agent "My Agent"'], ["--user-agent='a \"b\" c'"], ["'--user-agent=My Agent' --a"],
+  ['--a   --b'], ['--a\t--b'], ['--a x y'], ['--a --b x'], ['--a=x=y'], ['--a='], ['--a=""'],
+  ['--a="'], ['--a x', '--b y'], ['x --a'], ['headless'], ['-'], ['--'], ['--a -- --b'], ['---'], ['---=x'],
+  ['---a'], ['--=a'], ['-5 --a'], ['--a -5'], ['--a -.5'], ['--a --b=1'],
+  // Repeated.
+  ['--a --a'], ['--a', '--a', '--a'], ['--a=1 --a=2'], ['--a=x', '--a'], ['--a', '--a=x'],
+  ['--enable-features=A'], ['--enable-features=A,B', '--enable-features=C'], ['--enable-features'],
+  ['--disable-features=A', '--disable-features=B'],
+  // Values that look like numbers or booleans.
+  ['--a=1'], ['--a=1.0'], ['--a=1.50'], ['--a=-0'], ['--a=0x10'], ['--a=0X1F'], ['--a=010'], ['--a=0'],
+  ['--a=0.5'], ['--a=.5'], ['--a=5.'], ['--a=1e3'], ['--a=1E3'], ['--a=1e-7'], ['--a=0.0000015'], ['--a=1e21'],
+  ['--a=9007199254740991'], ['--a=9007199254740993'], ['--a=12345678901234567890'], ['--a=+5'],
+  ['--a=true'], ['--a=false'], ['--a true'], ['--a false'], ['--no-sandbox'], ['--no-a --a'],
+  ['--window-size=1350,940'], ['--camelCase=1 --kebab-case=2'], ['--headless=false'],
+  ['--_=x --a'], ['--a=1 --b=2 --a=3'], ['--lang=\u4e2d\u6587'],
+  // `.` of a regular expression ends at a line break.
+  ['--headless\n--no-sandbox'], ['--a\nb=c x'], ['--a=x\ny'], ["'--a\n--b'"], ['--\na'], ['---\n'],
+];
+
+async function chromeFlags() {
+  const {parseChromeFlags} = await load('cli/run.js');
+  // As `cli/bin.js` calls it.
+  const records = chromeFlagCases.map((values) => ({values, flags:
+    parseChromeFlags([...(values.length ? values : ['']), '--enable-features=DevToolsWebMCPSupport'])}));
+  fs.writeFileSync(path.join(fixtures, 'official/cli/chrome-flags.json'),
+    '[\n' + records.map((r) => JSON.stringify(r)).join(',\n') + '\n]\n');
+}
+
 async function main() {
+  await chromeFlags();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-cases-'));
   const env = {PATH: process.env.PATH, HOME: home, LIGHTHOUSE_DIR: lighthouse};
   const records = list.map((args) => {
@@ -216,4 +252,5 @@ async function main() {
 }
 
 if (process.argv[2] === '--child') await child(JSON.parse(process.argv[3]));
+else if (process.argv[2] === '--chrome-flags') await chromeFlags();
 else await main();

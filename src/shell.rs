@@ -2637,7 +2637,19 @@ impl Shell {
             }
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let mut res = crate::lighthouse::run(&argv[1..], &cwd, sys::isatty(1));
+        let mut env: Vec<(String, String)> = self
+            .vars
+            .iter()
+            .filter(|(name, v)| v.exported && !temp.iter().any(|(n, _)| n == *name))
+            .map(|(name, v)| (name.clone(), v.val.clone()))
+            .collect();
+        for (i, (name, value)) in temp.iter().enumerate() {
+            // Of two assignments to one name, the last one counts.
+            if temp[i + 1..].iter().all(|(later, _)| later != name) {
+                env.push((name.clone(), value.clone()));
+            }
+        }
+        let mut res = crate::lighthouse::run(&argv[1..], &cwd, sys::isatty(1), &env);
         res.stderr.insert_str(0, &note);
         self.telem_route = "rush_inproc";
         Some(res)
