@@ -2006,8 +2006,9 @@ fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult>
 
 fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file://") {
-        // Only local `file:///path` (no hostname).
-        if rest.starts_with('/') {
+        // Only local `file:///path` (no hostname). Git decodes `%XX` here, but not in a plain
+        // path. Undecoded, it can be the name of another repository (issue 290).
+        if rest.starts_with('/') && !rest.contains('%') {
             return Some(PathBuf::from(rest));
         }
         return None;
