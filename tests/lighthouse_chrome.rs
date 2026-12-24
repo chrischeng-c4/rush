@@ -317,6 +317,11 @@ fn the_default_flags_can_be_left_out() {
             "about:blank"
         ]
     );
+    // A flag of the user hides the one of rush from Chrome, also without a value.
+    e.sh("lighthouse u --chrome-flags=--disable-features");
+    assert!(e
+        .argv()
+        .contains(&"--disable-features=MacAppCodeSignClone".to_string()));
 }
 
 /// `chrome-flags.json` was recorded from official Lighthouse with

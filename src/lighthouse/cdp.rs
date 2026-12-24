@@ -40,6 +40,8 @@ pub(super) struct Cdp {
     to: std::fs::File,
     from: std::fs::File,
     chrome: libc::pid_t,
+    /// What Chrome did not take yet. After a timeout the rest of a message still has to go out.
+    output: Vec<u8>,
     /// What Chrome sent and nobody took yet; the first `searched` bytes have no NUL.
     input: Vec<u8>,
     searched: usize,
@@ -58,6 +60,7 @@ impl Cdp {
             to,
             from,
             chrome,
+            output: Vec::new(),
             input: Vec::new(),
             searched: 0,
             events: VecDeque::new(),
@@ -73,9 +76,9 @@ impl Cdp {
             ("method".into(), Json::Str(method.into())),
             ("params".into(), params),
         ]);
-        let mut output = message.to_json_string().into_bytes();
-        output.push(0);
-        let mut output = &output[..];
+        self.output
+            .extend_from_slice(message.to_json_string().as_bytes());
+        self.output.push(0);
         let until = Instant::now() + limit;
         loop {
             while let Some(mut message) = self.message()? {
@@ -92,7 +95,7 @@ impl Cdp {
                     Some(_) => {}
                 }
             }
-            if !self.exchange(&mut output, until)? {
+            if !self.exchange(until)? {
                 return Err(Error::Timeout(method.into()));
             }
         }
@@ -110,7 +113,7 @@ impl Cdp {
                     self.events.push_back(message);
                 }
             }
-            if self.events.is_empty() && !self.exchange(&mut &[][..], until)? {
+            if self.events.is_empty() && !self.exchange(until)? {
                 return Ok(None);
             }
         }
@@ -136,8 +139,8 @@ impl Cdp {
             .map_err(|e| Error::Failed(format!("Chrome sent a message that is not JSON: {e}")))
     }
 
-    /// Wait until Chrome sent something or took some of `output`; false when the time is up.
-    fn exchange(&mut self, output: &mut &[u8], until: Instant) -> Result<bool, Error> {
+    /// Wait until Chrome sent something or took some of the output; false when the time is up.
+    fn exchange(&mut self, until: Instant) -> Result<bool, Error> {
         // Short waits: a signal can come just before `poll`, and a process that Chrome
         // started can keep the pipe open after Chrome ended.
         const SLICE: Duration = Duration::from_millis(200);
@@ -158,7 +161,7 @@ impl Cdp {
                 poll(&self.from, libc::POLLIN),
                 poll(&self.to, libc::POLLOUT),
             ];
-            let count = if output.is_empty() { 1 } else { 2 };
+            let count = if self.output.is_empty() { 1 } else { 2 };
             let wait = left.min(SLICE).as_millis() as libc::c_int + 1;
             match unsafe { libc::poll(fds.as_mut_ptr(), count, wait) } {
                 0 if ended(self.chrome) => return Err(Error::Closed),
@@ -179,9 +182,9 @@ impl Cdp {
                 }
             }
             if fds[1].revents != 0 && !moved {
-                match self.to.write(output) {
+                match self.to.write(&self.output) {
                     Ok(n) => {
-                        *output = &output[n..];
+                        self.output.drain(..n);
                         moved = true;
                     }
                     Err(e) if again(&e) => {}

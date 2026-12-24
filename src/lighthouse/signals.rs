@@ -1,11 +1,11 @@
-//! SIGINT, SIGTERM and SIGHUP while Chrome runs: rush first ends Chrome and removes its
+//! SIGINT, SIGTERM, SIGHUP and SIGQUIT while Chrome runs: rush first ends Chrome and removes its
 //! files (027 section 6.2). `Drop` does not run when a signal ends rush, so the handler only
 //! notes the signal; whoever waits for Chrome looks for it.
 
 use crate::sys;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
@@ -15,7 +15,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
 }
 
 /// Holds the signals that would end rush. When it is dropped, a signal that came ends rush,
-/// with the status of official Lighthouse: 130, 143 or 129. It must be the last to go.
+/// with 128 and its number as the status: official Lighthouse has that for SIGINT and SIGTERM. It must be the last to go.
 pub(super) struct Hold {
     old: Vec<(libc::c_int, libc::sigaction)>,
 }

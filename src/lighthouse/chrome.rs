@@ -46,6 +46,12 @@ const DEFAULT_FLAGS: &[&str] = &[
     "--propagate-iph-for-testing",
 ];
 
+/// With this feature Chrome makes a copy of its app outside of the profile, for the case that
+/// an update replaces the app. It removes the copy only when it closes by itself, and rush
+/// ends it with SIGKILL.
+const APP_COPY: &str = "MacAppCodeSignClone";
+const DISABLE_FEATURES: &str = "--disable-features";
+
 /// The start of the name of a profile directory, as chrome-launcher has it.
 const PREFIX: &str = "lighthouse.";
 /// In the profile: the process of rush that uses it.
@@ -140,11 +146,30 @@ fn arguments(dir: &Path, options: &Options) -> Vec<OsString> {
     let mut profile = OsString::from("--user-data-dir=");
     profile.push(dir);
     args.push(profile);
+    let flags = options.flags.iter().map(|flag| os(flag));
+    if options.ignore_default_flags {
+        args.push(DISABLE_FEATURES.into());
+    }
     // Without this and without a flag of the user Chrome opens a window (027 D3).
     if var(options.env, "HEADLESS").is_some() {
         args.push("--headless".into());
     }
-    args.extend(options.flags.iter().map(|flag| os(flag)));
+    args.extend(flags);
+    // Only the last flag of a name counts for Chrome.
+    let last = args.iter_mut().rev().find_map(|arg| {
+        let value = arg.as_bytes().strip_prefix(DISABLE_FEATURES.as_bytes())?;
+        let separator = match value {
+            b"" => "=",
+            b"=" => "",
+            [b'=', ..] => ",",
+            _ => return None,
+        };
+        Some((arg, separator))
+    });
+    if let Some((arg, separator)) = last {
+        arg.push(separator);
+        arg.push(APP_COPY);
+    }
     args.push("about:blank".into());
     args
 }
@@ -332,6 +357,10 @@ impl Drop for Processes {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        sys::err(&format!(
+            "lighthouse: Chrome (process {}) did not end",
+            self.leader
+        ));
     }
 }
 
@@ -419,7 +448,7 @@ impl Profile {
     fn create(env: Env, cwd: &Path) -> Result<Profile, Error> {
         let base = match var(env, "TMPDIR") {
             Some(dir) => cwd.join(os(dir)),
-            None => std::env::temp_dir(),
+            None => system_temp_dir(),
         };
         let failed = |path: &Path, e: std::io::Error| {
             Error::Failed(format!("cannot use {}: {e}", path.display()))
@@ -438,6 +467,23 @@ impl Profile {
         let owner = profile.dir.join(OWNER);
         std::fs::write(&owner, std::process::id().to_string()).map_err(|e| failed(&owner, e))?;
         Ok(profile)
+    }
+}
+
+/// Not `std::env::temp_dir`, which looks at the environment of rush and not of the command.
+fn system_temp_dir() -> PathBuf {
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    let size = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    // The size has the NUL at the end in it.
+    match size {
+        2.. if size <= buffer.len() => OsString::from_vec(buffer[..size - 1].to_vec()).into(),
+        _ => "/tmp".into(),
     }
 }
 

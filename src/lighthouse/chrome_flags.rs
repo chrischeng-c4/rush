@@ -7,6 +7,9 @@
 /// `cli/bin.js` adds it to the flags of the user.
 const WEBMCP: &str = "--enable-features=DevToolsWebMCPSupport";
 
+/// Where `.` of a regular expression of JavaScript ends.
+const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
 /// The arguments that official Lighthouse makes of the values of `--chrome-flags`, or why
 /// rush refuses them. All values are one line: a flag that is there twice gets both values,
 /// with a comma between them.
@@ -34,15 +37,22 @@ pub(super) fn split(values: &[String]) -> Result<Vec<String>, String> {
                 "{name} in --chrome-flags needs two dashes: -{name}"
             ));
         };
+        // The regular expressions of yargs-parser look for the name in the first line only.
+        let line = body.split(LINE_BREAKS).next().unwrap_or_default();
+        if line.is_empty() {
+            continue;
+        }
         let bare = body.trim_start_matches('-');
         if body.starts_with('-') && (bare.is_empty() || bare.starts_with('=')) {
             continue;
         }
         let (name, value) = match body.split_once('=') {
-            Some(("", rest)) if rest.contains('=') => ("-", Some(value(rest))),
-            Some((name, rest)) if !name.is_empty() => (name, Some(value(rest))),
+            Some(("", rest)) if line[1..].contains('=') => ("-", Some(value(rest))),
+            Some((name, rest)) if !name.is_empty() && line.contains('=') => {
+                (name, Some(value(rest)))
+            }
             _ => (
-                body,
+                line,
                 words
                     .next_if(|next| !next.starts_with('-') || negative(next))
                     .map(value),
@@ -109,7 +119,7 @@ fn unwrap(value: &str) -> &str {
     let value = value.trim();
     match unquoted(value) {
         "" => value,
-        inner if inner.contains(['\n', '\r']) => value,
+        inner if inner.contains(LINE_BREAKS) => value,
         inner => inner.trim(),
     }
 }
