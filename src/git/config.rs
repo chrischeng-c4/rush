@@ -7,6 +7,7 @@
 //! risky `.gitattributes`, etc.).
 
 use crate::git::fallback::gate;
+use crate::git::values;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -93,6 +94,8 @@ pub struct GitConfig {
     /// Every value of the `column.*` settings: git reads all of them, so one that it does
     /// not know is an error also when a later one is valid.
     pub columns: Vec<(String, String)>,
+    /// A value of some setting, also one that a later one replaces, that git may not accept.
+    pub has_bad_value: bool,
     /// Immediate-fallback flags for global hazards.
     pub has_include: bool,
     pub has_fsmonitor: bool,
@@ -194,6 +197,7 @@ impl GitConfig {
             || gate(cfg.log_show_signature, "config-show-signature")
             || gate(cfg.quote_path_false, "config-quote-path")
             || gate(cfg.has_unsupported_extensions, "config-extensions")
+            || gate(cfg.has_bad_value, "config-value")
         {
             return None;
         }
@@ -332,6 +336,7 @@ impl GitConfig {
                 Some(sub) => format!("{section}.{sub}.{key}"),
                 None => format!("{section}.{key}"),
             };
+            self.has_bad_value |= values::is_bad(&section, subsection.is_some(), &key, &val);
             if section == "column" {
                 self.columns.push((full_key.clone(), val.clone()));
             }

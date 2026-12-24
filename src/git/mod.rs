@@ -13,6 +13,7 @@ pub use lock::remove_held_locks;
 pub mod objects;
 pub mod read;
 pub mod refresh;
+pub mod values;
 pub mod worktree_apfs;
 pub mod write;
 
