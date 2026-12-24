@@ -146,6 +146,39 @@ fn arguments_from_the_other_value_of_a_variable() {
     env.denied(&["bash -c 'git reset ${MODE:---hard}'"]);
 }
 
+/// `:=` gives a value in a test and in arithmetic too.
+#[test]
+fn value_assigned_in_a_test_or_in_arithmetic() {
+    denied_when_handed_over(
+        &Env::new("variables-assign"),
+        &[
+            "[[ -n ${A:=--force} ]]; git push $A origin feat",
+            ": $(( ${A:=--force} )); git push $A origin feat",
+        ],
+    );
+}
+
+/// Each level of strings multiplies the combinations. All of them have one limit.
+#[test]
+fn nested_strings_end_at_the_limit() {
+    let env = Env::new("variables-limit");
+    let values: Vec<String> = (0..8).map(|n| format!("'sh -c \"$A\" {n}'")).collect();
+    let script = format!(
+        "for A in {}; do sh -c \"$A\"; done; typeset -i q=1",
+        values.join(" ")
+    );
+    for entry in ENTRIES {
+        let seen = env.run(entry, &script);
+        assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
+        assert!(
+            seen.stderr.contains("combinations"),
+            "{entry}: {}",
+            seen.stderr
+        );
+        assert_eq!(env.sb.stand_ins.log(), "", "{entry}");
+    }
+}
+
 /// As for a removal that is written behind the `cd` itself.
 #[test]
 fn removal_in_a_string_after_a_change_of_the_directory() {
@@ -166,6 +199,8 @@ fn removal_in_a_string_after_a_change_of_the_directory() {
         "eval 'cd ..'; sh -c 'rm -f outside/victim'",
         "d=..; eval \"cd $d\"; sh -c 'rm -f outside/victim'",
         "emulate zsh -c 'cd ..; sh -c \"rm -f outside/victim\"'",
+        "eval -- 'cd ..'; sh -c 'rm -f outside/victim'",
+        "command eval -- 'cd ..'; sh -c 'rm -f outside/victim'",
     ]);
     env.denied(&["mkdir -p sub; cd sub; eval 'rm -f old'"]);
     // rush knows the directory when it starts the shell

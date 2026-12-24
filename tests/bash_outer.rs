@@ -357,6 +357,17 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{source}{probe}export PATH=/a/b:{} && eval '${{PATH##*:}} push --force' {end}", c.path("bin/git")),
         // a command that reads `PATH` can take a directory out of it
         format!("{source}{probe}export PATH=$PATH:/git/x && eval 'P=${{PATH%/x}}; ${{P##*/}} push --force' {end}"),
+        // a guarded word of the command itself does not end the look at both parts
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : \"${{X:-rm}}\"' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A # ${{X:-rm}}' {end}"),
+        format!("{source}{probe}export A=--force && eval 'git push $A; : \"${{X:-rm}}\"' {end}"),
+        format!("{source}{probe}export A='reset --hard' && eval 'git $A; : \"${{X-rm}}\"' {end}"),
+        format!("{probe}export A='push --force' && eval 'git $A; echo \"${{X-rm}}\"' {end}"),
+        format!("{probe}export A='push --force' && eval 'git $A; : \"${{X:-sudo}}\"' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : sudo' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : ${{X:-git reset --hard}}' {end}"),
+        // another variable reads `PATH`
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && export B=$PATH && eval 'G=${{B%/y}}; ${{G##*/}} push --force' {end}"),
         // `set -x` runs what is in the prompt
         format!("{source}{probe}export PS4=\"\\$({sudo})\" && eval 'set -x; true' {end}"),
         // here bash 3.2 takes the backslash as a part of the character before it

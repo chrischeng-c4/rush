@@ -279,3 +279,37 @@ impl Found {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{spent, BUDGET, MAX};
+    use crate::guard::{check, Verdict};
+
+    fn judged(script: &str) -> (Verdict, usize) {
+        let verdict = check(&crate::parser::parse(script).unwrap());
+        (verdict, spent())
+    }
+
+    #[test]
+    fn nested_strings_share_one_limit() {
+        let values: Vec<String> = (0..16).map(|n| format!("'sh -c \"$A\" {n}'")).collect();
+        let script = format!("for A in {}; do sh -c \"$A\"; done", values.join(" "));
+        let (verdict, spent) = judged(&script);
+        assert!(verdict != Verdict::Allow, "{verdict:?}");
+        assert!(spent > BUDGET && spent <= BUDGET + MAX * MAX, "{spent}");
+    }
+
+    #[test]
+    fn many_references_in_one_word_count() {
+        let script = format!("A='a b'; A=c; git log {}", "$A".repeat(4000));
+        let (verdict, spent) = judged(&script);
+        assert!(verdict != Verdict::Allow, "{verdict:?}");
+        assert!(spent > BUDGET && spent <= BUDGET * 2, "{spent}");
+    }
+
+    #[test]
+    fn unknown_values_cost_nothing() {
+        let script = format!("git add {} \"$x\" $(date)", "f ".repeat(6000));
+        assert_eq!(judged(&script).1, 0);
+    }
+}
