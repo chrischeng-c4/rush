@@ -33,6 +33,8 @@ use crate::git::read::{
 };
 use crate::git::{GitExecResult, GitRepo};
 
+#[cfg(test)]
+mod commit_tests;
 mod switch;
 #[cfg(test)]
 mod switch_tests;

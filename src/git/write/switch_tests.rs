@@ -29,7 +29,7 @@ const VARS: [(&str, &str); 9] = [
 ];
 
 /// A temporary directory with a repository `w`.
-struct Repo(PathBuf);
+pub(super) struct Repo(PathBuf);
 
 impl Drop for Repo {
     fn drop(&mut self) {
@@ -44,7 +44,7 @@ impl Drop for Repo {
 impl Repo {
     /// `main` has `a`, `m` and `k/k`. The branch `b` has the changes of the script `on_b`. The
     /// script `then` runs on `main`.
-    fn new(on_b: &str, then: &str) -> Self {
+    pub(super) fn new(on_b: &str, then: &str) -> Self {
         // the start of a process is slow on a busy machine, so the base is made only once
         static BASE: OnceLock<Vec<u8>> = OnceLock::new();
         let base = BASE.get_or_init(|| {
@@ -66,7 +66,7 @@ impl Repo {
     }
 
     /// The same repository in another place.
-    fn copy(&self) -> Self {
+    pub(super) fn copy(&self) -> Self {
         let copy = Repo::empty();
         let to = copy.0.to_str().unwrap();
         assert!(self.command("cp", &["-Rp", "w", to]).status.success());
@@ -83,11 +83,11 @@ impl Repo {
         Repo(fs::canonicalize(&root).unwrap())
     }
 
-    fn work(&self) -> PathBuf {
+    pub(super) fn work(&self) -> PathBuf {
         self.0.join("w")
     }
 
-    fn command(&self, program: &str, args: &[&str]) -> Output {
+    pub(super) fn command(&self, program: &str, args: &[&str]) -> Output {
         Command::new(program)
             .args(args)
             .current_dir(&self.0)
@@ -100,7 +100,7 @@ impl Repo {
     }
 
     /// Runs a script in `w`. Its `git` is the official one.
-    fn sh(&self, script: &str) -> String {
+    pub(super) fn sh(&self, script: &str) -> String {
         let out = self.command("/bin/sh", &["-ec", &format!("cd w\n{script}")]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{script}\n{err}");
@@ -108,7 +108,7 @@ impl Repo {
     }
 
     /// Native git, in the folder `dir` of `w`. `None`: it leaves the command to the official git.
-    fn native(&self, dir: &str, args: &[&str]) -> Option<GitExecResult> {
+    pub(super) fn native(&self, dir: &str, args: &[&str]) -> Option<GitExecResult> {
         let mut exported = vec![("HOME".to_string(), self.0.display().to_string())];
         exported.extend(VARS.map(|(k, v)| (k.to_string(), v.to_string())));
         let env = EnvView {
@@ -120,7 +120,7 @@ impl Repo {
     }
 
     /// Everything that a failed switch must not change, with the identity of each file.
-    fn exact(&self) -> Vec<String> {
+    pub(super) fn exact(&self) -> Vec<String> {
         let mut out = Vec::new();
         walk(&self.0, &self.work(), true, &mut out);
         for file in ["index", "HEAD", "logs/HEAD"] {
@@ -131,7 +131,7 @@ impl Repo {
     }
 
     /// The names in the git directory: no lock and no temporary file may stay.
-    fn git_dir(&self) -> Vec<String> {
+    pub(super) fn git_dir(&self) -> Vec<String> {
         let entries = fs::read_dir(self.work().join(".git")).unwrap();
         let mut names: Vec<_> = entries
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -141,7 +141,7 @@ impl Repo {
     }
 
     /// The state that must be the one of the official git.
-    fn state(&self) -> Vec<String> {
+    pub(super) fn state(&self) -> Vec<String> {
         let mut out = Vec::new();
         walk(&self.0, &self.work(), false, &mut out);
         out.push(
@@ -155,7 +155,7 @@ impl Repo {
         out
     }
 
-    fn read(&self, path: &str) -> Vec<u8> {
+    pub(super) fn read(&self, path: &str) -> Vec<u8> {
         fs::read(self.work().join(path)).unwrap()
     }
 }
