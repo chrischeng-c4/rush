@@ -81,8 +81,14 @@ impl Repo {
     /// Starts `rush -c script` and waits until it has the lock. The result has the path of
     /// the lock.
     fn start(&self, script: &str) -> (Child, PathBuf) {
+        self.start_as(&["-c", script])
+    }
+
+    /// The same, with other arguments of rush.
+    fn start_as(&self, args: &[&str]) -> (Child, PathBuf) {
+        let script = args[args.len() - 1];
         let mut cmd = self.command(RUSH);
-        cmd.args(["-c", script])
+        cmd.args(args)
             .env("RUSH_TEST_LOCK_PAUSE", self.pause())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -160,6 +166,29 @@ fn a_signal_during_add_leaves_no_lock() {
         // rush ended during the command
         let staged = repo.git(&["diff", "--cached", "--name-only"]);
         assert_eq!(staged.stdout, b"");
+        repo.assert_usable();
+    }
+}
+
+/// Issue 215: the agent mode has its own handler for SIGHUP, which ends rush as zsh ends.
+#[test]
+fn a_signal_in_the_agent_mode_leaves_no_lock() {
+    for signal in SIGNALS {
+        let repo = Repo::new();
+        let cwd = repo.0.join("cwd");
+        let invocation = format!(
+            "eval 'git add new' < /dev/null && pwd -P >| {}",
+            cwd.display()
+        );
+        let (mut child, _) = repo.start_as(&["--agent-prefix", &invocation]);
+        repo.signal(&child, signal);
+        let status = child.wait().unwrap();
+        if signal == libc::SIGHUP {
+            assert_eq!(status.code(), Some(1), "{status}");
+        } else {
+            assert_killed(status, signal);
+        }
+        assert!(!cwd.exists());
         repo.assert_usable();
     }
 }

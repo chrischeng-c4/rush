@@ -1,0 +1,792 @@
+//! Issue 215: `kill` and `trap` know every signal name of `kill -l`, and rush reacts to a
+//! signal as the shell that it stands for.
+//!
+//! A signal goes only to a process that a test started, by its own process id: never to a
+//! group, `0` or `-1`. The process ids in the messages are above the limit of macOS (99999).
+
+mod common;
+
+use common::zsh::{have_zsh, invocation, Env, ZSH};
+use common::{Fixture, RUSH};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// `kill -l` of macOS, in the order of the numbers.
+const NAMES: &[&str] = &[
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS",
+    "PIPE", "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU",
+    "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2",
+];
+
+/// The names that a process can catch.
+fn caught() -> impl Iterator<Item = &'static str> {
+    NAMES.iter().copied().filter(|n| !uncaught(n))
+}
+
+fn uncaught(name: &str) -> bool {
+    matches!(name, "KILL" | "STOP")
+}
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// The process starts as from a terminal: no signal is ignored, because what runs the tests
+/// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
+/// has no effect on it.
+fn plain(cmd: &mut Command, ignored: Option<libc::c_int>) {
+    unsafe {
+        cmd.pre_exec(move || {
+            for signal in 1..32 {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            if let Some(signal) = ignored {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+fn wait(child: &mut Child, what: &str) -> ExitStatus {
+    let end = Instant::now() + LIMIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what}: it did not end");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[derive(PartialEq, Debug)]
+struct Seen {
+    stdout: String,
+    stderr: String,
+    /// The status, or the number of the signal as a negative number.
+    code: i32,
+}
+
+/// How a command reaches rush, and the shell that it is compared with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// `rush --agent-prefix` with the invocation of Claude Code.
+    Agent,
+    /// A link with the name of the shell.
+    Shim(&'static str),
+}
+
+const MODES: [Mode; 4] = [
+    Mode::Agent,
+    Mode::Shim("zsh"),
+    Mode::Shim("bash"),
+    Mode::Shim("sh"),
+];
+
+struct Shells {
+    env: Env,
+    dir: PathBuf,
+    runs: AtomicUsize,
+}
+
+impl Shells {
+    fn new(name: &str) -> Option<Shells> {
+        if !have_zsh() {
+            return None;
+        }
+        let env = Env::new(name, "");
+        let dir = env.fx.dir.join("shims");
+        std::fs::create_dir_all(&dir).unwrap();
+        for shell in ["sh", "bash", "zsh"] {
+            symlink(RUSH, dir.join(shell)).unwrap();
+        }
+        Some(Shells {
+            env,
+            dir,
+            runs: AtomicUsize::new(0),
+        })
+    }
+
+    /// The command that runs `script` by the shell itself or by rush.
+    fn command(&self, mode: Mode, by_rush: bool, script: &str) -> Command {
+        let (program, args) = match mode {
+            Mode::Agent => {
+                let script = invocation(&self.env.snapshot, script, &self.dir.join("cwd"));
+                if by_rush {
+                    (RUSH.into(), ["--agent-prefix".into(), script])
+                } else {
+                    (ZSH.into(), ["-c".into(), script])
+                }
+            }
+            Mode::Shim(shell) => {
+                let program = if by_rush {
+                    self.dir.join(shell)
+                } else {
+                    PathBuf::from("/bin").join(shell)
+                };
+                (program, ["-c".to_string(), script.to_string()])
+            }
+        };
+        let mut cmd = common::command(program);
+        cmd.args(args)
+            .current_dir(&self.env.fx.dir)
+            .env("HOME", &self.env.fx.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, mode: Mode, by_rush: bool, script: &str, ignored: Option<i32>) -> Seen {
+        let n = self.runs.fetch_add(1, Ordering::Relaxed);
+        // files, not pipes: a process that stays in the background would hold a pipe open
+        let [out, err] = ["out", "err"].map(|end| self.dir.join(format!("{n}.{end}")));
+        let trace = self.dir.join(format!("{n}.trace"));
+        let mut cmd = self.command(mode, by_rush, script);
+        cmd.env("RUSH_AGENT_TRACE", &trace)
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap());
+        plain(&mut cmd, ignored);
+        let status = wait(&mut cmd.spawn().unwrap(), script);
+        if by_rush {
+            let route = std::fs::read_to_string(&trace).unwrap_or_default();
+            assert!(route.starts_with("rush"), "{mode:?} {script}: {route}");
+        }
+        let text = |p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+        Seen {
+            stdout: text(&out),
+            stderr: text(&err),
+            code: common::code_or_signal(status),
+        }
+    }
+
+    /// rush runs each script itself and has the result of the shell. The messages of bash
+    /// name the shell and the line, which rush does not, so only those of the agent mode
+    /// are compared.
+    fn compare(&self, modes: &[Mode], scripts: &[&str], ignored: Option<i32>) {
+        let mut bad = Vec::new();
+        for &mode in modes {
+            for script in scripts {
+                let mut want = self.run(mode, false, script, ignored);
+                let mut got = self.run(mode, true, script, ignored);
+                if mode != Mode::Agent {
+                    want.stderr.clear();
+                    got.stderr.clear();
+                }
+                if want != got {
+                    bad.push(format!(
+                        "{mode:?} {script:?}\n  want {want:?}\n  got  {got:?}"
+                    ));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    }
+}
+
+/// A copy of the test process that writes the number of each signal that it gets.
+struct Target {
+    pid: libc::pid_t,
+    /// It ends when it can read a byte here.
+    end: OwnedFd,
+    got: File,
+}
+
+/// Where the handler of the target writes. Only the target sets it.
+static NOTES: AtomicI32 = AtomicI32::new(-1);
+
+static END: u8 = 0xff;
+
+extern "C" fn note(signal: libc::c_int) {
+    let byte = signal as u8;
+    unsafe { libc::write(NOTES.load(Ordering::SeqCst), (&raw const byte).cast(), 1) };
+}
+
+fn pipe() -> [OwnedFd; 2] {
+    let mut ends = [0; 2];
+    unsafe {
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        ends.map(|fd| {
+            // a shell of another test must not hold it open
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            OwnedFd::from_raw_fd(fd)
+        })
+    }
+}
+
+impl Target {
+    fn new() -> Target {
+        let [read, end] = pipe();
+        let [got, write] = pipe();
+        // the test has other threads, so the child calls nothing but the system
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                NOTES.store(write.as_raw_fd(), Ordering::SeqCst);
+                for signal in 1..32 {
+                    libc::signal(signal, note as extern "C" fn(libc::c_int) as usize);
+                }
+                let mut byte = 0u8;
+                libc::write(write.as_raw_fd(), (&raw const byte).cast(), 1);
+                while libc::read(read.as_raw_fd(), (&raw mut byte).cast(), 1) < 0 {}
+                libc::write(write.as_raw_fd(), (&raw const END).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        let mut target = Target {
+            pid,
+            end,
+            got: got.into(),
+        };
+        assert_eq!(target.next(), 0);
+        target
+    }
+
+    fn next(&mut self) -> u8 {
+        let mut byte = [0];
+        self.got.read_exact(&mut byte).unwrap();
+        byte[0]
+    }
+
+    /// The signals that arrived, in the order of the numbers. A signal is there before
+    /// `kill` returns, so the target has seen it when it reads the end.
+    fn finish(mut self) -> Vec<&'static str> {
+        let byte = 0u8;
+        let end = self.end.as_raw_fd();
+        assert_eq!(unsafe { libc::write(end, (&raw const byte).cast(), 1) }, 1);
+        let mut signals = Vec::new();
+        loop {
+            match self.next() {
+                byte if byte == END => break,
+                signal => signals.push(signal),
+            }
+        }
+        assert_eq!(self.wait(0), 0);
+        signals.sort();
+        signals.iter().map(|s| NAMES[*s as usize - 1]).collect()
+    }
+
+    fn wait(&self, flags: libc::c_int) -> libc::c_int {
+        let mut status = 0;
+        let r = unsafe { libc::waitpid(self.pid, &mut status, flags) };
+        assert_eq!(r, self.pid);
+        status
+    }
+}
+
+/// `kill -NAME`, `-s NAME`, `-SIGNAME` and the same in small letters. The shell itself must
+/// send all of them, but for sh, which does not know `SIG`.
+#[test]
+fn kill_sends_every_signal_by_its_name() {
+    let Some(shells) = Shells::new("signal-names") else {
+        return;
+    };
+    let all: Vec<&str> = caught().collect();
+    let mut bad = Vec::new();
+    for mode in MODES {
+        for form in ["-", "-s ", "-SIG", "-s SIG", "small -", "small -s sig"] {
+            let send = |by_rush| {
+                // SIGCONT takes back a SIGTSTP that has not arrived, so it has its own target
+                let (target, other) = (Target::new(), Target::new());
+                let script: String = caught()
+                    .map(|name| {
+                        let word = match form.strip_prefix("small ") {
+                            Some(form) => format!("{form}{}", name.to_lowercase()),
+                            None => format!("{form}{name}"),
+                        };
+                        let to = if name == "CONT" { &other } else { &target };
+                        format!("kill {word} {} || echo {name}\n", to.pid)
+                    })
+                    .collect();
+                let seen = shells.run(mode, by_rush, &script, None);
+                (target.finish(), other.finish(), seen.stdout, seen.code)
+            };
+            let (want, got) = (send(false), send(true));
+            let known = mode != Mode::Shim("sh") || !form.to_uppercase().ends_with("SIG");
+            let mut sent = [want.0.as_slice(), &want.1].concat();
+            sent.sort_by_key(|n| NAMES.iter().position(|name| name == n));
+            assert_eq!(
+                sent,
+                if known { &all[..] } else { &[] },
+                "{mode:?} {form:?}"
+            );
+            if want != got {
+                bad.push(format!("{mode:?} {form:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The two signals that no process can catch.
+#[test]
+fn kill_and_stop_arrive() {
+    let Some(shells) = Shells::new("signal-uncaught") else {
+        return;
+    };
+    for mode in MODES {
+        for form in ["-", "-s "] {
+            for (name, signal) in [("STOP", libc::SIGSTOP), ("KILL", libc::SIGKILL)] {
+                let target = Target::new();
+                let script = format!("kill {form}{name} {}; echo $?", target.pid);
+                let seen = shells.run(mode, true, &script, None);
+                assert_eq!(seen.stdout, "0\n", "{mode:?} {script}: {seen:?}");
+                let status = target.wait(libc::WUNTRACED);
+                if name == "STOP" {
+                    assert!(libc::WIFSTOPPED(status), "{mode:?} {script}");
+                    assert_eq!(libc::WSTOPSIG(status), signal);
+                    assert_eq!(unsafe { libc::kill(target.pid, libc::SIGKILL) }, 0);
+                    target.wait(0);
+                } else {
+                    assert!(libc::WIFSIGNALED(status), "{mode:?} {script}");
+                    assert_eq!(libc::WTERMSIG(status), signal);
+                }
+            }
+        }
+    }
+}
+
+/// The messages and the status of `kill`, above all for a name that does not exist.
+#[test]
+fn kill_reads_its_arguments_as_zsh() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("signal-arguments", "");
+    let mut scripts: Vec<String> = [
+        "-NOSUCH",
+        "-s NOSUCH",
+        "-SIGNOSUCH",
+        "-s SIGNOSUCH",
+        "-nosuch",
+        "-s nosuch",
+        "-n NOSUCH",
+        "-EXIT",
+        "-s EXIT",
+        "-CLD",
+        "-POLL",
+        "-IOT",
+        "-DEBUG",
+        "-ZERR",
+        "-ERR",
+        "-SIG",
+        "-s SIG",
+        "-SIGSIGHUP",
+        "-SIG0",
+        "-SIG9",
+        "-0",
+        "-00",
+        "-s 0",
+        "-s 00",
+        "-n 0",
+        "-1",
+        "-9",
+        "-011",
+        "-s 1",
+        "-s 9",
+        "-s -9",
+        "-s --",
+        "-n 9",
+        "-n 9x",
+        "-n -1",
+        "-n ''",
+        "-n 99",
+        "-32",
+        "-99",
+        "-99999999999",
+        "-9x",
+        "-0x",
+        "-0x9",
+        "-s 0x",
+        "-s ''",
+        "-",
+        "--",
+        "-SEGV --",
+        "-s SEGV --",
+        "-sSEGV",
+        "-n11",
+        "-segv",
+        "-s Segv",
+        "-s sigsegv",
+        "-s 'a\nb'",
+        "",
+    ]
+    .iter()
+    .map(|form| format!("kill {form} 1000000; echo $?"))
+    .collect();
+    scripts.extend(
+        [
+            "kill -0 $$; echo $?",
+            "kill -s 0 $$; echo $?",
+            "kill -n 0 $$ $$; echo $?",
+            "kill -0 $$ 1000000; echo $?",
+            "kill -s; echo $?",
+            "kill -n; echo $?",
+            "kill -SEGV; echo $?",
+            "kill -s SEGV; echo $?",
+            "kill -s SEGV --; echo $?",
+            "kill --; echo $?",
+            "kill -0 abc; echo $?",
+            "kill -0 ''; echo $?",
+            "kill -0 1000000x; echo $?",
+            "kill -0 +1000000; echo $?",
+            "kill -0 ' 1000000'; echo $?",
+            "kill -0 01000000; echo $?",
+            "kill -0 0x5f5e100; echo $?",
+            "kill -0 1000000 abc 1000001; echo $?",
+            "kill 1000000 -SEGV; echo $?",
+        ]
+        .map(String::from),
+    );
+    let scripts: Vec<&str> = scripts.iter().map(|s| s.as_str()).collect();
+    env.rush_as_zsh(&scripts, &[("LC_ALL", "C")]);
+}
+
+/// bash and sh: the status, and the message without the name of the shell and the line.
+#[test]
+fn kill_of_an_unknown_name_as_bash() {
+    let Some(shells) = Shells::new("signal-bash") else {
+        return;
+    };
+    let mut bad = Vec::new();
+    for mode in [Mode::Shim("bash"), Mode::Shim("sh")] {
+        for form in [
+            "-NOSUCH",
+            "-s NOSUCH",
+            "-SIGNOSUCH",
+            "-s SIGNOSUCH",
+            "-nosuch",
+            "-n NOSUCH",
+            "-CLD",
+            "-IOT",
+            "-ERR",
+            "-SIG",
+            "-s ''",
+            "-",
+            "-32",
+            "-s 99",
+            "-n 9x",
+            "-n -1",
+            "-s -9",
+            "-SIG9",
+            "-SIGEXIT",
+            "-9x",
+            "-sSEGV",
+            "-n11",
+        ] {
+            let script = format!("kill {form} 1000000; echo $?");
+            let want = shells.run(mode, false, &script, None);
+            let got = shells.run(mode, true, &script, None);
+            let text = |s: &str| s.split_once("kill: ").map(|(_, t)| t.to_string());
+            if want.stdout != got.stdout || text(&want.stderr) != text(&got.stderr) {
+                bad.push(format!("{mode:?} {script:?}\n  {want:?}\n  {got:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    shells.compare(
+        &[Mode::Shim("bash"), Mode::Shim("sh")],
+        &[
+            "kill -s 0 $$; echo $?",
+            "kill -n 0 $$; echo $?",
+            "kill -EXIT $$; echo $?",
+            "kill -0 $$; echo $?",
+            "kill -s 15 $$; echo $?",
+            "kill -n 15 $$; echo $?",
+            "kill -n USR1 $$; echo $?",
+            "kill -s; echo $?",
+            "kill -n; echo $?",
+        ],
+        None,
+    );
+}
+
+/// The shell sends each signal to itself. A signal that makes a crash report is sent in one
+/// mode only.
+#[test]
+fn a_shell_that_signals_itself() {
+    let Some(shells) = Shells::new("signal-self") else {
+        return;
+    };
+    let script = |name: &str| format!("kill -{name} $$; echo after $?");
+    let all: Vec<String> = NAMES
+        .iter()
+        // nothing would let it go on
+        .filter(|n| **n != "STOP")
+        .map(|n| script(n))
+        .collect();
+    let all: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+    shells.compare(&[Mode::Agent], &all, None);
+    let some: Vec<String> = ["HUP", "QUIT", "INT", "TERM", "USR1", "XCPU", "URG", "WINCH"]
+        .iter()
+        .map(|n| script(n))
+        .collect();
+    let some: Vec<&str> = some.iter().map(|s| s.as_str()).collect();
+    shells.compare(&MODES[1..], &some, None);
+}
+
+/// `trap` with every name: an action, `''`, `-`, and the list.
+#[test]
+fn trap_knows_every_signal() {
+    let Some(shells) = Shells::new("signal-trap") else {
+        return;
+    };
+    let mut scripts = vec![
+        format!("trap 'echo x' {}; echo $?; trap", NAMES.join(" ")),
+        format!("trap 'echo x' SIG{}; echo $?; trap", NAMES.join(" SIG")),
+        format!(
+            "trap '' {}; trap - {}; trap",
+            NAMES.join(" "),
+            NAMES.join(" ")
+        ),
+    ];
+    for prefix in ["", "SIG"] {
+        scripts.push(
+            caught()
+                .map(|n| {
+                    format!(
+                        "trap 'echo got {n}' {prefix}{n}; kill -{n} $$; echo $?\n\
+                         trap '' {prefix}{n}; kill -{n} $$; echo $?\n"
+                    )
+                })
+                .collect(),
+        );
+    }
+    scripts.extend(
+        [
+            "trap 'echo x' NOSUCH; echo $?; trap",
+            "trap 'echo x' SIGNOSUCH USR1; echo $?; trap",
+            "trap 'echo x' USR1 NOSUCH USR2; echo $?; trap",
+            "trap 'echo x' IOT; echo $?; trap",
+            "trap 'echo x' CLD; echo $?; trap",
+            "trap - NOSUCH; echo $?",
+            "trap 'echo x' segv int SIGusr1; echo $?; trap",
+            "trap 'echo x' 11 10 6; echo $?; trap",
+            "trap 'echo x' USR2; trap - USR2; kill -USR2 $$; echo $?",
+            "trap 'echo x' USR2; trap 31; kill -USR2 $$; echo $?",
+            "trap 'echo x' XCPU; trap - XCPU; kill -XCPU $$; echo $?",
+            "trap 'echo x' HUP; trap - HUP; kill -HUP $$; echo $?",
+            "trap 'echo x' QUIT; trap - QUIT; kill -QUIT $$; echo $?",
+            // the action runs before the next command
+            "trap 'echo x' USR1; kill -USR1 $$ && echo after",
+            "trap 'echo x' USR1; kill -USR1 $$ || echo no; echo after",
+            "trap 'echo x; exit 4' USR1; kill -USR1 $$ && echo after",
+            // a child is still a child
+            "trap 'echo x' CHLD; /usr/bin/false; echo $?; (exit 3); echo $?",
+            "trap '' CHLD; /usr/bin/false; echo $?; (exit 3); echo $?",
+            "trap '' CHLD; sh -c 'exit 3' & wait $!; echo $?",
+            // a program has the default action, or ignores the signal
+            "trap 'echo x' USR1; sh -c 'kill -USR1 $$; echo in'; echo $?",
+            "trap '' USR1; sh -c 'kill -USR1 $$; echo in'; echo $?",
+            // a subshell does not have the trap
+            "trap 'echo x' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?",
+            "trap '' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?",
+            "trap 'echo x' USR1; (sh -c 'kill -USR1 $PPID; sleep 0.2'; echo in); echo $?",
+        ]
+        .map(String::from),
+    );
+    let scripts: Vec<&str> = scripts.iter().map(|s| s.as_str()).collect();
+    shells.compare(&MODES[1..], &scripts, None);
+}
+
+/// One word that is a name resets the signal. sh takes only a number there.
+#[test]
+fn trap_with_one_word_resets_the_signal() {
+    let Some(shells) = Shells::new("signal-reset") else {
+        return;
+    };
+    shells.compare(
+        &[Mode::Shim("zsh"), Mode::Shim("bash")],
+        &[
+            "trap 'echo x' USR2; trap USR2; kill -USR2 $$; echo $?",
+            "trap 'echo x' XCPU; trap XCPU; trap; kill -XCPU $$; echo $?",
+        ],
+        None,
+    );
+}
+
+/// The agent mode gives most of these to zsh: the result is what counts.
+#[test]
+fn trap_in_the_agent_mode() {
+    if !have_zsh() {
+        return;
+    }
+    let env = Env::new("signal-agent-trap", "");
+    env.as_zsh(
+        &[
+            "trap 'echo x' SEGV; kill -SEGV $$; echo $?",
+            "trap '' BUS; kill -BUS $$; echo $?",
+            "trap 'echo x' NOSUCH; echo $?",
+            "trap 'echo x' INT; kill -INT $$ && echo after",
+            "trap 'echo x' TERM; kill -TERM $$; echo after; trap - TERM",
+            "trap 'echo x' TERM; (sh -c 'kill -TERM $PPID; sleep 0.2'; echo in); echo $?",
+        ],
+        &[("LC_ALL", "C")],
+    );
+}
+
+/// zsh ends with status 1 on a hangup and runs the `EXIT` trap. It ignores SIGQUIT. What it
+/// starts has the default of the system.
+#[test]
+fn hangup_and_quit_as_zsh() {
+    let Some(shells) = Shells::new("signal-hup") else {
+        return;
+    };
+    let zsh = [Mode::Agent, Mode::Shim("zsh")];
+    shells.compare(
+        &zsh,
+        &[
+            "kill -HUP $$; echo after $?",
+            "kill -1 $$; echo after $?",
+            "kill -HUP $$ && echo after",
+            "{ kill -HUP $$; echo in; }; echo after",
+            "f() { kill -HUP $$; echo in; }; f; echo after",
+            "trap 'echo bye $?' EXIT; kill -HUP $$; echo after $?",
+            "trap 'echo bye $?' EXIT; kill -HUP $$ && echo after $?",
+            "trap 'echo bye $?' EXIT; kill -HUP $$ || echo after $?",
+            "trap 'echo bye $?' EXIT; { kill -HUP $$; echo in; }; echo after",
+            "trap 'echo bye $?' EXIT; if kill -HUP $$; then echo in; fi; echo after",
+            "trap 'echo bye $?' EXIT; for i in 1 2; do kill -HUP $$; echo $i; done",
+            "trap 'echo bye' EXIT; trap - EXIT; kill -HUP $$; echo after",
+            "trap 'echo hup' HUP; kill -HUP $$; echo after $?",
+            "trap 'echo hup' HUP; trap - HUP; kill -HUP $$; echo after $?",
+            "trap '' HUP; kill -HUP $$; echo after $?",
+            "kill -QUIT $$; echo after $?",
+            "trap 'echo quit' QUIT; kill -QUIT $$; echo after $?",
+            "trap 'echo quit' QUIT; trap - QUIT; kill -QUIT $$; echo after $?",
+            "sh -c 'kill -HUP $$; echo in'; echo after $?",
+            "sh -c 'kill -QUIT $$; echo in'; echo after $?",
+            "trap '' HUP; sh -c 'kill -HUP $$; echo in'; echo after $?",
+            "trap '' QUIT; sh -c 'kill -QUIT $$; echo in'; echo after $?",
+            "(sh -c 'kill -HUP $PPID; sleep 0.2'; echo in); echo after $?",
+            "(sh -c 'kill -QUIT $PPID; sleep 0.2'; echo in); echo after $?",
+            "x=$(sh -c 'kill -HUP $PPID; sleep 0.2'; echo in); echo after $? $x",
+            "trap 'echo x' HUP; (sh -c 'kill -HUP $PPID; sleep 0.2'; echo in); echo $?",
+            "trap 'echo x' QUIT; (sh -c 'kill -QUIT $PPID; sleep 0.2'; echo in); echo $?",
+        ],
+        None,
+    );
+    // the message of the trap names the place where the shell ended
+    shells.compare(
+        &[Mode::Agent],
+        &[
+            "trap 'nosuchcmd' EXIT; kill -HUP $$",
+            "trap 'cd /nosuch' EXIT\necho a\nkill -HUP $$",
+        ],
+        None,
+    );
+    // the agent mode gives a trap with `exit` to zsh
+    shells.compare(
+        &[Mode::Shim("zsh")],
+        &["trap 'echo bye $?; exit 5' EXIT; kill -HUP $$; echo after $?"],
+        None,
+    );
+    // as under `nohup`
+    for (name, signal) in [("HUP", libc::SIGHUP), ("QUIT", libc::SIGQUIT)] {
+        shells.compare(
+            &zsh,
+            &[
+                &format!("kill -{name} $$; echo after $?"),
+                &format!("sh -c 'kill -{name} $$; echo in'; echo after $?"),
+            ],
+            Some(signal),
+        );
+    }
+}
+
+/// Another process sends the hangup while rush waits for a program: rush does not wait for
+/// the end of the program.
+#[test]
+fn a_hangup_ends_rush_while_a_program_runs() {
+    let Some(shells) = Shells::new("signal-hup-wait") else {
+        return;
+    };
+    for mode in [Mode::Agent, Mode::Shim("zsh")] {
+        for by_rush in [false, true] {
+            for (trap, want) in [("", ""), ("trap 'echo bye $?' EXIT; ", "bye 1\n")] {
+                // the program ends with the test: its standard input is a pipe
+                let script = format!("{trap}echo ready; /bin/cat <&3 >/dev/null; echo after");
+                let mut cmd = shells.command(mode, by_rush, &script);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+                let mut ends = [0; 2];
+                assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+                let [read, write] = ends;
+                plain(&mut cmd, None);
+                unsafe {
+                    cmd.pre_exec(move || {
+                        libc::close(write);
+                        if read != 3 {
+                            libc::dup2(read, 3);
+                            libc::close(read);
+                        }
+                        Ok(())
+                    });
+                }
+                let mut child = cmd.spawn().unwrap();
+                let mut out = child.stdout.take().unwrap();
+                let mut ready = [0; 6];
+                out.read_exact(&mut ready).unwrap();
+                // it may not wait for the program yet, and that must not matter
+                assert_eq!(
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) },
+                    0
+                );
+                let status = wait(&mut child, &script);
+                unsafe {
+                    libc::close(write);
+                    libc::close(read);
+                }
+                let mut rest = String::new();
+                out.read_to_string(&mut rest).unwrap();
+                assert_eq!(
+                    (rest.as_str(), status.code()),
+                    (want, Some(1)),
+                    "{mode:?} rush={by_rush} {script}"
+                );
+            }
+        }
+    }
+}
+
+/// `rush -c` is no zsh: the hangup ends it, and `kill -l` is still the one of the system.
+#[test]
+fn rush_itself_keeps_the_defaults() {
+    let fx = Fixture::new("signal-rush");
+    for (script, code, stdout) in [
+        ("kill -HUP $$; echo after", -libc::SIGHUP, ""),
+        ("kill -QUIT $$; echo after", -libc::SIGQUIT, ""),
+        ("kill -s XCPU $$; echo after", -libc::SIGXCPU, ""),
+        ("kill -NOSUCH 1000000; echo $?", 0, "1\n"),
+        ("kill -l 11", 0, "SEGV\n"),
+    ] {
+        let mut cmd = common::command(RUSH);
+        cmd.args(["-c", script])
+            .current_dir(&fx.dir)
+            .env("HOME", &fx.dir)
+            .stdin(Stdio::null());
+        plain(&mut cmd, None);
+        let o = cmd.output().unwrap();
+        assert_eq!(common::code_or_signal(o.status), code, "{script}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).to_uppercase(),
+            stdout,
+            "{script}"
+        );
+    }
+}
