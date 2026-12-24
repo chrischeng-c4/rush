@@ -50,6 +50,7 @@
 | [015](015-git-writes-and-network.md) | P1 | `git` 寫入與網路 | 已完成；`switch`、`checkout`、`worktree remove`、`commit`、`fetch` 暫時交給官方 git（#194）（`src/git/write.rs` + `guard.rs` 寫入防護） | 014、008、010、D4 |
 | [016](016-gh-writes.md) | P1 | `gh` 寫入 | 部分形式已完成（`rush --daemon` `gh_write` + `gh api -X DELETE` 防護），完整範圍見 [026](026-gh-glab-native.md) | 012、013 |
 | [017](017-gcloud.md) | P1 | `gcloud` | 已完成（`src/gcloud.rs` in-process `config` + `daemon` API/token） | D5、008、010、D4 |
+| [034](034-command-history.md) | P1 | 命令歷史：依專案優先、前面空白不存、多行原樣保存、略過重複 | [#307](https://github.com/chrischeng-c4/rush/issues/307) | — |
 | [022 Google](022-google-cli.md) | P0 | Google 生態系原生支援 | 五個 CLI 首批已通過本機驗收，後續分批擴充 | 001、010、012、017 |
 | [022a](022a-routing.md) | P0 | 指令分類、路由與基準量測 | 路由與啟動基準已驗證 | 001、017 |
 | [022b](022b-google-api.md) | P0 | Google API、驗證與 HTTP 共用基礎 | 共用讀取已實作 | 012、017、022a |

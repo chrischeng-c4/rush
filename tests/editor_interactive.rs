@@ -117,6 +117,11 @@ impl Pty {
         assert_eq!(n as usize, b.len());
     }
 
+    fn send_bytes(&self, b: &[u8]) {
+        let n = unsafe { libc::write(self.master, b.as_ptr() as *const libc::c_void, b.len()) };
+        assert_eq!(n as usize, b.len());
+    }
+
     fn expect(&mut self, needle: &str) -> String {
         let start = Instant::now();
         let mut buf = [0u8; 4096];
@@ -1346,4 +1351,504 @@ fn rusterm_settings_reach_the_claude_of_a_profile() {
         calls,
         "<--settings><{}>\n<--settings><{}><--resume><abc>\n<mcp><list>\n<>\n<>\n"
     );
+}
+
+// ---------- command history (docs/issues/034-command-history.md, #307) ----------
+
+const UP: &str = "\x1b[A";
+const DONE: &str = "\x1b]133;D;";
+const READY: &str = "\x1b[?2004h";
+
+/// Two repositories, a linked worktree of the first and a plain directory, under one `HOME`.
+/// The repositories are only the files that rush reads: no `git` runs.
+fn history_home(tag: &str) -> TempDir {
+    let d = TempDir::new(tag);
+    for repo in ["one", "two"] {
+        d.write(&format!("{repo}/.git/HEAD"), "ref: refs/heads/main\n");
+        d.mkdir(&format!("{repo}/sub"));
+    }
+    d.mkdir("plain/sub");
+    d.write("one/.git/worktrees/wt/commondir", "../..\n");
+    d.write("one/.git/worktrees/wt/HEAD", "ref: refs/heads/wt\n");
+    let gitdir = d.path.join("one/.git/worktrees/wt");
+    d.write("wt/.git", &format!("gitdir: {}\n", gitdir.display()));
+    d
+}
+
+/// A shell in `cwd` of the home of `d`.
+fn history_shell(d: &TempDir, cwd: &str, cols: u16) -> Pty {
+    let dir = std::fs::canonicalize(d.path.join(cwd)).unwrap();
+    let home = d.path.to_str().unwrap().to_string();
+    Pty::spawn(&dir, cols, &[("HOME", &home)])
+}
+
+fn run_line(p: &mut Pty, line: &str) {
+    p.send(line);
+    p.send("\r");
+    p.expect(DONE);
+    p.expect(READY);
+}
+
+fn paste_line(p: &mut Pty, text: &[u8]) {
+    p.send("\x1b[200~");
+    p.send_bytes(text);
+    p.send("\x1b[201~\r");
+    p.expect(DONE);
+    p.expect(READY);
+}
+
+/// Ends the shell with Ctrl-D, which no history holds. The status is that of the last command.
+fn leave(mut p: Pty) {
+    p.send("\x04");
+    p.wait();
+}
+
+/// One session that runs `lines` in `cwd`.
+fn history_session(d: &TempDir, cwd: &str, lines: &[&str]) {
+    let mut p = history_shell(d, cwd, 80);
+    for line in lines {
+        run_line(&mut p, line);
+    }
+    leave(p);
+}
+
+/// Presses `↑` once and waits until the line shows `text`.
+fn up_shows(p: &mut Pty, text: &str) {
+    p.send(UP);
+    p.expect(&format!("{P}{text}"));
+}
+
+fn hist_text(d: &TempDir) -> String {
+    String::from_utf8_lossy(&std::fs::read(d.path.join(".rush_history")).unwrap()).into_owned()
+}
+
+fn dirs_text(d: &TempDir) -> String {
+    let b = std::fs::read(d.path.join(".rush_history.dirs")).unwrap_or_default();
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+#[test]
+fn history_up_prefers_this_session_then_this_project() {
+    let d = history_home("hist-order");
+    history_session(&d, "one", &["echo in_one"]);
+    history_session(&d, "two", &["echo in_two"]);
+    history_session(&d, "plain", &["echo in_plain"]);
+
+    // A subdirectory is the same repository.
+    let mut p = history_shell(&d, "one/sub", 80);
+    up_shows(&mut p, "echo in_one");
+    up_shows(&mut p, "echo in_plain");
+    up_shows(&mut p, "echo in_two");
+    p.send("\x03");
+    p.expect(READY);
+    // What this session ran comes first, also after it has left the project.
+    run_line(&mut p, "echo from_session");
+    run_line(&mut p, "cd ../../two");
+    up_shows(&mut p, "cd ../../two");
+    up_shows(&mut p, "echo from_session");
+    up_shows(&mut p, "echo in_two");
+    leave_after_interrupt(p);
+
+    // Outside a repository, a project is one directory.
+    let mut p = history_shell(&d, "plain", 80);
+    up_shows(&mut p, "echo in_plain");
+    leave_after_interrupt(p);
+}
+
+fn leave_after_interrupt(mut p: Pty) {
+    p.send("\x03");
+    p.expect(READY);
+    leave(p);
+}
+
+#[test]
+fn history_ghost_follows_the_project_and_ctrl_r_searches_all() {
+    let d = history_home("hist-ghost");
+    history_session(&d, "one", &["echo ghost_from_one"]);
+    history_session(&d, "two", &["echo ghost_from_two"]);
+
+    let mut p = history_shell(&d, "one", 80);
+    p.send("echo gho");
+    p.expect("\x1b[90mst_from_one\x1b[0m");
+    p.send("\x03");
+    p.expect(READY);
+    // Ctrl-R has no tiers: the newest comes first, and the older one is found too.
+    p.send("\x12ghost_from");
+    p.expect("(reverse-i-search)'ghost_from': echo ghost_from_two");
+    p.send("\x12");
+    p.expect("(reverse-i-search)'ghost_from': echo ghost_from_one");
+    p.send("\x07");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_worktrees_of_one_repository_are_one_project() {
+    let d = history_home("hist-worktree");
+    history_session(&d, "wt", &["echo in_worktree"]);
+    history_session(&d, "two", &["echo in_two"]);
+    // The project of the command does not depend on the worktree still being there.
+    std::fs::remove_dir_all(d.path.join("wt")).unwrap();
+
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo in_worktree");
+    up_shows(&mut p, "echo in_two");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_leading_blank_is_not_saved() {
+    let d = history_home("hist-blank");
+    let mut p = history_shell(&d, "one", 80);
+    run_line(&mut p, "echo kept");
+    run_line(&mut p, " echo secret_space");
+    // As in zsh, it can be recalled until the next command.
+    up_shows(&mut p, " echo secret_space");
+    p.send("\x03");
+    p.expect(READY);
+    // A tab is completion, so only a paste can start a line with one.
+    paste_line(&mut p, b"\techo secret_tab");
+    paste_line(&mut p, b"! echo bang_kept");
+    paste_line(&mut p, b" ! echo secret_bang");
+    run_line(&mut p, "echo after");
+    up_shows(&mut p, "echo after");
+    up_shows(&mut p, "echo bang_kept");
+    up_shows(&mut p, "echo kept");
+    p.send("\x03");
+    p.expect(READY);
+    p.send("history\r");
+    let listed = p.expect(DONE);
+    assert!(!listed.contains("secret"), "{listed:?}");
+    p.expect(READY);
+    leave(p);
+    assert!(!hist_text(&d).contains("secret"), "{}", hist_text(&d));
+    assert!(!dirs_text(&d).contains("secret"), "{}", dirs_text(&d));
+}
+
+#[test]
+fn history_multiline_commands_come_back_as_typed() {
+    let d = history_home("hist-multi");
+    let here = "cat > here.txt <<'END'\n  first \\n line\n\n中文 second\t|\nEND";
+    let quoted = "printf '%s' 'a\nb \\\nc' > quoted.txt";
+    let mut p = history_shell(&d, "one", 80);
+    paste_line(&mut p, here.as_bytes());
+    paste_line(&mut p, quoted.as_bytes());
+    leave(p);
+    let want_here = std::fs::read(d.path.join("one/here.txt")).unwrap();
+    let want_quoted = std::fs::read(d.path.join("one/quoted.txt")).unwrap();
+    std::fs::remove_file(d.path.join("one/here.txt")).unwrap();
+    std::fs::remove_file(d.path.join("one/quoted.txt")).unwrap();
+
+    // An old rush reads the first file: one line for each command, joined as before.
+    assert_eq!(
+        hist_text(&d),
+        format!(
+            "{}\n{}\n",
+            here.replace('\n', "; "),
+            quoted.replace('\n', "; ")
+        )
+    );
+
+    let mut p = history_shell(&d, "one", 80);
+    p.send(UP);
+    p.expect("> quoted.txt");
+    p.send("\r");
+    p.expect(DONE);
+    p.expect(READY);
+    p.send("cat");
+    p.send(UP);
+    p.expect("中文 second");
+    p.send("\r");
+    p.expect(DONE);
+    p.expect(READY);
+    leave(p);
+    assert_eq!(
+        std::fs::read(d.path.join("one/here.txt")).unwrap(),
+        want_here
+    );
+    assert_eq!(
+        std::fs::read(d.path.join("one/quoted.txt")).unwrap(),
+        want_quoted
+    );
+}
+
+#[test]
+fn history_bytes_that_are_not_utf8_come_back() {
+    let d = history_home("hist-bytes");
+    let mut p = history_shell(&d, "one", 80);
+    paste_line(&mut p, b"printf %s 'x\xe9\xffy' > bytes.txt");
+    leave(p);
+    let out = d.path.join("one/bytes.txt");
+    assert_eq!(std::fs::read(&out).unwrap(), b"x\xe9\xffy");
+    std::fs::remove_file(&out).unwrap();
+    assert_eq!(
+        std::fs::read(d.path.join(".rush_history")).unwrap(),
+        b"printf %s 'x\xe9\xffy' > bytes.txt\n"
+    );
+
+    let mut p = history_shell(&d, "one", 80);
+    p.send(UP);
+    p.expect("bytes.txt");
+    p.send("\r");
+    p.expect(DONE);
+    p.expect(READY);
+    leave(p);
+    assert_eq!(std::fs::read(&out).unwrap(), b"x\xe9\xffy");
+}
+
+#[test]
+fn history_shows_a_command_once_and_reads_an_old_file() {
+    let d = history_home("hist-once");
+    let old = "echo old_a\necho old_b\necho old_a\n";
+    d.write(".rush_history", old);
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo old_a");
+    up_shows(&mut p, "echo old_b");
+    // There is no third entry, so another `↑` changes nothing.
+    p.send(UP);
+    let more = p.drain_for(300);
+    assert!(!more.contains("echo old_a"), "{more:?}");
+    p.send("\x03");
+    p.expect(READY);
+    run_line(&mut p, "echo new_c");
+    run_line(&mut p, "echo old_b");
+    up_shows(&mut p, "echo old_b");
+    up_shows(&mut p, "echo new_c");
+    up_shows(&mut p, "echo old_a");
+    leave_after_interrupt(p);
+    assert!(hist_text(&d).starts_with(old), "{}", hist_text(&d));
+}
+
+#[test]
+fn history_of_several_shells_stays_whole() {
+    let d = history_home("hist-parallel");
+    let long = "z".repeat(600);
+    let shells: Vec<Pty> = (0..4).map(|_| history_shell(&d, "one", 80)).collect();
+    std::thread::scope(|s| {
+        for (n, mut p) in shells.into_iter().enumerate() {
+            let long = &long;
+            s.spawn(move || {
+                for i in 0..8 {
+                    paste_line(
+                        &mut p,
+                        format!(": w{n}_{i} {long}\n: end{n}_{i}").as_bytes(),
+                    );
+                }
+                leave(p);
+            });
+        }
+    });
+    let mut want: Vec<String> = (0..4)
+        .flat_map(|n| (0..8).map(move |i| (n, i)))
+        .map(|(n, i)| format!(": w{n}_{i} {long}; : end{n}_{i}"))
+        .collect();
+    want.sort();
+    let mut got: Vec<String> = hist_text(&d).lines().map(String::from).collect();
+    got.sort();
+    assert_eq!(got, want);
+    let records = dirs_text(&d);
+    assert_eq!(records.lines().count(), 32);
+    for line in records.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        assert_eq!(f.len(), 3, "{line}");
+        assert!(f[0] == "m" && f[2].contains("\\n: end"), "{line}");
+    }
+    for name in [".rush_history", ".rush_history.dirs"] {
+        let mode = std::fs::metadata(d.path.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+}
+
+#[test]
+fn history_clear_and_the_modes_without_history() {
+    let d = history_home("hist-clear");
+    history_session(&d, "one", &["echo to_clear", "history -c"]);
+    assert_eq!(hist_text(&d), "");
+    assert_eq!(dirs_text(&d), "");
+
+    // An empty name: no file at all.
+    let home = d.path.to_str().unwrap().to_string();
+    let mut p = Pty::spawn(&d.path, 80, &[("HOME", &home), ("RUSH_HISTFILE", "")]);
+    run_line(&mut p, "echo no_file");
+    up_shows(&mut p, "echo no_file");
+    leave_after_interrupt(p);
+    assert_eq!(hist_text(&d), "");
+    assert_eq!(dirs_text(&d), "");
+
+    // A script neither writes nor reads.
+    std::fs::remove_file(d.path.join(".rush_history")).unwrap();
+    std::fs::remove_file(d.path.join(".rush_history.dirs")).unwrap();
+    let status = common::command(RUSH)
+        .args(["-c", "echo script"])
+        .env("HOME", &d.path)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!d.path.join(".rush_history").exists());
+    assert!(!d.path.join(".rush_history.dirs").exists());
+}
+
+#[test]
+fn history_multiline_recall_keeps_cursor_and_draft_in_a_narrow_window() {
+    let d = history_home("hist-narrow");
+    let mut p = history_shell(&d, "one", 24);
+    paste_line(
+        &mut p,
+        "printf %s 中文寬字元中文寬字元中文寬 > w.txt\n: 第二行".as_bytes(),
+    );
+    // The cursor is at the end of the second line: what is typed goes there.
+    p.send(UP);
+    p.expect("第二行");
+    p.send("尾\x7f && printf END >> w.txt\r");
+    p.expect(DONE);
+    p.expect(READY);
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("one/w.txt")).unwrap(),
+        "中文寬字元中文寬字元中文寬END"
+    );
+    // `↓` gives the draft back.
+    p.send("printf ");
+    p.send(UP);
+    p.expect("END >> w.txt");
+    p.send("\x1b[B");
+    p.send("DRAFT > d.txt\r");
+    p.expect(DONE);
+    p.expect(READY);
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("one/d.txt")).unwrap(),
+        "DRAFT"
+    );
+    // So does Ctrl-G after a search that shows a command of two lines.
+    p.send("printf K");
+    p.send("\x12第二");
+    p.expect("第二行");
+    p.send("\x07");
+    p.send("EPT > k.txt\r");
+    p.expect(DONE);
+    p.expect(READY);
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("one/k.txt")).unwrap(),
+        "KEPT"
+    );
+    leave(p);
+}
+
+#[test]
+fn history_dirs_keeps_no_text_of_a_one_line_command() {
+    let d = history_home("hist-hash");
+    history_session(&d, "one", &["echo FAKE_SECRET_123"]);
+    history_session(&d, "two", &["echo in_two"]);
+    assert!(hist_text(&d).contains("FAKE_SECRET_123"));
+    let dirs = dirs_text(&d);
+    assert!(
+        !dirs.contains("FAKE_SECRET") && !dirs.contains("in_two"),
+        "{dirs}"
+    );
+    // The project still sorts it first.
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo FAKE_SECRET_123");
+    up_shows(&mut p, "echo in_two");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_dirs_is_emptied_with_the_history_file() {
+    let d = history_home("hist-orphan");
+    let main = d.path.join(".rush_history");
+    for delete in [true, false] {
+        let mut p = history_shell(&d, "one", 80);
+        paste_line(&mut p, b": FAKE_SECRET_A\n: second");
+        leave(p);
+        assert!(dirs_text(&d).contains("FAKE_SECRET_A"));
+        if delete {
+            std::fs::remove_file(&main).unwrap();
+        } else {
+            std::fs::write(&main, "").unwrap();
+        }
+        let p = history_shell(&d, "one", 80);
+        leave(p);
+        assert_eq!(dirs_text(&d), "", "delete={delete}");
+    }
+}
+
+#[test]
+fn history_run_again_after_another_shell_cleared_it() {
+    let d = history_home("hist-reclear");
+    let mut a = history_shell(&d, "one", 80);
+    let multi = b": FAKE_SECRET_B\n: second";
+    paste_line(&mut a, multi);
+    history_session(&d, "two", &["history -c"]);
+    paste_line(&mut a, multi);
+    leave(a);
+    // `.dirs` holds no text of a command that the history file lacks.
+    assert_eq!(hist_text(&d), ": FAKE_SECRET_B; : second\n");
+    assert!(dirs_text(&d).contains("FAKE_SECRET_B"));
+}
+
+#[test]
+fn history_blank_after_leading_newlines_is_not_saved() {
+    let d = history_home("hist-newline");
+    let mut p = history_shell(&d, "one", 80);
+    run_line(&mut p, "echo kept");
+    paste_line(&mut p, b"\n echo secret_newline");
+    paste_line(&mut p, b"\n\n\techo secret_tab");
+    paste_line(&mut p, b"\n ! echo secret_bang");
+    leave(p);
+    assert_eq!(hist_text(&d), "echo kept\n");
+    assert!(!dirs_text(&d).contains("secret"), "{}", dirs_text(&d));
+}
+
+#[test]
+fn history_record_after_a_torn_one_is_used() {
+    let d = history_home("hist-torn");
+    d.write(".rush_history.dirs", "m\t/torn");
+    history_session(&d, "one", &["echo in_one"]);
+    history_session(&d, "two", &["echo in_two"]);
+    let mut p = history_shell(&d, "one", 80);
+    up_shows(&mut p, "echo in_one");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_ctrl_r_shows_a_command_once() {
+    let d = history_home("hist-search-once");
+    d.write(".rush_history", "echo dup_a\necho dup_b\necho dup_a\n");
+    let mut p = history_shell(&d, "one", 80);
+    p.send("\x12dup");
+    p.expect("(reverse-i-search)'dup': echo dup_a");
+    p.send("\x12");
+    p.expect("(reverse-i-search)'dup': echo dup_b");
+    // Nothing is older, so another Ctrl-R stays on it.
+    p.send("\x12");
+    let more = p.drain_for(300);
+    assert!(!more.contains("echo dup_a"), "{more:?}");
+    p.send("\x07");
+    leave_after_interrupt(p);
+}
+
+#[test]
+fn history_dirs_is_kept_when_the_history_file_is_a_dangling_link() {
+    let d = history_home("hist-dangling");
+    let records = "m\t/p\techo a\\nb\n";
+    d.write(".rush_history.dirs", records);
+    // As with a disk that is not mounted: the link is there, its target is not.
+    std::os::unix::fs::symlink(d.path.join("unmounted/hist"), d.path.join(".rush_history"))
+        .unwrap();
+    let p = history_shell(&d, "one", 80);
+    leave(p);
+    assert_eq!(dirs_text(&d), records);
+}
+
+#[test]
+fn history_file_without_a_last_newline_is_not_glued() {
+    let d = history_home("hist-no-newline");
+    d.write(".rush_history", ": a");
+    history_session(&d, "one", &[": a"]);
+    assert_eq!(hist_text(&d), ": a\n: a\n");
+    d.write(".rush_history", ": a");
+    history_session(&d, "one", &[": b"]);
+    assert_eq!(hist_text(&d), ": a\n: b\n");
 }
