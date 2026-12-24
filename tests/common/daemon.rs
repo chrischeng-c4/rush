@@ -8,6 +8,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Waits until the daemon `child` itself answers on `rpc.sock`. `rush stats` cannot show this:
+/// when no daemon runs, it reads the `stats.json` that the last one left.
+pub fn wait_for_reply(child: &mut Child, dir: &Path) {
+    let pid = format!("\"daemon_pid\":{},", child.id());
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = status_reply(dir).unwrap_or_else(|e| e.to_string());
+        if reply.contains(&pid) {
+            return;
+        }
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "the daemon ended: {ended:?}");
+        assert!(Instant::now() < end, "no reply with {pid} in time: {reply}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn status_reply(dir: &Path) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(dir.join("rpc.sock"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"{\"op\":\"status\"}\n")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(line)
+}
+
 pub struct DaemonGuard {
     child: Child,
     pub dir: PathBuf,
