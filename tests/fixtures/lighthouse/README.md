@@ -17,7 +17,7 @@
 | `cli-cases/` | 上述命令列用到的設定檔、旗標檔、標頭檔與 URL 清單 |
 | `unit-cases/` | 官方的訊息格式（`messages.json`）、根網域與第三方分類（`domains.json`），以及 Node 的 URL 解析（`urls.json`）；單項 audit 對假的 artifacts 的結果（`audits.json`）與 Node 的 `Date.parse`（`dates.json`）；`http-link-header` 如何讀 `Link` 標頭（`links.json`） |
 | `official/seo/` | SEO 9 項的完整報告：官方 `-A` 讀 `official/runs/` 的 artifacts，JSON 與 CSV，英文與繁體中文。`changed` 是改過的 `full`：有框架、出錯與缺少的 artifacts、關閉截圖。由 `scripts/lighthouse-audit-cases.mjs` 錄製；本次執行的錯誤堆疊只留第一行，因為其他行是本機路徑 |
-| `official/navigation/` | 官方載入頁面並只跑 SEO 9 項的完整報告、結束狀態與 stderr，18 種情況。情況與旗標見 `scripts/lighthouse-fixtures.py` 的 `NAVIGATIONS`。截圖內容與耗時不存 |
+| `official/navigation/` | 官方載入頁面並只跑 SEO 9 項的完整報告、結束狀態與 stderr，22 種情況。情況與旗標見 `scripts/lighthouse-fixtures.py` 的 `NAVIGATIONS`。截圖內容與耗時不存 |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
@@ -99,7 +99,7 @@ cargo test --locked --test lighthouse_fixtures
    LIGHTHOUSE=/tmp/rush-lh/prefix/node_modules/.bin/lighthouse python3 scripts/lighthouse-fixtures.py record
    ```
 
-`official/navigation/` 用 `record-navigations`（後面可加名稱，只錄那幾個）。每種情況錄兩次，不同就失敗。
+`official/navigation/` 用 `record-navigations`（後面可加名稱，只錄那幾個）。每種情況錄兩次，不同就失敗。錄製與測試時，伺服器會在頁面加上固定的字型（`FONT`），否則元素的位置會隨機器的預設字型改變。
 
 腳本先檢查兩個版本，不符就停止。啟動 Chrome 的每一條命令都要帶 `--chrome-flags=--headless`，沒有就在啟動前失敗。
 執行時 `HOME` 與工作目錄是暫存目錄，Chrome 用 `chrome-launcher` 的暫存設定檔，頁面只由本機伺服器提供（port 8317）。

@@ -197,6 +197,10 @@ LINKS = [
 ]
 
 
+# The default font is not the same on all machines, and with it where the elements are.
+FONT = b"<style>* { font: 16px/20px Arial !important; text-size-adjust: none; }</style>"
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     server_version = "fixture"
     sys_version = ""
@@ -216,6 +220,8 @@ class Pages(http.server.BaseHTTPRequestHandler):
         pass
 
     def send(self, status, kind=None, body=b"", headers=()):
+        if self.server.has_font and kind in (self.types[".html"], self.types[".xhtml"]):
+            body = body.replace(b"<head>", b"<head>" + FONT, 1)
         self.send_response(status)
         if kind:
             self.send_header("Content-Type", kind)
@@ -237,6 +243,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
         if path == "/slow.txt":
             time.sleep(1.2)
             return self.send(200, "text/plain", b"late")
+        if path == "/late.png":
+            time.sleep(4)
+            path = "/large.png"
         if path == "/never.png":
             # The browser gives up first.
             time.sleep(30)
@@ -258,9 +267,10 @@ class Pages(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def serve(port):
+def serve(port, has_font=False):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Pages)
     server.generated = generated()
+    server.has_font = has_font
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -646,6 +656,10 @@ NAVIGATIONS = {
     "blank": ("http://127.0.0.1:PORT/blank.html", [SHORT_FCP]),
     "hung": ("http://127.0.0.1:PORT/hung.html", ["--max-wait-for-load=6000"]),
     "pending": ("http://127.0.0.1:PORT/pending.html", ["--max-wait-for-load=6000"]),
+    "late": ("http://127.0.0.1:PORT/late.html", []),
+    "late-desktop": ("http://127.0.0.1:PORT/late.html", ["--preset=desktop"]),
+    "nested": ("http://127.0.0.1:PORT/nested.html?depth=40", []),
+    "moving": ("http://127.0.0.1:PORT/moving.html", []),
 }
 
 
@@ -664,7 +678,7 @@ def record_navigations(out, names):
         temp = Path(temp)
         (temp / "home").mkdir()
         lighthouse, env = tools(temp / "home")
-        with serve(PORT) as port:
+        with serve(PORT, has_font=True) as port:
             for name in names:
                 runs = []
                 for _ in range(2):
@@ -694,7 +708,9 @@ RECT = {"top", "bottom", "left", "right", "width", "height"}
 def comparable(run, port=PORT):
     """A run without what depends on the time, the machine and the version of Chrome."""
     text = json.dumps(run["report"], ensure_ascii=False).replace(f":{port}", f":{PORT}")
-    report = json.loads(re.sub(r"Chrome/[\d.]+", "Chrome/N", text))
+    # Another version than that of the browser is a difference.
+    major = re.search(r"Chrome/(\d+)", run["report"]["userAgent"])[1]
+    report = json.loads(re.sub(rf"Chrome/{major}\.[\d.]+", "Chrome/N", text))
     for key in ("timing", "fetchTime"):
         report.pop(key, None)
     report["environment"].pop("benchmarkIndex")
@@ -933,7 +949,7 @@ def main():
         elif args.command == "record-navigations":
             record_navigations(args.out.resolve(), args.name)
         elif args.command == "serve":
-            with serve(0) as port:
+            with serve(0, has_font=True) as port:
                 print(port, flush=True)
                 sys.stdin.read()
         elif args.command == "navigation":

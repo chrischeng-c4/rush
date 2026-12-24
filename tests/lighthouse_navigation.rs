@@ -238,6 +238,10 @@ same_as_official! {
     a_page_that_paints_nothing: "blank",
     a_page_that_stops_to_answer: "hung",
     a_page_that_never_ends_to_load: "pending",
+    a_request_that_becomes_important: "late",
+    the_browser_that_a_page_sees_on_a_desktop: "late-desktop",
+    frames_in_frames: "nested",
+    a_frame_that_is_attached_again: "moving",
 }
 
 #[test]
@@ -367,11 +371,20 @@ fn what_is_not_supported_yet_starts_no_chrome() {
     let fx = Fixture::new("lhn-unsupported");
     let work = fx.dir.join("work");
     std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        fx.dir.join("debug.json"),
+        r#"{"extends":"lighthouse:default","settings":{"debugNavigation":true}}"#,
+    )
+    .unwrap();
     for (args, what) in [
         ("http://a.test/ http://b.test/", "more than one URL"),
         ("http://a.test/ -G=saved", "-G"),
         ("http://a.test/ -GA=saved", "-G"),
         ("http://a.test/ --port=9222", "--port"),
+        (
+            "http://a.test/ --config-path=../debug.json",
+            "--debug-navigation",
+        ),
     ] {
         let out = command(RUSH)
             .args([

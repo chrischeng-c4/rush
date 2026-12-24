@@ -307,6 +307,14 @@ mod tests {
             self.event(at, &event)
         }
 
+        fn priority(&mut self, at: u64, id: u64, priority: &str) -> &mut Page {
+            let event = format!(
+                r#"{{"method":"Network.resourceChangedPriority","targetType":"page","params":{{
+                "requestId":"{id}","newPriority":"{priority}","timestamp":2}}}}"#
+            );
+            self.event(at, &event)
+        }
+
         /// The next step; a time to wait for is in milliseconds.
         fn step(&mut self, at: u64) -> Result<u128, Step> {
             match self.load.step(self.start + ms(at)) {
@@ -339,6 +347,24 @@ mod tests {
         page.finished(2500, 0);
         assert_eq!(page.step(2500), Ok(3500));
         assert_eq!(page.step(3500), Err(Step::Quiet));
+    }
+
+    #[test]
+    fn a_request_can_become_important_and_unimportant() {
+        let document = r#"{"method":"Network.requestWillBeSent","targetType":"page","params":{
+            "requestId":"D","frameId":"F","loaderId":"L","type":"Document","timestamp":1,
+            "wallTime":1,"documentURL":"http://a.test/","initiator":{"type":"other"},
+            "request":{"url":"http://a.test/","method":"GET","headers":{},
+            "initialPriority":"VeryHigh"}}}"#;
+        let done = r#"{"method":"Network.loadingFinished","targetType":"page","params":{
+            "requestId":"D","timestamp":2,"encodedDataLength":1}}"#;
+        let mut page = Page::new(FAST);
+        page.event(0, document).event(0, done).paint(0).loaded(0);
+        page.request(500, 1, "Low").priority(600, 1, "High");
+        assert_eq!(page.step(2000), Ok(20_000));
+        page.priority(3000, 1, "Low");
+        assert_eq!(page.step(3000), Ok(4000));
+        assert_eq!(page.step(4000), Err(Step::Quiet));
     }
 
     #[test]
