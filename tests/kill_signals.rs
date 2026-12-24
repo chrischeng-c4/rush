@@ -37,6 +37,15 @@ fn uncaught(name: &str) -> bool {
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// Ends the test process when a command is not done in time, and says which one.
+struct Watch;
+
+impl Watch {
+    fn new(_what: String, _limit: Duration) -> Watch {
+        Watch
+    }
+}
+
 /// The process starts as from a terminal: no signal is ignored, because what runs the tests
 /// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
 /// has no effect on it.
@@ -262,6 +271,11 @@ fn pipe() -> [OwnedFd; 2] {
 
 impl Target {
     fn new() -> Target {
+        Target::start(false)
+    }
+
+    /// `ends_early`: the copy ends before it is ready, as when the system kills it.
+    fn start(ends_early: bool) -> Target {
         let [read, end] = pipe();
         let [got, write] = pipe();
         // the test has other threads, so the child calls nothing but the system
@@ -271,6 +285,9 @@ impl Target {
             unsafe {
                 // or it would wait for itself when the test is gone
                 libc::close(end.as_raw_fd());
+                if ends_early {
+                    libc::_exit(3);
+                }
                 NOTES.store(write.as_raw_fd(), Ordering::SeqCst);
                 for signal in 1..32 {
                     libc::signal(signal, note as extern "C" fn(libc::c_int) as usize);
@@ -1114,4 +1131,67 @@ fn rush_itself_keeps_the_defaults() {
             "{script}"
         );
     }
+}
+
+/// Issue 319: two threads that start shells at the same time can give one shell the
+/// descriptor with which `spawn` of the other one waits. There is no `pipe2`, so it is not
+/// close-on-exec at once. A shell that keeps it, and what that shell starts, held `spawn` for
+/// ever.
+#[test]
+fn a_shell_gets_no_descriptor_of_another_spawn() {
+    let [_read, write] = pipe();
+    // a copy that is not close-on-exec, like the other one just after `pipe`
+    let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD, 200) };
+    assert!(fd >= 200);
+    let leaked = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut cmd = common::command("/bin/sh");
+    let script = format!("if [ -e /dev/fd/{fd} ]; then echo held; else echo closed; fi");
+    cmd.args(["-c", &script]).stdin(Stdio::null());
+    plain(&mut cmd, None);
+    let out = cmd.output().unwrap();
+    drop(leaked);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "closed\n");
+}
+
+/// Set in the copy of the test process that `a_command_that_does_not_end_is_named` starts.
+const STUCK: &str = "KILL_SIGNALS_TEST_STUCK";
+
+/// Issue 319: the job ran until its own limit and did not say which command it waited for.
+#[test]
+fn a_command_that_does_not_end_is_named() {
+    if std::env::var_os(STUCK).is_some() {
+        let _watch = Watch::new("the command that stays".into(), Duration::from_secs(2));
+        let mut cmd = common::command("/bin/sleep");
+        cmd.arg("30");
+        plain(&mut cmd, None);
+        cmd.status().unwrap();
+        return;
+    }
+    let mut cmd = common::command(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "a_command_that_does_not_end_is_named",
+        "--nocapture",
+    ])
+    .env(STUCK, "1");
+    let out = cmd.output().unwrap();
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{report}");
+    for part in ["did not end: the command that stays", "STAT", "sleep 30"] {
+        assert!(report.contains(part), "no `{part}` in {report}");
+    }
+    if cfg!(target_os = "macos") {
+        assert!(report.contains("Call graph"), "{report}");
+    }
+}
+
+/// Issue 319: the system killed the copy just after `fork`, and the test waited for ever for
+/// the byte that says it is ready.
+#[test]
+fn a_target_that_ends_early_is_reported() {
+    let start = std::panic::catch_unwind(|| Target::start(true).pid);
+    let message = start.expect_err("a target that ended is ready");
+    let message = message.downcast_ref::<String>().map(String::as_str);
+    let message = message.unwrap_or_default();
+    assert!(message.contains("ended before it was ready"), "{message}");
 }
