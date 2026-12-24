@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::git::config::{
     has_executable_hook, has_risky_gitattributes, is_blank, parse_bool, EnvView, GitConfig,
+    WORK_TREE,
 };
 use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
@@ -2314,6 +2315,7 @@ fn conflicts_with_a_branch(store: &ObjectStore, name: &str) -> bool {
 fn push_needs_remote_config(git_dir: &Path, cfg: &GitConfig) -> bool {
     (cfg.entries.contains_key("core.logallrefupdates") && cfg.log_all_ref_updates != Some(false))
         || git_dir.join("logs").exists()
+        || cfg.get(WORK_TREE).is_some()
         || cfg
             .entries
             .keys()

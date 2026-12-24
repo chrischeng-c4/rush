@@ -23,7 +23,7 @@
 | [003d](003d-zsh-builtins.md) | P0 | zsh 的內建命令 | 已完成（`builtins::zsh_which`、`typeset`、`setopt`；`source`/`.`/`time` 回退） | 001、011 |
 | [003e](003e-last-pipeline-command.md) | P1 | 最後一段改變 shell | 已完成（`opts.zsh` 啟用 zsh `LASTPIPE`） | 001、011 |
 | [019](019-bash-and-sh.md) | P1 | bash 與 sh | 已完成（`Dialect::{Sh,Bash,Zsh}` 與零設定 `shims/`） | 003a 至 003e、001、011 |
-| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留，每次約用 6.6 ms CPU，是否省掉由維護者決定（[#262](https://github.com/chrischeng-c4/rush/issues/262)）。延續 GitHub [#23](https://github.com/chrischeng-c4/rush/issues/23)、[#24](https://github.com/chrischeng-c4/rush/issues/24) | 001、007、019 |
+| [020](020-claude-prefix-fallbacks.md) | P0 | Claude Code 2.1.348 的垃圾桶保護與重複回退 | 已修正內層自測與指令替換。外層 login 語意保留，每次約用 6.6 ms CPU，維護者 2026-12-24 決定不省掉外層 zsh（[#262](https://github.com/chrischeng-c4/rush/issues/262)）。bash 與 sh shim 認得外層，不再擋下請求（[#284](https://github.com/chrischeng-c4/rush/issues/284)）。延續 GitHub [#23](https://github.com/chrischeng-c4/rush/issues/23)、[#24](https://github.com/chrischeng-c4/rush/issues/24) | 001、007、019 |
 | [021](021-agent-pipelines.md) | P0 | 檔案搜尋、glob、xargs 與 JSON 管線 | 已在本機驗證常見管線，保留原生 CLI | 003a、003c、005、006、019 |
 | [022 Agent](022-agent-diagnostics.md) | P0 | Agent 的錯誤訊息 | 選用實驗。預設相容，尚未量到修正成功率差異 | 008、011 |
 | [023](023-partial-pipeline-fusion.md) | P0 | 優先整條合併，保留必要的管線邊界 | 已在本機驗證整條、局部及多組合併 | 009、021 |

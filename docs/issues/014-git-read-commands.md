@@ -89,6 +89,19 @@ bare repo 沒有工作目錄，不檢查同名的檔案。
 
 `medium`、`full`、`fuller` 的內文每行縮排四格，空行也印四個空格；去掉行尾空白與開頭的空行，Tab 展開到 8 的倍數。`short` 印出標題的每一行，不展開 Tab。沒有內文，或有 Tab 的那一行含非 ASCII 字元或控制字元（例如終端色碼）時，交給官方 git。
 
+### 工作目錄的判斷（[#285](https://github.com/chrischeng-c4/rush/issues/285)）
+
+rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.worktree` 可以指到別的地方，rush 原本不看這個設定，`git add` 會把錯的檔案內容加入 index，狀態是 0。現在先確認兩者相同，不同就在產生任何效果之前交給官方 git。這個檢查在開啟 repo 時做，所以讀取和寫入的命令都適用。規則由官方 git 2.54 的行為歸納：
+
+- 相對路徑從 git 目錄算起，symlink 要解開後再比較。指到同一個資料夾時由 rush 執行；submodule 都是這樣。
+- 指到別的資料夾、不存在的路徑、檔案或空的值，交給官方 git（`config-core-worktree`）。只寫名稱、沒有 `=` 時，官方 git 會報錯，rush 當成讀不懂的設定檔（`config-file`）。
+- 只看 repo 自己的設定檔。官方 git 不看全域與系統設定裡的 `core.worktree`。
+- linked worktree 不看 `core.worktree` 和 `core.bare` 的值，工作目錄就是它自己的資料夾。
+- 不是 linked worktree，而 `core.bare` 是 true 時，`.git` 旁邊的資料夾不是工作目錄。git 目錄叫 `.git`，或值是 rush 不認得的寫法（例如 `2`）時，交給官方 git（`bare`）。`.git` 是檔案、指到 `.bare` 之類的 bare repo 時（常見的多 worktree 配置），當成 bare repo 執行：`log`、`branch`、`worktree list` 等由 rush 處理，需要工作目錄的命令交給官方 git。
+- bare repo 又設定了 `core.worktree` 時交給官方 git，因為它會印警告。
+- `.git` 是 symlink 時交給官方 git（`repository`）。rush 原本會略過它，改用外層的 repo，`git add` 因此寫到外層的 index。
+- `extensions.worktreeConfig`、`GIT_DIR`、`GIT_WORK_TREE` 和 `--work-tree` 原本就交給官方 git。
+
 ## 風險
 
 - **`git diff` 與 `git log` 的輸出很細**：`diff` 受 `diff.*` 設定、`.gitattributes`（textconv、diff driver）、rename 偵測、`--stat` 寬度（非終端機時的預設寬度）影響。`log` 受 `--pretty`、`--format` 的占位符、日期格式、`log.decorate`、`log.showSignature` 影響。只要有一個設定沒有被考慮，輸出就不同。

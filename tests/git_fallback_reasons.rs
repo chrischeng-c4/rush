@@ -267,6 +267,9 @@ fn each_reason_is_named() {
             "config-abbrev",
         ),
         ("filter.x.clean", "cat", "add .", "config-filter"),
+        ("core.worktree", "../..", "add .", "config-core-worktree"),
+        ("core.worktree", "none", "log", "config-core-worktree"),
+        ("core.bare", "true", "log", "bare"),
     ];
     for (key, value, command, reason) in cases {
         let f = Fixture::new();
@@ -275,6 +278,10 @@ fn each_reason_is_named() {
         let want = [format!("{name} {reason}")];
         assert_eq!(reason_of(&f, &format!("git {command}")), want, "{key}");
     }
+    // the folder of the `.git`, as in a submodule
+    let f = Fixture::new();
+    f.config("core.worktree", "..");
+    assert!(reason_of(&f, "git status --short").is_empty());
     // the output is no terminal, so `auto` changes nothing and rush keeps the command
     let f = Fixture::new();
     f.config("column.ui", "auto");

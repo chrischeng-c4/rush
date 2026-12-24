@@ -174,10 +174,10 @@ When native git gives a command to the official git, the client sends one more d
 | `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
-| `bare`, `hook`, `attributes` | A bare repository; a hook that git must run; a `.gitattributes` rule that can change the result |
+| `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree`, `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, `receive.*` or `transfer.*`); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
 | `panic` | A fault in native git |
 
 ### Records of one tool request
@@ -187,7 +187,7 @@ Claude Code starts one tool request through several shells, and each start of ru
 | `layer` | Process | Record |
 |---|---|---|
 | `request` | `rush-agent`, or a `zsh` or `bash` shim when `CLAUDE_CODE_SHELL_PREFIX` does not name rush, that gets the command of a tool request. Also the shim that `rush-agent` hands it to when no outer shell set the bypass: same PID, so still one request | One for each request |
-| `outer` | The `zsh` or `bash` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell; the `bash` shim looks at it with its usual rules | At most one for each request |
+| `outer` | The `zsh`, `bash` or `sh` shim that only starts `rush-agent`. It restores the working directory. The `zsh` shim always gives it to the login shell. The `bash` and `sh` shims do so when [the whole text is known](issues/020-claude-prefix-fallbacks.md#2026-12-24外層是-bash-或-sh284), and look at any other text with their usual rules | At most one for each request |
 | `bypass` | A shim that sees `RUSH_SHIM_BYPASS=1`. Mostly the second half of a fallback, when `SHELL` is the shim | None, or one or more |
 | absent | All other starts: a hook, the status line, a script, a shim that a tool starts, and every client before this field | |
 
