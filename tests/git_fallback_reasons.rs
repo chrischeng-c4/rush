@@ -11,6 +11,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use common::daemon::wait_for_reply;
 use common::{run_in, Out, RUSH};
 
 const GIT: &str = "/usr/bin/git";
@@ -87,14 +88,16 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let daemon = Daemon(child);
-        wait(|| self.stats(&["--json"]).contains("\"active_commands\""));
+        let mut daemon = Daemon(child);
+        wait_for_reply(&mut daemon.0, &self.daemon);
         daemon
     }
 
     fn stats(&self, args: &[&str]) -> String {
         let args = [&["stats", "--dir", self.daemon.to_str().unwrap()], args].concat();
-        self.run(RUSH, &args, &[]).stdout
+        let out = self.run(RUSH, &args, &[]);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        out.stdout
     }
 
     /// The counts as `command reason count`, sorted.
