@@ -785,6 +785,25 @@ mod tests {
         let long = "../a%zz é/".repeat(200_000);
         assert!(Url::join(&long, "http://example.com/").is_some());
         assert!(Url::parse(&format!("http://{}/", "a.".repeat(500_000))).is_some());
+        // The time of the system ICU grows with the square of the length.
+        let labels = format!("http://{}/", "ü.".repeat(400_000));
+        assert_eq!(Url::parse(&labels), None);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    /// Node refuses more than 16,384 bytes, counted after percent-decoding, but only when
+    /// they are not all ASCII.
+    #[test]
+    fn a_host_that_is_not_ascii_has_a_limit() {
+        let ok = |label: &str, bytes: usize| {
+            let end = bytes - label.len() * (bytes / label.len());
+            let host = label.repeat(bytes / label.len()) + &"a".repeat(end);
+            Url::parse(&format!("http://{host}/")).is_some()
+        };
+        assert!(ok("ü.", 16384));
+        assert!(!ok("ü.", 16385));
+        assert!(ok("a.", 100_000));
+        assert!(Url::parse(&format!("http://{}/", "%C3%BC.".repeat(5461))).is_some());
+        assert!(Url::parse(&format!("http://{}/", "%C3%BC.".repeat(5462))).is_none());
     }
 }

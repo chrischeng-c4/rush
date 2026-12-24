@@ -142,6 +142,8 @@ const DOMAINS = [
   'https://sub.co.jp/', 'https://a.sub.co.jp/', 'https://www.googleadservices.com/x', 'chrome-extension://abcdefgh/page.html',
   'data:text/html,https://www.facebook.com/', 'blob:https://www.facebook.com/1', 'about:blank', 'https://amazonaws.com/',
   'https://bucket.s3.amazonaws.com/x', 'https://d1.cloudfront.net/x', 'https://1.2.3.4/', 'https://u:p@h/',
+  'http://1.2.3../', 'http://1.2.3.4../', 'http://256.1.1.1../', 'http://a.b.1../', 'http://x.0x../', 'http://x.0x1f../',
+  'http://a.1b../', 'http://a.0xg../', 'http://a.example.com../',
 ];
 
 if (random) {

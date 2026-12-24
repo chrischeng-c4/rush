@@ -68,5 +68,14 @@
 {"url":"https://bucket.s3.amazonaws.com/x","rootDomain":"amazonaws.com","entity":{"name":"Amazon Web Services","homepage":"https://aws.amazon.com/s3/","category":"other"}},
 {"url":"https://d1.cloudfront.net/x","rootDomain":"cloudfront.net","entity":null},
 {"url":"https://1.2.3.4/","rootDomain":"1.2.3.4","entity":null},
-{"url":"https://u:p@h/","rootDomain":"h","entity":null}
+{"url":"https://u:p@h/","rootDomain":"h","entity":null},
+{"url":"http://1.2.3../","rootDomain":"1.2.3..","entity":null},
+{"url":"http://1.2.3.4../","rootDomain":"1.2.3.4..","entity":null},
+{"url":"http://256.1.1.1../","rootDomain":"256.1.1.1..","entity":null},
+{"url":"http://a.b.1../","rootDomain":"a.b.1..","entity":null},
+{"url":"http://x.0x../","rootDomain":"x.0x..","entity":null},
+{"url":"http://x.0x1f../","rootDomain":"x.0x1f..","entity":null},
+{"url":"http://a.1b../","rootDomain":"a.1b","entity":null},
+{"url":"http://a.0xg../","rootDomain":"a.0xg","entity":null},
+{"url":"http://a.example.com../","rootDomain":"example.com","entity":null}
 ]

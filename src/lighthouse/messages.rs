@@ -361,8 +361,14 @@ mod tests {
         for (locale, count) in [("en-US", 1284), ("zh-TW", 1274)] {
             let catalog = Catalog::load(locale).unwrap();
             assert_eq!(catalog.all().count(), count, "{locale}");
+            let cases = unit_cases("messages.json");
             for (id, message) in catalog.all() {
-                if !message.contains(['{', '\\']) {
+                if message.contains(['{', '\\']) {
+                    let recorded = cases.iter().any(|case| {
+                        case.get_str("locale") == Some(locale) && case.get_str("id") == Some(id)
+                    });
+                    assert!(recorded, "{locale}: no case of {id}");
+                } else {
                     let got = catalog.format(id, &[]).unwrap();
                     assert_eq!(got.as_deref(), Some(message), "{id}");
                 }
@@ -385,6 +391,35 @@ mod tests {
         // `LighthouseError` always gives this one.
         assert_eq!(format("a", &[value("errorCode")]).as_deref(), Ok("a"));
         assert!(format("{x, number, bytes}", &[value("x")]).is_err());
+    }
+
+    /// The results of `String()` in Node.
+    #[test]
+    fn a_number_without_a_format_is_that_of_javascript() {
+        for (n, want) in [
+            (404.0, "404"),
+            (0.5, "0.5"),
+            (-0.0, "0"),
+            (1e21, "1e+21"),
+            (-1.5e21, "-1.5e+21"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (1e-6, "0.000001"),
+            (1.5e-7, "1.5e-7"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            let values = [("x".to_string(), Json::Float(n))];
+            assert_eq!(format("{x}", &values).as_deref(), Ok(want));
+        }
+    }
+
+    #[test]
+    fn an_error_has_the_message_as_official_prints_it() {
+        assert_eq!(
+            format("it's {x}", &[]).unwrap_err(),
+            "ICU Message \"it''s {x}\" contains a value reference (\"x\") that wasn't provided"
+        );
     }
 
     /// The results of `Intl.NumberFormat` in Node.
