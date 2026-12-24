@@ -1090,7 +1090,19 @@ fn emit_status_branch_header(
             if let (Some(remote), Some(merge)) =
                 (repo.config.get(&remote_key), repo.config.get(&merge_key))
             {
-                let merge_short = merge.strip_prefix("refs/heads/").unwrap_or(merge);
+                // `remote.<name>.fetch` says where the upstream is; rush knows the usual place.
+                let merge_short = merge.strip_prefix("refs/heads/")?;
+                let fetch_key = format!("remote.{remote}.fetch");
+                let usual = format!("+refs/heads/*:refs/remotes/{remote}/*");
+                let repeated = &repo.config.repeated;
+                if repeated.contains(&remote_key)
+                    || repeated.contains(&merge_key)
+                    || (remote != "."
+                        && (repeated.contains(&fetch_key)
+                            || repo.config.get(&fetch_key) != Some(usual.as_str())))
+                {
+                    return None;
+                }
                 let upstream_ref = if remote == "." {
                     merge.to_string()
                 } else {

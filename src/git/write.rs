@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::git::config::{
-    has_executable_hook, has_risky_gitattributes, parse_bool, EnvView, GitConfig,
+    has_executable_hook, has_risky_gitattributes, is_blank, parse_bool, EnvView, GitConfig,
 };
 use crate::git::fallback::{gate, stage};
 use crate::git::index::{GitIndex, IndexEntry};
@@ -314,17 +314,15 @@ fn resolve_identity(
             "GIT_COMMITTER_DATE",
         )
     };
-    // For git a space that is not ASCII is a character of the name.
-    let is_blank = |s: &str| s.trim_ascii().is_empty();
     let name = env
         .get(name_env)
-        .filter(|s| !is_blank(s))
+        .filter(|s| !s.trim_matches(is_blank).is_empty())
         .or_else(|| repo.config.get("user.name").map(|s| s.to_string()))?;
     let email = env
         .get(email_env)
-        .filter(|s| !is_blank(s))
+        .filter(|s| !s.trim_matches(is_blank).is_empty())
         .or_else(|| repo.config.get("user.email").map(|s| s.to_string()))?;
-    if is_blank(&name) || is_blank(&email) {
+    if name.trim_matches(is_blank).is_empty() || email.trim_matches(is_blank).is_empty() {
         return None;
     }
     let (ts, tz) = if let Some(raw_date) = env.get(date_env).filter(|s| !s.trim().is_empty()) {
@@ -1447,7 +1445,7 @@ enum WorktreeBranchAction {
 
 fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
     if let Some(v) = repo.config.get("branch.autosetupmerge") {
-        let low = v.trim_ascii().to_ascii_lowercase();
+        let low = v.trim_matches(is_blank).to_ascii_lowercase();
         if !matches!(
             low.as_str(),
             "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
@@ -1456,7 +1454,7 @@ fn has_custom_auto_setup_config(repo: &GitRepo) -> bool {
         }
     }
     if let Some(v) = repo.config.get("branch.autosetuprebase") {
-        let low = v.trim_ascii().to_ascii_lowercase();
+        let low = v.trim_matches(is_blank).to_ascii_lowercase();
         if !matches!(low.as_str(), "never" | "") {
             return true;
         }
@@ -2362,15 +2360,6 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         return None;
     }
 
-    // Git can change the form of a letter that is not ASCII in an argument
-    // (`core.precomposeUnicode`), but not in the settings.
-    if gate(
-        positional.first().is_some_and(|remote| !remote.is_ascii()),
-        "arguments",
-    ) {
-        return None;
-    }
-
     stage("state");
     let cur_branch = match repo.store.read_head().ok()? {
         HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
@@ -2427,6 +2416,12 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         Some(u) => (u.to_string(), true),
         None => (remote_name.clone(), false),
     };
+    // Git can change the form of a letter that is not ASCII in an argument
+    // (`core.precomposeUnicode`), but not in the settings. The settings are left to git until
+    // the tracking ref gets all that git does with it (issue 259).
+    if !remote_name.is_ascii() || !remote_url.is_ascii() {
+        return None;
+    }
     // Git resolves a relative path from the top of the worktree.
     if !remote_url.starts_with("file://")
         && !remote_url.starts_with('/')
