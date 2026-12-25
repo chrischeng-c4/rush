@@ -399,7 +399,7 @@ fn what_rush_does_not_have_goes_to_the_shell() {
         return;
     };
     let scripts = [
-        "echo x >>n$$; trap 'echo e $?' ERR; false; echo a; wc -l <n$$; rm n$$",
+        ": >count; echo x >>count; trap 'echo e $?' ERR; false; echo a; wc -l <count",
         "trap 'echo d' DEBUG; true; echo a",
         "trap 'echo r' RETURN; f() { :; }; f; echo a",
         "f() { trap 'echo e' ERR; false; }; f; echo $?",
@@ -458,7 +458,11 @@ fn a_cancelled_call_ends() {
     };
     let mut bad = Vec::new();
     for mode in ALL {
-        for (signal, by_rush) in [(libc::SIGTERM, true), (libc::SIGINT, true)] {
+        // the shell itself first: what rush is compared with
+        for (signal, by_rush) in [libc::SIGTERM, libc::SIGINT]
+            .into_iter()
+            .flat_map(|signal| [(signal, false), (signal, true)])
+        {
             let pids_file = shells.env.fx.dir.join("pids");
             let _ = std::fs::remove_file(&pids_file);
             let script = format!(
@@ -481,7 +485,11 @@ fn a_cancelled_call_ends() {
             // the child is not reaped, so its group is still its own
             assert_eq!(unsafe { libc::kill(-(child.id() as i32), signal) }, 0);
             let status = wait(&mut child, &format!("{mode:?} signal {signal}"));
-            assert_eq!(common::code_or_signal(status), -signal, "{mode:?}");
+            assert_eq!(
+                common::code_or_signal(status),
+                -signal,
+                "{mode:?} rush={by_rush}"
+            );
             let left = if signal == libc::SIGTERM {
                 still_running_after(&jobs, Duration::from_secs(10))
             } else {
@@ -490,7 +498,9 @@ fn a_cancelled_call_ends() {
             };
             let expected = if signal == libc::SIGTERM { 0 } else { 2 };
             if left.len() != expected {
-                bad.push(format!("{mode:?} signal {signal}: still running: {left:?}"));
+                bad.push(format!(
+                    "{mode:?} rush={by_rush} signal {signal}: left: {left:?}"
+                ));
             }
             // our own background jobs
             for pid in running(&jobs) {
