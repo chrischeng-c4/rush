@@ -546,6 +546,11 @@ const SOURCE_MAX_FILES: u32 = 1000;
 const TRAVEL_MAX_DIRS: usize = 256;
 /// Command strings in command strings.
 const STRING_MAX_DEPTH: u32 = 4;
+
+thread_local! {
+    /// The judgement is in the second look of [`Guard::string_here`].
+    static ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+}
 const BRACE_MAX_WORDS: usize = 1000;
 
 type Parse = fn(&str) -> Result<Program, parser::ParseError>;
@@ -2246,12 +2251,20 @@ impl<'a> Guard<'a> {
     /// A string that starts where the command is. After a `cd` that is another directory,
     /// which only rush knows when it runs the command.
     fn string_here(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
+        // in such a look the directory is not known at any depth: two looks at each
+        // level would double with the depth
+        if ELSEWHERE.get() {
+            return self.string(text, this_shell, parse, true);
+        }
         let v = self.string(text, this_shell, parse, false);
         let elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
         if !(self.leaves || elsewhere) || matches!(v, Verdict::Deny(_)) {
             return v;
         }
-        v.join(match self.string(text, this_shell, parse, true) {
+        ELSEWHERE.set(true);
+        let moved = self.string(text, this_shell, parse, true);
+        ELSEWHERE.set(false);
+        v.join(match moved {
             Verdict::Deny(why) => Verdict::Runtime(why),
             moved => moved,
         })
@@ -2685,7 +2698,12 @@ impl<'a> Guard<'a> {
         }
         // in a trap, a value is known only when it runs
         if !self.trap && words.contains(&None) {
-            for reading in self.values.readings(source) {
+            // each reading is judged with the input of the command
+            let input = match &*self.input.borrow() {
+                Input::Here(here) => here.text.len(),
+                _ => 0,
+            };
+            for reading in self.values.readings(source, input) {
                 let judged = self
                     .shell_of_input(&reading)
                     .join(self.words(&reading, false));
@@ -2697,7 +2715,8 @@ impl<'a> Guard<'a> {
                     v => v,
                 });
             }
-            if values::over() {
+            // past a limit, only what a value can make a guarded command is denied
+            if values::over() && may_be_made(&self.values.texts(source)) {
                 v = v.join(Verdict::Runtime(
                     "the command has too many combinations of variable values to check them all; \
                      write the words literally"
@@ -3095,7 +3114,28 @@ pub fn completes_command(set: &str, command: &str) -> bool {
     let own = own.into_inner();
     let combined = format!("{set} {command}");
     any_reading(&combined, true, |text| {
-        adds_to_a_rule(text, &own).then_some(())
+        adds_to_a_rule(text, |word| !own.contains(word)).then_some(())
+    })
+    .is_some()
+}
+
+/// True if the values can make a guarded command of the words of a command: `own` is the
+/// fixed text of the words, `values` what can be added to it.
+fn may_be_made((own, values): &(String, String)) -> bool {
+    // a value that is a guarded command, or a guarded name, on its own
+    if any_reading(values, true, |text| guarded_in(text, true)).is_some() {
+        return true;
+    }
+    let from_values = RefCell::new(HashSet::new());
+    any_reading(values, true, |text| {
+        let mut set = from_values.borrow_mut();
+        set.extend(word_list(text).into_iter().map(String::from));
+        set.extend(plus_words(text).map(String::from));
+        None::<()>
+    });
+    let from_values = from_values.into_inner();
+    any_reading(&format!("{values} ; {own}"), true, |text| {
+        adds_to_a_rule(text, |word| from_values.contains(word)).then_some(())
     })
     .is_some()
 }
@@ -3187,8 +3227,8 @@ const MULTI_WORD: &[&[&[Need]]] = {
     ]
 };
 
-/// True if `text` has all the words of a rule, and one of them is not in `own`.
-fn adds_to_a_rule(text: &str, own: &HashSet<String>) -> bool {
+/// True if `text` has all the words of a rule, and `adds` is true for one of them.
+fn adds_to_a_rule(text: &str, adds: impl Fn(&str) -> bool) -> bool {
     let words: HashSet<&str> = word_list(text).into_iter().collect();
     let plus: Vec<&str> = plus_words(text).collect();
     MULTI_WORD.iter().any(|rule| {
@@ -3198,7 +3238,7 @@ fn adds_to_a_rule(text: &str, own: &HashSet<String>) -> bool {
             for need in part.iter() {
                 let mut take = |word: &str| {
                     found = true;
-                    added |= !own.contains(word);
+                    added |= adds(word);
                 };
                 match need {
                     Need::Word(w) => words.get(w).into_iter().for_each(|w| take(w)),
@@ -3799,7 +3839,6 @@ mod tests {
             api DELETE delete -X -XDELETE --method repo project --yes graphql mutation \
             deleteRepository projectDestroy";
         let words: Vec<&str> = words.split_whitespace().collect();
-        let none = std::collections::HashSet::new();
         // no rule needs more than four words
         let mut texts = vec![(String::new(), 0)];
         for _ in 0..4 {
@@ -3813,7 +3852,7 @@ mod tests {
             for (text, _) in &texts {
                 assert_eq!(
                     super::guarded_in(text, false).is_some(),
-                    super::adds_to_a_rule(text, &none),
+                    super::adds_to_a_rule(text, |_| true),
                     "{text}"
                 );
             }

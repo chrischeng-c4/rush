@@ -17,20 +17,36 @@ const BUDGET: usize = 8192;
 /// How many bytes of words with values in them one judgement copies.
 const BYTES: usize = 4 << 20;
 
+/// How many words one judgement judges with values in them. Each word costs a look at what
+/// it names, and the combinations alone do not limit how many words each one has.
+const WORDS: usize = 20_000;
+
+/// So many bytes of the input of a command cost as much to judge as one word.
+const BYTES_A_WORD: usize = 32;
+
 thread_local! {
     static SPENT: Cell<usize> = const { Cell::new(0) };
+    static JUDGED: Cell<usize> = const { Cell::new(0) };
     static COPIED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A new judgement starts.
 pub(super) fn reset() {
     SPENT.set(0);
+    JUDGED.set(0);
     COPIED.set(0);
 }
 
-/// True if the judgement had more combinations than are tried.
+/// True if the judgement had more to try than it does.
 pub(super) fn over() -> bool {
-    SPENT.get() > BUDGET || COPIED.get() > BYTES
+    SPENT.get() > BUDGET || JUDGED.get() > WORDS || COPIED.get() > BYTES
+}
+
+/// Before a reading of `words` words, with `input` bytes of input, is judged: false if it
+/// is one too many.
+fn charge_judged(words: usize, input: usize) -> bool {
+    JUDGED.set(JUDGED.get().saturating_add(words + input / BYTES_A_WORD));
+    !over()
 }
 
 #[cfg(test)]
@@ -72,6 +88,25 @@ impl<'a> Values<'a> {
         }
     }
 
+    /// The text of the words of `source`, and the text that values can add to them.
+    pub fn texts(&self, source: &[Word]) -> (String, String) {
+        let (mut own, mut names) = (String::new(), Vec::new());
+        let mut values = String::new();
+        for word in source {
+            texts_of(word, &mut own, &mut values, &mut names);
+            own.push(' ');
+        }
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            for value in self.of(name) {
+                values.push_str(value);
+                values.push(' ');
+            }
+        }
+        (own, values)
+    }
+
     fn has_values(&self) -> bool {
         let own = !self.found().is_empty();
         own || self.outer.is_some_and(Values::has_values)
@@ -101,7 +136,7 @@ impl<'a> Values<'a> {
 
     /// The words with the values in them, once for each combination. Nothing if no value
     /// is known. As in bash, a value without quotes is split at blanks.
-    pub fn readings(&self, source: &[Word]) -> Vec<Vec<Option<String>>> {
+    pub fn readings(&self, source: &[Word], input: usize) -> Vec<Vec<Option<String>>> {
         if !ON.get() {
             let more = self.has_values() || source.iter().any(|w| has_other(w));
             WANTED.set(WANTED.get() || more);
@@ -148,8 +183,9 @@ impl<'a> Values<'a> {
             let bytes = pick()
                 .flatten()
                 .map(|w| 1 + w.as_ref().map_or(0, String::len));
-            if !charge_bytes(bytes.sum()) {
-                return Vec::new();
+            // the readings so far are judged all the same
+            if !charge_judged(pick().flatten().count(), input) || !charge_bytes(bytes.sum()) {
+                break;
             }
             readings.push(pick().flatten().cloned().collect());
         }
@@ -291,6 +327,35 @@ impl Fields {
 
     fn words(self) -> Vec<Option<String>> {
         self.done.into_iter().chain(self.open).map(Some).collect()
+    }
+}
+
+/// The fixed text of `parts`, the text of their other values (`${X:-word}`), and the
+/// names of the variables in them.
+fn texts_of<'w>(
+    parts: &'w [Part],
+    own: &mut String,
+    values: &mut String,
+    names: &mut Vec<&'w str>,
+) {
+    for part in parts {
+        match part {
+            Part::Lit(text) | Part::Quoted(text) => own.push_str(text),
+            Part::DQ(inner) => texts_of(inner, own, values, names),
+            Part::Param(param) => {
+                names.push(&param.name);
+                if let ParamOp::Default { word, .. }
+                | ParamOp::Assign { word, .. }
+                | ParamOp::Alt { word, .. } = &param.op
+                {
+                    let mut other = String::new();
+                    texts_of(word, &mut other, values, names);
+                    values.push_str(&other);
+                    values.push(' ');
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -667,7 +732,8 @@ mod tests {
 
     #[test]
     fn many_references_in_one_word_count() {
-        let script = format!("A='a b'; A=c; git log {}", "$A".repeat(4000));
+        // a value can make a guarded command, so the limit is a reason to deny
+        let script = format!("A='a b'; A=--force; git push {}", "$A".repeat(4000));
         let (verdict, spent) = judged(&script);
         assert!(verdict != Verdict::Allow, "{verdict:?}");
         assert!(spent > BUDGET && spent <= BUDGET * 2, "{spent}");
@@ -682,11 +748,12 @@ mod tests {
     /// The size of the values is the work, not only the number of references.
     #[test]
     fn long_values_end_at_the_limit_of_bytes() {
-        let a = format!("A='{}'", "a ".repeat(5000));
+        // a value can make a guarded command, so the limit is a reason to deny
+        let a = format!("A='{}--force'", "a ".repeat(5000));
         for script in [
-            format!("{a}; git log{}", " $A".repeat(5000)),
-            format!("{a}; git log {}", "$A".repeat(5000)),
-            format!("{a}; {}", "git log $A; ".repeat(3000)),
+            format!("{a}; git push{}", " $A".repeat(5000)),
+            format!("{a}; git push {}", "$A".repeat(5000)),
+            format!("{a}; {}", "git push $A; ".repeat(3000)),
         ] {
             let (verdict, _) = judged(&script);
             assert!(verdict != Verdict::Allow, "{verdict:?}");
@@ -787,7 +854,7 @@ mod tests {
         let values = super::Values::new(Some(&prog), None);
         let mut readings = 0;
         super::super::any_simple(&prog, &mut |words, _| {
-            readings = readings.max(values.readings(words).len());
+            readings = readings.max(values.readings(words, 0).len());
             false
         });
         assert_eq!(readings, 2);
@@ -805,7 +872,11 @@ mod tests {
         let values = super::Values::new(Some(&prog), None);
         let mut made = 0;
         super::super::any_simple(&prog, &mut |words, _| {
-            made += values.readings(words).iter().map(Vec::len).sum::<usize>();
+            made += values
+                .readings(words, 0)
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
             false
         });
         made
