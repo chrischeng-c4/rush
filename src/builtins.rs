@@ -261,14 +261,24 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
         "wait" => {
             io.flush();
             if args.is_empty() {
+                // zsh waits for one job after the other. A signal ends the wait for one
+                // job only, and the status is that of the last job that it waited for.
+                let mut st = 0;
                 for pid in sh.jobs.clone() {
-                    if let Err(sig) = sh.wait_job(pid) {
-                        trap_inside_wait(sh)?;
-                        // zsh most often gives 0 for a `wait` with no argument
-                        return Ok(if sh.opts.zsh { 0 } else { 128 + sig });
+                    let over = signal::has_ended(pid);
+                    match sh.wait_job(pid) {
+                        Ok(_) if !over => st = 0,
+                        Ok(_) => {}
+                        Err(sig) => {
+                            trap_inside_wait(sh)?;
+                            if !sh.opts.zsh {
+                                return Ok(128 + sig);
+                            }
+                            st = 128 + sig;
+                        }
                     }
                 }
-                return Ok(0);
+                return Ok(st);
             }
             let mut st = 0;
             for a in args {

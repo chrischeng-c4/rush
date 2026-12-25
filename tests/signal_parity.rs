@@ -353,8 +353,8 @@ fn set_with_words_that_look_like_monitor_stays_in_rush() {
             "set -- -items; echo $1",
             "set -- -m --x; echo $1 $2",
             "set a -m; echo $2",
-            "set -e -o pipefail -- -monitor; echo $1",
-            "set -o pipefail; set -- monitor; echo $1",
+            "set -e -o noglob -- -monitor; echo $1",
+            "set -o noglob; set -- monitor; echo $1",
         ],
     );
     // zsh has another rule for `-`
@@ -368,6 +368,7 @@ fn set_with_words_that_look_like_monitor_stays_in_rush() {
             "set -o monitor; echo a",
             "set -eo monitor; echo a",
             "set -o pipefail -m; echo a",
+            "set -o -e -m; echo a",
             "command set -m; echo a",
         ] {
             let (_, _, route) = shells.run(mode, true, script, None);

@@ -140,7 +140,7 @@ zsh 自己收到 signal：
 `wait` 收到有 trap 的 signal 時立刻返回，然後執行 trap：
 
 - bash、sh：狀態是 128 加 signal 編號。
-- zsh：`wait $pid` 相同；沒有參數的 `wait` 狀態是 0。zsh 自己的結果不固定（同一個指令有時是 0、有時是 128 加編號、有時等到工作做完），Rush 用最常見的一種。
+- zsh：`wait $pid` 相同。沒有參數的 `wait` 依順序一個一個等工作：signal 只結束當下這一個工作的等待，跑完 trap 後接著等下一個還沒結束的工作，被中斷的那個不再等。狀態是最後一次實際等待的結果：被中斷是 128 加編號，否則 0；已經結束的工作不影響狀態。所以只有一個工作時是 128 加編號，立刻返回；有兩個時等第二個做完，狀態 0。
 
 有 `EXIT` trap 的 shell 收到會結束它的 signal：
 
@@ -160,7 +160,7 @@ bash、sh 在函式和 `source` 之外的 `return` 印錯誤訊息、狀態 1，
 
 還不相同的：
 
-- bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束；有 `EXIT` trap 時馬上執行 trap，這時指令可能還在執行。只把 INT 送給 shell 才會遇到，送給整個 process group 時指令也收到。
+- bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束；有 `EXIT` trap 時馬上執行 trap，這時指令可能還在執行。送給整個 process group（在終端按 Ctrl-C）時也一樣：指令收到 INT 後可能先清理再結束，bash、zsh 等它做完，Rush 不等，`EXIT` trap 可能和指令的清理同時執行。
 - zsh 的函式裡，trap 的 `return 3` 狀態是 0；Rush 是 3。
 - bash、sh 在 `ABRT`、`EMT`、`SEGV` 等錯誤類 signal 結束前也執行 `EXIT` trap；Rush 不執行。
 - 啟動時忽略的 signal，原本的 shell 在 `trap`、`trap -p` 列成 `trap -- '' INT`（背景工作裡也一樣）；Rush 不列。

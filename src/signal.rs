@@ -449,6 +449,15 @@ pub fn unshrug(signal: i32) {
 
 extern "C" fn on_child(_: libc::c_int) {}
 
+/// Whether the child `pid` has ended. It does not reap the child.
+pub fn has_ended(pid: i32) -> bool {
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+
 /// Sleep until the child `pid` has ended (or has stopped, with `stopped`), or one of `signals`
 /// has arrived. It does not reap the child. None of them is lost between the look and the
 /// sleep: they are blocked but during the sleep.
