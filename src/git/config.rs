@@ -361,7 +361,7 @@ impl GitConfig {
                 _ => None,
             };
             self.has_include_if |= matches!(condition, Some(Some(_)));
-            let value = has_value.then(|| val.clone());
+            let value = (has_value && condition.is_some()).then(|| val.clone());
             if self.entries.insert(full_key.clone(), val).is_some() {
                 self.repeated.insert(full_key);
             }
