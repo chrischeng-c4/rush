@@ -150,6 +150,10 @@ pub struct Shell {
     /// Those that got another action while they run.
     replaced_traps: u32,
     pub cmdsub_ran: bool,
+    /// Set for the one command of `$( )`: native git may only read (issue 222).
+    pub git_reads_only: bool,
+    /// With `git_reads_only`: a redirection takes standard output from the substitution.
+    pub git_output_moved: bool,
     /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
     pub reset_sigs: bool,
@@ -257,6 +261,8 @@ impl Shell {
             repeat_traps: 0,
             replaced_traps: 0,
             cmdsub_ran: false,
+            git_reads_only: false,
+            git_output_moved: false,
             pid: unsafe { libc::getpid() },
             reset_sigs: false,
             optoff: 0,
@@ -559,14 +565,15 @@ impl Shell {
 
     /// An in-process tool stands in for the system program only when the name
     /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
-    pub fn git_usable(&mut self, arg0: &str) -> bool {
+    pub fn git_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
         if !self.opts.tools {
             return false;
         }
         let resolved = if arg0.contains('/') {
             Some(arg0.to_string())
         } else {
-            self.resolve("git")
+            // a temporary `PATH` of the command comes first
+            self.command_path("git", temp)
         };
         // The official test suite puts its own `git` first (028 section 7.2); no effect
         // in a release build.
@@ -1048,6 +1055,8 @@ impl Shell {
     /// The redirections of the command that the hangup stopped must be undone.
     pub(crate) fn hang_up(&mut self) -> ! {
         signal::take_hangup();
+        // the trap is a part of the script like any other
+        self.git_reads_only = false;
         if let Some(fds) = self.replaced.first() {
             for (fd, copy) in (0..).zip(fds) {
                 match copy {
@@ -2455,7 +2464,9 @@ impl Shell {
                 l => Ok(l),
             };
         }
-        if let Some(body) = self.funcs.get(argv[0].as_str()).cloned() {
+        // `$(command git …)` comes here without `command`, and so without a function
+        let function = (!self.git_reads_only).then(|| self.funcs.get(argv[0].as_str()));
+        if let Some(body) = function.flatten().cloned() {
             let temp = self.push_temp(&sc.assigns)?;
             let saved = match self.apply_redirs(&sc.redirs, save) {
                 Ok(Some(s)) => s,
@@ -2666,7 +2677,7 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if self.git_usable(&argv[0]) {
+            if self.git_usable(&argv[0], &temp) {
                 let cwd = cwd_text();
                 let exported: Vec<(String, String)> = self
                     .vars
@@ -2680,7 +2691,15 @@ impl Shell {
                     // native git is not asked, so the reason of the command before is still set
                     crate::git::fallback::stage("bytes");
                 }
-                if let Some(res) = utf8
+                // Strict mode starts no `git`, so a write runs here as it does alone.
+                let strict = std::env::var_os("RUSH_TOOL_STRICT").is_some();
+                let gate = (self.git_reads_only && !strict)
+                    .then(|| crate::git::substitution_gate(&argv))
+                    .flatten();
+                if let Some(reason) = gate {
+                    crate::git::fallback::stage(reason);
+                }
+                if let Some(res) = (utf8 && gate.is_none())
                     .then(|| crate::git::try_run_git(&argv, &cwd, &exported, &temp))
                     .flatten()
                 {
@@ -2694,9 +2713,7 @@ impl Shell {
                         saved,
                     );
                 }
-                if std::env::var_os("RUSH_TOOL_STRICT").is_some()
-                    && !rush_external_enabled(&self.vars, &temp)
-                {
+                if strict && !rush_external_enabled(&self.vars, &temp) {
                     sys::err_raw("rush: git: not an in-process form");
                     self.restore_stdin(keep0);
                     self.restore(saved);
@@ -2982,7 +2999,13 @@ impl Shell {
         const SYNC_LIMIT: usize = 16 * 1024;
         #[cfg(not(target_os = "macos"))]
         const SYNC_LIMIT: usize = 4096;
-        if mode == Mode::NoWait && stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT {
+        // In `$( )` only the pipe of the substitution is sure to have a reader. A write to
+        // another descriptor can end the process with SIGPIPE, which must not be the shell.
+        let may_end = self.git_reads_only
+            && (!stderr.is_empty() || self.git_output_moved && !stdout.is_empty());
+        if mode == Mode::NoWait
+            && (may_end || stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT)
+        {
             let pid = self.fork_job();
             if pid == 0 {
                 sys::write_all(1, stdout);
@@ -3473,8 +3496,8 @@ mod tests {
 
         // `search_path` empty component, `git_usable`, `tool_usable`
         let _ = Shell::search_path(":/bin", "sh");
-        let _ = sh.git_usable("git");
-        assert!(!sh.git_usable("/no/such/git"));
+        let _ = sh.git_usable("git", &[]);
+        assert!(!sh.git_usable("/no/such/git", &[]));
         assert!(!sh.tool_usable("definitely_not_installed_xyz"));
 
         // Job helpers: `find_job` empty, `fg`/`bg` errors, `signal_job` error, `hangup_jobs`

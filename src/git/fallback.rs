@@ -57,7 +57,7 @@ const COMMANDS: &str = "\
     upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree";
 
 /// The subcommand in the words after `git`: a name of the list, `other` or `none`.
-fn command(args: &[String]) -> &'static str {
+pub fn command(args: &[String]) -> &'static str {
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
