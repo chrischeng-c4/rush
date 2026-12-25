@@ -524,10 +524,13 @@ fn variables_that_the_command_does_not_read_are_no_reason_to_deny() {
 #[test]
 fn words_of_the_command_alone_are_no_reason_to_deny() {
     let c = Case::new("own-words");
-    fs::create_dir_all(c.path("start/scripts")).unwrap();
-    fs::write(c.path("start/scripts/check.sh"), "true\n").unwrap();
-    fs::write(c.path("start/build.sh"), "true\n").unwrap();
-    fs::write(c.path("start/words.txt"), "git clean\n").unwrap();
+    // the request can run in either directory
+    for dir in ["start", "work"] {
+        fs::create_dir_all(c.path(&format!("{dir}/scripts"))).unwrap();
+        fs::write(c.path(&format!("{dir}/scripts/check.sh")), "true\n").unwrap();
+        fs::write(c.path(&format!("{dir}/build.sh")), "true\n").unwrap();
+        fs::write(c.path(&format!("{dir}/words.txt")), "git clean\n").unwrap();
+    }
     let probe = c.inner("true");
     let probe = &probe[..probe.find("eval ").unwrap()];
     let values = [
