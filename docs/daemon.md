@@ -177,13 +177,14 @@ When native git gives a command to the official git, the client sends one more d
 - A command that rush runs itself sends nothing more. Without a daemon, or when the send fails, the command runs as before.
 - Only the first reason that stops rush is counted. A repository with `include` and `filter` settings counts as `config-include`, so to remove one reason can make another one appear.
 - Counted is that native git gave up. If there is then no `git` to run, the command is counted too. A script that rush runs is counted as well.
-- Not counted, because native git is never asked: a command in the interactive shell, a command substitution with only one git command (`x=$(git status)`, [#222](https://github.com/chrischeng-c4/rush/issues/222)), `command git`, `exec git`, and a `git` that another program starts, such as another shell, `env`, `xargs`, `find -exec`, `time`, `timeout` or `nohup`. The same for a command with an argument that has a byte that is not UTF-8. The same for a `git` at a path that rush does not take over. Strict mode (`RUSH_TOOL_STRICT`) runs no git and is not counted.
+- Not counted, because native git is never asked: a command in the interactive shell, `command git` (except as the only command of `$( )`, without `set -u` or `set -x`), `exec git`, and a `git` that another program starts, such as another shell, `env`, `xargs`, `find -exec`, `time`, `timeout` or `nohup`. The same for a command with an argument that has a byte that is not UTF-8. The same for a `git` at a path that rush does not take over. Strict mode (`RUSH_TOOL_STRICT`) runs no git and is not counted.
 - There is no time window. For a rate, compare two readings and check for a reset between them.
 
 | Reason | Meaning |
 |---|---|
 | `paused` | A native write that is off until it is fixed ([epic #193](https://github.com/chrischeng-c4/rush/issues/193)) |
 | `command` | Rush has no native form of the subcommand |
+| `substitution` | A write that rush does not run inside a command substitution with one command, except in strict mode ([014](issues/014-git-read-commands.md)) |
 | `global-option` | An option before the subcommand, such as `-c` |
 | `arguments` | An option or argument that the native form does not take, including most revisions that it does not resolve |
 | `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
@@ -191,9 +192,9 @@ When native git gives a command to the official git, the client sends one more d
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
 | `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `mailmap` | `log` or `show` would print a name that `.mailmap` can change, or git cannot read `.mailmap` ([014](issues/014-git-read-commands.md)) |
-| `git-env`, `external-env` | An environment variable of git that rush does not know; `RUSH_EXTERNAL=1` |
+| `git-env`, `external-env` | An environment variable of git that rush does not know; a relative `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `XDG_CONFIG_HOME` or `HOME`; `push` after `unset` of one of these or of `GIT_CONFIG_NOSYSTEM`; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `mailmap` (`mailmap.file` or `mailmap.blob`), `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read, or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
+| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `mailmap` (`mailmap.file` or `mailmap.blob`), `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, `safe.bareRepository`, two upstreams of the branch, a `remote./` setting, a `.git/remotes` or `.git/branches` file, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read or parse as git does (a `url` without a value, a CR inside a line), or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
 | `panic` | A fault in native git |
 
 ### Records of one tool request
