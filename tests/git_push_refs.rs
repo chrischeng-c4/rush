@@ -845,3 +845,114 @@ fn empty_url() {
         &cases(false, &[("git -C w config remote.p.url ''", "p main:z")]),
     );
 }
+
+/// Forms in which rush read another URL than git, or wrote where git refuses.
+#[test]
+fn urls_and_settings_that_git_reads_in_another_way() {
+    // `p` is a remote with the given line in the local config.
+    let section = |repos: &str, line: &str| -> &'static str {
+        format!("{repos}; printf '[remote \"p\"]\\n{line}\\n' >>w/.git/config").leak()
+    };
+    let tilde = "cp -R r.git x.git; mkdir 'w/~'; cp -R r.git 'w/~/x.git'
+        git -C w remote add p '~/x.git'";
+    check(
+        "url",
+        &cases(
+            false,
+            &[
+                (tilde, "p main:z"),
+                (tilde, "~/x.git main:z"),
+                // git ignores the settings of a remote whose name starts with `/`
+                (
+                    "cp -R r.git a.git; git -C w config \"remote.$PWD/a.git.url\" \"$PWD/r.git\"",
+                    "%/a.git main:z",
+                ),
+                // git skips the blanks before the first character of a value
+                (
+                    section(
+                        "cp -R r.git w/r.git; cp -R r.git 'w/  r.git'",
+                        "url = \"\"  r.git",
+                    ),
+                    "p main:z",
+                ),
+                // git keeps a CR that does not end a line
+                (
+                    section(
+                        "cp -R r.git ab.git; cp -R r.git \"$(printf 'a\\rb.git')\"",
+                        "url = ../a\\rb.git",
+                    ),
+                    "p main:z",
+                ),
+                // git fails on a `url` without a value
+                (section("cp -R r.git w/true", "url"), "p main:z"),
+                // git refuses a branch with two upstreams
+                (
+                    "git -C w config branch.main.merge refs/heads/other
+                    git -C w config --add branch.main.merge refs/heads/main",
+                    "",
+                ),
+            ],
+        ),
+    );
+}
+
+/// A `.git` that git does not take for a repository: git uses the one above it.
+#[test]
+fn a_broken_repository_below_a_good_one() {
+    let broken = "cp -R r.git o.git; mkdir w/sub; cp -R w/.git w/sub/.git
+        git config --file w/sub/.git/config remote.origin.url \"$PWD/o.git\"";
+    let head = format!("{broken}; echo 'ref: bogus/x' >w/sub/.git/HEAD");
+    let refs = format!(
+        "{broken}; git --git-dir=w/sub/.git pack-refs --all; mv w/sub/.git/refs w/sub/.git/gone"
+    );
+    let mut list = cases(
+        false,
+        &[
+            (head.leak(), "origin main:z"),
+            (refs.leak(), "origin main:z"),
+        ],
+    );
+    for case in &mut list {
+        case.dir = "w/sub";
+    }
+    check("nested", &list);
+}
+
+#[test]
+fn a_bare_repository_that_git_must_not_use() {
+    let setup = "git clone -q --bare --template= w c
+        git -C c remote set-url origin \"$PWD/r.git\"
+        git config --file global safe.bareRepository explicit";
+    let mut list = cases(false, &[(setup, "origin main:z")]);
+    list[0].dir = "c";
+    check("safe-bare", &list);
+}
+
+/// A variable that the shell removed does not name a config file any more.
+#[test]
+fn unset_variables_that_name_config_files() {
+    let name = format!("rush-push-{}-unset", std::process::id());
+    let tmp = TempDir(std::env::temp_dir().join(name));
+    let _ = fs::remove_dir_all(&tmp.0);
+    fs::create_dir_all(tmp.0.join("w")).unwrap();
+    // `~/.gitconfig`, which git reads without `GIT_CONFIG_GLOBAL`, sends the push to `o.git`.
+    sh(
+        &tmp.0,
+        ": >global
+        git init -q --template= --bare -b main r.git
+        cp -R r.git o.git
+        git config --file .gitconfig \"url.$PWD/o.git.insteadOf\" \"$PWD/r.git\"
+        cd w
+        git init -q --template= -b main
+        git commit -q --allow-empty -m c1
+        git remote add p \"${PWD%/w}/r.git\"",
+    );
+    let script = "cd w && unset GIT_CONFIG_GLOBAL && git push p main:z";
+    let (code, text) = run(&tmp.0, ".", common::RUSH, &["-c", script], true);
+    assert_eq!(code, 125, "{text}");
+    let (code, text) = run(&tmp.0, ".", common::RUSH, &["-c", script], false);
+    assert_eq!(code, 0, "{text}");
+    let refs = ["--git-dir=o.git", "for-each-ref", "--format=%(refname)"];
+    let (_, text) = run(&tmp.0, ".", &GIT, &refs, false);
+    assert!(text.contains("refs/heads/z"), "{text}");
+}
