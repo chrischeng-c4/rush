@@ -190,6 +190,8 @@ impl Daemon {
             .env_remove("GITHUB_ENTERPRISE_TOKEN")
             .env_remove("GH_CONFIG_DIR")
             .env_remove("GITLAB_TOKEN")
+            // the daemon also checks the program that gives a login
+            .env("RUSH_TEST_NATIVE_STUB_DIR", dir.join("fakebin"))
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .stdin(Stdio::null())
