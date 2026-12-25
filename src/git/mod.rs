@@ -75,6 +75,11 @@ impl GitRepo {
             let dot_git = dir.join(".git");
             if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
                 if meta.is_dir() {
+                    // A link to a branch with no commit is a `HEAD` to git, but `is_file`
+                    // follows it. The repository above is then not the one that git uses.
+                    if is_dangling_head(&dot_git) {
+                        return Err(());
+                    }
                     if dot_git.join("HEAD").is_file() && dot_git.join("objects").is_dir() {
                         let git_dir = std::fs::canonicalize(&dot_git).map_err(|_| ())?;
                         if canon_cwd.starts_with(&git_dir) {
@@ -152,10 +157,11 @@ impl GitRepo {
             }
 
             // Check bare repository
-            if dir.join("HEAD").is_file()
-                && dir.join("objects").is_dir()
-                && dir.join("refs").is_dir()
-            {
+            let head = dir.join("HEAD");
+            if is_dangling_head(dir) && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
+                return Err(());
+            }
+            if head.is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
                 let git_dir = std::fs::canonicalize(dir).map_err(|_| ())?;
                 let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
                 let place = Place {
@@ -193,6 +199,12 @@ impl GitRepo {
             }
         }
     }
+}
+
+/// Whether `HEAD` in `git_dir` is a symlink that leads to no file.
+fn is_dangling_head(git_dir: &Path) -> bool {
+    let head = git_dir.join("HEAD");
+    !head.is_file() && head.is_symlink()
 }
 
 fn load_config(place: &Place, env: &EnvView) -> Result<GitConfig, ()> {
@@ -307,6 +319,18 @@ pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
         "switch" | "checkout" | "commit" | "fetch" => true,
         "worktree" => first == Some("remove"),
         _ => false,
+    }
+}
+
+/// Why the one command of `$( )` does not run natively: there, native git only reads
+/// (issue 222). `None`: it reads, or it has no subcommand. Not asked in strict mode.
+pub fn substitution_gate(argv: &[String]) -> Option<&'static str> {
+    match fallback::command(argv.get(1..)?) {
+        "rev-parse" | "ls-files" | "ls-tree" | "branch" | "status" | "show" | "diff" | "log"
+        | "grep" | "none" => None,
+        "add" | "push" | "worktree" => Some("substitution"),
+        "commit" | "switch" | "checkout" | "fetch" => Some("paused"),
+        _ => Some("command"),
     }
 }
 

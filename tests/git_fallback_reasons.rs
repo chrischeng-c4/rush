@@ -394,6 +394,27 @@ fn the_state_of_the_repository_is_named() {
     f.config("core.sharedRepository", "group");
     assert_eq!(written(&f), ["status config-shared"]);
 
+    // settings that send `push` to git (issue 303)
+    let f = Fixture::new();
+    ok(&f, &["config", "remote./x.url", "y"]);
+    assert_eq!(reason_of(&f, "git push origin main"), ["push config-push"]);
+    let f = Fixture::new();
+    ok(
+        &f,
+        &["config", "--add", "branch.main.merge", "refs/heads/a"],
+    );
+    ok(
+        &f,
+        &["config", "--add", "branch.main.merge", "refs/heads/main"],
+    );
+    ok(&f, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    assert_eq!(reason_of(&f, "git push"), ["push config-push"]);
+    let f = Fixture::new();
+    assert_eq!(
+        reason_of(&f, "GIT_CONFIG_GLOBAL=none git status --short"),
+        ["status git-env"]
+    );
+
     let f = Fixture::new();
     ok(&f, &["config", "core.bare", "true"]);
     assert_eq!(reason_of(&f, "git status --short"), ["status bare"]);

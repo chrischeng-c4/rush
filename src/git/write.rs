@@ -2007,7 +2007,9 @@ fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult>
 // 5. `git fetch` & `git push` (local `file://` / bare repo paths only)
 // ===========================================================================
 
-fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
+/// The path that `url` names on this machine. Git resolves a relative path from the top of
+/// the worktree, which is not the directory of the rush process after `git -C`.
+fn resolve_local_remote_path(url: &str, top: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file://") {
         // Only local `file:///path` (no hostname). Git decodes `%XX` here, but not in a plain
         // path. Undecoded, it can be the name of another repository (issue 290).
@@ -2016,11 +2018,18 @@ fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    if url.contains("://") || url.contains(':') {
+    if url.is_empty() || url.contains("://") || url.contains(':') {
         // SSH / HTTPS / git:// / scp-like remote -> fallback to real git!
         return None;
     }
-    let p = PathBuf::from(url);
+    // Git expands `~`. Blanks at the start can be ones that git skips in a config value.
+    if url.starts_with(['~', ' ', '\t']) {
+        return None;
+    }
+    let mut p = PathBuf::from(url);
+    if p.is_relative() {
+        p = top?.join(p);
+    }
     if p.exists() {
         Some(p)
     } else {
@@ -2029,10 +2038,48 @@ fn resolve_local_remote_path(url: &str) -> Option<PathBuf> {
 }
 
 /// The URL that the argument `name` stands for, and whether `name` is a configured remote.
-fn local_remote_url(repo: &GitRepo, name: &str) -> (String, bool) {
-    match repo.config.get(&format!("remote.{name}.url")) {
-        Some(url) => (url.to_string(), true),
-        None => (name.to_string(), false),
+/// `None` if git takes the URL from `remotes/<name>` or `branches/<name>` (issue 303), or
+/// ignores the settings of `name`, as for one that starts with `/`.
+fn local_remote_url(repo: &GitRepo, name: &str) -> Option<(String, bool)> {
+    if let Some(url) = repo.config.get(&format!("remote.{name}.url")) {
+        if gate(name.starts_with('/'), "config-push") {
+            return None;
+        }
+        return Some((url.to_string(), true));
+    }
+    // A name with `/' has no such file.
+    let has_file = !name.contains('/')
+        && ["remotes", "branches"].iter().any(|dir| {
+            let file = repo.common_dir.join(dir).join(name);
+            file.symlink_metadata().is_ok()
+        });
+    if gate(has_file, "config-push") {
+        return None;
+    }
+    Some((name.to_string(), false))
+}
+
+/// Whether git takes `git_dir` for a repository, as far as rush can tell. Git also asks for
+/// `refs` and a valid `HEAD`, and reads the refs of a `commondir` in another place (issue 312).
+fn is_whole_repository(git_dir: &Path) -> bool {
+    has_valid_head(git_dir)
+        && git_dir.join("refs").is_dir()
+        && git_dir.join("commondir").symlink_metadata().is_err()
+}
+
+/// Whether `HEAD` is a symbolic ref below `refs/` or an object id.
+fn has_valid_head(git_dir: &Path) -> bool {
+    let head = git_dir.join("HEAD");
+    let to_ref = |target: &str| target.starts_with("refs/");
+    match std::fs::read_link(&head) {
+        Ok(link) => link.to_str().is_some_and(to_ref),
+        Err(_) => std::fs::read_to_string(&head).is_ok_and(|text| {
+            let text = text.trim_end();
+            match text.strip_prefix("ref:") {
+                Some(target) => to_ref(target.trim_start()),
+                None => text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()),
+            }
+        }),
     }
 }
 
@@ -2054,6 +2101,10 @@ fn open_local_remote_store(
     } else {
         return None;
     };
+    // Git passes over a repository that is not whole, and takes the next path or fails.
+    if gate(!is_whole_repository(&git_dir), "repository") {
+        return None;
+    }
     let cfg = GitConfig::load(&git_dir, env)?;
     let store = ObjectStore::new(git_dir.clone(), git_dir.clone()).ok()?;
     Some((git_dir, cfg, store))
@@ -2087,8 +2138,8 @@ pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitEx
         }
     }
 
-    let (remote_url, is_named_remote) = local_remote_url(repo, remote_name);
-    let remote_path = resolve_local_remote_path(&remote_url)?;
+    let (remote_url, is_named_remote) = local_remote_url(repo, remote_name)?;
+    let remote_path = resolve_local_remote_path(&remote_url, repo.work_tree.as_deref())?;
     let (_, _, remote_store) = open_local_remote_store(&remote_path, env)?;
 
     if is_named_remote {
@@ -2256,6 +2307,10 @@ fn push_target_is_plain(
         if key.starts_with("push.") && !(key == "push.default" && value == "simple") {
             return false;
         }
+        // Git warns about a remote whose name starts with `/`, and ignores it.
+        if gate(key.starts_with("remote./"), "config-push") {
+            return false;
+        }
         if key == "remote.pushdefault"
             || (key.starts_with("branch.") && key.ends_with(".pushremote"))
         {
@@ -2271,6 +2326,13 @@ fn push_target_is_plain(
         return false;
     }
     if positional.len() < 2 {
+        // Git refuses a branch with two upstreams.
+        let twice = |key: &str| {
+            cur_branch.is_some_and(|b| cfg.repeated.contains(&format!("branch.{b}.{key}")))
+        };
+        if gate(twice("remote") || twice("merge"), "config-push") {
+            return false;
+        }
         // No refspec: with `push.default=simple' git pushes the branch to its upstream of
         // the same name on the same remote, and refuses a branch without one.
         let Some(b) = cur_branch else {
@@ -2345,6 +2407,30 @@ fn has_altered_history(repo: &GitRepo) -> bool {
         || !matches!(repo.store.list_refs("refs/replace/"), Ok(refs) if refs.is_empty())
 }
 
+/// Whether git would push from this repository, with the settings that rush has read.
+fn push_source_is_plain(repo: &GitRepo, env: &EnvView) -> bool {
+    // Git passes over a broken `.git` and uses the repository above it.
+    let whole = has_valid_head(&repo.git_dir) && repo.common_dir.join("refs").is_dir();
+    let bare_refused = repo.work_tree.is_none()
+        && (repo.config.get("safe.barerepository")).is_some_and(|v| v != "all");
+    // `unset` removes a shell variable, but `env.get` then still finds the one that rush was
+    // started with.
+    let unset = !env.exported.is_empty()
+        && [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ]
+        .iter()
+        .any(|name| {
+            std::env::var_os(name).is_some()
+                && !env.exported.iter().chain(env.temp).any(|(k, _)| k == name)
+        });
+    !gate(!whole, "repository") && !gate(bare_refused, "config-push") && !gate(unset, "git-env")
+}
+
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
@@ -2378,6 +2464,9 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     }
 
     stage("state");
+    if !push_source_is_plain(repo, env) {
+        return None;
+    }
     let cur_branch = match repo.store.read_head().ok()? {
         HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
         HeadRef::Detached(_) => None,
@@ -2428,21 +2517,21 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         return None;
     }
 
-    let (remote_url, is_named_remote) = local_remote_url(repo, &remote_name);
+    let (remote_url, is_named_remote) = local_remote_url(repo, &remote_name)?;
     // Git can change the form of a letter that is not ASCII in an argument
     // (`core.precomposeUnicode`), but not in the settings. The settings are left to git until
     // the tracking ref gets all that git does with it (issue 259).
     if !remote_name.is_ascii() || !remote_url.is_ascii() {
         return None;
     }
-    // Git resolves a relative path from the top of the worktree.
+    // In a subdirectory, git can resolve a relative path from another place.
     if !remote_url.starts_with("file://")
         && !remote_url.starts_with('/')
         && repo.work_tree.as_ref() != Some(&repo.cwd)
     {
         return None;
     }
-    let remote_path = resolve_local_remote_path(&remote_url)?;
+    let remote_path = resolve_local_remote_path(&remote_url, repo.work_tree.as_deref())?;
     let (remote_git_dir, remote_cfg, remote_store) = open_local_remote_store(&remote_path, env)?;
 
     // Only push in-process to bare local remotes with no server-side hooks.
@@ -2558,6 +2647,15 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_remote_starts_at_the_top_of_the_worktree() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = resolve_local_remote_path("git", Some(&src));
+        assert_eq!(found, Some(src.join("git")));
+        assert_eq!(resolve_local_remote_path("git", None), None);
+        assert_eq!(resolve_local_remote_path("", Some(&src)), None);
+    }
 
     #[test]
     fn git_write_helpers_dates_tree_cmp_and_ignore_checks() {
@@ -2713,13 +2811,13 @@ mod tests {
             assert!(has_in_progress_state(&state_git), "marker {marker}");
             std::fs::remove_file(&p).unwrap();
         }
-        assert!(resolve_local_remote_path(&format!("file://{}", tmp.display())).is_some());
-        assert!(resolve_local_remote_path(tmp.to_str().unwrap()).is_some());
-        assert!(resolve_local_remote_path("/nonexistent/repo.git").is_none());
+        assert!(resolve_local_remote_path(&format!("file://{}", tmp.display()), None).is_some());
+        assert!(resolve_local_remote_path(tmp.to_str().unwrap(), None).is_some());
+        assert!(resolve_local_remote_path("/nonexistent/repo.git", None).is_none());
         // Git decodes `%XX` in a `file://` URL (issue 290).
-        assert!(resolve_local_remote_path("file:///tmp/p%41.git").is_none());
-        assert!(resolve_local_remote_path("https://github.com/a/b.git").is_none());
-        assert!(resolve_local_remote_path("git@github.com:a/b.git").is_none());
+        assert!(resolve_local_remote_path("file:///tmp/p%41.git", None).is_none());
+        assert!(resolve_local_remote_path("https://github.com/a/b.git", None).is_none());
+        assert!(resolve_local_remote_path("git@github.com:a/b.git", None).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
