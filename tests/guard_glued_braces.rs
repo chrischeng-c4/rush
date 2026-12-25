@@ -57,6 +57,31 @@ fn a_brace_after_a_word() {
     ]);
 }
 
+/// The `}` of a redirection ends the block too.
+#[test]
+fn a_brace_after_a_redirection() {
+    Env::new("glued-redirect").denied(&[
+        "{ echo >f} always { sudo true; }",
+        "{ >f} always { sudo true; }",
+        "{ echo 2>&1} always { sudo true; }",
+        "{ cat <<<b} always {sudo true}",
+        "{ echo >f} >g always { sudo true; }",
+        "{ echo >f} always { git push --force origin feat; }",
+    ]);
+}
+
+#[test]
+fn a_descriptor_or_an_assignment_behind_the_brace() {
+    Env::new("glued-descriptor").denied(&[
+        "{2>&1 sudo true}",
+        "{2>x sudo true}",
+        "{0</dev/null sudo true}",
+        "{x+=1 sudo true}",
+        "{x=1 y+=2 sudo true}",
+        "repeat 1 x+=1 sudo true",
+    ]);
+}
+
 /// Braces that are not reserved words change nothing.
 #[test]
 fn other_braces_are_as_before() {
@@ -76,5 +101,11 @@ fn other_braces_are_as_before() {
         "{ echo a} always {echo b}",
         "{echo a} && {echo b}",
         "repeat 2 {echo a}",
+        "echo then {a,b} sudo",
+        "echo do {x} sudo",
+        "echo -- {a,b} sudo",
+        "echo -p {1..3} sudo",
+        "echo function {a,b} sudo",
+        "echo repeat 1 {a,b} sudo",
     ]);
 }

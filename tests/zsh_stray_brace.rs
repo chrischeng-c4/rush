@@ -132,6 +132,7 @@ fn a_brace_in_the_action_of_a_trap() {
             "trap -- 'echo }' EXIT; echo m",
             "trap '{ echo a } always { echo b }' EXIT",
             "trap '{ echo a }' EXIT; echo m",
+            "trap '{ echo a } always { echo b' EXIT; echo m",
         ],
         false,
     );
