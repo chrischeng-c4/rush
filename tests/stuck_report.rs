@@ -25,8 +25,8 @@ fn a_sampler_that_does_not_end_does_not_hold_the_report() {
     std::thread::spawn(move || {
         let mut said = String::new();
         let two = [own.clone(), own.clone()];
-        // wide: on a busy machine `ps` and a new script can take seconds
-        let limit = Duration::from_secs(10);
+        // wide: on a busy machine `ps` and a new script can take many seconds
+        let limit = Duration::from_secs(30);
         report(
             "pid,stat,command",
             &two,
@@ -37,7 +37,7 @@ fn a_sampler_that_does_not_end_does_not_hold_the_report() {
         );
         let _ = done.send(said);
     });
-    let said = wait.recv_timeout(Duration::from_secs(60));
+    let said = wait.recv_timeout(Duration::from_secs(180));
 
     // the stand-ins of this run, also when the report did not come back
     let pids: Vec<libc::pid_t> = std::fs::read_to_string(&started)

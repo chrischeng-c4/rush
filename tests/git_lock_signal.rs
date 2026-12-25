@@ -10,7 +10,9 @@ use std::process::{Child, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{stuck, RUSH};
+use common::fork::no_other_descriptors;
+use common::stuck::{self, Watch, MOST};
+use common::RUSH;
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
@@ -64,6 +66,8 @@ impl Repo {
             .env("GIT_AUTHOR_EMAIL", "test@rush.local")
             .env("GIT_COMMITTER_NAME", "Rush Test")
             .env("GIT_COMMITTER_EMAIL", "test@rush.local");
+        // the tests run in threads, and a child that stays would hold `spawn` of another one
+        no_other_descriptors(&mut cmd);
         cmd
     }
 
@@ -135,14 +139,8 @@ impl Repo {
 
     /// Where a rush that did not reach its lock is. Ends it and what it started.
     fn stuck(&self, child: Child) -> String {
-        fn output(program: &str, args: &[&str]) -> String {
-            match common::command(program).args(args).output() {
-                Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-                Err(e) => format!("{program}: {e}\n"),
-            }
-        }
         let pid = child.id().to_string();
-        let started: Vec<libc::pid_t> = output("/usr/bin/pgrep", &["-P", &pid])
+        let started: Vec<libc::pid_t> = stuck::said("/usr/bin/pgrep", &["-P", &pid])
             .lines()
             .filter_map(|line| line.parse().ok())
             .collect();
@@ -221,6 +219,11 @@ impl Repo {
     }
 }
 
+/// Ends the tests and names the command when it does not end.
+fn watch(script: &str, signal: libc::c_int) -> Watch {
+    Watch::new(format!("{script}, signal {signal}"), MOST)
+}
+
 fn assert_killed(status: ExitStatus, signal: libc::c_int) {
     assert_eq!(status.signal(), Some(signal), "{status}");
 }
@@ -228,6 +231,7 @@ fn assert_killed(status: ExitStatus, signal: libc::c_int) {
 #[test]
 fn a_signal_during_add_leaves_no_lock() {
     for signal in SIGNALS {
+        let _watch = watch("git add new", signal);
         let repo = Repo::new();
         let (mut child, lock) = repo.start("git add new");
         assert_eq!(lock, repo.work().join(".git/index.lock"));
@@ -244,6 +248,7 @@ fn a_signal_during_add_leaves_no_lock() {
 #[test]
 fn a_signal_in_the_agent_mode_leaves_no_lock() {
     for signal in SIGNALS {
+        let _watch = watch("git add new in the agent mode", signal);
         let repo = Repo::new();
         let cwd = repo.0.join("cwd");
         let invocation = format!(
@@ -273,6 +278,7 @@ fn a_signal_during_worktree_add_leaves_no_lock() {
         ("side.lock", "refs/heads/side.lock"),
     ] {
         for signal in SIGNALS {
+            let _watch = watch(&format!("git worktree add, stops at {name}"), signal);
             let repo = Repo::new();
             fs::write(repo.pause().join("at"), name).unwrap();
             let (mut child, lock) = repo.start("git worktree add -q -b side ../side");
@@ -288,6 +294,7 @@ fn a_signal_during_worktree_add_leaves_no_lock() {
 #[test]
 fn a_signal_during_the_index_refresh_of_status_leaves_no_lock() {
     for signal in SIGNALS {
+        let _watch = watch("git status --porcelain", signal);
         let repo = Repo::new();
         let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let file = fs::File::options()
@@ -308,6 +315,7 @@ fn a_signal_during_the_index_refresh_of_status_leaves_no_lock() {
 #[test]
 fn a_lock_of_another_process_is_not_removed() {
     for signal in SIGNALS {
+        let _watch = watch("git add new with a lock of another process", signal);
         let repo = Repo::new();
         let (mut child, lock) = repo.start("git add new");
         // somebody removed the lock of rush, and another process took one
@@ -326,6 +334,7 @@ fn an_ignored_or_trapped_signal_stays_that_way() {
         for (action, printed) in [("", ""), ("echo got", "got\n")] {
             let repo = Repo::new();
             let script = format!("trap '{action}' {name}; git add new; echo $?");
+            let _watch = watch(&script, signal);
             let (child, lock) = repo.start(&script);
             assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
             std::thread::sleep(Duration::from_millis(20));
@@ -347,6 +356,7 @@ fn an_ignored_or_trapped_signal_stays_that_way() {
 /// Issue 315: a pause that the test cannot see looked like a command that hangs.
 #[test]
 fn a_pause_that_cannot_be_announced_is_reported() {
+    let _watch = Watch::new("a pause that cannot be announced".into(), MOST);
     let repo = Repo::new();
     fs::create_dir(repo.pause().join("ready")).unwrap();
     let mut child = repo
@@ -376,6 +386,7 @@ fn a_pause_that_cannot_be_announced_is_reported() {
 /// Issue 315: a failed wait for the lock says where rush was.
 #[test]
 fn a_wait_without_a_lock_says_where_rush_was() {
+    let _watch = Watch::new("a wait without a lock".into(), MOST);
     let repo = Repo::new();
     fs::write(repo.pause().join("at"), "index.lock").unwrap();
     let child = repo

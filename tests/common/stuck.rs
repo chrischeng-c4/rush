@@ -1,12 +1,90 @@
 //! What a test says about the processes that it waited for too long.
 
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// How long `ps` and `sample` have each time. `sample` can stay for ever.
 pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// For a whole command, also for `spawn` and for reads that have no limit of their own.
+pub const MOST: Duration = Duration::from_secs(180);
+
+/// Ends the test process when a command is not done in time, and says which one.
+pub struct Watch {
+    /// The thread waits until this is dropped.
+    _done: Sender<()>,
+}
+
+impl Watch {
+    pub fn new(what: String, limit: Duration) -> Watch {
+        let (done, wait) = channel();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                give_up(&what);
+            }
+        });
+        Watch { _done: done }
+    }
+}
+
+/// Says where the command is, ends what it started and ends the test process: a thread that
+/// waits in the system cannot be told to stop.
+fn give_up(what: &str) -> ! {
+    // not `eprintln`, which the test harness holds back
+    let say = |text: &str| _ = writeln!(std::io::stderr(), "{text}");
+    say(&format!("did not end: {what}"));
+    let table = said("/bin/ps", &["-axo", "pid=,ppid="]);
+    let mut tree = vec![std::process::id().to_string()];
+    let mut next = 0;
+    while next < tree.len() {
+        for line in table.lines() {
+            let mut words = line.split_whitespace();
+            if let (Some(pid), Some(parent)) = (words.next(), words.next()) {
+                if parent == tree[next] {
+                    tree.push(pid.to_string());
+                }
+            }
+        }
+        next += 1;
+    }
+    // should the report itself not end
+    let started = tree[1..].to_vec();
+    std::thread::spawn(move || {
+        std::thread::sleep(MOST);
+        end(&started)
+    });
+    let sampled = &tree[..tree.len().min(30)];
+    report(
+        "pid,ppid,stat,etime,command",
+        &tree,
+        sampled,
+        sampler(),
+        LIMIT,
+        &mut |text| say(text),
+    );
+    end(&tree[1..])
+}
+
+/// Ends these processes and the test process.
+fn end(started: &[String]) -> ! {
+    for pid in started {
+        if let Ok(pid) = pid.parse() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    std::process::exit(101)
+}
+
+/// What the program wrote within `LIMIT`, or why there is nothing.
+pub fn said(program: &str, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    output(Path::new(program), &args, None, LIMIT)
+        .unwrap_or_else(|| format!("{program} 沒有結束\n"))
+}
 
 /// The program for the stacks, only in CI. On a desktop, macOS can ask the user for the
 /// right to read another process, and `sample` waits until there is an answer.

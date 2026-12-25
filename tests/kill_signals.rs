@@ -6,20 +6,19 @@
 
 mod common;
 
+use common::fork::{before_fork, descriptors, no_other_descriptors};
+use common::stuck::{self, Watch, MOST};
 use common::zsh::{have_zsh, invocation, Env, ZSH};
-use common::{stuck, Fixture, RUSH};
+use common::{Fixture, RUSH};
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-#[cfg(target_os = "macos")]
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// `kill -l` of macOS, in the order of the numbers.
@@ -39,115 +38,17 @@ fn uncaught(name: &str) -> bool {
 }
 
 const LIMIT: Duration = Duration::from_secs(60);
-/// For a whole command, also for `spawn` and for reads that have no limit of their own.
-const MOST: Duration = Duration::from_secs(180);
 /// For a whole test that runs its commands through `common`.
 const MOST_OF_A_TEST: Duration = Duration::from_secs(600);
-
-/// Ends the test process when a command is not done in time, and says which one.
-struct Watch {
-    /// The thread waits until this is dropped.
-    _done: Sender<()>,
-}
-
-impl Watch {
-    fn new(what: String, limit: Duration) -> Watch {
-        let (done, wait) = channel();
-        std::thread::spawn(move || {
-            if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                stuck(&what);
-            }
-        });
-        Watch { _done: done }
-    }
-}
-
-/// Says where the command is, ends what it started and ends the test process: a thread that
-/// waits in the system cannot be told to stop.
-fn stuck(what: &str) -> ! {
-    // not `eprintln`, which the test harness holds back
-    let say = |text: &str| _ = writeln!(std::io::stderr(), "{text}");
-    say(&format!("did not end: {what}"));
-    let table = common::command("/bin/ps")
-        .args(["-axo", "pid=,ppid="])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    let mut tree = vec![std::process::id().to_string()];
-    let mut next = 0;
-    while next < tree.len() {
-        for line in table.lines() {
-            let mut words = line.split_whitespace();
-            if let (Some(pid), Some(parent)) = (words.next(), words.next()) {
-                if parent == tree[next] {
-                    tree.push(pid.to_string());
-                }
-            }
-        }
-        next += 1;
-    }
-    // should the report itself not end
-    let started = tree[1..].to_vec();
-    std::thread::spawn(move || {
-        std::thread::sleep(MOST);
-        end(&started)
-    });
-    let sampled = &tree[..tree.len().min(30)];
-    stuck::report(
-        "pid,ppid,stat,etime,command",
-        &tree,
-        sampled,
-        stuck::sampler(),
-        stuck::LIMIT,
-        &mut |text| say(text),
-    );
-    end(&tree[1..])
-}
-
-/// Ends these processes and the test process.
-fn end(started: &[String]) -> ! {
-    for pid in started {
-        if let Ok(pid) = pid.parse() {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-    std::process::exit(101)
-}
-
-/// Call before `fork`. macOS can end the new process at once when another thread is in the
-/// middle of the first call into `libsystem_notify` ("os_once_t is corrupt"), so that call is
-/// over before the test forks.
-fn before_fork() {
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn notify_is_valid_token(token: libc::c_int) -> bool;
-        }
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| unsafe {
-            notify_is_valid_token(0);
-        });
-    }
-}
-
-/// The end of the descriptors that a test can have.
-fn descriptors() -> libc::c_int {
-    unsafe { libc::getdtablesize() }.min(4096)
-}
 
 /// The process starts as from a terminal: no signal is ignored, because what runs the tests
 /// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
 /// has no effect on it.
 fn plain(cmd: &mut Command, ignored: Option<libc::c_int>) {
-    before_fork();
-    let descriptors = descriptors();
+    // see `a_shell_gets_no_descriptor_of_another_spawn`
+    no_other_descriptors(cmd);
     unsafe {
         cmd.pre_exec(move || {
-            // another thread can be between `pipe` and close-on-exec: see
-            // `a_shell_gets_no_descriptor_of_another_spawn`
-            for fd in 3..descriptors {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
             for signal in 1..32 {
                 libc::signal(signal, libc::SIG_DFL);
             }
@@ -173,11 +74,9 @@ fn wait(child: &mut Child, what: std::fmt::Arguments) -> ExitStatus {
         }
         if Instant::now() > end {
             // to see whether it hangs or the machine is slow
-            let list = common::command("/bin/ps")
-                .args(["-axo", "pid,ppid,pgid,stat,etime,command"])
-                .output();
+            let list = stuck::said("/bin/ps", &["-axo", "pid,ppid,pgid,stat,etime,command"]);
             let id = child.id().to_string();
-            let list = String::from_utf8_lossy(&list.unwrap().stdout)
+            let list = list
                 .lines()
                 .filter(|l| l.split_whitespace().take(3).any(|w| w == id))
                 .collect::<Vec<_>>()
@@ -906,7 +805,7 @@ fn a_hangup_ends_rush_while_it_waits() {
         "/bin/cat <&3 >/dev/null",
         "cat <&3 >/dev/null",
         "command cat <&3 >/dev/null",
-        // longer than the time that the test gives the shell to end
+        // longer than `LIMIT`, which the shell has to end
         "sleep 90",
         "read x <&3; read y <&3",
         "x=$(/bin/cat <&3); echo got $x",
@@ -918,7 +817,9 @@ fn a_hangup_ends_rush_while_it_waits() {
         "xargs echo got <&3",
         "{ cat <&3 >/dev/null; echo in; } | cat",
         "{ cat <&3; } >/dev/null || echo or",
-        "timeout 60 /bin/cat <&3 >/dev/null",
+        // much longer than `LIMIT`: else `timeout` ends `cat` while the test still waits, and
+        // a rush that waits for its child would pass
+        "timeout 600 /bin/cat <&3 >/dev/null",
         // nobody writes to the fifo
         "/bin/cat <fifo",
         "cat <fifo",
