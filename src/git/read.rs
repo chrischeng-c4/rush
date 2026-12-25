@@ -1251,7 +1251,15 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
         Ok(Some(r)) => r,
         _ => return None,
     };
-    if gate(sub_repo.config.has_weak_stat_config, "config-stat") {
+    // The settings of the submodule can differ from the ones around it.
+    let config = &sub_repo.config;
+    if gate(config.has_weak_stat_config, "config-stat")
+        || gate(config.has_status_config, "config-status")
+        || gate(config.has_crlf_config, "config-crlf")
+        || gate(config.has_attributes_file, "config-attributes")
+        || gate(config.has_excludes_file, "config-excludes")
+        || gate(!config.file_mode, "config-file-mode")
+    {
         return None;
     }
     let sub_head = sub_repo.store.resolve_rev("HEAD").ok()??;

@@ -100,6 +100,8 @@ pub struct GitConfig {
     /// Immediate-fallback flags for global hazards.
     /// An `include` that rush does not expand itself.
     pub has_include: bool,
+    /// Some `includeIf`: git can give another answer for another branch or git folder.
+    pub has_include_if: bool,
     pub has_fsmonitor: bool,
     pub has_diff_external: bool,
     pub log_show_signature: bool,
@@ -358,6 +360,7 @@ impl GitConfig {
                 ("includeif", Some(condition)) if key == "path" => Some(Some(condition)),
                 _ => None,
             };
+            self.has_include_if |= matches!(condition, Some(Some(_)));
             let value = has_value.then(|| val.clone());
             if self.entries.insert(full_key.clone(), val).is_some() {
                 self.repeated.insert(full_key);

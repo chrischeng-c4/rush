@@ -168,6 +168,9 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 - `onbranch` 時 `HEAD` 是 symlink、指向 `refs/heads/` 以外、內容不尋常，或分支本身又是 symref。
 - 引入的檔案設定了 `core.worktree`、`core.bare`、`core.repositoryformatversion` 或 `extensions.*`。官方 git 找 repo 時不看引入的檔案。
 - 本機 push 讀遠端 repo 的設定時遇到任何 `includeIf`。
+- `worktree add` 遇到任何 `includeIf`。官方 git 會用新 worktree 的分支和 git 資料夾重新判斷條件。
+
+submodule 是否有變更，要看它自己的設定。`core.autocrlf`、`core.excludesFile`、`core.attributesFile`、`core.fileMode=false`、`status.*` 等出現在 submodule 的設定（含引入的檔案）時，整個命令交給官方 git。
 
 引入的檔案無法讀取或格式錯誤時，和其他設定檔一樣交給官方 git（`config-file`）。
 

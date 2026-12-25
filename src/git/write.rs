@@ -1506,6 +1506,8 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
         || gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
         || gate(repo.config.has_bad_column("branch"), "config-column")
+        // git asks the conditions again for the branch and the git folder of the new worktree
+        || gate(repo.config.has_include_if, "config-include")
         || gate(
             repo.config
                 .get("worktree.userelativepaths")
