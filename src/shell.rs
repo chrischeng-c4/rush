@@ -146,6 +146,8 @@ pub struct Shell {
     pub cmdsub_ran: bool,
     /// Set for the one command of `$( )`: native git may only read (issue 222).
     pub git_reads_only: bool,
+    /// With `git_reads_only`: a redirection takes standard output from the substitution.
+    pub git_output_moved: bool,
     /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
     pub reset_sigs: bool,
@@ -251,6 +253,7 @@ impl Shell {
             replaced_traps: 0,
             cmdsub_ran: false,
             git_reads_only: false,
+            git_output_moved: false,
             pid: unsafe { libc::getpid() },
             reset_sigs: false,
             optoff: 0,
@@ -1010,6 +1013,8 @@ impl Shell {
     /// The redirections of the command that the hangup stopped must be undone.
     pub(crate) fn hang_up(&mut self) -> ! {
         signal::take_hangup();
+        // the trap is a part of the script like any other
+        self.git_reads_only = false;
         if let Some(fds) = self.replaced.first() {
             for (fd, copy) in (0..).zip(fds) {
                 match copy {
@@ -2884,7 +2889,13 @@ impl Shell {
         const SYNC_LIMIT: usize = 16 * 1024;
         #[cfg(not(target_os = "macos"))]
         const SYNC_LIMIT: usize = 4096;
-        if mode == Mode::NoWait && stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT {
+        // In `$( )` only the pipe of the substitution is sure to have a reader. A write to
+        // another descriptor can end the process with SIGPIPE, which must not be the shell.
+        let may_end = self.git_reads_only
+            && (!stderr.is_empty() || self.git_output_moved && !stdout.is_empty());
+        if mode == Mode::NoWait
+            && (may_end || stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT)
+        {
             let pid = self.fork_job();
             if pid == 0 {
                 sys::write_all(1, stdout);

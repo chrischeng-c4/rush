@@ -926,6 +926,7 @@ impl Shell {
         let tools_on = self.opts.tools;
         self.opts.tools = git;
         self.git_reads_only = git;
+        self.git_output_moved = sc.redirs.iter().any(|r| r.fd != Some(2));
         self.nojob += 1;
         self.replaced.push([None, Some(saved1)]);
         let launched = self.run_simple(sc, Mode::NoWait);

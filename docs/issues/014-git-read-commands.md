@@ -119,11 +119,11 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 
-`x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 的輸出超過管線容量時，由另一個子行程寫入，shell 同時讀取。
+`x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 在 shell 行程裡執行。輸出超過管線容量、有錯誤訊息，或重導讓 stdout 離開替換時，由另一個子行程寫入：寫到沒有人讀的管線只結束子行程，不結束 shell。
 
 只有讀取類命令可以原生執行：`rev-parse`、`ls-files`、`ls-tree`、`branch`（只有列出的形式）、`status`、`show`、`diff`、`log`、`grep`。`status` 會像直接執行時一樣更新 index。
 
-寫入類命令（`add`、`push`、`worktree`）在捷徑裡維持原本的做法，執行官方 git 一次，紀錄的原因是 `substitution`；暫停中的寫入仍是 `paused`。`RUSH_TOOL_STRICT` 下不啟動官方 git，回傳 125。要不要讓它們原生執行由維護者決定。
+寫入類命令（`add`、`push`、`worktree`）在捷徑裡維持原本的做法，執行官方 git 一次，紀錄的原因是 `substitution`；暫停中的寫入仍是 `paused`（`worktree remove` 記為 `substitution`）。`RUSH_TOOL_STRICT` 下不啟動官方 git，回傳 125。要不要讓它們原生執行由維護者決定。
 
 暫時的 `PATH=… git` 由那個 `PATH` 找 `git`，所以使用者自己的 `git` 包裝程式照常執行。
 
