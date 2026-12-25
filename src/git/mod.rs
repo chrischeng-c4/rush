@@ -305,6 +305,18 @@ pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
     }
 }
 
+/// Why the one command of `$( )` does not run natively: there, native git only reads
+/// (issue 222). `None`: it reads, or it has no subcommand. Not asked in strict mode.
+pub fn substitution_gate(argv: &[String]) -> Option<&'static str> {
+    match fallback::command(argv.get(1..)?) {
+        "rev-parse" | "ls-files" | "ls-tree" | "branch" | "status" | "show" | "diff" | "log"
+        | "grep" | "none" => None,
+        "add" | "push" | "worktree" => Some("substitution"),
+        "commit" | "switch" | "checkout" | "fetch" => Some("paused"),
+        _ => Some("command"),
+    }
+}
+
 /// Attempt to run a proven `git` command in-process.
 /// Returns `None` to fall back transparently to real `git`, for `fallback::reason()`.
 pub fn try_run_git(
