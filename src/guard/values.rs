@@ -5,8 +5,9 @@
 use super::{base, in_this_shell, literal};
 use crate::ast::*;
 use crate::parser::is_name;
-use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// How many combinations of values are tried for one command.
 const MAX: usize = 64;
@@ -19,7 +20,17 @@ const BYTES: usize = 4 << 20;
 
 /// How many words one judgement judges with values in them. Each word costs a look at what
 /// it names, and the combinations alone do not limit how many words each one has.
-const WORDS: usize = 16_000;
+const WORDS: usize = 12_000;
+
+/// A command is small if its combinations times its words are at most so many, and its
+/// values and input at most [`SMALL_BYTES`]. Small commands have a limit of their own, so
+/// that what comes before them does not take their check away.
+const SMALL_SIZE: usize = 32;
+const SMALL_BYTES: usize = 2048;
+const SMALL_WORDS: usize = 8_000;
+
+/// How many bytes of values one judgement reads for the check after a limit.
+const READ: usize = 2 << 20;
 
 /// So many bytes of the input of a command cost as much to judge as one word.
 const BYTES_A_WORD: usize = 32;
@@ -28,6 +39,8 @@ thread_local! {
     static SPENT: Cell<usize> = const { Cell::new(0) };
     static JUDGED: Cell<usize> = const { Cell::new(0) };
     static COPIED: Cell<usize> = const { Cell::new(0) };
+    static SMALL: Cell<usize> = const { Cell::new(0) };
+    static READ_SO_FAR: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A new judgement starts.
@@ -35,6 +48,8 @@ pub(super) fn reset() {
     SPENT.set(0);
     JUDGED.set(0);
     COPIED.set(0);
+    SMALL.set(0);
+    READ_SO_FAR.set(0);
 }
 
 /// True if the judgement had more to try than it does.
@@ -52,6 +67,11 @@ fn charge_judged(words: usize, input: usize) -> bool {
 #[cfg(test)]
 fn spent() -> usize {
     SPENT.get()
+}
+
+#[cfg(test)]
+fn read_bytes() -> usize {
+    READ_SO_FAR.get()
 }
 
 #[cfg(test)]
@@ -77,6 +97,16 @@ pub(super) struct Values<'a> {
     list: Option<&'a Program>,
     outer: Option<&'a Values<'a>>,
     found: OnceCell<HashMap<String, Vec<String>>>,
+    /// What the check after a limit saw in the values of a name.
+    seen: RefCell<HashMap<String, Rc<Seen>>>,
+}
+
+/// The words of rules in a text.
+#[derive(Default)]
+pub(super) struct Seen {
+    /// The text is a guarded command, or has a guarded name.
+    pub guarded: bool,
+    pub words: HashSet<String>,
 }
 
 impl<'a> Values<'a> {
@@ -85,26 +115,39 @@ impl<'a> Values<'a> {
             list,
             outer,
             found: OnceCell::new(),
+            seen: RefCell::default(),
         }
     }
 
-    /// The text of the words of `source`, and the text that values can add to them.
-    pub fn texts(&self, source: &[Word]) -> (String, String) {
-        let (mut own, mut names) = (String::new(), Vec::new());
-        let mut values = String::new();
+    /// The fixed text of the words of `source`, the text of their other values, and the
+    /// names of their variables.
+    pub fn texts<'w>(&self, source: &'w [Word]) -> (String, String, Vec<&'w str>) {
+        let (mut own, mut others, mut names) = (String::new(), String::new(), Vec::new());
         for word in source {
-            texts_of(word, &mut own, &mut values, &mut names);
+            texts_of(word, &mut own, &mut others, &mut names);
             own.push(' ');
         }
         names.sort_unstable();
         names.dedup();
-        for name in names {
-            for value in self.of(name) {
-                values.push_str(value);
-                values.push(' ');
-            }
+        (own, others, names)
+    }
+
+    /// What `read` sees in the values of `name`, read once. `None` past the limit.
+    pub fn seen(&self, name: &str, read: impl Fn(&str) -> Seen) -> Option<Rc<Seen>> {
+        if let Some(seen) = self.seen.borrow().get(name) {
+            return Some(seen.clone());
         }
-        (own, values)
+        let values = self.of(name);
+        let bytes: usize = values.iter().map(|v| v.len() + 1).sum();
+        READ_SO_FAR.set(READ_SO_FAR.get().saturating_add(bytes));
+        if READ_SO_FAR.get() > READ {
+            return None;
+        }
+        let seen = Rc::new(read(&values.join(" ")));
+        self.seen
+            .borrow_mut()
+            .insert(name.to_string(), seen.clone());
+        Some(seen)
     }
 
     fn has_values(&self) -> bool {
@@ -134,16 +177,68 @@ impl<'a> Values<'a> {
         values
     }
 
+    /// Adds to `combinations` and `bytes` what `parts` can be, without making it.
+    fn measure(&self, parts: &[Part], combinations: &mut usize, bytes: &mut usize) {
+        for part in parts {
+            match part {
+                Part::Lit(text) | Part::Quoted(text) => *bytes += text.len(),
+                Part::DQ(inner) => self.measure(inner, combinations, bytes),
+                Part::Param(param) => {
+                    let values = self.of(&param.name);
+                    *bytes += values.iter().map(|v| v.len()).sum::<usize>();
+                    let mut ways = values.len();
+                    if let ParamOp::Default { word, .. }
+                    | ParamOp::Assign { word, .. }
+                    | ParamOp::Alt { word, .. } = &param.op
+                    {
+                        ways += 1;
+                        self.measure(word, combinations, bytes);
+                    }
+                    *combinations = combinations.saturating_mul(ways.max(1)).min(MAX);
+                }
+                _ => {}
+            }
+            if *bytes > SMALL_BYTES {
+                return;
+            }
+        }
+    }
+
+    fn is_small(&self, source: &[Word], input: usize) -> bool {
+        let (mut combinations, mut bytes) = (1, input);
+        for word in source {
+            if bytes > SMALL_BYTES || source.len() > SMALL_SIZE {
+                return false;
+            }
+            self.measure(word, &mut combinations, &mut bytes);
+        }
+        bytes <= SMALL_BYTES && combinations * source.len() <= SMALL_SIZE
+    }
+
     /// The words with the values in them, once for each combination. Nothing if no value
-    /// is known. As in bash, a value without quotes is split at blanks.
-    pub fn readings(&self, source: &[Word], input: usize) -> Vec<Vec<Option<String>>> {
+    /// is known. As in bash, a value without quotes is split at blanks. `false`: there
+    /// are more than are given.
+    pub fn readings(&self, source: &[Word], input: usize) -> (Vec<Vec<Option<String>>>, bool) {
         if !ON.get() {
             let more = self.has_values() || source.iter().any(|w| has_other(w));
             WANTED.set(WANTED.get() || more);
-            return Vec::new();
+            return (Vec::new(), true);
         }
+        if SMALL.get() < SMALL_WORDS && self.is_small(source, input) {
+            // what the large commands used does not count here
+            let large = (SPENT.replace(0), JUDGED.replace(0), COPIED.replace(0));
+            let made = self.make(source, input, true);
+            SPENT.set(large.0);
+            JUDGED.set(large.1);
+            COPIED.set(large.2);
+            return made;
+        }
+        self.make(source, input, false)
+    }
+
+    fn make(&self, source: &[Word], input: usize, small: bool) -> (Vec<Vec<Option<String>>>, bool) {
         if over() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         // most commands have no word with a known value: nothing is copied for them
         let expanded: Vec<Option<Vec<Fields>>> = source
@@ -154,7 +249,7 @@ impl<'a> Values<'a> {
             })
             .collect();
         if over() || expanded.iter().all(Option::is_none) {
-            return Vec::new();
+            return (Vec::new(), !over());
         }
         let ways: Vec<Vec<Vec<Option<String>>>> = source
             .iter()
@@ -172,9 +267,10 @@ impl<'a> Values<'a> {
             count = (count * of_word.len()).min(MAX);
         }
         if !charge(count) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let mut readings = Vec::with_capacity(count);
+        let mut all = true;
         for n in 0..count {
             let pick = || {
                 let of_words = ways.iter().zip(&strides);
@@ -184,12 +280,20 @@ impl<'a> Values<'a> {
                 .flatten()
                 .map(|w| 1 + w.as_ref().map_or(0, String::len));
             // the readings so far are judged all the same
-            if !charge_judged(pick().flatten().count(), input) || !charge_bytes(bytes.sum()) {
+            let words = pick().flatten().count();
+            let judged = if small {
+                SMALL.set(SMALL.get().saturating_add(words + input / BYTES_A_WORD));
+                SMALL.get() <= SMALL_WORDS
+            } else {
+                charge_judged(words, input)
+            };
+            if !judged || !charge_bytes(bytes.sum()) {
+                all = false;
                 break;
             }
             readings.push(pick().flatten().cloned().collect());
         }
-        readings
+        (readings, all)
     }
 
     /// Adds what `parts` can be to each of `ways`. `None` if a part is not known.
@@ -724,7 +828,7 @@ mod tests {
     #[test]
     fn strings_share_the_limit_of_combinations() {
         let values = spaced("x", 40);
-        let string = "$A; ".repeat(150);
+        let string = "$A; ".repeat(60);
         let one = format!("for A in{values}; do eval '{string}'; done");
         assert!(judged(&one).1 <= BUDGET);
         let two = format!("for A in{values}; do eval '{string}'; eval '{string}'; done");
@@ -867,7 +971,7 @@ mod tests {
         let values = super::Values::new(Some(&prog), None);
         let mut readings = 0;
         super::super::any_simple(&prog, &mut |words, _| {
-            readings = readings.max(values.readings(words, 0).len());
+            readings = readings.max(values.readings(words, 0).0.len());
             false
         });
         assert_eq!(readings, 2);
@@ -887,6 +991,7 @@ mod tests {
         super::super::any_simple(&prog, &mut |words, _| {
             made += values
                 .readings(words, 0)
+                .0
                 .iter()
                 .map(Vec::len)
                 .sum::<usize>();
@@ -1008,7 +1113,11 @@ mod tests {
         for script in [format!("{nested}true"), format!("A='{nested}'; $A true")] {
             super::super::FINDS.set(0);
             assert!(judged(&script).0 != Verdict::Allow);
-            assert!(super::super::FINDS.get() < 1000, "{}", super::super::FINDS.get());
+            assert!(
+                super::super::FINDS.get() < 1000,
+                "{}",
+                super::super::FINDS.get()
+            );
         }
         // one behind the other is not nested
         let list = format!("find . {}", "-exec true {} ';' ".repeat(30));

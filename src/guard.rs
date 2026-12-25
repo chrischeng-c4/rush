@@ -39,7 +39,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use values::Values;
+use values::{Seen, Values};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -547,6 +547,9 @@ const TRAVEL_MAX_DIRS: usize = 256;
 /// Command strings in command strings.
 const STRING_MAX_DEPTH: u32 = 4;
 
+/// How many `find -exec` can be one inside the other.
+const FIND_MAX_DEPTH: u32 = 8;
+
 #[cfg(test)]
 thread_local! {
     /// The judgements of command strings, for tests.
@@ -558,6 +561,7 @@ thread_local! {
 thread_local! {
     /// The judgement is in the second look of [`Guard::string_here`].
     static ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+    static FIND_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The places at which the judgement asked about the directory. Where a first look
     /// reaches none of them, the second one would have the same result.
     static DIRECTORY: Cell<usize> = const { Cell::new(0) };
@@ -1524,6 +1528,20 @@ impl<'a> Guard<'a> {
     }
 
     fn find(&self, args: Words) -> Verdict {
+        // each level judges what is behind it once more, so the time doubles with them
+        let depth = FIND_DEPTH.get();
+        if depth >= FIND_MAX_DEPTH {
+            return Verdict::Deny("too many levels of `find -exec' in `find -exec'".into());
+        }
+        #[cfg(test)]
+        FINDS.set(FINDS.get() + 1);
+        FIND_DEPTH.set(depth + 1);
+        let v = self.find_in(args);
+        FIND_DEPTH.set(depth);
+        v
+    }
+
+    fn find_in(&self, args: Words) -> Verdict {
         let mut v = Verdict::Allow;
         for (k, a) in args.iter().enumerate() {
             match a.as_deref() {
@@ -1549,6 +1567,10 @@ impl<'a> Guard<'a> {
                         Verdict::Opaque => Verdict::Allow,
                         other => other,
                     });
+                    // nothing is stricter, and the other places take as long
+                    if matches!(v, Verdict::Deny(_)) {
+                        return v;
+                    }
                 }
                 _ => {}
             }
@@ -2732,7 +2754,8 @@ impl<'a> Guard<'a> {
                 Input::Here(here) => here.text.len(),
                 _ => 0,
             };
-            for reading in self.values.readings(source, input) {
+            let (readings, all) = self.values.readings(source, input);
+            for reading in readings {
                 let judged = self
                     .shell_of_input(&reading)
                     .join(self.words(&reading, false));
@@ -2745,7 +2768,7 @@ impl<'a> Guard<'a> {
                 });
             }
             // past a limit, only what a value can make a guarded command is denied
-            if values::over() && may_be_made(&self.values.texts(source)) {
+            if !all && may_be_made(&self.values, source) {
                 v = v.join(Verdict::Runtime(
                     "the command has too many combinations of variable values to check them all; \
                      write the words literally"
@@ -3148,25 +3171,64 @@ pub fn completes_command(set: &str, command: &str) -> bool {
     .is_some()
 }
 
-/// True if the values can make a guarded command of the words of a command: `own` is the
-/// fixed text of the words, `values` what can be added to it.
-fn may_be_made((own, values): &(String, String)) -> bool {
-    // a value that is a guarded command, or a guarded name, on its own
-    if any_reading(values, true, |text| guarded_in(text, true)).is_some() {
+/// True if the values can make a guarded command of the words of a command. For the
+/// commands that are not all judged: it reads each value once.
+fn may_be_made(values: &Values, source: &[Word]) -> bool {
+    let (own, others, names) = values.texts(source);
+    let mut from_values = seen_in(&others);
+    for name in names {
+        let Some(seen) = values.seen(name, seen_in) else {
+            return true;
+        };
+        from_values.guarded |= seen.guarded;
+        from_values.words.extend(seen.words.iter().cloned());
+    }
+    if from_values.guarded {
         return true;
     }
-    let from_values = RefCell::new(HashSet::new());
-    any_reading(values, true, |text| {
-        let mut set = from_values.borrow_mut();
-        set.extend(word_list(text).into_iter().map(String::from));
-        set.extend(plus_words(text).map(String::from));
+    if from_values.words.is_empty() {
+        return false;
+    }
+    let mut all = seen_in(&own).words;
+    all.extend(from_values.words.iter().cloned());
+    let all: HashSet<&str> = all.iter().map(String::as_str).collect();
+    let plus: Vec<&str> = all.get("+").into_iter().copied().collect();
+    let adds = |word: &str| from_values.words.contains(word);
+    rule_added(MULTI_WORD, &all, &plus, adds) || rule_added(OTHER_FORMS, &all, &plus, adds)
+}
+
+/// The words of `text` that a rule can need. `+`, `:` and `~f` stand for a `+ref`, a
+/// `:ref` and short options with `f` in them.
+fn seen_in(text: &str) -> Seen {
+    let words = RefCell::new(HashSet::new());
+    any_reading(text, true, |text| {
+        let mut words = words.borrow_mut();
+        for word in word_list(text) {
+            if is_part(word) || word.eq_ignore_ascii_case("delete") {
+                words.insert(word.to_string());
+            }
+        }
+        if has_plus_word(text) {
+            words.insert("+".to_string());
+        }
+        for word in text.split_whitespace() {
+            let word = word.trim_start_matches(['\'', '"']);
+            if word.len() > 1 && word.starts_with(':') {
+                words.insert(":".to_string());
+            } else if word.starts_with('-') && !word.starts_with("--") {
+                for c in ['f', 'd', 'D'] {
+                    if word.contains(c) {
+                        words.insert(format!("~{c}"));
+                    }
+                }
+            }
+        }
         None::<()>
     });
-    let from_values = from_values.into_inner();
-    any_reading(&format!("{values} ; {own}"), true, |text| {
-        adds_to_a_rule(text, |word| from_values.contains(word)).then_some(())
-    })
-    .is_some()
+    Seen {
+        guarded: any_reading(text, true, |text| guarded_in(text, true)).is_some(),
+        words: words.into_inner(),
+    }
 }
 
 /// What one word of a rule can be.
@@ -3178,6 +3240,8 @@ enum Need {
     AnyCase(&'static str),
     /// A `+ref`.
     Plus,
+    /// A mark of [`seen_in`].
+    Mark(&'static str),
     Deletes(Host),
 }
 
@@ -3256,11 +3320,45 @@ const MULTI_WORD: &[&[&[Need]]] = {
     ]
 };
 
+/// Forms that the check of the words denies and that are not in [`MULTI_WORD`].
+const OTHER_FORMS: &[&[&[Need]]] = {
+    use Need::{AnyCase, Long, Mark, Word};
+    const GIT: &[Need] = &[Word("git")];
+    &[
+        &[GIT, &[Word("push")], &[Mark("~f"), Mark("~d"), Mark(":")]],
+        &[GIT, &[Word("checkout")], &[Mark("~f")]],
+        &[GIT, &[Word("switch")], &[Mark("~f")]],
+        &[GIT, &[Word("worktree")], &[Word("remove")], &[Mark("~f")]],
+        &[GIT, &[Word("branch")], &[Mark("~D")]],
+        &[
+            GIT,
+            &[Word("branch")],
+            &[Mark("~d"), Long("delete")],
+            &[Mark("~f"), Long("force")],
+        ],
+        &[
+            &[Word("gh")],
+            &[Word("api")],
+            &[AnyCase("DELETE"), AnyCase("-XDELETE")],
+            &[Word("-X"), Word("--method"), AnyCase("-XDELETE")],
+        ],
+    ]
+};
+
 /// True if `text` has all the words of a rule, and `adds` is true for one of them.
 fn adds_to_a_rule(text: &str, adds: impl Fn(&str) -> bool) -> bool {
     let words: HashSet<&str> = word_list(text).into_iter().collect();
     let plus: Vec<&str> = plus_words(text).collect();
-    MULTI_WORD.iter().any(|rule| {
+    rule_added(MULTI_WORD, &words, &plus, adds)
+}
+
+fn rule_added(
+    rules: &[&[&[Need]]],
+    words: &HashSet<&str>,
+    plus: &[&str],
+    adds: impl Fn(&str) -> bool,
+) -> bool {
+    rules.iter().any(|rule| {
         let mut added = false;
         let all = rule.iter().all(|part| {
             let mut found = false;
@@ -3280,6 +3378,7 @@ fn adds_to_a_rule(text: &str, adds: impl Fn(&str) -> bool) -> bool {
                         .filter(|w| w.eq_ignore_ascii_case(name))
                         .for_each(|w| take(w)),
                     Need::Plus => plus.iter().for_each(|w| take(w)),
+                    Need::Mark(mark) => words.get(mark).into_iter().for_each(|w| take(w)),
                     Need::Deletes(host) => words
                         .iter()
                         .filter(|w| host.deletes(w))
