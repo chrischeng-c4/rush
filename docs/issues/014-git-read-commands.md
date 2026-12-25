@@ -123,7 +123,9 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 只有讀取類命令可以原生執行：`rev-parse`、`ls-files`、`ls-tree`、`branch`（只有列出的形式）、`status`、`show`、`diff`、`log`、`grep`。`status` 會像直接執行時一樣更新 index。
 
-寫入類命令（`add`、`push`、`worktree`）在捷徑裡維持原本的做法，執行官方 git 一次，紀錄的原因是 `substitution`；暫停中的寫入仍是 `paused`（`worktree remove` 記為 `substitution`）。`RUSH_TOOL_STRICT` 下不啟動官方 git，回傳 125。要不要讓它們原生執行由維護者決定。
+寫入類命令（`add`、`push`、`worktree`）在捷徑裡維持原本的做法，執行官方 git 一次，紀錄的原因是 `substitution`；暫停中的寫入仍是 `paused`（`worktree remove` 記為 `substitution`）。`RUSH_TOOL_STRICT` 下不啟動官方 git，所以不套用這個限制：和直接執行時一樣，有原生寫法的照常原生執行（`set -u` 或多命令的 `$( )` 本來就這樣），沒有的回傳 125。
+
+`set -u`、`set -x` 時不走捷徑，替換在子 shell 執行：`$(git …)` 照常原生，`$(command git …)` 仍執行官方 git，也不計數。
 
 暫時的 `PATH=… git` 由那個 `PATH` 找 `git`，所以使用者自己的 `git` 包裝程式照常執行。
 

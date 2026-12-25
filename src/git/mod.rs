@@ -305,7 +305,7 @@ pub fn left_to_git(subcmd: &str, first: Option<&str>) -> bool {
 }
 
 /// Why the one command of `$( )` does not run natively: there, native git only reads
-/// (issue 222). `None`: it reads, or it has no subcommand.
+/// (issue 222). `None`: it reads, or it has no subcommand. Not asked in strict mode.
 pub fn substitution_gate(argv: &[String]) -> Option<&'static str> {
     match fallback::command(argv.get(1..)?) {
         "rev-parse" | "ls-files" | "ls-tree" | "branch" | "status" | "show" | "diff" | "log"

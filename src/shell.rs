@@ -2580,8 +2580,9 @@ impl Shell {
                     // native git is not asked, so the reason of the command before is still set
                     crate::git::fallback::stage("bytes");
                 }
-                let gate = self
-                    .git_reads_only
+                // Strict mode starts no `git`, so a write runs here as it does alone.
+                let strict = std::env::var_os("RUSH_TOOL_STRICT").is_some();
+                let gate = (self.git_reads_only && !strict)
                     .then(|| crate::git::substitution_gate(&argv))
                     .flatten();
                 if let Some(reason) = gate {
@@ -2601,9 +2602,7 @@ impl Shell {
                         saved,
                     );
                 }
-                if std::env::var_os("RUSH_TOOL_STRICT").is_some()
-                    && !rush_external_enabled(&self.vars, &temp)
-                {
+                if strict && !rush_external_enabled(&self.vars, &temp) {
                     sys::err_raw("rush: git: not an in-process form");
                     self.restore_stdin(keep0);
                     self.restore(saved);
