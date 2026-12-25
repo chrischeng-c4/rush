@@ -301,6 +301,120 @@ fn pattern_name(words: &[Word]) -> bool {
     false
 }
 
+/// The words of a simple command as zsh reads them: a `{` at the start of a command is a
+/// reserved word also with the rest of the word next to it, and a `}` at the end of a
+/// word ends a block if the word has no `{` for it. A `}` inside a word is text, and so
+/// is `{}`, `{a,b}` or `x{y}` where no command starts. `None` if no word is cut.
+fn unglued(words: &[Word]) -> Option<Vec<Word>> {
+    fn opens(w: &Word) -> bool {
+        matches!(w.first(), Some(Part::Lit(s)) if s.starts_with('{'))
+    }
+    fn closes(w: &Word) -> bool {
+        matches!(w.last(), Some(Part::Lit(s)) if s.ends_with('}'))
+    }
+    /// The `{` of the word minus its `}`.
+    fn depth(w: &Word) -> i32 {
+        let lit = w.iter().filter_map(|p| match p {
+            Part::Lit(s) => Some(s),
+            _ => None,
+        });
+        lit.flat_map(|s| s.bytes())
+            .map(|c| i32::from(c == b'{') - i32::from(c == b'}'))
+            .sum()
+    }
+    fn text(w: &[Part]) -> Option<&str> {
+        match w {
+            [Part::Lit(s)] => Some(s),
+            _ => None,
+        }
+    }
+    // nearly every command ends here
+    let cut = |w: &Word| (opens(w) || closes(w)) && !matches!(text(w), Some("{" | "}" | "{}"));
+    if !words.iter().any(cut) {
+        return None;
+    }
+    let brace = |c: &str| vec![Part::Lit(c.to_string())];
+    let mut out: Vec<Word> = Vec::with_capacity(words.len() + 2);
+    let mut cut_any = false;
+    let mut function = false;
+    for word in words {
+        let mut w = word.clone();
+        // a command can start here
+        let starts = |out: &[Word]| {
+            let back = |n: usize| {
+                out.len()
+                    .checked_sub(n)
+                    .and_then(|at| text(&out[at]))
+                    .unwrap_or("")
+            };
+            out.is_empty()
+                || matches!(
+                    back(1),
+                    "{" | "}"
+                        | "]]"
+                        | "!"
+                        | "always"
+                        | "if"
+                        | "then"
+                        | "elif"
+                        | "else"
+                        | "while"
+                        | "until"
+                        | "do"
+                        | "time"
+                        | "coproc"
+                        | "nocorrect"
+                        | "-p"
+                        | "--"
+                )
+                || back(2) == "repeat"
+        };
+        while opens(&w) && text(&w) != Some("{") && (function || depth(&w) > 0 || starts(&out)) {
+            if let Some(Part::Lit(s)) = w.first_mut() {
+                s.remove(0);
+                if s.is_empty() {
+                    w.remove(0);
+                }
+            }
+            out.push(brace("{"));
+            cut_any = true;
+        }
+        let mut ends = 0;
+        while closes(&w) && text(&w) != Some("}") && depth(&w) < 0 {
+            if let Some(Part::Lit(s)) = w.last_mut() {
+                s.pop();
+                if s.is_empty() {
+                    w.pop();
+                }
+            }
+            ends += 1;
+        }
+        function |= text(&w) == Some("function");
+        if !w.is_empty() {
+            out.push(w);
+        }
+        cut_any |= ends > 0;
+        out.extend((0..ends).map(|_| brace("}")));
+    }
+    cut_any.then_some(out)
+}
+
+/// The commands of [`after_reserved`] in the words as they are, and in the words as zsh
+/// reads them ([`unglued`]) with the command that a `}` ends there.
+fn hidden(words: &[Word], f: &mut dyn FnMut(&[Word]) -> bool) -> bool {
+    if after_reserved(words).into_iter().any(&mut *f) {
+        return true;
+    }
+    let Some(cut) = unglued(words) else {
+        return false;
+    };
+    let end = cut
+        .iter()
+        .position(|w| matches!(w.as_slice(), [Part::Lit(s)] if s == "}"))
+        .unwrap_or(cut.len());
+    f(&cut[..end]) || after_reserved(&cut).into_iter().any(f)
+}
+
 /// The commands that zsh finds in the words of a simple command and the parser does not:
 /// - after a reserved word that it does not know: `repeat 2 { a b }`, `time ! a`;
 /// - after a `}`: in `{ a } always { b; }` it takes the last one for the end of the
@@ -324,7 +438,7 @@ fn after_reserved(words: &[Word]) -> Vec<&[Word]> {
     // the ends of what the parser has cut; a second `]]` is only an argument
     let mut ends: &[&str] = &["}", "]]"];
     let mut i = match words.first().and_then(bare) {
-        Some("coproc" | "repeat" | "time" | "nocorrect") => 0,
+        Some("coproc" | "repeat" | "time" | "nocorrect" | "{") => 0,
         _ => next(0, ends),
     };
     // a brace so far: from there on only zsh can have these commands
@@ -2493,9 +2607,10 @@ impl<'a> Guard<'a> {
                 v = v.join(self.redirs(&sc.redirs));
                 own_input(&sc.redirs, true);
                 v = v.join(self.simple(&sc.words));
-                for words in after_reserved(&sc.words) {
-                    v = v.join(self.simple(words));
-                }
+                hidden(&sc.words, &mut |words| {
+                    v = std::mem::replace(&mut v, Verdict::Allow).join(self.simple(words));
+                    false
+                });
                 v
             }
             Command::FuncDef(_, body, _) => {
@@ -2746,9 +2861,7 @@ fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
 fn list_any(p: &Program, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
     fn cmd(c: &Command, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
         match c {
-            Command::Simple(sc) => {
-                f(&sc.words, func) || after_reserved(&sc.words).into_iter().any(|w| f(w, func))
-            }
+            Command::Simple(sc) => f(&sc.words, func) || hidden(&sc.words, &mut |w| f(w, func)),
             Command::FuncDef(_, body, _) => cmd(body, true, f),
             Command::Compound(comp, _) => match comp {
                 Compound::Brace(p) | Compound::Subshell(p) => list_any(p, func, f),
