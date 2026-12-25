@@ -153,15 +153,17 @@ bash、sh 在函式和 `source` 之外的 `return` 印錯誤訊息、狀態 1，
 
 互動模式忽略 TERM，和 zsh、bash 相同；`trap - TERM` 恢復成忽略。
 
-`ERR`、`DEBUG`、`RETURN` 的 trap 和 `trap -l`、`kill -l`：
+`ERR`、`DEBUG`、`RETURN` 的 trap、`trap -l`、`kill -l` 和 `set -m`：
 
 - shim 和 agent 模式把整個呼叫交給原本的 shell，在執行任何指令之前決定。
-- `rush -c`、腳本和互動模式支援 `trap -l` 和 `kill -l`（bash 的格式），不支援 `ERR`、`DEBUG`、`RETURN`。
+- `rush -c`、腳本和互動模式支援 `trap -l` 和 `kill -l`（bash 的格式），不支援 `ERR`、`DEBUG`、`RETURN` 和 `set -m`。
 
 還不相同的：
 
 - bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束；有 `EXIT` trap 時馬上執行 trap，這時指令可能還在執行。只把 INT 送給 shell 才會遇到，送給整個 process group 時指令也收到。
 - zsh 的函式裡，trap 的 `return 3` 狀態是 0；Rush 是 3。
+- bash、sh 在 `ABRT`、`EMT`、`SEGV` 等錯誤類 signal 結束前也執行 `EXIT` trap；Rush 不執行。
+- 啟動時忽略的 signal，原本的 shell 在 `trap`、`trap -p` 列成 `trap -- '' INT`（背景工作裡也一樣）；Rush 不列。
 
 ### `$$`（2026-12-24，#273）
 

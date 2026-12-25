@@ -4481,7 +4481,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
 /// `trap` for `ERR` and the others that rush does not have, and the lists of signals.
 /// The shell itself has to run the whole call.
 fn deferred_signals(name: &str, args: &[Word], dialect: Dialect) -> Reason {
-    if !matches!(name, "trap" | "kill" | "command") {
+    if !matches!(name, "trap" | "kill" | "set" | "command") {
         return Ok(());
     }
     let words: Vec<Option<String>> = args.iter().map(literal).collect();
@@ -4492,6 +4492,10 @@ fn deferred_signals(name: &str, args: &[Word], dialect: Dialect) -> Reason {
     let listed = matches!(words.first(), Some(Some(a)) if a == "-l" || a == "-L");
     let other = match name {
         "kill" => listed,
+        // with job control, a job in the background does not ignore INT
+        "set" => words.iter().flatten().any(|a| {
+            a == "monitor" || a.starts_with('-') && !a.starts_with("--") && a.contains('m')
+        }),
         "trap" => {
             let words = match words.first() {
                 Some(Some(a)) if a == "--" => &words[1..],

@@ -414,6 +414,7 @@ fn what_rush_does_not_have_goes_to_the_shell() {
         "f() { trap 'echo e' ERR; false; }; f; echo $?",
         "trap -l; echo $?",
         "kill -l TERM; kill -l 15; kill -l 143; echo $?",
+        "set -m; sh -c 'kill -INT $$; echo no' & wait $!; echo $?",
     ];
     let mut bad = Vec::new();
     let modes = [
