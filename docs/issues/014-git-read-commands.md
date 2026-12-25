@@ -174,7 +174,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 - 本機 push 讀遠端 repo 的設定時遇到任何 `includeIf`。
 - `worktree add` 遇到任何 `includeIf`。官方 git 會用新 worktree 的分支和 git 資料夾重新判斷條件。
 
-submodule 是否有變更，要看它自己的設定。`core.autocrlf`、`core.excludesFile`、`core.attributesFile`、`core.fileMode=false`、`status.*` 等出現在 submodule 的設定（含引入的檔案）時，整個命令交給官方 git。
+submodule 是否有變更，要看它自己的設定，而且用命令自己的環境讀取（暫時賦值、`export` 的值）。`unset` 了決定設定檔位置的變數（`HOME`、`PWD`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`），而 rush 啟動時有它，所有原生命令都交給官方 git（`git-env`）。`core.autocrlf`、`core.excludesFile`、`core.attributesFile`、`core.fileMode=false`、`status.*` 等出現在 submodule 的設定（含引入的檔案）時，整個命令交給官方 git。
 
 引入的檔案無法讀取或格式錯誤時，和其他設定檔一樣交給官方 git（`config-file`）。
 

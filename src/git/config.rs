@@ -29,6 +29,30 @@ impl<'a> EnvView<'a> {
         std::env::var(key).ok()
     }
 
+    /// Whether the shell no longer has a variable that picks the settings. `unset` removes a
+    /// shell variable, but [`get`](Self::get) then still finds the one that rush was started
+    /// with.
+    pub fn has_unset_config_env(&self) -> bool {
+        !self.exported.is_empty()
+            && [
+                "HOME",
+                "PWD",
+                "XDG_CONFIG_HOME",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_NOSYSTEM",
+            ]
+            .iter()
+            .any(|name| {
+                std::env::var_os(name).is_some()
+                    && !self
+                        .exported
+                        .iter()
+                        .chain(self.temp)
+                        .any(|(k, _)| k == name)
+            })
+    }
+
     pub fn has_unknown_git_env(&self) -> bool {
         let is_known = |k: &str| -> bool {
             matches!(

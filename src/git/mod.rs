@@ -354,7 +354,10 @@ pub fn try_run_git(
     ) {
         return None;
     }
-    if gate(env.has_unknown_git_env(), "git-env") {
+    if gate(
+        env.has_unknown_git_env() || env.has_unset_config_env(),
+        "git-env",
+    ) {
         return None;
     }
 
@@ -466,7 +469,7 @@ fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<
         "branch" => read::cmd_branch(&repo, args),
         "status" => read::cmd_status(&repo, args, env),
         "show" => read::cmd_show(&repo, args),
-        "diff" => read::cmd_diff(&repo, args),
+        "diff" => read::cmd_diff(&repo, args, env),
         "log" => read::cmd_log(&repo, args),
         "grep" => read::cmd_grep(&repo, args, env),
         "add" => write::cmd_add(&repo, args, env),

@@ -83,7 +83,7 @@ pub(super) fn switch_existing_branch(
     {
         return None;
     }
-    let changes = find_changes(repo, wt, &index, &cur_oid, &target_oid)?;
+    let changes = find_changes(repo, wt, &index, &cur_oid, &target_oid, env)?;
 
     let mut head_lock = match LockFile::create(&repo.git_dir.join("HEAD.lock")) {
         Ok(lock) => Some(lock),
@@ -206,6 +206,7 @@ fn find_changes(
     index: &GitIndex,
     cur: &Oid,
     target: &Oid,
+    env: &EnvView,
 ) -> Option<Vec<Change>> {
     let cur = repo.store.resolve_tree(cur).ok()?;
     let target = repo.store.resolve_tree(target).ok()?;
@@ -241,7 +242,7 @@ fn find_changes(
             let old = Some(fs::symlink_metadata(wt.join(&path)).ok()?);
             changes.push(Change { path, old, new });
         }
-        if worktree_status_for_entry(wt, index, e)? != b' ' {
+        if worktree_status_for_entry(wt, index, e, env)? != b' ' {
             return None;
         }
     }

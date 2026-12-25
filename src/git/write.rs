@@ -177,12 +177,12 @@ fn is_valid_branch_name(name: &str) -> bool {
 /// Writing the index gives it a newer time, so a racy entry that changed would look
 /// clean afterwards. Record the size 0 for it, as git does, so that git and rush still
 /// compare its content.
-fn smudge_racy_entries(wt: &Path, index: &mut GitIndex) {
+fn smudge_racy_entries(wt: &Path, index: &mut GitIndex, env: &EnvView) {
     for i in 0..index.entries.len() {
         let e = &index.entries[i];
         if e.mode != 0o160000
             && index.is_racy(e)
-            && worktree_status_for_entry(wt, index, e) != Some(b' ')
+            && worktree_status_for_entry(wt, index, e, env) != Some(b' ')
         {
             index.entries[i].file_size = 0;
         }
@@ -446,7 +446,7 @@ pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExec
     // Re-read index after holding lock to ensure consistency.
     index = GitIndex::load(&repo.git_dir).ok()?;
 
-    smudge_racy_entries(wt, &mut index);
+    smudge_racy_entries(wt, &mut index, env);
 
     // Write loose blob objects and update index entries.
     for (norm, full) in &targets {
@@ -1253,7 +1253,7 @@ pub fn cmd_worktree(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     match sub {
         "list" => cmd_worktree_list(repo, &args[1..]),
         "add" => cmd_worktree_add(repo, &args[1..], env),
-        "remove" => cmd_worktree_remove(repo, &args[1..]),
+        "remove" => cmd_worktree_remove(repo, &args[1..], env),
         _ => None,
     }
 }
@@ -1915,7 +1915,7 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     ok_res(stdout, stderr)
 }
 
-fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+fn cmd_worktree_remove(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if args.len() != 1 || args[0].starts_with('-') {
         // `--force` / `-f` or unknown flags -> blocked by guard / fallback.
         return None;
@@ -1975,7 +1975,7 @@ fn cmd_worktree_remove(repo: &GitRepo, args: &[String]) -> Option<GitExecResult>
             Some(&(m, o)) if m == e.mode && o == e.oid => {}
             _ => return None,
         }
-        if worktree_status_for_entry(&canon_wt, &wt_index, e)? != b' ' {
+        if worktree_status_for_entry(&canon_wt, &wt_index, e, env)? != b' ' {
             return None;
         }
     }
@@ -2408,27 +2408,12 @@ fn has_altered_history(repo: &GitRepo) -> bool {
 }
 
 /// Whether git would push from this repository, with the settings that rush has read.
-fn push_source_is_plain(repo: &GitRepo, env: &EnvView) -> bool {
+fn push_source_is_plain(repo: &GitRepo) -> bool {
     // Git passes over a broken `.git` and uses the repository above it.
     let whole = has_valid_head(&repo.git_dir) && repo.common_dir.join("refs").is_dir();
     let bare_refused = repo.work_tree.is_none()
         && (repo.config.get("safe.barerepository")).is_some_and(|v| v != "all");
-    // `unset` removes a shell variable, but `env.get` then still finds the one that rush was
-    // started with.
-    let unset = !env.exported.is_empty()
-        && [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_NOSYSTEM",
-        ]
-        .iter()
-        .any(|name| {
-            std::env::var_os(name).is_some()
-                && !env.exported.iter().chain(env.temp).any(|(k, _)| k == name)
-        });
-    !gate(!whole, "repository") && !gate(bare_refused, "config-push") && !gate(unset, "git-env")
+    !gate(!whole, "repository") && !gate(bare_refused, "config-push")
 }
 
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
@@ -2464,7 +2449,7 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     }
 
     stage("state");
-    if !push_source_is_plain(repo, env) {
+    if !push_source_is_plain(repo) {
         return None;
     }
     let cur_branch = match repo.store.read_head().ok()? {
