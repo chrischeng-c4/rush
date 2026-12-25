@@ -319,8 +319,9 @@ impl GitConfig {
                 while pos < bytes.len() && bytes[pos] != b'\n' {
                     pos += 1;
                 }
-                // Git needs a value here, also if it does not use this work tree.
-                if section == "core" && subsection.is_none() && key == "worktree" {
+                // Git needs a value here, also if it does not use this work tree or URL.
+                if key == "url" || (section == "core" && subsection.is_none() && key == "worktree")
+                {
                     return None;
                 }
                 "true".to_string()
@@ -546,6 +547,10 @@ fn parse_value(bytes: &[u8], pos: &mut usize) -> Option<String> {
                 break;
             }
             if b == b'\r' {
+                // Git keeps a CR that does not end a line.
+                if bytes.get(*pos + 1) != Some(&b'\n') {
+                    return None;
+                }
                 *pos += 1;
                 continue;
             }

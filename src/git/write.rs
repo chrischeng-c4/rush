@@ -2019,6 +2019,10 @@ fn resolve_local_remote_path(url: &str, top: Option<&Path>) -> Option<PathBuf> {
         // SSH / HTTPS / git:// / scp-like remote -> fallback to real git!
         return None;
     }
+    // Git expands `~`. Blanks at the start can be ones that git skips in a config value.
+    if url.starts_with(['~', ' ', '\t']) {
+        return None;
+    }
     let mut p = PathBuf::from(url);
     if p.is_relative() {
         p = top?.join(p);
@@ -2031,9 +2035,13 @@ fn resolve_local_remote_path(url: &str, top: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// The URL that the argument `name` stands for, and whether `name` is a configured remote.
-/// `None` if git takes the URL from `remotes/<name>` or `branches/<name>` (issue 303).
+/// `None` if git takes the URL from `remotes/<name>` or `branches/<name>` (issue 303), or
+/// ignores the settings of `name`, as for one that starts with `/`.
 fn local_remote_url(repo: &GitRepo, name: &str) -> Option<(String, bool)> {
     if let Some(url) = repo.config.get(&format!("remote.{name}.url")) {
+        if gate(name.starts_with('/'), "config-push") {
+            return None;
+        }
         return Some((url.to_string(), true));
     }
     // A name with `/' has no such file.
@@ -2051,9 +2059,16 @@ fn local_remote_url(repo: &GitRepo, name: &str) -> Option<(String, bool)> {
 /// Whether git takes `git_dir` for a repository, as far as rush can tell. Git also asks for
 /// `refs` and a valid `HEAD`, and reads the refs of a `commondir` in another place (issue 312).
 fn is_whole_repository(git_dir: &Path) -> bool {
+    has_valid_head(git_dir)
+        && git_dir.join("refs").is_dir()
+        && git_dir.join("commondir").symlink_metadata().is_err()
+}
+
+/// Whether `HEAD` is a symbolic ref below `refs/` or an object id.
+fn has_valid_head(git_dir: &Path) -> bool {
     let head = git_dir.join("HEAD");
     let to_ref = |target: &str| target.starts_with("refs/");
-    let has_head = match std::fs::read_link(&head) {
+    match std::fs::read_link(&head) {
         Ok(link) => link.to_str().is_some_and(to_ref),
         Err(_) => std::fs::read_to_string(&head).is_ok_and(|text| {
             let text = text.trim_end();
@@ -2062,10 +2077,7 @@ fn is_whole_repository(git_dir: &Path) -> bool {
                 None => text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()),
             }
         }),
-    };
-    has_head
-        && git_dir.join("refs").is_dir()
-        && git_dir.join("commondir").symlink_metadata().is_err()
+    }
 }
 
 fn open_local_remote_store(
@@ -2292,7 +2304,9 @@ fn push_target_is_plain(
         if key.starts_with("push.") && !(key == "push.default" && value == "simple") {
             return false;
         }
+        // Git warns about a remote whose name starts with `/`, and ignores it.
         if key == "remote.pushdefault"
+            || key.starts_with("remote./")
             || (key.starts_with("branch.") && key.ends_with(".pushremote"))
         {
             return false;
@@ -2307,6 +2321,13 @@ fn push_target_is_plain(
         return false;
     }
     if positional.len() < 2 {
+        // Git refuses a branch with two upstreams.
+        let twice = |key: &str| {
+            cur_branch.is_some_and(|b| cfg.repeated.contains(&format!("branch.{b}.{key}")))
+        };
+        if twice("remote") || twice("merge") {
+            return false;
+        }
         // No refspec: with `push.default=simple' git pushes the branch to its upstream of
         // the same name on the same remote, and refuses a branch without one.
         let Some(b) = cur_branch else {
@@ -2381,6 +2402,30 @@ fn has_altered_history(repo: &GitRepo) -> bool {
         || !matches!(repo.store.list_refs("refs/replace/"), Ok(refs) if refs.is_empty())
 }
 
+/// Whether git would push from this repository, with the settings that rush has read.
+fn push_source_is_plain(repo: &GitRepo, env: &EnvView) -> bool {
+    // Git passes over a broken `.git` and uses the repository above it.
+    let whole = has_valid_head(&repo.git_dir) && repo.common_dir.join("refs").is_dir();
+    let bare_refused = repo.work_tree.is_none()
+        && (repo.config.get("safe.barerepository")).is_some_and(|v| v != "all");
+    // `unset` removes a shell variable, but `env.get` then still finds the one that rush was
+    // started with.
+    let unset = !env.exported.is_empty()
+        && [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ]
+        .iter()
+        .any(|name| {
+            std::env::var_os(name).is_some()
+                && !env.exported.iter().chain(env.temp).any(|(k, _)| k == name)
+        });
+    whole && !bare_refused && !unset
+}
+
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
@@ -2414,6 +2459,9 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     }
 
     stage("state");
+    if gate(!push_source_is_plain(repo, env), "repository") {
+        return None;
+    }
     let cur_branch = match repo.store.read_head().ok()? {
         HeadRef::Symbolic(r) => r.strip_prefix("refs/heads/").map(|s| s.to_string()),
         HeadRef::Detached(_) => None,
