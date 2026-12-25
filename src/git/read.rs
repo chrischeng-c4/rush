@@ -1077,7 +1077,7 @@ fn has_second_meaning(store: &ObjectStore, short: &str, local: bool) -> bool {
 }
 
 /// The rules of `git check-ref-format`, for a name that starts with `refs/`.
-fn is_ref_name(name: &str) -> bool {
+pub(crate) fn is_ref_name(name: &str) -> bool {
     name.split('/')
         .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
         && !name.ends_with('.')
