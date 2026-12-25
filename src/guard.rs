@@ -556,6 +556,13 @@ thread_local! {
 thread_local! {
     /// The judgement is in the second look of [`Guard::string_here`].
     static ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+    /// The places at which the judgement asked about the directory. Where a first look
+    /// reaches none of them, the second one would have the same result.
+    static DIRECTORY: Cell<usize> = const { Cell::new(0) };
+}
+
+fn asks_for_the_directory() {
+    DIRECTORY.set(DIRECTORY.get() + 1);
 }
 const BRACE_MAX_WORDS: usize = 1000;
 
@@ -1826,7 +1833,7 @@ impl<'a> Guard<'a> {
 
     /// `repo delete` and the delete mutations of `api graphql`.
     fn remote(&self, host: Host, args: Words) -> Verdict {
-        let judged = remote::judge(host, args, self.file_dir().as_deref());
+        let judged = remote::judge(host, args, self.read_dir().as_deref());
         if judged.unverified {
             self.unverified.set(Some(host));
         }
@@ -1842,6 +1849,12 @@ impl<'a> Guard<'a> {
         dir.filter(|_| self.runtime || self.files_stay || !self.moves.get())
     }
 
+    /// [`Self::file_dir`] for a check that reads from it.
+    fn read_dir(&self) -> Option<PathBuf> {
+        asks_for_the_directory();
+        self.file_dir()
+    }
+
     /// Judge with other places for the files that `gh`/`glab` read.
     fn with_files(&self, dir: Option<PathBuf>, judge: impl FnOnce() -> Verdict) -> Verdict {
         let saved = self.files.replace(Some(dir));
@@ -1854,7 +1867,7 @@ impl<'a> Guard<'a> {
     fn after_wrappers(&self, wrappers: Words, judge: impl FnOnce() -> Verdict) -> Verdict {
         match remote::env_chdir(wrappers) {
             Some(to) => {
-                let dir = match (to, self.file_dir()) {
+                let dir = match (to, self.read_dir()) {
                     (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
                     (to, _) => to
                         .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
@@ -1870,7 +1883,7 @@ impl<'a> Guard<'a> {
     fn whole(&self, prog: &Program) -> Verdict {
         let v = self.program(prog);
         match self.unverified.get() {
-            Some(host) => v.join(remote::written_in(host, prog, self.file_dir().as_deref())),
+            Some(host) => v.join(remote::written_in(host, prog, self.read_dir().as_deref())),
             None => v,
         }
     }
@@ -2147,6 +2160,8 @@ impl<'a> Guard<'a> {
             direct: self.direct,
             trap: self.trap,
         };
+        // a sourced file is found from the directory, and its verdict may be kept
+        asks_for_the_directory();
         if let Some(known) = sources.shared.verdicts.borrow().get(&key) {
             return known.clone();
         }
@@ -2262,9 +2277,11 @@ impl<'a> Guard<'a> {
         if ELSEWHERE.get() {
             return self.string(text, this_shell, parse, true);
         }
+        let asked = DIRECTORY.get();
         let v = self.string(text, this_shell, parse, false);
         let elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
-        if !(self.leaves || elsewhere) || matches!(v, Verdict::Deny(_)) {
+        if !(self.leaves || elsewhere) || matches!(v, Verdict::Deny(_)) || DIRECTORY.get() == asked
+        {
             return v;
         }
         ELSEWHERE.set(true);
@@ -2437,6 +2454,7 @@ impl<'a> Guard<'a> {
         }
         if !self.runtime {
             // what about an operand is known only when the command runs
+            asks_for_the_directory();
             let unknown = |op: &Option<String>| match op {
                 // a word that the shell can still change: a pattern, a brace, `~`, `=name`
                 Some(t) if t.contains(['*', '?', '[', ']', '{', '}', '~']) => Some("targets"),
@@ -2652,6 +2670,7 @@ impl<'a> Guard<'a> {
         let outer = self.input.take();
         let judge = |moved| self.string(&here.text, this_shell, parser::parse, moved);
         let mut v = judge(false);
+        asks_for_the_directory();
         if self.moves.get() && !matches!(v, Verdict::Deny(_)) {
             v = match judge(true) {
                 Verdict::Deny(why) if later => Verdict::Runtime(why),

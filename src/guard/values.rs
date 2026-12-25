@@ -19,7 +19,7 @@ const BYTES: usize = 4 << 20;
 
 /// How many words one judgement judges with values in them. Each word costs a look at what
 /// it names, and the combinations alone do not limit how many words each one has.
-const WORDS: usize = 20_000;
+const WORDS: usize = 16_000;
 
 /// So many bytes of the input of a command cost as much to judge as one word.
 const BYTES_A_WORD: usize = 32;
@@ -727,7 +727,8 @@ mod tests {
         let script = format!("for A in {}; do sh -c \"$A\"; done", values.join(" "));
         let (verdict, spent) = judged(&script);
         assert!(verdict != Verdict::Allow, "{verdict:?}");
-        assert!(spent > BUDGET && spent <= BUDGET + MAX * MAX, "{spent}");
+        // one of the limits ends it: the limit of words comes before that of combinations
+        assert!(super::over() && spent <= BUDGET + MAX * MAX, "{spent}");
     }
 
     #[test]
