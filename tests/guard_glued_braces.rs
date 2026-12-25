@@ -82,6 +82,15 @@ fn a_descriptor_or_an_assignment_behind_the_brace() {
     ]);
 }
 
+#[test]
+fn a_brace_after_a_word_in_a_short_form() {
+    Env::new("glued-short").denied(&[
+        "repeat 1 if {true} sudo true\n:",
+        "repeat 1 while {true} sudo true\n:",
+        "{ { echo a} } always { sudo true; }",
+    ]);
+}
+
 /// Braces that are not reserved words change nothing.
 #[test]
 fn other_braces_are_as_before() {
@@ -107,5 +116,8 @@ fn other_braces_are_as_before() {
         "echo -p {1..3} sudo",
         "echo function {a,b} sudo",
         "echo repeat 1 {a,b} sudo",
+        // a parse error of zsh: no command follows such a `}`
+        "false a} sp* && echo m",
+        "echo a} \"$x\" sub/*",
     ]);
 }
