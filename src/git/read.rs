@@ -20,7 +20,8 @@ use crate::git::config::{has_risky_gitattributes, EnvView};
 use crate::git::fallback::{gate, part, stage};
 use crate::git::index::{FileStat, GitIndex, IndexEntry, IndexFile};
 use crate::git::objects::{
-    hash_blob, parse_tree, Commit, HeadRef, ObjType, Oid, RefTarget, Signature, TreeEntry,
+    hash_blob, parse_tree, Commit, HeadRef, ObjType, ObjectStore, Oid, RefTarget, Signature,
+    TreeEntry,
 };
 use crate::git::refresh::{optional_locks, Refresh};
 use crate::git::{GitExecResult, GitRepo};
@@ -1065,6 +1066,28 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     ok_result(out)
 }
 
+/// Whether git looks for `short` in another place before the one of the upstream, and finds
+/// something there: `refs/heads/<short>` or, for a remote, `refs/remotes/<short>`.
+fn has_second_meaning(store: &ObjectStore, short: &str, local: bool) -> bool {
+    let is_taken = |full: String| !matches!(store.read_ref_raw(&full), Ok(None));
+    is_taken(short.to_string())
+        || is_taken(format!("refs/{short}"))
+        || is_taken(format!("refs/tags/{short}"))
+        || (!local && is_taken(format!("refs/heads/{short}")))
+}
+
+/// The rules of `git check-ref-format`, for a name that starts with `refs/`.
+fn is_ref_name(name: &str) -> bool {
+    name.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+}
+
 fn emit_status_branch_header(
     repo: &GitRepo,
     head_ref: &HeadRef,
@@ -1079,6 +1102,12 @@ fn emit_status_branch_header(
         HeadRef::Symbolic(refname) => {
             let short = refname.strip_prefix("refs/heads/").unwrap_or(refname);
             if head_oid.is_none() {
+                // git also names an upstream that such a branch has, as `[gone]`.
+                if repo.config.get(&format!("branch.{short}.remote")).is_some()
+                    && repo.config.get(&format!("branch.{short}.merge")).is_some()
+                {
+                    return None;
+                }
                 out.extend_from_slice(b"## No commits yet on ");
                 out.extend_from_slice(short.as_bytes());
                 out.push(b'\n');
@@ -1118,6 +1147,13 @@ fn emit_status_branch_header(
                 } else {
                     format!("{remote}/{merge_short}")
                 };
+                // git writes a longer name if the short one has another meaning, and `[gone]`
+                // for a name that no ref can have, which the file system can open.
+                if !is_ref_name(&upstream_ref)
+                    || has_second_meaning(&repo.store, &upstream_display, remote == ".")
+                {
+                    return None;
+                }
                 let up_oid = repo.store.resolve_ref(&upstream_ref).ok()?;
                 if up_oid != head_oid {
                     // Ahead/behind or gone upstream -> fallback to real git.

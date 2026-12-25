@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod fork;
 pub mod guard;
 pub mod mock;
+pub mod settings;
 pub mod stuck;
 pub mod zsh;
 

@@ -1505,6 +1505,7 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
     if has_write_config_hazards(repo)
         || gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
+        || gate(repo.config.has_bad_column("branch"), "config-column")
         || gate(
             repo.config
                 .get("worktree.userelativepaths")

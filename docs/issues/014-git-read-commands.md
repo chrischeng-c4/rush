@@ -117,6 +117,30 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 
 沒有 `.mailmap` 的 repo 每次只多一次開檔。bare repo 多讀 `HEAD` 的 commit 和最上層的 tree。
 
+### 無效的設定值（[#290](https://github.com/chrischeng-c4/rush/issues/290)）
+
+官方 git 讀到它不認得的布林、數字、固定選項或顏色時會停止（狀態 128），有些字串設定不寫 `=` 時也一樣。rush 原本照常執行，`git add` 因此在官方 git 停止時寫了 index。清單和接受的值由官方 git 2.54 的行為歸納：對 `git help --config` 的每個名稱寫入無效值，再對 rush 原生執行的命令逐一執行。
+
+- 讀設定檔時檢查清單內每個名稱的**每一個**值。有一個不接受，整個命令在任何效果之前交給官方 git（`config-value`）。同一個設定寫兩次、前面無效也一樣。
+- 不區分命令。有些設定官方 git 只在部分命令檢查，rush 一律交出去；結果仍是官方 git 的結果，只是沒有省到時間。
+- 清單在 [`src/git/values.rs`](../../src/git/values.rs)：`advice.*`、`core.*`、`diff.*` 等的布林值，`branch.autoSetupMerge`、`color.ui`、`core.autocrlf` 等另外接受幾個字的布林值，整數（`core.abbrev`、`core.compression`、`pack.*` 等），以及固定選項（`core.checkStat`、`push.default`、`diff.algorithm` 等）。
+- 接受的寫法刻意比官方 git 窄。布林值只認 `true`、`false`、`yes`、`no`、`on`、`off`、`1`、`0` 和空值；`2` 或 `1k` 在 git 是 true，rush 交出去。整數只認十進位與 `k`、`m`、`g`，而且要放得進 git 的 `int`（大小類的設定可以更大）。`protocol.allow=never` 與 `transfer.credentialsInUrl=die` 是合法值，但會讓 git 拒絕某些 push，所以也交出去。
+- `column.ui` 和 `column.<命令>` 沿用原本的檢查（`config-column`），`worktree add` 也檢查。
+- `color.<命令>.<欄位>`（和舊名 `diff.color.<欄位>`）要是顏色：最多兩個顏色（名稱、`bright` 名稱、`normal`、`default`、`-1` 到 `255`、`#rgb`、`#rrggbb`），加上任意屬性（可加 `no`、`no-`）和 `reset`。顏色名稱不分大小寫，屬性只認小寫。不認得的欄位名稱官方 git 會忽略，rush 仍照顏色檢查。
+- 要字串的設定不寫 `=`（例如 `[user] name`、`core.logAllRefUpdates`）時交出去。`add`、`diff` 等部分命令官方 git 不停，一樣交出去。
+- `core.repositoryformatversion` 只接受不大於 1 的整數；`splitIndex.maxPercentChange` 只接受 0 到 100（超出時官方 git 印 `error:` 後繼續，也交出去）；`diff.colorMovedWS` 不接受尾逗號（`diff.wsErrorHighlight` 接受）；`core.commentChar`、`core.commentString`、`remote.<名稱>.push` 不能是空值。
+- `diff.orderFile` 只要有設定就交出去：rush 不照它排序。
+- 不檢查：其他字串與路徑的內容，以及 rush 原本就整組交出去的 `receive.fsck.*`。
+
+### `status -sb` 的上游名稱（[#290](https://github.com/chrischeng-c4/rush/issues/290)）
+
+官方 git 只在短名稱沒有其他意思時寫短名稱。例如有 tag `origin/main` 時，它寫 `remotes/origin/main`。
+
+- 官方 git 只看排在上游前面的位置：`<短名稱>`、`refs/<短名稱>`、`refs/tags/<短名稱>`，上游在 `refs/remotes/` 時還有 `refs/heads/<短名稱>`。任何一個存在（含讀不懂的檔案），交給官方 git（`state`）。
+- 還沒有 commit 的分支有上游時，官方 git 在上游後面寫 `[gone]`，交給官方 git。
+- `branch.<名稱>.merge` 或 remote 名稱不是合法的 ref 名稱時也交出去。官方 git 寫 `[gone]`，但檔案系統可能把 `a//b` 打開成 `a/b`。
+- `core.warnAmbiguousRefs=false` 時做同樣的檢查。
+
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 
 `x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 在 shell 行程裡執行。輸出超過管線容量、有錯誤訊息，或重導讓 stdout 離開替換時，由另一個子行程寫入：寫到沒有人讀的管線只結束子行程，不結束 shell。
