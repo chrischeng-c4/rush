@@ -308,7 +308,8 @@ fn accepts(form: Form, value: &str) -> bool {
         }
         Form::Int => int(value).is_some(),
         Form::Count => int(value).is_some_and(|n| n >= 0),
-        Form::Size => number(value).is_some_and(|n| n >= 0),
+        // git takes no sign here, also not `-0`
+        Form::Size => !value.starts_with('-') && number(value).is_some(),
         Form::Range(low, high) => int(value).is_some_and(|n| (low..=high).contains(&n)),
         Form::Abbrev => {
             matches!(value, "" | "auto" | "no" | "off" | "false")
@@ -383,6 +384,7 @@ mod tests {
         assert_eq!(int("2g"), None);
         assert!(!bad("diff.context", "1g") && bad("diff.context", "-1"));
         assert!(!bad("core.bigfilethreshold", "3g"));
+        assert!(bad("core.packedgitlimit", "-0"));
         assert!(!bad("core.sharedrepository", "644") && bad("core.sharedrepository", "4"));
         assert!(!bad("diff.wserrorhighlight", "old,new,"));
         assert!(bad("diff.wserrorhighlight", "old,,new"));
