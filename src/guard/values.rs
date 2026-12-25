@@ -553,7 +553,7 @@ impl Reads {
             "export" | "declare" | "typeset" | "readonly" | "local" => {
                 let prints = args.iter().all(option);
                 let asked =
-                    |a: &Option<String>| option(a) && a.iter().any(|a| a.contains(['p', 'n']));
+                    |a: &Option<String>| option(a) && a.iter().any(|a| a.contains(['p', 'n', 'm']));
                 self.all |= prints || args.iter().any(asked);
             }
             "eval" | "trap" => match literal {
@@ -776,5 +776,21 @@ mod tests {
         for command in ["typeset -m 'A*'", "export -m A", "declare -m A"] {
             assert!(super::reads(command).all, "{command}");
         }
+    }
+
+    #[test]
+    fn many_written_targets_after_two_values_are_two_readings() {
+        let targets: String = (0..500).map(|n| format!(" x{n}")).collect();
+        let script = format!("for f in a b; do rm $f{targets}; done");
+        let prog = crate::parser::parse(&script).unwrap();
+        super::reset();
+        let values = super::Values::new(Some(&prog), None);
+        let mut readings = 0;
+        super::super::any_simple(&prog, &mut |words, _| {
+            readings = readings.max(values.readings(words).len());
+            false
+        });
+        assert_eq!(readings, 2);
+        assert!(!super::over());
     }
 }

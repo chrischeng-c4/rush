@@ -36,7 +36,7 @@ use crate::expand::{brace_check, expand_braces};
 use crate::parser;
 use remote::Host;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use values::Values;
@@ -3078,13 +3078,149 @@ pub fn denies_as_written(text: &str) -> bool {
     any_reading(text, false, |text| guarded_in(text, true)).is_some()
 }
 
-/// True if `set` has a word that a guarded command of several words needs, and such a
-/// command is in `set` and `command` together. A word that is guarded by itself (`rm`) is
-/// then in `command` only, which its own check judges.
+/// True if `set` has a word that a guarded command of several words needs, and `set` and
+/// `command` together are such a command with a word that `command` does not have. A rule
+/// whose words are all in `command` is for the check of the command itself.
 pub fn completes_command(set: &str, command: &str) -> bool {
+    if any_reading(set, true, |set| is_part(set).then_some(())).is_none() {
+        return false;
+    }
+    let own = RefCell::new(HashSet::new());
+    any_reading(command, true, |text| {
+        let mut own = own.borrow_mut();
+        own.extend(word_list(text).into_iter().map(String::from));
+        own.extend(plus_words(text).map(String::from));
+        None::<()>
+    });
+    let own = own.into_inner();
     let combined = format!("{set} {command}");
-    any_reading(set, true, |set| is_part(set).then_some(())).is_some()
-        && any_reading(&combined, true, |text| guarded_in(text, false)).is_some()
+    any_reading(&combined, true, |text| {
+        adds_to_a_rule(text, &own).then_some(())
+    })
+    .is_some()
+}
+
+/// What one word of a rule can be.
+#[derive(Clone, Copy)]
+enum Need {
+    Word(&'static str),
+    /// A long option of `git`, also when it is cut short.
+    Long(&'static str),
+    AnyCase(&'static str),
+    /// A `+ref`.
+    Plus,
+    Deletes(Host),
+}
+
+/// The rules of several words in [`guarded_in`]: a text is one of these commands if it has
+/// a word for each part. `multi_word_rules_are_those_of_guarded_in` keeps the two alike.
+const MULTI_WORD: &[&[&[Need]]] = {
+    use Need::{AnyCase, Deletes, Long, Plus, Word};
+    const GIT: &[Need] = &[Word("git")];
+    const FORCE: &[Need] = &[Word("-f"), Long("force")];
+    const YES: &[Need] = &[Word("--yes"), Word("-y"), Word("--confirm")];
+    &[
+        &[
+            &[Word("find")],
+            &[
+                Word("-delete"),
+                Word("-exec"),
+                Word("-execdir"),
+                Word("-ok"),
+                Word("-okdir"),
+            ],
+        ],
+        &[GIT, &[Long("hard"), Word("clean")]],
+        &[
+            GIT,
+            &[Word("push")],
+            &[
+                Long("force"),
+                Word("-f"),
+                Long("force-with-lease"),
+                Long("delete"),
+                Word("-d"),
+                Long("mirror"),
+                Long("prune"),
+                Plus,
+            ],
+        ],
+        &[GIT, &[Word("checkout")], FORCE],
+        &[GIT, &[Word("branch")], &[Word("-D")]],
+        &[
+            GIT,
+            &[Word("switch")],
+            &[Long("discard-changes"), Word("-f"), Long("force")],
+        ],
+        &[GIT, &[Word("worktree")], &[Word("remove")], FORCE],
+        &[
+            &[Word("gh")],
+            &[Word("api")],
+            &[Word("DELETE")],
+            &[Word("-X"), Word("-XDELETE"), Word("--method")],
+        ],
+        &[
+            &[Word("glab")],
+            &[Word("api")],
+            &[AnyCase("DELETE"), AnyCase("-XDELETE")],
+            &[Word("-X"), Word("--method"), AnyCase("-XDELETE")],
+        ],
+        &[&[Word("gh")], &[Word("repo")], &[Word("delete")], YES],
+        &[
+            &[Word("glab")],
+            &[Word("repo"), Word("project")],
+            &[Word("delete")],
+            YES,
+        ],
+        &[
+            &[Word("gh")],
+            &[Word("graphql")],
+            &[Word("mutation")],
+            &[Deletes(Host::GitHub)],
+        ],
+        &[
+            &[Word("glab")],
+            &[Word("graphql")],
+            &[Word("mutation")],
+            &[Deletes(Host::GitLab)],
+        ],
+    ]
+};
+
+/// True if `text` has all the words of a rule, and one of them is not in `own`.
+fn adds_to_a_rule(text: &str, own: &HashSet<String>) -> bool {
+    let words: HashSet<&str> = word_list(text).into_iter().collect();
+    let plus: Vec<&str> = plus_words(text).collect();
+    MULTI_WORD.iter().any(|rule| {
+        let mut added = false;
+        let all = rule.iter().all(|part| {
+            let mut found = false;
+            for need in part.iter() {
+                let mut take = |word: &str| {
+                    found = true;
+                    added |= !own.contains(word);
+                };
+                match need {
+                    Need::Word(w) => words.get(w).into_iter().for_each(|w| take(w)),
+                    Need::Long(name) => words
+                        .iter()
+                        .filter(|w| git_long(w, name))
+                        .for_each(|w| take(w)),
+                    Need::AnyCase(name) => words
+                        .iter()
+                        .filter(|w| w.eq_ignore_ascii_case(name))
+                        .for_each(|w| take(w)),
+                    Need::Plus => plus.iter().for_each(|w| take(w)),
+                    Need::Deletes(host) => words
+                        .iter()
+                        .filter(|w| host.deletes(w))
+                        .for_each(|w| take(w)),
+                }
+            }
+            found
+        });
+        all && added
+    })
 }
 
 /// The first result of `f` for the ways in which `text` can be read.
@@ -3279,8 +3415,13 @@ fn word_list(text: &str) -> Vec<&str> {
 
 /// A `+ref` for `git push`.
 fn has_plus_word(text: &str) -> bool {
+    plus_words(text).next().is_some()
+}
+
+fn plus_words(text: &str) -> impl Iterator<Item = &str> {
     text.split_whitespace()
-        .any(|w| w.trim_start_matches(['\'', '"']).starts_with('+'))
+        .map(|w| w.trim_start_matches(['\'', '"']))
+        .filter(|w| w.starts_with('+'))
 }
 
 /// A word that a rule of several words in [`guarded_in`] can need.
@@ -3651,6 +3792,34 @@ pub fn deny_input(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multi_word_rules_are_those_of_guarded_in() {
+        let words = "find -delete -exec git hard --force -f clean push --delete -d --mirror \
+            --prune checkout branch -D switch --discard-changes worktree remove +main gh glab \
+            api DELETE delete -X -XDELETE --method repo project --yes graphql mutation \
+            deleteRepository projectDestroy";
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let none = std::collections::HashSet::new();
+        // no rule needs more than four words
+        let mut texts = vec![(String::new(), 0)];
+        for _ in 0..4 {
+            texts = texts
+                .iter()
+                .flat_map(|(text, from)| {
+                    let more = words.iter().enumerate().skip(*from);
+                    more.map(move |(at, word)| (format!("{text} {word}"), at + 1))
+                })
+                .collect();
+            for (text, _) in &texts {
+                assert_eq!(
+                    super::guarded_in(text, false).is_some(),
+                    super::adds_to_a_rule(text, &none),
+                    "{text}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::parser::parse;
 
