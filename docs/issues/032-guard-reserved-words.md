@@ -49,12 +49,16 @@ bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 su
 
 zsh 把單獨的 `}` 當成區塊結束，即使它寫在參數的位置。Rush 的語法樹當它是一般的字，所以 `{ echo a } always { echo b; }` 由 rush 執行時，`} always { echo b` 成了 `echo a` 的參數：`always` 沒有執行，狀態是 0。同樣的原因，zsh 視為語法錯誤的 `echo }` 也會被 rush 印出來。`--agent-prefix` 的 Claude 呼叫形式已經把這類參數交給 zsh。
 
-zsh shim 一般的 `zsh -c` 也要交給 zsh，rush 不自己實作 `always`：
+zsh shim 一般的 `zsh -c` 也要交給 zsh，rush 不自己實作 `always`。條件依 zsh 的詞法：只有 zsh 視為區塊結束的 `}`，以及命令位置開頭的 `{`。檢查的位置：
 
 - 命令的參數、`for` 的清單、`case` 的主詞與樣式、`[[ ]]` 的運算元、重導的目標（含函式本體的重導）。
-- `trap` 的字面動作。動作要到執行時才讀取，那時已經不能交給 zsh，所以事先檢查。
+- `trap` 的字面動作。動作要到執行時才讀取，那時已經不能交給 zsh，所以事先檢查。guard 現在無法判斷的動作仍由 rush 執行。
 
-bash 與 sh 把 `}` 當成一般參數，行為不變。
+zsh 當成普通文字的 `}`（例如字中間、引號之前、指派的值、`${x:-{}}`）仍由 rush 執行，裡面的 `rm` 照常移到垃圾桶。`}` 讓區塊結束時，整段由 zsh 執行，裡面的 `rm` 是系統的 `rm`，和其他交給 zsh 的命令相同。
+
+guard 用同一套詞法讀大括號。
+
+bash 與 sh shim 不交出這些命令，行為不變；guard 不分 shell，所以少數 bash 會當成參數的寫法也會按較嚴的結果判斷。
 
 不涵蓋：命令名稱或 `trap` 的動作是變數時，內容在執行時才知道。
 

@@ -167,6 +167,7 @@ fn env_value_follows(opt: &str) -> bool {
 fn is_assignment(word: &str) -> bool {
     match word.split_once('=') {
         Some((name, _)) => {
+            let name = name.strip_suffix('+').unwrap_or(name);
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
         None => false,
@@ -356,75 +357,109 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
     if !words.iter().any(cut) {
         return None;
     }
-    let brace = |c: &str| vec![Part::Lit(c.to_string())];
     let mut out: Vec<Word> = Vec::with_capacity(words.len() + 2);
     let mut cut_any = false;
-    let mut function = false;
+    // a command can start at the next word; an argument such as `then` changes nothing
+    let mut starts = true;
+    let (mut count, mut time, mut function) = (false, false, false);
     for word in words {
         let mut w = word.clone();
-        // a command can start here
-        let starts = |out: &[Word]| {
-            let back = |n: usize| {
-                out.len()
-                    .checked_sub(n)
-                    .and_then(|at| text(&out[at]))
-                    .unwrap_or("")
-            };
-            out.is_empty()
-                || matches!(
-                    back(1),
-                    "{" | "}"
-                        | "]]"
-                        | "!"
-                        | "always"
-                        | "if"
-                        | "then"
-                        | "elif"
-                        | "else"
-                        | "while"
-                        | "until"
-                        | "do"
-                        | "time"
-                        | "coproc"
-                        | "nocorrect"
-                        | "-p"
-                        | "--"
-                )
-                || back(2) == "repeat"
+        // counted once, not for each brace: a word can have very many
+        let depth = if opens_block(&w) || ends_block(&w) {
+            brace_depth(&w)
+        } else {
+            0
         };
-        while opens_block(&w) && (function || brace_depth(&w) > 0 || starts(&out)) {
+        let mut opened = 0;
+        if opens_block(&w) && (function || starts || depth > 0) {
             if let Some(Part::Lit(s)) = w.first_mut() {
-                s.remove(0);
+                let all = s.len() - s.trim_start_matches('{').len();
+                opened = if function || starts {
+                    all
+                } else {
+                    all.min(depth as usize)
+                };
+                s.drain(..opened);
                 if s.is_empty() {
                     w.remove(0);
                 }
             }
-            out.push(brace("{"));
-            cut_any = true;
+            out.extend((0..opened).map(|_| brace("{")));
+            starts = true;
+            // `{2>&1 x`: the number belongs to the redirection
+            if text(&w).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) {
+                w.clear();
+            }
         }
-        let mut ends = 0;
-        while text(&w) != Some("}") && ends_block(&w) {
+        let mut ended = 0;
+        let left = opened as i32 - depth;
+        if left > 0 && text(&w) != Some("}") {
             if let Some(Part::Lit(s)) = w.last_mut() {
-                s.pop();
+                let all = s.len() - s.trim_end_matches('}').len();
+                ended = all.min(left as usize);
+                s.truncate(s.len() - ended);
                 if s.is_empty() {
                     w.pop();
                 }
             }
-            ends += 1;
         }
-        function |= text(&w) == Some("function");
+        cut_any |= opened > 0 || ended > 0;
         if !w.is_empty() {
+            let word = text(&w).unwrap_or("");
+            let closes = matches!(word, "}" | "]]");
+            if count {
+                // the count of `repeat`
+                (count, starts) = (false, true);
+            } else if starts {
+                count = word == "repeat";
+                function |= word == "function";
+                time = word == "time" || (time && matches!(word, "-p" | "--"));
+                starts = time
+                    || closes
+                    || matches!(
+                        word,
+                        "{" | "!"
+                            | "always"
+                            | "if"
+                            | "then"
+                            | "elif"
+                            | "else"
+                            | "while"
+                            | "until"
+                            | "do"
+                            | "coproc"
+                            | "nocorrect"
+                    );
+            } else {
+                starts = closes;
+            }
             out.push(w);
         }
-        cut_any |= ends > 0;
-        out.extend((0..ends).map(|_| brace("}")));
+        out.extend((0..ended).map(|_| brace("}")));
+        starts |= ended > 0;
     }
     cut_any.then_some(out)
 }
 
+fn brace(c: &str) -> Word {
+    vec![Part::Lit(c.to_string())]
+}
+
 /// The commands of [`after_reserved`] in the words as they are, and in the words as zsh
 /// reads them ([`unglued`]) with the command that a `}` ends there.
-fn hidden(words: &[Word], f: &mut dyn FnMut(&[Word]) -> bool) -> bool {
+fn hidden(words: &[Word], redirs: &[Redirect], f: &mut dyn FnMut(&[Word]) -> bool) -> bool {
+    // `{ a >b} always { c; }`: the target ends the block, and only `always` can follow
+    if redirs.iter().any(|r| ends_block(&r.word)) {
+        for (at, word) in words.iter().enumerate() {
+            if matches!(word.as_slice(), [Part::Lit(s)] if s == "always") {
+                let mut tail = vec![brace("}")];
+                tail.extend_from_slice(&words[at..]);
+                if hidden(&tail, &[], f) {
+                    return true;
+                }
+            }
+        }
+    }
     if after_reserved(words).into_iter().any(&mut *f) {
         return true;
     }
@@ -2630,7 +2665,7 @@ impl<'a> Guard<'a> {
                 v = v.join(self.redirs(&sc.redirs));
                 own_input(&sc.redirs, true);
                 v = v.join(self.simple(&sc.words));
-                hidden(&sc.words, &mut |words| {
+                hidden(&sc.words, &sc.redirs, &mut |words| {
                     v = std::mem::replace(&mut v, Verdict::Allow).join(self.simple(words));
                     false
                 });
@@ -2884,7 +2919,9 @@ fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
 fn list_any(p: &Program, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
     fn cmd(c: &Command, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
         match c {
-            Command::Simple(sc) => f(&sc.words, func) || hidden(&sc.words, &mut |w| f(w, func)),
+            Command::Simple(sc) => {
+                f(&sc.words, func) || hidden(&sc.words, &sc.redirs, &mut |w| f(w, func))
+            }
             Command::FuncDef(_, body, _) => cmd(body, true, f),
             Command::Compound(comp, _) => match comp {
                 Compound::Brace(p) | Compound::Subshell(p) => list_any(p, func, f),

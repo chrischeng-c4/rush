@@ -4532,6 +4532,8 @@ fn check_trap(args: &[Word], state: &mut DialectCheckState) -> Reason {
         return Ok(());
     };
     match parser::parse_zsh(&action) {
+        // zsh would run what the guard cannot check now: rush checks it when it runs
+        Ok(prog) if !matches!(guard::check(&prog), Verdict::Allow) => Ok(()),
         Ok(prog) => check_dialect_prog(&prog, Dialect::Zsh, state),
         Err(e) => Err(format!("rush cannot parse the action of a trap: {}", e.msg)),
     }
