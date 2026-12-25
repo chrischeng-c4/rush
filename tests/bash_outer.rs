@@ -541,8 +541,11 @@ fn words_of_the_command_alone_are_no_reason_to_deny() {
         "GIT_CONFIG_GLOBAL=/none/x/git/config",
         "PATH=$PATH:/none/x/project",
         "GOOGLE_CLOUD_PROJECT=project",
+        // only the name has a word of a rule, and a name is no word of a command
+        "DELETE_AFTER=1",
     ];
     let commands = [
+        r#"env | head -1; echo "gh api graphql mutation; git push --force""#,
         r#"bash scripts/check.sh && echo "never run git clean here""#,
         "cat > notes.md <<'E'\nDo not use git push --force; cut -d: splits.\nE\nps aux | head -1",
         r#"bash -n build.sh; git log --grep="git reset --hard""#,
