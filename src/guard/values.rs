@@ -826,17 +826,6 @@ mod tests {
     }
 
     #[test]
-    fn strings_share_the_limit_of_combinations() {
-        let values = spaced("x", 40);
-        let string = "$A; ".repeat(60);
-        let one = format!("for A in{values}; do eval '{string}'; done");
-        assert!(judged(&one).1 <= BUDGET);
-        let two = format!("for A in{values}; do eval '{string}'; eval '{string}'; done");
-        let spent = judged(&two).1;
-        assert!(spent > BUDGET && spent <= BUDGET + MAX * MAX, "{spent}");
-    }
-
-    #[test]
     fn nested_strings_share_one_limit() {
         let values: Vec<String> = (0..16).map(|n| format!("'sh -c \"$A\" {n}'")).collect();
         let script = format!("for A in {}; do sh -c \"$A\"; done", values.join(" "));
@@ -844,6 +833,17 @@ mod tests {
         assert!(verdict != Verdict::Allow, "{verdict:?}");
         // one of the limits ends it: the limit of words comes before that of combinations
         assert!(super::over() && spent <= BUDGET + MAX * MAX, "{spent}");
+
+        // commands of one word, so that the combinations end first: a string and the
+        // one in it stay below the limit alone, and not together
+        let values = spaced("x", 40);
+        let level = "$A; ".repeat(60);
+        let one = format!("for A in{values}; do eval '{level}'; done");
+        assert!(judged(&one).1 <= BUDGET);
+        let inner = level.replace('$', "\\$");
+        let two = format!("for A in{values}; do eval '{level}eval \"{inner}\"'; done");
+        let spent = judged(&two).1;
+        assert!(spent > BUDGET && spent <= BUDGET + MAX * MAX, "{spent}");
     }
 
     #[test]
