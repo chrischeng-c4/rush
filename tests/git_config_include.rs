@@ -63,11 +63,6 @@ fn include_path() {
             global!("[INCLUDE]\\nPath = i1"),
             "git config include.path ../../i1",
             "git config include.path ~/i1",
-            // a later value replaces an earlier one, at the place of the include
-            global!("[include]\\npath = i1\\npath = i2"),
-            global!("[include]\\npath = i2\\npath = i1"),
-            global!("[include]\\npath = i1\\n[branch \\\"main\\\"]\\nmerge = refs/heads/u2"),
-            global!("[branch \\\"main\\\"]\\nmerge = refs/heads/u2\\n[include]\\npath = i1"),
             // relative to the file that has the line
             "mkdir ../d; cp ../i2 ../d/i1; printf '[include]\\npath = i1\\n' >../d/a
              printf '[include]\\npath = d/a\\n' >>../global",
@@ -90,6 +85,39 @@ fn include_path() {
              cp ../i1 ../c10; printf '[include]\\npath = c1\\n' >>../global",
         ]),
     );
+}
+
+/// A later value replaces an earlier one, at the place of the include. `core.quotePath` tells
+/// which of two values is the last one: rush leaves `false` to git, and the name of the new
+/// file differs.
+#[test]
+fn a_later_value_wins() {
+    let script = |lines: &str| {
+        let files = "printf '[core]\\nquotePath = false\\n' >../raw
+            printf '[core]\\nquotePath = true\\n' >../quoted
+            echo 1 >é\n";
+        &*[files, lines].concat().leak()
+    };
+    let global = |lines: &str| script(&format!("printf '{lines}\\n' >>../global"));
+    let cases = [
+        (global("[include]\\npath = raw\\npath = quoted"), true),
+        (global("[include]\\npath = quoted\\npath = raw"), false),
+        (global("[include]\\npath = raw\\n[core]\\nquotePath = true"), true),
+        (global("[core]\\nquotePath = true\\n[include]\\npath = raw"), false),
+        (
+            script("git config --file ../global include.path raw; git config include.path ../../quoted"),
+            true,
+        ),
+        (
+            script("git config include.path ../../raw; git config --file ../global include.path quoted"),
+            false,
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(setup, native)| Case(setup, STATUS, *native))
+        .collect();
+    check("include-order", &cases);
 }
 
 #[test]
@@ -308,8 +336,6 @@ fn nested_and_in_the_settings_of_the_repository() {
              git config --file ../global includeIf.gitdir:w/.path a",
             "git config includeIf.onbranch:main.path ../../i1",
             "git config includeIf.gitdir:./.path ../../i1",
-            "git config --file ../global include.path i1; git config include.path ../../i2",
-            "git config include.path ../../i2; git config --file ../global include.path i1",
         ]),
     );
 }
