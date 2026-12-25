@@ -519,6 +519,56 @@ fn variables_that_the_command_does_not_read_are_no_reason_to_deny() {
     assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
 }
 
+/// A command whose own text has all the words of a rule is judged by its own check: a
+/// variable that it can read, with a word of no use to that rule, changes nothing.
+#[test]
+fn words_of_the_command_alone_are_no_reason_to_deny() {
+    let c = Case::new("own-words");
+    fs::create_dir_all(c.path("start/scripts")).unwrap();
+    fs::write(c.path("start/scripts/check.sh"), "true\n").unwrap();
+    fs::write(c.path("start/build.sh"), "true\n").unwrap();
+    fs::write(c.path("start/words.txt"), "git clean\n").unwrap();
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let values = [
+        "GH_REPO=o/repo",
+        "FOO=/none/x/repo/app",
+        "CLAUDE_PROJECT_DIR=/none/x/api",
+        "LESS='-F -X'",
+        "GIT_CONFIG_GLOBAL=/none/x/git/config",
+        "PATH=$PATH:/none/x/project",
+        "GOOGLE_CLOUD_PROJECT=project",
+    ];
+    let commands = [
+        r#"bash scripts/check.sh && echo "never run git clean here""#,
+        "cat > notes.md <<'E'\nDo not use git push --force; cut -d: splits.\nE\nps aux | head -1",
+        r#"bash -n build.sh; git log --grep="git reset --hard""#,
+        r#"ps aux | head -1; grep -rn "git clean" ."#,
+        // it can read any variable
+        r#"env | head -1; echo "never run git clean here""#,
+        r#"printenv HOME; echo "git push --force and gh repo delete --yes are blocked""#,
+    ];
+    let mut bad = Vec::new();
+    for value in values {
+        for command in commands {
+            let inner = format!(
+                "{probe}export {value} && eval {} < /dev/null && pwd -P >| {}",
+                quote(command),
+                c.path("cwd")
+            );
+            let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
+            let _ = c.take("ran.log");
+            if seen.code != Some(0) {
+                bad.push(format!(
+                    "{value}: {command}: {:?} {}",
+                    seen.code, seen.stderr
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
+}
+
 /// Any other text has the usual rules, and those do not let a text with `rm` pass when
 /// they cannot read all of it.
 #[test]

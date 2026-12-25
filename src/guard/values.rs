@@ -770,4 +770,11 @@ mod tests {
         let chain = format!("{}:", "eval ".repeat(20_000));
         assert!(super::reads(&chain).all);
     }
+
+    #[test]
+    fn listing_by_pattern_reads_every_variable() {
+        for command in ["typeset -m 'A*'", "export -m A", "declare -m A"] {
+            assert!(super::reads(command).all, "{command}");
+        }
+    }
 }
