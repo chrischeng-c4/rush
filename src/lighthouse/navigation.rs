@@ -6,9 +6,10 @@
 //! `environment.js`, `core/lib/emulation.js`, `navigation-error.js` and `url-utils.js`),
 //! Apache-2.0, Copyright 2016-2024 Google LLC; rewritten in Rust for rush.
 
-use super::chrome::{Chrome, Options};
+use super::chrome::{self, Chrome, Options};
 use super::driver::{none, text, Driver, Error, Programs};
 use super::gatherers;
+use super::instruments;
 use super::network::{equal_without_fragments, Recorder};
 use super::report::{self, object, Texts, Timing};
 use super::url::Url;
@@ -29,6 +30,8 @@ pub(super) struct Page<'a> {
     pub timing: Timing,
     /// The warnings of the report.
     pub warnings: Vec<Json>,
+    /// Every artifact that rush can collect, not only what the audits need: for the tests.
+    pub takes_all: bool,
     pub main_document_url: String,
     pub final_displayed_url: String,
     say: &'a mut dyn FnMut(&str, &str),
@@ -50,6 +53,9 @@ pub(super) fn gather(
             ["https:", "http:", "chrome:", "chrome-extension:"].contains(&url.protocol().as_str())
         })
         .ok_or_else(|| Error::known("INVALID_URL"))?;
+    // No command writes artifacts yet. A debug build does it for the tests (027 section 7.5).
+    let all_to = chrome::var(env, "RUSH_TEST_LIGHTHOUSE_ARTIFACTS");
+    let all_to = all_to.filter(|_| cfg!(debug_assertions));
     let programs = Programs::load().map_err(Error::other)?;
     let mut chrome = Chrome::launch(&Options {
         flags: &run.chrome_args,
@@ -70,6 +76,7 @@ pub(super) fn gather(
         texts,
         timing,
         warnings: Vec::new(),
+        takes_all: all_to.is_some(),
         main_document_url: String::new(),
         final_displayed_url: String::new(),
         say,
@@ -77,6 +84,10 @@ pub(super) fn gather(
     page.timing.add("lh:driver:connect", from);
     let artifacts = page.gather(&url, &run.audits);
     page.tell_notes();
+    if let (Some(path), Ok(artifacts)) = (all_to, &artifacts) {
+        std::fs::write(cwd.join(path), artifacts.to_json_string())
+            .map_err(|e| Error::other(format!("cannot write {path}: {e}")))?;
+    }
     artifacts
 }
 
@@ -133,6 +144,8 @@ impl Page<'_> {
             |page| page.prepare(&url),
         )?;
 
+        let names = gatherers::chosen(self, audits);
+        let mut heard = instruments::start(self, |name| names.contains(&name))?;
         self.driver.log = Some(Vec::new());
         let message = format!("Navigating to {url}");
         let went = self.timed("lh:driver:navigate", &message, |page| page.go(&url));
@@ -152,6 +165,7 @@ impl Page<'_> {
         self.final_displayed_url = self.driver.url.clone();
         let log = self.driver.log.take().unwrap_or_default();
         self.stop_throttling()?;
+        heard.stop(self)?;
 
         // Only what was recorded counts, not the events since then.
         let failure = self.page_error(&Recorder::of(&log), error);
@@ -179,7 +193,7 @@ impl Page<'_> {
         if is_failed {
             artifacts.push(("DevtoolsLogError".into(), log));
         } else {
-            artifacts.extend(gatherers::collect(self, audits, &log)?);
+            artifacts.extend(gatherers::collect(self, &names, &mut heard, &log)?);
             artifacts.push(("DevtoolsLog".into(), log));
         }
 
