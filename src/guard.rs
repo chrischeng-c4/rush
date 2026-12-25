@@ -28,6 +28,7 @@
 
 mod remote;
 mod values;
+mod work;
 
 pub(crate) use values::{reads, Reads};
 
