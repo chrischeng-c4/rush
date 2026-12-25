@@ -444,3 +444,84 @@ fn what_a_submodule_includes_is_not_missed() {
         ],
     );
 }
+
+/// A submodule inside `w`, whose own settings the environment of the command picks. `../x` hides
+/// the new file in it; `../g2` includes `x` for a submodule, and `../g3` includes `~/y`, which is only below `../h`, with
+/// `HOME` at `../h`.
+const SUBMODULE: &str = "git init -q --template= -b main ../src
+    git -C ../src -c user.name=T -c user.email=t@t.invalid commit -qm c1 --allow-empty
+    git -c protocol.file.allow=always submodule --quiet add ../src sub
+    git commit -qm sub
+    r=$(cd .. && pwd -P)
+    printf '*.log\\n' >../ignored; mkdir ../h
+    printf '[core]\\nexcludesFile = %s/ignored\\n' \"$r\" >../x; cp ../x ../h/y
+    printf '[includeIf \"gitdir:modules/\"]\\npath = x\\n' >../g2
+    printf '[includeIf \"gitdir:modules/\"]\\npath = ~/y\\n' >../g3\n";
+
+/// The settings of a submodule are read with the environment of the command, not with the one
+/// that rush was started with.
+#[test]
+fn a_submodule_is_read_with_the_environment_of_the_command() {
+    let script = |lines: &str| setup(&[SUBMODULE, lines].concat());
+    let untracked = script("echo 1 >sub/x.log");
+    let clean_with_hazard = script("cat ../g2 >>../global");
+    let in_global = script("echo 1 >sub/x.log; cat ../g3 >>../global");
+    let other_file = script("echo 1 >sub/x.log; cp ../g2 ../.gitconfig");
+    let case = |setup: &'static str, command: &str, native: bool| {
+        Case(setup, command.to_string().leak(), native)
+    };
+    let g2 = "GIT_CONFIG_GLOBAL=\"$(cd .. && pwd -P)/g2\"";
+    let home = "HOME=\"$(cd .. && pwd -P)/h\"";
+    check(
+        "include-submodule-env",
+        &[
+            case(untracked, &format!("{g2} git status --short"), false),
+            case(
+                untracked,
+                &format!("export {g2}; git status --short"),
+                false,
+            ),
+            case(
+                clean_with_hazard,
+                "GIT_CONFIG_GLOBAL=/dev/null git diff",
+                true,
+            ),
+            case(in_global, &format!("{home} git status --short"), false),
+            case(
+                in_global,
+                &format!("export {home}; git status --short"),
+                false,
+            ),
+            // the settings of the command have nothing that the ones of rush have
+            case(
+                clean_with_hazard,
+                "GIT_CONFIG_GLOBAL=/dev/null git status --short",
+                true,
+            ),
+            case(
+                clean_with_hazard,
+                "export GIT_CONFIG_GLOBAL=/dev/null; git status --short",
+                true,
+            ),
+            // rush still has the variable that the shell no longer has
+            case(
+                other_file,
+                "unset GIT_CONFIG_GLOBAL; git status --short",
+                false,
+            ),
+        ],
+    );
+}
+
+/// `unset` also counts for the repository itself.
+#[test]
+fn an_unset_variable_that_picks_the_settings_is_left_to_git() {
+    let script = setup("git config --file ../global includeIf.gitdir:w/.path i1");
+    check(
+        "include-unset",
+        &[
+            Case(script, "unset GIT_CONFIG_GLOBAL; git status -sb", false),
+            Case(script, "unset HOME; git status -sb", false),
+        ],
+    );
+}

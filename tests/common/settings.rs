@@ -26,6 +26,13 @@ impl Drop for TempDir {
 /// Runs a program in `w` below `root`. Only the settings of the fixture count.
 fn run(root: &Path, program: &str, args: &[&str], strict: bool) -> Output {
     let mut c = super::command(program);
+    // a setting of git in the environment of the test run must not take part
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            c.env_remove(name);
+        }
+    }
+    c.env_remove("XDG_CONFIG_HOME");
     c.args(args)
         .current_dir(root.join("w"))
         .env("PATH", "/usr/bin:/bin")
