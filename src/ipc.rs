@@ -872,12 +872,26 @@ pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result
         Err(e) => return sent.then_some(Err(e)),
     };
     if resp.get_bool("ok") == Some(false) || resp.get_bool("fallback") == Some(true) {
+        if resp.get_str("reason") == Some("login") {
+            send_forge_no_login(dir, req);
+        }
         return None;
     }
     if resp.get_bool("ok") != Some(true) {
         return Some(Err("unrecognized daemon reply".into()));
     }
     Some(Ok(resp))
+}
+
+/// The daemon had no login for a `gh` / `glab` request: count it (issue 341).
+fn send_forge_no_login(dir: &Path, req: &Json) {
+    let command = match req.get_str("op") {
+        Some("gh_read" | "gh_write") => "gh",
+        Some("glab_read" | "glab_write") => "glab",
+        _ => return,
+    };
+    let msg = format!(r#"{{"ev":"forge","command":"{command}","reason":"login"}}"#);
+    send_dgram_nonblock(&dir.join("telem.sock"), msg.as_bytes());
 }
 
 /// How long a `gh` / `glab` request waits for its reply. Tests of a debug
@@ -1737,9 +1751,15 @@ fn print_human_stats(st: &Json) {
         }
     }
 
-    if let Some(list) = st.get("git_fallbacks").and_then(|v| v.as_array()) {
+    for (field, title) in [
+        ("git_fallbacks", "native git left to git"),
+        ("forge_fallbacks", "gh / glab left to the original"),
+    ] {
+        let Some(list) = st.get(field).and_then(|v| v.as_array()) else {
+            continue;
+        };
         if !list.is_empty() {
-            let _ = writeln!(out, "\nnative git left to git:");
+            let _ = writeln!(out, "\n{title}:");
             for f in list {
                 let count = f.get_u64("count").unwrap_or(0);
                 let command = f.get_str("command").unwrap_or("");

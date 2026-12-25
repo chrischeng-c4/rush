@@ -384,14 +384,9 @@ fn every_way_to_name_the_program_gives_its_login() {
             format!("{stub}/{prog} {args}"),
             format!("PATH={stub}:{SYSTEM} {prog} {args}"),
             format!("export PATH={stub}:$PATH; {prog} {args}"),
-            format!("x=$({prog} {args}); echo $x"),
+            format!("PATH={stub}:{SYSTEM} {prog} {args} | cat"),
         ] {
-            let path = if script.starts_with("x=") {
-                rig.path("stub")
-            } else {
-                SYSTEM.to_string()
-            };
-            rig.native_with(&path, &script, &[], &token);
+            rig.native_with(SYSTEM, &script, &[], &token);
         }
     }
 }

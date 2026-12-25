@@ -288,6 +288,21 @@ mod imp {
             .map(str::to_string)
     }
 
+    /// The counts of `git_fallbacks` or `forge_fallbacks`, the largest first.
+    fn fallback_rows(map: &HashMap<(String, String), u64>) -> Vec<Json> {
+        let mut list: Vec<_> = map.iter().collect();
+        list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        list.into_iter()
+            .map(|((command, reason), &count)| {
+                Json::Object(vec![
+                    ("command".into(), Json::Str(command.clone())),
+                    ("reason".into(), Json::Str(reason.clone())),
+                    ("count".into(), number(count)),
+                ])
+            })
+            .collect()
+    }
+
     struct DaemonState {
         idle_since: u64,
         candidate: bool,
@@ -328,6 +343,8 @@ mod imp {
         forms: HashMap<(String, String), FormStats>, // (form, route) -> stats
         /// (subcommand, reason) -> count of commands that native git left to git
         git_fallbacks: HashMap<(String, String), u64>,
+        /// (`gh` or `glab`, reason) -> count of requests left to the original program
+        forge_fallbacks: HashMap<(String, String), u64>,
         fallbacks: HashMap<String, u64>, // reason -> count
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
@@ -375,6 +392,7 @@ mod imp {
                 sessions: HashMap::new(),
                 forms: HashMap::new(),
                 git_fallbacks: HashMap::new(),
+                forge_fallbacks: HashMap::new(),
                 fallbacks: HashMap::new(),
                 active_cmds: HashMap::new(),
                 clients: HashMap::new(),
@@ -453,18 +471,8 @@ mod imp {
                 })
                 .collect();
 
-            let mut git_list: Vec<_> = self.git_fallbacks.iter().collect();
-            git_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            let git_fallbacks_json = git_list
-                .into_iter()
-                .map(|((command, reason), &count)| {
-                    Json::Object(vec![
-                        ("command".into(), Json::Str(command.clone())),
-                        ("reason".into(), Json::Str(reason.clone())),
-                        ("count".into(), number(count)),
-                    ])
-                })
-                .collect();
+            let git_fallbacks_json = fallback_rows(&self.git_fallbacks);
+            let forge_fallbacks_json = fallback_rows(&self.forge_fallbacks);
 
             let mut summary = Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
@@ -532,6 +540,7 @@ mod imp {
                 ("top_forms".into(), Json::Array(top_forms_json)),
                 ("top_fallbacks".into(), Json::Array(top_fallbacks_json)),
                 ("git_fallbacks".into(), Json::Array(git_fallbacks_json)),
+                ("forge_fallbacks".into(), Json::Array(forge_fallbacks_json)),
             ]);
             if let Json::Object(fields) = &mut summary {
                 self.requests.write(fields);
@@ -597,6 +606,7 @@ mod imp {
                 Some("exec") => self.record_exec_upgrade(kq, &msg),
                 Some("end") => self.record_end(&msg),
                 Some("git") => self.record_git(&msg),
+                Some("forge") => self.record_forge(&msg),
                 _ => {}
             }
         }
@@ -682,6 +692,19 @@ mod imp {
             // the real names are far fewer
             if self.git_fallbacks.len() < 1000 || self.git_fallbacks.contains_key(&key) {
                 *self.git_fallbacks.entry(key).or_insert(0) += 1;
+                self.dirty = true;
+            }
+        }
+
+        /// A `gh` / `glab` request that was left to the original program.
+        fn record_forge(&mut self, msg: &Json) {
+            let command = msg.get_str("command").unwrap_or("");
+            // fixed words only: nothing of the user is kept
+            if matches!(command, "gh" | "glab") && msg.get_str("reason") == Some("login") {
+                *self
+                    .forge_fallbacks
+                    .entry((command.into(), "login".into()))
+                    .or_insert(0) += 1;
                 self.dirty = true;
             }
         }
@@ -998,6 +1021,7 @@ mod imp {
                     self.forms.clear();
                     self.fallbacks.clear();
                     self.git_fallbacks.clear();
+                    self.forge_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }
@@ -1119,6 +1143,7 @@ mod imp {
                     self.forms.clear();
                     self.fallbacks.clear();
                     self.git_fallbacks.clear();
+                    self.forge_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }
