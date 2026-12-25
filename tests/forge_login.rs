@@ -424,6 +424,41 @@ fn logins_of_two_config_directories_or_programs_do_not_mix() {
     );
 }
 
+/// A cached login belongs to the program that gave it: a request that runs another one
+/// (here the `gh` / `glab` of the daemon's own `PATH`) does not get it.
+#[test]
+fn a_cached_login_is_not_given_for_another_program() {
+    let rig = Rig::start(Setup {
+        own_path: true,
+        ..PLAIN
+    });
+    for (op, name, host) in [
+        ("gh_read", "gh", "github.com"),
+        ("glab_read", "glab", "gitlab.com"),
+    ] {
+        let api = if name == "gh" {
+            "api repos/acme/demo"
+        } else {
+            "api projects/1"
+        };
+        let script = format!("{name} {api}");
+        let stub = token_of(name, "stub");
+        rig.native_with(&rig.path("stub"), &script, &[], &stub);
+
+        let dir = rig.sub(&format!("home/{name}"));
+        let full = request(op, "\"x\"", &dir)
+            .replace(r#","program":"x""#, "")
+            .replace("rush-test.invalid", host);
+        rig.clear();
+        let reply = rig.rpc(&full);
+        assert!(reply.contains(MARK), "{reply}");
+        let own = token_of(name, "own");
+        let heads = rig.heads();
+        assert!(heads.iter().all(|h| h.contains(&own)), "{heads:?}");
+        assert_eq!(rig.ran(), vec![format!("own {name} auth {}", sub(name))]);
+    }
+}
+
 fn request(op: &str, program: &str, config_dir: &str) -> String {
     let endpoint = if op == "gh_read" {
         "repos/acme/demo"
@@ -601,6 +636,8 @@ fn a_token_is_in_no_file_of_the_daemon() {
         rig.native_with(&rig.path("stub"), &format!("{prog} {args}"), &[], &token);
     }
     rig.stats_with(r#""rush_daemon_calls":4"#);
+    // the trace is on, so the check below reads a log that has the commands
+    assert!(rig.dir.join("d/debug-0.log").is_file());
     for entry in std::fs::read_dir(rig.dir.join("d")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
