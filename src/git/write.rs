@@ -2806,13 +2806,13 @@ mod tests {
             assert!(has_in_progress_state(&state_git), "marker {marker}");
             std::fs::remove_file(&p).unwrap();
         }
-        assert!(resolve_local_remote_path(&format!("file://{}", tmp.display())).is_some());
-        assert!(resolve_local_remote_path(tmp.to_str().unwrap()).is_some());
-        assert!(resolve_local_remote_path("/nonexistent/repo.git").is_none());
+        assert!(resolve_local_remote_path(&format!("file://{}", tmp.display()), None).is_some());
+        assert!(resolve_local_remote_path(tmp.to_str().unwrap(), None).is_some());
+        assert!(resolve_local_remote_path("/nonexistent/repo.git", None).is_none());
         // Git decodes `%XX` in a `file://` URL (issue 290).
-        assert!(resolve_local_remote_path("file:///tmp/p%41.git").is_none());
-        assert!(resolve_local_remote_path("https://github.com/a/b.git").is_none());
-        assert!(resolve_local_remote_path("git@github.com:a/b.git").is_none());
+        assert!(resolve_local_remote_path("file:///tmp/p%41.git", None).is_none());
+        assert!(resolve_local_remote_path("https://github.com/a/b.git", None).is_none());
+        assert!(resolve_local_remote_path("git@github.com:a/b.git", None).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
