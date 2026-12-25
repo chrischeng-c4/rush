@@ -259,17 +259,39 @@ fn strict_mode_starts_no_git() {
     let out = f.rush("x=$(git rev-parse HEAD); echo \"$? ${#x}\"", &strict);
     assert_eq!(out.stdout, "0 40\n", "{}", out.stderr);
     assert_eq!(f.ran(), [""; 0]);
-    for command in [
-        "x=$(git stash list); echo $?",
-        "x=$(git add a.txt); echo $?",
+}
+
+/// Under strict mode, a command in `$( )` does what the same command alone does: a write
+/// that native git has runs, and one that it does not have gives 125.
+#[test]
+fn strict_mode_is_the_same_as_without_the_substitution() {
+    let strict = [("RUSH_TOOL_STRICT", "1")];
+    for (alone, inside, status) in [
+        ("git add a.txt", "x=$(git add a.txt)", "0"),
+        ("git add a.txt", "x=$(command git add a.txt)", "0"),
+        (
+            "git worktree add -q ../wt",
+            "x=$(git worktree add -q ../wt)",
+            "0",
+        ),
+        ("git stash list", "x=$(git stash list)", "125"),
     ] {
-        let out = f.rush(command, &strict);
-        assert_eq!(f.ran(), [""; 0], "{command}");
-        assert_eq!(out.stdout, "125\n", "{command}");
-        assert_eq!(
-            out.stderr, "rush: git: not an in-process form\n",
-            "{command}"
+        // each side changes a repository of its own
+        let run = |command: &str| {
+            let f = Fixture::new();
+            let script = format!("{command}; echo $?; git status --porcelain; echo ../wt/*");
+            let out = f.rush(&script, &strict);
+            assert_eq!(f.ran(), [""; 0], "{command}");
+            out
+        };
+        let want = run(alone);
+        assert!(
+            want.stdout.starts_with(&format!("{status}\n")),
+            "{alone}: {}{}",
+            want.stdout,
+            want.stderr
         );
+        same(&run(inside), &want, inside);
     }
 }
 
