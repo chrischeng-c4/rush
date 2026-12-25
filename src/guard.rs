@@ -301,27 +301,50 @@ fn pattern_name(words: &[Word]) -> bool {
     false
 }
 
+/// The word starts with a `{` that zsh reads as a reserved word where a command starts.
+pub(crate) fn opens_block(w: &[Part]) -> bool {
+    match w {
+        [Part::Lit(s)] => s.len() > 1 && s.starts_with('{'),
+        [Part::Lit(s), ..] => s.starts_with('{'),
+        _ => false,
+    }
+}
+
+/// The `{` of the text without quotes minus its `}`, also in the words of `${..}`: zsh
+/// counts them as one.
+fn brace_depth(w: &[Part]) -> i32 {
+    w.iter()
+        .map(|p| match p {
+            Part::Lit(s) => s
+                .bytes()
+                .map(|c| i32::from(c == b'{') - i32::from(c == b'}'))
+                .sum(),
+            Part::Param(pe) => match &pe.op {
+                ParamOp::Default { word, .. }
+                | ParamOp::Assign { word, .. }
+                | ParamOp::Error { word, .. }
+                | ParamOp::Alt { word, .. }
+                | ParamOp::TrimPrefix { word, .. }
+                | ParamOp::TrimSuffix { word, .. } => brace_depth(word),
+                ParamOp::Replace { pat, rep, .. } => brace_depth(pat) + brace_depth(rep),
+                _ => 0,
+            },
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The word ends with a `}` that has no `{` for it: zsh ends a block there. A `}` inside
+/// a word, or before a quote or an expansion, is text.
+pub(crate) fn ends_block(w: &[Part]) -> bool {
+    matches!(w.last(), Some(Part::Lit(s)) if s.ends_with('}')) && brace_depth(w) < 0
+}
+
 /// The words of a simple command as zsh reads them: a `{` at the start of a command is a
 /// reserved word also with the rest of the word next to it, and a `}` at the end of a
 /// word ends a block if the word has no `{` for it. A `}` inside a word is text, and so
 /// is `{}`, `{a,b}` or `x{y}` where no command starts. `None` if no word is cut.
 fn unglued(words: &[Word]) -> Option<Vec<Word>> {
-    fn opens(w: &Word) -> bool {
-        matches!(w.first(), Some(Part::Lit(s)) if s.starts_with('{'))
-    }
-    fn closes(w: &Word) -> bool {
-        matches!(w.last(), Some(Part::Lit(s)) if s.ends_with('}'))
-    }
-    /// The `{` of the word minus its `}`.
-    fn depth(w: &Word) -> i32 {
-        let lit = w.iter().filter_map(|p| match p {
-            Part::Lit(s) => Some(s),
-            _ => None,
-        });
-        lit.flat_map(|s| s.bytes())
-            .map(|c| i32::from(c == b'{') - i32::from(c == b'}'))
-            .sum()
-    }
     fn text(w: &[Part]) -> Option<&str> {
         match w {
             [Part::Lit(s)] => Some(s),
@@ -329,7 +352,7 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
         }
     }
     // nearly every command ends here
-    let cut = |w: &Word| (opens(w) || closes(w)) && !matches!(text(w), Some("{" | "}" | "{}"));
+    let cut = |w: &Word| (opens_block(w) && text(w) != Some("{}")) || ends_block(w);
     if !words.iter().any(cut) {
         return None;
     }
@@ -369,7 +392,7 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
                 )
                 || back(2) == "repeat"
         };
-        while opens(&w) && text(&w) != Some("{") && (function || depth(&w) > 0 || starts(&out)) {
+        while opens_block(&w) && (function || brace_depth(&w) > 0 || starts(&out)) {
             if let Some(Part::Lit(s)) = w.first_mut() {
                 s.remove(0);
                 if s.is_empty() {
@@ -380,7 +403,7 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
             cut_any = true;
         }
         let mut ends = 0;
-        while closes(&w) && text(&w) != Some("}") && depth(&w) < 0 {
+        while text(&w) != Some("}") && ends_block(&w) {
             if let Some(Part::Lit(s)) = w.last_mut() {
                 s.pop();
                 if s.is_empty() {

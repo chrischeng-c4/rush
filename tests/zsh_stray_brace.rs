@@ -138,6 +138,48 @@ fn a_brace_in_the_action_of_a_trap() {
 }
 
 #[test]
+fn a_brace_next_to_a_word() {
+    if !have_zsh() {
+        return;
+    }
+    Env::new("brace-next").compare(
+        "zsh",
+        &[
+            "{echo a}",
+            "{}",
+            "{ echo a} always {echo b}",
+            "{echo a} always {echo b}",
+            "x=1; { echo $x} always { echo b; }",
+            "echo a b}",
+            "echo 'a'}",
+            "f() {echo a}; f",
+        ],
+        false,
+    );
+}
+
+/// A `}` that zsh reads as text: rush runs the command, so an `rm` there still moves its
+/// target to the Trash.
+#[test]
+fn rush_runs_a_brace_that_is_text() {
+    if !have_zsh() {
+        return;
+    }
+    Env::new("brace-text").compare(
+        "zsh",
+        &[
+            "echo a}b }b",
+            "echo a}'' a}\"\"",
+            "x=a}; echo $x",
+            "export x=a}; echo $x",
+            "echo ${x:-{}}",
+            "echo {a}}b {\"a\":1}",
+        ],
+        true,
+    );
+}
+
+#[test]
 fn rush_still_runs_other_braces() {
     if !have_zsh() {
         return;

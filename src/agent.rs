@@ -2833,6 +2833,9 @@ impl Check<'_> {
                 return Ok(());
             }
         };
+        if guard::opens_block(first) {
+            return Err("`{' starts a block in zsh".into());
+        }
         let (name, from_var) = match literal(first) {
             Some(n) => (n, false),
             None => match self.resolve_word_lit(first) {
@@ -3519,7 +3522,17 @@ impl Check<'_> {
         if matches!(w.first(), Some(Part::Lit(s)) if s.len() > 1 && s.starts_with('=')) {
             return Err("`=' at the start of a word".into());
         }
-        stray_brace(w)?;
+        let mut open = 0;
+        for p in w {
+            if let Part::Lit(s) = p {
+                for c in s.bytes() {
+                    open += i32::from(c == b'{') - i32::from(c == b'}');
+                    if open < 0 {
+                        return Err("`}' with no `{' is a parse error in zsh".into());
+                    }
+                }
+            }
+        }
         if !no_glob {
             // Only opt in ordinary, literal pathname patterns on known consumers.
             // Preserve the old decision for command names, removal targets,
@@ -4386,10 +4399,23 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
             for (_, w) in &sc.assigns {
                 check_dialect_parts(w, true, dialect, state)?;
             }
-            for w in &sc.words {
-                check_dialect_parts(w, false, dialect, state)?;
+            let first = sc.words.first();
+            // where a command starts, `{` is a reserved word also with text behind it
+            if dialect == Dialect::Zsh && first.is_some_and(|w| guard::opens_block(w)) {
+                return Err("`{' starts a block in zsh".into());
             }
-            if let Some(first) = sc.words.first() {
+            // the value of `export name=value` is text, as that of an assignment
+            let declares = first.and_then(literal).is_some_and(|n| {
+                matches!(
+                    n.as_str(),
+                    "export" | "typeset" | "local" | "readonly" | "declare" | "integer" | "float"
+                )
+            });
+            for w in &sc.words {
+                let value = declares && matches!(w.first(), Some(Part::Lit(s)) if s.contains('='));
+                check_dialect_parts(w, value, dialect, state)?;
+            }
+            if let Some(first) = first {
                 if let Some(name) = literal(first) {
                     if matches!(name.as_str(), "source" | ".") {
                         return check_dialect_source(&name, sc, dialect, state);
@@ -4486,19 +4512,11 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
     }
 }
 
-/// zsh takes a `}` with no `{` as the end of a block, also inside a word, so rush must
-/// not give it to a command as an argument.
+/// zsh ends a block at such a `}`, so rush must not give it to a command as an argument.
+/// A `}` that is text for zsh stays with rush, and an `rm` there still uses the Trash.
 fn stray_brace(word: &[Part]) -> Reason {
-    let mut open = 0;
-    for p in word {
-        if let Part::Lit(s) = p {
-            for c in s.bytes() {
-                open += i32::from(c == b'{') - i32::from(c == b'}');
-                if open < 0 {
-                    return Err("`}' with no `{' is a parse error in zsh".into());
-                }
-            }
-        }
+    if guard::ends_block(word) {
+        return Err("a `}' with no `{' ends a block in zsh".into());
     }
     Ok(())
 }
