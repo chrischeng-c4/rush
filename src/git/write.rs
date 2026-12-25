@@ -2305,8 +2305,10 @@ fn push_target_is_plain(
             return false;
         }
         // Git warns about a remote whose name starts with `/`, and ignores it.
+        if gate(key.starts_with("remote./"), "config-push") {
+            return false;
+        }
         if key == "remote.pushdefault"
-            || key.starts_with("remote./")
             || (key.starts_with("branch.") && key.ends_with(".pushremote"))
         {
             return false;
@@ -2325,7 +2327,7 @@ fn push_target_is_plain(
         let twice = |key: &str| {
             cur_branch.is_some_and(|b| cfg.repeated.contains(&format!("branch.{b}.{key}")))
         };
-        if twice("remote") || twice("merge") {
+        if gate(twice("remote") || twice("merge"), "config-push") {
             return false;
         }
         // No refspec: with `push.default=simple' git pushes the branch to its upstream of
@@ -2423,7 +2425,7 @@ fn push_source_is_plain(repo: &GitRepo, env: &EnvView) -> bool {
             std::env::var_os(name).is_some()
                 && !env.exported.iter().chain(env.temp).any(|(k, _)| k == name)
         });
-    whole && !bare_refused && !unset
+    !gate(!whole, "repository") && !gate(bare_refused, "config-push") && !gate(unset, "git-env")
 }
 
 pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
@@ -2459,7 +2461,7 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     }
 
     stage("state");
-    if gate(!push_source_is_plain(repo, env), "repository") {
+    if !push_source_is_plain(repo, env) {
         return None;
     }
     let cur_branch = match repo.store.read_head().ok()? {

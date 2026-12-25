@@ -139,6 +139,14 @@ impl GitConfig {
             ..Default::default()
         };
 
+        // Git reads a relative path from the top of the worktree, not from the folder of rush.
+        let relative = |path: &str| {
+            gate(
+                !path.is_empty() && !Path::new(path).is_absolute(),
+                "git-env",
+            )
+        };
+
         // 1. System config
         let no_system = env
             .get("GIT_CONFIG_NOSYSTEM")
@@ -146,6 +154,9 @@ impl GitConfig {
             .unwrap_or(false);
         if !no_system {
             if let Some(sys_path) = env.get("GIT_CONFIG_SYSTEM") {
+                if relative(&sys_path) {
+                    return None;
+                }
                 if !sys_path.is_empty() && sys_path != "/dev/null" {
                     cfg.parse_file(Path::new(&sys_path))?;
                 }
@@ -159,10 +170,20 @@ impl GitConfig {
 
         // 2. Global config
         if let Some(global_path) = env.get("GIT_CONFIG_GLOBAL") {
+            if relative(&global_path) {
+                return None;
+            }
             if !global_path.is_empty() && global_path != "/dev/null" {
                 cfg.parse_file(Path::new(&global_path))?;
             }
         } else {
+            let folders = ["XDG_CONFIG_HOME", "HOME"];
+            if folders
+                .iter()
+                .any(|name| env.get(name).is_some_and(|d| relative(&d)))
+            {
+                return None;
+            }
             let xdg = env
                 .get("XDG_CONFIG_HOME")
                 .filter(|s| !s.is_empty())

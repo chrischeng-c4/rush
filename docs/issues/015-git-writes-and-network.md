@@ -86,6 +86,8 @@
   - URL 或路徑以 `~` 開頭（git 展開成 home），或以空白開頭（git 會略過設定值開頭的空白）。
   - 設定裡有 `remote./…`（git 印警告並忽略名稱以 `/` 開頭的 remote 設定）。
   - 設定檔裡有沒帶值的 `url`，或不在行尾的 CR。git 對前者失敗，對後者保留 CR。這兩項在讀設定檔時判斷，所以所有原生 git 命令都交出去。
+  - `GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`XDG_CONFIG_HOME`、`HOME` 是相對路徑。git 從工作目錄最上層讀，rush 會從行程的 cwd 讀。在讀設定檔時判斷，所有原生命令都交出去。
+  - `.git/HEAD` 是指向尚未存在分支的 symlink。git 認得這個 repo，所以 rush 不往上找，所有原生命令都交出去。
   - 本機 repo 的 `HEAD` 無效或沒有 `refs/`。git 略過這樣的 `.git`，改用上層的 repo 與它的 remote。
   - `HOME`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM` 是 rush 啟動時有、之後被 `unset` 的變數。rush 讀設定時仍會看到舊值，可能漏掉 `insteadOf`。
   - 分支有多個 `branch.<名稱>.remote` 或 `merge`（不指定 refspec 時 git 拒絕推送）。
