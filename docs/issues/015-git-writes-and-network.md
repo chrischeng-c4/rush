@@ -79,6 +79,20 @@
 - `push`：只在目的地與 refspec 不受其他設定影響時接手；有 `pushurl`、`pushRemote`、`remote.pushDefault`、`insteadOf`、`pushInsteadOf`、`remote.<name>.push`、多個 URL、`push.*`（`push.default=simple` 除外），或不指定 refspec 而分支沒有同名的 upstream 時，交給 `git`。
 - `file://` URL 含 `%`（[#290](https://github.com/chrischeng-c4/rush/issues/290)）：在寫入任何東西之前交給 `git`。git 會解碼 `file://` URL 的 `%XX`，所以 `file:///…/p%41.git` 是 `pA.git`；兩個資料夾都存在時，不解碼就會推到錯的 repo，而訊息看不出來。git 2.54.0 有不解碼的形式（`%zz`、`%00`、結尾不足兩位），rush 不自己分辨，一律交出去。一般路徑（`/…/p%41.git`）git 不解碼，仍由 rush 執行。`fetch` 用同一個判斷；`pull`、`clone`、`ls-remote` 沒有原生實作。
 - remote 資料夾本身是 repo、裡面又有 `.git`（[#302](https://github.com/chrischeng-c4/rush/issues/302)）：在寫入任何東西之前交給 `git`。git 先看 `<路徑>/.git`，可用時用它而不是外層，所以先看外層會推到另一個 repo，訊息卻一樣。`.git` 可以是 repo、symlink 或 `gitdir:` 檔案，也可能是壞的（git 依情況改用外層或失敗），rush 不自己分辨，只要有這個項目就交出去。`fetch` 用同一個判斷。其他 remote 的成本不變，只有外層是 repo 時多一次 `lstat`。
+- remote 的相對路徑：`push` 和 `fetch` 從工作目錄最上層解析，和 git 相同，不用 rush 行程自己的 cwd。兩者在 `git -C` 之後不同；用行程 cwd 會推到另一個同名的 repo。空字串的 URL，以及沒有工作目錄（bare）時的相對路徑，交給 `git`。
+- `.git/remotes/<名稱>` 與 `.git/branches/<名稱>`（[#303](https://github.com/chrischeng-c4/rush/issues/303)）：沒有 `remote.<名稱>.url` 而 common dir 裡有這兩個檔案之一時，git 用檔案裡的 URL，rush 不讀這兩種格式，在寫入前交給 `git`，即使工作目錄有同名的資料夾。只有單一段的名稱（不含 `/`、不是 `.` 或 `..`）才有這兩種檔案，成本是沒設定 URL 時多兩次 `lstat`。`fetch` 用同一個判斷。
+- remote repo 不完整（[#312](https://github.com/chrischeng-c4/rush/issues/312)）：git 認定是 repo 的條件比「有 `HEAD` 檔案和 `objects` 資料夾」多，不符合時它改用下一個候選路徑（例如 `<路徑>.git`）或失敗。rush 只在 `refs` 是資料夾、`HEAD` 是指向 `refs/` 的 symref 或 object id 時接手，其他情況在寫入前交給 `git`，不自己找下一個候選。remote 裡有 `commondir` 檔案時也交給 `git`，因為它的 refs 與設定在別的資料夾。
+- 推送的目標另有下列情況，都在寫入任何東西之前交給 `git`：
+  - URL 或路徑以 `~` 開頭（git 展開成 home），或以空白開頭（git 會略過設定值開頭的空白）。
+  - 設定裡有 `remote./…`（git 印警告並忽略名稱以 `/` 開頭的 remote 設定）。
+  - 設定檔裡有沒帶值的 `url`，或不在行尾的 CR。git 對前者失敗，對後者保留 CR。這兩項在讀設定檔時判斷，所以所有原生 git 命令都交出去。
+  - `GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`XDG_CONFIG_HOME`、`HOME` 是相對路徑。git 從工作目錄最上層讀，rush 會從行程的 cwd 讀。在讀設定檔時判斷，所有原生命令都交出去。
+  - `.git/HEAD` 是指向尚未存在分支的 symlink。git 認得這個 repo，所以 rush 不往上找，所有原生命令都交出去。
+  - 本機 repo 的 `HEAD` 無效或沒有 `refs/`。git 略過這樣的 `.git`，改用上層的 repo 與它的 remote。
+  - `HOME`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM` 是 rush 啟動時有、之後被 `unset` 的變數。rush 讀設定時仍會看到舊值，可能漏掉 `insteadOf`。
+  - 分支有多個 `branch.<名稱>.remote` 或 `merge`（不指定 refspec 時 git 拒絕推送）。
+  - bare repo 且設定了 `safe.bareRepository`（`all` 除外），git 可能拒絕使用。
+- 還沒處理的差異：rush 只讀 `/etc/gitconfig`，不讀 `PATH` 上那個 git 安裝位置的系統設定（例如 Homebrew 的 `etc/gitconfig`），裡面的 `insteadOf` 或 `pushInsteadOf` 會改變目標。remote 內容損壞（懸空的 ref、壞掉的 `packed-refs`）或設定值不合法時，git 拒絕寫入，rush 可能仍寫到同一個 repo。
 - `push` 的 ref 名稱（[#228](https://github.com/chrischeng-c4/rush/issues/228)）：rush 只把本機的 `refs/heads/<來源>` 推到 remote 的 `refs/heads/<目的地>`。git 還會在其他位置找這兩個名稱、跟隨 symref、拒絕某些更新，並寫 remote 的 reflog。下列情況都在寫入任何物件或 ref 之前交給 `git`：
   - 來源或目的地以 `refs/` 開頭。
   - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。
