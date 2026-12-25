@@ -1319,6 +1319,12 @@ impl<'a> Guard<'a> {
     }
 
     fn words(&self, words: Words, indirect: bool) -> Verdict {
+        let cost = words
+            .iter()
+            .map(|w| work::WORD + w.as_ref().map_or(0, String::len));
+        if !work::charge(cost.sum()) {
+            return Verdict::Deny(work::TOO_LARGE.into());
+        }
         let mut v = self.program_words(words, indirect, false);
         // `env` has options whose value the first reading takes for the program. A
         // second reading knows them; both count, so that neither hides a command.
@@ -2320,6 +2326,9 @@ impl<'a> Guard<'a> {
 
     /// `moved`: the directory in which the string starts is not known.
     fn string(&self, text: &str, this_shell: bool, parse: Parse, moved: bool) -> Verdict {
+        if !work::charge(text.len()) {
+            return Verdict::Deny(work::TOO_LARGE.into());
+        }
         #[cfg(test)]
         LOOKS.set(LOOKS.get() + 1);
         if self.depth >= STRING_MAX_DEPTH {
@@ -3100,7 +3109,12 @@ fn syntax_reason(msg: &str) -> &str {
 /// The denial of [`deny_text`] with its cause. The message has fixed words only:
 /// nothing of the command is printed back.
 pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
-    let found = guarded_words(text)?;
+    let _judgement = work::Judgement::start();
+    let found = guarded_words(text);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    let found = found?;
     let (last, first) = found.split_last()?;
     let mut list = String::new();
     for (k, w) in first.iter().enumerate() {
@@ -3147,15 +3161,17 @@ fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
 
 /// [`deny_text`] without the other values of `${NAME:-word}`.
 pub fn denies_as_written(text: &str) -> bool {
-    any_reading(text, false, |text| guarded_in(text, true)).is_some()
+    let _judgement = work::Judgement::start();
+    any_reading(text, false, |text| guarded_in(text, true)).is_some() || work::over()
 }
 
 /// True if `set` has a word that a guarded command of several words needs, and `set` and
 /// `command` together are such a command with a word that `command` does not have. A rule
 /// whose words are all in `command` is for the check of the command itself.
 pub fn completes_command(set: &str, command: &str) -> bool {
+    let _judgement = work::Judgement::start();
     if any_reading(set, true, |set| is_part(set).then_some(())).is_none() {
-        return false;
+        return work::over();
     }
     let own = RefCell::new(HashSet::new());
     any_reading(command, true, |text| {
@@ -3170,6 +3186,7 @@ pub fn completes_command(set: &str, command: &str) -> bool {
         adds_to_a_rule(text, |word| !own.contains(word)).then_some(())
     })
     .is_some()
+        || work::over()
 }
 
 /// True if the values can make a guarded command of the words of a command. For the
@@ -3182,6 +3199,9 @@ fn may_be_made(values: &Values, source: &[Word]) -> bool {
             return true;
         };
         from_values.guarded |= seen.guarded;
+        if !work::charge(seen.words.len() * work::WORD) {
+            return true;
+        }
         from_values.words.extend(seen.words.iter().cloned());
     }
     if from_values.guarded {
@@ -3205,7 +3225,12 @@ fn seen_in(text: &str) -> Seen {
     any_reading(text, true, |text| {
         let mut words = words.borrow_mut();
         for word in word_list(text) {
-            if is_part(word) || word.eq_ignore_ascii_case("delete") {
+            // the names of mutations are many, and one of each host stands for them all
+            let mutation = [Host::GitHub, Host::GitLab]
+                .into_iter()
+                .find(|host| host.deletes(word));
+            let known = mutation.is_some_and(|host| words.iter().any(|w: &String| host.deletes(w)));
+            if !known && (is_part(word) || word.eq_ignore_ascii_case("delete")) {
                 words.insert(word.to_string());
             }
         }
@@ -3394,7 +3419,11 @@ fn rule_added(
 
 /// The first result of `f` for the ways in which `text` can be read.
 fn any_reading<T>(text: &str, defaults: bool, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    // each way of reading is work, and nothing is read past the limit
     let guarded_in = |text: &str| {
+        if !work::charge(text.len()) {
+            return None;
+        }
         let other = || f(&other_values(text).filter(|_| defaults)?);
         f(text).or_else(other)
     };
@@ -3766,6 +3795,7 @@ pub fn check_source(prog: &Program) -> Verdict {
 /// The check of a command that rush cannot parse, so that another shell gets it: its
 /// own text, and the files that it reads.
 pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
+    let _judgement = work::Judgement::start();
     let why = deny_unread(text, Unread::Syntax(msg)).or_else(|| deny_pipe(text, msg));
     if why.is_some() {
         return why;
@@ -3778,7 +3808,11 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
         remote::new_judgement();
         Guard::first(list, false).sourced_by(list)
     };
-    match values::second_look(judge) {
+    let judged = values::second_look(judge);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    match judged {
         Verdict::Deny(why) => Some(why),
         Verdict::Runtime(what) => Some(format!(
             "{what}, and the command has syntax that rush cannot read ({}), so the guard cannot check it when it runs",
@@ -3789,11 +3823,17 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
 }
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
+    let _judgement = work::Judgement::start();
     // the caller of `check_source` takes a `Runtime` for an `Allow`
-    if unrun {
-        return values::without(|| judge(prog, true));
+    let verdict = if unrun {
+        values::without(|| judge(prog, true))
+    } else {
+        values::second_look(|| judge(prog, false))
+    };
+    if work::over() {
+        return Verdict::Deny(work::TOO_LARGE.into());
     }
-    values::second_look(|| judge(prog, false))
+    verdict
 }
 
 fn judge(prog: &Program, unrun: bool) -> Verdict {
@@ -3922,7 +3962,12 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         return ArgvAction::Allow;
     }
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
-    match Guard::at_run().words(&words, false) {
+    let _judgement = work::Judgement::start();
+    let verdict = Guard::at_run().words(&words, false);
+    if work::over() {
+        return ArgvAction::Deny(work::TOO_LARGE.into());
+    }
+    match verdict {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
         Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
@@ -3953,7 +3998,12 @@ pub fn runs_input(argv: &[String]) -> bool {
 /// The check of the here-document that such a shell is about to read, after expansion.
 pub fn deny_input(text: &str) -> Option<String> {
     remote::new_judgement();
-    match Guard::at_run().nested(text, false) {
+    let _judgement = work::Judgement::start();
+    let verdict = Guard::at_run().nested(text, false);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    match verdict {
         Verdict::Deny(reason) => Some(reason),
         _ => None,
     }

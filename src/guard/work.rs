@@ -9,7 +9,7 @@ use std::cell::Cell;
 pub(super) const WORD: usize = 100;
 
 /// How much work one judgement does. See docs/issues/035-guard-variables.md.
-pub(super) const LIMIT: usize = 10_000_000;
+pub(super) const LIMIT: usize = 60_000_000;
 
 pub(super) const TOO_LARGE: &str =
     "the command is too large or too deeply nested to check; split it into smaller commands";
