@@ -361,3 +361,74 @@ fn a_signal_ends_the_shell_as_with_the_official_git() {
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{more:?}: {status:?}");
     }
 }
+
+/// Runs `command` as `name`, sends SIGHUP after `hangup`, and gives the file `mark`.
+fn marked(
+    f: &Fixture,
+    command: &str,
+    more: &[(&str, &str)],
+    stderr: Stdio,
+    hangup: Option<Duration>,
+) -> String {
+    let mark = f.root.join("mark");
+    let _ = fs::remove_file(&mark);
+    let mut c = common::command(RUSH);
+    c.arg0("zsh")
+        .args(["-c", command])
+        .current_dir(f.repo())
+        .envs(f.vars())
+        .envs(more.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .process_group(0);
+    let mut child = c.spawn().unwrap();
+    if let Some(after) = hangup {
+        std::thread::sleep(after);
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > end {
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            panic!("not finished: {command}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::read_to_string(mark).unwrap_or_default()
+}
+
+/// The write of native git can meet a pipe that nothing reads. The shell goes on, as when a
+/// process of the substitution meets it.
+#[test]
+fn a_closed_pipe_does_not_end_the_shell() {
+    let f = Fixture::new();
+    for command in [
+        "x=$(git rev-parse HEAD 1>&2); echo \"after $?\" > ../mark",
+        "x=$(git status --porcelain >&2); echo \"after $?\" > ../mark",
+    ] {
+        let closed = || {
+            let mut ends = [0; 2];
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+            unsafe { libc::close(ends[0]) };
+            Stdio::from(unsafe {
+                <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(ends[1])
+            })
+        };
+        let want = marked(&f, command, &[("RUSH_EXTERNAL", "1")], closed(), None);
+        assert!(want.starts_with("after "), "{command}: {want:?}");
+        assert_eq!(marked(&f, command, &[], closed(), None), want, "{command}");
+    }
+}
+
+/// A hangup while the one command runs: the `EXIT` trap is a normal part of the script.
+#[test]
+fn the_exit_trap_after_a_hangup_can_call_a_function() {
+    let f = Fixture::new();
+    let fifo = std::ffi::CString::new(f.root.join("fifo").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let command = "f() { echo fn > ../mark; }; trap f EXIT; x=$(git rev-parse HEAD > ../fifo)";
+    let wait = Some(Duration::from_secs(2));
+    let got = marked(&f, command, &[], Stdio::null(), wait);
+    assert_eq!(got, "fn\n");
+}
