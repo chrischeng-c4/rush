@@ -158,7 +158,7 @@ fn the_common_forms_run_native_git() {
         "x=`git rev-parse --short HEAD`; echo \"$? [$x]\"",
         "x=$(command git rev-parse HEAD); echo \"$? [$x]\"",
         "echo \"$(git rev-parse HEAD)\" \"$(git branch --show-current)\"",
-        "x=$(git -C sub rev-parse --show-prefix); echo \"$? [$x]\"; pwd",
+        "x=$(git -C sub rev-parse --show-toplevel); echo \"$? [$x]\"; pwd",
         "d=sub; x=$(git -C \"$d\" ls-files); echo \"[$x]\"",
         "x=$(git --no-pager log -1 --oneline); echo \"$? [$x]\"",
         "x=$(git diff --name-only); echo \"$? [$x]\"",
@@ -166,6 +166,7 @@ fn the_common_forms_run_native_git() {
         "x=$(git status --porcelain 2>&1); echo \"$? [$x]\"",
         "x=$(git status --porcelain 2>/dev/null); echo \"$? [$x]\"",
         "x=$(git ls-files > ../out); echo \"$? [$x]\"; cat ../out",
+        "x=$(git rev-parse --verify -q nope); echo \"$? [$x]\"; true",
         "x=$(git rev-parse HEAD); set -e; y=$(git rev-parse HEAD); echo \"$x $y\"",
         "exec 3>../fd3; x=$(git rev-parse HEAD); echo ok >&3; cat ../fd3",
     ] {
@@ -174,7 +175,10 @@ fn the_common_forms_run_native_git() {
     }
     // the path of the program that rush takes over
     let git = f.root.join("bin/git");
-    f.native(&format!("x=$({} rev-parse HEAD); echo \"$x\"", git.display()));
+    f.native(&format!(
+        "x=$({} rev-parse HEAD); echo \"$x\"",
+        git.display()
+    ));
 }
 
 /// More than a pipe holds, on one stream or on both.
@@ -187,7 +191,13 @@ fn large_output_does_not_block() {
     }
     f.git(&["add", "sub"]);
     let out = f.native("x=$(git ls-files); echo \"$? ${#x}\"");
-    let size: usize = out.stdout.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let size: usize = out
+        .stdout
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(size > 100_000, "{size}");
     f.native("x=$(git ls-files 2>&1); echo \"$? ${#x}\"");
     f.native("x=$(git ls-files -z); echo \"$? ${#x}\"; printf %s \"$x\" | od -c | tail -n 3");
@@ -206,10 +216,7 @@ fn what_is_left_to_git_runs_once_and_is_counted() {
             "x=$(git -c a.b=c status --short); echo \"$? [$x]\"",
             "status global-option",
         ),
-        (
-            "x=$(git rev-parse --verify -q nope); echo \"$? [$x]\"",
-            "rev-parse arguments",
-        ),
+        ("x=$(git log --graph); echo \"$? [$x]\"", "log arguments"),
         ("x=$(command git stash list); echo $?", "stash command"),
     ] {
         let got = f.rush(command, &[]);
@@ -259,7 +266,10 @@ fn strict_mode_starts_no_git() {
         let out = f.rush(command, &strict);
         assert_eq!(f.ran(), [""; 0], "{command}");
         assert_eq!(out.stdout, "125\n", "{command}");
-        assert_eq!(out.stderr, "rush: git: not an in-process form\n", "{command}");
+        assert_eq!(
+            out.stderr, "rush: git: not an in-process form\n",
+            "{command}"
+        );
     }
 }
 
@@ -290,6 +300,9 @@ fn a_git_of_the_user_still_runs() {
         assert_eq!(out.stdout, want, "{command}: {}", out.stderr);
         assert_eq!(f.ran(), [""; 0], "{command}");
     }
+    // the same without a substitution
+    let out = f.rush(&format!("PATH={wrap}:$PATH git rev-parse HEAD"), &[]);
+    assert_eq!(out.stdout, "wrapper rev-parse HEAD\n", "{}", out.stderr);
     // `command` skips the function
     let out = f.native("git() { echo mine; }; x=$(command git rev-parse HEAD); echo \"$x\"");
     assert_ne!(out.stdout, "mine\n");
@@ -330,7 +343,10 @@ fn a_signal_ends_the_shell_as_with_the_official_git() {
         let mut command = common::command(RUSH);
         command
             // bounded, so a signal that is lost cannot leave a loop behind
-            .args(["-c", "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); x=$(git rev-parse HEAD); done"])
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); x=$(git rev-parse HEAD); done",
+            ])
             .current_dir(f.repo())
             .envs(f.vars())
             .envs(more.iter().copied())

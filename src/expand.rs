@@ -789,11 +789,32 @@ impl Shell {
         {
             return Ok(None);
         }
+        // Native git of rush can answer here (issue 222).
+        let native_git = self.opts.tools && !self.interactive;
+        // `command git` is the git that `git` alone runs, but never a function
+        let without_command;
+        let command_git = native_git
+            && sc.assigns.is_empty()
+            && matches!(sc.words.as_slice(), [c, g, ..]
+                if matches!(c.as_slice(), [Part::Lit(c)] if c == "command")
+                    && matches!(g.as_slice(), [Part::Lit(g)] if g == "git"))
+            && !self.funcs.contains_key("command");
+        let sc = if command_git {
+            without_command = SimpleCmd {
+                words: sc.words[1..].to_vec(),
+                ..sc.clone()
+            };
+            &without_command
+        } else {
+            sc
+        };
         let name = match sc.words[0].as_slice() {
             [Part::Lit(s)] if !pattern::word_has_glob(s) => s.as_str(),
             _ => return Ok(None),
         };
-        if self.funcs.contains_key(name) || (self.interactive && self.aliases.contains_key(name)) {
+        if (!command_git && self.funcs.contains_key(name))
+            || (self.interactive && self.aliases.contains_key(name))
+        {
             return Ok(None);
         }
         if (name == "grep" && self.opts.grep_fn.is_some())
@@ -899,14 +920,19 @@ impl Shell {
         if saved1 >= 0 {
             self.internal_fds.push(saved1);
         }
+        // Every other native tool writes to the pipe while nothing reads it. Native git
+        // gives large output to a process of its own.
+        let git = native_git && name.rsplit('/').next() == Some("git");
         let tools_on = self.opts.tools;
-        self.opts.tools = false;
+        self.opts.tools = git;
+        self.git_reads_only = git;
         self.nojob += 1;
         self.replaced.push([None, Some(saved1)]);
         let launched = self.run_simple(sc, Mode::NoWait);
         self.replaced.pop();
         self.nojob -= 1;
         self.opts.tools = tools_on;
+        self.git_reads_only = false;
         if saved1 >= 0 {
             sys::dup2(saved1, 1);
             sys::close(saved1);
