@@ -15,9 +15,15 @@ enum Form {
     /// The same, and git reads the words also in capitals.
     BoolOrAnyCase(&'static [&'static str]),
     Word(&'static [&'static str]),
-    /// A whole number, with `k`, `m` or `g`.
+    /// The same, and git reads them also in capitals.
+    WordAnyCase(&'static [&'static str]),
+    /// Words with commas between them.
+    Words(&'static [&'static str]),
+    /// A whole number that fits an `int` of git, with `k`, `m` or `g`.
     Int,
-    /// A number that is not negative.
+    /// The same, and not negative.
+    Count,
+    /// A size in bytes, which can be larger.
     Size,
     /// A number from the first to the second.
     Range(i64, i64),
@@ -56,7 +62,10 @@ fn form_of_part(section: &str, key: &str) -> Option<Form> {
 }
 
 fn form_of(section: &str, key: &str) -> Option<Form> {
-    use Form::{Abbrev, Bool, BoolOr, BoolOrAnyCase, BoolOrInt, Int, Range, Shared, Size, Word};
+    use Form::{
+        Abbrev, Bool, BoolOr, BoolOrAnyCase, BoolOrInt, Count, Int, Range, Shared, Size, Word,
+        WordAnyCase, Words,
+    };
     const COLOR: Form = BoolOrAnyCase(&["always", "never", "auto"]);
     const REFUSE: Form = BoolOr(&["warn", "refuse", "ignore", "updateInstead"]);
     Some(match section {
@@ -100,9 +109,9 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
             "createobject" => Word(&["rename", "link"]),
             "sharedrepository" => Shared,
             "filesreflocktimeout" | "packedrefstimeout" => Int,
+            "maxtreedepth" => Count,
             "bigfilethreshold"
             | "deltabasecachelimit"
-            | "maxtreedepth"
             | "packedgitlimit"
             | "packedgitwindowsize" => Size,
             _ => return None,
@@ -110,10 +119,10 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
         "diff" => match key {
             "autorefreshindex" | "indentheuristic" | "mnemonicprefix" | "noprefix" | "relative"
             | "suppressblankempty" | "trustexitcode" => Bool,
-            "renames" => BoolOr(&["copies", "copy"]),
+            "renames" => BoolOrAnyCase(&["copies", "copy"]),
             "renamelimit" | "statgraphwidth" | "statnamewidth" => Int,
-            "context" | "interhunkcontext" => Size,
-            "algorithm" => Word(&["default", "minimal", "myers", "patience", "histogram"]),
+            "context" | "interhunkcontext" => Count,
+            "algorithm" => WordAnyCase(&["default", "minimal", "myers", "patience", "histogram"]),
             "colormoved" => BoolOr(&[
                 "default",
                 "plain",
@@ -122,15 +131,15 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
                 "dimmed-zebra",
                 "dimmed_zebra",
             ]),
-            "colormovedws" => Word(&[
+            // `allow-indentation-change` cannot be with the other ways to ignore space
+            "colormovedws" => Words(&[
                 "no",
                 "ignore-space-at-eol",
                 "ignore-space-change",
                 "ignore-all-space",
-                "allow-indentation-change",
             ]),
             "ignoresubmodules" => Word(&["dirty", "untracked", "all", "none"]),
-            "wserrorhighlight" => Word(&["", "default", "all", "none", "new", "old", "context"]),
+            "wserrorhighlight" => Words(&["", "default", "all", "none", "new", "old", "context"]),
             _ => return None,
         },
         "feature" => match key {
@@ -154,7 +163,7 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
         "grep" => match key {
             "column" | "extendedregexp" | "fullname" | "linenumber" => Bool,
             "patterntype" => Word(&["default", "basic", "extended", "fixed", "perl"]),
-            "threads" => Size,
+            "threads" => Count,
             _ => return None,
         },
         "index" => match key {
@@ -199,7 +208,8 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
             "compression" => Range(-1, 9),
             "indexversion" => Range(1, 2),
             "deltacachelimit" | "deltacachesize" | "depth" | "window" => Int,
-            "packsizelimit" | "threads" | "windowmemory" => Size,
+            "threads" => Count,
+            "packsizelimit" | "windowmemory" => Size,
             _ => return None,
         },
         "protocol" => match key {
@@ -249,7 +259,7 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
             | "relativepaths"
             | "short"
             | "showstash" => Bool,
-            "renames" => BoolOr(&["copies", "copy"]),
+            "renames" => BoolOrAnyCase(&["copies", "copy"]),
             "renamelimit" => Int,
             "submodulesummary" => BoolOrInt,
             "showuntrackedfiles" => BoolOr(&["no", "normal", "all"]),
@@ -280,25 +290,33 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
 fn accepts(form: Form, value: &str) -> bool {
     match form {
         Form::Bool => is_bool(value),
-        Form::BoolOrInt => is_bool(value) || number(value).is_some(),
+        Form::BoolOrInt => is_bool(value) || int(value).is_some(),
         Form::BoolOr(words) => is_bool(value) || words.contains(&value),
         Form::BoolOrAnyCase(words) => {
             is_bool(value) || words.iter().any(|w| value.eq_ignore_ascii_case(w))
         }
         Form::Word(words) => words.contains(&value),
-        Form::Int => number(value).is_some(),
+        Form::WordAnyCase(words) => words.iter().any(|w| value.eq_ignore_ascii_case(w)),
+        // only the last part can be empty
+        Form::Words(words) => value
+            .strip_suffix(',')
+            .unwrap_or(value)
+            .split(',')
+            .all(|part| words.contains(&part)),
+        Form::Int => int(value).is_some(),
+        Form::Count => int(value).is_some_and(|n| n >= 0),
         Form::Size => number(value).is_some_and(|n| n >= 0),
-        Form::Range(low, high) => number(value).is_some_and(|n| (low..=high).contains(&n)),
+        Form::Range(low, high) => int(value).is_some_and(|n| (low..=high).contains(&n)),
         Form::Abbrev => {
             matches!(value, "" | "auto" | "no" | "off" | "false")
-                || number(value).is_some_and(|n| n >= 4)
+                || int(value).is_some_and(|n| n >= 4)
         }
         Form::Shared => {
             is_bool(value)
-                || matches!(
-                    value,
-                    "umask" | "group" | "all" | "world" | "everybody" | "2" | "0660" | "0640"
-                )
+                || matches!(value, "umask" | "group" | "all" | "world" | "everybody" | "2")
+                // a file mode, which lets the owner read and write
+                || (value.len() >= 3
+                    && u32::from_str_radix(value, 8).is_ok_and(|mode| mode & 0o600 == 0o600))
         }
     }
 }
@@ -311,23 +329,27 @@ fn is_bool(value: &str) -> bool {
             .any(|word| value.eq_ignore_ascii_case(word))
 }
 
-/// A decimal number that every integer of git can hold, also with its unit. A leading zero
-/// makes it octal for git, so it is not one here.
+/// A decimal number, also with its unit. A leading zero makes it octal for git, so it is not
+/// one here.
 fn number(value: &str) -> Option<i64> {
-    let (digits, unit, most) = match value.as_bytes().last()? {
-        b'k' | b'K' => (&value[..value.len() - 1], 1 << 10, 6),
-        b'm' | b'M' => (&value[..value.len() - 1], 1 << 20, 3),
-        b'g' | b'G' => (&value[..value.len() - 1], 1 << 30, 1),
-        _ => (value, 1, 9),
+    let (digits, unit) = match value.as_bytes().last()? {
+        b'k' | b'K' => (&value[..value.len() - 1], 1 << 10),
+        b'm' | b'M' => (&value[..value.len() - 1], 1 << 20),
+        b'g' | b'G' => (&value[..value.len() - 1], 1 << 30),
+        _ => (value, 1),
     };
     let plain = digits.strip_prefix('-').unwrap_or(digits);
     let is_number = !plain.is_empty()
-        && plain.len() <= most
         && plain.bytes().all(|b| b.is_ascii_digit())
         && (plain == "0" || !plain.starts_with('0'));
     is_number
         .then(|| digits.parse::<i64>().ok())?
-        .map(|n| n * unit)
+        .and_then(|n| n.checked_mul(unit))
+}
+
+/// A number that fits an `int` of git.
+fn int(value: &str) -> Option<i64> {
+    number(value).filter(|n| n.unsigned_abs() <= i32::MAX as u64)
 }
 
 #[cfg(test)]
@@ -346,23 +368,21 @@ mod tests {
         for value in ["", "True", "OFF", "0"] {
             assert!(!bad("core.filemode", value), "{value:?}");
         }
-        for value in [
-            "",
-            "-",
-            "09",
-            "010",
-            "0x10",
-            "1.5",
-            "+1",
-            "1000000000",
-            "2g0",
-        ] {
+        for value in ["", "-", "09", "010", "0x10", "1.5", "+1", "2g0"] {
             assert_eq!(number(value), None, "{value:?}");
         }
         assert_eq!(number("-1"), Some(-1));
         assert_eq!(number("2k"), Some(2048));
         assert_eq!(number("512M"), Some(512 << 20));
         assert_eq!(number("3g"), Some(3 << 30));
+        assert_eq!(number("99999999999999999999"), None);
+        assert_eq!(int("2147483647"), Some(2147483647));
+        assert_eq!(int("2g"), None);
+        assert!(!bad("diff.context", "1g") && bad("diff.context", "-1"));
+        assert!(!bad("core.bigfilethreshold", "3g"));
+        assert!(!bad("core.sharedrepository", "644") && bad("core.sharedrepository", "4"));
+        assert!(!bad("diff.wserrorhighlight", "old,new,"));
+        assert!(bad("diff.wserrorhighlight", "old,,new"));
         assert!(!bad("core.abbrev", "4") && bad("core.abbrev", "3"));
         assert!(!bad("core.compression", "-1") && bad("core.compression", "10"));
         assert!(!bad("color.ui", "Always") && bad("push.default", "Simple"));

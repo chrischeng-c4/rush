@@ -124,7 +124,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 - 讀設定檔時檢查清單內每個名稱的**每一個**值。有一個不接受，整個命令在任何效果之前交給官方 git（`config-value`）。同一個設定寫兩次、前面無效也一樣。
 - 不區分命令。有些設定官方 git 只在部分命令檢查，rush 一律交出去；結果仍是官方 git 的結果，只是沒有省到時間。
 - 清單在 [`src/git/values.rs`](../../src/git/values.rs)：`advice.*`、`core.*`、`diff.*` 等的布林值，`branch.autoSetupMerge`、`color.ui`、`core.autocrlf` 等另外接受幾個字的布林值，整數（`core.abbrev`、`core.compression`、`pack.*` 等），以及固定選項（`core.checkStat`、`push.default`、`diff.algorithm` 等）。
-- 接受的寫法刻意比官方 git 窄。布林值只認 `true`、`false`、`yes`、`no`、`on`、`off`、`1`、`0` 和空值；`2` 或 `1k` 在 git 是 true，rush 交出去。整數只認十進位與 `k`、`m`、`g`。
+- 接受的寫法刻意比官方 git 窄。布林值只認 `true`、`false`、`yes`、`no`、`on`、`off`、`1`、`0` 和空值；`2` 或 `1k` 在 git 是 true，rush 交出去。整數只認十進位與 `k`、`m`、`g`，而且要放得進 git 的 `int`（大小類的設定可以更大）。`protocol.allow=never` 與 `transfer.credentialsInUrl=die` 是合法值，但會讓 git 拒絕某些 push，所以也交出去。
 - `column.ui` 和 `column.<命令>` 沿用原本的檢查（`config-column`），`worktree add` 也檢查。
 - 不檢查：顏色本身的值（`color.<命令>.<欄位>`）、字串與路徑，以及 rush 原本就整組交出去的 `receive.fsck.*`。
 
@@ -133,6 +133,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 官方 git 只在短名稱沒有其他意思時寫短名稱。例如有 tag `origin/main` 時，它寫 `remotes/origin/main`。
 
 - 官方 git 只看排在上游前面的位置：`<短名稱>`、`refs/<短名稱>`、`refs/tags/<短名稱>`，上游在 `refs/remotes/` 時還有 `refs/heads/<短名稱>`。任何一個存在（含讀不懂的檔案），交給官方 git（`state`）。
+- 還沒有 commit 的分支有上游時，官方 git 在上游後面寫 `[gone]`，交給官方 git。
 - `branch.<名稱>.merge` 或 remote 名稱不是合法的 ref 名稱時也交出去。官方 git 寫 `[gone]`，但檔案系統可能把 `a//b` 打開成 `a/b`。
 - `core.warnAmbiguousRefs=false` 時做同樣的檢查。
 

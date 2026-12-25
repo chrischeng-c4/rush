@@ -1102,6 +1102,12 @@ fn emit_status_branch_header(
         HeadRef::Symbolic(refname) => {
             let short = refname.strip_prefix("refs/heads/").unwrap_or(refname);
             if head_oid.is_none() {
+                // git also names an upstream that such a branch has, as `[gone]`.
+                if repo.config.get(&format!("branch.{short}.remote")).is_some()
+                    && repo.config.get(&format!("branch.{short}.merge")).is_some()
+                {
+                    return None;
+                }
                 out.extend_from_slice(b"## No commits yet on ");
                 out.extend_from_slice(short.as_bytes());
                 out.push(b'\n');
