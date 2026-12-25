@@ -338,3 +338,25 @@ fn a_comma_after_the_last_way_to_ignore_space() {
         .collect();
     check("comma", &cases);
 }
+
+/// A color has no unit, its words have no form feed between them, and `diff.color` is the old
+/// name of `color.diff`.
+#[test]
+fn a_color_that_git_does_not_accept() {
+    let printf = |text: &str| {
+        let set = format!("printf '{text}\\n' >>.git/config");
+        Case(set.leak(), "git diff", false)
+    };
+    let mut cases = vec![
+        printf("[color \"diff\"]\\n\\tmeta = 0k"),
+        printf("[color \"diff\"]\\n\\tmeta = -0k"),
+        printf("[color \"diff\"]\\n\\tmeta = red\\fbold"),
+    ];
+    // `diff` leaves any `[diff]` setting to git, `status` does not
+    cases.push(Case(
+        printf("[diff]\\n\\tcolor = maybe").0,
+        "git status -sb",
+        false,
+    ));
+    check("color", &cases);
+}
