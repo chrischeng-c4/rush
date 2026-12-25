@@ -149,8 +149,8 @@ fn hides_word(set: String, command: &str) -> bool {
     let mut readable = String::new();
     for (name, value) in assigned(&set) {
         if reads.all || read.contains(name) || (reads.path && name == "PATH") {
-            // the value on its own too: a `+` at its start says something to `git push`
-            readable.push_str(&format!("{name}={value} ; {value} "));
+            // the value only: the name is no word of a command
+            readable.push_str(&format!("{value} ; "));
         }
     }
     guard::completes_command(&readable, command)
