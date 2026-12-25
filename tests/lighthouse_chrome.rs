@@ -724,6 +724,16 @@ fn a_panic_cleans_up_too() {
     e.assert_clean();
 }
 
+/// Ends the process when the test ends, also when it fails.
+struct Reader(Child);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Only processes of the Chrome that rush started end, not one that reads its log.
 #[test]
 fn a_process_that_only_reads_the_log_is_left_alone() {
@@ -734,16 +744,17 @@ fn a_process_that_only_reads_the_log_is_left_alone() {
         .unwrap();
     wait_for("Chrome", || e.log("args").exists());
     let log = e.tmp().join(&names(&e.tmp())[0]).join("chrome-err.log");
-    let mut reader = command("/usr/bin/tail")
-        .arg("-f")
-        .arg(&log)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut reader = Reader(
+        command("/usr/bin/tail")
+            .arg("-f")
+            .arg(&log)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let out = stop(child, libc::SIGINT);
-    let running = reader.try_wait().unwrap().is_none();
-    reader.kill().unwrap();
-    reader.wait().unwrap();
+    let running = reader.0.try_wait().unwrap().is_none();
+    drop(reader);
     assert_eq!(out.status.code(), Some(130));
     assert!(running, "the reader ended");
     e.assert_clean();

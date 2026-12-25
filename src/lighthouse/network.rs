@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 /// What the audits and the load of a page need to know of a request.
 #[derive(Default)]
 pub(super) struct Request {
+    /// The id that Chrome gave it.
+    pub id: String,
     pub url: String,
     pub status: i64,
     /// Name and value; a header that came more than once is there more than once.
@@ -51,6 +53,7 @@ impl Request {
         let text = |value: Option<&str>| value.unwrap_or_default().to_string();
         Some(Request {
             scheme: Url::parse(url)?.protocol().trim_end_matches(':').into(),
+            id: text(params.get_str("requestId")),
             url: url.into(),
             status: -1,
             is_valid: true,
