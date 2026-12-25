@@ -17,6 +17,8 @@ mod date;
 mod domains;
 mod driver;
 mod gatherers;
+mod images;
+mod instruments;
 mod js;
 mod link_header;
 mod messages;

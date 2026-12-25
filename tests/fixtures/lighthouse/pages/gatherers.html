@@ -1,0 +1,32 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html>
+<head>
+<title>Rush fixture: what the gatherers read</title>
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="/gatherers.css">
+<style>.sized { width: 40px; aspect-ratio: 4 / 3; } #by-id { height: 30px; }</style>
+<style></style>
+</head>
+<body>
+<form id="signup" name="signup" autocomplete="on">
+<label for="mail">Mail</label>
+<input id="mail" name="mail" type="email" autocomplete="email" placeholder="you">
+<label>Secret <input type="password" onpaste="return false"></label>
+<select name="pick"><option>one</option></select>
+<textarea readonly></textarea>
+</form>
+<input name="alone">
+<img src="/large.png" alt="plain">
+<img class="sized" src="/large.png?class">
+<img id="by-id" src="/large.png?id" style="width: 20px">
+<img src="/large.png?attributes" width="30" height="20">
+<img src="/large.png?set" srcset="/large.png?one 1x, /large.png?two 2x" width="50%">
+<picture><img src="/large.png?picture" style="position: absolute; object-fit: cover"></picture>
+<img src="/missing.png" loading="lazy" fetchpriority="low">
+<div class="background">behind</div>
+<div id="host"></div>
+<iframe id="inner" src="/frame.html" style="position: fixed; bottom: 0"></iframe>
+<iframe src="about:blank"></iframe>
+<script src="/gatherers.js"></script>
+</body>
+</html>
