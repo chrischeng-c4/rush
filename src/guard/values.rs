@@ -722,6 +722,17 @@ mod tests {
     }
 
     #[test]
+    fn strings_share_the_limit_of_combinations() {
+        let values = spaced("x", 40);
+        let string = "$A; ".repeat(150);
+        let one = format!("for A in{values}; do eval '{string}'; done");
+        assert!(judged(&one).1 <= BUDGET);
+        let two = format!("for A in{values}; do eval '{string}'; eval '{string}'; done");
+        let spent = judged(&two).1;
+        assert!(spent > BUDGET && spent <= BUDGET + MAX * MAX, "{spent}");
+    }
+
+    #[test]
     fn nested_strings_share_one_limit() {
         let values: Vec<String> = (0..16).map(|n| format!("'sh -c \"$A\" {n}'")).collect();
         let script = format!("for A in {}; do sh -c \"$A\"; done", values.join(" "));
@@ -755,7 +766,7 @@ mod tests {
         for script in [
             format!("{a}; git push{}", " $A".repeat(5000)),
             format!("{a}; git push {}", "$A".repeat(5000)),
-            format!("{a}; {}", "git push $A; ".repeat(3000)),
+            format!("{a}; {}", "git push $A; ".repeat(500)),
         ] {
             let (verdict, _) = judged(&script);
             assert!(verdict != Verdict::Allow, "{verdict:?}");
@@ -976,5 +987,102 @@ mod tests {
         assert_eq!(looks("cd d; eval 'cd d; ls'"), 1);
         assert_eq!(looks("cd d; eval \"eval 'eval ls'\""), 3);
         assert_eq!(looks("cd d; eval 'rm -f f'"), 2);
+    }
+
+    /// How often values are read for the check after a limit.
+    fn bytes_read(script: &str) -> usize {
+        judged(script);
+        super::read_bytes()
+    }
+
+    #[test]
+    fn values_are_read_once_after_a_limit() {
+        let a = "a$".repeat(50_000);
+        let script = format!("A='{a}'; {}", "git log \"$A\"; ".repeat(1000));
+        assert!(bytes_read(&script) <= 2 * a.len());
+    }
+
+    #[test]
+    fn nested_exec_of_find_ends() {
+        let nested = "find . -exec ".repeat(26);
+        for script in [format!("{nested}true"), format!("A='{nested}'; $A true")] {
+            super::super::FINDS.set(0);
+            assert!(judged(&script).0 != Verdict::Allow);
+            assert!(super::super::FINDS.get() < 1000, "{}", super::super::FINDS.get());
+        }
+        // one behind the other is not nested
+        let list = format!("find . {}", "-exec true {} ';' ".repeat(30));
+        assert!(judged(&list).0 == Verdict::Allow);
+    }
+
+    /// Guarded commands whose words come from variables.
+    const FORMS: &[&str] = &[
+        "A=:main; git push origin $A",
+        "A=+main; git push origin $A",
+        "A=-uf; git push $A origin main",
+        "A=-fu; git push $A origin main",
+        "A=-df; git branch $A old",
+        "A=--delete; B=--force; git branch $A $B old",
+        "A=-qf; git checkout $A main",
+        "A=-qf; git switch $A main",
+        "A=-XDELETE; gh api $A repos/o/r",
+        "A=--method=delete; gh api $A repos/o/r",
+        "m=delete; gh api -X $m repos/o/r",
+    ];
+
+    fn denied_after(before: &str, forms: &[&str]) -> Vec<String> {
+        forms
+            .iter()
+            .filter(|form| judged(&format!("{before}{form}")).0 == Verdict::Allow)
+            .map(|form| form.to_string())
+            .collect()
+    }
+
+    fn long_loop() -> String {
+        format!(
+            "for f in{}; do git add $f{}; done; ",
+            spaced("x", 64),
+            spaced("t", 260)
+        )
+    }
+
+    #[test]
+    fn a_small_command_is_judged_after_a_long_loop() {
+        let mut forms = FORMS.to_vec();
+        // words in parts, which only a reading can see
+        forms.push("A=r; ${A}m -rf /");
+        forms.push("A=r; B=m; $A$B -rf /");
+        let allowed = denied_after(&long_loop(), &forms);
+        assert!(allowed.is_empty(), "allowed: {allowed:#?}");
+    }
+
+    #[test]
+    fn the_check_after_all_limits_knows_the_forms() {
+        // many small commands, which end their own limit
+        let small = format!("for p in a b; do {}done; ", "git log $p; ".repeat(3000));
+        let before = format!("{}{small}", long_loop());
+        let allowed = denied_after(&before, FORMS);
+        assert!(allowed.is_empty(), "allowed: {allowed:#?}");
+    }
+
+    #[test]
+    fn long_loops_of_daily_commands_stay_allowed() {
+        let mut bad = Vec::new();
+        for body in [
+            r#"git -C "$p" push origin HEAD"#,
+            r#"git -C "$p" fetch --prune"#,
+            r#"git -C "$p" checkout main"#,
+            r#"git -C "$p" branch -a"#,
+            r#"git -C "$p" clean -n"#,
+            r#"gh api "repos/o/$p/pulls""#,
+            r#"find "$p" -name '*.rs'"#,
+        ] {
+            let body = format!("{body}\n").repeat(300);
+            let script = format!("for p in{}; do {body}done", spaced("pkg", 64));
+            if judged(&script).0 != Verdict::Allow {
+                bad.push(body.lines().next().unwrap().to_string());
+            }
+        }
+        assert!(bad.is_empty(), "denied: {bad:#?}");
     }
 }

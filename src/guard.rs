@@ -551,6 +551,8 @@ const STRING_MAX_DEPTH: u32 = 4;
 thread_local! {
     /// The judgements of command strings, for tests.
     static LOOKS: Cell<usize> = const { Cell::new(0) };
+    /// The judgements of `find`, for tests.
+    static FINDS: Cell<usize> = const { Cell::new(0) };
 }
 
 thread_local! {
