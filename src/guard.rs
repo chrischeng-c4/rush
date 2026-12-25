@@ -4011,6 +4011,66 @@ pub fn deny_input(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Every word that a rule writes out stays beside a name of a mutation.
+    #[test]
+    fn a_word_of_a_rule_is_not_dropped_for_a_name_of_a_mutation() {
+        use super::Need;
+        for part in super::MULTI_WORD
+            .iter()
+            .chain(super::OTHER_FORMS)
+            .flat_map(|rule| rule.iter())
+        {
+            for need in part.iter() {
+                let written = match need {
+                    Need::Word(w) => vec![w.to_string()],
+                    Need::Long(name) => vec![format!("--{name}")],
+                    Need::AnyCase(name) => vec![name.to_string(), name.to_ascii_lowercase()],
+                    Need::Plus | Need::Mark(_) | Need::Deletes(_) => Vec::new(),
+                };
+                for word in written {
+                    let seen = super::seen_in(&format!("deleteRef {word}"));
+                    assert!(seen.words.contains(&word), "{word}");
+                }
+            }
+        }
+    }
+
+    /// A name that stands for others does so only on the hosts that know it.
+    #[test]
+    fn each_host_keeps_a_name_of_a_mutation() {
+        let seen = super::seen_in("projectDestroy deleteRef");
+        assert!(seen.words.contains("deleteRef"), "{:?}", seen.words);
+        let seen = super::seen_in("deleteRef projectDestroy");
+        assert!(seen.words.contains("deleteRef"), "{:?}", seen.words);
+        assert_eq!(seen.words.len(), 1, "{:?}", seen.words);
+    }
+
+    /// After a long loop, a command that is not small is judged by the words alone.
+    #[test]
+    fn a_name_of_a_mutation_before_a_word_of_a_rule_still_denies() {
+        let pkgs: String = (0..40).map(|n| format!(" pkg{n}")).collect();
+        let fill = format!(
+            "for p in{pkgs}; do\n{}done\n",
+            "git -C \"$p\" status \"$p/src\"\n".repeat(90)
+        );
+        let pad: String = (0..34).map(|n| format!(" r{n}")).collect();
+        for command in [
+            format!("A=deleteRef; A=--delete; git push $A origin main{pad}"),
+            format!("m=deleteRef; m=DELETE; gh api -X $m repos/o/r{pad}"),
+            format!("v=deleteRef; v=delete; gh repo $v o/r --yes{pad}"),
+            format!("A=deleteRef; A=-XDELETE; gh api $A repos/o/r{pad}"),
+            format!("A=deleteRef; A=--delete; git branch $A --force old{pad}"),
+            format!("for m in deleteRef DELETE; do gh api -X $m repos/o/r{pad}; done"),
+        ] {
+            let program = crate::parser::parse(&format!("{fill}{command}")).unwrap();
+            let verdict = super::check(&program);
+            assert!(
+                matches!(verdict, super::Verdict::Deny(_)),
+                "{command}: {verdict:?}"
+            );
+        }
+    }
+
     #[test]
     fn multi_word_rules_are_those_of_guarded_in() {
         let words = "find -delete -exec git hard --force -f clean push --delete -d --mirror \
