@@ -29,8 +29,13 @@ struct Server {
 
 impl Server {
     fn start() -> Server {
+        Server::with(&[])
+    }
+
+    fn with(flags: &[&str]) -> Server {
         let mut child = command("python3")
             .args([SCRIPT, "serve"])
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -350,7 +355,9 @@ fn reports_go_to_files() {
         assert!(stderr.contains(line), "no {line:?} in {stderr}");
     }
     // What no chosen audit needs is not collected.
-    assert!(!stderr.contains("AnchorElements"), "{stderr}");
+    for name in ["AnchorElements"].iter().chain(ONLY_FOR_LATER) {
+        assert!(!stderr.contains(name), "{name}: {stderr}");
+    }
     e.assert_clean();
 }
 
@@ -429,5 +436,175 @@ fn what_is_not_supported_yet_starts_no_chrome() {
             "{args}: {stderr}"
         );
         assert_eq!(names(&work), Vec::<String>::new());
+    }
+}
+
+/// The artifacts that no audit of rush needs yet (027 section 7.5).
+const ONLY_FOR_LATER: &[&str] = &[
+    "BFCacheFailures",
+    "CSSUsage",
+    "ConsoleMessages",
+    "Doctype",
+    "IFrameElements",
+    "ImageElements",
+    "Inputs",
+    "InspectorIssues",
+    "JsUsage",
+    "MainDocumentContent",
+    "Stylesheets",
+    "ViewportDimensions",
+];
+
+/// Load the page of a recorded run of official Lighthouse with the test switch that collects
+/// every artifact that needs no trace, and compare them with the recorded ones.
+#[track_caller]
+fn same_artifacts(run: &str) {
+    let Some(e) = Env::new(&format!("lha-{}", run.replace('/', "-"))) else {
+        return;
+    };
+    let server = Server::with(&["--no-font"]);
+    let dir = format!("{FIXTURES}/official/{run}");
+    let program = r#"
+import json, sys
+about = json.load(open(sys.argv[1]))
+url = about["url"].replace(":8317", ":" + sys.argv[2])
+for a in [url, *about["flags"]]: print(a, end="\0")
+"#;
+    let made = command("/usr/bin/python3")
+        .args(["-I", "-c", program])
+        .args([&format!("{dir}/run.json"), &server.port])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let mut args: Vec<String> = text(&made.stdout)
+        .split_terminator('\0')
+        .map(str::to_string)
+        .collect();
+    args.extend(
+        [
+            "--only-audits=canonical,crawlable-anchors,hreflang,http-status-code,is-crawlable,\
+             link-text,meta-description,robots-txt,structured-data",
+            "--output=json",
+        ]
+        .map(str::to_string),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let artifacts = e.fx.dir.join("artifacts.json");
+    let out = e
+        .lighthouse(&args)
+        .env("RUSH_TEST_LIGHTHOUSE_ARTIFACTS", &artifacts)
+        .output()
+        .unwrap();
+    assert!(
+        artifacts.is_file(),
+        "{run}: no artifacts: {}",
+        text(&out.stderr)
+    );
+    let compared = python(&[
+        "compare-artifacts",
+        &format!("--port={}", server.port),
+        &format!("{dir}/artifacts/artifacts.json.gz"),
+        artifacts.to_str().unwrap(),
+    ]);
+    assert!(
+        compared.status.success(),
+        "{run}:\n{}",
+        text(&compared.stderr)
+    );
+    e.assert_clean();
+}
+
+macro_rules! same_artifacts {
+    ($($test:ident: $run:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                same_artifacts($run);
+            }
+        )*
+        const ARTIFACTS_COMPARED: &[&str] = &[$($run),*];
+    };
+}
+
+same_artifacts! {
+    artifacts_of_a_clean_page: "runs/good",
+    artifacts_of_a_page_with_problems: "runs/full",
+    artifacts_on_a_desktop_with_throttling: "runs/devtools",
+    artifacts_of_a_page_without_https: "runs/insecure",
+    artifacts_of_a_redirect: "runs/redirect",
+    artifacts_of_a_page_that_is_not_there: "runs/notfound",
+    images_forms_frames_messages_and_the_way_back: "gatherers/gatherers",
+    one_gatherer_that_fails: "gatherers/clobber",
+}
+
+#[test]
+fn every_artifact_of_this_issue_is_compared_or_has_a_reason() {
+    let mut recorded: Vec<String> = ["runs", "gatherers"]
+        .iter()
+        .flat_map(|kind| {
+            let dir = Path::new(FIXTURES).join("official").join(kind);
+            names(&dir).into_iter().map(move |n| format!("{kind}/{n}"))
+        })
+        .collect();
+    let mut compared: Vec<String> = ARTIFACTS_COMPARED.iter().map(|n| n.to_string()).collect();
+    recorded.sort();
+    compared.sort();
+    assert_eq!(recorded, compared);
+
+    let table = std::fs::read_to_string(format!("{FIXTURES}/coverage.tsv")).unwrap();
+    let mut owned: Vec<&str> = table
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            (parts.next()? == "artifact").then_some(())?;
+            let name = parts.next()?;
+            (parts.next()? == "#172").then_some(name)
+        })
+        .collect();
+    let listed = text(&python(&["artifacts"]).stdout);
+    let mut listed: Vec<&str> = listed.lines().collect();
+    owned.sort();
+    listed.sort();
+    assert_eq!(owned, listed);
+    for name in ONLY_FOR_LATER {
+        assert!(owned.contains(name), "{name}");
+    }
+}
+
+/// What `compare-artifacts` says of a recorded run and a copy that `change` (Python, on
+/// `text`, the JSON) made of it.
+fn compared_with(name: &str, change: &str) -> Output {
+    let fx = Fixture::new(name);
+    let recorded = format!("{FIXTURES}/official/gatherers/gatherers/artifacts/artifacts.json.gz");
+    let copy = fx.dir.join("copy.json");
+    let program = format!(
+        "import gzip, re, sys\ntext = gzip.open(sys.argv[1], 'rt').read()\nnew = {change}\n\
+         assert new != text\nopen(sys.argv[2], 'w').write(new)"
+    );
+    let made = command("/usr/bin/python3")
+        .args(["-I", "-c", &program, &recorded])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    python(&["compare-artifacts", &recorded, copy.to_str().unwrap()])
+}
+
+/// The Chrome of a machine can be newer than the recorded one.
+#[test]
+fn artifacts_of_a_newer_chrome_compare_equal() {
+    let out = compared_with("lha-newer", "text.replace('Chrome/159.', 'Chrome/160.')");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// The values of ids differ from run to run; that there are ids does not.
+#[test]
+fn artifacts_without_their_ids_compare_different() {
+    for key in ["lhId", "scriptId", "styleSheetId", "nodeId"] {
+        let out = compared_with(
+            "lha-ids",
+            &format!("re.sub(r'\"{key}\":', '\"uniqueId\":', text)"),
+        );
+        assert!(!out.status.success(), "{key}");
     }
 }
