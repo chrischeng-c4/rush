@@ -918,6 +918,88 @@ fn a_broken_repository_below_a_good_one() {
     check("nested", &list);
 }
 
+/// A `HEAD` that is a symlink to a branch without a commit is a repository to git.
+#[test]
+fn an_unborn_symlink_head_below_another_repository() {
+    let setup = "cp -R r.git r2.git; git -C w remote add o \"$PWD/r.git\"
+        git init -q --template= -b main w/in
+        git -C w/in commit -q --allow-empty -m inner
+        git -C w/in remote add o \"$PWD/r2.git\"
+        ln -sfn refs/heads/unborn w/in/.git/HEAD";
+    let mut list = cases(false, &[(setup, "o main:z")]);
+    list[0].dir = "w/in";
+    check("unborn", &list);
+}
+
+/// Git reads a relative config path from the top of the worktree, not from where it started.
+#[test]
+fn relative_paths_of_config_files() {
+    let name = format!("rush-push-{}-relative", std::process::id());
+    let tmp = TempDir(std::env::temp_dir().join(name));
+    let ready = tmp.0.join("ready");
+    let root = tmp.0.join("t");
+    let _ = fs::remove_dir_all(&tmp.0);
+    fs::create_dir_all(ready.join("w")).unwrap();
+    // The files in `w` send the push to `r2.git`. The files outside of `w` are empty.
+    sh(
+        &ready,
+        ": >global
+        git init -q --template= --bare -b main r.git
+        cp -R r.git r2.git
+        mkdir h x w/h w/x w/x/git
+        printf '[url \"../r2.git\"]\\n\\tinsteadOf = ../r.git\\n' >w/gc
+        cp w/gc w/h/.gitconfig
+        cp w/gc w/x/git/config
+        : >gc
+        cd w
+        git init -q --template= -b main
+        git commit -q --allow-empty -m c1",
+    );
+    for (vars, unset_global) in [
+        ("GIT_CONFIG_GLOBAL=gc", false),
+        ("GIT_CONFIG_SYSTEM=gc GIT_CONFIG_NOSYSTEM=0", false),
+        ("HOME=h", true),
+        ("XDG_CONFIG_HOME=x", true),
+    ] {
+        let script = format!("{vars} git -C w push ../r.git main:z");
+        let push = |program: &str, shell: &[&str], strict: bool| {
+            let _ = fs::remove_dir_all(&root);
+            copy(&ready, &root);
+            let mut c = common::command(program);
+            c.args(shell)
+                .current_dir(&root)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &root)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_GLOBAL", root.join("global"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            if unset_global {
+                c.env_remove("GIT_CONFIG_GLOBAL");
+            }
+            if strict {
+                c.env("RUSH_TOOL_STRICT", "1");
+            }
+            let code = c.output().unwrap().status.code();
+            let refs = |dir: &str| {
+                let git_dir = format!("--git-dir={dir}");
+                let args = [git_dir.as_str(), "for-each-ref", "--format=%(refname)"];
+                run(&root, ".", &GIT, &args, false).1
+            };
+            (code, refs("r.git"), refs("r2.git"))
+        };
+        let real = script.replace("git -C", &format!("'{}' -C", *GIT));
+        let want = push("/bin/sh", &["-c", &real], false);
+        assert_eq!(want.0, Some(0), "{vars}: {want:?}");
+        assert!(want.2.contains("refs/heads/z"), "{vars}: {want:?}");
+        assert_eq!(want, push(common::RUSH, &["-c", &script], false), "{vars}");
+        assert_eq!(
+            push(common::RUSH, &["-c", &script], true).0,
+            Some(125),
+            "{vars}"
+        );
+    }
+}
+
 #[test]
 fn a_bare_repository_that_git_must_not_use() {
     let setup = "git clone -q --bare --template= w c
