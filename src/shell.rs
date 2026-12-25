@@ -123,6 +123,12 @@ pub struct Shell {
     pub aliases: HashMap<String, String>,
     pub last_status: i32,
     pub last_bg: i32,
+    /// This is a job in the background with no job control: INT and QUIT are ignored.
+    in_background: bool,
+    /// The signals that `trap ''` ignores, by their bit. A subshell keeps the mask.
+    pub trap_ignored: u64,
+    /// The `source` commands that run.
+    pub sourcing: u32,
     pub jobs: Vec<i32>,
     pub opts: Opts,
     pub interactive: bool,
@@ -233,6 +239,9 @@ impl Shell {
             aliases: HashMap::new(),
             last_status: 0,
             last_bg: 0,
+            in_background: false,
+            trap_ignored: 0,
+            sourcing: 0,
             jobs: Vec::new(),
             opts: Opts {
                 tools: true,
@@ -704,7 +713,10 @@ impl Shell {
                     }
                 }
             }
-            if self.opts.zsh {
+            // also in `-i -c`, which has no `reset_sigs`
+            signal::unshrug(libc::SIGTERM);
+            // a pipeline in a job in the background goes on ignoring QUIT
+            if self.opts.zsh && !self.in_background {
                 signal::reset(libc::SIGQUIT, true);
             }
             // before the loop: it resets SIGALRM when that has a trap
@@ -975,6 +987,32 @@ impl Shell {
         }
     }
 
+    /// bash and sh, which do not trap a signal that was ignored when they started.
+    pub fn cannot_trap(&self, sig: i32) -> bool {
+        !self.opts.zsh
+            && !self.reset_sigs
+            && sig > 0
+            && !self.traps.contains_key(&sig)
+            && self.trap_ignored & 1 << sig == 0
+            && signal::is_ignored(sig)
+    }
+
+    /// Whether `$( )` must have a process of its own, for `leave_background`.
+    pub(crate) fn leaves_background(&self) -> bool {
+        self.opts.zsh && self.in_background
+    }
+
+    /// zsh gives `( )` and `$( )` in a job in the background the default actions again.
+    pub(crate) fn leave_background(&mut self) {
+        if self.opts.zsh && std::mem::take(&mut self.in_background) {
+            for sig in [libc::SIGINT, libc::SIGQUIT] {
+                if self.trap_ignored & 1 << sig == 0 {
+                    signal::reset(sig, true);
+                }
+            }
+        }
+    }
+
     pub fn child_exit(&mut self, st: i32) -> ! {
         let st = self.run_exit_trap().unwrap_or(st);
         sys::exit_process(st & 0xff)
@@ -1002,6 +1040,10 @@ impl Shell {
         zsh::put(outer);
         self.noerrexit = noerrexit;
         self.last_status = st;
+        if let Some(sig) = signal::death() {
+            self.finish_telem(128 + sig);
+            signal::die(sig);
+        }
         match r {
             Err(Flow::Exit(s)) => Some(s),
             Err(Flow::Abort(s)) if self.opts.zsh => Some(s),
@@ -1024,11 +1066,17 @@ impl Shell {
                 }
             }
         }
-        self.last_status = 1;
+        if self.opts.zsh {
+            // bash and sh keep the status of the last command that ended
+            self.last_status = 1;
+        }
         // the trap runs inside `eval`, where the shell was
         self.exits_in_eval = true;
         let st = self.run_exit_trap().unwrap_or(1);
         self.finish_telem(st);
+        if let Some(sig) = signal::death() {
+            signal::die(sig);
+        }
         sys::exit_process(st & 0xff)
     }
 
@@ -1127,8 +1175,34 @@ impl Shell {
         }
     }
 
+    /// `wait` for a job: a signal that has a trap ends it. `Err`: that signal, and the job
+    /// is still there.
+    pub fn wait_job(&mut self, pid: i32) -> Result<i32, i32> {
+        let mut signals: Vec<i32> = self
+            .traps
+            .iter()
+            .filter(|(sig, action)| **sig > 0 && !action.is_empty())
+            .map(|(sig, _)| *sig)
+            .filter(|sig| ![libc::SIGKILL, libc::SIGSTOP, libc::SIGCHLD].contains(sig))
+            .collect();
+        // Ctrl-C does not reach a job in the background, so it must end the `wait`
+        if self.interactive && !self.traps.contains_key(&libc::SIGINT) {
+            signals.push(libc::SIGINT);
+        }
+        let stopped = self
+            .job_table
+            .iter()
+            .any(|j| j.stopped && j.pids.contains(&pid));
+        if !signals.is_empty() && !stopped {
+            if let Some(sig) = signal::wait_for_child(pid, self.interactive, &signals) {
+                return Err(sig);
+            }
+        }
+        Ok(self.wait_pid(pid))
+    }
+
     /// Run the traps of the signals that arrived.
-    fn check_traps(&mut self) -> Result<(), Flow> {
+    pub(crate) fn check_traps(&mut self) -> Result<(), Flow> {
         self.check_hangup();
         let arrived = signal::take_all();
         if std::mem::take(&mut self.pending_stop) {
@@ -1580,6 +1654,12 @@ impl Shell {
             self.cur_pids.clear();
         }
         if pid == 0 {
+            // a shell without job control: the keys that end a command do not end its jobs
+            if !job && !self.reset_sigs {
+                signal::ignore(libc::SIGINT);
+                signal::ignore(libc::SIGQUIT);
+                self.in_background = true;
+            }
             if !was_interactive {
                 let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
                 if fd >= 0 {
@@ -1589,7 +1669,16 @@ impl Shell {
                     }
                 }
             }
-            let st = flow_status(self.run_andor_tail(&item.andor));
+            // `( … ) &` is one subshell, and stays in the background
+            let ao = &item.andor;
+            let st = match &ao.first.cmds[..] {
+                [Command::Compound(Compound::Subshell(p), redirs)]
+                    if redirs.is_empty() && ao.rest.is_empty() && ao.first.bangs == 0 =>
+                {
+                    flow_status(self.run_program_tail(p))
+                }
+                _ => flow_status(self.run_andor_tail(ao)),
+            };
             self.child_exit(st);
         }
         if pid > 0 {
@@ -1605,6 +1694,11 @@ impl Shell {
 
     fn errexit_check(&mut self, st: i32, negated: bool) -> R {
         if st != 0 && self.opts.errexit && self.noerrexit == 0 && !negated {
+            // the trap of a signal that came runs before the shell ends
+            if signal::any_pending() {
+                self.last_status = st;
+                self.check_traps()?;
+            }
             self.errexit_fired = true;
             Err(Flow::Exit(st))
         } else {
@@ -1971,6 +2065,7 @@ impl Shell {
             Compound::Subshell(p) => {
                 let pid = self.fork_job();
                 if pid == 0 {
+                    self.leave_background();
                     let st = flow_status(self.run_program_tail(p));
                     self.child_exit(st);
                 }
@@ -2452,6 +2547,22 @@ impl Shell {
             self.restore(saved);
             self.pop_temp(temp);
             let Ok(r) = r else { self.hang_up() };
+            // bash and sh do not end the shell for a `return` outside a function
+            let returns = argv[0] == "return"
+                || matches!(argv[0].as_str(), "command" | "builtin")
+                    && argv.get(1).is_some_and(|a| a == "return");
+            let r = match r {
+                Err(Flow::Return(_))
+                    if returns
+                        && !self.opts.zsh
+                        && self.locals.is_empty()
+                        && self.sourcing == 0 =>
+                {
+                    sys::err("return: can only `return' from a function or sourced script");
+                    Ok(1)
+                }
+                r => r,
+            };
             return r.map(Launch::Done);
         }
         let mut temp = Vec::with_capacity(sc.assigns.len());

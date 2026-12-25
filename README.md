@@ -441,7 +441,7 @@ guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執�
 - 重導向：`<` `>` `>>` `>|` `<>` `<&` `>&` `n>&m` `n>&-`、here-document `<<` `<<-`、`<<<`、`&>`、`&>>`
 - `if`/`elif`/`else`、`for`、`while`、`until`、`case`、`{ ...; }`、`( ... )`、函式 `name() { ...; }`
 - builtin：`. : [ alias break builtin cd command continue dirs echo eval exec exit export false fg bg getopts hash history jobs kill local popd printf pushd pwd read readonly return set shift source test trap true type umask unalias unset wait`
-- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT` 和 macOS `kill -l` 的 31 個名稱；不支援 `ERR`、`DEBUG`、`RETURN`、`ZERR`）
+- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT` 和 macOS `kill -l` 的 31 個名稱；不支援 `ERR`、`DEBUG`、`RETURN`、`ZERR`，shim 和 agent 模式把用到它們的呼叫交給原本的 shell）；`trap -l`、`kill -l`
 
 ## 不支援（會明確報錯，狀態 2）
 
@@ -488,6 +488,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 
 - 每個前景 pipeline 是一個 job，有自己的 process group，執行期間擁有終端機。Ctrl-C、Ctrl-Z 只送到這個 job，不會送到 rush。
 - Ctrl-Z 暫停前景 job，rush 回到提示字元並顯示 `[n]  Stopped   <指令>`。`$?` 是 128 加訊號編號（macOS 上是 146）。
+- 互動模式忽略 TERM，和 zsh、bash 相同。signal 在背景工作、`wait`、`EXIT` trap 的行為見 [011](docs/issues/011-agent-mode-differs-from-zsh.md)。
 - `jobs` 列出 job；`fg [%n]` 帶回前景；`bg [%n]` 讓它在背景繼續；`kill [-訊號] %n` 送訊號給整個 job。
 - `cmd &` 會成為背景 job，結束時在下一個提示字元前顯示 `[n]  Done`。
 - 離開 rush 時，仍在暫停狀態的 job 會收到 `SIGHUP` 與 `SIGCONT`。

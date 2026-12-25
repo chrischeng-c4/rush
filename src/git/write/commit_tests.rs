@@ -185,7 +185,14 @@ fn settings_that_change_the_message_are_left_to_git_before_any_change() {
         let with = [&config, text.as_bytes(), b"\n"].concat();
         let path = repo.work().join(".git/config");
         fs::write(&path, with).unwrap();
-        left_to_git(&repo, &commit(&[], &["m"]), "config-commit");
+        // git stops at some of these in every command, so the settings as a whole are refused
+        let why = match text {
+            // `;` starts a comment, so this one is empty too
+            "[core]\n\tcommentChar = ;" | "[core]\n\tcommentChar =" => "config-value",
+            "[i18n]\n\tcommitEncoding\n\tcommitEncoding = utf-8" => "config-value",
+            _ => "config-commit",
+        };
+        left_to_git(&repo, &commit(&[], &["m"]), why);
     }
 }
 

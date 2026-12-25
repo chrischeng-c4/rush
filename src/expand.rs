@@ -908,6 +908,9 @@ impl Shell {
         if cfg!(target_os = "macos") && name == "lighthouse" {
             return Ok(None);
         }
+        if self.leaves_background() {
+            return Ok(None);
+        }
         // one external command: start it directly, with no intermediate shell process
         let (r, w) = match sys::pipe_cloexec() {
             Some(p) => p,
@@ -973,6 +976,7 @@ impl Shell {
         if pid == 0 {
             sys::dup2(w, 1);
             sys::close(w);
+            self.leave_background();
             let st = flow_status(self.run_program_tail(prog));
             self.child_exit(st);
         }

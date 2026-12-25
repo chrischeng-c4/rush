@@ -4422,6 +4422,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     {
                         return Err(format!("builtin `{name}' deferred to {}", dialect.name()));
                     }
+                    deferred_signals(&name, &sc.words[1..], dialect)?;
                     if dialect == Dialect::Sh && name == "set" {
                         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
                         if can_set_pipefail(&args) {
@@ -4475,6 +4476,91 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
         },
         Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect, state),
     }
+}
+
+/// Whether `set` with these words turns job control on. Its options end at `--`, at `-`
+/// and at the first word that is none.
+fn sets_monitor(words: &[Option<String>], dialect: Dialect) -> bool {
+    let mut words = words.iter().peekable();
+    while let Some(Some(word)) = words.next() {
+        if word == "--monitor" {
+            return true;
+        }
+        let on = word.starts_with('-');
+        if word == "-" || word == "--" || !(on || word.starts_with('+')) {
+            return false;
+        }
+        for (at, letter) in word.char_indices().skip(1) {
+            if letter == 'm' && on {
+                return true;
+            }
+            if letter == 'o' {
+                // zsh also takes the name from the rest of the word
+                let rest = &word[at + 1..];
+                let name = if dialect == Dialect::Zsh && !rest.is_empty() {
+                    Some(rest)
+                } else {
+                    // `-o` with no name is followed by the next option
+                    words
+                        .next_if(|w| !matches!(w, Some(w) if w.starts_with(['-', '+'])))
+                        .and_then(|w| w.as_deref())
+                };
+                if on && name == Some("monitor") {
+                    return true;
+                }
+                if dialect == Dialect::Zsh && !rest.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `trap` for `ERR` and the others that rush does not have, and the lists of signals.
+/// The shell itself has to run the whole call.
+fn deferred_signals(name: &str, args: &[Word], dialect: Dialect) -> Reason {
+    if !matches!(name, "trap" | "kill" | "set" | "command") {
+        return Ok(());
+    }
+    let words: Vec<Option<String>> = args.iter().map(literal).collect();
+    let (name, words) = match (name, words.split_first()) {
+        ("command", Some((Some(name), rest))) => (name.as_str(), rest),
+        _ => (name, &words[..]),
+    };
+    let listed = matches!(words.first(), Some(Some(a)) if a == "-l" || a == "-L");
+    let other = match name {
+        "kill" => listed,
+        // with job control, a job in the background does not ignore INT
+        "set" => sets_monitor(words, dialect),
+        "trap" => {
+            let words = match words.first() {
+                Some(Some(a)) if a == "--" => &words[1..],
+                _ => words,
+            };
+            let signals = match words.first() {
+                None => words,
+                Some(Some(a)) if a == "-p" => &[],
+                Some(Some(a)) if a == "-" => &words[1..],
+                Some(Some(a)) if a.parse::<u32>().is_ok() => words,
+                Some(_) if words.len() == 1 => words,
+                Some(_) => &words[1..],
+            };
+            // the traps that the shells have and rush does not. A name that no shell has
+            // gives the same message in rush.
+            listed
+                || signals.iter().flatten().any(|s| {
+                    let upper = s.to_ascii_uppercase();
+                    let s = if dialect == Dialect::Zsh { s } else { &upper };
+                    matches!(s.as_str(), "ERR" | "DEBUG" | "RETURN" | "ZERR")
+                })
+        }
+        _ => false,
+    };
+    if other {
+        return Err(format!("`{name}' deferred to {}", dialect.name()));
+    }
+    Ok(())
 }
 
 fn check_dialect_cond(expr: &CondExpr, dialect: Dialect, state: &mut DialectCheckState) -> Reason {

@@ -186,6 +186,8 @@ pub fn run(sh: &mut Shell, login: bool) -> i32 {
     sh.opts.tools = false;
     signal::catch(libc::SIGINT);
     signal::catch(libc::SIGWINCH);
+    // as zsh and bash
+    signal::shrug(libc::SIGTERM);
     for sig in signal::IGNORED_AT_THE_PROMPT {
         signal::ignore(sig);
     }
@@ -209,7 +211,11 @@ fn run_loop(sh: &mut Shell, login: bool) -> i32 {
         if let Some(home) = sh.get_var("HOME") {
             if let Ok(b) = std::fs::read(crate::raw::os(&format!("{home}/.rushrc"))) {
                 let src = crate::raw::string(b);
-                if let Some(st) = run_source(sh, &src, true).filter(|_| false) {
+                // a `return` in it ends the file, as in a `source`
+                sh.sourcing += 1;
+                let exit = run_source(sh, &src, true).filter(|_| false);
+                sh.sourcing -= 1;
+                if let Some(st) = exit {
                     return st;
                 }
             }
