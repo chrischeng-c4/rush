@@ -297,12 +297,15 @@ fn accepts(form: Form, value: &str) -> bool {
         }
         Form::Word(words) => words.contains(&value),
         Form::WordAnyCase(words) => words.iter().any(|w| value.eq_ignore_ascii_case(w)),
-        // only the last part can be empty
-        Form::Words(words) => value
-            .strip_suffix(',')
-            .unwrap_or(value)
-            .split(',')
-            .all(|part| words.contains(&part)),
+        // one comma can follow the last word; `""` in the list is for a value with nothing
+        Form::Words(words) => {
+            (value.is_empty() && words.contains(&""))
+                || value
+                    .strip_suffix(',')
+                    .unwrap_or(value)
+                    .split(',')
+                    .all(|part| !part.is_empty() && words.contains(&part))
+        }
         Form::Int => int(value).is_some(),
         Form::Count => int(value).is_some_and(|n| n >= 0),
         Form::Size => number(value).is_some_and(|n| n >= 0),
