@@ -224,6 +224,8 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
                 "ignore-all-space",
             ]),
             "orderfile" => Never,
+            // the old name of `color.diff`
+            "color" => COLOR,
             "ignoresubmodules" => Word(&["dirty", "untracked", "all", "none"]),
             "wserrorhighlight" => Words(&["", "default", "all", "none", "new", "old", "context"]),
             _ => return None,
@@ -427,7 +429,11 @@ fn is_color(value: &str) -> bool {
     ];
     const ATTRIBUTES: &[&str] = &["bold", "dim", "ul", "blink", "reverse", "italic", "strike"];
     let mut colors = 0;
-    value.split_ascii_whitespace().all(|word| {
+    // git does not read a form feed as a space
+    let mut words = value
+        .split([' ', '\t', '\n', '\r'])
+        .filter(|word| !word.is_empty());
+    words.all(|word| {
         let bare = word.strip_prefix("no-").or_else(|| word.strip_prefix("no"));
         if word == "reset" || ATTRIBUTES.contains(&bare.unwrap_or(word)) {
             return true;
@@ -442,7 +448,9 @@ fn is_color(value: &str) -> bool {
             && (named
                 || hex
                 || matches!(low.as_str(), "normal" | "default")
-                || number(word).is_some_and(|n| (-1..=255).contains(&n)))
+                // no unit here
+                || (word.ends_with(|c: char| c.is_ascii_digit())
+                    && number(word).is_some_and(|n| (-1..=255).contains(&n))))
     })
 }
 
