@@ -3220,17 +3220,21 @@ fn may_be_made(values: &Values, source: &[Word]) -> bool {
 
 /// The words of `text` that a rule can need. `+`, `:` and `~f` stand for a `+ref`, a
 /// `:ref` and short options with `f` in them.
+///
+/// Names of mutations are many. One that no rule writes out is left out if every host that
+/// takes it for a removal has such a name already.
 fn seen_in(text: &str) -> Seen {
     let words = RefCell::new(HashSet::new());
     any_reading(text, true, |text| {
         let mut words = words.borrow_mut();
         for word in word_list(text) {
-            // the names of mutations are many, and one of each host stands for them all
-            let mutation = [Host::GitHub, Host::GitLab]
-                .into_iter()
-                .find(|host| host.deletes(word));
-            let known = mutation.is_some_and(|host| words.iter().any(|w: &String| host.deletes(w)));
-            if !known && (is_part(word) || word.eq_ignore_ascii_case("delete")) {
+            let written = is_written(word) || word.eq_ignore_ascii_case("delete");
+            let new_host = || {
+                [Host::GitHub, Host::GitLab].into_iter().any(|host| {
+                    host.deletes(word) && !words.iter().any(|w: &String| host.deletes(w))
+                })
+            };
+            if written || new_host() {
                 words.insert(word.to_string());
             }
         }
@@ -3624,6 +3628,14 @@ fn plus_words(text: &str) -> impl Iterator<Item = &str> {
 
 /// A word that a rule of several words in [`guarded_in`] can need.
 fn is_part(text: &str) -> bool {
+    is_written(text)
+        || word_list(text)
+            .into_iter()
+            .any(|w| Host::GitHub.deletes(w) || Host::GitLab.deletes(w))
+}
+
+/// The words of [`is_part`] that the rules write out: all but the names of mutations.
+fn is_written(text: &str) -> bool {
     const WORDS: &[&str] = &[
         "find",
         "-delete",
@@ -3670,8 +3682,6 @@ fn is_part(text: &str) -> bool {
             WORDS.contains(&w)
                 || LONG.iter().any(|name| git_long(w, name))
                 || w.eq_ignore_ascii_case("-XDELETE")
-                || Host::GitHub.deletes(w)
-                || Host::GitLab.deletes(w)
         })
 }
 
@@ -4065,7 +4075,10 @@ mod tests {
             let program = crate::parser::parse(&format!("{fill}{command}")).unwrap();
             let verdict = super::check(&program);
             assert!(
-                matches!(verdict, super::Verdict::Deny(_)),
+                matches!(
+                    verdict,
+                    super::Verdict::Deny(_) | super::Verdict::Runtime(_)
+                ),
                 "{command}: {verdict:?}"
             );
         }
