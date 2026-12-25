@@ -1,8 +1,11 @@
 #![allow(dead_code)]
 
 pub mod daemon;
+pub mod fork;
 pub mod guard;
 pub mod mock;
+pub mod settings;
+pub mod stuck;
 pub mod zsh;
 
 use std::path::{Path, PathBuf};
