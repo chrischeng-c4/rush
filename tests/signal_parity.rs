@@ -83,6 +83,28 @@ impl Drop for Group {
     }
 }
 
+/// The result of the shell that rush stands for. A SIGKILL that the script does not send
+/// is one of the shell itself (issue 208): only then, and only this run, is made again.
+fn of_shell(script: &str, mut run: impl FnMut() -> Seen) -> Seen {
+    let sends = [
+        "kill -9",
+        "kill -KILL",
+        "kill -s KILL",
+        "kill -s 9",
+        "SIGKILL",
+    ];
+    if sends.iter().any(|kill| script.contains(kill)) {
+        return run();
+    }
+    let killed = |seen: &Seen| (seen.code == -libc::SIGKILL).then_some(libc::SIGKILL);
+    let seen = common::again_after_crash(script, run, killed);
+    assert!(
+        killed(&seen).is_none(),
+        "{script:?}: SIGKILL ended the shell itself three times"
+    );
+    seen
+}
+
 struct Shells {
     env: Env,
     dir: PathBuf,
@@ -202,7 +224,7 @@ impl Shells {
     ) {
         for &mode in modes {
             for script in scripts {
-                let (want, _, _) = self.run(mode, false, script, ignored);
+                let want = of_shell(script, || self.run(mode, false, script, ignored).0);
                 let (got, _, route) = self.run(mode, true, script, ignored);
                 let ours = !by_rush || mode == Mode::Own || route.starts_with("rush");
                 if want != got || !ours {
@@ -289,8 +311,9 @@ fn wait_returns_when_a_trapped_signal_arrives() {
     report(bad);
 }
 
-/// Jobs that each say when they end (one written as `-0.2` says nothing), then `TERM` after one second from a process that is no
-/// job of the shell, as when an agent sends it, and `HUP` half a second later with `twice`.
+/// Jobs that each say when they end (one written as `-0.2` says nothing), then `TERM` after
+/// one second from a process that is no job of the shell, as when an agent sends it, and
+/// `HUP` half a second later with `twice`.
 fn signalled(jobs: &[&str], twice: bool, rest: &str) -> String {
     let jobs: String = jobs
         .iter()
@@ -738,4 +761,55 @@ fn the_interactive_shell_ignores_term() {
     ] {
         assert!(text.contains(line), "no {line:?} in {text:?} ({status})");
     }
+}
+
+/// A stand-in for a shell: SIGKILL ends its first `killed` runs.
+fn stand_in(dir: &std::path::Path, killed: usize) -> Seen {
+    let script = "echo >>\"$0\"; [ $(wc -l <\"$0\") -gt $1 ] || kill -9 $$; echo end";
+    let out = common::command("/bin/sh")
+        .args(["-c", script])
+        .arg(dir)
+        .arg(killed.to_string())
+        .output()
+        .unwrap();
+    Seen {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        code: common::code_or_signal(out.status),
+    }
+}
+
+fn runs(file: &std::path::Path) -> usize {
+    std::fs::read_to_string(file).unwrap().lines().count()
+}
+
+/// Issue 208: what is compared with rush is run again after a SIGKILL, rush never.
+#[test]
+fn only_the_shell_is_run_again_after_a_kill() {
+    let fx = common::Fixture::new("sig-again");
+    let [shell, rush, sends] = ["shell", "rush", "sends"].map(|name| fx.dir.join(name));
+    let end = |code, stdout: &str| Seen {
+        stdout: stdout.into(),
+        code,
+    };
+    // the first run is killed, the second one is compared
+    let want = of_shell("x", || stand_in(&shell, 1));
+    assert_eq!(want, end(0, "end\n"));
+    assert_eq!(runs(&shell), 2);
+    // the run of rush is taken as it is, so it does not compare equal
+    let got = stand_in(&rush, 1);
+    assert_eq!(got, end(-libc::SIGKILL, ""));
+    assert_ne!(want, got);
+    assert_eq!(runs(&rush), 1);
+    // a script that sends the signal itself has it in its result
+    let want = of_shell("kill -9 $$", || stand_in(&sends, 1));
+    assert_eq!(want, end(-libc::SIGKILL, ""));
+    assert_eq!(runs(&sends), 1);
+}
+
+#[test]
+#[should_panic(expected = "ended the shell itself three times")]
+fn a_shell_that_is_killed_three_times_fails() {
+    let fx = common::Fixture::new("sig-again-thrice");
+    let shell = fx.dir.join("shell");
+    of_shell("x", || stand_in(&shell, 3));
 }
