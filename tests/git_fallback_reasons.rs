@@ -166,7 +166,7 @@ fn stats_show_the_counts_by_subcommand_and_reason() {
     f.rush("git status --short; git rev-parse HEAD");
     f.rush("git stash list; git stash list");
     f.rush("git log --graph | cat");
-    f.config("include.path", "none");
+    f.config("include.path", "%(prefix)/none");
     f.rush("git status --short");
     let want = [
         "log arguments 1",
