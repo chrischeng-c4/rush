@@ -974,3 +974,74 @@ fn a_cd_of_the_preamble_lets_nothing_more_through() {
     let (ran, seen) = deletes_after_cd("zsh", "/bin/zsh", "sub", "rm marker", &[], plain);
     assert!(ran, "{}", seen.stderr);
 }
+
+/// Runs a request in a place made for it. Returns it, with what the stand-in `rm` got.
+fn in_new_place(name: &str, command: &str) -> (Seen, Option<String>) {
+    let c = Case::new(name);
+    fs::create_dir_all(c.path("keep")).unwrap();
+    fs::write(c.path("keep/f"), "keep").unwrap();
+    fs::write(c.path("work/f1"), "1").unwrap();
+    fs::write(c.path("work/f2"), "2").unwrap();
+    fs::write(c.path("work/sub/a"), "a").unwrap();
+    std::os::unix::fs::symlink("../keep", c.path("work/link")).unwrap();
+    let seen = c.agent(&c.request(command), &[]);
+    let ran = c.take("ran.log");
+    (seen, ran)
+}
+
+#[test]
+fn a_request_that_is_not_certain_is_run_as_without_bash() {
+    for (i, command) in [
+        "c=r; d=m; $c$d -rf ../keep",
+        "g=; ${g}rm -rf ../keep",
+        "set -e; ln -s ../keep x && rm x/f",
+        "set -e; mv link moved; rm moved/f",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (seen, ran) = in_new_place(&format!("uncertain-{i}"), command);
+        assert_eq!(ran, None, "{command}: {}", seen.stderr);
+    }
+}
+
+#[test]
+fn a_deletion_that_rush_checks_when_it_runs_is_not_refused() {
+    for (i, command) in [
+        "d=sub; cd \"$d\" && rm a",
+        "cd \"$(pwd)/sub\" && rm a",
+        "rm f{1,2}",
+        "[[ -f f1 ]] && rm f1",
+        "set -e; rm -f f*",
+        "S=sub; rm ${S:?}/a",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (seen, ran) = in_new_place(&format!("checked-{i}"), command);
+        assert_eq!(seen.code, Some(0), "{command}: {}", seen.stderr);
+        assert!(ran.is_some(), "{command}: {}", seen.stderr);
+    }
+}
+
+#[test]
+fn a_negative_length_is_an_error() {
+    as_in_bash(
+        "negative-length",
+        &["v=; echo \"[${v:0:${#v}-1}]\"; echo after"],
+    );
+}
+
+#[test]
+fn an_assignment_of_pwd_before_cd_is_refused() {
+    let c = Case::new("assigned-pwd");
+    fs::create_dir_all(c.path("work/sub/deep")).unwrap();
+    let request = format!(
+        "export PWD={} && cd .. && eval 'rm marker' < /dev/null && pwd -P >| {}",
+        c.path("work/sub/deep"),
+        c.path("cwd")
+    );
+    let seen = c.agent(&request, &[]);
+    assert_eq!(c.take("ran.log"), None, "{}", seen.stderr);
+    assert_ne!(seen.code, Some(0), "{}", seen.stderr);
+}
