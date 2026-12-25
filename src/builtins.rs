@@ -262,14 +262,24 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             io.flush();
             if args.is_empty() {
                 for pid in sh.jobs.clone() {
-                    sh.wait_pid(pid);
+                    if let Err(sig) = sh.wait_job(pid) {
+                        trap_inside_wait(sh)?;
+                        // zsh most often gives 0 for a `wait` with no argument
+                        return Ok(if sh.opts.zsh { 0 } else { 128 + sig });
+                    }
                 }
                 return Ok(0);
             }
             let mut st = 0;
             for a in args {
                 match a.parse::<i32>() {
-                    Ok(pid) if sh.jobs.contains(&pid) => st = sh.wait_pid(pid),
+                    Ok(pid) if sh.jobs.contains(&pid) => match sh.wait_job(pid) {
+                        Ok(done) => st = done,
+                        Err(sig) => {
+                            trap_inside_wait(sh)?;
+                            return Ok(128 + sig);
+                        }
+                    },
                     Ok(pid) => {
                         zsh::say(
                             Some("wait"),
@@ -407,6 +417,9 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             if sh.opts.zsh {
                 return Ok(zsh_kill(sh, args));
             }
+            if args.first().is_some_and(|a| a == "-l") {
+                return Ok(kill_list(&args[1..], sh.opts.sh_echo, io));
+            }
             let (sig, rest) = match kill_signal(args, sh.opts.sh_echo) {
                 Ok(found) => found,
                 Err(e) => return fail("kill", &e),
@@ -451,6 +464,51 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
             Ok(2)
         }
     }
+}
+
+/// `kill -l` and `trap -l` of bash.
+fn signal_table() -> String {
+    let mut table = String::new();
+    for n in (1..32).filter(|&n| signal::name(n) != n.to_string()) {
+        table += &format!("{n:>2}) SIG{}", signal::name(n));
+        table.push(if n % 4 == 0 { '\n' } else { '\t' });
+    }
+    table.push('\n');
+    table
+}
+
+/// `kill -l` of bash and sh: a number gives the name, and a name gives the number.
+fn kill_list(args: &[String], sh: bool, io: &mut Io) -> i32 {
+    if args.is_empty() {
+        io.text(&signal_table());
+        return 0;
+    }
+    let mut st = 0;
+    for spec in args {
+        let found = match spec.parse::<i32>() {
+            // the status of a command that a signal ended
+            Ok(n) => Some(if n > 128 { n - 128 } else { n })
+                .filter(|n| (0..32).contains(n))
+                .map(signal::name),
+            Err(_) => {
+                let upper = spec.to_ascii_uppercase();
+                let name = match upper.strip_prefix("SIG") {
+                    Some(name) if !sh => name,
+                    _ => &upper,
+                };
+                signal::number(name).map(|n| n.to_string())
+            }
+        };
+        match found {
+            Some(line) => io.text(&format!("{line}\n")),
+            None => {
+                io.flush();
+                sys::err(&format!("kill: {spec}: invalid signal specification"));
+                st = 1;
+            }
+        }
+    }
+    st
 }
 
 /// The signal of `kill` as bash reads it, and the other arguments. `None`: no signal is
@@ -1886,10 +1944,12 @@ fn source(sh: &mut Shell, name: &str, args: &[String], io: &mut Io) -> R {
     } else {
         None
     };
+    sh.sourcing += 1;
     let r = match sh.run_program(&prog) {
         Err(Flow::Return(n)) => Ok(n),
         o => o,
     };
+    sh.sourcing -= 1;
     if let Some(p) = saved {
         sh.positional = p;
     }
@@ -2123,10 +2183,19 @@ fn read(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     Ok(eof as i32)
 }
 
+/// zsh runs the trap while `wait` still waits, so `$?` in it is from before the `wait`.
+/// bash and sh run it after, with the status of the `wait`.
+fn trap_inside_wait(sh: &mut Shell) -> Result<(), Flow> {
+    if sh.opts.zsh {
+        sh.check_traps()?;
+    }
+    Ok(())
+}
+
 // ---------- trap ----------
 
 /// The signal that `trap` names. zsh takes only capital letters.
-fn trap_signal(s: &str, zsh: bool) -> Option<i32> {
+pub(crate) fn trap_signal(s: &str, zsh: bool) -> Option<i32> {
     let upper = s.to_ascii_uppercase();
     let s = if zsh { s } else { &upper };
     match s {
@@ -2140,7 +2209,12 @@ fn trap_signal(s: &str, zsh: bool) -> Option<i32> {
 fn act_on_signal(sh: &Shell, n: i32, action: Option<&str>) {
     let zsh = sh.opts.zsh;
     match (n, action) {
-        (0, _) => signal::set_exit_trap(action.is_some()),
+        (0, _) => {
+            signal::set_exit_trap(action.is_some());
+            if action.is_some() && !zsh && !sh.interactive {
+                signal::watch_end(true);
+            }
+        }
         // The shell must see its children end, and no trap runs for one that it waits for.
         (libc::SIGCHLD, _) => {}
         // the actions for the keys belong to the control of the jobs
@@ -2150,6 +2224,7 @@ fn act_on_signal(sh: &Shell, n: i32, action: Option<&str>) {
         (_, Some(_)) => signal::catch(n),
         (libc::SIGINT | libc::SIGWINCH, None) if sh.interactive => signal::catch(n),
         (libc::SIGQUIT, None) if sh.interactive => signal::ignore(n),
+        (libc::SIGTERM, None) if sh.interactive => signal::shrug(n),
         (_, None) => signal::reset(n, zsh),
     }
 }
@@ -2158,6 +2233,10 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
     let mut args = args;
     if args.first().map(|s| s.as_str()) == Some("--") {
         args = &args[1..];
+    }
+    if !sh.opts.zsh && args.first().is_some_and(|a| a == "-l") {
+        io.text(&signal_table());
+        return Ok(0);
     }
     if args.is_empty() || args[0] == "-p" {
         let mut list: Vec<(&i32, &String)> = sh.traps.iter().collect();
@@ -2191,6 +2270,14 @@ fn trap(sh: &mut Shell, args: &[String], io: &mut Io) -> R {
             st = 1;
             continue;
         };
+        if sh.cannot_trap(n) {
+            continue;
+        }
+        match action {
+            Some("") => sh.trap_ignored |= 1 << n,
+            None => sh.trap_ignored &= !(1 << n),
+            Some(_) => {}
+        }
         match action {
             Some(cmd) => sh.traps.insert(n, cmd.to_string()),
             None => sh.traps.remove(&n),

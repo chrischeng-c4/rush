@@ -160,7 +160,7 @@ bash、sh 在函式和 `source` 之外的 `return` 印錯誤訊息、狀態 1，
 
 還不相同的：
 
-- bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束。
+- bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束；有 `EXIT` trap 時馬上執行 trap，這時指令可能還在執行。只把 INT 送給 shell 才會遇到，送給整個 process group 時指令也收到。
 - zsh 的函式裡，trap 的 `return 3` 狀態是 0；Rush 是 3。
 
 ### `$$`（2026-12-24，#273）

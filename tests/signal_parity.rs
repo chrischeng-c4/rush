@@ -224,7 +224,6 @@ fn a_background_job_ignores_int_and_quit() {
         "{ sh -c 'kill -INT $$; echo ignored'; } & wait $!; echo $?",
         "( sh -c 'kill -INT $$; echo ignored' ) & wait $!; echo $?",
         "sh -c 'kill -INT $$; echo ignored' | cat & wait $!; echo $?",
-        "true && sh -c 'kill -INT $$; echo ignored' & wait $!; echo $?",
         "f() { sh -c 'kill -QUIT $$; echo ignored'; }; f & wait $!; echo $?",
         "{ sh -c 'kill -INT $$; echo ignored' | cat; echo $?; } & wait",
         "x=$(sh -c 'kill -INT $$; echo ignored' & wait); echo \"$x $?\"",
@@ -234,8 +233,15 @@ fn a_background_job_ignores_int_and_quit() {
         "{ ( sh -c 'kill -INT $$; echo ignored' ); echo $?; } & wait",
         "{ x=$(sh -c 'kill -QUIT $$; echo ignored'); echo $x $?; } & wait",
         "sh -c 'kill -INT $$; echo no'; echo $?",
+        "{ sh -c 'kill -QUIT $$; echo alive'; echo next; } | cat & wait",
+        "f() { sh -c 'kill -QUIT $$; echo alive'; }; f | cat & wait",
     ];
     shells.compare(&ALL, &scripts);
+    // rush gives this one to zsh in the agent mode
+    let mut bad = Vec::new();
+    let both = ["true && sh -c 'kill -INT $$; echo ignored' & wait $!; echo $?"];
+    shells.check(&ALL, &both, None, false, &mut bad);
+    report(bad);
 }
 
 /// A background job of 5 seconds, and a signal to the shell after 0.3 seconds.
@@ -262,19 +268,20 @@ fn wait_returns_when_a_trapped_signal_arrives() {
     scripts.push(format!("set -e; {}", waiting("TERM", "wait")));
     let list: Vec<&str> = scripts.iter().map(String::as_str).collect();
     shells.check(&POSIX, &list, None, true, &mut bad);
-    // zsh itself does not have one result for every case, so only the stable one is compared
-    let one = waiting("TERM", "wait $a");
-    shells.check(&ZSH_MODES, &[&one], None, true, &mut bad);
     for mode in ALL {
         let (seen, time, _) = shells.run(mode, true, &waiting("TERM", "wait"), None);
         if time > Duration::from_secs(4) {
             bad.push(format!("{mode:?}: wait took {time:?}: {seen:?}"));
         }
     }
+    // zsh itself does not have one result for every run (under load `wait $a` can also give 0),
+    // so rush is checked against the result that zsh gives most often
     for mode in ZSH_MODES {
-        let (seen, _, _) = shells.run(mode, true, &waiting("TERM", "wait"), None);
-        if seen.stdout != "t 0\n0\n" {
-            bad.push(format!("{mode:?}: wait with no argument: {seen:?}"));
+        for (form, want) in [("wait $a", "t 0\n143\n"), ("wait", "t 0\n0\n")] {
+            let (seen, _, _) = shells.run(mode, true, &waiting("TERM", form), None);
+            if seen.stdout != want {
+                bad.push(format!("{mode:?}: {form}: {seen:?}"));
+            }
         }
     }
     report(bad);
@@ -321,8 +328,9 @@ fn the_exit_trap_runs_when_a_signal_ends_the_shell() {
             "trap 'echo bye' EXIT; (sleep 0.3; kill -TERM $$) & wait; echo after",
             "trap 'echo bye' EXIT; { sleep 0.3; kill -TERM $$; } & while :; do :; done",
             "trap 'echo bye' EXIT; x=$(kill -TERM $$; echo k); echo got $x",
-            "trap 'echo bye' EXIT; (kill -TERM $$; echo sub); echo after",
-            "(trap 'echo bye' EXIT; kill -TERM $$; echo after); echo $?",
+            "trap 'echo bye' EXIT; (kill -TERM $$; true); echo after",
+            "trap 'echo bye' EXIT; (sleep 0.2; kill -TERM $$) & sleep 1 | cat; echo after",
+            "trap 'echo out' EXIT; (trap 'echo in' EXIT; true); echo mid",
             "trap 'echo bye' EXIT; trap '' TERM; kill -TERM $$; echo a",
             "trap 'echo bye' EXIT; trap '' TERM; trap - TERM; kill -TERM $$; echo a",
             "trap 'echo bye' EXIT; trap 'echo T; trap - TERM; kill -TERM $$' TERM; kill -TERM $$; echo a",
@@ -336,7 +344,7 @@ fn the_exit_trap_runs_when_a_signal_ends_the_shell() {
     let zsh: Vec<&str> = list
         .iter()
         .copied()
-        .filter(|s| !s.contains("kill -PIPE") && !s.contains("sub); echo after"))
+        .filter(|s| !s.contains("kill -PIPE"))
         .collect();
     shells.compare(&[Mode::Shim("zsh")], &zsh);
 }
@@ -387,6 +395,7 @@ fn return_outside_a_function_does_not_end_bash_and_sh() {
         "(return 3; echo in $?); echo out $?",
         "if true; then return 6; echo y $?; fi",
         "f() { return 4; }; f; echo $?",
+        "command return 3; echo a $?",
         "f() { trap 'echo t; return 3' TERM; kill -TERM $$; echo in; }; f; echo a $?",
     ];
     shells.compare(&POSIX, &scripts);
@@ -449,6 +458,14 @@ fn still_running_after(pids: &[i32], time: Duration) -> Vec<i32> {
     }
 }
 
+fn runs_perl(pid: i32) -> bool {
+    let out = common::command("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("perl -e")
+}
+
 /// An agent ends a command with TERM to its process group: nothing stays. INT to the group,
 /// as from Ctrl-C in a terminal, ends the shell, and background jobs stay as with the shell.
 #[test]
@@ -466,7 +483,7 @@ fn a_cancelled_call_ends() {
             let pids_file = shells.env.fx.dir.join("pids");
             let _ = std::fs::remove_file(&pids_file);
             let script = format!(
-                "sleep 30 >/dev/null 2>&1 & echo $! >>{f}; sleep 30 >/dev/null 2>&1 & echo $! >>{f}; \
+                "perl -e 'sleep 30' >/dev/null 2>&1 & echo $! >>{f}; perl -e 'sleep 30' >/dev/null 2>&1 & echo $! >>{f}; \
                  echo ready >>{f}; wait",
                 f = pids_file.display()
             );
@@ -482,14 +499,18 @@ fn a_cancelled_call_ends() {
                 std::thread::sleep(Duration::from_millis(5));
             };
             assert_eq!(jobs.len(), 2);
+            // a job ignores INT only once it is what runs `sleep`
+            while !jobs.iter().all(|&pid| runs_perl(pid)) {
+                assert!(Instant::now() < end, "{mode:?}: the jobs did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             // the child is not reaped, so its group is still its own
             assert_eq!(unsafe { libc::kill(-(child.id() as i32), signal) }, 0);
             let status = wait(&mut child, &format!("{mode:?} signal {signal}"));
-            assert_eq!(
-                common::code_or_signal(status),
-                -signal,
-                "{mode:?} rush={by_rush}"
-            );
+            // bash 3.2 ends a `wait` that INT stopped with status 129
+            if by_rush {
+                assert_eq!(common::code_or_signal(status), -signal, "{mode:?}");
+            }
             let left = if signal == libc::SIGTERM {
                 still_running_after(&jobs, Duration::from_secs(10))
             } else {
@@ -509,6 +530,30 @@ fn a_cancelled_call_ends() {
         }
     }
     report(bad);
+}
+
+/// `-i -c` ignores TERM too, and its subshells and jobs do not.
+#[test]
+fn a_job_of_an_interactive_command_ends_on_term() {
+    default_signals();
+    let fx = common::Fixture::new("sig-interactive-c");
+    let out = fx.dir.join("out");
+    let mut child = common::command(RUSH)
+        .args(["-i", "-c"])
+        .arg(
+            "kill -TERM $$; echo alive; { sleep 3; echo survived; } & p=$!; sleep 0.5; \
+             kill $p; wait $p; echo st $?",
+        )
+        .current_dir(&fx.dir)
+        .env("HOME", &fx.dir)
+        .env("RUSH_NO_RC", "1")
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait(&mut child, "rush -i -c");
+    assert_eq!(std::fs::read_to_string(out).unwrap(), "alive\nst 143\n");
 }
 
 /// A person's shell ignores TERM, as zsh and bash do. What it starts does not.

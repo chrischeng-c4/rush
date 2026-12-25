@@ -4422,6 +4422,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     {
                         return Err(format!("builtin `{name}' deferred to {}", dialect.name()));
                     }
+                    deferred_signals(&name, &sc.words[1..], dialect)?;
                     if dialect == Dialect::Sh && name == "set" {
                         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
                         if can_set_pipefail(&args) {
@@ -4475,6 +4476,50 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
         },
         Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect, state),
     }
+}
+
+/// `trap` for `ERR` and the others that rush does not have, and the lists of signals.
+/// The shell itself has to run the whole call.
+fn deferred_signals(name: &str, args: &[Word], dialect: Dialect) -> Reason {
+    if !matches!(name, "trap" | "kill" | "command") {
+        return Ok(());
+    }
+    let words: Vec<Option<String>> = args.iter().map(literal).collect();
+    let (name, words) = match (name, words.split_first()) {
+        ("command", Some((Some(name), rest))) => (name.as_str(), rest),
+        _ => (name, &words[..]),
+    };
+    let listed = matches!(words.first(), Some(Some(a)) if a == "-l" || a == "-L");
+    let other = match name {
+        "kill" => listed,
+        "trap" => {
+            let words = match words.first() {
+                Some(Some(a)) if a == "--" => &words[1..],
+                _ => words,
+            };
+            let signals = match words.first() {
+                None => words,
+                Some(Some(a)) if a == "-p" => &[],
+                Some(Some(a)) if a == "-" => &words[1..],
+                Some(Some(a)) if a.parse::<u32>().is_ok() => words,
+                Some(_) if words.len() == 1 => words,
+                Some(_) => &words[1..],
+            };
+            // the traps that the shells have and rush does not. A name that no shell has
+            // gives the same message in rush.
+            listed
+                || signals.iter().flatten().any(|s| {
+                    let upper = s.to_ascii_uppercase();
+                    let s = if dialect == Dialect::Zsh { s } else { &upper };
+                    matches!(s.as_str(), "ERR" | "DEBUG" | "RETURN" | "ZERR")
+                })
+        }
+        _ => false,
+    };
+    if other {
+        return Err(format!("`{name}' deferred to {}", dialect.name()));
+    }
+    Ok(())
 }
 
 fn check_dialect_cond(expr: &CondExpr, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
