@@ -344,6 +344,7 @@ impl GitConfig {
                 while pos < bytes.len() && bytes[pos] != b'\n' {
                     pos += 1;
                 }
+                self.has_bad_value |= values::needs_value(&section, subsection.is_some(), &key);
                 // Git needs a value here, also if it does not use this work tree or URL.
                 if key == "url" || (section == "core" && subsection.is_none() && key == "worktree")
                 {
@@ -358,7 +359,11 @@ impl GitConfig {
                 Some(sub) => format!("{section}.{sub}.{key}"),
                 None => format!("{section}.{key}"),
             };
-            self.has_bad_value |= values::is_bad(&section, subsection.is_some(), &key, &val);
+            let (name, named) = match subsection.as_deref() {
+                Some("color") if section == "diff" => ("diff.color", false),
+                sub => (section.as_str(), sub.is_some()),
+            };
+            self.has_bad_value |= values::is_bad(name, named, &key, &val);
             if section == "column" {
                 self.columns.push((full_key.clone(), val.clone()));
             }

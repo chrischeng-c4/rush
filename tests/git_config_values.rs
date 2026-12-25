@@ -295,7 +295,13 @@ fn a_repository_format_that_git_does_not_accept() {
 fn a_split_index_percentage_that_git_does_not_accept() {
     const KEY: &str = "splitIndex.maxPercentChange";
     let mut cases = adds(
-        &[(KEY, "maybe"), (KEY, ""), (KEY, "1k"), (KEY, "-1"), (KEY, "101")],
+        &[
+            (KEY, "maybe"),
+            (KEY, ""),
+            (KEY, "1k"),
+            (KEY, "-1"),
+            (KEY, "101"),
+        ],
         false,
     );
     for c in &mut cases {
