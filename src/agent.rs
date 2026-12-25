@@ -3519,17 +3519,7 @@ impl Check<'_> {
         if matches!(w.first(), Some(Part::Lit(s)) if s.len() > 1 && s.starts_with('=')) {
             return Err("`=' at the start of a word".into());
         }
-        let mut open = 0;
-        for p in w {
-            if let Part::Lit(s) = p {
-                for c in s.bytes() {
-                    open += i32::from(c == b'{') - i32::from(c == b'}');
-                    if open < 0 {
-                        return Err("`}' with no `{' is a parse error in zsh".into());
-                    }
-                }
-            }
-        }
+        stray_brace(w)?;
         if !no_glob {
             // Only opt in ordinary, literal pathname patterns on known consumers.
             // Preserve the old decision for command names, removal targets,
@@ -4417,6 +4407,10 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     if matches!(name.as_str(), "cd" | "pushd" | "popd" | "chdir") {
                         state.cwd_changed = true;
                     }
+                    // rush reads the text of a trap only when it runs, too late for zsh
+                    if name == "trap" && dialect == Dialect::Zsh {
+                        check_trap(&sc.words[1..], state)?;
+                    }
                     if SHIM_UNSUPPORTED_CMDS.contains(&name.as_str())
                         || ZSH_COMMANDS.contains(&name.as_str())
                     {
@@ -4457,6 +4451,9 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_prog(body, dialect, state)
             }
             Compound::Case { word, arms, .. } => {
+                if dialect == Dialect::Zsh {
+                    stray_brace(word)?;
+                }
                 check_dialect_parts(word, true, dialect, state)?;
                 for (pats, body) in arms {
                     for p in pats {
@@ -4473,26 +4470,79 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_cond(expr, dialect, state)
             }
         },
-        Command::FuncDef(_, body, _) => check_dialect_cmd(body, dialect, state),
+        Command::FuncDef(_, body, _) => {
+            // the pipeline looks at no redirection of a function body
+            if dialect == Dialect::Zsh {
+                if let Command::Simple(SimpleCmd { redirs, .. }) | Command::Compound(_, redirs) =
+                    &**body
+                {
+                    for r in redirs {
+                        stray_brace(&r.word)?;
+                    }
+                }
+            }
+            check_dialect_cmd(body, dialect, state)
+        }
+    }
+}
+
+/// zsh takes a `}` with no `{` as the end of a block, also inside a word, so rush must
+/// not give it to a command as an argument.
+fn stray_brace(word: &[Part]) -> Reason {
+    let mut open = 0;
+    for p in word {
+        if let Part::Lit(s) = p {
+            for c in s.bytes() {
+                open += i32::from(c == b'{') - i32::from(c == b'}');
+                if open < 0 {
+                    return Err("`}' with no `{' is a parse error in zsh".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The literal action of a `trap` with a `}` in it: rush must read it as zsh does.
+fn check_trap(args: &[Word], state: &mut DialectCheckState) -> Reason {
+    let mut texts = args.iter().map(literal);
+    let action = match texts.next() {
+        Some(Some(a)) if a == "--" => texts.next().flatten(),
+        first => first.flatten(),
+    };
+    let Some(action) = action.filter(|a| a.contains('}')) else {
+        return Ok(());
+    };
+    match parser::parse_zsh(&action) {
+        Ok(prog) => check_dialect_prog(&prog, Dialect::Zsh, state),
+        Err(e) => Err(format!("rush cannot parse the action of a trap: {}", e.msg)),
     }
 }
 
 fn check_dialect_cond(expr: &CondExpr, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match expr {
-        CondExpr::Word(w) => check_dialect_parts(w, true, dialect, state),
+        CondExpr::Word(w) => {
+            stray_brace(w)?;
+            check_dialect_parts(w, true, dialect, state)
+        }
         CondExpr::Unary(op, w) => {
             if !crate::builtins::is_unary(op) {
                 return Err(format!("[[ {op} ]] deferred to zsh"));
             }
+            stray_brace(w)?;
             check_dialect_parts(w, true, dialect, state)
         }
         CondExpr::Binary(l, op, r) => match op.as_str() {
             "==" | "=" | "!=" => {
+                stray_brace(l)?;
+                stray_brace(r)?;
                 check_dialect_parts(l, true, dialect, state)?;
                 zsh_pattern(r)?;
                 check_dialect_parts(r, true, dialect, state)
             }
             "<" | ">" | "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                stray_brace(l)?;
+                stray_brace(r)?;
                 check_dialect_parts(l, true, dialect, state)?;
                 check_dialect_parts(r, true, dialect, state)
             }
@@ -4516,6 +4566,7 @@ fn check_dialect_parts(
         return Ok(());
     }
     if !quoted && dialect == Dialect::Zsh {
+        stray_brace(parts)?;
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
     }
