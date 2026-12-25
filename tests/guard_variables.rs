@@ -165,8 +165,9 @@ fn value_assigned_in_a_test_or_in_arithmetic() {
 fn nested_strings_end_at_the_limit() {
     let env = Env::new("variables-limit");
     let values: Vec<String> = (0..8).map(|n| format!("'sh -c \"$A\" {n}'")).collect();
+    // words of a guarded command, without which the limit is no reason to deny
     let script = format!(
-        "for A in {}; do sh -c \"$A\"; done; typeset -i q=1",
+        "for A in git push --force {}; do sh -c \"$A\"; done; typeset -i q=1",
         values.join(" ")
     );
     for entry in ENTRIES {

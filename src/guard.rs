@@ -547,6 +547,12 @@ const TRAVEL_MAX_DIRS: usize = 256;
 /// Command strings in command strings.
 const STRING_MAX_DEPTH: u32 = 4;
 
+#[cfg(test)]
+thread_local! {
+    /// The judgements of command strings, for tests.
+    static LOOKS: Cell<usize> = const { Cell::new(0) };
+}
+
 thread_local! {
     /// The judgement is in the second look of [`Guard::string_here`].
     static ELSEWHERE: Cell<bool> = const { Cell::new(false) };
@@ -2272,6 +2278,8 @@ impl<'a> Guard<'a> {
 
     /// `moved`: the directory in which the string starts is not known.
     fn string(&self, text: &str, this_shell: bool, parse: Parse, moved: bool) -> Verdict {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }

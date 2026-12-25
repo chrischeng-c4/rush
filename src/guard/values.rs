@@ -749,7 +749,8 @@ mod tests {
     #[test]
     fn long_values_end_at_the_limit_of_bytes() {
         // a value can make a guarded command, so the limit is a reason to deny
-        let a = format!("A='{}--force'", "a ".repeat(5000));
+        // one long word each, so that the limit of words is not the first
+        let a = format!("A='{}'; A=--force", "a".repeat(10_000));
         for script in [
             format!("{a}; git push{}", " $A".repeat(5000)),
             format!("{a}; git push {}", "$A".repeat(5000)),
@@ -960,5 +961,19 @@ mod tests {
             let script = format!("for p in {value}{values}; do {padding}{last}\ndone");
             assert!(too_many(&script), "{value}: {last}");
         }
+    }
+
+    /// How often the command strings of `script` are judged.
+    fn looks(script: &str) -> usize {
+        crate::guard::LOOKS.set(0);
+        judged(script);
+        crate::guard::LOOKS.get()
+    }
+
+    #[test]
+    fn a_string_is_judged_again_only_if_the_directory_can_matter() {
+        assert_eq!(looks("cd d; eval 'cd d; ls'"), 1);
+        assert_eq!(looks("cd d; eval \"eval 'eval ls'\""), 3);
+        assert_eq!(looks("cd d; eval 'rm -f f'"), 2);
     }
 }
