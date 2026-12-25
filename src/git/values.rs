@@ -1,5 +1,6 @@
-//! Issue 290: the values of settings that git accepts. git stops at a boolean, a number or a
-//! fixed word that it does not know, so rush leaves a command with such a value to git.
+//! Issue 290: the values of settings that git accepts. git stops at a boolean, a number, a
+//! fixed word or a color that it does not know, and at some settings without `=`, so rush
+//! leaves a command with such a setting to git.
 //!
 //! The names and their forms come from the behavior of git 2.54. A form here can be narrower
 //! than the one of git, never wider: then git runs the command and gives its own answer.
@@ -19,6 +20,14 @@ enum Form {
     WordAnyCase(&'static [&'static str]),
     /// Words with commas between them.
     Words(&'static [&'static str]),
+    /// The same, with no comma after the last word.
+    ExactWords(&'static [&'static str]),
+    /// At most two colors and any attributes, with spaces between them.
+    Color,
+    /// Anything but nothing.
+    Text,
+    /// rush does not do what git does with this setting.
+    Never,
     /// A whole number that fits an `int` of git, with `k`, `m` or `g`.
     Int,
     /// The same, and not negative.
@@ -35,11 +44,7 @@ enum Form {
 
 /// Whether git may stop at this value. `section` and `key` are in lower case.
 pub fn is_bad(section: &str, has_subsection: bool, key: &str, value: &str) -> bool {
-    // `[remote.origin]` is the same section as `[remote "origin"]`
-    let (section, has_subsection) = match section.split_once('.') {
-        Some((first, _)) => (first, true),
-        None => (section, has_subsection),
-    };
+    let (section, has_subsection) = name(section, has_subsection);
     let form = if has_subsection {
         form_of_part(section, key)
     } else {
@@ -48,7 +53,82 @@ pub fn is_bad(section: &str, has_subsection: bool, key: &str, value: &str) -> bo
     form.is_some_and(|form| !accepts(form, value))
 }
 
-/// A setting of a remote or of a diff driver.
+/// Whether git may stop at this key without `=`, where it wants a string. The other forms
+/// read such a key as `true`.
+pub fn needs_value(section: &str, has_subsection: bool, key: &str) -> bool {
+    let (section, has_subsection) = name(section, has_subsection);
+    if has_subsection {
+        return match section {
+            "branch" => matches!(key, "merge" | "remote" | "pushremote"),
+            "diff" => matches!(key, "command" | "textconv" | "wordregex" | "xfuncname"),
+            "filter" => matches!(key, "clean" | "smudge"),
+            "remote" => matches!(
+                key,
+                "fetch"
+                    | "followremotehead"
+                    | "partialclonefilter"
+                    | "proxy"
+                    | "proxyauthmethod"
+                    | "push"
+                    | "pushurl"
+                    | "receivepack"
+                    | "serveroption"
+                    | "tagopt"
+                    | "uploadpack"
+                    | "vcs"
+            ),
+            "url" => matches!(key, "insteadof" | "pushinsteadof"),
+            _ => false,
+        };
+    }
+    match section {
+        "attr" => key == "tree",
+        "author" | "committer" | "user" => matches!(key, "name" | "email"),
+        "branch" => key == "sort",
+        "color" => key == "transport",
+        "core" => matches!(
+            key,
+            "askpass"
+                | "attributesfile"
+                | "checkroundtripencoding"
+                | "commentchar"
+                | "commentstring"
+                | "editor"
+                | "excludesfile"
+                | "fsync"
+                | "fsyncmethod"
+                | "hookspath"
+                | "logallrefupdates"
+                | "notesref"
+                | "untrackedcache"
+                | "whitespace"
+        ),
+        "diff" => matches!(
+            key,
+            "dirstat" | "dstprefix" | "srcprefix" | "submodule" | "wordregex"
+        ),
+        "format" => key == "subjectprefix",
+        "i18n" => matches!(key, "commitencoding" | "logoutputencoding"),
+        "notes" => key == "displayref",
+        "pretty" => true,
+        "remote" => key == "pushdefault",
+        _ => false,
+    }
+}
+
+/// `[remote.origin]` is the same section as `[remote "origin"]`.
+fn name(section: &str, has_subsection: bool) -> (&str, bool) {
+    // `diff.color.<slot>` is the old name of `color.diff.<slot>`
+    if section == "diff.color" {
+        return ("color", true);
+    }
+    match section.split_once('.') {
+        Some((first, _)) => (first, true),
+        None => (section, has_subsection),
+    }
+}
+
+/// A setting with a name in the middle: of a remote, of a diff driver or of a color.
 fn form_of_part(section: &str, key: &str) -> Option<Form> {
     Some(match (section, key) {
         (
@@ -57,14 +137,17 @@ fn form_of_part(section: &str, key: &str) -> Option<Form> {
         ) => Form::Bool,
         ("diff", "cachetextconv" | "trustexitcode") => Form::Bool,
         ("diff", "binary") => Form::BoolOr(&["auto"]),
+        ("remote", "push") => Form::Text,
+        // `color.<command>.<slot>`, and the old `diff.color.<slot>`
+        ("color", _) => Form::Color,
         _ => return None,
     })
 }
 
 fn form_of(section: &str, key: &str) -> Option<Form> {
     use Form::{
-        Abbrev, Bool, BoolOr, BoolOrAnyCase, BoolOrInt, Count, Int, Range, Shared, Size, Word,
-        WordAnyCase, Words,
+        Abbrev, Bool, BoolOr, BoolOrAnyCase, BoolOrInt, Count, ExactWords, Int, Never, Range,
+        Shared, Size, Text, Word, WordAnyCase, Words,
     };
     const COLOR: Form = BoolOrAnyCase(&["always", "never", "auto"]);
     const REFUSE: Form = BoolOr(&["warn", "refuse", "ignore", "updateInstead"]);
@@ -103,6 +186,8 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
             "autocrlf" => BoolOrAnyCase(&["input"]),
             "safecrlf" => BoolOrAnyCase(&["warn"]),
             "logallrefupdates" => BoolOrAnyCase(&["always"]),
+            "commentchar" | "commentstring" => Text,
+            "repositoryformatversion" => Range(i32::MIN.into(), 1),
             "abbrev" => Abbrev,
             "compression" | "loosecompression" => Range(-1, 9),
             "checkstat" => Word(&["default", "minimal"]),
@@ -132,12 +217,15 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
                 "dimmed_zebra",
             ]),
             // `allow-indentation-change` cannot be with the other ways to ignore space
-            "colormovedws" => Words(&[
+            "colormovedws" => ExactWords(&[
                 "no",
                 "ignore-space-at-eol",
                 "ignore-space-change",
                 "ignore-all-space",
             ]),
+            "orderfile" => Never,
+            // the old name of `color.diff`
+            "color" => COLOR,
             "ignoresubmodules" => Word(&["dirty", "untracked", "all", "none"]),
             "wserrorhighlight" => Words(&["", "default", "all", "none", "new", "old", "context"]),
             _ => return None,
@@ -252,6 +340,10 @@ fn form_of(section: &str, key: &str) -> Option<Form> {
             "expectfilesoutsideofpatterns" => Bool,
             _ => return None,
         },
+        "splitindex" => match key {
+            "maxpercentchange" => Range(0, 100),
+            _ => return None,
+        },
         "status" => match key {
             "aheadbehind"
             | "branch"
@@ -300,12 +392,12 @@ fn accepts(form: Form, value: &str) -> bool {
         // one comma can follow the last word; `""` in the list is for a value with nothing
         Form::Words(words) => {
             (value.is_empty() && words.contains(&""))
-                || value
-                    .strip_suffix(',')
-                    .unwrap_or(value)
-                    .split(',')
-                    .all(|part| !part.is_empty() && words.contains(&part))
+                || all_words(value.strip_suffix(',').unwrap_or(value), words)
         }
+        Form::ExactWords(words) => all_words(value, words),
+        Form::Color => is_color(value),
+        Form::Text => !value.is_empty(),
+        Form::Never => false,
         Form::Int => int(value).is_some(),
         Form::Count => int(value).is_some_and(|n| n >= 0),
         // git takes no sign here, also not `-0`
@@ -323,6 +415,43 @@ fn accepts(form: Form, value: &str) -> bool {
                     && u32::from_str_radix(value, 8).is_ok_and(|mode| mode & 0o600 == 0o600))
         }
     }
+}
+
+fn all_words(list: &str, words: &[&str]) -> bool {
+    list.split(',')
+        .all(|part| !part.is_empty() && words.contains(&part))
+}
+
+/// git reads a color name in any case, and an attribute only in small letters.
+fn is_color(value: &str) -> bool {
+    const COLORS: &[&str] = &[
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ];
+    const ATTRIBUTES: &[&str] = &["bold", "dim", "ul", "blink", "reverse", "italic", "strike"];
+    let mut colors = 0;
+    // git does not read a form feed as a space
+    let mut words = value
+        .split([' ', '\t', '\n', '\r'])
+        .filter(|word| !word.is_empty());
+    words.all(|word| {
+        let bare = word.strip_prefix("no-").or_else(|| word.strip_prefix("no"));
+        if word == "reset" || ATTRIBUTES.contains(&bare.unwrap_or(word)) {
+            return true;
+        }
+        colors += 1;
+        let low = word.to_ascii_lowercase();
+        let named = COLORS.contains(&low.strip_prefix("bright").unwrap_or(&low));
+        let hex = word.strip_prefix('#').is_some_and(|hex| {
+            matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        colors <= 2
+            && (named
+                || hex
+                || matches!(low.as_str(), "normal" | "default")
+                // no unit here
+                || (word.ends_with(|c: char| c.is_ascii_digit())
+                    && number(word).is_some_and(|n| (-1..=255).contains(&n))))
+    })
 }
 
 /// A value with spaces around it was in quotes, and git does not take the spaces away.
@@ -396,5 +525,32 @@ mod tests {
         assert!(is_bad("remote", true, "prune", "maybe"));
         assert!(is_bad("remote.origin", false, "prune", "maybe"));
         assert!(!is_bad("branch", true, "remote", "maybe"));
+        for value in [
+            "",
+            "Red bold",
+            "brightRed default",
+            "#fff #ff00aa",
+            "-1 255 ul",
+            "no-bold nodim reset",
+        ] {
+            assert!(!is_bad("color", true, "new", value), "{value:?}");
+        }
+        for value in [
+            "maybe",
+            "BOLD",
+            "red blue green",
+            "256",
+            "-2",
+            "#ff00a",
+            "bright-red",
+            "true",
+        ] {
+            assert!(is_bad("color", true, "new", value), "{value:?}");
+        }
+        assert!(is_bad("diff.color", false, "new", "maybe"));
+        assert!(bad("diff.colormovedws", "no,") && !bad("diff.colormovedws", "no"));
+        assert!(bad("core.commentchar", "") && bad("diff.orderfile", "order"));
+        assert!(needs_value("user", false, "name") && needs_value("remote.o", false, "vcs"));
+        assert!(!needs_value("core", false, "filemode") && !needs_value("user", true, "name"));
     }
 }
