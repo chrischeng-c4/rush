@@ -274,3 +274,61 @@ fn an_upstream_with_a_name_that_no_ref_can_have() {
         ],
     );
 }
+
+/// git reads the format of the repository before all else. It takes a number up to 1.
+#[test]
+fn a_repository_format_that_git_does_not_accept() {
+    const KEY: &str = "core.repositoryformatversion";
+    let bad = ["maybe", "", "1k", "2"].map(|v| (KEY, v));
+    let mut cases = adds(&bad, false);
+    cases.push(Case(
+        "echo 2 >b\nprintf '[core]\\n\\trepositoryformatversion\\n' >>.git/config",
+        ADD,
+        false,
+    ));
+    cases.extend(adds(&[(KEY, "0"), (KEY, "1"), (KEY, "-1")], true));
+    check("format", &cases);
+}
+
+/// git reads this value when it writes a split index.
+#[test]
+fn a_split_index_percentage_that_git_does_not_accept() {
+    const KEY: &str = "splitIndex.maxPercentChange";
+    let mut cases = adds(
+        &[(KEY, "maybe"), (KEY, ""), (KEY, "1k"), (KEY, "-1"), (KEY, "101")],
+        false,
+    );
+    for c in &mut cases {
+        c.0 = [c.0, "\ngit config core.splitIndex true"].concat().leak();
+    }
+    cases.extend(adds(&[(KEY, "0"), (KEY, "100")], true));
+    check("split", &cases);
+}
+
+/// Without `=`, git has no value to read. Some commands stop, `add` does not.
+#[test]
+fn a_reflog_setting_without_a_value() {
+    const SET: &str = "printf '[core]\\n\\tlogallrefupdates\\n' >>.git/config";
+    let commands = [
+        "git status -sb",
+        "git diff",
+        "git log -1",
+        "git branch -a",
+        "git worktree add -q -b w1 ../wt",
+        "git push -q ../r.git main",
+        "git add a",
+    ];
+    check("reflog", &commands.map(|c| Case(SET, c, false)));
+}
+
+/// This list takes no comma after the last word.
+#[test]
+fn a_comma_after_the_last_way_to_ignore_space() {
+    const KEY: &str = "diff.colorMovedWS";
+    let commands = ["git status -sb", "git log -1"];
+    let cases: Vec<_> = ["no,", "ignore-all-space,"]
+        .iter()
+        .flat_map(|v| commands.map(|c| Case(set(KEY, v), c, false)))
+        .collect();
+    check("comma", &cases);
+}
