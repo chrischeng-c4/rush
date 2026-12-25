@@ -793,4 +793,101 @@ mod tests {
         assert_eq!(readings, 2);
         assert!(!super::over());
     }
+
+    fn spaced(prefix: &str, count: usize) -> String {
+        (0..count).map(|n| format!(" {prefix}{n}")).collect()
+    }
+
+    /// The words of all readings of all the commands of `script`.
+    fn words_made(script: &str) -> usize {
+        let prog = crate::parser::parse(script).unwrap();
+        super::reset();
+        let values = super::Values::new(Some(&prog), None);
+        let mut made = 0;
+        super::super::any_simple(&prog, &mut |words, _| {
+            made += values.readings(words).iter().map(Vec::len).sum::<usize>();
+            false
+        });
+        made
+    }
+
+    #[test]
+    fn many_values_and_many_words_end_at_the_limit_of_words() {
+        let values = spaced("x", 64);
+        let targets = spaced("t", 500);
+        let lines = format!("rm -f $f{}\n", spaced("t", 100)).repeat(100);
+        let nested = format!(
+            "for a in 1 2 3 4; do for b in 1 2 3 4; do for c in 1 2 3 4; do rm $a $b $c{}; \
+             done; done; done",
+            spaced("t", 2000)
+        );
+        for script in [
+            format!("for f in{values}; do rm $f{targets}; done"),
+            format!("for f in{values}; do {lines}done"),
+            nested,
+        ] {
+            assert!(words_made(&script) <= 20_000);
+        }
+    }
+
+    fn too_many(script: &str) -> bool {
+        matches!(judged(script).0, Verdict::Runtime(why) if why.contains("too many"))
+    }
+
+    #[test]
+    fn a_limit_is_no_reason_to_deny_where_no_value_can_make_a_guarded_command() {
+        let mut bad = Vec::new();
+        for body in [
+            r#"git -C "$p" status "$p/src""#,
+            "gh pr view $p",
+            "git log --oneline $p",
+            "grep -n $p notes.txt",
+            "cp $p $p.bak",
+            "rm $p",
+        ] {
+            for (count, lines) in [(20, 500), (64, 100), (64, 500)] {
+                let body = format!("{body}\n").repeat(lines);
+                let script = format!("for p in{}; do {body}done", spaced("src/x", count));
+                if too_many(&script) {
+                    bad.push(format!(
+                        "{count} values x {lines}: {}",
+                        body.lines().next().unwrap()
+                    ));
+                }
+            }
+        }
+        // words that a rule needs, but no command of theirs can come of them
+        let body = "git -C $p status\n".repeat(500);
+        if too_many(&format!(
+            "for p in api web repo project main{}; do {body}done",
+            spaced("x", 40)
+        )) {
+            bad.push("names of a repository".to_string());
+        }
+        let targets = spaced("t", 5000);
+        if too_many(&format!(
+            "for f in{}; do rm $f{targets}; done",
+            spaced("x", 64)
+        )) {
+            bad.push("many targets".to_string());
+        }
+        assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_limit_denies_where_a_value_can_make_a_guarded_command() {
+        let padding = "git log $p\n".repeat(500);
+        for (value, last) in [
+            ("--force", "git push origin $p"),
+            ("push", "git $p --force"),
+            ("+main", "git push origin $p"),
+            ("--hard", "bash -c \"git reset $p\""),
+            ("/usr/bin/sudo", "$p true"),
+            ("delete", "gh repo $p o/r --yes"),
+        ] {
+            let values = spaced("x", 60);
+            let script = format!("for p in {value}{values}; do {padding}{last}\ndone");
+            assert!(too_many(&script), "{value}: {last}");
+        }
+    }
 }
