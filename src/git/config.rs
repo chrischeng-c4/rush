@@ -7,6 +7,7 @@
 //! risky `.gitattributes`, etc.).
 
 use crate::git::fallback::gate;
+use crate::git::include::{Includes, Place, Target};
 use crate::git::values;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,30 @@ impl<'a> EnvView<'a> {
             return Some(v.clone());
         }
         std::env::var(key).ok()
+    }
+
+    /// Whether the shell no longer has a variable that picks the settings. `unset` removes a
+    /// shell variable, but [`get`](Self::get) then still finds the one that rush was started
+    /// with.
+    pub fn has_unset_config_env(&self) -> bool {
+        !self.exported.is_empty()
+            && [
+                "HOME",
+                "PWD",
+                "XDG_CONFIG_HOME",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_NOSYSTEM",
+            ]
+            .iter()
+            .any(|name| {
+                std::env::var_os(name).is_some()
+                    && !self
+                        .exported
+                        .iter()
+                        .chain(self.temp)
+                        .any(|(k, _)| k == name)
+            })
     }
 
     pub fn has_unknown_git_env(&self) -> bool {
@@ -97,7 +122,10 @@ pub struct GitConfig {
     /// A value of some setting, also one that a later one replaces, that git may not accept.
     pub has_bad_value: bool,
     /// Immediate-fallback flags for global hazards.
+    /// An `include` that rush does not expand itself.
     pub has_include: bool,
+    /// Some `includeIf`: git can give another answer for another branch or git folder.
+    pub has_include_if: bool,
     pub has_fsmonitor: bool,
     pub has_diff_external: bool,
     pub log_show_signature: bool,
@@ -137,6 +165,13 @@ impl GitConfig {
     /// Load system, global, and repository config files in Git's precedence order.
     /// Returns `None` if an unreadable config file or immediate-fallback directive is found.
     pub fn load(common_dir: &Path, env: &EnvView) -> Option<Self> {
+        Self::load_at(common_dir, env, None)
+    }
+
+    /// As [`load`](Self::load), for the repository at `place`, which the conditions of
+    /// `includeIf` ask about. Without it every such condition leaves the command to git.
+    pub fn load_at(common_dir: &Path, env: &EnvView, place: Option<&Place>) -> Option<Self> {
+        let mut includes = Includes::new(place, env);
         let mut cfg = GitConfig {
             file_mode: true,
             ..Default::default()
@@ -161,12 +196,12 @@ impl GitConfig {
                     return None;
                 }
                 if !sys_path.is_empty() && sys_path != "/dev/null" {
-                    cfg.parse_file(Path::new(&sys_path))?;
+                    cfg.parse_file(Path::new(&sys_path), &mut includes)?;
                 }
             } else {
                 let etc = Path::new("/etc/gitconfig");
                 if etc.exists() {
-                    cfg.parse_file(etc)?;
+                    cfg.parse_file(etc, &mut includes)?;
                 }
             }
         }
@@ -177,7 +212,7 @@ impl GitConfig {
                 return None;
             }
             if !global_path.is_empty() && global_path != "/dev/null" {
-                cfg.parse_file(Path::new(&global_path))?;
+                cfg.parse_file(Path::new(&global_path), &mut includes)?;
             }
         } else {
             let folders = ["XDG_CONFIG_HOME", "HOME"];
@@ -197,18 +232,18 @@ impl GitConfig {
                         .map(|h| PathBuf::from(h).join(".config/git/config"))
                 });
             if let Some(p) = xdg {
-                cfg.parse_optional_file(&p)?;
+                cfg.parse_optional_file(&p, &mut includes)?;
             }
             if let Some(home) = env.get("HOME").filter(|s| !s.is_empty()) {
                 let p = PathBuf::from(home).join(".gitconfig");
-                cfg.parse_optional_file(&p)?;
+                cfg.parse_optional_file(&p, &mut includes)?;
             }
         }
 
         // 3. Repository config. Git reads the work tree only from this one.
         cfg.entries.remove(WORK_TREE);
         let repo_cfg = common_dir.join("config");
-        cfg.parse_optional_file(&repo_cfg)?;
+        cfg.parse_optional_file(&repo_cfg, &mut includes)?;
 
         cfg.finalize();
 
@@ -226,11 +261,11 @@ impl GitConfig {
         Some(cfg)
     }
 
-    fn parse_optional_file(&mut self, path: &Path) -> Option<()> {
+    fn parse_optional_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let text = std::str::from_utf8(&bytes).ok()?;
-                self.parse_str(text)
+                self.parse_text(text, Some((path, includes)))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
             // Permission denied or unreadable config -> fall back to real git.
@@ -238,13 +273,20 @@ impl GitConfig {
         }
     }
 
-    fn parse_file(&mut self, path: &Path) -> Option<()> {
+    fn parse_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
         let bytes = std::fs::read(path).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
-        self.parse_str(text)
+        self.parse_text(text, Some((path, includes)))
     }
 
+    /// Text that is no file, so that rush cannot follow an include in it.
+    #[cfg(test)]
     fn parse_str(&mut self, input: &str) -> Option<()> {
+        self.parse_text(input, None)
+    }
+
+    /// `from` is the file that `input` is the content of.
+    fn parse_text(&mut self, input: &str, mut from: Option<(&Path, &mut Includes)>) -> Option<()> {
         let mut section = String::new();
         let mut subsection: Option<String> = None;
         let bytes = input.as_bytes();
@@ -308,10 +350,6 @@ impl GitConfig {
                 }
                 pos += 1;
 
-                if section == "include" || section == "includeif" {
-                    self.has_include = true;
-                    return Some(());
-                }
                 if section == "diff" && subsection.is_some() {
                     self.has_diff_config = true;
                 }
@@ -337,7 +375,8 @@ impl GitConfig {
                 pos += 1;
             }
 
-            let val = if pos < bytes.len() && bytes[pos] == b'=' {
+            let has_value = pos < bytes.len() && bytes[pos] == b'=';
+            let val = if has_value {
                 pos += 1;
                 parse_value(bytes, &mut pos)?
             } else if pos >= bytes.len() || matches!(bytes[pos], b'\n' | b'\r' | b'#' | b';') {
@@ -367,12 +406,71 @@ impl GitConfig {
             if section == "column" {
                 self.columns.push((full_key.clone(), val.clone()));
             }
+            let condition = match (section.as_str(), &subsection) {
+                ("include", None) if key == "path" => Some(None),
+                ("includeif", Some(condition)) if key == "path" => Some(Some(condition)),
+                _ => None,
+            };
+            self.has_include_if |= matches!(condition, Some(Some(_)));
+            let value = (has_value && condition.is_some()).then(|| val.clone());
             if self.entries.insert(full_key.clone(), val).is_some() {
                 self.repeated.insert(full_key);
+            }
+            // The file is read here, so that what comes after this line replaces what it sets.
+            if let Some(condition) = condition {
+                let from = from
+                    .as_mut()
+                    .map(|(path, includes)| (*path, &mut **includes));
+                if !self.include(condition.map(String::as_str), value.as_deref(), from)? {
+                    self.has_include = true;
+                    return Some(());
+                }
+            }
+            // Git does not follow an include when it looks for the repository, so it does
+            // not see these settings there.
+            let is_setup = section.starts_with("extensions")
+                || (section == "core"
+                    && matches!(
+                        key.as_str(),
+                        "bare" | "worktree" | "repositoryformatversion"
+                    ));
+            if is_setup && from.as_ref().is_some_and(|(_, i)| i.depth > 0) {
+                self.has_include = true;
+                return Some(());
             }
         }
 
         Some(())
+    }
+
+    /// Reads the file of an `include`, or of an `includeIf` whose `condition` is true.
+    /// `Some(false)` if rush cannot tell what git reads here.
+    fn include(
+        &mut self,
+        condition: Option<&str>,
+        value: Option<&str>,
+        from: Option<(&Path, &mut Includes)>,
+    ) -> Option<bool> {
+        let Some((from, includes)) = from else {
+            return Some(false);
+        };
+        if let Some(condition) = condition {
+            match includes.is_true(condition, from) {
+                Some(true) => {}
+                other => return Some(other.is_some()),
+            }
+        }
+        match includes.target(value, from) {
+            Target::Nothing => Some(true),
+            Target::Unknown => Some(false),
+            Target::Read(path) => {
+                includes.depth += 1;
+                let read = self.parse_file(&path, includes);
+                includes.depth -= 1;
+                // one that rush could not follow further down has set `has_include`
+                read.map(|()| !self.has_include)
+            }
+        }
     }
 
     /// True if `column.ui` or `column.<command>` has a value that git does not know, so that

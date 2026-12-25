@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod fallback;
+pub mod include;
 pub mod index;
 mod lock;
 pub use lock::remove_held_locks;
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::sys;
 use config::{EnvView, GitConfig, WORK_TREE};
 use fallback::{gate, stage};
+use include::Place;
 use objects::ObjectStore;
 
 pub struct GitExecResult {
@@ -85,7 +87,12 @@ impl GitRepo {
                             return Err(());
                         }
                         let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                        let config = load_config(&common_dir, env)?;
+                        let place = Place {
+                            git_dir: &dot_git,
+                            common_dir: &common_dir,
+                            logical: Some((dir, ".git")),
+                        };
+                        let config = load_config(&place, env)?;
                         let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                         let work_tree = checked(work_tree, &git_dir, &common_dir, &config)?;
                         let store = ObjectStore::new(git_dir.clone(), common_dir.clone())
@@ -121,7 +128,12 @@ impl GitRepo {
                         return Err(());
                     }
                     let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                    let config = load_config(&common_dir, env)?;
+                    let place = Place {
+                        git_dir: &raw_target,
+                        common_dir: &common_dir,
+                        logical: None,
+                    };
+                    let config = load_config(&place, env)?;
                     let work_tree = std::fs::canonicalize(dir).map_err(|_| ())?;
                     let work_tree = checked(work_tree, &git_dir, &common_dir, &config)?;
                     let store =
@@ -152,7 +164,12 @@ impl GitRepo {
             if head.is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
                 let git_dir = std::fs::canonicalize(dir).map_err(|_| ())?;
                 let common_dir = resolve_common_dir(&git_dir).ok_or(())?;
-                let config = load_config(&common_dir, env)?;
+                let place = Place {
+                    git_dir: dir,
+                    common_dir: &common_dir,
+                    logical: (dir == canon_cwd).then_some((dir, ".")),
+                };
+                let config = load_config(&place, env)?;
                 if config.bare {
                     // Git warns that the two settings do not go together.
                     if gate(config.get(WORK_TREE).is_some(), "config-core-worktree") {
@@ -190,9 +207,9 @@ fn is_dangling_head(git_dir: &Path) -> bool {
     !head.is_file() && head.is_symlink()
 }
 
-fn load_config(common_dir: &Path, env: &EnvView) -> Result<GitConfig, ()> {
+fn load_config(place: &Place, env: &EnvView) -> Result<GitConfig, ()> {
     stage("config-file");
-    let config = GitConfig::load(common_dir, env).ok_or(())?;
+    let config = GitConfig::load_at(place.common_dir, env, Some(place)).ok_or(())?;
     stage("repository");
     Ok(config)
 }
@@ -337,7 +354,10 @@ pub fn try_run_git(
     ) {
         return None;
     }
-    if gate(env.has_unknown_git_env(), "git-env") {
+    if gate(
+        env.has_unknown_git_env() || env.has_unset_config_env(),
+        "git-env",
+    ) {
         return None;
     }
 
@@ -449,7 +469,7 @@ fn dispatch(subcmd: &str, args: &[String], cwd: &Path, env: &EnvView) -> Option<
         "branch" => read::cmd_branch(&repo, args),
         "status" => read::cmd_status(&repo, args, env),
         "show" => read::cmd_show(&repo, args),
-        "diff" => read::cmd_diff(&repo, args),
+        "diff" => read::cmd_diff(&repo, args, env),
         "log" => read::cmd_log(&repo, args),
         "grep" => read::cmd_grep(&repo, args, env),
         "add" => write::cmd_add(&repo, args, env),

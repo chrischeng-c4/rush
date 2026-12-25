@@ -141,6 +141,45 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 - `branch.<名稱>.merge` 或 remote 名稱不是合法的 ref 名稱時也交出去。官方 git 寫 `[gone]`，但檔案系統可能把 `a//b` 打開成 `a/b`。
 - `core.warnAmbiguousRefs=false` 時做同樣的檢查。
 
+### `include` 與 `includeIf`（[#198](https://github.com/chrischeng-c4/rush/issues/198)）
+
+設定裡只要有 `include` 或 `includeIf`，rush 原本整個交給官方 git。用 `includeIf` 依資料夾切換身分是很常見的設定，所以現在由 rush 自己展開。下列規則由官方 git 2.54 的行為歸納，沒有讀它的原始碼。
+
+**展開。**
+
+- `include.path` 在那一行原地展開，後面的值蓋過前面的值。條件不成立的 `includeIf` 不讀那個檔案。
+- 相對路徑以「寫這一行的檔案」所在資料夾為準，用路徑的字面，不先解 symlink。`~/` 是 `HOME`。
+- 不存在的檔案略過，`/dev/null` 沒有內容。
+- 最多 10 層。
+- 引入的內容和直接寫在設定檔裡一樣受全部的檢查：`core.hooksPath`、`url.*.insteadOf`、`diff.external`、`core.fsmonitor` 等照樣讓命令交給官方 git，無效的值也一樣。
+
+**條件。** 只判斷 `gitdir:`、`gitdir/i:`、`onbranch:`。
+
+- `gitdir` 比對 `.git` 資料夾（linked worktree 是 `.git/worktrees/<名稱>`，submodule 是 `.git/modules/<名稱>`），不是工作目錄。先比解開 symlink 的路徑；`.git` 是資料夾時，再比「`PWD` 所寫的路徑」加 `/.git`（`PWD` 要和工作目錄最上層是同一個資料夾）。bare repo 加的是 `/.`，只在最上層。
+- 解 symlink 時保留原本的大小寫，和官方 git 相同。`gitdir/i` 只忽略 ASCII 的大小寫。沒有任何 Unicode 正規化。
+- pattern 開頭的 `~/` 換成解開 symlink 的 `HOME`，`./` 換成「寫條件的檔案」解開 symlink 後的資料夾（這段只比字面）。其他不是 `/` 開頭的補 `**/`，結尾是 `/` 的補 `**`。
+- `*` 與 `?` 不跨 `/`；`**` 只有在兩邊是 `/` 或字串邊界時才跨。
+- `onbranch` 比對 `HEAD` 指向的分支名稱，結尾 `/` 補 `**`，不補 `**/`。detached HEAD 不成立。
+
+**交給官方 git（`config-include`）：**
+
+- `hasconfig:` 和其他不認得的條件。
+- pattern 有 `[` 或 `\`。
+- 路徑是 `%(prefix)/`、`~使用者`、`:(` 開頭、空的或沒有值。
+- `HOME` 需要用到但沒有設定、是空的或是相對路徑；`gitdir` 的 `~/` 展開後含萬用字元。
+- 引入的目標是資料夾、FIFO 等不是一般檔案的東西，或無法確認是否存在。
+- 超過 10 層，或一次載入引入超過 100 個檔案。
+- `onbranch` 時 `HEAD` 是 symlink、指向 `refs/heads/` 以外、內容不尋常，或分支本身又是 symref。
+- 引入的檔案設定了 `core.worktree`、`core.bare`、`core.repositoryformatversion` 或 `extensions.*`。官方 git 找 repo 時不看引入的檔案。
+- 本機 push 讀遠端 repo 的設定時遇到任何 `includeIf`。
+- `worktree add` 遇到任何 `includeIf`。官方 git 會用新 worktree 的分支和 git 資料夾重新判斷條件。
+
+submodule 是否有變更，要看它自己的設定，而且用命令自己的環境讀取（暫時賦值、`export` 的值）。`unset` 了決定設定檔位置的變數（`HOME`、`PWD`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`），而 rush 啟動時有它，所有原生命令都交給官方 git（`git-env`）。`core.autocrlf`、`core.excludesFile`、`core.attributesFile`、`core.fileMode=false`、`status.*` 等出現在 submodule 的設定（含引入的檔案）時，整個命令交給官方 git。
+
+引入的檔案無法讀取或格式錯誤時，和其他設定檔一樣交給官方 git（`config-file`）。
+
+**成本。** 沒有 `include` 時不變。每個 `includeIf` 要判斷一次條件；只有成立的才多讀一個檔案。
+
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 
 `x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 在 shell 行程裡執行。輸出超過管線容量、有錯誤訊息，或重導讓 stdout 離開替換時，由另一個子行程寫入：寫到沒有人讀的管線只結束子行程，不結束 shell。
@@ -156,7 +195,7 @@ rush 把 `.git` 所在的資料夾當成工作目錄。官方 git 的 `core.work
 ## 風險
 
 - **`git diff` 與 `git log` 的輸出很細**：`diff` 受 `diff.*` 設定、`.gitattributes`（textconv、diff driver）、rename 偵測、`--stat` 寬度（非終端機時的預設寬度）影響。`log` 受 `--pretty`、`--format` 的占位符、日期格式、`log.decorate`、`log.showSignature` 影響。只要有一個設定沒有被考慮，輸出就不同。
-- **設定（config）**：`~/.gitconfig`、repo 的 `.git/config`、`include`、環境變數（`GIT_*`）都會改變結果。接手前要列出影響的設定；遇到不在清單中的設定，交給 `git`。
+- **設定（config）**：`~/.gitconfig`、repo 的 `.git/config`、[`include`](#include-與-includeif198)、環境變數（`GIT_*`）都會改變結果。接手前要列出影響的設定；遇到不在清單中的設定，交給 `git`。
 - **屬性（attributes）**：`status` 與 `diff` 會讀 `.gitattributes`，影響 eol 轉換與 textconv。
 - **hooks 與外部程式**：`core.fsmonitor` 會在 `status` 時啟動外部程式；`diff.external` 會執行外部 diff。遇到這些設定，交給 `git`。
 - **index 的寫入**：`status` 會嘗試更新 index；與其他 `git` 程序的 lock 互動要與 `git` 相同。
