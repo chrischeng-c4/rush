@@ -289,12 +289,15 @@ fn wait_returns_when_a_trapped_signal_arrives() {
     report(bad);
 }
 
-/// Jobs that each say when they end, then `TERM` after one second from a process that is no
+/// Jobs that each say when they end (one written as `-0.2` says nothing), then `TERM` after one second from a process that is no
 /// job of the shell, as when an agent sends it, and `HUP` half a second later with `twice`.
 fn signalled(jobs: &[&str], twice: bool, rest: &str) -> String {
     let jobs: String = jobs
         .iter()
-        .map(|time| format!("(sleep {time}; echo {time}) & "))
+        .map(|time| match time.strip_prefix('-') {
+            Some(time) => format!("(sleep {time}) & "),
+            None => format!("(sleep {time}; echo {time}) & "),
+        })
         .collect();
     let second = if twice {
         "sleep 0.5; kill -HUP $1; "
@@ -323,7 +326,9 @@ fn a_wait_for_all_jobs_goes_on_after_a_signal_in_zsh() {
         signalled(&["3", "4", "5"], false, all),
         // a job that is over does not count
         signalled(&["5", "0.1"], false, all),
-        signalled(&["0.1", "5", "0.2"], false, all),
+        // two that are over, around one that runs; the second says nothing, as the order
+        // of two lines so close together is not fixed
+        signalled(&["0.1", "5", "-0.2"], false, all),
         // one that ends after the signal does
         signalled(&["5", "2.5"], false, all),
         signalled(&["5"], true, all),
