@@ -387,3 +387,60 @@ fn the_usual_commands_with_an_include_if() {
     .collect();
     check("include-commands", &cases);
 }
+
+/// Git asks the conditions again for the new worktree, which has its own branch and its own
+/// git folder. rush only knows the ones of the repository it is in.
+#[test]
+fn worktree_add_with_a_condition_is_left_to_git() {
+    let command = "git worktree add -q -b feat ../wt && od -c ../wt/a";
+    let script = |condition: &str| {
+        let lines = format!(
+            "git config --file ../i1 core.autocrlf true
+             git config --file ../global 'includeIf.{condition}.path' i1"
+        );
+        setup(&lines)
+    };
+    check(
+        "include-worktree-add",
+        &[
+            Case(script("onbranch:feat"), command, false),
+            Case(script("gitdir:**/.git/worktrees/**"), command, false),
+            Case(script("gitdir:other/"), command, false),
+        ],
+    );
+}
+
+/// The settings of a submodule count for the status of the repository around it.
+#[test]
+fn what_a_submodule_includes_is_not_missed() {
+    let submodule = "git init -q --template= -b main ../src
+        git -C ../src -c user.name=T -c user.email=t@t.invalid commit -qm c1 --allow-empty
+        git -c protocol.file.allow=always submodule --quiet add ../src sub
+        git commit -qm sub
+        printf '*.log\\n' >../ignored\n";
+    let script = |lines: &str| setup(&[submodule, lines].concat());
+    let excludes = "echo 1 >sub/x.log
+        git config --file ../x core.excludesfile \"$(cd .. && pwd -P)/ignored\"\n";
+    let command = "git status --short";
+    check(
+        "include-submodule",
+        &[
+            Case(
+                script(&[excludes, "git -C sub config include.path \"$(cd .. && pwd -P)/x\""].concat()),
+                command,
+                false,
+            ),
+            Case(
+                script(&[excludes, "git config --file ../global 'includeIf.gitdir:**/.git/modules/**.path' x"].concat()),
+                command,
+                false,
+            ),
+            // nothing that changes what `status` shows
+            Case(
+                script("git config --file ../x user.name Other; git -C sub config include.path \"$(cd .. && pwd -P)/x\""),
+                command,
+                true,
+            ),
+        ],
+    );
+}
