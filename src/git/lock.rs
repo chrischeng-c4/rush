@@ -239,7 +239,11 @@ fn pause_for_test(lock: &Path) {
     {
         return;
     }
-    let _ = std::fs::write(dir.join("ready"), lock.as_os_str().as_encoded_bytes());
+    if let Err(e) = std::fs::write(dir.join("ready"), lock.as_os_str().as_encoded_bytes()) {
+        // nobody would know to let rush go on
+        eprintln!("rush: RUSH_TEST_LOCK_PAUSE: cannot write ready: {e}");
+        return;
+    }
     // not for ever, if the test is gone
     for _ in 0..6000 {
         if dir.join("go").exists() {

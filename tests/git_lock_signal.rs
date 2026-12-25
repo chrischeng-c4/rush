@@ -102,22 +102,81 @@ impl Repo {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().unwrap();
+        let child = cmd.spawn().unwrap();
+        self.wait_for_lock(child, script, Duration::from_secs(30))
+            .unwrap_or_else(|report| panic!("{report}"))
+    }
+
+    /// Waits until rush has the lock. The error says why it did not get there.
+    fn wait_for_lock(
+        &self,
+        mut child: Child,
+        script: &str,
+        limit: Duration,
+    ) -> Result<(Child, PathBuf), String> {
         let ready = self.pause().join("ready");
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + limit;
         loop {
             // the file is complete when the lock that it names is there
             if let Ok(lock) = fs::read_to_string(&ready) {
                 if Path::new(&lock).exists() {
-                    return (child, PathBuf::from(lock));
+                    return Ok((child, PathBuf::from(lock)));
                 }
             }
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("{script}: rush ended without a lock: {status}");
+                return Err(format!("{script}: rush ended without a lock: {status}"));
             }
-            assert!(Instant::now() < end, "{script}: no lock");
+            if Instant::now() >= end {
+                return Err(format!("{script}: no lock\n{}", self.stuck(child)));
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Where a rush that did not reach its lock is. Ends it and what it started.
+    fn stuck(&self, child: Child) -> String {
+        fn output(program: &str, args: &[&str]) -> String {
+            match common::command(program).args(args).output() {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+                Err(e) => format!("{program}: {e}\n"),
+            }
+        }
+        let pid = child.id().to_string();
+        let started: Vec<libc::pid_t> = output("/usr/bin/pgrep", &["-P", &pid])
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .collect();
+        let mut pids = pid.clone();
+        for other in &started {
+            pids.push_str(&format!(",{other}"));
+        }
+        let read = |name| fs::read_to_string(self.pause().join(name)).unwrap_or_default();
+        let mut report = format!(
+            "at: {}\nready: {}\nlocks: {:?}\n",
+            read("at"),
+            read("ready"),
+            self.locks()
+        );
+        report.push_str(&output(
+            "/bin/ps",
+            &["-o", "pid,ppid,stat,time,wchan,command", "-p", &pids],
+        ));
+        report.push_str(&output("/usr/bin/sample", &[&pid, "1", "-mayDie"]));
+        // those first: they hold the pipes of rush
+        for other in started {
+            unsafe { libc::kill(other, libc::SIGKILL) };
+        }
+        let mut child = child;
+        let _ = child.kill();
+        match child.wait_with_output() {
+            Ok(out) => report.push_str(&format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(e) => report.push_str(&format!("wait: {e}")),
+        }
+        report
     }
 
     /// Sends the signal and lets rush go on.
@@ -140,6 +199,13 @@ impl Repo {
         let mut out = Vec::new();
         walk(&self.work().join(".git"), &mut out);
         out
+    }
+
+    /// The same, after `git add new` went through.
+    fn assert_usable_after_add(&self) {
+        assert_eq!(self.locks(), Vec::<PathBuf>::new());
+        self.git(&["fsck"]);
+        self.git(&["commit", "-q", "-m", "two"]);
     }
 
     /// No lock is left, and real git can use the repository.
@@ -272,4 +338,67 @@ fn an_ignored_or_trapped_signal_stays_that_way() {
             assert_eq!(repo.locks(), Vec::<PathBuf>::new(), "{script}");
         }
     }
+}
+
+/// Issue 315: a pause that the test cannot see looked like a command that hangs.
+#[test]
+fn a_pause_that_cannot_be_announced_is_reported() {
+    let repo = Repo::new();
+    fs::create_dir(repo.pause().join("ready")).unwrap();
+    let mut child = repo
+        .command(RUSH)
+        .args(["-c", "git add new"])
+        .env("RUSH_TEST_LOCK_PAUSE", repo.pause())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // a rush that still pauses goes on now, so that none is left
+    fs::write(repo.pause().join("go"), "").unwrap();
+    let paused = child.try_wait().unwrap().is_none();
+    let out = child.wait_with_output().unwrap();
+    assert!(!paused, "rush paused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("RUSH_TEST_LOCK_PAUSE"), "{stderr}");
+    assert!(out.status.success(), "{}: {stderr}", out.status);
+    repo.assert_usable_after_add();
+}
+
+/// Issue 315: a failed wait for the lock says where rush was.
+#[test]
+fn a_wait_without_a_lock_says_where_rush_was() {
+    let repo = Repo::new();
+    fs::write(repo.pause().join("at"), "index.lock").unwrap();
+    let child = repo
+        .command(RUSH)
+        .args(["-c", "echo started >&2; sleep 300; git add new"])
+        .env("RUSH_TEST_LOCK_PAUSE", repo.pause())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = Instant::now();
+    let report = repo
+        .wait_for_lock(child, "the script", Duration::from_secs(1))
+        .unwrap_err();
+    assert!(report.starts_with("the script: no lock"), "{report}");
+    for part in [
+        "at: index.lock",
+        "stderr: started",
+        "STAT",
+        "sleep 300",
+        "Call graph",
+    ] {
+        assert!(report.contains(part), "no `{part}` in {report}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(120), "{report}");
+    // rush is gone and reaped
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
 }
