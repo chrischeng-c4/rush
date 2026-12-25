@@ -73,6 +73,16 @@ fn wait(child: &mut Child, what: &str) -> ExitStatus {
     }
 }
 
+/// Kills what a run has left, also when the test fails. The group is the one of the shell
+/// that the test started.
+struct Group(i32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        unsafe { libc::killpg(self.0, libc::SIGKILL) };
+    }
+}
+
 struct Shells {
     env: Env,
     dir: PathBuf,
@@ -165,7 +175,9 @@ impl Shells {
         let (mut cmd, out, trace) = self.command(mode, by_rush, script, ignored);
         let start = Instant::now();
         let what = format!("{mode:?} rush={by_rush} {script}");
-        let status = wait(&mut cmd.spawn().unwrap(), &what);
+        let mut child = cmd.process_group(0).spawn().unwrap();
+        let _group = Group(child.id() as i32);
+        let status = wait(&mut child, &what);
         let time = start.elapsed();
         let seen = Seen {
             stdout: String::from_utf8_lossy(&std::fs::read(out).unwrap()).into_owned(),
@@ -247,7 +259,7 @@ fn a_background_job_ignores_int_and_quit() {
 /// A background job of 5 seconds, and a signal to the shell after 0.3 seconds.
 fn waiting(signal: &str, rest: &str) -> String {
     format!(
-        "trap 'echo t $?' {signal}; sleep 5 >/dev/null 2>&1 & a=$!; \
+        "trap 'echo t $?' {signal}; sleep 30 >/dev/null 2>&1 & a=$!; \
          (sleep 0.3; kill -{signal} $$) & {rest}; echo $?; kill $a"
     )
 }
@@ -270,21 +282,129 @@ fn wait_returns_when_a_trapped_signal_arrives() {
     shells.check(&POSIX, &list, None, true, &mut bad);
     for mode in ALL {
         let (seen, time, _) = shells.run(mode, true, &waiting("TERM", "wait"), None);
-        if time > Duration::from_secs(4) {
+        if time > Duration::from_secs(20) {
             bad.push(format!("{mode:?}: wait took {time:?}: {seen:?}"));
         }
     }
-    // zsh itself does not have one result for every run (under load `wait $a` can also give 0),
-    // so rush is checked against the result that zsh gives most often
-    for mode in ZSH_MODES {
-        for (form, want) in [("wait $a", "t 0\n143\n"), ("wait", "t 0\n0\n")] {
-            let (seen, _, _) = shells.run(mode, true, &waiting("TERM", form), None);
-            if seen.stdout != want {
-                bad.push(format!("{mode:?}: {form}: {seen:?}"));
+    report(bad);
+}
+
+/// Jobs that each say when they end, then `TERM` after one second from a process that is no
+/// job of the shell, as when an agent sends it, and `HUP` half a second later with `twice`.
+fn signalled(jobs: &[&str], twice: bool, rest: &str) -> String {
+    let jobs: String = jobs
+        .iter()
+        .map(|time| format!("(sleep {time}; echo {time}) & "))
+        .collect();
+    let second = if twice {
+        "sleep 0.5; kill -HUP $1; "
+    } else {
+        ""
+    };
+    format!(
+        "trap 'echo T $?' TERM; trap 'echo H $?' HUP; {jobs}\
+         sh -c '(sleep 1; kill -TERM $1; {second}) >/dev/null 2>&1 &' x $$; {rest}"
+    )
+}
+
+/// zsh waits for one job after the other. A signal ends the wait for one job only, and the
+/// status is that of the last job that it waited for.
+#[test]
+fn a_wait_for_all_jobs_goes_on_after_a_signal_in_zsh() {
+    let Some(shells) = Shells::new("sig-wait-all") else {
+        return;
+    };
+    let all = "wait; echo st $?";
+    let scripts = [
+        signalled(&["5"], false, all),
+        signalled(&["3", "5"], false, all),
+        // the first job is the one that stops being waited for
+        signalled(&["5", "3"], false, all),
+        signalled(&["3", "4", "5"], false, all),
+        // a job that is over does not count
+        signalled(&["5", "0.1"], false, all),
+        signalled(&["0.1", "5", "0.2"], false, all),
+        // one that ends after the signal does
+        signalled(&["5", "2.5"], false, all),
+        signalled(&["5"], true, all),
+        signalled(&["3", "5"], true, all),
+        signalled(&["3", "4", "5"], true, all),
+        signalled(&["5", "3"], false, "wait; echo st $?; wait; echo again $?"),
+        signalled(&["5", "4"], false, "wait $!; echo st $?"),
+        format!("set -e; {}", signalled(&["5"], false, all)),
+        format!("set -e; {}", signalled(&["3", "4"], false, all)),
+    ];
+    let list: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let mut bad = Vec::new();
+    shells.check(&ZSH_MODES, &list, None, true, &mut bad);
+    report(bad);
+}
+
+/// The words after `--`, `-` or the first one that is no option are no options of `set`.
+#[test]
+fn set_with_words_that_look_like_monitor_stays_in_rush() {
+    let Some(shells) = Shells::new("sig-set") else {
+        return;
+    };
+    shells.compare(
+        &ALL,
+        &[
+            "set -- -name x; echo $# $1 $2",
+            "set -- -items; echo $1",
+            "set -- -m --x; echo $1 $2",
+            "set a -m; echo $2",
+            "set -e -o pipefail -- -monitor; echo $1",
+            "set -o pipefail; set -- monitor; echo $1",
+        ],
+    );
+    // zsh has another rule for `-`
+    shells.compare(&POSIX, &["set - -m; echo $1"]);
+    // these do turn job control on
+    let mut bad = Vec::new();
+    for mode in [Mode::Shim("bash"), Mode::Shim("sh")] {
+        for script in [
+            "set -m; echo a",
+            "set -em; echo a",
+            "set -o monitor; echo a",
+            "set -eo monitor; echo a",
+            "set -o pipefail -m; echo a",
+            "command set -m; echo a",
+        ] {
+            let (_, _, route) = shells.run(mode, true, script, None);
+            if route.starts_with("rush") {
+                bad.push(format!("{mode:?} {script:?}: rush ran it"));
             }
         }
     }
     report(bad);
+}
+
+/// The guard lets rush remove a file that only the running script names. Handed to the
+/// shell, the same call is denied, so words after `--` must not hand it over.
+#[test]
+fn set_with_words_after_the_end_of_options_is_not_denied_by_the_guard() {
+    let Some(shells) = Shells::new("sig-set-guard") else {
+        return;
+    };
+    let fx = common::Fixture::new("sig-set-guard-box");
+    let sandbox = common::Sandbox::new(&fx.dir);
+    for shell in ["sh", "bash", "zsh"] {
+        let out = sandbox
+            .command(shells.dir.join(shell))
+            .env("RUSH_TRASH_DIR", fx.dir.join("trash"))
+            .arg("-c")
+            .arg("set -- -m x; d=$(pwd); : >\"$d/made\"; rm \"$d/made\"; echo $? $1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "0 -m\n",
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sandbox.assert_victim_kept();
+    }
 }
 
 #[test]
