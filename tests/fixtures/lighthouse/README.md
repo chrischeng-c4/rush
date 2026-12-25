@@ -18,6 +18,7 @@
 | `unit-cases/` | 官方的訊息格式（`messages.json`）、根網域與第三方分類（`domains.json`），以及 Node 的 URL 解析（`urls.json`）；單項 audit 對假的 artifacts 的結果（`audits.json`）與 Node 的 `Date.parse`（`dates.json`）；`http-link-header` 如何讀 `Link` 標頭（`links.json`） |
 | `official/seo/` | SEO 9 項的完整報告：官方 `-A` 讀 `official/runs/` 的 artifacts，JSON 與 CSV，英文與繁體中文。`changed` 是改過的 `full`：有框架、出錯與缺少的 artifacts、關閉截圖。由 `scripts/lighthouse-audit-cases.mjs` 錄製；本次執行的錯誤堆疊只留第一行，因為其他行是本機路徑 |
 | `official/navigation/` | 官方載入頁面並只跑 SEO 9 項的完整報告、結束狀態與 stderr，22 種情況。情況與旗標見 `scripts/lighthouse-fixtures.py` 的 `NAVIGATIONS`。截圖內容與耗時不存 |
+| `official/gatherers/<名稱>/` | 上面的情境看不出來的 artifacts：`gatherers`（圖片、表單、frame、主控台訊息、樣式）與 `clobber`（一個 gatherer 失敗）。只有官方 `-G` 的 `artifacts.json` 與 `run.json`，由 `record-gatherers` 錄製 |
 | `official/runs/<情境>/` | `artifacts/`（官方 `-G`）、`report.json.gz`（官方 `-A` 讀同一份 artifacts）、`run.json`（旗標、結束狀態） |
 
 `.gz` 檔是固定時間戳的 gzip。測試用 `/usr/bin/gzip -dc` 解壓。
@@ -80,6 +81,7 @@ cargo test --locked --test lighthouse_fixtures
 
 - A 層（同一份 artifacts）：`python3 scripts/lighthouse-fixtures.py compare <官方.json> <rush.json>`。比分數、`scoreDisplayMode`、`numericValue`（相對誤差 ≤0.1%）、`details`、`displayValue`、類別分數、`runtimeError`、`runWarnings` 與 `configSettings`（不比 `output`、輸入輸出與 Lantern 資料的路徑）。忽略時間戳與耗時。可讀 `.gz`。加 `--only-audits=<清單>` 時只比這些 audit，不比類別分數（規格第 10 節）。
 - 載入頁面：`cargo test --locked --test lighthouse_navigation` 用本機的 Chrome（headless）執行 rush，和 `official/navigation/` 比整份報告。沒有 Chrome 時略過。單獨比一次的結果用 `compare-navigation`。
+- 不需 trace 的 artifacts：`cargo test --locked --test lighthouse_navigation` 另用 debug 版的測試開關（規格第 7.5 節）收集全部，和 `official/runs/`、`official/gatherers/` 比。單獨比一次用 `compare-artifacts`；`artifacts` 列出比哪些、不比哪些。
 - B 層（端到端）：`python3 scripts/lighthouse-fixtures.py e2e --candidate <命令>`。雙方交錯各跑 5 次，比中位數，容許誤差照規格第 10 節。需要下面的重錄環境。要在閒置的機器上跑：負載高時，官方版和自己比也會超出 TBT 的容許值。
 
 ## 重錄
@@ -100,6 +102,8 @@ cargo test --locked --test lighthouse_fixtures
    ```
 
 `official/navigation/` 用 `record-navigations`（後面可加名稱，只錄那幾個）。每種情況錄兩次，不同就失敗。錄製與測試時，伺服器會在頁面加上固定的字型（`FONT`），否則元素的位置會隨機器的預設字型改變。
+
+`official/gatherers/` 用 `record-gatherers`（後面可加名稱）。它加一個用到 `IFrameElements` 的官方 audit，否則官方不收集這個 artifact。
 
 腳本先檢查兩個版本，不符就停止。啟動 Chrome 的每一條命令都要帶 `--chrome-flags=--headless`，沒有就在啟動前失敗。
 執行時 `HOME` 與工作目錄是暫存目錄，Chrome 用 `chrome-launcher` 的暫存設定檔，頁面只由本機伺服器提供（port 8317）。
