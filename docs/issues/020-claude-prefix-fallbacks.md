@@ -210,5 +210,6 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 - 開頭不能是 `-`（`eval` 的選項）或 `=`（zsh 的程式路徑）。
 - `=` 前面沒有 `/` 時是指派（`A=b`），不認得。
 - `if`、`time`、`typeset` 等保留字不認得。
+- rush 和 zsh 執行結果不同的字不認得：`%` 開頭的工作編號、`..`、`unset`、`run-help`、`which-command`。引號形式仍有這個差異。
 
 其他寫法照原本的規則。認得之後和引號形式走同一條路：`rush-agent` 檢查同一個命令，有 zsh snapshot 時由 rush 執行。

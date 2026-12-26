@@ -108,18 +108,21 @@ fn take_bare_word(s: &str) -> Option<(String, &str)> {
         "until",
         "while",
     ];
+    // rush runs these in another way than zsh, so zsh keeps them
+    const OTHER_IN_RUSH: &[&str] = &["..", "run-help", "unset", "which-command"];
     let (word, rest) = s.split_at(s.find(' ')?);
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:@%+,-=".contains(&b);
     // `A=b` sets a variable (zsh also takes `1=b` and `a.b=c`), a path with `=` does not
     let assigns = word
         .split_once('=')
         .is_some_and(|(name, _)| !name.contains('/'));
-    // `-x` is an option of `eval`, and `=x` is the file of a program in zsh
+    // `-x` is an option of `eval`, `=x` is the file of a program in zsh and `%1` is a job
     let known = word.bytes().all(plain)
-        && !word.starts_with(['-', '='])
+        && !word.starts_with(['-', '=', '%'])
         && !word.is_empty()
         && !assigns
-        && !RESERVED.contains(&word);
+        && !RESERVED.contains(&word)
+        && !OTHER_IN_RUSH.contains(&word);
     known.then(|| (word.to_string(), rest))
 }
 
