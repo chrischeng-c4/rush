@@ -1184,6 +1184,19 @@ fn forms_that_rush_expands_as_bash_does_are_still_taken() {
     }
 }
 
+/// The names that a pattern matches are in the order of the locale.
+#[test]
+fn a_pattern_gives_the_names_in_the_order_of_bash() {
+    as_in_bash(
+        "order",
+        &[
+            "touch B.txt Z _x; echo *",
+            "touch B.txt; for f in *.txt; do echo $f; done",
+            "mkdir Y y2; touch Y/b y2/A; printf '<%s>' */*",
+        ],
+    );
+}
+
 #[test]
 fn an_assignment_of_pwd_before_cd_is_refused() {
     let c = Case::new("assigned-pwd");
