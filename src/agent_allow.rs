@@ -40,6 +40,30 @@ const RUNS_OR_READS_CODE: &[&str] = &[
     "hash",
 ];
 
+/// Names to which bash gives a value itself, or whose assignment it does not keep.
+const OF_BASH: &[&str] = &[
+    "_",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "RANDOM",
+    "SECONDS",
+    "LINENO",
+    "OPTIND",
+    "OPTARG",
+    "OPTERR",
+    "UID",
+    "EUID",
+    "PPID",
+    "GROUPS",
+    "DIRSTACK",
+    "FUNCNAME",
+    "PIPESTATUS",
+    "REPLY",
+    "histchars",
+    "auto_resume",
+];
+
 /// The programs of a request: its preamble and its command.
 pub fn taken_over(programs: &[&Program]) -> bool {
     let mut all = All::default();
@@ -180,9 +204,8 @@ impl<'a> All<'a> {
         if self.other {
             return false;
         }
-        let forms = Forms {
-            assigned: self.assigned(),
-        };
+        let (set, plain) = self.assigned();
+        let forms = Forms { set, plain };
         self.commands.iter().all(|sc| forms.command(sc))
             && self
                 .loops
@@ -195,9 +218,14 @@ impl<'a> All<'a> {
 
     /// The names whose every value is written in the request, without `?`, `[` or other
     /// than ASCII, so that bash and rush split it and match it in the same way.
-    fn assigned(&self) -> HashSet<String> {
+    fn assigned(&self) -> (HashSet<String>, HashSet<String>) {
         let plain = |w: &Vec<Part>| {
-            text(w).is_some_and(|s| s.is_ascii() && !s.contains(['?', '[', '\\', '~', '{']))
+            text(w).is_some_and(|s| {
+                s.is_ascii()
+                    && !s.contains(['?', '[', '\\', '~', '{'])
+                    && !s.starts_with(".*")
+                    && !s.contains("/.*")
+            })
         };
         let mut names = HashSet::new();
         let mut all_plain = true;
@@ -217,9 +245,7 @@ impl<'a> All<'a> {
                     }
                 }
                 Some("set") => all_plain &= args.into_iter().all(plain),
-                Some(n) if self.functions.contains(n) => {
-                    all_plain &= args.into_iter().all(plain)
-                }
+                Some(n) if self.functions.contains(n) => all_plain &= args.into_iter().all(plain),
                 _ => {}
             }
         }
@@ -227,18 +253,22 @@ impl<'a> All<'a> {
             names.insert(var.to_string());
             all_plain &= words.iter().copied().flatten().all(plain);
         }
+        let set = names.clone();
         // a name of the environment has a value before the request gives it one
         names.retain(|n| all_plain && std::env::var_os(n).is_none());
         if all_plain {
             // the positional parameters have no value before `set` or a call
             names.extend((1..10).map(|n| n.to_string()));
         }
-        names
+        (set, names)
     }
 }
 
 struct Forms {
-    assigned: HashSet<String>,
+    /// The names that the request gives a value.
+    set: HashSet<String>,
+    /// Those that can be used without quotes.
+    plain: HashSet<String>,
 }
 
 impl Forms {
@@ -271,6 +301,17 @@ impl Forms {
         })
     }
 
+    /// True if bash and rush give a name the same value: one that the request or the
+    /// environment sets, or one with a small letter, and none that bash sets itself.
+    fn of_the_request(&self, name: &str) -> bool {
+        name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            && !name.starts_with("BASH")
+            && !OF_BASH.contains(&name)
+            && (name.bytes().any(|b| b.is_ascii_lowercase())
+                || self.set.contains(name)
+                || std::env::var_os(name).is_some())
+    }
+
     /// Fixed text, a parameter with no operation, and `*` among fixed ASCII text.
     /// `matches` if the word names files.
     fn word(&self, w: &[Part], matches: bool) -> bool {
@@ -298,10 +339,9 @@ impl Forms {
                     && match name {
                         "#" | "?" => true,
                         "@" => quoted,
-                        _ if quoted => {
-                            number || name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
-                        }
-                        _ => self.assigned.contains(name),
+                        // `$0` is the name of the shell
+                        _ if number => name != "0" && (quoted || self.plain.contains(name)),
+                        _ => self.of_the_request(name) && (quoted || self.plain.contains(name)),
                     }
             }
             Part::CmdSub(_) | Part::Arith(_) | Part::Tilde(_) => false,
