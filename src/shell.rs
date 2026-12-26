@@ -531,36 +531,17 @@ impl Shell {
     }
 
     /// `rush` answers `gh` / `glab` itself only for the original program in a
-    /// standard directory, or for a bare name that `PATH` does not have.
-    fn forge_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+    /// standard directory, or for a bare name that `PATH` does not have. Gives the
+    /// program in the first case, and `None` when `rush` does not answer.
+    fn forge_program(&mut self, arg0: &str, temp: &[(String, String)]) -> Option<Option<String>> {
         // Neither case is answered natively: no lookup and no read for them.
         if rush_external_enabled(&self.vars, temp) || sys::isatty(1) {
-            return false;
+            return None;
         }
         let Some(path) = self.command_path(arg0, temp) else {
-            return true;
+            return Some(None);
         };
-        // Test programs stand in for the original; no effect in a release build.
-        #[cfg(debug_assertions)]
-        let in_test_dir = |var: &str| {
-            std::env::var_os(var).is_some_and(|d| {
-                std::path::Path::new(&path).parent() == Some(std::path::Path::new(&d))
-            })
-        };
-        #[cfg(debug_assertions)]
-        if in_test_dir("RUSH_TEST_NATIVE_STUB_DIR") {
-            return true;
-        }
-        let standard = crate::google::standard_path(Some(&path), self.var_str("HOME"));
-        #[cfg(debug_assertions)]
-        let standard = standard || in_test_dir("RUSH_TEST_STANDARD_DIR");
-        // A script there is a wrapper. A file that cannot be read is not answered.
-        standard && {
-            let mut head = [0u8; 2];
-            std::fs::File::open(&path)
-                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-                .is_ok_and(|()| &head != b"#!")
-        }
+        forge_original(&path, self.var_str("HOME")).then_some(Some(path))
     }
 
     /// An in-process tool stands in for the system program only when the name
@@ -2732,16 +2713,20 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if let Some(res) = self
-                .forge_usable(&argv[0], &temp)
-                .then(|| {
-                    let cwd = cwd_text();
-                    (!raw::has(&cwd))
-                        .then(|| crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp))
-                        .flatten()
-                })
-                .flatten()
-            {
+            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
+                let cwd = cwd_text();
+                (!raw::has(&cwd))
+                    .then(|| {
+                        crate::gh::try_run_gh_via_daemon(
+                            &argv,
+                            &cwd,
+                            &self.vars,
+                            &temp,
+                            program.as_deref(),
+                        )
+                    })
+                    .flatten()
+            }) {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
                     &res.stdout,
@@ -2811,18 +2796,20 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if let Some(res) = self
-                .forge_usable(&argv[0], &temp)
-                .then(|| {
-                    let cwd = cwd_text();
-                    (!raw::has(&cwd))
-                        .then(|| {
-                            crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
-                        })
-                        .flatten()
-                })
-                .flatten()
-            {
+            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
+                let cwd = cwd_text();
+                (!raw::has(&cwd))
+                    .then(|| {
+                        crate::glab::try_run_glab_via_daemon(
+                            &argv,
+                            &cwd,
+                            &self.vars,
+                            &temp,
+                            program.as_deref(),
+                        )
+                    })
+                    .flatten()
+            }) {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
                     &res.stdout,
@@ -3382,6 +3369,32 @@ impl Shell {
 /// A client of a service that rush can answer without the original program.
 fn is_client(name: &str) -> bool {
     matches!(name, "gh" | "glab" | "lighthouse") || crate::google::is_cli(name)
+}
+
+/// True for a program that `rush` takes for `gh` / `glab` itself: in a standard
+/// directory and not a script, which is a wrapper. The daemon asks the same before it
+/// starts a program for a login.
+pub(crate) fn forge_original(path: &str, home: &str) -> bool {
+    // Test programs stand in for the original; no effect in a release build.
+    #[cfg(debug_assertions)]
+    let in_test_dir = |var: &str| {
+        std::env::var_os(var)
+            .is_some_and(|d| std::path::Path::new(path).parent() == Some(std::path::Path::new(&d)))
+    };
+    #[cfg(debug_assertions)]
+    if in_test_dir("RUSH_TEST_NATIVE_STUB_DIR") {
+        return true;
+    }
+    let standard = crate::google::standard_path(Some(path), home);
+    #[cfg(debug_assertions)]
+    let standard = standard || in_test_dir("RUSH_TEST_STANDARD_DIR");
+    // A file that cannot be read is not answered.
+    standard && {
+        let mut head = [0u8; 2];
+        std::fs::File::open(path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_ok_and(|()| &head != b"#!")
+    }
 }
 
 fn cwd_text() -> String {
