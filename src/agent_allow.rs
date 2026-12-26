@@ -30,6 +30,7 @@ const RUNS_OR_READS_CODE: &[&str] = &[
     "declare",
     "typeset",
     "getopts",
+    "readonly",
     "alias",
     "unalias",
     "exec",
@@ -62,7 +63,12 @@ const OF_BASH: &[&str] = &[
     "REPLY",
     "histchars",
     "auto_resume",
+    "SHELLOPTS",
 ];
+
+fn of_bash(name: &str) -> bool {
+    name.starts_with("BASH") || OF_BASH.contains(&name)
+}
 
 /// The programs of a request: its preamble and its command.
 pub fn taken_over(programs: &[&Program]) -> bool {
@@ -207,6 +213,7 @@ impl<'a> All<'a> {
         let (set, plain) = self.assigned();
         let forms = Forms { set, plain };
         self.commands.iter().all(|sc| forms.command(sc))
+            && !self.loops.iter().any(|(var, _)| of_bash(var))
             && self
                 .loops
                 .iter()
@@ -275,7 +282,8 @@ impl Forms {
     fn command(&self, sc: &SimpleCmd) -> bool {
         // the locale and `IFS` change how words are split and matched
         let setting = |n: &str| n == "IFS" || n == "LANG" || n.starts_with("LC_");
-        if sc.assigns.iter().any(|(n, _)| setting(n))
+        // bash stops at an assignment to some of its own names
+        if sc.assigns.iter().any(|(n, _)| setting(n) || of_bash(n))
             || !sc.assigns.iter().all(|(_, w)| self.word(w, false))
         {
             return false;
@@ -292,7 +300,11 @@ impl Forms {
         {
             return false;
         }
+        let changes = matches!(name.as_str(), "export" | "local" | "unset");
         args.iter().all(|w| {
+            if changes && text(w).is_some_and(|s| of_bash(s.split('=').next().unwrap_or(""))) {
+                return false;
+            }
             let closes = name == "[" && literal(w).is_some_and(|s| s == "]");
             let sets = starts_with_text(w, "IFS=")
                 || starts_with_text(w, "LANG=")
@@ -305,8 +317,7 @@ impl Forms {
     /// environment sets, or one with a small letter, and none that bash sets itself.
     fn of_the_request(&self, name: &str) -> bool {
         name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
-            && !name.starts_with("BASH")
-            && !OF_BASH.contains(&name)
+            && !of_bash(name)
             && (name.bytes().any(|b| b.is_ascii_lowercase())
                 || self.set.contains(name)
                 || std::env::var_os(name).is_some())
