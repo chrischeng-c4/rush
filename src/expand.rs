@@ -750,8 +750,12 @@ impl Shell {
                 }
             }
         };
-        // bash counts the length from `$0`
-        let o = if from_end { o.max(1) } else { o };
+        // bash counts the length from `$0` but does not give it, as zsh does for an
+        // offset from the end
+        let o = match list && (from_end || !self.opts.zsh) {
+            true => o.max(1),
+            false => o,
+        };
         Ok((o as usize, end.max(o) as usize))
     }
 
@@ -765,7 +769,9 @@ impl Shell {
             | ParamOp::Alt { colon, word } => {
                 // one empty parameter is a value inside quotes, as in bash
                 let null = self.positional.is_empty()
-                    || *colon && !quoted && matches!(self.positional.as_slice(), [a] if a.is_empty());
+                    || *colon
+                        && !quoted
+                        && matches!(self.positional.as_slice(), [a] if a.is_empty());
                 let alt = matches!(pe.op, ParamOp::Alt { .. });
                 if alt == null {
                     // nothing for an alternative, the parameters for the others
@@ -815,7 +821,7 @@ impl Shell {
                 self.positional.iter().map(one).collect()
             }
             ParamOp::Substr { off, len } => {
-                // `$0` is at the offset 0
+                // `$0` is at the offset 0, and only zsh gives it
                 let n = self.positional.len() as i64 + 1;
                 let (o, end) = self.substr_range(off, len.as_ref(), n, true)?;
                 std::iter::once(&self.arg0)
@@ -848,6 +854,11 @@ impl Shell {
                 }
             }
         } else {
+            // bash leaves empty parameters of `$@` out of a word that it does not split
+            let mut items = items;
+            if !star && !quoted && !self.opts.zsh {
+                items.retain(|a| !a.is_empty());
+            }
             let sep = match star {
                 true => self.ifs().chars().next().map(String::from),
                 false => Some(" ".to_string()),

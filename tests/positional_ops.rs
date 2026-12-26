@@ -135,24 +135,25 @@ fn a_slice_takes_parameters() {
     ];
     check_all(
         "slice",
-        &[
-            ("a 'b c' d", words),
-            ("é '' '世界 b'", words),
-            ("", words),
-        ],
+        &[("a 'b c' d", words), ("é '' '世界 b'", words), ("", words)],
         true,
     );
 }
 
 #[test]
 fn an_offset_of_zero_or_a_length_below_zero() {
-    let words: &[&str] = &[r#""${@:0}""#, r#""${@:1:-1}""#, r#""${@:$((1+1))}""#];
+    let words: &[&str] = &[
+        r#""${@:0}""#,
+        r#""${@:0:2}""#,
+        r#""${@:1:-1}""#,
+        r#""${@:$((1+1))}""#,
+    ];
     let e = Env::new("zero");
     let mut wrong = Vec::new();
     for word in words {
-        // `rush -c` has its own `$0`, and a length below zero as in zsh
+        // `rush -c` has a length below zero as in zsh
         let script = format!("set -- a b c; printf '[%s]' x {word} y");
-        e.check(&script, word.contains("$(("), &mut wrong);
+        e.check(&script, !word.contains(":-1"), &mut wrong);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let out = e.run(
@@ -248,6 +249,8 @@ fn other_places_of_an_expansion() {
         r#"set -- a b c; IFS=:; printf '[%s]' x "${*:2}" ${*:2} y"#,
         r#"set -- ab cb; IFS=,; printf '[%s]' x "${*%b}" "${@%b}" y"#,
         r#"set -- a 'b c'; printf '%s,' "${#@}" "${#*}""#,
+        r#"set -- a '' b; v=${@:1}; w=x${@%z}y; printf '[%s]' "$v" "$w""#,
+        r#"set -- a '' b; case ${@:1} in "a  b") echo two;; "a b") echo one;; esac"#,
     ] {
         // `rush -c` has no `[[`, and bash 3.2 joins some lists with another `IFS`
         let dash_c = !script.contains("[[") && !script.contains("IFS");
