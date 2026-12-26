@@ -1329,6 +1329,12 @@ fn a_deletion_in_any_place_is_run_as_with_zsh() {
         "rm() { :; }; command rm ../m1",
         "rm() { :; }; unset -f rm; rm ../m1",
         "rm() { :; }; unset rm; rm ../m1",
+        // arithmetic can set `PATH`
+        "v=abc; echo ${v:PATH=0}; ls",
+        "v=abc; echo ${v:0:PATH=0}; ls",
+        "a[PATH=0]=1; ls",
+        "echo ${a[PATH=0]}; ls",
+        "[[ PATH=0 -eq 0 ]]; ls",
         // another `PATH` gives a name another program
         "PATH=sub; ls",
         "PATH=sub ls",
@@ -1349,6 +1355,58 @@ fn a_deletion_in_any_place_is_run_as_with_zsh() {
         "date -s now",
     ] {
         same_as_with_zsh(&format!("status=1; {command}"), &[]);
+    }
+}
+
+/// The guard looks at these names before it looks for a function, so a function of the
+/// same name does not make them only read.
+#[test]
+fn a_function_with_the_name_of_a_guarded_command() {
+    for name in [
+        "rm", "rmdir", "unlink", "git", "sudo", "env", "xargs", "find",
+    ] {
+        same_as_with_zsh(
+            &format!("status=1; {name}() {{ echo no; }}; {name} ../m1"),
+            &[],
+        );
+    }
+    same_as_with_zsh("readonly Q=1; rm() { :; }; x=../m1; rm $x", &[]);
+}
+
+/// A command that names the snapshot of bash goes to bash, as before. That it names one
+/// does not let a deletion go on.
+#[test]
+fn a_command_that_names_the_snapshot_of_bash() {
+    let command = "echo ~/.claude/shell-snapshots/snapshot-bash-x; rm ../m1";
+    for shell in ["/bin/bash", "/bin/zsh"] {
+        for snapshot in [false, true] {
+            let c = Case::new("names-snapshot");
+            fs::write(c.path("m1"), "m1").unwrap();
+            let mut request = c.request(command);
+            if snapshot {
+                let file = c.path("shell-snapshots/snapshot-zsh-1.sh");
+                fs::write(&file, "").unwrap();
+                request = format!("source {file} 2>/dev/null || true && {request}");
+            }
+            let seen = c.agent(&request, &[("SHELL", shell)]);
+            let what = format!("{shell} {snapshot}: {}", seen.stderr);
+            assert_eq!(seen.code, Some(126), "{what}");
+            assert_eq!(c.take("m1").as_deref(), Some("m1"), "{what}");
+            assert_eq!(c.take("ran.log"), None, "{what}");
+        }
+    }
+}
+
+/// bash reads `0x` with no digit as 0.
+#[test]
+fn a_hexadecimal_number_without_digits() {
+    let c = Case::new("no-digits");
+    for locale in LOCALES {
+        let (route, _, _) = c.same(
+            "echo $((0x)) $((0X)) $((-0x)) $((1+0x)); echo $?",
+            &[("LC_ALL", locale)],
+        );
+        assert_eq!(route, "rush\t\n");
     }
 }
 
