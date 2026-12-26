@@ -1129,6 +1129,17 @@ fn what_rush_expands_in_another_way_is_run_as_with_zsh() {
         "v=aébé; IFS=é; printf '<%s>' $v; echo",
         "case 中 in ?) echo y;; *) echo n;; esac",
         "echo $((x[0]))",
+        // found by comparing the forms in combination
+        "printf '\\u4e2d'; echo",
+        "printf '\\\"'; echo",
+        "for i in 1 2; do break 0; echo in; done; echo $?",
+        "for i in 1 2; do continue 0; echo in; done; echo $?",
+        "echo hi >& -; echo $?",
+        "set -- p q; { echo hi; } > \"$@\"; echo $?",
+        "set --; for i in \"$*$@\"; do printf '<%s>' \"$i\"; done; echo",
+        "set -- a; IFS=$FROM_ENV; x=$@; printf '<%s>' \"$x\"",
+        "set -- a 'b c'; IFS=; printf '<%s>' ${1+\"$@\"}",
+        "set -- a 'b c'; IFS=; x=${u-$@}; printf '<%s>' \"$x\"",
     ] {
         for locale in LOCALES {
             same_as_with_zsh(command, &[("LC_ALL", locale)]);
