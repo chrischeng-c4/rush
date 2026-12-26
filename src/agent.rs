@@ -5456,6 +5456,14 @@ mod tests {
             "-",
             "--",
             "-x",
+            // rush runs these in another way than zsh
+            "unset",
+            "%",
+            "%1",
+            "%%",
+            "..",
+            "run-help",
+            "which-command",
             // a word that the shell reads for itself
             "if",
             "then",
