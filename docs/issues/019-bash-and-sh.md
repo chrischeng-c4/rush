@@ -75,7 +75,22 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 | `wait`、`kill`、`umask` | `wait` 不帶選項；`kill` 的 signal 用數字或 `HUP`、`INT`、`TERM`、`KILL`；`umask` 不帶參數或一個八進位值 |
 | `command` | `command -v`，或不帶選項 |
 
-以下展開形式也走第 2 步：`$[…]`；賦值或單字裡的 `:~`、`=~`；`~+`、`~-`、`~使用者`；`${X?…}`、`${X:?…}`、`${!#}`、`$OLDPWD`、`$"…"`。變數設定後面是特殊的內建命令（例如 `D=1 :`）時也是。
+rush 的展開和 bash 3.2 不同的寫法也走第 2 步：
+
+- `$@`、`$*` 加任何運算，例如 `${@:1}`、`${*#x}`、`${@:-d}`。
+- 子字串的長度不是非負的固定數字（bash 3.2 沒有負長度）；位移或長度有前導零。
+- 空的取代樣式 `${v/}`；運算的字裡有 `~`。
+- `$[…]`、`$"…"`、`~+`、`~-`、`~使用者`、`~:…`、賦值或單字裡的 `:~`、`=~`、`.*`、`${X?…}`、`${!#}`、`$OLDPWD`。
+- 重導目標有沒加引號的展開或 glob；`>&`、`<&` 的目標不是數字或 `-`。
+- `printf` 的寬度、精度、`%c` 遇到非 ASCII 或非固定文字的參數；數值轉換的參數不是十進位固定數字；`%b`。
+- `echo` 的參數有 `\e`、`\E`、`\u`、`\U`，或 `-e` 加上展開。
+- `exit`、`return`、`shift`、`break`、`continue` 的參數不是數字、`$?` 或 `$#`。
+- 反引號裡有跳脫的引號；命令提到 `IFS` 又有非 ASCII 文字；非 ASCII 的 `case` 字串配 `?` 或 `[` 樣式；算術式裡的變數下標。
+- 變數設定後面是特殊的內建命令（例如 `D=1 :`）。
+
+這些是為了不讓 rush 接手，rush 本身的展開沒有改；zsh 請求與 `bash -c`、`sh -c` 的 shim 見 [#350](https://github.com/chrischeng-c4/rush/issues/350)。
+
+工作區外、直接寫出路徑的刪除，在 zsh 不能執行的請求裡（例如賦值 `status`、`path`），由拒絕變成移到垃圾桶，因為這種請求現在由 rush 執行。
 
 和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的長度、子字串、`#`、`##`、`%`、`%%` 和 `/` 取代都以位元組為單位。`cd` 的目錄不是固定文字時不由 rush 執行。前置的 `cd` 見下一節。
 
@@ -94,7 +109,7 @@ Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己�
 
 `export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。`bash -c` 的 shim 也是如此。
 
-**rush 執行的形式和 bash 的差別。** `tests/bash_requests.rs` 逐項和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。這不代表 rush 執行的命令一定相同：只有比對過的形式有保證，展開、重導和變數仍有已知的差別，例如 `$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`echo .*`、`cat <<< $v` 的空白、`CDPATH`、`>&-`，以及 C locale 的 `case` 樣式與 `printf` 的寬度。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
+**rush 執行的形式和 bash 的差別。** `tests/bash_requests.rs` 和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。比對的是測試裡列出的命令；同一種寫法換成別的值、別的組合或別的 locale，仍可能和 bash 不同。已知的例子：`$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`cat <<< "$v"` 以外的 here-string 細節、`CDPATH`、`>&-`。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
 
 - rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。
 - 程式被 signal 結束時，bash 會多印一行，例如 `Terminated: 15`，rush 不印。

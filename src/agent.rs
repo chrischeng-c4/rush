@@ -3955,6 +3955,7 @@ fn check_bash_request(prog: &Program, parsed: &Invocation) -> Reason {
     }
     let mut state = DialectCheckState {
         request: true,
+        sets_ifs: parsed.command.contains("IFS"),
         // if it is not known where, a relative path of a sourced file is not read
         cwd_changed: changes_dir_first(&parsed.preamble) && !moved,
         ..DialectCheckState::default()
@@ -4552,6 +4553,8 @@ struct DialectCheckState {
     defines_function: bool,
     /// An `unset` that is not only of variables.
     unsets_name: bool,
+    /// The request names `IFS`.
+    sets_ifs: bool,
     source_depth: u32,
     source_active: HashSet<(u64, u64)>,
     source_cache: HashMap<SourceCacheKey, SourceCacheEntry>,
@@ -4846,6 +4849,10 @@ fn plain_request_printf(words: &[Word]) -> bool {
     let Some((at, format)) = format else {
         return false;
     };
+    // bash 3.2 writes these as they are
+    if ["\\u", "\\U", "\\\""].iter().any(|e| format.contains(e)) {
+        return false;
+    }
     let (mut counts, mut number) = (false, false);
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
@@ -5002,8 +5009,14 @@ fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
         }
         "exit" => args.len() <= 1 && args.iter().all(is_plain_count),
         "return" => state.in_function > 0 && args.len() <= 1 && args.iter().all(is_plain_count),
+        // `0` is an error
         "break" | "continue" => {
-            state.in_loop > 0 && args.len() <= 1 && args.iter().all(is_plain_count)
+            state.in_loop > 0
+                && args
+                    .iter()
+                    .map(literal)
+                    .all(|a| a.is_some_and(|a| is_number(&a) && !a.starts_with(['-', '0'])))
+                && args.len() <= 1
         }
         "shift" => args.len() <= 1 && args.iter().all(is_plain_count),
         "export" | "readonly" => plain_request_export(args, wrapped),
@@ -5122,6 +5135,9 @@ fn check_request_param(pe: &ParamExp) -> Reason {
         | ParamOp::TrimSuffix { word, .. } => word,
         _ => return Ok(()),
     };
+    if positional(word) > 0 {
+        return Err("the positional parameters in the word of an operation".into());
+    }
     if word.iter().any(|p| match p {
         Part::Tilde(_) => true,
         Part::Lit(s) => s.starts_with('~'),
@@ -5147,6 +5163,18 @@ fn check_request_tilde(w: &Word) -> Reason {
     Ok(())
 }
 
+/// How often `$@` and `$*` are in a word.
+fn positional(parts: &[Part]) -> usize {
+    parts
+        .iter()
+        .map(|p| match p {
+            Part::Param(pe) => usize::from(matches!(pe.name.as_str(), "@" | "*")),
+            Part::DQ(inner) => positional(inner),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Bash expands the target of a redirection and needs one word of it.
 fn check_request_redirs(redirs: &[Redirect]) -> Reason {
     for r in redirs {
@@ -5160,8 +5188,8 @@ fn check_request_redirs(redirs: &[Redirect]) -> Reason {
             _ => false,
         });
         let dup = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
-            && !literal(&r.word).is_some_and(|s| s == "-" || is_digits(&s));
-        if unsure || dup {
+            && !literal(&r.word).is_some_and(|s| is_digits(&s));
+        if unsure || dup || positional(&r.word) > 0 {
             return Err("the target of a redirection can differ in bash".into());
         }
     }
@@ -5185,6 +5213,10 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
             for (_, w) in &sc.assigns {
                 if state.request {
                     check_request_tilde(w)?;
+                    // rush joins them in another way when `IFS` is changed
+                    if positional(w) > 0 && state.sets_ifs {
+                        return Err("the positional parameters and `IFS'".into());
+                    }
                     if matches!(&w[..], [Part::Lit(s), Part::DQ(_), ..] if s.ends_with('$')) {
                         return Err("$\"...\" is translated in bash".into());
                     }
@@ -5431,6 +5463,9 @@ fn check_dialect_parts(
     if !quoted && dialect == Dialect::Zsh {
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
+    }
+    if state.request && positional(parts) > 1 {
+        return Err("the positional parameters twice in a word".into());
     }
     for (i, p) in parts.iter().enumerate() {
         if state.request {
