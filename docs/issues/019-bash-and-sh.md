@@ -39,6 +39,103 @@ rush 替換 agent 的 zsh、bash 與 sh（2026-12-13，使用者決定）。本�
 - 原本 `run` 對所有 agent 呼叫設定 `sh.opts.zsh = true`。bash 呼叫可能得到 zsh 的結果，而且沒有錯誤訊息。
 - [011](011-agent-mode-differs-from-zsh.md) 第 6 點已將 prefix 的 `snapshot-bash-` 呼叫交給 bash。shell shim 則依入口名稱選擇方言，無法確認相容時保留原 shell。
 
+## Claude Code 的請求使用 bash 的規則
+
+GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有名稱含 `snapshot-bash-` 的請求用 bash 的規則。沒有 snapshot 的請求即使 `SHELL` 是 bash，也用 zsh 的規則執行，例如 `$v` 不分詞，而且沒有訊息。
+
+| 請求的 snapshot | 使用的規則 |
+|---|---|
+| `snapshot-bash-…` | bash。整個請求交給 bash，和以前相同，因為 rush 不讀 bash snapshot 的 alias 和函式 |
+| 其他 snapshot | zsh |
+| 沒有 | `SHELL` 的檔名是 `bash` 時用 bash，否則用 zsh |
+
+**沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-26 決定）。**
+
+1. rush 能確認結果和 bash 相同的命令，由 rush 用 bash 的規則執行。執行時有 guard，看實際的目標；工作區外的刪除移到垃圾桶。
+2. 其他命令和沒有這條規則時一樣，走 zsh 請求的路徑：zsh 的規則、同樣的 guard，rush 能執行就自己執行，否則交給 zsh。
+
+這種請求不交給 bash。原本的決定是其他命令交給 bash，但 rush 那時不能在執行時檢查，而事前判斷無法保證 bash 和 rush 對同一段文字的讀法相同。
+
+**已知限制。** 第 2 步的命令用 zsh 的規則，和 bash 的結果可能不同。例如 `$BASH_VERSION` 是空白、陣列下標從 1 開始、`set -e` 沒有作用、`return` 之後的命令照樣依 zsh 的方式處理。
+
+### 能刪除的請求只接手清單上的寫法
+
+請求分兩類，依解析後的程式判斷。只用唯讀命令（`cat`、`ls`、`grep`、`echo`、`cd`、`export`、`set` 等，以及請求裡定義的函式）、重導目標寫死、不改 `PATH` 的是第一類。其他都當成可能刪除，包括命令名稱是變數、`eval`、`source`、`trap`。
+
+第二類除了下面的各項檢查，還要整個請求（前置文字、函式本體、迴圈、賦值都算）只用這些寫法，rush 才接手，否則走第 2 步：
+
+- 固定文字。
+- 沒有任何運算的參數：`"$v"`、`"${v}"`、`"$@"`、`"$1"`、`$?`、`$#`。名稱由請求或環境給值，或含小寫字母；bash 自己給值的名稱（`$0`、`PWD`、`GROUPS`、`OPTIND`、`BASH_*` 等）不算。
+- 沒有引號的 `$v`、`$1`：請求給這些名稱的所有值都是寫出來的 ASCII 文字，沒有 `?`、`[`、`{`、`~`、反斜線和 `.*`，環境裡沒有同名變數。
+- 只有 `*` 的 glob，前後是 ASCII 固定文字，不以 `.*` 開頭。
+- 沒有命令替換、算術、`~`、here-document、`case`、`[[`。
+- 不用 `eval`、`.`、`source`、`trap`、`read`、`declare`、`command`、`builtin`、`exec`、`alias`、`let`、`printf -v` 等。
+- 不設定 `IFS`、`LANG`、`LC_*`。
+
+理由：列出和 bash 不同的寫法沒有盡頭。只讀的請求遇到沒列出的差異，結果是輸出不同；刪除的請求遇到沒列出的差異，結果是刪到別的檔案。所以刪除的請求改成只接手比對過的寫法。這比以前嚴，一部分以前能執行的刪除命令仍然拒絕（維護者接受）。要加寬清單，每一種寫法都要有和 `/bin/bash` 逐項比對的測試。
+
+### 所有請求的檢查
+
+內建命令採用允許清單（`src/agent.rs` 的 `check_request_cmd`），不在清單上的內建命令或選項一律走第 2 步。環境有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT` 或 bash 匯出的函式時，整個請求走第 2 步。
+
+| 內建命令 | rush 執行的形式 |
+|---|---|
+| `:`、`true`、`false`、`.`、`source` | 所有形式（source 的檔案另外檢查） |
+| `echo` | 沒有 `\u`、`\U` |
+| `printf` | 格式寫在命令裡、沒有選項（`--` 除外），轉換是 `%s %d %i %o %u %x %X %f %e %g %c %b %%` |
+| `test`、`[` | 沒有 `-v`、`-R`，也沒有單元運算子 `-o` |
+| `pwd`、`cd` | 選項只有 `-P`、`-L`；`cd` 最多一個目錄 |
+| `exit`、`return`、`break`、`continue`、`shift` | 沒有參數，或一個數字或變數；`return` 在函式內，`break`、`continue` 在迴圈內 |
+| `export`、`readonly` | 至少一個參數，沒有選項和 `+=` |
+| `unset` | 名稱、`-v`、`-f`；命令同時定義函式時只接受 `-v` |
+| `set` | `--` 開頭，或只改 `pipefail` |
+| `trap` | 動作加上 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`、`PIPE` |
+| `wait`、`kill`、`umask` | `wait` 不帶選項；`kill` 的 signal 用數字或 `HUP`、`INT`、`TERM`、`KILL`；`umask` 不帶參數或一個八進位值 |
+| `command` | `command -v`，或不帶選項 |
+
+rush 的展開和 bash 3.2 不同的寫法也走第 2 步：
+
+- `$@`、`$*` 加任何運算，例如 `${@:1}`、`${*#x}`、`${@:-d}`；出現在運算的字裡、一個字裡兩次，或命令提到 `IFS` 時的賦值裡。
+- 子字串的長度不是非負的固定數字（bash 3.2 沒有負長度）；位移或長度有前導零。
+- 空的取代樣式 `${v/}`；取值、賦值、替代值、`#`、`%` 的字裡有 `~`；取代的樣式或取代字以 `~` 開頭；取代字有引號。
+- 沒加引號、含 `?` 或 `[` 的樣式（`[`、`]` 命令本身除外）。
+- 環境裡有 `IFS`；命令提到 `IFS`，又有非 ASCII 文字、命令替換，或提到值含非 ASCII 的環境變數。
+- `$[…]`、`$"…"`、`~+`、`~-`、`~使用者`、`~:…`、賦值或單字裡的 `:~`、`=~`、`.*`、`${X?…}`、`${!#}`、`$OLDPWD`。
+- 重導目標有沒加引號的展開或 glob；目標有 `$@`、`$*`；`>&`、`<&` 的目標不是數字。
+- `printf` 的格式有 `\u`、`\U`、`\"`；寬度、精度、`%c` 遇到非 ASCII 或非固定文字的參數；數值轉換的參數不是十進位固定數字；`%b`。
+- `echo` 的參數有 `\e`、`\E`、`\u`、`\U`，或 `-e` 加上展開。
+- `exit`、`return`、`shift`、`break`、`continue` 的參數不是數字、`$?` 或 `$#`；`break`、`continue` 的參數是 `0`。
+- 反引號裡有跳脫的引號；非 ASCII 的 `case` 字串配 `?` 或 `[` 樣式；算術式裡的變數下標。
+- 變數設定後面是特殊的內建命令（例如 `D=1 :`）。
+
+這些是為了不讓 rush 接手，rush 本身的展開沒有改；zsh 請求與 `bash -c`、`sh -c` 的 shim 見 [#350](https://github.com/chrischeng-c4/rush/issues/350)。
+
+工作區外、直接寫出路徑的刪除，在 zsh 不能執行的請求裡（例如賦值 `status`、`path`），由拒絕變成移到垃圾桶，因為這種請求現在由 rush 執行。
+
+和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的長度、子字串、`#`、`##`、`%`、`%%` 和 `/` 取代都以位元組為單位。`cd` 的目錄不是固定文字時不由 rush 執行。前置的 `cd` 見下一節。
+
+### 前置 `cd` 與刪除
+
+Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己執行時，執行期的 guard 看實際目錄。交給 zsh 時 rush 不能再檢查或改用垃圾桶，所以事先判斷：
+
+- guard 先照原目錄判斷一次，再照 `cd` 之後的目錄判斷一次，取較嚴的結果。
+- `cd` 之後的目錄要**確定**才照它判斷：目標是固定文字，而且是絕對路徑、`.`、`..`、`./`、`../` 開頭，或在沒有 `CDPATH` 時的其他名稱；`PWD` 沒有設定或就是目前目錄的實際路徑；路徑上沒有 symlink；前置敘述沒有設定 `CDPATH` 或 `PWD`。不確定時，所有刪除都拒絕。
+- 進到工作區（`.git` 所在的資料夾）以外時，相對路徑的刪除一律拒絕。
+- snapshot 或 `.zshenv` 重新定義 `cd`、設定 `cdpath` 時，這裡看不到，判斷和沒有前置 `cd` 時一樣嚴。
+
+**刻意變嚴。** 使用 zsh snapshot 的請求，前置 `cd` 到工作區外、另一個 Git repo，或經過 symlink 時，部分以前直接刪除的命令現在會拒絕（狀態 126）。
+
+不提供「往下 `cd` 後放行 `../`」的例外：要確定 shell 實際刪到哪些檔案，得預測 glob 選項與 snapshot 的所有寫法。
+
+`export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。`bash -c` 的 shim 也是如此。
+
+**glob 的順序。** 結果裡有非 ASCII 名稱，或以符號區分的名稱時，UTF-8 locale 下 rush 的排序可能和 bash 不同。給 `rm` 的檔案相同，順序可能不同。
+
+**rush 執行的形式和 bash 的差別。** `tests/bash_requests.rs` 和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。比對的是測試裡列出的命令；同一種寫法換成別的值、別的組合或別的 locale，仍可能和 bash 不同。已知的例子：`$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`cat <<< "$v"` 以外的 here-string 細節、`CDPATH`、`>&-`。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
+
+- rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。
+- 程式被 signal 結束時，bash 會多印一行，例如 `Terminated: 15`，rush 不印。
+
 ## `-c` 後面的選項
 
 GitHub [#246](https://github.com/chrischeng-c4/rush/issues/246)。真正的 shell 看到 `-c` 後會繼續讀選項，第一個不是選項的參數才是命令。以前 shim 遇到不支援的選項就停下，把選項當成命令，得到 `rush: -e: command not found` 和狀態 127。

@@ -268,12 +268,12 @@ impl Shell {
         let get = |name: &str| self.get_var(name);
         let read = pattern::Read {
             as_found: self.opts.zsh,
-            bytes: self.opts.zsh && zsh::c_ctype(&get),
+            bytes: (self.opts.zsh || self.opts.collate_glob) && zsh::c_ctype(&get),
             globstar: self.opts.zsh,
             nocase: self.opts.nocase_glob,
         };
         let mut names = pattern::glob(pat, read);
-        if self.opts.zsh {
+        if self.opts.zsh || self.opts.collate_glob {
             zsh::sort_glob(&mut names, &get, self.opts.numeric_glob_sort);
         }
         names
@@ -566,7 +566,7 @@ impl Shell {
                         unset_err(self)?;
                     }
                     let v = val.unwrap_or_default();
-                    if self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name)) {
+                    if !v.is_ascii() && zsh::c_ctype(&|name| self.get_var(name)) {
                         raw::bytes(&v).len()
                     } else {
                         v.chars().count()
@@ -625,7 +625,7 @@ impl Shell {
                 }
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(word)?;
-                let r = trim(&v, &pat, true, *long);
+                let r = self.in_units(&v, &pat, "", |v, pat, _| trim(v, pat, true, *long));
                 self.emit(&r, quoted, fb);
             }
             ParamOp::TrimSuffix { long, word } => {
@@ -634,7 +634,7 @@ impl Shell {
                 }
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(word)?;
-                let r = trim(&v, &pat, false, *long);
+                let r = self.in_units(&v, &pat, "", |v, pat, _| trim(v, pat, false, *long));
                 self.emit(&r, quoted, fb);
             }
             ParamOp::Replace {
@@ -649,7 +649,9 @@ impl Shell {
                 let v = val.unwrap_or_default();
                 let pat = self.expand_pattern(pat)?;
                 let rep = self.expand_str(rep)?;
-                let r = replace(&v, &pat, &rep, *all, *anchor);
+                let r = self.in_units(&v, &pat, &rep, |v, pat, rep| {
+                    replace(v, pat, rep, *all, *anchor)
+                });
                 self.emit(&r, quoted, fb);
             }
             ParamOp::Substr { off, len } => {
@@ -657,7 +659,7 @@ impl Shell {
                     unset_err(self)?;
                 }
                 let v = val.unwrap_or_default();
-                let by_bytes = self.opts.zsh && zsh::c_ctype(&|name| self.get_var(name));
+                let by_bytes = zsh::c_ctype(&|name| self.get_var(name));
                 let v_bytes = raw::bytes(&v);
                 let n = if by_bytes {
                     v_bytes.len() as i64
@@ -685,7 +687,7 @@ impl Shell {
                         let ls = self.expand_str(l)?;
                         let l = ev(self, &ls)?;
                         if l < 0 {
-                            if self.opts.zsh && n + l < o {
+                            if n + l < o {
                                 let m = format!("substring expression: {} < {o}", n + l);
                                 zsh::err(None, &m, &m);
                                 return Err(Flow::Abort(1));
@@ -717,6 +719,30 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    /// Runs a pattern operation on `v`. With the rules of bash or sh, the C locale has
+    /// one character for each byte, as in the length and the substrings. `v`, `pat` and
+    /// the replacement `rep` change their unit here, and the result changes back.
+    fn in_units(
+        &self,
+        v: &str,
+        pat: &str,
+        rep: &str,
+        f: impl Fn(&str, &str, &str) -> String,
+    ) -> String {
+        if self.opts.zsh || v.is_ascii() || !zsh::c_ctype(&|name| self.get_var(name)) {
+            return f(v, pat, rep);
+        }
+        let out = f(&one_per_byte(v), &one_per_byte(pat), &one_per_byte(rep));
+        raw::string(
+            out.chars()
+                .map(|c| match u32::from(c) {
+                    c @ 0..=127 => c as u8,
+                    c => (c - HIGH_BYTE) as u8,
+                })
+                .collect(),
+        )
     }
 
     // ---------- command substitution ----------
@@ -987,6 +1013,19 @@ impl Shell {
         self.cmdsub_ran = true;
         Ok(out)
     }
+}
+
+/// Where the bytes from 128 are while a pattern works on them: no letter, digit or space.
+const HIGH_BYTE: u32 = 0xF700;
+
+fn one_per_byte(s: &str) -> String {
+    raw::bytes(s)
+        .iter()
+        .map(|&b| match b {
+            0..=127 => char::from(b),
+            b => char::from_u32(HIGH_BYTE + u32::from(b)).unwrap_or('?'),
+        })
+        .collect()
 }
 
 fn has_meta(pat: &str) -> bool {
