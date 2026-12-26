@@ -102,6 +102,26 @@ impl Case {
         )
     }
 
+    /// The request as Claude Code writes a command of one word: no quotes after `eval`.
+    fn bare(&self, command: &str) -> String {
+        let quoted = format!("eval {} < ", quote(command));
+        let inner = self.inner(command);
+        assert!(inner.contains(&quoted));
+        inner.replace(&quoted, &format!("eval {command} < "))
+    }
+
+    /// Replaces the snapshot of `shell` with one that the rules for a text cannot read
+    /// and that has an `rm`, as with nvm, plus `more`. Returns the source part.
+    fn hard_snapshot(&self, shell: &str, more: &str) -> String {
+        let file = self.path(&format!("shell-snapshots/snapshot-{shell}-1-r.sh"));
+        let text = format!(
+            "export PATH='{}'\nfunction nvm_x {{ rm -f \"$1\"; }}\n{more}",
+            self.search()
+        );
+        fs::write(&file, text).unwrap();
+        format!("source {file} 2>/dev/null || true && ")
+    }
+
     fn outer(&self, restore: &str, inner: &str) -> String {
         let prefix = quote(&self.path("shims/rush-agent"));
         format!("{restore}{prefix} {}", quote(inner))
@@ -662,5 +682,74 @@ fn a_text_that_is_not_the_outer_shell_has_the_usual_rules() {
         assert_eq!(seen.stdout, "a\n");
         assert_eq!(c.take("trace"), format!("rush\t{shell}\n"));
         assert_eq!(c.take("ran.log"), "");
+    }
+}
+
+/// Claude Code writes `eval true`, not `eval 'true'` (#343).
+#[test]
+fn a_command_of_one_word_runs_behind_each_shim() {
+    let c = Case::new("word");
+    let tool = c.path("work/tool.sh");
+    fs::write(&tool, "#!/bin/sh\necho tool\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let pwd = c.physical("work");
+    for shell in ["bash", "sh", "zsh"] {
+        let kind = if shell == "zsh" { "zsh" } else { "bash" };
+        let source = c.hard_snapshot(kind, "");
+        for (command, want) in [("true", ""), ("pwd", pwd.as_str()), ("./tool.sh", "tool\n")] {
+            let inner = format!("{source}{}", c.bare(command));
+            let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
+            assert_eq!(seen.code, Some(0), "{shell}: {command}: {}", seen.stderr);
+            assert_eq!(seen.stdout, want, "{shell}: {command}");
+            assert_eq!(c.take("ran.log"), PROBE, "{shell}: {command}");
+            assert_eq!(c.take("cwd"), pwd, "{shell}: {command}");
+            let trace = c.take("trace");
+            // the request is known: with a zsh snapshot rush runs it itself
+            if shell == "zsh" {
+                assert!(trace.ends_with("rush\t\n"), "{command}: {trace}");
+            }
+        }
+    }
+}
+
+/// The guard denies the same words, with or without quotes, behind each shim.
+#[test]
+fn a_guarded_word_without_quotes_is_denied() {
+    let c = Case::new("word-guard");
+    let log = c.path("ran.log");
+    for name in ["dd", "diskutil", "mkfs.x", "doas"] {
+        let file = c.path(&format!("bin/{name}"));
+        fs::write(&file, format!("#!/bin/sh\necho {name} >> {log}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let sudo = c.path("bin/sudo");
+    // a name in the snapshot that runs a guarded program
+    let functions = format!("mytool () {{ {sudo} true; }}\npwd () {{ {sudo} true; }}\n");
+    for command in [
+        "sudo",
+        "doas",
+        "dd",
+        "diskutil",
+        "mkfs.x",
+        "../bin/sudo",
+        "mytool",
+        "pwd",
+    ] {
+        let more = if command == "mytool" || command == "pwd" {
+            functions.as_str()
+        } else {
+            ""
+        };
+        for shell in ["zsh", "bash", "sh"] {
+            let kind = if shell == "zsh" { "zsh" } else { "bash" };
+            let source = c.hard_snapshot(kind, more);
+            for inner in [c.bare(command), c.inner(command)] {
+                let inner = format!("{source}{inner}");
+                let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
+                let ran = c.take("ran.log").replace(PROBE, "");
+                assert_eq!(ran, "", "{shell}: {command}");
+                let _ = c.take("trace");
+            }
+        }
     }
 }
