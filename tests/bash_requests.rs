@@ -344,8 +344,8 @@ fn the_snapshot_or_shell_selects_the_rules() {
         };
         let env = [("SHELL", shell)];
         let place = format!("snapshot {snapshot:?} SHELL {shell:?}");
-        // the name of a snapshot in the command does not count
-        let split = "v=\"a b\"; printf '<%s>' $v; : /shell-snapshots/snapshot-zsh-1 /shell-snapshots/snapshot-bash-1";
+        // the name of the snapshot of zsh in the command does not count
+        let split = "v=\"a b\"; printf '<%s>' $v; : /shell-snapshots/snapshot-zsh-1";
         let request = format!("{source}{}", c.request(split));
         let seen = c.agent(&request, &env);
         assert_eq!(seen.stdout, want, "{place}: {}", seen.stderr);

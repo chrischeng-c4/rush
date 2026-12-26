@@ -3877,15 +3877,17 @@ fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
     sys::exit_process(127)
 }
 
-/// The shell whose rules a request has: that of its snapshot, or else `SHELL`. A request
-/// that rush cannot read is searched for the name of a bash snapshot.
+/// A request that names the snapshot of bash anywhere goes to bash, whether or not it
+/// reads one.
+const BASH_SNAPSHOT: &str = "/shell-snapshots/snapshot-bash-";
+
+/// The rules of a request: those of its snapshot, or without one those of `SHELL`.
 fn request_dialect(inv: &str, parsed: Option<&Invocation>) -> Dialect {
-    const BASH: &str = "/shell-snapshots/snapshot-bash-";
-    let bash = match parsed.map(|p| p.snapshot.as_deref()) {
-        Some(Some(file)) => file.contains(BASH),
-        Some(None) => shell_is("bash"),
-        None => inv.contains(BASH) || (!inv.contains("/shell-snapshots/") && shell_is("bash")),
-    };
+    let bash = inv.contains(BASH_SNAPSHOT)
+        || match parsed {
+            Some(parsed) => parsed.snapshot.is_none() && shell_is("bash"),
+            None => !inv.contains("/shell-snapshots/") && shell_is("bash"),
+        };
     if bash {
         Dialect::Bash
     } else {
@@ -4338,7 +4340,7 @@ pub fn run(inv: &OsStr) -> ! {
     let Some(parsed) = parsed else {
         hand_over(&zsh, inv, "the form of the invocation is not known");
     };
-    if dialect == Dialect::Bash && parsed.snapshot.is_none() {
+    if dialect == Dialect::Bash && parsed.snapshot.is_none() && !text.contains(BASH_SNAPSHOT) {
         if let Some(prog) = bash_request_of_rush(&parsed) {
             trace("rush", "");
             let st = execute_rush_prog(&prog, &parsed, &Index::empty(), &zsh, Dialect::Bash);
@@ -5982,7 +5984,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         None => Index::empty(),
     };
     let eff_index = index.effective(&parsed);
-    if dialect == Dialect::Bash && parsed.snapshot.is_none() {
+    if dialect == Dialect::Bash && parsed.snapshot.is_none() && !text.contains(BASH_SNAPSHOT) {
         if let Some(prog) = bash_request_of_rush(&parsed) {
             emit("rush", "ok", Some(&prog), Some(&eff_index));
             sys::write_all(1, out.as_bytes());

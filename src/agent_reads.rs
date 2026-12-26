@@ -6,7 +6,7 @@
 //! looked at. What is not known to only read counts as able to delete.
 
 use crate::ast::*;
-use crate::guard::literal;
+use crate::guard::{literal, looks_at};
 use std::collections::HashSet;
 
 /// Commands that only read and print, and builtins that change the shell. None has an
@@ -127,9 +127,10 @@ impl Reads {
     fn cond(&mut self, expr: &CondExpr) {
         match expr {
             CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
+            // `-eq` and the like evaluate both as arithmetic
             CondExpr::Binary(a, _, b) => {
-                self.word(a);
-                self.word(b);
+                self.arithmetic(a);
+                self.arithmetic(b);
             }
             CondExpr::Not(a) => self.cond(a),
             CondExpr::And(a, b) | CondExpr::Or(a, b) => {
@@ -168,7 +169,21 @@ impl Reads {
     /// A name that gets a value. `PATH` decides what a name runs.
     fn name(&mut self, name: &str) {
         self.other |= name.split(['+', '[', '=']).next() == Some("PATH");
+        self.subscript(name);
         self.text(name);
+    }
+
+    /// The subscript of a name is arithmetic, which can set `PATH`.
+    fn subscript(&mut self, name: &str) {
+        self.other |= name
+            .split_once('[')
+            .is_some_and(|(_, subscript)| subscript.contains("PATH"));
+    }
+
+    /// Words that bash evaluates as arithmetic.
+    fn arithmetic(&mut self, parts: &[Part]) {
+        self.other |= sets_path(parts);
+        self.word(parts);
     }
 
     /// Text that bash can read again, as in the arithmetic of a value.
@@ -184,12 +199,7 @@ impl Reads {
         match part {
             Part::Lit(s) | Part::Quoted(s) => self.text(s),
             Part::DQ(inner) => self.word(inner),
-            Part::Arith(inner) => {
-                self.other |= inner
-                    .iter()
-                    .any(|p| matches!(p, Part::Lit(s) if s.contains("PATH")));
-                self.word(inner);
-            }
+            Part::Arith(inner) => self.arithmetic(inner),
             Part::CmdSub(prog) => self.program(prog, false),
             Part::Param(pe) => self.param(pe),
             Part::Tilde(user) => self.text(user),
@@ -202,6 +212,7 @@ impl Reads {
             braced: _,
             op,
         } = pe;
+        self.subscript(name);
         self.text(name);
         match op {
             ParamOp::Assign { colon: _, word } => {
@@ -223,9 +234,9 @@ impl Reads {
                 self.word(rep);
             }
             ParamOp::Substr { off, len } => {
-                self.word(off);
+                self.arithmetic(off);
                 if let Some(len) = len {
-                    self.word(len);
+                    self.arithmetic(len);
                 }
             }
             ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => {}
@@ -257,6 +268,11 @@ impl Reads {
             self.other = true;
             return;
         };
+        // the guard sees such a command also if there is a function of its name
+        if looks_at(&name) {
+            self.other = true;
+            return;
+        }
         if named == 0 && self.defined.contains(&name) {
             return;
         }
@@ -300,4 +316,13 @@ impl Reads {
             _ => {}
         }
     }
+}
+
+/// True if the text of the words names `PATH`.
+fn sets_path(parts: &[Part]) -> bool {
+    parts.iter().any(|part| match part {
+        Part::Lit(s) | Part::Quoted(s) => s.contains("PATH"),
+        Part::DQ(inner) | Part::Arith(inner) => sets_path(inner),
+        Part::Param(_) | Part::CmdSub(_) | Part::Tilde(_) => false,
+    })
 }

@@ -46,6 +46,7 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 | 請求的 snapshot | 使用的規則 |
 |---|---|
 | `snapshot-bash-…` | bash。整個請求交給 bash，和以前相同，因為 rush 不讀 bash snapshot 的 alias 和函式 |
+| 命令文字含 `/shell-snapshots/snapshot-bash-`（不論有沒有 snapshot） | 同上，和以前相同 |
 | 其他 snapshot | zsh |
 | 沒有 | `SHELL` 的檔名是 `bash` 時用 bash，否則用 zsh |
 
@@ -61,10 +62,11 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 **怎麼判斷只讀**（`src/agent_reads.rs`）。看解析後的整個程式，包括前置文字、函式本體、here-document 本文、`[[ ]]`、`case` 和各種展開裡的命令替換。下列之一不成立，就當成可能刪除：
 
 - 每個命令的名稱寫在請求裡，而且是清單上只讀的命令或 shell 內建命令；或是前面無條件定義過的函式（函式本體照同樣規則看），且沒有用 `command`、`builtin` 呼叫，請求也沒有 `unset` 同名的名稱。
-- 寫入的重導目標是固定文字。
+- 寫入的重導目標是固定文字。「只讀」指的是不刪除、不做其他受管制的操作，寫到固定檔名的重導也算在內。
+- 名稱是 guard 會檢查的命令（如 `rm`、`git`、`sudo`、`find`）時不算只讀，不管有沒有同名函式。
 - 不改 `PATH`：賦值、`for`、`export`、`readonly`、`local`、`unset`、`printf -v`、`${PATH:=…}` 和算術都算；`export`、`unset` 的名稱要寫在請求裡。
 - `date` 的參數只有 `-u` 和 `+格式`。
-- 固定文字裡沒有 `$(` 和反引號（bash 在算術裡可能再讀一次變數的值）。
+- 固定文字裡沒有 `$(` 和反引號（bash 在算術裡可能再讀一次變數的值）。算術、子字串的位移與長度、陣列下標、`[[ ]]` 的兩邊提到 `PATH` 時不算只讀。限制：從變數組出來的算術（`x="PATH=0"; echo $((x))`）看不出來，bash 也一樣會改 `PATH`。
 
 **已知限制。** 第 2 步的命令用 zsh 的規則，和 bash 的結果可能不同。例如 `$BASH_VERSION` 是空白、陣列下標從 1 開始、`set -e` 沒有作用、`return` 之後的命令照樣依 zsh 的方式處理。含刪除的請求也在這一類，例如 `set -e; rm x` 裡的 `set -e` 沒有作用。
 

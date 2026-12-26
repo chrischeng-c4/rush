@@ -3962,15 +3962,11 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     let Some(first_arg) = argv.first() else {
         return ArgvAction::Allow;
     };
-    let first = base(first_arg);
     // most programs: no more work than this
-    if !(is_guarded(first)
-        || WRAPPERS.contains(&first)
-        || RUNNERS.contains(&first)
-        || matches!(first, "find" | "gfind" | "bfs" | "rg" | "sort"))
-    {
+    if !looks_at(first_arg) {
         return ArgvAction::Allow;
     }
+    let first = base(first_arg);
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let _judgement = work::Judgement::start();
     let verdict = Guard::at_run().words(&words, false);
@@ -3982,6 +3978,16 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
     }
+}
+
+/// True if the guard looks at the arguments of a program of this name. rush asks the
+/// guard before it looks for a function of the name.
+pub fn looks_at(program: &str) -> bool {
+    let name = base(program);
+    is_guarded(name)
+        || WRAPPERS.contains(&name)
+        || RUNNERS.contains(&name)
+        || matches!(name, "find" | "gfind" | "bfs" | "rg" | "sort")
 }
 
 /// The check of one program that rush is about to start, with its final arguments.
