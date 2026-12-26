@@ -81,7 +81,7 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 
 ### 前置 `cd` 與刪除
 
-Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己執行時，執行期的 guard 看實際目錄。交給 zsh 時 rush 不能再檢查或改用垃圾桶，所以事先判斷（有 bash snapshot 的請求不在此列，它的行為沒有改變）：
+Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己執行時，執行期的 guard 看實際目錄。交給 zsh 時 rush 不能再檢查或改用垃圾桶，所以事先判斷：
 
 - guard 先照原目錄判斷一次，再照 `cd` 之後的目錄判斷一次，取較嚴的結果。
 - `cd` 之後的目錄要**確定**才照它判斷：目標是固定文字，而且是絕對路徑、`.`、`..`、`./`、`../` 開頭，或在沒有 `CDPATH` 時的其他名稱；`PWD` 沒有設定或就是目前目錄的實際路徑；路徑上沒有 symlink；前置敘述沒有設定 `CDPATH` 或 `PWD`。不確定時，所有刪除都拒絕。
