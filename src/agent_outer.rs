@@ -522,6 +522,7 @@ mod tests {
             "prefix-cd",
             "prefix-echo",
             "prefix-heredoc",
+            "prefix-one-word",
             "prefix-quotes",
             "v21-bash-versinfo-guard",
             "v21-claude-env-multiline",

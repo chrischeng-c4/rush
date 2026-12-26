@@ -73,8 +73,65 @@ pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     Some((w.to_string(), &s[end..]))
 }
 
-/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
+/// The argument of `eval` without quotes, as Claude Code writes `true` or `pwd`. The shell
+/// gives such a word to `eval` as it is written. A space is after it, and the caller checks
+/// what follows.
+fn take_bare_word(s: &str) -> Option<(String, &str)> {
+    // a shell reads these for itself; `eval if` or `eval time` is no plain command
+    const RESERVED: &[&str] = &[
+        "case",
+        "coproc",
+        "declare",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "end",
+        "esac",
+        "export",
+        "fi",
+        "float",
+        "for",
+        "foreach",
+        "function",
+        "if",
+        "in",
+        "integer",
+        "local",
+        "nocorrect",
+        "readonly",
+        "repeat",
+        "select",
+        "then",
+        "time",
+        "typeset",
+        "until",
+        "while",
+    ];
+    // rush runs these in another way than zsh, so zsh keeps them
+    const OTHER_IN_RUSH: &[&str] = &["..", "run-help", "unset", "which-command"];
+    let (word, rest) = s.split_at(s.find(' ')?);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:@%+,-=".contains(&b);
+    // `A=b` sets a variable (zsh also takes `1=b` and `a.b=c`), a path with `=` does not
+    let assigns = word
+        .split_once('=')
+        .is_some_and(|(name, _)| !name.contains('/'));
+    // `-x` is an option of `eval`, `=x` is the file of a program in zsh and `%1` is a job
+    let known = word.bytes().all(plain)
+        && !word.starts_with(['-', '=', '%'])
+        && !word.is_empty()
+        && !assigns
+        && !RESERVED.contains(&word)
+        && !OTHER_IN_RUSH.contains(&word);
+    known.then(|| (word.to_string(), rest))
+}
+
+/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`, or one plain
+/// word.
 pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+    if !s.starts_with('\'') {
+        return take_bare_word(s);
+    }
     let mut out = String::new();
     let mut rest = s;
     loop {
@@ -5342,6 +5399,112 @@ mod tests {
         assert!(stat_regular_source("source", &f_s).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude Code writes a command of one word without quotes (#343). Only a word that
+    /// a shell gives to `eval` as it is written counts.
+    #[test]
+    fn eval_takes_a_word_without_quotes() {
+        for word in [
+            "true",
+            "pwd",
+            "ls",
+            "./run.sh",
+            "/bin/date",
+            "a.b_c:d@e%f+g,h-i",
+            "./a=b",
+        ] {
+            let text = format!("{word} < /dev/null");
+            let want = Some((word.to_string(), " < /dev/null"));
+            assert_eq!(take_eval_arg(&text), want, "{word}");
+        }
+        for word in [
+            // expanded, split or not the whole argument
+            "~",
+            "~/x",
+            "a~",
+            "=ls",
+            "$A",
+            "a$b",
+            "`x`",
+            "a*",
+            "a?",
+            "[",
+            "a[1]",
+            "{a,b}",
+            "a\\b",
+            "a\"b",
+            "a'b'",
+            "a;b",
+            "a|b",
+            "a&b",
+            "a<b",
+            "a>b",
+            "(a)",
+            "#a",
+            "a#b",
+            "^a",
+            "!",
+            "é",
+            "a\tb",
+            "a\nb",
+            "",
+            // an assignment
+            "A=b",
+            "A+=b",
+            "1=b",
+            "a.b=c",
+            "A=",
+            // an option of `eval`
+            "-",
+            "--",
+            "-x",
+            // rush runs these in another way than zsh
+            "unset",
+            "%",
+            "%1",
+            "%%",
+            "..",
+            "run-help",
+            "which-command",
+            // a word that the shell reads for itself
+            "if",
+            "then",
+            "elif",
+            "else",
+            "fi",
+            "case",
+            "esac",
+            "for",
+            "while",
+            "until",
+            "do",
+            "done",
+            "in",
+            "function",
+            "select",
+            "time",
+            "coproc",
+            "repeat",
+            "foreach",
+            "end",
+            "nocorrect",
+            "declare",
+            "export",
+            "float",
+            "integer",
+            "local",
+            "readonly",
+            "typeset",
+        ] {
+            let text = format!("{word} < /dev/null");
+            assert_eq!(take_eval_arg(&text), None, "{word:?}");
+        }
+        let form = |eval: &str| format!("eval {eval} < /dev/null && pwd -P >| /tmp/c");
+        assert_eq!(parse_invocation(&form("true")).unwrap().command, "true");
+        for eval in ["ls -l", "ls 2>x", "a  b"] {
+            assert!(parse_invocation(&form(eval)).is_none(), "{eval}");
+        }
     }
 
     #[test]
