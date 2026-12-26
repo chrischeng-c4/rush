@@ -249,12 +249,35 @@ fn same_as_with_zsh(command: &str, env: &[(&str, &str)]) {
         let c = Case::new(&name);
         let mut env = env.to_vec();
         env.push(("SHELL", shell));
+        for name in ["m1", "m2"] {
+            fs::write(c.path(name), name).unwrap();
+        }
         let seen = c.agent(&c.request(command), &env);
         let trace = c.take("trace").unwrap_or_default();
         assert!(!trace.starts_with("bash\t"), "{command}: {trace}");
-        (trace, c.outcome(&seen), seen.stderr, c.take("ran.log"))
+        let (outcome, ran) = (c.outcome(&seen), c.take("ran.log"));
+        (trace, outcome, seen.stderr, ran, files(&c.fx.dir))
     });
     assert_eq!(bash, zsh, "{command}");
+}
+
+/// The files below a directory with their text, in the order of the names.
+fn files(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            let text = fs::read(&path).unwrap_or_default();
+            all.push((
+                path.display().to_string(),
+                String::from_utf8_lossy(&text).into_owned(),
+            ));
+        }
+    }
+    all.sort();
+    all
 }
 
 /// `return` in a file ends the file, in rush too.
@@ -1197,107 +1220,7 @@ fn a_pattern_gives_the_names_in_the_order_of_bash() {
     );
 }
 
-/// Runs a request in its own place, with the stand-in `rm`, in bash and in rush. Returns
-/// the route, and what the stand-in got from each.
-fn removed(command: &str, env: &[(&str, &str)]) -> (String, [Option<String>; 2], Outcome, Outcome) {
-    static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let c = Case::new(&format!(
-        "removed-{}",
-        CALLS.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(c.path("work/é"), "e").unwrap();
-    let request = c.request(command);
-    let bash = c.run("/bin/bash", &["-c", &request], env);
-    let want = c.outcome(&bash);
-    let of_bash = c.take("ran.log");
-    let _ = c.take("trace");
-    let rush = c.agent(&request, env);
-    let got = c.outcome(&rush);
-    let route = c.take("trace").unwrap_or_default();
-    (route, [of_bash, c.take("ran.log")], want, got)
-}
-
-/// A request that can delete is taken over only if all of it is written in forms that
-/// were compared with bash. Then each target is that of bash.
-#[test]
-fn a_deletion_in_forms_that_were_compared_is_taken_over() {
-    for command in [
-        "rm a.txt b.txt",
-        "rm *.txt",
-        "rm -f a*.txt lib*",
-        "v='a.txt b.txt'; rm $v",
-        "v=a.txt; rm \"$v\" \"${v}\" x$v",
-        "set -- a.txt 'b c'; rm \"$@\"; echo $# $1",
-        "for f in a.txt b.txt; do rm \"$f\"; done; echo $?",
-        "f() { rm \"$1\"; }; f a.txt",
-        "set -e; cd sub; rm -f x; echo done",
-        "if [ -f a.txt ]; then rm a.txt && echo gone; fi",
-        "d=sub; rm \"$d/a\" > out.log 2>&1; cat out.log",
-    ] {
-        for locale in LOCALES {
-            let (route, [bash, rush], want, got) = removed(command, &[("LC_ALL", locale)]);
-            assert_eq!(route, "rush\t\n", "{command}");
-            assert_eq!(rush, bash, "{command}");
-            assert_eq!(got, want, "{command}");
-        }
-    }
-}
-
-#[test]
-fn a_deletion_in_other_forms_is_run_as_with_zsh() {
-    for command in [
-        "v=a.txt; rm ${v/~/x}",
-        "v=a.txt; rm \"${v/a/\"b\"}\"",
-        "v=a.txt; rm \"${v%.txt}\"",
-        "rm ?",
-        "rm [!a-y].txt",
-        "v='?'; rm $v",
-        "rm $HOME/none",
-        "rm ~/none",
-        "rm \"$(echo a.txt)\"",
-        "rm x$((1+1))",
-        "for f in *.t?t; do rm $f; done",
-        "v=a; rm \"$v\"*",
-        "eval 'rm a.txt'",
-        "c=rm; $c a.txt",
-        "LC_ALL=C; rm a.txt",
-        "IFS=:; v=a.txt:b.txt; rm $v",
-        "case x in x) rm a.txt;; esac",
-        "rm a.txt <<X\ny\nX\n",
-        "read v; rm \"a$v\"",
-        "trap 'rm a.txt' EXIT",
-    ] {
-        same_as_with_zsh(command, &[]);
-    }
-    same_as_with_zsh("v=a.txt; rm $v", &[("IFS", "é")]);
-    // a command that is refused in a subshell lets the request go on, with another status
-    for command in [
-        "status=c; ( rm -f \"$v\" ) || rm a.txt",
-        "status=c; rm -f \"$v\" | cat; rm a.txt",
-        "status=c; rm -f \"$v\" & wait; rm a.txt",
-    ] {
-        same_as_with_zsh(command, &[]);
-    }
-    // bash stops at an assignment to a read-only variable
-    for command in [
-        "UID=b; rm a.txt",
-        "EUID=1; rm a.txt",
-        "PPID=1; rm a.txt",
-        "export UID=1; rm a.txt",
-        "for UID in a; do rm a.txt; done",
-        "readonly v=a; unset v; rm a.txt",
-        "status=c; readonly v=a; v=b; rm a.txt",
-    ] {
-        same_as_with_zsh(command, &[]);
-    }
-    // bash gives these a value itself
-    for name in ["0", "OPTIND", "GROUPS", "PS4", "OPTARG"] {
-        same_as_with_zsh(&format!("status=c; rm \"a.txt${name}\""), &[]);
-    }
-    same_as_with_zsh("GROUPS=b; status=c; rm \"$GROUPS\"", &[]);
-}
-
-/// Forms of other requests in which rush differs from bash.
+/// Forms in which rush differs from bash are not taken over.
 #[test]
 fn a_pattern_or_an_operation_that_differs_is_not_taken_over() {
     for command in [
@@ -1315,6 +1238,134 @@ fn a_pattern_or_an_operation_that_differs_is_not_taken_over() {
     }
     let env = [("LC_ALL", "C"), ("SEP", "é")];
     same_as_with_zsh("IFS=$SEP; v=aébéc; printf '<%s>' $v", &env);
+}
+
+/// A request that can delete takes the way of a request with zsh: the same status,
+/// targets and trash.
+#[test]
+fn a_deletion_is_run_as_with_zsh() {
+    for command in [
+        "rm a.txt b.txt",
+        "rm *.txt",
+        "v='a.txt b.txt'; rm $v",
+        "set -- a.txt 'b c'; rm \"$@\"; echo $# $1",
+        "for f in a.txt b.txt; do rm \"$f\"; done; echo $?",
+        "f() { rm \"$1\"; }; f a.txt",
+        "set -e; cd sub; rm -f x; echo done",
+        "d=..; rm \"$d/m1\" $d/m2",
+        "d=..; rm -f sub/a \"$d/m1\" a.txt \"$d/m2\"",
+        "set -- ../m1 ../m2; rm \"$@\"",
+        "for f in ../m1 ../m2; do rm $f; done",
+        "rm ../m[12]",
+        "rm ../m{1,2}",
+        "x=$(rm ../m1 ../m2)",
+        "rm ../m1 ../m2",
+        "status=1; rm ../m1",
+        "v=a.txt; rm ${v/~/x}",
+        "c=rm; $c ../m1",
+        "eval 'rm ../m1'",
+        "trap 'rm ../m1' EXIT",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
+}
+
+/// Each place of the syntax that can hold a command is looked at.
+#[test]
+fn a_deletion_in_any_place_is_run_as_with_zsh() {
+    // `status=1` cannot run in zsh, so a request that rush takes over differs
+    for command in [
+        "cat <<E\n$(rm ../m1)\nE",
+        "cat <<-E\n\t$(rm ../m1)\n\tE",
+        "cat <<E\n`rm ../m1`\nE",
+        "cat <<E\n${x:-$(rm ../m1)}\nE",
+        "{ cat; } <<E\n$(rm ../m1)\nE",
+        "cat <<< \"$(rm ../m1)\"",
+        "[[ $(rm ../m1) ]]",
+        "[[ -n $(rm ../m1) ]]",
+        "[[ x = $(rm ../m1) ]]",
+        "[[ ! $(rm ../m1) && x || $(rm ../m1) ]]",
+        "case $(rm ../m1) in *) :;; esac",
+        "case x in $(rm ../m1)) :;; esac",
+        "case x in x) rm ../m1;; esac",
+        "echo $(( $(rm ../m1) 1 ))",
+        "echo ${x:-$(rm ../m1)}",
+        "echo ${x:=$(rm ../m1)}",
+        "echo ${x:+$(rm ../m1)}",
+        "echo ${x:?$(rm ../m1)}",
+        "x=a; echo ${x#$(rm ../m1)}",
+        "x=a; echo ${x%$(rm ../m1)}",
+        "x=a; echo ${x/$(rm ../m1)/b}",
+        "x=a; echo ${x/a/$(rm ../m1)}",
+        "x=a; echo ${x:$(rm ../m1)}",
+        "x=a; echo ${x:0:$(rm ../m1)}",
+        "echo \"$(echo \"$(rm ../m1)\")\"",
+        "for i in $(rm ../m1); do :; done",
+        "for i in a; do rm ../m1; done",
+        "set -- a; for i do rm ../m1; done",
+        "while rm ../m1; do break; done",
+        "until rm ../m1; do break; done",
+        "if rm ../m1; then :; fi",
+        "if false; then :; elif rm ../m1; then :; fi",
+        "if false; then :; else rm ../m1; fi",
+        "{ rm ../m1; }",
+        "(rm ../m1)",
+        "f() { rm ../m1; }; f",
+        "cat() { rm ../m1; }; cat",
+        "echo a | rm ../m1",
+        "rm ../m1 & wait",
+        "true && rm ../m1",
+        "! rm ../m1",
+        "x=$(rm ../m1)",
+        "x=1 rm ../m1",
+        "echo a > \"$(rm ../m1)out\"",
+        "{ :; } > \"$(rm ../m1)out\"",
+        "f() { :; } > \"$(rm ../m1)out\"; f",
+        "v='$(rm ../m1)'; echo $((v))",
+        "x='a[$(rm ../m1)]'; unset \"$x\"",
+        // calls that are not of the function above
+        "rm ../m1; rm() { :; }",
+        "if false; then rm() { :; }; fi; rm ../m1",
+        "rm() { :; }; command rm ../m1",
+        "rm() { :; }; unset -f rm; rm ../m1",
+        "rm() { :; }; unset rm; rm ../m1",
+        // another `PATH` gives a name another program
+        "PATH=sub; ls",
+        "PATH=sub ls",
+        "export PATH=sub; ls",
+        "export PATH; ls",
+        "local PATH; ls",
+        "readonly PATH=sub; ls",
+        "unset PATH; ls",
+        "for PATH in sub; do ls; done",
+        "echo ${PATH:=sub}; ls",
+        "echo $((PATH=1)); ls",
+        "printf -v PATH sub; ls",
+        "o=-vPATH; printf $o sub; ls",
+        "read PATH; ls",
+        "n=PATH=sub; export $n; ls",
+        // options that write or run
+        "date 010100002001",
+        "date -s now",
+    ] {
+        same_as_with_zsh(&format!("status=1; {command}"), &[]);
+    }
+}
+
+/// The preamble of a request is looked at too.
+#[test]
+fn a_path_of_the_preamble_is_not_only_read() {
+    let c = Case::new("preamble-path");
+    for preamble in ["export PATH=sub:$PATH", "PATH=sub", "unset PATH"] {
+        let request = format!(
+            "{preamble} && eval 'status=1; ls' < /dev/null && pwd -P >| {}",
+            c.path("cwd")
+        );
+        let seen = c.agent(&request, &[]);
+        let trace = c.take("trace").unwrap_or_default();
+        assert!(!trace.starts_with("rush\t"), "{preamble}: {trace}");
+        assert_ne!(seen.code, Some(0), "{preamble}: {}", seen.stderr);
+    }
 }
 
 #[test]
@@ -1349,37 +1400,6 @@ fn a_command_of_one_word_without_quotes() {
             (seen.code, seen.stdout, c.take("ran.log"))
         });
         assert_eq!(plain, quoted, "{word}");
-    }
-}
-
-/// A deletion that rush runs itself is checked when it runs, target by target: what is
-/// outside the workspace goes to the trash.
-#[test]
-fn every_target_is_checked_when_the_deletion_runs() {
-    for command in [
-        "d=..; rm \"$d/m1\" $d/m2",
-        "d=..; rm -f sub/a \"$d/m1\" a.txt \"$d/m2\"",
-        "set -- ../m1 ../m2; rm \"$@\"",
-        "for f in ../m1 ../m2; do rm $f; done",
-        "rm ../m[12]",
-        "rm ../m{1,2}",
-        "x=$(rm ../m1 ../m2)",
-    ] {
-        let c = Case::new("targets");
-        for name in ["m1", "m2"] {
-            fs::write(c.path(name), name).unwrap();
-        }
-        let seen = c.agent(&c.request(command), &[]);
-        assert_eq!(seen.code, Some(0), "{command}: {}", seen.stderr);
-        assert_eq!(c.take("trace").as_deref(), Some("rush\t\n"), "{command}");
-        for name in ["m1", "m2"] {
-            let trashed = c.take(&format!("trash/{name}"));
-            assert_eq!(trashed.as_deref(), Some(name), "{command}: {}", seen.stderr);
-            assert_eq!(c.take(name), None, "{command}");
-        }
-        // no stand-in got a path outside the workspace
-        let ran = c.take("ran.log").unwrap_or_default();
-        assert!(!ran.contains("../"), "{command}: {ran}");
     }
 }
 
