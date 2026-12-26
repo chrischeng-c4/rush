@@ -1270,6 +1270,11 @@ fn a_deletion_in_other_forms_is_run_as_with_zsh() {
         same_as_with_zsh(command, &[]);
     }
     same_as_with_zsh("v=a.txt; rm $v", &[("IFS", "é")]);
+    // bash gives these a value itself
+    for name in ["0", "OPTIND", "GROUPS", "PS4", "TERM", "OPTARG"] {
+        same_as_with_zsh(&format!("status=c; rm \"a.txt${name}\""), &[]);
+    }
+    same_as_with_zsh("GROUPS=b; status=c; rm \"$GROUPS\"", &[]);
 }
 
 /// Forms of other requests in which rush differs from bash.
