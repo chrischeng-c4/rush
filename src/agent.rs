@@ -4374,6 +4374,7 @@ impl Certain {
                     Some(Some(a)) if a == "-p" || a == "-l" => true,
                     Some(Some(a)) => {
                         is_fixed_word(&args[first])
+                            && is_plain_text(a)
                             && parser::parse(a).is_ok_and(|code| self.program(&code))
                     }
                     Some(None) => false,
@@ -4414,9 +4415,8 @@ impl Certain {
 
     fn redirs(&self, redirs: &[Redirect]) -> bool {
         redirs.iter().all(|r| {
-            self.word(&r.word)
-                && r.here.as_ref().is_none_or(|w| self.word(&w.borrow()))
-                && (!self.guarded || is_fixed_word(&r.word))
+            // rush and bash can end a here-document at different lines
+            r.here.is_none() && self.word(&r.word) && (!self.guarded || is_fixed_word(&r.word))
         })
     }
 

@@ -1133,6 +1133,10 @@ fn bash_gets_only_a_request_that_is_certain() {
         ("", "set -- -v v \"$x\"; printf \"${u-$@}\""),
         ("", "command export v=$x; set -x; :"),
         ("", "command declare v=$x"),
+        (
+            "",
+            "set -f; trap \"cat <\"\"<\\\"a\\$x\\\"\na\\$x\n\\$y\na\" EXIT",
+        ),
         ("", "set -f; echo \"$\\\n(rm marker)\""),
         ("", "cat <<$\"E\"\nE\nrm marker\n$E"),
         ("", "set -f; echo $(cat <<'E'\n)\nrm marker\nE\n)"),
