@@ -27,15 +27,20 @@
 //! sandbox.
 
 mod remote;
+mod values;
+mod work;
+
+pub(crate) use values::{reads, Reads};
 
 use crate::ast::*;
 use crate::expand::{brace_check, expand_braces};
 use crate::parser;
 use remote::Host;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use values::{Seen, Values};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -443,6 +448,8 @@ struct Guard<'a> {
     runtime: bool,
     /// The command list can change the current directory before a command runs.
     moves: Cell<bool>,
+    /// As `moves`, but `eval` and `emulate -c` count only for what their strings do.
+    leaves: bool,
     /// The standard input of the commands, also in a block or a string.
     input: RefCell<Input>,
     depth: u32,
@@ -464,6 +471,8 @@ struct Guard<'a> {
     files_stay: bool,
     /// The files that `source` reads are judged with the list; `None`: they are not.
     sources: Option<Sources<'a>>,
+    /// What the command gives its variables.
+    values: Values<'a>,
 }
 
 /// What finds the files that a command list reads with `source` or `.`.
@@ -538,6 +547,30 @@ const SOURCE_MAX_FILES: u32 = 1000;
 const TRAVEL_MAX_DIRS: usize = 256;
 /// Command strings in command strings.
 const STRING_MAX_DEPTH: u32 = 4;
+
+/// How many `find -exec` can be one inside the other.
+const FIND_MAX_DEPTH: u32 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The judgements of command strings, for tests.
+    static LOOKS: Cell<usize> = const { Cell::new(0) };
+    /// The judgements of `find`, for tests.
+    static FINDS: Cell<usize> = const { Cell::new(0) };
+}
+
+thread_local! {
+    /// The judgement is in the second look of [`Guard::string_here`].
+    static ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+    static FIND_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The places at which the judgement asked about the directory. Where a first look
+    /// reaches none of them, the second one would have the same result.
+    static DIRECTORY: Cell<usize> = const { Cell::new(0) };
+}
+
+fn asks_for_the_directory() {
+    DIRECTORY.set(DIRECTORY.get() + 1);
+}
 const BRACE_MAX_WORDS: usize = 1000;
 
 type Parse = fn(&str) -> Result<Program, parser::ParseError>;
@@ -559,7 +592,14 @@ const THIS_SHELL: &[&str] = &[
     "{",
 ];
 
-impl List<'_> {
+impl<'a> List<'a> {
+    fn program(self) -> Option<&'a Program> {
+        match self {
+            List::Program(p) => Some(p),
+            List::Text(_) => None,
+        }
+    }
+
     /// Call `f` with the words of each simple command, and if it is in a function. For a
     /// text these are guesses: a word that could be a command starts one.
     fn commands(&self, f: &mut dyn FnMut(Words, bool)) {
@@ -1239,10 +1279,12 @@ impl<'a> Guard<'a> {
     fn first(list: List<'a>, unrun: bool) -> Guard<'a> {
         let cwd = std::env::current_dir().ok();
         let start = Travel::at(cwd.iter().cloned().collect(), false);
+        values::reset();
         Guard {
             cwd,
             runtime: false,
             moves: Cell::new(true),
+            leaves: list.program().is_some_and(leaves_dir),
             input: RefCell::default(),
             depth: 0,
             direct: true,
@@ -1252,6 +1294,7 @@ impl<'a> Guard<'a> {
             files: RefCell::new(None),
             files_stay: false,
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
+            values: Values::new(list.program(), None),
         }
     }
 
@@ -1261,6 +1304,7 @@ impl<'a> Guard<'a> {
             cwd: std::env::current_dir().ok(),
             runtime: true,
             moves: Cell::new(false),
+            leaves: false,
             input: RefCell::default(),
             depth: 0,
             direct: true,
@@ -1270,10 +1314,17 @@ impl<'a> Guard<'a> {
             files: RefCell::new(None),
             files_stay: false,
             sources: None,
+            values: Values::default(),
         }
     }
 
     fn words(&self, words: Words, indirect: bool) -> Verdict {
+        let cost = words
+            .iter()
+            .map(|w| work::WORD + w.as_ref().map_or(0, String::len));
+        if !work::charge(cost.sum()) {
+            return Verdict::Deny(work::TOO_LARGE.into());
+        }
         let mut v = self.program_words(words, indirect, false);
         // `env` has options whose value the first reading takes for the program. A
         // second reading knows them; both count, so that neither hides a command.
@@ -1436,7 +1487,7 @@ impl<'a> Guard<'a> {
             }
             "emulate" => match emulate_script(args) {
                 // zsh runs it, whatever the mode
-                Some(Some(script)) => self.string(script, true, parse_any, false),
+                Some(Some(script)) => self.string_here(script, true, parse_any),
                 Some(None) => Verdict::Opaque,
                 None => Verdict::Allow,
             },
@@ -1484,6 +1535,20 @@ impl<'a> Guard<'a> {
     }
 
     fn find(&self, args: Words) -> Verdict {
+        // each level judges what is behind it once more, so the time doubles with them
+        let depth = FIND_DEPTH.get();
+        if depth >= FIND_MAX_DEPTH {
+            return Verdict::Deny("too many levels of `find -exec' in `find -exec'".into());
+        }
+        #[cfg(test)]
+        FINDS.set(FINDS.get() + 1);
+        FIND_DEPTH.set(depth + 1);
+        let v = self.find_in(args);
+        FIND_DEPTH.set(depth);
+        v
+    }
+
+    fn find_in(&self, args: Words) -> Verdict {
         let mut v = Verdict::Allow;
         for (k, a) in args.iter().enumerate() {
             match a.as_deref() {
@@ -1509,6 +1574,10 @@ impl<'a> Guard<'a> {
                         Verdict::Opaque => Verdict::Allow,
                         other => other,
                     });
+                    // nothing is stricter, and the other places take as long
+                    if matches!(v, Verdict::Deny(_)) {
+                        return v;
+                    }
                 }
                 _ => {}
             }
@@ -1795,7 +1864,7 @@ impl<'a> Guard<'a> {
 
     /// `repo delete` and the delete mutations of `api graphql`.
     fn remote(&self, host: Host, args: Words) -> Verdict {
-        let judged = remote::judge(host, args, self.file_dir().as_deref());
+        let judged = remote::judge(host, args, self.read_dir().as_deref());
         if judged.unverified {
             self.unverified.set(Some(host));
         }
@@ -1811,6 +1880,12 @@ impl<'a> Guard<'a> {
         dir.filter(|_| self.runtime || self.files_stay || !self.moves.get())
     }
 
+    /// [`Self::file_dir`] for a check that reads from it.
+    fn read_dir(&self) -> Option<PathBuf> {
+        asks_for_the_directory();
+        self.file_dir()
+    }
+
     /// Judge with other places for the files that `gh`/`glab` read.
     fn with_files(&self, dir: Option<PathBuf>, judge: impl FnOnce() -> Verdict) -> Verdict {
         let saved = self.files.replace(Some(dir));
@@ -1823,7 +1898,7 @@ impl<'a> Guard<'a> {
     fn after_wrappers(&self, wrappers: Words, judge: impl FnOnce() -> Verdict) -> Verdict {
         match remote::env_chdir(wrappers) {
             Some(to) => {
-                let dir = match (to, self.file_dir()) {
+                let dir = match (to, self.read_dir()) {
                     (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
                     (to, _) => to
                         .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
@@ -1839,7 +1914,7 @@ impl<'a> Guard<'a> {
     fn whole(&self, prog: &Program) -> Verdict {
         let v = self.program(prog);
         match self.unverified.get() {
-            Some(host) => v.join(remote::written_in(host, prog, self.file_dir().as_deref())),
+            Some(host) => v.join(remote::written_in(host, prog, self.read_dir().as_deref())),
             None => v,
         }
     }
@@ -2116,6 +2191,8 @@ impl<'a> Guard<'a> {
             direct: self.direct,
             trap: self.trap,
         };
+        // a sourced file is found from the directory, and its verdict may be kept
+        asks_for_the_directory();
         if let Some(known) = sources.shared.verdicts.borrow().get(&key) {
             return known.clone();
         }
@@ -2130,6 +2207,7 @@ impl<'a> Guard<'a> {
             cwd: dir_there.cloned().or_else(|| self.cwd.clone()),
             runtime: false,
             moves: Cell::new(start.moves || source.list.as_ref().is_ok_and(changes_dir)),
+            leaves: start.moves || source.list.as_ref().is_ok_and(leaves_dir),
             input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
@@ -2142,6 +2220,8 @@ impl<'a> Guard<'a> {
                 called_elsewhere,
                 ..Sources::new(list, start, open, sources.shared.clone())
             }),
+            // not those of the command: the verdict is kept for the file
+            values: Values::new(list.program(), None),
         };
         let judged = match &source.list {
             Ok(prog) => inner.whole(prog),
@@ -2195,6 +2275,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: self.runtime,
             moves: Cell::new(true),
+            leaves: self.leaves || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth,
             direct: self.direct,
@@ -2205,6 +2286,7 @@ impl<'a> Guard<'a> {
             files: RefCell::new(Some(self.file_dir())),
             files_stay: true,
             sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
+            values: Values::new(None, Some(&self.values)),
         };
         let v = inner.program(prog);
         if let Some(host) = inner.unverified.get() {
@@ -2215,11 +2297,40 @@ impl<'a> Guard<'a> {
 
     /// A command string that another shell runs, or this one (`eval`).
     fn nested(&self, text: &str, this_shell: bool) -> Verdict {
-        self.string(text, this_shell, parser::parse, false)
+        self.string_here(text, this_shell, parser::parse)
+    }
+
+    /// A string that starts where the command is. After a `cd` that is another directory,
+    /// which only rush knows when it runs the command.
+    fn string_here(&self, text: &str, this_shell: bool, parse: Parse) -> Verdict {
+        // in such a look the directory is not known at any depth: two looks at each
+        // level would double with the depth
+        if ELSEWHERE.get() {
+            return self.string(text, this_shell, parse, true);
+        }
+        let asked = DIRECTORY.get();
+        let v = self.string(text, this_shell, parse, false);
+        let elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
+        if !(self.leaves || elsewhere) || matches!(v, Verdict::Deny(_)) || DIRECTORY.get() == asked
+        {
+            return v;
+        }
+        ELSEWHERE.set(true);
+        let moved = self.string(text, this_shell, parse, true);
+        ELSEWHERE.set(false);
+        v.join(match moved {
+            Verdict::Deny(why) => Verdict::Runtime(why),
+            moved => moved,
+        })
     }
 
     /// `moved`: the directory in which the string starts is not known.
     fn string(&self, text: &str, this_shell: bool, parse: Parse, moved: bool) -> Verdict {
+        if !work::charge(text.len()) {
+            return Verdict::Deny(work::TOO_LARGE.into());
+        }
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
@@ -2242,6 +2353,7 @@ impl<'a> Guard<'a> {
                             cwd: self.cwd.clone(),
                             runtime: false,
                             moves: Cell::new(true),
+                            leaves: true,
                             input: self.input.borrow().inside(),
                             depth: self.depth + 1,
                             direct: false,
@@ -2251,6 +2363,7 @@ impl<'a> Guard<'a> {
                             files: RefCell::new(None),
                             files_stay: false,
                             sources: Some(sources),
+                            values: Values::new(None, Some(&self.values)),
                         };
                         match inner.sourced_by(List::Text(text)) {
                             Verdict::Runtime(what) => Verdict::Deny(what),
@@ -2270,6 +2383,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(moved || changes_dir(prog)),
+            leaves: moved || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: false,
@@ -2287,6 +2401,7 @@ impl<'a> Guard<'a> {
                 .as_ref()
                 .filter(|_| this_shell)
                 .map(|s| s.within(list)),
+            values: Values::new(Some(prog), Some(&self.values)),
         };
         match inner.whole(prog) {
             Verdict::Runtime(what) => Verdict::Deny(format!(
@@ -2332,6 +2447,7 @@ impl<'a> Guard<'a> {
             cwd: self.cwd.clone(),
             runtime: false,
             moves: Cell::new(self.moves.get() || called_elsewhere || changes_dir(&prog)),
+            leaves: self.leaves || called_elsewhere || leaves_dir(&prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
             direct: self.direct,
@@ -2344,6 +2460,7 @@ impl<'a> Guard<'a> {
                 .sources
                 .as_ref()
                 .map(|s| s.within(List::Program(&prog))),
+            values: Values::default(),
         };
         match inner.whole(&prog) {
             Verdict::Opaque => Verdict::Allow,
@@ -2371,6 +2488,7 @@ impl<'a> Guard<'a> {
         }
         if !self.runtime {
             // what about an operand is known only when the command runs
+            asks_for_the_directory();
             let unknown = |op: &Option<String>| match op {
                 // a word that the shell can still change: a pattern, a brace, `~`, `=name`
                 Some(t) if t.contains(['*', '?', '[', ']', '{', '}', '~']) => Some("targets"),
@@ -2586,6 +2704,7 @@ impl<'a> Guard<'a> {
         let outer = self.input.take();
         let judge = |moved| self.string(&here.text, this_shell, parser::parse, moved);
         let mut v = judge(false);
+        asks_for_the_directory();
         if self.moves.get() && !matches!(v, Verdict::Deny(_)) {
             v = match judge(true) {
                 Verdict::Deny(why) if later => Verdict::Runtime(why),
@@ -2637,6 +2756,35 @@ impl<'a> Guard<'a> {
             v = v
                 .join(self.shell_of_input(&expanded))
                 .join(self.words(&expanded, false));
+        }
+        // in a trap, a value is known only when it runs
+        if !self.trap && words.contains(&None) {
+            // each reading is judged with the input of the command
+            let input = match &*self.input.borrow() {
+                Input::Here(here) => here.text.len(),
+                _ => 0,
+            };
+            let (readings, all) = self.values.readings(source, input);
+            for reading in readings {
+                let judged = self
+                    .shell_of_input(&reading)
+                    .join(self.words(&reading, false));
+                v = v.join(match judged {
+                    // the words are checked again when rush runs the command
+                    Verdict::Deny(why) => Verdict::Runtime(format!(
+                        "with a value that the command has for a variable, {why}"
+                    )),
+                    v => v,
+                });
+            }
+            // past a limit, only what a value can make a guarded command is denied
+            if !all && may_be_made(&self.values, source) {
+                v = v.join(Verdict::Runtime(
+                    "the command has too many combinations of variable values to check them all; \
+                     write the words literally"
+                        .into(),
+                ));
+            }
         }
         let mut respelled = false;
         let other: Vec<Option<String>> = source
@@ -2733,6 +2881,40 @@ fn changes_dir(p: &Program) -> bool {
             Some(None) => true,
             None => false,
         }
+    })
+}
+
+/// [`changes_dir`], but an `eval` or `emulate -c` with a literal string changes it only if
+/// the string does.
+fn leaves_dir(p: &Program) -> bool {
+    leaves_within(p, 0)
+}
+
+fn leaves_within(p: &Program, depth: u32) -> bool {
+    any_simple(p, &mut |words, _| {
+        let mut words = words.iter().map(literal);
+        let mut first = words.next();
+        while matches!(&first, Some(Some(n)) if THIS_SHELL.contains(&n.as_str())) {
+            first = words.by_ref().find(|w| !is_prefix_word(w));
+        }
+        let string = match first {
+            Some(Some(n)) if n == "eval" => words.collect::<Option<Vec<_>>>().map(|args| {
+                let skip = usize::from(args.first().is_some_and(|a| a == "--"));
+                args[skip..].join(" ")
+            }),
+            Some(Some(n)) if n == "emulate" => match emulate_script(&words.collect::<Vec<_>>()) {
+                Some(script) => script.clone(),
+                None => return false,
+            },
+            Some(Some(n)) => return changes_dir_name(&n) || matches!(n.as_str(), "." | "source"),
+            Some(None) => return true,
+            None => return false,
+        };
+        // past the depth that the guard reads, the directory counts as left
+        string.is_none_or(|s| {
+            depth >= STRING_MAX_DEPTH
+                || parse_any(&s).map_or(true, |p| leaves_within(&p, depth + 1))
+        })
     })
 }
 
@@ -2927,7 +3109,12 @@ fn syntax_reason(msg: &str) -> &str {
 /// The denial of [`deny_text`] with its cause. The message has fixed words only:
 /// nothing of the command is printed back.
 pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
-    let found = guarded_words(text)?;
+    let _judgement = work::Judgement::start();
+    let found = guarded_words(text);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    let found = found?;
     let (last, first) = found.split_last()?;
     let mut list = String::new();
     for (k, w) in first.iter().enumerate() {
@@ -2969,6 +3156,281 @@ pub fn deny_text(text: &str) -> Option<String> {
 /// The words for which [`deny_text`] blocks `text`: those of the text as written, or
 /// of the text with the quoting of a shell taken out. Each step only adds denials.
 fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
+    any_reading(text, true, |text| guarded_in(text, true))
+}
+
+/// [`deny_text`] without the other values of `${NAME:-word}`.
+pub fn denies_as_written(text: &str) -> bool {
+    let _judgement = work::Judgement::start();
+    any_reading(text, false, |text| guarded_in(text, true)).is_some() || work::over()
+}
+
+/// True if `set` has a word that a guarded command of several words needs, and `set` and
+/// `command` together are such a command with a word that `command` does not have. A rule
+/// whose words are all in `command` is for the check of the command itself.
+pub fn completes_command(set: &str, command: &str) -> bool {
+    let _judgement = work::Judgement::start();
+    if any_reading(set, true, |set| is_part(set).then_some(())).is_none() {
+        return work::over();
+    }
+    let own = RefCell::new(HashSet::new());
+    any_reading(command, true, |text| {
+        let mut own = own.borrow_mut();
+        own.extend(word_list(text).into_iter().map(String::from));
+        own.extend(plus_words(text).map(String::from));
+        None::<()>
+    });
+    let own = own.into_inner();
+    let combined = format!("{set} {command}");
+    any_reading(&combined, true, |text| {
+        adds_to_a_rule(text, |word| !own.contains(word)).then_some(())
+    })
+    .is_some()
+        || work::over()
+}
+
+/// True if the values can make a guarded command of the words of a command. For the
+/// commands that are not all judged: it reads each value once.
+fn may_be_made(values: &Values, source: &[Word]) -> bool {
+    let (own, others, names) = values.texts(source);
+    let mut from_values = seen_in(&others);
+    for name in names {
+        let Some(seen) = values.seen(name, seen_in) else {
+            return true;
+        };
+        from_values.guarded |= seen.guarded;
+        if !work::charge(seen.words.len() * work::WORD) {
+            return true;
+        }
+        from_values.words.extend(seen.words.iter().cloned());
+    }
+    if from_values.guarded {
+        return true;
+    }
+    if from_values.words.is_empty() {
+        return false;
+    }
+    let mut all = seen_in(&own).words;
+    all.extend(from_values.words.iter().cloned());
+    let all: HashSet<&str> = all.iter().map(String::as_str).collect();
+    let plus: Vec<&str> = all.get("+").into_iter().copied().collect();
+    let adds = |word: &str| from_values.words.contains(word);
+    rule_added(MULTI_WORD, &all, &plus, adds) || rule_added(OTHER_FORMS, &all, &plus, adds)
+}
+
+/// The words of `text` that a rule can need. `+`, `:` and `~f` stand for a `+ref`, a
+/// `:ref` and short options with `f` in them.
+///
+/// Names of mutations are many. One that no rule writes out is left out if every host that
+/// takes it for a removal has such a name already.
+fn seen_in(text: &str) -> Seen {
+    let words = RefCell::new(HashSet::new());
+    any_reading(text, true, |text| {
+        let mut words = words.borrow_mut();
+        for word in word_list(text) {
+            let written = is_written(word) || word.eq_ignore_ascii_case("delete");
+            let new_host = || {
+                [Host::GitHub, Host::GitLab].into_iter().any(|host| {
+                    host.deletes(word) && !words.iter().any(|w: &String| host.deletes(w))
+                })
+            };
+            if written || new_host() {
+                words.insert(word.to_string());
+            }
+        }
+        if has_plus_word(text) {
+            words.insert("+".to_string());
+        }
+        for word in text.split_whitespace() {
+            let word = word.trim_start_matches(['\'', '"']);
+            if word.len() > 1 && word.starts_with(':') {
+                words.insert(":".to_string());
+            } else if word.starts_with('-') && !word.starts_with("--") {
+                for c in ['f', 'd', 'D'] {
+                    if word.contains(c) {
+                        words.insert(format!("~{c}"));
+                    }
+                }
+            }
+        }
+        None::<()>
+    });
+    Seen {
+        guarded: any_reading(text, true, |text| guarded_in(text, true)).is_some(),
+        words: words.into_inner(),
+    }
+}
+
+/// What one word of a rule can be.
+#[derive(Clone, Copy)]
+enum Need {
+    Word(&'static str),
+    /// A long option of `git`, also when it is cut short.
+    Long(&'static str),
+    AnyCase(&'static str),
+    /// A `+ref`.
+    Plus,
+    /// A mark of [`seen_in`].
+    Mark(&'static str),
+    Deletes(Host),
+}
+
+/// The rules of several words in [`guarded_in`]: a text is one of these commands if it has
+/// a word for each part. `multi_word_rules_are_those_of_guarded_in` keeps the two alike.
+const MULTI_WORD: &[&[&[Need]]] = {
+    use Need::{AnyCase, Deletes, Long, Plus, Word};
+    const GIT: &[Need] = &[Word("git")];
+    const FORCE: &[Need] = &[Word("-f"), Long("force")];
+    const YES: &[Need] = &[Word("--yes"), Word("-y"), Word("--confirm")];
+    &[
+        &[
+            &[Word("find")],
+            &[
+                Word("-delete"),
+                Word("-exec"),
+                Word("-execdir"),
+                Word("-ok"),
+                Word("-okdir"),
+            ],
+        ],
+        &[GIT, &[Long("hard"), Word("clean")]],
+        &[
+            GIT,
+            &[Word("push")],
+            &[
+                Long("force"),
+                Word("-f"),
+                Long("force-with-lease"),
+                Long("delete"),
+                Word("-d"),
+                Long("mirror"),
+                Long("prune"),
+                Plus,
+            ],
+        ],
+        &[GIT, &[Word("checkout")], FORCE],
+        &[GIT, &[Word("branch")], &[Word("-D")]],
+        &[
+            GIT,
+            &[Word("switch")],
+            &[Long("discard-changes"), Word("-f"), Long("force")],
+        ],
+        &[GIT, &[Word("worktree")], &[Word("remove")], FORCE],
+        &[
+            &[Word("gh")],
+            &[Word("api")],
+            &[Word("DELETE")],
+            &[Word("-X"), Word("-XDELETE"), Word("--method")],
+        ],
+        &[
+            &[Word("glab")],
+            &[Word("api")],
+            &[AnyCase("DELETE"), AnyCase("-XDELETE")],
+            &[Word("-X"), Word("--method"), AnyCase("-XDELETE")],
+        ],
+        &[&[Word("gh")], &[Word("repo")], &[Word("delete")], YES],
+        &[
+            &[Word("glab")],
+            &[Word("repo"), Word("project")],
+            &[Word("delete")],
+            YES,
+        ],
+        &[
+            &[Word("gh")],
+            &[Word("graphql")],
+            &[Word("mutation")],
+            &[Deletes(Host::GitHub)],
+        ],
+        &[
+            &[Word("glab")],
+            &[Word("graphql")],
+            &[Word("mutation")],
+            &[Deletes(Host::GitLab)],
+        ],
+    ]
+};
+
+/// Forms that the check of the words denies and that are not in [`MULTI_WORD`].
+const OTHER_FORMS: &[&[&[Need]]] = {
+    use Need::{AnyCase, Long, Mark, Word};
+    const GIT: &[Need] = &[Word("git")];
+    &[
+        &[GIT, &[Word("push")], &[Mark("~f"), Mark("~d"), Mark(":")]],
+        &[GIT, &[Word("checkout")], &[Mark("~f")]],
+        &[GIT, &[Word("switch")], &[Mark("~f")]],
+        &[GIT, &[Word("worktree")], &[Word("remove")], &[Mark("~f")]],
+        &[GIT, &[Word("branch")], &[Mark("~D")]],
+        &[
+            GIT,
+            &[Word("branch")],
+            &[Mark("~d"), Long("delete")],
+            &[Mark("~f"), Long("force")],
+        ],
+        &[
+            &[Word("gh")],
+            &[Word("api")],
+            &[AnyCase("DELETE"), AnyCase("-XDELETE")],
+            &[Word("-X"), Word("--method"), AnyCase("-XDELETE")],
+        ],
+    ]
+};
+
+/// True if `text` has all the words of a rule, and `adds` is true for one of them.
+fn adds_to_a_rule(text: &str, adds: impl Fn(&str) -> bool) -> bool {
+    let words: HashSet<&str> = word_list(text).into_iter().collect();
+    let plus: Vec<&str> = plus_words(text).collect();
+    rule_added(MULTI_WORD, &words, &plus, adds)
+}
+
+fn rule_added(
+    rules: &[&[&[Need]]],
+    words: &HashSet<&str>,
+    plus: &[&str],
+    adds: impl Fn(&str) -> bool,
+) -> bool {
+    rules.iter().any(|rule| {
+        let mut added = false;
+        let all = rule.iter().all(|part| {
+            let mut found = false;
+            for need in part.iter() {
+                let mut take = |word: &str| {
+                    found = true;
+                    added |= adds(word);
+                };
+                match need {
+                    Need::Word(w) => words.get(w).into_iter().for_each(|w| take(w)),
+                    Need::Long(name) => words
+                        .iter()
+                        .filter(|w| git_long(w, name))
+                        .for_each(|w| take(w)),
+                    Need::AnyCase(name) => words
+                        .iter()
+                        .filter(|w| w.eq_ignore_ascii_case(name))
+                        .for_each(|w| take(w)),
+                    Need::Plus => plus.iter().for_each(|w| take(w)),
+                    Need::Mark(mark) => words.get(mark).into_iter().for_each(|w| take(w)),
+                    Need::Deletes(host) => words
+                        .iter()
+                        .filter(|w| host.deletes(w))
+                        .for_each(|w| take(w)),
+                }
+            }
+            found
+        });
+        all && added
+    })
+}
+
+/// The first result of `f` for the ways in which `text` can be read.
+fn any_reading<T>(text: &str, defaults: bool, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    // each way of reading is work, and nothing is read past the limit
+    let guarded_in = |text: &str| {
+        if !work::charge(text.len()) {
+            return None;
+        }
+        let other = || f(&other_values(text).filter(|_| defaults)?);
+        f(text).or_else(other)
+    };
     guarded_in(text).or_else(|| {
         if !text.contains(['\\', '\'', '"', '$', '`']) {
             return None;
@@ -2979,6 +3441,39 @@ fn guarded_words(text: &str) -> Option<Vec<&'static str>> {
             .flat_map(|d| [(d, false), (d, true)])
             .find_map(|(decode, empty)| guarded_in(&unquoted(&joined, decode, empty)))
     })
+}
+
+/// `text` with a blank for the `-` of `${NAME:-word}` and `${NAME-word}`, which would be
+/// read as a part of the word. The other signs, as in `${NAME:=word}`, are never one.
+fn other_values(text: &str) -> Option<String> {
+    let mut rest = &text[text.find("${")?..];
+    let mut out = text[..text.len() - rest.len()].to_string();
+    let mut any = false;
+    while let Some(at) = rest.find("${") {
+        let name = &rest[at + 2..];
+        // the name can have flags before it (`(L)`) and an index behind it
+        let end = name.find(|c: char| !c.is_ascii_alphanumeric() && !"_()[]@*#!?=~^".contains(c));
+        let (name, tail) = name.split_at(end.unwrap_or(name.len()));
+        out.push_str(&rest[..at + 2]);
+        out.push_str(name);
+        rest = match tail.strip_prefix(":-").or_else(|| tail.strip_prefix('-')) {
+            Some(word) => {
+                any = true;
+                out.push(' ');
+                word
+            }
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    // `${${A}:-word}`, `${a[$i]:-word}`
+    for end in ["}:-", "]:-"] {
+        if out.contains(end) {
+            any = true;
+            out = out.replace(end, " ");
+        }
+    }
+    any.then_some(out)
 }
 
 /// Which backslash escapes [`unquoted`] turns into their characters.
@@ -3114,21 +3609,95 @@ fn escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<char> {
 }
 
 /// The rules for one reading of a text.
-fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+fn word_list(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// A `+ref` for `git push`.
+fn has_plus_word(text: &str) -> bool {
+    plus_words(text).next().is_some()
+}
+
+fn plus_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|w| w.trim_start_matches(['\'', '"']))
+        .filter(|w| w.starts_with('+'))
+}
+
+/// A word that a rule of several words in [`guarded_in`] can need.
+fn is_part(text: &str) -> bool {
+    is_written(text)
+        || word_list(text)
+            .into_iter()
+            .any(|w| Host::GitHub.deletes(w) || Host::GitLab.deletes(w))
+}
+
+/// The words of [`is_part`] that the rules write out: all but the names of mutations.
+fn is_written(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "find",
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "git",
+        "clean",
+        "push",
+        "-f",
+        "-d",
+        "-D",
+        "checkout",
+        "branch",
+        "switch",
+        "worktree",
+        "remove",
+        "gh",
+        "glab",
+        "api",
+        "-X",
+        "-XDELETE",
+        "--method",
+        "repo",
+        "project",
+        "-y",
+        "--yes",
+        "--confirm",
+        "graphql",
+        "mutation",
+    ];
+    const LONG: &[&str] = &[
+        "hard",
+        "force",
+        "force-with-lease",
+        "delete",
+        "mirror",
+        "prune",
+        "discard-changes",
+    ];
+    has_plus_word(text)
+        || word_list(text).into_iter().any(|w| {
+            WORDS.contains(&w)
+                || LONG.iter().any(|name| git_long(w, name))
+                || w.eq_ignore_ascii_case("-XDELETE")
+        })
+}
+
+/// `singles`: also the words that are guarded by themselves.
+fn guarded_in(text: &str, singles: bool) -> Option<Vec<&'static str>> {
+    let words = word_list(text);
     let has = |w: &str| words.contains(&w);
     let long = |name: &str| words.iter().any(|w| git_long(w, name));
     let found = ["rm", "rmdir", "unlink", "sudo", "doas", "dd", "diskutil"]
         .iter()
-        .find(|w| has(w))
+        .find(|w| singles && has(w))
         .map(|w| vec![*w])
         .or_else(|| {
             words
                 .iter()
-                .any(|w| w.starts_with("mkfs"))
+                .any(|w| singles && w.starts_with("mkfs"))
                 .then(|| vec!["mkfs*"])
         })
         .or_else(|| {
@@ -3149,9 +3718,7 @@ fn guarded_in(text: &str) -> Option<Vec<&'static str>> {
                             || has("-d")
                             || long("mirror")
                             || long("prune")
-                            || text
-                                .split_whitespace()
-                                .any(|w| w.trim_start_matches(['\'', '"']).starts_with('+'))))
+                            || has_plus_word(text)))
                     || (has("checkout") && (has("-f") || long("force")))
                     || (has("branch") && has("-D"))
                     || (has("switch") && (long("discard-changes") || has("-f") || long("force")))
@@ -3238,6 +3805,7 @@ pub fn check_source(prog: &Program) -> Verdict {
 /// The check of a command that rush cannot parse, so that another shell gets it: its
 /// own text, and the files that it reads.
 pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
+    let _judgement = work::Judgement::start();
     let why = deny_unread(text, Unread::Syntax(msg)).or_else(|| deny_pipe(text, msg));
     if why.is_some() {
         return why;
@@ -3246,8 +3814,15 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
     if !list.reads_files() {
         return None;
     }
-    remote::new_judgement();
-    match Guard::first(list, false).sourced_by(list) {
+    let judge = || {
+        remote::new_judgement();
+        Guard::first(list, false).sourced_by(list)
+    };
+    let judged = values::second_look(judge);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    match judged {
         Verdict::Deny(why) => Some(why),
         Verdict::Runtime(what) => Some(format!(
             "{what}, and the command has syntax that rush cannot read ({}), so the guard cannot check it when it runs",
@@ -3258,9 +3833,24 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
 }
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
+    let _judgement = work::Judgement::start();
+    // the caller of `check_source` takes a `Runtime` for an `Allow`
+    let verdict = if unrun {
+        values::without(|| judge(prog, true))
+    } else {
+        values::second_look(|| judge(prog, false))
+    };
+    if work::over() {
+        return Verdict::Deny(work::TOO_LARGE.into());
+    }
+    verdict
+}
+
+fn judge(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));
+    g.leaves = leaves_dir(prog);
     if unrun {
         // the caller of `check_source` looks at the files that the file reads
         g.sources = None;
@@ -3382,7 +3972,12 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
         return ArgvAction::Allow;
     }
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
-    match Guard::at_run().words(&words, false) {
+    let _judgement = work::Judgement::start();
+    let verdict = Guard::at_run().words(&words, false);
+    if work::over() {
+        return ArgvAction::Deny(work::TOO_LARGE.into());
+    }
+    match verdict {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
         Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
@@ -3413,7 +4008,12 @@ pub fn runs_input(argv: &[String]) -> bool {
 /// The check of the here-document that such a shell is about to read, after expansion.
 pub fn deny_input(text: &str) -> Option<String> {
     remote::new_judgement();
-    match Guard::at_run().nested(text, false) {
+    let _judgement = work::Judgement::start();
+    let verdict = Guard::at_run().nested(text, false);
+    if work::over() {
+        return Some(work::TOO_LARGE.into());
+    }
+    match verdict {
         Verdict::Deny(reason) => Some(reason),
         _ => None,
     }
@@ -3421,6 +4021,96 @@ pub fn deny_input(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Every word that a rule writes out stays beside a name of a mutation.
+    #[test]
+    fn a_word_of_a_rule_is_not_dropped_for_a_name_of_a_mutation() {
+        use super::Need;
+        for part in super::MULTI_WORD
+            .iter()
+            .chain(super::OTHER_FORMS)
+            .flat_map(|rule| rule.iter())
+        {
+            for need in part.iter() {
+                let written = match need {
+                    Need::Word(w) => vec![w.to_string()],
+                    Need::Long(name) => vec![format!("--{name}")],
+                    Need::AnyCase(name) => vec![name.to_string(), name.to_ascii_lowercase()],
+                    Need::Plus | Need::Mark(_) | Need::Deletes(_) => Vec::new(),
+                };
+                for word in written {
+                    let seen = super::seen_in(&format!("deleteRef {word}"));
+                    assert!(seen.words.contains(&word), "{word}");
+                }
+            }
+        }
+    }
+
+    /// A name that stands for others does so only on the hosts that know it.
+    #[test]
+    fn each_host_keeps_a_name_of_a_mutation() {
+        let seen = super::seen_in("projectDestroy deleteRef");
+        assert!(seen.words.contains("deleteRef"), "{:?}", seen.words);
+        let seen = super::seen_in("deleteRef projectDestroy");
+        assert!(seen.words.contains("deleteRef"), "{:?}", seen.words);
+        assert_eq!(seen.words.len(), 1, "{:?}", seen.words);
+    }
+
+    /// After a long loop, a command that is not small is judged by the words alone.
+    #[test]
+    fn a_name_of_a_mutation_before_a_word_of_a_rule_still_denies() {
+        let pkgs: String = (0..40).map(|n| format!(" pkg{n}")).collect();
+        let fill = format!(
+            "for p in{pkgs}; do\n{}done\n",
+            "git -C \"$p\" status \"$p/src\"\n".repeat(90)
+        );
+        let pad: String = (0..34).map(|n| format!(" r{n}")).collect();
+        for command in [
+            format!("A=deleteRef; A=--delete; git push $A origin main{pad}"),
+            format!("m=deleteRef; m=DELETE; gh api -X $m repos/o/r{pad}"),
+            format!("v=deleteRef; v=delete; gh repo $v o/r --yes{pad}"),
+            format!("A=deleteRef; A=-XDELETE; gh api $A repos/o/r{pad}"),
+            format!("A=deleteRef; A=--delete; git branch $A --force old{pad}"),
+            format!("for m in deleteRef DELETE; do gh api -X $m repos/o/r{pad}; done"),
+        ] {
+            let program = crate::parser::parse(&format!("{fill}{command}")).unwrap();
+            let verdict = super::check(&program);
+            assert!(
+                matches!(
+                    verdict,
+                    super::Verdict::Deny(_) | super::Verdict::Runtime(_)
+                ),
+                "{command}: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_word_rules_are_those_of_guarded_in() {
+        let words = "find -delete -exec git hard --force -f clean push --delete -d --mirror \
+            --prune checkout branch -D switch --discard-changes worktree remove +main gh glab \
+            api DELETE delete -X -XDELETE --method repo project --yes graphql mutation \
+            deleteRepository projectDestroy";
+        let words: Vec<&str> = words.split_whitespace().collect();
+        // no rule needs more than four words
+        let mut texts = vec![(String::new(), 0)];
+        for _ in 0..4 {
+            texts = texts
+                .iter()
+                .flat_map(|(text, from)| {
+                    let more = words.iter().enumerate().skip(*from);
+                    more.map(move |(at, word)| (format!("{text} {word}"), at + 1))
+                })
+                .collect();
+            for (text, _) in &texts {
+                assert_eq!(
+                    super::guarded_in(text, false).is_some(),
+                    super::adds_to_a_rule(text, |_| true),
+                    "{text}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::parser::parse;
 
@@ -3653,6 +4343,7 @@ mod tests {
             cwd: Some(cwd.to_path_buf()),
             runtime: true,
             moves: Cell::new(false),
+            leaves: false,
             input: RefCell::default(),
             depth: 0,
             direct: true,
@@ -3662,6 +4353,7 @@ mod tests {
             files: RefCell::new(None),
             files_stay: false,
             sources: None,
+            values: Values::default(),
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
