@@ -4256,6 +4256,7 @@ pub(crate) fn execute_rush_prog(
             let _ = sh.set_var("OLDPWD", here);
         }
     } else {
+        sh.opts.collate_glob = true;
         sh.arg0 = shell.to_string();
         // bash sets it, and does not take it from the environment
         if sh.get_var("IFS").is_none() {

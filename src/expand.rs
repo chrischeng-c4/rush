@@ -273,7 +273,7 @@ impl Shell {
             nocase: self.opts.nocase_glob,
         };
         let mut names = pattern::glob(pat, read);
-        if self.opts.zsh {
+        if self.opts.zsh || self.opts.collate_glob {
             zsh::sort_glob(&mut names, &get, self.opts.numeric_glob_sort);
         }
         names

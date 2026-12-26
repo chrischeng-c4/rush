@@ -68,6 +68,9 @@ pub struct Opts {
     /// Snapshot options used only while expanding pathnames.
     pub nocase_glob: bool,
     pub numeric_glob_sort: bool,
+    /// A request of bash: the names that a pattern matches are in the order of the
+    /// locale, as bash and zsh sort them.
+    pub collate_glob: bool,
     /// Match macOS `/bin/sh` builtin `echo` (POSIX/XSI mode: no `-n`/`-e`/`-E` flag
     /// parsing, interprets `\a \b \c \f \n \r \t \v \\ \0NNN \xHH`).
     pub sh_echo: bool,
