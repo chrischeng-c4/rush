@@ -73,8 +73,62 @@ pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     Some((w.to_string(), &s[end..]))
 }
 
-/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
+/// The argument of `eval` without quotes, as Claude Code writes `true` or `pwd`. The shell
+/// gives such a word to `eval` as it is written. A space is after it, and the caller checks
+/// what follows.
+fn take_bare_word(s: &str) -> Option<(String, &str)> {
+    // a shell reads these for itself; `eval if` or `eval time` is no plain command
+    const RESERVED: &[&str] = &[
+        "case",
+        "coproc",
+        "declare",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "end",
+        "esac",
+        "export",
+        "fi",
+        "float",
+        "for",
+        "foreach",
+        "function",
+        "if",
+        "in",
+        "integer",
+        "local",
+        "nocorrect",
+        "readonly",
+        "repeat",
+        "select",
+        "then",
+        "time",
+        "typeset",
+        "until",
+        "while",
+    ];
+    let (word, rest) = s.split_at(s.find(' ')?);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:@%+,-=".contains(&b);
+    // `A=b` sets a variable (zsh also takes `1=b` and `a.b=c`), a path with `=` does not
+    let assigns = word
+        .split_once('=')
+        .is_some_and(|(name, _)| !name.contains('/'));
+    // `-x` is an option of `eval`, and `=x` is the file of a program in zsh
+    let known = word.bytes().all(plain)
+        && !word.starts_with(['-', '='])
+        && !word.is_empty()
+        && !assigns
+        && !RESERVED.contains(&word);
+    known.then(|| (word.to_string(), rest))
+}
+
+/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`, or one plain
+/// word.
 pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+    if !s.starts_with('\'') {
+        return take_bare_word(s);
+    }
     let mut out = String::new();
     let mut rest = s;
     loop {

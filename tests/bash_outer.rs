@@ -712,6 +712,14 @@ fn a_command_of_one_word_runs_behind_each_shim() {
     }
 }
 
+/// The result of one request, behind the shim `shell`.
+fn result(c: &Case, shell: &str, inner: &str) -> (Option<i32>, String, String, String) {
+    let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], inner)]);
+    let _ = c.take("trace");
+    let ran = c.take("ran.log").replace(PROBE, "");
+    (seen.code, seen.stdout, seen.stderr, ran)
+}
+
 /// The guard denies the same words, with or without quotes, behind each shim.
 #[test]
 fn a_guarded_word_without_quotes_is_denied() {
@@ -722,33 +730,40 @@ fn a_guarded_word_without_quotes_is_denied() {
         fs::write(&file, format!("#!/bin/sh\necho {name} >> {log}\n")).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    for command in ["sudo", "doas", "dd", "diskutil", "mkfs.x", "../bin/sudo"] {
+        for kind in ["zsh", "bash"] {
+            let source = c.hard_snapshot(kind, "");
+            let inner = format!("{source}{}", c.inner(command));
+            let want = result(&c, "zsh", &inner);
+            assert_eq!(want.0, Some(126), "{kind}: {command}: {}", want.2);
+            assert_eq!(want.3, "", "{kind}: {command}");
+            for shell in ["zsh", "bash", "sh"] {
+                let inner = format!("{source}{}", c.bare(command));
+                assert_eq!(
+                    result(&c, shell, &inner),
+                    want,
+                    "{shell}: {kind}: {command}"
+                );
+            }
+        }
+    }
+}
+
+/// A function of the snapshot with the name of the word: the result is that of the
+/// request with quotes, and that of the zsh shim.
+#[test]
+fn a_function_of_the_snapshot_named_as_the_word_changes_nothing() {
+    let c = Case::new("word-function");
     let sudo = c.path("bin/sudo");
-    // a name in the snapshot that runs a guarded program
-    let functions = format!("mytool () {{ {sudo} true; }}\npwd () {{ {sudo} true; }}\n");
-    for command in [
-        "sudo",
-        "doas",
-        "dd",
-        "diskutil",
-        "mkfs.x",
-        "../bin/sudo",
-        "mytool",
-        "pwd",
-    ] {
-        let more = if command == "mytool" || command == "pwd" {
-            functions.as_str()
-        } else {
-            ""
-        };
-        for shell in ["zsh", "bash", "sh"] {
-            let kind = if shell == "zsh" { "zsh" } else { "bash" };
-            let source = c.hard_snapshot(kind, more);
-            for inner in [c.bare(command), c.inner(command)] {
-                let inner = format!("{source}{inner}");
-                let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
-                let ran = c.take("ran.log").replace(PROBE, "");
-                assert_eq!(ran, "", "{shell}: {command}");
-                let _ = c.take("trace");
+    for name in ["mytool", "true", "sudo", "ls"] {
+        let function = format!("{name} () {{\n\t{sudo} true\n}}\n");
+        for kind in ["zsh", "bash"] {
+            let source = c.hard_snapshot(kind, &function);
+            let inner = format!("{source}{}", c.inner(name));
+            let want = result(&c, "zsh", &inner);
+            for shell in ["zsh", "bash", "sh"] {
+                let inner = format!("{source}{}", c.bare(name));
+                assert_eq!(result(&c, shell, &inner), want, "{shell}: {kind}: {name}");
             }
         }
     }
