@@ -3686,7 +3686,10 @@ impl Check<'_> {
                     if matches!(pe.op, ParamOp::Assign { .. }) {
                         self.lit_vars.borrow_mut().insert(pe.name.clone(), None);
                     }
-                    check_positional_op(pe, Dialect::Zsh, names_ifs(self.text))?;
+                    // `IFS` is looked for only here: most parameters are not `$@` or `$*`
+                    if matches!(pe.name.as_str(), "@" | "*") {
+                        check_positional_op(pe, Dialect::Zsh, names_ifs(self.text))?;
+                    }
                     self.param_word(&pe.op, quoted)?;
                 }
             }
