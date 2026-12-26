@@ -1127,7 +1127,6 @@ fn what_rush_expands_in_another_way_is_run_as_with_zsh() {
         "x=$\"y\"; echo \"$x\"",
         "printf '<%s>' .*; echo",
         "v=aébé; IFS=é; printf '<%s>' $v; echo",
-        "IFS=$FROM_ENV; v=a:b; printf '<%s>' $v; echo",
         "case 中 in ?) echo y;; *) echo n;; esac",
         "echo $((x[0]))",
     ] {

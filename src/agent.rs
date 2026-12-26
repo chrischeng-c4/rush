@@ -3928,6 +3928,14 @@ fn check_bash_request(prog: &Program, parsed: &Invocation) -> Reason {
     if parsed.command.ends_with('\\') {
         return Err("a backslash at the end differs in bash".into());
     }
+    // within double quotes, bash removes a backslash of a backquoted command differently
+    if parsed.command.contains('`') && parsed.command.contains("\\\"") {
+        return Err("escaped quotes in backquotes can differ in bash".into());
+    }
+    // characters of several bytes in `IFS` split by bytes in the C locale of bash
+    if parsed.command.contains("IFS") && !parsed.command.is_ascii() {
+        return Err("`IFS' with other than ASCII can differ in bash".into());
+    }
     check_plain_preamble(&parsed.preamble)?;
     // rush's `cd` does not search `CDPATH`, or start from a `PWD` with a symlink, as
     // the `cd` of bash does
@@ -4692,6 +4700,9 @@ fn check_dialect_pipeline(
         if dialect == Dialect::Zsh && multios(redirs, i > 0, i + 1 < pl.cmds.len()) {
             return Err("zsh MULTIOS".into());
         }
+        if state.request {
+            check_request_redirs(redirs)?;
+        }
         for r in redirs {
             if dialect == Dialect::Sh
                 && matches!(
@@ -4825,27 +4836,70 @@ fn is_digits(s: &str) -> bool {
 }
 
 /// A format that is in the command, with conversions that rush and bash have.
-fn plain_request_printf(args: &[Word]) -> bool {
-    let mut args = args.iter().map(literal);
+fn plain_request_printf(words: &[Word]) -> bool {
+    let mut args = words.iter().map(literal).enumerate();
     let format = match args.next() {
-        Some(Some(a)) if a == "--" => args.next().flatten(),
-        Some(Some(a)) if !a.starts_with('-') => Some(a),
+        Some((_, Some(a))) if a == "--" => args.next().and_then(|(i, a)| Some((i, a?))),
+        Some((i, Some(a))) if !a.starts_with('-') => Some((i, a)),
         _ => None,
     };
-    let Some(format) = format else {
+    let Some((at, format)) = format else {
         return false;
     };
+    let (mut counts, mut number) = (false, false);
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
             continue;
         }
-        match chars.find(|c| !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9')) {
-            Some(c) if "%sdiouxXfeEgGcb".contains(c) => {}
+        let conversion = chars.find(|c| {
+            // a width or a precision counts bytes in bash
+            counts |= matches!(c, '.' | '1'..='9');
+            !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9')
+        });
+        match conversion {
+            Some('%' | 's') => {}
+            // bash 3.2 writes the first byte
+            Some('c') => counts = true,
+            Some(c) if "diouxXfeEgG".contains(c) => number = true,
             _ => return false,
         }
     }
-    true
+    let mut values = words[at + 1..].iter();
+    // bash and rush read other text as a number in different ways
+    if number {
+        return values.all(|w| literal(w).is_some_and(|a| is_fixed_word(w) && is_number(&a)));
+    }
+    !counts || values.all(|w| literal(w).is_some_and(|a| is_fixed_word(w) && a.is_ascii()))
+}
+
+/// A decimal number as bash and rush both read it.
+fn is_number(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    is_digits(s) && s.len() < 10 && (s == "0" || !s.starts_with('0'))
+}
+
+/// A status or a count: a number, `$?` or `$#`.
+fn is_plain_count(w: &Word) -> bool {
+    let numeric = |p: &Part| matches!(p, Part::Param(pe) if matches!(pe.name.as_str(), "?" | "#") && matches!(pe.op, ParamOp::Plain));
+    match &w[..] {
+        [Part::DQ(inner)] => matches!(&inner[..], [p] if numeric(p)),
+        [p] if numeric(p) => true,
+        _ => literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-')),
+    }
+}
+
+/// `echo -e` reads `\e` and `\u` of a value, and bash 3.2 does not.
+fn plain_request_echo(args: &[Word]) -> bool {
+    let escapes = args
+        .iter()
+        .filter_map(literal)
+        .any(|a| ["\\u", "\\U", "\\e", "\\E"].iter().any(|e| a.contains(e)));
+    let flag = args.iter().filter_map(literal).any(|a| {
+        a.strip_prefix('-')
+            .is_some_and(|f| f.contains('e') && f.chars().all(|c| "neE".contains(c)))
+    });
+    !escapes && (!flag || args.iter().all(|w| literal(w).is_some()))
 }
 
 /// `-o` and `-v` of `test` ask for things of bash that rush does not have.
@@ -4921,7 +4975,7 @@ fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
     // after `command` or `builtin`, the version of bash decides if a value is split
     let wrapped = args.len() + 1 < sc.words.len();
     let n = name.as_str();
-    // the caller gives these to bash, with its own words for them
+    // `check_dialect_cmd` refuses these, with its own words for them
     if !wrapped
         && !matches!(n, "." | "source")
         && (SHIM_UNSUPPORTED_CMDS.contains(&n) || ZSH_COMMANDS.contains(&n))
@@ -4929,13 +4983,10 @@ fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
         return Ok(());
     }
     let lits = || args.iter().map(literal);
-    let number = |w: &Word| literal(w).is_none_or(|s| is_digits(&s));
     let same = match name.as_str() {
         "" => false,
         ":" | "true" | "false" | "." | "source" => true,
-        "echo" => !lits()
-            .flatten()
-            .any(|a| a.contains("\\u") || a.contains("\\U")),
+        "echo" => plain_request_echo(args),
         "printf" => plain_request_printf(args),
         "test" | "[" => plain_request_test(args),
         "pwd" => lits().all(|a| matches!(a.as_deref(), Some("-P" | "-L"))),
@@ -4949,10 +5000,12 @@ fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
                 .collect();
             operands.len() <= 1 && !operands.iter().flatten().any(|a| a.starts_with('-'))
         }
-        "exit" => args.len() <= 1 && args.iter().all(number),
-        "return" => state.in_function > 0 && args.len() <= 1 && args.iter().all(number),
-        "break" | "continue" => state.in_loop > 0 && args.len() <= 1 && args.iter().all(number),
-        "shift" => args.len() <= 1 && args.iter().all(number),
+        "exit" => args.len() <= 1 && args.iter().all(is_plain_count),
+        "return" => state.in_function > 0 && args.len() <= 1 && args.iter().all(is_plain_count),
+        "break" | "continue" => {
+            state.in_loop > 0 && args.len() <= 1 && args.iter().all(is_plain_count)
+        }
+        "shift" => args.len() <= 1 && args.iter().all(is_plain_count),
         "export" | "readonly" => plain_request_export(args, wrapped),
         "unset" => {
             let args: Vec<_> = lits().collect();
@@ -5021,14 +5074,121 @@ fn check_request_part(part: &Part, quoted: bool) -> Reason {
         Part::Param(pe) if pe.name == "!" && !matches!(pe.op, ParamOp::Plain) => {
             Err("indirect expansion".into())
         }
+        Part::Param(pe) => check_request_param(pe),
+        // bash matches `.` and `..` with it
+        Part::Lit(s) if !quoted && (s.starts_with(".*") || s.contains("/.*")) => {
+            Err("`.*' matches other names in bash".into())
+        }
+        Part::Arith(inner)
+            if inner
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('['))) =>
+        {
+            Err("a subscript in arithmetic".into())
+        }
         _ => Ok(()),
     }
+}
+
+/// The operations of a parameter that rush and bash do not apply in the same way.
+fn check_request_param(pe: &ParamExp) -> Reason {
+    // rush joins the positional parameters first
+    if matches!(pe.name.as_str(), "@" | "*") && !matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
+        return Err("an operation on the positional parameters".into());
+    }
+    // `08` is an error in bash, and `010` is eight
+    let octal = |w: &Word| {
+        literal(w).is_some_and(|s| {
+            let s = s.trim().trim_start_matches('-');
+            s.len() > 1 && s.starts_with('0')
+        })
+    };
+    let word = match &pe.op {
+        ParamOp::Substr { off, len } => {
+            // bash 3.2 has no negative length, and only a number shows that it is none
+            let plain = |w: &Word| literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-'));
+            if octal(off) || len.as_ref().is_some_and(|l| !plain(l)) {
+                return Err("a substring can differ in bash".into());
+            }
+            return Ok(());
+        }
+        ParamOp::Replace { pat, .. } if pat.is_empty() => {
+            return Err("an empty pattern can differ in bash".into())
+        }
+        ParamOp::Default { word, .. }
+        | ParamOp::Assign { word, .. }
+        | ParamOp::Alt { word, .. }
+        | ParamOp::TrimPrefix { word, .. }
+        | ParamOp::TrimSuffix { word, .. } => word,
+        _ => return Ok(()),
+    };
+    if word.iter().any(|p| match p {
+        Part::Tilde(_) => true,
+        Part::Lit(s) => s.starts_with('~'),
+        _ => false,
+    }) {
+        return Err("`~' in the word of an operation".into());
+    }
+    Ok(())
+}
+
+/// `~` at the start of a word: rush reads only `~` and `~/` as bash does.
+fn check_request_tilde(w: &Word) -> Reason {
+    let differs = match &w[..] {
+        [Part::Tilde(user), rest @ ..] => {
+            !user.is_empty() || matches!(rest.first(), Some(Part::Lit(s)) if !s.starts_with('/'))
+        }
+        [Part::Lit(s), ..] => s.starts_with('~') && s != "~" && !s.starts_with("~/"),
+        _ => false,
+    };
+    if differs {
+        return Err("`~' can differ in bash".into());
+    }
+    Ok(())
+}
+
+/// Bash expands the target of a redirection and needs one word of it.
+fn check_request_redirs(redirs: &[Redirect]) -> Reason {
+    for r in redirs {
+        // the body of a here-document is checked as a word
+        if r.here.is_some() {
+            continue;
+        }
+        let unsure = r.word.iter().any(|p| match p {
+            Part::Param(_) | Part::CmdSub(_) | Part::Arith(_) => true,
+            Part::Lit(s) => s.contains(['*', '?', '[', '{']),
+            _ => false,
+        });
+        let dup = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
+            && !literal(&r.word).is_some_and(|s| s == "-" || is_digits(&s));
+        if unsure || dup {
+            return Err("the target of a redirection can differ in bash".into());
+        }
+    }
+    Ok(())
+}
+
+/// A `case` pattern with `?` or `[` matches a byte in the C locale of bash.
+fn check_request_pattern(word: &Word, pattern: &Word) -> Reason {
+    let one = pattern
+        .iter()
+        .any(|p| matches!(p, Part::Lit(s) if s.contains(['?', '['])));
+    if one && !literal(word).is_some_and(|w| w.is_ascii()) {
+        return Err("a pattern can match other text in bash".into());
+    }
+    Ok(())
 }
 
 fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match cmd {
         Command::Simple(sc) => {
             for (_, w) in &sc.assigns {
+                if state.request {
+                    check_request_tilde(w)?;
+                    if matches!(&w[..], [Part::Lit(s), Part::DQ(_), ..] if s.ends_with('$')) {
+                        return Err("$\"...\" is translated in bash".into());
+                    }
+                }
                 if state.request
                     && w.iter()
                         .any(|p| matches!(p, Part::Lit(s) if s.contains(":~")))
@@ -5038,6 +5198,9 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_parts(w, true, dialect, state)?;
             }
             for w in &sc.words {
+                if state.request {
+                    check_request_tilde(w)?;
+                }
                 check_dialect_parts(w, false, dialect, state)?;
             }
             if state.request {
@@ -5112,6 +5275,9 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_parts(word, true, dialect, state)?;
                 for (pats, body) in arms {
                     for p in pats {
+                        if state.request {
+                            check_request_pattern(word, p)?;
+                        }
                         check_dialect_parts(p, false, dialect, state)?;
                     }
                     check_dialect_prog(body, dialect, state)?;
@@ -5126,6 +5292,13 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
             }
         },
         Command::FuncDef(_, body, _) => {
+            if state.request {
+                check_request_redirs(match &**body {
+                    Command::Simple(sc) => &sc.redirs,
+                    Command::Compound(_, redirs) => redirs,
+                    Command::FuncDef(..) => &[],
+                })?;
+            }
             state.defines_function = true;
             check_dialect_function(state, |state| check_dialect_cmd(body, dialect, state))
         }
