@@ -268,7 +268,7 @@ impl Shell {
         let get = |name: &str| self.get_var(name);
         let read = pattern::Read {
             as_found: self.opts.zsh,
-            bytes: self.opts.zsh && zsh::c_ctype(&get),
+            bytes: (self.opts.zsh || self.opts.collate_glob) && zsh::c_ctype(&get),
             globstar: self.opts.zsh,
             nocase: self.opts.nocase_glob,
         };

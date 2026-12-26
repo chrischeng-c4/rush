@@ -3933,7 +3933,17 @@ fn check_bash_request(prog: &Program, parsed: &Invocation) -> Reason {
         return Err("escaped quotes in backquotes can differ in bash".into());
     }
     // characters of several bytes in `IFS` split by bytes in the C locale of bash
-    if parsed.command.contains("IFS") && !parsed.command.is_ascii() {
+    let text = &parsed.command;
+    // bash does not take `IFS` from the environment, and a value of it can come from there
+    if std::env::var_os("IFS").is_some()
+        || text.contains("IFS")
+            && (!text.is_ascii()
+                || text.contains("$(")
+                || text.contains('`')
+                || std::env::vars_os().any(|(n, v)| {
+                    !v.as_bytes().is_ascii() && n.to_str().is_some_and(|n| text.contains(n))
+                }))
+    {
         return Err("`IFS' with other than ASCII can differ in bash".into());
     }
     check_plain_preamble(&parsed.preamble)?;
@@ -4099,7 +4109,9 @@ fn bash_request_of_rush(parsed: &Invocation) -> Option<Program> {
     if matches!(guard::check(&prog), Verdict::Deny(_)) {
         return None;
     }
-    check_bash_request(&prog, parsed).is_ok().then_some(prog)
+    check_bash_request(&prog, parsed).ok()?;
+    let preamble = parser::parse(&parsed.preamble.join(" && ")).ok()?;
+    crate::agent_allow::taken_over(&[&preamble, &prog]).then_some(prog)
 }
 
 fn write_cwd(file: &str) -> i32 {
@@ -5089,6 +5101,9 @@ fn check_request_part(part: &Part, quoted: bool) -> Reason {
             Err("indirect expansion".into())
         }
         Part::Param(pe) => check_request_param(pe),
+        Part::Lit(s) if !quoted && s != "[" && s != "]" && s.contains(['?', '[']) => {
+            Err("a pattern with `?' or `[' can match other names in bash".into())
+        }
         // bash matches `.` and `..` with it
         Part::Lit(s) if !quoted && (s.starts_with(".*") || s.contains("/.*")) => {
             Err("`.*' matches other names in bash".into())
@@ -5128,6 +5143,22 @@ fn check_request_param(pe: &ParamExp) -> Reason {
         }
         ParamOp::Replace { pat, .. } if pat.is_empty() => {
             return Err("an empty pattern can differ in bash".into())
+        }
+        // bash expands `~' at the start of both, and keeps quotes of the replacement
+        ParamOp::Replace { pat, rep, .. } => {
+            let tilde = |w: &Word| {
+                matches!(w.first(), Some(Part::Tilde(_)))
+                    || matches!(w.first(), Some(Part::Lit(s)) if s.starts_with('~'))
+            };
+            if tilde(pat)
+                || tilde(rep)
+                || rep
+                    .iter()
+                    .any(|p| matches!(p, Part::DQ(_) | Part::Quoted(_)))
+            {
+                return Err("a replacement can differ in bash".into());
+            }
+            return Ok(());
         }
         ParamOp::Default { word, .. }
         | ParamOp::Assign { word, .. }
