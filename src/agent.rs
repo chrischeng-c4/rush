@@ -3904,12 +3904,7 @@ fn request_shell(dialect: Dialect) -> String {
     let name = dialect.name();
     match raw::var("SHELL") {
         // a `SHELL` that is not there would end each command that bash has to run
-        Some(s)
-            if shell_is(name)
-                && (dialect != Dialect::Bash || std::path::Path::new(&s).is_file()) =>
-        {
-            s
-        }
+        Some(s) if shell_is(name) => s,
         _ => format!("/bin/{name}"),
     }
 }
@@ -3925,9 +3920,8 @@ fn bash_has_own_start() -> bool {
     })
 }
 
-/// Why bash has to run a request that has no snapshot. `denied` is set if the guard does
-/// not allow a file that the command reads.
-fn check_bash_request(prog: &Program, parsed: &Invocation, denied: &mut Option<String>) -> Reason {
+/// Why rush does not run a request that has no snapshot with the rules of bash.
+fn check_bash_request(prog: &Program, parsed: &Invocation) -> Reason {
     if bash_has_own_start() {
         return Err("bash has a start file, options or functions in the environment".into());
     }
@@ -3963,7 +3957,6 @@ fn check_bash_request(prog: &Program, parsed: &Invocation, denied: &mut Option<S
             blocked("the current directory cannot be restored");
         }
     }
-    *denied = state.guard_denied;
     // `unset f` removes the function `f` if there is no variable of that name
     if res.is_ok() && state.defines_function && state.unsets_name {
         return Err("`unset' can remove a function in bash".into());
@@ -4087,527 +4080,17 @@ fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verd
     }
 }
 
-/// Commands that only read and print, apart from their redirections.
-const ONLY_READS: &[&str] = &[
-    "echo", "printf", "true", "false", ":", "pwd", "test", "[", "set", "shopt", "cat", "ls",
-    "head", "tail", "wc", "grep", "egrep", "fgrep", "cut", "tr", "date", "basename", "dirname",
-    "realpath", "readlink", "which", "type", "uname", "id", "whoami", "sleep", "seq", "stat", "du",
-    "df", "file", "od", "xxd",
-];
-
-const REMOVES: &[&str] = &["rm", "rmdir", "unlink"];
-
-/// Builtins that run no code that their arguments give, as `takes_no_code` allows them.
-const PLAIN_BUILTINS: &[&str] = &[
-    ":", "[", "break", "caller", "cd", "continue", "declare", "dirs", "echo", "exec", "exit",
-    "export", "false", "getopts", "hash", "help", "kill", "local", "popd", "printf", "pushd",
-    "pwd", "read", "readonly", "return", "set", "shift", "shopt", "test", "times", "trap", "true",
-    "type", "typeset", "ulimit", "umask", "unset", "wait",
-];
-
-/// Builtins that only take their arguments as data. Every other builtin gets only words
-/// that are written in the request: a value can be split into an option or a name.
-const TAKES_VALUES: &[&str] = &[
-    ":", "[", "break", "cd", "continue", "echo", "exit", "false", "kill", "printf", "pushd",
-    "return", "shift", "test", "true", "wait",
-];
-
-/// The options of `set` that only change how the request itself runs.
-fn is_plain_set(args: &[Word]) -> bool {
-    let mut named = false;
-    for w in args {
-        let Some(a) = literal(w).filter(|_| is_fixed_word(w)) else {
-            return false;
-        };
-        if a == "--" {
-            return true;
-        }
-        let plain = if std::mem::take(&mut named) {
-            matches!(
-                &*a,
-                "errexit" | "nounset" | "pipefail" | "xtrace" | "noglob" | "noclobber" | "verbose"
-            )
-        } else if let Some(letters) = a.strip_prefix(['-', '+']) {
-            named = letters.ends_with('o');
-            let letters = letters.strip_suffix('o').unwrap_or(letters);
-            letters.chars().all(|c| "eufxvC".contains(c))
-        } else {
-            // the first of the positional parameters
-            return true;
-        };
-        if !plain {
-            return false;
-        }
-    }
-    true
-}
-
-/// Programs that run a command or code that their arguments give.
-const TAKES_CODE: &[&str] = &[
-    "coproc", "find", "fd", "xargs", "parallel", "watch", "env", "nohup", "nice", "time",
-    "timeout", "stdbuf", "setsid", "sudo", "doas", "sh", "bash", "zsh", "dash", "ksh", "rush",
-    "fish",
-];
-
-/// True if `name` is a variable as written that bash neither runs nor evaluates.
-fn is_plain_variable(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !name.starts_with("BASH")
-        && !matches!(
-            name,
-            "PS4"
-                | "ENV"
-                | "PROMPT_COMMAND"
-                | "SECONDS"
-                | "RANDOM"
-                | "SRANDOM"
-                | "OPTIND"
-                | "HISTCMD"
-                | "LINENO"
-                | "EPOCHSECONDS"
-                // arrays of bash, which parses a value in `(...)` again
-                | "PIPESTATUS"
-                | "DIRSTACK"
-                | "FUNCNAME"
-                | "GROUPS"
-        )
-}
-
-/// A word that stays one word: no glob, no braces and no expansion that is split.
-fn is_one_word(w: &Word) -> bool {
-    w.iter().all(|p| match p {
-        Part::Lit(s) => !s.contains(['*', '?', '{']) && (s == "[" || !s.contains('[')),
-        Part::Quoted(_) => true,
-        // an operation of a parameter can give `$@`, which is more than one word
-        Part::DQ(inner) => inner.iter().all(|p| match p {
-            Part::Param(p) => {
-                matches!(p.op, ParamOp::Plain | ParamOp::Length)
-                    && !p.name.starts_with('@')
-                    && !p.name.contains('[')
-            }
-            _ => true,
-        }),
-        _ => false,
-    })
-}
-
-/// A word of `export` and the like: an option, or a name that is written in the request,
-/// alone or before `=`.
-fn declares_plainly(w: &Word) -> bool {
-    let start = match w.first() {
-        Some(Part::Lit(s)) => s.as_str(),
-        _ => return false,
-    };
-    let written = match start.split_once('=') {
-        Some((name, _)) => name.strip_suffix('+').unwrap_or(name),
-        None if is_fixed_word(w) && w.len() == 1 => start,
-        None => return false,
-    };
-    written.starts_with('-') || is_plain_variable(written)
-}
-
-/// What the text of a request says for certain about what bash will run.
-struct Certain {
-    /// The text has no `[` and no escape that can make one, so no value of the request
-    /// can carry code in a subscript.
-    no_subscript: bool,
-    /// The request names a deletion or another command that the guard watches. Then only
-    /// commands that change no file name, variable or function can be with it, and every
-    /// word has to be as written.
-    guarded: bool,
-}
-
-impl Certain {
-    fn program(&self, prog: &Program) -> bool {
-        prog.items.iter().all(|item| {
-            let list = &item.andor;
-            !(self.guarded && item.bg)
-                && std::iter::once(&list.first)
-                    .chain(list.rest.iter().map(|(_, pipeline)| pipeline))
-                    .all(|p| p.cmds.iter().all(|c| self.command(c)))
-        })
-    }
-
-    fn command(&self, c: &Command) -> bool {
-        match c {
-            Command::Simple(sc) => self.simple(sc),
-            Command::Compound(compound, redirs) if !self.guarded => {
-                self.redirs(redirs)
-                    && match compound {
-                        Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
-                        Compound::If { conds, els } => {
-                            conds
-                                .iter()
-                                .all(|(c, b)| self.program(c) && self.program(b))
-                                && els.as_ref().is_none_or(|p| self.program(p))
-                        }
-                        Compound::While { cond, body, .. } => {
-                            self.program(cond) && self.program(body)
-                        }
-                        Compound::For {
-                            var, words, body, ..
-                        } => {
-                            is_plain_variable(var)
-                                && words.iter().flatten().all(|w| self.word(w))
-                                && self.program(body)
-                        }
-                        Compound::Case { word, arms, .. } => {
-                            self.word(word)
-                                && arms.iter().all(|(patterns, body)| {
-                                    patterns.iter().all(|w| self.word(w)) && self.program(body)
-                                })
-                        }
-                        Compound::Cond { expr, .. } => self.cond(expr),
-                    }
-            }
-            Command::FuncDef(_, body, _) => !self.guarded && self.command(body),
-            _ => false,
-        }
-    }
-
-    fn simple(&self, sc: &SimpleCmd) -> bool {
-        if !self.redirs(&sc.redirs) {
-            return false;
-        }
-        if self.guarded {
-            if !sc.assigns.is_empty() || !sc.words.iter().all(is_fixed_word) {
-                return false;
-            }
-        } else if !sc
-            .assigns
-            .iter()
-            .all(|(name, value)| is_plain_variable(name) && self.word(value))
-            || !sc.words.iter().all(|w| self.word(w))
-        {
-            return false;
-        }
-        let Some((first, args)) = sc.words.split_first() else {
-            return true;
-        };
-        // the name is as written
-        let Some(name) =
-            literal(first).filter(|n| is_fixed_word(first) || n.as_ref() as &str == "[")
-        else {
-            return false;
-        };
-        let name: &str = &name;
-        if self.guarded && !ONLY_READS.contains(&name) && !REMOVES.contains(&name) {
-            return false;
-        }
-        match (name, args.split_first()) {
-            // `builtin name` and `command name` run `name`
-            ("builtin" | "command", Some((next, rest))) if !self.guarded => {
-                match literal(next).filter(|_| is_fixed_word(next)) {
-                    Some(next) if next == "-v" || next == "-V" => true,
-                    // an option of `command` can stand before another command
-                    Some(next) if next.starts_with('-') => false,
-                    Some(next) => self.takes_no_code(&next, rest),
-                    None => false,
-                }
-            }
-            _ => self.takes_no_code(name, args),
-        }
-    }
-
-    /// True if `name` reads none of `args` as code and runs no other command.
-    fn takes_no_code(&self, name: &str, args: &[Word]) -> bool {
-        if (BASH_BUILTINS.contains(&name) && !PLAIN_BUILTINS.contains(&name))
-            || TAKES_CODE.contains(&name.rsplit('/').next().unwrap_or(name))
-        {
-            return false;
-        }
-        if BASH_BUILTINS.contains(&name)
-            && !TAKES_VALUES.contains(&name)
-            && !args.iter().all(is_fixed_word)
-        {
-            return false;
-        }
-        let text: Vec<_> = args.iter().map(literal).collect();
-        let is = |a: &Option<_>, t: &str| a.as_deref() == Some(t);
-        // names that bash is given to set, written alone or after an option
-        let names_only = |words: &[Word]| {
-            words.iter().all(|w| {
-                is_fixed_word(w)
-                    && literal(w).is_some_and(|t| {
-                        // a name can follow the options of its word
-                        let option = t.starts_with('-');
-                        let mut after = t
-                            .char_indices()
-                            .skip(2)
-                            .filter(|_| option)
-                            .map(|(i, _)| &t[i..]);
-                        std::iter::once(t.as_ref()).chain(&mut after).all(|n| {
-                            let identifier = !n.is_empty()
-                                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                                && !n.starts_with(|c: char| c.is_ascii_digit());
-                            !n.contains('[') && (!identifier || is_plain_variable(n))
-                        })
-                    })
-            })
-        };
-        // an option that makes a value arithmetic, a name or an array
-        let evaluating =
-            |a: &str, options: &[char]| a.starts_with(['-', '+']) && a.contains(options);
-        match name {
-            "builtin" | "command" => false,
-            // only with redirections
-            "exec" | "hash" => args.is_empty(),
-            // `-p` names a variable
-            "wait" => args.iter().zip(&text).all(|(w, a)| match a.as_deref() {
-                Some(a) => is_fixed_word(w) && (!a.starts_with('-') || !a.contains('p')),
-                None => matches!(&w[..], [Part::Param(p)] if p.name == "!"),
-            }),
-            "set" => is_plain_set(args),
-            // `-o` sets the options of `set`
-            "shopt" => args.iter().zip(&text).all(|(w, a)| {
-                is_fixed_word(w)
-                    && a.as_deref()
-                        .is_some_and(|a| !(a.starts_with('-') && a.contains('o')))
-            }),
-            // the action is code: it has to pass as the rest does
-            "trap" => {
-                let first = usize::from(text.first().is_some_and(|a| is(a, "--")));
-                match text.get(first) {
-                    None => true,
-                    Some(Some(a)) if a == "-p" || a == "-l" => true,
-                    Some(Some(a)) => {
-                        is_fixed_word(&args[first])
-                            && is_plain_text(a)
-                            && parser::parse(a).is_ok_and(|code| self.program(&code))
-                    }
-                    Some(None) => false,
-                }
-            }
-            "printf" => match (text.first(), args.first()) {
-                (Some(Some(a)), Some(w)) if a == "-v" && is_fixed_word(w) => args
-                    .get(1)
-                    .is_some_and(|w| names_only(std::slice::from_ref(w))),
-                (Some(Some(a)), Some(w)) => is_fixed_word(w) && (!a.starts_with('-') || a == "--"),
-                _ => false,
-            },
-            // `-v` evaluates a subscript, and a word of a value can be `-v`
-            "test" | "[" => {
-                args.iter().all(is_one_word)
-                    && text
-                        .windows(2)
-                        .all(|two| two[0].is_some() || two[1].is_some())
-                    && (!text.iter().any(|a| is(a, "-v") || is(a, "-R")) || names_only(args))
-            }
-            "unset" | "getopts" => names_only(args),
-            // `-a` makes an array
-            "read" => names_only(args) && !text.iter().flatten().any(|a| evaluating(a, &['a'])),
-            "declare" | "typeset" | "local" => {
-                args.iter().all(declares_plainly)
-                    && !text
-                        .iter()
-                        .flatten()
-                        .any(|a| evaluating(a, &['i', 'n', 'a', 'A']))
-            }
-            "export" | "readonly" => {
-                args.iter().all(declares_plainly)
-                    && !text.iter().flatten().any(|a| evaluating(a, &['a', 'A']))
-            }
-            _ => true,
-        }
-    }
-
-    fn redirs(&self, redirs: &[Redirect]) -> bool {
-        redirs.iter().all(|r| {
-            // rush and bash can end a here-document at different lines
-            r.here.is_none() && self.word(&r.word) && (!self.guarded || is_fixed_word(&r.word))
-        })
-    }
-
-    /// A word that evaluates no arithmetic of a variable and no name that it builds.
-    fn word(&self, w: &Word) -> bool {
-        w.iter().all(|p| match p {
-            Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => true,
-            Part::DQ(inner) => self.word(inner),
-            Part::CmdSub(prog) => !self.guarded && self.program(prog),
-            Part::Arith(inner) => inner.iter().all(|p| {
-                matches!(p, Part::Lit(s) if !s.chars().any(|c| c.is_alphabetic() || c == '_' || c == '['))
-            }),
-            Part::Param(param) => !self.guarded && self.param(param),
-        })
-    }
-
-    fn param(&self, p: &ParamExp) -> bool {
-        // `${!#}` is read as `$!` with an operation: a value becomes a name
-        if p.name == "!" && !matches!(p.op, ParamOp::Plain) {
-            return self.no_subscript;
-        }
-        if p.name.contains('[') {
-            return false;
-        }
-        if matches!(p.op, ParamOp::Assign { .. }) && !is_plain_variable(&p.name) {
-            return false;
-        }
-        match &p.op {
-            ParamOp::Plain | ParamOp::Length => true,
-            ParamOp::Default { word, .. }
-            | ParamOp::Assign { word, .. }
-            | ParamOp::Error { word, .. }
-            | ParamOp::Alt { word, .. }
-            | ParamOp::TrimPrefix { word, .. }
-            | ParamOp::TrimSuffix { word, .. } => self.word(word),
-            ParamOp::Replace { pat, rep, .. } => self.word(pat) && self.word(rep),
-            ParamOp::Substr { off, len } => {
-                let number = |w: &Word| {
-                    literal(w).is_some_and(|t| is_digits(t.trim().trim_start_matches('-')))
-                };
-                number(off) && len.as_ref().is_none_or(number)
-            }
-            ParamOp::Modify(_) => false,
-        }
-    }
-
-    fn cond(&self, e: &CondExpr) -> bool {
-        match e {
-            CondExpr::Word(w) => self.word(w),
-            CondExpr::Unary(op, w) => op != "-v" && op != "-R" && self.word(w),
-            CondExpr::Binary(l, op, r) => {
-                !matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
-                    && self.word(l)
-                    && self.word(r)
-            }
-            CondExpr::Not(e) => self.cond(e),
-            CondExpr::And(a, b) | CondExpr::Or(a, b) => self.cond(a) && self.cond(b),
-        }
-    }
-}
-
-/// True if rush and bash read the text alike as far as it goes: the forms where they can
-/// read it differently, and those that compute a value, are not in it.
-fn is_plain_text(text: &str) -> bool {
-    let other = [
-        "`", "<<", "<(", ">(", "((", "}<", "}>", "\\\n", // a line that goes on
-    ];
-    if other.iter().any(|o| text.contains(o))
-        || text
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\t')
-    {
-        return false;
-    }
-    // `$` only as `$name`, `$1`, `$?` and `${name...}` with a word operator
-    text.match_indices('$').all(|(at, _)| {
-        let rest = &text[at + 1..];
-        match rest.strip_prefix('{') {
-            Some(inside) => {
-                let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-                // `${#name}` is the length of `name`
-                let body = inside
-                    .strip_prefix('#')
-                    .filter(|r| r.starts_with(|c| word(c) || c == '@' || c == '*'))
-                    .unwrap_or(inside);
-                let after = match body.find(|c| !word(c)) {
-                    // a parameter of one character, such as `$?`
-                    Some(0) if body.starts_with(['#', '?', '!', '@', '*']) => &body[1..],
-                    Some(end) => &body[end..],
-                    None => "",
-                };
-                let operators = ["}", "-", "+", "?", ":-", ":+", ":?", "#", "%", "/"];
-                operators.iter().any(|o| after.starts_with(o))
-            }
-            None => !rest.starts_with(['(', '[', '"', '\'', '\\']),
-        }
-    })
-}
-
-/// True if it is certain before the run that bash does nothing with the request that the
-/// guard has not passed. rush cannot look at the command when bash runs it.
-fn certain_for_bash(prog: &Program, parsed: &Invocation, here: Verdict) -> bool {
-    let text = parsed
-        .preamble
-        .iter()
-        .map(String::as_str)
-        .chain([parsed.command.as_str()])
-        .collect::<Vec<_>>()
-        .join(" && ");
-    let certain = Certain {
-        no_subscript: !text.contains(['[', '\\']),
-        guarded: guard::deny_unread(&text, guard::Unread::Name).is_some(),
-    };
-    // tracing runs the text of `PS4`
-    if !is_plain_text(&text) || std::env::var_os("PS4").is_some() {
-        return false;
-    }
-    // bash runs the preamble too
-    let preamble = Certain {
-        guarded: false,
-        ..certain
-    };
-    if bash_has_own_start()
-        || check_plain_preamble(&parsed.preamble).is_err()
-        || !certain.program(prog)
-        || !parsed
-            .preamble
-            .iter()
-            .all(|p| parser::parse(p).is_ok_and(|p| preamble.program(&p)))
-    {
-        return false;
-    }
-    // where the deletions of the request are has to be known
-    if certain.guarded && changes_dir_first(&parsed.preamble) {
-        let known = std::env::current_dir()
-            .ok()
-            .and_then(|start| preamble_dir(&parsed.preamble, &start));
-        if known.is_none() {
-            return false;
-        }
-    }
-    matches!(
-        verdict_elsewhere(prog, &parsed.preamble, here),
-        Verdict::Allow
-    )
-}
-
-/// Who runs a request that has no snapshot and has bash as its shell.
-enum BashRoute {
-    /// rush, with the rules of bash.
-    Rush(Program),
-    /// bash, for this reason.
-    Bash(String),
-    /// Neither is certain to be safe: the request takes the same way as one of zsh,
-    /// where rush checks each command when it runs.
-    AsZsh,
-}
-
-fn bash_route(parsed: &Invocation) -> BashRoute {
+/// The command of a request that has no snapshot and has bash as its shell, if rush runs
+/// it with the rules of bash. Every other request takes the same way as one of zsh.
+fn bash_request_of_rush(parsed: &Invocation) -> Option<Program> {
     if changes_dir_first(&parsed.preamble) && assigns_where_cd_goes(&parsed.preamble) {
-        return BashRoute::AsZsh;
+        return None;
     }
-    let Ok(prog) = parser::parse(&parsed.command) else {
-        return BashRoute::AsZsh;
-    };
-    let verdict = guard::check(&prog);
-    if matches!(verdict, Verdict::Deny(_)) {
-        return BashRoute::AsZsh;
+    let prog = parser::parse(&parsed.command).ok()?;
+    if matches!(guard::check(&prog), Verdict::Deny(_)) {
+        return None;
     }
-    let mut denied = None;
-    match check_bash_request(&prog, parsed, &mut denied) {
-        Ok(()) => BashRoute::Rush(prog),
-        Err(reason) if denied.is_none() && certain_for_bash(&prog, parsed, verdict) => {
-            BashRoute::Bash(reason)
-        }
-        Err(_) => BashRoute::AsZsh,
-    }
-}
-
-/// Runs a request that has no snapshot with the rules of bash, or gives it to bash. It
-/// returns if the request is to be run as one of zsh.
-fn run_bash_request(parsed: &Invocation, inv: &OsStr, shell: &str) {
-    match bash_route(parsed) {
-        BashRoute::Rush(prog) => {
-            trace("rush", "");
-            let st = execute_rush_prog(&prog, parsed, &Index::empty(), shell, Dialect::Bash);
-            sys::exit_process(st & 0xff)
-        }
-        BashRoute::Bash(reason) => hand_over(shell, inv, &reason),
-        BashRoute::AsZsh => {}
-    }
+    check_bash_request(&prog, parsed).is_ok().then_some(prog)
 }
 
 fn write_cwd(file: &str) -> i32 {
@@ -4834,7 +4317,11 @@ pub fn run(inv: &OsStr) -> ! {
         hand_over(&zsh, inv, "the form of the invocation is not known");
     };
     if dialect == Dialect::Bash && parsed.snapshot.is_none() {
-        run_bash_request(&parsed, inv, &zsh);
+        if let Some(prog) = bash_request_of_rush(&parsed) {
+            trace("rush", "");
+            let st = execute_rush_prog(&prog, &parsed, &Index::empty(), &zsh, Dialect::Bash);
+            sys::exit_process(st & 0xff)
+        }
         dialect = Dialect::Zsh;
         zsh = request_shell(dialect);
     }
@@ -4886,7 +4373,12 @@ pub fn run(inv: &OsStr) -> ! {
     }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
-        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
+        let verdict = if dialect == Dialect::Bash {
+            verdict
+        } else {
+            verdict_elsewhere(&prog, &parsed.preamble, verdict)
+        };
+        match verdict {
             Verdict::Deny(reason) => blocked(&reason),
             Verdict::Runtime(what) => blocked(&format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
@@ -6251,21 +5743,12 @@ pub fn coverage(inv: &OsStr) -> i32 {
     };
     let eff_index = index.effective(&parsed);
     if dialect == Dialect::Bash && parsed.snapshot.is_none() {
-        match bash_route(&parsed) {
-            BashRoute::Rush(prog) => {
-                emit("rush", "ok", Some(&prog), Some(&eff_index));
-                sys::write_all(1, out.as_bytes());
-                return 0;
-            }
-            BashRoute::Bash(_) => {
-                let prog = parser::parse(&parsed.command).ok();
-                let reason = "dialect-or-snapshot-fallback";
-                emit("bash", reason, prog.as_ref(), Some(&eff_index));
-                sys::write_all(1, out.as_bytes());
-                return 0;
-            }
-            BashRoute::AsZsh => dialect = Dialect::Zsh,
+        if let Some(prog) = bash_request_of_rush(&parsed) {
+            emit("rush", "ok", Some(&prog), Some(&eff_index));
+            sys::write_all(1, out.as_bytes());
+            return 0;
         }
+        dialect = Dialect::Zsh;
     }
     let target_shell = dialect.name();
     let prog = match if target_shell == "bash" {

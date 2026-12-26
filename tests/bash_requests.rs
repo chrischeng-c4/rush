@@ -219,7 +219,6 @@ fn what_rush_does_not_confirm_is_run_as_with_zsh() {
         "umask -S",
         "[ -o errexit ]",
         "[ -v FROM_ENV ]",
-        "export",
         "hash",
         "getopts ab o -a",
         "exec 2>&1; echo a",
@@ -470,10 +469,10 @@ fn the_length_of_a_value() {
 
 #[test]
 fn unset_of_a_function() {
+    same_as_with_zsh("f(){ echo hi; }; unset f; f", &[]);
     as_in_bash(
         "unset",
         &[
-            "f(){ echo hi; }; unset f; f",
             "f(){ echo hi; }; unset -f f; f",
             "f=1; f(){ echo hi; }; unset f; f; echo \"[$f]\"",
         ],
@@ -482,7 +481,7 @@ fn unset_of_a_function() {
 
 #[test]
 fn an_indirect_parameter() {
-    as_in_bash("indirect", &["set -- a b c; echo ${!#}"]);
+    same_as_with_zsh("set -- a b c; echo ${!#}", &[]);
 }
 
 /// The forms that were compared are run by rush.
@@ -610,7 +609,7 @@ fn the_c_locale_counts_bytes_in_every_form() {
 }
 
 #[test]
-fn a_directory_in_a_variable_is_left_to_bash() {
+fn a_directory_in_a_variable_of_cd() {
     as_in_bash("cd-word", &["x=-; cd $x; pwd", "x=-; cd \"$x\"; pwd"]);
 }
 
@@ -955,7 +954,7 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
 }
 
 #[test]
-fn a_cd_of_the_preamble_goes_where_it_goes_in_bash() {
+fn a_cd_of_the_preamble_that_searches_is_run_as_with_zsh() {
     let c = Case::new("cd-where");
     for dir in [
         "work/.hid",
@@ -974,19 +973,15 @@ fn a_cd_of_the_preamble_goes_where_it_goes_in_bash() {
         ("../work-sub", ("PWD", link.as_str())),
         ("./sub", ("PWD", link.as_str())),
     ] {
-        let request = format!(
-            "cd {target} && eval '/bin/pwd -P' < /dev/null && pwd -P >| {}",
-            c.path("cwd")
-        );
-        let bash = c.run("/bin/bash", &["-c", &request], &[env]);
-        let want = c.outcome(&bash);
-        let rush = c.agent(&request, &[env]);
-        assert_eq!(
-            c.outcome(&rush),
-            want,
-            "cd {target} {env:?}: {}",
-            rush.stderr
-        );
+        let [zsh, bash] = ["/bin/zsh", "/bin/bash"].map(|shell| {
+            let request = format!(
+                "cd {target} && eval '/bin/pwd -P' < /dev/null && pwd -P >| {}",
+                c.path("cwd")
+            );
+            let seen = c.agent(&request, &[env, ("SHELL", shell)]);
+            c.outcome(&seen)
+        });
+        assert_eq!(bash, zsh, "cd {target} {env:?}");
     }
 }
 
@@ -1090,7 +1085,7 @@ fn an_assignment_of_pwd_before_cd_is_refused() {
 /// the same way as the quoted form.
 #[test]
 fn a_command_of_one_word_without_quotes() {
-    for (word, route) in [("pwd", "rush"), ("hash", "rush"), ("sudo", "blocked")] {
+    for (word, route) in [("pwd", "rush"), ("hash", "zsh"), ("sudo", "blocked")] {
         let c = Case::new("one-word");
         let [quoted, plain] = [format!("'{word}'"), word.to_string()].map(|arg| {
             let request = format!("eval {arg} < /dev/null && pwd -P >| {}", c.path("cwd"));
