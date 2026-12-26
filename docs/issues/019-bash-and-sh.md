@@ -49,27 +49,16 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 | 其他 snapshot | zsh |
 | 沒有 | `SHELL` 的檔名是 `bash` 時用 bash，否則用 zsh |
 
-**沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-24 決定）。** 分三步：
+**沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-26 決定）。**
 
-1. rush 能確認結果相同的命令由 rush 執行，執行時有 guard，刪除工作區外的檔案仍移到垃圾桶。
-2. 其他命令只有在**事前判斷能完全確定**時才交給 bash，因為這時 rush 不能在執行時檢查。
-3. 不能確定時，照沒有這條規則的方式處理，和 zsh 的請求相同：rush 能執行就自己執行，否則交給 zsh。這些命令用 zsh 的規則。
+1. rush 能確認結果和 bash 相同的命令，由 rush 用 bash 的規則執行。執行時有 guard，看實際的目標；工作區外的刪除移到垃圾桶。
+2. 其他命令和沒有這條規則時一樣，走 zsh 請求的路徑：zsh 的規則、同樣的 guard，rush 能執行就自己執行，否則交給 zsh。
 
-「完全確定」的條件：
+這種請求不交給 bash。原本的決定是其他命令交給 bash，但 rush 那時不能在執行時檢查，而事前判斷無法保證 bash 和 rush 對同一段文字的讀法相同。
 
-- 文字裡沒有 rush 和 bash 可能讀法不同或會計算值的寫法：反引號、`<<`、`$(…)`、`$((…))`、`$"…"`、`$'…'`、程序替換、行尾的反斜線。`$` 只能是 `$name` 和簡單的 `${name…}`。
-- rush 讀得懂命令，每個命令名稱都是固定文字。
-- bash 的內建命令只限允許清單（`src/agent.rs` 的 `PLAIN_BUILTINS`），選項也有限制。沒有讀取檔案或參數當作程式、或代跑其他命令的命令，例如 `eval`、`source`、`env`、`xargs`、`find`、`sh`。
-- 賦值的變數名稱寫在命令裡，而且不是 bash 會拿值去執行或計算的變數（例如 `PS4`、`SECONDS`、`BASH_*`），也不是陣列。
-- 沒有會計算變數內容的寫法，例如變數下標、算術式裡的變數、`$[…]`、`[[ … -eq … ]]`。
-- 前置敘述也要符合以上條件。
-- 命令提到刪除或其他受管制的命令時，整個請求只能是簡單命令，每個字都是固定文字，其他命令限於只讀取和輸出的清單。
-- guard 事前判斷為允許。工作區外的刪除和執行時才知道目標的刪除不會是允許，所以不會交給 bash。
-- 環境沒有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT`、`PS4` 或 bash 匯出的函式。
+**已知限制。** 第 2 步的命令用 zsh 的規則，和 bash 的結果可能不同。例如 `$BASH_VERSION` 是空白、陣列下標從 1 開始、`set -e` 沒有作用、`return` 之後的命令照樣依 zsh 的方式處理。
 
-**限制。** 第 3 步的命令仍用 zsh 的規則，例如陣列下標從 1 開始、rush 讀不懂的寫法交給 zsh。命令名稱來自變數的請求也在此列。
-
-rush 只執行確認過和 bash 相同的形式，其他交給 bash。內建命令採用允許清單（`src/agent.rs` 的 `check_request_cmd`），不在清單上的內建命令或選項一律交給 bash：
+確認的方式：內建命令採用允許清單（`src/agent.rs` 的 `check_request_cmd`），不在清單上的內建命令或選項一律走第 2 步。環境有 `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`POSIXLY_CORRECT` 或 bash 匯出的函式時，整個請求走第 2 步。
 
 | 內建命令 | rush 執行的形式 |
 |---|---|
@@ -86,13 +75,13 @@ rush 只執行確認過和 bash 相同的形式，其他交給 bash。內建命�
 | `wait`、`kill`、`umask` | `wait` 不帶選項；`kill` 的 signal 用數字或 `HUP`、`INT`、`TERM`、`KILL`；`umask` 不帶參數或一個八進位值 |
 | `command` | `command -v`，或不帶選項 |
 
-展開形式另外交給 bash 的：`$[…]`；賦值或單字裡的 `:~`、`=~`；`~+`、`~-`、`~使用者`；`${X?…}`、`${X:?…}`、`${!#}`、`$OLDPWD`、`$"…"`。變數設定後面是特殊的內建命令（例如 `D=1 :`）時也由 bash 執行。以上形式在不符合前述「完全確定」時，改走第 3 步。
+以下展開形式也走第 2 步：`$[…]`；賦值或單字裡的 `:~`、`=~`；`~+`、`~-`、`~使用者`；`${X?…}`、`${X:?…}`、`${!#}`、`$OLDPWD`、`$"…"`。變數設定後面是特殊的內建命令（例如 `D=1 :`）時也是。
 
-和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的長度、子字串、`#`、`##`、`%`、`%%` 和 `/` 取代都以位元組為單位。`cd` 的目錄不是固定文字時不由 rush 執行。`SHELL` 指到不存在的 bash 時改用 `/bin/bash`。前置的 `cd` 見下一節。
+和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的長度、子字串、`#`、`##`、`%`、`%%` 和 `/` 取代都以位元組為單位。`cd` 的目錄不是固定文字時不由 rush 執行。前置的 `cd` 見下一節。
 
 ### 前置 `cd` 與刪除
 
-Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己執行時，執行期的 guard 看實際目錄。交給 bash 或 zsh 時 rush 不能再檢查或改用垃圾桶，所以事先判斷：
+Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己執行時，執行期的 guard 看實際目錄。交給 zsh 時 rush 不能再檢查或改用垃圾桶，所以事先判斷（有 bash snapshot 的請求不在此列，它的行為沒有改變）：
 
 - guard 先照原目錄判斷一次，再照 `cd` 之後的目錄判斷一次，取較嚴的結果。
 - `cd` 之後的目錄要**確定**才照它判斷：目標是固定文字，而且是絕對路徑、`.`、`..`、`./`、`../` 開頭，或在沒有 `CDPATH` 時的其他名稱；`PWD` 沒有設定或就是目前目錄的實際路徑；路徑上沒有 symlink；前置敘述沒有設定 `CDPATH` 或 `PWD`。不確定時，所有刪除都拒絕。
@@ -105,7 +94,7 @@ Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己�
 
 `export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。`bash -c` 的 shim 也是如此。
 
-**和 bash 的差別。** `tests/bash_requests.rs` 逐項和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。這不代表 rush 執行的命令一定相同：只有比對過的形式有保證，展開、重導和變數仍有已知的差別，例如 `$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`echo .*`、`cat <<< $v` 的空白、`CDPATH`、`>&-`，以及 C locale 的 `case` 樣式與 `printf` 的寬度。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
+**rush 執行的形式和 bash 的差別。** `tests/bash_requests.rs` 逐項和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。這不代表 rush 執行的命令一定相同：只有比對過的形式有保證，展開、重導和變數仍有已知的差別，例如 `$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`echo .*`、`cat <<< $v` 的空白、`CDPATH`、`>&-`，以及 C locale 的 `case` 樣式與 `printf` 的寬度。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
 
 - rush 自己產生的錯誤訊息以 `rush:` 開頭，bash 是 `<bash 的路徑>: line N:`，文字也可能不同。
 - 程式被 signal 結束時，bash 會多印一行，例如 `Terminated: 15`，rush 不印。
