@@ -85,7 +85,8 @@ struct All<'a> {
     redirs: Vec<&'a Redirect>,
     loops: Vec<(&'a str, Option<&'a [Word]>)>,
     functions: HashSet<&'a str>,
-    /// `case` or `[[`.
+    /// `case`, `[[`, or a part that runs in a subshell: a subshell, a pipeline, `&`.
+    /// A command that is refused there lets the request go on, with another status.
     other: bool,
 }
 
@@ -94,8 +95,10 @@ impl<'a> All<'a> {
         for item in &prog.items {
             let pipelines =
                 std::iter::once(&item.andor.first).chain(item.andor.rest.iter().map(|(_, p)| p));
-            for cmd in pipelines.flat_map(|p| &p.cmds) {
-                self.command(cmd);
+            self.other |= item.bg;
+            for pipeline in pipelines {
+                self.other |= pipeline.cmds.len() > 1;
+                pipeline.cmds.iter().for_each(|cmd| self.command(cmd));
             }
         }
     }
@@ -111,7 +114,11 @@ impl<'a> All<'a> {
             Command::Compound(compound, redirs) => {
                 redirs.iter().for_each(|r| self.redirect(r));
                 match compound {
-                    Compound::Brace(p) | Compound::Subshell(p) => self.program(p),
+                    Compound::Brace(p) => self.program(p),
+                    Compound::Subshell(p) => {
+                        self.other = true;
+                        self.program(p);
+                    }
                     Compound::If { conds, els } => {
                         for (cond, body) in conds {
                             self.program(cond);

@@ -70,7 +70,8 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 - 只有 `*` 的 glob，前後是 ASCII 固定文字，不以 `.*` 開頭。
 - 沒有命令替換、算術、`~`、here-document、`case`、`[[`。
 - 不用 `eval`、`.`、`source`、`trap`、`read`、`declare`、`command`、`builtin`、`exec`、`alias`、`let`、`printf -v` 等。
-- 不設定 `IFS`、`LANG`、`LC_*`。
+- 不設定 `IFS`、`LANG`、`LC_*`，不用 `readonly`，不對 bash 自己的名稱（`UID`、`PPID`、`SHELLOPTS`、`BASH_*` 等）賦值。
+- 沒有 subshell、pipeline 和 `&`。
 
 理由：列出和 bash 不同的寫法沒有盡頭。只讀的請求遇到沒列出的差異，結果是輸出不同；刪除的請求遇到沒列出的差異，結果是刪到別的檔案。所以刪除的請求改成只接手比對過的寫法。這比以前嚴，一部分以前能執行的刪除命令仍然拒絕（維護者接受）。要加寬清單，每一種寫法都要有和 `/bin/bash` 逐項比對的測試。
 
