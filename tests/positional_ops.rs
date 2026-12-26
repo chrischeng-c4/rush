@@ -87,7 +87,11 @@ impl Env {
                 self.run("/bin/bash", &["-c", script]),
             ));
         }
-        for (way, got, want) in ways {
+        for (way, got, mut want) in ways {
+            // bash 3.2 writes a byte 0x7f for some empty parameters of `$*`
+            if way == "rush -c" {
+                want.stdout = want.stdout.replace('\x7f', "");
+            }
             if (got.code, &got.stdout) != (want.code, &want.stdout) {
                 wrong.push(format!(
                     "{way}: {script}\n    got {} {:?}\n    want {} {:?}",
@@ -118,7 +122,10 @@ fn a_slice_takes_parameters() {
         r#""${*:2}""#,
         r#""${@: -1}""#,
         r#""${@: -2}""#,
+        r#""${@: -3}""#,
         r#""${@: -9}""#,
+        r#""${@: -3:2}""#,
+        r#""${@: -4:2}""#,
         r#""${@:9}""#,
         r#""${@:2:1}""#,
         r#""${@:2:0}""#,
@@ -143,11 +150,16 @@ fn an_offset_of_zero_or_a_length_below_zero() {
     let e = Env::new("zero");
     let mut wrong = Vec::new();
     for word in words {
-        // `rush -c` has its own `$0`
+        // `rush -c` has its own `$0`, and a length below zero as in zsh
         let script = format!("set -- a b c; printf '[%s]' x {word} y");
-        e.check(&script, !word.contains(":0"), &mut wrong);
+        e.check(&script, word.contains("$(("), &mut wrong);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let out = e.run(
+        RUSH,
+        &["-c", r#"set -- a b c; printf '[%s]' x "${@:1:-1}" y"#],
+    );
+    assert_eq!((out.code, out.stdout.as_str()), (0, "[x][a][b][y]"));
 }
 
 #[test]
@@ -228,7 +240,7 @@ fn other_places_of_an_expansion() {
     let e = Env::new("places");
     let mut wrong = Vec::new();
     for script in [
-        r#"set -- ab 'c b'; v=${@%b}; w="${@:2}"; printf '[%s]' "$v" "$w""#,
+        r#"set -- ab 'c b'; v="${@%b}"; w="${@:2}"; printf '[%s]' "$v" "$w""#,
         r#"set -- ab cb; if [[ "${@%b}" == "a c" ]]; then echo same; else echo other; fi"#,
         r#"set -- ab cb; case "${@%b}" in "a c") echo same;; *) echo other;; esac"#,
         "set -- ab cb; cat <<E\n[${@%b}][${@:2}]\nE",

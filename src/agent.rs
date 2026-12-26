@@ -3686,6 +3686,7 @@ impl Check<'_> {
                     if matches!(pe.op, ParamOp::Assign { .. }) {
                         self.lit_vars.borrow_mut().insert(pe.name.clone(), None);
                     }
+                    check_positional_op(pe, Dialect::Zsh, names_ifs(self.text))?;
                     self.param_word(&pe.op, quoted)?;
                 }
             }
@@ -4167,7 +4168,10 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
@@ -5121,12 +5125,46 @@ fn check_request_part(part: &Part, quoted: bool) -> Reason {
     }
 }
 
+/// True if the command or the environment gives `IFS`.
+fn names_ifs(command: &str) -> bool {
+    command.contains("IFS") || std::env::var_os("IFS").is_some()
+}
+
+/// The operations on `$@` and `$*` that give the same in rush as in the original shell
+/// (issue 350). `sets_ifs`: the command names `IFS`.
+fn check_positional_op(pe: &ParamExp, dialect: Dialect, sets_ifs: bool) -> Reason {
+    if !matches!(pe.name.as_str(), "@" | "*") || matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
+        return Ok(());
+    }
+    // bash 3.2 writes a byte 0x7f for an empty parameter of `"${*…}"`
+    if dialect != Dialect::Zsh && pe.name == "*" {
+        return Err("an operation on `$*' in bash".into());
+    }
+    // bash 3.2 joins some lists with another `IFS`
+    if sets_ifs {
+        return Err("an operation on the positional parameters with `IFS'".into());
+    }
+    // the offset 0 gives `$0`
+    let number = |w: &Word| literal(w).and_then(|s| s.trim().parse::<i64>().ok());
+    match &pe.op {
+        ParamOp::Substr { off, len } => {
+            let len = len.as_ref().map(number);
+            match number(off) {
+                Some(o) if o != 0 && len.is_none_or(|l| l.is_some_and(|l| l >= 0)) => Ok(()),
+                _ => Err("a slice of the positional parameters can differ".into()),
+            }
+        }
+        ParamOp::TrimPrefix { .. }
+        | ParamOp::TrimSuffix { .. }
+        | ParamOp::Replace { .. }
+        | ParamOp::Modify(_) => Ok(()),
+        // the shells do not agree on when the parameters have no value
+        _ => Err("a default for the positional parameters can differ".into()),
+    }
+}
+
 /// The operations of a parameter that rush and bash do not apply in the same way.
 fn check_request_param(pe: &ParamExp) -> Reason {
-    // rush joins the positional parameters first
-    if matches!(pe.name.as_str(), "@" | "*") && !matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
-        return Err("an operation on the positional parameters".into());
-    }
     // `08` is an error in bash, and `010` is eight
     let octal = |w: &Word| {
         literal(w).is_some_and(|s| {
@@ -5601,6 +5639,7 @@ fn check_dialect_parts(
                 if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
                     return Err("array subscript".into());
                 }
+                check_positional_op(pe, dialect, state.sets_ifs)?;
                 if state.request && (matches!(pe.op, ParamOp::Error { .. }) || pe.name == "OLDPWD")
                 {
                     return Err("a parameter can differ in a request of bash".into());
@@ -5890,7 +5929,10 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, dialect, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
