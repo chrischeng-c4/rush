@@ -1270,6 +1270,14 @@ fn a_deletion_in_other_forms_is_run_as_with_zsh() {
         same_as_with_zsh(command, &[]);
     }
     same_as_with_zsh("v=a.txt; rm $v", &[("IFS", "é")]);
+    // a command that is refused in a subshell lets the request go on, with another status
+    for command in [
+        "status=c; ( rm -f \"$v\" ) || rm a.txt",
+        "status=c; rm -f \"$v\" | cat; rm a.txt",
+        "status=c; rm -f \"$v\" & wait; rm a.txt",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
     // bash stops at an assignment to a read-only variable
     for command in [
         "UID=b; rm a.txt",
