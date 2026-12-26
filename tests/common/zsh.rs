@@ -2,8 +2,7 @@
 //! compares everything that the agent can see: standard output, standard error, the
 //! status, the file of `pwd -P`, and the files that the command left behind.
 
-use super::{run_in, skipped, Fixture, RUSH};
-use std::io::Write;
+use super::{again_after_crash as common_again, run_in, skipped, Fixture, RUSH};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -241,24 +240,19 @@ impl Env {
     /// rush (docs/performance.md, issue 208). Only such a run is made again: SIGSEGV or SIGKILL, and zsh
     /// was the last program. A crash that stays, or one of rush itself, is a result.
     pub fn run(&self, shell: &str, command: &str, env: &[(&str, &str)]) -> (Seen, String) {
-        let mut tries = 1;
-        loop {
-            let (seen, route) = self.run_once(shell, command, env);
-            let by_zsh = shell == ZSH || ended_in_zsh(&route);
-            let crash = [-libc::SIGSEGV, -libc::SIGKILL].contains(&seen.code);
-            if tries == 3 || !crash || !by_zsh {
-                return (seen, route);
-            }
-            // not `eprintln!`: the output of a test that passes is hidden
-            let _ = writeln!(
-                std::io::stderr(),
-                "zsh crashed (signal {}, started by {shell}), run {tries} of 3: {command:?}",
-                -seen.code
-            );
-            let crashes = self.crashes.fetch_add(1, Ordering::Relaxed) + 1;
-            assert!(crashes <= MOST_CRASHES, "zsh crashed {crashes} times");
-            tries += 1;
-        }
+        common_again(
+            &format!("started by {shell}: {command:?}"),
+            || self.run_once(shell, command, env),
+            |(seen, route)| {
+                let by_zsh = shell == ZSH || ended_in_zsh(route);
+                let crash = [-libc::SIGSEGV, -libc::SIGKILL].contains(&seen.code);
+                (crash && by_zsh).then(|| {
+                    let crashes = self.crashes.fetch_add(1, Ordering::Relaxed) + 1;
+                    assert!(crashes <= MOST_CRASHES, "zsh crashed {crashes} times");
+                    -seen.code
+                })
+            },
+        )
     }
 
     fn run_once(&self, shell: &str, command: &str, env: &[(&str, &str)]) -> (Seen, String) {

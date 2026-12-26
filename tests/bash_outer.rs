@@ -351,6 +351,36 @@ fn the_part_before_the_command_hides_nothing() {
         format!("{probe}export A={plain} && eval '$A true' {end}"),
         format!("{source}{probe}export A={}/git && eval '$A push --force' {end}", c.path("bin")),
         format!("{source}{probe}export A='push --force' && eval '{}/git $A' {end}", c.path("bin")),
+        format!("{source}{probe}export A={plain}/x && eval '${{A%/x}} true' {end}"),
+        format!("{source}{probe}export A=\"${{NONE:-{sudo}}}\" && eval '$A' {end}"),
+        // `/git` at the end of a path is a program
+        format!("{source}{probe}export PATH=/a/b:{} && eval '${{PATH##*:}} push --force' {end}", c.path("bin/git")),
+        // a command that reads `PATH` can take a directory out of it
+        format!("{source}{probe}export PATH=$PATH:/git/x && eval 'P=${{PATH%/x}}; ${{P##*/}} push --force' {end}"),
+        // a guarded word of the command itself does not end the look at both parts
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : \"${{X:-rm}}\"' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A # ${{X:-rm}}' {end}"),
+        format!("{source}{probe}export A=--force && eval 'git push $A; : \"${{X:-rm}}\"' {end}"),
+        format!("{source}{probe}export A='reset --hard' && eval 'git $A; : \"${{X-rm}}\"' {end}"),
+        format!("{probe}export A='push --force' && eval 'git $A; echo \"${{X-rm}}\"' {end}"),
+        format!("{probe}export A='push --force' && eval 'git $A; : \"${{X:-sudo}}\"' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : sudo' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'git $A; : ${{X:-git reset --hard}}' {end}"),
+        // the command reads a variable without its name
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'G=$(printenv P\\ATH); G=${{G%/y}}; ${{G##*/}} push --force' {end}"),
+        format!("{source}{probe}export A='push --force' && eval 'n=A; git ${{!n}}; : sudo' {end}"),
+        // a directory of `PATH` that the command gets from a lookup, without the name
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p=$(env which yy); env ${{p##*/}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p=$(builtin command -v yy); env ${{p##*/}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'p==yy; env ${{p:h:t}} push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'env which yy | cut -d/ -f3 | xargs -J % env % push --force' {end}"),
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && eval 'hash -t yy | read p; env $p:h:t push --force' {end}"),
+        // `PATH=` inside the value of another variable
+        format!("{source}{probe}export A='o PATH=--force/x' && eval 'git push ${{A//[=\\/]/ }}' {end}"),
+        // a ref with `+` is a forced push
+        format!("{source}{probe}export A=+main && eval 'git push origin $A' {end}"),
+        // another variable reads `PATH`
+        format!("{source}{probe}export PATH=$PATH:/none/git/y && export B=$PATH && eval 'G=${{B%/y}}; ${{G##*/}} push --force' {end}"),
         // `set -x` runs what is in the prompt
         format!("{source}{probe}export PS4=\"\\$({sudo})\" && eval 'set -x; true' {end}"),
         // here bash 3.2 takes the backslash as a part of the character before it
@@ -415,6 +445,134 @@ fn plain_variables_before_the_command_are_known() {
             assert_eq!(c.take("ran.log"), PROBE);
         }
     }
+}
+
+/// A directory in `PATH` is no program, and these locales change nothing in how a shell
+/// reads the command (#298).
+#[test]
+fn directories_and_plain_locales_are_no_reason_to_deny() {
+    let c = Case::new("plain-values");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    for before in [
+        r#"export PATH="/none/opt/git/bin:$PATH" && "#,
+        "export PATH=/none/opt/git/bin:$PATH\nexport A=1\n: && ",
+        "export LC_ALL= && ",
+        "export LC_ALL='' LANG=\"\" && ",
+        "export LC_ALL=en_US.utf8 LC_CTYPE=en_US.UTF8 && ",
+    ] {
+        for shell in ["bash", "sh"] {
+            let show = r#"eval 'x=a; echo clean "$x" --force push' < /dev/null && pwd -P >| "#;
+            let inner = format!("{probe}{before}{show}{}", c.path("cwd"));
+            let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &inner)]);
+            assert_eq!(
+                (seen.code, seen.stdout.as_str()),
+                (Some(0), "clean a --force push\n"),
+                "{shell}: {before}: {}",
+                seen.stderr
+            );
+            assert_eq!(c.take("ran.log"), PROBE);
+        }
+    }
+}
+
+/// A variable that the command cannot read is no part of it: text about a guarded command
+/// is only text.
+#[test]
+fn variables_that_the_command_does_not_read_are_no_reason_to_deny() {
+    let c = Case::new("unread");
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let values = [
+        "GH_REPO=o/repo",
+        "FOO=/none/x/repo/app",
+        "CLAUDE_PROJECT_DIR=/none/x/api",
+        "LESS='-F -X'",
+        "GIT_CONFIG_GLOBAL=/none/x/git/config",
+        "PATH=$PATH:/none/x/project",
+        "GOOGLE_CLOUD_PROJECT=project",
+    ];
+    let commands = [
+        r#"git commit -q -m "docs: explain why git push --force is blocked""#,
+        r#"echo "never use git reset --hard here""#,
+        r#"grep -rn "git clean" .; true"#,
+        "cat <<E\ngit push --force\nE",
+    ];
+    let mut bad = Vec::new();
+    for value in values {
+        for command in commands {
+            let inner = format!(
+                "{probe}export {value} && eval {} < /dev/null && pwd -P >| {}",
+                quote(command),
+                c.path("cwd")
+            );
+            let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
+            let _ = c.take("ran.log");
+            if seen.code != Some(0) {
+                bad.push(format!(
+                    "{value}: {command}: {:?} {}",
+                    seen.code, seen.stderr
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
+}
+
+/// A command whose own text has all the words of a rule is judged by its own check: a
+/// variable that it can read, with a word of no use to that rule, changes nothing.
+#[test]
+fn words_of_the_command_alone_are_no_reason_to_deny() {
+    let c = Case::new("own-words");
+    // the request can run in either directory
+    for dir in ["start", "work"] {
+        fs::create_dir_all(c.path(&format!("{dir}/scripts"))).unwrap();
+        fs::write(c.path(&format!("{dir}/scripts/check.sh")), "true\n").unwrap();
+        fs::write(c.path(&format!("{dir}/build.sh")), "true\n").unwrap();
+        fs::write(c.path(&format!("{dir}/words.txt")), "git clean\n").unwrap();
+    }
+    let probe = c.inner("true");
+    let probe = &probe[..probe.find("eval ").unwrap()];
+    let values = [
+        "GH_REPO=o/repo",
+        "FOO=/none/x/repo/app",
+        "CLAUDE_PROJECT_DIR=/none/x/api",
+        "LESS='-F -X'",
+        "GIT_CONFIG_GLOBAL=/none/x/git/config",
+        "PATH=$PATH:/none/x/project",
+        "GOOGLE_CLOUD_PROJECT=project",
+        // only the name has a word of a rule, and a name is no word of a command
+        "DELETE_AFTER=1",
+    ];
+    let commands = [
+        r#"env | head -1; echo "gh api graphql mutation; git push --force""#,
+        r#"bash scripts/check.sh && echo "never run git clean here""#,
+        "cat > notes.md <<'E'\nDo not use git push --force; cut -d: splits.\nE\nps aux | head -1",
+        r#"bash -n build.sh; git log --grep="git reset --hard""#,
+        r#"ps aux | head -1; grep -rn "git clean" ."#,
+        // it can read any variable
+        r#"env | head -1; echo "never run git clean here""#,
+        r#"printenv HOME; echo "git push --force and gh repo delete --yes are blocked""#,
+    ];
+    let mut bad = Vec::new();
+    for value in values {
+        for command in commands {
+            let inner = format!(
+                "{probe}export {value} && eval {} < /dev/null && pwd -P >| {}",
+                quote(command),
+                c.path("cwd")
+            );
+            let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);
+            let _ = c.take("ran.log");
+            if seen.code != Some(0) {
+                bad.push(format!(
+                    "{value}: {command}: {:?} {}",
+                    seen.code, seen.stderr
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "denied:\n{}", bad.join("\n"));
 }
 
 /// Any other text has the usual rules, and those do not let a text with `rm` pass when

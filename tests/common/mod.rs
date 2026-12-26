@@ -309,6 +309,29 @@ pub fn code_or_signal(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| -status.signal().unwrap_or(0))
 }
 
+/// Issue 208: the shells of macOS can be ended by a signal of their own while they exit.
+/// Makes a run again, at most twice, for as long as `crashed` gives the signal of such an
+/// end. The third result is returned as it is. Never for a run of rush itself.
+pub fn again_after_crash<T>(
+    what: &str,
+    mut run: impl FnMut() -> T,
+    mut crashed: impl FnMut(&T) -> Option<i32>,
+) -> T {
+    use std::io::Write;
+    for tries in 1..3 {
+        let seen = run();
+        let Some(signal) = crashed(&seen) else {
+            return seen;
+        };
+        // not `eprintln!`: the output of a test that passes is hidden
+        let _ = writeln!(
+            std::io::stderr(),
+            "crashed (signal {signal}), run {tries} of 3: {what}"
+        );
+    }
+    run()
+}
+
 pub fn rush(dir: &Path, script: &str) -> Out {
     run_in(dir, RUSH, &["-c", script], None, &[])
 }
