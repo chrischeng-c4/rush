@@ -241,9 +241,12 @@ fn what_rush_does_not_confirm_is_run_as_with_zsh() {
 /// Runs the request with each of the two as `SHELL`, in a place made for it. The trace,
 /// the status, the output and the directory are the same.
 fn same_as_with_zsh(command: &str, env: &[(&str, &str)]) {
+    // the tests run at the same time, so each call has its own place
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("as-zsh-{}", CALLS.fetch_add(1, Ordering::Relaxed));
     let [zsh, bash] = ["/bin/zsh", "/bin/bash"].map(|shell| {
         // the same place for both, so that the words of an error are the same
-        let c = Case::new("as-zsh");
+        let c = Case::new(&name);
         let mut env = env.to_vec();
         env.push(("SHELL", shell));
         let seen = c.agent(&c.request(command), &env);
@@ -1061,10 +1064,114 @@ fn a_deletion_that_rush_checks_when_it_runs_is_not_refused() {
 
 #[test]
 fn a_negative_length_is_an_error() {
-    as_in_bash(
-        "negative-length",
-        &["v=; echo \"[${v:0:${#v}-1}]\"; echo after"],
-    );
+    for command in [
+        "v=; echo \"[${v:0:${#v}-1}]\"; echo after",
+        "v=abc; echo \"[${v:0:-1}]\"; echo after",
+        "v=abc; n=-1; echo \"[${v:0:$n}]\"; echo after",
+        "v='a b'; printf %s ${v:1:-1}; echo after",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
+    // the bash shim has the rules of bash
+    let c = Case::new("negative-shim");
+    fs::create_dir_all(c.path("shims")).unwrap();
+    std::os::unix::fs::symlink(RUSH, c.path("shims/bash")).unwrap();
+    let command = "v=; echo \"[${v:0:${#v}-1}]\"; echo after";
+    let want = c.run("/bin/bash", &["-c", command], &[]);
+    let got = c.run(&c.path("shims/bash"), &["-c", command], &[]);
+    assert_eq!((got.code, got.stdout), (want.code, want.stdout));
+}
+
+/// Forms that rush expands in another way than bash. It does not take them over.
+#[test]
+fn what_rush_expands_in_another_way_is_run_as_with_zsh() {
+    for command in [
+        // the positional parameters with an operation
+        "set -- a 'b c'; printf '<%s>' \"${@:1}\"",
+        "set -- a 'b c'; printf '<%s>' ${*:2}",
+        "set -- a 'b c'; printf '<%s>' \"${@#a}\"",
+        "set -- a 'b c'; printf '<%s>' \"${*/a/x}\"",
+        "set -- a 'b c'; printf '<%s>' \"${@:-d}\"",
+        "set -- a 'b c'; printf '<%s>' \"${@:+d}\"",
+        "set --; for i in \"$*$@\"; do printf '<%s>' \"$i\"; done",
+        "set -- a; cat <<X\n${@:1}\nX\n",
+        // substrings, patterns and words of an operation
+        "v=abc; echo ${v:08}",
+        "v=abc; echo \"[${v/}]\"",
+        "echo ${u:-~}",
+        // redirections
+        "x='*'; echo hi > $x; echo $?",
+        "x='a b'; { echo hi; } >> $x; echo $?",
+        "x=a; cat <<< $FROM_ENV",
+        "echo hi > *.txt; echo $?",
+        "f() { echo hi; } > $FROM_ENV; f; echo $?",
+        "echo hi >& \"*\"; echo $?",
+        // backquotes
+        "echo \"`echo \\\"a  b\\\"`\"",
+        // printf, echo and the status
+        "printf '%5s|' é; echo",
+        "v=é; printf '%.1s|' \"$v\"; echo",
+        "printf '%c' 中; echo",
+        "printf '%b' '\\u4e2d'; echo",
+        "printf '%d' ' 7 '; echo $?",
+        "x=3.5; printf '%d' $x; echo $?",
+        "v='\\e'; echo -e \"$v\"",
+        "echo -e '\\e[1m'",
+        "x=; (exit $x); echo $?",
+        "x=abc; (exit \"$x\"); echo $?",
+        "x='1 2'; f() { return $x; }; f; echo $?",
+        "(exit 99999999999999999999); echo $?",
+        // names of files, splitting, patterns and arithmetic
+        "x=~+; echo \"$x\"",
+        "printf '<%s>' ~:a; echo",
+        "x=$\"y\"; echo \"$x\"",
+        "printf '<%s>' .*; echo",
+        "v=aébé; IFS=é; printf '<%s>' $v; echo",
+        "IFS=$FROM_ENV; v=a:b; printf '<%s>' $v; echo",
+        "case 中 in ?) echo y;; *) echo n;; esac",
+        "echo $((x[0]))",
+    ] {
+        for locale in LOCALES {
+            same_as_with_zsh(command, &[("LC_ALL", locale)]);
+        }
+    }
+}
+
+/// A deletion with such a form is refused or moved as with zsh.
+#[test]
+fn a_deletion_with_such_a_form_is_checked_as_with_zsh() {
+    for command in [
+        "set -- sub ../marker; rm \"${@:1}\"",
+        "set -- ../marker; rm ${*#x}",
+        "v=../markerx; rm ${v:0:-1}",
+        "x=../marker; rm a.txt > $x",
+        "x=; rm ../marker; (exit $x)",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
+}
+
+/// Forms near those, which rush still runs with the rules of bash.
+#[test]
+fn forms_that_rush_expands_as_bash_does_are_still_taken() {
+    let c = Case::new("still-taken");
+    for command in [
+        "set -- a 'b c'; printf '<%s>' \"$@\" $# ${#1}",
+        "v=abcd; echo ${v:1} ${v:1:2} ${v: -2} ${v:0:0}",
+        "v=abcd; n=1; echo ${v:$n} ${v:$((n+1)):1}",
+        "f=out.txt; echo hi > \"$f\"; cat \"$f\"; echo x >>out.txt; cat < out.txt 2>&1",
+        "printf '%5s|%-4d|%.2f\\n' ab 7 3",
+        "v='a b'; printf '<%s>' \"$v\" $v; echo -e 'a\\tb'; echo \"$v\" $v",
+        "false; x=$?; (exit 3); exit $?",
+        "IFS=:; v=a:b; echo $v; x=~/a; echo \"${x##*/}\"",
+        "case abc in a*) echo y;; esac; case x in \"?\") echo n;; *) echo z;; esac",
+    ] {
+        for locale in LOCALES {
+            let (route, rush, bash) = c.same(command, &[("LC_ALL", locale)]);
+            assert_eq!(route, "rush\t\n", "{command}");
+            assert_eq!(rush, bash, "{command}");
+        }
+    }
 }
 
 #[test]
