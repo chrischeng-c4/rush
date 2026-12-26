@@ -1270,6 +1270,18 @@ fn a_deletion_in_other_forms_is_run_as_with_zsh() {
         same_as_with_zsh(command, &[]);
     }
     same_as_with_zsh("v=a.txt; rm $v", &[("IFS", "é")]);
+    // bash stops at an assignment to a read-only variable
+    for command in [
+        "UID=b; rm a.txt",
+        "EUID=1; rm a.txt",
+        "PPID=1; rm a.txt",
+        "export UID=1; rm a.txt",
+        "for UID in a; do rm a.txt; done",
+        "readonly v=a; unset v; rm a.txt",
+        "status=c; readonly v=a; v=b; rm a.txt",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
     // bash gives these a value itself
     for name in ["0", "OPTIND", "GROUPS", "PS4", "OPTARG"] {
         same_as_with_zsh(&format!("status=c; rm \"a.txt${name}\""), &[]);
