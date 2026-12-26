@@ -51,29 +51,22 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 
 **沒有 snapshot 的 bash 請求由誰執行（維護者 2026-12-26 決定）。**
 
-1. rush 能確認結果和 bash 相同的命令，由 rush 用 bash 的規則執行。執行時有 guard，看實際的目標；工作區外的刪除移到垃圾桶。
-2. 其他命令和沒有這條規則時一樣，走 zsh 請求的路徑：zsh 的規則、同樣的 guard，rush 能執行就自己執行，否則交給 zsh。
+1. 整個請求都只讀，而且 rush 能確認結果和 bash 相同，由 rush 用 bash 的規則執行。
+2. 其他請求和沒有這條規則時一樣，走 zsh 請求的路徑：zsh 的規則、同樣的 guard，rush 能執行就自己執行，否則交給 zsh。能刪除或做其他受管制操作的請求一律走這一步，放行或拒絕和以前相同。
 
 這種請求不交給 bash。原本的決定是其他命令交給 bash，但 rush 那時不能在執行時檢查，而事前判斷無法保證 bash 和 rush 對同一段文字的讀法相同。
 
-**已知限制。** 第 2 步的命令用 zsh 的規則，和 bash 的結果可能不同。例如 `$BASH_VERSION` 是空白、陣列下標從 1 開始、`set -e` 沒有作用、`return` 之後的命令照樣依 zsh 的方式處理。
+**刪除為什麼不由 rush 用 bash 的規則執行。** 維護者接受過「由 rush 執行刪除，執行期的 guard 看實際目標」，後來沒有採用。要保證刪到的檔案和 bash 相同，得列出一份很複雜的寫法清單（參數、分詞、glob、shell 自己給值的名稱、readonly、subshell 等），每一項都可能出錯，而在本機紀錄重放裡能接手的命令很少。輸出和 bash 不同可以接受一部分風險，刪錯檔案不行。
 
-### 能刪除的請求只接手清單上的寫法
+**怎麼判斷只讀**（`src/agent_reads.rs`）。看解析後的整個程式，包括前置文字、函式本體、here-document 本文、`[[ ]]`、`case` 和各種展開裡的命令替換。下列之一不成立，就當成可能刪除：
 
-請求分兩類，依解析後的程式判斷。只用唯讀命令（`cat`、`ls`、`grep`、`echo`、`cd`、`export`、`set` 等，以及請求裡定義的函式）、重導目標寫死、不改 `PATH` 的是第一類。其他都當成可能刪除，包括命令名稱是變數、`eval`、`source`、`trap`。
+- 每個命令的名稱寫在請求裡，而且是清單上只讀的命令或 shell 內建命令；或是前面無條件定義過的函式（函式本體照同樣規則看），且沒有用 `command`、`builtin` 呼叫，請求也沒有 `unset` 同名的名稱。
+- 寫入的重導目標是固定文字。
+- 不改 `PATH`：賦值、`for`、`export`、`readonly`、`local`、`unset`、`printf -v`、`${PATH:=…}` 和算術都算；`export`、`unset` 的名稱要寫在請求裡。
+- `date` 的參數只有 `-u` 和 `+格式`。
+- 固定文字裡沒有 `$(` 和反引號（bash 在算術裡可能再讀一次變數的值）。
 
-第二類除了下面的各項檢查，還要整個請求（前置文字、函式本體、迴圈、賦值都算）只用這些寫法，rush 才接手，否則走第 2 步：
-
-- 固定文字。
-- 沒有任何運算的參數：`"$v"`、`"${v}"`、`"$@"`、`"$1"`、`$?`、`$#`。名稱由請求或環境給值，或含小寫字母；bash 自己給值的名稱（`$0`、`PWD`、`GROUPS`、`OPTIND`、`BASH_*` 等）不算。
-- 沒有引號的 `$v`、`$1`：請求給這些名稱的所有值都是寫出來的 ASCII 文字，沒有 `?`、`[`、`{`、`~`、反斜線和 `.*`，環境裡沒有同名變數。
-- 只有 `*` 的 glob，前後是 ASCII 固定文字，不以 `.*` 開頭。
-- 沒有命令替換、算術、`~`、here-document、`case`、`[[`。
-- 不用 `eval`、`.`、`source`、`trap`、`read`、`declare`、`command`、`builtin`、`exec`、`alias`、`let`、`printf -v` 等。
-- 不設定 `IFS`、`LANG`、`LC_*`，不用 `readonly`，不對 bash 自己的名稱（`UID`、`PPID`、`SHELLOPTS`、`BASH_*` 等）賦值。
-- 沒有 subshell、pipeline 和 `&`。
-
-理由：列出和 bash 不同的寫法沒有盡頭。只讀的請求遇到沒列出的差異，結果是輸出不同；刪除的請求遇到沒列出的差異，結果是刪到別的檔案。所以刪除的請求改成只接手比對過的寫法。這比以前嚴，一部分以前能執行的刪除命令仍然拒絕（維護者接受）。要加寬清單，每一種寫法都要有和 `/bin/bash` 逐項比對的測試。
+**已知限制。** 第 2 步的命令用 zsh 的規則，和 bash 的結果可能不同。例如 `$BASH_VERSION` 是空白、陣列下標從 1 開始、`set -e` 沒有作用、`return` 之後的命令照樣依 zsh 的方式處理。含刪除的請求也在這一類，例如 `set -e; rm x` 裡的 `set -e` 沒有作用。
 
 ### 所有請求的檢查
 
@@ -81,7 +74,7 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 
 | 內建命令 | rush 執行的形式 |
 |---|---|
-| `:`、`true`、`false`、`.`、`source` | 所有形式（source 的檔案另外檢查） |
+| `:`、`true`、`false` | 所有形式 |
 | `echo` | 沒有 `\u`、`\U` |
 | `printf` | 格式寫在命令裡、沒有選項（`--` 除外），轉換是 `%s %d %i %o %u %x %X %f %e %g %c %b %%` |
 | `test`、`[` | 沒有 `-v`、`-R`，也沒有單元運算子 `-o` |
@@ -90,8 +83,7 @@ GitHub [#288](https://github.com/chrischeng-c4/rush/issues/288)。以前只有�
 | `export`、`readonly` | 至少一個參數，沒有選項和 `+=` |
 | `unset` | 名稱、`-v`、`-f`；命令同時定義函式時只接受 `-v` |
 | `set` | `--` 開頭，或只改 `pipefail` |
-| `trap` | 動作加上 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`、`PIPE` |
-| `wait`、`kill`、`umask` | `wait` 不帶選項；`kill` 的 signal 用數字或 `HUP`、`INT`、`TERM`、`KILL`；`umask` 不帶參數或一個八進位值 |
+| `wait`、`umask` | `wait` 不帶選項；`umask` 不帶參數或一個八進位值 |
 | `command` | `command -v`，或不帶選項 |
 
 rush 的展開和 bash 3.2 不同的寫法也走第 2 步：
@@ -111,8 +103,6 @@ rush 的展開和 bash 3.2 不同的寫法也走第 2 步：
 
 這些是為了不讓 rush 接手，rush 本身的展開沒有改；zsh 請求與 `bash -c`、`sh -c` 的 shim 見 [#350](https://github.com/chrischeng-c4/rush/issues/350)。
 
-工作區外、直接寫出路徑的刪除，在 zsh 不能執行的請求裡（例如賦值 `status`、`path`），由拒絕變成移到垃圾桶，因為這種請求現在由 rush 執行。
-
 和 bash 一樣，`IFS` 預設是空白、tab 和換行；C locale 的長度、子字串、`#`、`##`、`%`、`%%` 和 `/` 取代都以位元組為單位。`cd` 的目錄不是固定文字時不由 rush 執行。前置的 `cd` 見下一節。
 
 ### 前置 `cd` 與刪除
@@ -130,7 +120,7 @@ Claude Code 的請求可以在 `eval` 前面帶 `cd <目錄> &&`。rush 自己�
 
 `export D=$v` 的值在 bash 和 sh 裡不分詞，也不展開 glob。`bash -c` 的 shim 也是如此。
 
-**glob 的順序。** 結果裡有非 ASCII 名稱，或以符號區分的名稱時，UTF-8 locale 下 rush 的排序可能和 bash 不同。給 `rm` 的檔案相同，順序可能不同。
+**glob 的順序。** 結果裡有非 ASCII 名稱，或以符號區分的名稱時，UTF-8 locale 下 rush 的排序可能和 bash 不同。配到的名稱相同，順序可能不同。
 
 **rush 執行的形式和 bash 的差別。** `tests/bash_requests.rs` 和 `/bin/bash` 3.2 比對 stdout、狀態和工作目錄。比對的是測試裡列出的命令；同一種寫法換成別的值、別的組合或別的 locale，仍可能和 bash 不同。已知的例子：`$GROUPS`、`$OPTIND` 等 bash 自己設定的變數、`cat <<< "$v"` 以外的 here-string 細節、`CDPATH`、`>&-`。清單見 [#305](https://github.com/chrischeng-c4/rush/issues/305)。環境變數 `SHLVL` bash 會設定，rush 不會。沒有和 bash 5 比對。stderr 有下列差別，`bash -c` 的 shim 本來就是這樣：
 

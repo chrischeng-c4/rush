@@ -3,11 +3,11 @@
 #![cfg_attr(not(test), no_main)]
 
 mod agent;
-mod agent_allow;
 mod agent_find;
 mod agent_grep;
 mod agent_ignore;
 mod agent_outer;
+mod agent_reads;
 mod arith;
 mod ast;
 mod awk_xargs;

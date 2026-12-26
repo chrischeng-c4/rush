@@ -162,7 +162,6 @@ fn rush_runs_what_is_the_same_in_bash() {
         "readonly D=$FROM_ENV; echo \"$D\"",
         "touch D=a; export D=*; echo \"$D\"",
         "'export' D=$FROM_ENV; echo \"$D\"",
-        "n=D; export $n=$FROM_ENV; echo \"$D\"",
         "command echo a; builtin echo b",
     ] {
         for locale in LOCALES {
@@ -172,7 +171,7 @@ fn rush_runs_what_is_the_same_in_bash() {
         }
     }
     // the words of an error are those of rush
-    for command in ["nosuchcmd", "cd nodir", "echo a; echo $((1/0)); echo b"] {
+    for command in ["cd nodir", "echo a; echo $((1/0)); echo b"] {
         let (route, rush, bash) = c.same(command, &[]);
         assert_eq!(route, "rush\t\n", "{command}");
         assert!(rush.starts_with("rush: ") && !bash.is_empty(), "{command}");
@@ -207,6 +206,7 @@ fn what_rush_does_not_confirm_is_run_as_with_zsh() {
         "exit 1 2; echo after",
         "'' ; echo $?",
         "printf '%q\\n' 'a b'",
+        "n=D; export $n=$FROM_ENV; echo \"$D\"",
         "echo a\\",
         "cd - >/dev/null; pwd -P",
         "cd sub; cd -",

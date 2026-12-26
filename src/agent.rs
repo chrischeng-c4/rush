@@ -4111,7 +4111,7 @@ fn bash_request_of_rush(parsed: &Invocation) -> Option<Program> {
     }
     check_bash_request(&prog, parsed).ok()?;
     let preamble = parser::parse(&parsed.preamble.join(" && ")).ok()?;
-    crate::agent_allow::taken_over(&[&preamble, &prog]).then_some(prog)
+    crate::agent_reads::only_reads(&[&preamble, &prog]).then_some(prog)
 }
 
 fn write_cwd(file: &str) -> i32 {
