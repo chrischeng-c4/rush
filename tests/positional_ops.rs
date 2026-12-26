@@ -469,26 +469,23 @@ fn the_parameters_only_if_there_are_any() {
 
 #[test]
 fn a_length_beyond_every_number() {
-    // zsh is killed by such a length of a list, and bash 3.2 gives a part of it: rush
-    // gives the rest of the list, and the bash and sh shims leave it to the shell
+    // zsh crashes with such a length of a list, and bash 3.2 gives a part of it: the
+    // request and the shims leave it to the shell, `rush -c` gives the rest of the list
     let e = Env::new("huge");
     let mut wrong = Vec::new();
     for off in ["2", " -2"] {
         let script =
             format!("set -- a b c; printf '[%s]' x \"${{@:{off}:9223372036854775807}}\" y");
-        let request = e.request(&script);
-        for args in [
-            ["--agent-prefix", request.as_str()],
-            ["-c", script.as_str()],
-        ] {
-            let out = e.run(RUSH, &args);
-            assert_eq!(out.stdout, "[x][b][c][y]", "{args:?}: {}", out.stderr);
-        }
-        for shell in ["bash", "sh"] {
+        let own = e.run(RUSH, &["-c", &script]);
+        assert_eq!(own.stdout, "[x][b][c][y]", "{script}: {}", own.stderr);
+        for shell in ["zsh", "bash", "sh"] {
             let got = e.run(e.shims.join(shell).to_str().unwrap(), &["-c", &script]);
             let want = e.run(&format!("/bin/{shell}"), &["-c", &script]);
             assert_eq!(got.stdout, want.stdout, "{shell}: {script}");
         }
+        let got = e.run(RUSH, &["--agent-prefix", &e.request(&script)]);
+        let want = e.run("/bin/zsh", &["-c", &script]);
+        assert_eq!(got.stdout, want.stdout, "request: {script}");
     }
     e.check(
         "x=abc; printf '[%s]' \"${x:2:9223372036854775807}\" \"${x: -1:9223372036854775807}\"",

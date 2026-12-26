@@ -5317,10 +5317,8 @@ fn check_positional_op(pe: &ParamExp, dialect: Dialect, sets_ifs: bool) -> Reaso
         {
             Err("a slice of the positional parameters can differ".into())
         }
-        // bash 3.2 overflows with a huge length, and gives only a part of the list
-        ParamOp::Substr { len: Some(len), .. }
-            if dialect != Dialect::Zsh && number(len).is_some_and(|l| l > 999_999_999) =>
-        {
+        // with a huge length zsh crashes, and bash 3.2 gives only a part of the list
+        ParamOp::Substr { len: Some(len), .. } if number(len).is_some_and(|l| l > 999_999_999) => {
             Err("a slice of the positional parameters can differ".into())
         }
         ParamOp::Substr { off, len } => {
