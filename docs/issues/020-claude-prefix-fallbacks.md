@@ -180,9 +180,10 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 | 還原工作目錄 | 和 Claude Code 2.1.348 或 2.1.358 的文字逐字相同，或沒有這一段 |
 | prefix | 絕對路徑，和這個 shim 是同一個執行檔。名稱是 `rush-agent`，或後面有 `--agent-prefix` |
 | 內層的固定部分 | bash 版本檢查、關閉選項、移除名稱、rm-guard、`eval`、寫回目錄，都和 Claude Code 的文字相同。選項只限它關閉的那幾個 |
+| `eval` 的參數 | 單引號字串，或[沒有引號的單一字](#沒有引號的單一字) |
 | snapshot | 有引號或只有一般字元的絕對路徑，在 `shell-snapshots` 裡，名稱以 `snapshot-` 開頭 |
-| `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`PS4`、`BASH_ENV`、`RUSH_*`。`LANG`、`LC_*` 只能是 `C`、`POSIX` 或 UTF-8 |
-| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'` |
+| `export`、`unset -v` | 名稱是大寫，或以 `_proxy` 結尾。不能是會改變 guard 判斷或 shell 讀法的名稱，例如 `HOME`、`CDPATH`、`IFS`、`PS4`、`BASH_ENV`、`RUSH_*`。`LANG`、`LC_*` 只能是空白、`C`、`POSIX` 或 UTF-8（也可以寫成 `utf8`） |
+| 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'`。`PATH` 裡的資料夾名稱不算，見 [035](035-guard-variables.md) |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
 這比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後可能把整段文字交給 bash 或 zsh，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解，或 `export` 之後的換行，會讓兩邊讀到不同的命令。
@@ -193,3 +194,22 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 - `CLAUDE_ENV_FILE` 有上表以外的內容，例如行尾註解、`$(…)`、小寫的名稱、受管制的字詞，或沒有引號的 `?` 與非 ASCII 文字。
 
 **限制。** 有 bash snapshot 的請求由 bash 執行，刪除工作區外的檔案仍是狀態 126，不會移到垃圾桶。沒有 snapshot 時，rush 能確認結果相同的命令由 rush 用 bash 的規則執行，檔案移到垃圾桶，其他情況也是狀態 126。見 [019](019-bash-and-sh.md#claude-code-的請求使用-bash-的規則)。
+
+## 沒有引號的單一字
+
+[#343](https://github.com/chrischeng-c4/rush/issues/343)。命令只有一個字、不需要引號時，Claude Code 寫 `eval true`，不是 `eval 'true'`。Claude Code 2.1.358 用 bash 與 zsh 執行 `true`、`pwd`、`ls`、`./run.sh`、`/bin/date` 都是這樣，[樣本](../../tests/fixtures/claude_invocations/prefix-one-word.inv)是錄到的文字。
+
+以前內層和外層都不認得這種形式：
+
+- `SHELL` 是 bash 或 sh shim 時，外層照一般規則檢查。snapshot 有 `function` 寫法又有 `rm` 時（例如裝了 nvm）回傳 126。
+- 內層整個交給 zsh，而且沒有經過 guard（[#287](https://github.com/chrischeng-c4/rush/issues/287)），所以單字的 `sudo` 會執行。
+
+現在只接受 shell 會原樣交給 `eval` 的字：
+
+- 字元限 `A`–`Z`、`a`–`z`、`0`–`9` 和 `_ . / : @ % + , - =`，後面是和引號形式相同的結尾。
+- 開頭不能是 `-`（`eval` 的選項）或 `=`（zsh 的程式路徑）。
+- `=` 前面沒有 `/` 時是指派（`A=b`），不認得。
+- `if`、`time`、`typeset` 等保留字不認得。
+- rush 和 zsh 執行結果不同的字不認得：`%` 開頭的工作編號、`..`、`unset`、`run-help`、`which-command`。引號形式仍有這個差異。
+
+其他寫法照原本的規則。認得之後和引號形式走同一條路：`rush-agent` 檢查同一個命令，有 zsh snapshot 時由 rush 執行。

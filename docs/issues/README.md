@@ -36,6 +36,8 @@
 | [030](030-guard-sourced-files.md) | P0 | guard 檢查 `source` 的檔案 | GitHub [#245](https://github.com/chrischeng-c4/rush/issues/245) | — |
 | [031](031-grep-invalid-bytes.md) | P0 | 內建 `grep` 遇到無效的 UTF-8 時，和 `/usr/bin/grep` 相同 | GitHub [#243](https://github.com/chrischeng-c4/rush/issues/243) | 029 |
 | [032](032-guard-reserved-words.md) | P0 | guard 檢查 `coproc`、`repeat` 等保留字後面的命令 | GitHub [#226](https://github.com/chrischeng-c4/rush/issues/226) | 030 |
+| [033](033-guard-later-commands.md) | P0 | guard 檢查之後才執行的命令：管線、字串與 here-document | GitHub [#263](https://github.com/chrischeng-c4/rush/issues/263)、[#276](https://github.com/chrischeng-c4/rush/issues/276) | 032 |
+| [035](035-guard-variables.md) | P0 | guard 檢查變數的預設值與變數裡的參數 | GitHub [#298](https://github.com/chrischeng-c4/rush/issues/298) | 033 |
 | [004](004-small-tools-group-1.md) | P1 | 小工具第一組 | 已完成（`sleep`/`cp`/`date`/`base64`/`timeout`/`tee`/`shasum`） | 008、010 |
 | [005](005-xargs-and-awk-subset.md) | P1 | `xargs` 與 `awk` 子集 | 已完成（`src/awk_xargs.rs` + pipeline fusion + guard，`tests/awk_xargs_parity.rs`） | 004、008、010 |
 | [006](006-jq-subset.md) | P2 | `jq` 子集 | 已完成（`src/jq.rs` + `gh --jq` 整合） | 008、010 |

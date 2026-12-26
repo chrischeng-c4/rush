@@ -352,7 +352,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 | 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，工作區外的檔案移到垃圾桶。命令必須由其他 shell 執行時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
 | 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 不能依賴 Rush 的垃圾桶保護。 |
 
-[Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
+[Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。命令名稱或參數來自 `${NAME:-…}` 的預設值，或同一段命令裡指派的變數時，也會用那個值判斷，見 [035](docs/issues/035-guard-variables.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
 
 **遠端刪除。** 除了 `gh api` 與 `glab api` 的 `DELETE` 方法，下列形式也會被拒絕，要執行的話由使用者自己執行：
 
@@ -441,7 +441,7 @@ guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執�
 - 重導向：`<` `>` `>>` `>|` `<>` `<&` `>&` `n>&m` `n>&-`、here-document `<<` `<<-`、`<<<`、`&>`、`&>>`
 - `if`/`elif`/`else`、`for`、`while`、`until`、`case`、`{ ...; }`、`( ... )`、函式 `name() { ...; }`
 - builtin：`. : [ alias break builtin cd command continue dirs echo eval exec exit export false fg bg getopts hash history jobs kill local popd printf pushd pwd read readonly return set shift source test trap true type umask unalias unset wait`
-- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT` 和 macOS `kill -l` 的 31 個名稱；不支援 `ERR`、`DEBUG`、`RETURN`、`ZERR`）
+- `set -e -u -x -f`、`set -o pipefail`；`trap`（`EXIT` 和 macOS `kill -l` 的 31 個名稱；不支援 `ERR`、`DEBUG`、`RETURN`、`ZERR`，shim 和 agent 模式把用到它們的呼叫交給原本的 shell）；`trap -l`、`kill -l`
 
 ## 不支援（會明確報錯，狀態 2）
 
@@ -488,6 +488,7 @@ script 有不支援的語法時，整份都不會執行（先完整 parse 再執
 
 - 每個前景 pipeline 是一個 job，有自己的 process group，執行期間擁有終端機。Ctrl-C、Ctrl-Z 只送到這個 job，不會送到 rush。
 - Ctrl-Z 暫停前景 job，rush 回到提示字元並顯示 `[n]  Stopped   <指令>`。`$?` 是 128 加訊號編號（macOS 上是 146）。
+- 互動模式忽略 TERM，和 zsh、bash 相同。signal 在背景工作、`wait`、`EXIT` trap 的行為見 [011](docs/issues/011-agent-mode-differs-from-zsh.md)。
 - `jobs` 列出 job；`fg [%n]` 帶回前景；`bg [%n]` 讓它在背景繼續；`kill [-訊號] %n` 送訊號給整個 job。
 - `cmd &` 會成為背景 job，結束時在下一個提示字元前顯示 `[n]  Done`。
 - 離開 rush 時，仍在暫停狀態的 job 會收到 `SIGHUP` 與 `SIGCONT`。

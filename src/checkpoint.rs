@@ -163,6 +163,15 @@ impl DaemonState {
                     self.git_fallbacks.insert((c, r), n);
                 }
             }
+            for f in rows(&j, "forge_fallbacks") {
+                if let (Some(c), Some(r), Some(n)) = (
+                    git_name(f, "command"),
+                    git_name(f, "reason"),
+                    f.get_u64("count"),
+                ) {
+                    self.forge_fallbacks.insert((c, r), n);
+                }
+            }
             return Ok(());
         }
         if damaged {

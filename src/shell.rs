@@ -123,6 +123,12 @@ pub struct Shell {
     pub aliases: HashMap<String, String>,
     pub last_status: i32,
     pub last_bg: i32,
+    /// This is a job in the background with no job control: INT and QUIT are ignored.
+    in_background: bool,
+    /// The signals that `trap ''` ignores, by their bit. A subshell keeps the mask.
+    pub trap_ignored: u64,
+    /// The `source` commands that run.
+    pub sourcing: u32,
     pub jobs: Vec<i32>,
     pub opts: Opts,
     pub interactive: bool,
@@ -144,6 +150,10 @@ pub struct Shell {
     /// Those that got another action while they run.
     replaced_traps: u32,
     pub cmdsub_ran: bool,
+    /// Set for the one command of `$( )`: native git may only read (issue 222).
+    pub git_reads_only: bool,
+    /// With `git_reads_only`: a redirection takes standard output from the substitution.
+    pub git_output_moved: bool,
     /// `$$`: the process id of the outermost shell. A subshell keeps it.
     pub pid: i32,
     pub reset_sigs: bool,
@@ -229,6 +239,9 @@ impl Shell {
             aliases: HashMap::new(),
             last_status: 0,
             last_bg: 0,
+            in_background: false,
+            trap_ignored: 0,
+            sourcing: 0,
             jobs: Vec::new(),
             opts: Opts {
                 tools: true,
@@ -248,6 +261,8 @@ impl Shell {
             repeat_traps: 0,
             replaced_traps: 0,
             cmdsub_ran: false,
+            git_reads_only: false,
+            git_output_moved: false,
             pid: unsafe { libc::getpid() },
             reset_sigs: false,
             optoff: 0,
@@ -516,48 +531,30 @@ impl Shell {
     }
 
     /// `rush` answers `gh` / `glab` itself only for the original program in a
-    /// standard directory, or for a bare name that `PATH` does not have.
-    fn forge_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+    /// standard directory, or for a bare name that `PATH` does not have. Gives the
+    /// program in the first case, and `None` when `rush` does not answer.
+    fn forge_program(&mut self, arg0: &str, temp: &[(String, String)]) -> Option<Option<String>> {
         // Neither case is answered natively: no lookup and no read for them.
         if rush_external_enabled(&self.vars, temp) || sys::isatty(1) {
-            return false;
+            return None;
         }
         let Some(path) = self.command_path(arg0, temp) else {
-            return true;
+            return Some(None);
         };
-        // Test programs stand in for the original; no effect in a release build.
-        #[cfg(debug_assertions)]
-        let in_test_dir = |var: &str| {
-            std::env::var_os(var).is_some_and(|d| {
-                std::path::Path::new(&path).parent() == Some(std::path::Path::new(&d))
-            })
-        };
-        #[cfg(debug_assertions)]
-        if in_test_dir("RUSH_TEST_NATIVE_STUB_DIR") {
-            return true;
-        }
-        let standard = crate::google::standard_path(Some(&path), self.var_str("HOME"));
-        #[cfg(debug_assertions)]
-        let standard = standard || in_test_dir("RUSH_TEST_STANDARD_DIR");
-        // A script there is a wrapper. A file that cannot be read is not answered.
-        standard && {
-            let mut head = [0u8; 2];
-            std::fs::File::open(&path)
-                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-                .is_ok_and(|()| &head != b"#!")
-        }
+        forge_original(&path, self.var_str("HOME")).then_some(Some(path))
     }
 
     /// An in-process tool stands in for the system program only when the name
     /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
-    pub fn git_usable(&mut self, arg0: &str) -> bool {
+    pub fn git_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
         if !self.opts.tools {
             return false;
         }
         let resolved = if arg0.contains('/') {
             Some(arg0.to_string())
         } else {
-            self.resolve("git")
+            // a temporary `PATH` of the command comes first
+            self.command_path("git", temp)
         };
         // The official test suite puts its own `git` first (028 section 7.2); no effect
         // in a release build.
@@ -697,7 +694,10 @@ impl Shell {
                     }
                 }
             }
-            if self.opts.zsh {
+            // also in `-i -c`, which has no `reset_sigs`
+            signal::unshrug(libc::SIGTERM);
+            // a pipeline in a job in the background goes on ignoring QUIT
+            if self.opts.zsh && !self.in_background {
                 signal::reset(libc::SIGQUIT, true);
             }
             // before the loop: it resets SIGALRM when that has a trap
@@ -968,6 +968,32 @@ impl Shell {
         }
     }
 
+    /// bash and sh, which do not trap a signal that was ignored when they started.
+    pub fn cannot_trap(&self, sig: i32) -> bool {
+        !self.opts.zsh
+            && !self.reset_sigs
+            && sig > 0
+            && !self.traps.contains_key(&sig)
+            && self.trap_ignored & 1 << sig == 0
+            && signal::is_ignored(sig)
+    }
+
+    /// Whether `$( )` must have a process of its own, for `leave_background`.
+    pub(crate) fn leaves_background(&self) -> bool {
+        self.opts.zsh && self.in_background
+    }
+
+    /// zsh gives `( )` and `$( )` in a job in the background the default actions again.
+    pub(crate) fn leave_background(&mut self) {
+        if self.opts.zsh && std::mem::take(&mut self.in_background) {
+            for sig in [libc::SIGINT, libc::SIGQUIT] {
+                if self.trap_ignored & 1 << sig == 0 {
+                    signal::reset(sig, true);
+                }
+            }
+        }
+    }
+
     pub fn child_exit(&mut self, st: i32) -> ! {
         let st = self.run_exit_trap().unwrap_or(st);
         sys::exit_process(st & 0xff)
@@ -995,6 +1021,10 @@ impl Shell {
         zsh::put(outer);
         self.noerrexit = noerrexit;
         self.last_status = st;
+        if let Some(sig) = signal::death() {
+            self.finish_telem(128 + sig);
+            signal::die(sig);
+        }
         match r {
             Err(Flow::Exit(s)) => Some(s),
             Err(Flow::Abort(s)) if self.opts.zsh => Some(s),
@@ -1006,6 +1036,8 @@ impl Shell {
     /// The redirections of the command that the hangup stopped must be undone.
     pub(crate) fn hang_up(&mut self) -> ! {
         signal::take_hangup();
+        // the trap is a part of the script like any other
+        self.git_reads_only = false;
         if let Some(fds) = self.replaced.first() {
             for (fd, copy) in (0..).zip(fds) {
                 match copy {
@@ -1015,11 +1047,17 @@ impl Shell {
                 }
             }
         }
-        self.last_status = 1;
+        if self.opts.zsh {
+            // bash and sh keep the status of the last command that ended
+            self.last_status = 1;
+        }
         // the trap runs inside `eval`, where the shell was
         self.exits_in_eval = true;
         let st = self.run_exit_trap().unwrap_or(1);
         self.finish_telem(st);
+        if let Some(sig) = signal::death() {
+            signal::die(sig);
+        }
         sys::exit_process(st & 0xff)
     }
 
@@ -1118,8 +1156,34 @@ impl Shell {
         }
     }
 
+    /// `wait` for a job: a signal that has a trap ends it. `Err`: that signal, and the job
+    /// is still there.
+    pub fn wait_job(&mut self, pid: i32) -> Result<i32, i32> {
+        let mut signals: Vec<i32> = self
+            .traps
+            .iter()
+            .filter(|(sig, action)| **sig > 0 && !action.is_empty())
+            .map(|(sig, _)| *sig)
+            .filter(|sig| ![libc::SIGKILL, libc::SIGSTOP, libc::SIGCHLD].contains(sig))
+            .collect();
+        // Ctrl-C does not reach a job in the background, so it must end the `wait`
+        if self.interactive && !self.traps.contains_key(&libc::SIGINT) {
+            signals.push(libc::SIGINT);
+        }
+        let stopped = self
+            .job_table
+            .iter()
+            .any(|j| j.stopped && j.pids.contains(&pid));
+        if !signals.is_empty() && !stopped {
+            if let Some(sig) = signal::wait_for_child(pid, self.interactive, &signals) {
+                return Err(sig);
+            }
+        }
+        Ok(self.wait_pid(pid))
+    }
+
     /// Run the traps of the signals that arrived.
-    fn check_traps(&mut self) -> Result<(), Flow> {
+    pub(crate) fn check_traps(&mut self) -> Result<(), Flow> {
         self.check_hangup();
         let arrived = signal::take_all();
         if std::mem::take(&mut self.pending_stop) {
@@ -1571,6 +1635,12 @@ impl Shell {
             self.cur_pids.clear();
         }
         if pid == 0 {
+            // a shell without job control: the keys that end a command do not end its jobs
+            if !job && !self.reset_sigs {
+                signal::ignore(libc::SIGINT);
+                signal::ignore(libc::SIGQUIT);
+                self.in_background = true;
+            }
             if !was_interactive {
                 let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
                 if fd >= 0 {
@@ -1580,7 +1650,16 @@ impl Shell {
                     }
                 }
             }
-            let st = flow_status(self.run_andor_tail(&item.andor));
+            // `( … ) &` is one subshell, and stays in the background
+            let ao = &item.andor;
+            let st = match &ao.first.cmds[..] {
+                [Command::Compound(Compound::Subshell(p), redirs)]
+                    if redirs.is_empty() && ao.rest.is_empty() && ao.first.bangs == 0 =>
+                {
+                    flow_status(self.run_program_tail(p))
+                }
+                _ => flow_status(self.run_andor_tail(ao)),
+            };
             self.child_exit(st);
         }
         if pid > 0 {
@@ -1596,6 +1675,11 @@ impl Shell {
 
     fn errexit_check(&mut self, st: i32, negated: bool) -> R {
         if st != 0 && self.opts.errexit && self.noerrexit == 0 && !negated {
+            // the trap of a signal that came runs before the shell ends
+            if signal::any_pending() {
+                self.last_status = st;
+                self.check_traps()?;
+            }
             self.errexit_fired = true;
             Err(Flow::Exit(st))
         } else {
@@ -1962,6 +2046,7 @@ impl Shell {
             Compound::Subshell(p) => {
                 let pid = self.fork_job();
                 if pid == 0 {
+                    self.leave_background();
                     let st = flow_status(self.run_program_tail(p));
                     self.child_exit(st);
                 }
@@ -2362,7 +2447,9 @@ impl Shell {
                 l => Ok(l),
             };
         }
-        if let Some(body) = self.funcs.get(argv[0].as_str()).cloned() {
+        // `$(command git …)` comes here without `command`, and so without a function
+        let function = (!self.git_reads_only).then(|| self.funcs.get(argv[0].as_str()));
+        if let Some(body) = function.flatten().cloned() {
             let temp = self.push_temp(&sc.assigns)?;
             let saved = match self.apply_redirs(&sc.redirs, save) {
                 Ok(Some(s)) => s,
@@ -2443,6 +2530,22 @@ impl Shell {
             self.restore(saved);
             self.pop_temp(temp);
             let Ok(r) = r else { self.hang_up() };
+            // bash and sh do not end the shell for a `return` outside a function
+            let returns = argv[0] == "return"
+                || matches!(argv[0].as_str(), "command" | "builtin")
+                    && argv.get(1).is_some_and(|a| a == "return");
+            let r = match r {
+                Err(Flow::Return(_))
+                    if returns
+                        && !self.opts.zsh
+                        && self.locals.is_empty()
+                        && self.sourcing == 0 =>
+                {
+                    sys::err("return: can only `return' from a function or sourced script");
+                    Ok(1)
+                }
+                r => r,
+            };
             return r.map(Launch::Done);
         }
         let mut temp = Vec::with_capacity(sc.assigns.len());
@@ -2557,7 +2660,7 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if self.git_usable(&argv[0]) {
+            if self.git_usable(&argv[0], &temp) {
                 let cwd = cwd_text();
                 let exported: Vec<(String, String)> = self
                     .vars
@@ -2571,7 +2674,15 @@ impl Shell {
                     // native git is not asked, so the reason of the command before is still set
                     crate::git::fallback::stage("bytes");
                 }
-                if let Some(res) = utf8
+                // Strict mode starts no `git`, so a write runs here as it does alone.
+                let strict = std::env::var_os("RUSH_TOOL_STRICT").is_some();
+                let gate = (self.git_reads_only && !strict)
+                    .then(|| crate::git::substitution_gate(&argv))
+                    .flatten();
+                if let Some(reason) = gate {
+                    crate::git::fallback::stage(reason);
+                }
+                if let Some(res) = (utf8 && gate.is_none())
                     .then(|| crate::git::try_run_git(&argv, &cwd, &exported, &temp))
                     .flatten()
                 {
@@ -2585,9 +2696,7 @@ impl Shell {
                         saved,
                     );
                 }
-                if std::env::var_os("RUSH_TOOL_STRICT").is_some()
-                    && !rush_external_enabled(&self.vars, &temp)
-                {
+                if strict && !rush_external_enabled(&self.vars, &temp) {
                     sys::err_raw("rush: git: not an in-process form");
                     self.restore_stdin(keep0);
                     self.restore(saved);
@@ -2606,16 +2715,20 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if let Some(res) = self
-                .forge_usable(&argv[0], &temp)
-                .then(|| {
-                    let cwd = cwd_text();
-                    (!raw::has(&cwd))
-                        .then(|| crate::gh::try_run_gh_via_daemon(&argv, &cwd, &self.vars, &temp))
-                        .flatten()
-                })
-                .flatten()
-            {
+            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
+                let cwd = cwd_text();
+                (!raw::has(&cwd))
+                    .then(|| {
+                        crate::gh::try_run_gh_via_daemon(
+                            &argv,
+                            &cwd,
+                            &self.vars,
+                            &temp,
+                            program.as_deref(),
+                        )
+                    })
+                    .flatten()
+            }) {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
                     &res.stdout,
@@ -2685,18 +2798,20 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if let Some(res) = self
-                .forge_usable(&argv[0], &temp)
-                .then(|| {
-                    let cwd = cwd_text();
-                    (!raw::has(&cwd))
-                        .then(|| {
-                            crate::glab::try_run_glab_via_daemon(&argv, &cwd, &self.vars, &temp)
-                        })
-                        .flatten()
-                })
-                .flatten()
-            {
+            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
+                let cwd = cwd_text();
+                (!raw::has(&cwd))
+                    .then(|| {
+                        crate::glab::try_run_glab_via_daemon(
+                            &argv,
+                            &cwd,
+                            &self.vars,
+                            &temp,
+                            program.as_deref(),
+                        )
+                    })
+                    .flatten()
+            }) {
                 self.telem_route = "rush_daemon";
                 return self.finish_buffered_launch(
                     &res.stdout,
@@ -2873,7 +2988,13 @@ impl Shell {
         const SYNC_LIMIT: usize = 16 * 1024;
         #[cfg(not(target_os = "macos"))]
         const SYNC_LIMIT: usize = 4096;
-        if mode == Mode::NoWait && stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT {
+        // In `$( )` only the pipe of the substitution is sure to have a reader. A write to
+        // another descriptor can end the process with SIGPIPE, which must not be the shell.
+        let may_end = self.git_reads_only
+            && (!stderr.is_empty() || self.git_output_moved && !stdout.is_empty());
+        if mode == Mode::NoWait
+            && (may_end || stdout.len().saturating_add(stderr.len()) > SYNC_LIMIT)
+        {
             let pid = self.fork_job();
             if pid == 0 {
                 sys::write_all(1, stdout);
@@ -3252,6 +3373,32 @@ fn is_client(name: &str) -> bool {
     matches!(name, "gh" | "glab" | "lighthouse") || crate::google::is_cli(name)
 }
 
+/// True for a program that `rush` takes for `gh` / `glab` itself: in a standard
+/// directory and not a script, which is a wrapper. The daemon asks the same before it
+/// starts a program for a login.
+pub(crate) fn forge_original(path: &str, home: &str) -> bool {
+    // Test programs stand in for the original; no effect in a release build.
+    #[cfg(debug_assertions)]
+    let in_test_dir = |var: &str| {
+        std::env::var_os(var)
+            .is_some_and(|d| std::path::Path::new(path).parent() == Some(std::path::Path::new(&d)))
+    };
+    #[cfg(debug_assertions)]
+    if in_test_dir("RUSH_TEST_NATIVE_STUB_DIR") {
+        return true;
+    }
+    let standard = crate::google::standard_path(Some(path), home);
+    #[cfg(debug_assertions)]
+    let standard = standard || in_test_dir("RUSH_TEST_STANDARD_DIR");
+    // A file that cannot be read is not answered.
+    standard && {
+        let mut head = [0u8; 2];
+        std::fs::File::open(path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_ok_and(|()| &head != b"#!")
+    }
+}
+
 fn cwd_text() -> String {
     std::env::current_dir().map_or_else(|_| ".".into(), raw::os_string)
 }
@@ -3364,8 +3511,8 @@ mod tests {
 
         // `search_path` empty component, `git_usable`, `tool_usable`
         let _ = Shell::search_path(":/bin", "sh");
-        let _ = sh.git_usable("git");
-        assert!(!sh.git_usable("/no/such/git"));
+        let _ = sh.git_usable("git", &[]);
+        assert!(!sh.git_usable("/no/such/git", &[]));
         assert!(!sh.tool_usable("definitely_not_installed_xyz"));
 
         // Job helpers: `find_job` empty, `fg`/`bg` errors, `signal_job` error, `hangup_jobs`

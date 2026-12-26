@@ -1154,3 +1154,24 @@ fn bash_gets_only_a_request_that_is_certain() {
         assert_eq!(bash, zsh, "{preamble}{command}");
     }
 }
+
+/// Claude Code writes a command of one plain word after `eval` without quotes. It takes
+/// the same way as the quoted form.
+#[test]
+fn a_command_of_one_word_without_quotes() {
+    for (word, route) in [("pwd", "rush"), ("hash", "bash"), ("sudo", "blocked")] {
+        let c = Case::new("one-word");
+        let [quoted, plain] = [format!("'{word}'"), word.to_string()].map(|arg| {
+            let request = format!("eval {arg} < /dev/null && pwd -P >| {}", c.path("cwd"));
+            let seen = c.agent(&request, &[]);
+            let trace = c.take("trace").unwrap_or_default();
+            assert!(
+                trace.starts_with(&format!("{route}\t")),
+                "{arg}: {trace} {}",
+                seen.stderr
+            );
+            (seen.code, seen.stdout, c.take("ran.log"))
+        });
+        assert_eq!(plain, quoted, "{word}");
+    }
+}

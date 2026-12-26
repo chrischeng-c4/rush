@@ -233,6 +233,7 @@ fn real_main() {
         };
         if interactive {
             sh.interactive = true;
+            signal::shrug(libc::SIGTERM);
         }
         if login {
             env_boot::bootstrap_env(&mut sh, true, interactive);
