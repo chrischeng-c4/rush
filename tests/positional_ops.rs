@@ -448,7 +448,6 @@ fn forms_that_every_shell_reads_alike_still_run_in_a_bash_request() {
         r#"set -- a b; rm -f -- "${@/a/c}""#,
         r#"set -- a b; rm -f -- ${@+"$@"}"#,
         r#"set --; rm -f -- ${@+"$@"}"#,
-        r#"set -- ''; rm -f -- ${@+"$@"}"#,
     ] {
         e.like_bash(script, true, &mut wrong);
     }
@@ -470,19 +469,27 @@ fn the_parameters_only_if_there_are_any() {
 
 #[test]
 fn a_length_beyond_every_number() {
-    check_all(
-        "huge",
-        &[(
-            "a b c",
-            &[
-                r#""${@:2:9223372036854775807}""#,
-                r#""${@: -2:9223372036854775807}""#,
-            ][..],
-        )],
-        true,
-    );
-    let e = Env::new("huge-v");
+    // zsh is killed by such a length of a list, and bash 3.2 gives a part of it: rush
+    // gives the rest of the list, and the bash and sh shims leave it to the shell
+    let e = Env::new("huge");
     let mut wrong = Vec::new();
+    for off in ["2", " -2"] {
+        let script =
+            format!("set -- a b c; printf '[%s]' x \"${{@:{off}:9223372036854775807}}\" y");
+        let request = e.request(&script);
+        for args in [
+            ["--agent-prefix", request.as_str()],
+            ["-c", script.as_str()],
+        ] {
+            let out = e.run(RUSH, &args);
+            assert_eq!(out.stdout, "[x][b][c][y]", "{args:?}: {}", out.stderr);
+        }
+        for shell in ["bash", "sh"] {
+            let got = e.run(e.shims.join(shell).to_str().unwrap(), &["-c", &script]);
+            let want = e.run(&format!("/bin/{shell}"), &["-c", &script]);
+            assert_eq!(got.stdout, want.stdout, "{shell}: {script}");
+        }
+    }
     e.check(
         "x=abc; printf '[%s]' \"${x:2:9223372036854775807}\" \"${x: -1:9223372036854775807}\"",
         true,

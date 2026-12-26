@@ -746,7 +746,7 @@ impl Shell {
                     }
                     (n + l).max(o)
                 } else {
-                    (o + l).min(n)
+                    o.saturating_add(l).min(n)
                 }
             }
         };
