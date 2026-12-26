@@ -302,3 +302,209 @@ fn rm_gets_the_files_that_the_expansion_gives() {
         }
     }
 }
+
+// ---- a request of bash that rush runs with the rules of zsh ----
+
+/// What a command did: its status, what the stand-ins got and the files that are gone.
+#[derive(Debug, PartialEq)]
+struct Done {
+    code: i32,
+    ran: String,
+    gone: Vec<&'static str>,
+}
+
+const FILES: &[&str] = &["a", "b", "c", "keep", "a.bak"];
+
+impl Env {
+    /// Runs `script` as a tool request of bash without a snapshot, by rush or by bash.
+    /// With `stubs`, stand-ins for the delete commands only write what they got.
+    fn bash_request(&self, script: &str, by_rush: bool, stubs: bool) -> (Done, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = &self.fx.dir;
+        let work = dir.join("work");
+        let bin = dir.join("bin");
+        let log = dir.join("ran.log");
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_file(&log);
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        for f in FILES {
+            std::fs::write(work.join(f), "k").unwrap();
+        }
+        std::fs::write(work.join("lib.sh"), "rm -f -- \"${@: -9}\"\n").unwrap();
+        for name in ["rm", "rmdir", "unlink", "git"] {
+            if stubs {
+                let file = bin.join(name);
+                let text = format!(
+                    "#!/bin/sh\n{{ printf %s {name}; for a; do printf ' [%s]' \"$a\"; done; echo; }} >> '{}'\n",
+                    log.display()
+                );
+                std::fs::write(&file, text).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let request = self.request(script);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let home = dir.to_str().unwrap().to_string();
+        let trash = dir.join("trash");
+        let none = dir.join("none");
+        let env = [
+            ("PATH", path.as_str()),
+            ("HOME", home.as_str()),
+            ("PWD", work.to_str().unwrap()),
+            ("SHELL", "/bin/bash"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("RUSH_TRASH_DIR", trash.to_str().unwrap()),
+            ("RUSH_DAEMON_DIR", none.to_str().unwrap()),
+        ];
+        let out = match by_rush {
+            true => run_in(&work, RUSH, &["--agent-prefix", &request], None, &env),
+            false => run_in(&work, "/bin/bash", &["-c", &request], None, &env),
+        };
+        let done = Done {
+            code: out.code,
+            ran: std::fs::read_to_string(&log).unwrap_or_default(),
+            gone: FILES
+                .iter()
+                .copied()
+                .filter(|f| !work.join(f).exists())
+                .collect(),
+        };
+        (done, out.stderr)
+    }
+
+    /// rush does what bash does, or does nothing and says that it refuses. With
+    /// `must_run` it has to do what bash does.
+    fn like_bash(&self, script: &str, must_run: bool, wrong: &mut Vec<String>) {
+        for stubs in [true, false] {
+            let (want, _) = self.bash_request(script, false, stubs);
+            let (got, err) = self.bash_request(script, true, stubs);
+            let refused = got.code == 126
+                && got.ran.is_empty()
+                && got.gone.is_empty()
+                && err.contains("rush: guard: not run");
+            if got != want && (must_run || !refused) {
+                wrong.push(format!(
+                    "stubs={stubs}: {script}\n    got {got:?} {err}\n    want {want:?}"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_offset_from_the_end_in_a_bash_request_deletes_no_more_than_bash() {
+    let e = Env::new("breq-end");
+    let mut wrong = Vec::new();
+    for args in ["", "a", "a b", "a b c"] {
+        for off in ["-1", "-2", "-3", "-4", "-5", "-9"] {
+            let script = format!("set -- {args}; rm -f -- \"${{@: {off}}}\"");
+            e.like_bash(&script, false, &mut wrong);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_bash_request_that_can_differ_from_bash_does_nothing() {
+    let e = Env::new("breq-differ");
+    let mut wrong = Vec::new();
+    for script in [
+        r#"set -- a; unlink "${@: -5}""#,
+        r#"set -- a; rmdir "${@: -5}""#,
+        r#"set -- a b c; git rm "${@: -9}""#,
+        r#"set -- a b c; rm -f -- "${@: -9:5}""#,
+        r#"set -- a b c; for i in "${@: -9}"; do rm -f -- "$i"; done"#,
+        r#"set -- a b c; f() { rm -f -- "${@: -2}"; }; f a"#,
+        r#"set -- a b c; rm -f -- ${@: -4}"#,
+        r#"set -- a b c; rm -f -- "${@: -9}"; x="${@:-d}""#,
+        r#"set -- a b c; rm -f -- "${@:0}""#,
+        r#"set -- a b c; rm -f -- "${@: -0}""#,
+        r#"p='*.'; set -- a.bak; rm -f -- "${@#$p}""#,
+        r#"set -- 'a b'; rm -f -- ${@%x}"#,
+        r#"set -- 'k*'; rm -f -- ${@%x}"#,
+        r#"set -- a keep; rm -f -- "${*%b}""#,
+        r#"set -- a b c; eval 'rm -f -- "${@: -9}"'"#,
+        "set -- a b c; rm -f -- \"$\\\n{@: -9}\"",
+        r#"set -- a b c; . ./lib.sh"#,
+        r#"set -- a b c; x="${@: -9}"; rm -f -- $x"#,
+        r#"set -- ab cb; case "a c" in "${@%b}" ) rm -f a;; esac"#,
+        r#"set -- o1 o2; rm -f keep > "${@%z}""#,
+    ] {
+        e.like_bash(script, false, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn forms_that_every_shell_reads_alike_still_run_in_a_bash_request() {
+    let e = Env::new("breq-alike");
+    let mut wrong = Vec::new();
+    for script in [
+        r#"set -- a b c; rm -f -- "${@:2}""#,
+        r#"set -- a b c; rm -f -- "${@:2:1}""#,
+        r#"set -- a.bak; rm -f -- "${@%.bak}""#,
+        r#"set -- a b; rm -f -- "${@/a/c}""#,
+        r#"set -- a b; rm -f -- ${@+"$@"}"#,
+        r#"set --; rm -f -- ${@+"$@"}"#,
+        r#"set -- ''; rm -f -- ${@+"$@"}"#,
+    ] {
+        e.like_bash(script, true, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_parameters_only_if_there_are_any() {
+    check_all(
+        "plus",
+        &[
+            ("a 'b c'", &[r#"${@+"$@"}"#][..]),
+            ("", &[r#"${@+"$@"}"#][..]),
+            ("''", &[r#"${@+"$@"}"#][..]),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn a_length_beyond_every_number() {
+    check_all(
+        "huge",
+        &[(
+            "a b c",
+            &[
+                r#""${@:2:9223372036854775807}""#,
+                r#""${@: -2:9223372036854775807}""#,
+            ][..],
+        )],
+        true,
+    );
+    let e = Env::new("huge-v");
+    let mut wrong = Vec::new();
+    e.check(
+        "x=abc; printf '[%s]' \"${x:2:9223372036854775807}\" \"${x: -1:9223372036854775807}\"",
+        true,
+        &mut wrong,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn places_that_only_the_original_shell_reads_alike() {
+    let e = Env::new("places-more");
+    let mut wrong = Vec::new();
+    for script in [
+        r#"set -- ab 'c b'; v=${@%b}; printf '[%s]' "$v""#,
+        r#"set -- ab 'c b'; v=x${u:-${@%b}}; printf '[%s]' "$v""#,
+        r#"set -- ab cb; case "a c" in "${@%b}") echo s;; *) echo d;; esac"#,
+        r#"set -- ab; printf '[%s]' x {a,"${@:2}"} y"#,
+        r#"set -- abc abd; printf '[%s]' x "${@#a(b|c)}" y"#,
+        r#"set -- a b c; printf '[%s]' x "${@: -2:1}" y"#,
+    ] {
+        // `rush -c` has no other shell (docs/issues/036)
+        e.check(script, false, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
