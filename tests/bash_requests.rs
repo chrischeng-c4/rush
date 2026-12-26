@@ -1197,6 +1197,101 @@ fn a_pattern_gives_the_names_in_the_order_of_bash() {
     );
 }
 
+/// Runs a request in its own place, with the stand-in `rm`, in bash and in rush. Returns
+/// the route, and what the stand-in got from each.
+fn removed(command: &str, env: &[(&str, &str)]) -> (String, [Option<String>; 2], Outcome, Outcome) {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let c = Case::new(&format!(
+        "removed-{}",
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(c.path("work/é"), "e").unwrap();
+    let request = c.request(command);
+    let bash = c.run("/bin/bash", &["-c", &request], env);
+    let want = c.outcome(&bash);
+    let of_bash = c.take("ran.log");
+    let _ = c.take("trace");
+    let rush = c.agent(&request, env);
+    let got = c.outcome(&rush);
+    let route = c.take("trace").unwrap_or_default();
+    (route, [of_bash, c.take("ran.log")], want, got)
+}
+
+/// A request that can delete is taken over only if all of it is written in forms that
+/// were compared with bash. Then each target is that of bash.
+#[test]
+fn a_deletion_in_forms_that_were_compared_is_taken_over() {
+    for command in [
+        "rm a.txt b.txt",
+        "rm *.txt",
+        "rm -f a*.txt lib*",
+        "v='a.txt b.txt'; rm $v",
+        "v=a.txt; rm \"$v\" \"${v}\" x$v",
+        "set -- a.txt 'b c'; rm \"$@\"; echo $# $1",
+        "for f in a.txt b.txt; do rm \"$f\"; done; echo $?",
+        "f() { rm \"$1\"; }; f a.txt",
+        "set -e; cd sub; rm -f x; echo done",
+        "if [ -f a.txt ]; then rm a.txt && echo gone; fi",
+        "d=sub; rm \"$d/a\" > out.log 2>&1; cat out.log",
+    ] {
+        for locale in LOCALES {
+            let (route, [bash, rush], want, got) = removed(command, &[("LC_ALL", locale)]);
+            assert_eq!(route, "rush\t\n", "{command}");
+            assert_eq!(rush, bash, "{command}");
+            assert_eq!(got, want, "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_deletion_in_other_forms_is_run_as_with_zsh() {
+    for command in [
+        "v=a.txt; rm ${v/~/x}",
+        "v=a.txt; rm \"${v/a/\"b\"}\"",
+        "v=a.txt; rm \"${v%.txt}\"",
+        "rm ?",
+        "rm [!a-y].txt",
+        "v='?'; rm $v",
+        "rm $HOME/none",
+        "rm ~/none",
+        "rm \"$(echo a.txt)\"",
+        "rm x$((1+1))",
+        "for f in *.t?t; do rm $f; done",
+        "v=a; rm \"$v\"*",
+        "eval 'rm a.txt'",
+        "c=rm; $c a.txt",
+        "LC_ALL=C; rm a.txt",
+        "IFS=:; v=a.txt:b.txt; rm $v",
+        "case x in x) rm a.txt;; esac",
+        "rm a.txt <<X\ny\nX\n",
+        "read v; rm \"a$v\"",
+        "trap 'rm a.txt' EXIT",
+    ] {
+        same_as_with_zsh(command, &[]);
+    }
+    same_as_with_zsh("v=a.txt; rm $v", &[("IFS", "é")]);
+}
+
+/// Forms of other requests in which rush differs from bash.
+#[test]
+fn a_pattern_or_an_operation_that_differs_is_not_taken_over() {
+    for command in [
+        "v=a/b; echo ${v/~/x}",
+        "v=a/b; echo \"${v/b/~}\"",
+        "v=aXb; echo \"${v/X/\"f\"}\"",
+        "v=aXb; echo \"${v/X/'f'}\"",
+        "echo ?",
+        "echo [!a-z]*",
+        "v='?'; echo $v",
+    ] {
+        for locale in LOCALES {
+            same_as_with_zsh(command, &[("LC_ALL", locale)]);
+        }
+    }
+    let env = [("LC_ALL", "C"), ("SEP", "é")];
+    same_as_with_zsh("IFS=$SEP; v=aébéc; printf '<%s>' $v", &env);
+}
+
 #[test]
 fn an_assignment_of_pwd_before_cd_is_refused() {
     let c = Case::new("assigned-pwd");
