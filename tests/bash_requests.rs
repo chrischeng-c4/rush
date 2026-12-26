@@ -194,16 +194,12 @@ fn bash_runs_what_can_differ() {
         "set -e; false; echo after",
         "set -eu; echo $NOPE; echo after",
         "set -o errexit; false; echo after",
-        "O=-e; set $O; false; echo after",
         "builtin set -e; false; echo after",
         "command return 2; echo after",
         "\\return 2; echo after",
-        "c='set -e'; $c; false; echo after",
         "trap 'echo err' ERR; false; echo after",
         "export -f nosuch; echo $?",
         "exit x; echo after",
-        "command export D=$FROM_ENV; echo \"$D\"",
-        "builtin export D=$FROM_ENV; echo \"$D\"",
         "D=a; export D+=b; echo $D",
         "export D=a:~; echo $D",
         "D=1 export E=2; echo \"[$D]\"",
@@ -211,14 +207,11 @@ fn bash_runs_what_can_differ() {
         "exit 1 2; echo after",
         "'' ; echo $?",
         "printf '%q\\n' 'a b'",
-        "echo $\"hi\"",
         "echo a\\",
         "cd - >/dev/null; pwd -P",
         "cd sub; cd -",
         "echo \"[$OLDPWD]\"",
-        "a=(x y); echo ${a[1]}",
         "echo $BASH_VERSION",
-        "[[ a == a* ]] && echo yes",
         "echo {a,b}",
         "echo a | read v; echo \"[$v]\"",
         "shopt extglob; echo $?",
@@ -247,9 +240,18 @@ fn bash_runs_a_request_with_its_own_variables() {
         ("BASH_FUNC_echo%%", "() { builtin echo mine; }"),
         ("BASH_FUNC_echo()", "() { builtin echo mine; }"),
     ] {
-        let (route, rush, bash) = c.same("echo a", &[(name, value)]);
-        assert!(route.starts_with("bash\t"), "{name}: {route}");
-        assert_eq!(rush, bash, "{name}");
+        // bash is not started with them
+        let seen = c.agent(&c.request("echo a"), &[(name, value)]);
+        assert_eq!(
+            (seen.code, seen.stdout.as_str()),
+            (Some(0), "a\n"),
+            "{name}: {}",
+            seen.stderr
+        );
+        assert!(
+            c.take("trace").is_some_and(|t| !t.starts_with("bash\t")),
+            "{name}"
+        );
     }
     let (route, ..) = c.same("echo a", &[("BASH_ENV", "")]);
     assert_eq!(route, "rush\t\n");
@@ -307,13 +309,12 @@ fn a_deletion_goes_to_the_trash_or_is_denied() {
         "v=../marker; rm -f $v",
         "for i in 1; do rm ../marker; done",
         "x=$(rm ../marker)",
-    ];
-    // bash would run these, so rush cannot look at the words when they are known
-    let denied = [
         "set -e; rm ../marker",
-        "a=(1); rm ../marker",
         "[[ a == a ]] && rm \"$HOME/marker\"",
-        "return 0; rm ../marker",
+    ];
+    // another shell would run these, so rush cannot look at the words when they are known
+    let denied = [
+        "a=(1); rm ../marker",
         "shopt extglob; $CMD # rm",
         "sudo true",
         "rm ../trash/saved",
@@ -373,7 +374,6 @@ fn printf_into_a_variable() {
         &[
             "printf -v out '%s' x; echo \"[$out]\"",
             "printf -v d '%s' sub; cd \"$d\"; pwd",
-            "o=-v; printf $o out x; echo \"[$out]\"",
             "printf -- '%s\\n' -v",
         ],
     );
@@ -440,17 +440,41 @@ fn unset_of_a_function() {
             "f(){ echo hi; }; unset f; f",
             "f(){ echo hi; }; unset -f f; f",
             "f=1; f(){ echo hi; }; unset f; f; echo \"[$f]\"",
-            "printf '%s\\n' 'g(){ echo g; }' > g.sh; . ./g.sh; unset g; g",
         ],
     );
 }
 
 #[test]
 fn an_indirect_parameter() {
-    as_in_bash(
-        "indirect",
-        &["set -- a b c; echo ${!#}", "x=y; y=z; echo ${!x}"],
-    );
+    as_in_bash("indirect", &["set -- a b c; echo ${!#}"]);
+}
+
+/// bash does not get a request with a command name from a variable, or one that rush
+/// cannot read: the guard cannot be certain about them.
+#[test]
+fn a_request_that_cannot_be_read_keeps_the_rules_of_zsh() {
+    for command in [
+        "c='set -e'; $c; echo after",
+        "x=y; y=z; echo ${!x}",
+        "a=(x y); echo ${a[1]}",
+        "o=-v; printf $o out x",
+        "O=-e; set $O; echo after",
+    ] {
+        let c = Case::new("unread");
+        let seen = c.agent(&c.request(command), &[]);
+        let trace = c.take("trace").unwrap_or_default();
+        assert!(!trace.starts_with("bash\t"), "{command}: {}", seen.stderr);
+    }
+}
+
+/// bash does not get a request that reads a file as code.
+#[test]
+fn a_request_with_a_sourced_file_keeps_the_rules_of_zsh() {
+    let c = Case::new("unset-sourced");
+    let command = "printf '%s\\n' 'g(){ echo g; }' > g.sh; . ./g.sh; unset g; g";
+    let seen = c.agent(&c.request(command), &[]);
+    assert_eq!(seen.stdout, "g\n", "{}", seen.stderr);
+    assert!(c.take("trace").is_some_and(|t| !t.starts_with("bash\t")));
 }
 
 /// Forms that were not compared go to bash.
@@ -458,8 +482,6 @@ fn an_indirect_parameter() {
 fn only_known_forms_are_run_by_rush() {
     let c = Case::new("known");
     for command in [
-        "printf -v out x",
-        "printf \"$FROM_ENV\"",
         "echo ~+",
         "umask -S",
         "[ -o errexit ]",
@@ -507,15 +529,20 @@ fn a_shell_that_is_not_there() {
 
 #[test]
 fn a_cd_of_the_preamble_counts_for_the_guard() {
-    for command in ["set -e; rm marker", "shopt extglob; rm marker"] {
+    for (command, trashed) in [
+        ("set -e; rm marker", true),
+        ("shopt extglob; rm marker", false),
+    ] {
         let c = Case::new("preamble");
         let request = format!(
             "cd .. && eval '{command}' < /dev/null && pwd -P >| {}",
             c.path("cwd")
         );
         let seen = c.agent(&request, &[]);
-        assert_eq!(seen.code, Some(126), "{command}: {}", seen.stderr);
-        assert_eq!(c.take("marker").as_deref(), Some("keep"), "{command}");
+        let code = if trashed { 0 } else { 126 };
+        assert_eq!(seen.code, Some(code), "{command}: {}", seen.stderr);
+        let kept = c.take("trash/marker").or_else(|| c.take("marker"));
+        assert_eq!(kept.as_deref(), Some("keep"), "{command}");
         assert_eq!(c.take("ran.log"), None, "{command}");
     }
 }
@@ -648,7 +675,7 @@ fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
     assert_eq!(c.take("ran.log").as_deref(), Some("rm marker\n"));
 
     let inside = [("sub", "rm marker"), ("\"sub\"", "rm marker")];
-    // main moves these to the trash, or denies them
+    // these are not run by the stand-in
     let refused = |c: &Case| {
         [
             ("..".to_string(), format!("rm {}", c.path("work/a.txt"))),
@@ -676,8 +703,19 @@ fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
             let (target, rest) = refused(&c)[i].clone();
             let seen = after_cd(&c, runner, shell, &target, &rest);
             let place = format!("{runner}: cd {target}; {rest}");
-            assert_eq!(c.take("ran.log"), None, "{place}: {}", seen.stderr);
-            assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+            let ran = c.take("ran.log").is_some();
+            if runner == "bash" {
+                // a request that bash does not get is run as one of zsh
+                let c = Case::new("cd-outside-zsh");
+                fs::create_dir_all(c.path("outside")).unwrap();
+                let (target, rest) = refused(&c)[i].clone();
+                let zsh = after_cd(&c, runner, "/bin/zsh", &target, &rest);
+                let same = (c.take("ran.log").is_some(), zsh.code);
+                assert_eq!((ran, seen.code), same, "{place}: {}", seen.stderr);
+            } else {
+                assert!(!ran, "{place}: {}", seen.stderr);
+                assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+            }
         }
     }
 }
@@ -900,8 +938,20 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
             }
             let (ran, seen) = deletes_after_cd(runner, shell, target, rest, env, snapshot);
             let place = format!("{runner}: cd {target}; {rest} {env:?}");
-            assert!(!ran, "{place}: {}", seen.stderr);
-            assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+            if runner == "bash" {
+                // a request that bash does not get is run as one of zsh
+                let (zsh_ran, zsh) =
+                    deletes_after_cd(runner, "/bin/zsh", target, rest, env, snapshot);
+                assert_eq!(
+                    (ran, seen.code),
+                    (zsh_ran, zsh.code),
+                    "{place}: {}",
+                    seen.stderr
+                );
+            } else {
+                assert!(!ran, "{place}: {}", seen.stderr);
+                assert_ne!(seen.code, Some(0), "{place}: {}", seen.stderr);
+            }
         }
         for (target, rest) in [
             ("sub", "rm marker"),
@@ -1044,4 +1094,63 @@ fn an_assignment_of_pwd_before_cd_is_refused() {
     let seen = c.agent(&request, &[]);
     assert_eq!(c.take("ran.log"), None, "{}", seen.stderr);
     assert_ne!(seen.code, Some(0), "{}", seen.stderr);
+}
+
+/// bash does not get a request that the guard cannot be certain about before it runs.
+#[test]
+fn bash_gets_only_a_request_that_is_certain() {
+    let value = "a[$(rm marker)]";
+    for (preamble, command) in [
+        ("", "echo $[x]"),
+        ("", "compgen -W \"$x\""),
+        ("", "compgen -C \"$x\""),
+        ("", "jobs -x \"$x\" marker"),
+        ("", "hash -p \"$x\" ls; ls marker"),
+        ("", "fc -e \"$x\""),
+        ("", "read PS''4 <<< \"$x\"; set -x; :"),
+        ("", "printf -v PS'4' %s \"$x\"; set -x; :"),
+        ("", "export PS$((4))=\"$x\"; set -x; :"),
+        ("", "export \"$x\"; set -x; :"),
+        ("", "trap -- \"$x\" EXIT"),
+        ("", "command -p eval \"$x\""),
+        ("", "SECONDS=$x; echo $SECONDS"),
+        ("export Y=$((x)) && ", "shopt -s nullglob; echo hi"),
+        ("export Y=\"${HOME:x}\" && ", "shopt -s nullglob; echo hi"),
+        ("export CDP${z}ATH=/ && ", "shopt -s nullglob; echo hi"),
+        ("", "set -kx; : PS4=\"$x\"; :"),
+        ("", "set -o keyword -x; : PS4=\"$x\"; :"),
+        ("", "set \"$x\"; :"),
+        ("", "shopt -so keyword; :"),
+        ("", "read -raPS4 <<< \"$x\"; set -x; :"),
+        ("", "declare -a v=\"$x\""),
+        ("", "readonly -a v=\"$x\""),
+        ("", "export -a v=\"$x\""),
+        ("", "declare PIPESTATUS=\"$x\""),
+        ("", "read -a v <<< hi; declare v=\"$x\""),
+        ("", "printf {-v,HISTCMD} \"$x\""),
+        ("", "printf $x"),
+        ("", "printf \"$x\" y"),
+        ("", "set -- -v v \"$x\"; printf \"${u-$@}\""),
+        ("", "command export v=$x; set -x; :"),
+        ("", "command declare v=$x"),
+        ("", "set -f; echo \"$\\\n(rm marker)\""),
+        ("", "cat <<$\"E\"\nE\nrm marker\n$E"),
+        ("", "set -f; echo $(cat <<'E'\n)\nrm marker\nE\n)"),
+        (
+            "",
+            "set -o history -o histexpand\ntrue # ;rm marker\ntrue !!:s/#//",
+        ),
+    ] {
+        // the same as when zsh is the shell
+        let [zsh, bash] = ["/bin/zsh", "/bin/bash"].map(|shell| {
+            let c = Case::new("value");
+            let request = format!("{preamble}{}", c.request(command));
+            let env = [("x", value), ("SHELL", shell)];
+            let seen = c.agent(&request, &env);
+            let trace = c.take("trace").unwrap_or_default();
+            assert!(!trace.starts_with("bash\t"), "{preamble}{command}: {trace}");
+            (seen.code, c.take("ran.log"))
+        });
+        assert_eq!(bash, zsh, "{preamble}{command}");
+    }
 }

@@ -687,7 +687,7 @@ impl Shell {
                         let ls = self.expand_str(l)?;
                         let l = ev(self, &ls)?;
                         if l < 0 {
-                            if self.opts.zsh && n + l < o {
+                            if n + l < o {
                                 let m = format!("substring expression: {} < {o}", n + l);
                                 zsh::err(None, &m, &m);
                                 return Err(Flow::Abort(1));

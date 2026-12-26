@@ -247,21 +247,7 @@ fn the_guard_checks_the_request() {
                 s.replace(physical.to_str().unwrap(), "<DIR>")
                     .replace(c.fx.dir.to_str().unwrap(), "<DIR>")
             };
-            // the message names the shell that would run the command
-            let zsh = |s: String| {
-                s.replace(
-                    "bash runs this command (builtin `typeset' deferred to bash)",
-                    "zsh runs this command (`typeset' is a command of zsh)",
-                )
-            };
-            if shell == "bash" {
-                assert!(!seen.stderr.contains("zsh runs"), "{command}");
-            }
-            results.push((
-                seen.stdout.clone(),
-                zsh(hide(&seen.stderr)),
-                zsh(hide(rest)),
-            ));
+            results.push((seen.stdout.clone(), hide(&seen.stderr), hide(rest)));
         }
         assert_eq!(results[0], results[1], "{command}");
         assert_eq!(results[0], results[2], "{command}");
