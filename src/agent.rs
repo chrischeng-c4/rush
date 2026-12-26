@@ -5277,7 +5277,7 @@ fn check_alike_in_bash(text: &str, prog: Option<&Program>) -> Reason {
     }
     Err(
         "an operation on `$@' or `$*' can give another result in bash, and this command \
-         runs with the rules of zsh; use a loop or name the arguments"
+         runs with the rules of zsh; use `shift' and \"$@\", or name the arguments"
             .into(),
     )
 }

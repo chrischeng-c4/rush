@@ -1111,11 +1111,7 @@ fn what_rush_expands_in_another_way_is_run_as_with_zsh() {
     for command in [
         // the positional parameters with an operation
         "set -- a 'b c'; printf '<%s>' \"${@:1}\"",
-        "set -- a 'b c'; printf '<%s>' ${*:2}",
         "set -- a 'b c'; printf '<%s>' \"${@#a}\"",
-        "set -- a 'b c'; printf '<%s>' \"${*/a/x}\"",
-        "set -- a 'b c'; printf '<%s>' \"${@:-d}\"",
-        "set -- a 'b c'; printf '<%s>' \"${@:+d}\"",
         "set --; for i in \"$*$@\"; do printf '<%s>' \"$i\"; done",
         "set -- a; cat <<X\n${@:1}\nX\n",
         // substrings, patterns and words of an operation
@@ -1175,12 +1171,37 @@ fn what_rush_expands_in_another_way_is_run_as_with_zsh() {
 fn a_deletion_with_such_a_form_is_checked_as_with_zsh() {
     for command in [
         "set -- sub ../marker; rm \"${@:1}\"",
-        "set -- ../marker; rm ${*#x}",
         "v=../markerx; rm ${v:0:-1}",
         "x=../marker; rm a.txt > $x",
         "x=; rm ../marker; (exit $x)",
     ] {
         same_as_with_zsh(command, &[]);
+    }
+}
+
+/// zsh would give another result than bash with such an operation, so nothing runs.
+#[test]
+fn an_operation_that_zsh_and_bash_read_differently_is_refused() {
+    for command in [
+        "set -- a 'b c'; printf '<%s>' ${*:2}",
+        "set -- a 'b c'; printf '<%s>' \"${*/a/x}\"",
+        "set -- a 'b c'; printf '<%s>' \"${@:-d}\"",
+        "set -- a 'b c'; printf '<%s>' \"${@:+d}\"",
+        "set -- ../marker; rm ${*#x}",
+    ] {
+        let c = Case::new("refused-op");
+        let seen = c.agent(&c.request(command), &[("SHELL", "/bin/bash")]);
+        let got = c.outcome(&seen);
+        assert_eq!(
+            (got.code, got.stdout.as_str()),
+            (Some(126), ""),
+            "{command}"
+        );
+        assert!(
+            seen.stderr.contains("can give another result in bash"),
+            "{command}"
+        );
+        assert_eq!(c.take("ran.log"), None, "{command}");
     }
 }
 
