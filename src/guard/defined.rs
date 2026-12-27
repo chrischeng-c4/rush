@@ -2,7 +2,7 @@
 //! snapshot, so a name in the command can be a function or an alias of it. The guard then
 //! judges the definition too, by the rules for a `trap`: only what is written out in it.
 
-use super::{deny_unread, parse_any, text_commands, Guard, List, Unread, Verdict, Words};
+use super::{parse_any, text_commands, Guard, List, Verdict, Words};
 use crate::ast::Command;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -52,31 +52,89 @@ pub(crate) fn with_snapshot<T>(text: &str, judge: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Nothing in the definitions of the function `name` can be denied, wherever it runs. The
-/// index of the snapshot keeps this, so that not each call reads the snapshot.
-pub(crate) fn is_harmless(name: &str, snapshot: &str) -> bool {
-    let Ok(call) = crate::parser::parse(name) else {
-        return false;
-    };
+/// The functions of a snapshot that the guard has to look at when a command uses them. The
+/// others are allowed wherever they run, with all that they call. The index of the snapshot
+/// keeps this, because a function such as `nvm` calls a hundred others.
+pub(crate) fn risky_functions(snapshot: &str) -> Vec<String> {
     with_snapshot(snapshot, || {
-        let allowed = super::check(&call) == Verdict::Allow;
+        let mut functions: Vec<(String, Vec<String>)> = Vec::new();
         KNOWN.with_borrow(|known| {
-            let Some(known) = known else {
-                return false;
-            };
-            // a text without a guarded word, and no other function
-            let plain = |d: &Definition| {
-                let text = match d {
-                    Definition::Function(at) | Definition::Alias(at) => &known.text[at.clone()],
-                    Definition::Decoded(text) => text,
-                };
-                deny_unread(text, Unread::Name).is_none()
-            };
-            allowed
-                && known.seen.len() == 1
-                && (known.definitions.get(name)).is_some_and(|all| all.iter().all(plain))
-        })
+            for (name, all) in known.iter().flat_map(|k| &k.definitions) {
+                let function = |d: &Definition| !matches!(d, Definition::Alias(_));
+                if all.iter().any(function) {
+                    functions.push((name.clone(), Vec::new()));
+                }
+            }
+        });
+        let mut risky = HashSet::new();
+        for (name, calls) in &mut functions {
+            match judge_anywhere(name) {
+                Some(found) => *calls = found,
+                None => {
+                    risky.insert(name.clone());
+                }
+            }
+        }
+        // what calls one of them is one too
+        loop {
+            let before = risky.len();
+            for (name, calls) in &functions {
+                if calls.iter().any(|c| risky.contains(c)) {
+                    risky.insert(name.clone());
+                }
+            }
+            if risky.len() == before {
+                break;
+            }
+        }
+        let mut risky: Vec<String> = risky.into_iter().collect();
+        risky.sort();
+        risky
     })
+}
+
+/// The functions that the function `name` calls, if its own text is allowed in every
+/// directory.
+fn judge_anywhere(name: &str) -> Option<Vec<String>> {
+    let _judgement = super::work::Judgement::start();
+    reset();
+    let texts = KNOWN.with_borrow(|known| {
+        let known = known.as_ref()?;
+        let all = known.definitions.get(name)?;
+        // an alias of the same name comes first
+        let functions = all.iter().map(|d| known.function(d));
+        functions.collect::<Option<Vec<String>>>()
+    })?;
+    // no file is in the work tree here, so a removal of a fixed file is denied
+    let list = List::Text("");
+    let guard = Guard::first_within(list, Some("/nonexistent".into()));
+    for text in texts {
+        // this depends on the repository
+        if text.contains("push") || is_denied(&guard, &text) || super::work::over() {
+            return None;
+        }
+    }
+    let calls =
+        KNOWN.with_borrow_mut(|known| known.as_mut().map(|k| std::mem::take(&mut k.waiting)));
+    reset();
+    calls
+}
+
+fn is_denied(guard: &Guard, text: &str) -> bool {
+    INSIDE.set(true);
+    let judged = guard.definition(text);
+    INSIDE.set(false);
+    matches!(judged, Verdict::Deny(_) | Verdict::Runtime(_))
+}
+
+impl Known {
+    fn function(&self, definition: &Definition) -> Option<String> {
+        match definition {
+            Definition::Function(at) => Some(self.text[at.clone()].to_string()),
+            Definition::Decoded(text) => Some(text.clone()),
+            Definition::Alias(_) => None,
+        }
+    }
 }
 
 /// A new judgement starts.
@@ -122,7 +180,7 @@ fn definitions(text: &str) -> HashMap<String, Vec<Definition>> {
 }
 
 /// Where the function ends that starts at `from`: behind the first `}` that starts a line. A
-/// redirection can follow it, and in a here document it does not count.
+/// redirection can follow it, and in a string or a here document it does not count.
 fn function_end(text: &str, from: usize, first_line: usize) -> usize {
     let closed = text[first_line..]
         .match_indices("\n}")
@@ -131,15 +189,51 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             let rest = text[end..].split('\n').next().unwrap_or_default();
             (rest.is_empty() || rest.starts_with(' ')).then_some(end + rest.len())
         });
-    let mut first = None;
-    for end in closed.take(MAX_ENDS) {
-        let body = &text[from..end];
-        if !body.contains("<<") || parse_any(body).is_ok() {
-            return end;
+    let ends: Vec<usize> = closed.take(MAX_ENDS).collect();
+    let whole = |end: &usize| {
+        let body = &text[from..*end];
+        !body.contains("<<") && quotes_close(body) || parse_any(body).is_ok()
+    };
+    // rush cannot parse each function: then the next definition shows the end
+    let before_next = |end: &usize| {
+        let next = text.get(end + 1..).unwrap_or_default();
+        let next = next.split('\n').next().unwrap_or_default();
+        let other = [
+            "alias ",
+            "eval ",
+            "export ",
+            "setopt ",
+            "unsetopt ",
+            "shopt ",
+            "#",
+        ];
+        next.is_empty()
+            || function_name(next).is_some()
+            || other.iter().any(|start| next.starts_with(start))
+    };
+    let found = ends.iter().find(|end| whole(end));
+    let found = found.or_else(|| ends.iter().find(|end| before_next(end)));
+    *found.or(ends.first()).unwrap_or(&text.len())
+}
+
+/// No quote is open at the end of a function. Not sure in rare cases, but then the text is
+/// parsed.
+fn quotes_close(text: &str) -> bool {
+    let mut open = None;
+    let mut bytes = text.bytes();
+    while let Some(c) = bytes.next() {
+        match (open, c) {
+            (Some(b'\''), b'\'') => open = None,
+            (Some(b'\''), _) => {}
+            (_, b'\\') => {
+                bytes.next();
+            }
+            (Some(q), c) if c == q => open = None,
+            (None, b'\'' | b'"') => open = Some(c),
+            _ => {}
         }
-        first = first.or(Some(end));
     }
-    first.unwrap_or(text.len())
+    open.is_none()
 }
 
 /// No single quote is open at the end of the value of an alias.
@@ -240,6 +334,16 @@ fn without_quoted_here(text: &str) -> String {
     out
 }
 
+/// Says where the denied command is. The innermost place is enough.
+fn in_snapshot(why: String, kind: &str, name: &str) -> String {
+    if why.ends_with(PLACE) {
+        return why;
+    }
+    format!("{why} (in the {kind} `{name}'{PLACE}")
+}
+
+const PLACE: &str = " of the shell snapshot)";
+
 /// An alias can name another one, and so on.
 const ALIAS_MAX_DEPTH: usize = 50;
 
@@ -328,7 +432,11 @@ impl Guard<'_> {
             self.later(&code)
         };
         KNOWN.with_borrow_mut(|known| known.as_mut().map(|k| k.open.pop()));
-        v
+        match v {
+            Verdict::Deny(why) => Verdict::Deny(in_snapshot(why, "alias", name)),
+            Verdict::Runtime(why) => Verdict::Runtime(in_snapshot(why, "alias", name)),
+            v => v,
+        }
     }
 
     /// The functions that the command, or a function of it, names.
@@ -339,17 +447,10 @@ impl Guard<'_> {
                 let known = known.as_mut()?;
                 let name = known.waiting.pop()?;
                 let texts = known.definitions.get(&name)?.iter();
-                Some(
-                    texts
-                        .filter_map(|d| match d {
-                            Definition::Function(at) => Some(known.text[at.clone()].to_string()),
-                            Definition::Decoded(text) => Some(text.clone()),
-                            Definition::Alias(_) => None,
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                let texts: Vec<String> = texts.filter_map(|d| known.function(d)).collect();
+                Some((name, texts))
             });
-            let Some(texts) = next else {
+            let Some((name, texts)) = next else {
                 return v;
             };
             for text in texts {
@@ -358,7 +459,7 @@ impl Guard<'_> {
                 INSIDE.set(false);
                 v = v.join(match judged {
                     Verdict::Deny(why) | Verdict::Runtime(why) => {
-                        Verdict::Deny(format!("{why} (in a function of the shell snapshot)"))
+                        Verdict::Deny(in_snapshot(why, "function", &name))
                     }
                     _ => Verdict::Allow,
                 });
@@ -400,19 +501,31 @@ impl Guard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_harmless;
+    use super::risky_functions;
 
     #[test]
-    fn only_a_function_without_guarded_words_is_harmless() {
-        let of = |body: &str| is_harmless("grep", &format!("function grep {{\n  {body}\n}}\n"));
-        assert!(of("command grep \"$@\" || return 2"));
-        assert!(!of("sudo grep \"$@\""));
-        assert!(!of("rm -f ./x"));
-        assert!(!of("[ -n \"$1\" ] || rm -f \"$1\""));
-        let other = "function grep {\n  other\n}\nother () {\n  true\n}\n";
-        assert!(!is_harmless("grep", other));
-        let alias = "alias -- grep='rm'\nfunction grep {\n  true\n}\n";
-        assert!(!is_harmless("grep", alias));
-        assert!(!is_harmless("grep", "find () {\n  true\n}\n"));
+    fn only_a_function_that_can_be_denied_is_risky() {
+        let of = |body: &str| risky_functions(&format!("f () {{\n\t{body}\n}}\n"));
+        for body in [
+            "command grep \"$@\" || return 2",
+            "rm -f \"$1\"",
+            "f",
+            "a | sh",
+        ] {
+            assert!(of(body).is_empty(), "{body}");
+        }
+        for body in [
+            "sudo x",
+            "rm -f ./x",
+            "rm -f /tmp/x",
+            "git push \"$@\"",
+            "if a; then sudo x; fi",
+        ] {
+            assert_eq!(of(body), ["f"], "{body}");
+        }
+        let calls = "a () {\n\tb\n}\nb () {\n\tc\n}\nc () {\n\tsudo x\n}\nd () {\n\ttrue\n}\n";
+        assert_eq!(risky_functions(calls), ["a", "b", "c"]);
+        let alias = "alias -- f='true'\nf () {\n\ttrue\n}\n";
+        assert_eq!(risky_functions(alias), ["f"]);
     }
 }

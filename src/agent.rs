@@ -1022,11 +1022,9 @@ fn build_index(text: &str, home: &str) -> Index {
             idx.soft.push(' ');
         }
     }
-    // Claude Code defines these two, and most requests use them
-    for (name, note) in [("grep", "grep-harmless "), ("find", "find-harmless ")] {
-        if idx.has_func(name) && guard::is_harmless(name, text) {
-            idx.soft.push_str(note);
-        }
+    // so that not each request that uses a function reads the snapshot
+    for name in guard::risky_functions(text) {
+        idx.soft.push_str(&format!("{RISKY}{name} "));
     }
     idx
 }
@@ -1101,7 +1099,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 11 {} {} {} {} {} {home}",
+        "rush-agent-index 12 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -4137,27 +4135,31 @@ fn deny_form(text: &str, command: Option<&str>, dialect: Dialect, reason: &str) 
     crate::agent_forms::deny(text, dialect, reason)
 }
 
-/// The text of the snapshot, if the command has a word that the snapshot defines.
-fn snapshot_of_names(parsed: &Invocation, index: &Index) -> Option<String> {
+/// The text of the snapshot, if the command can use a name that the snapshot defines and
+/// that is not known to be harmless. `prog` is missing if rush cannot parse the command.
+fn snapshot_of_names(parsed: &Invocation, prog: Option<&Program>, index: &Index) -> Option<String> {
     let command = &parsed.command;
     let word = |c: char| c.is_whitespace() || "'\"`;|&(){}<>$\\=".contains(c);
-    // the function is harmless, or the alias only adds flags such as colors
-    let known = |name: &str| match name {
-        "grep" if index.has_func(name) => index.soft("grep-harmless"),
-        "find" if index.has_func(name) => index.soft("find-harmless"),
-        _ => index.soft(name),
+    // a harmless function, or an alias that only adds flags such as colors
+    let known = |name: &str| match index.has_func(name) {
+        true => !index.soft(&format!("{RISKY}{name}")),
+        false => index.soft(name),
     };
-    // a name can have quotes in it
+    // a name can have quotes in it, or be written in a way that only the shell reads
+    let hidden =
+        command.contains("$'") || command.contains("\\\n") || prog.is_none_or(guard::has_open_name);
     let plain = command.replace(['\'', '"', '\\'], "");
-    let names: HashSet<&str> = index.names.lines().collect();
-    command
-        .split(word)
-        .chain(plain.split(word))
-        .any(|w| !w.is_empty() && names.contains(w) && !known(w))
-        .then(|| read_file(parsed.snapshot.as_deref()?, false))
+    let names: HashSet<&str> = index.names.lines().filter(|n| !n.is_empty()).collect();
+    let named = |w: &str| names.contains(w) && !known(w);
+    let used =
+        hidden && !names.is_empty() || command.split(word).chain(plain.split(word)).any(named);
+    used.then(|| read_file(parsed.snapshot.as_deref()?, false))
         .flatten()
         .map(|(data, _)| raw::string(data))
 }
+
+/// In [`Index::soft`]: the guard has to look at the function with the name behind it.
+const RISKY: &str = "risky:";
 
 /// The last look at a request that another shell gets: why the guard denies it. `verdict`
 /// judges the command alone, and `prog` is missing if rush cannot parse it.
@@ -4169,7 +4171,7 @@ fn deny_elsewhere(
     dialect: Dialect,
     reason: &str,
 ) -> Option<String> {
-    let snapshot = snapshot_of_names(parsed, index);
+    let snapshot = snapshot_of_names(parsed, prog.as_ref().ok().map(|p| p.0), index);
     let look = || {
         let (prog, verdict) = match prog {
             Ok((prog, _)) if snapshot.is_some() => (prog, guard::check(prog)),

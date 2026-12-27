@@ -89,7 +89,7 @@ fn judge(
         Verdict::Allow => None,
         Verdict::Deny(why) => Some(why),
         Verdict::Runtime(what) => Some(format!(
-            "{what}, and {} runs this command ({reason}), so the guard cannot check it then",
+            "{what}, and {} runs this command ({reason}), so the guard cannot check it then; give `rm' literal paths from the current directory (a new version of Claude Code may need a newer rush)",
             dialect.name()
         )),
         Verdict::Opaque => {

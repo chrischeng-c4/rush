@@ -95,6 +95,9 @@ fn is_builtin(name: &str) -> bool {
     crate::zsh::BUILTINS.contains(&name) || MORE_BUILTINS.contains(&name)
 }
 
+/// Builtins that write a variable from what they read.
+const READS: &[&str] = &["read", "sysread", "vared", "zstyle"];
+
 /// Both sides are arithmetic, or an index is one.
 fn is_arithmetic(op: &str) -> bool {
     matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v")
@@ -125,7 +128,7 @@ fn has_old_arithmetic(parts: &[Part]) -> bool {
     })
 }
 
-fn text_of(parts: &[Part]) -> String {
+pub(super) fn text_of(parts: &[Part]) -> String {
     let mut text = String::new();
     action_text(parts, &mut text);
     text
@@ -259,11 +262,25 @@ impl Guard<'_> {
                     }
                     format = format.map(|_| if args[0] == "-v" { 2 } else { 1 });
                 }
-                if let Some(at) = args
-                    .iter()
-                    .position(|a| a.starts_with('-') && a.ends_with('f'))
-                {
-                    format = Some(at + 1);
+                if name == "print" {
+                    let options = args.iter().take_while(|a| *a != "--").enumerate();
+                    for (k, arg) in options.filter(|(_, a)| a.starts_with('-')) {
+                        // `-f FORMAT` or `-fFORMAT`
+                        let format = match arg.split_once('f') {
+                            Some((_, "")) => args.get(k + 1).map(String::as_str),
+                            Some((_, format)) => Some(format),
+                            None => None,
+                        };
+                        if format.is_some_and(takes_numbers) {
+                            for arg in args
+                                .iter()
+                                .skip(k + 1)
+                                .filter(|a| Some(a.as_str()) != format)
+                            {
+                                v = v.join(self.index(arg, false));
+                            }
+                        }
+                    }
                 }
                 if let Some(at) = format.filter(|at| args.get(*at).is_some_and(|a| a == "--")) {
                     format = Some(at + 1);
@@ -369,10 +386,10 @@ impl Guard<'_> {
             "zformat" => true,
             _ => false,
         };
-        v.join(self.code_arrays(args, list))
+        v.join(self.code_arrays(name, args, list))
     }
 
-    fn text_value(&self, name: &str, value: &str) -> Verdict {
+    pub(super) fn text_value(&self, name: &str, value: &str) -> Verdict {
         let v = if EXPANDED.contains(&name) {
             self.expanded(value)
         } else if PROGRAMS.contains(&name) {
@@ -397,7 +414,7 @@ impl Guard<'_> {
     /// A builtin that writes one of [`CODE_ARRAYS`]: the value is in its other arguments
     /// or in its input. The name alone is a plain variable for most of them. `list`: here
     /// it is the array.
-    fn code_arrays(&self, args: &[String], list: bool) -> Verdict {
+    fn code_arrays(&self, name: &str, args: &[String], list: bool) -> Verdict {
         let mut v = Verdict::Allow;
         for (k, arg) in args.iter().enumerate().filter(|(_, a)| is_code_array(a)) {
             if let Some(value) = element_value(arg) {
@@ -407,6 +424,16 @@ impl Guard<'_> {
             let all = arg.split_once("=(").map(|(_, first)| first.to_string());
             if all.is_none() && !arg.contains('[') && !list {
                 continue;
+            }
+            if READS.contains(&name) {
+                let here = matches!(&*self.input.borrow(), Input::Here(_));
+                let other = |a: &String| a.starts_with('-') && a.contains(['p', 'u']);
+                if !self.trap && (!here || name == "zstyle" || args.iter().any(other)) {
+                    let array = arg.split('[').next().unwrap_or(arg);
+                    return Verdict::Deny(format!(
+                        "`{name}' writes `{array}' from an input that the guard cannot see; write the definition in the command"
+                    ));
+                }
             }
             let others = args.iter().enumerate();
             let others = others.filter(|(n, a)| *n != k && !a.starts_with('-'));
@@ -441,17 +468,12 @@ impl Guard<'_> {
             }
             v = v.join(self.of_string(rest, |parts| {
                 let mut v = Verdict::Allow;
-                let mut depth = 0u32;
+                let mut brackets = Brackets::default();
                 for part in parts {
                     match part {
                         Part::Lit(t) | Part::Quoted(t) => {
-                            for c in t.bytes() {
-                                match c {
-                                    b'[' => depth += 1,
-                                    b']' if depth == 0 => return v,
-                                    b']' => depth -= 1,
-                                    _ => {}
-                                }
+                            if t.bytes().any(|c| brackets.closes(c)) {
+                                return v;
                             }
                         }
                         part => v = v.join(self.word(std::slice::from_ref(part))),
@@ -498,16 +520,17 @@ impl Guard<'_> {
 
 /// A format of `printf` that has a number, which is arithmetic. `*` alone: it is not known.
 fn takes_numbers(format: &str) -> bool {
-    let mut chars = format.chars();
+    let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '%' {
+        if c != '%' || chars.next_if_eq(&'%').is_some() {
             continue;
         }
         let sizes = |c: &char| c.is_ascii_digit() || "+- #.$'".contains(*c);
-        match chars.find(|c| !sizes(c)) {
-            Some('*' | 'd' | 'i' | 'o' | 'u' | 'x' | 'X') => return true,
-            Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A') => return true,
-            _ => {}
+        while chars.next_if(sizes).is_some() {}
+        // the length of a number; `%q` alone is a text
+        while chars.next_if(|c| "hlLjztq".contains(*c)).is_some() {}
+        if chars.next_if(|c| "*diouxXeEfFgGaA".contains(*c)).is_some() {
+            return true;
         }
     }
     format == "*"
@@ -516,20 +539,45 @@ fn takes_numbers(format: &str) -> bool {
 /// The index ends before there is anything in it that is expanded. And how much of the text
 /// that took.
 fn closes_first(rest: &str) -> (bool, usize) {
-    let mut depth = 0u32;
+    let mut brackets = Brackets::default();
     let mut before = b' ';
     for (at, c) in rest.bytes().enumerate() {
         match c {
             b'`' => return (false, at),
             b'(' | b'{' if before == b'$' => return (false, at),
-            b'[' => depth += 1,
-            b']' if depth == 0 => return (true, at),
-            b']' => depth -= 1,
+            c if brackets.closes(c) => return (true, at),
             _ => {}
         }
         before = c;
     }
     (true, rest.len())
+}
+
+/// Finds the end of an index. A bracket with a backslash or in double quotes does not count.
+#[derive(Default)]
+struct Brackets {
+    depth: u32,
+    escaped: bool,
+    quoted: bool,
+}
+
+impl Brackets {
+    /// `c` ends the index.
+    fn closes(&mut self, c: u8) -> bool {
+        if std::mem::take(&mut self.escaped) {
+            return false;
+        }
+        match c {
+            b'\\' => self.escaped = true,
+            b'"' => self.quoted = !self.quoted,
+            _ if self.quoted => {}
+            b'[' => self.depth += 1,
+            b']' if self.depth == 0 => return true,
+            b']' => self.depth -= 1,
+            _ => {}
+        }
+        false
+    }
 }
 
 /// The values of an option of one letter: the next argument, or the rest of its own.
@@ -542,4 +590,29 @@ fn option_values(args: &[String], letter: char) -> impl Iterator<Item = &str> {
             rest => Some(rest),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{closes_first, takes_numbers};
+
+    #[test]
+    fn a_format_with_a_number_is_found() {
+        for format in ["%d", "%5.2f", "%ld", "%qd", "%q%lld", "%-*s", "%%%x", "*"] {
+            assert!(takes_numbers(format), "{format}");
+        }
+        for format in ["%s", "%-10s d", "%q d", "%q\\n", "%%d", "* %b", "d"] {
+            assert!(!takes_numbers(format), "{format}");
+        }
+    }
+
+    #[test]
+    fn an_index_ends_at_its_own_bracket() {
+        for rest in ["1] $(x)", "a[1]] $(x)", "\"]\"] $(x)", "\\]] $(x)", "1"] {
+            assert!(closes_first(rest).0, "{rest}");
+        }
+        for rest in ["$(x)]", "\\]$(x)]", "\"]\"$(x)]", "a[1]`x`]", "${x}]"] {
+            assert!(!closes_first(rest).0, "{rest}");
+        }
+    }
 }

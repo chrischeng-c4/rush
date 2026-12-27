@@ -32,7 +32,7 @@ mod remote;
 mod values;
 mod work;
 
-pub(crate) use defined::{encoded_function, is_harmless, with_snapshot};
+pub(crate) use defined::{encoded_function, risky_functions, with_snapshot};
 pub(crate) use values::{reads, Reads};
 
 use crate::ast::*;
@@ -676,7 +676,20 @@ type Parse = fn(&str) -> Result<Program, parser::ParseError>;
 
 /// The syntax of zsh, or else that of another shell.
 fn parse_any(text: &str) -> Result<Program, parser::ParseError> {
+    // only bash reads `\c@` in `$'...'` as a control character
+    if text.contains("\\c") && text.contains("$'") {
+        if let Ok(prog) = parser::parse(text) {
+            return Ok(prog);
+        }
+    }
     parser::parse_zsh(text).or_else(|_| parser::parse(text))
+}
+
+/// A command of the list has a name that is not written out, so the text does not show it.
+pub(crate) fn has_open_name(prog: &Program) -> bool {
+    any_simple(prog, &mut |words, _| {
+        words.first().is_some_and(|w| literal(w).is_none())
+    })
 }
 
 /// Words that run what follows them in this shell.
@@ -2640,6 +2653,9 @@ impl<'a> Guard<'a> {
             };
             if self.trap {
                 operands.retain(|op| unknown(op).is_none());
+                if operands.is_empty() && defined::inside() {
+                    return Verdict::Allow;
+                }
             } else if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
                 let verb = if what == "targets" { "are" } else { "is" };
                 return Verdict::Runtime(format!(
@@ -3014,8 +3030,11 @@ impl<'a> Guard<'a> {
                 Part::CmdSub(prog) => self.substitution(prog),
                 Part::Param(pe) => match &pe.op {
                     ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => Verdict::Allow,
+                    ParamOp::Assign { word, .. } => {
+                        let value = self.text_value(&pe.name, &again::text_of(word));
+                        self.word(word).join(value)
+                    }
                     ParamOp::Default { word, .. }
-                    | ParamOp::Assign { word, .. }
                     | ParamOp::Error { word, .. }
                     | ParamOp::Alt { word, .. }
                     | ParamOp::TrimPrefix { word, .. }

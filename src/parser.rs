@@ -608,6 +608,9 @@ impl<'a> Parser<'a> {
                         Some(e) => e,
                     };
                     self.pos += 1;
+                    if self.control(e, &mut out) {
+                        continue;
+                    }
                     match e {
                         b'n' => out.push(b'\n'),
                         b't' => out.push(b'\t'),
@@ -672,6 +675,81 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(raw::string(out))
+    }
+
+    /// A control character in `$'...'`: `\cX` in bash; `\C-X`, `\CX`, `\M-X`, `\MX` and both
+    /// together in zsh. The cursor is after `e`, the letter behind the backslash.
+    fn control(&mut self, e: u8, out: &mut Vec<u8>) -> bool {
+        if !self.zsh {
+            let Some(c) = self.cur().filter(|c| e == b'c' && *c != b'\'') else {
+                return false;
+            };
+            self.pos += 1;
+            if c == b'\\' && self.cur() == Some(b'\\') {
+                self.pos += 1;
+            }
+            out.push(match c {
+                b'?' => 0x7f,
+                c => c.to_ascii_uppercase() & 0x1f,
+            });
+            return true;
+        }
+        if !matches!(e, b'C' | b'M') {
+            return false;
+        }
+        let (mut control, mut meta) = (e == b'C', e == b'M');
+        loop {
+            if self.cur() == Some(b'-') {
+                self.pos += 1;
+            }
+            match (self.cur(), self.s.get(self.pos + 1)) {
+                (Some(b'\\'), Some(b'C')) => control = true,
+                (Some(b'\\'), Some(b'M')) => meta = true,
+                _ => break,
+            }
+            self.pos += 2;
+        }
+        let Some(mut c) = self.cur().filter(|c| *c != b'\'') else {
+            return true;
+        };
+        self.pos += 1;
+        if c == b'\\' {
+            c = match self.cur() {
+                Some(b'x') => {
+                    self.pos += 1;
+                    let mut code = 0;
+                    for _ in 0..2 {
+                        let Some(d) = self.cur().and_then(|d| (d as char).to_digit(16)) else {
+                            break;
+                        };
+                        code = code * 16 + d;
+                        self.pos += 1;
+                    }
+                    code as u8
+                }
+                Some(b'0'..=b'7') => {
+                    let mut code = 0;
+                    for _ in 0..3 {
+                        let Some(d @ b'0'..=b'7') = self.cur() else {
+                            break;
+                        };
+                        code = code * 8 + u32::from(d - b'0');
+                        self.pos += 1;
+                    }
+                    code as u8
+                }
+                Some(c) if c != b'\'' => {
+                    self.pos += 1;
+                    c
+                }
+                _ => c,
+            };
+        }
+        if control {
+            c = if c == b'?' { 0x7f } else { c & 0x9f };
+        }
+        out.push(if meta { c | 0x80 } else { c });
+        true
     }
 
     /// The byte `c` of the source, with the cursor after it. `out` holds real bytes, so a
