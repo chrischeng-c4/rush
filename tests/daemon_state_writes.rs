@@ -425,7 +425,8 @@ fn a_failed_write_and_a_cut_write_keep_the_state() {
 }
 
 /// A new file each time costs the file system many times the size of `stats.json`, so
-/// two files take turns. A reader still gets one whole copy.
+/// two files take turns. A reader that holds the file over one write still gets one whole
+/// copy.
 #[test]
 fn stats_json_takes_turns_between_two_files() {
     let mut d = Daemon::new("turns");
@@ -467,6 +468,44 @@ fn the_copy_of_a_running_daemon_is_short() {
     assert_eq!(rows(&d), 10);
     d.stop();
     assert_eq!(rows(&d), 32);
+}
+
+#[test]
+fn a_backup_that_cannot_change_leaves_no_temporary_file() {
+    let mut d = Daemon::new("leftover");
+    d.start();
+    d.call("a", 1);
+    until("state.json", || d.saved(1));
+    let backup = d.dir.join("store/state.previous.json");
+    let _ = fs::remove_file(&backup);
+    fs::create_dir_all(backup.join("full")).unwrap();
+    d.call("b", 2);
+    d.stop();
+    let left: Vec<String> = fs::read_dir(d.dir.join("store"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("tmp") || name.contains("link"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// `stats.json` is not synced, so a power loss can damage it. Without a checkpoint it
+/// must not stop every start. The copy of an older rush, which has no `stats.next`, does.
+#[test]
+fn a_damaged_copy_does_not_stop_the_start() {
+    let mut d = Daemon::new("copy");
+    d.start();
+    d.call("a", 1);
+    until("stats.next", || d.dir.join("stats.next").exists());
+    d.stop();
+    fs::remove_dir_all(d.dir.join("store")).unwrap();
+    fs::write(d.dir.join("stats.json"), "{\"ok\":").unwrap();
+    d.start();
+    d.stop();
+    fs::remove_dir_all(d.dir.join("store")).unwrap();
+    fs::remove_file(d.dir.join("stats.next")).unwrap();
+    fs::write(d.dir.join("stats.json"), "{\"ok\":").unwrap();
+    assert!(!d.command(&[]).status().unwrap().success());
 }
 
 #[test]
