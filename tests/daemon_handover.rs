@@ -12,6 +12,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -543,4 +545,198 @@ fn a_download_in_blocks_asks_again_during_a_handover() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     assert!(out.status.success() && out.stdout == data);
     server.join().unwrap();
+}
+
+/// Suspends the daemon, so that what follows waits for it.
+fn suspend(daemon: &Daemon) {
+    daemon.signal(libc::SIGSTOP);
+    let pid = daemon.pid() as libc::pid_t;
+    let mut state = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(pid, &mut state, libc::WUNTRACED) },
+        pid
+    );
+}
+
+/// Sends a request whose end comes only after the daemon was told to stop, as a large
+/// one does that does not fit into the socket buffer. Returns all that the client reads.
+fn finish_a_request_at_the_stop(daemon: &mut Daemon, mut client: UnixStream) -> String {
+    suspend(daemon);
+    client
+        .write_all(br#"{"op":"gh_write","kind":"api_write","token":"test","body":""#)
+        .unwrap();
+    daemon.signal(libc::SIGTERM);
+    daemon.signal(libc::SIGCONT);
+    sleep(Duration::from_millis(100));
+    // The daemon that reads no more has closed, and then this fails.
+    let _ = client.write_all(b"text\"}\n");
+    let mut replies = String::new();
+    let _ = client.read_to_string(&mut replies);
+    daemon.wait_exit();
+    replies
+}
+
+#[test]
+fn a_request_that_is_still_being_sent_at_the_stop_is_refused() {
+    let mut daemon = Daemon::new("large-request");
+    daemon.start();
+    let client = daemon.connect();
+    let replies = finish_a_request_at_the_stop(&mut daemon, client);
+    assert_eq!(replies, "{\"ok\":false,\"error\":\"upgrading\"}\n");
+}
+
+#[test]
+fn a_second_request_that_is_still_being_sent_at_the_stop_is_refused() {
+    let mut daemon = Daemon::new("second-request");
+    daemon.start();
+    let mut client = daemon.connect();
+    writeln!(client, r#"{{"op":"set_gate","limit":3}}"#).unwrap();
+    let mut first = String::new();
+    BufReader::new(&client).read_line(&mut first).unwrap();
+    assert!(first.contains("\"ok\":true"), "{first}");
+    let replies = finish_a_request_at_the_stop(&mut daemon, client);
+    assert_eq!(replies, "{\"ok\":false,\"error\":\"upgrading\"}\n");
+}
+
+/// A connection whose requests are all answered gets no further line: the reply to
+/// `shutdown_for_upgrade` and a gate slot are such connections.
+#[test]
+fn an_answered_connection_gets_no_other_reply_at_the_stop() {
+    let mut daemon = Daemon::new("answered");
+    daemon.start();
+    let mut holder = daemon.connect();
+    writeln!(holder, r#"{{"op":"gate_acquire","pid":1}}"#).unwrap();
+    let mut reader = BufReader::new(holder.try_clone().unwrap());
+    let mut reply = String::new();
+    reader.read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    daemon.terminate();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "");
+}
+
+/// A server for the daemon in place of the GitHub API. Counts its requests.
+fn api() -> (String, Arc<AtomicUsize>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while head.read_line(&mut line).unwrap_or_default() > 2 {
+                line.clear();
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"from\":\"daemon\"}",
+            );
+        }
+    });
+    (base, count)
+}
+
+fn use_api(daemon: &mut Daemon, base: String) {
+    daemon.env.push(("RUSH_GH_API_BASE", base));
+    daemon.env.push(("NO_PROXY", "127.0.0.1".into()));
+    daemon.env.push(("no_proxy", "127.0.0.1".into()));
+}
+
+/// `gh` of rush, on a `PATH` that has no original `gh`.
+fn gh(daemon: &Daemon) -> Child {
+    common::command(common::RUSH)
+        .env_clear()
+        .env("HOME", &daemon.dir)
+        .env("RUSH_DAEMON_DIR", &daemon.dir)
+        .env("PATH", &daemon.dir)
+        .env("GH_TOKEN", "test")
+        .args(["-c", "gh api rate_limit"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// The request was sent while no daemon could take it, and the successor runs it.
+fn assert_served_once(client: Child, count: &AtomicUsize) {
+    let out = client.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), r#"{"from":"daemon"}"#);
+    assert!(out.status.success());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_gh_request_to_a_prepared_daemon_waits_for_the_successor() {
+    let (base, count) = api();
+    let mut daemon = Daemon::new("gh-prepared");
+    use_api(&mut daemon, base);
+    daemon.start();
+    assert!(daemon.prepare().contains("\"ok\":true"));
+    let mut client = gh(&daemon);
+    sleep(Duration::from_millis(300));
+    assert!(client.try_wait().unwrap().is_none(), "it did not wait");
+    daemon.shut_down();
+    daemon.successor();
+    assert_served_once(client, &count);
+}
+
+#[test]
+fn a_gh_request_between_the_daemons_waits_for_the_successor() {
+    let (base, count) = api();
+    let mut daemon = Daemon::new("gh-gap");
+    use_api(&mut daemon, base);
+    daemon.start();
+    daemon.hand_over();
+    let mut client = gh(&daemon);
+    sleep(Duration::from_millis(300));
+    assert!(client.try_wait().unwrap().is_none(), "it did not wait");
+    daemon.successor();
+    assert_served_once(client, &count);
+}
+
+#[test]
+fn a_gh_request_without_a_handover_does_not_wait() {
+    let daemon = Daemon::new("gh-alone");
+    let start = Instant::now();
+    let out = gh(&daemon).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+/// A write whose reply is lost may have happened, also during a handover.
+#[test]
+fn a_write_without_a_reply_is_not_sent_again() {
+    let daemon = Daemon::new("gh-lost");
+    let marker = daemon.dir.join("upgrading");
+    fs::write(&marker, format!("pid {}", std::process::id())).unwrap();
+    let listener = UnixListener::bind(daemon.dir.join("rpc.sock")).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut line = String::new();
+            BufReader::new(stream.unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let out = common::command(common::RUSH)
+        .env_clear()
+        .env("HOME", &daemon.dir)
+        .env("RUSH_DAEMON_DIR", &daemon.dir)
+        .env("PATH", &daemon.dir)
+        .env("GH_TOKEN", "test")
+        .args(["-c", "gh issue comment 1 -R owner/repo --body text"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("may already have happened"), "{error}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
 }

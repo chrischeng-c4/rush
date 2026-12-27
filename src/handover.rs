@@ -251,3 +251,33 @@ fn a_long_list_is_cut_and_the_rest_is_counted() {
     assert_eq!(state.active_cmds.len(), CARRY_LIMIT);
     assert_eq!(state.total_calls, 3);
 }
+
+#[cfg(test)]
+#[test]
+fn a_taken_over_command_whose_pid_is_used_again_is_counted_once() {
+    let mut state = DaemonState::new(PathBuf::from("/nonexistent"), 1);
+    // As if this process started later than the command that had its pid.
+    let pid = unsafe { libc::getpid() } as u32;
+    state.active_cmds.insert(
+        pid,
+        ActiveCmd {
+            build: "b".into(),
+            pid,
+            born: Some(1),
+            session_id: "s".into(),
+            start_mono_ns: ipc::mono_ns(),
+            route: "rush_ext".into(),
+            reason: String::new(),
+            form: String::new(),
+            exec_handoff: false,
+            layer: None,
+        },
+    );
+    let now = ipc::mono_ns();
+    // The first look sets the time of the next one.
+    state.run_due(-1, now);
+    state.run_due(-1, now + TICK_NS + 1);
+    state.run_due(-1, now + 2 * TICK_NS + 2);
+    assert!(state.active_cmds.is_empty());
+    assert_eq!(state.total_calls, 1);
+}
