@@ -175,10 +175,10 @@ class Requests:
         self.rt, self.client, self.done = rt, client, threading.Event()
         self.bin = rt.path("stand-ins")
         os.mkdir(self.bin)
-        for name, text in (("cargo", 'echo "held=$RUSH_GATE_HELD"'), ("gh", "echo original")):
-            with open(os.path.join(self.bin, name), "w") as f:
-                f.write(f"#!/bin/sh\n{text}\n")
-            os.chmod(os.path.join(self.bin, name), 0o700)
+        # No `gh` here: rush leaves a request to one that it finds, and then no daemon is asked.
+        with open(os.path.join(self.bin, "cargo"), "w") as f:
+            f.write('#!/bin/sh\necho "held=$RUSH_GATE_HELD"\n')
+        os.chmod(os.path.join(self.bin, "cargo"), 0o700)
         self.gate, self.http = [], []
         self.threads = [
             threading.Thread(target=self.run, args=("cargo build", self.gate)),
@@ -200,6 +200,8 @@ class Requests:
 def summary(rows, served, window):
     """The wall times of the requests that overlap `window`, and those before it."""
     before = sorted(took for start, took, _ in rows if start + took < window[0])
+    if not any(served in out for start, took, out in rows if start + took < window[0]):
+        raise SystemExit(f"no request before the switch was served: {served!r} is not measured")
     during = [(took, out) for start, took, out in rows if start <= window[1] and start + took >= window[0]]
     median = before[len(before) // 2] if before else 0
     return "median before %.0f ms; during the gap n=%d, longest %.0f ms, not served by a daemon %d" % (
