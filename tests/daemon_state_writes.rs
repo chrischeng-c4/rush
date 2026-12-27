@@ -398,12 +398,16 @@ fn a_failed_write_and_a_cut_write_keep_the_state() {
     let old = checkpoint(900);
     let calls: u64 = (1..=900).sum();
     fs::write(d.dir.join("store/state.json"), &old).unwrap();
+    let older = checkpoint(899);
+    let backup = d.dir.join("store/state.previous.json");
+    fs::write(&backup, &older).unwrap();
 
     // The state is about 100 kB: no full write can end.
     d.start_limited(Limit::Fails(30_000));
     d.wait_ready();
     assert!(d.rpc(r#"{"op":"status"}"#).contains("\"state_ok\":false"));
     assert_eq!(d.file("store/state.json"), old);
+    assert_eq!(d.file("store/state.previous.json"), older);
     d.signal(libc::SIGKILL);
 
     d.start_limited(Limit::Kills(30_000));
@@ -418,6 +422,38 @@ fn a_failed_write_and_a_cut_write_keep_the_state() {
     assert!(d.rpc(r#"{"op":"status"}"#).contains(&total(calls)));
     d.stop();
     assert!(d.saved(calls));
+}
+
+#[test]
+fn a_failed_stats_write_is_tried_again() {
+    let mut d = Daemon::new("stats");
+    d.start();
+    d.call("a", 1);
+    until("state.json", || d.saved(1));
+    // Nothing can be renamed onto a folder.
+    let stats = d.dir.join("stats.json");
+    fs::remove_file(&stats).unwrap();
+    fs::create_dir(&stats).unwrap();
+    d.call("b", 2);
+    pause();
+    let checkpoint = inode(d.dir.join("store/state.json"));
+    fs::remove_dir(&stats).unwrap();
+    pause();
+    assert!(d.file("stats.json").contains(&total(2)));
+    assert_eq!(inode(d.dir.join("store/state.json")), checkpoint);
+}
+
+#[test]
+fn an_activated_candidate_says_so_in_stats_json() {
+    let mut d = Daemon::new("activate");
+    d.child = Some(d.command(&["--candidate"]).spawn().unwrap());
+    d.wait_ready();
+    let pid = d.child.as_ref().unwrap().id();
+    assert!(d
+        .rpc(&format!(r#"{{"op":"activate","pid":{pid}}}"#))
+        .contains("\"ok\":true"));
+    pause();
+    assert!(d.file("stats.json").contains("\"candidate\":false"));
 }
 
 #[test]
@@ -465,7 +501,19 @@ fn minute() -> u64 {
 
 #[test]
 fn a_saved_minute_counts_over_an_older_current_minute() {
-    let mut d = Daemon::new("minute");
+    restored_minute("older", 5, 1, 5);
+}
+
+/// The clock went back: the checkpoint has more of the minute than the file.
+#[test]
+fn a_current_minute_with_more_calls_counts_over_the_file() {
+    restored_minute("fuller", 2, 7, 7);
+}
+
+/// The history after a start with `file` calls of one minute in its file and `open` calls
+/// of it in the checkpoint.
+fn restored_minute(name: &str, file: u64, open: u64, wanted: u64) {
+    let mut d = Daemon::new(name);
     let m = minute() - 3;
     let lanes = |n: u64| format!(r#"{{"minute":{m},"lanes":[["c","d",{{"rush_ext":{n}}}]]}}"#);
     let day = {
@@ -483,14 +531,17 @@ fn a_saved_minute_counts_over_an_older_current_minute() {
         .mode(0o700)
         .create(d.dir.join("store/history"))
         .unwrap();
-    fs::write(d.dir.join("store/history").join(day), lanes(5) + "\n").unwrap();
+    fs::write(d.dir.join("store/history").join(day), lanes(file) + "\n").unwrap();
     let state = checkpoint(1).replace(
         "\"schema\":1,",
-        &format!("\"schema\":1,\"current\":{},", lanes(1)),
+        &format!("\"schema\":1,\"current\":{},", lanes(open)),
     );
     fs::write(d.dir.join("store/state.json"), state).unwrap();
     d.start();
     let history = d.rpc(r#"{"op":"history","minutes":30}"#);
     let current = history.split("\"previous\":").next().unwrap();
-    assert!(current.contains("\"rush_ext\":5,"), "{current}");
+    assert!(
+        current.contains(&format!("\"rush_ext\":{wanted},")),
+        "{current}"
+    );
 }
