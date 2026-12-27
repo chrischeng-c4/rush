@@ -324,6 +324,7 @@ fn a_definition_of_the_snapshot_is_checked() {
          through () {{\n\tif true; then direct; fi\n}}\n\
          fixed () {{\n\trm -f {victim}\n}}\n\
          harmless () {{\n\techo rm sudo >/dev/null\n\trm -f \"$1\"\n}}\n\
+         piped () {{\n\techo \"$1\" | command sh\n}}\n\
          again () {{\n\t[ -n \"$1\" ] || again x\n}}\n\
          function worded {{\n\tsudo true\n}}\n\
          eval \"$(echo '{encoded}' | base64 -d)\" > /dev/null 2>&1\n\
@@ -340,13 +341,19 @@ fn a_definition_of_the_snapshot_is_checked() {
             "'echo $(direct)'",
             "'short'",
             "'g push --force'",
+            "'di\\rect'",
+            "'dir\"\"ect'",
         ] {
             let text = r.text(Some(shell), ["", "", command, ""]);
+            r.request(&text, None);
+            // the form is not known either
+            let text = r.text(Some(shell), ["", "\\builtin hash -r && ", command, ""]);
             r.request(&text, None);
         }
         for (command, log) in [
             ("'harmless ./x'", "RAN rm -f ./x\n"),
             ("'again'", ""),
+            ("'piped true'", ""),
             ("'g status'", "RAN git status\n"),
             ("'echo direct short >/dev/null'", ""),
         ] {
@@ -388,6 +395,8 @@ fn a_name_counts_in_any_case() {
         "BASH -c 'sudo true'",
         "echo a | XARGS sudo",
         "echo a | xargs SUDO",
+        "echo a | xargs -0n 1 SUDO",
+        "echo a | xargs --max-args 1 SUDO",
         "echo 'true' | ZSH",
         "Find . -delete",
         "di\u{17f}kutil list",
@@ -478,6 +487,9 @@ fn an_index_that_is_read_again_is_checked() {
         "zmodload zsh/stat; zstat -A 'a[$(sudo true)]' /",
         "zmodload zsh/datetime; strftime -s 'a[$(sudo true)]' %s 1",
         "zparseopts 'a:=b[$(sudo true)]'",
+        "printf '%d\\n' 'path[$(sudo true)]'",
+        "print -f '%d\\n' 'path[$(sudo true)]'",
+        "[[ -v 'path[$(sudo true)]' ]]",
         "read 'a[$(rm -f \"$TARGET\")]' <<< 1",
         "read 'a[$(rm -f ../outside/victim)]' <<< 1",
         "eval \"read 'a[\\$(sudo true)]' <<< 1\"",
@@ -495,6 +507,13 @@ fn an_index_in_plain_text_runs() {
         &[
             ("echo 'a[$(sudo true)]' >/dev/null", ""),
             ("printf '%s' 'a[$(sudo true)]' >/dev/null", ""),
+            ("printf '%s\\n' commands 'git reset --hard' >/dev/null", ""),
+            ("set -- commands 'rm -rf /'; echo $# >/dev/null", ""),
+            (
+                "read -r commands <<'E'\ngit reset --hard\nE\necho \"$commands\" >/dev/null",
+                "",
+            ),
+            ("export MSG=\"[\\`sudo true\\`](u)\"", ""),
             ("grep -c 'a[$(sudo true)]' s.sh || true", ""),
             (
                 "git commit -m 'read a[$(sudo x)]'",
@@ -540,6 +559,15 @@ fn a_value_that_is_code_is_checked() {
         "BASH_ENV='$(sudo true)' bash -c :",
         "export BASH_ENV='$(sudo true)'; bash -c :",
         "env ENV='$(sudo true)' sh -c :",
+        "setopt promptsubst xtrace; printf -v PS4 '$(sudo true)'; :",
+        "setopt promptsubst xtrace; read PS4 <<< '$(sudo true)'; :",
+        "setopt promptsubst; for PS4 in '$(sudo true)'; do set -x; :; done",
+        "setopt promptsubst xtrace; PROMPT4='$(sudo true)'; :",
+        "zmodload zsh/zutil; zregexparse a b x /x/ '{sudo true}'",
+        "declare -a x='($(sudo true))'",
+        "v='($(sudo true))'; declare -a x=\"$v\"",
+        "NULLCMD=sudo; > out",
+        "READNULLCMD=sudo; < s.sh",
     ]);
     runs(
         &env,
@@ -548,6 +576,8 @@ fn a_value_that_is_code_is_checked() {
             ("alias q='ls -l'", ""),
             ("PS4='+ $(date) '; true", ""),
             ("PS1='$(sudo x)'; true", ""),
+            ("x='($(sudo true))'; echo \"$x\" >/dev/null", ""),
+            ("export X='(see $(sudo true))'", ""),
             ("m='alias q=sudo'; echo \"$m\" >/dev/null", ""),
         ],
     );
@@ -574,4 +604,30 @@ fn a_file_that_is_read_can_have_an_alias() {
         &["agent", "zsh"],
         &[("source ./rc; echo $x >/dev/null", "")],
     );
+}
+
+/// A long text with many indexes is no more work than its length.
+#[test]
+fn a_long_value_with_indexes_runs() {
+    let env = Env::new("287-long");
+    let value = r#"{"a": [1,2], "b": "$(x)"} "#.repeat(3000);
+    runs(&env, &["agent", "zsh"], &[(&format!("J='{value}'; :"), "")]);
+    runs(
+        &env,
+        &["agent", "zsh"],
+        &[(&format!("export J='{value}'"), "")],
+    );
+}
+
+/// Each alias names the next one.
+#[test]
+fn a_long_chain_of_aliases_ends() {
+    let mut r = Requests::new("287-chain");
+    let chain: String = (0..20_000)
+        .map(|k| format!("alias -- a{k}='a{}'\n", k + 1))
+        .collect();
+    r.snapshots(&chain);
+    let text = r.text(Some("zsh"), ["", "", "'print x; a0'", ""]);
+    r.request(&text, None);
+    r.end();
 }
