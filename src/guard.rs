@@ -665,6 +665,8 @@ thread_local! {
     /// The places at which the judgement asked about the directory. Where a first look
     /// reaches none of them, the second one would have the same result.
     static DIRECTORY: Cell<usize> = const { Cell::new(0) };
+    /// The judgement asked for a file.
+    static FILES: Cell<bool> = const { Cell::new(false) };
 }
 
 fn asks_for_the_directory() {
@@ -2022,6 +2024,7 @@ impl<'a> Guard<'a> {
     /// [`Self::file_dir`] for a check that reads from it.
     fn read_dir(&self) -> Option<PathBuf> {
         asks_for_the_directory();
+        FILES.set(true);
         self.file_dir()
     }
 
@@ -2265,10 +2268,14 @@ impl<'a> Guard<'a> {
 
     /// What a `source` in the words reads, judged as a part of the command list.
     fn sourced(&self, words: Words) -> Verdict {
-        let Some(sources) = &self.sources else {
+        let Some(Some(file)) = source_operand(in_this_shell(words)) else {
             return Verdict::Allow;
         };
-        let Some(Some(file)) = source_operand(in_this_shell(words)) else {
+        // only root can change what is in `/etc`
+        if !file.starts_with("/etc/") || file.contains("..") {
+            FILES.set(true);
+        }
+        let Some(sources) = &self.sources else {
             return Verdict::Allow;
         };
         let travel = sources.travel();

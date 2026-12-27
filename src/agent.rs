@@ -824,7 +824,7 @@ impl Index {
 /// nothing while the output is not a terminal:
 /// `grep` with `--color=auto` and `--exclude-dir=...` (that one has an effect only in a
 /// search of directories), `ls` with `-G`. `Check::soft_ok` tests the command itself.
-fn soft_alias(name: &str, value: &str) -> bool {
+pub(crate) fn soft_alias(name: &str, value: &str) -> bool {
     let mut words = value.split(' ');
     if words.next() != Some(name) {
         return false;

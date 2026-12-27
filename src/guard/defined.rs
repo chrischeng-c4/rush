@@ -26,6 +26,8 @@ struct Known {
     waiting: Vec<String>,
     /// The aliases that are being replaced.
     open: Vec<String>,
+    /// An alias was replaced whose judgement depends on the repository.
+    pushes: bool,
 }
 
 thread_local! {
@@ -98,12 +100,23 @@ pub(crate) fn risky_functions(snapshot: &str) -> Vec<String> {
 fn judge_anywhere(name: &str) -> Option<Vec<String>> {
     let _judgement = super::work::Judgement::start();
     reset();
+    super::FILES.set(false);
     let texts = KNOWN.with_borrow(|known| {
         let known = known.as_ref()?;
         let all = known.definitions.get(name)?;
         // an alias of the same name comes first
-        let functions = all.iter().map(|d| known.function(d));
-        functions.collect::<Option<Vec<String>>>()
+        let other = |d: &Definition| match d {
+            Definition::Alias(at) => !only_flags(name, &known.text[at.clone()]),
+            _ => false,
+        };
+        if all.iter().any(other) {
+            return None;
+        }
+        Some(
+            all.iter()
+                .filter_map(|d| known.function(d))
+                .collect::<Vec<_>>(),
+        )
     })?;
     // no file is in the work tree here, so a removal of a fixed file is denied
     let list = List::Text("");
@@ -114,10 +127,19 @@ fn judge_anywhere(name: &str) -> Option<Vec<String>> {
             return None;
         }
     }
-    let calls =
-        KNOWN.with_borrow_mut(|known| known.as_mut().map(|k| std::mem::take(&mut k.waiting)));
+    // then the judgement can be another one at the next request
+    let calls = KNOWN.with_borrow_mut(|known| {
+        let known = known.as_mut()?;
+        let known_later = known.pushes || super::FILES.get();
+        (!known_later).then(|| std::mem::take(&mut known.waiting))
+    });
     reset();
     calls
+}
+
+/// The alias only adds flags with no effect while the output is not a terminal.
+fn only_flags(name: &str, value: &str) -> bool {
+    crate::agent::unquote_value(value).is_some_and(|v| crate::agent::soft_alias(name, &v))
 }
 
 fn is_denied(guard: &Guard, text: &str) -> bool {
@@ -144,6 +166,7 @@ pub(super) fn reset() {
             known.seen.clear();
             known.waiting.clear();
             known.open.clear();
+            known.pushes = false;
         }
     });
 }
@@ -400,6 +423,7 @@ impl Guard<'_> {
                         }
                     }
                     Definition::Alias(value) if !known.open.contains(name) => {
+                        known.pushes |= known.text[value.clone()].contains("push");
                         alias = Some(alias_value(&known.text[value.clone()]));
                     }
                     Definition::Alias(_) => {}
@@ -511,6 +535,7 @@ mod tests {
             "rm -f \"$1\"",
             "f",
             "a | sh",
+            ". /etc/os-release",
         ] {
             assert!(of(body).is_empty(), "{body}");
         }
@@ -520,6 +545,9 @@ mod tests {
             "rm -f /tmp/x",
             "git push \"$@\"",
             "if a; then sudo x; fi",
+            "source ./x",
+            ". /etc/../tmp/x",
+            "gh api graphql --input x",
         ] {
             assert_eq!(of(body), ["f"], "{body}");
         }
@@ -527,5 +555,9 @@ mod tests {
         assert_eq!(risky_functions(calls), ["a", "b", "c"]);
         let alias = "alias -- f='true'\nf () {\n\ttrue\n}\n";
         assert_eq!(risky_functions(alias), ["f"]);
+        let flags = "alias -- ls='ls -G'\nls () {\n\ttrue\n}\nf () {\n\tls x\n}\n";
+        assert!(risky_functions(flags).is_empty());
+        let used = "alias -- p='git push'\nf () {\n\tp x\n}\n";
+        assert_eq!(risky_functions(used), ["f"]);
     }
 }
