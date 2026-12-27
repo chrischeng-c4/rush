@@ -1374,15 +1374,21 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     if !trusted_daemon_dir(&dir) {
         return None;
     }
+    across_switch(&dir, || try_gate(tool, &dir))
+}
+
+/// Tries `attempt` again for up to 6 s while it fails and a daemon hands over to the next.
+/// Only for an attempt that did nothing when it failed.
+pub(crate) fn across_switch<T>(dir: &Path, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let start = std::time::Instant::now();
     loop {
         // Read before the attempt too: a switch can end between a refused attempt
         // and the look at the marker, which `activate` has removed by then.
-        let switching = upgrade_in_progress(&dir);
-        let result = try_gate(tool, &dir);
+        let switching = upgrade_in_progress(dir);
+        let result = attempt();
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !(switching || upgrade_in_progress(&dir))
+            || !(switching || upgrade_in_progress(dir))
         {
             return result;
         }

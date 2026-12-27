@@ -186,11 +186,17 @@ impl DaemonState {
             ipc::set_nonblock(fd);
             self.clients.insert(fd, RpcClient::new());
         }
-        for (&fd, client) in &mut self.clients {
-            // A reply that is half sent must not get another one in the middle.
-            if self.replies.contains_key(&fd) {
+        // A reply that is half sent must not get another one in the middle.
+        let waiting: Vec<i32> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|fd| !self.replies.contains_key(fd))
+            .collect();
+        for fd in waiting {
+            let Some(mut client) = self.clients.remove(&fd) else {
                 continue;
-            }
+            };
             loop {
                 let n = sys::read_fd(fd, &mut buf);
                 if n <= 0 || client.read_buf.len() > ipc::RPC_LIMIT {
@@ -201,6 +207,12 @@ impl DaemonState {
             if client.read_buf.contains(&b'\n') {
                 let _ = sys::write_all(fd, REFUSED);
             }
+            // Closed now, so that a client that writes later sees that it sent nothing.
+            sys::close(fd);
+        }
+        // Their requests are read, and nothing else would ever answer them.
+        for (_, name, _) in std::mem::take(&mut self.fifo_gate_queue) {
+            let _ = write_fifo_reply(&self.dir, &name, REFUSED);
         }
         loop {
             let n = sys::read_fd(rpc_fifo_fd, &mut buf);

@@ -3,7 +3,7 @@
 //! pipeline reader never occupies a daemon worker for the full download.
 use super::{generation, parse};
 use crate::google::{field, rpc, CliOutput, Fields};
-use crate::ipc::Json;
+use crate::ipc::{self, Json};
 
 const CHUNK: u64 = 1024 * 1024;
 
@@ -153,7 +153,9 @@ impl Cat<'_> {
             let mut fields = common.clone();
             fields.push(("begin".into(), Json::Int(start as i64)));
             fields.push(("end".into(), Json::Int(end as i64)));
-            let Some(page) = rpc(fields, env) else {
+            // No request is in flight between two blocks, so a daemon can hand over here.
+            let dir = env.daemon_dir();
+            let Some(page) = ipc::across_switch(&dir, || rpc(fields.clone(), env)) else {
                 if !emitted {
                     return None;
                 }

@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -180,7 +180,7 @@ struct Running(Child);
 impl Running {
     fn new() -> Self {
         Running(
-            Command::new("/bin/sleep")
+            common::command("/bin/sleep")
                 .arg("120")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -499,7 +499,7 @@ fn a_download_in_blocks_asks_again_during_a_handover() {
     let block = |range: &[u8]| {
         let file = daemon.dir.join("block");
         fs::write(&file, range).unwrap();
-        let out = Command::new("/usr/bin/base64")
+        let out = common::command("/usr/bin/base64")
             .arg("-i")
             .arg(file)
             .output()
