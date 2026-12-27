@@ -231,14 +231,18 @@ fn definitions(text: &str) -> HashMap<String, Vec<Definition>> {
 /// Where the function ends that starts at `from`: behind the first `}` that starts a line. A
 /// redirection can follow it, and in a string or a here document it does not count.
 fn function_end(text: &str, from: usize, first_line: usize) -> usize {
+    // Claude Code writes some functions in an `if`, with spaces in front
+    let indented = text[from..].starts_with([' ', '\t']);
     let closed = text[first_line..]
-        .match_indices("\n}")
+        .match_indices('\n')
         .filter_map(|(at, _)| {
-            let end = first_line + at + 2;
-            let rest = text[end..].split('\n').next().unwrap_or_default();
-            (rest.is_empty() || rest.starts_with(' ')).then_some(end + rest.len())
+            let start = first_line + at + 1;
+            let line = text[start..].split('\n').next().unwrap_or_default();
+            let brace = if indented { line.trim_start() } else { line };
+            let rest = brace.strip_prefix('}')?;
+            (rest.is_empty() || rest.starts_with(' ')).then_some(start + line.len())
         });
-    let ends: Vec<usize> = closed.collect();
+    // the next definition follows the real end
     let before_next = |end: &usize| {
         let next = text.get(end + 1..).unwrap_or_default();
         let next = next.split('\n').next().unwrap_or_default();
@@ -253,15 +257,16 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
         ];
         next.is_empty()
             || function_name(next).is_some()
+            || indented && next.trim() == "fi"
             || other.iter().any(|start| next.starts_with(start))
     };
+    let ends: Vec<usize> = closed.filter(before_next).collect();
     let whole = |end: &usize| {
         let body = &text[from..*end];
-        !body.contains("<<") && before_next(end) && quotes_close(body) || parse_any(body).is_ok()
+        !body.contains("<<") && quotes_close(body) || parse_any(body).is_ok()
     };
+    // rush cannot parse each function
     let found = ends.iter().take(MAX_ENDS).find(|end| whole(end));
-    // rush cannot parse each function: then the next definition shows the end
-    let found = found.or_else(|| ends.iter().find(|end| before_next(end)));
     *found.or(ends.first()).unwrap_or(&text.len())
 }
 
@@ -337,6 +342,12 @@ pub(crate) fn encoded_function(line: &str) -> Option<(String, String)> {
 /// The name in the first line of a function: `name () {`, `name ()`, `function name {`.
 fn function_name(line: &str) -> Option<&str> {
     let line = line.trim_end();
+    let inner = line.trim_start();
+    let line = if inner.starts_with("function ") {
+        inner
+    } else {
+        line
+    };
     let name = match line.strip_prefix("function ") {
         Some(rest) => rest.split([' ', '(', '{']).next()?,
         None => line.split_once("()")?.0.trim_end(),
@@ -597,6 +608,10 @@ mod tests {
         assert_eq!(risky_functions(calls), ["a", "b", "c"]);
         let alias = "alias -- f='true'\nf () {\n\ttrue\n}\n";
         assert_eq!(risky_functions(alias), ["f"]);
+        let inner = "if a; then\n  function f {\n  if b; then\n    c\n  fi\n  sudo x\n}\nfi\n";
+        assert_eq!(risky_functions(inner), ["f"]);
+        let harmless = inner.replace("sudo", "echo");
+        assert!(super::risky_functions(&harmless, " f ").is_empty());
         let flags = "alias -- ls='ls -G'\nls () {\n\ttrue\n}\nf () {\n\tls x\n}\n";
         assert!(risky_functions(flags).is_empty());
         let used = "alias -- p='git push'\nf () {\n\tp x\n}\n";

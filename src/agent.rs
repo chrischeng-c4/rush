@@ -4153,7 +4153,9 @@ fn snapshot_of_names(
     let open = |(prog, verdict): (&Program, &Verdict)| {
         *verdict == Verdict::Opaque || guard::has_open_name(prog)
     };
-    let hidden = command.replace('\\', "").contains("$'") || prog.map_or(true, open);
+    let hidden = command.replace('\\', "").contains("$'")
+        || value_is_name(command)
+        || prog.map_or(true, open);
     let plain = command.replace("\\\n", "");
     let plain = plain.replace(['\'', '"', '\\'], "");
     let names: HashSet<&str> = index.names.lines().filter(|n| !n.is_empty()).collect();
@@ -4163,6 +4165,13 @@ fn snapshot_of_names(
     used.then(|| read_file(parsed.snapshot.as_deref()?, false))
         .flatten()
         .map(|(data, _)| raw::string(data))
+}
+
+/// zsh can take a value in the command as the name of a command, in a way that rush does not
+/// follow.
+fn value_is_name(command: &str) -> bool {
+    let ways = ["${~", "${=", "$~", "$=", "${:"];
+    ways.iter().any(|way| command.contains(way))
 }
 
 /// In [`Index::soft`]: the guard has to look at the function with the name behind it.
@@ -4188,12 +4197,12 @@ fn deny_elsewhere(
             Ok((prog, _)) if snapshot.is_some() => (prog, guard::check(prog)),
             Ok(judged) => judged,
             Err(msg) => {
-                // zsh takes the value as the name of a command
-                let open = ["${~", "${=", "$~", "$="]
-                    .iter()
-                    .any(|p| parsed.command.contains(p));
                 return guard::deny_unparsed(&parsed.command, msg)
-                    .or_else(|| open.then(|| guard::deny_names(&parsed.command)).flatten())
+                    .or_else(|| {
+                        value_is_name(&parsed.command)
+                            .then(|| guard::deny_names(&parsed.command))
+                            .flatten()
+                    })
                     .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason));
             }
         };
@@ -4204,6 +4213,7 @@ fn deny_elsewhere(
             )),
             Verdict::Opaque => guard::deny_unread(&parsed.command, guard::Unread::Name)
                 .or_else(|| guard::deny_names(&parsed.command)),
+            Verdict::Allow if value_is_name(&parsed.command) => guard::deny_names(&parsed.command),
             Verdict::Allow => None,
         }
         .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))

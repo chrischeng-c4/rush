@@ -859,6 +859,9 @@ fn the_index_knows_what_is_a_definition() {
         ("p () {\n\tsudo true\n}\n".to_string(), "eval ${x:-p}"),
         ("p () {\n\tsudo true\n}\n".to_string(), "eval \\$\\'\\\\x70\\'"),
         ("p () {\n\tsudo true\n}\n".to_string(), "x=p; ${~x}"),
+        ("p () {\n\tsudo true\n}\n".to_string(), "eval ${:-p}"),
+        ("p () {\n\tsudo true\n}\n".to_string(), "x=p; $=x"),
+        ("if true; then\n  function p {\n  sudo true\n}\nfi\n".to_string(), "p"),
     ]
     .into_iter()
     .enumerate()
