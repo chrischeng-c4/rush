@@ -1814,6 +1814,32 @@ mod tests {
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+    /// The program has `SIGPIPE` at its default. A daemon that stops can close a socket
+    /// before the request is written, and the write must fail instead (#352).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_write_to_a_daemon_that_closed_raises_no_signal() {
+        let dir = temp_dir("nosigpipe");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fd = connect_unix_stream(&path, 0).unwrap();
+        let mut on: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&on) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&mut on as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        sys::close(fd);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(rc == 0 && on != 0, "SO_NOSIGPIPE is not set");
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
