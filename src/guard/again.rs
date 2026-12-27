@@ -553,7 +553,8 @@ fn closes_first(rest: &str) -> (bool, usize) {
     (true, rest.len())
 }
 
-/// Finds the end of an index. A bracket with a backslash or in double quotes does not count.
+/// Finds the end of an index. A `]` with a backslash or in double quotes does not end it. A
+/// `[` counts there too, so that the end is never too early.
 #[derive(Default)]
 struct Brackets {
     depth: u32,
@@ -564,14 +565,13 @@ struct Brackets {
 impl Brackets {
     /// `c` ends the index.
     fn closes(&mut self, c: u8) -> bool {
-        if std::mem::take(&mut self.escaped) {
-            return false;
-        }
+        let escaped = std::mem::take(&mut self.escaped);
         match c {
+            b'[' => self.depth += 1,
+            _ if escaped => {}
             b'\\' => self.escaped = true,
             b'"' => self.quoted = !self.quoted,
             _ if self.quoted => {}
-            b'[' => self.depth += 1,
             b']' if self.depth == 0 => return true,
             b']' => self.depth -= 1,
             _ => {}
@@ -611,7 +611,14 @@ mod tests {
         for rest in ["1] $(x)", "a[1]] $(x)", "\"]\"] $(x)", "\\]] $(x)", "1"] {
             assert!(closes_first(rest).0, "{rest}");
         }
-        for rest in ["$(x)]", "\\]$(x)]", "\"]\"$(x)]", "a[1]`x`]", "${x}]"] {
+        for rest in [
+            "$(x)]",
+            "\\]$(x)]",
+            "\"]\"$(x)]",
+            "a[1]`x`]",
+            "${x}]",
+            "\\[]$(x)]",
+        ] {
             assert!(!closes_first(rest).0, "{rest}");
         }
     }
