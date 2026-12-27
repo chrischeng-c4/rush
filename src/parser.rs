@@ -44,8 +44,6 @@ pub struct Parser<'a> {
     zsh: bool,
     /// The shell is not known: `$'...'` has the control characters of each one.
     any_shell: bool,
-    /// A `$'...'` had a control character.
-    controls: bool,
 }
 
 thread_local! {
@@ -59,6 +57,65 @@ pub fn as_it_stands<T>(judge: impl FnOnce() -> T) -> T {
     let judged = judge();
     AS_IT_STANDS.set(before);
     judged
+}
+
+/// The text has a `$'` and what can be the start of a control character. Quotes and
+/// backslashes can stand between, where the text is in another one.
+fn can_have_keys(text: &[u8]) -> bool {
+    let key = |w: &[u8]| w[0] == b'\\' && matches!(w[1], b'c' | b'C' | b'M');
+    text.windows(2).any(key) && !strings(text).is_empty()
+}
+
+/// Where the text of each `$'...'` can start, also in a text that is in quotes itself.
+fn strings(text: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (at, _) in text.iter().enumerate().filter(|(_, c)| **c == b'$') {
+        let quotes = |c: &&u8| matches!(c, b'\'' | b'"' | b'\\');
+        let end = at + 1 + text[at + 1..].iter().take_while(quotes).count();
+        if text[at + 1..end].contains(&b'\'') {
+            found.push(end);
+        }
+    }
+    found
+}
+
+/// A `$'...'` of the text has a control character. Its end can be taken too late, not too
+/// early.
+pub fn has_control_key(text: &str) -> bool {
+    let text = text.as_bytes();
+    can_have_keys(text)
+        && strings(text).into_iter().any(|start| {
+            // the backslashes in front of it can belong to the string
+            let mut before = text[start - 1];
+            for c in &text[start..] {
+                match (before, c) {
+                    (b'\\', b'c' | b'C' | b'M') => return true,
+                    (b'\\', _) => {}
+                    (_, b'\'') => return false,
+                    _ => {}
+                }
+                before = *c;
+            }
+            false
+        })
+}
+
+/// The text with the value of each `$'...'` in plain quotes.
+pub fn with_plain_strings(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("$'") {
+        let mut p = Parser::new(after.as_bytes());
+        p.zsh = true;
+        p.any_shell = true;
+        let Ok(value) = p.read_ansi_c() else {
+            break;
+        };
+        out.push_str(before);
+        out.push_str(&format!("'{}'", value.replace('\'', r"'\''")));
+        rest = &after[p.pos..];
+    }
+    out + rest
 }
 
 /// `\C-` and `\M-` in front of a character of `$'...'`.
@@ -176,7 +233,6 @@ impl<'a> Parser<'a> {
             line: 1,
             zsh: false,
             any_shell: false,
-            controls: false,
             s,
             pos: 0,
             tok: None,
@@ -196,7 +252,8 @@ impl<'a> Parser<'a> {
                 incomplete: true,
             });
         }
-        if self.controls {
+        // from the text, so that no part of the parser can miss one
+        if can_have_keys(self.s) {
             prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);
         }
         Ok(prog)
@@ -664,10 +721,10 @@ impl<'a> Parser<'a> {
         let decodes = !AS_IT_STANDS.get();
         let mut keys = Keys::default();
         while self.pos < end {
-            let c = self.s[self.pos];
+            let at = self.pos;
+            let c = self.s[at];
             let start = out.len();
             if c == b'\\' && decodes && self.key(end, &mut keys, &mut out) {
-                self.controls = true;
                 continue;
             }
             self.pos += 1;
@@ -740,7 +797,10 @@ impl<'a> Parser<'a> {
                 }
                 c => self.push_source(c, &mut out),
             }
-            // the keys are for one character
+            // the keys are for one character, but not for one from `\u`
+            if c == b'\\' && matches!(self.s.get(at + 1), Some(b'u' | b'U')) {
+                continue;
+            }
             if let Some(c) = out.get_mut(start) {
                 *c = std::mem::take(&mut keys).apply(*c);
             }

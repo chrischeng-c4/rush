@@ -15,6 +15,8 @@ enum Definition {
     Decoded(String),
     /// The value, with its quotes.
     Alias(Range<usize>),
+    /// A function in the text of another one, because the end of that is not known.
+    Unknown,
 }
 
 #[derive(Default)]
@@ -133,6 +135,7 @@ fn judge_anywhere(name: &str) -> Option<Vec<String>> {
         // an alias of the same name comes first
         let other = |d: &Definition| match d {
             Definition::Alias(at) => !only_flags(name, &known.text[at.clone()]),
+            Definition::Unknown => true,
             _ => false,
         };
         if all.iter().any(other) {
@@ -180,7 +183,7 @@ impl Known {
         match definition {
             Definition::Function(at) => Some(self.text[at.clone()].to_string()),
             Definition::Decoded(text) => Some(text.clone()),
-            Definition::Alias(_) => None,
+            Definition::Alias(_) | Definition::Unknown => None,
         }
     }
 }
@@ -224,6 +227,18 @@ fn definitions(text: &str) -> HashMap<String, Vec<Definition>> {
             add(name, Definition::Function(from..end));
         }
         from = end + 1;
+    }
+    for line in text.lines() {
+        let start = line.strip_suffix(" () {");
+        let start = start.or_else(|| {
+            line.trim_start()
+                .strip_prefix("function ")?
+                .strip_suffix(" {")
+        });
+        let name = start.filter(|n| !n.starts_with(char::is_whitespace));
+        if let Some(name) = name.filter(|n| !found.contains_key(*n)) {
+            found.insert(name.to_string(), vec![Definition::Unknown]);
+        }
     }
     found
 }
@@ -483,6 +498,15 @@ impl Guard<'_> {
         if open >= ALIAS_MAX_DEPTH {
             return Verdict::Deny("too many levels of aliases in the shell snapshot".into());
         }
+        let unknown = KNOWN.with_borrow(|k| {
+            let all = k.as_ref().and_then(|k| k.definitions.get(name));
+            all.is_some_and(|all| all.iter().any(|d| matches!(d, Definition::Unknown)))
+        });
+        if unknown {
+            return Verdict::Deny(format!(
+                "`{name}' is a function of the shell snapshot whose text rush cannot find, so the guard cannot check it; run the commands in it directly"
+            ));
+        }
         let alias = KNOWN.with_borrow_mut(|known| {
             let known = known.as_mut()?;
             let definitions = known.definitions.get(name)?;
@@ -498,7 +522,7 @@ impl Guard<'_> {
                         known.pushes |= known.text[value.clone()].contains("push");
                         alias = Some(alias_value(&known.text[value.clone()]));
                     }
-                    Definition::Alias(_) => {}
+                    Definition::Alias(_) | Definition::Unknown => {}
                 }
             }
             if alias.is_some() {
@@ -588,8 +612,14 @@ impl Guard<'_> {
     /// The names in a command that rush cannot parse.
     pub(super) fn defined_in_text(&self, text: &str) -> Verdict {
         let mut v = Verdict::Allow;
-        for command in text_commands(&without_quoted_here(text)) {
+        let text = without_quoted_here(text);
+        for command in text_commands(&text) {
             v = v.join(self.defined(&command.words));
+        }
+        if text.contains("$'") {
+            for command in text_commands(&crate::parser::with_plain_strings(&text)) {
+                v = v.join(self.defined(&command.words));
+            }
         }
         v.join(self.waiting())
     }
@@ -662,7 +692,6 @@ mod tests {
             "\tx=\"$(printf \"a\n}\n\nb\")\"\n",
             "\techo '\n}\n# x\n'\n",
             "\tcat <<E\n}\n\nE\n",
-            "\tcat <<E\n}\nE\n\techo '\n}\ng () {\n'\n",
         ] {
             let text = format!("f () {{\n{body}{last}");
             assert_eq!(risky_functions(&text), ["f"], "{body}");
@@ -676,6 +705,9 @@ mod tests {
             let text = format!("if a; then\n  function f {{\n{body}\tsudo x\n  }}\nfi\n");
             assert_eq!(risky_functions(&text), ["f"], "{body}");
         }
+        // what `g` is is not known
+        let text = format!("f () {{\n\tcat <<E\n}}\nE\n\techo '\n}}\ng () {{\n'\n{last}");
+        assert_eq!(risky_functions(&text), ["f", "g"]);
         // rush cannot parse these
         for body in ["\techo $'a\\'\n}\n\n'\n", "\tcat <<'E'\n}\n\nE\n"] {
             let text = format!("f () {{\n\tx=(\n1\n)\n{body}\tsudo x\n}}\ng () {{\n\ttrue\n}}\n");

@@ -2059,10 +2059,17 @@ impl<'a> Guard<'a> {
         let Some(text) = &prog.control_text else {
             return v;
         };
+        if !defined::inside() {
+            if let Some(why) = deny_controls(text) {
+                return Verdict::Deny(why);
+            }
+        }
         // a control character can take the place of a pattern, for example
         v.join(parser::as_it_stands(|| match parse_any(text) {
             Ok(prog) => self.whole_program(&prog),
-            Err(_) => Verdict::Allow,
+            Err(e) => deny_unread(text, Unread::Syntax(&e.msg))
+                .or_else(|| deny_pipe(text, &e.msg))
+                .map_or(Verdict::Allow, Verdict::Deny),
         }))
     }
 
@@ -2508,7 +2515,8 @@ impl<'a> Guard<'a> {
         match parse(text) {
             Ok(prog) => self.string_list(text, &prog, this_shell, moved),
             Err(e) => {
-                if let Some(why) = deny_unread(text, Unread::Syntax(&e.msg)) {
+                let why = deny_controls(text);
+                if let Some(why) = why.or_else(|| deny_unread(text, Unread::Syntax(&e.msg))) {
                     return Verdict::Deny(why);
                 }
                 // bash has syntax that only the parser for zsh reads (`[[`)
@@ -2616,7 +2624,8 @@ impl<'a> Guard<'a> {
         let prog = match parse_any(text) {
             Ok(p) => p,
             Err(e) => {
-                return deny_unread(&without_removals(text), Unread::Syntax(&e.msg))
+                return deny_controls(text)
+                    .or_else(|| deny_unread(&without_removals(text), Unread::Syntax(&e.msg)))
                     .or_else(|| deny_pipe(text, &e.msg))
                     .map_or(Verdict::Allow, Verdict::Deny)
             }
@@ -3316,6 +3325,29 @@ fn syntax_reason(msg: &str) -> &str {
     } else {
         msg
     }
+}
+
+/// Commands that run a text as code, or a command in their arguments.
+const RUNS_TEXT: &[&str] = &[
+    ".", "eval", "source", "trap", "emulate", "xargs", "find", "sched", "zpty", "fc",
+];
+
+/// Shells do not agree on the control characters in `$'...'`, and a normal command has none.
+/// So where a text can run as code, they are not judged at all.
+fn deny_controls(text: &str) -> Option<String> {
+    if !parser::has_control_key(text) {
+        return None;
+    }
+    let split = |c: char| c.is_whitespace() || "'\"`\\$;|&()<>{}=/".contains(c);
+    let runs = |w: &&str| {
+        let name = base(w);
+        RUNS_TEXT.contains(&name) || SHELLS.contains(&name) || WRAPPERS.contains(&name)
+    };
+    let name = text.split(split).find(runs)?;
+    Some(format!(
+        "the command has `{}' and a control character such as `\\C-x' or `\\cx' in a $'...' string, which shells read in different ways; write that character in another way, for example `\\x18'",
+        base(name)
+    ))
 }
 
 /// The denial of [`deny_text`] with its cause. The message has fixed words only:
@@ -4052,7 +4084,9 @@ pub fn check_source(prog: &Program) -> Verdict {
 /// own text, and the files that it reads.
 pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
     let _judgement = work::Judgement::start();
-    let why = deny_unread(text, Unread::Syntax(msg)).or_else(|| deny_pipe(text, msg));
+    let why = deny_controls(text)
+        .or_else(|| deny_unread(text, Unread::Syntax(msg)))
+        .or_else(|| deny_pipe(text, msg));
     if why.is_some() {
         return why;
     }

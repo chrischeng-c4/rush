@@ -73,8 +73,8 @@ pub enum ParamOp {
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub items: Vec<ListItem>,
-    /// The text, if a `$'...'` in it has a control character such as `\cX`: the guard also
-    /// judges it with that character as it stands.
+    /// The whole text, if it can have a control character such as `\cX` in a `$'...'`, at any
+    /// depth: the guard also judges it with that character as it stands.
     pub control_text: Option<Box<str>>,
 }
 
