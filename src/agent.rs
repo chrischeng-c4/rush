@@ -1063,7 +1063,7 @@ fn cache_dir() -> Option<String> {
     Some(dir)
 }
 
-fn read_file(path: &str, nofollow: bool) -> Option<(Vec<u8>, libc::stat)> {
+pub(crate) fn read_file(path: &str, nofollow: bool) -> Option<(Vec<u8>, libc::stat)> {
     let fd = sys::open(
         path,
         libc::O_RDONLY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 },
@@ -4139,9 +4139,13 @@ fn snapshot_of_names(parsed: &Invocation, index: &Index) -> Option<String> {
     let known = |name: &str| {
         name == "grep" && index.grep_function() || name == "find" && index.find_function()
     };
+    // a name can have quotes in it
+    let plain = command.replace(['\'', '"', '\\'], "");
+    let names: HashSet<&str> = index.names.lines().collect();
     command
         .split(word)
-        .any(|w| !w.is_empty() && index.has(w) && !known(w))
+        .chain(plain.split(word))
+        .any(|w| !w.is_empty() && names.contains(w) && !known(w))
         .then(|| read_file(parsed.snapshot.as_deref()?, false))
         .flatten()
         .map(|(data, _)| raw::string(data))

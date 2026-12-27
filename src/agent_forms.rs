@@ -3,13 +3,14 @@
 //! form at any time, so what it writes around the command must not stop normal commands.
 //! See docs/issues/037-guard-unknown-forms.md.
 
-use crate::agent::{same_file, verdict_elsewhere, Dialect};
+use crate::agent::{read_file, same_file, verdict_elsewhere, Dialect};
 use crate::ast::*;
 use crate::guard::{self, literal, Unread, Verdict};
 use crate::{parser, raw};
 use std::path::Path;
 
-/// Why the guard does not let `shell` run the text. `reason`: why rush does not run it.
+/// Why the guard does not let the shell of `dialect` run the text. `reason`: why rush does
+/// not run it.
 pub(crate) fn deny(text: &str, dialect: Dialect, reason: &str) -> Option<String> {
     let parse = |text: &str| match dialect {
         Dialect::Zsh => parser::parse_zsh(text),
@@ -19,16 +20,34 @@ pub(crate) fn deny(text: &str, dialect: Dialect, reason: &str) -> Option<String>
         Ok(prog) => prog,
         Err(e) => return guard::deny_unparsed(&without_probe(text), &e.msg),
     };
-    let mut whole = prog;
     let mut parts = Parts {
         parse: &parse,
         exe: std::env::current_exe().ok().map(raw::os_string),
         put_in: false,
         commands: Vec::new(),
         requests: Vec::new(),
+        snapshot: None,
     };
-    let mut around = whole.clone();
+    let mut around = prog.clone();
     parts.list(&mut around);
+    let snapshot = (parts.snapshot.take()).and_then(|file| read_file(&file, false));
+    let look = || judge(text, dialect, reason, &parse, prog, around, &mut parts);
+    match snapshot {
+        Some((data, _)) => guard::with_snapshot(&raw::string(data), look),
+        None => look(),
+    }
+}
+
+/// `around` is the text without its known parts.
+fn judge(
+    text: &str,
+    dialect: Dialect,
+    reason: &str,
+    parse: &dyn Fn(&str) -> Result<Program, parser::ParseError>,
+    mut whole: Program,
+    around: Program,
+    parts: &mut Parts,
+) -> Option<String> {
     let (commands, requests) = (
         std::mem::take(&mut parts.commands),
         std::mem::take(&mut parts.requests),
@@ -94,6 +113,8 @@ struct Parts<'a> {
     put_in: bool,
     commands: Vec<String>,
     requests: Vec<String>,
+    /// The file of the snapshot.
+    snapshot: Option<String>,
 }
 
 impl Parts<'_> {
@@ -163,10 +184,11 @@ impl Parts<'_> {
                 let fixed = file.starts_with('/') && file.chars().all(plain);
                 let path = Path::new(file);
                 // a command behind another file starts where it is, if the file has no `cd`
-                if fixed
-                    && (guard::is_claude_snapshot(path)
-                        || self.put_in && guard::stays_in_directory(path))
-                {
+                let snapshot = fixed && guard::is_claude_snapshot(path);
+                if snapshot {
+                    self.snapshot = Some(file.to_string());
+                }
+                if snapshot || fixed && self.put_in && guard::stays_in_directory(path) {
                     sc.words = nothing;
                 }
                 None

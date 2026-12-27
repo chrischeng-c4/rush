@@ -508,11 +508,7 @@ fn an_index_in_plain_text_runs() {
             ("echo 'a[$(sudo true)]' >/dev/null", ""),
             ("printf '%s' 'a[$(sudo true)]' >/dev/null", ""),
             ("printf '%s\\n' commands 'git reset --hard' >/dev/null", ""),
-            ("set -- commands 'rm -rf /'; echo $# >/dev/null", ""),
-            (
-                "read -r commands <<'E'\ngit reset --hard\nE\necho \"$commands\" >/dev/null",
-                "",
-            ),
+            ("set -- commands 'sudo true'; echo $# >/dev/null", ""),
             ("export MSG=\"[\\`sudo true\\`](u)\"", ""),
             ("grep -c 'a[$(sudo true)]' s.sh || true", ""),
             (
@@ -524,6 +520,9 @@ fn an_index_in_plain_text_runs() {
             ("cat > note <<'E'\nread 'a[$(sudo true)]'\nE", ""),
         ],
     );
+    // in zsh this name is an array that cannot be read
+    let text = "read -r commands <<'E'\ngit reset --hard\nE\necho \"$commands\" >/dev/null";
+    runs(&env, &["bash", "sh"], &[(text, "")]);
     runs(
         &env,
         &["agent", "zsh"],

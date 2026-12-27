@@ -24,7 +24,13 @@ const CODE_ARRAYS: &[&str] = &[
 ];
 
 /// A shell that starts, or that traces, expands the value of these.
-const EXPANDED: &[&str] = &["PS4", "ENV", "BASH_ENV"];
+const EXPANDED: &[&str] = &["PS4", "PROMPT4", "ENV", "BASH_ENV"];
+
+/// zsh: the program of a redirection that has none.
+const PROGRAMS: &[&str] = &["NULLCMD", "READNULLCMD"];
+
+/// Builtins that take `name=value`.
+const DECLARES: &[&str] = &["declare", "typeset", "local", "export", "readonly"];
 
 /// Builtins that only print their arguments, look at them as text, or are judged elsewhere.
 const PLAIN: &[&str] = &[
@@ -144,17 +150,13 @@ impl Guard<'_> {
                 None => Verdict::Opaque,
             };
         }
-        let mut v = Verdict::Allow;
-        let text = text_of(value);
-        if EXPANDED.contains(&plain) {
-            v = self.expanded(&text);
-        }
-        v.join(self.index(&text, true))
+        self.text_value(plain, &text_of(value))
     }
 
-    /// A word that can be the value of a variable.
-    pub(super) fn listed(&self, word: &[Part]) -> Verdict {
-        self.index(&text_of(word), true)
+    /// The words that a loop gives a variable.
+    pub(super) fn looped(&self, name: &str, words: &[Word]) -> Verdict {
+        let judged = words.iter().map(|w| self.text_value(name, &text_of(w)));
+        judged.fold(Verdict::Allow, Verdict::join)
     }
 
     pub(super) fn arithmetic(&self, parts: &[Part]) -> Verdict {
@@ -191,8 +193,7 @@ impl Guard<'_> {
         let Some(Some(first)) = words.first() else {
             return v;
         };
-        let start = words.len() - in_this_shell(words).len();
-        let mut start = start;
+        let mut start = words.len() - in_this_shell(words).len();
         while matches!(words.get(start), Some(Some(w)) if is_assignment(w)) {
             start += 1;
         }
@@ -200,7 +201,7 @@ impl Guard<'_> {
             return v;
         };
         // zsh: `a['x']=1` is an assignment, and rush takes it for a name
-        if name.contains('[') && name.len() > 1 {
+        if name.contains('[') && name != "[" {
             v = v.join(self.index(name, false));
             if is_code_array(name) {
                 v = v.join(match element_value(&text_of(&source[start])) {
@@ -208,10 +209,8 @@ impl Guard<'_> {
                     None => Verdict::Allow,
                 });
             }
-        } else if name.contains('[') {
-            // the builtin `[`
         } else if is_code_array(name) && source[start].len() > 1 {
-            return Verdict::Opaque;
+            return v.join(Verdict::Opaque);
         }
         let env = [first, name].iter().any(|w| base(w) == "env");
         if PLAIN.contains(&name.as_str()) && !env {
@@ -248,14 +247,40 @@ impl Guard<'_> {
         }
         match name {
             "print" | "printf" => {
+                let mut format = (name == "printf").then_some(0);
                 for target in after('v') {
                     v = v.join(self.index(target, false));
+                    if EXPANDED.contains(&target) {
+                        v = v.join(self.expanded(&args.join(" ")));
+                    }
+                    if is_code_array(target) && target.contains('[') {
+                        let value = args.iter().filter(|a| *a != target && !a.starts_with('-'));
+                        v = v.join(self.code(value));
+                    }
+                    format = format.map(|_| if args[0] == "-v" { 2 } else { 1 });
+                }
+                if let Some(at) = args
+                    .iter()
+                    .position(|a| a.starts_with('-') && a.ends_with('f'))
+                {
+                    format = Some(at + 1);
+                }
+                // a number is arithmetic
+                let numbers = |f: &String| {
+                    let texts = ["%%", "%s", "%b", "%q"];
+                    let rest = texts.iter().fold(f.clone(), |f, t| f.replace(t, ""));
+                    rest.contains(['%', '*'])
+                };
+                if let Some(at) = format.filter(|at| args.get(*at).is_some_and(numbers)) {
+                    for arg in &args[at + 1..] {
+                        v = v.join(self.index(arg, false));
+                    }
                 }
                 let prompt = |a: &String| a.starts_with('-') && a.contains('P');
                 if name == "print" && args.iter().take_while(|a| a.starts_with('-')).any(prompt) {
                     v = v.join(self.expanded(&args.join(" ")));
                 }
-                return v.join(self.code_arrays(args));
+                return v;
             }
             "[" | "test" if !args.iter().any(|a| is_arithmetic(a)) => return v,
             "alias" => {
@@ -294,6 +319,14 @@ impl Guard<'_> {
                     v = self.later(&code.join(" "));
                 }
             }
+            "zregexparse" => {
+                for arg in args {
+                    let action = arg.strip_prefix('{').and_then(|a| a.strip_suffix('}'));
+                    if let Some(code) = action.or_else(|| arg.strip_prefix('-')) {
+                        v = v.join(self.later(code));
+                    }
+                }
+            }
             "sched" => v = self.later(&args.get(1..).unwrap_or_default().join(" ")),
             "compgen" | "complete" | "mapfile" | "readarray" => {
                 for code in after('C') {
@@ -305,56 +338,80 @@ impl Guard<'_> {
             }
             _ => {}
         }
+        let flag = |letters: &[char]| {
+            args.iter()
+                .any(|a| a.starts_with('-') && a.contains(letters))
+        };
+        let array = DECLARES.contains(&name) && flag(&['a', 'A']);
         for arg in args {
-            v = v.join(self.index(arg, false));
+            // in `name=value`, only the value can have an index
+            if !is_assignment(arg) {
+                v = v.join(self.index(arg, false));
+            }
             if let Some((name, value)) = arg.split_once('=') {
                 v = v.join(self.text_value(name, value));
+                // bash reads the elements again
+                if array && value.starts_with('(') {
+                    v = v.join(self.expanded(value));
+                }
             }
         }
         if matches!(name, "read" | "mapfile" | "readarray" | "sysread") {
             let input = self.input.borrow().clone();
             if let Input::Here(here) = input {
                 v = v.join(self.index(&here.text, true));
+                if args.iter().any(|a| EXPANDED.contains(&a.as_str())) {
+                    v = v.join(self.expanded(&here.text));
+                }
             }
         }
-        v.join(self.code_arrays(args))
+        let list = matches!(name, "set" | "read") && flag(&['A']);
+        v.join(self.code_arrays(args, list))
     }
 
     fn text_value(&self, name: &str, value: &str) -> Verdict {
         let v = if EXPANDED.contains(&name) {
             self.expanded(value)
+        } else if PROGRAMS.contains(&name) {
+            self.later(value)
         } else {
             Verdict::Allow
         };
         v.join(self.index(value, true))
     }
 
-    /// A builtin that writes one of [`CODE_ARRAYS`]: the value is in its other arguments
-    /// or in its input.
-    fn code_arrays(&self, args: &[String]) -> Verdict {
-        let Some(at) = args.iter().position(|a| is_code_array(a)) else {
-            return Verdict::Allow;
-        };
-        let mut v = Verdict::Allow;
-        let mut code = |text: &str| {
-            let judged = match text.contains('*') {
+    /// Texts that become code. A `*` stands for what is not known.
+    fn code<'t>(&self, texts: impl Iterator<Item = &'t String>) -> Verdict {
+        texts.fold(Verdict::Allow, |v, text| {
+            let known = match text.contains('*') {
                 true => Verdict::Opaque,
                 false => Verdict::Allow,
             };
-            v = std::mem::replace(&mut v, Verdict::Allow)
-                .join(self.later(text))
-                .join(judged);
-        };
-        for (k, arg) in args.iter().enumerate() {
-            match element_value(arg) {
-                Some(value) if is_code_array(arg) => code(value),
-                _ if k != at && !arg.starts_with('-') => code(arg),
-                _ => {}
+            v.join(self.later(text)).join(known)
+        })
+    }
+
+    /// A builtin that writes one of [`CODE_ARRAYS`]: the value is in its other arguments
+    /// or in its input. The name alone is a plain variable for most of them. `list`: here
+    /// it is the array.
+    fn code_arrays(&self, args: &[String], list: bool) -> Verdict {
+        let mut v = Verdict::Allow;
+        for (k, arg) in args.iter().enumerate().filter(|(_, a)| is_code_array(a)) {
+            if let Some(value) = element_value(arg) {
+                v = v.join(self.code(std::iter::once(&value.to_string())));
+                continue;
             }
-        }
-        let input = self.input.borrow().clone();
-        if let Input::Here(here) = input {
-            code(&here.text);
+            let all = arg.split_once("=(").map(|(_, first)| first.to_string());
+            if all.is_none() && !arg.contains('[') && !list {
+                continue;
+            }
+            let others = args.iter().enumerate();
+            let others = others.filter(|(n, a)| *n != k && !a.starts_with('-'));
+            v = v.join(self.code(others.map(|(_, a)| a).chain(&all)));
+            let input = self.input.borrow().clone();
+            if let Input::Here(here) = input {
+                v = v.join(self.code(std::iter::once(&here.text.to_string())));
+            }
         }
         v
     }
@@ -372,10 +429,11 @@ impl Guard<'_> {
                 continue;
             }
             let rest = &text[at + 1..];
-            if !work::charge(rest.len()) {
+            let (closes, seen) = closes_first(rest);
+            if !work::charge(if closes { seen } else { rest.len() }) {
                 return Verdict::Deny(work::TOO_LARGE.into());
             }
-            if closes_first(rest) {
+            if closes {
                 continue;
             }
             v = v.join(self.of_string(rest, |parts| {
@@ -435,22 +493,23 @@ impl Guard<'_> {
     }
 }
 
-/// The index ends before there is anything in it that is expanded.
-fn closes_first(rest: &str) -> bool {
+/// The index ends before there is anything in it that is expanded. And how much of the text
+/// that took.
+fn closes_first(rest: &str) -> (bool, usize) {
     let mut depth = 0u32;
-    let mut before = ' ';
-    for c in rest.chars() {
+    let mut before = b' ';
+    for (at, c) in rest.bytes().enumerate() {
         match c {
-            '`' => return false,
-            '(' | '{' if before == '$' => return false,
-            '[' => depth += 1,
-            ']' if depth == 0 => return true,
-            ']' => depth -= 1,
+            b'`' => return (false, at),
+            b'(' | b'{' if before == b'$' => return (false, at),
+            b'[' => depth += 1,
+            b']' if depth == 0 => return (true, at),
+            b']' => depth -= 1,
             _ => {}
         }
         before = c;
     }
-    true
+    (true, rest.len())
 }
 
 /// The values of an option of one letter: the next argument, or the rest of its own.

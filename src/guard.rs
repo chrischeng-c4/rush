@@ -233,8 +233,27 @@ fn runner_command(args: Words) -> usize {
         k += 1;
         let takes_value = matches!(
             a.as_str(),
-            "-I" | "-J" | "-L" | "-n" | "-P" | "-R" | "-S" | "-s" | "-E" | "-a" | "-d" | "-j"
-        );
+            "-I" | "-J"
+                | "-L"
+                | "-n"
+                | "-P"
+                | "-R"
+                | "-S"
+                | "-s"
+                | "-E"
+                | "-a"
+                | "-d"
+                | "-j"
+                | "--arg-file"
+                | "--delimiter"
+                | "--interval"
+                | "--jobs"
+                | "--max-args"
+                | "--max-chars"
+                | "--max-procs"
+        ) || a.len() > 2
+            && a.bytes().skip(1).all(|c| c.is_ascii_alphanumeric())
+            && a.ends_with(['I', 'J', 'L', 'n', 'P', 'R', 'S', 's', 'E', 'a', 'd', 'j']);
         k += usize::from(takes_value);
     }
     k
@@ -2765,10 +2784,13 @@ impl<'a> Guard<'a> {
                     Compound::While { cond, body, .. } => {
                         self.program(cond).join(self.program(body))
                     }
-                    Compound::For { words, body, .. } => {
-                        let mut v = Verdict::Allow;
-                        for w in words.iter().flatten() {
-                            v = v.join(self.word(w)).join(self.listed(w));
+                    Compound::For {
+                        var, words, body, ..
+                    } => {
+                        let words = words.as_deref().unwrap_or_default();
+                        let mut v = self.looped(var, words);
+                        for w in words {
+                            v = v.join(self.word(w));
                         }
                         v.join(self.program(body))
                     }
@@ -2959,7 +2981,8 @@ impl<'a> Guard<'a> {
 
     fn cond_expr(&self, expr: &CondExpr) -> Verdict {
         match expr {
-            CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
+            CondExpr::Word(w) => self.word(w),
+            CondExpr::Unary(op, w) => self.word(w).join(self.compared(&[], op, w)),
             CondExpr::Binary(l, op, r) => self
                 .word(l)
                 .join(self.word(r))

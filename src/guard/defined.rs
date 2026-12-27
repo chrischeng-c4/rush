@@ -106,6 +106,9 @@ fn function_name(line: &str) -> Option<&str> {
     plain.then_some(name)
 }
 
+/// An alias can name another one, and so on.
+const ALIAS_MAX_DEPTH: usize = 50;
+
 /// Words that run a function or an alias that follows them.
 const BEFORE: &[&str] = &["noglob", "nocorrect", "time", "coproc", "!", "{", "-"];
 
@@ -125,6 +128,10 @@ impl Guard<'_> {
         let Some(Some(name)) = words.get(start) else {
             return Verdict::Allow;
         };
+        let open = KNOWN.with_borrow(|k| k.as_ref().map_or(0, |k| k.open.len()));
+        if open >= ALIAS_MAX_DEPTH {
+            return Verdict::Deny("too many levels of aliases in the shell snapshot".into());
+        }
         let alias = KNOWN.with_borrow_mut(|known| {
             let known = known.as_mut()?;
             let definitions = known.definitions.get(name)?;

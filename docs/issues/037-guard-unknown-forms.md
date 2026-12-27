@@ -29,7 +29,12 @@ guard 判斷的內容，和 shell 實際執行的內容，在下列情況不同�
 | 讀取 Claude Code 的 snapshot | 不算換目錄 |
 | rm-guard 自測 | 只能用文字判斷時，自測的程式路徑不算刪除 |
 
-因此不認得的形式裡，一般命令和工作區內的刪除照常執行。工作區外的刪除會被拒絕，因為 zsh 執行時 rush 無法把檔案移到垃圾桶。
+因此不認得的形式裡，一般命令和工作區內寫明路徑的刪除照常執行。下列刪除會被拒絕，和已知形式交給 zsh 執行時的規則相同，因為 rush 沒有機會在展開後再檢查，也無法把檔案移到垃圾桶：
+
+- 工作區外的檔案。
+- 目標要到執行時才知道，例如變數、萬用字元、命令裡換過目錄之後的相對路徑、`find -exec`。
+
+Claude Code 改變形式時，這些刪除要等 rush 認得新形式才會恢復。
 
 zsh shim 的外層和 bash、sh 使用同一個 `is_known`。不認得的外層也走第 2 項，請求本身由 `rush-agent` 檢查。
 
@@ -39,7 +44,7 @@ zsh shim 的外層和 bash、sh 使用同一個 `is_known`。不認得的外層�
 
 ### 名稱與參數
 
-- 磁碟不分大小寫時（macOS 預設），受管制的程式名稱不分大小寫。只有名稱含大寫或非 ASCII 字元，而且轉換後是 guard 認得的名稱時才查磁碟，所以平常沒有成本。只用文字判斷時，只看命令位置的名稱，日期格式之類的大寫字不受影響。
+- 在 macOS，受管制的程式名稱不分大小寫，和磁碟的預設相同。不查磁碟的設定：只有名稱含大寫或非 ASCII 字元時才轉換，平常沒有成本。只用文字判斷時，只看命令位置的名稱，日期格式之類的大寫字不受影響。
 - 參數含 NUL 時，除了原來的文字，也用去掉 NUL（rush 啟動程式時的作法）和截到 NUL 為止（shell 的作法）的文字各判斷一次，取最嚴的結果。
 
 ### 會再讀一次的文字
@@ -48,19 +53,21 @@ zsh shim 的外層和 bash、sh 使用同一個 `is_known`。不認得的外層�
 
 | 文字 | 範圍 |
 |---|---|
-| 陣列下標裡的命令替換 | shell 內建命令的參數、變數的值、算術 |
+| 陣列下標裡的命令替換 | shell 內建命令的參數、變數的值、算術、`[[ -v ]]`、`printf` 的數值格式 |
 | `functions`、`aliases` 等 zsh 特殊陣列的值 | 指派與會寫入變數的內建命令。值不固定時當成不固定的命令名稱 |
 | `alias` 的值 | 命令本身的文字。`source` 的檔案不算 |
-| 提示字串與啟動檔變數 | `PS4`、`ENV`、`BASH_ENV`、`print -P` |
-| 程式碼參數 | `zstyle -e`、`zpty`、`compgen -C`、`compgen -W`、`mapfile -C` |
+| 提示字串與啟動檔變數 | `PS4`、`PROMPT4`、`ENV`、`BASH_ENV`、`print -P` |
+| 陣列的文字形式 | bash 的 `declare -a` |
+| 程式名稱 | `hash`、`NULLCMD`、`READNULLCMD` |
+| 程式碼參數 | `zstyle -e`、`zpty`、`sched`、`zregexparse`、`compgen -C`、`compgen -W`、`complete -C`、`mapfile -C` |
 
-外部程式不會再讀自己的參數，`echo`、`printf` 等只印出文字的命令也不會，所以 `grep`、`git commit -m` 的文字不受影響。
+外部程式不會再讀自己的參數，`echo`、`printf %s` 等只印出文字的命令也不會，所以 `grep`、`git commit -m` 的文字不受影響。
 
 ### snapshot 的函式與 alias
 
-請求交給 shell，而且用到 snapshot 定義的名稱時，guard 也讀那個定義，包括它再呼叫的定義。規則和 `trap` 相同（見 [033](033-guard-later-commands.md)）：只判斷直接寫出的部分，執行時才知道的部分不拒絕，否則 `nvm` 之類的函式都不能用。Claude Code 自己的 `grep` 與 `find` 函式已核對過，不再讀。
+請求交給 shell，而且用到 snapshot 定義的名稱時，guard 也讀那個定義，包括它再呼叫的定義。規則和 `trap` 相同（見 [033](033-guard-later-commands.md)）：只判斷直接寫出的部分，執行時才知道的部分不拒絕，否則 `nvm` 之類的函式都不能用。定義裡用管線交給 shell 的內容也是執行時才知道，不拒絕。
 
-只有名稱相符時才讀 snapshot。
+已知形式裡，只有命令用到定義的名稱時才讀 snapshot。Claude Code 自己的 `grep` 與 `find` 函式已核對過，不因此讀 snapshot。不認得的形式一定讀。
 
 ## 列為限制
 
