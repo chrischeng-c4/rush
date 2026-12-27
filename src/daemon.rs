@@ -32,7 +32,8 @@ mod imp {
     use crate::sys;
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-    /// The longest a stopping daemon spends on queued telemetry.
+    /// The longest a stopping daemon spends on queued telemetry, and on requests that are still
+    /// being sent.
     const STOP_READ_NS: u64 = 500_000_000;
     /// The delay of a scheduled write, and of a look for killed processes.
     const TICK_NS: u64 = 2_000_000_000;
@@ -153,6 +154,8 @@ mod imp {
         holding_gate: bool,
         queued_gate: bool,
         gate_enqueued_ns: u64,
+        /// A request of this connection was taken from `read_buf`.
+        served: bool,
     }
 
     impl RpcClient {
@@ -162,6 +165,7 @@ mod imp {
                 holding_gate: false,
                 queued_gate: false,
                 gate_enqueued_ns: 0,
+                served: false,
             }
         }
     }
@@ -1148,6 +1152,7 @@ mod imp {
             loop {
                 let line = self.clients.get_mut(&fd).and_then(|c| {
                     let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
+                    c.served = true;
                     let bytes: Vec<_> = c.read_buf.drain(..=pos).collect();
                     Some(String::from_utf8_lossy(&bytes).into_owned())
                 });
@@ -2224,24 +2229,8 @@ mod imp {
 
             let (s1, c1) = make_socketpair();
             let (s2, c2) = make_socketpair();
-            st.clients.insert(
-                s1,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
-            st.clients.insert(
-                s2,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
+            st.clients.insert(s1, RpcClient::new());
+            st.clients.insert(s2, RpcClient::new());
 
             // Invalid JSON, unknown op, status, set_gate (missing + valid), set_debug, reset_stats, gate_release
             assert!(!st.handle_rpc_line(kq, s1, "{bad"));
@@ -2287,15 +2276,7 @@ mod imp {
                 "gcloud_read",
             ] {
                 let (sa, ca) = make_socketpair();
-                st.clients.insert(
-                    sa,
-                    RpcClient {
-                        read_buf: Vec::new(),
-                        holding_gate: false,
-                        queued_gate: false,
-                        gate_enqueued_ns: 0,
-                    },
-                );
+                st.clients.insert(sa, RpcClient::new());
                 let req = format!(r#"{{"op":"{op}","argv":[]}}"#);
                 assert!(st.handle_rpc_line(kq, sa, &req));
                 let reply = ipc::read_line_fd(ca).unwrap();

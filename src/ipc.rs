@@ -881,10 +881,23 @@ pub(crate) fn rpc_attempt(
 /// so the original program may run. `Some(Err)`: the request left and no usable
 /// reply came back, so it may have run.
 pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
-    let mut sent = false;
-    let resp = match rpc_attempt(dir, req, timeout_ms, &mut sent) {
+    // The marker of a folder that others can write to is not waited for.
+    if !trusted_daemon_dir(dir) {
+        return None;
+    }
+    // Only a request that certainly did not run is sent again: one that did not leave,
+    // and one that a daemon refused because it hands over.
+    let attempt = across_switch(dir, || {
+        let mut sent = false;
+        match rpc_attempt(dir, req, timeout_ms, &mut sent) {
+            Ok(resp) if resp.get_str("error") == Some("upgrading") => None,
+            Ok(resp) => Some(Ok(resp)),
+            Err(e) => sent.then_some(Err(e)),
+        }
+    });
+    let resp = match attempt? {
         Ok(resp) => resp,
-        Err(e) => return sent.then_some(Err(e)),
+        Err(e) => return Some(Err(e)),
     };
     if resp.get_bool("ok") == Some(false) || resp.get_bool("fallback") == Some(true) {
         if resp.get_str("reason") == Some("login") {
@@ -1394,7 +1407,7 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
 
 /// Tries `attempt` again for up to 6 s while it fails and a daemon hands over to the next.
 /// Only for an attempt that did nothing when it failed.
-pub(crate) fn across_switch<T>(dir: &Path, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+fn across_switch<T>(dir: &Path, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let start = std::time::Instant::now();
     loop {
         // Read before the attempt too: a switch can end between a refused attempt

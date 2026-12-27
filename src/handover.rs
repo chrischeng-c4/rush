@@ -87,6 +87,19 @@ fn read_carried(j: &Json) -> Option<ActiveCmd> {
     })
 }
 
+/// Reads what waits on `fd`. `true` when nothing more can come.
+fn read_waiting(fd: i32, into: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    while into.len() <= ipc::RPC_LIMIT {
+        let n = sys::read_fd(fd, &mut buf);
+        if n <= 0 {
+            return n == 0 || sys::errno() != libc::EAGAIN;
+        }
+        into.extend_from_slice(&buf[..n as usize]);
+    }
+    true
+}
+
 impl DaemonState {
     /// The `running` field, for a checkpoint that the next daemon takes over from.
     fn running_json(&self) -> Option<Json> {
@@ -172,7 +185,6 @@ impl DaemonState {
     /// only closed cannot tell whether it ran, and must not run it again.
     fn refuse_waiting(&mut self, rpc_fd: i32, rpc_fifo_fd: i32, fifo_lines: &mut Vec<u8>) {
         const REFUSED: &[u8] = b"{\"ok\":false,\"error\":\"upgrading\"}\n";
-        let mut buf = [0u8; 4096];
         // Fails at once when the sandbox denied the bind and `rpc_fd` is -1.
         loop {
             let fd = unsafe { libc::accept(rpc_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -186,35 +198,46 @@ impl DaemonState {
             ipc::set_nonblock(fd);
             self.clients.insert(fd, RpcClient::new());
         }
+        // A client with a request that was not taken, also one that still sends it. A
+        // connection whose requests are all answered gets no further line, and neither
+        // does one whose reply is half sent.
+        let mut open: Vec<i32> = Vec::new();
         for (&fd, client) in &mut self.clients {
-            // A reply that is half sent must not get another one in the middle.
-            if self.replies.contains_key(&fd) {
-                continue;
-            }
-            loop {
-                let n = sys::read_fd(fd, &mut buf);
-                if n <= 0 || client.read_buf.len() > ipc::RPC_LIMIT {
-                    break;
+            if !self.replies.contains_key(&fd) {
+                read_waiting(fd, &mut client.read_buf);
+                if !client.served || !client.read_buf.is_empty() {
+                    open.push(fd);
                 }
-                client.read_buf.extend_from_slice(&buf[..n as usize]);
             }
-            if client.read_buf.contains(&b'\n') {
-                let _ = sys::write_all(fd, REFUSED);
+        }
+        // A request that does not fit into the socket buffer arrives only as it is read.
+        let until = ipc::mono_ns() + STOP_READ_NS;
+        loop {
+            open.retain(|fd| {
+                let Some(client) = self.clients.get_mut(fd) else {
+                    return false;
+                };
+                let ended = read_waiting(*fd, &mut client.read_buf);
+                let whole = client.read_buf.contains(&b'\n');
+                if whole {
+                    let _ = sys::write_all(*fd, REFUSED);
+                }
+                !whole && !ended
+            });
+            if open.is_empty() || ipc::mono_ns() >= until {
+                break;
             }
-            // It stays open until the end: a client of an older build that writes to a
-            // closed socket is ended by `SIGPIPE`.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // None of these was run, also when the request never arrived in full.
+        for fd in open {
+            let _ = sys::write_all(fd, REFUSED);
         }
         // Their requests are read, and nothing else would ever answer them.
         for (_, name, _) in std::mem::take(&mut self.fifo_gate_queue) {
             let _ = write_fifo_reply(&self.dir, &name, REFUSED);
         }
-        loop {
-            let n = sys::read_fd(rpc_fifo_fd, &mut buf);
-            if n <= 0 || fifo_lines.len() > ipc::RPC_LIMIT {
-                break;
-            }
-            fifo_lines.extend_from_slice(&buf[..n as usize]);
-        }
+        read_waiting(rpc_fifo_fd, fifo_lines);
         for line in fifo_lines.split(|&b| b == b'\n') {
             let Ok(req) = Json::parse(String::from_utf8_lossy(line).trim()) else {
                 continue;
