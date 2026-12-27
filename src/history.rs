@@ -43,6 +43,35 @@ fn day(m: u64) -> String {
         tm.tm_mday
     )
 }
+/// Adds `lines` to the history file of one day. A part of a line that an earlier append
+/// left is closed first, so it costs only itself.
+fn append(path: &Path, lines: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)?;
+    let len = f.metadata()?.len();
+    let mut last = *b"\n";
+    if len > 0 {
+        f.read_exact_at(&mut last, len - 1)?;
+    }
+    let start: &[u8] = if last == *b"\n" { b"" } else { b"\n" };
+    let written = f
+        .write_all(&[start, lines.as_bytes()].concat())
+        .and_then(|()| f.sync_all());
+    if written.is_err() {
+        let _ = f.set_len(len);
+    }
+    written?;
+    if len == 0 {
+        fs::File::open(path.parent().unwrap())?.sync_all()?;
+    }
+    Ok(())
+}
 fn number(n: u64) -> Json {
     Json::Int(n.min(i64::MAX as u64) as i64)
 }
@@ -179,10 +208,15 @@ struct History {
     skipped: u64,
     upgrade: u64,
     last_saved: u64,
+    /// The minutes that changed since they were read or appended.
+    unsaved: std::collections::BTreeSet<u64>,
+    /// The day of the oldest kept minute, when the files before it were last removed.
+    pruned: Option<u64>,
     path: PathBuf,
 }
 impl History {
     fn touch(&mut self, m: u64) {
+        self.unsaved.insert(m);
         self.buckets
             .entry(m)
             .or_default()
@@ -190,6 +224,7 @@ impl History {
             .or_default();
     }
     fn record(&mut self, m: u64, cmd: &ActiveCmd, cpu: u64, wall: u64, wait: u64) {
+        self.unsaved.insert(m);
         let c = self
             .buckets
             .entry(m)
@@ -242,6 +277,7 @@ impl History {
             );
         }
         self.buckets.insert(m, lanes);
+        self.unsaved.insert(m);
         Ok(())
     }
     fn load(&mut self, path: PathBuf, now: u64) -> io::Result<()> {
@@ -271,40 +307,63 @@ impl History {
                 }
             }
         }
+        self.unsaved.clear();
         Ok(())
     }
+    /// Appends the completed minutes that are not in a file yet, and returns the current one.
     fn save(&mut self, now: u64) -> io::Result<Json> {
         self.touch(now);
         self.buckets.retain(|m, _| *m <= now);
         let cutoff = now.saturating_sub(WEEK - 1);
-        let expired: Vec<_> = self.buckets.range(..cutoff).map(|(&m, _)| m).collect();
-        let mut days = std::collections::BTreeSet::new();
-        for m in expired {
-            self.buckets.remove(&m);
-            days.insert(m / 1440);
-        }
-        if now != self.last_saved {
-            for (&m, _) in self.buckets.range(self.last_saved.min(now)..now) {
-                days.insert(m / 1440);
-            }
-        }
-        for d in days {
-            let path = self.path.join(day(d * 1440));
-            let mut data = String::new();
-            for (&m, _) in self.buckets.range(d * 1440..((d + 1) * 1440).min(now)) {
-                data.push_str(&self.encode(m).to_json_string());
-                data.push('\n');
-            }
-            if data.is_empty() {
-                if path.exists() {
-                    fs::remove_file(path)?
-                }
-            } else {
-                atomic(&path, data.as_bytes())?;
-            }
-        }
+        self.buckets = self.buckets.split_off(&cutoff);
+        self.unsaved.retain(|m| self.buckets.contains_key(m));
+        // Set before the writes, so that a failed one does not come back at once.
         self.last_saved = now;
+        // Once for each day, as `load` does: a file goes when its whole day is old.
+        if self.pruned != Some(cutoff / 1440) {
+            for f in fs::read_dir(&self.path)? {
+                let f = f?;
+                let name = f.file_name().to_string_lossy().into_owned();
+                if is_history_file(&name) && name < day(cutoff) && f.file_type()?.is_file() {
+                    fs::remove_file(f.path())?;
+                }
+            }
+            self.pruned = Some(cutoff / 1440);
+        }
+        while let Some(&first) = self.unsaved.first().filter(|&&m| m < now) {
+            let end = ((first / 1440 + 1) * 1440).min(now);
+            let minutes: Vec<u64> = self.unsaved.range(first..end).copied().collect();
+            let lines = minutes
+                .iter()
+                .map(|&m| self.encode(m).to_json_string() + "\n")
+                .collect::<String>();
+            append(&self.path.join(day(first)), &lines)?;
+            for m in minutes {
+                self.unsaved.remove(&m);
+            }
+        }
         Ok(self.encode(now))
+    }
+    /// The minute that a checkpoint holds. When a file of history has it too, the one
+    /// with more calls counts: the checkpoint may be older, or newer after the clock went
+    /// back.
+    fn decode_open(&mut self, j: &Json, now: u64) -> io::Result<()> {
+        let mut open = History::default();
+        open.decode(j, now)?;
+        let calls = |lanes: &BTreeMap<(String, String), Counts>| {
+            lanes.values().map(Counts::calls).sum::<u64>()
+        };
+        for (m, lanes) in open.buckets {
+            if self
+                .buckets
+                .get(&m)
+                .is_none_or(|read| calls(&lanes) > calls(read))
+            {
+                self.buckets.insert(m, lanes);
+                self.unsaved.insert(m);
+            }
+        }
+        Ok(())
     }
     fn window(&self, end: u64, len: u64) -> Json {
         self.filtered_window(end, len, false)
@@ -489,5 +548,49 @@ fn rollover_retention_and_replay() {
         restored.window(14400 + WEEK, WEEK).get_u64("covered"),
         Some(2)
     );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_completed_minute_is_appended_once() {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::env::temp_dir().join(format!("rush-history-append-{}", std::process::id()));
+    let start = 20 * 1440;
+    let file = path.join(day(start));
+    let lines = || fs::read_to_string(&file).unwrap().lines().count();
+    let mut h = History::default();
+    h.load(path.clone(), start).unwrap();
+    h.touch(start);
+    h.save(start).unwrap();
+    h.save(start + 1).unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let first = fs::read(&file).unwrap();
+    h.save(start + 2).unwrap();
+    h.save(start + 2).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    assert!(fs::read(&file).unwrap().starts_with(&first));
+    assert_eq!(lines(), 2);
+
+    // An append that was cut off: the next minute starts on its own line.
+    let mut cut = fs::read(&file).unwrap();
+    cut.extend_from_slice(b"{\"minute\":");
+    fs::write(&file, cut).unwrap();
+    h.save(start + 3).unwrap();
+    let mut restored = History::default();
+    restored.load(path.clone(), start + 3).unwrap();
+    assert_eq!((restored.buckets.len(), restored.skipped), (3, 1));
+    // Minutes that were read from a file are not written again.
+    let before = fs::read(&file).unwrap();
+    restored.save(start + 3).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // Old minutes leave memory. Their file goes when the whole day is old.
+    restored.save(start + 1 + WEEK).unwrap();
+    assert!(fs::read(&file).unwrap().starts_with(&before));
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    assert!(restored.buckets.keys().all(|&m| m > start + 1));
+    restored.save(start + 1440 + WEEK).unwrap();
+    assert!(!file.exists());
     fs::remove_dir_all(path).unwrap();
 }

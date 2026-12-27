@@ -19,18 +19,82 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    publish(&stage(path, data)?, path)
+}
+/// Writes `data` under a temporary name next to `path`, for `publish`.
+fn stage(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let written = write_new(&tmp, data);
+    if written.is_err() {
+        // A part of a file would only take space, on a disk that may be full.
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map(|()| tmp)
+}
+fn write_new(tmp: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
+    f.sync_all()
+}
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)?;
     fs::File::open(path.parent().unwrap())?.sync_all()
+}
+/// Keeps the checkpoint `from` as `to`, without writing its content again: a second name
+/// of one file, which `atomic` then replaces and never changes.
+fn keep(from: &Path, to: &Path) -> io::Result<()> {
+    let tmp = to.with_extension(format!("link.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(from, &tmp).is_err() {
+        // A file system without hard links.
+        return atomic(to, &fs::read(from)?);
+    }
+    let renamed = fs::rename(&tmp, to);
+    // A rename onto another name of the same file does nothing.
+    let _ = fs::remove_file(&tmp);
+    renamed
+}
+/// Replaces `stats.json`, which is written every 2 s, so that no reader sees a part of it.
+/// A new file each time costs the file system many times its size, so two files swap their
+/// names. Nothing is synced: it is a copy of the `status` reply, and a restart reads
+/// `state.json` (#351).
+fn swap_in(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileExt;
+    let next = path.with_extension("next");
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&next)?;
+    f.write_all_at(data, 0)?;
+    f.set_len(data.len() as u64)?;
+    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (from, to) = (name(&next)?, name(path)?);
+    // Only two files swap: anything else that has the name is left as it is.
+    let swapped = fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        } == 0;
+    if swapped {
+        return Ok(());
+    }
+    // The first write, or a file system that cannot swap.
+    fs::rename(next, path)
 }
 fn rows<'a>(j: &'a Json, key: &str) -> &'a [Json] {
     j.get(key).and_then(Json::as_array).unwrap_or_default()
@@ -95,6 +159,11 @@ impl DaemonState {
                 Err(e) => return Err(e),
             };
             let Ok(j) = Json::parse(&data) else {
+                // With `stats.next` it is the unsynced copy of a daemon that writes a
+                // checkpoint first, not the state of an older rush.
+                if name == "stats.json" && p.with_extension("next").exists() {
+                    continue;
+                }
                 damaged = true;
                 continue;
             };
@@ -106,7 +175,7 @@ impl DaemonState {
                 continue;
             }
             if let Some(current) = j.get("current") {
-                if self.history.decode(current, minute()).is_err() {
+                if self.history.decode_open(current, minute()).is_err() {
                     damaged = true;
                     continue;
                 }
@@ -149,6 +218,7 @@ impl DaemonState {
                     },
                 );
             }
+            self.limit_forms();
             for f in rows(&j, "top_fallbacks") {
                 if let (Some(r), Some(n)) = (f.get_str("reason"), f.get_u64("count")) {
                     self.fallbacks.insert(r.into(), n);
@@ -205,13 +275,18 @@ impl DaemonState {
         fields.push(("upgrade".into(), number(self.history.upgrade)));
         fields.push(("schema".into(), Json::Int(1)));
         let primary = self.store.join("state.json");
-        if self.primary_valid {
-            atomic(
-                &self.store.join("state.previous.json"),
-                &fs::read(&primary)?,
-            )?;
+        // The new checkpoint is on disk before the backup changes: a full disk leaves
+        // two files, not two names of one.
+        let new = stage(&primary, Json::Object(fields).to_json_string().as_bytes())?;
+        let kept = match self.primary_valid {
+            true => keep(&primary, &self.store.join("state.previous.json")),
+            false => Ok(()),
+        };
+        if let Err(e) = kept.and_then(|()| publish(&new, &primary)) {
+            // It is as large as the state, on a disk that may be full.
+            let _ = fs::remove_file(&new);
+            return Err(e);
         }
-        atomic(&primary, Json::Object(fields).to_json_string().as_bytes())?;
         self.primary_valid = true;
         Ok(())
     }

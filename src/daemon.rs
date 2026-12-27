@@ -34,6 +34,20 @@ mod imp {
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     /// The longest a stopping daemon spends on queued telemetry.
     const STOP_READ_NS: u64 = 500_000_000;
+    /// The delay of a scheduled write, and of a look for killed processes.
+    const TICK_NS: u64 = 2_000_000_000;
+    /// The shortest time between two checkpoints that changes ask for (#351).
+    const CHECKPOINT_NS: u64 = 60_000_000_000;
+    /// The most pairs of form and route that are kept, and how many are left when they
+    /// are merged, so that not every new form sorts them all.
+    const FORM_LIMIT: usize = 2000;
+    const FORM_KEEP: usize = 1800;
+    /// The form of the row of a route that holds the merged forms.
+    const OTHER_FORMS: &str = "(other)";
+    /// The rows of forms and reasons in `status`, and in the copy that is written while
+    /// the daemon runs: what `rush stats` prints.
+    const STATUS_ROWS: usize = 50;
+    const RUNNING_ROWS: usize = 10;
 
     extern "C" fn handle_signal(_sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -149,6 +163,8 @@ mod imp {
         queue: Mutex<VecDeque<(ReplyTarget, Json)>>,
         cv: Condvar,
         shutdown: AtomicBool,
+        /// When a worker last finished a request.
+        done_ns: std::sync::atomic::AtomicU64,
         token_cache: Arc<Mutex<HashMap<String, String>>>,
         gcloud_token_cache: Arc<Mutex<HashMap<String, gcloud::GcloudTokenEntry>>>,
         glab_token_cache: Arc<Mutex<HashMap<String, String>>>,
@@ -162,6 +178,7 @@ mod imp {
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
+                done_ns: Default::default(),
                 token_cache: Arc::new(Mutex::new(HashMap::new())),
                 gcloud_token_cache: Arc::new(Mutex::new(HashMap::new())),
                 glab_token_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -252,6 +269,7 @@ mod imp {
                                     write_fifo_path(&path, line.as_bytes());
                                 }
                             }
+                            pool.done_ns.store(ipc::mono_ns(), Ordering::SeqCst);
                             pool.pending.fetch_sub(1, Ordering::SeqCst);
                         }
                     });
@@ -349,7 +367,16 @@ mod imp {
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
         replies: HashMap<i32, PendingReply>,
+        /// Something that `status` shows changed since `stats.json` was written.
         dirty: bool,
+        /// The first change that `stats.json` and the checkpoint do not have yet.
+        stats_since: Option<u64>,
+        unsaved_since: Option<u64>,
+        /// The last checkpoint that changes asked for, and the last one that failed.
+        saved_ns: Option<u64>,
+        failed_ns: u64,
+        /// The next look for processes that were killed.
+        reap_at: Option<u64>,
         gh_pool: Arc<GhPool>,
     }
 
@@ -398,12 +425,17 @@ mod imp {
                 clients: HashMap::new(),
                 replies: HashMap::new(),
                 dirty: false,
+                stats_since: None,
+                unsaved_since: None,
+                saved_ns: None,
+                failed_ns: 0,
+                reap_at: None,
                 gh_pool: GhPool::new(),
             }
         }
 
         fn status_json(&self) -> Json {
-            self.summary(50)
+            self.summary(STATUS_ROWS)
         }
         fn summary(&self, limit: usize) -> Json {
             let now = ipc::mono_ns();
@@ -551,18 +583,157 @@ mod imp {
             summary
         }
 
+        /// Writes the checkpoint and `stats.json` now.
         fn flush_stats_atomic(&mut self) {
             self.state_ok = self.state_lock.is_none()
                 || self
                     .checkpoint()
                     .map_err(|e| sys::err(&format!("rush checkpoint: {e}")))
                     .is_ok();
-            self.dirty = !self.state_ok
-                || atomic(
-                    &self.dir.join("stats.json"),
-                    format!("{}\n", self.status_json().to_json_string()).as_bytes(),
-                )
-                .is_err();
+            if self.state_ok {
+                self.unsaved_since = None;
+            } else {
+                self.failed_ns = ipc::mono_ns();
+                self.unsaved_since.get_or_insert(self.failed_ns);
+            }
+            self.write_stats(STATUS_ROWS);
+        }
+
+        fn write_stats(&mut self, rows: usize) {
+            self.dirty = false;
+            let written = swap_in(
+                &self.dir.join("stats.json"),
+                format!("{}\n", self.summary(rows).to_json_string()).as_bytes(),
+            );
+            // A failed write is tried again. It is no change for the checkpoint.
+            self.stats_since = written.is_err().then(ipc::mono_ns);
+        }
+
+        /// The time of the next checkpoint, when there is one to write.
+        fn checkpoint_due(&self) -> Option<u64> {
+            let since = self.unsaved_since?;
+            if !self.state_ok {
+                return Some(self.failed_ns + TICK_NS);
+            }
+            let after = self.saved_ns.map_or(0, |t| t + CHECKPOINT_NS);
+            Some((since + TICK_NS).max(after))
+        }
+
+        /// Closes slow readers, counts killed processes and writes what is due.
+        fn run_due(&mut self, kq: i32, now: u64) {
+            let clock = std::time::Instant::now();
+            let expired: Vec<_> = self
+                .replies
+                .iter()
+                .filter_map(|(&fd, r)| (clock >= r.deadline).then_some(fd))
+                .collect();
+            for fd in expired {
+                self.close_client(kq, fd);
+            }
+
+            // Reap any active_cmds whose process was SIGKILLed without sending End
+            if !self.active_cmds.values().any(|cmd| !cmd.exec_handoff) {
+                self.reap_at = None;
+            } else if now >= *self.reap_at.get_or_insert(now + TICK_NS) {
+                // Set before the loop sleeps: some of the others can be alive.
+                self.reap_at = Some(now + TICK_NS);
+                let dead_pids: Vec<u32> = self
+                    .active_cmds
+                    .iter()
+                    .filter(|(_, cmd)| !cmd.exec_handoff)
+                    .filter(|(&pid, _)| unsafe {
+                        libc::kill(pid as libc::pid_t, 0) != 0 && sys::errno() == libc::ESRCH
+                    })
+                    .map(|(&pid, _)| pid)
+                    .collect();
+                for pid in dead_pids {
+                    self.record_proc_exit(pid);
+                }
+            }
+
+            if self.dirty {
+                self.stats_since.get_or_insert(now);
+                self.unsaved_since.get_or_insert(now);
+            }
+            if self.checkpoint_due().is_some_and(|t| now >= t) {
+                self.saved_ns = Some(now);
+                self.flush_stats_atomic();
+                return;
+            }
+            // Every minute that the daemon runs is in the history, also an idle one.
+            let minute = minute();
+            if self.state_lock.is_some() && self.history.last_saved != minute {
+                if let Err(e) = self.history.save(minute) {
+                    sys::err(&format!("rush history: {e}"));
+                    self.state_ok = false;
+                    self.failed_ns = now;
+                    self.unsaved_since.get_or_insert(now);
+                }
+            }
+            if self.stats_since.is_some_and(|t| now >= t + TICK_NS) {
+                self.write_stats(RUNNING_ROWS);
+            }
+        }
+
+        /// How long the event loop may sleep when no message and no signal comes.
+        fn sleep_ns(&self, now: u64) -> u64 {
+            let clock = std::time::Instant::now();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            // To the start of the next minute.
+            let minute = 60_000_000_000 - (wall.as_nanos() % 60_000_000_000) as u64;
+            let replies = self
+                .replies
+                .values()
+                .map(|r| now + r.deadline.saturating_duration_since(clock).as_nanos() as u64);
+            [
+                self.candidate.then(|| self.start_mono_ns + 10_000_000_000),
+                self.prepared.map(|t| t + 10_000_000_000),
+                self.reap_at,
+                self.stats_since.map(|t| t + TICK_NS),
+                self.checkpoint_due(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(replies)
+            // One millisecond more: the checks above must see the time as passed.
+            .map(|t| t.saturating_sub(now) + 1_000_000)
+            .fold(minute + 1_000_000, u64::min)
+        }
+
+        /// Merges the least used forms into one row for each route, so that the sums
+        /// over all rows stay.
+        fn limit_forms(&mut self) {
+            if self.forms.len() <= FORM_LIMIT {
+                return;
+            }
+            let mut own: Vec<(u64, (String, String))> = self
+                .forms
+                .iter()
+                .filter(|((form, _), _)| form != OTHER_FORMS)
+                .map(|(key, st)| (st.count, key.clone()))
+                .collect();
+            own.sort_unstable();
+            let merged = own.len().saturating_sub(FORM_KEEP);
+            for (_, key) in own.into_iter().take(merged) {
+                let Some(old) = self.forms.remove(&key) else {
+                    continue;
+                };
+                // A route is a known word, so there are only a few of these rows.
+                let route = KEYS[route_index(&key.1)];
+                let row = self
+                    .forms
+                    .entry((OTHER_FORMS.into(), route.into()))
+                    .or_insert_with(|| FormStats {
+                        route: route.into(),
+                        ..Default::default()
+                    });
+                row.count = row.count.saturating_add(old.count);
+                row.total_cpu_us = row.total_cpu_us.saturating_add(old.total_cpu_us);
+                row.total_wall_us = row.total_wall_us.saturating_add(old.total_wall_us);
+                row.max_wall_us = row.max_wall_us.max(old.max_wall_us);
+            }
         }
 
         /// Reads the telemetry socket and FIFO in turn until both are empty or
@@ -834,6 +1005,7 @@ mod imp {
                 if wall_us > entry.max_wall_us {
                     entry.max_wall_us = wall_us;
                 }
+                self.limit_forms();
             }
 
             if !cmd.reason.is_empty() && cmd.route.starts_with("fallback_") {
@@ -1300,13 +1472,15 @@ mod imp {
         unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
     }
 
-    fn kq_add_timer(kq: i32, ident: usize, ms: isize) {
+    /// A signal wakes the loop, also one that comes just before the loop sleeps or that
+    /// another thread takes.
+    fn kq_watch_signal(kq: i32, signal: libc::c_int) {
         let ev = libc::kevent {
-            ident,
-            filter: libc::EVFILT_TIMER,
+            ident: signal as libc::uintptr_t,
+            filter: libc::EVFILT_SIGNAL,
             flags: libc::EV_ADD | libc::EV_ENABLE,
             fflags: 0,
-            data: ms,
+            data: 0,
             udata: std::ptr::null_mut(),
         };
         unsafe {
@@ -1524,8 +1698,8 @@ mod imp {
         }
         kq_add_read(kq, telem_fifo_fd);
         kq_add_read(kq, rpc_fifo_fd);
-        const TIMER_IDENT: usize = 1;
-        kq_add_timer(kq, TIMER_IDENT, 2000);
+        kq_watch_signal(kq, libc::SIGTERM);
+        kq_watch_signal(kq, libc::SIGINT);
 
         state.candidate = args.iter().any(|a| a == "--candidate");
         if !state.candidate {
@@ -1557,9 +1731,12 @@ mod imp {
             {
                 state.cancel()
             }
+            let now = ipc::mono_ns();
+            state.run_due(kq, now);
+            let sleep = state.sleep_ns(now);
             let timeout = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 250_000_000,
+                tv_sec: (sleep / 1_000_000_000) as libc::time_t,
+                tv_nsec: (sleep % 1_000_000_000) as libc::c_long,
             };
             let n = unsafe {
                 libc::kevent(
@@ -1576,6 +1753,10 @@ mod imp {
                     continue;
                 }
                 break;
+            }
+            // What was busy before the sleep was busy until now.
+            if state.busy() {
+                state.idle_since = ipc::mono_ns();
             }
 
             for ev in &events[..n as usize] {
@@ -1596,34 +1777,10 @@ mod imp {
                     }
                     continue;
                 }
-                if ev.filter == libc::EVFILT_TIMER {
-                    let now = std::time::Instant::now();
-                    let expired: Vec<_> = state
-                        .replies
-                        .iter()
-                        .filter_map(|(&fd, r)| (now >= r.deadline).then_some(fd))
-                        .collect();
-                    for fd in expired {
-                        state.close_client(kq, fd);
-                    }
-
-                    // Reap any active_cmds whose process was SIGKILLed without sending End
-                    let dead_pids: Vec<u32> = state
-                        .active_cmds
-                        .iter()
-                        .filter(|(_, cmd)| !cmd.exec_handoff)
-                        .filter(|(&pid, _)| unsafe {
-                            libc::kill(pid as libc::pid_t, 0) != 0 && sys::errno() == libc::ESRCH
-                        })
-                        .map(|(&pid, _)| pid)
-                        .collect();
-                    for pid in dead_pids {
-                        state.record_proc_exit(pid);
-                    }
-                    if state.dirty || state.history.last_saved != minute() {
-                        state.flush_stats_atomic();
-                    }
-                    continue;
+                if ev.filter == libc::EVFILT_SIGNAL {
+                    // The handler may not have run yet on the thread that has the signal.
+                    SHUTDOWN.store(true, Ordering::SeqCst);
+                    break;
                 }
 
                 if ev.filter == libc::EVFILT_PROC {
