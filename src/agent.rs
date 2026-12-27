@@ -1022,6 +1022,12 @@ fn build_index(text: &str, home: &str) -> Index {
             idx.soft.push(' ');
         }
     }
+    // Claude Code defines these two, and most requests use them
+    for (name, note) in [("grep", "grep-harmless "), ("find", "find-harmless ")] {
+        if idx.has_func(name) && guard::is_harmless(name, text) {
+            idx.soft.push_str(note);
+        }
+    }
     idx
 }
 
@@ -4135,9 +4141,11 @@ fn deny_form(text: &str, command: Option<&str>, dialect: Dialect, reason: &str) 
 fn snapshot_of_names(parsed: &Invocation, index: &Index) -> Option<String> {
     let command = &parsed.command;
     let word = |c: char| c.is_whitespace() || "'\"`;|&(){}<>$\\=".contains(c);
-    // for these, rush knows the function
-    let known = |name: &str| {
-        name == "grep" && index.grep_function() || name == "find" && index.find_function()
+    // the function is harmless, or the alias only adds flags such as colors
+    let known = |name: &str| match name {
+        "grep" if index.has_func(name) => index.soft("grep-harmless"),
+        "find" if index.has_func(name) => index.soft("find-harmless"),
+        _ => index.soft(name),
     };
     // a name can have quotes in it
     let plain = command.replace(['\'', '"', '\\'], "");

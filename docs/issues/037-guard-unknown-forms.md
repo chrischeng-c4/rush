@@ -67,7 +67,7 @@ zsh shim 的外層和 bash、sh 使用同一個 `is_known`。不認得的外層�
 
 請求交給 shell，而且用到 snapshot 定義的名稱時，guard 也讀那個定義，包括它再呼叫的定義。規則和 `trap` 相同（見 [033](033-guard-later-commands.md)）：只判斷直接寫出的部分，執行時才知道的部分不拒絕，否則 `nvm` 之類的函式都不能用。定義裡用管線交給 shell 的內容也是執行時才知道，不拒絕。
 
-已知形式裡，只有命令用到定義的名稱時才讀 snapshot。Claude Code 自己的 `grep` 與 `find` 函式已核對過，不因此讀 snapshot。不認得的形式一定讀。
+已知形式裡，只有命令用到定義的名稱時才讀 snapshot。只替同一個程式加上顏色等選項的 alias 不因此讀 snapshot。Claude Code 自己的 `grep` 與 `find` 函式，在建立索引時判斷一次：完全沒有受管制的內容時記在索引裡，之後也不必讀。不認得的形式一定讀。
 
 ## 列為限制
 

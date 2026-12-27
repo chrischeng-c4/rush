@@ -2,18 +2,24 @@
 //! snapshot, so a name in the command can be a function or an alias of it. The guard then
 //! judges the definition too, by the rules for a `trap`: only what is written out in it.
 
-use super::{parse_any, text_commands, Guard, List, Verdict, Words};
+use super::{deny_unread, parse_any, text_commands, Guard, List, Unread, Verdict, Words};
 use crate::agent::unquote_value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+/// Where the text of a definition is. Most of a snapshot is never looked at.
 enum Definition {
-    Function(String),
-    Alias(String),
+    Function(Range<usize>),
+    /// A function that the snapshot has in base64.
+    Decoded(String),
+    /// The value, with its quotes.
+    Alias(Range<usize>),
 }
 
 #[derive(Default)]
 struct Known {
+    text: String,
     definitions: HashMap<String, Vec<Definition>>,
     /// The functions whose text is judged, or waits for it.
     seen: HashSet<String>,
@@ -37,12 +43,40 @@ pub(super) fn inside() -> bool {
 pub(crate) fn with_snapshot<T>(text: &str, judge: impl FnOnce() -> T) -> T {
     let known = Known {
         definitions: definitions(text),
+        text: text.to_string(),
         ..Known::default()
     };
     let before = KNOWN.replace(Some(known));
     let out = judge();
     KNOWN.set(before);
     out
+}
+
+/// Nothing in the definitions of the function `name` can be denied, wherever it runs. The
+/// index of the snapshot keeps this, so that not each call reads the snapshot.
+pub(crate) fn is_harmless(name: &str, snapshot: &str) -> bool {
+    let Ok(call) = crate::parser::parse(name) else {
+        return false;
+    };
+    with_snapshot(snapshot, || {
+        let allowed = super::check(&call) == Verdict::Allow;
+        KNOWN.with_borrow(|known| {
+            let Some(known) = known else {
+                return false;
+            };
+            // a text without a guarded word, and no other function
+            let plain = |d: &Definition| {
+                let text = match d {
+                    Definition::Function(at) | Definition::Alias(at) => &known.text[at.clone()],
+                    Definition::Decoded(text) => text,
+                };
+                deny_unread(text, Unread::Name).is_none()
+            };
+            allowed
+                && known.seen.len() == 1
+                && (known.definitions.get(name)).is_some_and(|all| all.iter().all(plain))
+        })
+    })
 }
 
 /// A new judgement starts.
@@ -61,27 +95,25 @@ fn definitions(text: &str) -> HashMap<String, Vec<Definition>> {
     let mut add = |name: &str, definition| {
         found.entry(name.to_string()).or_default().push(definition);
     };
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
+    let mut from = 0;
+    while from < text.len() {
+        let rest = &text[from..];
+        let line = rest.split('\n').next().unwrap_or_default();
+        let mut end = from + line.len();
         if let Some((name, value)) = line.strip_prefix("alias ").and_then(|r| r.split_once('=')) {
             let name = name.rsplit(' ').next().unwrap_or(name);
-            let value = unquote_value(value).unwrap_or_else(|| value.to_string());
-            add(name, Definition::Alias(value));
+            add(name, Definition::Alias(end - value.len()..end));
         } else if let Some((name, body)) = encoded_function(line) {
-            add(&name, Definition::Function(body));
+            add(&name, Definition::Decoded(body));
         } else if let Some(name) = function_name(line) {
-            let mut body = line.to_string();
-            if !line.ends_with('}') {
-                for line in lines.by_ref() {
-                    body.push('\n');
-                    body.push_str(line);
-                    if line == "}" {
-                        break;
-                    }
-                }
+            if !line.trim_end().ends_with('}') {
+                let closed = text[end..].match_indices("\n}").map(|(at, _)| end + at + 2);
+                let whole = |at: &usize| matches!(text.as_bytes().get(*at), None | Some(b'\n'));
+                end = closed.into_iter().find(whole).unwrap_or(text.len());
             }
-            add(name, Definition::Function(body));
+            add(name, Definition::Function(from..end));
         }
+        from = end + 1;
     }
     found
 }
@@ -104,6 +136,38 @@ fn function_name(line: &str) -> Option<&str> {
     let plain =
         !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || "'\"$=".contains(c));
     plain.then_some(name)
+}
+
+/// `text` without the here documents whose delimiter has quotes: nothing in them is a name
+/// that this shell runs. One without an end stays.
+fn without_quoted_here(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((line, after)) = rest.split_once('\n') {
+        out.push_str(line);
+        out.push('\n');
+        rest = after;
+        let Some((_, here)) = line.split_once("<<").filter(|(_, h)| !h.starts_with('<')) else {
+            continue;
+        };
+        let here = here.trim_start_matches('-').trim_start();
+        let Some(quote) = here.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+            continue;
+        };
+        let Some((end, _)) = here[1..].split_once(quote) else {
+            continue;
+        };
+        let mut from = 0;
+        for body in after.split_inclusive('\n') {
+            from += body.len();
+            if body.trim_start_matches('\t').trim_end_matches('\n') == end {
+                rest = &after[from..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// An alias can name another one, and so on.
@@ -138,13 +202,14 @@ impl Guard<'_> {
             let mut alias = None;
             for definition in definitions {
                 match definition {
-                    Definition::Function(_) => {
+                    Definition::Function(_) | Definition::Decoded(_) => {
                         if known.seen.insert(name.clone()) {
                             known.waiting.push(name.clone());
                         }
                     }
                     Definition::Alias(value) if !known.open.contains(name) => {
-                        alias = Some(value.clone());
+                        let value = &known.text[value.clone()];
+                        alias = Some(unquote_value(value).unwrap_or_else(|| value.to_string()));
                     }
                     Definition::Alias(_) => {}
                 }
@@ -182,7 +247,8 @@ impl Guard<'_> {
                 Some(
                     texts
                         .filter_map(|d| match d {
-                            Definition::Function(text) => Some(text.clone()),
+                            Definition::Function(at) => Some(known.text[at.clone()].to_string()),
+                            Definition::Decoded(text) => Some(text.clone()),
                             Definition::Alias(_) => None,
                         })
                         .collect::<Vec<_>>(),
@@ -230,9 +296,28 @@ impl Guard<'_> {
     /// The names in a command that rush cannot parse.
     pub(super) fn defined_in_text(&self, text: &str) -> Verdict {
         let mut v = Verdict::Allow;
-        for command in text_commands(text) {
+        for command in text_commands(&without_quoted_here(text)) {
             v = v.join(self.defined(&command.words));
         }
         v.join(self.waiting())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_harmless;
+
+    #[test]
+    fn only_a_function_without_guarded_words_is_harmless() {
+        let of = |body: &str| is_harmless("grep", &format!("function grep {{\n  {body}\n}}\n"));
+        assert!(of("command grep \"$@\" || return 2"));
+        assert!(!of("sudo grep \"$@\""));
+        assert!(!of("rm -f ./x"));
+        assert!(!of("[ -n \"$1\" ] || rm -f \"$1\""));
+        let other = "function grep {\n  other\n}\nother () {\n  true\n}\n";
+        assert!(!is_harmless("grep", other));
+        let alias = "alias -- grep='rm'\nfunction grep {\n  true\n}\n";
+        assert!(!is_harmless("grep", alias));
+        assert!(!is_harmless("grep", "find () {\n  true\n}\n"));
     }
 }

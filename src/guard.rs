@@ -32,7 +32,7 @@ mod remote;
 mod values;
 mod work;
 
-pub(crate) use defined::{encoded_function, with_snapshot};
+pub(crate) use defined::{encoded_function, is_harmless, with_snapshot};
 pub(crate) use values::{reads, Reads};
 
 use crate::ast::*;
