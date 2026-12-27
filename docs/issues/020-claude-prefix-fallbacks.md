@@ -186,6 +186,8 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 | 變數的值 | 引號字串、一般字元、`$NAME`、`${NAME}`、引號裡的 `"${NAME-…}"` 等。不能有 `[`、反引號或 `$(…)`，即使在引號裡。也不能讓命令間接用到受管制的字詞，例如 `RM_CMD='rm -f'`。`PATH` 裡的資料夾名稱不算，見 [035](035-guard-variables.md) |
 | 其他 | 前後沒有別的文字，`-c` 的命令之後沒有別的參數 |
 
+zsh shim 的外層從 [#287](https://github.com/chrischeng-c4/rush/issues/287) 起使用同一個判斷。不符時整段文字先經過 guard，見 [037](037-guard-unknown-forms.md)。
+
 這比 `rush-agent` 的解析嚴格。`rush-agent` 只檢查 `eval` 裡的命令，之後可能把整段文字交給 bash 或 zsh，所以命令前面的部分不能藏其他動作。例如 `export A=1 #` 的註解，或 `export` 之後的換行，會讓兩邊讀到不同的命令。
 
 任何一項不符就照一般規則檢查，和以前相同，有 rm-guard 時就是拒絕。因此下列情況 bash 的請求仍不能執行：
@@ -202,7 +204,7 @@ Claude Code 2.1.358 的外層還原工作目錄，再執行 prefix。當天取�
 以前內層和外層都不認得這種形式：
 
 - `SHELL` 是 bash 或 sh shim 時，外層照一般規則檢查。snapshot 有 `function` 寫法又有 `rm` 時（例如裝了 nvm）回傳 126。
-- 內層整個交給 zsh，而且沒有經過 guard（[#287](https://github.com/chrischeng-c4/rush/issues/287)），所以單字的 `sudo` 會執行。
+- 內層整個交給 zsh，而且沒有經過 guard，所以單字的 `sudo` 會執行。不認得的形式現在也經過 guard，見 [037](037-guard-unknown-forms.md)。
 
 現在只接受 shell 會原樣交給 `eval` 的字：
 
