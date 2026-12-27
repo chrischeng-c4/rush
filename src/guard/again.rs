@@ -265,13 +265,11 @@ impl Guard<'_> {
                 {
                     format = Some(at + 1);
                 }
-                // a number is arithmetic
-                let numbers = |f: &String| {
-                    let texts = ["%%", "%s", "%b", "%q"];
-                    let rest = texts.iter().fold(f.clone(), |f, t| f.replace(t, ""));
-                    rest.contains(['%', '*'])
-                };
-                if let Some(at) = format.filter(|at| args.get(*at).is_some_and(numbers)) {
+                if let Some(at) = format.filter(|at| args.get(*at).is_some_and(|a| a == "--")) {
+                    format = Some(at + 1);
+                }
+                let numbers = |at: &usize| args.get(*at).is_some_and(|f| takes_numbers(f));
+                if let Some(at) = format.filter(numbers) {
                     for arg in &args[at + 1..] {
                         v = v.join(self.index(arg, false));
                     }
@@ -342,7 +340,7 @@ impl Guard<'_> {
             args.iter()
                 .any(|a| a.starts_with('-') && a.contains(letters))
         };
-        let array = DECLARES.contains(&name) && flag(&['a', 'A']);
+        let array = DECLARES.contains(&name) && (name != "export" || flag(&['a', 'A']));
         for arg in args {
             // in `name=value`, only the value can have an index
             if !is_assignment(arg) {
@@ -365,7 +363,12 @@ impl Guard<'_> {
                 }
             }
         }
-        let list = matches!(name, "set" | "read") && flag(&['A']);
+        let list = match name {
+            "set" => flag(&['A']) || args.iter().any(|a| a.starts_with('+') && a.contains('A')),
+            "read" => flag(&['A']),
+            "zformat" => true,
+            _ => false,
+        };
         v.join(self.code_arrays(args, list))
     }
 
@@ -491,6 +494,23 @@ impl Guard<'_> {
             v => v,
         }
     }
+}
+
+/// A format of `printf` that has a number, which is arithmetic. `*` alone: it is not known.
+fn takes_numbers(format: &str) -> bool {
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let sizes = |c: &char| c.is_ascii_digit() || "+- #.$'".contains(*c);
+        match chars.find(|c| !sizes(c)) {
+            Some('*' | 'd' | 'i' | 'o' | 'u' | 'x' | 'X') => return true,
+            Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A') => return true,
+            _ => {}
+        }
+    }
+    format == "*"
 }
 
 /// The index ends before there is anything in it that is expanded. And how much of the text

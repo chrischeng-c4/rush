@@ -3,7 +3,7 @@
 //! judges the definition too, by the rules for a `trap`: only what is written out in it.
 
 use super::{deny_unread, parse_any, text_commands, Guard, List, Unread, Verdict, Words};
-use crate::agent::unquote_value;
+use crate::ast::Command;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -102,20 +102,85 @@ fn definitions(text: &str) -> HashMap<String, Vec<Definition>> {
         let mut end = from + line.len();
         if let Some((name, value)) = line.strip_prefix("alias ").and_then(|r| r.split_once('=')) {
             let name = name.rsplit(' ').next().unwrap_or(name);
-            add(name, Definition::Alias(end - value.len()..end));
+            let start = end - value.len();
+            // a value can have more than one line
+            let lines = text[end..].match_indices('\n').map(|(at, _)| end + at);
+            let mut ends = lines.chain([text.len()]);
+            end = ends.find(|at| is_closed(&text[start..*at])).unwrap_or(end);
+            add(name, Definition::Alias(start..end));
         } else if let Some((name, body)) = encoded_function(line) {
             add(&name, Definition::Decoded(body));
         } else if let Some(name) = function_name(line) {
             if !line.trim_end().ends_with('}') {
-                let closed = text[end..].match_indices("\n}").map(|(at, _)| end + at + 2);
-                let whole = |at: &usize| matches!(text.as_bytes().get(*at), None | Some(b'\n'));
-                end = closed.into_iter().find(whole).unwrap_or(text.len());
+                end = function_end(text, from, end);
             }
             add(name, Definition::Function(from..end));
         }
         from = end + 1;
     }
     found
+}
+
+/// Where the function ends that starts at `from`: behind the first `}` that starts a line. A
+/// redirection can follow it, and in a here document it does not count.
+fn function_end(text: &str, from: usize, first_line: usize) -> usize {
+    let closed = text[first_line..]
+        .match_indices("\n}")
+        .filter_map(|(at, _)| {
+            let end = first_line + at + 2;
+            let rest = text[end..].split('\n').next().unwrap_or_default();
+            (rest.is_empty() || rest.starts_with(' ')).then_some(end + rest.len())
+        });
+    let mut first = None;
+    for end in closed.take(MAX_ENDS) {
+        let body = &text[from..end];
+        if !body.contains("<<") || parse_any(body).is_ok() {
+            return end;
+        }
+        first = first.or(Some(end));
+    }
+    first.unwrap_or(text.len())
+}
+
+/// No single quote is open at the end of the value of an alias.
+fn is_closed(value: &str) -> bool {
+    let mut chars = value.chars();
+    let mut before = ' ';
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' => {
+                let escapes = before == '$';
+                loop {
+                    match chars.next() {
+                        None => return false,
+                        Some('\'') => break,
+                        Some('\\') if escapes => {
+                            chars.next();
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    true
+}
+
+/// The value of an alias without its quotes.
+fn alias_value(value: &str) -> String {
+    let parsed = crate::parser::parse_zsh(&format!(": {value}"));
+    let word = parsed.ok().and_then(|prog| {
+        let [Command::Simple(sc)] = prog.items.first()?.andor.first.cmds.as_slice() else {
+            return None;
+        };
+        super::literal(sc.words.get(1)?)
+    });
+    word.unwrap_or_else(|| value.to_string())
 }
 
 /// A function in a snapshot of bash, with its name: `eval "$(echo '...' | base64 -d)"`.
@@ -139,7 +204,8 @@ fn function_name(line: &str) -> Option<&str> {
 }
 
 /// `text` without the here documents whose delimiter has quotes: nothing in them is a name
-/// that this shell runs. One without an end stays.
+/// that this shell runs. One without an end stays, and so does one that the shell can read
+/// as code.
 fn without_quoted_here(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -157,6 +223,10 @@ fn without_quoted_here(text: &str) -> String {
         let Some((end, _)) = here[1..].split_once(quote) else {
             continue;
         };
+        let mut words = out.split(|c: char| c.is_whitespace() || ";&|(){}\"'`$".contains(c));
+        if words.any(|w| matches!(w, "eval" | "source" | ".")) {
+            continue;
+        }
         let mut from = 0;
         for body in after.split_inclusive('\n') {
             from += body.len();
@@ -173,8 +243,26 @@ fn without_quoted_here(text: &str) -> String {
 /// An alias can name another one, and so on.
 const ALIAS_MAX_DEPTH: usize = 50;
 
+/// How many lines can look like the end of a function.
+const MAX_ENDS: usize = 20;
+
 /// Words that run a function or an alias that follows them.
-const BEFORE: &[&str] = &["noglob", "nocorrect", "time", "coproc", "!", "{", "-"];
+const BEFORE: &[&str] = &[
+    "noglob",
+    "nocorrect",
+    "time",
+    "coproc",
+    "!",
+    "{",
+    "-",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+];
 
 impl Guard<'_> {
     /// The definition of the name that the words start with. That of a function is judged
@@ -208,8 +296,7 @@ impl Guard<'_> {
                         }
                     }
                     Definition::Alias(value) if !known.open.contains(name) => {
-                        let value = &known.text[value.clone()];
-                        alias = Some(unquote_value(value).unwrap_or_else(|| value.to_string()));
+                        alias = Some(alias_value(&known.text[value.clone()]));
                     }
                     Definition::Alias(_) => {}
                 }
@@ -230,7 +317,15 @@ impl Guard<'_> {
             all.extend(words[start + 1..].iter().cloned());
             self.words(&all, false)
         } else {
-            self.later(&value)
+            let mut code = value;
+            for word in &words[start + 1..] {
+                code.push(' ');
+                match word {
+                    Some(word) => code.push_str(&format!("'{}'", word.replace('\'', r"'\''"))),
+                    None => code.push_str("\"$1\""),
+                }
+            }
+            self.later(&code)
         };
         KNOWN.with_borrow_mut(|known| known.as_mut().map(|k| k.open.pop()));
         v
@@ -285,7 +380,7 @@ impl Guard<'_> {
             // where a string or a pattern is a command is not known, so only the names count
             Err(_) => {
                 let mut v = Verdict::Allow;
-                for command in text_commands(text) {
+                for command in text_commands(&without_quoted_here(text)) {
                     v = v.join(inner.words(&command.words, false));
                 }
                 v
