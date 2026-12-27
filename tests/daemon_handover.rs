@@ -56,9 +56,9 @@ impl Daemon {
         for (name, value) in &self.env {
             cmd.env(name, value);
         }
-        let mut child = cmd.spawn().unwrap();
-        common::daemon::wait_for_reply(&mut child, &self.dir);
-        self.child = Some(child);
+        // Kept before the wait, so that `drop` stops it also when no reply comes.
+        let child = self.child.insert(cmd.spawn().unwrap());
+        common::daemon::wait_for_reply(child, &self.dir);
     }
 
     fn pid(&self) -> u32 {
