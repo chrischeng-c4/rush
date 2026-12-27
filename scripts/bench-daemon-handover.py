@@ -272,7 +272,8 @@ def switch(serving, new, sigterm, runs=5):
             )
             print(
                 f"  telemetry of the script: {traffic.sent + len(programs)} commands, starts lost {traffic.lost_starts}, "
-                f"ends lost {traffic.lost_ends}; counted {counted} with {others} client commands; "
+                f"ends lost {traffic.lost_ends}; with {others} client commands, not recorded "
+                f"{traffic.sent + len(programs) + others - counted}; "
                 f"active after all ended {status['active_commands']}"
             )
             print(f"  gate: {summary(requests.gate, 'held=1', (stop, usable))}")
@@ -350,10 +351,15 @@ def compat(old, new):
                 rt.begin(done.pid)
                 rt.end(done.pid)
                 rt.wait("one call", lambda s: s["total_calls"] == 1)
-                if how == "SIGTERM":
+                # An old daemon hands over only when no command runs.
+                running = how == "SIGTERM" or first == new
+                if running:
                     rt.begin(live.pid, exec_=True)
                     rt.wait("running", lambda s: s["active_commands"] == 1)
+                state = rt.path("store", "state.json")
+                if how == "SIGTERM":
                     rt.stop()
+                    has_list = b'"running":' in read(state)
                     rt.start(second)
                 else:
                     pid = rt.daemon.pid
@@ -361,22 +367,22 @@ def compat(old, new):
                     while not rt.rpc(op="prepare_upgrade", pid=pid).get("ok"):
                         assert time.monotonic() < end
                         time.sleep(0.2)
-                    # Old versions cancel when a command starts, so none does here.
-                    rt.rpc(op="shutdown_for_upgrade", pid=pid)
+                    assert rt.rpc(op="shutdown_for_upgrade", pid=pid).get("ok")
                     rt.daemon.wait(10)
+                    has_list = b'"running":' in read(state)
                     rt.start(second, "--candidate")
                     rt.rpc(op="activate", pid=rt.daemon.pid)
-                has_list = b'"running":' in read(rt.path("store", "state.json"))
                 status = rt.status()
                 live.kill()
                 live.wait()
                 time.sleep(0.5)
                 after = rt.status()
                 print(
-                    f"{os.path.basename(first)} -> {os.path.basename(second)} by {how}: started, "
+                    f"{os.path.basename(first)} -> {os.path.basename(second)} by {how}, "
+                    f"{'one' if running else 'no'} running command, list in the file read {has_list}: started, "
                     f"calls {status['total_calls']}, gate_limit {status['gate_limit']}, state_ok {status['state_ok']}, "
                     f"active {status['active_commands']}, after the command ended: calls {after['total_calls']}, "
-                    f"active {after['active_commands']}, list still in state.json {has_list}"
+                    f"active {after['active_commands']}"
                 )
             finally:
                 rt.remove()
