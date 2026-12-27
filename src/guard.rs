@@ -26,10 +26,13 @@
 //! file or into a program that starts other programs. It prevents accidents; it is not a
 //! sandbox.
 
+mod again;
+mod defined;
 mod remote;
 mod values;
 mod work;
 
+pub(crate) use defined::{encoded_function, with_snapshot};
 pub(crate) use values::{reads, Reads};
 
 use crate::ast::*;
@@ -133,13 +136,60 @@ const WRAPPERS: &[&str] = &[
 const RUNNERS: &[&str] = &["xargs", "gxargs", "parallel", "watch"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "rush", "fish"];
 
-fn base(word: &str) -> &str {
+/// The name of a program as the rules have it. The file system of macOS takes `SUDO` for
+/// `sudo`, so such a name counts as the one of the rules.
+pub(crate) fn base(word: &str) -> &str {
+    let name = last_part(word);
+    // nearly every name ends here
+    if name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return name;
+    }
+    in_any_case(name).unwrap_or(name)
+}
+
+fn last_part(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
+/// The name in a rule that the file system takes for the same as `name`.
+#[cold]
+fn in_any_case(name: &str) -> Option<&'static str> {
+    if !cfg!(target_os = "macos") || name.len() > 64 {
+        return None;
+    }
+    let mut folded = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        match c {
+            '\u{17f}' => folded.push('s'),
+            '\u{df}' => folded.push_str("ss"),
+            '\u{fb00}' => folded.push_str("ff"),
+            '\u{fb01}' => folded.push_str("fi"),
+            '\u{fb02}' => folded.push_str("fl"),
+            '\u{fb05}' | '\u{fb06}' => folded.push_str("st"),
+            c => folded.push(c),
+        }
+    }
+    if folded.starts_with("mkfs") {
+        return Some("mkfs");
+    }
+    [ALWAYS_DENIED, REMOVES, OTHERS, WRAPPERS, RUNNERS, SHELLS]
+        .into_iter()
+        .flatten()
+        .copied()
+        .find(|known| *known == folded)
+}
+
+const ALWAYS_DENIED: &[&str] = &["sudo", "doas", "dd", "diskutil"];
+const REMOVES: &[&str] = &["rm", "rmdir", "unlink"];
+/// Other programs that a rule names.
+const OTHERS: &[&str] = &["git", "gh", "glab", "find", "gfind", "bfs", "rg", "sort"];
+
 fn always_denied(program: &str) -> Option<String> {
     match program {
-        "sudo" | "doas" | "dd" | "diskutil" => Some(format!(
+        p if ALWAYS_DENIED.contains(&p) => Some(format!(
             "`{program}' is a privileged or disk-destructive command"
         )),
         p if p.starts_with("mkfs") => Some(format!("`{p}' creates a file system")),
@@ -148,7 +198,7 @@ fn always_denied(program: &str) -> Option<String> {
 }
 
 fn is_remove(program: &str) -> bool {
-    matches!(program, "rm" | "rmdir" | "unlink")
+    REMOVES.contains(&program)
 }
 
 fn is_guarded(program: &str) -> bool {
@@ -158,6 +208,36 @@ fn is_guarded(program: &str) -> bool {
         || program == "gh"
         || program == "glab"
         || SHELLS.contains(&program)
+}
+
+/// The words as a program gets them: rush leaves a NUL out when it starts one, and other
+/// shells end the word there.
+fn without_nul(words: Words) -> [Vec<Option<String>>; 2] {
+    let cut = |w: &String| w.split('\0').next().unwrap_or_default().to_string();
+    [
+        words
+            .iter()
+            .map(|w| w.as_ref().map(|w| w.replace('\0', "")))
+            .collect(),
+        words.iter().map(|w| w.as_ref().map(cut)).collect(),
+    ]
+}
+
+/// Where the command of one of `RUNNERS` starts in its arguments.
+fn runner_command(args: Words) -> usize {
+    let mut k = 0;
+    while let Some(Some(a)) = args.get(k) {
+        if !a.starts_with('-') {
+            break;
+        }
+        k += 1;
+        let takes_value = matches!(
+            a.as_str(),
+            "-I" | "-J" | "-L" | "-n" | "-P" | "-R" | "-S" | "-s" | "-E" | "-a" | "-d" | "-j"
+        );
+        k += usize::from(takes_value);
+    }
+    k
 }
 
 /// An option of `env` whose value is the next word: `-u NAME`, `--argv0 NAME`, or a
@@ -1128,6 +1208,11 @@ fn read_source(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(crate::raw::string)
 }
 
+/// The guard can read the file, and nothing in it changes the directory.
+pub(crate) fn stays_in_directory(path: &Path) -> bool {
+    read_source(path).is_some_and(|text| parse_any(&text).is_ok_and(|p| !leaves_dir(&p)))
+}
+
 /// `/dev/stdin`, `/dev/fd/0`: to read it here takes it from the command.
 pub(crate) fn is_open_file(path: &Path) -> bool {
     path.starts_with("/dev")
@@ -1135,7 +1220,7 @@ pub(crate) fn is_open_file(path: &Path) -> bool {
 
 /// Claude Code writes this file and reads it before each command of bash. It defines the
 /// functions of the user and runs none of them.
-fn is_claude_snapshot(path: &Path) -> bool {
+pub(crate) fn is_claude_snapshot(path: &Path) -> bool {
     let name = |p: Option<&Path>| Some(p?.file_name()?.to_string_lossy().into_owned());
     name(path.parent()).is_some_and(|d| d == "shell-snapshots")
         && name(Some(path)).is_some_and(|f| f.starts_with("snapshot-"))
@@ -1277,9 +1362,17 @@ type Words<'a> = &'a [Option<String>];
 impl<'a> Guard<'a> {
     /// The guard of a whole command, in the current directory.
     fn first(list: List<'a>, unrun: bool) -> Guard<'a> {
-        let cwd = std::env::current_dir().ok();
-        let start = Travel::at(cwd.iter().cloned().collect(), false);
         values::reset();
+        defined::reset();
+        Guard {
+            unrun,
+            ..Guard::first_within(list, std::env::current_dir().ok())
+        }
+    }
+
+    /// The same for a list that belongs to the command that is judged.
+    fn first_within(list: List<'a>, cwd: Option<PathBuf>) -> Guard<'a> {
+        let start = Travel::at(cwd.iter().cloned().collect(), false);
         Guard {
             cwd,
             runtime: false,
@@ -1289,7 +1382,7 @@ impl<'a> Guard<'a> {
             depth: 0,
             direct: true,
             trap: false,
-            unrun,
+            unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
@@ -1325,13 +1418,24 @@ impl<'a> Guard<'a> {
         if !work::charge(cost.sum()) {
             return Verdict::Deny(work::TOO_LARGE.into());
         }
+        if words.iter().flatten().any(|w| w.contains('\0')) {
+            let [dropped, cut] = without_nul(words);
+            return self
+                .started(words, indirect)
+                .join(self.started(&dropped, indirect))
+                .join(self.started(&cut, indirect));
+        }
+        self.started(words, indirect)
+    }
+
+    fn started(&self, words: Words, indirect: bool) -> Verdict {
         let mut v = self.program_words(words, indirect, false);
         // `env` has options whose value the first reading takes for the program. A
         // second reading knows them; both count, so that neither hides a command.
         if words.iter().flatten().any(|w| base(w) == "env") {
             v = v.join(self.program_words(words, indirect, true));
         }
-        v.join(self.env_split(words))
+        v.join(self.env_split(words)).join(self.defined(words))
     }
 
     /// `env -S 'a b'`: the string is split into the command and its arguments.
@@ -1524,9 +1628,12 @@ impl<'a> Guard<'a> {
     /// program starts.
     fn scan(&self, args: Words) -> Verdict {
         let mut v = Verdict::Allow;
+        let start = runner_command(args);
         for (k, a) in args.iter().enumerate() {
             if let Some(a) = a {
-                if is_guarded(base(a)) {
+                // in another case, a word further on is more likely a text than a program
+                let starts = k == start && (base(a) != last_part(a) || WRAPPERS.contains(&base(a)));
+                if is_guarded(last_part(a)) || starts {
                     v = v.join(self.after_wrappers(args, || self.words(&args[k..], true)));
                 }
             }
@@ -2334,6 +2441,13 @@ impl<'a> Guard<'a> {
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
+        if text.contains('\0') {
+            // a shell leaves it out of its input, or ends the string there
+            let cut = text.split('\0').next().unwrap_or_default();
+            return self
+                .string(&text.replace('\0', ""), this_shell, parse, moved)
+                .join(self.string(cut, this_shell, parse, moved));
+        }
         match parse(text) {
             Ok(prog) => self.string_list(text, &prog, this_shell, moved),
             Err(e) => {
@@ -2429,16 +2543,24 @@ impl<'a> Guard<'a> {
         let [action, _, ..] = args else {
             return Verdict::Allow;
         };
+        let mut text = String::new();
+        action_text(action, &mut text);
+        self.later(&text)
+    }
+
+    /// Commands that this shell can run at any time after this one.
+    fn later(&self, text: &str) -> Verdict {
         if self.depth >= STRING_MAX_DEPTH {
             return Verdict::Deny("too many levels of commands in commands".into());
         }
-        let mut text = String::new();
-        action_text(action, &mut text);
-        let prog = match parse_any(&text) {
+        if !work::charge(text.len()) {
+            return Verdict::Deny(work::TOO_LARGE.into());
+        }
+        let prog = match parse_any(text) {
             Ok(p) => p,
             Err(e) => {
-                return deny_unread(&without_removals(&text), Unread::Syntax(&e.msg))
-                    .or_else(|| deny_pipe(&text, &e.msg))
+                return deny_unread(&without_removals(text), Unread::Syntax(&e.msg))
+                    .or_else(|| deny_pipe(text, &e.msg))
                     .map_or(Verdict::Allow, Verdict::Deny)
             }
         };
@@ -2605,6 +2727,7 @@ impl<'a> Guard<'a> {
                 for (_, w) in &sc.assigns {
                     v = v.join(self.word(w));
                 }
+                v = v.join(self.assigned(&sc.assigns));
                 for w in &sc.words {
                     v = v.join(self.word(w));
                 }
@@ -2645,7 +2768,7 @@ impl<'a> Guard<'a> {
                     Compound::For { words, body, .. } => {
                         let mut v = Verdict::Allow;
                         for w in words.iter().flatten() {
-                            v = v.join(self.word(w));
+                            v = v.join(self.word(w)).join(self.listed(w));
                         }
                         v.join(self.program(body))
                     }
@@ -2718,10 +2841,18 @@ impl<'a> Guard<'a> {
     /// The words of a simple command.
     fn simple(&self, source: &[Word]) -> Verdict {
         let words: Vec<Option<String>> = source.iter().map(literal).collect();
+        if words.iter().flatten().any(|w| w.contains('\0')) {
+            for words in without_nul(&words) {
+                if let v @ Verdict::Deny(_) = self.shell_of_input(&words) {
+                    return v;
+                }
+            }
+        }
         self.shell_of_input(&words)
             .join(self.words(&words, false))
             .join(self.sourced(&words))
             .join(self.trap(source, &words))
+            .join(self.again(source, &words))
             .join(self.other_words(source, &words))
     }
 
@@ -2740,7 +2871,15 @@ impl<'a> Guard<'a> {
                     || RUNNERS.contains(&n)
                     || matches!(
                         n,
-                        "find" | "gfind" | "bfs" | "rg" | "sort" | "eval" | "emulate"
+                        "find"
+                            | "gfind"
+                            | "bfs"
+                            | "rg"
+                            | "sort"
+                            | "eval"
+                            | "emulate"
+                            | "source"
+                            | "."
                     )
                     || word.contains('{')
                     || n.starts_with(['=', '$'])
@@ -2755,6 +2894,7 @@ impl<'a> Guard<'a> {
         if let Some(expanded) = brace_words(source) {
             v = v
                 .join(self.shell_of_input(&expanded))
+                .join(self.sourced(&expanded))
                 .join(self.words(&expanded, false));
         }
         // in a trap, a value is known only when it runs
@@ -2819,7 +2959,10 @@ impl<'a> Guard<'a> {
     fn cond_expr(&self, expr: &CondExpr) -> Verdict {
         match expr {
             CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
-            CondExpr::Binary(l, _, r) => self.word(l).join(self.word(r)),
+            CondExpr::Binary(l, op, r) => self
+                .word(l)
+                .join(self.word(r))
+                .join(self.compared(l, op, r)),
             CondExpr::Not(e) => self.cond_expr(e),
             CondExpr::And(a, b) | CondExpr::Or(a, b) => self.cond_expr(a).join(self.cond_expr(b)),
         }
@@ -2842,7 +2985,8 @@ impl<'a> Guard<'a> {
         for p in parts {
             v = v.join(match p {
                 Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => Verdict::Allow,
-                Part::DQ(inner) | Part::Arith(inner) => self.word(inner),
+                Part::DQ(inner) => self.word(inner),
+                Part::Arith(inner) => self.word(inner).join(self.arithmetic(inner)),
                 Part::CmdSub(prog) => self.substitution(prog),
                 Part::Param(pe) => match &pe.op {
                     ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => Verdict::Allow,
@@ -2854,9 +2998,9 @@ impl<'a> Guard<'a> {
                     | ParamOp::TrimSuffix { word, .. } => self.word(word),
                     ParamOp::Replace { pat, rep, .. } => self.word(pat).join(self.word(rep)),
                     ParamOp::Substr { off, len } => {
-                        let v = self.word(off);
+                        let v = self.word(off).join(self.arithmetic(off));
                         match len {
-                            Some(l) => v.join(self.word(l)),
+                            Some(l) => v.join(self.word(l)).join(self.arithmetic(l)),
                             None => v,
                         }
                     }
@@ -3110,7 +3254,7 @@ fn syntax_reason(msg: &str) -> &str {
 /// nothing of the command is printed back.
 pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
     let _judgement = work::Judgement::start();
-    let found = guarded_words(text);
+    let found = guarded_words(text).or_else(|| guarded_words(&known_commands(text)?));
     if work::over() {
         return Some(work::TOO_LARGE.into());
     }
@@ -3136,6 +3280,40 @@ pub fn deny_unread(text: &str, why: Unread) -> Option<String> {
             "the command has {list} in it and a command name or command string that is not literal (such as `\"$cmd\"'), so the guard cannot check it; write it literally, or run the parts as separate commands"
         ),
     })
+}
+
+/// The commands of a text with the names that the rules know, if one of them is written in
+/// another case. A word that is no command stays as it is: `MM/DD` is not `dd`.
+fn known_commands(text: &str) -> Option<String> {
+    if !text
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
+    {
+        return None;
+    }
+    let mut changed = false;
+    let mut all = String::new();
+    for command in text_commands(text) {
+        let mut starts = true;
+        for word in command.words.iter().flatten() {
+            let name = base(word);
+            if starts && name != last_part(word) {
+                changed = true;
+                all.push_str(name);
+            } else {
+                all.push_str(word);
+            }
+            all.push(' ');
+            let before = WRAPPERS.contains(&name)
+                || RUNNERS.contains(&name)
+                || THIS_SHELL.contains(&word.as_str())
+                || is_assignment(word)
+                || word.starts_with('-');
+            starts &= before;
+        }
+        all.push('\n');
+    }
+    changed.then_some(all)
 }
 
 /// `... | sh` in a text that rush cannot parse: denied as in one that it can.
@@ -3811,6 +3989,9 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
         return why;
     }
     let list = List::Text(text);
+    if let Verdict::Deny(why) = Guard::first(list, false).defined_in_text(text) {
+        return Some(why);
+    }
     if !list.reads_files() {
         return None;
     }
@@ -3855,7 +4036,8 @@ fn judge(prog: &Program, unrun: bool) -> Verdict {
         // the caller of `check_source` looks at the files that the file reads
         g.sources = None;
     }
-    g.whole(prog)
+    let v = g.whole(prog);
+    v.join(g.waiting())
 }
 
 /// Targets that must ALWAYS be blocked (never even moved to Trash).
@@ -3959,6 +4141,11 @@ fn is_catastrophic_target(
 /// The check of one program that rush is about to start, with its final arguments.
 pub fn check_argv(argv: &[String]) -> ArgvAction {
     remote::new_judgement();
+    if argv.iter().any(|a| a.contains('\0')) {
+        // rush leaves it out when it starts the program
+        let given: Vec<String> = argv.iter().map(|a| a.replace('\0', "")).collect();
+        return check_argv(&given);
+    }
     let Some(first_arg) = argv.first() else {
         return ArgvAction::Allow;
     };
@@ -3984,7 +4171,8 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
 /// guard before it looks for a function of the name.
 pub fn looks_at(program: &str) -> bool {
     let name = base(program);
-    is_guarded(name)
+    program.contains('\0')
+        || is_guarded(name)
         || WRAPPERS.contains(&name)
         || RUNNERS.contains(&name)
         || matches!(name, "find" | "gfind" | "bfs" | "rg" | "sort")
@@ -4001,13 +4189,12 @@ pub fn deny_argv(argv: &[String]) -> Option<String> {
 /// True if the program is a shell that runs what its standard input gives it.
 pub fn runs_input(argv: &[String]) -> bool {
     // most programs: no more work than this
-    if !argv
-        .first()
-        .is_some_and(|a| SHELLS.contains(&base(a)) || WRAPPERS.contains(&base(a)))
-    {
+    if !argv.first().is_some_and(|a| {
+        a.contains('\0') || SHELLS.contains(&base(a)) || WRAPPERS.contains(&base(a))
+    }) {
         return false;
     }
-    let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
+    let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.replace('\0', ""))).collect();
     reading_shell(&words).is_some()
 }
 

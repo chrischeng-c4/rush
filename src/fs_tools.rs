@@ -1464,7 +1464,8 @@ pub fn trash_rm(argv: &[String], io: &mut Io) -> i32 {
     let Some(first) = argv.first() else {
         return 0;
     };
-    let prog = first.rsplit('/').next().unwrap_or(first.as_str());
+    let first = first.replace('\0', "");
+    let prog = crate::guard::base(&first);
     let args = &argv[1..];
 
     let mut force = false;

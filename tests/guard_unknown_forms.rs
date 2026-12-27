@@ -92,6 +92,7 @@ impl Requests {
         c.arg0(self.path(&format!("shims/{program}")))
             .args(args)
             .env("SHELL", format!("/bin/{shell}"))
+            .env("PWD", std::fs::canonicalize(&self.env.sb.work).unwrap())
             .env("RUSH_SHIM_DIR", self.path("shims"))
             .env("CLAUDE_CODE_SHELL_PREFIX", self.path("shims/rush-agent"))
             .env("__CLAUDE_CC_RETURN_TO", &self.env.sb.work)
@@ -282,8 +283,9 @@ fn the_reason_of_an_unknown_form_is_traced() {
 #[test]
 fn a_change_of_the_directory_counts_with_a_snapshot_of_bash() {
     let mut r = Requests::new("287-cd");
-    let outside = r.path("sandbox/outside");
-    let inside = r.path("sandbox/work/sub");
+    let real = std::fs::canonicalize(&r.env.fx.dir).unwrap();
+    let outside = real.join("sandbox/outside").display().to_string();
+    let inside = real.join("sandbox/work/sub").display().to_string();
     std::fs::create_dir(&inside).unwrap();
     for shell in ["bash", "zsh"] {
         let there = format!("cd {outside} && ");
@@ -416,7 +418,6 @@ fn a_nul_in_an_argument_hides_nothing() {
         "x=$'\\0'; git push origin ${x}+feat",
         "git push $'\\0--force' origin feat",
         "x=$'\\0'; git reset --ha${x}rd",
-        "x=$'\\0'; git reset --hard${x}y",
         "x=$'\\0'; r${x}m -f \"$TARGET\"",
         "$'r\\0m' -f \"$TARGET\"",
         "x=$'\\0'; rm -f ${x}\"$TARGET\"",

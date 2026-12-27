@@ -952,6 +952,9 @@ fn build_index(text: &str, home: &str) -> Index {
                     idx.funcs.push(' ');
                 }
             }
+        } else if let Some((name, _)) = guard::encoded_function(line) {
+            idx.names.push_str(&name);
+            idx.names.push('\n');
         } else if line.starts_with("alias -g ") || line.starts_with("alias -s ") {
             idx.ok = false;
         } else if let Some((is_unsetopt, r)) = line
@@ -1092,7 +1095,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 10 {} {} {} {} {} {home}",
+        "rush-agent-index 11 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -4081,7 +4084,7 @@ fn severity(verdict: &Verdict) -> u8 {
 /// trash then. `here` judges the paths from the current directory. After a `cd` of the
 /// preamble, the command also has to pass where it runs, and the stricter verdict counts,
 /// so that a `cd` never lets through what is refused without it.
-fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
+pub(crate) fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
     if !changes_dir_first(preamble) {
         return here;
     }
@@ -4113,6 +4116,70 @@ fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verd
         there
     } else {
         here
+    }
+}
+
+const UNKNOWN_FORM: &str = "the form of the invocation is not known";
+
+/// Why the guard does not let another shell have the text of a request. `command` is what
+/// the guard has looked at, if rush found it. That is enough only if a shell reads the rest
+/// of the text in the same way.
+fn deny_form(text: &str, command: Option<&str>, dialect: Dialect, reason: &str) -> Option<String> {
+    if command.is_some_and(|c| crate::agent_outer::is_request_of(text, c)) {
+        return None;
+    }
+    crate::agent_forms::deny(text, dialect, reason)
+}
+
+/// The text of the snapshot, if the command has a word that the snapshot defines.
+fn snapshot_of_names(parsed: &Invocation, index: &Index) -> Option<String> {
+    let command = &parsed.command;
+    let word = |c: char| c.is_whitespace() || "'\"`;|&(){}<>$\\=".contains(c);
+    // for these, rush knows the function
+    let known = |name: &str| {
+        name == "grep" && index.grep_function() || name == "find" && index.find_function()
+    };
+    command
+        .split(word)
+        .any(|w| !w.is_empty() && index.has(w) && !known(w))
+        .then(|| read_file(parsed.snapshot.as_deref()?, false))
+        .flatten()
+        .map(|(data, _)| raw::string(data))
+}
+
+/// The last look at a request that another shell gets: why the guard denies it. `verdict`
+/// judges the command alone, and `prog` is missing if rush cannot parse it.
+fn deny_elsewhere(
+    text: &str,
+    parsed: &Invocation,
+    prog: Result<(&Program, Verdict), &str>,
+    index: &Index,
+    dialect: Dialect,
+    reason: &str,
+) -> Option<String> {
+    let snapshot = snapshot_of_names(parsed, index);
+    let look = || {
+        let (prog, verdict) = match prog {
+            Ok((prog, _)) if snapshot.is_some() => (prog, guard::check(prog)),
+            Ok(judged) => judged,
+            Err(msg) => {
+                return guard::deny_unparsed(&parsed.command, msg)
+                    .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))
+            }
+        };
+        match verdict_elsewhere(prog, &parsed.preamble, verdict) {
+            Verdict::Deny(why) => Some(why),
+            Verdict::Runtime(what) => Some(format!(
+                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
+            )),
+            Verdict::Opaque => guard::deny_unread(&parsed.command, guard::Unread::Name),
+            Verdict::Allow => None,
+        }
+        .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))
+    };
+    match &snapshot {
+        Some(snapshot) => guard::with_snapshot(snapshot, look),
+        None => look(),
     }
 }
 
@@ -4357,7 +4424,10 @@ pub fn run(inv: &OsStr) -> ! {
     let mut zsh = request_shell(dialect);
     let mut of_bash = false;
     let Some(parsed) = parsed else {
-        hand_over(&zsh, inv, "the form of the invocation is not known");
+        if let Some(why) = deny_form(text, None, dialect, UNKNOWN_FORM) {
+            blocked(&why);
+        }
+        hand_over(&zsh, inv, UNKNOWN_FORM);
     };
     if dialect == Dialect::Bash && parsed.snapshot.is_none() && !text.contains(BASH_SNAPSHOT) {
         if let Some(prog) = bash_request_of_rush(&parsed) {
@@ -4386,14 +4456,12 @@ pub fn run(inv: &OsStr) -> ! {
                     blocked(&reason);
                 }
             }
-            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
-                blocked(&reason);
+            let reason = format!("rush cannot parse the command: {}", e.msg);
+            let unread = Err(e.msg.as_ref());
+            if let Some(why) = deny_elsewhere(text, &parsed, unread, &eff_index, dialect, &reason) {
+                blocked(&why);
             }
-            hand_over(
-                &zsh,
-                inv,
-                &format!("rush cannot parse the command: {}", e.msg),
-            )
+            hand_over(&zsh, inv, &reason)
         }
     };
     let verdict = guard::check(&prog);
@@ -4408,7 +4476,7 @@ pub fn run(inv: &OsStr) -> ! {
     }
     let mut guard_denied_in_source = None;
     let to_zsh = if dialect == Dialect::Bash {
-        Some("a call of bash: rush has no bash rules".to_string())
+        Some(BASH_CALL_REASON.to_string())
     } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if eff_index.ok {
@@ -4429,22 +4497,9 @@ pub fn run(inv: &OsStr) -> ! {
     }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
-        let verdict = if dialect == Dialect::Bash {
-            verdict
-        } else {
-            verdict_elsewhere(&prog, &parsed.preamble, verdict)
-        };
-        match verdict {
-            Verdict::Deny(reason) => blocked(&reason),
-            Verdict::Runtime(what) => blocked(&format!(
-                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
-            )),
-            Verdict::Opaque => {
-                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
-                    blocked(&r);
-                }
-            }
-            _ => {}
+        let judged = Ok((&prog, verdict));
+        if let Some(why) = deny_elsewhere(text, &parsed, judged, &eff_index, dialect, &reason) {
+            blocked(&why);
         }
         hand_over(&zsh, inv, &reason);
     }
@@ -5901,21 +5956,28 @@ fn run_shim_claude_zsh(
     outer: bool,
 ) -> ! {
     if outer {
+        if !crate::agent_outer::is_known(text) {
+            if let Some(why) = deny_form(text, None, Dialect::Zsh, OUTER_REASON) {
+                blocked(&why);
+            }
+        }
         exec_real_shell(Dialect::Zsh, raw, OUTER_REASON);
     }
-    if text.contains("/shell-snapshots/snapshot-bash-") {
-        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
-    }
+    let of_bash = text.contains(BASH_SNAPSHOT)
+        || (parsed.as_ref())
+            .and_then(|p| p.snapshot.as_deref())
+            .is_some_and(|s| s.contains("snapshot-bash-"));
     let Some(parsed) = parsed else {
-        exec_real_shell(Dialect::Zsh, raw, "the form of the invocation is not known");
+        let reason = if of_bash {
+            BASH_CALL_REASON
+        } else {
+            UNKNOWN_FORM
+        };
+        if let Some(why) = deny_form(text, None, Dialect::Zsh, reason) {
+            blocked(&why);
+        }
+        exec_real_shell(Dialect::Zsh, raw, reason);
     };
-    if parsed
-        .snapshot
-        .as_deref()
-        .is_some_and(|s| s.contains("snapshot-bash-"))
-    {
-        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
-    }
     let index = match &parsed.snapshot {
         Some(snap) => load_index(snap),
         None => Index::empty(),
@@ -5924,14 +5986,13 @@ fn run_shim_claude_zsh(
     let prog = match parser::parse_zsh(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
-                blocked(&reason);
+            let reason = format!("rush cannot parse the command: {}", e.msg);
+            let unread = Err(e.msg.as_ref());
+            let zsh = Dialect::Zsh;
+            if let Some(why) = deny_elsewhere(text, &parsed, unread, &eff_index, zsh, &reason) {
+                blocked(&why);
             }
-            exec_real_shell(
-                Dialect::Zsh,
-                raw,
-                &format!("rush cannot parse the command: {}", e.msg),
-            );
+            exec_real_shell(zsh, raw, &reason);
         }
     };
     let verdict = guard::check(&prog);
@@ -5939,7 +6000,9 @@ fn run_shim_claude_zsh(
         blocked(reason);
     }
     let mut guard_denied_in_source = None;
-    let to_zsh = if !quiet_zshenv() {
+    let to_zsh = if of_bash {
+        Some(BASH_CALL_REASON.to_string())
+    } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if eff_index.ok {
         if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
@@ -5957,19 +6020,12 @@ fn run_shim_claude_zsh(
         blocked(&reason);
     }
     if let Some(reason) = to_zsh {
-        match verdict_elsewhere(&prog, &parsed.preamble, verdict) {
-            Verdict::Deny(reason) => blocked(&reason),
-            Verdict::Runtime(what) => blocked(&format!(
-                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
-            )),
-            Verdict::Opaque => {
-                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
-                    blocked(&r);
-                }
-            }
-            _ => {}
+        let judged = Ok((&prog, verdict));
+        let zsh = Dialect::Zsh;
+        if let Some(why) = deny_elsewhere(text, &parsed, judged, &eff_index, zsh, &reason) {
+            blocked(&why);
         }
-        exec_real_shell(Dialect::Zsh, raw, &reason);
+        exec_real_shell(zsh, raw, &reason);
     }
     trace("rush", Dialect::Zsh.name());
     let real_zsh = real_shell_for(Dialect::Zsh);
@@ -6072,6 +6128,7 @@ fn starts_prefix(text: &str) -> bool {
     })
 }
 
+const BASH_CALL_REASON: &str = "a call of bash: rush has no bash rules";
 const OUTER_REASON: &str = "the outer shell of a tool request";
 
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
@@ -6228,8 +6285,10 @@ pub fn coverage(inv: &OsStr) -> i32 {
         dialect = Dialect::Zsh;
     }
     let Some(parsed) = parsed else {
-        let target_shell = dialect.name();
-        emit(target_shell, "unknown-invocation-form", None, None);
+        match deny_form(text, None, dialect, UNKNOWN_FORM) {
+            Some(_) => emit("blocked", "guard-deny-form", None, None),
+            None => emit(dialect.name(), "unknown-invocation-form", None, None),
+        }
         sys::write_all(1, out.as_bytes());
         return 0;
     };
@@ -6259,8 +6318,9 @@ pub fn coverage(inv: &OsStr) -> i32 {
         parser::parse_zsh(&parsed.command)
     } {
         Ok(p) => p,
-        Err(_) => {
-            if guard::deny_unparsed(&parsed.command, "").is_some() {
+        Err(e) => {
+            let unread = Err(e.msg.as_ref());
+            if deny_elsewhere(text, &parsed, unread, &eff_index, dialect, "").is_some() {
                 emit("blocked", "guard-deny-text", None, None);
             } else {
                 emit(target_shell, "parse-error", None, None);
@@ -6298,15 +6358,10 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Some("snapshot-unsupported")
     };
     if let Some(reason) = fallback_reason {
-        let verdict = if target_shell == "zsh" {
-            verdict_elsewhere(&prog, &parsed.preamble, verdict)
-        } else {
-            verdict
-        };
-        let route = match verdict {
-            Verdict::Deny(_) | Verdict::Runtime(_) => "blocked",
-            Verdict::Opaque if guard::deny_text(&parsed.command).is_some() => "blocked",
-            _ => target_shell,
+        let judged = Ok((&prog, verdict));
+        let route = match deny_elsewhere(text, &parsed, judged, &eff_index, dialect, reason) {
+            Some(_) => "blocked",
+            None => target_shell,
         };
         let final_reason = if route == "blocked" {
             "guard-runtime-or-opaque"
