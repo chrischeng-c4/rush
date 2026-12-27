@@ -503,6 +503,7 @@ fn an_index_that_is_read_again_is_checked() {
         "a=1; unset 'a[\\]$(sudo true)]'",
         "typeset 'a[(e)\\]$(sudo true)]=1'",
         "read 'a[\"]\"$(sudo true)]' <<< 1",
+        "a=1; read 'a[\\[]$(sudo true)]' <<< 1",
         "printf '%ld\\n' 'path[$(sudo true)]'",
         "printf '%q%lld\\n' a 'path[$(sudo true)]'",
         "print -f%d 'path[$(sudo true)]'",
@@ -592,6 +593,10 @@ fn a_value_that_is_code_is_checked() {
         "echo 'sudo true' | read 'functions[q]'; q",
         "echo 'sudo true' | while read 'aliases[q]'; do eval q; done",
         "read 'functions[q]' < s.sh; q",
+        "read -d '' 'functions[q]' <<< : < s.sh; q",
+        "print -z 'sudo true'; read -z 'functions[q]' <<< x; q",
+        "print -z 'sudo true'; getln 'functions[q]'; q",
+        "set -- -x 'sudo true'; zparseopts -A functions -- x:; -x",
         "read -u 3 'functions[q]' 3< s.sh; q",
         "zmodload zsh/system; sysread 'functions[q]' < s.sh; q",
         "v='($(sudo true))'; declare -a x=\"$v\"",
@@ -809,4 +814,59 @@ fn a_function_with_unknown_targets_runs_outside_a_repository() {
         r.see(command, seen, Some("RAN git log\n"));
     }
     r.end();
+}
+
+/// A backslash keeps a quote in `$'...'`, also behind the start of a control character.
+#[test]
+fn a_control_character_does_not_end_the_string() {
+    let mut r = Requests::new("229-end");
+    for (shell, command) in [
+        ("bash", r"echo $'\c\''; sudo true #'"),
+        ("bash", r#"eval "echo \$'\\c\\''; sudo true #'""#),
+        ("zsh", r#"eval "echo \$'\\c\\''; sudo true #'""#),
+        ("zsh", r"zmodload zsh/datetime; echo $'\C-\''; sudo true #'"),
+        ("zsh", r"zmodload zsh/datetime; echo $'\M-\''; sudo true #'"),
+        (
+            "zsh",
+            r"zmodload zsh/datetime; echo $'\C-\M-\''; sudo true #'",
+        ),
+        ("zsh", r"zmodload zsh/datetime; eval $'true\C-\nsudo true'"),
+        ("zsh", r"zmodload zsh/datetime; eval $'true\c\nsudo true'"),
+    ] {
+        let text = r.text(Some(shell), ["", "", &quote(command), ""]);
+        r.request(&text, None);
+    }
+    r.end();
+}
+
+/// A name in a string or a here document defines nothing, and a `}` there ends nothing.
+#[test]
+fn the_index_knows_what_is_a_definition() {
+    let braces = "}\n".repeat(21);
+    for (k, (snapshot, command)) in [
+        (
+            "alias -- p='sudo true'\nf () {\n\tawk '\n\tfunction p(a) { return a }\n' < /dev/null\n}\n".to_string(),
+            "p",
+        ),
+        (
+            "alias -- p='sudo true'\nf () {\n\tcat <<E\np () {\nE\n}\n".to_string(),
+            "eval p",
+        ),
+        ("p () {\n\tx=\"$(printf \"a\n}\nb\")\"\n\tsudo true\n}\n".to_string(), "p"),
+        ("p () {\n\techo $'a\\'\n}\n'\n\tsudo true\n}\n".to_string(), "p"),
+        ("p () {\n\tx=\"${y:-\"\n}\n\"}\"\n\tsudo true\n}\n".to_string(), "p"),
+        (format!("p () {{\n\tcat <<E\n{braces}E\n\tsudo true\n}}\n"), "p"),
+        ("p () {\n\tsudo true\n}\n".to_string(), "eval ${x:-p}"),
+        ("p () {\n\tsudo true\n}\n".to_string(), "eval \\$\\'\\\\x70\\'"),
+        ("p () {\n\tsudo true\n}\n".to_string(), "x=p; ${~x}"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = Requests::new(&format!("287-index-{k}"));
+        r.snapshots(&snapshot);
+        let text = r.text(Some("zsh"), ["", "", &quote(command), ""]);
+        r.request(&text, None);
+        r.end();
+    }
 }
