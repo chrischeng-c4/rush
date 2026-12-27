@@ -32,7 +32,7 @@ mod remote;
 mod values;
 mod work;
 
-pub(crate) use defined::{encoded_function, risky_functions, with_snapshot};
+pub(crate) use defined::{deny_names, encoded_function, risky_functions, with_snapshot};
 pub(crate) use values::{reads, Reads};
 
 use crate::ast::*;
@@ -499,6 +499,8 @@ struct Here {
     known: bool,
     /// It is at the command itself, not at a block around it or a string.
     own: bool,
+    /// zsh reads something else too.
+    more: bool,
 }
 
 impl Input {
@@ -526,7 +528,12 @@ impl Input {
         }
         if here {
             let text = text.into();
-            return Some(Input::Here(Here { text, known, own }));
+            return Some(Input::Here(Here {
+                text,
+                known,
+                own,
+                more: other,
+            }));
         }
         other.then_some(Input::Other)
     }

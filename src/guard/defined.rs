@@ -57,7 +57,7 @@ pub(crate) fn with_snapshot<T>(text: &str, judge: impl FnOnce() -> T) -> T {
 /// The functions of a snapshot that the guard has to look at when a command uses them. The
 /// others are allowed wherever they run, with all that they call. The index of the snapshot
 /// keeps this, because a function such as `nvm` calls a hundred others.
-pub(crate) fn risky_functions(snapshot: &str) -> Vec<String> {
+pub(crate) fn risky_functions(snapshot: &str, names: &str) -> Vec<String> {
     with_snapshot(snapshot, || {
         let mut functions: Vec<(String, Vec<String>)> = Vec::new();
         KNOWN.with_borrow(|known| {
@@ -89,10 +89,36 @@ pub(crate) fn risky_functions(snapshot: &str) -> Vec<String> {
                 break;
             }
         }
+        // a line in a string can look like a function
+        for name in names.split(' ').filter(|n| !n.is_empty()) {
+            if !functions.iter().any(|(function, _)| function == name) {
+                risky.insert(name.to_string());
+            }
+        }
         let mut risky: Vec<String> = risky.into_iter().collect();
         risky.sort();
         risky
     })
+}
+
+/// The command has a name that is not known: why a definition that the text names is denied.
+pub(crate) fn deny_names(text: &str) -> Option<String> {
+    let _judgement = super::work::Judgement::start();
+    reset();
+    let guard = Guard::first(List::Text(text), false);
+    let split = |c: char| !(c.is_alphanumeric() || "_-.!".contains(c));
+    let words: HashSet<&str> = text.split(split).collect();
+    let mut v = Verdict::Allow;
+    for word in words {
+        let word = word.trim_start_matches('-');
+        if word.contains(char::is_alphanumeric) {
+            v = v.join(guard.defined(&[Some(word.to_string())]));
+        }
+    }
+    match v.join(guard.waiting()) {
+        Verdict::Deny(why) => Some(why),
+        _ => None,
+    }
 }
 
 /// The functions that the function `name` calls, if its own text is allowed in every
@@ -212,12 +238,7 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             let rest = text[end..].split('\n').next().unwrap_or_default();
             (rest.is_empty() || rest.starts_with(' ')).then_some(end + rest.len())
         });
-    let ends: Vec<usize> = closed.take(MAX_ENDS).collect();
-    let whole = |end: &usize| {
-        let body = &text[from..*end];
-        !body.contains("<<") && quotes_close(body) || parse_any(body).is_ok()
-    };
-    // rush cannot parse each function: then the next definition shows the end
+    let ends: Vec<usize> = closed.collect();
     let before_next = |end: &usize| {
         let next = text.get(end + 1..).unwrap_or_default();
         let next = next.split('\n').next().unwrap_or_default();
@@ -234,7 +255,12 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             || function_name(next).is_some()
             || other.iter().any(|start| next.starts_with(start))
     };
-    let found = ends.iter().find(|end| whole(end));
+    let whole = |end: &usize| {
+        let body = &text[from..*end];
+        !body.contains("<<") && before_next(end) && quotes_close(body) || parse_any(body).is_ok()
+    };
+    let found = ends.iter().take(MAX_ENDS).find(|end| whole(end));
+    // rush cannot parse each function: then the next definition shows the end
     let found = found.or_else(|| ends.iter().find(|end| before_next(end)));
     *found.or(ends.first()).unwrap_or(&text.len())
 }
@@ -370,7 +396,7 @@ const PLACE: &str = " of the shell snapshot)";
 /// An alias can name another one, and so on.
 const ALIAS_MAX_DEPTH: usize = 50;
 
-/// How many lines can look like the end of a function.
+/// How many lines that look like the end of a function are tried.
 const MAX_ENDS: usize = 20;
 
 /// Words that run a function or an alias that follows them.
@@ -525,7 +551,9 @@ impl Guard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::risky_functions;
+    fn risky_functions(snapshot: &str) -> Vec<String> {
+        super::risky_functions(snapshot, "")
+    }
 
     #[test]
     fn a_text_of_any_shell_has_the_control_characters_of_each() {

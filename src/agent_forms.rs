@@ -95,7 +95,9 @@ fn judge(
         Verdict::Opaque => {
             let unread = |prog: &Program, text: &str| {
                 (guard::check(prog) != Verdict::Allow)
-                    .then(|| guard::deny_unread(text, Unread::Name))
+                    .then(|| {
+                        guard::deny_unread(text, Unread::Name).or_else(|| guard::deny_names(text))
+                    })
                     .flatten()
             };
             unread(&around, &rest)

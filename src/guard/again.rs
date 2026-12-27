@@ -96,7 +96,7 @@ fn is_builtin(name: &str) -> bool {
 }
 
 /// Builtins that write a variable from what they read.
-const READS: &[&str] = &["read", "sysread", "vared", "zstyle"];
+const READS: &[&str] = &["read", "sysread", "vared", "getln", "zstyle", "zparseopts"];
 
 /// Both sides are arithmetic, or an index is one.
 fn is_arithmetic(op: &str) -> bool {
@@ -383,7 +383,7 @@ impl Guard<'_> {
         let list = match name {
             "set" => flag(&['A']) || args.iter().any(|a| a.starts_with('+') && a.contains('A')),
             "read" => flag(&['A']),
-            "zformat" => true,
+            "zformat" | "zparseopts" => true,
             _ => false,
         };
         v.join(self.code_arrays(name, args, list))
@@ -426,9 +426,10 @@ impl Guard<'_> {
                 continue;
             }
             if READS.contains(&name) {
-                let here = matches!(&*self.input.borrow(), Input::Here(_));
-                let other = |a: &String| a.starts_with('-') && a.contains(['p', 'u']);
-                if !self.trap && (!here || name == "zstyle" || args.iter().any(other)) {
+                let here = matches!(&*self.input.borrow(), Input::Here(here) if !here.more);
+                let here = here && matches!(name, "read" | "sysread");
+                let other = |a: &String| a.starts_with('-') && a.contains(['p', 'u', 'z']);
+                if !self.trap && (!here || args.iter().any(other)) {
                     let array = arg.split('[').next().unwrap_or(arg);
                     return Verdict::Deny(format!(
                         "`{name}' writes `{array}' from an input that the guard cannot see; write the definition in the command"

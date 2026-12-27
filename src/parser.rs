@@ -46,6 +46,26 @@ pub struct Parser<'a> {
     any_shell: bool,
 }
 
+/// `\C-` and `\M-` in front of a character of `$'...'`.
+#[derive(Default)]
+struct Keys {
+    control: bool,
+    meta: bool,
+    /// `\M-\C-`, not `\C-\M-`.
+    meta_first: bool,
+}
+
+impl Keys {
+    fn apply(self, c: u8) -> u8 {
+        let meta = if self.meta { 0x80 } else { 0 };
+        match c {
+            b'?' if self.control && (!self.meta || self.meta_first) => 0x7f | meta,
+            c if self.control => (c | meta) & 0x9f,
+            c => c | meta,
+        }
+    }
+}
+
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
 pub const RESERVED: &[&str] = &[
     "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
@@ -612,23 +632,31 @@ impl<'a> Parser<'a> {
 
     fn read_ansi_c(&mut self) -> PR<String> {
         let mut out: Vec<u8> = Vec::new();
+        // each backslash keeps the next character, whatever the two mean
+        let mut end = self.pos;
         loop {
-            let c = match self.cur() {
+            match self.s.get(end) {
                 None => return self.lex_err("unterminated $'...' quote"),
-                Some(c) => c,
-            };
+                Some(b'\'') => break,
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+            }
+        }
+        let mut keys = Keys::default();
+        while self.pos < end {
+            let c = self.s[self.pos];
+            let start = out.len();
+            if c == b'\\' && self.key(end, &mut keys, &mut out) {
+                continue;
+            }
             self.pos += 1;
             match c {
-                b'\'' => break,
                 b'\\' => {
                     let e = match self.cur() {
                         None => return self.lex_err("unterminated $'...' quote"),
                         Some(e) => e,
                     };
                     self.pos += 1;
-                    if self.control(e, &mut out) {
-                        continue;
-                    }
                     match e {
                         b'n' => out.push(b'\n'),
                         b't' => out.push(b'\t'),
@@ -691,82 +719,42 @@ impl<'a> Parser<'a> {
                 }
                 c => self.push_source(c, &mut out),
             }
+            // the keys are for one character
+            if let Some(c) = out.get_mut(start) {
+                *c = std::mem::take(&mut keys).apply(*c);
+            }
         }
+        self.pos = end + 1;
         Ok(raw::string(out))
     }
 
-    /// A control character in `$'...'`: `\cX` in bash; `\C-X`, `\CX`, `\M-X`, `\MX` and both
-    /// together in zsh. The cursor is after `e`, the letter behind the backslash.
-    fn control(&mut self, e: u8, out: &mut Vec<u8>) -> bool {
-        if !self.zsh || self.any_shell && e == b'c' {
-            let Some(c) = self.cur().filter(|c| e == b'c' && *c != b'\'') else {
-                return false;
-            };
-            self.pos += 1;
-            if c == b'\\' && self.cur() == Some(b'\\') {
-                self.pos += 1;
-            }
-            out.push(match c {
-                b'?' => 0x7f,
-                c => c.to_ascii_uppercase() & 0x1f,
-            });
-            return true;
-        }
-        if !matches!(e, b'C' | b'M') {
-            return false;
-        }
-        let (mut control, mut meta) = (e == b'C', e == b'M');
-        loop {
-            if self.cur() == Some(b'-') {
-                self.pos += 1;
-            }
-            match (self.cur(), self.s.get(self.pos + 1)) {
-                (Some(b'\\'), Some(b'C')) => control = true,
-                (Some(b'\\'), Some(b'M')) => meta = true,
-                _ => break,
-            }
-            self.pos += 2;
-        }
-        let Some(mut c) = self.cur().filter(|c| *c != b'\'') else {
-            return true;
+    /// The start of a control character in `$'...'`, at a backslash. In zsh `\C-` or `\C`, and
+    /// `\M-` or `\M`, change the character or the escape behind them. bash has `\cX`.
+    fn key(&mut self, end: usize, keys: &mut Keys, out: &mut Vec<u8>) -> bool {
+        let next = |n: usize| {
+            self.s
+                .get(self.pos + n)
+                .copied()
+                .filter(|_| self.pos + n < end)
         };
-        self.pos += 1;
-        if c == b'\\' {
-            c = match self.cur() {
-                Some(b'x') => {
-                    self.pos += 1;
-                    let mut code = 0;
-                    for _ in 0..2 {
-                        let Some(d) = self.cur().and_then(|d| (d as char).to_digit(16)) else {
-                            break;
-                        };
-                        code = code * 16 + d;
-                        self.pos += 1;
-                    }
-                    code as u8
-                }
-                Some(b'0'..=b'7') => {
-                    let mut code = 0;
-                    for _ in 0..3 {
-                        let Some(d @ b'0'..=b'7') = self.cur() else {
-                            break;
-                        };
-                        code = code * 8 + u32::from(d - b'0');
-                        self.pos += 1;
-                    }
-                    code as u8
-                }
-                Some(c) if c != b'\'' => {
-                    self.pos += 1;
-                    c
-                }
-                _ => c,
-            };
+        match next(1) {
+            Some(b'C') if self.zsh => {
+                keys.control = true;
+                keys.meta_first |= keys.meta;
+            }
+            Some(b'M') if self.zsh => keys.meta = true,
+            Some(b'c') if !self.zsh || self.any_shell => {
+                // in zsh the backslash behind `\c` starts an escape
+                let Some(c) = next(2).filter(|c| !self.zsh || *c != b'\\') else {
+                    return false;
+                };
+                self.pos += 3;
+                out.push(c.to_ascii_uppercase() & 0x1f);
+                return true;
+            }
+            _ => return false,
         }
-        if control {
-            c = if c == b'?' { 0x7f } else { c & 0x9f };
-        }
-        out.push(if meta { c | 0x80 } else { c });
+        self.pos += if next(2) == Some(b'-') { 3 } else { 2 };
         true
     }
 

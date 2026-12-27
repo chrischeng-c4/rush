@@ -1023,7 +1023,7 @@ fn build_index(text: &str, home: &str) -> Index {
         }
     }
     // so that not each request that uses a function reads the snapshot
-    for name in guard::risky_functions(text) {
+    for name in guard::risky_functions(text, &idx.funcs) {
         idx.soft.push_str(&format!("{RISKY}{name} "));
     }
     idx
@@ -4137,7 +4137,11 @@ fn deny_form(text: &str, command: Option<&str>, dialect: Dialect, reason: &str) 
 
 /// The text of the snapshot, if the command can use a name that the snapshot defines and
 /// that is not known to be harmless. `prog` is missing if rush cannot parse the command.
-fn snapshot_of_names(parsed: &Invocation, prog: Option<&Program>, index: &Index) -> Option<String> {
+fn snapshot_of_names(
+    parsed: &Invocation,
+    prog: Result<(&Program, &Verdict), &str>,
+    index: &Index,
+) -> Option<String> {
     let command = &parsed.command;
     let word = |c: char| c.is_whitespace() || "'\"`;|&(){}<>$\\=".contains(c);
     // a harmless function, or an alias that only adds flags such as colors
@@ -4146,7 +4150,10 @@ fn snapshot_of_names(parsed: &Invocation, prog: Option<&Program>, index: &Index)
         false => index.soft(name),
     };
     // a name can have quotes in it, or be written in a way that only the shell reads
-    let hidden = command.contains("$'") || prog.is_none_or(guard::has_open_name);
+    let open = |(prog, verdict): (&Program, &Verdict)| {
+        *verdict == Verdict::Opaque || guard::has_open_name(prog)
+    };
+    let hidden = command.replace('\\', "").contains("$'") || prog.map_or(true, open);
     let plain = command.replace("\\\n", "");
     let plain = plain.replace(['\'', '"', '\\'], "");
     let names: HashSet<&str> = index.names.lines().filter(|n| !n.is_empty()).collect();
@@ -4171,14 +4178,23 @@ fn deny_elsewhere(
     dialect: Dialect,
     reason: &str,
 ) -> Option<String> {
-    let snapshot = snapshot_of_names(parsed, prog.as_ref().ok().map(|p| p.0), index);
+    let snapshot = snapshot_of_names(
+        parsed,
+        prog.as_ref().map(|p| (p.0, &p.1)).map_err(|e| *e),
+        index,
+    );
     let look = || {
         let (prog, verdict) = match prog {
             Ok((prog, _)) if snapshot.is_some() => (prog, guard::check(prog)),
             Ok(judged) => judged,
             Err(msg) => {
+                // zsh takes the value as the name of a command
+                let open = ["${~", "${=", "$~", "$="]
+                    .iter()
+                    .any(|p| parsed.command.contains(p));
                 return guard::deny_unparsed(&parsed.command, msg)
-                    .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))
+                    .or_else(|| open.then(|| guard::deny_names(&parsed.command)).flatten())
+                    .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason));
             }
         };
         match verdict_elsewhere(prog, &parsed.preamble, verdict) {
@@ -4186,7 +4202,8 @@ fn deny_elsewhere(
             Verdict::Runtime(what) => Some(format!(
                 "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
             )),
-            Verdict::Opaque => guard::deny_unread(&parsed.command, guard::Unread::Name),
+            Verdict::Opaque => guard::deny_unread(&parsed.command, guard::Unread::Name)
+                .or_else(|| guard::deny_names(&parsed.command)),
             Verdict::Allow => None,
         }
         .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))
