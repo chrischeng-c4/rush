@@ -2921,7 +2921,7 @@ fn leaves_within(p: &Program, depth: u32) -> bool {
 /// True if `f` is true for the words of a simple command of the list, also after a
 /// reserved word, in a compound command or in the body of a function (then its second
 /// argument is true). The order is that of the text.
-fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
+pub(crate) fn any_simple(p: &Program, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
     list_any(p, false, f)
 }
 

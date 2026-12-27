@@ -339,8 +339,9 @@ impl Shell {
                 }
                 Part::Quoted(s) => fb.quoted(s),
                 Part::DQ(inner) => {
-                    let only_at = matches!(inner.as_slice(), [Part::Param(pe)] if pe.name == "@" && matches!(pe.op, ParamOp::Plain));
-                    if !(only_at && self.positional.is_empty()) {
+                    // `"$@"` and `"${@…}"` alone say themselves if there is a field
+                    let only_at = matches!(inner.as_slice(), [Part::Param(pe)] if pe.name == "@" && !matches!(pe.op, ParamOp::Length));
+                    if !only_at {
                         fb.present = true;
                     }
                     self.walk(inner, true, false, fb)?;
@@ -536,6 +537,20 @@ impl Shell {
                 }
             }
         }
+        // zsh trims and replaces the joined text of a quoted `$*`
+        let joined = self.opts.zsh
+            && quoted
+            && name == "*"
+            && matches!(
+                pe.op,
+                ParamOp::TrimPrefix { .. }
+                    | ParamOp::TrimSuffix { .. }
+                    | ParamOp::Replace { .. }
+                    | ParamOp::Modify(_)
+            );
+        if is_list && !matches!(pe.op, ParamOp::Plain | ParamOp::Length) && !joined {
+            return self.list_param(pe, quoted, fb);
+        }
         let val = self.get_param(name);
         let unset_err = |sh: &mut Shell| -> Result<(), Flow> {
             if sh.opts.nounset && !is_list {
@@ -666,43 +681,12 @@ impl Shell {
                 } else {
                     v.chars().count() as i64
                 };
-                let off_s = self.expand_str(off)?;
-                let ev = |sh: &mut Shell, e: &str| -> Result<i64, Flow> {
-                    arith::eval(e, sh).map_err(|m| {
-                        sys::err(&m);
-                        Flow::Abort(1)
-                    })
-                };
-                let mut o = ev(self, &off_s)?;
-                if o < 0 {
-                    o += n;
-                    if o < 0 {
-                        o = n;
-                    }
-                }
-                let o = o.min(n);
-                let end = match len {
-                    None => n,
-                    Some(l) => {
-                        let ls = self.expand_str(l)?;
-                        let l = ev(self, &ls)?;
-                        if l < 0 {
-                            if n + l < o {
-                                let m = format!("substring expression: {} < {o}", n + l);
-                                zsh::err(None, &m, &m);
-                                return Err(Flow::Abort(1));
-                            }
-                            (n + l).max(o)
-                        } else {
-                            (o + l).min(n)
-                        }
-                    }
-                };
+                let (o, end) = self.substr_range(off, len.as_ref(), n, false)?;
                 let r = if by_bytes {
-                    raw::text(&v_bytes[o as usize..end as usize]).into_owned()
+                    raw::text(&v_bytes[o..end]).into_owned()
                 } else {
                     let chars: Vec<char> = v.chars().collect();
-                    chars[o as usize..end as usize].iter().collect()
+                    chars[o..end].iter().collect()
                 };
                 self.emit(&r, quoted, fb);
             }
@@ -717,6 +701,169 @@ impl Shell {
                 }
                 self.emit(&v, quoted, fb);
             }
+        }
+        Ok(())
+    }
+
+    /// Where `${x:off:len}` starts and ends in `n` characters, or with `list` in the `n`
+    /// words of `$0` and the parameters.
+    fn substr_range(
+        &mut self,
+        off: &Word,
+        len: Option<&Word>,
+        n: i64,
+        list: bool,
+    ) -> Result<(usize, usize), Flow> {
+        let ev = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
+            let text = sh.expand_str(w)?;
+            arith::eval(&text, sh).map_err(|m| {
+                sys::err(&m);
+                Flow::Abort(1)
+            })
+        };
+        let mut o = ev(self, off)?;
+        // an offset from the end does not reach `$0`
+        let from_end = list && o < 0;
+        if o < 0 {
+            o += n;
+            // for a list, zsh starts at the first parameter
+            if from_end && self.opts.zsh {
+                o = o.max(1);
+            } else if o < 0 {
+                o = n;
+            }
+        }
+        let o = o.min(n);
+        let end = match len {
+            None => n,
+            Some(l) => {
+                let l = ev(self, l)?;
+                if l < 0 {
+                    if n + l < o {
+                        let m = format!("substring expression: {} < {o}", n + l);
+                        zsh::err(None, &m, &m);
+                        return Err(Flow::Abort(1));
+                    }
+                    (n + l).max(o)
+                } else {
+                    o.saturating_add(l).min(n)
+                }
+            }
+        };
+        // bash counts the length from `$0` but does not give it, as zsh does for an
+        // offset from the end
+        let o = match list && (from_end || !self.opts.zsh) {
+            true => o.max(1),
+            false => o,
+        };
+        Ok((o as usize, end.max(o) as usize))
+    }
+
+    /// `${@…}` and `${*…}`: the operation gives a list, which expands as `$@` or `$*`.
+    fn list_param(&mut self, pe: &ParamExp, quoted: bool, fb: &mut Fb) -> Result<(), Flow> {
+        let star = pe.name == "*";
+        let items: Vec<String> = match &pe.op {
+            ParamOp::Default { colon, word }
+            | ParamOp::Assign { colon, word }
+            | ParamOp::Error { colon, word }
+            | ParamOp::Alt { colon, word } => {
+                // one empty parameter is a value inside quotes, as in bash
+                let null = self.positional.is_empty()
+                    || *colon
+                        && !quoted
+                        && matches!(self.positional.as_slice(), [a] if a.is_empty());
+                let alt = matches!(pe.op, ParamOp::Alt { .. });
+                if alt == null {
+                    // nothing for an alternative, the parameters for the others
+                    if alt {
+                        return Ok(());
+                    }
+                    self.positional.clone()
+                } else if matches!(pe.op, ParamOp::Assign { .. }) {
+                    sys::err(&format!("{}: cannot assign in this way", pe.name));
+                    return Err(Flow::Abort(1));
+                } else if matches!(pe.op, ParamOp::Error { .. }) {
+                    let mut m = self.expand_str(word)?;
+                    if m.is_empty() {
+                        m = "parameter null or not set".into();
+                    }
+                    let m = format!("{}: {m}", pe.name);
+                    zsh::err(None, &m, &m);
+                    self.exits_in_eval = true;
+                    return Err(Flow::Abort(1));
+                } else {
+                    self.walk(word, quoted, !quoted, fb)?;
+                    fb.present |= quoted;
+                    return Ok(());
+                }
+            }
+            ParamOp::TrimPrefix { long, word } | ParamOp::TrimSuffix { long, word } => {
+                let prefix = matches!(pe.op, ParamOp::TrimPrefix { .. });
+                let pat = self.expand_pattern(word)?;
+                let one = |v: &String| {
+                    self.in_units(v, &pat, "", |v, pat, _| trim(v, pat, prefix, *long))
+                };
+                self.positional.iter().map(one).collect()
+            }
+            ParamOp::Replace {
+                all,
+                anchor,
+                pat,
+                rep,
+            } => {
+                let pat = self.expand_pattern(pat)?;
+                let rep = self.expand_str(rep)?;
+                let one = |v: &String| {
+                    self.in_units(v, &pat, &rep, |v, pat, rep| {
+                        replace(v, pat, rep, *all, *anchor)
+                    })
+                };
+                self.positional.iter().map(one).collect()
+            }
+            ParamOp::Substr { off, len } => {
+                // `$0` is at the offset 0, and only zsh gives it
+                let n = self.positional.len() as i64 + 1;
+                let (o, end) = self.substr_range(off, len.as_ref(), n, true)?;
+                std::iter::once(&self.arg0)
+                    .chain(&self.positional)
+                    .skip(o)
+                    .take(end - o)
+                    .cloned()
+                    .collect()
+            }
+            ParamOp::Modify(mods) => {
+                let c_locale = zsh::c_ctype(&|name| self.get_var(name));
+                let one = |v: &String| {
+                    mods.iter()
+                        .fold(v.clone(), |v, &m| apply_zsh_modifier(&v, m, c_locale))
+                };
+                self.positional.iter().map(one).collect()
+            }
+            ParamOp::Plain | ParamOp::Length => unreachable!("handled by the caller"),
+        };
+        if fb.target == Target::Fields && !(quoted && star) {
+            let ifs = self.ifs();
+            for (i, a) in items.iter().enumerate() {
+                if i > 0 {
+                    fb.finish(quoted);
+                }
+                if quoted {
+                    fb.quoted(a);
+                } else {
+                    fb.split(a, &ifs);
+                }
+            }
+        } else {
+            // bash leaves empty parameters of `$@` out of a word that it does not split
+            let mut items = items;
+            if !star && !quoted && !self.opts.zsh {
+                items.retain(|a| !a.is_empty());
+            }
+            let sep = match star {
+                true => self.ifs().chars().next().map(String::from),
+                false => Some(" ".to_string()),
+            };
+            self.emit(&items.join(&sep.unwrap_or_default()), quoted, fb);
         }
         Ok(())
     }

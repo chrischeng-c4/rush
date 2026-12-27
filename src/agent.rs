@@ -24,6 +24,7 @@
 //! `RUSH_AGENT_TRACE=<file>` appends one line for each call: the route and the reason.
 
 use crate::agent_grep;
+use crate::agent_reads::{self, PositionalOps};
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::ipc::Layer;
@@ -2329,6 +2330,8 @@ struct Check<'a> {
     index: &'a Index,
     /// The text of the command.
     text: &'a str,
+    /// The command is a request of bash, so bash is what it is meant for.
+    of_bash: bool,
     /// A `grep` that rush takes is in the command.
     takes_grep: Cell<bool>,
     /// `Index::ugrep_there` was true at the first `grep`.
@@ -2367,6 +2370,7 @@ impl<'a> Check<'a> {
         Check {
             index,
             text,
+            of_bash: false,
             takes_grep: Cell::new(false),
             ugrep_found: Cell::new(false),
             repeated: Cell::new(0),
@@ -3050,6 +3054,12 @@ impl Check<'_> {
                 return Err(msg);
             }
         };
+        if self.of_bash {
+            if let Err(r) = check_alike_text(&src, &prog) {
+                *self.guard_denied.borrow_mut() = Some(r.clone());
+                return Err(r);
+            }
+        }
         match guard::check_source(&prog) {
             Verdict::Deny(r) => {
                 *self.guard_denied.borrow_mut() = Some(r.clone());
@@ -3570,6 +3580,7 @@ impl Check<'_> {
     }
 
     fn word_for(&self, w: &Word, no_glob: bool, arg_of: Option<&str>) -> Reason {
+        check_positional_braces(w)?;
         if matches!(w.as_slice(), [Part::Lit(s)] if s == "[" || s == "]") {
             return Ok(());
         }
@@ -3685,6 +3696,10 @@ impl Check<'_> {
                     }
                     if matches!(pe.op, ParamOp::Assign { .. }) {
                         self.lit_vars.borrow_mut().insert(pe.name.clone(), None);
+                    }
+                    // `IFS` is looked for only here: most parameters are not `$@` or `$*`
+                    if matches!(pe.name.as_str(), "@" | "*") {
+                        check_positional_op(pe, Dialect::Zsh, names_ifs(self.text))?;
                     }
                     self.param_word(&pe.op, quoted)?;
                 }
@@ -4167,7 +4182,10 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
@@ -4337,6 +4355,7 @@ pub fn run(inv: &OsStr) -> ! {
         dialect = Dialect::Zsh;
     }
     let mut zsh = request_shell(dialect);
+    let mut of_bash = false;
     let Some(parsed) = parsed else {
         hand_over(&zsh, inv, "the form of the invocation is not known");
     };
@@ -4348,6 +4367,7 @@ pub fn run(inv: &OsStr) -> ! {
         }
         dialect = Dialect::Zsh;
         zsh = request_shell(dialect);
+        of_bash = true;
     }
     let index = match &parsed.snapshot {
         Some(snap) => load_index(snap),
@@ -4361,6 +4381,11 @@ pub fn run(inv: &OsStr) -> ! {
     } {
         Ok(p) => p,
         Err(e) => {
+            if of_bash {
+                if let Err(reason) = check_alike_in_bash(&parsed.command, None) {
+                    blocked(&reason);
+                }
+            }
             if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
                 blocked(&reason);
             }
@@ -4375,6 +4400,12 @@ pub fn run(inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
+    // zsh or rush gets the command, and both expand by the rules of zsh
+    if of_bash {
+        if let Err(reason) = check_alike_in_bash(&parsed.command, Some(&prog)) {
+            blocked(&reason);
+        }
+    }
     let mut guard_denied_in_source = None;
     let to_zsh = if dialect == Dialect::Bash {
         Some("a call of bash: rush has no bash rules".to_string())
@@ -4384,7 +4415,8 @@ pub fn run(inv: &OsStr) -> ! {
         if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
             Some(reason)
         } else {
-            let check = Check::new(&eff_index, &parsed.command);
+            let mut check = Check::new(&eff_index, &parsed.command);
+            check.of_bash = of_bash;
             let res = check.whole(&prog).err();
             guard_denied_in_source = check.guard_denied.into_inner();
             res
@@ -5121,12 +5153,220 @@ fn check_request_part(part: &Part, quoted: bool) -> Reason {
     }
 }
 
+/// True if the command or the environment gives `IFS`.
+fn names_ifs(command: &str) -> bool {
+    command.contains("IFS") || std::env::var_os("IFS").is_some()
+}
+
+/// True for the word `"$@"` of `${@+"$@"}`.
+fn is_parameters_if_any(op: &ParamOp) -> bool {
+    let ParamOp::Alt { colon: false, word } = op else {
+        return false;
+    };
+    matches!(&word[..], [Part::DQ(inner)]
+        if matches!(&inner[..], [Part::Param(pe)]
+            if pe.name == "@" && matches!(pe.op, ParamOp::Plain)))
+}
+
+fn is_positional_op(pe: &ParamExp) -> bool {
+    matches!(pe.name.as_str(), "@" | "*") && !matches!(pe.op, ParamOp::Plain | ParamOp::Length)
+}
+
+/// True if the word has an operation on `$@` or `$*`. `quoted`: also inside `"…"`.
+fn has_positional_op(parts: &[Part], quoted: bool) -> bool {
+    parts.iter().any(|p| match p {
+        Part::DQ(inner) => quoted && has_positional_op(inner, quoted),
+        Part::Param(pe) => {
+            is_positional_op(pe)
+                || matches!(&pe.op,
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Assign { word, .. }
+                    | ParamOp::Alt { word, .. } if has_positional_op(word, quoted))
+        }
+        _ => false,
+    })
+}
+
+/// With an empty list, zsh keeps an empty word of a brace expansion, and rush does not
+/// see in every word that bash expands braces.
+fn check_positional_braces(w: &[Part]) -> Reason {
+    let braces = w
+        .iter()
+        .any(|p| matches!(p, Part::Lit(s) if s.contains('{')));
+    if braces && has_positional_op(w, true) {
+        return Err("the positional parameters in a brace expansion".into());
+    }
+    Ok(())
+}
+
+/// The text of each operation on `$@` and `$*` starts like this.
+pub(crate) fn positional_op_starts(text: &str) -> usize {
+    // a backslash at the end of a line joins it with the next one
+    match text.contains("\\\n") {
+        true => starts_in_line(&text.replace("\\\n", "")),
+        false => starts_in_line(text),
+    }
+}
+
+/// True if a backslash at the end of a line is inside the start of an operation.
+fn split_by_a_line_end(text: &str) -> bool {
+    text.contains("\\\n") && positional_op_starts(text) != starts_in_line(text)
+}
+
+fn starts_in_line(text: &str) -> usize {
+    ["${@", "${*"]
+        .iter()
+        .flat_map(|start| text.match_indices(start))
+        .filter(|(i, start)| !text[i + start.len()..].starts_with('}'))
+        .count()
+}
+
+/// A word that zsh and bash expand alike, whatever the positional parameters are:
+/// `${@+"$@"}`, or `"${@…}"` with a slice from a fixed place after `$0`, or with a
+/// trim or a replacement of fixed text. `ifs`: the command names `IFS`.
+fn is_alike_word(w: &Word, ifs: bool) -> bool {
+    let inner = match &w[..] {
+        [Part::Param(pe)] => return pe.name == "@" && is_parameters_if_any(&pe.op),
+        [Part::DQ(inner)] if !ifs => inner,
+        _ => return false,
+    };
+    let [Part::Param(pe)] = &inner[..] else {
+        return false;
+    };
+    if pe.name != "@" {
+        return false;
+    }
+    // no leading zero: bash reads it as octal
+    let count = |w: &Word| literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-'));
+    let fixed = |w: &Word, more: &str| {
+        literal(w).is_some_and(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-/:,=@".contains(c) || more.contains(c))
+        })
+    };
+    match &pe.op {
+        ParamOp::Substr { off, len } => {
+            count(off) && literal(off).as_deref() != Some("0") && len.as_ref().is_none_or(count)
+        }
+        ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } => fixed(word, "*?"),
+        ParamOp::Replace {
+            anchor: 0,
+            pat,
+            rep,
+            ..
+        } => !pat.is_empty() && fixed(pat, "*?") && fixed(rep, ""),
+        _ => false,
+    }
+}
+
+/// A request of bash that runs with the rules of zsh: what it expands of the operations
+/// on `$@` and `$*` has to be whole arguments that both shells expand alike. `prog`: the
+/// parsed text, if it can be parsed.
+fn check_alike_in_bash(text: &str, prog: Option<&Program>) -> Reason {
+    if positional_op_starts(text) == 0 {
+        return Ok(());
+    }
+    let Some(prog) = prog else {
+        return refuse_positional_op();
+    };
+    let ifs = names_ifs(text);
+    // zsh joins the lines of `$\` and `{@}`, and the parser does not
+    if split_by_a_line_end(text) {
+        return check_alike_text(text, prog);
+    }
+    match agent_reads::positional_ops(prog, &|w| is_alike_word(w, ifs)) {
+        PositionalOps::Alike => Ok(()),
+        PositionalOps::Expanded => refuse_positional_op(),
+        PositionalOps::ReadAgain => check_alike_text(text, prog),
+    }
+}
+
+/// The same for text that a shell can read more than once, such as a sourced file:
+/// every operation in the text has to be such an argument.
+fn check_alike_text(text: &str, prog: &Program) -> Reason {
+    let ops = positional_op_starts(text);
+    if ops == 0 {
+        return Ok(());
+    }
+    let ifs = names_ifs(text);
+    // one command can be visited twice, so the words are told apart by their address
+    let mut alike = HashSet::new();
+    guard::any_simple(prog, &mut |words, _| {
+        let found = words.iter().filter(|w| is_alike_word(w, ifs));
+        alike.extend(found.map(std::ptr::from_ref));
+        false
+    });
+    if alike.len() == ops {
+        return Ok(());
+    }
+    refuse_positional_op()
+}
+
+fn refuse_positional_op() -> Reason {
+    Err(
+        "an operation on `$@' or `$*' can give another result in bash, and this command \
+         runs with the rules of zsh; use `shift' and \"$@\", or name the arguments"
+            .into(),
+    )
+}
+
+/// The operations on `$@` and `$*` that give the same in rush as in the original shell
+/// (issue 350). `sets_ifs`: the command names `IFS`.
+fn check_positional_op(pe: &ParamExp, dialect: Dialect, sets_ifs: bool) -> Reason {
+    if !matches!(pe.name.as_str(), "@" | "*") || matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
+        return Ok(());
+    }
+    // `${@+"$@"}`: every shell gives the parameters, or nothing
+    if pe.name == "@" && is_parameters_if_any(&pe.op) {
+        return Ok(());
+    }
+    // bash 3.2 writes a byte 0x7f for an empty parameter of `"${*…}"`
+    if dialect != Dialect::Zsh && pe.name == "*" {
+        return Err("an operation on `$*' in bash".into());
+    }
+    // bash 3.2 joins some lists with another `IFS`
+    if sets_ifs {
+        return Err("an operation on the positional parameters with `IFS'".into());
+    }
+    // the offset 0 gives `$0`
+    let number = |w: &Word| literal(w).and_then(|s| s.trim().parse::<i64>().ok());
+    // `(` groups in a pattern of zsh
+    let grouped = |w: &Word| dialect == Dialect::Zsh && literal(w).is_some_and(|s| s.contains('('));
+    match &pe.op {
+        ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } if grouped(word) => {
+            Err("a group in a pattern of the positional parameters".into())
+        }
+        ParamOp::Replace { pat, .. } if grouped(pat) => {
+            Err("a group in a pattern of the positional parameters".into())
+        }
+        // bash 3.2 counts such a slice in its own way
+        ParamOp::Substr { off, len: Some(_) }
+            if dialect != Dialect::Zsh && number(off).is_some_and(|o| o < 0) =>
+        {
+            Err("a slice of the positional parameters can differ".into())
+        }
+        // with a huge length zsh crashes, and bash 3.2 gives only a part of the list
+        ParamOp::Substr { len: Some(len), .. } if number(len).is_some_and(|l| l > 999_999_999) => {
+            Err("a slice of the positional parameters can differ".into())
+        }
+        ParamOp::Substr { off, len } => {
+            let len = len.as_ref().map(number);
+            match number(off) {
+                Some(o) if o != 0 && len.is_none_or(|l| l.is_some_and(|l| l >= 0)) => Ok(()),
+                _ => Err("a slice of the positional parameters can differ".into()),
+            }
+        }
+        ParamOp::TrimPrefix { .. }
+        | ParamOp::TrimSuffix { .. }
+        | ParamOp::Replace { .. }
+        | ParamOp::Modify(_) => Ok(()),
+        // the shells do not agree on when the parameters have no value
+        _ => Err("a default for the positional parameters can differ".into()),
+    }
+}
+
 /// The operations of a parameter that rush and bash do not apply in the same way.
 fn check_request_param(pe: &ParamExp) -> Reason {
-    // rush joins the positional parameters first
-    if matches!(pe.name.as_str(), "@" | "*") && !matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
-        return Err("an operation on the positional parameters".into());
-    }
     // `08` is an error in bash, and `010` is eight
     let octal = |w: &Word| {
         literal(w).is_some_and(|s| {
@@ -5245,6 +5485,10 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
     match cmd {
         Command::Simple(sc) => {
             for (_, w) in &sc.assigns {
+                // bash splits and joins an unquoted list in its own way
+                if dialect != Dialect::Zsh && has_positional_op(w, false) {
+                    return Err("an unquoted operation on `$@' in an assignment".into());
+                }
                 if state.request {
                     check_request_tilde(w)?;
                     // rush joins them in another way when `IFS` is changed
@@ -5341,6 +5585,9 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_parts(word, true, dialect, state)?;
                 for (pats, body) in arms {
                     for p in pats {
+                        if dialect != Dialect::Zsh && has_positional_op(p, true) {
+                            return Err("an operation on `$@' in a pattern".into());
+                        }
                         if state.request {
                             check_request_pattern(word, p)?;
                         }
@@ -5494,6 +5741,9 @@ fn check_dialect_parts(
     if !quoted && matches!(parts, [Part::Lit(s)] if s == "[" || s == "]") {
         return Ok(());
     }
+    if !quoted {
+        check_positional_braces(parts)?;
+    }
     if !quoted && dialect == Dialect::Zsh {
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
@@ -5601,6 +5851,7 @@ fn check_dialect_parts(
                 if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
                     return Err("array subscript".into());
                 }
+                check_positional_op(pe, dialect, state.sets_ifs)?;
                 if state.request && (matches!(pe.op, ParamOp::Error { .. }) || pe.name == "OLDPWD")
                 {
                     return Err("a parameter can differ in a request of bash".into());
@@ -5890,7 +6141,10 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, dialect, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
@@ -5991,6 +6245,12 @@ pub fn coverage(inv: &OsStr) -> i32 {
             return 0;
         }
         dialect = Dialect::Zsh;
+        let prog = parser::parse_zsh(&parsed.command).ok();
+        if check_alike_in_bash(&parsed.command, prog.as_ref()).is_err() {
+            emit("blocked", "guard-deny", prog.as_ref(), Some(&eff_index));
+            sys::write_all(1, out.as_bytes());
+            return 0;
+        }
     }
     let target_shell = dialect.name();
     let prog = match if target_shell == "bash" {
