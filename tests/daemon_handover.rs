@@ -1,0 +1,451 @@
+//! Issue 352: the handover to a new daemon does not wait for running commands, and the
+//! new daemon takes them over. Every daemon here has its own temporary folders, and the
+//! "commands" are `sleep` processes of the test.
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+struct Daemon {
+    dir: PathBuf,
+    child: Option<Child>,
+    env: Vec<(&'static str, String)>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Daemon {
+    fn new(name: &str) -> Self {
+        // The path of a socket must be short.
+        let dir = PathBuf::from(format!("/tmp/rdh-{}-{name}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Daemon {
+            dir,
+            child: None,
+            env: Vec::new(),
+        }
+    }
+
+    fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, args: &[&str]) {
+        let mut cmd = common::command(common::RUSH);
+        cmd.args(["--daemon", "--dir"])
+            .arg(&self.dir)
+            .arg("--state-dir")
+            .arg(self.dir.join("store"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for (name, value) in &self.env {
+            cmd.env(name, value);
+        }
+        let mut child = cmd.spawn().unwrap();
+        common::daemon::wait_for_reply(&mut child, &self.dir);
+        self.child = Some(child);
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
+    }
+
+    fn connect(&self) -> UnixStream {
+        let stream = UnixStream::connect(self.dir.join("rpc.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    }
+
+    fn rpc(&self, request: &str) -> String {
+        let mut stream = self.connect();
+        writeln!(stream, "{request}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        reply
+    }
+
+    fn status(&self) -> String {
+        self.rpc(r#"{"op":"status"}"#)
+    }
+
+    fn wait_status(&self, wanted: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.status();
+            if status.contains(wanted) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {wanted} in {status}");
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&self, event: &str) {
+        UnixDatagram::unbound()
+            .unwrap()
+            .send_to(event.as_bytes(), self.dir.join("telem.sock"))
+            .unwrap();
+    }
+
+    /// Reports `command` as a running command of session `s1`.
+    fn begin(&self, command: &Running, exec: bool) {
+        self.send(&format!(
+            r#"{{"ev":"start","pid":{},"sid":"s1","route":"rush_ext","form":"tool","build":"abc","exec":{exec}}}"#,
+            command.pid()
+        ));
+    }
+
+    fn end(&self, command: &Running, cpu_us: u64) {
+        self.send(&format!(
+            r#"{{"ev":"end","pid":{},"cpu_us":{cpu_us}}}"#,
+            command.pid()
+        ));
+    }
+
+    fn state(&self) -> String {
+        fs::read_to_string(self.dir.join("store/state.json")).unwrap()
+    }
+
+    fn wait_exit(&mut self) {
+        let mut child = self.child.take().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the daemon did not stop");
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        assert_eq!(unsafe { libc::kill(self.pid() as libc::pid_t, signal) }, 0);
+    }
+
+    fn terminate(&mut self) {
+        self.signal(libc::SIGTERM);
+        self.wait_exit();
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn prepare(&self) -> String {
+        self.rpc(r#"{"op":"prepare_upgrade"}"#)
+    }
+
+    /// What a supervisor does, without any wait.
+    fn hand_over(&mut self) {
+        let reply = self.prepare();
+        assert!(reply.contains("\"ok\":true"), "prepare: {reply}");
+        self.shut_down();
+    }
+
+    fn shut_down(&mut self) {
+        let pid = self.pid();
+        let reply = self.rpc(&format!(r#"{{"op":"shutdown_for_upgrade","pid":{pid}}}"#));
+        assert!(reply.contains("\"ok\":true"), "shutdown: {reply}");
+        self.wait_exit();
+    }
+
+    fn successor(&mut self) {
+        self.start_with(&["--candidate"]);
+        let pid = self.pid();
+        let reply = self.rpc(&format!(r#"{{"op":"activate","pid":{pid}}}"#));
+        assert!(reply.contains("\"ok\":true"), "activate: {reply}");
+    }
+}
+
+/// A process of this test that stands for a running command.
+struct Running(Child);
+
+impl Running {
+    fn new() -> Self {
+        Running(
+            Command::new("/bin/sleep")
+                .arg("120")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn finish(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// `calls` finished commands, `active` running ones, the same in the session.
+fn assert_counts(daemon: &Daemon, calls: u64, active: u64) {
+    daemon.wait_status(&format!("\"total_calls\":{calls},"));
+    daemon.wait_status(&format!("\"active_commands\":{active},"));
+    let status = daemon.status();
+    if active > 0 {
+        assert!(
+            status.contains(&format!("\"id\":\"s1\",\"active_cmds\":{active},")),
+            "{status}"
+        );
+    } else {
+        assert!(
+            !status.contains("\"id\":\"s1\"")
+                || status.contains("\"id\":\"s1\",\"active_cmds\":0,"),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_running_exec_program_does_not_block_the_handover() {
+    let mut daemon = Daemon::new("exec");
+    let mut program = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    daemon.successor();
+    assert_counts(&daemon, 0, 1);
+    program.finish();
+    assert_counts(&daemon, 1, 0);
+    // The record has what the old daemon knew about it.
+    let history = daemon.rpc(r#"{"op":"history","minutes":30}"#);
+    assert!(
+        history.contains("\"rush_ext\":1") && history.contains("abc"),
+        "{history}"
+    );
+}
+
+#[test]
+fn the_successor_takes_the_end_of_a_running_shell_command() {
+    let mut daemon = Daemon::new("shell");
+    let command = Running::new();
+    daemon.start();
+    daemon.begin(&command, false);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    daemon.successor();
+    assert_counts(&daemon, 0, 1);
+    daemon.end(&command, 37);
+    assert_counts(&daemon, 1, 0);
+    assert!(daemon.status().contains("\"total_cpu_us\":37,"));
+}
+
+#[test]
+fn a_killed_shell_command_is_counted_by_the_successor() {
+    let mut daemon = Daemon::new("reap");
+    let mut command = Running::new();
+    daemon.start();
+    daemon.begin(&command, false);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    daemon.successor();
+    command.finish();
+    assert_counts(&daemon, 1, 0);
+}
+
+#[test]
+fn commands_that_start_and_end_do_not_cancel_a_prepared_handover() {
+    let mut daemon = Daemon::new("busy-tabs");
+    let first = Running::new();
+    let second = Running::new();
+    daemon.start();
+    daemon.begin(&first, false);
+    daemon.wait_status("\"active_commands\":1,");
+    let reply = daemon.prepare();
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    daemon.begin(&second, false);
+    daemon.end(&first, 1);
+    daemon.wait_status("\"total_calls\":1,");
+    daemon.shut_down();
+    daemon.successor();
+    assert_counts(&daemon, 1, 1);
+}
+
+#[test]
+fn a_gate_in_use_blocks_the_handover() {
+    let mut daemon = Daemon::new("gate");
+    daemon.start();
+    let mut holder = daemon.connect();
+    writeln!(holder, r#"{{"op":"gate_acquire","pid":1}}"#).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&holder).read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    assert!(daemon.prepare().contains("busy"));
+    drop(holder);
+    daemon.wait_status("\"gate_active\":0,");
+    daemon.hand_over();
+}
+
+#[test]
+fn an_http_request_in_flight_blocks_the_handover() {
+    // A server that accepts and never answers.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let mut daemon = Daemon::new("http");
+    daemon.env.push(("RUSH_GH_API_BASE", base));
+    daemon.env.push(("NO_PROXY", "127.0.0.1".into()));
+    daemon.env.push(("no_proxy", "127.0.0.1".into()));
+    daemon.start();
+    let mut client = daemon.connect();
+    writeln!(
+        client,
+        r#"{{"op":"gh_read","kind":"api","endpoint":"rate_limit","token":"test"}}"#
+    )
+    .unwrap();
+    daemon.wait_status("\"http_pending\":1,");
+    assert!(daemon.prepare().contains("busy"));
+    // The request fails when the server goes away, and then nothing blocks.
+    let connection = server.accept().unwrap();
+    drop((connection, server));
+    daemon.wait_status("\"http_pending\":0,");
+    daemon.hand_over();
+}
+
+#[test]
+fn a_command_that_ends_between_the_daemons_is_counted_once() {
+    let mut daemon = Daemon::new("gap");
+    let mut program = Running::new();
+    let mut command = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.begin(&command, false);
+    daemon.wait_status("\"active_commands\":2,");
+    daemon.hand_over();
+    program.finish();
+    command.finish();
+    daemon.successor();
+    assert_counts(&daemon, 2, 0);
+    daemon.hand_over();
+    daemon.successor();
+    assert_counts(&daemon, 2, 0);
+}
+
+#[test]
+fn another_process_with_the_same_pid_is_not_taken_over() {
+    let mut daemon = Daemon::new("reuse");
+    let program = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    // As if the command ended and its pid went to a process that started at another time.
+    let state = daemon.state();
+    let at = state.find("\"born\":").expect("a start time") + "\"born\":".len();
+    let end = at + state[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+    let changed = format!("{}1{}", &state[..at], &state[end..]);
+    fs::write(daemon.dir.join("store/state.json"), changed).unwrap();
+    daemon.successor();
+    assert_counts(&daemon, 1, 0);
+}
+
+#[test]
+fn sigterm_keeps_the_running_commands_for_the_next_daemon() {
+    let mut daemon = Daemon::new("term");
+    let mut program = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.terminate();
+    daemon.start();
+    assert_counts(&daemon, 0, 1);
+    program.finish();
+    assert_counts(&daemon, 1, 0);
+}
+
+#[test]
+fn a_killed_daemon_leaves_no_running_commands() {
+    let mut daemon = Daemon::new("crash");
+    let program = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    // The successor takes it over, saves a checkpoint and dies.
+    daemon.successor();
+    let end = Instant::now() + Duration::from_secs(10);
+    while daemon.state().contains("\"running\":") {
+        assert!(Instant::now() < end, "the list stays: {}", daemon.state());
+        sleep(Duration::from_millis(50));
+    }
+    daemon.kill();
+    // The checkpoint before has the list. It is only for the successor of its writer.
+    let previous = daemon.dir.join("store/state.previous.json");
+    assert!(fs::read_to_string(previous)
+        .unwrap()
+        .contains("\"running\":"));
+    daemon.start();
+    assert_counts(&daemon, 0, 0);
+    daemon.kill();
+    fs::write(daemon.dir.join("store/state.json"), "{").unwrap();
+    daemon.start();
+    assert_counts(&daemon, 0, 0);
+}
+
+#[test]
+fn a_candidate_that_is_killed_leaves_the_list_for_the_next_daemon() {
+    let mut daemon = Daemon::new("rollback");
+    let program = Running::new();
+    daemon.start();
+    daemon.begin(&program, true);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.hand_over();
+    daemon.start_with(&["--candidate"]);
+    daemon.wait_status("\"active_commands\":1,");
+    daemon.kill();
+    daemon.start();
+    assert_counts(&daemon, 0, 1);
+}
+
+#[test]
+fn a_request_that_waits_at_the_stop_is_refused_and_not_dropped() {
+    let mut daemon = Daemon::new("queued");
+    daemon.start();
+    daemon.signal(libc::SIGSTOP);
+    let mut state = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(daemon.pid() as libc::pid_t, &mut state, libc::WUNTRACED) },
+        daemon.pid() as libc::pid_t
+    );
+    let mut client = daemon.connect();
+    writeln!(
+        client,
+        r#"{{"op":"gh_write","kind":"api_write","token":"test"}}"#
+    )
+    .unwrap();
+    daemon.signal(libc::SIGTERM);
+    daemon.signal(libc::SIGCONT);
+    let mut reply = String::new();
+    BufReader::new(client).read_line(&mut reply).unwrap();
+    // "Not run": the client may run the original program, and nothing is left unsure.
+    assert!(reply.contains("\"ok\":false"), "{reply:?}");
+    daemon.wait_exit();
+}
