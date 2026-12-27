@@ -73,7 +73,7 @@ zsh shim 的外層和 bash、sh 使用同一個 `is_known`。不認得的外層�
 
 - 函式依參數決定的動作（例如 `rm "$1"`）不判斷。
 - 變數的內容來自命令以外的地方。
-- 加了引號的名稱（例如 `\\st`）shell 不當成 alias，guard 仍以 alias 判斷，所以可能比 shell 嚴。
+- 加了引號的名稱（例如 `\st`）shell 不當成 alias，guard 仍以 alias 判斷，所以可能比 shell 嚴。
 
 ## 驗證
 
