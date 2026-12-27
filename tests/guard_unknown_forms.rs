@@ -832,6 +832,11 @@ fn a_control_character_does_not_end_the_string() {
         ),
         ("zsh", r"zmodload zsh/datetime; eval $'true\C-\nsudo true'"),
         ("zsh", r"zmodload zsh/datetime; eval $'true\c\nsudo true'"),
+        // the text as it stands counts too
+        ("zsh", r"eval $'true\C-?'"),
+        ("zsh", r"eval $'true\C-*'"),
+        ("zsh", r#"eval "eval \$'true\\C-?'""#),
+        ("bash", r"eval $'sudo\x5c\x'"),
     ] {
         let text = r.text(Some(shell), ["", "", &quote(command), ""]);
         r.request(&text, None);
@@ -862,6 +867,10 @@ fn the_index_knows_what_is_a_definition() {
         ("p () {\n\tsudo true\n}\n".to_string(), "eval ${:-p}"),
         ("p () {\n\tsudo true\n}\n".to_string(), "x=p; $=x"),
         ("if true; then\n  function p {\n  sudo true\n}\nfi\n".to_string(), "p"),
+        (
+            "if true; then\n  function p {\n\techo '\n}\n# x\n'\n\tsudo true\n  }\nfi\n".to_string(),
+            "p",
+        ),
     ]
     .into_iter()
     .enumerate()
