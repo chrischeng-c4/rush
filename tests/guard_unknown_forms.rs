@@ -499,6 +499,16 @@ fn an_index_that_is_read_again_is_checked() {
         "printf -- '%d' 'path[$(sudo true)]'",
         "printf '%-10s %5d' a 'path[$(sudo true)]'",
         "declare -a x; declare x='([$(sudo true)]=1)'",
+        "read 'a[\\]$(sudo true)]' <<< 1",
+        "a=1; unset 'a[\\]$(sudo true)]'",
+        "typeset 'a[(e)\\]$(sudo true)]=1'",
+        "read 'a[\"]\"$(sudo true)]' <<< 1",
+        "printf '%ld\\n' 'path[$(sudo true)]'",
+        "printf '%q%lld\\n' a 'path[$(sudo true)]'",
+        "print -f%d 'path[$(sudo true)]'",
+        "print -r -f'%ld' -- 'path[$(sudo true)]'",
+        ": ${x:='a[$(sudo true)]'}; : $((x))",
+        "echo ${x='a[$(sudo true)]'}; typeset -i y=x",
         "read 'a[$(rm -f \"$TARGET\")]' <<< 1",
         "read 'a[$(rm -f ../outside/victim)]' <<< 1",
         "eval \"read 'a[\\$(sudo true)]' <<< 1\"",
@@ -519,6 +529,7 @@ fn an_index_in_plain_text_runs() {
             ("printf '%s\\n' commands 'git reset --hard' >/dev/null", ""),
             ("set -- commands 'sudo true'; echo $# >/dev/null", ""),
             ("printf '%-10s %s\\n' a 'x[`sudo x`]' >/dev/null", ""),
+            (": ${m:='see [1] and $(sudo true)'}", ""),
             ("printf '* %.40s\\n' 'x[`sudo x`]' >/dev/null", ""),
             ("export MSG=\"[\\`sudo true\\`](u)\"", ""),
             ("grep -c 'a[$(sudo true)]' s.sh || true", ""),
@@ -577,6 +588,12 @@ fn a_value_that_is_code_is_checked() {
         "setopt promptsubst xtrace; PROMPT4='$(sudo true)'; :",
         "zmodload zsh/zutil; zregexparse a b x /x/ '{sudo true}'",
         "declare -a x='($(sudo true))'",
+        "unset PS4; : ${PS4:='$(sudo true)'}; set -x; :",
+        "echo 'sudo true' | read 'functions[q]'; q",
+        "echo 'sudo true' | while read 'aliases[q]'; do eval q; done",
+        "read 'functions[q]' < s.sh; q",
+        "read -u 3 'functions[q]' 3< s.sh; q",
+        "zmodload zsh/system; sysread 'functions[q]' < s.sh; q",
         "v='($(sudo true))'; declare -a x=\"$v\"",
         "NULLCMD=sudo; > out",
         "READNULLCMD=sudo; < s.sh",
@@ -598,6 +615,9 @@ fn a_value_that_is_code_is_checked() {
         &["agent", "zsh"],
         &[
             ("typeset -g 'functions[q]=echo rm'; q >/dev/null", ""),
+            ("read 'functions[q]' <<< 'echo a'; q >/dev/null", ""),
+            ("q() { :; }; unset 'functions[q]'", ""),
+            ("echo a | read x; echo $x >/dev/null", ""),
             ("setopt promptsubst; print -P '$(echo a)' >/dev/null", ""),
             ("zstyle ':x' y 'sudo true'", ""),
             ("print '$(sudo true)' >/dev/null", ""),
@@ -654,6 +674,7 @@ fn a_definition_is_read_as_it_is_printed() {
         "json () {\n\tcat > /dev/null <<EOF\n{\n}\nEOF\n\twipe\n}\n",
         "usage () {\n\trepeat 1\n\tdo\n\t\ttrue\n\tdone\n",
         "\tcat > /dev/null <<'X'\nsudo apt install x\nX\n}\n",
+        "text () {\n\tawk 'BEGIN {\nexit\n}\n' < /dev/null\n\tsudo true\n}\n",
         "alias -- color='git -c color.ui=\"auto\"'\n",
         "alias -- lines=$'true\\nsudo true'\n",
         "alias -- open='true\nsudo true'\n",
@@ -666,6 +687,11 @@ fn a_definition_is_read_as_it_is_printed() {
         "'lines'",
         "'open'",
         "'last'",
+        "'text'",
+        "'wi\\\npe'",
+        "'$'\"'\"'w\\x69pe'\"'\"''",
+        "'eval $'\"'\"'w\\x69pe'\"'\"''",
+        "'x=wi; ${x}pe'",
         "'repeat 1; do wipe; done'",
         "'if true; then wipe; fi; repeat 1; do true; done'",
         "'repeat 1; do true; done; eval \"$(cat <<\"E\"\nwipe\nE\n)\"'",
@@ -683,4 +709,80 @@ fn a_definition_is_read_as_it_is_printed() {
         r.request(&text, Some(log));
     }
     r.end();
+}
+
+/// A control character is written in another way in bash than in zsh.
+#[test]
+fn a_nul_that_is_written_as_a_control_character_hides_nothing() {
+    let mut r = Requests::new("229-control");
+    for (shell, command, log) in [
+        ("bash", r"git push $'--force\c@zz' origin feat", None),
+        ("bash", r"$'su\c@zz'do true", None),
+        ("bash", r"eval $'su\c@zz'do true", None),
+        (
+            "bash",
+            r"x=$'a\cAb'; git log ${#x}",
+            Some("RAN git log 3\n"),
+        ),
+        (
+            "zsh",
+            r"zmodload zsh/datetime; git push $'--force\C-@zz' origin feat",
+            None,
+        ),
+        (
+            "zsh",
+            r"zmodload zsh/datetime; git push $'--force\C@zz' origin feat",
+            None,
+        ),
+        (
+            "zsh",
+            r"x=$'a\C-ab'; git log ${#x}",
+            Some("RAN git log 3\n"),
+        ),
+    ] {
+        let text = r.text(Some(shell), ["", "", &quote(command), ""]);
+        // the zsh shim gives the text to zsh, whatever the snapshot is
+        let seen = r.run("rush-agent", &[&text], shell);
+        r.see(&text, seen, log);
+    }
+    r.end();
+}
+
+/// What a removal removes must be written out in a form that is not known.
+#[test]
+fn an_unknown_form_refuses_a_removal_that_is_not_written_out() {
+    let mut r = Requests::new("287-unwritten");
+    std::fs::create_dir(r.env.sb.work.join("sub")).unwrap();
+    let victim = r.env.sb.victim.clone();
+    for command in [
+        "rm -f *.log",
+        "d=s.sh; rm -f \"$d\"",
+        "cd sub && rm -f s",
+        "find . -name x -exec rm {} +",
+        &format!("rm -f {victim}"),
+    ] {
+        let text = r.text(
+            Some("zsh"),
+            ["\\builtin hash -r; ", "", &quote(command), ""],
+        );
+        r.request(&text, None);
+    }
+    let text = r.text(
+        Some("zsh"),
+        ["\\builtin hash -r; ", "", "'rm -f *.log'", ""],
+    );
+    let seen = r.run("rush-agent", &[&text], "zsh");
+    assert!(seen.stderr.contains("literal paths"), "{}", seen.stderr);
+    r.end();
+}
+
+#[test]
+fn a_refusal_names_the_definition() {
+    let r = Requests::new("287-named");
+    r.snapshots("wipe () {\n\tsudo true\n}\nalias -- short='sudo true'\n");
+    for (command, want) in [("'wipe'", "function `wipe'"), ("'short'", "alias `short'")] {
+        let text = r.text(Some("zsh"), ["", "", command, ""]);
+        let seen = r.run("rush-agent", &[&text], "zsh");
+        assert!(seen.stderr.contains(want), "{}", seen.stderr);
+    }
 }
