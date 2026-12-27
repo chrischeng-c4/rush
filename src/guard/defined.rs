@@ -260,14 +260,20 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             || indented && next.trim() == "fi"
             || other.iter().any(|start| next.starts_with(start))
     };
-    let ends: Vec<usize> = closed.filter(before_next).collect();
+    // one at a time: the rest of the snapshot is long
+    let mut ends = closed.filter(before_next).take(MAX_ENDS);
     let whole = |end: &usize| {
         let body = &text[from..*end];
         !body.contains("<<") && quotes_close(body) || parse_any(body).is_ok()
     };
     // rush cannot parse each function
-    let found = ends.iter().take(MAX_ENDS).find(|end| whole(end));
-    *found.or(ends.first()).unwrap_or(&text.len())
+    let Some(first) = ends.next() else {
+        return text.len();
+    };
+    if whole(&first) {
+        return first;
+    }
+    ends.find(whole).unwrap_or(first)
 }
 
 /// No quote is open at the end of a function. Not sure in rare cases, but then the text is
