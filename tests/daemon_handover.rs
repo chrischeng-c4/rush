@@ -6,10 +6,10 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -207,7 +207,7 @@ impl Drop for Running {
 
 /// `calls` finished commands, `active` running ones, the same in the session.
 fn assert_counts(daemon: &Daemon, calls: u64, active: u64) {
-    daemon.wait_status(&format!("\"total_calls\":{calls},"));
+    daemon.wait_status(&format!("\"total_calls\":{calls},\"rush_inproc_calls\""));
     daemon.wait_status(&format!("\"active_commands\":{active},"));
     let status = daemon.status();
     if active > 0 {
@@ -399,13 +399,14 @@ fn a_killed_daemon_leaves_no_running_commands() {
     daemon.kill();
     // The checkpoint before has the list. It is only for the successor of its writer.
     let previous = daemon.dir.join("store/state.previous.json");
-    assert!(fs::read_to_string(previous)
-        .unwrap()
-        .contains("\"running\":"));
+    let with_list = fs::read_to_string(&previous).unwrap();
+    assert!(with_list.contains("\"running\":"));
     daemon.start();
     assert_counts(&daemon, 0, 0);
     daemon.kill();
+    // The primary is damaged, and the backup is the one with the list.
     fs::write(daemon.dir.join("store/state.json"), "{").unwrap();
+    fs::write(&previous, with_list).unwrap();
     daemon.start();
     assert_counts(&daemon, 0, 0);
 }
@@ -448,4 +449,98 @@ fn a_request_that_waits_at_the_stop_is_refused_and_not_dropped() {
     // "Not run": the client may run the original program, and nothing is left unsure.
     assert!(reply.contains("\"ok\":false"), "{reply:?}");
     daemon.wait_exit();
+}
+
+#[test]
+fn a_queued_gate_request_of_the_fifo_is_answered_at_a_stop() {
+    let mut daemon = Daemon::new("fifo-gate");
+    daemon.start_with(&["--gate-limit", "1"]);
+    let mut holder = daemon.connect();
+    writeln!(holder, r#"{{"op":"gate_acquire","pid":1}}"#).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&holder).read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    // A sandboxed client: the request goes through `rpc.fifo` and waits without a limit.
+    let answers = daemon.dir.join("answer");
+    let path = std::ffi::CString::new(answers.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut answers = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(answers)
+        .unwrap();
+    let waiter = Running::new();
+    let request = format!(
+        "{{\"op\":\"gate_acquire\",\"pid\":{},\"reply\":\"answer\"}}\n",
+        waiter.pid()
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(daemon.dir.join("rpc.fifo"))
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    daemon.wait_status("\"gate_queued\":1,");
+    daemon.terminate();
+    let mut reply = [0u8; 256];
+    let n = answers.read(&mut reply).unwrap_or_default();
+    let reply = String::from_utf8_lossy(&reply[..n]);
+    assert!(reply.contains("\"ok\":false"), "{reply:?}");
+}
+
+/// `gsutil cat` asks for one block at a time, so no request is in flight between two
+/// blocks and a handover can start there. The daemon here is a stand-in that refuses the
+/// second block once, as a daemon does while it hands over.
+#[test]
+fn a_download_in_blocks_asks_again_during_a_handover() {
+    const BLOCK: usize = 1024 * 1024;
+    let daemon = Daemon::new("blocks");
+    let data: Vec<u8> = (0..BLOCK + 7).map(|i| i as u8).collect();
+    let block = |range: &[u8]| {
+        let file = daemon.dir.join("block");
+        fs::write(&file, range).unwrap();
+        let out = Command::new("/usr/bin/base64")
+            .arg("-i")
+            .arg(file)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let ok = |stdout: String| format!(r#"{{"ok":true,"exit_code":0,"stdout":"{stdout}"}}"#);
+    let refused = r#"{"ok":false,"error":"upgrading"}"#.to_string();
+    // CRC32C of `data`.
+    let metadata = format!(
+        r#"{{\"size\":\"{}\",\"generation\":\"42\",\"crc32c\":\"4z8q0A==\"}}"#,
+        data.len()
+    );
+    let replies = [
+        ok(metadata),
+        ok(block(&data[..BLOCK])),
+        refused,
+        ok(block(&data[BLOCK..])),
+    ];
+    let marker = daemon.dir.join("upgrading");
+    fs::write(&marker, format!("pid {}", std::process::id())).unwrap();
+    let listener = UnixListener::bind(daemon.dir.join("rpc.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for reply in replies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writeln!(reader.get_mut(), "{reply}").unwrap();
+        }
+    });
+    let out = common::command(common::RUSH)
+        .env_clear()
+        .env("HOME", &daemon.dir)
+        .env("RUSH_DAEMON_DIR", &daemon.dir)
+        .env("PATH", &daemon.dir)
+        .args(["-c", "gsutil cat gs://bucket/object"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert!(out.status.success() && out.stdout == data);
+    server.join().unwrap();
 }
