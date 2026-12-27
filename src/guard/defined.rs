@@ -271,6 +271,7 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
     };
     // one at a time: the rest of the snapshot is long
     let mut last = None;
+    let mut defined = None;
     for end in closed.take(MAX_ENDS) {
         let body = &text[from..end];
         let next = before_next(&end);
@@ -288,12 +289,12 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
         // rush cannot parse each function: then a definition must follow, or it is the last end
         if next && !open {
             last = Some(end);
-            if defines(end) {
-                break;
+            if defined.is_none() && defines(end) {
+                defined = last;
             }
         }
     }
-    last.unwrap_or(text.len())
+    defined.or(last).unwrap_or(text.len())
 }
 
 /// Whether no quote is open at the end of a function. `None`: only the parser can say.
@@ -661,6 +662,7 @@ mod tests {
             "\tx=\"$(printf \"a\n}\n\nb\")\"\n",
             "\techo '\n}\n# x\n'\n",
             "\tcat <<E\n}\n\nE\n",
+            "\tcat <<E\n}\nE\n\techo '\n}\ng () {\n'\n",
         ] {
             let text = format!("f () {{\n{body}{last}");
             assert_eq!(risky_functions(&text), ["f"], "{body}");
