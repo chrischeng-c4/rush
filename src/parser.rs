@@ -42,6 +42,8 @@ pub struct Parser<'a> {
     line: u32,
     /// Enable proven zsh syntax extensions (`[[ ... ]]`, `${var:l}`, etc.).
     zsh: bool,
+    /// The shell is not known: `$'...'` has the control characters of each one.
+    any_shell: bool,
 }
 
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
@@ -58,23 +60,23 @@ pub fn parse_zsh(src: &str) -> PR<Program> {
     parse_at(src, 1, true)
 }
 
+/// The syntax of zsh, or else that of another shell, for a judgement only.
+pub fn parse_any(src: &str) -> PR<Program> {
+    let parse = |zsh| {
+        let mut p = Parser::new(src.as_bytes());
+        p.zsh = zsh;
+        p.any_shell = true;
+        p.whole()
+    };
+    parse(true).or_else(|_| parse(false))
+}
+
 /// `parse` for a text whose first line is line `line` of the command.
 fn parse_at(src: &str, line: u32, zsh: bool) -> PR<Program> {
     let mut p = Parser::new(src.as_bytes());
     p.line = line;
     p.zsh = zsh;
-    let prog = p.parse_list()?;
-    match p.next()? {
-        Tok::Eof => {}
-        t => return Err(p.unexpected(&t)),
-    }
-    if !p.pending.is_empty() {
-        return Err(ParseError {
-            msg: "here-document has no body".into(),
-            incomplete: true,
-        });
-    }
-    Ok(prog)
+    p.whole()
 }
 
 /// Parse text with double-quote rules and no closing quote (used for PS1).
@@ -138,11 +140,27 @@ impl<'a> Parser<'a> {
             line_pos: 0,
             line: 1,
             zsh: false,
+            any_shell: false,
             s,
             pos: 0,
             tok: None,
             pending: Vec::new(),
         }
+    }
+
+    fn whole(mut self) -> PR<Program> {
+        let prog = self.parse_list()?;
+        match self.next()? {
+            Tok::Eof => {}
+            t => return Err(self.unexpected(&t)),
+        }
+        if !self.pending.is_empty() {
+            return Err(ParseError {
+                msg: "here-document has no body".into(),
+                incomplete: true,
+            });
+        }
+        Ok(prog)
     }
 
     fn cur(&self) -> Option<u8> {
@@ -680,7 +698,7 @@ impl<'a> Parser<'a> {
     /// A control character in `$'...'`: `\cX` in bash; `\C-X`, `\CX`, `\M-X`, `\MX` and both
     /// together in zsh. The cursor is after `e`, the letter behind the backslash.
     fn control(&mut self, e: u8, out: &mut Vec<u8>) -> bool {
-        if !self.zsh {
+        if !self.zsh || self.any_shell && e == b'c' {
             let Some(c) = self.cur().filter(|c| e == b'c' && *c != b'\'') else {
                 return false;
             };

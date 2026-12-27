@@ -4146,9 +4146,9 @@ fn snapshot_of_names(parsed: &Invocation, prog: Option<&Program>, index: &Index)
         false => index.soft(name),
     };
     // a name can have quotes in it, or be written in a way that only the shell reads
-    let hidden =
-        command.contains("$'") || command.contains("\\\n") || prog.is_none_or(guard::has_open_name);
-    let plain = command.replace(['\'', '"', '\\'], "");
+    let hidden = command.contains("$'") || prog.is_none_or(guard::has_open_name);
+    let plain = command.replace("\\\n", "");
+    let plain = plain.replace(['\'', '"', '\\'], "");
     let names: HashSet<&str> = index.names.lines().filter(|n| !n.is_empty()).collect();
     let named = |w: &str| names.contains(w) && !known(w);
     let used =

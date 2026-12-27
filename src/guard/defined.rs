@@ -118,7 +118,7 @@ fn judge_anywhere(name: &str) -> Option<Vec<String>> {
                 .collect::<Vec<_>>(),
         )
     })?;
-    // no file is in the work tree here, so a removal of a fixed file is denied
+    // no directory: a removal is allowed only if all its targets are known when it runs
     let list = List::Text("");
     let guard = Guard::first_within(list, Some("/nonexistent".into()));
     for text in texts {
@@ -528,11 +528,26 @@ mod tests {
     use super::risky_functions;
 
     #[test]
+    fn a_text_of_any_shell_has_the_control_characters_of_each() {
+        for text in [r"$'su\c@x'", r"$'su\C-@x'", r"$'a\cb'; $'su\C-@x'"] {
+            let mut found = false;
+            let prog = super::parse_any(text).unwrap();
+            super::super::any_simple(&prog, &mut |words, _| {
+                found |= super::super::literal(&words[0]).is_some_and(|w| w.contains('\0'));
+                false
+            });
+            assert!(found, "{text}");
+        }
+    }
+
+    #[test]
     fn only_a_function_that_can_be_denied_is_risky() {
         let of = |body: &str| risky_functions(&format!("f () {{\n\t{body}\n}}\n"));
         for body in [
             "command grep \"$@\" || return 2",
             "rm -f \"$1\"",
+            // the function can run in each directory
+            "rm -f ./x",
             "f",
             "a | sh",
             ". /etc/os-release",
@@ -541,7 +556,6 @@ mod tests {
         }
         for body in [
             "sudo x",
-            "rm -f ./x",
             "rm -f /tmp/x",
             "git push \"$@\"",
             "if a; then sudo x; fi",

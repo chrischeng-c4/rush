@@ -678,13 +678,7 @@ type Parse = fn(&str) -> Result<Program, parser::ParseError>;
 
 /// The syntax of zsh, or else that of another shell.
 fn parse_any(text: &str) -> Result<Program, parser::ParseError> {
-    // only bash reads `\c@` in `$'...'` as a control character
-    if text.contains("\\c") && text.contains("$'") {
-        if let Ok(prog) = parser::parse(text) {
-            return Ok(prog);
-        }
-    }
-    parser::parse_zsh(text).or_else(|_| parser::parse(text))
+    parser::parse_any(text)
 }
 
 /// A command of the list has a name that is not written out, so the text does not show it.
