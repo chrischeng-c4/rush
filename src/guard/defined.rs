@@ -623,4 +623,27 @@ mod tests {
         let used = "alias -- p='git push'\nf () {\n\tp x\n}\n";
         assert_eq!(risky_functions(used), ["f"]);
     }
+
+    #[test]
+    fn a_function_ends_at_its_own_brace() {
+        let last = "\tsudo x\n}\n";
+        for body in [
+            "\techo $'a\\'\n}\n\n'\n",
+            "\tx=\"${y:-\"\n}\n\n\"}\"\n",
+            "\tx=\"$(printf \"a\n}\n\nb\")\"\n",
+            "\techo '\n}\n# x\n'\n",
+            "\tcat <<E\n}\n\nE\n",
+        ] {
+            let text = format!("f () {{\n{body}{last}");
+            assert_eq!(risky_functions(&text), ["f"], "{body}");
+        }
+        for next in ["if a; then\n", "[ -n x ] && true\n", "\n", "# x\n", ""] {
+            for (start, end) in [("", "}"), ("  ", "  }")] {
+                let text = format!(
+                    "u () {{\n\ttrue\n}}\n{next}{start}function f {{\n\tsudo x\n{end}\nfi\ng () {{\n\ttrue\n}}\n"
+                );
+                assert_eq!(risky_functions(&text), ["f"], "{text}");
+            }
+        }
+    }
 }
