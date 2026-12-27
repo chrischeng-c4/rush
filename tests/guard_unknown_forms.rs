@@ -361,6 +361,12 @@ fn a_definition_of_the_snapshot_is_checked() {
             r.request(&text, Some(log));
         }
     }
+    // rush cannot parse these, so only the names in the text count
+    let body = "'cat >/dev/null <<\"E\"\n  short => x,\nE\necho ${(e)a}";
+    let text = r.text(Some("zsh"), ["", "", &format!("{body} >/dev/null'"), ""]);
+    r.request(&text, Some(""));
+    let text = r.text(Some("zsh"), ["", "", &format!("{body}\nshort'"), ""]);
+    r.request(&text, None);
     let text = r.text(Some("bash"), ["", "", "'encoded'", ""]);
     r.request(&text, None);
     // the bash shim gets a request without the prefix too
