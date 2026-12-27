@@ -20,17 +20,37 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // A part of a file would only take space, on a disk that may be full.
+    replace(path, &tmp, data).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+fn replace(path: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     fs::rename(tmp, path)?;
     fs::File::open(path.parent().unwrap())?.sync_all()
+}
+/// Keeps the checkpoint `from` as `to`, without writing its content again: a second name
+/// of one file, which `atomic` then replaces and never changes.
+fn keep(from: &Path, to: &Path) -> io::Result<()> {
+    let tmp = to.with_extension(format!("link.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(from, &tmp).is_err() {
+        // A file system without hard links.
+        return atomic(to, &fs::read(from)?);
+    }
+    let renamed = fs::rename(&tmp, to);
+    // A rename onto another name of the same file does nothing.
+    let _ = fs::remove_file(&tmp);
+    renamed
 }
 fn rows<'a>(j: &'a Json, key: &str) -> &'a [Json] {
     j.get(key).and_then(Json::as_array).unwrap_or_default()
@@ -106,7 +126,7 @@ impl DaemonState {
                 continue;
             }
             if let Some(current) = j.get("current") {
-                if self.history.decode(current, minute()).is_err() {
+                if self.history.decode_open(current, minute()).is_err() {
                     damaged = true;
                     continue;
                 }
@@ -149,6 +169,7 @@ impl DaemonState {
                     },
                 );
             }
+            self.limit_forms();
             for f in rows(&j, "top_fallbacks") {
                 if let (Some(r), Some(n)) = (f.get_str("reason"), f.get_u64("count")) {
                     self.fallbacks.insert(r.into(), n);
@@ -206,10 +227,7 @@ impl DaemonState {
         fields.push(("schema".into(), Json::Int(1)));
         let primary = self.store.join("state.json");
         if self.primary_valid {
-            atomic(
-                &self.store.join("state.previous.json"),
-                &fs::read(&primary)?,
-            )?;
+            keep(&primary, &self.store.join("state.previous.json"))?;
         }
         atomic(&primary, Json::Object(fields).to_json_string().as_bytes())?;
         self.primary_valid = true;

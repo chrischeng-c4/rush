@@ -54,7 +54,9 @@ impl DaemonState {
         }
         match op {
             "prepare_upgrade" => {
-                if self.busy() || now.saturating_sub(self.idle_since) < 10_000_000_000 {
+                // A worker ends a request without a message to the event loop.
+                let idle = self.idle_since.max(self.gh_pool.done_ns.load(Ordering::SeqCst));
+                if self.busy() || now.saturating_sub(idle) < 10_000_000_000 {
                     return Some(fail("busy"));
                 }
                 if req.get_u64("pid").is_some_and(|p| p != self.pid as u64) {
