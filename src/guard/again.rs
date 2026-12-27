@@ -470,10 +470,12 @@ impl Guard<'_> {
             v = v.join(self.of_string(rest, |parts| {
                 let mut v = Verdict::Allow;
                 let mut brackets = Brackets::default();
+                // the parts have lost some backslashes, so then the end is not sure
+                let sure = !rest.contains(['\\', '"']);
                 for part in parts {
                     match part {
                         Part::Lit(t) | Part::Quoted(t) => {
-                            if t.bytes().any(|c| brackets.closes(c)) {
+                            if sure && t.bytes().any(|c| brackets.closes(c)) {
                                 return v;
                             }
                         }

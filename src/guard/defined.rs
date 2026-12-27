@@ -260,17 +260,23 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             || indented && next.trim() == "fi"
             || other.iter().any(|start| next.starts_with(start))
     };
+    let defines = |end: usize| {
+        let next = text.get(end + 1..).unwrap_or_default();
+        !next.is_empty() && !next.starts_with(['\n', '#'])
+    };
     let head = text[from..].split('\n').next().unwrap_or_default();
     let brace = match head.trim_start().starts_with("function ") {
         true => head.find('{').unwrap_or(0),
         false => 0,
     };
     // one at a time: the rest of the snapshot is long
-    let mut first = None;
+    let mut last = None;
     for end in closed.take(MAX_ENDS) {
         let body = &text[from..end];
         let next = before_next(&end);
-        let whole = match quotes_close(body) {
+        let closes = quotes_close(body);
+        let open = closes == Some(false);
+        let whole = match closes {
             Some(true) if next && !indented => true,
             Some(false) => false,
             // rush has no `function' keyword
@@ -279,12 +285,15 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
         if whole {
             return end;
         }
-        // rush cannot parse each function
-        if next && first.is_none() {
-            first = Some(end);
+        // rush cannot parse each function: then a definition must follow, or it is the last end
+        if next && !open {
+            last = Some(end);
+            if defines(end) {
+                break;
+            }
         }
     }
-    first.unwrap_or(text.len())
+    last.unwrap_or(text.len())
 }
 
 /// Whether no quote is open at the end of a function. `None`: only the parser can say.
