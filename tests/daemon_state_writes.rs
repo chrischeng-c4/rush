@@ -424,6 +424,31 @@ fn a_failed_write_and_a_cut_write_keep_the_state() {
     assert!(d.saved(calls));
 }
 
+/// A new file each time costs the file system many times the size of `stats.json`, so
+/// two files take turns. A reader still gets one whole copy.
+#[test]
+fn stats_json_takes_turns_between_two_files() {
+    let mut d = Daemon::new("turns");
+    d.start();
+    let stats = d.dir.join("stats.json");
+    let written = |calls: u64| {
+        d.call("a", calls);
+        until("the change in stats.json", || {
+            d.file("stats.json").contains(&total(calls))
+        });
+        inode(stats.clone())
+    };
+    let first = written(1);
+    let mut reader = fs::File::open(&stats).unwrap();
+    let second = written(2);
+    let mut old = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut old).unwrap();
+    assert!(old.contains(&total(1)) && old.ends_with("}\n"), "{old}");
+    assert_ne!(first, second);
+    assert_eq!(written(3), first);
+    assert_eq!(written(4), second);
+}
+
 #[test]
 fn a_failed_stats_write_is_tried_again() {
     let mut d = Daemon::new("stats");
