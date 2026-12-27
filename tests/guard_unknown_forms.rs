@@ -884,3 +884,85 @@ fn the_index_knows_what_is_a_definition() {
         r.end();
     }
 }
+
+/// Wherever a text with a control character stands, it is refused when it can run as code.
+#[test]
+fn a_control_character_in_code_is_refused_in_every_place() {
+    let mut r = Requests::new("229-places");
+    let texts = [
+        r"eval $'true\C-\u3b\tsudo true'",
+        r"eval $'true\M-\U3b\tsudo true'",
+        r"eval $'true\C-\M-\x3b\tsudo true'",
+        r"eval $'true\C-\u3b\tgit push --force origin main'",
+        r"eval $'true\C-\u3b\trm -rf ../outside/victim'",
+        r"sh -c $'true\C-\u3b\tsudo true'",
+        r"source /dev/stdin <<< $'true\C-\u3b\tsudo true'",
+        r"eval $'true\c;sudo true'",
+    ];
+    let ticks = |t: &str| format!("`{}`", t.replace('\\', "\\\\"));
+    for text in texts {
+        for command in [
+            text.to_string(),
+            format!("echo $({text})"),
+            format!("echo {}", ticks(text)),
+            format!("echo \"{}\"", ticks(text)),
+            format!("x={}", ticks(text)),
+            format!("cat <<E\n$({text})\nE"),
+            format!("cat <<E\n{}\nE", ticks(text)),
+            format!("echo $(( {} 1 ))", ticks(text)),
+            format!("echo ${{x:-{}}}", ticks(text)),
+            format!("eval {}", quote(text)),
+            format!("sh -c {}", quote(text)),
+            format!("echo $(echo {})", ticks(text)),
+            format!("cat <<E\n$(( {} 1 ))\nE", ticks(text)),
+            format!("diff <(echo {}) /dev/null", ticks(text)),
+            format!("if [[ -n x ]] {{ {text} }}"),
+        ] {
+            let text = r.text(Some("zsh"), ["", "", &quote(&command), ""]);
+            r.request(&text, None);
+        }
+    }
+    // not code
+    let text = r.text(
+        Some("zsh"),
+        ["", "", &quote(r"x=$'a\C-\u3bb'; git log ${#x}"), ""],
+    );
+    r.request(&text, Some("RAN git log 2\n"));
+    r.end();
+}
+
+/// The names of the snapshot are found in a command that rush cannot parse.
+#[test]
+fn a_quoted_name_of_the_snapshot_is_found_without_a_parser() {
+    let mut r = Requests::new("287-quoted");
+    r.snapshots("p () {\n\tsudo true\n}\n");
+    for name in ["$'p'", r"$'\x70'", r#"$'\x70'"""#] {
+        for (shell, command) in [
+            ("zsh", format!("if [[ -n x ]] {{ true }}; {name}")),
+            ("zsh", format!("for x (a) true; {name}")),
+            ("zsh", format!("{{ true }} always {{ true }}; {name}")),
+            ("zsh", format!("echo *(.N); {name}")),
+            ("bash", format!("[[ -n 1 ]] && {name}")),
+            ("bash", format!("(( 1 )) && {name}")),
+            ("bash", format!("{name}; [[ -n 1 ]]")),
+        ] {
+            let text = r.text(Some(shell), ["", "", &quote(&command), ""]);
+            r.request(&text, None);
+        }
+    }
+    r.end();
+}
+
+/// The end of the function before it is not known, so neither is what this one does.
+#[test]
+fn a_function_without_a_known_text_is_refused() {
+    let mut r = Requests::new("287-swallowed");
+    r.snapshots(
+        "a () {\n\tx=(\n1\n)\n}\ntypeset -g zz=1\np () {\n\tsudo true\n}\nq () {\n\ttrue\n}\n",
+    );
+    for command in ["p", "eval p"] {
+        let text = r.text(Some("zsh"), ["", "", &quote(command), ""]);
+        r.request(&text, None);
+    }
+    r.end();
+}
