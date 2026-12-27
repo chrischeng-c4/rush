@@ -159,6 +159,11 @@ impl DaemonState {
                 Err(e) => return Err(e),
             };
             let Ok(j) = Json::parse(&data) else {
+                // With `stats.next` it is the unsynced copy of a daemon that writes a
+                // checkpoint first, not the state of an older rush.
+                if name == "stats.json" && p.with_extension("next").exists() {
+                    continue;
+                }
                 damaged = true;
                 continue;
             };
@@ -273,10 +278,15 @@ impl DaemonState {
         // The new checkpoint is on disk before the backup changes: a full disk leaves
         // two files, not two names of one.
         let new = stage(&primary, Json::Object(fields).to_json_string().as_bytes())?;
-        if self.primary_valid {
-            keep(&primary, &self.store.join("state.previous.json"))?;
+        let kept = match self.primary_valid {
+            true => keep(&primary, &self.store.join("state.previous.json")),
+            false => Ok(()),
+        };
+        if let Err(e) = kept.and_then(|()| publish(&new, &primary)) {
+            // It is as large as the state, on a disk that may be full.
+            let _ = fs::remove_file(&new);
+            return Err(e);
         }
-        publish(&new, &primary)?;
         self.primary_valid = true;
         Ok(())
     }
