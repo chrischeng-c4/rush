@@ -496,6 +496,9 @@ fn an_index_that_is_read_again_is_checked() {
         "printf '%d\\n' 'path[$(sudo true)]'",
         "print -f '%d\\n' 'path[$(sudo true)]'",
         "[[ -v 'path[$(sudo true)]' ]]",
+        "printf -- '%d' 'path[$(sudo true)]'",
+        "printf '%-10s %5d' a 'path[$(sudo true)]'",
+        "declare -a x; declare x='([$(sudo true)]=1)'",
         "read 'a[$(rm -f \"$TARGET\")]' <<< 1",
         "read 'a[$(rm -f ../outside/victim)]' <<< 1",
         "eval \"read 'a[\\$(sudo true)]' <<< 1\"",
@@ -515,6 +518,8 @@ fn an_index_in_plain_text_runs() {
             ("printf '%s' 'a[$(sudo true)]' >/dev/null", ""),
             ("printf '%s\\n' commands 'git reset --hard' >/dev/null", ""),
             ("set -- commands 'sudo true'; echo $# >/dev/null", ""),
+            ("printf '%-10s %s\\n' a 'x[`sudo x`]' >/dev/null", ""),
+            ("printf '* %.40s\\n' 'x[`sudo x`]' >/dev/null", ""),
             ("export MSG=\"[\\`sudo true\\`](u)\"", ""),
             ("grep -c 'a[$(sudo true)]' s.sh || true", ""),
             (
@@ -550,6 +555,8 @@ fn a_value_that_is_code_is_checked() {
         "typeset -g 'functions[q]=sudo true'; q",
         "functions[q]='sudo true'; q",
         "set -A functions q 'sudo true'; q",
+        "set +A functions q 'sudo true'; q",
+        "zmodload zsh/zutil; zformat -a functions ' ' q 'sudo true'; q",
         "read 'functions[q]' <<< 'sudo true'; q",
         "printf -v 'functions[q]' 'sudo true'; q",
         "print -v 'functions[q]' 'sudo true'; q",
@@ -634,5 +641,46 @@ fn a_long_chain_of_aliases_ends() {
     r.snapshots(&chain);
     let text = r.text(Some("zsh"), ["", "", "'print x; a0'", ""]);
     r.request(&text, None);
+    r.end();
+}
+
+/// The forms in which zsh and bash print a function or an alias.
+#[test]
+fn a_definition_is_read_as_it_is_printed() {
+    let mut r = Requests::new("287-printed");
+    r.snapshots(concat!(
+        "quiet () {\n\ttrue\n} > /dev/null\n",
+        "wipe () {\n\tsudo true\n}\n",
+        "json () {\n\tcat > /dev/null <<EOF\n{\n}\nEOF\n\twipe\n}\n",
+        "usage () {\n\trepeat 1\n\tdo\n\t\ttrue\n\tdone\n",
+        "\tcat > /dev/null <<'X'\nsudo apt install x\nX\n}\n",
+        "alias -- color='git -c color.ui=\"auto\"'\n",
+        "alias -- lines=$'true\\nsudo true'\n",
+        "alias -- open='true\nsudo true'\n",
+        "alias -- last='sudo true'\n",
+    ));
+    for command in [
+        "'wipe'",
+        "'json'",
+        "'color push --force'",
+        "'lines'",
+        "'open'",
+        "'last'",
+        "'repeat 1; do wipe; done'",
+        "'if true; then wipe; fi; repeat 1; do true; done'",
+        "'repeat 1; do true; done; eval \"$(cat <<\"E\"\nwipe\nE\n)\"'",
+        "'repeat 1; do true; done; source /dev/stdin <<\"E\"\nwipe\nE'",
+    ] {
+        let text = r.text(Some("zsh"), ["", "", command, ""]);
+        r.request(&text, None);
+    }
+    for (command, log) in [
+        ("'quiet'", ""),
+        ("'usage'", ""),
+        ("'color status'", "RAN git -c color.ui=auto status\n"),
+    ] {
+        let text = r.text(Some("zsh"), ["", "", command, ""]);
+        r.request(&text, Some(log));
+    }
     r.end();
 }
