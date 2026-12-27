@@ -38,6 +38,7 @@ impl DaemonState {
                 "status" => return None,
                 "activate" if self.state_ok && req.get_u64("pid") == Some(self.pid as u64) => {
                     self.candidate = false;
+                    self.dirty = true;
                     let _ = fs::remove_file(self.dir.join("upgrading"));
                     return Some("{\"ok\":true}\n".into());
                 }

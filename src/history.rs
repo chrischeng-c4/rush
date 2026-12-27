@@ -344,15 +344,26 @@ impl History {
         }
         Ok(self.encode(now))
     }
-    /// The minute that a checkpoint holds. A file of history counts over it: that line was
-    /// written when the minute had ended, and the checkpoint may be older.
+    /// The minute that a checkpoint holds. When a file of history has it too, the one
+    /// with more calls counts: the checkpoint may be older, or newer after the clock went
+    /// back.
     fn decode_open(&mut self, j: &Json, now: u64) -> io::Result<()> {
-        if j.get_u64("minute")
-            .is_some_and(|m| self.buckets.contains_key(&m))
-        {
-            return Ok(());
+        let mut open = History::default();
+        open.decode(j, now)?;
+        let calls = |lanes: &BTreeMap<(String, String), Counts>| {
+            lanes.values().map(Counts::calls).sum::<u64>()
+        };
+        for (m, lanes) in open.buckets {
+            if self
+                .buckets
+                .get(&m)
+                .is_none_or(|read| calls(&lanes) > calls(read))
+            {
+                self.buckets.insert(m, lanes);
+                self.unsaved.insert(m);
+            }
         }
-        self.decode(j, now)
+        Ok(())
     }
     fn window(&self, end: u64, len: u64) -> Json {
         self.filtered_window(end, len, false)

@@ -596,12 +596,13 @@ mod imp {
         }
 
         fn write_stats(&mut self) {
-            self.stats_since = None;
-            self.dirty = atomic(
+            self.dirty = false;
+            let written = atomic(
                 &self.dir.join("stats.json"),
                 format!("{}\n", self.status_json().to_json_string()).as_bytes(),
-            )
-            .is_err();
+            );
+            // A failed write is tried again. It is no change for the checkpoint.
+            self.stats_since = written.is_err().then(ipc::mono_ns);
         }
 
         /// The time of the next checkpoint, when there is one to write.

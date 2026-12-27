@@ -19,13 +19,19 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    // A part of a file would only take space, on a disk that may be full.
-    replace(path, &tmp, data).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    publish(&stage(path, data)?, path)
 }
-fn replace(path: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
+/// Writes `data` under a temporary name next to `path`, for `publish`.
+fn stage(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let written = write_new(&tmp, data);
+    if written.is_err() {
+        // A part of a file would only take space, on a disk that may be full.
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map(|()| tmp)
+}
+fn write_new(tmp: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -34,7 +40,9 @@ fn replace(path: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .open(tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
+    f.sync_all()
+}
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)?;
     fs::File::open(path.parent().unwrap())?.sync_all()
 }
@@ -226,10 +234,13 @@ impl DaemonState {
         fields.push(("upgrade".into(), number(self.history.upgrade)));
         fields.push(("schema".into(), Json::Int(1)));
         let primary = self.store.join("state.json");
+        // The new checkpoint is on disk before the backup changes: a full disk leaves
+        // two files, not two names of one.
+        let new = stage(&primary, Json::Object(fields).to_json_string().as_bytes())?;
         if self.primary_valid {
             keep(&primary, &self.store.join("state.previous.json"))?;
         }
-        atomic(&primary, Json::Object(fields).to_json_string().as_bytes())?;
+        publish(&new, &primary)?;
         self.primary_valid = true;
         Ok(())
     }

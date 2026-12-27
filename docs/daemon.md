@@ -182,7 +182,8 @@ The full checkpoint (`state.json` and its backup) grows with the number of comma
 - Nothing is written when nothing changed, except that each minute in which the daemon runs is appended to the history.
 - `state.previous.json` is the checkpoint before the current one. The daemon makes it a second name (hard link) of the old file, so its content is not written again. On a file system without hard links it is a copy.
 - After `SIGKILL`, a crash or a power loss, the counters and the current minute can be up to about 62 s old: the 60 s between two checkpoints and the 2 s delay. Completed minutes that are already in `history/` stay.
-- A minute in a history file counts over the `current` minute of an older `state.json`. If a file has two lines for one minute, the later line counts. A damaged line, such as a part of an append that did not finish, is skipped.
+- When a history file and the `current` minute of `state.json` hold the same minute, the one with more calls counts. If a file has two lines for one minute, the later line counts. A damaged line, such as a part of an append that did not finish, is skipped.
+- rush 0.9.1 and older let `current` count over the file. After a `SIGKILL` of a newer daemon and a downgrade, the history of one minute can lose its later calls.
 - A checkpoint that cannot be written (a full disk) leaves the files as they were, sets `state_ok` to `false` and is tried again after 2 s.
 - The daemon sleeps until the next of these: a message, the end of a watched process, a signal, a due write, the next minute, or a deadline (a slow reader, `prepare_upgrade`, a candidate). While a command without `execve` is open, it looks every 2 s for a killed process.
 
