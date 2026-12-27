@@ -2055,6 +2055,18 @@ impl<'a> Guard<'a> {
 
     /// The whole command list, with what only the list as a whole can show.
     fn whole(&self, prog: &Program) -> Verdict {
+        let v = self.whole_program(prog);
+        let Some(text) = &prog.control_text else {
+            return v;
+        };
+        // a control character can take the place of a pattern, for example
+        v.join(parser::as_it_stands(|| match parse_any(text) {
+            Ok(prog) => self.whole_program(&prog),
+            Err(_) => Verdict::Allow,
+        }))
+    }
+
+    fn whole_program(&self, prog: &Program) -> Verdict {
         let v = self.program(prog);
         match self.unverified.get() {
             Some(host) => v.join(remote::written_in(host, prog, self.read_dir().as_deref())),
@@ -2485,9 +2497,14 @@ impl<'a> Guard<'a> {
             // a shell leaves it out of its input, or ends the string there
             let cut = text.split('\0').next().unwrap_or_default();
             return self
-                .string(&text.replace('\0', ""), this_shell, parse, moved)
-                .join(self.string(cut, this_shell, parse, moved));
+                .string_text(text, this_shell, parse, moved)
+                .join(self.string_text(&text.replace('\0', ""), this_shell, parse, moved))
+                .join(self.string_text(cut, this_shell, parse, moved));
         }
+        self.string_text(text, this_shell, parse, moved)
+    }
+
+    fn string_text(&self, text: &str, this_shell: bool, parse: Parse, moved: bool) -> Verdict {
         match parse(text) {
             Ok(prog) => self.string_list(text, &prog, this_shell, moved),
             Err(e) => {

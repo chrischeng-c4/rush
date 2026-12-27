@@ -260,6 +260,11 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             || indented && next.trim() == "fi"
             || other.iter().any(|start| next.starts_with(start))
     };
+    let head = text[from..].split('\n').next().unwrap_or_default();
+    let brace = match head.trim_start().starts_with("function ") {
+        true => head.find('{').unwrap_or(0),
+        false => 0,
+    };
     // one at a time: the rest of the snapshot is long
     let mut first = None;
     for end in closed.take(MAX_ENDS) {
@@ -268,7 +273,8 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
         let whole = match quotes_close(body) {
             Some(true) if next && !indented => true,
             Some(false) => false,
-            _ => parse_any(body).is_ok(),
+            // rush has no `function' keyword
+            _ => parse_any(&body[brace..]).is_ok(),
         };
         if whole {
             return end;

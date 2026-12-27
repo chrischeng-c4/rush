@@ -1570,10 +1570,7 @@ mod tests {
         };
 
         // Empty, background, simple builtins, paths
-        assert!(!is_strictly_readonly_program(
-            &Program { items: vec![] },
-            false
-        ));
+        assert!(!is_strictly_readonly_program(&Program::default(), false));
         assert!(!ro("echo hi &", false));
         assert!(ro(
             "echo hi && true || false; :; /bin/echo ok; /usr/bin/pwd -L -P --",

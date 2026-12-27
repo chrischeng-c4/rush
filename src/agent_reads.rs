@@ -109,7 +109,7 @@ struct Reads<'a> {
 impl Reads<'_> {
     /// `top` is true for the program of a request, where a definition always happens.
     fn program(&mut self, prog: &Program, top: bool) {
-        let Program { items } = prog;
+        let Program { items, .. } = prog;
         for ListItem { andor, bg } in items {
             let AndOr { first, rest } = andor;
             let always = top && !*bg && first.cmds.len() == 1;

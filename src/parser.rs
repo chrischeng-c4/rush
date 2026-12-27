@@ -44,6 +44,21 @@ pub struct Parser<'a> {
     zsh: bool,
     /// The shell is not known: `$'...'` has the control characters of each one.
     any_shell: bool,
+    /// A `$'...'` had a control character.
+    controls: bool,
+}
+
+thread_local! {
+    /// Control characters in `$'...'` stay as they stand.
+    static AS_IT_STANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `judge` parses with the control characters in `$'...'` as they stand.
+pub fn as_it_stands<T>(judge: impl FnOnce() -> T) -> T {
+    let before = AS_IT_STANDS.replace(true);
+    let judged = judge();
+    AS_IT_STANDS.set(before);
+    judged
 }
 
 /// `\C-` and `\M-` in front of a character of `$'...'`.
@@ -161,6 +176,7 @@ impl<'a> Parser<'a> {
             line: 1,
             zsh: false,
             any_shell: false,
+            controls: false,
             s,
             pos: 0,
             tok: None,
@@ -169,7 +185,7 @@ impl<'a> Parser<'a> {
     }
 
     fn whole(mut self) -> PR<Program> {
-        let prog = self.parse_list()?;
+        let mut prog = self.parse_list()?;
         match self.next()? {
             Tok::Eof => {}
             t => return Err(self.unexpected(&t)),
@@ -179,6 +195,9 @@ impl<'a> Parser<'a> {
                 msg: "here-document has no body".into(),
                 incomplete: true,
             });
+        }
+        if self.controls {
+            prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);
         }
         Ok(prog)
     }
@@ -642,11 +661,13 @@ impl<'a> Parser<'a> {
                 Some(_) => end += 1,
             }
         }
+        let decodes = !AS_IT_STANDS.get();
         let mut keys = Keys::default();
         while self.pos < end {
             let c = self.s[self.pos];
             let start = out.len();
-            if c == b'\\' && self.key(end, &mut keys, &mut out) {
+            if c == b'\\' && decodes && self.key(end, &mut keys, &mut out) {
+                self.controls = true;
                 continue;
             }
             self.pos += 1;
@@ -1098,7 +1119,10 @@ impl<'a> Parser<'a> {
             }
             items.push(ListItem { andor, bg });
         }
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            control_text: None,
+        })
     }
 
     fn parse_and_or(&mut self) -> PR<AndOr> {
