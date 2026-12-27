@@ -141,7 +141,7 @@ The directory must be a real directory (not a symlink) owned by the effective us
 | `daemon.pid` | `0600` | PID of the active daemon; removed on clean shutdown. |
 | `rpc.sock` / `rpc.fifo` | `0600` | Primary `AF_UNIX SOCK_STREAM` RPC socket + Seatbelt POSIX FIFO fallback. |
 | `telem.sock` / `telem.fifo` | `0600` | Primary `AF_UNIX SOCK_DGRAM` telemetry socket + Seatbelt POSIX FIFO fallback. |
-| `stats.json` | `0600` | Atomic temp-file + `rename` copy of the `status` reply, written at most 2 s after a change and on `SIGTERM`/`SIGINT`. |
+| `stats.json`, `stats.next` | `0600` | Copy of the `status` reply, written at most 2 s after a change and on `SIGTERM`/`SIGINT`. The daemon writes `stats.next` and swaps the two names, so a reader never sees a part of a write. `stats.next` holds the copy before. |
 | `debug-<sid>.log` | `0600` | Opt-in per-session redacted debug trace (max 256 KiB ring/truncation). Never created unless `set_debug` is enabled for `<sid>`. |
 
 CLI entry points:
@@ -175,10 +175,11 @@ The full checkpoint (`state.json` and its backup) grows with the number of comma
 
 | File | Written |
 |---|---|
-| `stats.json` | At most 2 s after a change. It holds what `status` returns: 50 forms and 50 reasons, not all of them |
+| `stats.json` | At most 2 s after a change, with the fields of `status`. While the daemon runs, `top_forms` and `top_fallbacks` have 10 rows, which `rush stats` prints. A checkpoint, also the one at a stop, writes 50, as `status` returns |
 | `state.json`, `state.previous.json` | At start. After a change: within 2 s when the last write for a change is 60 s or more old, otherwise when those 60 s end. Always before the daemon ends (`SIGTERM`, `SIGINT`, `shutdown_for_upgrade`), at `prepare_upgrade`, and at `reset_stats` and `clear_history` |
 | `history/<day>.jsonl` | Each completed minute is appended once. A day file is removed when its whole day is more than a week old |
 
+- `stats.json` is not synced to the disk. After a power loss it can be empty or damaged until a daemon starts. A restart reads `state.json`.
 - Nothing is written when nothing changed, except that each minute in which the daemon runs is appended to the history.
 - `state.previous.json` is the checkpoint before the current one. The daemon makes it a second name (hard link) of the old file, so its content is not written again. On a file system without hard links it is a copy.
 - After `SIGKILL`, a crash or a power loss, the counters and the current minute can be up to about 62 s old: the 60 s between two checkpoints and the 2 s delay. Completed minutes that are already in `history/` stay.

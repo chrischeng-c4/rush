@@ -60,6 +60,42 @@ fn keep(from: &Path, to: &Path) -> io::Result<()> {
     let _ = fs::remove_file(&tmp);
     renamed
 }
+/// Replaces `stats.json`, which is written every 2 s, so that no reader sees a part of it.
+/// A new file each time costs the file system many times its size, so two files swap their
+/// names. Nothing is synced: it is a copy of the `status` reply, and a restart reads
+/// `state.json` (#351).
+fn swap_in(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileExt;
+    let next = path.with_extension("next");
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&next)?;
+    f.write_all_at(data, 0)?;
+    f.set_len(data.len() as u64)?;
+    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (from, to) = (name(&next)?, name(path)?);
+    // Only two files swap: anything else that has the name is left as it is.
+    let swapped = fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        } == 0;
+    if swapped {
+        return Ok(());
+    }
+    // The first write, or a file system that cannot swap.
+    fs::rename(next, path)
+}
 fn rows<'a>(j: &'a Json, key: &str) -> &'a [Json] {
     j.get(key).and_then(Json::as_array).unwrap_or_default()
 }

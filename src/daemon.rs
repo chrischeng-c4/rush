@@ -44,6 +44,10 @@ mod imp {
     const FORM_KEEP: usize = 1800;
     /// The form of the row of a route that holds the merged forms.
     const OTHER_FORMS: &str = "(other)";
+    /// The rows of forms and reasons in `status`, and in the copy that is written while
+    /// the daemon runs: what `rush stats` prints.
+    const STATUS_ROWS: usize = 50;
+    const RUNNING_ROWS: usize = 10;
 
     extern "C" fn handle_signal(_sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -431,7 +435,7 @@ mod imp {
         }
 
         fn status_json(&self) -> Json {
-            self.summary(50)
+            self.summary(STATUS_ROWS)
         }
         fn summary(&self, limit: usize) -> Json {
             let now = ipc::mono_ns();
@@ -592,14 +596,14 @@ mod imp {
                 self.failed_ns = ipc::mono_ns();
                 self.unsaved_since.get_or_insert(self.failed_ns);
             }
-            self.write_stats();
+            self.write_stats(STATUS_ROWS);
         }
 
-        fn write_stats(&mut self) {
+        fn write_stats(&mut self, rows: usize) {
             self.dirty = false;
-            let written = atomic(
+            let written = swap_in(
                 &self.dir.join("stats.json"),
-                format!("{}\n", self.status_json().to_json_string()).as_bytes(),
+                format!("{}\n", self.summary(rows).to_json_string()).as_bytes(),
             );
             // A failed write is tried again. It is no change for the checkpoint.
             self.stats_since = written.is_err().then(ipc::mono_ns);
@@ -667,7 +671,7 @@ mod imp {
                 }
             }
             if self.stats_since.is_some_and(|t| now >= t + TICK_NS) {
-                self.write_stats();
+                self.write_stats(RUNNING_ROWS);
             }
         }
 
