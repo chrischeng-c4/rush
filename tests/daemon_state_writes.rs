@@ -449,6 +449,26 @@ fn stats_json_takes_turns_between_two_files() {
     assert_eq!(written(4), second);
 }
 
+/// While it runs, the daemon writes the rows that `rush stats` prints. The copy that is
+/// left after a stop has what `status` returns.
+#[test]
+fn the_copy_of_a_running_daemon_is_short() {
+    let mut d = Daemon::new("short");
+    fs::write(d.dir.join("store/state.json"), checkpoint(30)).unwrap();
+    d.start();
+    let rows = |d: &Daemon| column(&d.file("stats.json"), "count").len();
+    let calls: u64 = (1..=30).sum();
+    d.call("a", calls + 1);
+    until("state.json", || d.saved(calls + 1));
+    d.call("b", calls + 2);
+    until("the change in stats.json", || {
+        d.file("stats.json").contains(&total(calls + 2))
+    });
+    assert_eq!(rows(&d), 10);
+    d.stop();
+    assert_eq!(rows(&d), 32);
+}
+
 #[test]
 fn a_failed_stats_write_is_tried_again() {
     let mut d = Daemon::new("stats");
