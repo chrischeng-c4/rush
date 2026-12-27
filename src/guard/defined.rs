@@ -242,7 +242,7 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             let rest = brace.strip_prefix('}')?;
             (rest.is_empty() || rest.starts_with(' ')).then_some(start + line.len())
         });
-    // the next definition follows the real end
+    // the next definition often follows the real end
     let before_next = |end: &usize| {
         let next = text.get(end + 1..).unwrap_or_default();
         let next = next.split('\n').next().unwrap_or_default();
@@ -261,26 +261,31 @@ fn function_end(text: &str, from: usize, first_line: usize) -> usize {
             || other.iter().any(|start| next.starts_with(start))
     };
     // one at a time: the rest of the snapshot is long
-    let mut ends = closed.filter(before_next).take(MAX_ENDS);
-    let whole = |end: &usize| {
-        let body = &text[from..*end];
-        !body.contains("<<") && quotes_close(body) || parse_any(body).is_ok()
-    };
-    // rush cannot parse each function
-    let Some(first) = ends.next() else {
-        return text.len();
-    };
-    if whole(&first) {
-        return first;
+    let mut first = None;
+    for end in closed.take(MAX_ENDS) {
+        let body = &text[from..end];
+        let next = before_next(&end);
+        let whole = match quotes_close(body) {
+            Some(true) if next && !indented => true,
+            Some(false) => false,
+            _ => parse_any(body).is_ok(),
+        };
+        if whole {
+            return end;
+        }
+        // rush cannot parse each function
+        if next && first.is_none() {
+            first = Some(end);
+        }
     }
-    ends.find(whole).unwrap_or(first)
+    first.unwrap_or(text.len())
 }
 
-/// No quote is open at the end of a function. Not sure in rare cases, but then the text is
-/// parsed.
-fn quotes_close(text: &str) -> bool {
+/// Whether no quote is open at the end of a function. `None`: only the parser can say.
+fn quotes_close(text: &str) -> Option<bool> {
     let mut open = None;
-    let mut bytes = text.bytes();
+    let mut before = b' ';
+    let mut bytes = text.bytes().peekable();
     while let Some(c) = bytes.next() {
         match (open, c) {
             (Some(b'\''), b'\'') => open = None,
@@ -288,12 +293,20 @@ fn quotes_close(text: &str) -> bool {
             (_, b'\\') => {
                 bytes.next();
             }
-            (Some(q), c) if c == q => open = None,
+            // quotes in these are other quotes
+            (Some(_), b'`') => return None,
+            (Some(_), b'$') if matches!(bytes.peek(), Some(b'(' | b'{')) => return None,
+            (Some(_), b'"') => open = None,
+            (Some(_), _) => {}
+            (None, b'\'') if before == b'$' => return None,
+            (None, b'<') if before == b'<' => return None,
+            (None, b'#') if before.is_ascii_whitespace() => return None,
             (None, b'\'' | b'"') => open = Some(c),
             _ => {}
         }
+        before = c;
     }
-    open.is_none()
+    Some(open.is_none())
 }
 
 /// No single quote is open at the end of the value of an alias.
