@@ -751,6 +751,21 @@ pub fn connect_unix_stream(path: &Path, timeout_ms: i32) -> Result<i32, String> 
         return Err(format!("socket failed: {}", sys::strerror(sys::errno())));
     }
     sys::set_cloexec(fd);
+    // A daemon that stops can close the socket before the request is written. The write
+    // then fails, and the signal would end the command.
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of_val(&on) as libc::socklen_t,
+            );
+        }
+    }
     if timeout_ms > 0 {
         let tv = libc::timeval {
             tv_sec: (timeout_ms / 1000) as libc::time_t,
@@ -866,10 +881,23 @@ pub(crate) fn rpc_attempt(
 /// so the original program may run. `Some(Err)`: the request left and no usable
 /// reply came back, so it may have run.
 pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
-    let mut sent = false;
-    let resp = match rpc_attempt(dir, req, timeout_ms, &mut sent) {
+    // The marker of a folder that others can write to is not waited for.
+    if !trusted_daemon_dir(dir) {
+        return None;
+    }
+    // Only a request that certainly did not run is sent again: one that did not leave,
+    // and one that a daemon refused because it hands over.
+    let attempt = across_switch(dir, || {
+        let mut sent = false;
+        match rpc_attempt(dir, req, timeout_ms, &mut sent) {
+            Ok(resp) if resp.get_str("error") == Some("upgrading") => None,
+            Ok(resp) => Some(Ok(resp)),
+            Err(e) => sent.then_some(Err(e)),
+        }
+    });
+    let resp = match attempt? {
         Ok(resp) => resp,
-        Err(e) => return sent.then_some(Err(e)),
+        Err(e) => return Some(Err(e)),
     };
     if resp.get_bool("ok") == Some(false) || resp.get_bool("fallback") == Some(true) {
         if resp.get_str("reason") == Some("login") {
@@ -1110,6 +1138,11 @@ impl Layer {
         (Layer::Outer, "outer"),
         (Layer::Bypass, "bypass"),
     ];
+
+    #[cfg(target_os = "macos")]
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
 
     /// Only the daemon reads a layer, and it runs only on macOS.
     #[cfg(target_os = "macos")]
@@ -1369,15 +1402,21 @@ pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
     if !trusted_daemon_dir(&dir) {
         return None;
     }
+    across_switch(&dir, || try_gate(tool, &dir))
+}
+
+/// Tries `attempt` again for up to 6 s while it fails and a daemon hands over to the next.
+/// Only for an attempt that did nothing when it failed.
+fn across_switch<T>(dir: &Path, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let start = std::time::Instant::now();
     loop {
         // Read before the attempt too: a switch can end between a refused attempt
         // and the look at the marker, which `activate` has removed by then.
-        let switching = upgrade_in_progress(&dir);
-        let result = try_gate(tool, &dir);
+        let switching = upgrade_in_progress(dir);
+        let result = attempt();
         if result.is_some()
             || start.elapsed() >= std::time::Duration::from_secs(6)
-            || !(switching || upgrade_in_progress(&dir))
+            || !(switching || upgrade_in_progress(dir))
         {
             return result;
         }
@@ -1802,6 +1841,32 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    /// The program has `SIGPIPE` at its default. A daemon that stops can close a socket
+    /// before the request is written, and the write must fail instead (#352).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_write_to_a_daemon_that_closed_raises_no_signal() {
+        let dir = temp_dir("nosigpipe");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fd = connect_unix_stream(&path, 0).unwrap();
+        let mut on: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&on) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&mut on as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        sys::close(fd);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(rc == 0 && on != 0, "SO_NOSIGPIPE is not set");
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

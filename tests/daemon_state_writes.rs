@@ -294,7 +294,7 @@ fn a_handoff_writes_the_full_state() {
 }
 
 #[test]
-fn a_released_gate_is_not_long_idle() {
+fn a_released_gate_no_longer_stops_a_handover() {
     let mut d = Daemon::new("gate");
     d.start();
     let mut held = UnixStream::connect(d.dir.join("rpc.sock")).unwrap();
@@ -302,12 +302,12 @@ fn a_released_gate_is_not_long_idle() {
     let mut reply = String::new();
     BufReader::new(&held).read_line(&mut reply).unwrap();
     assert!(reply.contains("\"ok\":true"), "{reply}");
-    std::thread::sleep(Duration::from_millis(10_500));
+    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
     drop(held);
     until("the release", || {
         d.rpc(r#"{"op":"status"}"#).contains("\"gate_active\":0")
     });
-    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
+    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
 }
 
 #[test]
@@ -338,13 +338,23 @@ fn an_idle_daemon_sleeps_and_writes_nothing() {
     d.call("a", 1);
     until("state.json", || d.saved(1));
     pause();
+    // The daemon wakes once at the start of each minute. That is not what is counted here,
+    // so the four seconds must not reach the next minute.
+    let second = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 60;
+    if second >= 50 {
+        std::thread::sleep(Duration::from_secs(62 - second));
+    }
     let files = ["store/state.json", "stats.json"];
     let before = files.map(|f| inode(d.dir.join(f)));
     let switches = d.switches();
     pause();
     let woken = d.switches() - switches;
     assert_eq!(files.map(|f| inode(d.dir.join(f))), before);
-    // The end of a minute can fall in these four seconds. Four waits a second are 16.
+    // Four waits a second are 16.
     assert!(woken <= 6, "{woken} context switches in four seconds");
 }
 

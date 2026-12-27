@@ -32,7 +32,8 @@ mod imp {
     use crate::sys;
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-    /// The longest a stopping daemon spends on queued telemetry.
+    /// The longest a stopping daemon spends on queued telemetry, and on requests that are still
+    /// being sent.
     const STOP_READ_NS: u64 = 500_000_000;
     /// The delay of a scheduled write, and of a look for killed processes.
     const TICK_NS: u64 = 2_000_000_000;
@@ -119,9 +120,11 @@ mod imp {
         route: String,
         reason: String,
         form: String,
-        #[allow(dead_code)]
         exec_handoff: bool,
         layer: Option<Layer>,
+        /// When its process started, for a command that was taken over from the daemon
+        /// before.
+        born: Option<u64>,
     }
 
     #[derive(Default)]
@@ -151,6 +154,20 @@ mod imp {
         holding_gate: bool,
         queued_gate: bool,
         gate_enqueued_ns: u64,
+        /// A request of this connection was taken from `read_buf`.
+        served: bool,
+    }
+
+    impl RpcClient {
+        fn new() -> Self {
+            RpcClient {
+                read_buf: Vec::with_capacity(256),
+                holding_gate: false,
+                queued_gate: false,
+                gate_enqueued_ns: 0,
+                served: false,
+            }
+        }
     }
 
     enum ReplyTarget {
@@ -163,8 +180,6 @@ mod imp {
         queue: Mutex<VecDeque<(ReplyTarget, Json)>>,
         cv: Condvar,
         shutdown: AtomicBool,
-        /// When a worker last finished a request.
-        done_ns: std::sync::atomic::AtomicU64,
         token_cache: Arc<Mutex<HashMap<String, String>>>,
         gcloud_token_cache: Arc<Mutex<HashMap<String, gcloud::GcloudTokenEntry>>>,
         glab_token_cache: Arc<Mutex<HashMap<String, String>>>,
@@ -178,7 +193,6 @@ mod imp {
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
-                done_ns: Default::default(),
                 token_cache: Arc::new(Mutex::new(HashMap::new())),
                 gcloud_token_cache: Arc::new(Mutex::new(HashMap::new())),
                 glab_token_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -269,7 +283,6 @@ mod imp {
                                     write_fifo_path(&path, line.as_bytes());
                                 }
                             }
-                            pool.done_ns.store(ipc::mono_ns(), Ordering::SeqCst);
                             pool.pending.fetch_sub(1, Ordering::SeqCst);
                         }
                     });
@@ -297,6 +310,7 @@ mod imp {
     include!("import.rs");
     include!("history.rs");
     include!("upgrade.rs");
+    include!("handover.rs");
 
     /// A subcommand or reason of `git_fallbacks`: only a short name, from a message or the file.
     fn git_name(j: &Json, key: &str) -> Option<String> {
@@ -322,8 +336,10 @@ mod imp {
     }
 
     struct DaemonState {
-        idle_since: u64,
         candidate: bool,
+        /// The daemon stops: the last checkpoint is for the next one.
+        stopping: bool,
+        inherited: Option<Inherited>,
         /// `shutdown_for_upgrade` was accepted: a successor is expected.
         handoff: bool,
         prepared: Option<u64>,
@@ -385,8 +401,9 @@ mod imp {
             DaemonState {
                 dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
-                idle_since: ipc::mono_ns(),
                 candidate: false,
+                stopping: false,
+                inherited: None,
                 handoff: false,
                 prepared: None,
                 history: History::default(),
@@ -641,8 +658,11 @@ mod imp {
                     .active_cmds
                     .iter()
                     .filter(|(_, cmd)| !cmd.exec_handoff)
-                    .filter(|(&pid, _)| unsafe {
-                        libc::kill(pid as libc::pid_t, 0) != 0 && sys::errno() == libc::ESRCH
+                    .filter(|(&pid, cmd)| {
+                        let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                            && sys::errno() == libc::ESRCH;
+                        // The pid of a command that was taken over can be used again.
+                        gone || cmd.born.is_some_and(|b| process_start(pid) != Some(b))
                     })
                     .map(|(&pid, _)| pid)
                     .collect();
@@ -818,7 +838,6 @@ mod imp {
             );
             }
 
-            self.activity();
             let cmd = ActiveCmd {
                 build: msg
                     .get_str("build")
@@ -837,6 +856,7 @@ mod imp {
                 form,
                 exec_handoff,
                 layer,
+                born: None,
             };
 
             if exec_handoff {
@@ -913,17 +933,21 @@ mod imp {
 
         fn record_proc_exit(&mut self, pid: u32) {
             let end_ts = ipc::mono_ns();
-            let cpu_us = query_pid_cpu_us(pid);
+            let mut cpu_us = query_pid_cpu_us(pid);
             if let Some(cmd) = self.active_cmds.remove(&pid) {
+                // The CPU time of another process with the same pid is not of this one.
+                if cmd
+                    .born
+                    .is_some_and(|b| process_start(pid).is_some_and(|now| now != b))
+                {
+                    cpu_us = 0;
+                }
                 self.finalize_cmd(cmd, end_ts, cpu_us, 0);
             }
             self.release_fifo_gate(pid);
         }
 
         fn release_fifo_gate(&mut self, pid: u32) {
-            if self.fifo_gate_holders.contains(&pid) {
-                self.activity();
-            }
             let mut changed = false;
             if self.fifo_gate_holders.remove(&pid) {
                 self.gate_active = self.gate_active.saturating_sub(1);
@@ -941,7 +965,6 @@ mod imp {
         }
 
         fn finalize_cmd(&mut self, cmd: ActiveCmd, end_ts: u64, cpu_us: u64, gate_wait_us: u64) {
-            self.activity();
             let wall_us = end_ts.saturating_sub(cmd.start_mono_ns) / 1000;
             self.history
                 .record(minute(), &cmd, cpu_us, wall_us, gate_wait_us);
@@ -1129,6 +1152,7 @@ mod imp {
             loop {
                 let line = self.clients.get_mut(&fd).and_then(|c| {
                     let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
+                    c.served = true;
                     let bytes: Vec<_> = c.read_buf.drain(..=pos).collect();
                     Some(String::from_utf8_lossy(&bytes).into_owned())
                 });
@@ -1262,7 +1286,7 @@ mod imp {
                 return;
             }
             let reply_name = req.get_str("reply").unwrap_or("");
-            if reply_name.is_empty() || reply_name.contains('/') || reply_name.contains("..") {
+            if !is_reply_name(reply_name) {
                 return;
             }
             if let Some(line) = self.extra_rpc(op, &req) {
@@ -1378,6 +1402,11 @@ mod imp {
                 }
             }
         }
+    }
+
+    /// The name of a reply FIFO of a client, in the daemon folder.
+    fn is_reply_name(name: &str) -> bool {
+        !name.is_empty() && !name.contains('/') && !name.contains("..")
     }
 
     // ---------------------------------------------------------------------------
@@ -1708,12 +1737,13 @@ mod imp {
             // If this write fails, the handoff marker expires by itself.
             let _ = state.claim_marker();
         }
+        let mut telem_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
+        state.adopt(kq, [telem_fd, telem_fifo_fd], &mut telem_fifo_buf);
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
         let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
         let mut read_buf = [0u8; 4096];
-        let mut telem_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
 
         while !SHUTDOWN.load(Ordering::SeqCst) {
@@ -1721,9 +1751,6 @@ mod imp {
                 && ipc::mono_ns().saturating_sub(state.start_mono_ns) > 10_000_000_000
             {
                 break;
-            }
-            if state.busy() {
-                state.idle_since = ipc::mono_ns();
             }
             if state
                 .prepared
@@ -1754,11 +1781,6 @@ mod imp {
                 }
                 break;
             }
-            // What was busy before the sleep was busy until now.
-            if state.busy() {
-                state.idle_since = ipc::mono_ns();
-            }
-
             for ev in &events[..n as usize] {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
@@ -1830,15 +1852,7 @@ mod imp {
                             ipc::set_nonblock(cfd);
                             sys::set_cloexec(cfd);
                             kq_add_read(kq, cfd);
-                            state.clients.insert(
-                                cfd,
-                                RpcClient {
-                                    read_buf: Vec::with_capacity(256),
-                                    holding_gate: false,
-                                    queued_gate: false,
-                                    gate_enqueued_ns: 0,
-                                },
-                            );
+                            state.clients.insert(cfd, RpcClient::new());
                         }
                     } else {
                         // Existing RPC client fd
@@ -1874,6 +1888,11 @@ mod imp {
             }
         }
 
+        // No new client finds these paths, and each one that waits is told that its
+        // request did not run.
+        let _ = std::fs::remove_file(&rpc_path);
+        let _ = std::fs::remove_file(&rpc_fifo_path);
+        state.refuse_waiting(rpc_fd, rpc_fifo_fd, &mut rpc_fifo_buf);
         // Read what clients delivered before the stop. Removing the paths first
         // keeps new senders out, and the time limit covers those already connected.
         let _ = std::fs::remove_file(&telem_path);
@@ -1893,6 +1912,8 @@ mod imp {
         }
         // Clean shutdown
         state.gh_pool.stop();
+        state.stopping = true;
+        state.trim_running();
         state.flush_stats_atomic();
         let fds: Vec<i32> = state.clients.keys().copied().collect();
         for cfd in fds {
@@ -1907,9 +1928,9 @@ mod imp {
         if telem_fd >= 0 {
             sys::close(telem_fd);
         }
-        let _ = std::fs::remove_file(&rpc_fifo_path);
-        let _ = std::fs::remove_file(&rpc_path);
         let _ = std::fs::remove_file(&pid_path);
+        // A successor takes `daemon.lock` first and then `state.lock`, so free that first.
+        state.state_lock = None;
         sys::close(lock_fd);
         0
     }
@@ -2208,24 +2229,8 @@ mod imp {
 
             let (s1, c1) = make_socketpair();
             let (s2, c2) = make_socketpair();
-            st.clients.insert(
-                s1,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
-            st.clients.insert(
-                s2,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
+            st.clients.insert(s1, RpcClient::new());
+            st.clients.insert(s2, RpcClient::new());
 
             // Invalid JSON, unknown op, status, set_gate (missing + valid), set_debug, reset_stats, gate_release
             assert!(!st.handle_rpc_line(kq, s1, "{bad"));
@@ -2271,15 +2276,7 @@ mod imp {
                 "gcloud_read",
             ] {
                 let (sa, ca) = make_socketpair();
-                st.clients.insert(
-                    sa,
-                    RpcClient {
-                        read_buf: Vec::new(),
-                        holding_gate: false,
-                        queued_gate: false,
-                        gate_enqueued_ns: 0,
-                    },
-                );
+                st.clients.insert(sa, RpcClient::new());
                 let req = format!(r#"{{"op":"{op}","argv":[]}}"#);
                 assert!(st.handle_rpc_line(kq, sa, &req));
                 let reply = ipc::read_line_fd(ca).unwrap();
