@@ -1111,6 +1111,11 @@ impl Layer {
         (Layer::Bypass, "bypass"),
     ];
 
+    #[cfg(target_os = "macos")]
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+
     /// Only the daemon reads a layer, and it runs only on macOS.
     #[cfg(target_os = "macos")]
     pub fn from_name(name: &str) -> Option<Layer> {

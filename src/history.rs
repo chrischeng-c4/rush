@@ -510,6 +510,7 @@ fn time_windows() {
         form: String::new(),
         exec_handoff: false,
         layer: None,
+        born: None,
     };
     h.record(14370, &c, 1, 1, 0);
     h.record(14399, &c, 1, 1, 0);

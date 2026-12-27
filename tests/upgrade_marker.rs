@@ -67,7 +67,7 @@ impl Runtime {
         let reply = self.rpc(op, i);
         assert!(reply.contains("\"ok\":true"), "{op}: {reply}");
     }
-    /// `prepare_upgrade` 要求 daemon 先閒置 10 秒。
+    /// 重試到 `prepare_upgrade` 通過。
     fn prepare(&self, i: usize) {
         let end = Instant::now() + Duration::from_secs(20);
         while !self.rpc("prepare_upgrade", i).contains("\"ok\":true") {

@@ -5,16 +5,13 @@ impl DaemonState {
         let content = format!("{}{}", ipc::MARKER_PID, self.pid);
         atomic(&self.dir.join("upgrading"), content.as_bytes())
     }
+    /// Only work that waits for a reply of the daemon stops a handover. A running command
+    /// does not: the next daemon takes it over (handover.rs).
     fn busy(&self) -> bool {
-        !self.active_cmds.is_empty()
-            || self.gate_active != 0
+        self.gate_active != 0
             || !self.gate_queue.is_empty()
             || !self.fifo_gate_queue.is_empty()
             || self.gh_pool.pending.load(Ordering::SeqCst) != 0
-    }
-    fn activity(&mut self) {
-        self.idle_since = ipc::mono_ns();
-        self.cancel();
     }
     fn cancel(&mut self) {
         if self.prepared.take().is_some() {
@@ -38,7 +35,9 @@ impl DaemonState {
                 "status" => return None,
                 "activate" if self.state_ok && req.get_u64("pid") == Some(self.pid as u64) => {
                     self.candidate = false;
+                    // Soon write a checkpoint without the list of running commands.
                     self.dirty = true;
+                    self.saved_ns = None;
                     let _ = fs::remove_file(self.dir.join("upgrading"));
                     return Some("{\"ok\":true}\n".into());
                 }
@@ -55,9 +54,7 @@ impl DaemonState {
         }
         match op {
             "prepare_upgrade" => {
-                // A worker ends a request without a message to the event loop.
-                let idle = self.idle_since.max(self.gh_pool.done_ns.load(Ordering::SeqCst));
-                if self.busy() || now.saturating_sub(idle) < 10_000_000_000 {
+                if self.busy() {
                     return Some(fail("busy"));
                 }
                 if req.get_u64("pid").is_some_and(|p| p != self.pid as u64) {
@@ -84,11 +81,6 @@ impl DaemonState {
                 }
                 self.handoff = true;
                 SHUTDOWN.store(true, Ordering::SeqCst);
-            }
-            "gate_acquire" | "gh_read" | "gh_write" | "glab_read" | "glab_write"
-            | "gcloud_read" | "gws_read" | "kubectl_read" => {
-                self.activity();
-                return None;
             }
             _ => return None,
         }

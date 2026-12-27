@@ -294,7 +294,7 @@ fn a_handoff_writes_the_full_state() {
 }
 
 #[test]
-fn a_released_gate_is_not_long_idle() {
+fn a_released_gate_no_longer_stops_a_handover() {
     let mut d = Daemon::new("gate");
     d.start();
     let mut held = UnixStream::connect(d.dir.join("rpc.sock")).unwrap();
@@ -302,12 +302,12 @@ fn a_released_gate_is_not_long_idle() {
     let mut reply = String::new();
     BufReader::new(&held).read_line(&mut reply).unwrap();
     assert!(reply.contains("\"ok\":true"), "{reply}");
-    std::thread::sleep(Duration::from_millis(10_500));
+    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
     drop(held);
     until("the release", || {
         d.rpc(r#"{"op":"status"}"#).contains("\"gate_active\":0")
     });
-    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
+    assert!(d.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
 }
 
 #[test]

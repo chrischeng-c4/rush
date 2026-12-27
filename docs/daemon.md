@@ -27,7 +27,7 @@ History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take
 
 The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
 
-On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. [When each file is written](#when-the-daemon-writes) is below. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
+On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. [When each file is written](#when-the-daemon-writes) is below. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins and sockets restart empty, and so do running commands, unless the daemon before [handed them over](#running-commands-across-a-handover). An explicit --gate-limit overrides the saved value.
 
 ### Which daemon answers a history query
 
@@ -40,7 +40,31 @@ Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders
 
 `--clear-history` and `--reset` never search: they act on `--dir`, `RUSH_DAEMON_DIR` or the default folder. `~/Library/Application Support/hangar/rush` is not searched; pass it with `--dir`.
 
-Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior, only while the [`upgrading` marker](#the-upgrading-marker) is valid. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
+Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. The daemon answers `busy` only while some work waits for its reply: a gate slot in use or queued, or a `gh`, `glab`, `gcloud`, `gws` or `kubectl` request over HTTP. A running command does not count, and there is no quiet time to wait for: a command that starts or ends during preparation is recorded and does not cancel it ([#352](https://github.com/chrischeng-c4/rush/issues/352)). Then it checkpoints and restricts admission. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior, only while the [`upgrading` marker](#the-upgrading-marker) is valid. No running commands or HTTP writes are replayed. A request that waits, unread, when the daemon stops gets `{"ok":false,"error":"upgrading"}`, so its client knows that it was not run. A gate or HTTP request that is sent after the daemon removed its sockets finds no daemon, as when none runs. During transition, best-effort telemetry can have gaps.
+
+A gate that is always in use, for example by one build after another, still delays the handover: the slot belongs to a connection of the old daemon.
+
+### Running commands across a handover
+
+A daemon that stops on purpose (`shutdown_for_upgrade`, `SIGTERM` or `SIGINT`) writes the commands that are still running into the optional `running` field of `state.json`. The next daemon takes them over. The schema and the protocol are unchanged, and an older rush ignores the field.
+
+- Each entry has the pid, the start time of the process (in microseconds, from `sysctl`), and what the daemon knew about the command. Pid and start time together name one process.
+- The next daemon watches a command that replaced itself with `execve` through `EVFILT_PROC`, and waits for the `end` of each other command, as the daemon before did. The `active_cmds` of the session counts them again. The `debug` setting of a session is not kept.
+- A command that ended between the two daemons, or whose pid belongs to another process now, is counted once when the list is read. Its wall time ends when the daemon before wrote the list, and its CPU time is 0, because neither value is known. An `end` that already waits is read first, and then its CPU time counts.
+- At most 512 commands and 256 KiB of their texts are handed over. The daemon that stops counts the rest as ended at that moment, so each command is counted once.
+- The field is read from `state.json` only, never from `state.previous.json`, and a daemon that serves does not write it. So after `SIGKILL` or a crash, an old list is never taken for running commands: like before, commands that were running are not counted. A candidate that is not activated keeps the field, for the daemon that starts after it.
+
+### The first switch from 0.9.1 or older
+
+A daemon of rush 0.9.1 or older refuses `prepare_upgrade` while any command runs, and also for 10 seconds after the last one. A new version cannot change that: the daemon that runs decides. Such a daemon hands over by itself only when nothing has run for 10 seconds.
+
+To replace it earlier, without stopping or repeating any command:
+
+1. Pick a quiet moment and read `rush stats --dir <runtime folder> --json`. Go on only when `gate_active`, `gate_queued` and `http_pending` are all 0. `SIGTERM` would cut an HTTP request in flight, and the next daemon would not know about a gate slot in use.
+2. Send `SIGTERM` to the process `daemon_pid`, after checking with `ps` that it is that daemon. Commands do not depend on the daemon and keep running. A request that starts between step 1 and this one can still be cut; that is why the moment has to be quiet.
+3. Open a new Rusterm tab, which starts the installed rush as the daemon when none runs, or start `rush --daemon --dir <runtime folder>` in the same way as before.
+
+The old daemon does not write the list, so the commands that run at this switch are not counted. Telemetry sent while no daemon runs is lost, and a heavy command starts without a slot. From then on the handover keeps running commands.
 
 ### The upgrading marker
 
@@ -165,7 +189,7 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 
 ### Telemetry at shutdown
 
-A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and [unsaved](#when-the-daemon-writes) samples, and a command that is still running is not counted. The clients do not wait for a reply.
+A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and [unsaved](#when-the-daemon-writes) samples, and a command that is still running is then not counted. A clean stop [hands running commands to the next daemon](#running-commands-across-a-handover). The clients do not wait for a reply.
 
 A telemetry datagram has no acknowledgement, and an RPC on another descriptor can be handled first. A test that needs a sample in `status` polls for it.
 
@@ -187,7 +211,7 @@ The full checkpoint (`state.json` and its backup) grows with the number of comma
 - When a history file and the `current` minute of `state.json` hold the same minute, the one with more calls counts. If a file has two lines for one minute, the later line counts. A damaged line, such as a part of an append that did not finish, is skipped.
 - rush 0.9.1 and older let `current` count over the file. After a `SIGKILL` of a newer daemon and a downgrade, the history of one minute can lose its later calls.
 - A checkpoint that cannot be written (a full disk) leaves the files as they were, sets `state_ok` to `false` and is tried again after 2 s.
-- The daemon sleeps until the next of these: a message, the end of a watched process, a signal, a due write, the next minute, or a deadline (a slow reader, `prepare_upgrade`, a candidate). While a command without `execve` is open, it looks every 2 s for a killed process.
+- The daemon sleeps until the next of these: a message, the end of a watched process, a signal, a due write, the next minute, or a deadline (a slow reader, `prepare_upgrade`, a candidate). While a command without `execve` is open, it looks every 2 s for a killed process (for a command that was taken over, also for a pid that another process has now).
 
 ### The limit of command forms
 

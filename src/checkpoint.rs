@@ -185,6 +185,10 @@ impl DaemonState {
                 }
             }
             self.primary_valid = name == "state.json";
+            // The backup can have the list of a daemon that others followed since.
+            if name == "state.json" {
+                self.read_running(&j);
+            }
             self.legacy = legacy || j.get_bool("legacy") == Some(true);
             macro_rules! load{($($field:ident),*)=>{$(self.$field=j.get_u64(stringify!($field)).unwrap() as _;)*}}
             load!(
@@ -274,6 +278,9 @@ impl DaemonState {
         fields.push(("current".into(), self.history.save(minute())?));
         fields.push(("upgrade".into(), number(self.history.upgrade)));
         fields.push(("schema".into(), Json::Int(1)));
+        if let Some(running) = self.running_json() {
+            fields.push(("running".into(), running));
+        }
         let primary = self.store.join("state.json");
         // The new checkpoint is on disk before the backup changes: a full disk leaves
         // two files, not two names of one.
