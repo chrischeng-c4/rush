@@ -27,7 +27,7 @@ History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take
 
 The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
 
-On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
+On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. [When each file is written](#when-the-daemon-writes) is below. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
 
 ### Which daemon answers a history query
 
@@ -59,7 +59,7 @@ A heavy command that gets no gate slot looks at `upgrading` in the runtime folde
 
 ### Reproduce the CPU comparison
 
-Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. On the development Mac, comparing f6f95ba (/tmp/rv1-old/release/rush) with 1ea186d (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
+Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. `python3 scripts/bench-daemon-state.py OLD_RELEASE NEW_RELEASE` measures what the daemon costs to keep its state: CPU, logical writes, wakeups and context switches, idle and with telemetry. On the development Mac, comparing f6f95ba (/tmp/rv1-old/release/rush) with 1ea186d (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
 
 | Revision | Client CPU s | Daemon CPU s | Combined CPU s | Calls/s | p50 ms | p95 ms |
 |---|---:|---:|---:|---:|---:|---:|
@@ -141,7 +141,7 @@ The directory must be a real directory (not a symlink) owned by the effective us
 | `daemon.pid` | `0600` | PID of the active daemon; removed on clean shutdown. |
 | `rpc.sock` / `rpc.fifo` | `0600` | Primary `AF_UNIX SOCK_STREAM` RPC socket + Seatbelt POSIX FIFO fallback. |
 | `telem.sock` / `telem.fifo` | `0600` | Primary `AF_UNIX SOCK_DGRAM` telemetry socket + Seatbelt POSIX FIFO fallback. |
-| `stats.json` | `0600` | Atomic temp-file + `rename` snapshot flushed every 2s when dirty and on `SIGTERM`/`SIGINT`. |
+| `stats.json` | `0600` | Atomic temp-file + `rename` copy of the `status` reply, written at most 2 s after a change and on `SIGTERM`/`SIGINT`. |
 | `debug-<sid>.log` | `0600` | Opt-in per-session redacted debug trace (max 256 KiB ring/truncation). Never created unless `set_debug` is enabled for `<sid>`. |
 
 CLI entry points:
@@ -165,9 +165,30 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 
 ### Telemetry at shutdown
 
-A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and unsaved samples, and a command that is still running is not counted. The clients do not wait for a reply.
+A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and [unsaved](#when-the-daemon-writes) samples, and a command that is still running is not counted. The clients do not wait for a reply.
 
 A telemetry datagram has no acknowledgement, and an RPC on another descriptor can be handled first. A test that needs a sample in `status` polls for it.
+
+### When the daemon writes
+
+The full checkpoint (`state.json` and its backup) grows with the number of command forms, so it is written less often than the small `stats.json` ([#351](https://github.com/chrischeng-c4/rush/issues/351)).
+
+| File | Written |
+|---|---|
+| `stats.json` | At most 2 s after a change. It holds what `status` returns: 50 forms and 50 reasons, not all of them |
+| `state.json`, `state.previous.json` | At start. After a change: within 2 s when the last write for a change is 60 s or more old, otherwise when those 60 s end. Always before the daemon ends (`SIGTERM`, `SIGINT`, `shutdown_for_upgrade`), at `prepare_upgrade`, and at `reset_stats` and `clear_history` |
+| `history/<day>.jsonl` | Each completed minute is appended once. A day file is removed when its whole day is more than a week old |
+
+- Nothing is written when nothing changed, except that each minute in which the daemon runs is appended to the history.
+- `state.previous.json` is the checkpoint before the current one. The daemon makes it a second name (hard link) of the old file, so its content is not written again. On a file system without hard links it is a copy.
+- After `SIGKILL`, a crash or a power loss, the counters and the current minute can be up to about 62 s old: the 60 s between two checkpoints and the 2 s delay. Completed minutes that are already in `history/` stay.
+- A minute in a history file counts over the `current` minute of an older `state.json`. If a file has two lines for one minute, the later line counts. A damaged line, such as a part of an append that did not finish, is skipped.
+- A checkpoint that cannot be written (a full disk) leaves the files as they were, sets `state_ok` to `false` and is tried again after 2 s.
+- The daemon sleeps until the next of these: a message, the end of a watched process, a signal, a due write, the next minute, or a deadline (a slow reader, `prepare_upgrade`, a candidate). While a command without `execve` is open, it looks every 2 s for a killed process.
+
+### The limit of command forms
+
+The daemon keeps at most 2,000 pairs of form and route. When there are more, it merges the pairs with the smallest counts into one row per route, with the form `(other)`, until 1,800 are left. The row adds their `count`, `total_cpu_us` and `total_wall_us` and keeps the largest `max_wall_us`, so the sums over all rows do not change. The `(other)` rows are not merged away and do not count towards the limit. A form that was merged and comes back starts again from zero. A checkpoint of an older version with more forms is merged in the same way when it is read. The schema is unchanged, and an older rush reads `(other)` as one more form.
 
 ### Why native git left a command to git
 
@@ -241,7 +262,7 @@ Use these counters to find work worth measuring under the [P0 agent performance 
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.
   - `{"op":"set_debug","session_id":"<id>","enabled":<bool>}` — toggles per-session `debug-<id>.log`.
-  - `{"op":"reset_stats"}` — clears cumulative counters and flushes `stats.json`.
+  - `{"op":"reset_stats"}` — clears cumulative counters and writes the checkpoint and `stats.json`.
   - `{"op":"gate_acquire","pid":<pid>,"session_id":"<id>","tool":"<name>","weight":1}` / `{"op":"gate_release","pid":<pid>}`.
   - `{"op":"gh_read",...}` — dispatched to a 4-worker thread pool so HTTP I/O never blocks `kqueue`.
 
