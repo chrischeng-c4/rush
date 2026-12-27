@@ -616,7 +616,7 @@ fn a_value_that_is_code_is_checked() {
         &[
             ("typeset -g 'functions[q]=echo rm'; q >/dev/null", ""),
             ("read 'functions[q]' <<< 'echo a'; q >/dev/null", ""),
-            ("q() { :; }; unset 'functions[q]'", ""),
+            ("q() { :; }; unset 'functions[q]' 2>/dev/null || true", ""),
             ("echo a | read x; echo $x >/dev/null", ""),
             ("setopt promptsubst; print -P '$(echo a)' >/dev/null", ""),
             ("zstyle ':x' y 'sudo true'", ""),
@@ -785,4 +785,28 @@ fn a_refusal_names_the_definition() {
         let seen = r.run("rush-agent", &[&text], "zsh");
         assert!(seen.stderr.contains(want), "{}", seen.stderr);
     }
+}
+
+/// What a function removes is known only when it runs, in a Git repository or not.
+#[test]
+fn a_function_with_unknown_targets_runs_outside_a_repository() {
+    let mut r = Requests::new("287-no-repository");
+    r.snapshots("tidy () {\n\t[ -z \"$1\" ] || rm -f \"$1\"\n\tgit log\n}\n");
+    let dir = r.path("plain");
+    std::fs::create_dir(&dir).unwrap();
+    for command in ["tidy", "zmodload zsh/datetime; tidy"] {
+        let text = r.text(Some("zsh"), ["", "", &quote(command), ""]);
+        let mut c = r.env.sb.command(RUSH);
+        c.arg0(r.path("shims/rush-agent"))
+            .arg(&text)
+            .current_dir(&dir)
+            .env("SHELL", "/bin/zsh")
+            .env("PWD", std::fs::canonicalize(&dir).unwrap())
+            .env("RUSH_SHIM_DIR", r.path("shims"))
+            .env("CLAUDE_CODE_SHELL_PREFIX", r.path("shims/rush-agent"))
+            .env("RUSH_DAEMON_DIR", r.path("none"));
+        let seen = Env::output(c);
+        r.see(command, seen, Some("RAN git log\n"));
+    }
+    r.end();
 }
