@@ -338,13 +338,23 @@ fn an_idle_daemon_sleeps_and_writes_nothing() {
     d.call("a", 1);
     until("state.json", || d.saved(1));
     pause();
+    // The daemon wakes once at the start of each minute. That is not what is counted here,
+    // so the four seconds must not reach the next minute.
+    let second = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 60;
+    if second >= 50 {
+        std::thread::sleep(Duration::from_secs(62 - second));
+    }
     let files = ["store/state.json", "stats.json"];
     let before = files.map(|f| inode(d.dir.join(f)));
     let switches = d.switches();
     pause();
     let woken = d.switches() - switches;
     assert_eq!(files.map(|f| inode(d.dir.join(f))), before);
-    // The end of a minute can fall in these four seconds. Four waits a second are 16.
+    // Four waits a second are 16.
     assert!(woken <= 6, "{woken} context switches in four seconds");
 }
 
