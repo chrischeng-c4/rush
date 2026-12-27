@@ -491,3 +491,46 @@ fn rollover_retention_and_replay() {
     );
     fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn a_completed_minute_is_appended_once() {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::env::temp_dir().join(format!("rush-history-append-{}", std::process::id()));
+    let start = 20 * 1440;
+    let file = path.join(day(start));
+    let lines = || fs::read_to_string(&file).unwrap().lines().count();
+    let mut h = History::default();
+    h.load(path.clone(), start).unwrap();
+    h.touch(start);
+    h.save(start).unwrap();
+    h.save(start + 1).unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let first = fs::read(&file).unwrap();
+    h.save(start + 2).unwrap();
+    h.save(start + 2).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    assert!(fs::read(&file).unwrap().starts_with(&first));
+    assert_eq!(lines(), 2);
+
+    // An append that was cut off: the next minute starts on its own line.
+    let mut cut = fs::read(&file).unwrap();
+    cut.extend_from_slice(b"{\"minute\":");
+    fs::write(&file, cut).unwrap();
+    h.save(start + 3).unwrap();
+    let mut restored = History::default();
+    restored.load(path.clone(), start + 3).unwrap();
+    assert_eq!((restored.buckets.len(), restored.skipped), (3, 1));
+    // Minutes that were read from a file are not written again.
+    let before = fs::read(&file).unwrap();
+    restored.save(start + 3).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // Old minutes leave memory. Their file goes when the whole day is old.
+    restored.save(start + 1 + WEEK).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(restored.buckets.keys().all(|&m| m > start + 1));
+    restored.save(start + 1440 + WEEK).unwrap();
+    assert!(!file.exists());
+    fs::remove_dir_all(path).unwrap();
+}
