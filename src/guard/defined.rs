@@ -665,6 +665,11 @@ mod tests {
             let text = format!("if a; then\n  function f {{\n{body}\tsudo x\n  }}\nfi\n");
             assert_eq!(risky_functions(&text), ["f"], "{body}");
         }
+        // rush cannot parse these
+        for body in ["\techo $'a\\'\n}\n\n'\n", "\tcat <<'E'\n}\n\nE\n"] {
+            let text = format!("f () {{\n\tx=(\n1\n)\n{body}\tsudo x\n}}\ng () {{\n\ttrue\n}}\n");
+            assert_eq!(risky_functions(&text), ["f"], "{body}");
+        }
         for next in ["if a; then\n", "[ -n x ] && true\n", "\n", "# x\n", ""] {
             for (start, end) in [("", "}"), ("  ", "  }")] {
                 let text = format!(

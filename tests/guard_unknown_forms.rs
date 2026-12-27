@@ -504,6 +504,8 @@ fn an_index_that_is_read_again_is_checked() {
         "typeset 'a[(e)\\]$(sudo true)]=1'",
         "read 'a[\"]\"$(sudo true)]' <<< 1",
         "a=1; read 'a[\\[]$(sudo true)]' <<< 1",
+        r"read 'a[\\\]$(sudo true)]' <<< 1",
+        r#"read 'a[\"x"]"$(sudo true)]' <<< 1"#,
         "printf '%ld\\n' 'path[$(sudo true)]'",
         "printf '%q%lld\\n' a 'path[$(sudo true)]'",
         "print -f%d 'path[$(sudo true)]'",
