@@ -751,6 +751,21 @@ pub fn connect_unix_stream(path: &Path, timeout_ms: i32) -> Result<i32, String> 
         return Err(format!("socket failed: {}", sys::strerror(sys::errno())));
     }
     sys::set_cloexec(fd);
+    // A daemon that stops can close the socket before the request is written. The write
+    // then fails, and the signal would end the command.
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of_val(&on) as libc::socklen_t,
+            );
+        }
+    }
     if timeout_ms > 0 {
         let tv = libc::timeval {
             tv_sec: (timeout_ms / 1000) as libc::time_t,
