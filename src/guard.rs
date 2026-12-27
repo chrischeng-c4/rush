@@ -2800,6 +2800,7 @@ impl<'a> Guard<'a> {
             }
         }
         match (reading_shell(words), input) {
+            (Some(_), Input::Pipe) if defined::inside() => Verdict::Allow,
             (Some(name), Input::Pipe) => Verdict::Deny(format!(
                 "`{name}' runs what the pipe gives it; the guard cannot check it"
             )),

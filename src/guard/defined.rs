@@ -4,7 +4,7 @@
 
 use super::{parse_any, text_commands, Guard, List, Verdict, Words};
 use crate::agent::unquote_value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 enum Definition {
@@ -24,6 +24,13 @@ struct Known {
 
 thread_local! {
     static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A definition is judged. What a pipe gives a shell there is known only when it runs, and
+/// that is no reason to deny it: `nvm` does it for each version.
+pub(super) fn inside() -> bool {
+    INSIDE.get()
 }
 
 /// The judgements in `judge` know the definitions of the snapshot with this text.
@@ -178,7 +185,10 @@ impl Guard<'_> {
                 return v;
             };
             for text in texts {
-                v = v.join(match self.definition(&text) {
+                INSIDE.set(true);
+                let judged = self.definition(&text);
+                INSIDE.set(false);
+                v = v.join(match judged {
                     Verdict::Deny(why) | Verdict::Runtime(why) => {
                         Verdict::Deny(format!("{why} (in a function of the shell snapshot)"))
                     }
