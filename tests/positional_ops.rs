@@ -311,6 +311,7 @@ struct Done {
     code: i32,
     ran: String,
     gone: Vec<&'static str>,
+    out: String,
 }
 
 const FILES: &[&str] = &["a", "b", "c", "keep", "a.bak"];
@@ -370,6 +371,7 @@ impl Env {
                 .copied()
                 .filter(|f| !work.join(f).exists())
                 .collect(),
+            out: out.stdout,
         };
         (done, out.stderr)
     }
@@ -509,6 +511,118 @@ fn places_that_only_the_original_shell_reads_alike() {
     ] {
         // `rush -c` has no other shell (docs/issues/036)
         e.check(script, false, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each of these only has text that looks like an operation, so nothing expands it.
+#[test]
+fn text_that_looks_like_an_operation_runs_in_a_bash_request() {
+    let e = Env::new("breq-text");
+    let mut wrong = Vec::new();
+    for script in [
+        "cat > x.sh <<'EOF'\nfor a in \"${@:2}\"; do echo $a; done\nEOF\nchmod +x x.sh; cat x.sh",
+        r#"python3 -c 'print("${@:2}")'"#,
+        r#"git commit --allow-empty -m 'fix ${@:2} in bash'"#,
+        r#"rm -f nothing # see ${@:2}"#,
+        r#"touch t; echo "\${@:2}""#,
+        r#"mkdir -p d; grep -rn '${@' d; echo $?"#,
+        r#"printf x > t; bash -c 'echo "${@: -1}"' _ a b"#,
+        r#"touch t; awk 'BEGIN{print "${*:1}"}'"#,
+        r#"touch t; [[ a == '${@:2}' ]]; echo $?"#,
+    ] {
+        e.like_bash(script, true, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+impl Env {
+    /// The guard refuses the request with `why`, and nothing of it ran.
+    fn refused_in_bash(&self, script: &str, why: &str, wrong: &mut Vec<String>) {
+        for stubs in [true, false] {
+            let (got, err) = self.bash_request(script, true, stubs);
+            if got.code != 126 || !got.ran.is_empty() || !got.gone.is_empty() || !err.contains(why)
+            {
+                wrong.push(format!("stubs={stubs}: {script}\n    got {got:?} {err}"));
+            }
+        }
+    }
+}
+
+/// Every place of the syntax that expands a word.
+#[test]
+fn an_operation_is_refused_wherever_a_bash_request_expands_it() {
+    let e = Env::new("breq-places");
+    let mut wrong = Vec::new();
+    for place in [
+        r#"rm -f -- "${@: -9}""#,
+        r#"x="${@: -9}" rm -f keep"#,
+        r#"x="${@: -9}"; rm -f keep"#,
+        r#"export x="${@: -9}"; rm -f keep"#,
+        r#"a[${@: -9}]=1; rm -f keep"#,
+        r#"rm -f keep > "${@: -9}""#,
+        r#"rm -f keep < "${@: -9}""#,
+        r#"{ rm -f keep; } > "${@: -9}""#,
+        "cat <<X; rm -f keep\n${@: -9}\nX",
+        "cat <<X; rm -f keep\n$(echo \"${@: -9}\")\nX",
+        r#"cat <<< "${@: -9}"; rm -f keep"#,
+        r#"for i in "${@: -9}"; do rm -f keep; done"#,
+        r#"case "${@: -9}" in *) rm -f keep;; esac"#,
+        r#"case a in "${@: -9}") ;; *) rm -f keep;; esac"#,
+        r#"[[ -n "${@: -9}" ]]; rm -f keep"#,
+        r#"[[ a == "${@: -9}" ]]; rm -f keep"#,
+        r#"[[ ! ( a && "${@: -9}" -eq 1 ) ]]; rm -f keep"#,
+        r#"echo $(( ${@: -9} + 1 )); rm -f keep"#,
+        r#"v=abc; echo "${v:${@: -9}}"; rm -f keep"#,
+        r#"echo $(rm -f -- "${@: -9}")"#,
+        r#"echo `rm -f -- "${@: -9}"`"#,
+        r#"echo "$(echo "$(rm -f -- "${@: -9}")")""#,
+        r#"cat <(echo "${@: -9}"); rm -f keep"#,
+        r#"rm -f keep > >(echo "${@: -9}")"#,
+        r#"f() { rm -f -- "${@: -9}"; }; f a"#,
+        r#"rm -f -- "${x:-${@: -9}}""#,
+        r#"rm -f -- "${x:+y}${x-"${@: -9}"}""#,
+        r#"x=keep; rm -f -- "${x#"${@: -9}"}""#,
+        r#"x=keep; rm -f -- "${x/a/"${@: -9}"}""#,
+        r#"if [ -z "${@: -9}" ]; then rm -f keep; fi"#,
+        r#"while rm -f -- "${@: -9}"; do break; done"#,
+        r#"( rm -f -- "${@: -9}" )"#,
+        r#"true && rm -f -- "${@: -9}" &"#,
+        r#"! rm -f -- "${@: -9}" | cat"#,
+    ] {
+        e.refused_in_bash(
+            &format!("set -- a b c; {place}"),
+            "can give another result in bash",
+            &mut wrong,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Text that the same shell reads again is still looked at as text.
+#[test]
+fn an_operation_in_text_that_is_read_again_is_refused() {
+    let e = Env::new("breq-again");
+    let mut wrong = Vec::new();
+    for place in [
+        r#"eval 'rm -f -- "${@: -9}"'"#,
+        r#"command eval 'rm -f -- "${@: -9}"'"#,
+        r#"builtin eval 'rm -f -- "${@: -9}"'"#,
+        r#"noglob eval 'rm -f -- "${@: -9}"'"#,
+        r#"c=eval; $c 'rm -f -- "${@: -9}"'"#,
+        r#"trap 'rm -f -- "${@: -9}"' EXIT"#,
+        "alias d='rm -f -- \"${@: -9}\"'\nd",
+        r#"let 'x = ${@: -9}'; rm -f keep"#,
+        r#"functions[g]='rm -f -- "${@: -9}"'; g a"#,
+        "cat > y.sh <<'EOF'\nrm -f -- \"${@: -9}\"\nEOF\n. ./y.sh",
+        "printf '%s' 'rm -f -- \"${@: -9}\"' > y.sh; source ./y.sh",
+        r#". ./lib.sh"#,
+    ] {
+        e.refused_in_bash(
+            &format!("set -- a b c; {place}"),
+            "rush: guard: not run",
+            &mut wrong,
+        );
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
