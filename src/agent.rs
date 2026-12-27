@@ -24,6 +24,7 @@
 //! `RUSH_AGENT_TRACE=<file>` appends one line for each call: the route and the reason.
 
 use crate::agent_grep;
+use crate::agent_reads::{self, PositionalOps};
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::ipc::Layer;
@@ -3054,7 +3055,7 @@ impl Check<'_> {
             }
         };
         if self.of_bash {
-            if let Err(r) = check_alike_in_bash(&src, Some(&prog)) {
+            if let Err(r) = check_alike_text(&src, &prog) {
                 *self.guard_denied.borrow_mut() = Some(r.clone());
                 return Err(r);
             }
@@ -5199,16 +5200,20 @@ fn check_positional_braces(w: &[Part]) -> Reason {
 }
 
 /// The text of each operation on `$@` and `$*` starts like this.
-fn positional_op_starts(text: &str) -> usize {
+pub(crate) fn positional_op_starts(text: &str) -> usize {
     // a backslash at the end of a line joins it with the next one
-    let joined;
-    let text = match text.contains("\\\n") {
-        true => {
-            joined = text.replace("\\\n", "");
-            &joined
-        }
-        false => text,
-    };
+    match text.contains("\\\n") {
+        true => starts_in_line(&text.replace("\\\n", "")),
+        false => starts_in_line(text),
+    }
+}
+
+/// True if a backslash at the end of a line is inside the start of an operation.
+fn split_by_a_line_end(text: &str) -> bool {
+    text.contains("\\\n") && positional_op_starts(text) != starts_in_line(text)
+}
+
+fn starts_in_line(text: &str) -> usize {
     ["${@", "${*"]
         .iter()
         .flat_map(|start| text.match_indices(start))
@@ -5254,10 +5259,31 @@ fn is_alike_word(w: &Word, ifs: bool) -> bool {
     }
 }
 
-/// A request of bash that runs with the rules of zsh: each operation on `$@` and `$*`
-/// in `text` has to be a whole argument that both shells expand alike. `prog`: the
+/// A request of bash that runs with the rules of zsh: what it expands of the operations
+/// on `$@` and `$*` has to be whole arguments that both shells expand alike. `prog`: the
 /// parsed text, if it can be parsed.
 fn check_alike_in_bash(text: &str, prog: Option<&Program>) -> Reason {
+    if positional_op_starts(text) == 0 {
+        return Ok(());
+    }
+    let Some(prog) = prog else {
+        return refuse_positional_op();
+    };
+    let ifs = names_ifs(text);
+    // zsh joins the lines of `$\` and `{@}`, and the parser does not
+    if split_by_a_line_end(text) {
+        return check_alike_text(text, prog);
+    }
+    match agent_reads::positional_ops(prog, &|w| is_alike_word(w, ifs)) {
+        PositionalOps::Alike => Ok(()),
+        PositionalOps::Expanded => refuse_positional_op(),
+        PositionalOps::ReadAgain => check_alike_text(text, prog),
+    }
+}
+
+/// The same for text that a shell can read more than once, such as a sourced file:
+/// every operation in the text has to be such an argument.
+fn check_alike_text(text: &str, prog: &Program) -> Reason {
     let ops = positional_op_starts(text);
     if ops == 0 {
         return Ok(());
@@ -5265,16 +5291,18 @@ fn check_alike_in_bash(text: &str, prog: Option<&Program>) -> Reason {
     let ifs = names_ifs(text);
     // one command can be visited twice, so the words are told apart by their address
     let mut alike = HashSet::new();
-    if let Some(prog) = prog {
-        guard::any_simple(prog, &mut |words, _| {
-            let found = words.iter().filter(|w| is_alike_word(w, ifs));
-            alike.extend(found.map(std::ptr::from_ref));
-            false
-        });
-    }
+    guard::any_simple(prog, &mut |words, _| {
+        let found = words.iter().filter(|w| is_alike_word(w, ifs));
+        alike.extend(found.map(std::ptr::from_ref));
+        false
+    });
     if alike.len() == ops {
         return Ok(());
     }
+    refuse_positional_op()
+}
+
+fn refuse_positional_op() -> Reason {
     Err(
         "an operation on `$@' or `$*' can give another result in bash, and this command \
          runs with the rules of zsh; use `shift' and \"$@\", or name the arguments"

@@ -4,6 +4,8 @@
 //! the same way as with zsh. Every node of the syntax is looked at, and each `match` and
 //! pattern names all cases and fields, so that a new one does not compile until it is
 //! looked at. What is not known to only read counts as able to delete.
+//!
+//! The same walk finds the operations on `$@` and `$*` that a request expands (issue 350).
 
 use crate::ast::*;
 use crate::guard::{literal, looks_at};
@@ -26,8 +28,55 @@ pub fn only_reads(programs: &[&Program]) -> bool {
     !reads.other && reads.unset.is_disjoint(&reads.functions)
 }
 
+/// What a request does with the operations on `$@` and `$*`.
+pub enum PositionalOps {
+    /// Nothing expands one, apart from the words that `alike` accepts.
+    Alike,
+    /// One is expanded.
+    Expanded,
+    /// The same shell can read text of the request again, so its words do not tell.
+    ReadAgain,
+}
+
+/// `alike` accepts an argument of a command that may have such an operation.
+pub fn positional_ops(prog: &Program, alike: &dyn Fn(&Word) -> bool) -> PositionalOps {
+    let mut reads = Reads {
+        alike: Some(alike),
+        ..Reads::default()
+    };
+    reads.program(prog, true);
+    match (reads.read_again, reads.expanded) {
+        (true, _) => PositionalOps::ReadAgain,
+        (false, true) => PositionalOps::Expanded,
+        (false, false) => PositionalOps::Alike,
+    }
+}
+
+/// Builtins that read an argument again as code or as arithmetic.
+const READ_AGAIN: &[&str] = &[
+    "eval", "trap", "alias", ".", "source", "emulate", "fc", "let",
+];
+
+/// Words before the name of a command.
+const BEFORE_A_NAME: &[&str] = &[
+    "command",
+    "builtin",
+    "noglob",
+    "nocorrect",
+    "exec",
+    "time",
+    "coproc",
+    "-",
+    "!",
+];
+
 #[derive(Default)]
-struct Reads {
+struct Reads<'a> {
+    alike: Option<&'a dyn Fn(&Word) -> bool>,
+    /// An operation on `$@` or `$*` is expanded outside an accepted word.
+    expanded: bool,
+    /// Text of the request can be read again by the same shell.
+    read_again: bool,
     /// Something was seen that is not known to only read.
     other: bool,
     /// All names of functions of the request.
@@ -37,7 +86,7 @@ struct Reads {
     unset: HashSet<String>,
 }
 
-impl Reads {
+impl Reads<'_> {
     /// `top` is true for the program of a request, where a definition always happens.
     fn program(&mut self, prog: &Program, top: bool) {
         let Program { items } = prog;
@@ -128,9 +177,15 @@ impl Reads {
         match expr {
             CondExpr::Word(w) | CondExpr::Unary(_, w) => self.word(w),
             // `-eq` and the like evaluate both as arithmetic
-            CondExpr::Binary(a, _, b) => {
-                self.arithmetic(a);
-                self.arithmetic(b);
+            CondExpr::Binary(a, op, b) => {
+                if matches!(&**op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
+                    self.arithmetic(a);
+                    self.arithmetic(b);
+                } else {
+                    self.other |= sets_path(a) || sets_path(b);
+                    self.word(a);
+                    self.word(b);
+                }
             }
             CondExpr::Not(a) => self.cond(a),
             CondExpr::And(a, b) | CondExpr::Or(a, b) => {
@@ -168,6 +223,7 @@ impl Reads {
 
     /// A name that gets a value. `PATH` decides what a name runs.
     fn name(&mut self, name: &str) {
+        self.read_again |= defines_code(name);
         self.other |= name.split(['+', '[', '=']).next() == Some("PATH");
         self.subscript(name);
         self.text(name);
@@ -175,14 +231,19 @@ impl Reads {
 
     /// The subscript of a name is arithmetic, which can set `PATH`.
     fn subscript(&mut self, name: &str) {
-        self.other |= name
-            .split_once('[')
-            .is_some_and(|(_, subscript)| subscript.contains("PATH"));
+        let Some((array, subscript)) = name.split_once('[') else {
+            return;
+        };
+        self.other |= subscript.contains("PATH");
+        // the parser keeps a subscript as text
+        self.expanded |= crate::agent::positional_op_starts(subscript) > 0;
+        self.read_again |= defines_code(array);
     }
 
     /// Words that bash evaluates as arithmetic.
     fn arithmetic(&mut self, parts: &[Part]) {
         self.other |= sets_path(parts);
+        self.expanded |= quotes_positional_op(parts);
         self.word(parts);
     }
 
@@ -214,6 +275,8 @@ impl Reads {
         } = pe;
         self.subscript(name);
         self.text(name);
+        self.expanded |=
+            matches!(&**name, "@" | "*") && !matches!(op, ParamOp::Plain | ParamOp::Length);
         match op {
             ParamOp::Assign { colon: _, word } => {
                 self.name(name);
@@ -254,7 +317,12 @@ impl Reads {
             self.name(name);
             self.word(value);
         }
-        words.iter().for_each(|w| self.word(w));
+        for word in words {
+            if !self.alike.is_some_and(|alike| alike(word)) {
+                self.word(word);
+            }
+        }
+        self.read_again |= reads_again(words);
         redirs.iter().for_each(|r| self.redirect(r));
         // `command` and `builtin` only name what follows, and never a function
         let named = words
@@ -316,6 +384,43 @@ impl Reads {
             _ => {}
         }
     }
+}
+
+/// True if the command reads text again, or has a name that is not written here.
+fn reads_again(words: &[Word]) -> bool {
+    let mut flags = false;
+    for word in words {
+        let Some(name) = literal(word) else {
+            return true;
+        };
+        if name
+            .split_once('[')
+            .is_some_and(|(array, _)| defines_code(array))
+        {
+            return true;
+        }
+        if BEFORE_A_NAME.contains(&&*name) {
+            flags = true;
+        } else if !(flags && name.starts_with('-')) {
+            return READ_AGAIN.contains(&&*name);
+        }
+    }
+    false
+}
+
+/// zsh makes a function or an alias from the value of such a name.
+fn defines_code(name: &str) -> bool {
+    let name = name.trim_end_matches('+');
+    name.ends_with("functions") || name.ends_with("aliases")
+}
+
+/// Arithmetic reads quoted text again.
+fn quotes_positional_op(parts: &[Part]) -> bool {
+    parts.iter().any(|part| match part {
+        Part::Lit(s) | Part::Quoted(s) => crate::agent::positional_op_starts(s) > 0,
+        Part::DQ(inner) | Part::Arith(inner) => quotes_positional_op(inner),
+        Part::Param(_) | Part::CmdSub(_) | Part::Tilde(_) => false,
+    })
 }
 
 /// True if the text of the words names `PATH`.

@@ -589,6 +589,14 @@ fn an_operation_is_refused_wherever_a_bash_request_expands_it() {
         r#"( rm -f -- "${@: -9}" )"#,
         r#"true && rm -f -- "${@: -9}" &"#,
         r#"! rm -f -- "${@: -9}" | cat"#,
+        // places where quotes and line ends do not make text
+        r#"rm -f -- "${x:-'${@: -9}'}""#,
+        r#"echo "${x-'$(rm -f -- "${@: -9}")'}""#,
+        r#"echo $[ ${@: -9} + 1 ]; rm -f keep"#,
+        "rm -f -- \"${\\\n@: -9}\"",
+        "cat <<X; rm -f keep\n$\\\n{@: -9}\nX",
+        "cat <<-X; rm -f keep\n\t${@: -9}\n\tX",
+        r#"echo "`echo \"${@: -9}\"`"; rm -f keep"#,
     ] {
         e.refused_in_bash(
             &format!("set -- a b c; {place}"),
