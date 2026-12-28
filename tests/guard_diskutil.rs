@@ -217,3 +217,27 @@ fn the_other_rules_are_the_same() {
     assert_eq!(seen.code, Some(126), "{}", seen.stderr);
     assert_eq!(env.sb.stand_ins.log(), "");
 }
+
+/// A program that writes into a command string can change the verb after the guard read it.
+#[test]
+fn a_string_that_another_program_completes_is_denied() {
+    let env = Env::new("diskutil-rewritten");
+    env.denied(&[
+        "echo eraseDisk | xargs -I list sh -c 'diskutil list rush-no-such-disk'",
+        "echo eraseDisk | xargs -Ilist zsh -c 'diskutil list rush-no-such-disk'",
+        "echo lx | xargs -I ist bash -c 'diskutil list rush-no-such-disk'",
+        "echo eraseDisk | xargs -I info sh -c \"sh -c 'diskutil info -all'\"",
+        "echo eraseDisk | xargs -I list env -S 'diskutil list rush-no-such-disk'",
+        "X=xargs; echo eraseDisk | $X -I list sh -c 'diskutil list rush-no-such-disk'",
+        "sh -c \"echo eraseDisk | xargs -I list sh -c 'diskutil list rush-no-such-disk'\"",
+        "find . -maxdepth 0 -exec sh -c 'diskutil info {}' ';'",
+    ]);
+    runs(
+        &env,
+        &ENTRIES,
+        &[(
+            "diskutil list | xargs echo >/dev/null",
+            "RAN diskutil list\n",
+        )],
+    );
+}
