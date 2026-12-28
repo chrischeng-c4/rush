@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -82,6 +84,16 @@ struct Pty {
 
 impl Pty {
     fn spawn(dir: &Path, extra_env: &[(&str, &str)], no_rc: bool) -> Self {
+        Self::spawn_args(dir, &[], extra_env, &[], no_rc)
+    }
+
+    fn spawn_args(
+        dir: &Path,
+        rush_args: &[&str],
+        extra_env: &[(&str, &str)],
+        raw_env: &[(&str, &OsStr)],
+        no_rc: bool,
+    ) -> Self {
         let (mut master, mut slave) = (0, 0);
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_col = 120;
@@ -101,6 +113,7 @@ impl Pty {
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         let mut c = common::command(RUSH);
+        c.args(rush_args);
         unsafe {
             c.pre_exec(move || {
                 if libc::login_tty(slave) != 0 {
@@ -118,6 +131,9 @@ impl Pty {
             c.env("RUSH_NO_RC", "1");
         }
         for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        for (k, v) in raw_env {
             c.env(k, v);
         }
         let child = c.spawn().unwrap();
@@ -1036,4 +1052,281 @@ fn once_flags_validation_rejects_whole_value() {
             "case {label} should reject whole RUSTERM_AGENT_ARGS"
         );
     }
+}
+
+#[test]
+fn json_pua_u10fe80_range_delivered_as_exact_utf8_and_matched_in_options() {
+    // 1) JSON surrogate escapes \udbff\ude80 (U+10FE80 -> F4 8F BA 80) and
+    //    \udbff\udeff (U+10FEFF -> F4 8F BB BF) in args & more.args must be
+    //    delivered as exact 4-byte UTF-8, NOT corrupted into 0x80 / 0xFF by sys::cstr.
+    let d = TempDir::new("pua-utf8");
+    let recorder = format!(
+        "#!/bin/sh\nidx=0\nfor a in \"$@\"; do\n  idx=$((idx + 1))\n  printf '%s' \"$a\" > \"{dir}/arg.$idx\"\ndone\nprintf '%s\\n' \"$idx\" >> \"{dir}/counts\"\n",
+        dir = d.path.display()
+    );
+    d.write("codex", &recorder);
+    let mut perm = std::fs::metadata(d.path.join("codex"))
+        .unwrap()
+        .permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(d.path.join("codex"), perm).unwrap();
+
+    let json = r#"{"codex":{"args":["\udbff\ude80"],"more":{"args":["\udbff\udeff"],"unless":["\udbff\ude80"]},"values":["-c"]}}"#;
+    let path = d.test_path();
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", path.as_str()), ("RUSTERM_AGENT_ARGS", json)],
+    ]
+    .concat();
+    let _ = run_interactive(&d, &vars, &["codex"], true);
+    assert_eq!(
+        std::fs::read(d.path.join("arg.1")).unwrap(),
+        vec![0xF4, 0x8F, 0xBA, 0x80],
+        "\\udbff\\ude80 must deliver exact UTF-8 bytes F4 8F BA 80"
+    );
+    assert_eq!(
+        std::fs::read(d.path.join("arg.2")).unwrap(),
+        vec![0xF4, 0x8F, 0xBB, 0xBF],
+        "\\udbff\\udeff must deliver exact UTF-8 bytes F4 8F BB BF"
+    );
+
+    // 2) Literal UTF-8 U+10FE80 in env var RUSTERM_AGENT_ARGS AND in user argv
+    //    option value must round-trip and match `more.unless`.
+    let d2 = TempDir::new("pua-literal-match");
+    d2.add_recorder("codex");
+    let lit_u10fe80 = "\u{10fe80}";
+    let json2 = format!(
+        r#"{{"codex":{{"args":["{lit_u10fe80}"],"more":{{"args":["--extra"],"unless":["{lit_u10fe80}"]}},"values":["-c"]}}}}"#
+    );
+    let path2 = d2.test_path();
+    let vars2 = [
+        &NEW_TAB[..],
+        &[("PATH", path2.as_str()), ("RUSTERM_AGENT_ARGS", &json2)],
+    ]
+    .concat();
+    let line_match = format!("codex -c '{lit_u10fe80}tail'");
+    let calls2 = run_interactive(&d2, &vars2, &["codex", &line_match], true);
+    assert_eq!(
+        calls2.as_bytes(),
+        format!("codex:<{lit_u10fe80}><--extra>\ncodex:<{lit_u10fe80}><-c><{lit_u10fe80}tail>\n")
+            .as_bytes(),
+        "literal U+10FE80 must round-trip and match more.unless"
+    );
+
+    // 3) Invalid UTF-8 byte (0xFF) in RUSTERM_AGENT_ARGS env var ignores whole value.
+    let d3 = TempDir::new("non-utf8-env");
+    d3.add_recorder("agy");
+    let path3 = d3.test_path();
+    let vars3 = [&NEW_TAB[..], &[("PATH", path3.as_str())]].concat();
+    let bad_env = OsStr::from_bytes(b"{\"agy\":{\"args\":[\"\xff\"]}}");
+    let mut p = Pty::spawn_args(
+        &d3.path,
+        &[],
+        &vars3,
+        &[("RUSTERM_AGENT_ARGS", bad_env)],
+        true,
+    );
+    p.send("agy\r");
+    p.expect(READY);
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+    assert_eq!(
+        std::fs::read_to_string(d3.path.join("calls")).unwrap(),
+        "agy:<>\n"
+    );
+}
+
+#[test]
+fn cross_program_invalid_json_ignores_whole_value() {
+    let cases: [(&str, &str); 5] = [
+        (
+            "words-leading-zero-sibling",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-a"],"commands":{"r":{"words":01}}}}"#,
+        ),
+        (
+            "bad-type-sibling",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-a"],"task":"true"}}"#,
+        ),
+        (
+            "over-limit-sibling",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-a"],"commands":{"r":{"words":9}}}}"#,
+        ),
+        (
+            "dup-key-sibling",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-a"],"args":["-b"]}}"#,
+        ),
+        (
+            "bad-cmd-name-sibling",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-a"],"commands":{"Bad":{}}}}"#,
+        ),
+    ];
+    for (label, json) in cases {
+        let d = TempDir::new(&format!("cross-{label}"));
+        d.add_recorder("agy");
+        d.add_recorder("codex");
+        let path = d.test_path();
+        let vars = [
+            &NEW_TAB[..],
+            &[("PATH", path.as_str()), ("RUSTERM_AGENT_ARGS", json)],
+        ]
+        .concat();
+        let calls = run_interactive(&d, &vars, &["agy", "codex"], true);
+        assert_eq!(
+            calls, "agy:<>\ncodex:<>\n",
+            "cross-program case {label} must ignore whole RUSTERM_AGENT_ARGS"
+        );
+    }
+}
+
+#[test]
+fn login_interactive_pty_reads_profile_and_keeps_initial_rules() {
+    let d = TempDir::new("login-profile");
+    d.add_recorder("agy");
+    d.add_recorder("claude");
+    let fake_path = d.test_path();
+    d.write(
+        ".rush_profile",
+        &format!(
+            "export PATH='{fake_path}'\nexport RUSTERM_AGENT_ARGS='{{\"agy\":{{\"args\":[\"--from-profile\"]}}}}'\nexport RUSTERM_START_HOOK=off\necho ok > \"{}/profile_ran\"\n",
+            d.path.display()
+        ),
+    );
+    d.write(
+        ".rushrc",
+        &format!(
+            "export PATH='{fake_path}'\nexport RUSTERM_AGENT_ARGS='{{\"agy\":{{\"args\":[\"--from-rc\"]}}}}'\nexport RUSTERM_START_HOOK=999\necho ok > \"{}/rc_ran\"\n",
+            d.path.display()
+        ),
+    );
+    let init_args = r#"{"agy":{"args":["--from-init"]}}"#;
+    let vars = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", fake_path.as_str()),
+            ("RUSTERM_AGENT_ARGS", init_args),
+            ("RUSTERM_START_HOOK", "7"),
+            ("RUSTERM_CLAUDE_SETTINGS", "{}"),
+        ],
+    ]
+    .concat();
+    let mut p = Pty::spawn_args(&d.path, &["-l"], &vars, &[], false);
+    for line in ["agy", "claude"] {
+        p.send(&format!("{line}\r"));
+        p.expect(READY);
+    }
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+    assert!(
+        d.path.join("profile_ran").exists(),
+        ".rush_profile must run"
+    );
+    assert!(d.path.join("rc_ran").exists(), ".rushrc must run");
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("calls")).unwrap(),
+        "agy:<--from-init>\nclaude:<--settings><{}>\n"
+    );
+}
+
+#[test]
+fn non_interactive_modes_inheriting_tty_do_not_inject() {
+    let d = TempDir::new("non-interactive-tty");
+    let script = format!(
+        "#!/bin/sh\ntty_ok=0\nif [ -t 0 ] && [ -t 1 ]; then tty_ok=1; fi\nprintf 'agy:tty=%s:' \"$tty_ok\" >> \"{dir}/calls\"\nprintf '<%s>' \"$@\" >> \"{dir}/calls\"\nprintf '\\n' >> \"{dir}/calls\"\n",
+        dir = d.path.display()
+    );
+    d.write("agy", &script);
+    let mut perm = std::fs::metadata(d.path.join("agy")).unwrap().permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(d.path.join("agy"), perm).unwrap();
+    d.write("run.sh", "agy\n");
+    let zsh_shim = d.path.join("zsh");
+    std::os::unix::fs::symlink(RUSH, &zsh_shim).unwrap();
+
+    let path = d.test_path();
+    let init_args = r#"{"agy":{"args":["--must-not-inject"]}}"#;
+    let modes: [(&Path, &[&str]); 4] = [
+        (Path::new(RUSH), &["-c", "agy"]),
+        (Path::new(RUSH), &["run.sh"]),
+        (zsh_shim.as_path(), &["-c", "agy"]),
+        (Path::new(RUSH), &["--agent-prefix", "zsh -c 'agy'"]),
+    ];
+
+    for (bin, args) in modes {
+        let (mut master, mut slave) = (0, 0);
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        ws.ws_col = 120;
+        ws.ws_row = 24;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::addr_of_mut!(ws),
+                )
+            },
+            0
+        );
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let mut c = common::command(bin);
+        c.args(args)
+            .current_dir(&d.path)
+            .env("HOME", &d.path)
+            .env("PWD", &d.path)
+            .env("PATH", &path)
+            .env("RUSTERM_AGENT_ARGS", init_args)
+            .env("RUSTERM_START_HOOK", "7")
+            .envs(NEW_TAB);
+        unsafe {
+            c.pre_exec(move || {
+                if libc::login_tty(slave) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = Some(c.spawn().unwrap());
+        unsafe {
+            libc::close(slave);
+        }
+        let start = Instant::now();
+        let mut buf = [0u8; 4096];
+        let status = loop {
+            if let Some(ch) = child.as_mut() {
+                if let Ok(Some(st)) = ch.try_wait() {
+                    child = None;
+                    break st;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "non-interactive TTY child timed out: {bin:?} {args:?}"
+            );
+            let mut pfd = libc::pollfd {
+                fd: master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pfd, 1, 20) } > 0 {
+                let _ = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+            }
+        };
+        unsafe {
+            libc::close(master);
+        }
+        if let Some(mut ch) = child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        assert!(status.success(), "bin={bin:?} args={args:?}");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("calls")).unwrap(),
+        "agy:tty=1:<>\nagy:tty=1:<>\nagy:tty=1:<>\nagy:tty=1:<>\n"
+    );
 }
