@@ -3,7 +3,8 @@
 //!
 //! The rules are those of `cap`'s agent guard (`cap/src/agent_guard.rs`):
 //!
-//! - `sudo`, `doas`, `dd`, `diskutil`, `mkfs*`
+//! - `sudo`, `doas`, `dd`, `mkfs*`
+//! - `diskutil`, except the forms that only read ([`diskutil`])
 //! - `rm`, `rmdir`, `unlink` with a target that is not below the Git root of the
 //!   current directory (the root itself is not below it)
 //! - `find -delete`
@@ -195,6 +196,52 @@ fn always_denied(program: &str) -> Option<String> {
         p if p.starts_with("mkfs") => Some(format!("`{p}' creates a file system")),
         _ => None,
     }
+}
+
+/// The verbs of `diskutil` that only read, each with the options that `man diskutil` gives
+/// for it. Aliases such as `information` or `ap` are not in the list.
+const DISKUTIL_READS: &[(&[&str], &[&str])] = &[
+    (&["list"], &["-plist"]),
+    (&["info"], &["-plist", "-all"]),
+    (&["apfs", "list"], &["-plist"]),
+    (&["apfs", "listSnapshots"], &["-plist"]),
+];
+
+/// The words of the verbs of [`DISKUTIL_READS`].
+fn is_diskutil_verb(word: &str) -> bool {
+    DISKUTIL_READS.iter().any(|(verb, _)| verb.contains(&word))
+}
+
+/// `diskutil` is denied, but for the verbs that only read, written out in front. The words
+/// after the verb are the devices and options of it. `indirect`: another program gives
+/// some of the words.
+fn diskutil(args: Words, indirect: bool) -> Verdict {
+    let written = |verb: &[&str]| {
+        args.len() >= verb.len() && verb.iter().zip(args).all(|(v, a)| a.as_deref() == Some(*v))
+    };
+    let read = DISKUTIL_READS.iter().find(|(verb, _)| written(verb));
+    let Some((verb, options)) = read.filter(|_| !indirect) else {
+        return Verdict::Deny(
+            "`diskutil' can destroy data; only `list', `info', `apfs list' and `apfs listSnapshots', written out in front, are let through".into(),
+        );
+    };
+    let mut v = Verdict::Allow;
+    for arg in &args[verb.len()..] {
+        match arg.as_deref() {
+            Some(a) if a.starts_with('-') && !options.contains(&a) => {
+                return Verdict::Deny(format!(
+                    "`diskutil {}' is let through only with the options {}",
+                    verb.join(" "),
+                    options.join(" and ")
+                ));
+            }
+            Some(_) => {}
+            None => {
+                v = Verdict::Runtime("an argument of `diskutil' is known only when it runs".into());
+            }
+        }
+    }
+    v
 }
 
 fn is_remove(program: &str) -> bool {
@@ -1790,6 +1837,9 @@ impl<'a> Guard<'a> {
     }
 
     fn one_program(&self, program: &str, args: Words, wrapped: bool, indirect: bool) -> Verdict {
+        if program == "diskutil" {
+            return diskutil(args, indirect);
+        }
         if let Some(reason) = always_denied(program) {
             return Verdict::Deny(reason);
         }
@@ -3129,6 +3179,17 @@ impl<'a> Guard<'a> {
         let mut v = Verdict::Allow;
         if !self.runtime && !self.trap && pattern_name(source) {
             v = Verdict::Runtime("the command name is a pattern".into());
+        }
+        // `sh -c "diskutil $verb"`: the verb is made when it runs
+        let made = |(w, l): (&Word, &Option<String>)| {
+            l.is_none() && again::text_of(w).to_ascii_lowercase().contains("diskutil")
+        };
+        if source.iter().zip(words).any(made)
+            && words.iter().flatten().any(|w| SHELLS.contains(&base(w)))
+        {
+            return Verdict::Deny(
+                "a command string with `diskutil' in it is made when it runs; write it out".into(),
+            );
         }
         // most programs: no more work than this
         let relevant = match words.first() {

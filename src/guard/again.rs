@@ -128,6 +128,36 @@ fn has_old_arithmetic(parts: &[Part]) -> bool {
     })
 }
 
+/// A zsh global alias of this name replaces a verb of `diskutil` in code that is read
+/// later, or its name is not known.
+fn may_replace_a_verb(name: &str) -> bool {
+    let name = name.trim_matches(['\'', '"']);
+    super::is_diskutil_verb(name) || name.contains(['$', '*', '`'])
+}
+
+/// The denial of a write of `galiases` with such a name, as a key or as an element.
+fn global_alias(array: &str, value: &str) -> Verdict {
+    let base = array.split(['[', '+', '=']).next().unwrap_or(array);
+    if !matches!(base, "galiases" | "dis_galiases") {
+        return Verdict::Allow;
+    }
+    let replaces = match array.split_once('[') {
+        Some((_, key)) => may_replace_a_verb(key.split(']').next().unwrap_or(key)),
+        None => value
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .any(may_replace_a_verb),
+    };
+    if replaces {
+        replaced_verb()
+    } else {
+        Verdict::Allow
+    }
+}
+
+fn replaced_verb() -> Verdict {
+    Verdict::Deny("a global alias would replace a verb of `diskutil'".into())
+}
+
 pub(super) fn text_of(parts: &[Part]) -> String {
     let mut text = String::new();
     action_text(parts, &mut text);
@@ -147,6 +177,9 @@ impl Guard<'_> {
 
     fn value(&self, name: &str, value: &[Part]) -> Verdict {
         let plain = name.trim_end_matches('+');
+        if let v @ Verdict::Deny(_) = global_alias(plain, &text_of(value)) {
+            return v;
+        }
         if is_code_array(plain) && name.contains('[') {
             return match literal(&value.to_vec()) {
                 Some(text) => self.later(&text),
@@ -206,6 +239,7 @@ impl Guard<'_> {
         // zsh: `a['x']=1` is an assignment, and rush takes it for a name
         if name.contains('[') && name != "[" {
             v = v.join(self.index(name, false));
+            v = v.join(global_alias(name, ""));
             if is_code_array(name) {
                 v = v.join(match element_value(&text_of(&source[start])) {
                     Some(text) => self.later(text),
@@ -304,7 +338,11 @@ impl Guard<'_> {
                     Some(sources) => !sources.open.is_empty(),
                     None => self.depth == 0,
                 };
-                for (_, code) in args.iter().filter_map(|a| a.split_once('=')) {
+                let global = args.iter().any(|a| a.starts_with('-') && a.contains('g'));
+                for (name, code) in args.iter().filter_map(|a| a.split_once('=')) {
+                    if global && may_replace_a_verb(name) {
+                        v = v.join(replaced_verb());
+                    }
                     if !in_file {
                         v = v.join(self.later(code));
                     }

@@ -21,6 +21,7 @@
 - 其他子指令、沒有子指令、子指令前面有任何字（包括 `quiet`）。
 - 說明中沒有列在上表的選項。
 - 子指令不是直接寫出的文字：變數、命令替換、萬用字元、大括號展開。
+- 執行時才組成、含有 `diskutil` 的命令字串，例如 `sh -c "diskutil $verb"`。
 - 參數由另一個程式提供（`xargs`、`parallel`、`watch`、`find -exec`），即使子指令寫在前面。
 - 同一段命令定義了名稱是 `list`、`info`、`apfs`、`listSnapshots` 或要到執行時才知道的 zsh global alias（`alias -g`、`galiases`），因為之後的 `eval`、`source` 會把子指令換掉。
 
@@ -45,7 +46,7 @@
 
 ## 列為限制
 
-- 命令名稱本身來自變數（`"$tool" list`）時，只有 rush 自己執行才能判斷：它看到的是展開後的參數，是上表的形式就執行。
+- 命令名稱本身來自變數（`"$tool" list`）時，rush 自己執行才能判斷：它看到的是展開後的參數，是上表的形式就執行。要交給其他 shell 時，文字裡有 `diskutil` 就拒絕。
 - snapshot 中使用者自己的 global alias 不檢查。
 
 ## 驗證

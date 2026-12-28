@@ -153,7 +153,9 @@ fn the_other_rules_are_the_same() {
         "diskutil list; mkfs.ext4 rush-no-such-disk",
         "diskutil list; rm -rf ../../outside",
         "diskutil list; git reset --hard",
-        // a command that only its text can show
-        "\"$rush_unset\"; diskutil list",
     ]);
+    // where only the text can be judged, `diskutil` in it is enough
+    let seen = env.run("agent", "\"$rush_unset\"; diskutil list");
+    assert_eq!(seen.code, Some(126), "{}", seen.stderr);
+    assert_eq!(env.sb.stand_ins.log(), "");
 }
