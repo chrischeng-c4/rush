@@ -205,6 +205,16 @@ fn push_quoted(parts: &mut Word, s: String) {
     }
 }
 
+/// The words of [`Program::mentions_alias`] and [`Program::mentions_xargs`] in a text.
+pub fn mentions(text: &str) -> (bool, bool) {
+    mentions_in(text.as_bytes())
+}
+
+fn mentions_in(text: &[u8]) -> (bool, bool) {
+    let xargs = says(text, b"xargs", b"") || says(text, b"parallel", b"");
+    (says(text, b"alias", b"un"), xargs)
+}
+
 /// `word` in the text, also with quotes or backslashes inside. `but`: letters in front
 /// that make it another word, as in `unalias`; none if empty.
 fn says(text: &[u8], word: &[u8], but: &[u8]) -> bool {
@@ -265,8 +275,7 @@ impl<'a> Parser<'a> {
                 incomplete: true,
             });
         }
-        prog.mentions_alias = says(self.s, b"alias", b"un");
-        prog.mentions_xargs = says(self.s, b"xargs", b"") || says(self.s, b"parallel", b"");
+        (prog.mentions_alias, prog.mentions_xargs) = mentions_in(self.s);
         // from the text, so that no part of the parser can miss one
         if can_have_keys(self.s) {
             prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);

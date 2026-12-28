@@ -1651,6 +1651,13 @@ impl<'a> Guard<'a> {
     fn first(list: List<'a>, unrun: bool) -> Guard<'a> {
         values::reset();
         defined::reset();
+        let (aliases, rewrites) = match list {
+            List::Program(prog) => (prog.mentions_alias, prog.mentions_xargs),
+            // rush cannot read it, and the files that it reads are judged
+            List::Text(text) => parser::mentions(text),
+        };
+        ALIASES.set(aliases);
+        REWRITES.set(rewrites);
         Guard {
             unrun,
             ..Guard::first_within(list, std::env::current_dir().ok())
@@ -4433,8 +4440,6 @@ fn check_as(prog: &Program, unrun: bool) -> Verdict {
 
 fn judge(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
-    ALIASES.set(prog.mentions_alias);
-    REWRITES.set(prog.mentions_xargs);
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));
     g.leaves = leaves_dir(prog);
