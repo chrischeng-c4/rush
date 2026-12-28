@@ -4717,16 +4717,13 @@ struct DialectCheckState {
     braces: Option<&'static str>,
     /// The command has something that only rush checks, when it runs it.
     open: bool,
-    /// The functions that the command has defined before this point, with nothing that
-    /// could keep a definition from running.
-    functions: HashSet<String>,
 }
 
 const OPENS_BLOCK: &str = "`{' starts a block in zsh";
 
-/// The only commands that zsh may get for their braces, apart from `repeat`, `trap` and
-/// the functions that the command defines. Every other program, and every other builtin,
-/// can do what only rush checks when it runs it.
+/// The only commands that zsh may get for their braces, apart from `repeat` and `trap`.
+/// Every other program, and every other builtin, can do what only rush checks when it runs
+/// it. A function of the command is not let through either: `command` skips it.
 const HARMLESS: &[&str] = &["echo", ":", "true", "false", "cat", "rm", "rmdir", "unlink"];
 
 /// Variables of zsh that are not only text: they name programs or are tied to `PATH`.
@@ -4762,7 +4759,9 @@ fn check_open_words(mut words: &[Word], state: &mut DialectCheckState) {
         return;
     }
     let mut name = words.first().and_then(literal);
+    let mut external = false;
     while matches!(name.as_deref(), Some("{" | "}" | "always" | "command")) {
+        external |= name.as_deref() == Some("command");
         words = &words[1..];
         name = words.first().and_then(literal);
     }
@@ -4776,11 +4775,11 @@ fn check_open_words(mut words: &[Word], state: &mut DialectCheckState) {
     let args = &words[1..];
     let fixed = || args.iter().all(|w| literal(w).is_some());
     state.open |= match name.as_str() {
-        "repeat" => !args.first().is_some_and(digits),
-        "trap" => !fixed(),
+        // behind `command` these two are programs
+        "repeat" => external || !args.first().is_some_and(digits),
+        "trap" => external || !fixed(),
         "echo" | ":" | "true" | "false" => false,
-        n if HARMLESS.contains(&n) => !fixed(),
-        n => !state.functions.contains(n),
+        n => !HARMLESS.contains(&n) || !fixed(),
     };
     // a quoted or escaped name of a builtin is not the plain one
     state.open |= !matches!(&first[..], [Part::Lit(_)]);
@@ -4919,20 +4918,12 @@ fn check_dialect_source(
 }
 
 fn check_dialect_prog(prog: &Program, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
-    let functions = state.functions.clone();
     for item in &prog.items {
         check_dialect_pipeline(&item.andor.first, dialect, state)?;
-        // a definition that runs in this shell whatever happens before it
-        if let [Command::FuncDef(name, ..)] = &item.andor.first.cmds[..] {
-            if !item.bg {
-                state.functions.insert(name.clone());
-            }
-        }
         for (_, pl) in &item.andor.rest {
             check_dialect_pipeline(pl, dialect, state)?;
         }
     }
-    state.functions = functions;
     Ok(())
 }
 
