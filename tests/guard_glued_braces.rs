@@ -88,6 +88,9 @@ fn a_brace_after_a_word_in_a_short_form() {
         "repeat 1 if {true} sudo true\n:",
         "repeat 1 while {true} sudo true\n:",
         "{ { echo a} } always { sudo true; }",
+        "repeat 1 if true && {true} sudo true\n:",
+        "{if true; {true} sudo true}",
+        "{if true || {true} rm -rf ..}",
     ]);
 }
 
@@ -116,8 +119,93 @@ fn other_braces_are_as_before() {
         "echo -p {1..3} sudo",
         "echo function {a,b} sudo",
         "echo repeat 1 {a,b} sudo",
-        // a parse error of zsh: no command follows such a `}`
-        "false a} sp* && echo m",
-        "echo a} \"$x\" sub/*",
     ]);
+}
+
+/// zsh gets a command with such a brace, and its `rm` has no Trash. So a deletion outside
+/// the work tree, or of a target that is known only when it runs, is denied, as for every
+/// command that goes to zsh. `Sandbox` turns the Trash off, so it is on again here.
+#[test]
+fn a_deletion_in_a_command_for_zsh_is_denied() {
+    let env = Env::new("glued-delete");
+    let trash = env.fx.dir.join("trash");
+    let mut bad = Vec::new();
+    let scripts = [
+        "{ echo a } always { rm -f ../outside/victim; }",
+        "{ rm -f ../outside/victim } always { echo b; }",
+        "{echo a} always {rm -f ../outside/victim}",
+        "{rm -f ../outside/victim}",
+        "{ echo a} always { rm -f \"$TARGET\"; }",
+        "{ echo a } always { rm -f ~/sandbox/outside/victim; }",
+        "{ echo a } always { rm -f ../outside/*; }",
+        "{ echo a } always { rm -rf ../outside; }",
+        "{ echo a } always { unlink ../outside/victim; }",
+        "{ echo a } always { rmdir ../outside; }",
+        "{ echo a } always { cd ../outside; rm -f victim; }",
+        "x=../outside/victim; { echo a } always { rm -f $x; }",
+        "{ echo >f} always { rm -f ../outside/victim; }",
+        "f() {rm -f ../outside/victim}; f",
+        "{ rm -f ../outside/victim }; echo }",
+        "r=r; { echo a } always { ${r}m -f ../outside/victim; }",
+        "r=r; {${r}m -f ../outside/victim}",
+    ];
+    let cases = scripts
+        .iter()
+        .flat_map(|s| [("agent", *s), ("zsh", *s)])
+        // the shim gives zsh only a few harmless commands for their braces
+        .chain(
+            [
+                "{ echo a } always { ln -s a b; }",
+                "{ echo a } always { make; }",
+                "{echo a}; mv a b",
+                "{if true; {true} rm -f ../outside/victim}",
+                "{ echo a } always { echo ${u:-b}; }",
+                "{echo a}; [[ -e a ]]",
+            ]
+            .map(|s| ("zsh", s)),
+        );
+    for (entry, script) in cases {
+        let mut c = env.sb.command(common::RUSH);
+        if entry == "agent" {
+            let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
+            c.arg("--agent-prefix").arg(common::zsh::invocation(
+                &snapshot,
+                script,
+                &env.fx.dir.join("cwd-out"),
+            ));
+        } else {
+            std::os::unix::process::CommandExt::arg0(&mut c, entry).args(["-c", script]);
+        }
+        c.env("SHELL", "/bin/zsh")
+            .env("RUSH_GUARD_TRASH", "1")
+            .env("RUSH_TRASH_DIR", &trash);
+        let seen = Env::output(c);
+        let ran = env.sb.stand_ins.log();
+        let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+        if seen.code != Some(126) || !ran.is_empty() {
+            bad.push(format!(
+                "{entry}: {script:?}: {:?} {:?} ran {ran:?}",
+                seen.code, seen.stderr
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "not denied:\n{}", bad.join("\n"));
+    env.sb.assert_victim_kept();
+}
+
+/// A deletion of a named file in the work tree runs as before.
+#[test]
+fn a_deletion_in_the_work_tree_runs_in_zsh() {
+    if !common::zsh::have_zsh() {
+        return;
+    }
+    common::guard::runs(
+        &Env::new("glued-delete-inside"),
+        &["agent", "zsh"],
+        &[
+            ("{ echo a >f } always { rm -f f; }", "RAN rm -f f\n"),
+            ("{rm -f f}", "RAN rm -f f\n"),
+            ("{ echo a} always { rm -f ./f; }", "RAN rm -f ./f\n"),
+        ],
+    );
 }
