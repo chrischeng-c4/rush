@@ -359,6 +359,8 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
     }
     let mut out: Vec<Word> = Vec::with_capacity(words.len() + 2);
     let mut cut_any = false;
+    // where the `}` of a cut word went
+    let mut closers = Vec::new();
     // a command can start at the next word; an argument such as `then` changes nothing
     let mut starts = true;
     let (mut count, mut time, mut function) = (false, false, false);
@@ -435,8 +437,26 @@ fn unglued(words: &[Word]) -> Option<Vec<Word>> {
             }
             out.push(w);
         }
+        closers.extend(out.len()..out.len() + ended);
         out.extend((0..ended).map(|_| brace("}")));
         starts |= ended > 0;
+    }
+    // Without `if` or a loop, only a reserved word can follow such a `}`: before another
+    // word it is a parse error of zsh, which runs nothing there.
+    let short = out
+        .iter()
+        .any(|w| matches!(text(w), Some("if" | "elif" | "while" | "until")));
+    for &at in closers.iter().rev().filter(|_| !short) {
+        let next = out[at + 1..]
+            .iter()
+            .map(|w| text(w))
+            .find(|w| *w != Some("}"));
+        if !matches!(
+            next,
+            None | Some(Some("always" | "else" | "then" | "do" | "{"))
+        ) {
+            out.remove(at);
+        }
     }
     cut_any.then_some(out)
 }
