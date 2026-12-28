@@ -526,8 +526,11 @@ fn a_failed_stats_write_is_tried_again() {
     until("state.json", || d.saved(1));
     // Nothing can be renamed onto a folder.
     let stats = d.dir.join("stats.json");
-    fs::remove_file(&stats).unwrap();
-    fs::create_dir(&stats).unwrap();
+    // The daemon writes stats.json after state.json, so it can bring the file back.
+    until("a folder", || {
+        let _ = fs::remove_file(&stats);
+        fs::create_dir(&stats).is_ok()
+    });
     d.call("b", 2);
     pause();
     let checkpoint = inode(d.dir.join("store/state.json"));
