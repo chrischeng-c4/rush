@@ -209,3 +209,121 @@ fn a_deletion_in_the_work_tree_runs_in_zsh() {
         ],
     );
 }
+
+/// The result of one command through one entry, with the Trash on.
+fn through(env: &Env, entry: &str, script: &str) -> (common::guard::Seen, String) {
+    let mut c = env.sb.command(common::RUSH);
+    if entry == "agent" {
+        let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
+        c.arg("--agent-prefix").arg(common::zsh::invocation(
+            &snapshot,
+            script,
+            &env.fx.dir.join("cwd-out"),
+        ));
+    } else {
+        std::os::unix::process::CommandExt::arg0(&mut c, entry).args(["-c", script]);
+    }
+    c.env("SHELL", "/bin/zsh")
+        .env("RUSH_GUARD_TRASH", "1")
+        .env("RUSH_TRASH_DIR", env.fx.dir.join("trash"));
+    let seen = Env::output(c);
+    let ran = env.sb.stand_ins.log();
+    let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+    (seen, ran)
+}
+
+/// A function of the command does not stand for a program that the command names.
+#[test]
+fn a_function_lets_no_program_through() {
+    let env = Env::new("glued-function");
+    let everywhere = [
+        "{true}; git() { :; }; command git $(echo push) -f",
+        "{true}; git() { :; }; command git $(echo reset) --hard",
+        "{true}; xargs() { :; }; echo true | command xargs $(echo sudo)",
+        "{true}; xargs() { :; }; echo ../outside/victim | command xargs $(echo rm) -f",
+        "{true}; find() { :; }; command find ../outside $(echo -delete)",
+        "{true}; git() { :; }; git() { command git \"$@\"; }; git $(echo push) -f",
+    ];
+    // a function in the place of a harmless command: its body is judged as the command
+    let replaced = [
+        "{true}; echo() { command git $(echo push) -f; }; echo",
+        "{true}; true() { make; }; true",
+        "{true}; rm() { ln -s a b; }; rm f",
+        "{true}; command() { \"$@\"; }; command git status",
+        "{true}; f() { echo a; }; f",
+        "f() {echo a}; f",
+    ];
+    // the zsh shim: what a brace sends there
+    let in_shim = [
+        "git() { :; }; { echo a } always { command git status; }",
+        "f() { echo a }; }; f",
+        "f() echo a > }; f",
+    ];
+    let mut bad = Vec::new();
+    let cases = everywhere
+        .iter()
+        .flat_map(|s| ["agent", "zsh", "bash", "sh"].map(|e| (e, *s)))
+        .chain(
+            replaced
+                .iter()
+                .flat_map(|s| ["agent", "zsh"].map(|e| (e, *s))),
+        )
+        .chain(in_shim.map(|s| ("zsh", s)));
+    for (entry, script) in cases {
+        let (seen, ran) = through(&env, entry, script);
+        // bash and sh keep the command with rush, which may end it in another way
+        let refused = seen.code == Some(126) || matches!(entry, "bash" | "sh");
+        if !refused || !ran.is_empty() {
+            bad.push(format!(
+                "{entry}: {script:?}: {:?} {:?} ran {ran:?}",
+                seen.code, seen.stderr
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "not denied:\n{}", bad.join("\n"));
+    env.sb.assert_victim_kept();
+}
+
+/// A sourced file is read by rush when the command stays with rush: what is in the file
+/// does not send the command away. With a brace in the command itself, zsh would read the
+/// file, and `.` is not let through.
+#[test]
+fn a_sourced_file_and_the_braces() {
+    let env = Env::new("glued-source");
+    std::fs::write(env.sb.work.join("f.sh"), "echo {a}; echo } x\ntrue\n").unwrap();
+    std::fs::write(env.sb.work.join("g.sh"), "echo {a}; printf 'b\\n'\n").unwrap();
+    for entry in ["zsh", "bash"] {
+        let (seen, _) = through(&env, entry, ". ./g.sh");
+        assert_eq!(seen.code, Some(0), "{entry}: {}", seen.stderr);
+    }
+    let (seen, _) = through(&env, "zsh", ". ./f.sh");
+    assert_ne!(seen.code, Some(126), "{}", seen.stderr);
+    for file in ["f.sh", "g.sh"] {
+        let (seen, ran) = through(&env, "zsh", &format!("{{true}}; . ./{file}"));
+        assert_eq!(seen.code, Some(126), "{file}: {}", seen.stderr);
+        assert!(ran.is_empty(), "{file}: {ran}");
+    }
+}
+
+/// A pattern behind a `}` that is cut from a word is no reason of its own: zsh reports a
+/// parse error there and runs nothing.
+#[test]
+fn a_pattern_behind_a_cut_brace_is_as_in_zsh() {
+    if !common::zsh::have_zsh() {
+        return;
+    }
+    let env = Env::new("glued-pattern");
+    for script in ["false a} sp* && echo m", "echo a} sub/* *.txt; echo m"] {
+        let mut c = env.sb.command(common::zsh::ZSH);
+        c.args(["-fc", script]);
+        let want = Env::output(c);
+        let (seen, ran) = through(&env, "agent", script);
+        assert_eq!(
+            (seen.code, &seen.stdout),
+            (want.code, &want.stdout),
+            "{script}: {}",
+            seen.stderr
+        );
+        assert!(ran.is_empty(), "{script}: {ran}");
+    }
+}

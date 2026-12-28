@@ -88,7 +88,6 @@ fn a_brace_as_an_argument_is_an_error() {
             "echo a }",
             "echo a }; echo b",
             "true && echo }",
-            "f() { echo a }; }; f",
             "( echo } )",
             "echo $(echo })",
             "echo } | cat",
@@ -114,7 +113,6 @@ fn a_brace_in_another_place_of_a_word() {
             "case } in *) echo y;; esac",
             "case x in }) echo y;; esac",
             "f() { echo hi; } > }; echo ok",
-            "f() echo a > }; f",
         ],
         false,
     );
@@ -153,7 +151,6 @@ fn a_brace_next_to_a_word() {
             "x=1; { echo $x} always { echo b; }",
             "echo a b}",
             "echo 'a'}",
-            "f() {echo a}; f",
         ],
         false,
     );
