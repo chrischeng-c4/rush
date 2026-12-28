@@ -141,7 +141,64 @@ fn an_alias_cannot_replace_the_subcommand() {
         "galiases[info]=eraseDisk; eval 'diskutil info rush-no-such-disk'",
         "alias diskutil='diskutil eraseDisk'; eval 'diskutil list'",
         "alias d=diskutil; eval 'd eraseDisk'",
+        // however the alias is written, the command says `alias`
+        "typeset 'galiases[list]=eraseDisk'; eval 'diskutil list rush-no-such-disk'",
+        "set -A galiases list eraseDisk; eval 'diskutil list rush-no-such-disk'",
+        "zsh -c 'read -A galiases <<< \"list eraseDisk\"; eval \"diskutil list d\"'",
+        "alias -g l{i,}st=eraseDisk; eval 'diskutil list rush-no-such-disk'",
+        "set -- list=eraseDisk; alias -g \"$@\"; eval 'diskutil list d'",
+        "echo 'alias -g list=eraseDisk' > a.sh; source ./a.sh; eval 'diskutil list d'",
+        "alias ll=ls; diskutil list",
     ]);
+}
+
+#[test]
+fn a_command_without_diskutil_keeps_its_aliases() {
+    let env = Env::new("diskutil-alias-none");
+    for script in ["alias -g list=x; echo a", "alias ll=ls; unalias ll; echo a"] {
+        let seen = env.run("zsh", script);
+        assert!(!seen.stderr.contains("guard:"), "{script}: {}", seen.stderr);
+    }
+    runs(
+        &env,
+        &ENTRIES,
+        &[("unalias -a; diskutil list", "RAN diskutil list\n")],
+    );
+}
+
+/// The aliases of a snapshot are no part of the command.
+#[test]
+fn a_snapshot_with_aliases_is_no_reason() {
+    let env = Env::new("diskutil-snapshot");
+    std::fs::write(
+        env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh"),
+        format!(
+            "export PATH='{}'\nalias -- ll='ls -l'\n",
+            env.sb.stand_ins.path()
+        ),
+    )
+    .unwrap();
+    runs(
+        &env,
+        &["agent"],
+        &[("diskutil list", "RAN diskutil list\n")],
+    );
+}
+
+#[test]
+fn a_text_that_runs_later_has_its_arguments_written() {
+    let env = Env::new("diskutil-later");
+    env.denied(&[
+        "x='; diskutil eraseDisk rush-no-such-disk'; trap \"diskutil list $x\" EXIT",
+        "trap \"diskutil list $(echo ';' diskutil eraseDisk rush-no-such-disk)\" EXIT",
+        "trap \"diskutil info `echo -x`\" EXIT",
+        "trap 'diskutil info \"$d\"' EXIT",
+    ]);
+    runs(
+        &env,
+        &ENTRIES,
+        &[("trap 'diskutil list' EXIT", "RAN diskutil list\n")],
+    );
 }
 
 #[test]
