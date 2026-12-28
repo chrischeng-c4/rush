@@ -54,7 +54,27 @@ pub fn positional_ops(prog: &Program, alike: &dyn Fn(&Word) -> bool) -> Position
 
 /// Builtins that read an argument again as code or as arithmetic.
 const READ_AGAIN: &[&str] = &[
-    "eval", "trap", "alias", ".", "source", "emulate", "fc", "let",
+    "eval",
+    "trap",
+    "alias",
+    ".",
+    "source",
+    "emulate",
+    "fc",
+    "let",
+    "zpty",
+    "sched",
+    "zstyle",
+    "compgen",
+    "complete",
+    "mapfile",
+    "readarray",
+];
+
+/// Builtins that write a variable: the index in its name is arithmetic.
+const WRITE_A_NAME: &[&str] = &[
+    "read", "printf", "print", "getopts", "set", "declare", "typeset", "local", "export",
+    "readonly", "unset",
 ];
 
 /// Words before the name of a command.
@@ -89,7 +109,7 @@ struct Reads<'a> {
 impl Reads<'_> {
     /// `top` is true for the program of a request, where a definition always happens.
     fn program(&mut self, prog: &Program, top: bool) {
-        let Program { items } = prog;
+        let Program { items, .. } = prog;
         for ListItem { andor, bg } in items {
             let AndOr { first, rest } = andor;
             let always = top && !*bg && first.cmds.len() == 1;
@@ -402,7 +422,9 @@ fn reads_again(words: &[Word]) -> bool {
         if BEFORE_A_NAME.contains(&&*name) {
             flags = true;
         } else if !(flags && name.starts_with('-')) {
-            return READ_AGAIN.contains(&&*name);
+            let index = |w: &Word| literal(w).is_some_and(|w| w.contains('['));
+            return READ_AGAIN.contains(&&*name)
+                || WRITE_A_NAME.contains(&&*name) && words.iter().any(index);
         }
     }
     false

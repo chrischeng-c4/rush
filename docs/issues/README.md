@@ -68,6 +68,7 @@
 | [022l](022l-ecosystem.md) | P1–P3 | 其他 Google 生態 CLI | 未驗收 | 首批 P0 驗收 |
 | [018](018-glab.md) | P3 | `glab` | 部分形式已完成（`src/glab.rs` + daemon + guard），完整範圍見 [026](026-gh-glab-native.md) | 012、D5 |
 | [036](036-positional-operations.md) | P0 | `${@…}` 與 `${*…}` 逐個參數處理 | GitHub [#350](https://github.com/chrischeng-c4/rush/issues/350) | — |
+| [037](037-guard-unknown-forms.md) | P0 | 不認得的請求，以及判斷之後會改變的名稱與參數 | GitHub [#287](https://github.com/chrischeng-c4/rush/issues/287)、[#229](https://github.com/chrischeng-c4/rush/issues/229) | — |
 
 文件編號與 GitHub issue 編號各自獨立。[GitHub #4](https://github.com/chrischeng-c4/rush/issues/4) 記錄工作順序及後續合併進度。011 已完成，008 的試行與全面啟用分開決定。
 

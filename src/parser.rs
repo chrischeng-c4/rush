@@ -42,6 +42,100 @@ pub struct Parser<'a> {
     line: u32,
     /// Enable proven zsh syntax extensions (`[[ ... ]]`, `${var:l}`, etc.).
     zsh: bool,
+    /// The shell is not known: `$'...'` has the control characters of each one.
+    any_shell: bool,
+}
+
+thread_local! {
+    /// Control characters in `$'...'` stay as they stand.
+    static AS_IT_STANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `judge` parses with the control characters in `$'...'` as they stand.
+pub fn as_it_stands<T>(judge: impl FnOnce() -> T) -> T {
+    let before = AS_IT_STANDS.replace(true);
+    let judged = judge();
+    AS_IT_STANDS.set(before);
+    judged
+}
+
+/// The text has a `$'` and what can be the start of a control character. Quotes and
+/// backslashes can stand between, where the text is in another one.
+fn can_have_keys(text: &[u8]) -> bool {
+    let key = |w: &[u8]| w[0] == b'\\' && matches!(w[1], b'c' | b'C' | b'M');
+    text.windows(2).any(key) && !strings(text).is_empty()
+}
+
+/// Where the text of each `$'...'` can start, also in a text that is in quotes itself.
+fn strings(text: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (at, _) in text.iter().enumerate().filter(|(_, c)| **c == b'$') {
+        let quotes = |c: &&u8| matches!(c, b'\'' | b'"' | b'\\');
+        let end = at + 1 + text[at + 1..].iter().take_while(quotes).count();
+        if text[at + 1..end].contains(&b'\'') {
+            found.push(end);
+        }
+    }
+    found
+}
+
+/// A `$'...'` of the text has a control character. Its end can be taken too late, not too
+/// early.
+pub fn has_control_key(text: &str) -> bool {
+    let text = text.as_bytes();
+    can_have_keys(text)
+        && strings(text).into_iter().any(|start| {
+            // the backslashes in front of it can belong to the string
+            let mut before = text[start - 1];
+            for c in &text[start..] {
+                match (before, c) {
+                    (b'\\', b'c' | b'C' | b'M') => return true,
+                    (b'\\', _) => {}
+                    (_, b'\'') => return false,
+                    _ => {}
+                }
+                before = *c;
+            }
+            false
+        })
+}
+
+/// The text with the value of each `$'...'` in plain quotes.
+pub fn with_plain_strings(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("$'") {
+        let mut p = Parser::new(after.as_bytes());
+        p.zsh = true;
+        p.any_shell = true;
+        let Ok(value) = p.read_ansi_c() else {
+            break;
+        };
+        out.push_str(before);
+        out.push_str(&format!("'{}'", value.replace('\'', r"'\''")));
+        rest = &after[p.pos..];
+    }
+    out + rest
+}
+
+/// `\C-` and `\M-` in front of a character of `$'...'`.
+#[derive(Default)]
+struct Keys {
+    control: bool,
+    meta: bool,
+    /// `\M-\C-`, not `\C-\M-`.
+    meta_first: bool,
+}
+
+impl Keys {
+    fn apply(self, c: u8) -> u8 {
+        let meta = if self.meta { 0x80 } else { 0 };
+        match c {
+            b'?' if self.control && (!self.meta || self.meta_first) => 0x7f | meta,
+            c if self.control => (c | meta) & 0x9f,
+            c => c | meta,
+        }
+    }
 }
 
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
@@ -58,23 +152,23 @@ pub fn parse_zsh(src: &str) -> PR<Program> {
     parse_at(src, 1, true)
 }
 
+/// The syntax of zsh, or else that of another shell, for a judgement only.
+pub fn parse_any(src: &str) -> PR<Program> {
+    let parse = |zsh| {
+        let mut p = Parser::new(src.as_bytes());
+        p.zsh = zsh;
+        p.any_shell = true;
+        p.whole()
+    };
+    parse(true).or_else(|_| parse(false))
+}
+
 /// `parse` for a text whose first line is line `line` of the command.
 fn parse_at(src: &str, line: u32, zsh: bool) -> PR<Program> {
     let mut p = Parser::new(src.as_bytes());
     p.line = line;
     p.zsh = zsh;
-    let prog = p.parse_list()?;
-    match p.next()? {
-        Tok::Eof => {}
-        t => return Err(p.unexpected(&t)),
-    }
-    if !p.pending.is_empty() {
-        return Err(ParseError {
-            msg: "here-document has no body".into(),
-            incomplete: true,
-        });
-    }
-    Ok(prog)
+    p.whole()
 }
 
 /// Parse text with double-quote rules and no closing quote (used for PS1).
@@ -138,11 +232,31 @@ impl<'a> Parser<'a> {
             line_pos: 0,
             line: 1,
             zsh: false,
+            any_shell: false,
             s,
             pos: 0,
             tok: None,
             pending: Vec::new(),
         }
+    }
+
+    fn whole(mut self) -> PR<Program> {
+        let mut prog = self.parse_list()?;
+        match self.next()? {
+            Tok::Eof => {}
+            t => return Err(self.unexpected(&t)),
+        }
+        if !self.pending.is_empty() {
+            return Err(ParseError {
+                msg: "here-document has no body".into(),
+                incomplete: true,
+            });
+        }
+        // from the text, so that no part of the parser can miss one
+        if can_have_keys(self.s) {
+            prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);
+        }
+        Ok(prog)
     }
 
     fn cur(&self) -> Option<u8> {
@@ -594,14 +708,27 @@ impl<'a> Parser<'a> {
 
     fn read_ansi_c(&mut self) -> PR<String> {
         let mut out: Vec<u8> = Vec::new();
+        // each backslash keeps the next character, whatever the two mean
+        let mut end = self.pos;
         loop {
-            let c = match self.cur() {
+            match self.s.get(end) {
                 None => return self.lex_err("unterminated $'...' quote"),
-                Some(c) => c,
-            };
+                Some(b'\'') => break,
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+            }
+        }
+        let decodes = !AS_IT_STANDS.get();
+        let mut keys = Keys::default();
+        while self.pos < end {
+            let at = self.pos;
+            let c = self.s[at];
+            let start = out.len();
+            if c == b'\\' && decodes && self.key(end, &mut keys, &mut out) {
+                continue;
+            }
             self.pos += 1;
             match c {
-                b'\'' => break,
                 b'\\' => {
                     let e = match self.cur() {
                         None => return self.lex_err("unterminated $'...' quote"),
@@ -670,8 +797,46 @@ impl<'a> Parser<'a> {
                 }
                 c => self.push_source(c, &mut out),
             }
+            // the keys are for one character, but not for one from `\u`
+            if c == b'\\' && matches!(self.s.get(at + 1), Some(b'u' | b'U')) {
+                continue;
+            }
+            if let Some(c) = out.get_mut(start) {
+                *c = std::mem::take(&mut keys).apply(*c);
+            }
         }
+        self.pos = end + 1;
         Ok(raw::string(out))
+    }
+
+    /// The start of a control character in `$'...'`, at a backslash. In zsh `\C-` or `\C`, and
+    /// `\M-` or `\M`, change the character or the escape behind them. bash has `\cX`.
+    fn key(&mut self, end: usize, keys: &mut Keys, out: &mut Vec<u8>) -> bool {
+        let next = |n: usize| {
+            self.s
+                .get(self.pos + n)
+                .copied()
+                .filter(|_| self.pos + n < end)
+        };
+        match next(1) {
+            Some(b'C') if self.zsh => {
+                keys.control = true;
+                keys.meta_first |= keys.meta;
+            }
+            Some(b'M') if self.zsh => keys.meta = true,
+            Some(b'c') if !self.zsh || self.any_shell => {
+                // in zsh the backslash behind `\c` starts an escape
+                let Some(c) = next(2).filter(|c| !self.zsh || *c != b'\\') else {
+                    return false;
+                };
+                self.pos += 3;
+                out.push(c.to_ascii_uppercase() & 0x1f);
+                return true;
+            }
+            _ => return false,
+        }
+        self.pos += if next(2) == Some(b'-') { 3 } else { 2 };
+        true
     }
 
     /// The byte `c` of the source, with the cursor after it. `out` holds real bytes, so a
@@ -1014,7 +1179,10 @@ impl<'a> Parser<'a> {
             }
             items.push(ListItem { andor, bg });
         }
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            control_text: None,
+        })
     }
 
     fn parse_and_or(&mut self) -> PR<AndOr> {

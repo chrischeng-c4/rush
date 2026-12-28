@@ -78,13 +78,21 @@ pub(crate) fn is_known(text: &str) -> bool {
         return false;
     };
     // the command that `agent::run` checks is the one that a shell finds
-    command(&request)
+    command(&request, false)
         .is_some_and(|c| parse_invocation(&request).is_some_and(|parsed| parsed.command == c))
         && std::env::current_exe().is_ok_and(|exe| same_file(&program, &raw::os_string(exe)))
 }
 
-/// The command of a request, if all of the request is known.
-fn command(request: &str) -> Option<String> {
+/// All of a request is known, and `command` is what a shell runs of it. The part before the
+/// command can have a `cd`: the caller looks at the command from there too.
+pub(crate) fn is_request_of(request: &str, found: &str) -> bool {
+    let request = request.trim_end_matches([' ', '\t', '\r', '\n']);
+    command(request, true).is_some_and(|c| c == found)
+}
+
+/// The command of a request, if all of the request is known. `cd`: with a `cd` to a fixed
+/// path before it.
+fn command(request: &str, cd: bool) -> Option<String> {
     let mut rest = request;
     if let Some(r) = rest.strip_prefix(VERSION_GUARD) {
         rest = r;
@@ -103,6 +111,8 @@ fn command(request: &str) -> Option<String> {
             .or_else(|| removed_names(rest))
             .or_else(|| rm_guard(rest))
         {
+            rest = r;
+        } else if let Some(r) = fixed_cd(rest).filter(|_| cd) {
             rest = r;
         } else if let Some(r) = default_value(rest).or_else(|| variables(rest)) {
             set.push_str(&rest[..rest.len() - r.len()]);
@@ -298,6 +308,20 @@ fn path(s: &str) -> Option<(String, &str)> {
     let (word, rest) = take_word(s)?;
     let known = word.starts_with('/') && (s.starts_with('\'') || word.bytes().all(is_plain));
     known.then_some((word, rest))
+}
+
+/// `cd path && `, with a path that every shell reads in the same way.
+fn fixed_cd(s: &str) -> Option<&str> {
+    let s = s.strip_prefix("cd ")?;
+    let (_, rest) = take_word(s)?;
+    let word = &s[..s.len() - rest.len()];
+    let inside = |quote| word.strip_prefix(quote)?.strip_suffix(quote);
+    let fixed = match (inside('\''), inside('"')) {
+        (Some(text), _) => !text.contains('\''),
+        (_, Some(text)) => !text.contains(['"', '$', '`', '\\', '!']),
+        _ => word.bytes().all(is_plain),
+    };
+    rest.strip_prefix(" && ").filter(|_| fixed)
 }
 
 /// `{ \builtin shopt -u A || \builtin setopt B; } >/dev/null 2>&1 || true && `, or only
@@ -534,12 +558,12 @@ mod tests {
             // a name of rush is not known on purpose
             let text = read(name).replace("RUSH_", "MY_");
             let want = parse_invocation(&text).unwrap().command;
-            assert_eq!(command(&text), Some(want), "{name}: {text}");
+            assert_eq!(command(&text, false), Some(want), "{name}: {text}");
         }
         for name in ["v21-reversed-options-and-cd", "hook-compound"] {
-            assert_eq!(command(&read(name)), None, "{name}");
+            assert_eq!(command(&read(name), false), None, "{name}");
         }
-        assert_eq!(command(&read("v21-export-preamble")), None);
+        assert_eq!(command(&read("v21-export-preamble"), false), None);
     }
 
     #[test]
@@ -550,11 +574,11 @@ mod tests {
             "eval 'é' < /dev/null && pwd -P >| /é"
         );
         for (at, _) in text.char_indices() {
-            assert_eq!(command(&text[..at]), None);
-            assert_eq!(command(&text[at..]), None, "{}", &text[at..]);
+            assert_eq!(command(&text[..at], false), None);
+            assert_eq!(command(&text[at..], false), None, "{}", &text[at..]);
             let _ = is_known(&text[at..]);
             for more in ["é", "\n", "'", "\"", "$", "${", "\\", "`"] {
-                let _ = command(&format!("{}{more}{}", &text[..at], &text[at..]));
+                let _ = command(&format!("{}{more}{}", &text[..at], &text[at..]), true);
                 let _ = value(&format!("{more}{}", &text[at..]), false);
             }
         }

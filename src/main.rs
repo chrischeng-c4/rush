@@ -4,6 +4,7 @@
 
 mod agent;
 mod agent_find;
+mod agent_forms;
 mod agent_grep;
 mod agent_ignore;
 mod agent_outer;
