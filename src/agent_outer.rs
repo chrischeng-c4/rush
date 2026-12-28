@@ -13,6 +13,7 @@
 
 use crate::agent::{parse_invocation, same_file, take_eval_arg, take_word};
 use crate::{guard, parser, raw};
+use std::collections::{HashMap, HashSet};
 
 /// How Claude Code 2.1.358 and 2.1.348 restore the working directory before the prefix.
 const RESTORE: [&str; 2] = [
@@ -77,13 +78,21 @@ pub(crate) fn is_known(text: &str) -> bool {
         return false;
     };
     // the command that `agent::run` checks is the one that a shell finds
-    command(&request)
+    command(&request, false)
         .is_some_and(|c| parse_invocation(&request).is_some_and(|parsed| parsed.command == c))
         && std::env::current_exe().is_ok_and(|exe| same_file(&program, &raw::os_string(exe)))
 }
 
-/// The command of a request, if all of the request is known.
-fn command(request: &str) -> Option<String> {
+/// All of a request is known, and `command` is what a shell runs of it. The part before the
+/// command can have a `cd`: the caller looks at the command from there too.
+pub(crate) fn is_request_of(request: &str, found: &str) -> bool {
+    let request = request.trim_end_matches([' ', '\t', '\r', '\n']);
+    command(request, true).is_some_and(|c| c == found)
+}
+
+/// The command of a request, if all of the request is known. `cd`: with a `cd` to a fixed
+/// path before it.
+fn command(request: &str, cd: bool) -> Option<String> {
     let mut rest = request;
     if let Some(r) = rest.strip_prefix(VERSION_GUARD) {
         rest = r;
@@ -103,6 +112,8 @@ fn command(request: &str) -> Option<String> {
             .or_else(|| rm_guard(rest))
         {
             rest = r;
+        } else if let Some(r) = fixed_cd(rest).filter(|_| cd) {
+            rest = r;
         } else if let Some(r) = default_value(rest).or_else(|| variables(rest)) {
             set.push_str(&rest[..rest.len() - r.len()]);
             rest = r;
@@ -120,16 +131,160 @@ fn command(request: &str) -> Option<String> {
 
 /// A guarded word that is not in the command, but in a variable that the command can name.
 /// `agent::run` looks for such a word only in the command.
-fn hides_word(mut set: String, command: &str) -> bool {
+fn hides_word(set: String, command: &str) -> bool {
     if set.is_empty() {
         return false;
     }
     if guard::deny_text(&set).is_some() {
         return true;
     }
+    let reads = guard::reads(command);
+    let read = read_names(&assigned(&set), command, reads);
+    let path = reads.path || read.contains("PATH");
+    // a command that reads `PATH` can take such a name out of it
+    let set = if reads.all || path || takes_apart(command) {
+        set
+    } else {
+        without_directories(&set)
+    };
     // the words of `git push --force` can be in both
-    set.push_str(command);
-    guard::deny_text(&set).is_some() && guard::deny_text(command).is_none()
+    let both = format!("{set}{command}");
+    if (guard::deny_text(&both).is_some() && guard::deny_text(command).is_none())
+        || (guard::denies_as_written(&both) && !guard::denies_as_written(command))
+    {
+        return true;
+    }
+    // A guarded word of the command itself is no reason to stop here. But only the
+    // variables that it can read can be a part of what it does.
+    let mut readable = String::new();
+    for (name, value) in assigned(&set) {
+        if reads.all || read.contains(name) || (reads.path && name == "PATH") {
+            // the value only: the name is no word of a command
+            readable.push_str(&format!("{value} ; "));
+        }
+    }
+    guard::completes_command(&readable, command)
+}
+
+/// The words of `set`, with their quoting.
+fn words(set: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    set.split(move |c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None | Some('"'), '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, _) => return matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|'),
+        }
+        false
+    })
+}
+
+/// The names and values of the assignments in `set`.
+fn assigned(set: &str) -> Vec<(&str, &str)> {
+    words(set)
+        .filter_map(|word| word.split_once('='))
+        .filter(|(name, _)| parser::is_name(name))
+        .collect()
+}
+
+/// What can be a name in a text, with the quoting of a shell taken out.
+fn names(text: &str) -> Vec<String> {
+    let plain = text.replace(['\\', '\'', '"'], "");
+    plain
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(String::from)
+        .collect()
+}
+
+/// The variables of `assigned` that the command names, and those that their values name.
+fn read_names(assigned: &[(&str, &str)], command: &str, reads: guard::Reads) -> HashSet<String> {
+    let mut todo = names(command);
+    // `~` is `HOME`
+    if command.contains('~') {
+        todo.push("HOME".to_string());
+    }
+    if reads.path {
+        todo.push("PATH".to_string());
+    }
+    // one look for each word, however many assignments there are
+    let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in assigned {
+        values.entry(name).or_default().push(value);
+    }
+    let mut read = HashSet::new();
+    while let Some(name) = todo.pop() {
+        if let Some((name, of_name)) = values.remove_entry(name.as_str()) {
+            read.insert(name.to_string());
+            todo.extend(of_name.into_iter().flat_map(names));
+        }
+    }
+    read
+}
+
+/// `set` without the names in `PATH` that have a `/` behind them. Such a name is no program:
+/// `/opt/git/bin` is not the `git` of a `make clean`.
+fn without_directories(set: &str) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    for word in words(set) {
+        // the word of an assignment only: `PATH=` in a value of another is a part of that
+        let Some(value) = word.strip_prefix("PATH=") else {
+            continue;
+        };
+        let start = word.as_ptr() as usize - set.as_ptr() as usize;
+        let names = value.split('/').enumerate();
+        let last = value.matches('/').count();
+        // `a:/b/`: what is before the `:` ends another path
+        let kept = names.map(|(k, name)| match name.rsplit_once(':') {
+            Some((end, _)) if k < last => end,
+            None if k < last => "",
+            _ => name,
+        });
+        out.push_str(&set[done..start]);
+        out.push_str("PATH=");
+        out.push_str(&kept.collect::<Vec<_>>().join("/"));
+        done = start + word.len();
+    }
+    out.push_str(&set[done..]);
+    out
+}
+
+/// True if the command can get a name out of `PATH` without the name `PATH`: it can ask
+/// where a program is, or it can take a part of a value.
+fn takes_apart(command: &str) -> bool {
+    const LOOKUPS: &[&str] = &[
+        "which", "type", "whence", "where", "hash", "command", "commands", "path", "ENV",
+    ];
+    let looks_up = names(command)
+        .iter()
+        .any(|name| LOOKUPS.contains(&name.as_str()));
+    // `=name` is the file of a program in zsh
+    let equals = command
+        .split(|c: char| c.is_ascii_whitespace() || ";&|(){},<>".contains(c))
+        .any(|word| word.starts_with('='));
+    looks_up || equals || command.contains('`') || has_part_of_a_value(command)
+}
+
+/// `$(...)`, or an expansion that is more than the whole value: `${a%/x}`, `$a:h`, `$a[1]`.
+fn has_part_of_a_value(command: &str) -> bool {
+    command.match_indices('$').any(|(at, _)| {
+        let rest = &command[at + 1..];
+        let (braced, rest) = match rest.strip_prefix('{') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let after = &rest[name_len(rest)..];
+        match braced {
+            true => name_len(rest) == 0 || !after.starts_with('}'),
+            false => after.starts_with(['(', ':', '[']),
+        }
+    })
 }
 
 /// `s` after the first of `forms` that it starts with.
@@ -153,6 +308,20 @@ fn path(s: &str) -> Option<(String, &str)> {
     let (word, rest) = take_word(s)?;
     let known = word.starts_with('/') && (s.starts_with('\'') || word.bytes().all(is_plain));
     known.then_some((word, rest))
+}
+
+/// `cd path && `, with a path that every shell reads in the same way.
+fn fixed_cd(s: &str) -> Option<&str> {
+    let s = s.strip_prefix("cd ")?;
+    let (_, rest) = take_word(s)?;
+    let word = &s[..s.len() - rest.len()];
+    let inside = |quote| word.strip_prefix(quote)?.strip_suffix(quote);
+    let fixed = match (inside('\''), inside('"')) {
+        (Some(text), _) => !text.contains('\''),
+        (_, Some(text)) => !text.contains(['"', '$', '`', '\\', '!']),
+        _ => word.bytes().all(is_plain),
+    };
+    rest.strip_prefix(" && ").filter(|_| fixed)
 }
 
 /// `{ \builtin shopt -u A || \builtin setopt B; } >/dev/null 2>&1 || true && `, or only
@@ -286,7 +455,11 @@ fn assignments(mut s: &str, splits: bool) -> Option<&str> {
 /// In some character sets a backslash or a quote is a part of the character before it.
 fn is_safe_locale(value: &str) -> bool {
     let name = value.trim_matches(['"', '\'']);
-    matches!(name, "C" | "POSIX") || (name.ends_with(".UTF-8") && name.bytes().all(is_plain))
+    let utf8 = name.rsplit_once('.').is_some_and(|(_, set)| {
+        set.eq_ignore_ascii_case("UTF-8") || set.eq_ignore_ascii_case("UTF8")
+    });
+    // without a value the variable counts as not set
+    matches!(name, "" | "C" | "POSIX") || (utf8 && name.bytes().all(is_plain))
 }
 
 fn name_len(s: &str) -> usize {
@@ -373,6 +546,7 @@ mod tests {
             "prefix-cd",
             "prefix-echo",
             "prefix-heredoc",
+            "prefix-one-word",
             "prefix-quotes",
             "v21-bash-versinfo-guard",
             "v21-claude-env-multiline",
@@ -384,12 +558,12 @@ mod tests {
             // a name of rush is not known on purpose
             let text = read(name).replace("RUSH_", "MY_");
             let want = parse_invocation(&text).unwrap().command;
-            assert_eq!(command(&text), Some(want), "{name}: {text}");
+            assert_eq!(command(&text, false), Some(want), "{name}: {text}");
         }
         for name in ["v21-reversed-options-and-cd", "hook-compound"] {
-            assert_eq!(command(&read(name)), None, "{name}");
+            assert_eq!(command(&read(name), false), None, "{name}");
         }
-        assert_eq!(command(&read("v21-export-preamble")), None);
+        assert_eq!(command(&read("v21-export-preamble"), false), None);
     }
 
     #[test]
@@ -400,11 +574,11 @@ mod tests {
             "eval 'é' < /dev/null && pwd -P >| /é"
         );
         for (at, _) in text.char_indices() {
-            assert_eq!(command(&text[..at]), None);
-            assert_eq!(command(&text[at..]), None, "{}", &text[at..]);
+            assert_eq!(command(&text[..at], false), None);
+            assert_eq!(command(&text[at..], false), None, "{}", &text[at..]);
             let _ = is_known(&text[at..]);
             for more in ["é", "\n", "'", "\"", "$", "${", "\\", "`"] {
-                let _ = command(&format!("{}{more}{}", &text[..at], &text[at..]));
+                let _ = command(&format!("{}{more}{}", &text[..at], &text[at..]), true);
                 let _ = value(&format!("{more}{}", &text[at..]), false);
             }
         }

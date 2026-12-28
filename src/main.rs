@@ -4,9 +4,11 @@
 
 mod agent;
 mod agent_find;
+mod agent_forms;
 mod agent_grep;
 mod agent_ignore;
 mod agent_outer;
+mod agent_reads;
 mod arith;
 mod ast;
 mod awk_xargs;
@@ -233,6 +235,7 @@ fn real_main() {
         };
         if interactive {
             sh.interactive = true;
+            signal::shrug(libc::SIGTERM);
         }
         if login {
             env_boot::bootstrap_env(&mut sh, true, interactive);

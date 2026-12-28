@@ -368,6 +368,9 @@ fn int_of(t: &str, zsh: bool) -> Option<i64> {
             let digits = if digits.is_empty() { "0" } else { digits };
             return parse_int(&format!("{sign}{digits}"));
         }
+    } else if t.eq_ignore_ascii_case("0x") {
+        // bash reads `0x` with no digit as 0
+        return Some(0);
     }
     parse_int(t)
 }

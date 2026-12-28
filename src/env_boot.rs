@@ -256,7 +256,10 @@ pub fn bootstrap_env(sh: &mut Shell, is_login: bool, is_interactive: bool) {
                 let src = raw::string(bytes);
                 match parser::parse(&src) {
                     Ok(prog) => {
+                        // a `return` in it ends the file, as in a `source`
+                        sh.sourcing += 1;
                         let _ = sh.run_program(&prog);
+                        sh.sourcing -= 1;
                     }
                     Err(e) => {
                         sys::err(&e.msg);

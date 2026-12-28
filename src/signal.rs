@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 /// The names of `kill -l` on macOS. Linux has other numbers, and no EMT or INFO.
 const SIGNALS: &[(&str, i32)] = &[
@@ -100,19 +100,40 @@ extern "C" fn on_signal(signal: libc::c_int) {
     note(signal);
 }
 
-/// A hangup came to a shell that stands for zsh and has no trap for it, so the shell ends as
-/// soon as it can run its `EXIT` trap. A signal with a trap of its own is only in `PENDING`.
-static HUNG_UP: AtomicBool = AtomicBool::new(false);
+/// A signal that ends the shell came, and the shell has an `EXIT` trap: it ends as soon as it
+/// can run the trap. 0: none. It is a hangup in a shell that stands for zsh, and one of
+/// `ENDS_BASH` in bash and sh. A signal with a trap of its own is only in `PENDING`.
+static HUNG_UP: AtomicI32 = AtomicI32::new(0);
+
+/// bash and sh run the `EXIT` trap when one of these ends them. Not for QUIT, and not for the
+/// signals of a fault.
+const ENDS_BASH: [libc::c_int; 11] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGALRM,
+    libc::SIGPIPE,
+    libc::SIGXCPU,
+    libc::SIGXFSZ,
+    libc::SIGVTALRM,
+    libc::SIGPROF,
+];
+/// The handlers for `ENDS_BASH` are set: after the trap, the shell ends by the signal.
+static ENDS_BY_SIGNAL: AtomicBool = AtomicBool::new(false);
+/// The signal that the shell must end by, after its `EXIT` trap.
+static DEATH: AtomicI32 = AtomicI32::new(0);
 /// What the script did with SIGALRM, while a hangup needs the signal.
 static mut ALARM: std::mem::MaybeUninit<libc::sigaction> = std::mem::MaybeUninit::uninit();
 
-extern "C" fn on_hangup(_: libc::c_int) {
+extern "C" fn on_hangup(signal: libc::c_int) {
     if !EXIT_TRAP.load(Ordering::Relaxed) {
-        end_now();
+        end_now(signal);
     }
     if !hung_up() {
         unsafe { libc::sigaction(libc::SIGALRM, std::ptr::null(), (&raw mut ALARM).cast()) };
-        HUNG_UP.store(true, Ordering::Relaxed);
+        HUNG_UP.store(signal, Ordering::Relaxed);
         wake();
         TICKS.store(0, Ordering::Relaxed);
         set(libc::SIGALRM, on_tick as extern "C" fn(_) as usize, 0);
@@ -121,12 +142,33 @@ extern "C" fn on_hangup(_: libc::c_int) {
 }
 
 pub fn hung_up() -> bool {
-    HUNG_UP.load(Ordering::Relaxed)
+    HUNG_UP.load(Ordering::Relaxed) != 0
 }
 
-fn end_now() -> ! {
+fn end_now(signal: libc::c_int) -> ! {
     crate::git::remove_held_locks();
+    if ENDS_BY_SIGNAL.load(Ordering::Relaxed) {
+        die(signal);
+    }
     unsafe { libc::_exit(1) }
+}
+
+/// End by the signal, so that the caller sees which one it was.
+pub fn die(signal: libc::c_int) -> ! {
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        let mut one: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut one);
+        libc::sigaddset(&mut one, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+        libc::raise(signal);
+        libc::_exit(128 + signal)
+    }
+}
+
+/// The signal that the shell must end by, now that its `EXIT` trap is over.
+pub fn death() -> Option<libc::c_int> {
+    Some(DEATH.swap(0, Ordering::Relaxed)).filter(|&signal| signal != 0)
 }
 
 /// A hangup interrupts what the shell waits for. It can come just before the shell waits, so
@@ -139,7 +181,7 @@ static TICKS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_tick(_: libc::c_int) {
     if !CLEANS_UP.load(Ordering::Relaxed) && TICKS.fetch_add(1, Ordering::Relaxed) >= MOST_TICKS {
-        end_now();
+        end_now(HUNG_UP.load(Ordering::Relaxed));
     }
     // the shell could be in `take_all` when the hangup came
     wake();
@@ -168,7 +210,8 @@ fn set_timer(microseconds: libc::suseconds_t) {
 /// The shell runs the `EXIT` trap now. If a hangup came, the trap has the time that it needs, and
 /// another hangup ends neither it nor, as in zsh, a program that it starts.
 pub fn take_hangup() {
-    if !hung_up() {
+    let signal = HUNG_UP.load(Ordering::Relaxed);
+    if signal == 0 {
         return;
     }
     set_timer(0);
@@ -178,12 +221,20 @@ pub fn take_hangup() {
             (&raw const ALARM).cast(),
             std::ptr::null_mut(),
         );
-        let mut hangup: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut hangup);
-        libc::sigaddset(&mut hangup, libc::SIGHUP);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, std::ptr::null_mut());
     }
-    HUNG_UP.store(false, Ordering::Relaxed);
+    if ENDS_BY_SIGNAL.load(Ordering::Relaxed) {
+        // bash: another signal during the trap ends the shell at once
+        DEATH.store(signal, Ordering::Relaxed);
+        watch_end(false);
+    } else {
+        unsafe {
+            let mut hangup: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut hangup);
+            libc::sigaddset(&mut hangup, libc::SIGHUP);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, std::ptr::null_mut());
+        }
+    }
+    HUNG_UP.store(0, Ordering::Relaxed);
 }
 
 /// Before `fork` in a shell with an `EXIT` trap: hold a hangup back, so that each process
@@ -197,6 +248,11 @@ pub fn hold_hangup() -> Option<libc::sigset_t> {
         let mut hangup: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut hangup);
         libc::sigaddset(&mut hangup, libc::SIGHUP);
+        if ENDS_BY_SIGNAL.load(Ordering::Relaxed) {
+            for signal in ENDS_BASH {
+                libc::sigaddset(&mut hangup, signal);
+            }
+        }
         libc::pthread_sigmask(libc::SIG_BLOCK, &hangup, &mut old);
         Some(old)
     }
@@ -213,7 +269,8 @@ pub fn release_hangup(held: Option<libc::sigset_t>) {
 /// child: it must do its work to the end, or the next stage of a pipeline would take the half
 /// of the data for all of it.
 pub fn forget_hangup() {
-    if HUNG_UP.swap(false, Ordering::Relaxed) {
+    DEATH.store(0, Ordering::Relaxed);
+    if HUNG_UP.swap(0, Ordering::Relaxed) != 0 {
         // the timer stays with the parent
         unsafe {
             libc::sigaction(
@@ -288,6 +345,12 @@ fn set(signal: i32, handler: libc::sighandler_t, flags: libc::c_int) {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handler;
         libc::sigemptyset(&mut action.sa_mask);
+        if handler == on_hangup as extern "C" fn(_) as usize {
+            // it must not come into itself for another of the signals that end the shell
+            for other in ENDS_BASH {
+                libc::sigaddset(&mut action.sa_mask, other);
+            }
+        }
         action.sa_flags = flags;
         libc::sigaction(signal, &action, std::ptr::null_mut());
     }
@@ -304,7 +367,8 @@ pub fn ignore(signal: i32) {
 
 /// The action that a shell without a trap has. `zsh`: the shell stands for zsh.
 pub fn reset(signal: i32, zsh: bool) {
-    if zsh && signal == libc::SIGHUP {
+    let watched = ENDS_BY_SIGNAL.load(Ordering::Relaxed) && ENDS_BASH.contains(&signal);
+    if zsh && signal == libc::SIGHUP || watched {
         set(signal, on_hangup as extern "C" fn(_) as usize, 0);
     } else {
         unsafe { libc::signal(signal, libc::SIG_DFL) };
@@ -334,6 +398,105 @@ pub fn start_zsh() {
 
 pub fn set_exit_trap(there: bool) {
     EXIT_TRAP.store(there, Ordering::Relaxed);
+    if !there && ENDS_BY_SIGNAL.load(Ordering::Relaxed) {
+        watch_end(false);
+    }
+}
+
+fn action_of(signal: i32) -> Option<libc::sighandler_t> {
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        (libc::sigaction(signal, std::ptr::null(), &mut now) == 0).then_some(now.sa_sigaction)
+    }
+}
+
+pub fn is_ignored(signal: i32) -> bool {
+    action_of(signal) == Some(libc::SIG_IGN)
+}
+
+/// For an `EXIT` trap of bash and sh: a signal that would end the shell runs the trap first.
+/// A signal that is ignored or has a trap of its own stays as it is.
+pub fn watch_end(on: bool) {
+    ENDS_BY_SIGNAL.store(on, Ordering::Relaxed);
+    let ours = on_hangup as extern "C" fn(_) as usize;
+    for signal in ENDS_BASH {
+        match action_of(signal) {
+            Some(libc::SIG_DFL) if on => set(signal, ours, 0),
+            Some(action) if !on && action == ours => {
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The prompt goes on after the signal. A handler and not `SIG_IGN`: a program that the shell
+/// starts gets the default action.
+pub fn shrug(signal: i32) {
+    set(
+        signal,
+        on_quit as extern "C" fn(_) as usize,
+        libc::SA_RESTART,
+    );
+}
+
+/// In a subshell: the default action again for a signal of `shrug`.
+pub fn unshrug(signal: i32) {
+    if action_of(signal) == Some(on_quit as extern "C" fn(_) as usize) {
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
+extern "C" fn on_child(_: libc::c_int) {}
+
+/// Whether the child `pid` has ended. It does not reap the child.
+pub fn has_ended(pid: i32) -> bool {
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+
+/// Sleep until the child `pid` has ended (or has stopped, with `stopped`), or one of `signals`
+/// has arrived. It does not reap the child. None of them is lost between the look and the
+/// sleep: they are blocked but during the sleep.
+pub fn wait_for_child(pid: i32, stopped: bool, signals: &[i32]) -> Option<i32> {
+    unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGCHLD);
+        for &signal in signals {
+            libc::sigaddset(&mut block, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut before);
+        // without a handler, the end of a child does not end the sleep
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
+        set(libc::SIGCHLD, on_child as extern "C" fn(_) as usize, 0);
+        let mut awake = before;
+        libc::sigdelset(&mut awake, libc::SIGCHLD);
+        let flags = libc::WEXITED
+            | libc::WNOHANG
+            | libc::WNOWAIT
+            | if stopped { libc::WSTOPPED } else { 0 };
+        let arrived = loop {
+            if let Some(&signal) = signals.iter().find(|&&signal| pending(signal)) {
+                break Some(signal);
+            }
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let found = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags);
+            // an error: the caller finds it when it waits
+            if found != 0 || info.si_pid() != 0 || hung_up() {
+                break None;
+            }
+            libc::sigsuspend(&awake);
+        };
+        libc::sigaction(libc::SIGCHLD, &old, std::ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        arrived
+    }
 }
 
 /// True once for each time the signal arrived since the last call.
@@ -343,7 +506,7 @@ pub fn take(signal: i32) -> bool {
 
 /// Whether the signal arrived and its trap, or the `EXIT` trap after a hangup, has not run yet.
 pub fn pending(signal: i32) -> bool {
-    PENDING[signal as usize].load(Ordering::Relaxed) || signal == libc::SIGHUP && hung_up()
+    PENDING[signal as usize].load(Ordering::Relaxed) || HUNG_UP.load(Ordering::Relaxed) == signal
 }
 
 pub fn any_pending() -> bool {

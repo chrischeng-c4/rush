@@ -20,7 +20,8 @@ use crate::git::config::{has_risky_gitattributes, EnvView};
 use crate::git::fallback::{gate, part, stage};
 use crate::git::index::{FileStat, GitIndex, IndexEntry, IndexFile};
 use crate::git::objects::{
-    hash_blob, parse_tree, Commit, HeadRef, ObjType, Oid, RefTarget, Signature, TreeEntry,
+    hash_blob, parse_tree, Commit, HeadRef, ObjType, ObjectStore, Oid, RefTarget, Signature,
+    TreeEntry,
 };
 use crate::git::refresh::{optional_locks, Refresh};
 use crate::git::{GitExecResult, GitRepo};
@@ -1008,7 +1009,7 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
             }
         };
 
-        let (y, meta) = compare_entry(wt, index, entry)?;
+        let (y, meta) = compare_entry(wt, index, entry, env)?;
         match (y, meta) {
             (b' ', Some(meta)) => refresh.clean(&file, i, &meta),
             (b'M', Some(meta)) => refresh.changed(&file, i, &meta),
@@ -1065,6 +1066,28 @@ pub fn cmd_status(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     ok_result(out)
 }
 
+/// Whether git looks for `short` in another place before the one of the upstream, and finds
+/// something there: `refs/heads/<short>` or, for a remote, `refs/remotes/<short>`.
+fn has_second_meaning(store: &ObjectStore, short: &str, local: bool) -> bool {
+    let is_taken = |full: String| !matches!(store.read_ref_raw(&full), Ok(None));
+    is_taken(short.to_string())
+        || is_taken(format!("refs/{short}"))
+        || is_taken(format!("refs/tags/{short}"))
+        || (!local && is_taken(format!("refs/heads/{short}")))
+}
+
+/// The rules of `git check-ref-format`, for a name that starts with `refs/`.
+pub(crate) fn is_ref_name(name: &str) -> bool {
+    name.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+}
+
 fn emit_status_branch_header(
     repo: &GitRepo,
     head_ref: &HeadRef,
@@ -1079,6 +1102,12 @@ fn emit_status_branch_header(
         HeadRef::Symbolic(refname) => {
             let short = refname.strip_prefix("refs/heads/").unwrap_or(refname);
             if head_oid.is_none() {
+                // git also names an upstream that such a branch has, as `[gone]`.
+                if repo.config.get(&format!("branch.{short}.remote")).is_some()
+                    && repo.config.get(&format!("branch.{short}.merge")).is_some()
+                {
+                    return None;
+                }
                 out.extend_from_slice(b"## No commits yet on ");
                 out.extend_from_slice(short.as_bytes());
                 out.push(b'\n');
@@ -1118,6 +1147,13 @@ fn emit_status_branch_header(
                 } else {
                     format!("{remote}/{merge_short}")
                 };
+                // git writes a longer name if the short one has another meaning, and `[gone]`
+                // for a name that no ref can have, which the file system can open.
+                if !is_ref_name(&upstream_ref)
+                    || has_second_meaning(&repo.store, &upstream_display, remote == ".")
+                {
+                    return None;
+                }
                 let up_oid = repo.store.resolve_ref(&upstream_ref).ok()?;
                 if up_oid != head_oid {
                     // Ahead/behind or gone upstream -> fallback to real git.
@@ -1143,8 +1179,9 @@ pub(crate) fn worktree_status_for_entry(
     wt: &Path,
     index: &GitIndex,
     entry: &IndexEntry,
+    env: &EnvView,
 ) -> Option<u8> {
-    compare_entry(wt, index, entry).map(|(status, _)| status)
+    compare_entry(wt, index, entry, env).map(|(status, _)| status)
 }
 
 /// The same, with the stat values of a file or a link from before its content was read.
@@ -1152,6 +1189,7 @@ fn compare_entry(
     wt: &Path,
     index: &GitIndex,
     entry: &IndexEntry,
+    env: &EnvView,
 ) -> Option<(u8, Option<Metadata>)> {
     let rel_str = std::str::from_utf8(&entry.path).ok()?;
     let full_path = wt.join(rel_str);
@@ -1166,7 +1204,8 @@ fn compare_entry(
         if !meta.is_dir() {
             return None;
         }
-        return part(|| check_submodule_dirty(&full_path, &entry.oid)).map(|status| (status, None));
+        return part(|| check_submodule_dirty(&full_path, &entry.oid, env))
+            .map(|status| (status, None));
     }
 
     // Symlink (`120000`)
@@ -1201,21 +1240,26 @@ fn compare_entry(
     Some((status, Some(meta)))
 }
 
-fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
+fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid, env: &EnvView) -> Option<u8> {
     let dot_git = sub_path.join(".git");
     if !dot_git.exists() {
         // Uninitialized submodule (empty dir) is clean in git status.
         return Some(b' ');
     }
-    let empty_env = EnvView {
-        exported: &[],
-        temp: &[],
-    };
-    let sub_repo = match GitRepo::discover(sub_path, &empty_env) {
+    // Git reads the settings of a submodule with the environment that it has itself.
+    let sub_repo = match GitRepo::discover(sub_path, env) {
         Ok(Some(r)) => r,
         _ => return None,
     };
-    if gate(sub_repo.config.has_weak_stat_config, "config-stat") {
+    // The settings of the submodule can differ from the ones around it.
+    let config = &sub_repo.config;
+    if gate(config.has_weak_stat_config, "config-stat")
+        || gate(config.has_status_config, "config-status")
+        || gate(config.has_crlf_config, "config-crlf")
+        || gate(config.has_attributes_file, "config-attributes")
+        || gate(config.has_excludes_file, "config-excludes")
+        || gate(!config.file_mode, "config-file-mode")
+    {
         return None;
     }
     let sub_head = sub_repo.store.resolve_rev("HEAD").ok()??;
@@ -1237,7 +1281,7 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid) -> Option<u8> {
             Some(&(hm, ho)) if hm == e.mode && ho == e.oid => {}
             _ => return Some(b'M'),
         }
-        if worktree_status_for_entry(sub_path, &sub_idx, e)? != b' ' {
+        if worktree_status_for_entry(sub_path, &sub_idx, e, env)? != b' ' {
             return Some(b'M');
         }
     }
@@ -1813,7 +1857,7 @@ struct FileChange {
     new_data: Option<Vec<u8>>,
 }
 
-pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
+pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_diff_config, "config-diff")
         || gate(repo.config.color_always_diff, "config-color")
         || gate(repo.config.has_crlf_config, "config-crlf")
@@ -1980,7 +2024,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         let oid = repo.store.resolve_rev(revs[0]).ok()??;
         let t = repo.store.resolve_tree(&oid).ok()?;
         let base_map = repo.store.flatten_tree(&t).ok()?;
-        compute_tree_to_worktree_diff(repo, wt, &base_map, &index, &pathspecs, need_content)?
+        compute_tree_to_worktree_diff(repo, wt, &base_map, &index, &pathspecs, need_content, env)?
     } else {
         // Index vs worktree
         stage("state");
@@ -2000,7 +2044,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String]) -> Option<GitExecResult> {
         ) {
             return None;
         }
-        compute_index_to_worktree_diff(repo, wt, &index, &pathspecs, need_content)?
+        compute_index_to_worktree_diff(repo, wt, &index, &pathspecs, need_content, env)?
     };
 
     let mut out = Vec::new();
@@ -2150,6 +2194,7 @@ fn compute_index_to_worktree_diff(
     index: &GitIndex,
     pathspecs: &[String],
     need_content: bool,
+    env: &EnvView,
 ) -> Option<Vec<FileChange>> {
     let mut changes = Vec::new();
     for entry in &index.entries {
@@ -2188,7 +2233,7 @@ fn compute_index_to_worktree_diff(
             if !meta.is_dir() {
                 return None;
             }
-            if part(|| check_submodule_dirty(&full_path, &entry.oid))? != b' ' {
+            if part(|| check_submodule_dirty(&full_path, &entry.oid, env))? != b' ' {
                 // Dirty submodule diff formatting -> fallback.
                 return None;
             }
@@ -2261,6 +2306,7 @@ fn compute_tree_to_worktree_diff(
     index: &GitIndex,
     pathspecs: &[String],
     need_content: bool,
+    env: &EnvView,
 ) -> Option<Vec<FileChange>> {
     let mut idx_paths: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
     for e in &index.entries {
@@ -2367,7 +2413,7 @@ fn compute_tree_to_worktree_diff(
                 if bm == 0o160000 || entry.mode == 0o160000 {
                     if bm != entry.mode
                         || bo != entry.oid
-                        || part(|| check_submodule_dirty(&full_path, &bo))? != b' '
+                        || part(|| check_submodule_dirty(&full_path, &bo, env))? != b' '
                     {
                         return None;
                     }
@@ -4040,12 +4086,16 @@ mod tests {
         assert_eq!(relativize_to_prefix(b"a/x/y.rs", "a/b/"), b"../x/y.rs");
         assert_eq!(relativize_to_prefix(b"top.rs", "a/b/"), b"../../top.rs");
 
+        let no_env = EnvView {
+            exported: &[],
+            temp: &[],
+        };
         // check_submodule_dirty coverage (clean, head mismatch, modified, untracked, non-repo)
         let tmp = std::env::temp_dir().join(format!("rush-submod-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let zero_oid = Oid([0u8; 20]);
-        assert!(check_submodule_dirty(&tmp, &zero_oid).is_some());
+        assert!(check_submodule_dirty(&tmp, &zero_oid, &no_env).is_some());
         let run_git = |args: &[&str]| {
             let st = std::process::Command::new("git")
                 .args(args)
@@ -4067,24 +4117,24 @@ mod tests {
         let head_oid = Oid::from_hex(String::from_utf8_lossy(&head_out.stdout).trim()).unwrap();
         // Mismatched expected oid -> dirty 'M' (or None if host global gitconfig triggers fallback)
         assert!(matches!(
-            check_submodule_dirty(&tmp, &zero_oid),
+            check_submodule_dirty(&tmp, &zero_oid, &no_env),
             Some(b'M') | None
         ));
         // Matching expected oid & clean worktree -> ' '
         assert!(matches!(
-            check_submodule_dirty(&tmp, &head_oid),
+            check_submodule_dirty(&tmp, &head_oid, &no_env),
             Some(b' ') | None
         ));
         // Untracked file -> dirty 'M'
         std::fs::write(tmp.join("untracked.txt"), "u\n").unwrap();
         assert!(matches!(
-            check_submodule_dirty(&tmp, &head_oid),
+            check_submodule_dirty(&tmp, &head_oid, &no_env),
             Some(b'M') | None
         ));
         // Modified tracked file -> dirty 'M'
         std::fs::write(tmp.join("f.txt"), "two\n").unwrap();
         assert!(matches!(
-            check_submodule_dirty(&tmp, &head_oid),
+            check_submodule_dirty(&tmp, &head_oid, &no_env),
             Some(b'M') | None
         ));
 

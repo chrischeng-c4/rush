@@ -123,8 +123,47 @@ zsh 自己收到 signal：
 
 - zsh 在 `trap 'x' CHLD` 後用 `wait` 等背景工作時會執行 trap；Rush 不會。
 - `trap '' X` 之後，zsh 的 `( )`、`$( )` 和 `&` 不再忽略 X，pipeline 裡的 `{ }` 仍然忽略。Rush 和 bash 一樣都繼續忽略。啟動時就被忽略的 HUP、TERM 也是如此。
-- 背景工作（`&`）：zsh 和 bash 忽略 INT 和 QUIT，Rush 沒有。
 - agent 模式的 `trap` 只執行 `EXIT`、`HUP`、`INT`、`QUIT`、`TERM`，其他名稱仍把整個呼叫交給 zsh。
+
+### 背景工作、`wait`、`EXIT` trap（2026-12-25，#274）
+
+以 `/bin/zsh`、`/bin/bash`、`/bin/sh` 實測。
+
+背景工作（`&`，沒有 job control）忽略 INT 和 QUIT：
+
+- bash、sh：背景工作裡的 `( )`、`$( )` 和 pipeline 也忽略，`trap` 不能改回來。
+- zsh：`trap` 可以改；背景工作裡的 `( )` 和 `$( )` 恢復系統預設，pipeline 和直接寫 `( … ) &` 仍忽略。
+- 取消命令時，Claude Code 送 TERM 給整個 process group（2026-12-25 實測），背景工作照樣結束。只送 INT 給整個 group（在終端按 Ctrl-C）時，背景工作會留下來，和原本的 shell 相同。
+
+啟動時就被忽略的 signal：bash、sh 的 `trap` 對它沒有作用，zsh 可以改。
+
+`wait` 收到有 trap 的 signal 時立刻返回，然後執行 trap：
+
+- bash、sh：狀態是 128 加 signal 編號。
+- zsh：`wait $pid` 相同。沒有參數的 `wait` 依順序一個一個等工作：signal 只結束當下這一個工作的等待，跑完 trap 後接著等下一個還沒結束的工作，被中斷的那個不再等。狀態是最後一次實際等待的結果：被中斷是 128 加編號，否則 0；已經結束的工作不影響狀態。所以只有一個工作時是 128 加編號，立刻返回；有兩個時等第二個做完，狀態 0。
+
+有 `EXIT` trap 的 shell 收到會結束它的 signal：
+
+- bash、sh：`HUP`、`INT`、`TERM`、`USR1`、`USR2`、`ALRM`、`PIPE`、`XCPU`、`XFSZ`、`VTALRM`、`PROF` 會先執行 `EXIT` trap，再以同一個 signal 結束，trap 裡的 `exit` 不改變結果。`QUIT` 不執行。
+- zsh：只有 `HUP`（見上文）。
+
+`trap` 在錯誤結束前：`set -e` 要結束 shell 時，已經到達的 signal 先執行它的 trap，再執行 `EXIT` trap。
+
+bash、sh 在函式和 `source` 之外的 `return` 印錯誤訊息、狀態 1，繼續執行下一個指令（`set -e` 時結束）。trap 裡也一樣。
+
+互動模式忽略 TERM，和 zsh、bash 相同；`trap - TERM` 恢復成忽略。
+
+`ERR`、`DEBUG`、`RETURN` 的 trap、`trap -l`、`kill -l` 和 `set -m`：
+
+- shim 和 agent 模式把整個呼叫交給原本的 shell，在執行任何指令之前決定。
+- `rush -c`、腳本和互動模式支援 `trap -l` 和 `kill -l`（bash 的格式），不支援 `ERR`、`DEBUG`、`RETURN` 和 `set -m`。
+
+還不相同的：
+
+- bash、sh 在等前景指令時收到 INT，會等指令做完；指令沒有被 INT 結束時，INT 被丟掉。Rush 立刻結束；有 `EXIT` trap 時馬上執行 trap，這時指令可能還在執行。送給整個 process group（在終端按 Ctrl-C）時也一樣：指令收到 INT 後可能先清理再結束，bash、zsh 等它做完，Rush 不等，`EXIT` trap 可能和指令的清理同時執行。
+- zsh 的函式裡，trap 的 `return 3` 狀態是 0；Rush 是 3。
+- bash、sh 在 `ABRT`、`EMT`、`SEGV` 等錯誤類 signal 結束前也執行 `EXIT` trap；Rush 不執行。
+- 啟動時忽略的 signal，原本的 shell 在 `trap`、`trap -p` 列成 `trap -- '' INT`（背景工作裡也一樣）；Rush 不列。
 
 ### `$$`（2026-12-24，#273）
 

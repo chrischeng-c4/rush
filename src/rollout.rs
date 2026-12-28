@@ -1266,7 +1266,7 @@ pub(crate) fn maybe_shadow_compare(
         }
         // this child runs the request, and the parent sends no record
         crate::ipc::set_layer(crate::ipc::Layer::Request);
-        let st = agent::execute_rush_prog(prog, parsed, index, zsh);
+        let st = agent::execute_rush_prog(prog, parsed, index, zsh, agent::Dialect::Zsh);
         sys::exit_process(st & 0xff)
     }
 
@@ -1570,10 +1570,7 @@ mod tests {
         };
 
         // Empty, background, simple builtins, paths
-        assert!(!is_strictly_readonly_program(
-            &Program { items: vec![] },
-            false
-        ));
+        assert!(!is_strictly_readonly_program(&Program::default(), false));
         assert!(!ro("echo hi &", false));
         assert!(ro(
             "echo hi && true || false; :; /bin/echo ok; /usr/bin/pwd -L -P --",

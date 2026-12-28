@@ -156,6 +156,7 @@ pub fn try_run_glab_via_daemon(
     cwd: &str,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
+    program: Option<&str>,
 ) -> Option<GlabExecResult> {
     if argv.is_empty() {
         return None;
@@ -210,6 +211,9 @@ pub fn try_run_glab_via_daemon(
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
+    } else if let Some(p) = program {
+        // for a login that only `glab` itself can give
+        parsed.fields.push(("program".into(), Json::Str(p.into())));
     }
     if let Some(cfg_dir) = cfg_dir {
         parsed
@@ -1458,7 +1462,8 @@ mod daemon_side {
         let token = if let Some(t) = req.get_str("token").filter(|s| !s.is_empty()) {
             Some(t.to_string())
         } else {
-            resolve_cached_token(&host, req.get_str("config_dir"), token_cache)
+            let program = crate::gh::login_program(req, "glab");
+            resolve_cached_token(&host, req.get_str("config_dir"), program, token_cache)
         };
 
         // If no token and talking to real GitLab, fall back to real `glab`.
@@ -1476,7 +1481,7 @@ mod daemon_side {
     ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
         let Some((_host, api_base, token)) = resolve_api_context(req, token_cache) else {
-            return fallback_json();
+            return crate::gh::no_login();
         };
 
         match kind {
@@ -1496,7 +1501,7 @@ mod daemon_side {
     ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
         let Some((host, api_base, token)) = resolve_api_context(req, token_cache) else {
-            return fallback_json();
+            return crate::gh::no_login();
         };
 
         client.begin_write();
@@ -1515,6 +1520,7 @@ mod daemon_side {
     fn resolve_cached_token(
         host: &str,
         config_dir: Option<&str>,
+        program: Option<&str>,
         cache: &Mutex<HashMap<String, String>>,
     ) -> Option<String> {
         // Only the caller's own config dir, never the daemon's.
@@ -1523,13 +1529,13 @@ mod daemon_side {
         // `glab auth login` rewrites config.yml, so its modification time is
         // part of the key; same lifetime and size limits as the gh cache.
         let stamp = crate::gh::file_stamp(&cfg_path).map_or("-".to_string(), |n| n.to_string());
-        let cache_key = format!("{config_dir}\0{host}\0{stamp}");
+        let cache_key = format!("{config_dir}\0{host}\0{}\0{stamp}", program.unwrap_or(""));
         let now = crate::gh::now_secs();
         if let Some(t) = crate::gh::cache_get(cache, &cache_key, now) {
             return Some(t);
         }
         let tok = read_token_from_config_yml(&cfg_path, host)
-            .or_else(|| fetch_token_via_glab_auth_status(host, config_dir))
+            .or_else(|| fetch_token_via_glab_auth_status(program?, host, config_dir))
             .filter(|t| !t.contains('\n'))?;
         crate::gh::cache_put(cache, &cache_key, &tok, now);
         Some(tok)
@@ -1601,8 +1607,12 @@ mod daemon_side {
         no_comment.to_string()
     }
 
-    fn fetch_token_via_glab_auth_status(host: &str, config_dir: &str) -> Option<String> {
-        let mut cmd = Command::new("glab");
+    fn fetch_token_via_glab_auth_status(
+        program: &str,
+        host: &str,
+        config_dir: &str,
+    ) -> Option<String> {
+        let mut cmd = Command::new(program);
         cmd.args(["auth", "status", "--hostname", host, "--show-token"])
             .stdin(Stdio::null())
             .env("GLAB_CONFIG_DIR", config_dir);
@@ -2513,13 +2523,14 @@ mod tests {
         // Global fallbacks
         assert!(parse_glab_args(&[], cwd, &vars, &[]).is_none());
         assert!(parse_glab_args(&sv(&["unknown"]), cwd, &vars, &[]).is_none());
-        assert!(try_run_glab_via_daemon(&[], cwd, &vars, &[]).is_none());
-        assert!(try_run_glab_via_daemon(&sv(&["gh", "api", "x"]), cwd, &vars, &[]).is_none());
+        assert!(try_run_glab_via_daemon(&[], cwd, &vars, &[], None).is_none());
+        assert!(try_run_glab_via_daemon(&sv(&["gh", "api", "x"]), cwd, &vars, &[], None).is_none());
         assert!(try_run_glab_via_daemon(
             &sv(&["glab", "issue", "list"]),
             cwd,
             &vars,
-            &[("RUSH_EXTERNAL".into(), "1".into())]
+            &[("RUSH_EXTERNAL".into(), "1".into())],
+            None
         )
         .is_none());
 
@@ -3021,12 +3032,13 @@ mod tests {
         }
 
         // Exercise try_run_glab_via_daemon guard + host/token/config_dir resolution branches
-        assert!(try_run_glab_via_daemon(&[], tmp.to_str().unwrap(), &vars, &[]).is_none());
+        assert!(try_run_glab_via_daemon(&[], tmp.to_str().unwrap(), &vars, &[], None).is_none());
         assert!(try_run_glab_via_daemon(
             &sv(&["notglab", "api", "x"]),
             tmp.to_str().unwrap(),
             &vars,
-            &[]
+            &[],
+            None
         )
         .is_none());
         let ext_vars = mk_vars(&[("RUSH_EXTERNAL", "1")]);
@@ -3034,7 +3046,8 @@ mod tests {
             &sv(&["glab", "api", "projects/a/issues"]),
             tmp.to_str().unwrap(),
             &ext_vars,
-            &[]
+            &[],
+            None
         )
         .is_none());
         let gl_vars = mk_vars(&[
@@ -3047,6 +3060,7 @@ mod tests {
             tmp.to_str().unwrap(),
             &gl_vars,
             &[],
+            None,
         );
         // parse_glab_api -R / --repo= / -H attached, parse_issue_list -Fjson / --output=json, relative .git + commondir
         assert!(parse_glab_args(

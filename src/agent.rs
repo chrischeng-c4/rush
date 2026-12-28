@@ -24,6 +24,7 @@
 //! `RUSH_AGENT_TRACE=<file>` appends one line for each call: the route and the reason.
 
 use crate::agent_grep;
+use crate::agent_reads::{self, PositionalOps};
 use crate::ast::*;
 use crate::guard::{self, literal, Verdict};
 use crate::ipc::Layer;
@@ -38,6 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Invocation {
     pub(crate) snapshot: Option<String>,
@@ -73,8 +75,65 @@ pub(crate) fn take_word(s: &str) -> Option<(String, &str)> {
     Some((w.to_string(), &s[end..]))
 }
 
-/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`.
+/// The argument of `eval` without quotes, as Claude Code writes `true` or `pwd`. The shell
+/// gives such a word to `eval` as it is written. A space is after it, and the caller checks
+/// what follows.
+fn take_bare_word(s: &str) -> Option<(String, &str)> {
+    // a shell reads these for itself; `eval if` or `eval time` is no plain command
+    const RESERVED: &[&str] = &[
+        "case",
+        "coproc",
+        "declare",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "end",
+        "esac",
+        "export",
+        "fi",
+        "float",
+        "for",
+        "foreach",
+        "function",
+        "if",
+        "in",
+        "integer",
+        "local",
+        "nocorrect",
+        "readonly",
+        "repeat",
+        "select",
+        "then",
+        "time",
+        "typeset",
+        "until",
+        "while",
+    ];
+    // rush runs these in another way than zsh, so zsh keeps them
+    const OTHER_IN_RUSH: &[&str] = &["..", "run-help", "unset", "which-command"];
+    let (word, rest) = s.split_at(s.find(' ')?);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:@%+,-=".contains(&b);
+    // `A=b` sets a variable (zsh also takes `1=b` and `a.b=c`), a path with `=` does not
+    let assigns = word
+        .split_once('=')
+        .is_some_and(|(name, _)| !name.contains('/'));
+    // `-x` is an option of `eval`, `=x` is the file of a program in zsh and `%1` is a job
+    let known = word.bytes().all(plain)
+        && !word.starts_with(['-', '=', '%'])
+        && !word.is_empty()
+        && !assigns
+        && !RESERVED.contains(&word)
+        && !OTHER_IN_RUSH.contains(&word);
+    known.then(|| (word.to_string(), rest))
+}
+
+/// The argument of `eval`: pieces in single quotes, joined by `"'"` or `\'`, or one plain
+/// word.
 pub(crate) fn take_eval_arg(s: &str) -> Option<(String, &str)> {
+    if !s.starts_with('\'') {
+        return take_bare_word(s);
+    }
     let mut out = String::new();
     let mut rest = s;
     loop {
@@ -765,7 +824,7 @@ impl Index {
 /// nothing while the output is not a terminal:
 /// `grep` with `--color=auto` and `--exclude-dir=...` (that one has an effect only in a
 /// search of directories), `ls` with `-G`. `Check::soft_ok` tests the command itself.
-fn soft_alias(name: &str, value: &str) -> bool {
+pub(crate) fn soft_alias(name: &str, value: &str) -> bool {
     let mut words = value.split(' ');
     if words.next() != Some(name) {
         return false;
@@ -893,6 +952,9 @@ fn build_index(text: &str, home: &str) -> Index {
                     idx.funcs.push(' ');
                 }
             }
+        } else if let Some((name, _)) = guard::encoded_function(line) {
+            idx.names.push_str(&name);
+            idx.names.push('\n');
         } else if line.starts_with("alias -g ") || line.starts_with("alias -s ") {
             idx.ok = false;
         } else if let Some((is_unsetopt, r)) = line
@@ -960,6 +1022,10 @@ fn build_index(text: &str, home: &str) -> Index {
             idx.soft.push(' ');
         }
     }
+    // so that not each request that uses a function reads the snapshot
+    for name in guard::risky_functions(text, &idx.funcs) {
+        idx.soft.push_str(&format!("{RISKY}{name} "));
+    }
     idx
 }
 
@@ -1001,7 +1067,7 @@ fn cache_dir() -> Option<String> {
     Some(dir)
 }
 
-fn read_file(path: &str, nofollow: bool) -> Option<(Vec<u8>, libc::stat)> {
+pub(crate) fn read_file(path: &str, nofollow: bool) -> Option<(Vec<u8>, libc::stat)> {
     let fd = sys::open(
         path,
         libc::O_RDONLY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 },
@@ -1033,7 +1099,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 10 {} {} {} {} {} {home}",
+        "rush-agent-index 12 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -2271,6 +2337,8 @@ struct Check<'a> {
     index: &'a Index,
     /// The text of the command.
     text: &'a str,
+    /// The command is a request of bash, so bash is what it is meant for.
+    of_bash: bool,
     /// A `grep` that rush takes is in the command.
     takes_grep: Cell<bool>,
     /// `Index::ugrep_there` was true at the first `grep`.
@@ -2309,6 +2377,7 @@ impl<'a> Check<'a> {
         Check {
             index,
             text,
+            of_bash: false,
             takes_grep: Cell::new(false),
             ugrep_found: Cell::new(false),
             repeated: Cell::new(0),
@@ -2995,6 +3064,12 @@ impl Check<'_> {
                 return Err(msg);
             }
         };
+        if self.of_bash {
+            if let Err(r) = check_alike_text(&src, &prog) {
+                *self.guard_denied.borrow_mut() = Some(r.clone());
+                return Err(r);
+            }
+        }
         match guard::check_source(&prog) {
             Verdict::Deny(r) => {
                 *self.guard_denied.borrow_mut() = Some(r.clone());
@@ -3515,6 +3590,7 @@ impl Check<'_> {
     }
 
     fn word_for(&self, w: &Word, no_glob: bool, arg_of: Option<&str>) -> Reason {
+        check_positional_braces(w)?;
         if matches!(w.as_slice(), [Part::Lit(s)] if s == "[" || s == "]") {
             return Ok(());
         }
@@ -3630,6 +3706,10 @@ impl Check<'_> {
                     }
                     if matches!(pe.op, ParamOp::Assign { .. }) {
                         self.lit_vars.borrow_mut().insert(pe.name.clone(), None);
+                    }
+                    // `IFS` is looked for only here: most parameters are not `$@` or `$*`
+                    if matches!(pe.name.as_str(), "@" | "*") {
+                        check_positional_op(pe, Dialect::Zsh, names_ifs(self.text))?;
                     }
                     self.param_word(&pe.op, quoted)?;
                 }
@@ -3822,16 +3902,344 @@ fn hand_over(shell: &str, inv: &OsStr, reason: &str) -> ! {
     sys::exit_process(127)
 }
 
-fn zsh_path(inv: &str) -> String {
-    let want = if inv.contains("/shell-snapshots/snapshot-bash-") {
-        "bash"
+/// A request that names the snapshot of bash anywhere goes to bash, whether or not it
+/// reads one.
+const BASH_SNAPSHOT: &str = "/shell-snapshots/snapshot-bash-";
+
+/// The rules of a request: those of its snapshot, or without one those of `SHELL`.
+fn request_dialect(inv: &str, parsed: Option<&Invocation>) -> Dialect {
+    let bash = inv.contains(BASH_SNAPSHOT)
+        || match parsed {
+            Some(parsed) => parsed.snapshot.is_none() && shell_is("bash"),
+            None => !inv.contains("/shell-snapshots/") && shell_is("bash"),
+        };
+    if bash {
+        Dialect::Bash
     } else {
-        "zsh"
-    };
-    match raw::var("SHELL") {
-        Some(s) if s.starts_with('/') && s.rsplit('/').next() == Some(want) => s,
-        _ => format!("/bin/{want}"),
+        Dialect::Zsh
     }
+}
+
+fn shell_is(name: &str) -> bool {
+    std::env::var_os("SHELL").is_some_and(|s| {
+        let s = s.as_bytes();
+        s.starts_with(b"/") && s.rsplit(|b| *b == b'/').next() == Some(name.as_bytes())
+    })
+}
+
+fn request_shell(dialect: Dialect) -> String {
+    let name = dialect.name();
+    match raw::var("SHELL") {
+        // a `SHELL` that is not there would end each command that bash has to run
+        Some(s) if shell_is(name) => s,
+        _ => format!("/bin/{name}"),
+    }
+}
+
+/// bash reads these before the command of `bash -c`, or they change its rules. A function
+/// that bash exported has a name such as `BASH_FUNC_f%%`.
+fn bash_has_own_start() -> bool {
+    std::env::vars_os().any(|(name, value)| {
+        let name = name.as_bytes();
+        name.starts_with(b"BASH_FUNC_")
+            || matches!(name, b"SHELLOPTS" | b"BASHOPTS" | b"POSIXLY_CORRECT")
+            || (name == b"BASH_ENV" && !value.is_empty())
+    })
+}
+
+/// Why rush does not run a request that has no snapshot with the rules of bash.
+fn check_bash_request(prog: &Program, parsed: &Invocation) -> Reason {
+    if bash_has_own_start() {
+        return Err("bash has a start file, options or functions in the environment".into());
+    }
+    if parsed.command.ends_with('\\') {
+        return Err("a backslash at the end differs in bash".into());
+    }
+    // within double quotes, bash removes a backslash of a backquoted command differently
+    if parsed.command.contains('`') && parsed.command.contains("\\\"") {
+        return Err("escaped quotes in backquotes can differ in bash".into());
+    }
+    // characters of several bytes in `IFS` split by bytes in the C locale of bash
+    let text = &parsed.command;
+    // bash does not take `IFS` from the environment, and a value of it can come from there
+    if std::env::var_os("IFS").is_some()
+        || text.contains("IFS")
+            && (!text.is_ascii()
+                || text.contains("$(")
+                || text.contains('`')
+                || std::env::vars_os().any(|(n, v)| {
+                    !v.as_bytes().is_ascii() && n.to_str().is_some_and(|n| text.contains(n))
+                }))
+    {
+        return Err("`IFS' with other than ASCII can differ in bash".into());
+    }
+    check_plain_preamble(&parsed.preamble)?;
+    // rush's `cd` does not search `CDPATH`, or start from a `PWD` with a symlink, as
+    // the `cd` of bash does
+    let searched = std::env::var_os("CDPATH").is_some()
+        || parsed.preamble.iter().any(|p| p.contains("CDPATH"))
+        || std::env::var_os("PWD")
+            .is_some_and(|pwd| std::env::current_dir().is_ok_and(|here| pwd != here.as_os_str()));
+    // a sourced file is read from where the command runs
+    let start = std::env::current_dir().ok();
+    let moved = changes_dir_first(&parsed.preamble)
+        && start
+            .as_deref()
+            .and_then(|s| preamble_dir(&parsed.preamble, s))
+            .is_some_and(|to| std::env::set_current_dir(to).is_ok());
+    if searched && changes_dir_first(&parsed.preamble) && !moved {
+        return Err("the directory of the `cd' before the command is not certain".into());
+    }
+    let mut state = DialectCheckState {
+        request: true,
+        sets_ifs: parsed.command.contains("IFS"),
+        // if it is not known where, a relative path of a sourced file is not read
+        cwd_changed: changes_dir_first(&parsed.preamble) && !moved,
+        ..DialectCheckState::default()
+    };
+    let res = check_dialect_prog(prog, Dialect::Bash, &mut state);
+    if let Some(start) = start.filter(|_| moved) {
+        if std::env::set_current_dir(start).is_err() {
+            blocked("the current directory cannot be restored");
+        }
+    }
+    // `unset f` removes the function `f` if there is no variable of that name
+    if res.is_ok() && state.defines_function && state.unsets_name {
+        return Err("`unset' can remove a function in bash".into());
+    }
+    res
+}
+
+fn changes_dir_first(preamble: &[String]) -> bool {
+    preamble.iter().any(|p| p.starts_with("cd "))
+}
+
+fn workspace_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// A statement of the preamble, other than a `cd`, that names what `cd` starts from.
+fn assigns_where_cd_goes(preamble: &[String]) -> bool {
+    preamble.iter().filter(|p| !p.starts_with("cd ")).any(|p| {
+        let text = p.replace(['\'', '"', '\\'], "");
+        ["CDPATH", "cdpath", "PWD="]
+            .iter()
+            .any(|n| text.contains(n))
+    })
+}
+
+/// The directory that the `cd` statements of the preamble lead to from `start`, the
+/// current directory, if it is certain that bash and zsh get there too.
+fn preamble_dir(preamble: &[String], start: &Path) -> Option<PathBuf> {
+    // `cd` starts from the path in `PWD`, which can name this directory with a symlink
+    if std::env::var_os("PWD").is_some_and(|pwd| pwd != start.as_os_str()) {
+        return None;
+    }
+    let cdpath = std::env::var_os("CDPATH").is_some();
+    let mut dir = start.to_path_buf();
+    if assigns_where_cd_goes(preamble) {
+        return None;
+    }
+    for statement in preamble.iter().filter(|p| p.starts_with("cd ")) {
+        let prog = parser::parse(statement).ok()?;
+        let Some(Command::Simple(sc)) = prog.items.first().and_then(|i| i.andor.first.cmds.first())
+        else {
+            return None;
+        };
+        let word = sc.words.get(1).filter(|_| sc.words.len() == 2)?;
+        if word.iter().any(|p| matches!(p, Part::Tilde(_))) || !is_fixed_word(word) {
+            return None;
+        }
+        let to = literal(word)?;
+        // every other relative name is one that `CDPATH` is searched for
+        let searched = !(to.starts_with('/')
+            || to == "."
+            || to == ".."
+            || to.starts_with("./")
+            || to.starts_with("../"));
+        if to.is_empty() || to.starts_with(['-', '+']) || (searched && cdpath) {
+            return None;
+        }
+        // as `cd`, which removes `..` from the text of the path. No part of the path may
+        // be a symlink: then the text and the directory on disk are the same.
+        for part in Path::new(&*raw::os(&to)).components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    dir.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => dir.push(part),
+            }
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+        }
+    }
+    Some(dir)
+}
+
+fn severity(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Allow => 0,
+        Verdict::Opaque => 1,
+        Verdict::Runtime(_) => 2,
+        Verdict::Deny(_) => 3,
+    }
+}
+
+/// The verdict to use when another shell gets the command. rush cannot move a file to the
+/// trash then. `here` judges the paths from the current directory. After a `cd` of the
+/// preamble, the command also has to pass where it runs, and the stricter verdict counts,
+/// so that a `cd` never lets through what is refused without it.
+pub(crate) fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
+    if !changes_dir_first(preamble) {
+        return here;
+    }
+    let unknown = || Verdict::Runtime("the current directory changes before the command".into());
+    let Ok(start) = std::env::current_dir() else {
+        return unknown();
+    };
+    let target = preamble_dir(preamble, &start);
+    let root = workspace_of(&start);
+    let same_workspace = root.is_some() && target.as_deref().and_then(workspace_of) == root;
+    // the guard takes a relative path as unknown if it sees the `cd`
+    let with_cd = match parser::parse(&preamble.join(" && ")) {
+        Ok(mut all) => {
+            all.items.extend(prog.items.iter().cloned());
+            all
+        }
+        Err(_) => return unknown(),
+    };
+    // in `/`, each deletion is one for the trash
+    let from = target.as_deref().unwrap_or(Path::new("/"));
+    if std::env::set_current_dir(from).is_err() {
+        return unknown();
+    }
+    let there = guard::check(if same_workspace { prog } else { &with_cd });
+    if std::env::set_current_dir(&start).is_err() {
+        blocked("the current directory cannot be restored");
+    }
+    if severity(&there) >= severity(&here) {
+        there
+    } else {
+        here
+    }
+}
+
+const UNKNOWN_FORM: &str = "the form of the invocation is not known";
+
+/// Why the guard does not let another shell have the text of a request. `command` is what
+/// the guard has looked at, if rush found it. That is enough only if a shell reads the rest
+/// of the text in the same way.
+fn deny_form(text: &str, command: Option<&str>, dialect: Dialect, reason: &str) -> Option<String> {
+    if command.is_some_and(|c| crate::agent_outer::is_request_of(text, c)) {
+        return None;
+    }
+    crate::agent_forms::deny(text, dialect, reason)
+}
+
+/// The text of the snapshot, if the command can use a name that the snapshot defines and
+/// that is not known to be harmless. `prog` is missing if rush cannot parse the command.
+fn snapshot_of_names(
+    parsed: &Invocation,
+    prog: Result<(&Program, &Verdict), &str>,
+    index: &Index,
+) -> Option<String> {
+    let command = &parsed.command;
+    let word = |c: char| c.is_whitespace() || "'\"`;|&(){}<>$\\=".contains(c);
+    // a harmless function, or an alias that only adds flags such as colors
+    let known = |name: &str| match index.has_func(name) {
+        true => !index.soft(&format!("{RISKY}{name}")),
+        false => index.soft(name),
+    };
+    // a name can have quotes in it, or be written in a way that only the shell reads
+    let open = |(prog, verdict): (&Program, &Verdict)| {
+        *verdict == Verdict::Opaque || guard::has_open_name(prog)
+    };
+    let hidden = command.replace('\\', "").contains("$'")
+        || value_is_name(command)
+        || prog.map_or(true, open);
+    let plain = command.replace("\\\n", "");
+    let plain = plain.replace(['\'', '"', '\\'], "");
+    let names: HashSet<&str> = index.names.lines().filter(|n| !n.is_empty()).collect();
+    let named = |w: &str| names.contains(w) && !known(w);
+    let used =
+        hidden && !names.is_empty() || command.split(word).chain(plain.split(word)).any(named);
+    used.then(|| read_file(parsed.snapshot.as_deref()?, false))
+        .flatten()
+        .map(|(data, _)| raw::string(data))
+}
+
+/// zsh can take a value in the command as the name of a command, in a way that rush does not
+/// follow.
+fn value_is_name(command: &str) -> bool {
+    let ways = ["${~", "${=", "$~", "$=", "${:"];
+    ways.iter().any(|way| command.contains(way))
+}
+
+/// In [`Index::soft`]: the guard has to look at the function with the name behind it.
+const RISKY: &str = "risky:";
+
+/// The last look at a request that another shell gets: why the guard denies it. `verdict`
+/// judges the command alone, and `prog` is missing if rush cannot parse it.
+fn deny_elsewhere(
+    text: &str,
+    parsed: &Invocation,
+    prog: Result<(&Program, Verdict), &str>,
+    index: &Index,
+    dialect: Dialect,
+    reason: &str,
+) -> Option<String> {
+    let snapshot = snapshot_of_names(
+        parsed,
+        prog.as_ref().map(|p| (p.0, &p.1)).map_err(|e| *e),
+        index,
+    );
+    let look = || {
+        let (prog, verdict) = match prog {
+            Ok((prog, _)) if snapshot.is_some() => (prog, guard::check(prog)),
+            Ok(judged) => judged,
+            Err(msg) => {
+                return guard::deny_unparsed(&parsed.command, msg)
+                    .or_else(|| {
+                        value_is_name(&parsed.command)
+                            .then(|| guard::deny_names(&parsed.command))
+                            .flatten()
+                    })
+                    .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason));
+            }
+        };
+        match verdict_elsewhere(prog, &parsed.preamble, verdict) {
+            Verdict::Deny(why) => Some(why),
+            Verdict::Runtime(what) => Some(format!(
+                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
+            )),
+            Verdict::Opaque => guard::deny_unread(&parsed.command, guard::Unread::Name)
+                .or_else(|| guard::deny_names(&parsed.command)),
+            Verdict::Allow if value_is_name(&parsed.command) => guard::deny_names(&parsed.command),
+            Verdict::Allow => None,
+        }
+        .or_else(|| deny_form(text, Some(&parsed.command), dialect, reason))
+    };
+    match &snapshot {
+        Some(snapshot) => guard::with_snapshot(snapshot, look),
+        None => look(),
+    }
+}
+
+/// The command of a request that has no snapshot and has bash as its shell, if rush runs
+/// it with the rules of bash. Every other request takes the same way as one of zsh.
+fn bash_request_of_rush(parsed: &Invocation) -> Option<Program> {
+    if changes_dir_first(&parsed.preamble) && assigns_where_cd_goes(&parsed.preamble) {
+        return None;
+    }
+    let prog = parser::parse(&parsed.command).ok()?;
+    if matches!(guard::check(&prog), Verdict::Deny(_)) {
+        return None;
+    }
+    check_bash_request(&prog, parsed).ok()?;
+    let preamble = parser::parse(&parsed.preamble.join(" && ")).ok()?;
+    crate::agent_reads::only_reads(&[&preamble, &prog]).then_some(prog)
 }
 
 fn write_cwd(file: &str) -> i32 {
@@ -3885,7 +4293,10 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, Dialect::Sh, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
@@ -3918,6 +4329,23 @@ fn run_direct_sh(text: &str, inv: &OsStr) -> ! {
     sys::exit_process(st & 0xff)
 }
 
+/// The preamble of a request that bash rules apply to.
+fn check_plain_preamble(preamble: &[String]) -> Reason {
+    if preamble.is_empty() {
+        return Ok(());
+    }
+    let prog = parser::parse(&preamble.join(" && "))
+        .map_err(|e| format!("rush cannot parse the preamble: {}", e.msg))?;
+    if !matches!(guard::check(&prog), Verdict::Allow) {
+        return Err("the preamble is not allowed by rush".into());
+    }
+    let mut state = DialectCheckState {
+        request: true,
+        ..DialectCheckState::default()
+    };
+    check_dialect_prog(&prog, Dialect::Bash, &mut state)
+}
+
 fn check_preamble(preamble: &[String], index: &Index) -> Result<(), String> {
     if preamble.is_empty() {
         return Ok(());
@@ -3935,8 +4363,10 @@ pub(crate) fn execute_rush_prog(
     prog: &Program,
     parsed: &Invocation,
     index: &Index,
-    zsh: &str,
+    shell: &str,
+    dialect: Dialect,
 ) -> i32 {
+    let is_zsh = dialect == Dialect::Zsh;
     if parsed.stdin_null {
         let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
         if fd < 0 {
@@ -3957,21 +4387,30 @@ pub(crate) fn execute_rush_prog(
         }
     }
     let mut sh = Shell::new();
-    sh.opts.zsh = true;
+    sh.opts.zsh = is_zsh;
     sh.opts.nocase_glob = index.nocase_glob;
     sh.opts.numeric_glob_sort = index.numeric_glob_sort;
-    sh.opts.shell = zsh.to_string();
     sh.opts.guard = true;
-    zsh::start();
-    // zsh does not take `OLDPWD` from its environment
-    if let Some(here) = sh.get_var("PWD") {
-        let _ = sh.set_var("OLDPWD", here);
+    if is_zsh {
+        sh.opts.shell = shell.to_string();
+        zsh::start();
+        // zsh does not take `OLDPWD` from its environment
+        if let Some(here) = sh.get_var("PWD") {
+            let _ = sh.set_var("OLDPWD", here);
+        }
+    } else {
+        sh.opts.collate_glob = true;
+        sh.arg0 = shell.to_string();
+        // bash sets it, and does not take it from the environment
+        if sh.get_var("IFS").is_none() {
+            let _ = sh.set_var("IFS", " \t\n".into());
+        }
     }
     // the invocation has `eval` on the left of `&&`, so `set -e` has no effect in it
     sh.noerrexit = 1;
     if index.grep_function() {
         if let Some(ref snap) = parsed.snapshot {
-            sh.opts.grep_fn = Some((zsh.to_string(), snap.clone(), index.grep_alias()));
+            sh.opts.grep_fn = Some((shell.to_string(), snap.clone(), index.grep_alias()));
         }
     }
     if index.find_function() {
@@ -3981,7 +4420,12 @@ pub(crate) fn execute_rush_prog(
     sh.start_telem("rush_inproc", "", &f);
     if !parsed.preamble.is_empty() {
         let pre_src = parsed.preamble.join(" && ");
-        if let Ok(pre_prog) = parser::parse_zsh(&pre_src) {
+        let pre_prog = if is_zsh {
+            parser::parse_zsh(&pre_src)
+        } else {
+            parser::parse(&pre_src)
+        };
+        if let Ok(pre_prog) = pre_prog {
             match sh.run_program(&pre_prog) {
                 Ok(0) => {}
                 other => {
@@ -3995,7 +4439,7 @@ pub(crate) fn execute_rush_prog(
         }
     }
     let end = sh.run_program(prog);
-    sh.exits_in_eval |= matches!(end, Err(Flow::Exit(_) | Flow::Return(_)));
+    sh.exits_in_eval |= is_zsh && matches!(end, Err(Flow::Exit(_) | Flow::Return(_)));
     let st = match end {
         // `&& pwd -P >| file`: only after a command that succeeded
         Ok(0) => write_cwd(&parsed.cwd_file),
@@ -4015,47 +4459,76 @@ pub fn run(inv: &OsStr) -> ! {
         run_direct_sh(text, inv);
     }
     crate::ipc::set_layer(Layer::Request);
-    let zsh = zsh_path(text);
-    let parsed = match parse_invocation(text) {
-        Some(p) => p,
-        None => hand_over(&zsh, inv, "the form of the invocation is not known"),
+    let parsed = parse_invocation(text);
+    let mut dialect = request_dialect(text, parsed.as_ref());
+    // the form is not known, so the guard has not seen the command
+    if parsed.is_none() && !text.contains("/shell-snapshots/snapshot-bash-") {
+        dialect = Dialect::Zsh;
+    }
+    let mut zsh = request_shell(dialect);
+    let mut of_bash = false;
+    let Some(parsed) = parsed else {
+        if let Some(why) = deny_form(text, None, dialect, UNKNOWN_FORM) {
+            blocked(&why);
+        }
+        hand_over(&zsh, inv, UNKNOWN_FORM);
     };
+    if dialect == Dialect::Bash && parsed.snapshot.is_none() && !text.contains(BASH_SNAPSHOT) {
+        if let Some(prog) = bash_request_of_rush(&parsed) {
+            trace("rush", "");
+            let st = execute_rush_prog(&prog, &parsed, &Index::empty(), &zsh, Dialect::Bash);
+            sys::exit_process(st & 0xff)
+        }
+        dialect = Dialect::Zsh;
+        zsh = request_shell(dialect);
+        of_bash = true;
+    }
     let index = match &parsed.snapshot {
         Some(snap) => load_index(snap),
         None => Index::empty(),
     };
     let eff_index = index.effective(&parsed);
-    let prog = match if zsh.ends_with("bash") {
+    let prog = match if dialect == Dialect::Bash {
         parser::parse(&parsed.command)
     } else {
         parser::parse_zsh(&parsed.command)
     } {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
-                blocked(&reason);
+            if of_bash {
+                if let Err(reason) = check_alike_in_bash(&parsed.command, None) {
+                    blocked(&reason);
+                }
             }
-            hand_over(
-                &zsh,
-                inv,
-                &format!("rush cannot parse the command: {}", e.msg),
-            )
+            let reason = format!("rush cannot parse the command: {}", e.msg);
+            let unread = Err(e.msg.as_ref());
+            if let Some(why) = deny_elsewhere(text, &parsed, unread, &eff_index, dialect, &reason) {
+                blocked(&why);
+            }
+            hand_over(&zsh, inv, &reason)
         }
     };
     let verdict = guard::check(&prog);
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
+    // zsh or rush gets the command, and both expand by the rules of zsh
+    if of_bash {
+        if let Err(reason) = check_alike_in_bash(&parsed.command, Some(&prog)) {
+            blocked(&reason);
+        }
+    }
     let mut guard_denied_in_source = None;
-    let to_zsh = if zsh.ends_with("bash") {
-        Some("a call of bash: rush has no bash rules".to_string())
+    let to_zsh = if dialect == Dialect::Bash {
+        Some(BASH_CALL_REASON.to_string())
     } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if eff_index.ok {
         if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
             Some(reason)
         } else {
-            let check = Check::new(&eff_index, &parsed.command);
+            let mut check = Check::new(&eff_index, &parsed.command);
+            check.of_bash = of_bash;
             let res = check.whole(&prog).err();
             guard_denied_in_source = check.guard_denied.into_inner();
             res
@@ -4068,16 +4541,9 @@ pub fn run(inv: &OsStr) -> ! {
     }
     if let Some(reason) = to_zsh {
         // another shell runs the command, so this is the last look at it
-        match verdict {
-            Verdict::Runtime(what) => blocked(&format!(
-                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
-            )),
-            Verdict::Opaque => {
-                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
-                    blocked(&r);
-                }
-            }
-            _ => {}
+        let judged = Ok((&prog, verdict));
+        if let Some(why) = deny_elsewhere(text, &parsed, judged, &eff_index, dialect, &reason) {
+            blocked(&why);
         }
         hand_over(&zsh, inv, &reason);
     }
@@ -4085,7 +4551,7 @@ pub fn run(inv: &OsStr) -> ! {
     if !parsed.has_rm_probe {
         crate::rollout::maybe_shadow_compare(&prog, &parsed, &eff_index, text, &zsh);
     }
-    let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &zsh, Dialect::Zsh);
     sys::exit_process(st & 0xff)
 }
 
@@ -4223,7 +4689,18 @@ const SAFE_BUILTIN_TARGETS: &[&str] = &[
 
 #[derive(Default)]
 struct DialectCheckState {
+    /// A request of Claude Code runs in `eval`. There some commands do not end as they do
+    /// in rush, or not in every version of bash.
+    request: bool,
+    /// How many functions or sourced files, and loops in them, are around the command.
+    in_function: u32,
+    in_loop: u32,
     cwd_changed: bool,
+    defines_function: bool,
+    /// An `unset` that is not only of variables.
+    unsets_name: bool,
+    /// The request names `IFS`.
+    sets_ifs: bool,
     source_depth: u32,
     source_active: HashSet<(u64, u64)>,
     source_cache: HashMap<SourceCacheKey, SourceCacheEntry>,
@@ -4327,7 +4804,7 @@ fn check_dialect_source(
     }
     state.source_active.insert((dev, ino));
     state.source_depth += 1;
-    let res = check_dialect_prog(&prog, dialect, state);
+    let res = check_dialect_function(state, |state| check_dialect_prog(&prog, dialect, state));
     state.source_depth -= 1;
     state.source_active.remove(&(dev, ino));
     match res {
@@ -4372,6 +4849,9 @@ fn check_dialect_pipeline(
         if dialect == Dialect::Zsh && multios(redirs, i > 0, i + 1 < pl.cmds.len()) {
             return Err("zsh MULTIOS".into());
         }
+        if state.request {
+            check_request_redirs(redirs)?;
+        }
         for r in redirs {
             if dialect == Dialect::Sh
                 && matches!(
@@ -4380,6 +4860,9 @@ fn check_dialect_pipeline(
                 )
             {
                 return Err("non-POSIX redirection in sh".into());
+            }
+            if dialect == Dialect::Zsh {
+                stray_brace(&r.word)?;
             }
             check_dialect_parts(&r.word, false, dialect, state)?;
             if let Some(h) = &r.here {
@@ -4393,10 +4876,737 @@ fn check_dialect_pipeline(
     Ok(())
 }
 
+/// A function or a sourced file: `return` ends it, and a loop around it is not its own.
+fn check_dialect_function(
+    state: &mut DialectCheckState,
+    check: impl FnOnce(&mut DialectCheckState) -> Reason,
+) -> Reason {
+    let in_loop = std::mem::take(&mut state.in_loop);
+    state.in_function += 1;
+    let res = check(state);
+    state.in_function -= 1;
+    state.in_loop = in_loop;
+    res
+}
+
+fn check_dialect_loop(
+    state: &mut DialectCheckState,
+    check: impl FnOnce(&mut DialectCheckState) -> Reason,
+) -> Reason {
+    state.in_loop += 1;
+    let res = check(state);
+    state.in_loop -= 1;
+    res
+}
+
+const SPECIAL_BUILTINS: &[&str] = &[
+    ":", ".", "source", "break", "continue", "eval", "exec", "exit", "export", "readonly",
+    "return", "set", "shift", "times", "trap", "unset",
+];
+
+/// The builtins of bash. In a request, rush runs one of them only in a form that
+/// `check_request_cmd` knows to be the same there.
+const BASH_BUILTINS: &[&str] = &[
+    ".",
+    ":",
+    "[",
+    "alias",
+    "bg",
+    "bind",
+    "break",
+    "builtin",
+    "caller",
+    "cd",
+    "command",
+    "compgen",
+    "complete",
+    "compopt",
+    "continue",
+    "declare",
+    "dirs",
+    "disown",
+    "echo",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "jobs",
+    "kill",
+    "let",
+    "local",
+    "logout",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "suspend",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "wait",
+];
+
+/// A word that is in the command as it is, or starts with `~`.
+fn is_fixed_word(w: &Word) -> bool {
+    w.iter().all(|p| match p {
+        Part::Lit(s) => !s.contains(['*', '?', '[', '{']),
+        Part::Quoted(_) => true,
+        Part::DQ(inner) => inner
+            .iter()
+            .all(|p| matches!(p, Part::Lit(_) | Part::Quoted(_))),
+        Part::Tilde(user) => user.is_empty(),
+        _ => false,
+    })
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A format that is in the command, with conversions that rush and bash have.
+fn plain_request_printf(words: &[Word]) -> bool {
+    let mut args = words.iter().map(literal).enumerate();
+    let format = match args.next() {
+        Some((_, Some(a))) if a == "--" => args.next().and_then(|(i, a)| Some((i, a?))),
+        Some((i, Some(a))) if !a.starts_with('-') => Some((i, a)),
+        _ => None,
+    };
+    let Some((at, format)) = format else {
+        return false;
+    };
+    // bash 3.2 writes these as they are
+    if ["\\u", "\\U", "\\\""].iter().any(|e| format.contains(e)) {
+        return false;
+    }
+    let (mut counts, mut number) = (false, false);
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let conversion = chars.find(|c| {
+            // a width or a precision counts bytes in bash
+            counts |= matches!(c, '.' | '1'..='9');
+            !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9')
+        });
+        match conversion {
+            Some('%' | 's') => {}
+            // bash 3.2 writes the first byte
+            Some('c') => counts = true,
+            Some(c) if "diouxXfeEgG".contains(c) => number = true,
+            _ => return false,
+        }
+    }
+    let mut values = words[at + 1..].iter();
+    // bash and rush read other text as a number in different ways
+    if number {
+        return values.all(|w| literal(w).is_some_and(|a| is_fixed_word(w) && is_number(&a)));
+    }
+    !counts || values.all(|w| literal(w).is_some_and(|a| is_fixed_word(w) && a.is_ascii()))
+}
+
+/// A decimal number as bash and rush both read it.
+fn is_number(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    is_digits(s) && s.len() < 10 && (s == "0" || !s.starts_with('0'))
+}
+
+/// A status or a count: a number, `$?` or `$#`.
+fn is_plain_count(w: &Word) -> bool {
+    let numeric = |p: &Part| matches!(p, Part::Param(pe) if matches!(pe.name.as_str(), "?" | "#") && matches!(pe.op, ParamOp::Plain));
+    match &w[..] {
+        [Part::DQ(inner)] => matches!(&inner[..], [p] if numeric(p)),
+        [p] if numeric(p) => true,
+        _ => literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-')),
+    }
+}
+
+/// `echo -e` reads `\e` and `\u` of a value, and bash 3.2 does not.
+fn plain_request_echo(args: &[Word]) -> bool {
+    let escapes = args
+        .iter()
+        .filter_map(literal)
+        .any(|a| ["\\u", "\\U", "\\e", "\\E"].iter().any(|e| a.contains(e)));
+    let flag = args.iter().filter_map(literal).any(|a| {
+        a.strip_prefix('-')
+            .is_some_and(|f| f.contains('e') && f.chars().all(|c| "neE".contains(c)))
+    });
+    !escapes && (!flag || args.iter().all(|w| literal(w).is_some()))
+}
+
+/// `-o` and `-v` of `test` ask for things of bash that rush does not have.
+fn plain_request_test(args: &[Word]) -> bool {
+    let mut starts = true;
+    args.iter().map(literal).all(|a| {
+        let a = a.as_deref();
+        let ok = !matches!(a, Some("-v" | "-R")) && !(starts && a == Some("-o"));
+        starts = matches!(a, Some("!" | "(" | "-a" | "-o"));
+        ok
+    })
+}
+
+fn plain_request_export(args: &[Word], wrapped: bool) -> bool {
+    !args.is_empty()
+        && args.iter().all(|w| {
+            let appends = matches!(w.first(), Some(Part::Lit(s))
+                if s.split_once('=').is_some_and(|(n, _)| n.ends_with('+')));
+            let option = literal(w).is_some_and(|s| s.starts_with('-'));
+            let expands = w
+                .iter()
+                .any(|p| matches!(p, Part::Param(_) | Part::CmdSub(_)));
+            // a word without `=` can give an option
+            let assigns = w
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('=')));
+            !(appends || option || expands && (wrapped || !assigns))
+        })
+}
+
+/// What ends in another way in the `eval` of a request, or was not compared with bash.
+fn check_request_cmd(sc: &SimpleCmd, state: &mut DialectCheckState) -> Reason {
+    let mut words = &sc.words[..];
+    let name = loop {
+        let Some((first, args)) = words.split_first() else {
+            return Ok(());
+        };
+        words = args;
+        match literal(first) {
+            Some(name) if name == "builtin" => {}
+            Some(name) if name == "command" => {
+                let option = words.first().and_then(literal);
+                match option.as_deref() {
+                    Some("-v") => return Ok(()),
+                    Some(o) if o.starts_with('-') => {
+                        return Err("an option of `command' can differ in bash".into())
+                    }
+                    _ => {}
+                }
+            }
+            Some(name) => break name,
+            // a path is no builtin
+            None if first
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('/'))) =>
+            {
+                return Ok(());
+            }
+            None if matches!(&first[..], [Part::DQ(parts)] if parts
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('/')))) =>
+            {
+                return Ok(());
+            }
+            None => return Err("the name of the command is not literal".into()),
+        }
+    };
+    let args = words;
+    // bash forgets the variable after the command, and sh does not
+    if !sc.assigns.is_empty() && SPECIAL_BUILTINS.contains(&name.as_str()) {
+        return Err(format!("a variable before `{name}' differs in bash"));
+    }
+    // after `command` or `builtin`, the version of bash decides if a value is split
+    let wrapped = args.len() + 1 < sc.words.len();
+    let n = name.as_str();
+    // `check_dialect_cmd` refuses these, with its own words for them
+    if !wrapped
+        && !matches!(n, "." | "source")
+        && (SHIM_UNSUPPORTED_CMDS.contains(&n) || ZSH_COMMANDS.contains(&n))
+    {
+        return Ok(());
+    }
+    let lits = || args.iter().map(literal);
+    let same = match name.as_str() {
+        "" => false,
+        ":" | "true" | "false" | "." | "source" => true,
+        "echo" => plain_request_echo(args),
+        "printf" => plain_request_printf(args),
+        "test" | "[" => plain_request_test(args),
+        "pwd" => lits().all(|a| matches!(a.as_deref(), Some("-P" | "-L"))),
+        // not every bash takes `OLDPWD` from its environment, so `-` is left to bash
+        "cd" => {
+            if !args.iter().all(is_fixed_word) {
+                return Err("the directory of `cd' is not fixed text".into());
+            }
+            let operands: Vec<_> = lits()
+                .filter(|a| !matches!(a.as_deref(), Some("-P" | "-L" | "--")))
+                .collect();
+            operands.len() <= 1 && !operands.iter().flatten().any(|a| a.starts_with('-'))
+        }
+        "exit" => args.len() <= 1 && args.iter().all(is_plain_count),
+        "return" => state.in_function > 0 && args.len() <= 1 && args.iter().all(is_plain_count),
+        // `0` is an error
+        "break" | "continue" => {
+            state.in_loop > 0
+                && args
+                    .iter()
+                    .map(literal)
+                    .all(|a| a.is_some_and(|a| is_number(&a) && !a.starts_with(['-', '0'])))
+                && args.len() <= 1
+        }
+        "shift" => args.len() <= 1 && args.iter().all(is_plain_count),
+        "export" | "readonly" => plain_request_export(args, wrapped),
+        "unset" => {
+            let args: Vec<_> = lits().collect();
+            let variables = args.first().is_some_and(|a| a.as_deref() == Some("-v"));
+            state.unsets_name |= !variables;
+            args.iter().enumerate().all(|(i, a)| {
+                a.as_deref()
+                    .is_some_and(|a| !a.starts_with('-') || i == 0 && matches!(a, "-v" | "-f"))
+            })
+        }
+        // `ERR`, `DEBUG` and `RETURN` are not signals
+        "trap" => {
+            let action = args.first().and_then(literal);
+            args.len() >= 2
+                && !action.is_some_and(|a| a.starts_with('-') && a != "-" && a != "--")
+                && args.iter().skip(1).all(|w| {
+                    literal(w).is_some_and(|s| {
+                        let s = s.strip_prefix("SIG").unwrap_or(&s);
+                        matches!(s, "EXIT" | "0" | "HUP" | "INT" | "QUIT" | "TERM" | "PIPE")
+                    })
+                })
+        }
+        "set" => {
+            let args: Option<Vec<String>> = lits().collect();
+            args.is_some_and(|args| match args.first().map(String::as_str) {
+                Some("--") => true,
+                Some("-o" | "+o") => args.len() == 2 && args[1] == "pipefail",
+                _ => false,
+            })
+        }
+        "wait" => !lits().flatten().any(|a| a.starts_with('-')),
+        "kill" => lits().enumerate().all(|(i, a)| match a {
+            None => true,
+            Some(a) if a.starts_with('%') => false,
+            Some(a) => match a.strip_prefix('-') {
+                None => true,
+                Some(signal) => {
+                    i == 0
+                        && (is_digits(signal) || matches!(signal, "HUP" | "INT" | "TERM" | "KILL"))
+                }
+            },
+        }),
+        "umask" => args.len() <= 1 && lits().all(|a| a.is_some_and(|a| is_digits(&a))),
+        other => !BASH_BUILTINS.contains(&other),
+    };
+    if !same {
+        return Err(format!("`{name}' can differ in a request of bash"));
+    }
+    Ok(())
+}
+
+/// The forms of a word that bash expands and rush does not expand in the same way.
+fn check_request_part(part: &Part, quoted: bool) -> Reason {
+    match part {
+        // the old form of `$((...))`
+        Part::Lit(s) if s.contains("$[") => Err("$[...] is arithmetic in bash".into()),
+        Part::Lit(s) if !quoted && (s.contains(":~") || s.contains("=~")) => {
+            Err("bash expands `~' after `:' and `='".into())
+        }
+        Part::Tilde(user) if !user.is_empty() => Err("`~' with a name can differ in bash".into()),
+        // `~+` and `~-` are read as text
+        Part::Lit(s) if !quoted && (s.starts_with("~+") || s.starts_with("~-")) => {
+            Err("bash expands `~+' and `~-'".into())
+        }
+        // `${!#}` is read as `$!` without a prefix
+        Part::Param(pe) if pe.name == "!" && !matches!(pe.op, ParamOp::Plain) => {
+            Err("indirect expansion".into())
+        }
+        Part::Param(pe) => check_request_param(pe),
+        Part::Lit(s) if !quoted && s != "[" && s != "]" && s.contains(['?', '[']) => {
+            Err("a pattern with `?' or `[' can match other names in bash".into())
+        }
+        // bash matches `.` and `..` with it
+        Part::Lit(s) if !quoted && (s.starts_with(".*") || s.contains("/.*")) => {
+            Err("`.*' matches other names in bash".into())
+        }
+        Part::Arith(inner)
+            if inner
+                .iter()
+                .any(|p| matches!(p, Part::Lit(s) if s.contains('['))) =>
+        {
+            Err("a subscript in arithmetic".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// True if the command or the environment gives `IFS`.
+fn names_ifs(command: &str) -> bool {
+    command.contains("IFS") || std::env::var_os("IFS").is_some()
+}
+
+/// True for the word `"$@"` of `${@+"$@"}`.
+fn is_parameters_if_any(op: &ParamOp) -> bool {
+    let ParamOp::Alt { colon: false, word } = op else {
+        return false;
+    };
+    matches!(&word[..], [Part::DQ(inner)]
+        if matches!(&inner[..], [Part::Param(pe)]
+            if pe.name == "@" && matches!(pe.op, ParamOp::Plain)))
+}
+
+fn is_positional_op(pe: &ParamExp) -> bool {
+    matches!(pe.name.as_str(), "@" | "*") && !matches!(pe.op, ParamOp::Plain | ParamOp::Length)
+}
+
+/// True if the word has an operation on `$@` or `$*`. `quoted`: also inside `"…"`.
+fn has_positional_op(parts: &[Part], quoted: bool) -> bool {
+    parts.iter().any(|p| match p {
+        Part::DQ(inner) => quoted && has_positional_op(inner, quoted),
+        Part::Param(pe) => {
+            is_positional_op(pe)
+                || matches!(&pe.op,
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Assign { word, .. }
+                    | ParamOp::Alt { word, .. } if has_positional_op(word, quoted))
+        }
+        _ => false,
+    })
+}
+
+/// With an empty list, zsh keeps an empty word of a brace expansion, and rush does not
+/// see in every word that bash expands braces.
+fn check_positional_braces(w: &[Part]) -> Reason {
+    let braces = w
+        .iter()
+        .any(|p| matches!(p, Part::Lit(s) if s.contains('{')));
+    if braces && has_positional_op(w, true) {
+        return Err("the positional parameters in a brace expansion".into());
+    }
+    Ok(())
+}
+
+/// The text of each operation on `$@` and `$*` starts like this.
+pub(crate) fn positional_op_starts(text: &str) -> usize {
+    // a backslash at the end of a line joins it with the next one
+    match text.contains("\\\n") {
+        true => starts_in_line(&text.replace("\\\n", "")),
+        false => starts_in_line(text),
+    }
+}
+
+/// True if a backslash at the end of a line is inside the start of an operation.
+fn split_by_a_line_end(text: &str) -> bool {
+    text.contains("\\\n") && positional_op_starts(text) != starts_in_line(text)
+}
+
+fn starts_in_line(text: &str) -> usize {
+    ["${@", "${*"]
+        .iter()
+        .flat_map(|start| text.match_indices(start))
+        .filter(|(i, start)| !text[i + start.len()..].starts_with('}'))
+        .count()
+}
+
+/// A word that zsh and bash expand alike, whatever the positional parameters are:
+/// `${@+"$@"}`, or `"${@…}"` with a slice from a fixed place after `$0`, or with a
+/// trim or a replacement of fixed text. `ifs`: the command names `IFS`.
+fn is_alike_word(w: &Word, ifs: bool) -> bool {
+    let inner = match &w[..] {
+        [Part::Param(pe)] => return pe.name == "@" && is_parameters_if_any(&pe.op),
+        [Part::DQ(inner)] if !ifs => inner,
+        _ => return false,
+    };
+    let [Part::Param(pe)] = &inner[..] else {
+        return false;
+    };
+    if pe.name != "@" {
+        return false;
+    }
+    // no leading zero: bash reads it as octal
+    let count = |w: &Word| literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-'));
+    let fixed = |w: &Word, more: &str| {
+        literal(w).is_some_and(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-/:,=@".contains(c) || more.contains(c))
+        })
+    };
+    match &pe.op {
+        ParamOp::Substr { off, len } => {
+            count(off) && literal(off).as_deref() != Some("0") && len.as_ref().is_none_or(count)
+        }
+        ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } => fixed(word, "*?"),
+        ParamOp::Replace {
+            anchor: 0,
+            pat,
+            rep,
+            ..
+        } => !pat.is_empty() && fixed(pat, "*?") && fixed(rep, ""),
+        _ => false,
+    }
+}
+
+/// A request of bash that runs with the rules of zsh: what it expands of the operations
+/// on `$@` and `$*` has to be whole arguments that both shells expand alike. `prog`: the
+/// parsed text, if it can be parsed.
+fn check_alike_in_bash(text: &str, prog: Option<&Program>) -> Reason {
+    if positional_op_starts(text) == 0 {
+        return Ok(());
+    }
+    let Some(prog) = prog else {
+        return refuse_positional_op();
+    };
+    let ifs = names_ifs(text);
+    // zsh joins the lines of `$\` and `{@}`, and the parser does not
+    if split_by_a_line_end(text) {
+        return check_alike_text(text, prog);
+    }
+    match agent_reads::positional_ops(prog, &|w| is_alike_word(w, ifs)) {
+        PositionalOps::Alike => Ok(()),
+        PositionalOps::Expanded => refuse_positional_op(),
+        PositionalOps::ReadAgain => check_alike_text(text, prog),
+    }
+}
+
+/// The same for text that a shell can read more than once, such as a sourced file:
+/// every operation in the text has to be such an argument.
+fn check_alike_text(text: &str, prog: &Program) -> Reason {
+    let ops = positional_op_starts(text);
+    if ops == 0 {
+        return Ok(());
+    }
+    let ifs = names_ifs(text);
+    // one command can be visited twice, so the words are told apart by their address
+    let mut alike = HashSet::new();
+    guard::any_simple(prog, &mut |words, _| {
+        let found = words.iter().filter(|w| is_alike_word(w, ifs));
+        alike.extend(found.map(std::ptr::from_ref));
+        false
+    });
+    if alike.len() == ops {
+        return Ok(());
+    }
+    refuse_positional_op()
+}
+
+fn refuse_positional_op() -> Reason {
+    Err(
+        "an operation on `$@' or `$*' can give another result in bash, and this command \
+         runs with the rules of zsh; use `shift' and \"$@\", or name the arguments"
+            .into(),
+    )
+}
+
+/// The operations on `$@` and `$*` that give the same in rush as in the original shell
+/// (issue 350). `sets_ifs`: the command names `IFS`.
+fn check_positional_op(pe: &ParamExp, dialect: Dialect, sets_ifs: bool) -> Reason {
+    if !matches!(pe.name.as_str(), "@" | "*") || matches!(pe.op, ParamOp::Plain | ParamOp::Length) {
+        return Ok(());
+    }
+    // `${@+"$@"}`: every shell gives the parameters, or nothing
+    if pe.name == "@" && is_parameters_if_any(&pe.op) {
+        return Ok(());
+    }
+    // bash 3.2 writes a byte 0x7f for an empty parameter of `"${*…}"`
+    if dialect != Dialect::Zsh && pe.name == "*" {
+        return Err("an operation on `$*' in bash".into());
+    }
+    // bash 3.2 joins some lists with another `IFS`
+    if sets_ifs {
+        return Err("an operation on the positional parameters with `IFS'".into());
+    }
+    // the offset 0 gives `$0`
+    let number = |w: &Word| literal(w).and_then(|s| s.trim().parse::<i64>().ok());
+    // `(` groups in a pattern of zsh
+    let grouped = |w: &Word| dialect == Dialect::Zsh && literal(w).is_some_and(|s| s.contains('('));
+    match &pe.op {
+        ParamOp::TrimPrefix { word, .. } | ParamOp::TrimSuffix { word, .. } if grouped(word) => {
+            Err("a group in a pattern of the positional parameters".into())
+        }
+        ParamOp::Replace { pat, .. } if grouped(pat) => {
+            Err("a group in a pattern of the positional parameters".into())
+        }
+        // bash 3.2 counts such a slice in its own way
+        ParamOp::Substr { off, len: Some(_) }
+            if dialect != Dialect::Zsh && number(off).is_some_and(|o| o < 0) =>
+        {
+            Err("a slice of the positional parameters can differ".into())
+        }
+        // with a huge length zsh crashes, and bash 3.2 gives only a part of the list
+        ParamOp::Substr { len: Some(len), .. } if number(len).is_some_and(|l| l > 999_999_999) => {
+            Err("a slice of the positional parameters can differ".into())
+        }
+        ParamOp::Substr { off, len } => {
+            let len = len.as_ref().map(number);
+            match number(off) {
+                Some(o) if o != 0 && len.is_none_or(|l| l.is_some_and(|l| l >= 0)) => Ok(()),
+                _ => Err("a slice of the positional parameters can differ".into()),
+            }
+        }
+        ParamOp::TrimPrefix { .. }
+        | ParamOp::TrimSuffix { .. }
+        | ParamOp::Replace { .. }
+        | ParamOp::Modify(_) => Ok(()),
+        // the shells do not agree on when the parameters have no value
+        _ => Err("a default for the positional parameters can differ".into()),
+    }
+}
+
+/// The operations of a parameter that rush and bash do not apply in the same way.
+fn check_request_param(pe: &ParamExp) -> Reason {
+    // `08` is an error in bash, and `010` is eight
+    let octal = |w: &Word| {
+        literal(w).is_some_and(|s| {
+            let s = s.trim().trim_start_matches('-');
+            s.len() > 1 && s.starts_with('0')
+        })
+    };
+    let word = match &pe.op {
+        ParamOp::Substr { off, len } => {
+            // bash 3.2 has no negative length, and only a number shows that it is none
+            let plain = |w: &Word| literal(w).is_some_and(|s| is_number(&s) && !s.starts_with('-'));
+            if octal(off) || len.as_ref().is_some_and(|l| !plain(l)) {
+                return Err("a substring can differ in bash".into());
+            }
+            return Ok(());
+        }
+        ParamOp::Replace { pat, .. } if pat.is_empty() => {
+            return Err("an empty pattern can differ in bash".into())
+        }
+        // bash expands `~' at the start of both, and keeps quotes of the replacement
+        ParamOp::Replace { pat, rep, .. } => {
+            let tilde = |w: &Word| {
+                matches!(w.first(), Some(Part::Tilde(_)))
+                    || matches!(w.first(), Some(Part::Lit(s)) if s.starts_with('~'))
+            };
+            if tilde(pat)
+                || tilde(rep)
+                || rep
+                    .iter()
+                    .any(|p| matches!(p, Part::DQ(_) | Part::Quoted(_)))
+            {
+                return Err("a replacement can differ in bash".into());
+            }
+            return Ok(());
+        }
+        ParamOp::Default { word, .. }
+        | ParamOp::Assign { word, .. }
+        | ParamOp::Alt { word, .. }
+        | ParamOp::TrimPrefix { word, .. }
+        | ParamOp::TrimSuffix { word, .. } => word,
+        _ => return Ok(()),
+    };
+    if positional(word) > 0 {
+        return Err("the positional parameters in the word of an operation".into());
+    }
+    if word.iter().any(|p| match p {
+        Part::Tilde(_) => true,
+        Part::Lit(s) => s.starts_with('~'),
+        _ => false,
+    }) {
+        return Err("`~' in the word of an operation".into());
+    }
+    Ok(())
+}
+
+/// `~` at the start of a word: rush reads only `~` and `~/` as bash does.
+fn check_request_tilde(w: &Word) -> Reason {
+    let differs = match &w[..] {
+        [Part::Tilde(user), rest @ ..] => {
+            !user.is_empty() || matches!(rest.first(), Some(Part::Lit(s)) if !s.starts_with('/'))
+        }
+        [Part::Lit(s), ..] => s.starts_with('~') && s != "~" && !s.starts_with("~/"),
+        _ => false,
+    };
+    if differs {
+        return Err("`~' can differ in bash".into());
+    }
+    Ok(())
+}
+
+/// How often `$@` and `$*` are in a word.
+fn positional(parts: &[Part]) -> usize {
+    parts
+        .iter()
+        .map(|p| match p {
+            Part::Param(pe) => usize::from(matches!(pe.name.as_str(), "@" | "*")),
+            Part::DQ(inner) => positional(inner),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Bash expands the target of a redirection and needs one word of it.
+fn check_request_redirs(redirs: &[Redirect]) -> Reason {
+    for r in redirs {
+        // the body of a here-document is checked as a word
+        if r.here.is_some() {
+            continue;
+        }
+        let unsure = r.word.iter().any(|p| match p {
+            Part::Param(_) | Part::CmdSub(_) | Part::Arith(_) => true,
+            Part::Lit(s) => s.contains(['*', '?', '[', '{']),
+            _ => false,
+        });
+        let dup = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
+            && !literal(&r.word).is_some_and(|s| is_digits(&s));
+        if unsure || dup || positional(&r.word) > 0 {
+            return Err("the target of a redirection can differ in bash".into());
+        }
+    }
+    Ok(())
+}
+
+/// A `case` pattern with `?` or `[` matches a byte in the C locale of bash.
+fn check_request_pattern(word: &Word, pattern: &Word) -> Reason {
+    let one = pattern
+        .iter()
+        .any(|p| matches!(p, Part::Lit(s) if s.contains(['?', '['])));
+    if one && !literal(word).is_some_and(|w| w.is_ascii()) {
+        return Err("a pattern can match other text in bash".into());
+    }
+    Ok(())
+}
+
 fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
     match cmd {
         Command::Simple(sc) => {
             for (_, w) in &sc.assigns {
+                // bash splits and joins an unquoted list in its own way
+                if dialect != Dialect::Zsh && has_positional_op(w, false) {
+                    return Err("an unquoted operation on `$@' in an assignment".into());
+                }
+                if state.request {
+                    check_request_tilde(w)?;
+                    // rush joins them in another way when `IFS` is changed
+                    if positional(w) > 0 && state.sets_ifs {
+                        return Err("the positional parameters and `IFS'".into());
+                    }
+                    if matches!(&w[..], [Part::Lit(s), Part::DQ(_), ..] if s.ends_with('$')) {
+                        return Err("$\"...\" is translated in bash".into());
+                    }
+                }
+                if state.request
+                    && w.iter()
+                        .any(|p| matches!(p, Part::Lit(s) if s.contains(":~")))
+                {
+                    return Err("bash expands `~' after `:'".into());
+                }
                 check_dialect_parts(w, true, dialect, state)?;
             }
             let first = sc.words.first();
@@ -4412,8 +5622,17 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 )
             });
             for w in &sc.words {
+                if state.request {
+                    check_request_tilde(w)?;
+                }
                 let value = declares && matches!(w.first(), Some(Part::Lit(s)) if s.contains('='));
-                check_dialect_parts(w, value, dialect, state)?;
+                if dialect == Dialect::Zsh && !value {
+                    stray_brace(w)?;
+                }
+                check_dialect_parts(w, false, dialect, state)?;
+            }
+            if state.request {
+                check_request_cmd(sc, state)?;
             }
             if let Some(first) = first {
                 if let Some(name) = literal(first) {
@@ -4442,6 +5661,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     {
                         return Err(format!("builtin `{name}' deferred to {}", dialect.name()));
                     }
+                    deferred_signals(&name, &sc.words[1..], dialect)?;
                     if dialect == Dialect::Sh && name == "set" {
                         let args: Vec<Option<String>> = sc.words[1..].iter().map(literal).collect();
                         if can_set_pipefail(&args) {
@@ -4453,7 +5673,14 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
             Ok(())
         }
         Command::Compound(c, _) => match c {
-            Compound::Brace(p) | Compound::Subshell(p) => check_dialect_prog(p, dialect, state),
+            Compound::Brace(p) => check_dialect_prog(p, dialect, state),
+            // `break` in it does not reach a loop around it
+            Compound::Subshell(p) => {
+                let in_loop = std::mem::take(&mut state.in_loop);
+                let res = check_dialect_prog(p, dialect, state);
+                state.in_loop = in_loop;
+                res
+            }
             Compound::If { conds, els } => {
                 for (cond, body) in conds {
                     check_dialect_prog(cond, dialect, state)?;
@@ -4464,17 +5691,20 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 }
                 Ok(())
             }
-            Compound::While { cond, body, .. } => {
+            Compound::While { cond, body, .. } => check_dialect_loop(state, |state| {
                 check_dialect_prog(cond, dialect, state)?;
                 check_dialect_prog(body, dialect, state)
-            }
+            }),
             Compound::For { words, body, .. } => {
                 if let Some(ws) = words {
                     for w in ws {
+                        if dialect == Dialect::Zsh {
+                            stray_brace(w)?;
+                        }
                         check_dialect_parts(w, false, dialect, state)?;
                     }
                 }
-                check_dialect_prog(body, dialect, state)
+                check_dialect_loop(state, |state| check_dialect_prog(body, dialect, state))
             }
             Compound::Case { word, arms, .. } => {
                 if dialect == Dialect::Zsh {
@@ -4483,6 +5713,15 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                 check_dialect_parts(word, true, dialect, state)?;
                 for (pats, body) in arms {
                     for p in pats {
+                        if dialect != Dialect::Zsh && has_positional_op(p, true) {
+                            return Err("an operation on `$@' in a pattern".into());
+                        }
+                        if state.request {
+                            check_request_pattern(word, p)?;
+                        }
+                        if dialect == Dialect::Zsh {
+                            stray_brace(p)?;
+                        }
                         check_dialect_parts(p, false, dialect, state)?;
                     }
                     check_dialect_prog(body, dialect, state)?;
@@ -4507,7 +5746,15 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
                     }
                 }
             }
-            check_dialect_cmd(body, dialect, state)
+            if state.request {
+                check_request_redirs(match &**body {
+                    Command::Simple(sc) => &sc.redirs,
+                    Command::Compound(_, redirs) => redirs,
+                    Command::FuncDef(..) => &[],
+                })?;
+            }
+            state.defines_function = true;
+            check_dialect_function(state, |state| check_dialect_cmd(body, dialect, state))
         }
     }
 }
@@ -4537,6 +5784,91 @@ fn check_trap(args: &[Word], state: &mut DialectCheckState) -> Reason {
         Ok(prog) => check_dialect_prog(&prog, Dialect::Zsh, state),
         Err(e) => Err(format!("rush cannot parse the action of a trap: {}", e.msg)),
     }
+}
+
+/// Whether `set` with these words turns job control on. Its options end at `--`, at `-`
+/// and at the first word that is none.
+fn sets_monitor(words: &[Option<String>], dialect: Dialect) -> bool {
+    let mut words = words.iter().peekable();
+    while let Some(Some(word)) = words.next() {
+        if word == "--monitor" {
+            return true;
+        }
+        let on = word.starts_with('-');
+        if word == "-" || word == "--" || !(on || word.starts_with('+')) {
+            return false;
+        }
+        for (at, letter) in word.char_indices().skip(1) {
+            if letter == 'm' && on {
+                return true;
+            }
+            if letter == 'o' {
+                // zsh also takes the name from the rest of the word
+                let rest = &word[at + 1..];
+                let name = if dialect == Dialect::Zsh && !rest.is_empty() {
+                    Some(rest)
+                } else {
+                    // `-o` with no name is followed by the next option
+                    words
+                        .next_if(|w| !matches!(w, Some(w) if w.starts_with(['-', '+'])))
+                        .and_then(|w| w.as_deref())
+                };
+                if on && name == Some("monitor") {
+                    return true;
+                }
+                if dialect == Dialect::Zsh && !rest.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `trap` for `ERR` and the others that rush does not have, and the lists of signals.
+/// The shell itself has to run the whole call.
+fn deferred_signals(name: &str, args: &[Word], dialect: Dialect) -> Reason {
+    if !matches!(name, "trap" | "kill" | "set" | "command") {
+        return Ok(());
+    }
+    let words: Vec<Option<String>> = args.iter().map(literal).collect();
+    let (name, words) = match (name, words.split_first()) {
+        ("command", Some((Some(name), rest))) => (name.as_str(), rest),
+        _ => (name, &words[..]),
+    };
+    let listed = matches!(words.first(), Some(Some(a)) if a == "-l" || a == "-L");
+    let other = match name {
+        "kill" => listed,
+        // with job control, a job in the background does not ignore INT
+        "set" => sets_monitor(words, dialect),
+        "trap" => {
+            let words = match words.first() {
+                Some(Some(a)) if a == "--" => &words[1..],
+                _ => words,
+            };
+            let signals = match words.first() {
+                None => words,
+                Some(Some(a)) if a == "-p" => &[],
+                Some(Some(a)) if a == "-" => &words[1..],
+                Some(Some(a)) if a.parse::<u32>().is_ok() => words,
+                Some(_) if words.len() == 1 => words,
+                Some(_) => &words[1..],
+            };
+            // the traps that the shells have and rush does not. A name that no shell has
+            // gives the same message in rush.
+            listed
+                || signals.iter().flatten().any(|s| {
+                    let upper = s.to_ascii_uppercase();
+                    let s = if dialect == Dialect::Zsh { s } else { &upper };
+                    matches!(s.as_str(), "ERR" | "DEBUG" | "RETURN" | "ZERR")
+                })
+        }
+        _ => false,
+    };
+    if other {
+        return Err(format!("`{name}' deferred to {}", dialect.name()));
+    }
+    Ok(())
 }
 
 fn check_dialect_cond(expr: &CondExpr, dialect: Dialect, state: &mut DialectCheckState) -> Reason {
@@ -4585,13 +5917,29 @@ fn check_dialect_parts(
     if !quoted && matches!(parts, [Part::Lit(s)] if s == "[" || s == "]") {
         return Ok(());
     }
+    if !quoted {
+        check_positional_braces(parts)?;
+    }
     if !quoted && dialect == Dialect::Zsh {
-        stray_brace(parts)?;
         let w: Word = parts.to_vec();
         crate::expand::brace_check(&w)?;
     }
+    if state.request && positional(parts) > 1 {
+        return Err("the positional parameters twice in a word".into());
+    }
     for (i, p) in parts.iter().enumerate() {
+        if state.request {
+            check_request_part(p, quoted)?;
+        }
         match p {
+            Part::Lit(s)
+                if state.request
+                    && !quoted
+                    && s.ends_with('$')
+                    && matches!(parts.get(i + 1), Some(Part::DQ(_))) =>
+            {
+                return Err("$\"...\" is translated in bash".into());
+            }
             Part::Lit(s) if !quoted => {
                 if dialect == Dialect::Zsh {
                     if s.contains("***") {
@@ -4624,7 +5972,9 @@ fn check_dialect_parts(
             Part::DQ(inner) => check_dialect_parts(inner, true, dialect, state)?,
             Part::CmdSub(prog) => {
                 let saved_cwd = state.cwd_changed;
+                let in_loop = std::mem::take(&mut state.in_loop);
                 let r = check_dialect_prog(prog, dialect, state);
+                state.in_loop = in_loop;
                 state.cwd_changed = saved_cwd;
                 r?;
             }
@@ -4677,6 +6027,11 @@ fn check_dialect_parts(
                 if matches!(parts.get(i + 1), Some(Part::Lit(s)) if s.starts_with('[')) {
                     return Err("array subscript".into());
                 }
+                check_positional_op(pe, dialect, state.sets_ifs)?;
+                if state.request && (matches!(pe.op, ParamOp::Error { .. }) || pe.name == "OLDPWD")
+                {
+                    return Err("a parameter can differ in a request of bash".into());
+                }
                 match &pe.op {
                     ParamOp::Plain | ParamOp::Length => {}
                     ParamOp::Default { word, .. }
@@ -4722,21 +6077,28 @@ fn run_shim_claude_zsh(
     outer: bool,
 ) -> ! {
     if outer {
+        if !crate::agent_outer::is_known(text) {
+            if let Some(why) = deny_form(text, None, Dialect::Zsh, OUTER_REASON) {
+                blocked(&why);
+            }
+        }
         exec_real_shell(Dialect::Zsh, raw, OUTER_REASON);
     }
-    if text.contains("/shell-snapshots/snapshot-bash-") {
-        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
-    }
+    let of_bash = text.contains(BASH_SNAPSHOT)
+        || (parsed.as_ref())
+            .and_then(|p| p.snapshot.as_deref())
+            .is_some_and(|s| s.contains("snapshot-bash-"));
     let Some(parsed) = parsed else {
-        exec_real_shell(Dialect::Zsh, raw, "the form of the invocation is not known");
+        let reason = if of_bash {
+            BASH_CALL_REASON
+        } else {
+            UNKNOWN_FORM
+        };
+        if let Some(why) = deny_form(text, None, Dialect::Zsh, reason) {
+            blocked(&why);
+        }
+        exec_real_shell(Dialect::Zsh, raw, reason);
     };
-    if parsed
-        .snapshot
-        .as_deref()
-        .is_some_and(|s| s.contains("snapshot-bash-"))
-    {
-        exec_real_shell(Dialect::Zsh, raw, "a call of bash: rush has no bash rules");
-    }
     let index = match &parsed.snapshot {
         Some(snap) => load_index(snap),
         None => Index::empty(),
@@ -4745,14 +6107,13 @@ fn run_shim_claude_zsh(
     let prog = match parser::parse_zsh(&parsed.command) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(reason) = guard::deny_unparsed(&parsed.command, &e.msg) {
-                blocked(&reason);
+            let reason = format!("rush cannot parse the command: {}", e.msg);
+            let unread = Err(e.msg.as_ref());
+            let zsh = Dialect::Zsh;
+            if let Some(why) = deny_elsewhere(text, &parsed, unread, &eff_index, zsh, &reason) {
+                blocked(&why);
             }
-            exec_real_shell(
-                Dialect::Zsh,
-                raw,
-                &format!("rush cannot parse the command: {}", e.msg),
-            );
+            exec_real_shell(zsh, raw, &reason);
         }
     };
     let verdict = guard::check(&prog);
@@ -4760,7 +6121,9 @@ fn run_shim_claude_zsh(
         blocked(reason);
     }
     let mut guard_denied_in_source = None;
-    let to_zsh = if !quiet_zshenv() {
+    let to_zsh = if of_bash {
+        Some(BASH_CALL_REASON.to_string())
+    } else if !quiet_zshenv() {
         Some("`.zshenv' has a statement that rush does not run".to_string())
     } else if eff_index.ok {
         if let Err(reason) = check_preamble(&parsed.preamble, &eff_index) {
@@ -4778,22 +6141,16 @@ fn run_shim_claude_zsh(
         blocked(&reason);
     }
     if let Some(reason) = to_zsh {
-        match verdict {
-            Verdict::Runtime(what) => blocked(&format!(
-                "{what}, and zsh runs this command ({reason}), so the guard cannot check it then"
-            )),
-            Verdict::Opaque => {
-                if let Some(r) = guard::deny_unread(&parsed.command, guard::Unread::Name) {
-                    blocked(&r);
-                }
-            }
-            _ => {}
+        let judged = Ok((&prog, verdict));
+        let zsh = Dialect::Zsh;
+        if let Some(why) = deny_elsewhere(text, &parsed, judged, &eff_index, zsh, &reason) {
+            blocked(&why);
         }
-        exec_real_shell(Dialect::Zsh, raw, &reason);
+        exec_real_shell(zsh, raw, &reason);
     }
     trace("rush", Dialect::Zsh.name());
     let real_zsh = real_shell_for(Dialect::Zsh);
-    let st = execute_rush_prog(&prog, &parsed, &eff_index, &real_zsh);
+    let st = execute_rush_prog(&prog, &parsed, &eff_index, &real_zsh, Dialect::Zsh);
     sys::exit_process(st & 0xff)
 }
 
@@ -4892,6 +6249,7 @@ fn starts_prefix(text: &str) -> bool {
     })
 }
 
+const BASH_CALL_REASON: &str = "a call of bash: rush has no bash rules";
 const OUTER_REASON: &str = "the outer shell of a tool request";
 
 pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
@@ -4961,7 +6319,10 @@ pub fn run_shim(dialect: Dialect, raw: &[std::ffi::OsString]) -> ! {
     if let Verdict::Deny(reason) = &verdict {
         blocked(reason);
     }
-    let mut state = DialectCheckState::default();
+    let mut state = DialectCheckState {
+        sets_ifs: names_ifs(cmd_str),
+        ..DialectCheckState::default()
+    };
     if let Err(reason) = check_dialect_prog(&prog, dialect, &mut state) {
         if let Some(denied) = state.guard_denied {
             blocked(&denied);
@@ -5039,13 +6400,16 @@ pub fn coverage(inv: &OsStr) -> i32 {
         sys::write_all(1, out.as_bytes());
         return 0;
     }
-    let target_shell = if text.contains("/shell-snapshots/snapshot-bash-") {
-        "bash"
-    } else {
-        "zsh"
-    };
-    let Some(parsed) = parse_invocation(text) else {
-        emit(target_shell, "unknown-invocation-form", None, None);
+    let parsed = parse_invocation(text);
+    let mut dialect = request_dialect(text, parsed.as_ref());
+    if parsed.is_none() && !text.contains("/shell-snapshots/snapshot-bash-") {
+        dialect = Dialect::Zsh;
+    }
+    let Some(parsed) = parsed else {
+        match deny_form(text, None, dialect, UNKNOWN_FORM) {
+            Some(_) => emit("blocked", "guard-deny-form", None, None),
+            None => emit(dialect.name(), "unknown-invocation-form", None, None),
+        }
         sys::write_all(1, out.as_bytes());
         return 0;
     };
@@ -5054,14 +6418,30 @@ pub fn coverage(inv: &OsStr) -> i32 {
         None => Index::empty(),
     };
     let eff_index = index.effective(&parsed);
+    if dialect == Dialect::Bash && parsed.snapshot.is_none() && !text.contains(BASH_SNAPSHOT) {
+        if let Some(prog) = bash_request_of_rush(&parsed) {
+            emit("rush", "ok", Some(&prog), Some(&eff_index));
+            sys::write_all(1, out.as_bytes());
+            return 0;
+        }
+        dialect = Dialect::Zsh;
+        let prog = parser::parse_zsh(&parsed.command).ok();
+        if check_alike_in_bash(&parsed.command, prog.as_ref()).is_err() {
+            emit("blocked", "guard-deny", prog.as_ref(), Some(&eff_index));
+            sys::write_all(1, out.as_bytes());
+            return 0;
+        }
+    }
+    let target_shell = dialect.name();
     let prog = match if target_shell == "bash" {
         parser::parse(&parsed.command)
     } else {
         parser::parse_zsh(&parsed.command)
     } {
         Ok(p) => p,
-        Err(_) => {
-            if guard::deny_unparsed(&parsed.command, "").is_some() {
+        Err(e) => {
+            let unread = Err(e.msg.as_ref());
+            if deny_elsewhere(text, &parsed, unread, &eff_index, dialect, "").is_some() {
                 emit("blocked", "guard-deny-text", None, None);
             } else {
                 emit(target_shell, "parse-error", None, None);
@@ -5076,12 +6456,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
         sys::write_all(1, out.as_bytes());
         return 0;
     }
-    let fallback_reason = if parsed
-        .snapshot
-        .as_deref()
-        .is_some_and(|s| s.contains("snapshot-bash-"))
-        || text.contains("/shell-snapshots/snapshot-bash-")
-    {
+    let fallback_reason = if dialect == Dialect::Bash {
         Some("bash-snapshot")
     } else if eff_index.ok {
         if check_preamble(&parsed.preamble, &eff_index).is_err() {
@@ -5104,10 +6479,10 @@ pub fn coverage(inv: &OsStr) -> i32 {
         Some("snapshot-unsupported")
     };
     if let Some(reason) = fallback_reason {
-        let route = match verdict {
-            Verdict::Runtime(_) => "blocked",
-            Verdict::Opaque if guard::deny_text(&parsed.command).is_some() => "blocked",
-            _ => target_shell,
+        let judged = Ok((&prog, verdict));
+        let route = match deny_elsewhere(text, &parsed, judged, &eff_index, dialect, reason) {
+            Some(_) => "blocked",
+            None => target_shell,
         };
         let final_reason = if route == "blocked" {
             "guard-runtime-or-opaque"
@@ -5327,6 +6702,112 @@ mod tests {
         assert!(stat_regular_source("source", &f_s).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude Code writes a command of one word without quotes (#343). Only a word that
+    /// a shell gives to `eval` as it is written counts.
+    #[test]
+    fn eval_takes_a_word_without_quotes() {
+        for word in [
+            "true",
+            "pwd",
+            "ls",
+            "./run.sh",
+            "/bin/date",
+            "a.b_c:d@e%f+g,h-i",
+            "./a=b",
+        ] {
+            let text = format!("{word} < /dev/null");
+            let want = Some((word.to_string(), " < /dev/null"));
+            assert_eq!(take_eval_arg(&text), want, "{word}");
+        }
+        for word in [
+            // expanded, split or not the whole argument
+            "~",
+            "~/x",
+            "a~",
+            "=ls",
+            "$A",
+            "a$b",
+            "`x`",
+            "a*",
+            "a?",
+            "[",
+            "a[1]",
+            "{a,b}",
+            "a\\b",
+            "a\"b",
+            "a'b'",
+            "a;b",
+            "a|b",
+            "a&b",
+            "a<b",
+            "a>b",
+            "(a)",
+            "#a",
+            "a#b",
+            "^a",
+            "!",
+            "é",
+            "a\tb",
+            "a\nb",
+            "",
+            // an assignment
+            "A=b",
+            "A+=b",
+            "1=b",
+            "a.b=c",
+            "A=",
+            // an option of `eval`
+            "-",
+            "--",
+            "-x",
+            // rush runs these in another way than zsh
+            "unset",
+            "%",
+            "%1",
+            "%%",
+            "..",
+            "run-help",
+            "which-command",
+            // a word that the shell reads for itself
+            "if",
+            "then",
+            "elif",
+            "else",
+            "fi",
+            "case",
+            "esac",
+            "for",
+            "while",
+            "until",
+            "do",
+            "done",
+            "in",
+            "function",
+            "select",
+            "time",
+            "coproc",
+            "repeat",
+            "foreach",
+            "end",
+            "nocorrect",
+            "declare",
+            "export",
+            "float",
+            "integer",
+            "local",
+            "readonly",
+            "typeset",
+        ] {
+            let text = format!("{word} < /dev/null");
+            assert_eq!(take_eval_arg(&text), None, "{word:?}");
+        }
+        let form = |eval: &str| format!("eval {eval} < /dev/null && pwd -P >| /tmp/c");
+        assert_eq!(parse_invocation(&form("true")).unwrap().command, "true");
+        for eval in ["ls -l", "ls 2>x", "a  b"] {
+            assert!(parse_invocation(&form(eval)).is_none(), "{eval}");
+        }
     }
 
     #[test]

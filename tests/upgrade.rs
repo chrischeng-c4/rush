@@ -238,6 +238,7 @@ mod service {
         assert!(t.0.join("upgrading").exists());
     }
 
+    /// A gate in use stops a handover. A running command does not (#352).
     #[test]
     fn busy() {
         let mut t = Test::new("busy");
@@ -251,7 +252,21 @@ mod service {
             assert!(Instant::now() < until, "the start was not read");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let mut held = UnixStream::connect(t.0.join("rpc.sock")).unwrap();
+        writeln!(held, r#"{{"op":"gate_acquire"}}"#).unwrap();
+        let mut reply = String::new();
+        BufReader::new(&held).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"ok\":true"), "{reply}");
         assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("busy"));
+        drop(held);
+        while !t.rpc(r#"{"op":"status"}"#).contains("\"gate_active\":0") {
+            assert!(Instant::now() < until, "the gate was not released");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t
+            .rpc(r#"{"op":"status"}"#)
+            .contains("\"active_commands\":1"));
+        assert!(t.rpc(r#"{"op":"prepare_upgrade"}"#).contains("\"ok\":true"));
     }
 
     #[test]

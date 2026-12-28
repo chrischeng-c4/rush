@@ -687,13 +687,8 @@ fn git_fallbacks_for_attributes_config_binary_crlf_rename_signature() {
         &[("GIT_CONFIG_GLOBAL", bad_cfg.to_str().unwrap())],
     );
 
-    let inc_target = tmp.path.join("extra.gitconfig");
-    fs::write(&inc_target, "[user]\n\tname = Inc\n").unwrap();
-    fs::write(
-        &bad_cfg,
-        format!("[include]\n\tpath = {}\n", inc_target.display()),
-    )
-    .unwrap();
+    // an include that rush does not expand itself (issue 198)
+    fs::write(&bad_cfg, "[include]\n\tpath = %(prefix)/no-such-file\n").unwrap();
     assert_git_fallback_parity(
         &repo,
         "git rev-parse HEAD",

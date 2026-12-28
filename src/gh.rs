@@ -73,6 +73,7 @@ pub fn try_run_gh_via_daemon(
     cwd: &str,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
+    program: Option<&str>,
 ) -> Option<GhExecResult> {
     if argv.is_empty() {
         return None;
@@ -119,15 +120,21 @@ pub fn try_run_gh_via_daemon(
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
         parsed.fields.push(("token".into(), Json::Str(token)));
-    } else if let Some(dir) = gh_config_dir(vars, temp) {
-        // gh reads a relative config dir from the caller's cwd.
-        let dir = if Path::new(&dir).is_absolute() {
-            dir
-        } else {
-            Path::new(cwd).join(dir).to_string_lossy().into_owned()
-        };
-        // The daemon asks `gh auth token` with the caller's login, not its own.
-        parsed.fields.push(("config_dir".into(), Json::Str(dir)));
+    } else {
+        if let Some(dir) = gh_config_dir(vars, temp) {
+            // gh reads a relative config dir from the caller's cwd.
+            let dir = if Path::new(&dir).is_absolute() {
+                dir
+            } else {
+                Path::new(cwd).join(dir).to_string_lossy().into_owned()
+            };
+            // The daemon asks `gh auth token` with the caller's login, not its own.
+            parsed.fields.push(("config_dir".into(), Json::Str(dir)));
+        }
+        // and with the caller's program, which its own `PATH` may not have
+        if let Some(p) = program {
+            parsed.fields.push(("program".into(), Json::Str(p.into())));
+        }
     }
 
     let req = Json::Object(parsed.fields);
@@ -1896,7 +1903,7 @@ fn parse_git_remote_url(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-pub(crate) use daemon_side::{cache_get, cache_put, file_stamp, now_secs};
+pub(crate) use daemon_side::{cache_get, cache_put, file_stamp, login_program, no_login, now_secs};
 #[cfg(target_os = "macos")]
 pub use daemon_side::{handle_gh_read, handle_gh_write};
 
@@ -1937,7 +1944,8 @@ mod daemon_side {
         } else {
             req.get_str("config_dir")
                 .filter(|s| std::path::Path::new(s).is_absolute())
-                .and_then(|dir| resolve_cached_token(&host, dir, token_cache))
+                .zip(login_program(req, "gh"))
+                .and_then(|(dir, program)| resolve_cached_token(&host, dir, program, token_cache))
         };
 
         // If no token and talking to real GitHub, fall back to real `gh`
@@ -1955,7 +1963,7 @@ mod daemon_side {
     ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
         let Some((_host, api_base, token)) = resolve_api_context(req, token_cache) else {
-            return fallback_json();
+            return no_login();
         };
 
         let res = match kind {
@@ -1998,7 +2006,7 @@ mod daemon_side {
     ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
         let Some((host, api_base, token)) = resolve_api_context(req, token_cache) else {
-            return fallback_json();
+            return no_login();
         };
 
         client.begin_write();
@@ -2069,23 +2077,50 @@ mod daemon_side {
         guard.insert(key.to_string(), format!("{now}\n{tok}"));
     }
 
+    /// The program that gives a stored login (issue 341): the one that the caller
+    /// names, or `name` on the daemon's own `PATH` for a request without one. `None`
+    /// for a path that does not pass the check: then nothing runs.
+    pub(crate) fn login_program<'a>(req: &'a Json, name: &'a str) -> Option<&'a str> {
+        let Some(named) = req.get("program") else {
+            return Some(name);
+        };
+        named.as_str().filter(|p| {
+            let path = std::path::Path::new(p);
+            path.is_absolute()
+                && path.file_name().is_some_and(|f| f == name)
+                && path.is_file()
+                // no `HOME`: these programs are not below it
+                && crate::shell::forge_original(p, "")
+        })
+    }
+
+    /// The reply when there is no login: the client runs the original and counts why.
+    pub(crate) fn no_login() -> Json {
+        let mut reply = fallback_json();
+        if let Json::Object(fields) = &mut reply {
+            fields.push(("reason".into(), Json::Str("login".into())));
+        }
+        reply
+    }
+
     /// The token `gh auth token` gives the caller: its config dir, none of
     /// the daemon's token variables. `gh auth login` / `switch` rewrite
     /// `hosts.yml`, so its modification time is part of the cache key.
     fn resolve_cached_token(
         host: &str,
         config_dir: &str,
+        program: &str,
         cache: &Mutex<HashMap<String, String>>,
     ) -> Option<String> {
         // No hosts.yml: nothing tells a new login from the old one, so the
         // token is not cached.
         let key = file_stamp(&std::path::Path::new(config_dir).join("hosts.yml"))
-            .map(|stamp| format!("{config_dir}\0{host}\0{stamp}"));
+            .map(|stamp| format!("{config_dir}\0{host}\0{program}\0{stamp}"));
         let now = now_secs();
         if let Some(t) = key.as_deref().and_then(|k| cache_get(cache, k, now)) {
             return Some(t);
         }
-        let out = Command::new("gh")
+        let out = Command::new(program)
             .args(["auth", "token", "--hostname", host])
             .env("GH_CONFIG_DIR", config_dir)
             .env_remove("GH_TOKEN")
@@ -3749,13 +3784,14 @@ mod tests {
         )
         .is_none());
         assert!(parse_gh_args(&sv(&["unknown"]), cwd, &vars, &[]).is_none());
-        assert!(try_run_gh_via_daemon(&[], cwd, &vars, &[]).is_none());
-        assert!(try_run_gh_via_daemon(&sv(&["git", "status"]), cwd, &vars, &[]).is_none());
+        assert!(try_run_gh_via_daemon(&[], cwd, &vars, &[], None).is_none());
+        assert!(try_run_gh_via_daemon(&sv(&["git", "status"]), cwd, &vars, &[], None).is_none());
         assert!(try_run_gh_via_daemon(
             &sv(&["gh", "issue", "list"]),
             cwd,
             &vars,
-            &[("RUSH_EXTERNAL".into(), "1".into())]
+            &[("RUSH_EXTERNAL".into(), "1".into())],
+            None
         )
         .is_none());
 
@@ -4530,26 +4566,38 @@ mod tests {
         }
 
         // Exercise try_run_gh_via_daemon guard + host/token resolution branches (github.com + GHE)
-        assert!(try_run_gh_via_daemon(&[], repo_cwd_s, &no_repo_vars, &[]).is_none());
-        assert!(
-            try_run_gh_via_daemon(&sv(&["notgh", "api", "x"]), repo_cwd_s, &no_repo_vars, &[])
-                .is_none()
-        );
+        assert!(try_run_gh_via_daemon(&[], repo_cwd_s, &no_repo_vars, &[], None).is_none());
+        assert!(try_run_gh_via_daemon(
+            &sv(&["notgh", "api", "x"]),
+            repo_cwd_s,
+            &no_repo_vars,
+            &[],
+            None
+        )
+        .is_none());
         let ext_vars = mk_vars(&[("RUSH_EXTERNAL", "1")]);
         assert!(try_run_gh_via_daemon(
             &sv(&["gh", "api", "repos/a/b"]),
             repo_cwd_s,
             &ext_vars,
-            &[]
+            &[],
+            None
         )
         .is_none());
         let gh_vars = mk_vars(&[("GH_TOKEN", "ghp_tok")]);
-        let _ = try_run_gh_via_daemon(&sv(&["gh", "api", "repos/a/b"]), repo_cwd_s, &gh_vars, &[]);
+        let _ = try_run_gh_via_daemon(
+            &sv(&["gh", "api", "repos/a/b"]),
+            repo_cwd_s,
+            &gh_vars,
+            &[],
+            None,
+        );
         let _ = try_run_gh_via_daemon(
             &sv(&["gh", "api", "--hostname", "ghe.local", "repos/a/b"]),
             repo_cwd_s,
             &ent_vars,
             &[],
+            None,
         );
         // Attached -q, -X, -H on gh api + relative .git file with commondir
         assert!(parse_gh_args(

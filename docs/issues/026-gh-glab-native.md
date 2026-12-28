@@ -59,6 +59,8 @@
 | `gh` | github.com 用 `GH_TOKEN`、`GITHUB_TOKEN`；其他主機用 `GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`。沒有時 daemon 執行原版 `gh auth token --hostname <host>` |
 | `glab` | `GITLAB_TOKEN`、`GLAB_TOKEN`；沒有時 daemon 讀 `config.yml` 的 `hosts.<host>.token`，再沒有就執行原版 `glab auth status --hostname <host> --show-token` |
 
+上表中由 daemon 執行的原版，是用戶端在呼叫端的 `PATH` 找到並檢查過的那一個：請求帶它的絕對路徑，daemon 再檢查一次才啟動，不合格就當作沒有登入。呼叫端沒有安裝、或舊版用戶端沒有帶路徑時，才用 daemon 自己的 `PATH`（[#341](https://github.com/chrischeng-c4/rush/issues/341)，細節見 [daemon](../daemon.md#which-program-the-daemon-runs-for-a-login)）。
+
 上表是現況。`glab` 這一列讀取的環境變數清單與 [1.106.0 的定義](https://gitlab.com/gitlab-org/cli/-/blob/v1.106.0/internal/config/schema.go)不完全相同（原版的 token 變數是 `GITLAB_TOKEN`、`GITLAB_ACCESS_TOKEN`、`OAUTH_TOKEN`，原始碼中沒有 `GLAB_TOKEN`）。[#141](https://github.com/chrischeng-c4/rush/issues/141)、[#142](https://github.com/chrischeng-c4/rush/issues/142) 要依原版的全部變數與優先順序修正。
 
 daemon 把取得的 token 只放在記憶體，最多 10 分鐘、32 筆；`hosts.yml`（`gh`）或 `config.yml`（`glab`）的修改時間改變即失效。所以現在沒有原版 `gh` 就無法用既有登入；`glab` 只在 token 明文存在 `config.yml` 時可以。OAuth token 的到期與更新目前沒有處理。

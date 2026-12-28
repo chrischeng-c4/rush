@@ -286,6 +286,8 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         &[
             ("RUSH_GLAB_API_BASE", &server.base_url),
             ("PATH", &path_env),
+            // the daemon also checks the program that gives a login
+            ("RUSH_TEST_NATIVE_STUB_DIR", fake_bin.to_str().unwrap()),
             ("NO_PROXY", "127.0.0.1,localhost"),
             ("no_proxy", "127.0.0.1,localhost"),
         ],

@@ -6,6 +6,8 @@
 
 mod common;
 
+use common::fork::{before_fork, descriptors, no_other_descriptors};
+use common::stuck::{self, Watch, MOST};
 use common::zsh::{have_zsh, invocation, Env, ZSH};
 use common::{Fixture, RUSH};
 use std::cell::Cell;
@@ -36,11 +38,15 @@ fn uncaught(name: &str) -> bool {
 }
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// For a whole test that runs its commands through `common`.
+const MOST_OF_A_TEST: Duration = Duration::from_secs(600);
 
 /// The process starts as from a terminal: no signal is ignored, because what runs the tests
 /// may ignore one. It writes no core file. A shell has its own session, so that a stop signal
 /// has no effect on it.
 fn plain(cmd: &mut Command, ignored: Option<libc::c_int>) {
+    // see `a_shell_gets_no_descriptor_of_another_spawn`
+    no_other_descriptors(cmd);
     unsafe {
         cmd.pre_exec(move || {
             for signal in 1..32 {
@@ -68,11 +74,9 @@ fn wait(child: &mut Child, what: std::fmt::Arguments) -> ExitStatus {
         }
         if Instant::now() > end {
             // to see whether it hangs or the machine is slow
-            let list = common::command("/bin/ps")
-                .args(["-axo", "pid,ppid,pgid,stat,etime,command"])
-                .output();
+            let list = stuck::said("/bin/ps", &["-axo", "pid,ppid,pgid,stat,etime,command"]);
             let id = child.id().to_string();
-            let list = String::from_utf8_lossy(&list.unwrap().stdout)
+            let list = list
                 .lines()
                 .filter(|l| l.split_whitespace().take(3).any(|w| w == id))
                 .collect::<Vec<_>>()
@@ -180,6 +184,7 @@ impl Shells {
             .stderr(File::create(&err).unwrap());
         plain(&mut cmd, ignored);
         let what = format_args!("{mode:?} rush={by_rush} {script}");
+        let _watch = Watch::new(what.to_string(), MOST);
         let status = wait(&mut cmd.spawn().unwrap(), what);
         if by_rush {
             let route = std::fs::read_to_string(&trace).unwrap_or_default();
@@ -262,15 +267,31 @@ fn pipe() -> [OwnedFd; 2] {
 
 impl Target {
     fn new() -> Target {
+        Target::start(false)
+    }
+
+    /// `ends_early`: the copy ends before it is ready, as when the system kills it.
+    fn start(ends_early: bool) -> Target {
         let [read, end] = pipe();
         let [got, write] = pipe();
+        let _watch = Watch::new("the start of a target".into(), MOST);
+        before_fork();
+        let descriptors = descriptors();
         // the test has other threads, so the child calls nothing but the system
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
-                // or it would wait for itself when the test is gone
-                libc::close(end.as_raw_fd());
+                // It keeps only its two: with `end` it would wait for itself when the test
+                // is gone, and with a descriptor of a `spawn` that one would wait for it.
+                for fd in 3..descriptors {
+                    if fd != read.as_raw_fd() && fd != write.as_raw_fd() {
+                        libc::close(fd);
+                    }
+                }
+                if ends_early {
+                    libc::_exit(3);
+                }
                 NOTES.store(write.as_raw_fd(), Ordering::SeqCst);
                 for signal in 1..32 {
                     libc::signal(signal, note as extern "C" fn(libc::c_int) as usize);
@@ -288,25 +309,31 @@ impl Target {
             got: got.into(),
             waited: Cell::new(false),
         };
-        assert_eq!(target.next(), 0);
+        // only the copy has these now, so its end shows as the end of the input
+        drop((read, write));
+        match target.next() {
+            Some(byte) => assert_eq!(byte, 0),
+            None => panic!("the target ended before it was ready: {}", target.wait(0)),
+        }
         target
     }
 
-    fn next(&mut self) -> u8 {
+    /// `None`: the copy is gone.
+    fn next(&mut self) -> Option<u8> {
         let mut byte = [0];
-        self.got.read_exact(&mut byte).unwrap();
-        byte[0]
+        self.got.read_exact(&mut byte).ok().map(|()| byte[0])
     }
 
     /// The signals that arrived, in the order of the numbers. A signal is there before
     /// `kill` returns, so the target has seen it when it reads the end.
     fn finish(mut self) -> Vec<&'static str> {
+        let _watch = Watch::new("the end of a target".into(), MOST);
         let byte = 0u8;
         let end = self.end.as_raw_fd();
         assert_eq!(unsafe { libc::write(end, (&raw const byte).cast(), 1) }, 1);
         let mut signals = Vec::new();
         loop {
-            match self.next() {
+            match self.next().expect("the target is gone") {
                 byte if byte == END => break,
                 signal => signals.push(signal),
             }
@@ -317,6 +344,7 @@ impl Target {
     }
 
     fn wait(&self, flags: libc::c_int) -> libc::c_int {
+        let _watch = Watch::new(format!("the wait for the target {}", self.pid), MOST);
         let mut status = 0;
         let r = unsafe { libc::waitpid(self.pid, &mut status, flags) };
         assert_eq!(r, self.pid);
@@ -400,6 +428,7 @@ fn kill_and_stop_arrive() {
 /// The messages and the status of `kill`, above all for a name that does not exist.
 #[test]
 fn kill_reads_its_arguments_as_zsh() {
+    let _watch = Watch::new("kill_reads_its_arguments_as_zsh".into(), MOST_OF_A_TEST);
     if !have_zsh() {
         return;
     }
@@ -675,6 +704,7 @@ fn trap_with_one_word_resets_the_signal() {
 /// The agent mode gives most of these to zsh: the result is what counts.
 #[test]
 fn trap_in_the_agent_mode() {
+    let _watch = Watch::new("trap_in_the_agent_mode".into(), MOST_OF_A_TEST);
     if !have_zsh() {
         return;
     }
@@ -775,7 +805,8 @@ fn a_hangup_ends_rush_while_it_waits() {
         "/bin/cat <&3 >/dev/null",
         "cat <&3 >/dev/null",
         "command cat <&3 >/dev/null",
-        "sleep 6",
+        // longer than `LIMIT`, which the shell has to end
+        "sleep 90",
         "read x <&3; read y <&3",
         "x=$(/bin/cat <&3); echo got $x",
         "x=$(cat <&3); echo got $x",
@@ -786,7 +817,9 @@ fn a_hangup_ends_rush_while_it_waits() {
         "xargs echo got <&3",
         "{ cat <&3 >/dev/null; echo in; } | cat",
         "{ cat <&3; } >/dev/null || echo or",
-        "timeout 60 /bin/cat <&3 >/dev/null",
+        // much longer than `LIMIT`: else `timeout` ends `cat` while the test still waits, and
+        // a rush that waits for its child would pass
+        "timeout 600 /bin/cat <&3 >/dev/null",
         // nobody writes to the fifo
         "/bin/cat <fifo",
         "cat <fifo",
@@ -895,10 +928,10 @@ fn a_hangup_keeps_the_trap_of_sigalrm() {
     };
     for script in [
         // zsh runs no other trap in this one after a hangup, and rush does: no output there
-        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 6",
+        "trap ': al' ALRM; trap 'kill -ALRM $$; echo bye' EXIT; echo ready; sleep 90",
         "trap '' ALRM; trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo bye\" EXIT; \
-         echo ready; sleep 6",
-        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 6",
+         echo ready; sleep 90",
+        "trap \"sh -c 'kill -ALRM \\$\\$; echo in'; echo \\$?\" EXIT; echo ready; sleep 90",
     ] {
         let mode = Mode::Shim("zsh");
         let want = hang_up(&shells, mode, false, script);
@@ -1028,6 +1061,7 @@ fn hang_up_once(
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     let script = &script.replace("fifo", &name);
+    let _watch = Watch::new(format!("{mode:?} rush={by_rush} {script}"), MOST);
     let mut cmd = shells.command(mode, by_rush, script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let [read, write] = pipe();
@@ -1057,7 +1091,8 @@ fn hang_up_once(
     let pid = child.id() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
     let after_ready = start.elapsed() - ready;
-    let end = Instant::now() + Duration::from_secs(5);
+    // long for a busy machine: a shell that does not react shows also after this time
+    let end = Instant::now() + LIMIT;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break Some(common::code_or_signal(status));
@@ -1106,6 +1141,7 @@ fn rush_itself_keeps_the_defaults() {
             .env("HOME", &fx.dir)
             .stdin(Stdio::null());
         plain(&mut cmd, None);
+        let _watch = Watch::new(format!("rush -c {script:?}"), MOST);
         let o = cmd.output().unwrap();
         assert_eq!(common::code_or_signal(o.status), code, "{script}");
         assert_eq!(
@@ -1114,4 +1150,72 @@ fn rush_itself_keeps_the_defaults() {
             "{script}"
         );
     }
+}
+
+/// Issue 319: two threads that start shells at the same time can give one shell the
+/// descriptor with which `spawn` of the other one waits. There is no `pipe2`, so it is not
+/// close-on-exec at once. A shell that keeps it, and what that shell starts, held `spawn` for
+/// ever.
+#[test]
+fn a_shell_gets_no_descriptor_of_another_spawn() {
+    let [_read, write] = pipe();
+    // a copy that is not close-on-exec, like the other one just after `pipe`
+    let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD, 200) };
+    assert!(fd >= 200);
+    let leaked = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut cmd = common::command("/bin/sh");
+    let script = format!("if [ -e /dev/fd/{fd} ]; then echo held; else echo closed; fi");
+    cmd.args(["-c", &script]).stdin(Stdio::null());
+    plain(&mut cmd, None);
+    let _watch = Watch::new("sh with the leaked descriptor".into(), MOST);
+    let out = cmd.output().unwrap();
+    drop(leaked);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "closed\n");
+}
+
+/// Set in the copy of the test process that `a_command_that_does_not_end_is_named` starts.
+const STUCK: &str = "KILL_SIGNALS_TEST_STUCK";
+
+/// Issue 319: the job ran until its own limit and did not say which command it waited for.
+#[test]
+fn a_command_that_does_not_end_is_named() {
+    if std::env::var_os(STUCK).is_some() {
+        let mut cmd = common::command("/bin/sleep");
+        cmd.arg("600");
+        plain(&mut cmd, None);
+        let mut child = cmd.spawn().unwrap();
+        let _watch = Watch::new("the command that stays".into(), Duration::from_secs(2));
+        child.wait().unwrap();
+        // the report ends `sleep` first, and only the report ends this process
+        loop {
+            std::thread::park();
+        }
+    }
+    let mut cmd = common::command(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "a_command_that_does_not_end_is_named",
+        "--nocapture",
+    ])
+    .env(STUCK, "1");
+    let out = cmd.output().unwrap();
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{report}");
+    for part in ["did not end: the command that stays", "STAT", "sleep 600"] {
+        assert!(report.contains(part), "no `{part}` in {report}");
+    }
+    // the stacks, or why there are none
+    let stacks = ["Call graph", "沒有取樣", "sample 沒有結束"];
+    assert!(stacks.iter().any(|s| report.contains(s)), "{report}");
+}
+
+/// Issue 319: the system killed the copy just after `fork`, and the test waited for ever for
+/// the byte that says it is ready.
+#[test]
+fn a_target_that_ends_early_is_reported() {
+    let start = std::panic::catch_unwind(|| Target::start(true).pid);
+    let message = start.expect_err("a target that ended is ready");
+    let message = message.downcast_ref::<String>().map(String::as_str);
+    let message = message.unwrap_or_default();
+    assert!(message.contains("ended before it was ready"), "{message}");
 }

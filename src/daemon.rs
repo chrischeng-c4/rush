@@ -32,8 +32,23 @@ mod imp {
     use crate::sys;
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-    /// The longest a stopping daemon spends on queued telemetry.
+    /// The longest a stopping daemon spends on queued telemetry, and on requests that are still
+    /// being sent.
     const STOP_READ_NS: u64 = 500_000_000;
+    /// The delay of a scheduled write, and of a look for killed processes.
+    const TICK_NS: u64 = 2_000_000_000;
+    /// The shortest time between two checkpoints that changes ask for (#351).
+    const CHECKPOINT_NS: u64 = 60_000_000_000;
+    /// The most pairs of form and route that are kept, and how many are left when they
+    /// are merged, so that not every new form sorts them all.
+    const FORM_LIMIT: usize = 2000;
+    const FORM_KEEP: usize = 1800;
+    /// The form of the row of a route that holds the merged forms.
+    const OTHER_FORMS: &str = "(other)";
+    /// The rows of forms and reasons in `status`, and in the copy that is written while
+    /// the daemon runs: what `rush stats` prints.
+    const STATUS_ROWS: usize = 50;
+    const RUNNING_ROWS: usize = 10;
 
     extern "C" fn handle_signal(_sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -105,9 +120,11 @@ mod imp {
         route: String,
         reason: String,
         form: String,
-        #[allow(dead_code)]
         exec_handoff: bool,
         layer: Option<Layer>,
+        /// When its process started, for a command that was taken over from the daemon
+        /// before.
+        born: Option<u64>,
     }
 
     #[derive(Default)]
@@ -137,6 +154,20 @@ mod imp {
         holding_gate: bool,
         queued_gate: bool,
         gate_enqueued_ns: u64,
+        /// A request of this connection was taken from `read_buf`.
+        served: bool,
+    }
+
+    impl RpcClient {
+        fn new() -> Self {
+            RpcClient {
+                read_buf: Vec::with_capacity(256),
+                holding_gate: false,
+                queued_gate: false,
+                gate_enqueued_ns: 0,
+                served: false,
+            }
+        }
     }
 
     enum ReplyTarget {
@@ -279,6 +310,7 @@ mod imp {
     include!("import.rs");
     include!("history.rs");
     include!("upgrade.rs");
+    include!("handover.rs");
 
     /// A subcommand or reason of `git_fallbacks`: only a short name, from a message or the file.
     fn git_name(j: &Json, key: &str) -> Option<String> {
@@ -288,9 +320,26 @@ mod imp {
             .map(str::to_string)
     }
 
+    /// The counts of `git_fallbacks` or `forge_fallbacks`, the largest first.
+    fn fallback_rows(map: &HashMap<(String, String), u64>) -> Vec<Json> {
+        let mut list: Vec<_> = map.iter().collect();
+        list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        list.into_iter()
+            .map(|((command, reason), &count)| {
+                Json::Object(vec![
+                    ("command".into(), Json::Str(command.clone())),
+                    ("reason".into(), Json::Str(reason.clone())),
+                    ("count".into(), number(count)),
+                ])
+            })
+            .collect()
+    }
+
     struct DaemonState {
-        idle_since: u64,
         candidate: bool,
+        /// The daemon stops: the last checkpoint is for the next one.
+        stopping: bool,
+        inherited: Option<Inherited>,
         /// `shutdown_for_upgrade` was accepted: a successor is expected.
         handoff: bool,
         prepared: Option<u64>,
@@ -328,11 +377,22 @@ mod imp {
         forms: HashMap<(String, String), FormStats>, // (form, route) -> stats
         /// (subcommand, reason) -> count of commands that native git left to git
         git_fallbacks: HashMap<(String, String), u64>,
+        /// (`gh` or `glab`, reason) -> count of requests left to the original program
+        forge_fallbacks: HashMap<(String, String), u64>,
         fallbacks: HashMap<String, u64>, // reason -> count
         active_cmds: HashMap<u32, ActiveCmd>,
         clients: HashMap<i32, RpcClient>,
         replies: HashMap<i32, PendingReply>,
+        /// Something that `status` shows changed since `stats.json` was written.
         dirty: bool,
+        /// The first change that `stats.json` and the checkpoint do not have yet.
+        stats_since: Option<u64>,
+        unsaved_since: Option<u64>,
+        /// The last checkpoint that changes asked for, and the last one that failed.
+        saved_ns: Option<u64>,
+        failed_ns: u64,
+        /// The next look for processes that were killed.
+        reap_at: Option<u64>,
         gh_pool: Arc<GhPool>,
     }
 
@@ -341,8 +401,9 @@ mod imp {
             DaemonState {
                 dir: dir.clone(),
                 pid: unsafe { libc::getpid() } as u32,
-                idle_since: ipc::mono_ns(),
                 candidate: false,
+                stopping: false,
+                inherited: None,
                 handoff: false,
                 prepared: None,
                 history: History::default(),
@@ -375,17 +436,23 @@ mod imp {
                 sessions: HashMap::new(),
                 forms: HashMap::new(),
                 git_fallbacks: HashMap::new(),
+                forge_fallbacks: HashMap::new(),
                 fallbacks: HashMap::new(),
                 active_cmds: HashMap::new(),
                 clients: HashMap::new(),
                 replies: HashMap::new(),
                 dirty: false,
+                stats_since: None,
+                unsaved_since: None,
+                saved_ns: None,
+                failed_ns: 0,
+                reap_at: None,
                 gh_pool: GhPool::new(),
             }
         }
 
         fn status_json(&self) -> Json {
-            self.summary(50)
+            self.summary(STATUS_ROWS)
         }
         fn summary(&self, limit: usize) -> Json {
             let now = ipc::mono_ns();
@@ -453,18 +520,8 @@ mod imp {
                 })
                 .collect();
 
-            let mut git_list: Vec<_> = self.git_fallbacks.iter().collect();
-            git_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            let git_fallbacks_json = git_list
-                .into_iter()
-                .map(|((command, reason), &count)| {
-                    Json::Object(vec![
-                        ("command".into(), Json::Str(command.clone())),
-                        ("reason".into(), Json::Str(reason.clone())),
-                        ("count".into(), number(count)),
-                    ])
-                })
-                .collect();
+            let git_fallbacks_json = fallback_rows(&self.git_fallbacks);
+            let forge_fallbacks_json = fallback_rows(&self.forge_fallbacks);
 
             let mut summary = Json::Object(vec![
                 ("ok".into(), Json::Bool(true)),
@@ -532,6 +589,7 @@ mod imp {
                 ("top_forms".into(), Json::Array(top_forms_json)),
                 ("top_fallbacks".into(), Json::Array(top_fallbacks_json)),
                 ("git_fallbacks".into(), Json::Array(git_fallbacks_json)),
+                ("forge_fallbacks".into(), Json::Array(forge_fallbacks_json)),
             ]);
             if let Json::Object(fields) = &mut summary {
                 self.requests.write(fields);
@@ -542,18 +600,160 @@ mod imp {
             summary
         }
 
+        /// Writes the checkpoint and `stats.json` now.
         fn flush_stats_atomic(&mut self) {
             self.state_ok = self.state_lock.is_none()
                 || self
                     .checkpoint()
                     .map_err(|e| sys::err(&format!("rush checkpoint: {e}")))
                     .is_ok();
-            self.dirty = !self.state_ok
-                || atomic(
-                    &self.dir.join("stats.json"),
-                    format!("{}\n", self.status_json().to_json_string()).as_bytes(),
-                )
-                .is_err();
+            if self.state_ok {
+                self.unsaved_since = None;
+            } else {
+                self.failed_ns = ipc::mono_ns();
+                self.unsaved_since.get_or_insert(self.failed_ns);
+            }
+            self.write_stats(STATUS_ROWS);
+        }
+
+        fn write_stats(&mut self, rows: usize) {
+            self.dirty = false;
+            let written = swap_in(
+                &self.dir.join("stats.json"),
+                format!("{}\n", self.summary(rows).to_json_string()).as_bytes(),
+            );
+            // A failed write is tried again. It is no change for the checkpoint.
+            self.stats_since = written.is_err().then(ipc::mono_ns);
+        }
+
+        /// The time of the next checkpoint, when there is one to write.
+        fn checkpoint_due(&self) -> Option<u64> {
+            let since = self.unsaved_since?;
+            if !self.state_ok {
+                return Some(self.failed_ns + TICK_NS);
+            }
+            let after = self.saved_ns.map_or(0, |t| t + CHECKPOINT_NS);
+            Some((since + TICK_NS).max(after))
+        }
+
+        /// Closes slow readers, counts killed processes and writes what is due.
+        fn run_due(&mut self, kq: i32, now: u64) {
+            let clock = std::time::Instant::now();
+            let expired: Vec<_> = self
+                .replies
+                .iter()
+                .filter_map(|(&fd, r)| (clock >= r.deadline).then_some(fd))
+                .collect();
+            for fd in expired {
+                self.close_client(kq, fd);
+            }
+
+            // Reap any active_cmds whose process was SIGKILLed without sending End
+            if !self.active_cmds.values().any(|cmd| !cmd.exec_handoff) {
+                self.reap_at = None;
+            } else if now >= *self.reap_at.get_or_insert(now + TICK_NS) {
+                // Set before the loop sleeps: some of the others can be alive.
+                self.reap_at = Some(now + TICK_NS);
+                let dead_pids: Vec<u32> = self
+                    .active_cmds
+                    .iter()
+                    .filter(|(_, cmd)| !cmd.exec_handoff)
+                    .filter(|(&pid, cmd)| {
+                        let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                            && sys::errno() == libc::ESRCH;
+                        // The pid of a command that was taken over can be used again.
+                        gone || cmd.born.is_some_and(|b| process_start(pid) != Some(b))
+                    })
+                    .map(|(&pid, _)| pid)
+                    .collect();
+                for pid in dead_pids {
+                    self.record_proc_exit(pid);
+                }
+            }
+
+            if self.dirty {
+                self.stats_since.get_or_insert(now);
+                self.unsaved_since.get_or_insert(now);
+            }
+            if self.checkpoint_due().is_some_and(|t| now >= t) {
+                self.saved_ns = Some(now);
+                self.flush_stats_atomic();
+                return;
+            }
+            // Every minute that the daemon runs is in the history, also an idle one.
+            let minute = minute();
+            if self.state_lock.is_some() && self.history.last_saved != minute {
+                if let Err(e) = self.history.save(minute) {
+                    sys::err(&format!("rush history: {e}"));
+                    self.state_ok = false;
+                    self.failed_ns = now;
+                    self.unsaved_since.get_or_insert(now);
+                }
+            }
+            if self.stats_since.is_some_and(|t| now >= t + TICK_NS) {
+                self.write_stats(RUNNING_ROWS);
+            }
+        }
+
+        /// How long the event loop may sleep when no message and no signal comes.
+        fn sleep_ns(&self, now: u64) -> u64 {
+            let clock = std::time::Instant::now();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            // To the start of the next minute.
+            let minute = 60_000_000_000 - (wall.as_nanos() % 60_000_000_000) as u64;
+            let replies = self
+                .replies
+                .values()
+                .map(|r| now + r.deadline.saturating_duration_since(clock).as_nanos() as u64);
+            [
+                self.candidate.then(|| self.start_mono_ns + 10_000_000_000),
+                self.prepared.map(|t| t + 10_000_000_000),
+                self.reap_at,
+                self.stats_since.map(|t| t + TICK_NS),
+                self.checkpoint_due(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(replies)
+            // One millisecond more: the checks above must see the time as passed.
+            .map(|t| t.saturating_sub(now) + 1_000_000)
+            .fold(minute + 1_000_000, u64::min)
+        }
+
+        /// Merges the least used forms into one row for each route, so that the sums
+        /// over all rows stay.
+        fn limit_forms(&mut self) {
+            if self.forms.len() <= FORM_LIMIT {
+                return;
+            }
+            let mut own: Vec<(u64, (String, String))> = self
+                .forms
+                .iter()
+                .filter(|((form, _), _)| form != OTHER_FORMS)
+                .map(|(key, st)| (st.count, key.clone()))
+                .collect();
+            own.sort_unstable();
+            let merged = own.len().saturating_sub(FORM_KEEP);
+            for (_, key) in own.into_iter().take(merged) {
+                let Some(old) = self.forms.remove(&key) else {
+                    continue;
+                };
+                // A route is a known word, so there are only a few of these rows.
+                let route = KEYS[route_index(&key.1)];
+                let row = self
+                    .forms
+                    .entry((OTHER_FORMS.into(), route.into()))
+                    .or_insert_with(|| FormStats {
+                        route: route.into(),
+                        ..Default::default()
+                    });
+                row.count = row.count.saturating_add(old.count);
+                row.total_cpu_us = row.total_cpu_us.saturating_add(old.total_cpu_us);
+                row.total_wall_us = row.total_wall_us.saturating_add(old.total_wall_us);
+                row.max_wall_us = row.max_wall_us.max(old.max_wall_us);
+            }
         }
 
         /// Reads the telemetry socket and FIFO in turn until both are empty or
@@ -597,6 +797,7 @@ mod imp {
                 Some("exec") => self.record_exec_upgrade(kq, &msg),
                 Some("end") => self.record_end(&msg),
                 Some("git") => self.record_git(&msg),
+                Some("forge") => self.record_forge(&msg),
                 _ => {}
             }
         }
@@ -637,7 +838,6 @@ mod imp {
             );
             }
 
-            self.activity();
             let cmd = ActiveCmd {
                 build: msg
                     .get_str("build")
@@ -656,6 +856,7 @@ mod imp {
                 form,
                 exec_handoff,
                 layer,
+                born: None,
             };
 
             if exec_handoff {
@@ -682,6 +883,19 @@ mod imp {
             // the real names are far fewer
             if self.git_fallbacks.len() < 1000 || self.git_fallbacks.contains_key(&key) {
                 *self.git_fallbacks.entry(key).or_insert(0) += 1;
+                self.dirty = true;
+            }
+        }
+
+        /// A `gh` / `glab` request that was left to the original program.
+        fn record_forge(&mut self, msg: &Json) {
+            let command = msg.get_str("command").unwrap_or("");
+            // fixed words only: nothing of the user is kept
+            if matches!(command, "gh" | "glab") && msg.get_str("reason") == Some("login") {
+                *self
+                    .forge_fallbacks
+                    .entry((command.into(), "login".into()))
+                    .or_insert(0) += 1;
                 self.dirty = true;
             }
         }
@@ -719,17 +933,21 @@ mod imp {
 
         fn record_proc_exit(&mut self, pid: u32) {
             let end_ts = ipc::mono_ns();
-            let cpu_us = query_pid_cpu_us(pid);
+            let mut cpu_us = query_pid_cpu_us(pid);
             if let Some(cmd) = self.active_cmds.remove(&pid) {
+                // The CPU time of another process with the same pid is not of this one.
+                if cmd
+                    .born
+                    .is_some_and(|b| process_start(pid).is_some_and(|now| now != b))
+                {
+                    cpu_us = 0;
+                }
                 self.finalize_cmd(cmd, end_ts, cpu_us, 0);
             }
             self.release_fifo_gate(pid);
         }
 
         fn release_fifo_gate(&mut self, pid: u32) {
-            if self.fifo_gate_holders.contains(&pid) {
-                self.activity();
-            }
             let mut changed = false;
             if self.fifo_gate_holders.remove(&pid) {
                 self.gate_active = self.gate_active.saturating_sub(1);
@@ -747,7 +965,6 @@ mod imp {
         }
 
         fn finalize_cmd(&mut self, cmd: ActiveCmd, end_ts: u64, cpu_us: u64, gate_wait_us: u64) {
-            self.activity();
             let wall_us = end_ts.saturating_sub(cmd.start_mono_ns) / 1000;
             self.history
                 .record(minute(), &cmd, cpu_us, wall_us, gate_wait_us);
@@ -811,6 +1028,7 @@ mod imp {
                 if wall_us > entry.max_wall_us {
                     entry.max_wall_us = wall_us;
                 }
+                self.limit_forms();
             }
 
             if !cmd.reason.is_empty() && cmd.route.starts_with("fallback_") {
@@ -934,6 +1152,7 @@ mod imp {
             loop {
                 let line = self.clients.get_mut(&fd).and_then(|c| {
                     let pos = c.read_buf.iter().position(|&b| b == b'\n')?;
+                    c.served = true;
                     let bytes: Vec<_> = c.read_buf.drain(..=pos).collect();
                     Some(String::from_utf8_lossy(&bytes).into_owned())
                 });
@@ -998,6 +1217,7 @@ mod imp {
                     self.forms.clear();
                     self.fallbacks.clear();
                     self.git_fallbacks.clear();
+                    self.forge_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }
@@ -1066,7 +1286,7 @@ mod imp {
                 return;
             }
             let reply_name = req.get_str("reply").unwrap_or("");
-            if reply_name.is_empty() || reply_name.contains('/') || reply_name.contains("..") {
+            if !is_reply_name(reply_name) {
                 return;
             }
             if let Some(line) = self.extra_rpc(op, &req) {
@@ -1119,6 +1339,7 @@ mod imp {
                     self.forms.clear();
                     self.fallbacks.clear();
                     self.git_fallbacks.clear();
+                    self.forge_fallbacks.clear();
                     for s in self.sessions.values_mut() {
                         s.total_calls = 0;
                     }
@@ -1181,6 +1402,11 @@ mod imp {
                 }
             }
         }
+    }
+
+    /// The name of a reply FIFO of a client, in the daemon folder.
+    fn is_reply_name(name: &str) -> bool {
+        !name.is_empty() && !name.contains('/') && !name.contains("..")
     }
 
     // ---------------------------------------------------------------------------
@@ -1275,13 +1501,15 @@ mod imp {
         unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
     }
 
-    fn kq_add_timer(kq: i32, ident: usize, ms: isize) {
+    /// A signal wakes the loop, also one that comes just before the loop sleeps or that
+    /// another thread takes.
+    fn kq_watch_signal(kq: i32, signal: libc::c_int) {
         let ev = libc::kevent {
-            ident,
-            filter: libc::EVFILT_TIMER,
+            ident: signal as libc::uintptr_t,
+            filter: libc::EVFILT_SIGNAL,
             flags: libc::EV_ADD | libc::EV_ENABLE,
             fflags: 0,
-            data: ms,
+            data: 0,
             udata: std::ptr::null_mut(),
         };
         unsafe {
@@ -1499,8 +1727,8 @@ mod imp {
         }
         kq_add_read(kq, telem_fifo_fd);
         kq_add_read(kq, rpc_fifo_fd);
-        const TIMER_IDENT: usize = 1;
-        kq_add_timer(kq, TIMER_IDENT, 2000);
+        kq_watch_signal(kq, libc::SIGTERM);
+        kq_watch_signal(kq, libc::SIGINT);
 
         state.candidate = args.iter().any(|a| a == "--candidate");
         if !state.candidate {
@@ -1509,12 +1737,13 @@ mod imp {
             // If this write fails, the handoff marker expires by itself.
             let _ = state.claim_marker();
         }
+        let mut telem_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
+        state.adopt(kq, [telem_fd, telem_fifo_fd], &mut telem_fifo_buf);
         // Write initial stats.json so readers see the daemon immediately
         state.flush_stats_atomic();
 
         let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
         let mut read_buf = [0u8; 4096];
-        let mut telem_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut rpc_fifo_buf: Vec<u8> = Vec::with_capacity(4096);
 
         while !SHUTDOWN.load(Ordering::SeqCst) {
@@ -1523,18 +1752,18 @@ mod imp {
             {
                 break;
             }
-            if state.busy() {
-                state.idle_since = ipc::mono_ns();
-            }
             if state
                 .prepared
                 .is_some_and(|t| ipc::mono_ns().saturating_sub(t) > 10_000_000_000)
             {
                 state.cancel()
             }
+            let now = ipc::mono_ns();
+            state.run_due(kq, now);
+            let sleep = state.sleep_ns(now);
             let timeout = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 250_000_000,
+                tv_sec: (sleep / 1_000_000_000) as libc::time_t,
+                tv_nsec: (sleep % 1_000_000_000) as libc::c_long,
             };
             let n = unsafe {
                 libc::kevent(
@@ -1552,7 +1781,6 @@ mod imp {
                 }
                 break;
             }
-
             for ev in &events[..n as usize] {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
@@ -1571,34 +1799,10 @@ mod imp {
                     }
                     continue;
                 }
-                if ev.filter == libc::EVFILT_TIMER {
-                    let now = std::time::Instant::now();
-                    let expired: Vec<_> = state
-                        .replies
-                        .iter()
-                        .filter_map(|(&fd, r)| (now >= r.deadline).then_some(fd))
-                        .collect();
-                    for fd in expired {
-                        state.close_client(kq, fd);
-                    }
-
-                    // Reap any active_cmds whose process was SIGKILLed without sending End
-                    let dead_pids: Vec<u32> = state
-                        .active_cmds
-                        .iter()
-                        .filter(|(_, cmd)| !cmd.exec_handoff)
-                        .filter(|(&pid, _)| unsafe {
-                            libc::kill(pid as libc::pid_t, 0) != 0 && sys::errno() == libc::ESRCH
-                        })
-                        .map(|(&pid, _)| pid)
-                        .collect();
-                    for pid in dead_pids {
-                        state.record_proc_exit(pid);
-                    }
-                    if state.dirty || state.history.last_saved != minute() {
-                        state.flush_stats_atomic();
-                    }
-                    continue;
+                if ev.filter == libc::EVFILT_SIGNAL {
+                    // The handler may not have run yet on the thread that has the signal.
+                    SHUTDOWN.store(true, Ordering::SeqCst);
+                    break;
                 }
 
                 if ev.filter == libc::EVFILT_PROC {
@@ -1648,15 +1852,7 @@ mod imp {
                             ipc::set_nonblock(cfd);
                             sys::set_cloexec(cfd);
                             kq_add_read(kq, cfd);
-                            state.clients.insert(
-                                cfd,
-                                RpcClient {
-                                    read_buf: Vec::with_capacity(256),
-                                    holding_gate: false,
-                                    queued_gate: false,
-                                    gate_enqueued_ns: 0,
-                                },
-                            );
+                            state.clients.insert(cfd, RpcClient::new());
                         }
                     } else {
                         // Existing RPC client fd
@@ -1692,6 +1888,11 @@ mod imp {
             }
         }
 
+        // No new client finds these paths, and each one that waits is told that its
+        // request did not run.
+        let _ = std::fs::remove_file(&rpc_path);
+        let _ = std::fs::remove_file(&rpc_fifo_path);
+        state.refuse_waiting(rpc_fd, rpc_fifo_fd, &mut rpc_fifo_buf);
         // Read what clients delivered before the stop. Removing the paths first
         // keeps new senders out, and the time limit covers those already connected.
         let _ = std::fs::remove_file(&telem_path);
@@ -1711,6 +1912,8 @@ mod imp {
         }
         // Clean shutdown
         state.gh_pool.stop();
+        state.stopping = true;
+        state.trim_running();
         state.flush_stats_atomic();
         let fds: Vec<i32> = state.clients.keys().copied().collect();
         for cfd in fds {
@@ -1725,9 +1928,9 @@ mod imp {
         if telem_fd >= 0 {
             sys::close(telem_fd);
         }
-        let _ = std::fs::remove_file(&rpc_fifo_path);
-        let _ = std::fs::remove_file(&rpc_path);
         let _ = std::fs::remove_file(&pid_path);
+        // A successor takes `daemon.lock` first and then `state.lock`, so free that first.
+        state.state_lock = None;
         sys::close(lock_fd);
         0
     }
@@ -2026,24 +2229,8 @@ mod imp {
 
             let (s1, c1) = make_socketpair();
             let (s2, c2) = make_socketpair();
-            st.clients.insert(
-                s1,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
-            st.clients.insert(
-                s2,
-                RpcClient {
-                    read_buf: Vec::new(),
-                    holding_gate: false,
-                    queued_gate: false,
-                    gate_enqueued_ns: 0,
-                },
-            );
+            st.clients.insert(s1, RpcClient::new());
+            st.clients.insert(s2, RpcClient::new());
 
             // Invalid JSON, unknown op, status, set_gate (missing + valid), set_debug, reset_stats, gate_release
             assert!(!st.handle_rpc_line(kq, s1, "{bad"));
@@ -2089,15 +2276,7 @@ mod imp {
                 "gcloud_read",
             ] {
                 let (sa, ca) = make_socketpair();
-                st.clients.insert(
-                    sa,
-                    RpcClient {
-                        read_buf: Vec::new(),
-                        holding_gate: false,
-                        queued_gate: false,
-                        gate_enqueued_ns: 0,
-                    },
-                );
+                st.clients.insert(sa, RpcClient::new());
                 let req = format!(r#"{{"op":"{op}","argv":[]}}"#);
                 assert!(st.handle_rpc_line(kq, sa, &req));
                 let reply = ipc::read_line_fd(ca).unwrap();

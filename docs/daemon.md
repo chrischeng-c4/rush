@@ -27,7 +27,7 @@ History queries require a live daemon. Explicit `--dir` and RUSH_DAEMON_DIR take
 
 The history RPC takes `{"op":"history","minutes":30}`. Zero selects the current daemon build since upgrade, capped at one week. Each response includes current and previous windows, sorted reason counts, client/daemon breakdowns and up to 30 trend points. Points contain UTC start minute, M1, M2, observed minutes, requested minutes and a build transition flag. The interval includes the partial current minute. An observed minute can have zero calls. Empty percentages are null and rendered as N/A. Coverage counts observed minute buckets, not guaranteed event delivery. The week-long window has no retained preceding week.
 
-On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins, active commands and sockets restart empty. An explicit --gate-limit overrides the saved value.
+On macOS, persistent state lives under `~/Library/Application Support/Rush/{hangar,standalone}`. Custom runtimes default to their own state subdirectory. Supply `--daemon --state-dir PATH` to override. Use a dedicated directory with mode 0700. The service locks it and restores schema 1 before publishing status. State files have mode 0600. The previous valid checkpoint protects against a damaged primary. An unsupported schema stops startup. Historical daily JSONL files contain completed UTC minutes, keyed by minute and build pair. The active minute lives in state.json. [When each file is written](#when-the-daemon-writes) is below. A legacy status snapshot can seed cumulative totals only. Session handles, debug opt-ins and sockets restart empty, and so do running commands, unless the daemon before [handed them over](#running-commands-across-a-handover). An explicit --gate-limit overrides the saved value.
 
 ### Which daemon answers a history query
 
@@ -40,11 +40,35 @@ Without `--dir` and `RUSH_DAEMON_DIR`, a window query asks each of these folders
 
 `--clear-history` and `--reset` never search: they act on `--dir`, `RUSH_DAEMON_DIR` or the default folder. `~/Library/Application Support/hangar/rush` is not searched; pass it with `--dir`.
 
-Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. After 10 seconds of idle time, the daemon checkpoints and restricts admission. New command activity cancels preparation. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior, only while the [`upgrading` marker](#the-upgrading-marker) is valid. No running commands or HTTP writes are replayed. During transition, best-effort telemetry can have gaps.
+Only the supervisor coordinates replacement. It sends prepare_upgrade with the daemon PID after a build mismatch. The daemon answers `busy` only while some work waits for its reply: a gate slot in use or queued, or a `gh`, `glab`, `gcloud`, `gws` or `kubectl` request over HTTP. A running command does not count, and there is no quiet time to wait for: a command that starts or ends during preparation is recorded and does not cancel it ([#352](https://github.com/chrischeng-c4/rush/issues/352)). Then it checkpoints and restricts admission. The supervisor may send cancel_upgrade or shutdown_for_upgrade with the expected PID. A candidate accepts status and activate until validation. Abandoned preparation expires after 10 seconds. Gate clients retry for up to 6 seconds during the switch before using the existing fail-open behavior, only while the [`upgrading` marker](#the-upgrading-marker) is valid. No running commands or HTTP writes are replayed. A request that waits, unread, when the daemon stops gets `{"ok":false,"error":"upgrading"}`, so its client knows that it was not run. A request that the daemon did not take when it stops is answered that way too, also one that is still being sent: the daemon reads for up to 500 ms more. A request that finds no daemon or is refused with `upgrading` did not run, so a heavy command and a `gh`, `glab`, `gcloud`, `gws`, `gsutil` or `kubectl` request send it again for up to 6 s while the [`upgrading` marker](#the-upgrading-marker) is valid, and the successor runs it. A request that left and got no reply may have run and is never sent again. Without a marker there is no wait. `gsutil cat` asks for one block at a time, so a handover can start between two blocks. During transition, best-effort telemetry can have gaps.
+
+A gate that is always in use, for example by one build after another, still delays the handover: the slot belongs to a connection of the old daemon.
+
+### Running commands across a handover
+
+A daemon that stops on purpose (`shutdown_for_upgrade`, `SIGTERM` or `SIGINT`) writes the commands that are still running into the optional `running` field of `state.json`. The next daemon takes them over. The schema and the protocol are unchanged, and an older rush ignores the field.
+
+- Each entry has the pid, the start time of the process (in microseconds, from `sysctl`), and what the daemon knew about the command. Pid and start time together name one process.
+- The next daemon watches a command that replaced itself with `execve` through `EVFILT_PROC`, and waits for the `end` of each other command, as the daemon before did. The `active_cmds` of the session counts them again. The `debug` setting of a session is not kept.
+- A command that ended between the two daemons, or whose pid belongs to another process now, is counted once when the list is read. Its wall time ends when the daemon before wrote the list, and its CPU time is 0, because neither value is known. An `end` that already waits is read first, and then its CPU time counts.
+- At most 512 commands and 256 KiB of their texts are handed over. The daemon that stops counts the rest as ended at that moment, so each command is counted once.
+- The field is read from `state.json` only, never from `state.previous.json`, and a daemon that serves does not write it. So after `SIGKILL` or a crash, an old list is never taken for running commands: like before, commands that were running are not counted. A candidate that is not activated keeps the field, for the daemon that starts after it.
+
+### The first switch from 0.9.1 or older
+
+A daemon of rush 0.9.1 or older refuses `prepare_upgrade` while any command runs, and also for 10 seconds after the last one. A new version cannot change that: the daemon that runs decides. Such a daemon hands over by itself only when nothing has run for 10 seconds.
+
+To replace it earlier, without stopping or repeating any command:
+
+1. Pick a quiet moment and read `rush stats --dir <runtime folder> --json`. Go on only when `gate_active`, `gate_queued` and `http_pending` are all 0, and `ps` shows no `gsutil cat` of rush: it has no request in flight between two blocks, and `SIGTERM` leaves no marker that it would wait for. `SIGTERM` would cut an HTTP request in flight, and the next daemon would not know about a gate slot in use.
+2. Send `SIGTERM` to the process `daemon_pid`, after checking with `ps` that it is that daemon. Commands do not depend on the daemon and keep running. A request that starts between step 1 and this one can still be cut; that is why the moment has to be quiet.
+3. Open a new Rusterm tab, which starts the installed rush as the daemon when none runs, or start `rush --daemon --dir <runtime folder>` in the same way as before.
+
+The old daemon does not write the list, so the commands that run at this switch are not counted. Telemetry sent while no daemon runs is lost, and a heavy command starts without a slot. From then on the handover keeps running commands.
 
 ### The upgrading marker
 
-A heavy command that gets no gate slot looks at `upgrading` in the runtime folder. A valid marker means that a switch is in progress, so the command retries. Otherwise it runs at once, without a slot ([#61](https://github.com/chrischeng-c4/rush/issues/61)).
+A heavy command that gets no gate slot, and an HTTP request that certainly did not run, look at `upgrading` in the runtime folder. A valid marker means that a switch is in progress, so they try again. Otherwise a heavy command runs at once, without a slot, and a request is left to the original program ([#61](https://github.com/chrischeng-c4/rush/issues/61)).
 
 | Content | Written by | Valid while |
 |---|---|---|
@@ -59,7 +83,7 @@ A heavy command that gets no gate slot looks at `upgrading` in the runtime folde
 
 ### Reproduce the CPU comparison
 
-Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. On the development Mac, comparing f6f95ba (/tmp/rv1-old/release/rush) with 1ea186d (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
+Run `python3 scripts/bench-daemon-v1.py OLD_RELEASE NEW_RELEASE 1000`. Each release runs four batches of 1,000 invocations of `echo hello | wc -c` in alternating order. The script uses wait4 for separate client and daemon CPU and validates event counts. `python3 scripts/bench-daemon-state.py OLD_RELEASE NEW_RELEASE` measures what the daemon costs to keep its state: CPU, logical writes, wakeups and context switches, idle and with telemetry. On the development Mac, comparing f6f95ba (/tmp/rv1-old/release/rush) with 1ea186d (/tmp/rv1-final/release/rush) yielded the following per-batch medians.
 
 | Revision | Client CPU s | Daemon CPU s | Combined CPU s | Calls/s | p50 ms | p95 ms |
 |---|---:|---:|---:|---:|---:|---:|
@@ -141,7 +165,7 @@ The directory must be a real directory (not a symlink) owned by the effective us
 | `daemon.pid` | `0600` | PID of the active daemon; removed on clean shutdown. |
 | `rpc.sock` / `rpc.fifo` | `0600` | Primary `AF_UNIX SOCK_STREAM` RPC socket + Seatbelt POSIX FIFO fallback. |
 | `telem.sock` / `telem.fifo` | `0600` | Primary `AF_UNIX SOCK_DGRAM` telemetry socket + Seatbelt POSIX FIFO fallback. |
-| `stats.json` | `0600` | Atomic temp-file + `rename` snapshot flushed every 2s when dirty and on `SIGTERM`/`SIGINT`. |
+| `stats.json`, `stats.next` | `0600` | Copy of the `status` reply, written at most 2 s after a change and on `SIGTERM`/`SIGINT`. The daemon writes `stats.next` and swaps the two names; `stats.next` then holds the copy before. A reader that opens `stats.json` and reads it at once gets one whole copy. One that holds it open over two writes, 2 s apart as a rule, can get a mix. |
 | `debug-<sid>.log` | `0600` | Opt-in per-session redacted debug trace (max 256 KiB ring/truncation). Never created unless `set_debug` is enabled for `<sid>`. |
 
 CLI entry points:
@@ -165,9 +189,33 @@ Headless subagents running under macOS Seatbelt (`no-network`) receive `EPERM` o
 
 ### Telemetry at shutdown
 
-A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and unsaved samples, and a command that is still running is not counted. The clients do not wait for a reply.
+A clean stop (`SIGTERM`, `SIGINT` or `shutdown_for_upgrade`) keeps the telemetry that already reached the daemon. It removes `telem.sock` and `telem.fifo`, reads what both queues hold for at most 500 ms, then writes the checkpoint. Samples sent after the paths are gone are dropped, as when no daemon is running. Delivery stays best effort: `SIGKILL` loses unread and [unsaved](#when-the-daemon-writes) samples, and a command that is still running is then not counted. A clean stop [hands running commands to the next daemon](#running-commands-across-a-handover). The clients do not wait for a reply.
 
 A telemetry datagram has no acknowledgement, and an RPC on another descriptor can be handled first. A test that needs a sample in `status` polls for it.
+
+### When the daemon writes
+
+The full checkpoint (`state.json` and its backup) grows with the number of command forms, so it is written less often than the small `stats.json` ([#351](https://github.com/chrischeng-c4/rush/issues/351)).
+
+| File | Written |
+|---|---|
+| `stats.json` | At most 2 s after a change, with the fields of `status`. While the daemon runs, `top_forms` and `top_fallbacks` have 10 rows, which `rush stats` prints. A checkpoint, also the one at a stop, writes 50, as `status` returns |
+| `state.json`, `state.previous.json` | At start. After a change: within 2 s when the last write for a change is 60 s or more old, otherwise when those 60 s end. Always before the daemon ends (`SIGTERM`, `SIGINT`, `shutdown_for_upgrade`), at `prepare_upgrade`, and at `reset_stats` and `clear_history` |
+| `history/<day>.jsonl` | Each completed minute is appended once. A day file is removed when its whole day is more than a week old |
+
+- `stats.json` is not synced to the disk. After a power loss it can be empty or damaged until a daemon writes it again. A restart reads `state.json`. Without any checkpoint, a damaged `stats.json` that has a `stats.next` beside it is skipped, and the daemon starts empty.
+- `stats.json` is also the last source of a start without a checkpoint, and of `--import-state` from a runtime folder. The copy of a running daemon gives at most 10 forms and 10 reasons there; the counters are complete.
+- Nothing is written when nothing changed, except that each minute in which the daemon runs is appended to the history.
+- `state.previous.json` is the checkpoint before the current one. The daemon makes it a second name (hard link) of the old file, so its content is not written again. On a file system without hard links it is a copy.
+- After `SIGKILL`, a crash or a power loss, the counters and the current minute can be up to about 62 s old: the 60 s between two checkpoints and the 2 s delay. Completed minutes that are already in `history/` stay.
+- When a history file and the `current` minute of `state.json` hold the same minute, the one with more calls counts. If a file has two lines for one minute, the later line counts. A damaged line, such as a part of an append that did not finish, is skipped.
+- rush 0.9.1 and older let `current` count over the file. After a `SIGKILL` of a newer daemon and a downgrade, the history of one minute can lose its later calls.
+- A checkpoint that cannot be written (a full disk) leaves the files as they were, sets `state_ok` to `false` and is tried again after 2 s.
+- The daemon sleeps until the next of these: a message, the end of a watched process, a signal, a due write, the next minute, or a deadline (a slow reader, `prepare_upgrade`, a candidate). While a command without `execve` is open, it looks every 2 s for a killed process (for a command that was taken over, also for a pid that another process has now).
+
+### The limit of command forms
+
+The daemon keeps at most 2,000 pairs of form and route. When there are more, it merges the pairs with the smallest counts into one row per route, with the form `(other)`, until 1,800 are left. The row adds their `count`, `total_cpu_us` and `total_wall_us` and keeps the largest `max_wall_us`, so the sums over all rows do not change. The `(other)` rows are not merged away and do not count towards the limit. A form that was merged and comes back starts again from zero. A checkpoint of an older version with more forms is merged in the same way when it is read. The schema is unchanged, and an older rush reads `(other)` as one more form.
 
 ### Why native git left a command to git
 
@@ -177,13 +225,14 @@ When native git gives a command to the official git, the client sends one more d
 - A command that rush runs itself sends nothing more. Without a daemon, or when the send fails, the command runs as before.
 - Only the first reason that stops rush is counted. A repository with `include` and `filter` settings counts as `config-include`, so to remove one reason can make another one appear.
 - Counted is that native git gave up. If there is then no `git` to run, the command is counted too. A script that rush runs is counted as well.
-- Not counted, because native git is never asked: a command in the interactive shell, a command substitution with only one git command (`x=$(git status)`, [#222](https://github.com/chrischeng-c4/rush/issues/222)), `command git`, `exec git`, and a `git` that another program starts, such as another shell, `env`, `xargs`, `find -exec`, `time`, `timeout` or `nohup`. The same for a command with an argument that has a byte that is not UTF-8. The same for a `git` at a path that rush does not take over. Strict mode (`RUSH_TOOL_STRICT`) runs no git and is not counted.
+- Not counted, because native git is never asked: a command in the interactive shell, `command git` (except as the only command of `$( )`, without `set -u` or `set -x`), `exec git`, and a `git` that another program starts, such as another shell, `env`, `xargs`, `find -exec`, `time`, `timeout` or `nohup`. The same for a command with an argument that has a byte that is not UTF-8. The same for a `git` at a path that rush does not take over. Strict mode (`RUSH_TOOL_STRICT`) runs no git and is not counted.
 - There is no time window. For a rate, compare two readings and check for a reset between them.
 
 | Reason | Meaning |
 |---|---|
 | `paused` | A native write that is off until it is fixed ([epic #193](https://github.com/chrischeng-c4/rush/issues/193)) |
 | `command` | Rush has no native form of the subcommand |
+| `substitution` | A write that rush does not run inside a command substitution with one command, except in strict mode ([014](issues/014-git-read-commands.md)) |
 | `global-option` | An option before the subcommand, such as `-c` |
 | `arguments` | An option or argument that the native form does not take, including most revisions that it does not resolve |
 | `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
@@ -191,9 +240,9 @@ When native git gives a command to the official git, the client sends one more d
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
 | `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
 | `mailmap` | `log` or `show` would print a name that `.mailmap` can change, or git cannot read `.mailmap` ([014](issues/014-git-read-commands.md)) |
-| `git-env`, `external-env` | An environment variable of git that rush does not know; a relative `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `XDG_CONFIG_HOME` or `HOME`; `push` after `unset` of one of these or of `GIT_CONFIG_NOSYSTEM`; `RUSH_EXTERNAL=1` |
+| `git-env`, `external-env` | An environment variable of git that rush does not know; a relative `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `XDG_CONFIG_HOME` or `HOME`; a command after `unset` of one of these, of `GIT_CONFIG_NOSYSTEM` or of `PWD`; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
-| `config-*` | A setting: `include`, `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `mailmap` (`mailmap.file` or `mailmap.blob`), `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, `safe.bareRepository`, two upstreams of the branch, a `remote./` setting, a `.git/remotes` or `.git/branches` file, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read or parse as git does (a `url` without a value, a CR inside a line), or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
+| `config-*` | A setting: `include` (an `include` or `includeIf` that rush does not expand itself; see [014](issues/014-git-read-commands.md#include-與-includeif198)), `fsmonitor`, `diff-external`, `show-signature`, `quote-path`, `extensions`, `diff`, `status`, `log`, `mailmap` (`mailmap.file` or `mailmap.blob`), `grep`, `branch-sort`, `column`, `hooks-path`, `filter`, `crlf`, `attributes`, `excludes`, `stat`, `file-mode`, `abbrev`, `color`, `commit` (`commit.*`, the comment character, or an `i18n.*` encoding), `worktree` (`worktree.useRelativePaths`), `shared`, `push` (`protocol.*.allow`, `safe.bareRepository`, two upstreams of the branch, a `remote./` setting, a `.git/remotes` or `.git/branches` file, or a setting of the remote for its reflog, its `core.worktree`, `receive.*` or `transfer.*`), `core-worktree` (`core.worktree` is not the folder of the `.git`; see [014](issues/014-git-read-commands.md)); `config-file` is a file that rush cannot read or parse as git does (a `url` without a value, a CR inside a line), or one with a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)); `value` is a boolean, a number, a fixed word or a color that git may not accept, a string setting without `=`, or `diff.orderFile` ([014](issues/014-git-read-commands.md), [#290](https://github.com/chrischeng-c4/rush/issues/290)) |
 | `panic` | A fault in native git |
 
 ### Records of one tool request
@@ -235,12 +284,12 @@ Use these counters to find work worth measuring under the [P0 agent performance 
 ### RPC Schema (`rpc.sock` / `rpc.fifo`)
 
 - `{"op":"status"}` returns single-line JSON. The original fields are listed below. Protocol 2 adds build, state_ok, legacy, candidate, upgrading, active_commands and http_pending.
-  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`), [`git_fallbacks`](#why-native-git-left-a-command-to-git), and [`requests`](#records-of-one-tool-request) when there are any.
+  `ok`, `daemon_pid`, `uptime_secs`, `total_calls`, `rush_inproc_calls`, `rush_daemon_calls`, `rush_ext_calls`, `fallback_zsh_calls`, `fallback_bash_calls`, `fallback_sh_calls`, `blocked_calls`, `m1_no_shell_pct`, `m2_inproc_pct`, `total_cpu_us`, `total_wall_us`, `estimated_saved_cpu_us`, `gate_limit`, `gate_active`, `gate_queued`, `total_gate_wait_us`, `sessions` (`[{id, active_cmds, total_calls, debug_trace}]`), `top_forms` (`[{form, count, route, total_cpu_us, total_wall_us, max_wall_us}]`), `top_fallbacks` (`[{reason, count}]`), [`git_fallbacks`](#why-native-git-left-a-command-to-git), `forge_fallbacks` (see [No login](#5-dlopen-libcurl-http2-pooled-gh-read-subset-issues-012--013)), and [`requests`](#records-of-one-tool-request) when there are any.
   A daemon that was started with `--import-state` also reports [`import`](#import-the-state-of-an-old-installation). Without the option the field is absent. Clients ignore unknown fields.
 - Control RPCs:
   - `{"op":"set_gate","limit":<N>}` — adjusts `gate_limit` live and drains queued waiters.
   - `{"op":"set_debug","session_id":"<id>","enabled":<bool>}` — toggles per-session `debug-<id>.log`.
-  - `{"op":"reset_stats"}` — clears cumulative counters and flushes `stats.json`.
+  - `{"op":"reset_stats"}` — clears cumulative counters and writes the checkpoint and `stats.json`.
   - `{"op":"gate_acquire","pid":<pid>,"session_id":"<id>","tool":"<name>","weight":1}` / `{"op":"gate_release","pid":<pid>}`.
   - `{"op":"gh_read",...}` — dispatched to a 4-worker thread pool so HTTP I/O never blocks `kqueue`.
 
@@ -258,7 +307,7 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
 
 - **Planned change for native `gh` / `glab`** ([026](issues/026-gh-glab-native.md)): the client process will also load `libcurl` for login, transfers, long-running commands or when the daemon is unavailable, and login and OAuth refresh will write the credential stores shared with the original tools. The daemon's token cache stays in RAM only.
 - **Dynamic Loading (D4)**: `src/curl_ffi.rs` loads `/usr/lib/libcurl.4.dylib` via `libc::dlopen(..., RTLD_LAZY | RTLD_LOCAL)` strictly inside `rush --daemon`'s 4-worker `GhPool`. Each worker maintains a persistent `curl_multi` handle (`CURLMOPT_PIPELINING = CURLPIPE_MULTIPLEX`, `CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS`, `CURLOPT_PIPEWAIT = 1`) inheriting macOS system CA certificates and proxy settings.
-- **Auth (D5)**: Follows gh's token rules. github.com uses the caller's `GH_TOKEN`/`GITHUB_TOKEN`; any other host uses only `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`. Without an environment token the client sends its gh config directory (`GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` or `~/.config/gh`, made absolute against the caller's working directory), and the daemon runs `gh auth token --hostname <host>` with that directory and without token variables of its own. The token is cached strictly in daemon RAM (never disk, logs, traces, or errors), keyed by config directory, host and the modification time of `hosts.yml` (not cached when `hosts.yml` is missing), for at most 10 minutes and 32 entries. glab tokens from the caller's `config.yml` or `glab auth status` (run with the caller's `GLAB_CONFIG_DIR` and without the daemon's token variables) use the same limits, keyed by the modification time of `config.yml`.
+- **Auth (D5)**: Follows gh's token rules. github.com uses the caller's `GH_TOKEN`/`GITHUB_TOKEN`; any other host uses only `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`. Without an environment token the client sends its gh config directory (`GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` or `~/.config/gh`, made absolute against the caller's working directory), and the daemon runs `gh auth token --hostname <host>` with that directory and without token variables of its own. The token is cached strictly in daemon RAM (never disk, logs, traces, or errors), keyed by config directory, host, [the program](#which-program-the-daemon-runs-for-a-login) and the modification time of `hosts.yml` (not cached when `hosts.yml` is missing), for at most 10 minutes and 32 entries. glab tokens from the caller's `config.yml` or `glab auth status` (run with the caller's `GLAB_CONFIG_DIR` and without the daemon's token variables) use the same limits, keyed by the program and the modification time of `config.yml`.
 - **Hosts**: The repository host from `-R`, `GH_REPO` or the `origin` remote must equal `GH_HOST` (default github.com); otherwise, and for GHE.com tenancy hosts, the command goes to real `gh`. `glab` likewise runs natively only for a known host: with `GITLAB_HOST` set, only that host; otherwise gitlab.com or a host listed in the glab `config.yml`.
 - **Origins and redirects**: An absolute URL endpoint or a `Link: rel="next"` URL is used only on the API origin (scheme, host, port); otherwise the command goes to the real tool. libcurl does not follow redirects; rush follows up to 10 with Go's method rules, sends no credentials or caller headers to another origin, and never sends a write to another origin; such a write goes to the real tool when nothing was written yet.
 - **Which `gh` / `glab` runs**: `rush` answers a command itself only when the caller's `PATH` gives a file in a standard directory that is not a `#!` script, or when no directory of `PATH` has the name. The `PATH` is the one of the command: a value changed or exported in the shell, or a temporary `PATH=... gh` (of two, the last one). Otherwise `rush` starts the resolved program, before it sends a request, asks the daemon or reads a token.
@@ -273,7 +322,17 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
   | A file in a standard directory that starts with `#!` (a wrapper script) | That file |
   | A shell function or alias with the name | As before: before the lookup |
 
-  `rush` does not know whether a file is the program of GitHub or GitLab: a compiled wrapper in a standard directory looks the same, and `rush` answers in its place. The guard checks the command before this decision, with the same result for both. When the program is in a standard directory, `rush` reads its first two bytes, also for a form that it then leaves to the program; not when stdout is a terminal or with `RUSH_EXTERNAL=1`. The daemon itself runs `gh auth token` and `glab auth status` with the `PATH` of the daemon.
+  `rush` does not know whether a file is the program of GitHub or GitLab: a compiled wrapper in a standard directory looks the same, and `rush` answers in its place. The guard checks the command before this decision, with the same result for both. When the program is in a standard directory, `rush` reads its first two bytes, also for a form that it then leaves to the program; not when stdout is a terminal or with `RUSH_EXTERNAL=1`.
+- <a id="which-program-the-daemon-runs-for-a-login"></a>**Which program the daemon runs for a login** ([#341](https://github.com/chrischeng-c4/rush/issues/341)): a daemon can have a much shorter `PATH` than its callers. One that an app starts may have only `/usr/bin:/bin:/usr/sbin:/sbin`, without the directory of Homebrew. So when a request has no token from the environment, the client adds `program`: the absolute path of the `gh` or `glab` that it found and checked in the step above. The daemon checks it again before it starts it: the file name is `gh` (or `glab`), the directory is a standard one (the same list, without the directory below `HOME`), and it is a file that does not start with `#!`.
+
+  | Request | The daemon runs |
+  |---|---|
+  | `program` passes the check | That file |
+  | `program` fails the check | Nothing: there is no login from a program. It does not look in its own `PATH` instead |
+  | No `program`: an older client, or no directory of the caller's `PATH` has the name | `gh` / `glab` from the `PATH` of the daemon, as before |
+
+  An older daemon ignores the field, so both mixes of versions behave as before; `protocol_version` is the same. A token in the `config.yml` of `glab` is read from the file and needs no program. `gh` and `glab` start `/usr/bin/security` for the keychain by its full path, so the short `PATH` does not matter to them.
+- **No login** ([#341](https://github.com/chrischeng-c4/rush/issues/341)): when the daemon finds no token for a request, its reply says `{"fallback":true,"reason":"login"}`, the original program runs, and the client sends `{"ev":"forge","command":"gh","reason":"login"}` (or `glab`). `rush stats` lists the counts under `gh / glab left to the original`, and `status` returns them as `forge_fallbacks` (`[{command, reason, count}]`). They are saved and cleared with the cumulative counters and stay on this machine. Both values are fixed words; no argument, path or token is sent. A client or a daemon of an older version counts nothing.
 - **Proven Non-TTY Read Subset (`src/gh.rs`)**:
   - `gh api <path>` (GET only; `--paginate` via `Link: rel="next"`; rejects `-f`/`-F`/`--input`/non-GET `-X`; allows `graphql` only when confirmed read-only `query`, rejecting `mutation`/`subscription`).
   - `--json <fields>` forms of `gh issue view`, `gh issue list` (filtering out PRs), `gh pr view`, `gh pr list`, `gh pr checks`, and `gh pr diff`.
