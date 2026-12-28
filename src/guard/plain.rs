@@ -175,8 +175,24 @@ mod tests {
             assert!(dots_are_arguments(text), "{text}");
         }
         for text in [
-            ". f", "a; . f", "a\n. f", "a & - f", "x=1 . f", "> a . f", "2> a . f", "a && ./b",
-            "do . f", "a $(. f)", "a '.' b", "a <<e", "a <(. f)", "a 'b", "a >", "a # b",
+            ". f",
+            "a; . f",
+            "a\n. f",
+            "a & - f",
+            "x=1 . f",
+            "> a . f",
+            "2> a . f",
+            "a && ./b",
+            "do . f",
+            "a $(. f)",
+            "a '.' b",
+            "a <<e",
+            "a <(. f)",
+            "a 'b",
+            "a >",
+            "a # b",
+            "a >&b . f",
+            "a <&b . f",
         ] {
             assert!(!dots_are_arguments(text), "{text}");
         }
