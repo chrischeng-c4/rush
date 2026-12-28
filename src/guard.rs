@@ -184,6 +184,12 @@ fn in_any_case(name: &str) -> Option<&'static str> {
         .find(|known| *known == folded)
 }
 
+thread_local! {
+    /// The command of this judgement says `alias`: an alias can then replace a word of code
+    /// that is read later.
+    static ALIASES: Cell<bool> = const { Cell::new(false) };
+}
+
 const ALWAYS_DENIED: &[&str] = &["sudo", "doas", "dd", "diskutil"];
 const REMOVES: &[&str] = &["rm", "rmdir", "unlink"];
 /// Other programs that a rule names.
@@ -208,15 +214,11 @@ const DISKUTIL_READS: &[(&[&str], &[&str])] = &[
     (&["apfs", "listSnapshots"], &["-plist"]),
 ];
 
-/// The words of the verbs of [`DISKUTIL_READS`].
-fn is_diskutil_verb(word: &str) -> bool {
-    DISKUTIL_READS.iter().any(|(verb, _)| verb.contains(&word))
-}
-
 /// `diskutil` is denied, but for the verbs that only read, written out in front. The words
 /// after the verb are the devices and options of it. `indirect`: another program gives
-/// some of the words.
-fn diskutil(args: Words, indirect: bool) -> Verdict {
+/// some of the words. `later`: the words are of a text that runs later, where an argument
+/// can be code already.
+fn diskutil(args: Words, indirect: bool, later: bool) -> Verdict {
     let written = |verb: &[&str]| {
         args.len() >= verb.len() && verb.iter().zip(args).all(|(v, a)| a.as_deref() == Some(*v))
     };
@@ -237,6 +239,11 @@ fn diskutil(args: Words, indirect: bool) -> Verdict {
                 ));
             }
             Some(_) => {}
+            None if later => {
+                return Verdict::Deny(
+                    "an argument of `diskutil' in a text that runs later is not written out".into(),
+                );
+            }
             None => {
                 v = Verdict::Runtime("an argument of `diskutil' is known only when it runs".into());
             }
@@ -1670,6 +1677,7 @@ impl<'a> Guard<'a> {
 
     /// The guard of one program that rush is about to start.
     fn at_run() -> Guard<'static> {
+        ALIASES.set(false);
         Guard {
             cwd: std::env::current_dir().ok(),
             runtime: true,
@@ -1848,7 +1856,13 @@ impl<'a> Guard<'a> {
 
     fn one_program(&self, program: &str, args: Words, wrapped: bool, indirect: bool) -> Verdict {
         if program == "diskutil" {
-            return diskutil(args, indirect);
+            // a program that rush starts has its final words
+            if !self.runtime && ALIASES.get() {
+                return Verdict::Deny(
+                    "`diskutil' is not let through in a command that says `alias'".into(),
+                );
+            }
+            return diskutil(args, indirect, self.trap);
         }
         if let Some(reason) = always_denied(program) {
             return Verdict::Deny(reason);
@@ -2811,6 +2825,7 @@ impl<'a> Guard<'a> {
 
     /// The list that `text` is.
     fn string_list(&self, text: &str, prog: &Program, this_shell: bool, moved: bool) -> Verdict {
+        ALIASES.set(ALIASES.get() || prog.mentions_alias);
         let list = List::Program(prog);
         let inner = Guard {
             cwd: self.cwd.clone(),
@@ -2884,6 +2899,7 @@ impl<'a> Guard<'a> {
                     .map_or(Verdict::Allow, Verdict::Deny)
             }
         };
+        ALIASES.set(ALIASES.get() || prog.mentions_alias);
         let called_elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
         let inner = Guard {
             cwd: self.cwd.clone(),
@@ -3194,9 +3210,8 @@ impl<'a> Guard<'a> {
         let made = |(w, l): (&Word, &Option<String>)| {
             l.is_none() && again::text_of(w).to_ascii_lowercase().contains("diskutil")
         };
-        if source.iter().zip(words).any(made)
-            && words.iter().flatten().any(|w| SHELLS.contains(&base(w)))
-        {
+        let runs_a_string = |w: &String| SHELLS.contains(&base(w)) || w == "trap";
+        if source.iter().zip(words).any(made) && words.iter().flatten().any(runs_a_string) {
             return Verdict::Deny(
                 "a command string with `diskutil' in it is made when it runs; write it out".into(),
             );
@@ -4404,6 +4419,7 @@ fn check_as(prog: &Program, unrun: bool) -> Verdict {
 
 fn judge(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
+    ALIASES.set(prog.mentions_alias);
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));
     g.leaves = leaves_dir(prog);

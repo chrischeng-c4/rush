@@ -71,7 +71,12 @@ pub(super) fn dots_are_arguments(text: &str) -> bool {
                     return false;
                 }
                 chars.next_if(|n| c == '>' && *n == '>');
-                chars.next_if_eq(&'&');
+                // after `>&`, only a number is read in the same way by each shell
+                if chars.next_if_eq(&'&').is_some()
+                    && !chars.peek().is_some_and(char::is_ascii_digit)
+                {
+                    return false;
+                }
                 target = true;
             }
             _ => {

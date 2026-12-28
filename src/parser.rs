@@ -205,6 +205,17 @@ fn push_quoted(parts: &mut Word, s: String) {
     }
 }
 
+/// `alias` in the text, also with quotes or backslashes inside, but not as `unalias`.
+fn mentions_alias(text: &[u8]) -> bool {
+    let letters = text.iter().filter(|c| !matches!(c, b'\'' | b'"' | b'\\'));
+    let mut last = [0u8; 7];
+    letters.into_iter().any(|&c| {
+        last.rotate_left(1);
+        last[6] = c;
+        last.ends_with(b"alias") && !last.ends_with(b"unalias")
+    })
+}
+
 fn flush(parts: &mut Word, lit: &mut Vec<u8>) {
     if !lit.is_empty() {
         parts.push(Part::Lit(String::from_utf8_lossy(lit).into_owned()));
@@ -252,6 +263,7 @@ impl<'a> Parser<'a> {
                 incomplete: true,
             });
         }
+        prog.mentions_alias = mentions_alias(self.s);
         // from the text, so that no part of the parser can miss one
         if can_have_keys(self.s) {
             prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);
@@ -1182,6 +1194,7 @@ impl<'a> Parser<'a> {
         Ok(Program {
             items,
             control_text: None,
+            mentions_alias: false,
         })
     }
 

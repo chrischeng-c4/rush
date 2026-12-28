@@ -76,6 +76,9 @@ pub struct Program {
     /// The whole text, if it can have a control character such as `\cX` in a `$'...'`, at any
     /// depth: the guard also judges it with that character as it stands.
     pub control_text: Option<Box<str>>,
+    /// The text says `alias`, `aliases` or `galiases`: the guard then cannot trust how code
+    /// that is read later is written.
+    pub mentions_alias: bool,
 }
 
 #[derive(Debug, Clone)]
