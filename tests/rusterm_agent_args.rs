@@ -76,6 +76,15 @@ impl Drop for TempDir {
     }
 }
 
+fn isolated_command(dir: &Path, bin: impl AsRef<OsStr>) -> std::process::Command {
+    let mut c = common::command(bin);
+    c.current_dir(dir)
+        .env("HOME", dir)
+        .env("PWD", dir)
+        .env("RUSH_DAEMON_DIR", dir.join("no-daemon"));
+    c
+}
+
 struct Pty {
     master: i32,
     child: Option<Child>,
@@ -87,9 +96,10 @@ impl Pty {
         Self::spawn_args(dir, &[], extra_env, &[], no_rc)
     }
 
-    fn spawn_args(
+    fn spawn_raw(
         dir: &Path,
-        rush_args: &[&str],
+        bin: impl AsRef<OsStr>,
+        args: &[&str],
         extra_env: &[(&str, &str)],
         raw_env: &[(&str, &OsStr)],
         no_rc: bool,
@@ -112,8 +122,8 @@ impl Pty {
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let mut c = common::command(RUSH);
-        c.args(rush_args);
+        let mut c = isolated_command(dir, bin);
+        c.args(args);
         unsafe {
             c.pre_exec(move || {
                 if libc::login_tty(slave) != 0 {
@@ -122,11 +132,7 @@ impl Pty {
                 Ok(())
             });
         }
-        c.current_dir(dir)
-            .env("HOME", dir)
-            .env("PWD", dir)
-            .env("TERM", "xterm-256color")
-            .env("PS1", P);
+        c.env("TERM", "xterm-256color").env("PS1", P);
         if no_rc {
             c.env("RUSH_NO_RC", "1");
         }
@@ -140,11 +146,21 @@ impl Pty {
         unsafe {
             libc::close(slave);
         }
-        let mut pty = Self {
+        Self {
             master,
             child: Some(child),
             seen: Vec::new(),
-        };
+        }
+    }
+
+    fn spawn_args(
+        dir: &Path,
+        rush_args: &[&str],
+        extra_env: &[(&str, &str)],
+        raw_env: &[(&str, &OsStr)],
+        no_rc: bool,
+    ) -> Self {
+        let mut pty = Self::spawn_raw(dir, RUSH, rush_args, extra_env, raw_env, no_rc);
         pty.expect(READY);
         pty
     }
@@ -575,9 +591,8 @@ fn read_once_before_profile_kept_in_child_env_and_non_interactive_untouched() {
         (Path::new(RUSH), &["--agent-prefix", "zsh -c 'agy'"][..]),
         (zsh_shim.as_path(), &["-c", "agy"][..]),
     ] {
-        let st = common::command(bin)
+        let st = isolated_command(&d3.path, bin)
             .args(args)
-            .current_dir(&d3.path)
             .env("PATH", &path3)
             .env("RUSTERM_AGENT_ARGS", init_args)
             .env("RUSTERM_START_HOOK", "7")
@@ -1251,78 +1266,19 @@ fn non_interactive_modes_inheriting_tty_do_not_inject() {
         (Path::new(RUSH), &["--agent-prefix", "zsh -c 'agy'"]),
     ];
 
+    let vars = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", path.as_str()),
+            ("RUSTERM_AGENT_ARGS", init_args),
+            ("RUSTERM_START_HOOK", "7"),
+        ],
+    ]
+    .concat();
+
     for (bin, args) in modes {
-        let (mut master, mut slave) = (0, 0);
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        ws.ws_col = 120;
-        ws.ws_row = 24;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::addr_of_mut!(ws),
-                )
-            },
-            0
-        );
-        unsafe {
-            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        let mut c = common::command(bin);
-        c.args(args)
-            .current_dir(&d.path)
-            .env("HOME", &d.path)
-            .env("PWD", &d.path)
-            .env("PATH", &path)
-            .env("RUSTERM_AGENT_ARGS", init_args)
-            .env("RUSTERM_START_HOOK", "7")
-            .envs(NEW_TAB);
-        unsafe {
-            c.pre_exec(move || {
-                if libc::login_tty(slave) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = Some(c.spawn().unwrap());
-        unsafe {
-            libc::close(slave);
-        }
-        let start = Instant::now();
-        let mut buf = [0u8; 4096];
-        let status = loop {
-            if let Some(ch) = child.as_mut() {
-                if let Ok(Some(st)) = ch.try_wait() {
-                    child = None;
-                    break st;
-                }
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "non-interactive TTY child timed out: {bin:?} {args:?}"
-            );
-            let mut pfd = libc::pollfd {
-                fd: master,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut pfd, 1, 20) } > 0 {
-                let _ = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
-            }
-        };
-        unsafe {
-            libc::close(master);
-        }
-        if let Some(mut ch) = child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
-        assert!(status.success(), "bin={bin:?} args={args:?}");
+        let p = Pty::spawn_raw(&d.path, bin, args, &vars, &[], true);
+        assert_eq!(p.wait(), 0, "bin={bin:?} args={args:?}");
     }
 
     assert_eq!(
@@ -1344,15 +1300,32 @@ fn test_harness_isolates_daemon_dir_home_pwd_and_reaps_pty_on_early_drop() {
         true,
     );
     let expected_daemon = d.path.join("no-daemon");
+    let expected_env = format!(
+        "{}|{}|{}\n",
+        expected_daemon.display(),
+        d.path.display(),
+        d.path.display()
+    );
     assert_eq!(
         std::fs::read_to_string(d.path.join("env_check")).unwrap(),
-        format!(
-            "{}|{}|{}\n",
-            expected_daemon.display(),
-            d.path.display(),
-            d.path.display()
-        ),
+        expected_env,
         "interactive PTY harness must isolate RUSH_DAEMON_DIR, HOME, and PWD"
+    );
+
+    // Non-interactive isolated_command must set the exact same isolated env.
+    let st = isolated_command(&d.path, RUSH)
+        .args([
+            "-c",
+            r#"/bin/sh -c 'printf "%s|%s|%s\n" "$RUSH_DAEMON_DIR" "$HOME" "$PWD" > env_check_ni'"#,
+        ])
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("env_check_ni")).unwrap(),
+        expected_env,
+        "non-interactive harness must isolate RUSH_DAEMON_DIR, HOME, and PWD"
     );
 
     // 2) Dropping a live Pty without calling wait() (e.g. on timeout/panic) must
