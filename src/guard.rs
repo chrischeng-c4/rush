@@ -551,14 +551,23 @@ fn brace(c: &str) -> Word {
 
 /// The commands of [`after_reserved`] in the words as they are, and in the words as zsh
 /// reads them ([`unglued`]) with the command that a `}` ends there.
-fn hidden(words: &[Word], redirs: &[Redirect], f: &mut dyn FnMut(&[Word]) -> bool) -> bool {
+///
+/// With `patterns`, also the commands behind a cut brace whose name is a pattern. The
+/// guard leaves those out: `main` did not see them, and after `echo a}` zsh mostly reports
+/// a parse error and runs nothing.
+fn hidden(
+    words: &[Word],
+    redirs: &[Redirect],
+    patterns: bool,
+    f: &mut dyn FnMut(&[Word]) -> bool,
+) -> bool {
     // `{ a >b} always { c; }`: the target ends the block, and only `always` can follow
     if redirs.iter().any(|r| ends_block(&r.word)) {
         for (at, word) in words.iter().enumerate() {
             if matches!(word.as_slice(), [Part::Lit(s)] if s == "always") {
                 let mut tail = vec![brace("}")];
                 tail.extend_from_slice(&words[at..]);
-                if hidden(&tail, &[], f) {
+                if hidden(&tail, &[], patterns, f) {
                     return true;
                 }
             }
@@ -574,13 +583,17 @@ fn hidden(words: &[Word], redirs: &[Redirect], f: &mut dyn FnMut(&[Word]) -> boo
         .iter()
         .position(|w| matches!(w.as_slice(), [Part::Lit(s)] if s == "}"))
         .unwrap_or(cut.len());
-    f(&cut[..end]) || after_reserved(&cut).into_iter().any(f)
+    f(&cut[..end])
+        || after_reserved(&cut)
+            .into_iter()
+            .filter(|w| patterns || !pattern_name(w))
+            .any(f)
 }
 
 /// The words of a simple command, and each command that zsh finds in them.
 pub(crate) fn commands(words: &[Word], redirs: &[Redirect], f: &mut dyn FnMut(&[Word])) {
     f(words);
-    hidden(words, redirs, &mut |w| {
+    hidden(words, redirs, true, &mut |w| {
         f(w);
         false
     });
@@ -2984,7 +2997,7 @@ impl<'a> Guard<'a> {
                 v = v.join(self.redirs(&sc.redirs));
                 own_input(&sc.redirs, true);
                 v = v.join(self.simple(&sc.words));
-                hidden(&sc.words, &sc.redirs, &mut |words| {
+                hidden(&sc.words, &sc.redirs, false, &mut |words| {
                     v = std::mem::replace(&mut v, Verdict::Allow).join(self.simple(words));
                     false
                 });
@@ -3332,7 +3345,7 @@ fn list_any(p: &Program, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -
     fn cmd(c: &Command, func: bool, f: &mut dyn FnMut(&[Word], bool) -> bool) -> bool {
         match c {
             Command::Simple(sc) => {
-                f(&sc.words, func) || hidden(&sc.words, &sc.redirs, &mut |w| f(w, func))
+                f(&sc.words, func) || hidden(&sc.words, &sc.redirs, true, &mut |w| f(w, func))
             }
             Command::FuncDef(_, body, _) => cmd(body, true, f),
             Command::Compound(comp, _) => match comp {
