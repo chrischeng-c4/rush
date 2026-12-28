@@ -54,6 +54,15 @@ fn judge(
     );
     parts.put_in = true;
     parts.list(&mut whole);
+    // for `diskutil`, the text that counts is that of the commands, not the known parts
+    if !commands.is_empty() || !requests.is_empty() {
+        let inner: Vec<&str> = commands
+            .iter()
+            .chain(&requests)
+            .map(String::as_str)
+            .collect();
+        whole.diskutil_text = Some(inner.join("\n").into());
+    }
     // the text of each part alone, for the rules that can only search it
     let mut rest = text.to_string();
     for part in commands.iter().chain(&requests) {

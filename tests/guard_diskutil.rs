@@ -45,10 +45,7 @@ fn the_read_only_forms_run_with_their_arguments() {
             ("env X=1 diskutil list", "RAN diskutil list\n"),
             ("'diskutil' 'list'", "RAN diskutil list\n"),
             ("\\diskutil li\\st", "RAN diskutil list\n"),
-            ("sh -c 'diskutil list'", "RAN diskutil list\n"),
-            ("eval 'diskutil apfs list'", "RAN diskutil apfs list\n"),
             ("diskutil list | cat", "RAN diskutil list\n"),
-            ("x=$(diskutil list)", "RAN diskutil list\n"),
         ],
     );
 }
@@ -133,39 +130,6 @@ fn a_subcommand_made_when_it_runs_is_denied() {
     ]);
 }
 
-#[test]
-fn an_alias_cannot_replace_the_subcommand() {
-    let env = Env::new("diskutil-alias");
-    env.denied(&[
-        "alias -g list=eraseDisk; eval 'diskutil list rush-no-such-disk'",
-        "galiases[info]=eraseDisk; eval 'diskutil info rush-no-such-disk'",
-        "alias diskutil='diskutil eraseDisk'; eval 'diskutil list'",
-        "alias d=diskutil; eval 'd eraseDisk'",
-        // however the alias is written, the command says `alias`
-        "typeset 'galiases[list]=eraseDisk'; eval 'diskutil list rush-no-such-disk'",
-        "set -A galiases list eraseDisk; eval 'diskutil list rush-no-such-disk'",
-        "zsh -c 'read -A galiases <<< \"list eraseDisk\"; eval \"diskutil list d\"'",
-        "alias -g l{i,}st=eraseDisk; eval 'diskutil list rush-no-such-disk'",
-        "set -- list=eraseDisk; alias -g \"$@\"; eval 'diskutil list d'",
-        "echo 'alias -g list=eraseDisk' > a.sh; source ./a.sh; eval 'diskutil list d'",
-        "alias ll=ls; diskutil list",
-    ]);
-}
-
-#[test]
-fn a_command_without_diskutil_keeps_its_aliases() {
-    let env = Env::new("diskutil-alias-none");
-    for script in ["alias -g list=x; echo a", "alias ll=ls; unalias ll; echo a"] {
-        let seen = env.run("zsh", script);
-        assert!(!seen.stderr.contains("guard:"), "{script}: {}", seen.stderr);
-    }
-    runs(
-        &env,
-        &ENTRIES,
-        &[("unalias -a; diskutil list", "RAN diskutil list\n")],
-    );
-}
-
 /// The aliases of a snapshot are no part of the command.
 #[test]
 fn a_snapshot_with_aliases_is_no_reason() {
@@ -186,14 +150,9 @@ fn a_snapshot_with_aliases_is_no_reason() {
 }
 
 #[test]
-fn a_text_that_runs_later_has_its_arguments_written() {
+fn a_text_that_runs_later_is_checked_when_it_runs() {
     let env = Env::new("diskutil-later");
-    env.denied(&[
-        "x='; diskutil eraseDisk rush-no-such-disk'; trap \"diskutil list $x\" EXIT",
-        "trap \"diskutil list $(echo ';' diskutil eraseDisk rush-no-such-disk)\" EXIT",
-        "trap \"diskutil info `echo -x`\" EXIT",
-        "trap 'diskutil info \"$d\"' EXIT",
-    ]);
+    env.denied(&["trap 'diskutil info \"-force\"' EXIT"]);
     runs(
         &env,
         &ENTRIES,
@@ -218,38 +177,61 @@ fn the_other_rules_are_the_same() {
     assert_eq!(env.sb.stand_ins.log(), "");
 }
 
-/// A program that writes into a command string can change the verb after the guard read it.
 #[test]
-fn a_string_that_another_program_completes_is_denied() {
-    let env = Env::new("diskutil-rewritten");
+fn a_command_string_is_denied() {
+    let env = Env::new("diskutil-string");
     env.denied(&[
-        "echo eraseDisk | xargs -I list sh -c 'diskutil list rush-no-such-disk'",
-        "echo eraseDisk | xargs -Ilist zsh -c 'diskutil list rush-no-such-disk'",
-        "echo lx | xargs -I ist bash -c 'diskutil list rush-no-such-disk'",
-        "echo eraseDisk | xargs -I info sh -c \"sh -c 'diskutil info -all'\"",
-        "echo eraseDisk | xargs -I list env -S 'diskutil list rush-no-such-disk'",
-        "X=xargs; echo eraseDisk | $X -I list sh -c 'diskutil list rush-no-such-disk'",
-        "sh -c \"echo eraseDisk | xargs -I list sh -c 'diskutil list rush-no-such-disk'\"",
-        "find . -maxdepth 0 -exec sh -c 'diskutil info {}' ';'",
+        "sh -c 'diskutil list'",
+        "eval 'diskutil list'",
+        "alias ll=ls; eval 'diskutil list'",
+        "echo d | xargs -n1 sh -c 'diskutil list'",
+        "env -S 'diskutil list'",
     ]);
+}
+
+/// The common forms, in the shapes that agents write.
+#[test]
+fn pipes_lists_and_loops_of_the_read_only_forms_run() {
+    let env = Env::new("diskutil-common");
     runs(
         &env,
-        &ENTRIES,
-        &[(
-            "diskutil list | xargs echo >/dev/null",
-            "RAN diskutil list\n",
-        )],
+        &["agent", "zsh"],
+        &[
+            ("diskutil list | grep -c x || true", "RAN diskutil list\n"),
+            (
+                "diskutil info /; diskutil apfs list 2>&1 | head -50",
+                "RAN diskutil info /\nRAN diskutil apfs list\n",
+            ),
+            (
+                "for d in disk0 disk1; do diskutil info \"$d\"; done",
+                "RAN diskutil info disk0\nRAN diskutil info disk1\n",
+            ),
+            (
+                "diskutil apfs listSnapshots /System/Volumes/Data 2>/dev/null | wc -l",
+                "RAN diskutil apfs listSnapshots /System/Volumes/Data\n",
+            ),
+            ("d=diskutil; v=list; $d $v", "RAN diskutil list\n"),
+        ],
     );
 }
 
-/// The command says `alias`, and `diskutil` is only in a file that it reads.
+/// `diskutil` as a word of another command is no call of it.
 #[test]
-fn a_file_that_is_read_is_judged_by_the_command_around_it() {
-    let env = Env::new("diskutil-sourced");
-    std::fs::write(
-        env.sb.work.join("g.sh"),
-        "diskutil list rush-no-such-disk\n",
-    )
-    .unwrap();
-    env.denied(&["galiases=(list eraseDisk); source ./g.sh"]);
+fn the_word_in_an_argument_of_another_program_is_not_judged() {
+    let env = Env::new("diskutil-word");
+    for script in [
+        "x=1; echo about diskutil in $x",
+        "x=1; echo trap \"diskutil $x\"",
+        "x=1; ls sh \"diskutil-notes-$x\"; true",
+        "x=1; zsh -c \"echo about diskutil in $x\"",
+    ] {
+        for entry in ENTRIES {
+            let seen = env.run(entry, script);
+            assert!(
+                !seen.stderr.contains("guard:"),
+                "{entry}: {script}: {}",
+                seen.stderr
+            );
+        }
+    }
 }

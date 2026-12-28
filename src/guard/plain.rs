@@ -71,7 +71,7 @@ pub(super) fn dots_are_arguments(text: &str) -> bool {
                     return false;
                 }
                 chars.next_if(|n| c == '>' && *n == '>');
-                // after `>&`, only a number is read in the same way by each shell
+                // after `>&`, only a number is read here
                 if chars.next_if_eq(&'&').is_some()
                     && !chars.peek().is_some_and(char::is_ascii_digit)
                 {
@@ -99,6 +99,107 @@ pub(super) fn dots_are_arguments(text: &str) -> bool {
                         || has_dot(&word)
                         || BEFORE_A_COMMAND.contains(&word.as_str())
                     {
+                        return false;
+                    }
+                    named = true;
+                }
+            }
+        }
+    }
+    !target
+}
+
+/// The programs that such text can name.
+const HARMLESS: &[&str] = &[
+    "/usr/sbin/diskutil",
+    "cat",
+    "column",
+    "cut",
+    "diskutil",
+    "echo",
+    "egrep",
+    "false",
+    "fgrep",
+    "grep",
+    "head",
+    "jq",
+    "ls",
+    "nl",
+    "plutil",
+    "pwd",
+    "sort",
+    "tail",
+    "tr",
+    "true",
+    "uniq",
+    "wc",
+];
+
+/// True if `text` is only simple commands of [`HARMLESS`] programs, with plain words and
+/// quotes, `;`, `&`, `|`, newlines and redirections to files: the text that another shell
+/// may read when it has `diskutil` in it. Whatever this does not know gives `false`.
+pub(super) fn diskutil_is_plain(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut named = false;
+    let mut target = false;
+    let ends = |c: &char| " \t\n;&|>".contains(*c);
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' => {
+                chars.next();
+            }
+            '\n' | ';' | '&' | '|' => {
+                chars.next();
+                if target || c == '&' && chars.peek() == Some(&'>') {
+                    return false;
+                }
+                named = false;
+            }
+            '>' => {
+                chars.next();
+                if target {
+                    return false;
+                }
+                let append = chars.next_if_eq(&'>').is_some();
+                if chars.next_if_eq(&'&').is_some() {
+                    let mut digits = false;
+                    while chars.next_if(char::is_ascii_digit).is_some() {
+                        digits = true;
+                    }
+                    if append || !digits || chars.peek().is_some_and(|c| !ends(c)) {
+                        return false;
+                    }
+                } else {
+                    target = true;
+                }
+            }
+            _ => {
+                let mut word = String::new();
+                let mut quoted = false;
+                while let Some(c) = chars.next_if(|c| !ends(c)) {
+                    match c {
+                        '\'' | '"' => {
+                            quoted = true;
+                            loop {
+                                match chars.next() {
+                                    None | Some('\\') => return false,
+                                    Some(end) if end == c => break,
+                                    Some('$' | '`' | '!') if c == '"' => return false,
+                                    Some(inside) => word.push(inside),
+                                }
+                            }
+                        }
+                        '=' if !word.is_empty() || quoted => word.push(c),
+                        c if c.is_alphanumeric() || "_.,/:+@%-".contains(c) => word.push(c),
+                        _ => return false,
+                    }
+                }
+                let number = !quoted && word.bytes().all(|b| b.is_ascii_digit());
+                if target {
+                    target = false;
+                } else if number && chars.peek() == Some(&'>') {
+                } else if !named {
+                    if quoted || !HARMLESS.contains(&word.as_str()) {
                         return false;
                     }
                     named = true;
@@ -168,7 +269,43 @@ fn word(chars: &mut Peekable<Chars>) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::dots_are_arguments;
+    use super::{diskutil_is_plain, dots_are_arguments};
+
+    #[test]
+    fn only_simple_text_with_diskutil_is_plain() {
+        for text in [
+            "diskutil list",
+            "diskutil list | grep x",
+            "diskutil info -plist / | plutil -p -",
+            "diskutil info /; diskutil apfs list 2>&1 | head -50",
+            "diskutil apfs listSnapshots /System/Volumes/Data 2>/dev/null | wc -l",
+            "diskutil list > 'a b' && echo \"ok\" &",
+            "/usr/sbin/diskutil list >>f",
+        ] {
+            assert!(diskutil_is_plain(text), "{text}");
+        }
+        for text in [
+            "eval x",
+            "a=1 diskutil list",
+            "diskutil list; . f",
+            "diskutil list $x",
+            "diskutil list *",
+            "diskutil li\\st",
+            "diskutil $'list'",
+            "diskutil list >&f",
+            "diskutil list <f",
+            "diskutil list &>f",
+            "diskutil list >| f",
+            "diskutil list >",
+            "diskutil list # x",
+            "diskutil list (x)",
+            "'diskutil' list",
+            "DISKUTIL list",
+            "sh -c 'diskutil list'",
+        ] {
+            assert!(!diskutil_is_plain(text), "{text}");
+        }
+    }
 
     #[test]
     fn only_a_whole_reading_says_yes() {

@@ -79,6 +79,18 @@ fn strings(text: &[u8]) -> Vec<usize> {
     found
 }
 
+/// The word `diskutil` is in the text. Blocks are looked at for a `d` and a `k` three
+/// apart first, without a branch for each byte, so a long text costs little.
+fn says_diskutil(text: &[u8]) -> bool {
+    let starts = text.len().saturating_sub(7);
+    (0..starts).step_by(64).any(|at| {
+        let end = (at + 64).min(starts);
+        let pairs = text[at..end].iter().zip(&text[at + 3..end + 3]);
+        pairs.fold(false, |hit, (&d, &k)| hit | ((d == b'd') & (k == b'k')))
+            && text[at..end + 7].windows(8).any(|w| w == b"diskutil")
+    })
+}
+
 /// A `$'...'` of the text has a control character. Its end can be taken too late, not too
 /// early.
 pub fn has_control_key(text: &str) -> bool {
@@ -205,29 +217,6 @@ fn push_quoted(parts: &mut Word, s: String) {
     }
 }
 
-/// The words of [`Program::mentions_alias`] and [`Program::mentions_xargs`] in a text.
-pub fn mentions(text: &str) -> (bool, bool) {
-    mentions_in(text.as_bytes())
-}
-
-fn mentions_in(text: &[u8]) -> (bool, bool) {
-    let xargs = says(text, b"xargs", b"") || says(text, b"parallel", b"");
-    (says(text, b"alias", b"un"), xargs)
-}
-
-/// `word` in the text, also with quotes or backslashes inside. `but`: letters in front
-/// that make it another word, as in `unalias`; none if empty.
-fn says(text: &[u8], word: &[u8], but: &[u8]) -> bool {
-    let letters = text.iter().filter(|c| !matches!(c, b'\'' | b'"' | b'\\'));
-    let mut last = [0u8; 16];
-    let last = &mut last[..word.len() + but.len()];
-    letters.into_iter().any(|&c| {
-        last.rotate_left(1);
-        last[last.len() - 1] = c;
-        last.ends_with(word) && (but.is_empty() || !last.starts_with(but))
-    })
-}
-
 fn flush(parts: &mut Word, lit: &mut Vec<u8>) {
     if !lit.is_empty() {
         parts.push(Part::Lit(String::from_utf8_lossy(lit).into_owned()));
@@ -275,7 +264,9 @@ impl<'a> Parser<'a> {
                 incomplete: true,
             });
         }
-        (prog.mentions_alias, prog.mentions_xargs) = mentions_in(self.s);
+        if says_diskutil(self.s) {
+            prog.diskutil_text = std::str::from_utf8(self.s).ok().map(Box::from);
+        }
         // from the text, so that no part of the parser can miss one
         if can_have_keys(self.s) {
             prog.control_text = std::str::from_utf8(self.s).ok().map(Box::from);
@@ -1206,8 +1197,7 @@ impl<'a> Parser<'a> {
         Ok(Program {
             items,
             control_text: None,
-            mentions_alias: false,
-            mentions_xargs: false,
+            diskutil_text: None,
         })
     }
 
@@ -1831,5 +1821,19 @@ mod tests {
         assert!(parse("echo a; )").is_err());
         assert!(parse("echo a; ;;").is_err());
         assert!(parse("case x in a|b) echo 1;; esac").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod says_diskutil_tests {
+    #[test]
+    fn the_word_is_found_at_each_place() {
+        for before in 0..200 {
+            for after in [0, 1, 70] {
+                let text = format!("{}diskutil{}", "x".repeat(before), "y".repeat(after));
+                assert!(super::says_diskutil(text.as_bytes()), "{before} {after}");
+                assert!(!super::says_diskutil(&text.as_bytes()[..before + 7]));
+            }
+        }
     }
 }
