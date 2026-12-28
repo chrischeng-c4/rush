@@ -29,6 +29,7 @@
 
 mod again;
 mod defined;
+mod plain;
 mod remote;
 mod values;
 mod work;
@@ -3594,15 +3595,22 @@ fn deny_controls(text: &str) -> Option<String> {
     if !parser::has_control_key(text) {
         return None;
     }
-    let split = |c: char| c.is_whitespace() || "'\"`\\$;|&()<>{}=/".contains(c);
-    let runs = |w: &&str| {
-        let name = base(w);
-        RUNS_TEXT.contains(&name) || SHELLS.contains(&name) || WRAPPERS.contains(&name)
+    let runs =
+        |name: &&str| RUNS_TEXT.contains(name) || SHELLS.contains(name) || WRAPPERS.contains(name);
+    let names = || text.split(plain::parts).map(base).filter(runs);
+    // `.` and `-` are also a directory and the standard input
+    let name = match names().find(|name| !matches!(*name, "." | "-")) {
+        Some(name) => name,
+        None => {
+            let name = names().next()?;
+            if plain::dots_are_arguments(text) {
+                return None;
+            }
+            name
+        }
     };
-    let name = text.split(split).find(runs)?;
     Some(format!(
-        "the command has `{}' and a control character such as `\\C-x' or `\\cx' in a $'...' string, which shells read in different ways; write that character in another way, for example `\\x18'",
-        base(name)
+        "the command has `{name}' and a control character such as `\\C-x' or `\\cx' in a $'...' string, which shells read in different ways; write that character in another way, for example `\\x18'"
     ))
 }
 
