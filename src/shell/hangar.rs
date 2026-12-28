@@ -2,6 +2,7 @@
 //! from runtime shell assignments, workspace names, files or terminal output.
 use super::{sys, CString, Shell};
 use crate::ipc::{host_names, HostNames, Json, HANGAR, RUSTERM};
+use crate::raw;
 use std::collections::HashSet;
 
 // Used when the app gives no brief. An old tab has only the `hangar` command.
@@ -181,7 +182,7 @@ pub(super) fn append_context(
                         .any(|(idx, f)| (seen_once & (1u16 << idx)) != 0 && f == *a)
                 })
                 .chain(extra.iter())
-                .map(|s| sys::cstr(s));
+                .map(|s| sys::plain(s));
             cargs.splice(insert_at..insert_at, to_add);
         }
         return;
@@ -250,7 +251,10 @@ fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool,
     };
 
     while i < args.len() {
-        let arg = &args[i];
+        let arg_bytes = raw::bytes(&args[i]);
+        let Ok(arg) = std::str::from_utf8(&arg_bytes) else {
+            return None;
+        };
         let active_cmd = subcmd.map(|(_, c)| c);
         let is_flag = |s: &str| {
             rule.flags.iter().any(|f| f == s)
@@ -272,7 +276,10 @@ fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool,
             continue;
         }
         if is_value_opt(arg) {
-            let val = args.get(i + 1)?;
+            let val_bytes = raw::bytes(args.get(i + 1)?);
+            let Ok(val) = std::str::from_utf8(&val_bytes) else {
+                return None;
+            };
             if val.is_empty() || val.starts_with('-') {
                 return None;
             }
@@ -470,7 +477,12 @@ fn parse_str_array(
     Some(out)
 }
 
-fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
+fn parse_agent_args(raw_var: &str) -> Option<AgentArgs> {
+    if raw_var.is_empty() {
+        return None;
+    }
+    let raw_bytes = raw::bytes(raw_var);
+    let raw = std::str::from_utf8(&raw_bytes).ok()?;
     if raw.is_empty() || raw.len() > MAX_TOTAL_BYTES || !has_valid_json_numbers(raw) {
         return None;
     }
