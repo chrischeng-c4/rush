@@ -76,8 +76,7 @@ impl Drop for TempDir {
 
 struct Pty {
     master: i32,
-    pid: i32,
-    child: Child,
+    child: Option<Child>,
     seen: Vec<u8>,
 }
 
@@ -127,8 +126,7 @@ impl Pty {
         }
         let mut pty = Self {
             master,
-            pid: child.id() as i32,
-            child,
+            child: Some(child),
             seen: Vec::new(),
         };
         pty.expect(READY);
@@ -182,12 +180,15 @@ impl Pty {
         let start = Instant::now();
         let mut buf = [0u8; 4096];
         loop {
-            if let Ok(Some(st)) = self.child.try_wait() {
-                unsafe {
-                    libc::close(self.master);
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    self.child = None;
+                    unsafe {
+                        libc::close(self.master);
+                    }
+                    self.master = -1;
+                    return st.code().unwrap_or(-1);
                 }
-                self.master = -1;
-                return st.code().unwrap_or(-1);
             }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
@@ -218,8 +219,10 @@ impl Drop for Pty {
                 libc::close(self.master);
             }
         }
-        let _ = unsafe { libc::kill(self.pid, libc::SIGKILL) };
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -666,6 +669,18 @@ fn invalid_json_duplicate_keys_limits_and_types_ignore_whole_value() {
             "words-float",
             r#"{"agy":{"args":["-a"],"commands":{"r":{"words":1.5}}}}"#.into(),
         ),
+        (
+            "words-leading-zero",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":01}}}}"#.into(),
+        ),
+        (
+            "words-double-zero",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":00}}}}"#.into(),
+        ),
+        (
+            "words-trailing-dot",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":1.}}}}"#.into(),
+        ),
         ("missing-args", r#"{"agy":{"flags":["-c"]}}"#.into()),
         (
             "bad-task-type",
@@ -842,4 +857,183 @@ fn rusterm_start_hook_suppresses_claude_brief_but_keeps_settings() {
         calls3,
         "claude:<--append-system-prompt><old-brief>\nagy:<>\n"
     );
+}
+
+#[test]
+fn once_flags_omit_user_flag_while_keeping_remaining_args_and_more() {
+    let d = TempDir::new("once-flags");
+    d.add_recorder("agy");
+    d.add_recorder("codex");
+    let path = d.test_path();
+    let json = r#"{
+      "agy": {
+        "args": ["--no-server", "--add-dir", "/tmp/rusterm/agent-start/agy"],
+        "flags": ["-c", "--continue", "--no-server", "--sandbox"],
+        "once_flags": ["--no-server"],
+        "values": ["--conversation", "--model"],
+        "task": false
+      },
+      "codex": {
+        "args": ["--no-daemon"],
+        "more": {
+          "args": ["-c", "hooks.SessionStart=[{\"command\":\"sh /tmp/start codex\"}]"],
+          "unless": ["hooks"]
+        },
+        "flags": ["--no-daemon", "--search"],
+        "once_flags": ["--no-daemon"],
+        "values": ["-c", "--config", "-m", "--model"],
+        "task": true,
+        "commands": {
+          "resume": { "flags": ["--last", "--all"], "values": [], "words": 2 },
+          "fork": { "flags": ["--last", "--all"], "values": [], "words": 2 }
+        }
+      }
+    }"#;
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", path.as_str()), ("RUSTERM_AGENT_ARGS", json)],
+    ]
+    .concat();
+
+    let agy_dir = "<--add-dir></tmp/rusterm/agent-start/agy>";
+    let agy_all = format!("<--no-server>{agy_dir}");
+    let codex_more = "<-c><hooks.SessionStart=[{\"command\":\"sh /tmp/start codex\"}]>";
+    let codex_all = format!("<--no-daemon>{codex_more}");
+
+    let cases: Vec<(&str, String)> = vec![
+        // agy: without --no-server gets both; with --no-server omits only --no-server, keeps --add-dir & original argv
+        ("agy", format!("agy:{agy_all}")),
+        (
+            "agy --no-server --conversation id1",
+            format!("agy:{agy_dir}<--no-server><--conversation><id1>"),
+        ),
+        (
+            "agy --conversation id1 --no-server",
+            format!("agy:{agy_dir}<--conversation><id1><--no-server>"),
+        ),
+        (
+            "agy --model gemini --no-server",
+            format!("agy:{agy_dir}<--model><gemini><--no-server>"),
+        ),
+        // codex: without --no-daemon gets both; with --no-daemon keeps start hook without duplicating --no-daemon
+        ("codex", format!("codex:{codex_all}")),
+        (
+            "codex --no-daemon",
+            format!("codex:{codex_more}<--no-daemon>"),
+        ),
+        (
+            "codex --no-daemon 'fix this'",
+            format!("codex:{codex_more}<--no-daemon><fix this>"),
+        ),
+        // codex subcommands: --no-daemon before or after resume/fork
+        (
+            "codex --no-daemon resume abc123",
+            format!("codex:<--no-daemon><resume>{codex_more}<abc123>"),
+        ),
+        (
+            "codex resume --no-daemon abc123",
+            format!("codex:<resume>{codex_more}<--no-daemon><abc123>"),
+        ),
+        (
+            "codex --no-daemon fork --all s1",
+            format!("codex:<--no-daemon><fork>{codex_more}<--all><s1>"),
+        ),
+        (
+            "codex fork --no-daemon --all s1",
+            format!("codex:<fork>{codex_more}<--no-daemon><--all><s1>"),
+        ),
+        // codex with both --no-daemon and own hook: omits --no-daemon AND suppresses more.args
+        (
+            "codex --no-daemon -c 'hooks.SessionStart=[]'",
+            "codex:<--no-daemon><-c><hooks.SessionStart=[]>".into(),
+        ),
+        (
+            "codex --no-daemon -c ' hooks={}' resume abc123",
+            "codex:<--no-daemon><-c>< hooks={}><resume><abc123>".into(),
+        ),
+        (
+            "codex resume --no-daemon --config='hooks.PreToolUse=[]' abc123",
+            "codex:<resume><--no-daemon><--config=hooks.PreToolUse=[]><abc123>".into(),
+        ),
+    ];
+
+    let lines: Vec<&str> = cases.iter().map(|(l, _)| *l).collect();
+    let calls = run_interactive(&d, &vars, &lines, true);
+    let expected: String = cases.iter().map(|(_, e)| format!("{e}\n")).collect();
+    assert_eq!(calls, expected);
+}
+
+#[test]
+fn once_flags_validation_rejects_whole_value() {
+    let over_16_flags: String = (0..17)
+        .map(|i| format!("\"--f{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let over_16 = format!(
+        r#"{{"agy":{{"args":["--ok"]}},"codex":{{"args":["--f0"],"flags":[{over_16_flags}],"once_flags":[{over_16_flags}]}}}}"#
+    );
+
+    let bad_cases: Vec<(&str, String)> = vec![
+        (
+            "wrong-type-str",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--no-daemon"],"flags":["--no-daemon"],"once_flags":"--no-daemon"}}"#.into(),
+        ),
+        (
+            "wrong-type-int",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--no-daemon"],"flags":["--no-daemon"],"once_flags":[1]}}"#.into(),
+        ),
+        ("over-16", over_16),
+        (
+            "empty-flag",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":[""],"flags":[""],"once_flags":[""]}}"#.into(),
+        ),
+        (
+            "single-dash",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["-"],"flags":["-"],"once_flags":["-"]}}"#.into(),
+        ),
+        (
+            "double-dash",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--"],"flags":["--"],"once_flags":["--"]}}"#.into(),
+        ),
+        (
+            "no-leading-dash",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["plain"],"flags":["plain"],"once_flags":["plain"]}}"#.into(),
+        ),
+        (
+            "contains-equals",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--a=b"],"flags":["--a=b"],"once_flags":["--a=b"]}}"#.into(),
+        ),
+        (
+            "contains-space",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--a b"],"flags":["--a b"],"once_flags":["--a b"]}}"#.into(),
+        ),
+        (
+            "not-in-flags",
+            r#"{"agy":{"args":["--ok"]},"codex":{"args":["--no-daemon"],"flags":[],"once_flags":["--no-daemon"]}}"#.into(),
+        ),
+        (
+            "not-in-args",
+            r#"{"agy":{"args":["--other"],"flags":["--no-daemon"],"once_flags":["--no-daemon"]}}"#.into(),
+        ),
+    ];
+
+    for (label, json) in bad_cases {
+        let d = TempDir::new(&format!("once-bad-{label}"));
+        d.add_recorder("agy");
+        d.add_recorder("codex");
+        let path = d.test_path();
+        let vars = [
+            &NEW_TAB[..],
+            &[
+                ("PATH", path.as_str()),
+                ("RUSTERM_AGENT_ARGS", json.as_str()),
+            ],
+        ]
+        .concat();
+        let calls = run_interactive(&d, &vars, &["agy", "codex"], true);
+        assert_eq!(
+            calls, "agy:<>\ncodex:<>\n",
+            "case {label} should reject whole RUSTERM_AGENT_ARGS"
+        );
+    }
 }
