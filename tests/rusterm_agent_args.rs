@@ -335,7 +335,10 @@ fn cli_parsing_subcommands_more_unless_and_no_duplicate_isolation() {
             "codex fork --all s1",
             format!("codex:<fork>{codex_both}<--all><s1>"),
         ),
-        ("codex resume -- abc123", "codex:<resume><--><abc123>".into()),
+        (
+            "codex resume -- abc123",
+            "codex:<resume><--><abc123>".into(),
+        ),
         (
             "codex resume --unknown abc123",
             "codex:<resume><--unknown><abc123>".into(),
@@ -540,17 +543,20 @@ fn read_once_before_profile_kept_in_child_env_and_non_interactive_untouched() {
         format!("{init_args}|7\n")
     );
 
-    // Non-interactive: rush -c, script, rush-agent (--agent-prefix) do NOT add args
+    // Non-interactive: rush -c, script, rush-agent (--agent-prefix), and zsh shim do NOT add args
     let d3 = TempDir::new("non-interactive");
     d3.add_recorder("agy");
     d3.write("script.sh", "agy\n");
+    let zsh_shim = d3.path.join("zsh");
+    std::os::unix::fs::symlink(RUSH, &zsh_shim).unwrap();
     let path3 = d3.test_path();
-    for args in [
-        &["-c", "agy"][..],
-        &["script.sh"][..],
-        &["--agent-prefix", "zsh", "-c", "agy"][..],
+    for (bin, args) in [
+        (Path::new(RUSH), &["-c", "agy"][..]),
+        (Path::new(RUSH), &["script.sh"][..]),
+        (Path::new(RUSH), &["--agent-prefix", "zsh -c 'agy'"][..]),
+        (zsh_shim.as_path(), &["-c", "agy"][..]),
     ] {
-        let st = common::command(RUSH)
+        let st = common::command(bin)
             .args(args)
             .current_dir(&d3.path)
             .env("PATH", &path3)
@@ -559,79 +565,116 @@ fn read_once_before_profile_kept_in_child_env_and_non_interactive_untouched() {
             .envs(NEW_TAB)
             .status()
             .unwrap();
-        assert!(st.success(), "args={args:?}");
+        assert!(st.success(), "bin={bin:?} args={args:?}");
     }
     assert_eq!(
         std::fs::read_to_string(d3.path.join("calls")).unwrap(),
-        "agy:<>\nagy:<>\nagy:<>\n"
+        "agy:<>\nagy:<>\nagy:<>\nagy:<>\n"
     );
 }
 
 #[test]
 fn invalid_json_duplicate_keys_limits_and_types_ignore_whole_value() {
-    let over_16k = format!(
-        r#"{{"agy":{{"args":["{}"]}}}}"#,
-        "a".repeat(16 * 1024)
-    );
+    let over_16k = format!(r#"{{"agy":{{"args":["{}"]}}}}"#, "a".repeat(16 * 1024));
     let nine_programs = r#"{
       "p1":{"args":["a"]},"p2":{"args":["a"]},"p3":{"args":["a"]},"p4":{"args":["a"]},
       "p5":{"args":["a"]},"p6":{"args":["a"]},"p7":{"args":["a"]},"p8":{"args":["a"]},
       "p9":{"args":["a"]}
     }"#;
-    let args_17 = format!(
-        r#"{{"agy":{{"args":[{}]}}}}"#,
-        vec!["\"a\""; 17].join(",")
-    );
-    let arg_over_4k = format!(
-        r#"{{"agy":{{"args":["{}"]}}}}"#,
-        "x".repeat(4097)
-    );
+    let args_17 = format!(r#"{{"agy":{{"args":[{}]}}}}"#, vec!["\"a\""; 17].join(","));
+    let arg_over_4k = format!(r#"{{"agy":{{"args":["{}"]}}}}"#, "x".repeat(4097));
     let flags_65 = format!(
         r#"{{"agy":{{"args":["-a"],"flags":[{}]}}}}"#,
-        (0..65).map(|i| format!("\"--f{i}\"")).collect::<Vec<_>>().join(",")
+        (0..65)
+            .map(|i| format!("\"--f{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let values_65 = format!(
         r#"{{"agy":{{"args":["-a"],"values":[{}]}}}}"#,
-        (0..65).map(|i| format!("\"--v{i}\"")).collect::<Vec<_>>().join(",")
+        (0..65)
+            .map(|i| format!("\"--v{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let unless_65 = format!(
         r#"{{"agy":{{"args":["-a"],"more":{{"args":["-b"],"unless":[{}]}}}}}}"#,
-        (0..65).map(|i| format!("\"u{i}\"")).collect::<Vec<_>>().join(",")
+        (0..65)
+            .map(|i| format!("\"u{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let cmds_9 = format!(
         r#"{{"agy":{{"args":["-a"],"commands":{{{}}}}}}}"#,
-        (0..9).map(|i| format!("\"c{i}\":{{}}")).collect::<Vec<_>>().join(",")
+        (0..9)
+            .map(|i| format!("\"c{i}\":{{}}"))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let long_name = format!(r#"{{"{}":{{"args":["-a"]}}}}"#, "a".repeat(33));
 
     let bad_cases: Vec<(&str, String)> = vec![
         ("invalid-json", "{not json".into()),
         ("not-object", "[]".into()),
-        ("dup-top-key", r#"{"agy":{"args":["-a"]},"agy":{"args":["-b"]}}"#.into()),
-        ("dup-prog-key", r#"{"agy":{"args":["-a"],"args":["-b"]}}"#.into()),
-        ("dup-more-key", r#"{"agy":{"args":["-a"],"more":{"args":["-b"],"unless":["h"],"unless":["x"]}}}"#.into()),
+        (
+            "dup-top-key",
+            r#"{"agy":{"args":["-a"]},"agy":{"args":["-b"]}}"#.into(),
+        ),
+        (
+            "dup-prog-key",
+            r#"{"agy":{"args":["-a"],"args":["-b"]}}"#.into(),
+        ),
+        (
+            "dup-more-key",
+            r#"{"agy":{"args":["-a"],"more":{"args":["-b"],"unless":["h"],"unless":["x"]}}}"#
+                .into(),
+        ),
         ("bad-prog-upper", r#"{"Agy":{"args":["-a"]}}"#.into()),
         ("bad-prog-digit", r#"{"1agy":{"args":["-a"]}}"#.into()),
         ("bad-prog-slash", r#"{"a/b":{"args":["-a"]}}"#.into()),
         ("bad-prog-len", long_name),
-        ("bad-cmd-name", r#"{"agy":{"args":["-a"],"commands":{"Bad":{}}}}"#.into()),
+        (
+            "bad-cmd-name",
+            r#"{"agy":{"args":["-a"],"commands":{"Bad":{}}}}"#.into(),
+        ),
         ("over-16k", over_16k),
         ("over-8-progs", nine_programs.into()),
         ("over-16-args", args_17),
         ("arg-over-4k", arg_over_4k),
         ("arg-nul", r#"{"agy":{"args":["a\u0000b"]}}"#.into()),
-        ("more-arg-nul", r#"{"agy":{"args":["-a"],"more":{"args":["x\u0000y"],"unless":["h"]}}}"#.into()),
+        (
+            "more-arg-nul",
+            r#"{"agy":{"args":["-a"],"more":{"args":["x\u0000y"],"unless":["h"]}}}"#.into(),
+        ),
         ("over-64-flags", flags_65),
         ("over-64-values", values_65),
         ("over-64-unless", unless_65),
-        ("empty-unless", r#"{"agy":{"args":["-a"],"more":{"args":["-b"],"unless":[""]}}}"#.into()),
+        (
+            "empty-unless",
+            r#"{"agy":{"args":["-a"],"more":{"args":["-b"],"unless":[""]}}}"#.into(),
+        ),
         ("over-8-cmds", cmds_9),
-        ("words-neg", r#"{"agy":{"args":["-a"],"commands":{"r":{"words":-1}}}}"#.into()),
-        ("words-9", r#"{"agy":{"args":["-a"],"commands":{"r":{"words":9}}}}"#.into()),
-        ("words-float", r#"{"agy":{"args":["-a"],"commands":{"r":{"words":1.5}}}}"#.into()),
+        (
+            "words-neg",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":-1}}}}"#.into(),
+        ),
+        (
+            "words-9",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":9}}}}"#.into(),
+        ),
+        (
+            "words-float",
+            r#"{"agy":{"args":["-a"],"commands":{"r":{"words":1.5}}}}"#.into(),
+        ),
         ("missing-args", r#"{"agy":{"flags":["-c"]}}"#.into()),
-        ("bad-task-type", r#"{"agy":{"args":["-a"],"task":"true"}}"#.into()),
-        ("bad-flags-type", r#"{"agy":{"args":["-a"],"flags":"-c"}}"#.into()),
+        (
+            "bad-task-type",
+            r#"{"agy":{"args":["-a"],"task":"true"}}"#.into(),
+        ),
+        (
+            "bad-flags-type",
+            r#"{"agy":{"args":["-a"],"flags":"-c"}}"#.into(),
+        ),
     ];
 
     for (label, json) in bad_cases {
@@ -640,7 +683,10 @@ fn invalid_json_duplicate_keys_limits_and_types_ignore_whole_value() {
         let path = d.test_path();
         let vars = [
             &NEW_TAB[..],
-            &[("PATH", path.as_str()), ("RUSTERM_AGENT_ARGS", json.as_str())],
+            &[
+                ("PATH", path.as_str()),
+                ("RUSTERM_AGENT_ARGS", json.as_str()),
+            ],
         ]
         .concat();
         let calls = run_interactive(&d, &vars, &["agy"], true);
@@ -652,7 +698,15 @@ fn invalid_json_duplicate_keys_limits_and_types_ignore_whole_value() {
 fn protected_programs_and_unknown_keys_ignore_only_that_program() {
     let d = TempDir::new("per-program-ignore");
     for name in [
-        "agy", "git", "gh", "rm", "sudo", "claude", "gws", "futureprog", "futurecmd",
+        "agy",
+        "git",
+        "gh",
+        "rm",
+        "sudo",
+        "claude",
+        "gws",
+        "futureprog",
+        "futurecmd",
     ] {
         d.add_recorder(name);
     }
