@@ -15,6 +15,7 @@ const BRIEF: &str = "You are in Rusterm. $RUSTERM_SESSION_ID identifies your tab
 const MAX_TOTAL_BYTES: usize = 16 * 1024;
 const MAX_PROGRAMS: usize = 8;
 const MAX_ARGS: usize = 16;
+const MAX_ONCE_FLAGS: usize = 16;
 const MAX_ARG_BYTES: usize = 4 * 1024;
 const MAX_OPTIONS: usize = 64;
 const MAX_UNLESS: usize = 64;
@@ -39,6 +40,7 @@ struct ProgramRule {
     args: Vec<String>,
     more: Option<MoreRule>,
     flags: Vec<String>,
+    once_flags: Vec<String>,
     values: Vec<String>,
     task: bool,
     commands: Vec<(String, CommandRule)>,
@@ -162,13 +164,24 @@ pub(super) fn append_context(
     }
 
     if let Some(rule) = agent_rule {
-        if let Some((insert_at, suppress_more)) = match_agent_rule(rule, args) {
+        if let Some((insert_at, suppress_more, seen_once)) = match_agent_rule(rule, args) {
             let extra = if suppress_more {
                 &[][..]
             } else {
                 rule.more.as_ref().map_or(&[][..], |m| m.args.as_slice())
             };
-            let to_add = rule.args.iter().chain(extra.iter()).map(|s| sys::cstr(s));
+            let to_add = rule
+                .args
+                .iter()
+                .filter(|a| {
+                    !rule
+                        .once_flags
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, f)| (seen_once & (1u16 << idx)) != 0 && f == *a)
+                })
+                .chain(extra.iter())
+                .map(|s| sys::cstr(s));
             cargs.splice(insert_at..insert_at, to_add);
         }
         return;
@@ -217,13 +230,14 @@ impl AgentArgs {
 }
 
 /// Match `args` (argv[1..]) against a `ProgramRule`.
-/// Returns `Some((insert_index_in_cargs, suppress_more))` when the entire line
-/// is recognized.
-fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool)> {
+/// Returns `Some((insert_index_in_cargs, suppress_more, seen_once_mask))` when
+/// the entire line is recognized.
+fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool, u16)> {
     let mut subcmd: Option<(usize, &CommandRule)> = None;
     let mut seen_task = false;
     let mut cmd_words: u8 = 0;
     let mut suppress_more = false;
+    let mut seen_once: u16 = 0;
     let mut i = 0;
 
     let check_unless = |val: &str, suppress: &mut bool| {
@@ -251,6 +265,9 @@ fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool)
             return None;
         }
         if is_flag(arg) {
+            if let Some(pos) = rule.once_flags.iter().position(|f| f == arg) {
+                seen_once |= 1u16 << pos;
+            }
             i += 1;
             continue;
         }
@@ -300,7 +317,90 @@ fn match_agent_rule(rule: &ProgramRule, args: &[String]) -> Option<(usize, bool)
     }
 
     let insert_at = subcmd.map_or(1, |(idx, _)| idx + 2);
-    Some((insert_at, suppress_more))
+    Some((insert_at, suppress_more, seen_once))
+}
+
+fn is_standalone_flag(s: &str) -> bool {
+    s.starts_with('-')
+        && s != "-"
+        && s != "--"
+        && !s.contains('=')
+        && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// RFC 8259 number check scoped strictly to `RUSTERM_AGENT_ARGS` so invalid
+/// numbers such as `01`, `00` or `1.` are rejected without changing global
+/// `Json::parse`.
+fn has_valid_json_numbers(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if b[i] == b'-' {
+                    i += 1;
+                    if i >= b.len() {
+                        return false;
+                    }
+                }
+                match b[i] {
+                    b'0' => {
+                        i += 1;
+                        if i < b.len() && b[i].is_ascii_digit() {
+                            return false;
+                        }
+                    }
+                    b'1'..=b'9' => {
+                        i += 1;
+                        while i < b.len() && b[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                if i < b.len() && b[i] == b'.' {
+                    i += 1;
+                    if i >= b.len() || !b[i].is_ascii_digit() {
+                        return false;
+                    }
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < b.len() && matches!(b[i], b'e' | b'E') {
+                    i += 1;
+                    if i < b.len() && matches!(b[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    if i >= b.len() || !b[i].is_ascii_digit() {
+                        return false;
+                    }
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+                {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 fn is_valid_name(s: &str) -> bool {
@@ -371,7 +471,7 @@ fn parse_str_array(
 }
 
 fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
-    if raw.is_empty() || raw.len() > MAX_TOTAL_BYTES {
+    if raw.is_empty() || raw.len() > MAX_TOTAL_BYTES || !has_valid_json_numbers(raw) {
         return None;
     }
     let root = Json::parse(raw).ok()?;
@@ -394,11 +494,13 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
         };
         let mut args: Option<Vec<String>> = None;
         let mut flags = Vec::new();
+        let mut once_flags = Vec::new();
         let mut values = Vec::new();
         let mut task = false;
         let mut more: Option<MoreRule> = None;
         let mut commands = Vec::new();
-        let mut skip_program = is_reserved_program(&prog_name);
+        let mut unknown_key = false;
+        let reserved = is_reserved_program(&prog_name);
 
         for (k, v) in fields {
             match k.as_str() {
@@ -413,6 +515,13 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
                 }
                 "flags" => {
                     flags = parse_str_array(&v, MAX_OPTIONS, None, false, false)?;
+                }
+                "once_flags" => {
+                    let parsed = parse_str_array(&v, MAX_ONCE_FLAGS, None, true, true)?;
+                    if !parsed.iter().all(|f| is_standalone_flag(f)) {
+                        return None;
+                    }
+                    once_flags = parsed;
                 }
                 "values" => {
                     values = parse_str_array(&v, MAX_OPTIONS, None, false, false)?;
@@ -441,10 +550,10 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
                                 munless =
                                     Some(parse_str_array(&mv, MAX_UNLESS, None, false, true)?);
                             }
-                            _ => skip_program = true,
+                            _ => unknown_key = true,
                         }
                     }
-                    if !skip_program {
+                    if !unknown_key {
                         more = Some(MoreRule {
                             args: margs?,
                             unless: munless?,
@@ -486,7 +595,7 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
                                     }
                                     cwords = n as u8;
                                 }
-                                _ => skip_program = true,
+                                _ => unknown_key = true,
                             }
                         }
                         commands.push((
@@ -499,10 +608,19 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
                         ));
                     }
                 }
-                _ => skip_program = true,
+                _ => unknown_key = true,
             }
         }
-        if skip_program {
+        if !once_flags.is_empty() {
+            let a = args.as_ref()?;
+            if !once_flags
+                .iter()
+                .all(|f| flags.iter().any(|x| x == f) && a.iter().any(|x| x == f))
+            {
+                return None;
+            }
+        }
+        if unknown_key || reserved {
             continue;
         }
         programs.push((
@@ -511,6 +629,7 @@ fn parse_agent_args(raw: &str) -> Option<AgentArgs> {
                 args: args?,
                 more,
                 flags,
+                once_flags,
                 values,
                 task,
                 commands,
