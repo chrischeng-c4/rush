@@ -79,6 +79,8 @@ pub struct Program {
     /// The text says `alias`, `aliases` or `galiases`: the guard then cannot trust how code
     /// that is read later is written.
     pub mentions_alias: bool,
+    /// The text says `xargs` or `parallel`, which can write into a command string.
+    pub mentions_xargs: bool,
 }
 
 #[derive(Debug, Clone)]

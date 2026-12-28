@@ -188,6 +188,9 @@ thread_local! {
     /// The command of this judgement says `alias`: an alias can then replace a word of code
     /// that is read later.
     static ALIASES: Cell<bool> = const { Cell::new(false) };
+    /// It says `xargs` or `parallel`: what a command string says can then change before it
+    /// runs.
+    static REWRITES: Cell<bool> = const { Cell::new(false) };
 }
 
 const ALWAYS_DENIED: &[&str] = &["sudo", "doas", "dd", "diskutil"];
@@ -1678,6 +1681,7 @@ impl<'a> Guard<'a> {
     /// The guard of one program that rush is about to start.
     fn at_run() -> Guard<'static> {
         ALIASES.set(false);
+        REWRITES.set(false);
         Guard {
             cwd: std::env::current_dir().ok(),
             runtime: true,
@@ -1860,6 +1864,14 @@ impl<'a> Guard<'a> {
             if !self.runtime && ALIASES.get() {
                 return Verdict::Deny(
                     "`diskutil' is not let through in a command that says `alias'".into(),
+                );
+            }
+            // `xargs -I list sh -c 'diskutil list'`, `find -exec sh -c '... {}'`
+            let in_string = !self.runtime && self.depth > 0;
+            let filled = |a: &Option<String>| a.as_deref().is_some_and(|a| a.contains("{}"));
+            if in_string && (REWRITES.get() || args.iter().any(filled)) {
+                return Verdict::Deny(
+                    "`diskutil' is not let through in a command string that another program can change".into(),
                 );
             }
             return diskutil(args, indirect, self.trap);
@@ -2826,6 +2838,7 @@ impl<'a> Guard<'a> {
     /// The list that `text` is.
     fn string_list(&self, text: &str, prog: &Program, this_shell: bool, moved: bool) -> Verdict {
         ALIASES.set(ALIASES.get() || prog.mentions_alias);
+        REWRITES.set(REWRITES.get() || prog.mentions_xargs);
         let list = List::Program(prog);
         let inner = Guard {
             cwd: self.cwd.clone(),
@@ -2900,6 +2913,7 @@ impl<'a> Guard<'a> {
             }
         };
         ALIASES.set(ALIASES.get() || prog.mentions_alias);
+        REWRITES.set(REWRITES.get() || prog.mentions_xargs);
         let called_elsewhere = self.sources.as_ref().is_some_and(|s| s.called_elsewhere);
         let inner = Guard {
             cwd: self.cwd.clone(),
@@ -4420,6 +4434,7 @@ fn check_as(prog: &Program, unrun: bool) -> Verdict {
 fn judge(prog: &Program, unrun: bool) -> Verdict {
     remote::new_judgement();
     ALIASES.set(prog.mentions_alias);
+    REWRITES.set(prog.mentions_xargs);
     let mut g = Guard::first(List::Program(prog), unrun);
     g.moves = Cell::new(changes_dir(prog));
     g.leaves = leaves_dir(prog);
@@ -4547,7 +4562,11 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     let first = base(first_arg);
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let _judgement = work::Judgement::start();
-    let verdict = Guard::at_run().words(&words, false);
+    let guard = Guard::at_run();
+    // `$x -I list sh -c 'diskutil list'`: the name is known only here
+    let rewrites = |a: &String| matches!(base(a), "xargs" | "gxargs" | "parallel");
+    REWRITES.set(argv.iter().any(rewrites));
+    let verdict = guard.words(&words, false);
     if work::over() {
         return ArgvAction::Deny(work::TOO_LARGE.into());
     }

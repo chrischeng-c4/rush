@@ -25,6 +25,7 @@
 - 參數由另一個程式提供（`xargs`、`parallel`、`watch`、`find -exec`），即使子指令寫在前面。
 - 命令文字裡有 `alias`（含 `aliases`、`galiases`；`unalias` 不算）。alias 可能換掉之後才讀入的字，寫法很多，所以不逐一判斷。
 - `trap` 等稍後才執行的文字裡，有不是直接寫出的參數。
+- 命令字串（`sh -c`、`eval`、`env -S`、here-document 等）裡的 `diskutil`，而命令文字裡有 `xargs` 或 `parallel`，或參數含 `{}`：這些程式會改寫字串。直接寫的 `diskutil list | xargs …` 不受影響。
 
 裝置等參數要到執行時才知道時（例如 `diskutil info "$disk"`），rush 自己執行命令時會再用展開後的參數檢查一次；要交給其他 shell 執行的命令則拒絕，和工作區外的刪除相同。
 
