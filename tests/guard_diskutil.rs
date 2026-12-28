@@ -235,3 +235,18 @@ fn the_word_in_an_argument_of_another_program_is_not_judged() {
         }
     }
 }
+
+/// A wrapper that rush does not know is judged as a whole, not only by the command in it.
+#[test]
+fn an_unknown_wrapper_around_the_command_is_denied() {
+    let env = Env::new("diskutil-wrapper");
+    let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
+    let script = format!(
+        "source {} && x=1 && eval 'diskutil list' < /dev/null && pwd -P >| {}",
+        snapshot.display(),
+        env.fx.dir.join("cwd-out").display()
+    );
+    let seen = env.run("zsh", &script);
+    assert_eq!(seen.code, Some(126), "{}", seen.stderr);
+    assert_eq!(env.sb.stand_ins.log(), "");
+}
