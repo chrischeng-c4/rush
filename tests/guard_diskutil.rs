@@ -241,3 +241,15 @@ fn a_string_that_another_program_completes_is_denied() {
         )],
     );
 }
+
+/// The command says `alias`, and `diskutil` is only in a file that it reads.
+#[test]
+fn a_file_that_is_read_is_judged_by_the_command_around_it() {
+    let env = Env::new("diskutil-sourced");
+    std::fs::write(
+        env.sb.work.join("g.sh"),
+        "diskutil list rush-no-such-disk\n",
+    )
+    .unwrap();
+    env.denied(&["galiases=(list eraseDisk); source ./g.sh"]);
+}
