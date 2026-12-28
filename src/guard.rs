@@ -1770,9 +1770,18 @@ impl<'a> Guard<'a> {
                 args,
                 wrapped,
                 ..
-            } => self.after_wrappers(&words[..args], || {
-                self.one_program(name, &words[args..], wrapped, indirect)
-            }),
+            } => {
+                // the read-only forms are let through for the name as it is only
+                let written = words[args - 1].as_deref().map(last_part);
+                if name == "diskutil" && written != Some(name) {
+                    return Verdict::Deny(
+                        "`diskutil' can destroy data; write its name in lower case".into(),
+                    );
+                }
+                self.after_wrappers(&words[..args], || {
+                    self.one_program(name, &words[args..], wrapped, indirect)
+                })
+            }
         }
     }
 

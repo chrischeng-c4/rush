@@ -105,6 +105,7 @@ fn every_other_form_stays_denied() {
         "diskutil apfs {list,deleteVolume} rush-no-such-disk",
         "diskutil l?st",
         "DISKUTIL eraseDisk JHFS+ x rush-no-such-disk",
+        "DISKUTIL list",
         "command diskutil eraseDisk JHFS+ x rush-no-such-disk",
         "env X=1 diskutil unmount rush-no-such-disk",
         "diskutil $'eraseDisk\\0list' rush-no-such-disk",

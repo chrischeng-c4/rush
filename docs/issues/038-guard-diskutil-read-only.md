@@ -12,7 +12,7 @@
 | `diskutil apfs list …` | `-plist` |
 | `diskutil apfs listSnapshots …` | `-plist` |
 
-子指令（`list`、`info`、`apfs` 與它後面那一個字）必須照上面的大小寫直接寫出，而且緊接在 `diskutil` 之後。裝置名稱、掛載點、`internal`、`external` 等不以 `-` 開頭的參數原樣傳給 `diskutil`。`diskutil` 這個名稱用既有的規則辨認：完整路徑、`command`、`env` 等前綴、引號與跳脫、macOS 上不分大小寫。
+子指令（`list`、`info`、`apfs` 與它後面那一個字）必須照上面的大小寫直接寫出，而且緊接在 `diskutil` 之後。裝置名稱、掛載點、`internal`、`external` 等不以 `-` 開頭的參數原樣傳給 `diskutil`。`diskutil` 這個名稱用既有的規則辨認：完整路徑、`command`、`env` 等前綴、引號與跳脫。macOS 上其他大小寫的名稱（`DISKUTIL`）仍被認出是 `diskutil`，但不放行。
 
 選項清單來自 `man diskutil`（macOS 27.2）。這四個子指令在說明中都只顯示資訊。
 
