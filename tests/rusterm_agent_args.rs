@@ -1330,3 +1330,84 @@ fn non_interactive_modes_inheriting_tty_do_not_inject() {
         "agy:tty=1:<>\nagy:tty=1:<>\nagy:tty=1:<>\nagy:tty=1:<>\n"
     );
 }
+
+#[test]
+fn test_harness_isolates_daemon_dir_home_pwd_and_reaps_pty_on_early_drop() {
+    // 1) Interactive PTY must explicitly set isolated RUSH_DAEMON_DIR, HOME, and PWD.
+    let d = TempDir::new("harness-isolation");
+    let path = d.test_path();
+    let vars = [&NEW_TAB[..], &[("PATH", path.as_str())]].concat();
+    let _ = run_interactive(
+        &d,
+        &vars,
+        &[r#"/bin/sh -c 'printf "%s|%s|%s\n" "$RUSH_DAEMON_DIR" "$HOME" "$PWD" > env_check'"#],
+        true,
+    );
+    let expected_daemon = d.path.join("no-daemon");
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("env_check")).unwrap(),
+        format!(
+            "{}|{}|{}\n",
+            expected_daemon.display(),
+            d.path.display(),
+            d.path.display()
+        ),
+        "interactive PTY harness must isolate RUSH_DAEMON_DIR, HOME, and PWD"
+    );
+
+    // 2) Dropping a live Pty without calling wait() (e.g. on timeout/panic) must
+    //    close master fd and kill+reap only its own un-reaped child.
+    let d2 = TempDir::new("harness-early-drop");
+    let path2 = d2.test_path();
+    let vars2 = [&NEW_TAB[..], &[("PATH", path2.as_str())]].concat();
+    let p = Pty::spawn(&d2.path, &vars2, true);
+    let master_fd = p.master;
+    let child_pid = p.child.as_ref().expect("live child").id() as libc::pid_t;
+    drop(p);
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_GETFD) },
+        -1,
+        "master fd must be closed on early Drop"
+    );
+    assert_eq!(
+        unsafe { libc::kill(child_pid, 0) },
+        -1,
+        "child must be killed and reaped on early Drop"
+    );
+}
+
+#[test]
+fn non_utf8_user_argv_passes_through_unchanged_without_injection() {
+    let d = TempDir::new("non-utf8-argv");
+    let recorder = format!(
+        "#!/bin/sh\nidx=0\nfor a in \"$@\"; do\n  idx=$((idx + 1))\n  printf '%s' \"$a\" > \"{dir}/arg.$idx\"\ndone\nprintf '%s\\n' \"$idx\" > \"{dir}/count\"\n",
+        dir = d.path.display()
+    );
+    d.write("codex", &recorder);
+    let mut perm = std::fs::metadata(d.path.join("codex"))
+        .unwrap()
+        .permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(d.path.join("codex"), perm).unwrap();
+
+    let json = r#"{"codex":{"args":["--no-daemon"],"values":["-m"]}}"#;
+    let path = d.test_path();
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", path.as_str()), ("RUSTERM_AGENT_ARGS", json)],
+    ]
+    .concat();
+    let raw_val = OsStr::from_bytes(b"bad\xffarg");
+    let mut p = Pty::spawn_args(&d.path, &[], &vars, &[("RAW_VAL", raw_val)], true);
+    p.send("codex -m \"$RAW_VAL\"\r");
+    p.expect(READY);
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+
+    assert_eq!(
+        std::fs::read_to_string(d.path.join("count")).unwrap(),
+        "2\n"
+    );
+    assert_eq!(std::fs::read(d.path.join("arg.1")).unwrap(), b"-m");
+    assert_eq!(std::fs::read(d.path.join("arg.2")).unwrap(), b"bad\xffarg");
+}
