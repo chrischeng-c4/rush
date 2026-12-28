@@ -1289,6 +1289,36 @@ fn non_interactive_modes_inheriting_tty_do_not_inject() {
 
 #[test]
 fn test_harness_isolates_daemon_dir_home_pwd_and_reaps_pty_on_early_drop() {
+    if std::env::var_os("TEST_EARLY_DROP_ISOLATED").is_some() {
+        // Runs inside a single-threaded child process (`--test-threads=1`), so no
+        // sibling test thread can reuse `master_fd` between `drop(p)` and `fcntl`.
+        let d2 = TempDir::new("harness-early-drop");
+        let path2 = d2.test_path();
+        let vars2 = [&NEW_TAB[..], &[("PATH", path2.as_str())]].concat();
+        let p = Pty::spawn(&d2.path, &vars2, true);
+        let master_fd = p.master;
+        let child_pid = p.child.as_ref().expect("live child").id() as libc::pid_t;
+        drop(p);
+        let rc = unsafe { libc::fcntl(master_fd, libc::F_GETFD) };
+        let fd_err = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(rc, -1, "master fd must be closed on early Drop");
+        assert_eq!(
+            fd_err,
+            Some(libc::EBADF),
+            "closed master fd must report EBADF"
+        );
+        let mut status: libc::c_int = 0;
+        let wp = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+        let wp_err = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(wp, -1, "child must already be reaped on early Drop");
+        assert_eq!(
+            wp_err,
+            Some(libc::ECHILD),
+            "reaped child waitpid must report ECHILD"
+        );
+        return;
+    }
+
     // 1) Interactive PTY must explicitly set isolated RUSH_DAEMON_DIR, HOME, and PWD.
     let d = TempDir::new("harness-isolation");
     let path = d.test_path();
@@ -1328,25 +1358,19 @@ fn test_harness_isolates_daemon_dir_home_pwd_and_reaps_pty_on_early_drop() {
         "non-interactive harness must isolate RUSH_DAEMON_DIR, HOME, and PWD"
     );
 
-    // 2) Dropping a live Pty without calling wait() (e.g. on timeout/panic) must
-    //    close master fd and kill+reap only its own un-reaped child.
-    let d2 = TempDir::new("harness-early-drop");
-    let path2 = d2.test_path();
-    let vars2 = [&NEW_TAB[..], &[("PATH", path2.as_str())]].concat();
-    let p = Pty::spawn(&d2.path, &vars2, true);
-    let master_fd = p.master;
-    let child_pid = p.child.as_ref().expect("live child").id() as libc::pid_t;
-    drop(p);
-    assert_eq!(
-        unsafe { libc::fcntl(master_fd, libc::F_GETFD) },
-        -1,
-        "master fd must be closed on early Drop"
-    );
-    assert_eq!(
-        unsafe { libc::kill(child_pid, 0) },
-        -1,
-        "child must be killed and reaped on early Drop"
-    );
+    // 2) Run early-drop fd/reap assertions in an isolated single-threaded child
+    //    of this test binary so parallel threads cannot reuse `master_fd`.
+    let exe = std::env::current_exe().expect("current test binary");
+    let st = isolated_command(&d.path, exe)
+        .args([
+            "--exact",
+            "test_harness_isolates_daemon_dir_home_pwd_and_reaps_pty_on_early_drop",
+            "--test-threads=1",
+        ])
+        .env("TEST_EARLY_DROP_ISOLATED", "1")
+        .status()
+        .unwrap();
+    assert!(st.success(), "isolated early-drop child test must succeed");
 }
 
 #[test]
