@@ -101,8 +101,10 @@ Hangar is renamed to Rusterm. rush accepts both sets of variables. The [names ar
 | `RUSTERM_SESSION_ID` | `HANGAR_SESSION_ID` | Session number of the tab |
 | `RUSTERM_SOCKET` | `HANGAR_SOCKET` | Control socket; rush only checks that it is set |
 | `RUSTERM_AGENT_BRIEF` | `HANGAR_AGENT_BRIEF` | Text for the agent |
-| `RUSTERM_AGENT_CONTEXT` | `HANGAR_AGENT_CONTEXT` | `0` turns the text and the settings off |
+| `RUSTERM_AGENT_CONTEXT` | `HANGAR_AGENT_CONTEXT` | `0` turns the text, settings and agent arguments off |
 | `RUSTERM_CLAUDE_SETTINGS` | none | [Settings for `claude`](#settings-for-claude) |
+| `RUSTERM_AGENT_ARGS` | none | [Arguments for other agents](#arguments-for-other-agents) |
+| `RUSTERM_START_HOOK` | none | Tab id when a start hook gives `claude` its text ([#366](https://github.com/chrischeng-c4/rush/issues/366)) |
 
 - The new set is used when `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` are both set and not empty. No `HANGAR_*` value is read then, also not for a missing brief or switch.
 - Otherwise the old set is used, with the rules of v0.7.0. No `RUSTERM_*` value is read then.
@@ -125,6 +127,18 @@ Rusterm shows the cost and the context of a conversation from the status line of
 - A task does not prevent it, unlike the text for the agent: `claude "fix this"` gets the settings only. The task must be the only argument that is not an option or its value. An argument is a task when it has a character other than an ASCII letter, a digit, `-` or `_`. One plain word can be a command, as in `claude mcp`, so nothing is added.
 - With `--settings` on the command line nothing is added: the choice of the user counts.
 - An empty variable adds nothing.
+- When `RUSTERM_START_HOOK` equals `RUSTERM_SESSION_ID` at the start of the shell, rush takes the start text as an empty string and adds no `--append-system-prompt`, even when `RUSTERM_AGENT_BRIEF` is absent (for example in a second interactive rush started inside the tab). `--settings` is not affected. `RUSTERM_START_HOOK` stays in the environment of child programs.
+
+### Arguments for other agents
+
+Rusterm passes per-agent startup arguments (such as isolation flags and start hooks for `agy` and `codex`) as a JSON object in `RUSTERM_AGENT_ARGS` ([#366](https://github.com/chrischeng-c4/rush/issues/366)). Each top-level key is a plain program name (`[a-z][a-z0-9_-]{0,31}`).
+
+- **Read once, new set only:** `RUSTERM_AGENT_ARGS` and `RUSTERM_START_HOOK` are read once when an interactive rush starts, before profile files, only when the new `RUSTERM_*` set is active and `RUSTERM_SESSION_ID` is a whole number. Later changes in the shell have no effect. Both variables stay in the environment of child programs. `rush -c`, scripts, shims and `rush-agent` do not read them and add nothing.
+- **Entry fields:** `args` (required strings), `flags` (strings), `once_flags` (optional strings: standalone flags that also appear in both `flags` and `args`; when the full parse recognizes one as a user flag anywhere on the line, including before or after a subcommand, rush omits only that flag from the injected `args` without modifying the original `argv`, while remaining `args` and `more` still follow their rules), `values` (strings: next argument, or `--name=value` for a long option), `task` (boolean, default `false`: allows one task argument with the same rule as `claude`), `more` (`{ args, unless }`: adds `more.args` after `args` unless any option value on the line, without its leading spaces, starts with one of `unless`), and `commands` (object of subcommand words `[a-z][a-z0-9_-]{0,31}`, each with optional `flags`, `values` added to the program's lists, and `words` integer `0..=8` for non-option arguments after the subcommand).
+- **When rush adds them:** after alias expansion, the command is the plain program name without `/` (a shell function of that name runs first and gets nothing; a matching external command invoked inside a function gets them); stdin and stdout are terminals after pipes and redirections; `RUSTERM_SESSION_ID` is a whole number, `RUSTERM_SOCKET` is set, and `RUSTERM_AGENT_CONTEXT` is not `0` (including temporary assignments on the command); and every argument on the line is recognized (option values are non-empty and do not start with `-`; unknown options, `--`, and unrecognized words add nothing).
+- **Placement and quoting:** inserted directly after the program name without a subcommand, or directly after the subcommand word with a subcommand. `RUSTERM_AGENT_ARGS` is restored from its original environment bytes and validated as UTF-8 before parsing; decoded JSON strings (including `U+10FE80..=U+10FEFF`) are passed verbatim as their UTF-8 bytes in `argv` with no shell expansion, splitting, or internal raw-byte translation, and option/value matching compares against restored UTF-8 `argv` bytes. Conservatively, if any user command argument contains raw non-UTF-8 bytes, the line is treated as unrecognized and passed through verbatim without adding arguments.
+- **Limits and errors:** at most 16 KiB total, 8 programs, 16 entries in `args`, `more.args` or `once_flags` (`args` and `more.args` entries at most 4 KiB, no NUL byte; `once_flags` entries must be standalone flags present in both `flags` and `args`), 64 entries in `flags`, `values` or `more.unless` (no empty string in `unless`), 8 commands, `words` in `0..=8`. Invalid UTF-8, invalid JSON (including non-standard numbers such as leading-zero `01`), duplicate keys anywhere, invalid names, limit breaches or wrong types ignore the whole variable silently.
+- **Per-program ignore:** a program that rush implements itself or guards (such as `git`, `gh`, `glab`, `rm`, `sudo`, builtins, in-process tools, shells, wrappers, `claude`), or an entry (or its `more` / `commands.<word>`) containing an unknown key, is ignored on its own without discarding other programs.
 
 ## Import the state of an old installation
 
