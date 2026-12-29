@@ -763,12 +763,29 @@ fn apple_shim_invalid_developer_dir_unset_and_unclear_sdkroot_fall_back() {
         ("SDKROOT", missing_sdk_s.as_str()),
         ("GIT_CONFIG_SYSTEM", "/dev/null"),
     ];
-    assert_parity(
+    // Warm up xcrun's first-call diagnostic on the exact same missing SDKROOT path (read-only).
+    let warm = root.run(
+        &repo,
+        Path::new("/usr/bin/git"),
+        &["rev-parse", "HEAD"],
+        "/usr/bin:/bin",
+        &sdk_env,
+    );
+    assert_eq!(
+        warm.code, 72,
+        "expected /usr/bin/git xcrun warm-up to exit 72, got code={} stdout={:?} stderr={:?}",
+        warm.code, warm.stdout, warm.stderr
+    );
+    let (_, ext) = assert_parity(
         &root,
         &repo,
         "git rev-parse HEAD",
         "/usr/bin:/bin",
         &sdk_env,
+    );
+    assert_eq!(
+        ext.code, 72,
+        "expected /usr/bin/git with missing SDKROOT to exit 72"
     );
     assert_strict_fallback(
         &root,
@@ -1217,4 +1234,118 @@ fn apple_shim_fake_app_bundle_developer_dir_falls_back_before_side_effects() {
         orig_before_e,
         "ext push mutated orig.git"
     );
+}
+
+#[test]
+fn apple_shim_developer_dir_dotdot_traversal_falls_back_before_side_effects() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-fake-traversal");
+    let (dev, _bin_dir, apple_cfg) =
+        root.make_apple_prefix("Fake.app/Contents/Developer", &direct_git);
+    fs::write(
+        root.path.join("Fake.app/Contents/Info.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+    fs::create_dir_all(dev.join("Platforms")).unwrap();
+    fs::write(&apple_cfg, "[user]\n\tname = Fake App\n").unwrap();
+
+    // Lexical prefix starts with `/Applications` without writing anything to `/Applications`.
+    let traversal_dev = format!("/Applications/..{}", dev.display());
+    let repo = root.init_repo("repo", &direct_git);
+
+    for nosys in ["", "1"] {
+        let env = [
+            ("DEVELOPER_DIR", traversal_dev.as_str()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", nosys),
+        ];
+        let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", "/usr/bin:/bin", &env);
+        assert_eq!(
+            ext.code, 1,
+            "nosys={nosys:?}: expected /usr/bin/git with /Applications/.. DEVELOPER_DIR to exit 1"
+        );
+        assert!(
+            !ext.stderr.is_empty(),
+            "nosys={nosys:?}: expected official diagnostic"
+        );
+        assert_strict_fallback(&root, &repo, "git rev-parse HEAD", "/usr/bin:/bin", &env);
+    }
+
+    for (slot, nosys) in [("strict-empty", ""), ("strict-one", "1")] {
+        let env = [
+            ("DEVELOPER_DIR", traversal_dev.as_str()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", nosys),
+        ];
+        let (w_strict, orig_s, rew_s) = root.init_push_fixture(slot, &direct_git);
+        let orig_before_s = root.git_ok(&orig_s, &direct_git, &["for-each-ref"]);
+        assert_strict_fallback(
+            &root,
+            &w_strict,
+            "git push origin main",
+            "/usr/bin:/bin",
+            &env,
+        );
+        assert_eq!(
+            root.git_ok(&orig_s, &direct_git, &["for-each-ref"]),
+            orig_before_s,
+            "{slot}: strict push mutated orig.git"
+        );
+        assert_eq!(root.git_ok(&rew_s, &direct_git, &["for-each-ref"]), "");
+    }
+}
+
+#[test]
+fn nosystem_i32_min_cross_version_falls_back_with_parity() {
+    let apple =
+        find_apple_direct_git().map(|_| ("apple", "/usr/bin:/bin", PathBuf::from("/usr/bin/git")));
+    let brew = find_homebrew_git().map(|p| {
+        let dir = p.parent().unwrap().to_string_lossy().into_owned();
+        ("homebrew", dir, p)
+    });
+    if apple.is_none() {
+        skipped("Apple /usr/bin/git is not installed");
+    }
+    if brew.is_none() {
+        skipped("Homebrew git is not installed");
+    }
+
+    let cases: Vec<(&str, String, PathBuf)> = apple
+        .into_iter()
+        .map(|(n, p, b)| (n, p.to_string(), b))
+        .chain(
+            brew.into_iter()
+                .map(|(n, d, b)| (n, format!("{d}:/usr/bin:/bin"), b)),
+        )
+        .collect();
+
+    let env = [
+        ("GIT_CONFIG_NOSYSTEM", "-2147483648"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+    for (label, path_env, git_bin) in cases {
+        let root = TempRoot::new(&format!("nosys-i32min-{label}"));
+        let repo = root.init_repo("repo", &git_bin);
+        // Behavior differs across git versions (Homebrew 2.49 exits 128; Apple 2.54 exits 0),
+        // so match the installed git's exact output/status without assuming 128.
+        assert_parity(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+        assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+
+        if label == "homebrew" {
+            let (w_strict, orig_s, rew_s) = root.init_push_fixture("strict", &git_bin);
+            let orig_before = root.git_ok(&orig_s, &git_bin, &["for-each-ref"]);
+            assert_strict_fallback(&root, &w_strict, "git push origin main", &path_env, &env);
+            assert_eq!(
+                root.git_ok(&orig_s, &git_bin, &["for-each-ref"]),
+                orig_before,
+                "homebrew: strict push mutated orig.git"
+            );
+            assert_eq!(root.git_ok(&rew_s, &git_bin, &["for-each-ref"]), "");
+        }
+    }
 }
