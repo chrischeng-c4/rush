@@ -1,0 +1,1047 @@
+//! Issue #328: System gitconfig selection for Apple git (2.54.0) and Homebrew git (2.49.0).
+//!
+//! Covers:
+//! - Apple two-layer system config (`<dev>/usr/share/git-core/gitconfig` before primary system
+//!   layer), via a relocatable symlink to the real Apple direct executable in a temp prefix
+//! - `GIT_CONFIG_NOSYSTEM` (`1`/`2`/`-1` skip both layers; `""`/`0`/`false` do not; invalid -> 128)
+//! - `GIT_CONFIG_SYSTEM` replacing only the primary layer (`""` and `/dev/null` keep Apple layer;
+//!   missing/dangling do not error; unreadable/directory/invalid syntax preserve official diagnostics)
+//! - `core.abbrev`, `insteadOf`, `pushInsteadOf`, multiple entry points, temporary `PATH`,
+//!   explicit commands, `/usr/bin/git` shim with invalid `DEVELOPER_DIR` / unclear `SDKROOT`,
+//!   `unset DEVELOPER_DIR`, and unconfirmed copied Homebrew binary fallback.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::{code_or_signal, command, isolated, skipped, Out, RUSH};
+
+const DATE: &str = "1734150000 +0800";
+
+/// Atomically created temporary root; never pre-deletes existing directories.
+struct TempRoot {
+    path: PathBuf,
+    restores: Vec<PathBuf>,
+}
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..1000 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("rush-sysgit-{}-{tag}-{n}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    let path = fs::canonicalize(&candidate).unwrap();
+                    for sub in ["home", "xdg", "tmp", "trash", "daemon"] {
+                        fs::create_dir(path.join(sub)).unwrap();
+                    }
+                    fs::set_permissions(path.join("daemon"), fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    return TempRoot {
+                        path,
+                        restores: Vec::new(),
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp root {}: {e}", candidate.display()),
+            }
+        }
+        panic!("failed to allocate unique temp root for {tag}");
+    }
+
+    fn restore_mode_on_drop(&mut self, path: PathBuf) {
+        self.restores.push(path);
+    }
+
+    fn run(
+        &self,
+        cwd: &Path,
+        program: &Path,
+        args: &[&str],
+        path_env: &str,
+        extra: &[(&str, &str)],
+    ) -> Out {
+        let mut cmd = command(program);
+        isolated(&mut cmd);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", self.path.join("home"))
+            .env("XDG_CONFIG_HOME", self.path.join("xdg"))
+            .env("TMPDIR", self.path.join("tmp"))
+            .env("RUSH_TRASH_DIR", self.path.join("trash"))
+            .env("RUSH_DAEMON_DIR", self.path.join("daemon"))
+            .env("PATH", path_env)
+            .env("PWD", cwd)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/usr/bin/false")
+            .env("GIT_SSH_COMMAND", "/usr/bin/false")
+            .env("GIT_AUTHOR_NAME", "Rush Test")
+            .env("GIT_AUTHOR_EMAIL", "test@rush.local")
+            .env("GIT_COMMITTER_NAME", "Rush Test")
+            .env("GIT_COMMITTER_EMAIL", "test@rush.local")
+            .env("GIT_AUTHOR_DATE", DATE)
+            .env("GIT_COMMITTER_DATE", DATE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        let o = cmd.output().expect("spawn child");
+        Out {
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            code: code_or_signal(o.status),
+        }
+    }
+
+    fn git_ok(&self, cwd: &Path, git_bin: &Path, args: &[&str]) -> String {
+        let out = self.run(
+            cwd,
+            git_bin,
+            args,
+            "/usr/bin:/bin",
+            &[("GIT_CONFIG_NOSYSTEM", "1")],
+        );
+        assert_eq!(
+            out.code,
+            0,
+            "{} {args:?} failed in {}:\nstdout={:?}\nstderr={:?}",
+            git_bin.display(),
+            cwd.display(),
+            out.stdout,
+            out.stderr
+        );
+        out.stdout
+    }
+
+    fn rush(&self, cwd: &Path, script: &str, path_env: &str, extra: &[(&str, &str)]) -> Out {
+        self.run(cwd, Path::new(RUSH), &["-c", script], path_env, extra)
+    }
+
+    fn init_repo(&self, name: &str, git_bin: &Path) -> PathBuf {
+        let dir = self.path.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        self.git_ok(&dir, git_bin, &["init", "--template=", "-q", "-b", "main"]);
+        fs::write(dir.join("a.txt"), "base\n").unwrap();
+        self.git_ok(&dir, git_bin, &["add", "a.txt"]);
+        self.git_ok(&dir, git_bin, &["commit", "-q", "-m", "base"]);
+        dir
+    }
+
+    /// Creates one independent local work repo (`w`) and two local bare repos
+    /// (`orig.git`, `rewritten.git`). `orig.git` has commit 1 (`base`); `w` is ahead by
+    /// commit 2 (`more`); `rewritten.git` is empty.
+    fn init_push_fixture(&self, slot: &str, git_bin: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let base = self.path.join(slot);
+        let orig = base.join("orig.git");
+        let rewritten = base.join("rewritten.git");
+        let work = base.join("w");
+        fs::create_dir_all(&orig).unwrap();
+        fs::create_dir_all(&rewritten).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        self.git_ok(
+            &orig,
+            git_bin,
+            &["init", "--template=", "-q", "--bare", "-b", "main"],
+        );
+        self.git_ok(
+            &rewritten,
+            git_bin,
+            &["init", "--template=", "-q", "--bare", "-b", "main"],
+        );
+        self.git_ok(&work, git_bin, &["init", "--template=", "-q", "-b", "main"]);
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        self.git_ok(&work, git_bin, &["add", "base.txt"]);
+        self.git_ok(&work, git_bin, &["commit", "-q", "-m", "base"]);
+        self.git_ok(&work, git_bin, &["remote", "add", "origin", "../orig.git"]);
+        self.git_ok(&work, git_bin, &["push", "-q", "-u", "origin", "main"]);
+        fs::write(work.join("more.txt"), "more\n").unwrap();
+        self.git_ok(&work, git_bin, &["add", "more.txt"]);
+        self.git_ok(&work, git_bin, &["commit", "-q", "-m", "more"]);
+        (work, orig, rewritten)
+    }
+
+    /// Builds a synthetic relocatable Apple prefix `<root>/<name>/usr/{bin/{git,git-receive-pack},share/git-core/gitconfig}`.
+    fn make_apple_prefix(&self, name: &str, real_direct_git: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let dev = self.path.join(name);
+        let bin_dir = dev.join("usr/bin");
+        let share_dir = dev.join("usr/share/git-core");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&share_dir).unwrap();
+        symlink(real_direct_git, bin_dir.join("git")).unwrap();
+        symlink(real_direct_git, bin_dir.join("git-receive-pack")).unwrap();
+        let cfg = share_dir.join("gitconfig");
+        (dev, bin_dir, cfg)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        for p in &self.restores {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn find_apple_direct_git() -> Option<PathBuf> {
+    if !Path::new("/usr/bin/git").is_file() {
+        return None;
+    }
+    let mut devs = Vec::new();
+    if let Ok(link) = fs::read_link("/var/db/xcode_select_link") {
+        let resolved = if link.is_absolute() {
+            link
+        } else {
+            Path::new("/var/db").join(link)
+        };
+        devs.push(resolved);
+    }
+    if let Some(d) = std::env::var_os("DEVELOPER_DIR").filter(|v| !v.is_empty()) {
+        devs.push(PathBuf::from(d));
+    }
+    devs.push(PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
+    devs.push(PathBuf::from("/Library/Developer/CommandLineTools"));
+    devs.into_iter()
+        .map(|d| d.join("usr/bin/git"))
+        .find(|p| p.is_file())
+}
+
+fn find_homebrew_git() -> Option<PathBuf> {
+    let arm = Path::new("/opt/homebrew/bin/git");
+    if arm.is_file() {
+        return Some(arm.to_path_buf());
+    }
+    let intel = Path::new("/usr/local/bin/git");
+    if intel.is_file()
+        && fs::read_link(intel)
+            .ok()
+            .is_some_and(|t| t.to_string_lossy().contains("Cellar/git/"))
+    {
+        return Some(intel.to_path_buf());
+    }
+    None
+}
+
+fn assert_parity(
+    root: &TempRoot,
+    cwd: &Path,
+    script: &str,
+    path_env: &str,
+    extra: &[(&str, &str)],
+) -> (Out, Out) {
+    let got = root.rush(cwd, script, path_env, extra);
+    let mut ext_env = extra.to_vec();
+    ext_env.push(("RUSH_EXTERNAL", "1"));
+    let ext = root.rush(cwd, script, path_env, &ext_env);
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (ext.code, ext.stdout.as_str(), ext.stderr.as_str()),
+        "parity mismatch for `{script}` with extra={extra:?}"
+    );
+    (got, ext)
+}
+
+fn assert_strict_fallback(
+    root: &TempRoot,
+    cwd: &Path,
+    script: &str,
+    path_env: &str,
+    extra: &[(&str, &str)],
+) {
+    let mut strict_env = extra.to_vec();
+    strict_env.push(("RUSH_TOOL_STRICT", "1"));
+    let out = root.rush(cwd, script, path_env, &strict_env);
+    assert_eq!(
+        out.code, 125,
+        "expected strict fallback (125) for `{script}` extra={extra:?}, got code={} stdout={:?} stderr={:?}",
+        out.code, out.stdout, out.stderr
+    );
+    assert!(
+        out.stderr.contains("rush: git: not an in-process form"),
+        "expected strict fallback stderr for `{script}`, got {:?}",
+        out.stderr
+    );
+}
+
+fn assert_strict_native_parity(
+    root: &TempRoot,
+    cwd: &Path,
+    script: &str,
+    path_env: &str,
+    extra: &[(&str, &str)],
+) -> Out {
+    let mut strict_env = extra.to_vec();
+    strict_env.push(("RUSH_TOOL_STRICT", "1"));
+    let got = root.rush(cwd, script, path_env, &strict_env);
+    assert!(
+        !got.stderr.contains("not an in-process form"),
+        "expected native execution under RUSH_TOOL_STRICT=1 for `{script}` extra={extra:?}, got code={} stdout={:?} stderr={:?}",
+        got.code, got.stdout, got.stderr
+    );
+    let mut ext_env = extra.to_vec();
+    ext_env.push(("RUSH_EXTERNAL", "1"));
+    let ext = root.rush(cwd, script, path_env, &ext_env);
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (ext.code, ext.stdout.as_str(), ext.stderr.as_str()),
+        "strict native parity mismatch for `{script}` with extra={extra:?}"
+    );
+    got
+}
+
+#[test]
+fn benign_system_config_stays_native_under_strict_mode() {
+    let apple = find_apple_direct_git();
+    let brew = find_homebrew_git();
+    if apple.is_none() {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+    }
+    if brew.is_none() {
+        skipped("Homebrew git (/opt/homebrew/bin/git) is not installed");
+    }
+
+    if let Some(direct_git) = apple {
+        let root = TempRoot::new("apple-benign-strict");
+        let (_dev, bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+        fs::write(
+            &apple_cfg,
+            "[credential]\n\thelper = osxkeychain\n[user]\n\tname = Apple Benign\n",
+        )
+        .unwrap();
+        let sys_cfg = root.path.join("apple-sys.cfg");
+        fs::write(&sys_cfg, "[user]\n\temail = apple-sys@example.invalid\n").unwrap();
+        let sys_s = sys_cfg.to_string_lossy().into_owned();
+        let repo = root.init_repo("repo", &direct_git);
+        let bin_s = bin_dir.to_string_lossy().into_owned();
+        let path_env = format!("{bin_s}:/usr/bin:/bin");
+
+        for sys in [sys_s.as_str(), "/dev/null", ""] {
+            let env = [
+                ("RUSH_TEST_STANDARD_DIR", bin_s.as_str()),
+                ("GIT_CONFIG_SYSTEM", sys),
+            ];
+            for script in [
+                "git rev-parse HEAD",
+                "git rev-parse --short HEAD",
+                "git status --porcelain",
+            ] {
+                let got = assert_strict_native_parity(&root, &repo, script, &path_env, &env);
+                assert_eq!(got.code, 0, "apple sys={sys:?} script={script}");
+            }
+        }
+    }
+
+    if let Some(brew_git) = brew {
+        let root = TempRoot::new("brew-benign-strict");
+        let repo = root.init_repo("repo", &brew_git);
+        let sys_cfg = root.path.join("brew-sys.cfg");
+        fs::write(
+            &sys_cfg,
+            "[credential]\n\thelper = osxkeychain\n[user]\n\tname = Brew Benign\n",
+        )
+        .unwrap();
+        let sys_s = sys_cfg.to_string_lossy().into_owned();
+        let brew_dir = brew_git.parent().unwrap().to_string_lossy().into_owned();
+        let path_brew = format!("{brew_dir}:/usr/bin:/bin");
+        let brew_exe_s = brew_git.to_string_lossy().into_owned();
+        let env = [("GIT_CONFIG_SYSTEM", sys_s.as_str())];
+
+        for script in [
+            "git rev-parse HEAD",
+            "git rev-parse --short HEAD",
+            "git status --porcelain",
+        ] {
+            let got = assert_strict_native_parity(&root, &repo, script, &path_brew, &env);
+            assert_eq!(got.code, 0, "brew script={script}");
+        }
+        let explicit = format!("'{brew_exe_s}' rev-parse HEAD");
+        let got = assert_strict_native_parity(&root, &repo, &explicit, "/usr/bin:/bin", &env);
+        assert_eq!(got.code, 0, "brew explicit");
+    }
+}
+
+#[test]
+fn apple_builtin_layer_remote_allows_native_local_push() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-sys-remote-push");
+    let (_dev, bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+    fs::write(&apple_cfg, "[remote \"sysbare\"]\n\turl = ../sysbare.git\n").unwrap();
+
+    let init_pair = |slot: &str| {
+        let base = root.path.join(slot);
+        let bare = base.join("sysbare.git");
+        let work = base.join("w");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        root.git_ok(
+            &bare,
+            &direct_git,
+            &["init", "--template=", "-q", "--bare", "-b", "main"],
+        );
+        root.git_ok(
+            &work,
+            &direct_git,
+            &["init", "--template=", "-q", "-b", "main"],
+        );
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        root.git_ok(&work, &direct_git, &["add", "base.txt"]);
+        root.git_ok(&work, &direct_git, &["commit", "-q", "-m", "base"]);
+        (work, bare)
+    };
+
+    let (w_rush, bare_r) = init_pair("rush");
+    let (w_ext, bare_e) = init_pair("ext");
+    let bin_s = bin_dir.to_string_lossy().into_owned();
+    let path_env = format!("{bin_s}:/usr/bin:/bin");
+    let base_env = [
+        ("RUSH_TEST_STANDARD_DIR", bin_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+
+    let got = root.rush(
+        &w_rush,
+        "git push sysbare main",
+        &path_env,
+        &[base_env[0], base_env[1], ("RUSH_TOOL_STRICT", "1")],
+    );
+    let ext = root.rush(
+        &w_ext,
+        "git push sysbare main",
+        &path_env,
+        &[base_env[0], base_env[1], ("RUSH_EXTERNAL", "1")],
+    );
+    assert_eq!(ext.code, 0, "ext stderr={:?}", ext.stderr);
+    let refs_e = root.git_ok(&bare_e, &direct_git, &["for-each-ref"]);
+    assert!(
+        refs_e.contains("refs/heads/main"),
+        "expected sysbare.git to receive refs/heads/main in official git, got {refs_e:?}"
+    );
+    assert!(
+        !got.stderr.contains("not an in-process form"),
+        "expected native push using Apple built-in remote, got code={} stdout={:?} stderr={:?}",
+        got.code,
+        got.stdout,
+        got.stderr
+    );
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (ext.code, ext.stdout.as_str(), ext.stderr.as_str())
+    );
+    assert_eq!(root.git_ok(&bare_r, &direct_git, &["for-each-ref"]), refs_e);
+}
+
+#[test]
+fn apple_builtin_layer_affects_abbrev_and_override_precedence() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-abbrev");
+    let (_dev, bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+    fs::write(&apple_cfg, "[core]\n\tabbrev = 12\n").unwrap();
+    let repo = root.init_repo("repo", &direct_git);
+
+    let bin_s = bin_dir.to_string_lossy().into_owned();
+    let path_env = format!("{bin_s}:/usr/bin:/bin");
+    let std_env = [("RUSH_TEST_STANDARD_DIR", bin_s.as_str())];
+
+    // 1. Empty GIT_CONFIG_SYSTEM and /dev/null MUST NOT remove the Apple built-in layer.
+    for sys in ["", "/dev/null"] {
+        let env = [std_env[0], ("GIT_CONFIG_SYSTEM", sys)];
+        let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+        assert_eq!(got.code, 0);
+        assert_eq!(got.stdout.trim().len(), 12, "GIT_CONFIG_SYSTEM={sys:?}");
+        assert_strict_fallback(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+    }
+
+    // 2. Missing file and dangling symlink in explicit GIT_CONFIG_SYSTEM do not error and keep Apple layer.
+    let missing = root.path.join("no-such-system.cfg");
+    let dangling = root.path.join("dangling-system.cfg");
+    symlink(root.path.join("no-such-target"), &dangling).unwrap();
+    for p in [&missing, &dangling] {
+        let ps = p.to_string_lossy().into_owned();
+        let env = [std_env[0], ("GIT_CONFIG_SYSTEM", ps.as_str())];
+        let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+        assert_eq!(got.code, 0);
+        assert_eq!(got.stdout.trim().len(), 12, "path={}", p.display());
+    }
+
+    // 3. Explicit GIT_CONFIG_SYSTEM is loaded AFTER the Apple layer (overrides it, or preserves it if unset).
+    let sys_override = root.path.join("sys-override.cfg");
+    fs::write(&sys_override, "[core]\n\tabbrev = 9\n").unwrap();
+    let sys_override_s = sys_override.to_string_lossy().into_owned();
+    let (got, _) = assert_parity(
+        &root,
+        &repo,
+        "git rev-parse --short HEAD",
+        &path_env,
+        &[std_env[0], ("GIT_CONFIG_SYSTEM", sys_override_s.as_str())],
+    );
+    assert_eq!(got.stdout.trim().len(), 9);
+
+    let sys_other = root.path.join("sys-other.cfg");
+    fs::write(&sys_other, "[user]\n\tname = Other\n").unwrap();
+    let sys_other_s = sys_other.to_string_lossy().into_owned();
+    let (got, _) = assert_parity(
+        &root,
+        &repo,
+        "git rev-parse --short HEAD",
+        &path_env,
+        &[std_env[0], ("GIT_CONFIG_SYSTEM", sys_other_s.as_str())],
+    );
+    assert_eq!(got.stdout.trim().len(), 12);
+
+    // 4. GIT_CONFIG_NOSYSTEM=1/2/-1 skips BOTH Apple layer and explicit GIT_CONFIG_SYSTEM.
+    for val in ["1", "2", "-1"] {
+        let env = [
+            std_env[0],
+            ("GIT_CONFIG_SYSTEM", sys_override_s.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", val),
+        ];
+        let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+        assert_eq!(got.stdout.trim().len(), 7, "GIT_CONFIG_NOSYSTEM={val}");
+    }
+    let strict_no_sys = assert_strict_native_parity(
+        &root,
+        &repo,
+        "git rev-parse --short HEAD",
+        &path_env,
+        &[
+            std_env[0],
+            ("GIT_CONFIG_SYSTEM", sys_override_s.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    assert_eq!(strict_no_sys.code, 0, "stderr={:?}", strict_no_sys.stderr);
+    assert_eq!(strict_no_sys.stdout.trim().len(), 7);
+
+    // 5. GIT_CONFIG_NOSYSTEM="" / "0" / "false" does NOT skip the Apple layer.
+    for val in ["", "0", "false"] {
+        let env = [
+            std_env[0],
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", val),
+        ];
+        let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+        assert_eq!(got.stdout.trim().len(), 12, "GIT_CONFIG_NOSYSTEM={val:?}");
+    }
+}
+
+#[test]
+fn apple_builtin_layer_insteadof_and_push_insteadof_rewrite_push_target() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    for key in ["insteadOf", "pushInsteadOf"] {
+        let root = TempRoot::new(&format!("apple-{key}"));
+        let (_dev, bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+        fs::write(
+            &apple_cfg,
+            format!("[url \"../rewritten.git\"]\n\t{key} = ../orig.git\n"),
+        )
+        .unwrap();
+
+        let bin_s = bin_dir.to_string_lossy().into_owned();
+        let path_env = format!("{bin_s}:/usr/bin:/bin");
+        let base_env = [
+            ("RUSH_TEST_STANDARD_DIR", bin_s.as_str()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ];
+
+        // Independent disposable copies: strict check, rush run, external run.
+        let (w_strict, orig_s, rew_s) = root.init_push_fixture("strict", &direct_git);
+        let orig_before = root.git_ok(&orig_s, &direct_git, &["for-each-ref"]);
+        assert_strict_fallback(
+            &root,
+            &w_strict,
+            "git push origin main",
+            &path_env,
+            &base_env,
+        );
+        assert_eq!(
+            root.git_ok(&orig_s, &direct_git, &["for-each-ref"]),
+            orig_before
+        );
+        assert_eq!(root.git_ok(&rew_s, &direct_git, &["for-each-ref"]), "");
+
+        let (w_rush, orig_r, rew_r) = root.init_push_fixture("rush", &direct_git);
+        let (w_ext, orig_e, rew_e) = root.init_push_fixture("ext", &direct_git);
+        let got = root.rush(&w_rush, "git push origin main", &path_env, &base_env);
+        let ext = root.rush(
+            &w_ext,
+            "git push origin main",
+            &path_env,
+            &[base_env[0], base_env[1], ("RUSH_EXTERNAL", "1")],
+        );
+        assert_eq!(ext.code, 0, "{key}: ext stderr={:?}", ext.stderr);
+        let rew_refs_ext = root.git_ok(&rew_e, &direct_git, &["for-each-ref"]);
+        assert!(
+            rew_refs_ext.contains("refs/heads/main"),
+            "{key}: fixture did not trigger rewrite in official git: {rew_refs_ext:?}"
+        );
+        assert_eq!(
+            (got.code, got.stdout, got.stderr),
+            (ext.code, ext.stdout, ext.stderr),
+            "{key}"
+        );
+        assert_eq!(
+            root.git_ok(&orig_r, &direct_git, &["for-each-ref"]),
+            root.git_ok(&orig_e, &direct_git, &["for-each-ref"]),
+            "{key}: orig.git diverged"
+        );
+        assert_eq!(
+            root.git_ok(&rew_r, &direct_git, &["for-each-ref"]),
+            rew_refs_ext,
+            "{key}: rewritten.git diverged"
+        );
+    }
+}
+
+#[test]
+fn apple_entry_points_and_temp_path_selection() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-entries");
+    let (_dev_a, bin_a, cfg_a) = root.make_apple_prefix("dev-a", &direct_git);
+    let (_dev_b, bin_b, cfg_b) = root.make_apple_prefix("dev-b", &direct_git);
+    fs::write(&cfg_a, "[core]\n\tabbrev = 12\n").unwrap();
+    fs::write(&cfg_b, "[core]\n\tabbrev = 9\n").unwrap();
+    let repo = root.init_repo("repo", &direct_git);
+
+    let bin_a_s = bin_a.to_string_lossy().into_owned();
+    let bin_b_s = bin_b.to_string_lossy().into_owned();
+    let git_a_s = bin_a.join("git").to_string_lossy().into_owned();
+    let git_b_s = bin_b.join("git").to_string_lossy().into_owned();
+    let path_a = format!("{bin_a_s}:/usr/bin:/bin");
+    let path_b = format!("{bin_b_s}:/usr/bin:/bin");
+    let env_a = [
+        ("RUSH_TEST_STANDARD_DIR", bin_a_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+    let env_b = [
+        ("RUSH_TEST_STANDARD_DIR", bin_b_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+
+    // 1. Direct, pipeline, command substitution (`$(git ...)` and `$(command git ...)`).
+    for script in [
+        "git rev-parse --short HEAD",
+        "git rev-parse --short HEAD | cat",
+        "x=$(git rev-parse --short HEAD); printf '%s\\n' \"$x\"",
+        "x=$(command git rev-parse --short HEAD); printf '%s\\n' \"$x\"",
+    ] {
+        let (got, _) = assert_parity(&root, &repo, script, &path_a, &env_a);
+        assert_eq!(got.stdout.trim().len(), 12, "script={script}");
+    }
+
+    // 2. Agent prefix mode (`rush --agent-prefix`).
+    let cwd_file = root.path.join("agent-cwd");
+    let inv = format!(
+        "eval 'git rev-parse --short HEAD' < /dev/null && pwd -P >| '{}'",
+        cwd_file.display()
+    );
+    let got = root.run(
+        &repo,
+        Path::new(RUSH),
+        &["--agent-prefix", &inv],
+        &path_a,
+        &env_a,
+    );
+    let ext = root.run(
+        &repo,
+        Path::new(RUSH),
+        &["--agent-prefix", &inv],
+        &path_a,
+        &[env_a[0], env_a[1], ("RUSH_EXTERNAL", "1")],
+    );
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (ext.code, ext.stdout.as_str(), ext.stderr.as_str())
+    );
+    assert_eq!(got.stdout.trim().len(), 12);
+
+    // 3. Temporary PATH switching between two synthetic prefixes and explicit paths independent of PATH.
+    let temp_path_script = format!(
+        "PATH='{path_a}' git rev-parse --short HEAD; PATH='{path_b}' git rev-parse --short HEAD"
+    );
+    let (got, _) = assert_parity(&root, &repo, &temp_path_script, "/usr/bin:/bin", &env_a);
+    let lines: Vec<&str> = got.stdout.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].len(), 12);
+    assert_eq!(lines[1].len(), 9);
+
+    let explicit_a = format!("'{git_a_s}' rev-parse --short HEAD");
+    let (got, _) = assert_parity(&root, &repo, &explicit_a, "/usr/bin:/bin", &env_a);
+    assert_eq!(got.stdout.trim().len(), 12);
+
+    let explicit_b = format!("'{git_b_s}' rev-parse --short HEAD");
+    let (got, _) = assert_parity(&root, &repo, &explicit_b, &path_a, &env_b);
+    assert_eq!(got.stdout.trim().len(), 9);
+
+    assert_parity(
+        &root,
+        &repo,
+        "/usr/bin/git rev-parse --short HEAD",
+        &path_a,
+        &env_a,
+    );
+}
+
+#[test]
+fn apple_shim_invalid_developer_dir_unset_and_unclear_sdkroot_fall_back() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-shim");
+    let (dev, _bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+    fs::write(&apple_cfg, "[core]\n\tabbrev = 12\n").unwrap();
+    let repo = root.init_repo("repo", &direct_git);
+    let dev_s = dev.to_string_lossy().into_owned();
+
+    // 1. `/usr/bin/git` shim with synthetic temp DEVELOPER_DIR exits 1 (must NOT look like shim success).
+    let shim_env = [
+        ("DEVELOPER_DIR", dev_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+    let (_, ext) = assert_parity(
+        &root,
+        &repo,
+        "git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &shim_env,
+    );
+    assert_eq!(
+        ext.code, 1,
+        "expected /usr/bin/git shim to fail with exit 1"
+    );
+    assert_strict_fallback(
+        &root,
+        &repo,
+        "git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &shim_env,
+    );
+
+    // 2. `unset DEVELOPER_DIR` in shell after inheriting DEVELOPER_DIR must fall back.
+    assert_parity(
+        &root,
+        &repo,
+        "unset DEVELOPER_DIR; git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &shim_env,
+    );
+    assert_strict_fallback(
+        &root,
+        &repo,
+        "unset DEVELOPER_DIR; git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &shim_env,
+    );
+
+    // 3. Unclear SDKROOT on `/usr/bin/git` must hand off to official git.
+    let missing_sdk = root.path.join("no-such-sdk");
+    let missing_sdk_s = missing_sdk.to_string_lossy().into_owned();
+    let sdk_env = [
+        ("SDKROOT", missing_sdk_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+    assert_parity(
+        &root,
+        &repo,
+        "git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &sdk_env,
+    );
+    assert_strict_fallback(
+        &root,
+        &repo,
+        "git rev-parse HEAD",
+        "/usr/bin:/bin",
+        &sdk_env,
+    );
+}
+
+#[test]
+fn apple_builtin_layer_read_failures_preserve_official_diagnostics() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+
+    for kind in ["unreadable", "directory", "bad-syntax"] {
+        let mut root = TempRoot::new(&format!("apple-fail-{kind}"));
+        let (_dev, bin_dir, apple_cfg) = root.make_apple_prefix("dev", &direct_git);
+        let repo = root.init_repo("repo", &direct_git);
+
+        match kind {
+            "unreadable" => {
+                fs::write(&apple_cfg, "[core]\n\tabbrev = 12\n").unwrap();
+                fs::set_permissions(&apple_cfg, fs::Permissions::from_mode(0o000)).unwrap();
+                root.restore_mode_on_drop(apple_cfg.clone());
+            }
+            "directory" => {
+                fs::create_dir(&apple_cfg).unwrap();
+            }
+            "bad-syntax" => {
+                fs::write(&apple_cfg, "[core\n").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let bin_s = bin_dir.to_string_lossy().into_owned();
+        let path_env = format!("{bin_s}:/usr/bin:/bin");
+        let env = [
+            ("RUSH_TEST_STANDARD_DIR", bin_s.as_str()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ];
+
+        let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+        assert_ne!(ext.code, 0, "{kind}: expected official git failure");
+        assert!(
+            !ext.stderr.is_empty(),
+            "{kind}: expected official diagnostic"
+        );
+        assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+    }
+}
+
+#[test]
+fn invalid_nosystem_preserves_official_exit_128() {
+    let apple =
+        find_apple_direct_git().map(|_| ("apple", "/usr/bin:/bin", PathBuf::from("/usr/bin/git")));
+    let brew = find_homebrew_git().map(|p| {
+        let dir = p.parent().unwrap().to_string_lossy().into_owned();
+        ("homebrew", dir, p)
+    });
+    if apple.is_none() {
+        skipped("Apple /usr/bin/git is not installed");
+    }
+    if brew.is_none() {
+        skipped("Homebrew git is not installed");
+    }
+
+    let cases: Vec<(&str, String, PathBuf)> = apple
+        .into_iter()
+        .map(|(n, p, b)| (n, p.to_string(), b))
+        .chain(
+            brew.into_iter()
+                .map(|(n, d, b)| (n, format!("{d}:/usr/bin:/bin"), b)),
+        )
+        .collect();
+
+    for (label, path_env, git_bin) in cases {
+        let root = TempRoot::new(&format!("bad-nosys-{label}"));
+        let repo = root.init_repo("repo", &git_bin);
+        let env = [
+            ("GIT_CONFIG_NOSYSTEM", "bogus"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ];
+        let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+        assert_eq!(ext.code, 128, "{label}: expected exit 128");
+        assert!(
+            !ext.stderr.is_empty(),
+            "{label}: expected official diagnostic"
+        );
+        assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+    }
+}
+
+#[test]
+fn homebrew_controlled_system_config_abbrev_insteadof_and_read_failures() {
+    let Some(brew_git) = find_homebrew_git() else {
+        skipped("Homebrew git (/opt/homebrew/bin/git) is not installed");
+        return;
+    };
+    let brew_dir = brew_git.parent().unwrap().to_string_lossy().into_owned();
+    let path_brew = format!("{brew_dir}:/usr/bin:/bin");
+    let brew_exe_s = brew_git.to_string_lossy().into_owned();
+
+    // 1. core.abbrev, GIT_CONFIG_NOSYSTEM, temp PATH, explicit path, missing/dangling.
+    {
+        let root = TempRoot::new("brew-abbrev");
+        let repo = root.init_repo("repo", &brew_git);
+        let sys_cfg = root.path.join("brew-sys.cfg");
+        fs::write(&sys_cfg, "[core]\n\tabbrev = 12\n").unwrap();
+        let sys_s = sys_cfg.to_string_lossy().into_owned();
+
+        let (got, _) = assert_parity(
+            &root,
+            &repo,
+            "git rev-parse --short HEAD",
+            &path_brew,
+            &[("GIT_CONFIG_SYSTEM", sys_s.as_str())],
+        );
+        assert_eq!(got.stdout.trim().len(), 12);
+        assert_strict_fallback(
+            &root,
+            &repo,
+            "git rev-parse --short HEAD",
+            &path_brew,
+            &[("GIT_CONFIG_SYSTEM", sys_s.as_str())],
+        );
+
+        // Explicit Homebrew path while PATH is /usr/bin:/bin.
+        let explicit = format!("'{brew_exe_s}' rev-parse --short HEAD");
+        let (got, _) = assert_parity(
+            &root,
+            &repo,
+            &explicit,
+            "/usr/bin:/bin",
+            &[("GIT_CONFIG_SYSTEM", sys_s.as_str())],
+        );
+        assert_eq!(got.stdout.trim().len(), 12);
+
+        // GIT_CONFIG_NOSYSTEM=1 skips GIT_CONFIG_SYSTEM and runs natively.
+        let strict_ok = assert_strict_native_parity(
+            &root,
+            &repo,
+            "git rev-parse --short HEAD",
+            &path_brew,
+            &[
+                ("GIT_CONFIG_SYSTEM", sys_s.as_str()),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        );
+        assert_eq!(strict_ok.code, 0, "stderr={:?}", strict_ok.stderr);
+        assert_eq!(strict_ok.stdout.trim().len(), 7);
+
+        // Missing and dangling explicit GIT_CONFIG_SYSTEM do not error.
+        let missing = root.path.join("missing.cfg");
+        let dangling = root.path.join("dangling.cfg");
+        symlink(root.path.join("missing-target"), &dangling).unwrap();
+        for p in [&missing, &dangling] {
+            let ps = p.to_string_lossy().into_owned();
+            let (got, _) = assert_parity(
+                &root,
+                &repo,
+                "git rev-parse --short HEAD",
+                &path_brew,
+                &[("GIT_CONFIG_SYSTEM", ps.as_str())],
+            );
+            assert_eq!(got.code, 0);
+            assert_eq!(got.stderr, "");
+        }
+    }
+
+    // 2. insteadOf and pushInsteadOf with independent disposable repos.
+    for key in ["insteadOf", "pushInsteadOf"] {
+        let root = TempRoot::new(&format!("brew-{key}"));
+        let sys_cfg = root.path.join("brew-rewrite.cfg");
+        fs::write(
+            &sys_cfg,
+            format!("[url \"../rewritten.git\"]\n\t{key} = ../orig.git\n"),
+        )
+        .unwrap();
+        let sys_s = sys_cfg.to_string_lossy().into_owned();
+        let env = [("GIT_CONFIG_SYSTEM", sys_s.as_str())];
+
+        let (w_strict, orig_s, rew_s) = root.init_push_fixture("strict", &brew_git);
+        let orig_before = root.git_ok(&orig_s, &brew_git, &["for-each-ref"]);
+        assert_strict_fallback(&root, &w_strict, "git push origin main", &path_brew, &env);
+        assert_eq!(
+            root.git_ok(&orig_s, &brew_git, &["for-each-ref"]),
+            orig_before
+        );
+        assert_eq!(root.git_ok(&rew_s, &brew_git, &["for-each-ref"]), "");
+
+        let (w_rush, orig_r, rew_r) = root.init_push_fixture("rush", &brew_git);
+        let (w_ext, orig_e, rew_e) = root.init_push_fixture("ext", &brew_git);
+        let got = root.rush(&w_rush, "git push origin main", &path_brew, &env);
+        let ext = root.rush(
+            &w_ext,
+            "git push origin main",
+            &path_brew,
+            &[env[0], ("RUSH_EXTERNAL", "1")],
+        );
+        assert_eq!(ext.code, 0, "{key}: ext stderr={:?}", ext.stderr);
+        let rew_refs_ext = root.git_ok(&rew_e, &brew_git, &["for-each-ref"]);
+        assert!(rew_refs_ext.contains("refs/heads/main"), "{key}");
+        assert_eq!(
+            (got.code, got.stdout, got.stderr),
+            (ext.code, ext.stdout, ext.stderr),
+            "{key}"
+        );
+        assert_eq!(
+            root.git_ok(&orig_r, &brew_git, &["for-each-ref"]),
+            root.git_ok(&orig_e, &brew_git, &["for-each-ref"]),
+            "{key}"
+        );
+        assert_eq!(
+            root.git_ok(&rew_r, &brew_git, &["for-each-ref"]),
+            rew_refs_ext,
+            "{key}"
+        );
+    }
+
+    // 3. Unreadable, directory, and syntax error in GIT_CONFIG_SYSTEM preserve official diagnostics.
+    for kind in ["unreadable", "directory", "bad-syntax"] {
+        let mut root = TempRoot::new(&format!("brew-fail-{kind}"));
+        let repo = root.init_repo("repo", &brew_git);
+        let cfg = root.path.join("sys.cfg");
+        match kind {
+            "unreadable" => {
+                fs::write(&cfg, "[core]\n\tabbrev = 12\n").unwrap();
+                fs::set_permissions(&cfg, fs::Permissions::from_mode(0o000)).unwrap();
+                root.restore_mode_on_drop(cfg.clone());
+            }
+            "directory" => fs::create_dir(&cfg).unwrap(),
+            "bad-syntax" => fs::write(&cfg, "[core\n").unwrap(),
+            _ => unreachable!(),
+        }
+        let cfg_s = cfg.to_string_lossy().into_owned();
+        let env = [("GIT_CONFIG_SYSTEM", cfg_s.as_str())];
+        let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", &path_brew, &env);
+        assert_ne!(ext.code, 0, "{kind}");
+        assert!(!ext.stderr.is_empty(), "{kind}");
+        assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_brew, &env);
+    }
+}
+
+#[test]
+fn unconfirmed_copied_homebrew_binary_must_fall_back() {
+    let Some(brew_git) = find_homebrew_git() else {
+        skipped("Homebrew git (/opt/homebrew/bin/git) is not installed");
+        return;
+    };
+    let root = TempRoot::new("brew-unconfirmed");
+    let copied_bin = root.path.join("copied/bin");
+    let copied_etc = root.path.join("copied/etc");
+    fs::create_dir_all(&copied_bin).unwrap();
+    fs::create_dir_all(&copied_etc).unwrap();
+    let copied_git = copied_bin.join("git");
+    fs::copy(&brew_git, &copied_git).unwrap();
+    fs::set_permissions(&copied_git, fs::Permissions::from_mode(0o755)).unwrap();
+    // Place an unused config beside the copy: Homebrew git is NOT relocatable.
+    fs::write(copied_etc.join("gitconfig"), "[core]\n\tabbrev = 12\n").unwrap();
+
+    let repo = root.init_repo("repo", &brew_git);
+    let bin_s = copied_bin.to_string_lossy().into_owned();
+    let path_env = format!("{bin_s}:/usr/bin:/bin");
+    let env = [
+        ("RUSH_TEST_STANDARD_DIR", bin_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+
+    // Installation origin cannot be confirmed -> rush must fall back to official git.
+    assert_strict_fallback(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+    let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+    assert_eq!(got.stdout.trim().len(), 7);
+}
