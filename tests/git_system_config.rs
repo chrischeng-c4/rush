@@ -1045,3 +1045,176 @@ fn unconfirmed_copied_homebrew_binary_must_fall_back() {
     let (got, _) = assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
     assert_eq!(got.stdout.trim().len(), 7);
 }
+
+#[test]
+fn invalid_octal_nosystem_preserves_official_exit_128() {
+    let apple =
+        find_apple_direct_git().map(|_| ("apple", "/usr/bin:/bin", PathBuf::from("/usr/bin/git")));
+    let brew = find_homebrew_git().map(|p| {
+        let dir = p.parent().unwrap().to_string_lossy().into_owned();
+        ("homebrew", dir, p)
+    });
+    if apple.is_none() {
+        skipped("Apple /usr/bin/git is not installed");
+    }
+    if brew.is_none() {
+        skipped("Homebrew git is not installed");
+    }
+
+    let cases: Vec<(&str, String, PathBuf)> = apple
+        .into_iter()
+        .map(|(n, p, b)| (n, p.to_string(), b))
+        .chain(
+            brew.into_iter()
+                .map(|(n, d, b)| (n, format!("{d}:/usr/bin:/bin"), b)),
+        )
+        .collect();
+
+    for (label, path_env, git_bin) in cases {
+        let root = TempRoot::new(&format!("octal-nosys-{label}"));
+        let repo = root.init_repo("repo", &git_bin);
+        for val in ["08", "09", "-09", "0009"] {
+            let env = [
+                ("GIT_CONFIG_NOSYSTEM", val),
+                ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ];
+            let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+            assert_eq!(ext.code, 128, "{label} val={val}: expected exit 128");
+            assert!(
+                !ext.stderr.is_empty(),
+                "{label} val={val}: expected official diagnostic"
+            );
+            assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+        }
+
+        // Verify fallback happens before any push side effects on independent copies.
+        let push_env = [
+            ("GIT_CONFIG_NOSYSTEM", "08"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ];
+        let (w_strict, orig_s, rew_s) = root.init_push_fixture("strict", &git_bin);
+        let orig_before_s = root.git_ok(&orig_s, &git_bin, &["for-each-ref"]);
+        assert_strict_fallback(
+            &root,
+            &w_strict,
+            "git push origin main",
+            &path_env,
+            &push_env,
+        );
+        assert_eq!(
+            root.git_ok(&orig_s, &git_bin, &["for-each-ref"]),
+            orig_before_s,
+            "{label}: strict push mutated orig.git"
+        );
+        assert_eq!(root.git_ok(&rew_s, &git_bin, &["for-each-ref"]), "");
+
+        let (w_rush, orig_r, _) = root.init_push_fixture("rush", &git_bin);
+        let (w_ext, orig_e, _) = root.init_push_fixture("ext", &git_bin);
+        let orig_before_r = root.git_ok(&orig_r, &git_bin, &["for-each-ref"]);
+        let orig_before_e = root.git_ok(&orig_e, &git_bin, &["for-each-ref"]);
+        let got = root.rush(&w_rush, "git push origin main", &path_env, &push_env);
+        let ext = root.rush(
+            &w_ext,
+            "git push origin main",
+            &path_env,
+            &[push_env[0], push_env[1], ("RUSH_EXTERNAL", "1")],
+        );
+        assert_eq!(ext.code, 128, "{label}: push ext stderr={:?}", ext.stderr);
+        assert!(
+            !ext.stderr.is_empty(),
+            "{label}: expected official push diagnostic"
+        );
+        assert_eq!(
+            (got.code, got.stdout.as_str(), got.stderr.as_str()),
+            (ext.code, ext.stdout.as_str(), ext.stderr.as_str()),
+            "{label}: push parity mismatch"
+        );
+        assert_eq!(
+            root.git_ok(&orig_r, &git_bin, &["for-each-ref"]),
+            orig_before_r,
+            "{label}: rush push mutated orig.git"
+        );
+        assert_eq!(
+            root.git_ok(&orig_e, &git_bin, &["for-each-ref"]),
+            orig_before_e,
+            "{label}: ext push mutated orig.git"
+        );
+    }
+}
+
+#[test]
+fn apple_shim_fake_app_bundle_developer_dir_falls_back_before_side_effects() {
+    let Some(direct_git) = find_apple_direct_git() else {
+        skipped("Apple /usr/bin/git or developer direct git binary is not installed");
+        return;
+    };
+    let root = TempRoot::new("apple-fake-app");
+    let (dev, _bin_dir, apple_cfg) =
+        root.make_apple_prefix("Fake.app/Contents/Developer", &direct_git);
+    fs::write(root.path.join("Fake.app/Contents/Info.plist"), "").unwrap();
+    fs::write(&apple_cfg, "[user]\n\tname = Fake App\n").unwrap();
+
+    let dev_s = dev.to_string_lossy().into_owned();
+    let env = [
+        ("DEVELOPER_DIR", dev_s.as_str()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+
+    let repo = root.init_repo("repo", &direct_git);
+    let (_, ext) = assert_parity(&root, &repo, "git rev-parse HEAD", "/usr/bin:/bin", &env);
+    assert_eq!(
+        ext.code, 1,
+        "expected /usr/bin/git with Fake.app DEVELOPER_DIR to exit 1"
+    );
+    assert!(
+        !ext.stderr.is_empty(),
+        "expected official diagnostic from /usr/bin/git with Fake.app DEVELOPER_DIR"
+    );
+    assert_strict_fallback(&root, &repo, "git rev-parse HEAD", "/usr/bin:/bin", &env);
+
+    // Verify fallback happens before any push side effects on independent copies.
+    let (w_strict, orig_s, rew_s) = root.init_push_fixture("strict", &direct_git);
+    let orig_before_s = root.git_ok(&orig_s, &direct_git, &["for-each-ref"]);
+    assert_strict_fallback(
+        &root,
+        &w_strict,
+        "git push origin main",
+        "/usr/bin:/bin",
+        &env,
+    );
+    assert_eq!(
+        root.git_ok(&orig_s, &direct_git, &["for-each-ref"]),
+        orig_before_s,
+        "strict push mutated orig.git"
+    );
+    assert_eq!(root.git_ok(&rew_s, &direct_git, &["for-each-ref"]), "");
+
+    let (w_rush, orig_r, _) = root.init_push_fixture("rush", &direct_git);
+    let (w_ext, orig_e, _) = root.init_push_fixture("ext", &direct_git);
+    let orig_before_r = root.git_ok(&orig_r, &direct_git, &["for-each-ref"]);
+    let orig_before_e = root.git_ok(&orig_e, &direct_git, &["for-each-ref"]);
+    let got = root.rush(&w_rush, "git push origin main", "/usr/bin:/bin", &env);
+    let ext = root.rush(
+        &w_ext,
+        "git push origin main",
+        "/usr/bin:/bin",
+        &[env[0], env[1], ("RUSH_EXTERNAL", "1")],
+    );
+    assert_eq!(ext.code, 1, "push ext stderr={:?}", ext.stderr);
+    assert!(!ext.stderr.is_empty(), "expected official push diagnostic");
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (ext.code, ext.stdout.as_str(), ext.stderr.as_str()),
+        "push parity mismatch"
+    );
+    assert_eq!(
+        root.git_ok(&orig_r, &direct_git, &["for-each-ref"]),
+        orig_before_r,
+        "rush push mutated orig.git"
+    );
+    assert_eq!(
+        root.git_ok(&orig_e, &direct_git, &["for-each-ref"]),
+        orig_before_e,
+        "ext push mutated orig.git"
+    );
+}
