@@ -2942,6 +2942,7 @@ mod tests {
         let env = EnvView {
             exported: &[],
             temp: &env_pairs,
+            git_program: None,
         };
         let args_fetch = vec!["origin".to_string()];
         let args_wt_rm = vec!["remove".to_string(), wt_dir.to_string_lossy().into_owned()];
