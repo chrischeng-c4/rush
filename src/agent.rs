@@ -801,6 +801,10 @@ impl Index {
         self.soft("grep()")
     }
 
+    fn grep_opt_guard(&self) -> bool {
+        self.soft("grep(opt-guard)")
+    }
+
     fn find_function(&self) -> bool {
         self.soft.contains(" find() ")
     }
@@ -991,21 +995,30 @@ fn build_index(text: &str, home: &str) -> Index {
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let mut programs = known_grep_function(text, home)
+    let matched_grep = known_grep_function(text, home)
         .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
+    let mut programs = matched_grep.as_ref().map(|(p, _)| p.clone());
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
-    if programs.is_some() {
+    if let Some((_, ver)) = matched_grep {
         idx.soft.push_str("grep() ");
+        if ver.opt_guard {
+            idx.soft.push_str("grep(opt-guard) ");
+        }
         // Claude Code removes the alias before it defines the function
         if aliases == 1 && !removes_grep_alias(text) {
             idx.soft.push_str("grep-alias ");
         }
     }
+    let mut find_reject_prune_delete = false;
     if idx.has_func("find") && count("find") == 1 {
-        if let Some(paths) = crate::agent_find::programs(text, home) {
-            if programs.as_ref().is_none_or(|p| p == &paths) {
-                programs = Some(paths);
+        if let Some(matched) = crate::agent_find::programs(text, home) {
+            if programs.as_ref().is_none_or(|p| p == &matched.paths) {
+                programs = Some(matched.paths);
+                find_reject_prune_delete = matched.reject_prune_delete;
                 idx.soft.push_str("find() ");
+                if matched.reject_prune_delete {
+                    idx.soft.push_str("find(prune-delete) ");
+                }
             }
         }
     }
@@ -1013,6 +1026,7 @@ fn build_index(text: &str, home: &str) -> Index {
         std::rc::Rc::new(crate::agent_find::Programs {
             paths,
             home: home.to_owned(),
+            reject_prune_delete: find_reject_prune_delete,
         })
     });
     for name in soft {
@@ -1099,7 +1113,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 12 {} {} {} {} {} {home}",
+        "rush-agent-index 13 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -1149,6 +1163,7 @@ fn load_index(snapshot: &str) -> Index {
                                     std::rc::Rc::new(crate::agent_find::Programs {
                                         paths: [first.to_string(), second.to_string()],
                                         home,
+                                        reject_prune_delete: soft.contains(" find(prune-delete) "),
                                     })
                                 }),
                                 extended_glob: gb[0] == b'1',
@@ -1223,11 +1238,21 @@ fn load_index(snapshot: &str) -> Index {
 /// The flags that the function gives to ugrep.
 const UGREP_FLAGS: &str = " -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl ${1+\"$@\"}";
 
+/// Verified Claude Code `function grep` metadata held in `ShellOpts`.
+#[derive(Clone)]
+pub(crate) struct GrepFn {
+    pub zsh: String,
+    pub snapshot: String,
+    pub alias: bool,
+    pub opt_guard: bool,
+}
+
 /// One verified Claude Code snapshot `function grep` version backed by a fixture in `tests/fixtures/`.
 pub struct KnownGrepVersion {
     pub version: &'static str,
     pub hash: u64,
     pub fixture: &'static str,
+    pub opt_guard: bool,
 }
 
 /// Known Claude Code `function grep` hashes (Issue 003c). Unknown versions never guess:
@@ -1237,11 +1262,19 @@ pub const KNOWN_GREP_VERSIONS: &[KnownGrepVersion] = &[
         version: "2.1.346",
         hash: 0x9e5d_d834_82bf_c69a,
         fixture: "tests/fixtures/claude_grep_function_v2.1.346.txt",
+        opt_guard: false,
     },
     KnownGrepVersion {
         version: "2.1.350",
         hash: 0x5d88_cd35_3ff7_91a3,
         fixture: "tests/fixtures/claude_grep_function_v2.1.350.txt",
+        opt_guard: false,
+    },
+    KnownGrepVersion {
+        version: "2.1.358",
+        hash: 0x64b2_f58f_0b9d_8778,
+        fixture: "tests/fixtures/claude_grep_function_v2.1.358.txt",
+        opt_guard: true,
     },
 ];
 
@@ -1291,7 +1324,7 @@ fn tested_program(line: &str) -> Option<String> {
 
 /// The programs that `function grep` tests, if the snapshot has one such function and it
 /// is the one that rush knows.
-fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
+fn known_grep_function(text: &str, home: &str) -> Option<([String; 2], &'static KnownGrepVersion)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut starts = lines
         .iter()
@@ -1304,9 +1337,9 @@ fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
     };
     let len = lines[start..].iter().position(|l| *l == "}")?;
     let body = &lines[start..=start + len];
-    grep_function_hash(body, home).and_then(lookup_grep_version)?;
+    let ver = grep_function_hash(body, home).and_then(lookup_grep_version)?;
     let mut programs = body.iter().filter_map(|l| tested_program(l));
-    Some([programs.next()?, programs.next()?])
+    Some(([programs.next()?, programs.next()?], ver))
 }
 
 /// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
@@ -1596,10 +1629,70 @@ impl GrepArgs<'_> {
     }
 }
 
+/// Arguments that Claude Code's `function grep` forwards to `command grep` instead of ugrep.
+fn matches_command_grep_case(a: &str) -> bool {
+    if matches!(a, "--null" | "--null-data") || a.starts_with("---") || a.starts_with("-@") {
+        return true;
+    }
+    let Some(rest) = a.strip_prefix('-') else {
+        return false;
+    };
+    if rest.starts_with(['Z', 'z'])
+        || rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b != b'-' && rest[1..].contains(['Z', 'z']))
+    {
+        return true;
+    }
+    rest.ends_with("-decompress")
+        || rest.ends_with("-fuzzy")
+        || rest.contains("-fuzzy=")
+        || rest.ends_with("-hexdump")
+        || rest.contains("-hexdump=")
+        || rest.contains("-filter")
+        || rest.contains("-pager")
+        || rest.contains("-view")
+        || rest.contains("-format-open")
+        || rest.contains("-config")
+        || rest.contains("-save-config")
+}
+
+/// Claude Code 2.1.358's option-vs-filename collision guard.
+/// Returns the first offending argument that matches an entry in `.` before an effective `--`.
+pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut s_is_y = true;
+    for &arg in args {
+        if s_is_y && arg == "--" {
+            break;
+        }
+        if !s_is_y && arg == "--" {
+            continue;
+        }
+        if arg.len() >= 2 && arg.starts_with('-') {
+            let head = arg.split('/').next().unwrap_or(arg);
+            let check = format!("./{head}");
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::lstat(sys::plain(&check).as_ptr(), &mut st) } == 0 {
+                return Some(arg);
+            }
+            s_is_y = !arg[1..]
+                .bytes()
+                .any(|b| !b"EFGHLPRchilnoqrsvwx".contains(&b));
+        } else {
+            s_is_y = true;
+        }
+    }
+    None
+}
+
 /// `grep [flags] pattern [files]`, with `--include`, `--exclude` and `--exclude-dir` at
 /// any place, and flags from a list: no group of flags for which the two programs do not
 /// print the same.
 fn grep_args<'a>(args: &[&'a str]) -> Option<GrepArgs<'a>> {
+    if args.iter().any(|a| matches_command_grep_case(a)) {
+        return None;
+    }
     let mut a_ = GrepArgs {
         flags: String::new(),
         flag_args: Vec::new(),
@@ -1967,8 +2060,14 @@ pub(crate) fn input_fd(data: &[u8]) -> Option<i32> {
 }
 
 /// A `grep` runs, and the snapshot has the function of Claude Code (`Check` let the
-/// command through). `alias`: the alias of `grep` is in force too.
-pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> GrepRun {
+/// command through). `alias`: the alias of `grep` is in force too. `opt_guard`:
+/// Claude Code 2.1.358's option-vs-filename collision check is active.
+pub fn grep_run(
+    args: &[String],
+    alias: bool,
+    opt_guard: bool,
+    child: &mut agent_grep::Child,
+) -> GrepRun {
     let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     let zsh = |why: &str| {
         trace("grep", &format!("zsh: {why}"));
@@ -1976,6 +2075,17 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
     };
     if words.iter().any(|w| raw::has(w)) {
         return zsh("an argument is not UTF-8");
+    }
+    if opt_guard {
+        if alias {
+            return zsh("the alias of `grep' with option guard");
+        }
+        if let Some(bad) = grep_opt_guard_collision(&words) {
+            sys::err_raw(&format!(
+                "grep: {bad}: not run: a file here has the name of this option; put ./ before file names (./* for *), or spell the option another way"
+            ));
+            return GrepRun::Ran(2);
+        }
     }
     let mut a = match grep_args(&words) {
         Some(a) => a,
@@ -2954,7 +3064,10 @@ impl Check<'_> {
         };
         self.state_of_grep(&name, &args)?;
         if self.index.has(&name) && !soft {
-            if self.index.has_func(&name) && !(name == "grep" && self.index.grep_function()) {
+            if self.index.has_func(&name)
+                && !(name == "grep" && self.index.grep_function())
+                && !(name == "find" && self.index.find_function())
+            {
                 return Err(format!(
                     "`{name}' is an alias or a function of the snapshot: function not known"
                 ));
@@ -4417,7 +4530,12 @@ pub(crate) fn execute_rush_prog(
     sh.noerrexit = 1;
     if index.grep_function() {
         if let Some(ref snap) = parsed.snapshot {
-            sh.opts.grep_fn = Some((shell.to_string(), snap.clone(), index.grep_alias()));
+            sh.opts.grep_fn = Some(GrepFn {
+                zsh: shell.to_string(),
+                snapshot: snap.clone(),
+                alias: index.grep_alias(),
+                opt_guard: index.grep_opt_guard(),
+            });
         }
     }
     if index.find_function() {
@@ -6780,7 +6898,12 @@ mod tests {
         // `grep_run` paths: bad flags, alias+recursive, search_ok fail, real match
         let mut child = |_: &[String]| None;
         assert!(matches!(
-            grep_run(&["-Z".into(), "a".into(), f_s.clone()], false, &mut child),
+            grep_run(
+                &["-Z".into(), "a".into(), f_s.clone()],
+                false,
+                false,
+                &mut child
+            ),
             GrepRun::Zsh(_)
         ));
         assert!(matches!(
@@ -6791,6 +6914,7 @@ mod tests {
                     dir.to_string_lossy().into_owned()
                 ],
                 true,
+                false,
                 &mut child
             ),
             GrepRun::Zsh(_)
@@ -6799,6 +6923,7 @@ mod tests {
             grep_run(
                 &["-o".into(), "-c".into(), "alpha".into(), f_s.clone()],
                 false,
+                false,
                 &mut child
             ),
             GrepRun::Zsh(_)
@@ -6806,6 +6931,7 @@ mod tests {
         assert!(matches!(
             grep_run(
                 &["-q".into(), "alpha".into(), f_s.clone()],
+                false,
                 false,
                 &mut child
             ),
