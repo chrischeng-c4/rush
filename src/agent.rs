@@ -1664,6 +1664,10 @@ fn matches_command_grep_case(a: &str, v358: bool) -> bool {
 /// Claude Code 2.1.358's option-vs-filename collision guard.
 /// Returns the first offending argument that matches an entry in `.` before an effective `--`.
 pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> {
+    grep_opt_guard_collision_in(std::path::Path::new("."), args)
+}
+
+fn grep_opt_guard_collision_in<'a>(dir: &std::path::Path, args: &[&'a str]) -> Option<&'a str> {
     let mut s_is_y = true;
     for &arg in args {
         if s_is_y && arg == "--" {
@@ -1674,9 +1678,10 @@ pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> 
         }
         if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
             let head = arg.split('/').next().unwrap_or(arg);
-            let check = format!("./{head}");
+            let check = dir.join(head);
+            let check_s = check.to_string_lossy();
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::lstat(sys::plain(&check).as_ptr(), &mut st) } == 0 {
+            if unsafe { libc::lstat(sys::plain(&check_s).as_ptr(), &mut st) } == 0 {
                 return Some(arg);
             }
             s_is_y = !rest.bytes().any(|b| !b"EFGHLPRchilnoqrsvwx".contains(&b));
@@ -1691,7 +1696,7 @@ pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> 
 /// any place, and flags from a list: no group of flags for which the two programs do not
 /// print the same.
 fn grep_args<'a>(args: &[&'a str], v358: bool) -> Option<GrepArgs<'a>> {
-    if args.iter().any(|a| matches_command_grep_case(a, v358)) {
+    if v358 && args.iter().any(|a| matches_command_grep_case(a, true)) {
         return None;
     }
     let mut a_ = GrepArgs {
@@ -1856,6 +1861,26 @@ fn search_ok(a: &GrepArgs) -> bool {
         .iter()
         .any(|f| f.starts_with('-') || f.contains(['$', '^']))
         || a.pattern_args.iter().any(|p| p.starts_with("-e^"))
+    {
+        return false;
+    }
+    // Recursive/filtered searches forwarded to BSD `command grep` ignore `.gitignore`,
+    // which diverges from ugrep/agent_grep (e.g. `grep -r -efoo-filter sub`).
+    if (a.recursive() || a.filtered())
+        && (a
+            .flag_args
+            .iter()
+            .chain(&a.pattern_args)
+            .any(|arg| matches_command_grep_case(arg, false))
+            || a.include
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--include={g}"), false))
+            || a.exclude
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--exclude={g}"), false))
+            || a.exclude_dir
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--exclude-dir={g}"), false)))
     {
         return false;
     }
@@ -6922,26 +6947,47 @@ mod tests {
         assert!(matches_command_grep_case("--fuzzy=1", true));
 
         // Option-collision state machine (`y--` breaks, `n--` continues, broken symlink, slash strip, UTF-8).
-        let prev_cwd = std::env::current_dir().unwrap();
-        let og_dir = temp_dir("opt-guard-sm");
-        std::fs::write(og_dir.join("-n"), "").unwrap();
-        std::fs::write(og_dir.join("-中文"), "").unwrap();
-        std::fs::create_dir_all(og_dir.join("-efoo")).unwrap();
-        let _ = std::os::unix::fs::symlink("/nonexistent-369-unit", og_dir.join("-c"));
-        std::env::set_current_dir(&og_dir).unwrap();
-        assert_eq!(grep_opt_guard_collision(&["--", "-n"]), None);
-        assert_eq!(grep_opt_guard_collision(&["-i", "--", "-n"]), None);
-        assert_eq!(grep_opt_guard_collision(&["-e", "--", "-n"]), Some("-n"));
+        // Tested directly against an isolated temp directory without mutating process cwd.
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let og_dir = CleanupDir(temp_dir("opt-guard-sm"));
+        std::fs::write(og_dir.0.join("-n"), "").unwrap();
+        std::fs::write(og_dir.0.join("-中文"), "").unwrap();
+        std::fs::create_dir_all(og_dir.0.join("-efoo")).unwrap();
+        let _ = std::os::unix::fs::symlink("/nonexistent-369-unit", og_dir.0.join("-c"));
+        assert_eq!(grep_opt_guard_collision_in(&og_dir.0, &["--", "-n"]), None);
         assert_eq!(
-            grep_opt_guard_collision(&["-e", "--", "hello", "--", "-n"]),
+            grep_opt_guard_collision_in(&og_dir.0, &["-i", "--", "-n"]),
             None
         );
-        assert_eq!(grep_opt_guard_collision(&["-c", "hello"]), Some("-c"));
-        assert_eq!(grep_opt_guard_collision(&["-efoo/bar"]), Some("-efoo/bar"));
-        assert_eq!(grep_opt_guard_collision(&["-中文"]), Some("-中文"));
-        assert_eq!(grep_opt_guard_collision(&["--", "-中文"]), None);
-        std::env::set_current_dir(&prev_cwd).unwrap();
-        let _ = std::fs::remove_dir_all(&og_dir);
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-e", "--", "-n"]),
+            Some("-n")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-e", "--", "hello", "--", "-n"]),
+            None
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-c", "hello"]),
+            Some("-c")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-efoo/bar"]),
+            Some("-efoo/bar")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-中文"]),
+            Some("-中文")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["--", "-中文"]),
+            None
+        );
 
         // `grep_run` paths: bad flags, alias+recursive, search_ok fail, real match
         let mut child = |_: &[String]| None;
