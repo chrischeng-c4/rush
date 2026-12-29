@@ -336,18 +336,35 @@ pub fn substitution_gate(argv: &[String]) -> Option<&'static str> {
 
 /// Attempt to run a proven `git` command in-process.
 /// Returns `None` to fall back transparently to real `git`, for `fallback::reason()`.
+#[cfg(test)]
 pub fn try_run_git(
     argv: &[String],
     cwd: &str,
     exported: &[(String, String)],
     temp: &[(String, String)],
 ) -> Option<GitExecResult> {
+    try_run_git_with_program(argv, cwd, exported, temp, None)
+}
+
+/// As [`try_run_git`], using the resolved `git_program` path to determine which system
+/// gitconfig layers apply for this invocation (issue 328).
+pub fn try_run_git_with_program(
+    argv: &[String],
+    cwd: &str,
+    exported: &[(String, String)],
+    temp: &[(String, String)],
+    git_program: Option<&Path>,
+) -> Option<GitExecResult> {
     stage("command");
     if argv.len() < 2 {
         return None;
     }
 
-    let env = EnvView { exported, temp };
+    let env = EnvView {
+        exported,
+        temp,
+        git_program,
+    };
     if gate(
         env.get("RUSH_EXTERNAL").as_deref() == Some("1"),
         "external-env",
@@ -584,6 +601,7 @@ mod tests {
         let env_view = EnvView {
             exported: &[],
             temp: &temp_env,
+            git_program: None,
         };
         assert!(GitRepo::discover(&non_repo, &env_view).unwrap().is_none());
         assert!(GitRepo::discover(&repo_dir.join(".git"), &env_view).is_err());
@@ -795,6 +813,7 @@ mod tests {
         let commit_env_view = EnvView {
             exported: &[],
             temp: &commit_env,
+            git_program: None,
         };
         let r = dispatch(
             "commit",
@@ -1513,6 +1532,7 @@ mod tests {
         let plain_view = EnvView {
             exported: &[],
             temp: &plain_env,
+            git_program: None,
         };
         let _ = dispatch(
             "commit",

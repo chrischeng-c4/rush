@@ -6,44 +6,110 @@
 //! `log.showSignature=true`, `core.quotePath=false`, unknown `GIT_*` env vars,
 //! risky `.gitattributes`, etc.).
 
-use crate::git::fallback::gate;
+use crate::git::fallback::{gate, stage};
 use crate::git::include::{Includes, Place, Target};
 use crate::git::values;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::ffi::CString;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+/// System gitconfig layers resolved for a specific `git` executable (issue 328).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemConfigPlan {
+    /// Apple built-in layer (`<dev>/usr/share/git-core/gitconfig`), loaded before the primary
+    /// system layer even when `GIT_CONFIG_SYSTEM` is empty or `/dev/null`.
+    pub builtin_layer: Option<PathBuf>,
+    /// Primary system config file used when `GIT_CONFIG_SYSTEM` is unset.
+    pub default_system: PathBuf,
+}
+
+/// Host filesystem hooks injected into system gitconfig resolution for deterministic unit tests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SystemConfigContext<'a> {
+    pub is_macos: bool,
+    pub xcode_select_link: &'a Path,
+    pub apple_dev_roots: &'a [&'a str],
+    pub homebrew_prefixes: &'a [&'a str],
+    pub allow_synthetic_apple: bool,
+    pub ignore_process_env: bool,
+}
+
+impl SystemConfigContext<'static> {
+    pub(crate) fn host(program: &Path) -> Self {
+        const APPLE_DEV_ROOTS: &[&str] = &["/Applications", "/Library/Developer"];
+        const HOMEBREW_PREFIXES: &[&str] = &["/opt/homebrew", "/usr/local"];
+        #[cfg(debug_assertions)]
+        let allow_synthetic_apple = std::env::var_os("RUSH_TEST_STANDARD_DIR")
+            .is_some_and(|dir| program.parent() == Some(Path::new(&dir)));
+        #[cfg(not(debug_assertions))]
+        let allow_synthetic_apple = {
+            let _ = program;
+            false
+        };
+        SystemConfigContext {
+            is_macos: cfg!(target_os = "macos"),
+            xcode_select_link: Path::new("/var/db/xcode_select_link"),
+            apple_dev_roots: APPLE_DEV_ROOTS,
+            homebrew_prefixes: HOMEBREW_PREFIXES,
+            allow_synthetic_apple,
+            ignore_process_env: false,
+        }
+    }
+}
 
 /// Environment lookup view over process env + shell exported vars + per-command temp vars.
 pub struct EnvView<'a> {
     pub exported: &'a [(String, String)],
     pub temp: &'a [(String, String)],
+    /// Resolved executable path of the `git` command being run (issue 328).
+    pub git_program: Option<&'a Path>,
 }
 
 impl<'a> EnvView<'a> {
-    pub fn get(&self, key: &str) -> Option<String> {
+    fn get_local(&self, key: &str) -> Option<String> {
         if let Some((_, v)) = self.temp.iter().rev().find(|(k, _)| k == key) {
             return Some(v.clone());
         }
         if let Some((_, v)) = self.exported.iter().rev().find(|(k, _)| k == key) {
             return Some(v.clone());
         }
-        std::env::var(key).ok()
+        None
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.get_local(key).or_else(|| std::env::var(key).ok())
     }
 
     /// Whether the shell no longer has a variable that picks the settings. `unset` removes a
     /// shell variable, but [`get`](Self::get) then still finds the one that rush was started
     /// with.
     pub fn has_unset_config_env(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        const NAMES: &[&str] = &[
+            "HOME",
+            "PWD",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "DEVELOPER_DIR",
+            "SDKROOT",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        const NAMES: &[&str] = &[
+            "HOME",
+            "PWD",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ];
         !self.exported.is_empty()
-            && [
-                "HOME",
-                "PWD",
-                "XDG_CONFIG_HOME",
-                "GIT_CONFIG_GLOBAL",
-                "GIT_CONFIG_SYSTEM",
-                "GIT_CONFIG_NOSYSTEM",
-            ]
-            .iter()
-            .any(|name| {
+            && NAMES.iter().any(|name| {
                 std::env::var_os(name).is_some()
                     && !self
                         .exported
@@ -172,6 +238,15 @@ impl GitConfig {
     /// As [`load`](Self::load), for the repository at `place`, which the conditions of
     /// `includeIf` ask about. Without it every such condition leaves the command to git.
     pub fn load_at(common_dir: &Path, env: &EnvView, place: Option<&Place>) -> Option<Self> {
+        Self::load_at_with_ctx(common_dir, env, place, None)
+    }
+
+    pub(crate) fn load_at_with_ctx(
+        common_dir: &Path,
+        env: &EnvView,
+        place: Option<&Place>,
+        ctx: Option<SystemConfigContext<'_>>,
+    ) -> Option<Self> {
         let mut includes = Includes::new(place, env);
         let mut cfg = GitConfig {
             file_mode: true,
@@ -187,23 +262,64 @@ impl GitConfig {
         };
 
         // 1. System config
-        let no_system = env
-            .get("GIT_CONFIG_NOSYSTEM")
-            .map(|v| parse_bool(&v).unwrap_or(!v.is_empty()))
-            .unwrap_or(false);
-        if !no_system {
-            if let Some(sys_path) = env.get("GIT_CONFIG_SYSTEM") {
+        let no_system = match lookup_env(env, ctx.as_ref(), "GIT_CONFIG_NOSYSTEM") {
+            Some(raw) => match parse_nosystem(&raw) {
+                Some(v) => v,
+                None => {
+                    stage("git-env");
+                    return None;
+                }
+            },
+            None => false,
+        };
+        if no_system {
+            // Even when skipping system config, keep macOS Apple shim env checks conservative.
+            let is_macos = ctx.map_or(cfg!(target_os = "macos"), |c| c.is_macos);
+            if is_macos && env.git_program == Some(Path::new("/usr/bin/git")) {
+                if lookup_env(env, ctx.as_ref(), "SDKROOT").is_some_and(|s| !s.is_empty()) {
+                    stage("git-env");
+                    return None;
+                }
+                if let Some(raw) =
+                    lookup_env(env, ctx.as_ref(), "DEVELOPER_DIR").filter(|s| !s.is_empty())
+                {
+                    let eff_ctx =
+                        ctx.unwrap_or_else(|| SystemConfigContext::host(Path::new("/usr/bin/git")));
+                    if resolve_explicit_apple_dev_dir(Path::new(&raw), &eff_ctx).is_none() {
+                        stage("git-env");
+                        return None;
+                    }
+                }
+            }
+        } else {
+            let plan = match env.git_program {
+                Some(program) => {
+                    let eff_ctx = ctx.unwrap_or_else(|| SystemConfigContext::host(program));
+                    match resolve_system_config_plan(program, env, &eff_ctx) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            stage(reason);
+                            return None;
+                        }
+                    }
+                }
+                None => SystemConfigPlan {
+                    builtin_layer: None,
+                    default_system: PathBuf::from("/etc/gitconfig"),
+                },
+            };
+            if let Some(builtin) = &plan.builtin_layer {
+                cfg.parse_optional_system_file(builtin, &mut includes)?;
+            }
+            if let Some(sys_path) = lookup_env(env, ctx.as_ref(), "GIT_CONFIG_SYSTEM") {
                 if relative(&sys_path) {
                     return None;
                 }
                 if !sys_path.is_empty() && sys_path != "/dev/null" {
-                    cfg.parse_file(Path::new(&sys_path), &mut includes)?;
+                    cfg.parse_optional_system_file(Path::new(&sys_path), &mut includes)?;
                 }
             } else {
-                let etc = Path::new("/etc/gitconfig");
-                if etc.exists() {
-                    cfg.parse_file(etc, &mut includes)?;
-                }
+                cfg.parse_optional_system_file(&plan.default_system, &mut includes)?;
             }
         }
 
@@ -260,6 +376,26 @@ impl GitConfig {
         }
 
         Some(cfg)
+    }
+
+    fn parse_optional_system_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
+        let bytes = match read_optional_regular_file(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Some(()),
+            Err(()) => {
+                stage("config-file");
+                return None;
+            }
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            stage("config-file");
+            return None;
+        };
+        let res = self.parse_text(text, Some((path, includes)));
+        if res.is_none() {
+            stage("config-file");
+        }
+        res
     }
 
     fn parse_optional_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
@@ -779,6 +915,365 @@ pub fn is_blank(c: char) -> bool {
     c.is_ascii() && c.is_whitespace()
 }
 
+fn lookup_env(env: &EnvView, ctx: Option<&SystemConfigContext<'_>>, key: &str) -> Option<String> {
+    if ctx.is_some_and(|c| c.ignore_process_env) {
+        env.get_local(key)
+    } else {
+        env.get(key)
+    }
+}
+
+/// Strict parser for `GIT_CONFIG_NOSYSTEM` matching Apple 2.54 / Homebrew 2.49 black-box facts.
+/// Leading-zero numbers are parsed as octal by Git (not all are errors: e.g. `08`/`09`/`-09`/`0009`
+/// exit 128, while valid octals like `07` may succeed), and `i32::MIN` (`-2147483648`) differs
+/// across versions (Homebrew 2.49.0 exits 128, Apple 2.54.0 exits 0). All are conservatively
+/// handed off to official `git`.
+pub(crate) fn parse_nosystem(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        s => {
+            let digits = s.strip_prefix('-').unwrap_or(s);
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            match s.parse::<i32>() {
+                Ok(n) if n != i32::MIN => Some(n != 0),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::stat(c.as_ptr(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && libc::access(c.as_ptr(), libc::X_OK) == 0
+    }
+}
+
+fn has_plist_header(path: &Path) -> bool {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .ok()
+        .is_some_and(|m| m.file_type().is_file())
+    {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let head = &buf[..n];
+    head.starts_with(b"<?xml") || head == b"bplist00"
+}
+
+fn is_xcode_app_shape(p: &Path) -> bool {
+    if p.file_name().and_then(|n| n.to_str()) != Some("Developer") {
+        return false;
+    }
+    let Some(contents) = p.parent() else {
+        return false;
+    };
+    if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return false;
+    }
+    let Some(app) = contents.parent() else {
+        return false;
+    };
+    app.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".app"))
+        && has_plist_header(&contents.join("Info.plist"))
+        && p.join("Toolchains/XcodeDefault.xctoolchain").is_dir()
+        && p.join("Platforms").is_dir()
+}
+
+fn is_under_apple_dev_roots(dev: &Path, roots: &[&str]) -> bool {
+    let Ok(canon_dev) = std::fs::canonicalize(dev) else {
+        return false;
+    };
+    roots.iter().any(|root_s| {
+        std::fs::canonicalize(root_s)
+            .ok()
+            .is_some_and(|canon_root| canon_dev.starts_with(&canon_root))
+    })
+}
+
+fn matches_selected_dev_dir(dev: &Path, xcode_select_link: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(xcode_select_link) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        xcode_select_link
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .join(target)
+    };
+    let Some(selected) = normalize_apple_dev_dir(&resolved) else {
+        return false;
+    };
+    matches!(
+        (std::fs::canonicalize(dev), std::fs::canonicalize(&selected)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> Option<PathBuf> {
+    let dev = normalize_apple_dev_dir(raw)?;
+    let canon_dev = std::fs::canonicalize(&dev).ok()?;
+    if is_under_apple_dev_roots(&canon_dev, ctx.apple_dev_roots)
+        || matches_selected_dev_dir(&canon_dev, ctx.xcode_select_link)
+    {
+        Some(canon_dev)
+    } else {
+        None
+    }
+}
+
+fn is_clt_shape(p: &Path) -> bool {
+    p == Path::new("/Library/Developer/CommandLineTools")
+}
+
+fn is_valid_apple_dev_dir(dev: &Path) -> bool {
+    if !dev.is_absolute() || !is_executable_regular_file(&dev.join("usr/bin/git")) {
+        return false;
+    }
+    is_xcode_app_shape(dev)
+        || is_clt_shape(dev)
+        || std::fs::canonicalize(dev)
+            .ok()
+            .is_some_and(|c| is_xcode_app_shape(&c) || is_clt_shape(&c))
+}
+
+fn normalize_apple_dev_dir(raw: &Path) -> Option<PathBuf> {
+    if !raw.is_absolute() {
+        return None;
+    }
+    if raw
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".app"))
+    {
+        let cand = raw.join("Contents/Developer");
+        return is_valid_apple_dev_dir(&cand).then_some(cand);
+    }
+    if is_valid_apple_dev_dir(raw) {
+        return Some(raw.to_path_buf());
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        if canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".app"))
+        {
+            let cand = canon.join("Contents/Developer");
+            return is_valid_apple_dev_dir(&cand).then_some(cand);
+        }
+    }
+    None
+}
+
+fn has_cellar_shape(rel: &Path) -> bool {
+    let comps: Vec<Component<'_>> = rel.components().collect();
+    matches!(
+        comps.as_slice(),
+        [
+            Component::Normal(ver),
+            Component::Normal(bin),
+            Component::Normal(git),
+        ] if !ver.is_empty() && *bin == "bin" && *git == "git"
+    )
+}
+
+fn is_confirmed_homebrew_git(program: &Path, prefix: &Path) -> bool {
+    if program != prefix.join("bin/git") {
+        return false;
+    }
+    let Ok(link_target) = std::fs::read_link(program) else {
+        return false;
+    };
+    if !is_executable_regular_file(program) {
+        return false;
+    }
+    let cellar_git = prefix.join("Cellar/git");
+    if let Ok(rel) = link_target
+        .strip_prefix("../Cellar/git")
+        .or_else(|_| link_target.strip_prefix(&cellar_git))
+    {
+        if has_cellar_shape(rel)
+            && std::fs::symlink_metadata(cellar_git.join(rel))
+                .ok()
+                .is_some_and(|m| m.file_type().is_file())
+        {
+            return true;
+        }
+    }
+    let (Ok(canon_prog), Ok(canon_cellar)) = (
+        std::fs::canonicalize(program),
+        std::fs::canonicalize(&cellar_git),
+    ) else {
+        return false;
+    };
+    canon_prog
+        .strip_prefix(&canon_cellar)
+        .ok()
+        .is_some_and(has_cellar_shape)
+}
+
+fn resolve_synthetic_apple_direct(program: &Path) -> Option<SystemConfigPlan> {
+    if program.file_name()? != "git" {
+        return None;
+    }
+    let bin_dir = program.parent()?;
+    if bin_dir.file_name()? != "bin" {
+        return None;
+    }
+    let usr_dir = bin_dir.parent()?;
+    if usr_dir.file_name()? != "usr" {
+        return None;
+    }
+    let is_apple_direct = |target: &Path| -> bool {
+        if target.file_name().and_then(|n| n.to_str()) != Some("git") {
+            return false;
+        }
+        let Some(t_bin) = target.parent() else {
+            return false;
+        };
+        if t_bin.file_name().and_then(|n| n.to_str()) != Some("bin") {
+            return false;
+        }
+        let Some(t_usr) = t_bin.parent() else {
+            return false;
+        };
+        if t_usr.file_name().and_then(|n| n.to_str()) != Some("usr") {
+            return false;
+        }
+        let Some(t_dev) = t_usr.parent() else {
+            return false;
+        };
+        is_valid_apple_dev_dir(t_dev)
+    };
+    let confirmed = std::fs::read_link(program)
+        .ok()
+        .map(|t| if t.is_absolute() { t } else { bin_dir.join(t) })
+        .is_some_and(|t| is_apple_direct(&t))
+        || std::fs::canonicalize(program)
+            .ok()
+            .is_some_and(|t| is_apple_direct(&t));
+    if !confirmed {
+        return None;
+    }
+    Some(SystemConfigPlan {
+        builtin_layer: Some(usr_dir.join("share/git-core/gitconfig")),
+        default_system: PathBuf::from("/etc/gitconfig"),
+    })
+}
+
+pub(crate) fn resolve_system_config_plan(
+    program: &Path,
+    env: &EnvView,
+    ctx: &SystemConfigContext<'_>,
+) -> Result<SystemConfigPlan, &'static str> {
+    if program == Path::new("/usr/bin/git") {
+        if !ctx.is_macos {
+            return Ok(SystemConfigPlan {
+                builtin_layer: None,
+                default_system: PathBuf::from("/etc/gitconfig"),
+            });
+        }
+        if lookup_env(env, Some(ctx), "SDKROOT").is_some_and(|s| !s.is_empty()) {
+            return Err("git-env");
+        }
+        let dev = if let Some(raw) =
+            lookup_env(env, Some(ctx), "DEVELOPER_DIR").filter(|s| !s.is_empty())
+        {
+            resolve_explicit_apple_dev_dir(Path::new(&raw), ctx).ok_or("git-env")?
+        } else {
+            let target = std::fs::read_link(ctx.xcode_select_link).map_err(|_| "config-file")?;
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                ctx.xcode_select_link
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .join(target)
+            };
+            normalize_apple_dev_dir(&resolved).ok_or("config-file")?
+        };
+        return Ok(SystemConfigPlan {
+            builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
+            default_system: PathBuf::from("/etc/gitconfig"),
+        });
+    }
+    for &prefix_str in ctx.homebrew_prefixes {
+        let prefix = Path::new(prefix_str);
+        if program == prefix.join("bin/git") {
+            return if is_confirmed_homebrew_git(program, prefix) {
+                Ok(SystemConfigPlan {
+                    builtin_layer: None,
+                    default_system: prefix.join("etc/gitconfig"),
+                })
+            } else {
+                Err("config-file")
+            };
+        }
+    }
+    if ctx.is_macos && ctx.allow_synthetic_apple {
+        if let Some(plan) = resolve_synthetic_apple_direct(program) {
+            return Ok(plan);
+        }
+    }
+    Err("config-file")
+}
+
+/// Opens a system config file once with `O_NONBLOCK | O_CLOEXEC`.
+/// Missing paths, `/dev/null`, and dangling symlinks return `Ok(None)`; directories, FIFOs,
+/// permission errors, symlink loops, and I/O errors return `Err(())`.
+fn read_optional_regular_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    if path == Path::new("/dev/null") {
+        return Ok(None);
+    }
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    if !file
+        .metadata()
+        .ok()
+        .is_some_and(|m| m.file_type().is_file())
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| ())?;
+    Ok(Some(bytes))
+}
+
 pub fn parse_bool(s: &str) -> Option<bool> {
     match s.trim_matches(is_blank).to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Some(true),
@@ -881,6 +1376,7 @@ mod tests {
         let env = EnvView {
             exported: &[("LANG".into(), "en_US.UTF-8".into())],
             temp: &[("GIT_AUTHOR_NAME".into(), "Alice".into())],
+            git_program: None,
         };
         assert!(env.is_utf8_locale());
         assert!(!env.has_unknown_git_env());
@@ -888,11 +1384,13 @@ mod tests {
         let env_bad = EnvView {
             exported: &[("GIT_CUSTOM_UNKNOWN".into(), "1".into())],
             temp: &[],
+            git_program: None,
         };
         assert!(env_bad.has_unknown_git_env());
         let env_bad_temp = EnvView {
             exported: &[],
             temp: &[("GIT_OTHER_UNKNOWN".into(), "1".into())],
+            git_program: None,
         };
         assert!(env_bad_temp.has_unknown_git_env());
 
@@ -1022,6 +1520,7 @@ bar
         let env_view = EnvView {
             exported: &[],
             temp: &env_pairs,
+            git_program: None,
         };
         let loaded = GitConfig::load(&common, &env_view).unwrap();
         assert_eq!(loaded.get("core.quotepath"), Some("true"));
@@ -1044,6 +1543,7 @@ bar
         let home_view = EnvView {
             exported: &[],
             temp: &home_only,
+            git_program: None,
         };
         let loaded2 = GitConfig::load(&common, &home_view).unwrap();
         assert_eq!(loaded2.get("custom.crlf"), Some("ab"));
@@ -1138,5 +1638,736 @@ bar
         assert!(all_cfg.has_log_config);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct UnitTempDir {
+        path: PathBuf,
+        restores: Vec<PathBuf>,
+    }
+
+    impl UnitTempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            for _ in 0..1000 {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let cand = base.join(format!("rush-cfg328-{}-{tag}-{n}", std::process::id()));
+                match std::fs::create_dir(&cand) {
+                    Ok(()) => {
+                        let path = std::fs::canonicalize(&cand).unwrap();
+                        return UnitTempDir {
+                            path,
+                            restores: Vec::new(),
+                        };
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir {}: {e}", cand.display()),
+                }
+            }
+            panic!("failed to allocate unique temp dir for {tag}");
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for p in &self.restores {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_exec(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn system_config_homebrew_synthetic_prefix_without_override() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mut tmp = UnitTempDir::new("brew-resolver");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+        let prefix = tmp.path.join("brew");
+        let cellar_git = prefix.join("Cellar/git/2.49.0/bin/git");
+        write_exec(&cellar_git);
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let brew_bin_git = prefix.join("bin/git");
+        symlink("../Cellar/git/2.49.0/bin/git", &brew_bin_git).unwrap();
+        let etc_cfg = prefix.join("etc/gitconfig");
+        std::fs::create_dir_all(etc_cfg.parent().unwrap()).unwrap();
+
+        let prefix_s = prefix.to_string_lossy().into_owned();
+        let prefixes = [prefix_s.as_str()];
+        let ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: Path::new("/no/such/xcode_select_link"),
+            apple_dev_roots: &[],
+            homebrew_prefixes: &prefixes,
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+        let base_env = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+        ];
+        let env = EnvView {
+            exported: &[],
+            temp: &base_env,
+            git_program: Some(&brew_bin_git),
+        };
+
+        // 1. Missing <prefix>/etc/gitconfig stays native with no builtin layer.
+        assert_eq!(
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            Ok(SystemConfigPlan {
+                builtin_layer: None,
+                default_system: etc_cfg.clone(),
+            })
+        );
+        assert!(GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_some());
+
+        // 2. Benign <prefix>/etc/gitconfig is selected and parsed without GIT_CONFIG_SYSTEM.
+        std::fs::write(&etc_cfg, "[user]\n\tname = Brew Prefix User\n").unwrap();
+        let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).unwrap();
+        assert_eq!(loaded.get("user.name"), Some("Brew Prefix User"));
+
+        // 3. core.abbrev and insteadOf in <prefix>/etc/gitconfig are read and flagged.
+        std::fs::write(
+            &etc_cfg,
+            "[core]\n\tabbrev = 12\n[url \"../rewritten.git\"]\n\tinsteadOf = ../orig.git\n",
+        )
+        .unwrap();
+        let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).unwrap();
+        assert!(loaded.has_core_abbrev);
+        assert_eq!(
+            loaded.get("url.../rewritten.git.insteadof"),
+            Some("../orig.git")
+        );
+
+        // 4. Unreadable (0o000), directory, and bad-syntax <prefix>/etc/gitconfig fail safely.
+        std::fs::set_permissions(&etc_cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tmp.restores.push(etc_cfg.clone());
+        stage("command");
+        assert!(GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-file");
+        std::fs::set_permissions(&etc_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tmp.restores.pop();
+
+        std::fs::remove_file(&etc_cfg).unwrap();
+        std::fs::create_dir(&etc_cfg).unwrap();
+        stage("command");
+        assert!(GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-file");
+        std::fs::remove_dir(&etc_cfg).unwrap();
+
+        std::fs::write(&etc_cfg, "[core\n").unwrap();
+        stage("command");
+        assert!(GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-file");
+        std::fs::remove_file(&etc_cfg).unwrap();
+
+        // 5. Unconfirmed copied binary and non-Cellar symlink both fail with config-file.
+        let other_bin = tmp.path.join("other-git");
+        write_exec(&other_bin);
+        std::fs::remove_file(&brew_bin_git).unwrap();
+        symlink(&other_bin, &brew_bin_git).unwrap();
+        assert_eq!(
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            Err("config-file")
+        );
+        std::fs::remove_file(&brew_bin_git).unwrap();
+        write_exec(&brew_bin_git);
+        assert_eq!(
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            Err("config-file")
+        );
+    }
+
+    #[test]
+    fn system_config_apple_synthetic_xcode_select_and_precedence() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("apple-resolver");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+
+        let dev = tmp.path.join("FakeXcode.app/Contents/Developer");
+        let direct_git = dev.join("usr/bin/git");
+        write_exec(&direct_git);
+        std::fs::write(
+            tmp.path.join("FakeXcode.app/Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+        std::fs::create_dir_all(dev.join("Platforms")).unwrap();
+        let builtin_cfg = dev.join("usr/share/git-core/gitconfig");
+        std::fs::create_dir_all(builtin_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &builtin_cfg,
+            "[core]\n\tabbrev = 12\n[user]\n\tname = Apple Builtin\n",
+        )
+        .unwrap();
+        let sys_override = tmp.path.join("sys-override.cfg");
+        std::fs::write(&sys_override, "[core]\n\tabbrev = 9\n").unwrap();
+        let xcode_link = tmp.path.join("xcode_select_link");
+        symlink(&dev, &xcode_link).unwrap();
+
+        // Synthetic invocation symlink inside `<tmp>/syn/usr/bin/git`.
+        let syn_git = tmp.path.join("syn/usr/bin/git");
+        let syn_cfg = tmp.path.join("syn/usr/share/git-core/gitconfig");
+        std::fs::create_dir_all(syn_git.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(syn_cfg.parent().unwrap()).unwrap();
+        symlink(&direct_git, &syn_git).unwrap();
+        std::fs::write(&syn_cfg, "[user]\n\tname = Synthetic Apple\n").unwrap();
+
+        let tmp_root_s = tmp.path.to_string_lossy().into_owned();
+        let apple_roots = [tmp_root_s.as_str()];
+        let ctx_no_syn = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: &xcode_link,
+            apple_dev_roots: &apple_roots,
+            homebrew_prefixes: &[],
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+        let ctx_syn = SystemConfigContext {
+            allow_synthetic_apple: true,
+            ..ctx_no_syn
+        };
+
+        // Two-layer precedence: empty and /dev/null keep Apple built-in layer.
+        for sys_val in ["", "/dev/null"] {
+            let vars = [
+                (
+                    "HOME".to_string(),
+                    tmp.path.join("home").to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path.join("xdg").to_string_lossy().into_owned(),
+                ),
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+                ("DEVELOPER_DIR".to_string(), String::new()),
+                ("SDKROOT".to_string(), String::new()),
+                ("GIT_CONFIG_SYSTEM".to_string(), sys_val.to_string()),
+            ];
+            let env = EnvView {
+                exported: &[],
+                temp: &vars,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            let cfg = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_no_syn)).unwrap();
+            assert_eq!(cfg.get("user.name"), Some("Apple Builtin"));
+            assert_eq!(cfg.get("core.abbrev"), Some("12"));
+        }
+
+        // Explicit GIT_CONFIG_SYSTEM overrides primary layer while keeping unset keys from Apple layer.
+        let vars_override = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                sys_override.to_string_lossy().into_owned(),
+            ),
+        ];
+        let env_override = EnvView {
+            exported: &[],
+            temp: &vars_override,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let cfg =
+            GitConfig::load_at_with_ctx(&common, &env_override, None, Some(ctx_no_syn)).unwrap();
+        assert_eq!(cfg.get("user.name"), Some("Apple Builtin"));
+        assert_eq!(cfg.get("core.abbrev"), Some("9"));
+
+        // GIT_CONFIG_NOSYSTEM parsing & skipping both layers.
+        for t in ["1", "true", "TRUE", "yes", "on", "2", "-1"] {
+            assert_eq!(parse_nosystem(t), Some(true), "{t}");
+        }
+        for f in ["", "0", "false", "no", "off"] {
+            assert_eq!(parse_nosystem(f), Some(false), "{f:?}");
+        }
+        for bad in [
+            "bogus",
+            "99999999999999",
+            "-2147483648",
+            "+1",
+            "08",
+            "09",
+            "-09",
+            "0009",
+            "00",
+            "07",
+            "-0",
+        ] {
+            assert_eq!(parse_nosystem(bad), None, "{bad}");
+            let vars = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), bad.to_string()),
+            ];
+            let env = EnvView {
+                exported: &[],
+                temp: &vars,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_no_syn)).is_none());
+            assert_eq!(crate::git::fallback::reason(), "git-env");
+        }
+        let vars_skip = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                sys_override.to_string_lossy().into_owned(),
+            ),
+        ];
+        let env_skip = EnvView {
+            exported: &[],
+            temp: &vars_skip,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let cfg = GitConfig::load_at_with_ctx(&common, &env_skip, None, Some(ctx_no_syn)).unwrap();
+        assert_eq!(cfg.get("user.name"), None);
+        assert_eq!(cfg.get("core.abbrev"), None);
+
+        // Invalid DEVELOPER_DIR and non-empty SDKROOT fail with git-env.
+        let bad_dev = tmp.path.join("not-a-dev-dir");
+        write_exec(&bad_dev.join("usr/bin/git"));
+        let vars_bad_dev = [
+            (
+                "DEVELOPER_DIR".to_string(),
+                bad_dev.to_string_lossy().into_owned(),
+            ),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env_bad_dev = EnvView {
+            exported: &[],
+            temp: &vars_bad_dev,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_bad_dev, &ctx_no_syn),
+            Err("git-env")
+        );
+        let vars_sdk = [(
+            "SDKROOT".to_string(),
+            tmp.path.join("no-sdk").to_string_lossy().into_owned(),
+        )];
+        let env_sdk = EnvView {
+            exported: &[],
+            temp: &vars_sdk,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_sdk, &ctx_no_syn),
+            Err("git-env")
+        );
+
+        // Broken xcode_select_link fails with config-file.
+        let broken_link = tmp.path.join("broken_xcode_select_link");
+        symlink(tmp.path.join("missing-dev"), &broken_link).unwrap();
+        let ctx_broken = SystemConfigContext {
+            xcode_select_link: &broken_link,
+            ..ctx_no_syn
+        };
+        let vars_plain = [
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env_plain = EnvView {
+            exported: &[],
+            temp: &vars_plain,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_broken),
+            Err("config-file")
+        );
+
+        // Missing xcode_select_link (ENOENT) must safely fall back without guessing CLT/Xcode.
+        let missing_link = tmp.path.join("no_such_xcode_select_link");
+        let ctx_missing = SystemConfigContext {
+            xcode_select_link: &missing_link,
+            ..ctx_no_syn
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_missing),
+            Err("config-file")
+        );
+
+        // DEVELOPER_DIR=<app> normalizes to <app>/Contents/Developer (with or without trailing slash).
+        let app_dir = tmp.path.join("FakeXcode.app");
+        for raw_app in [
+            app_dir.to_string_lossy().into_owned(),
+            format!("{}/", app_dir.display()),
+        ] {
+            let vars_app = [
+                (
+                    "HOME".to_string(),
+                    tmp.path.join("home").to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path.join("xdg").to_string_lossy().into_owned(),
+                ),
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+                ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+                ("DEVELOPER_DIR".to_string(), raw_app.clone()),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env_app = EnvView {
+                exported: &[],
+                temp: &vars_app,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            assert_eq!(
+                resolve_system_config_plan(Path::new("/usr/bin/git"), &env_app, &ctx_missing),
+                Ok(SystemConfigPlan {
+                    builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
+                    default_system: PathBuf::from("/etc/gitconfig"),
+                }),
+                "raw_app={raw_app}"
+            );
+            let cfg =
+                GitConfig::load_at_with_ctx(&common, &env_app, None, Some(ctx_missing)).unwrap();
+            assert_eq!(cfg.get("user.name"), Some("Apple Builtin"));
+            assert_eq!(cfg.get("core.abbrev"), Some("12"));
+        }
+
+        // Invalid <app> (missing Info.plist / usr/bin/git) fails with git-env, including under NOSYSTEM=1.
+        let broken_app = tmp.path.join("Broken.app");
+        std::fs::create_dir_all(broken_app.join("Contents/Developer")).unwrap();
+        for nosys in ["", "1"] {
+            let vars_broken_app = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), nosys.to_string()),
+                (
+                    "DEVELOPER_DIR".to_string(),
+                    broken_app.to_string_lossy().into_owned(),
+                ),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env_broken_app = EnvView {
+                exported: &[],
+                temp: &vars_broken_app,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(
+                GitConfig::load_at_with_ctx(&common, &env_broken_app, None, Some(ctx_missing))
+                    .is_none(),
+                "nosys={nosys:?}"
+            );
+            assert_eq!(crate::git::fallback::reason(), "git-env");
+        }
+
+        // Fake .app with empty Info.plist fails with git-env even inside apple_dev_roots & NOSYSTEM=1.
+        let empty_plist_app = tmp.path.join("EmptyPlist.app");
+        let empty_plist_dev = empty_plist_app.join("Contents/Developer");
+        write_exec(&empty_plist_dev.join("usr/bin/git"));
+        std::fs::write(empty_plist_app.join("Contents/Info.plist"), "").unwrap();
+        std::fs::create_dir_all(empty_plist_dev.join("Toolchains/XcodeDefault.xctoolchain"))
+            .unwrap();
+        std::fs::create_dir_all(empty_plist_dev.join("Platforms")).unwrap();
+        for nosys in ["", "1"] {
+            let vars_empty = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), nosys.to_string()),
+                (
+                    "DEVELOPER_DIR".to_string(),
+                    empty_plist_dev.to_string_lossy().into_owned(),
+                ),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env_empty = EnvView {
+                exported: &[],
+                temp: &vars_empty,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(
+                GitConfig::load_at_with_ctx(&common, &env_empty, None, Some(ctx_missing)).is_none(),
+                "empty plist nosys={nosys:?}"
+            );
+            assert_eq!(crate::git::fallback::reason(), "git-env");
+        }
+
+        // Valid .app outside apple_dev_roots is rejected unless it matches xcode_select_link.
+        let outside_app = tmp.path.join("Outside.app");
+        let outside_dev = outside_app.join("Contents/Developer");
+        write_exec(&outside_dev.join("usr/bin/git"));
+        std::fs::write(
+            outside_app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(outside_dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+        std::fs::create_dir_all(outside_dev.join("Platforms")).unwrap();
+        let outside_cfg = outside_dev.join("usr/share/git-core/gitconfig");
+        std::fs::create_dir_all(outside_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&outside_cfg, "[user]\n\tname = Selected Outside\n").unwrap();
+        let ctx_no_roots = SystemConfigContext {
+            apple_dev_roots: &[],
+            ..ctx_no_syn
+        };
+        for nosys in ["", "1"] {
+            let vars_out = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), nosys.to_string()),
+                (
+                    "DEVELOPER_DIR".to_string(),
+                    outside_dev.to_string_lossy().into_owned(),
+                ),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env_out = EnvView {
+                exported: &[],
+                temp: &vars_out,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(
+                GitConfig::load_at_with_ctx(&common, &env_out, None, Some(ctx_no_roots)).is_none(),
+                "outside untrusted nosys={nosys:?}"
+            );
+            assert_eq!(crate::git::fallback::reason(), "git-env");
+        }
+        let outside_link = tmp.path.join("outside_xcode_select_link");
+        symlink(&outside_dev, &outside_link).unwrap();
+        let ctx_outside_selected = SystemConfigContext {
+            xcode_select_link: &outside_link,
+            apple_dev_roots: &[],
+            ..ctx_no_syn
+        };
+        let vars_out_ok = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+            (
+                "DEVELOPER_DIR".to_string(),
+                outside_dev.to_string_lossy().into_owned(),
+            ),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env_out_ok = EnvView {
+            exported: &[],
+            temp: &vars_out_ok,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let cfg_out_ok =
+            GitConfig::load_at_with_ctx(&common, &env_out_ok, None, Some(ctx_outside_selected))
+                .unwrap();
+        assert_eq!(cfg_out_ok.get("user.name"), Some("Selected Outside"));
+
+        // Lexical traversal prefix (`<trusted_root>/../Outside.app/...`) that exists on disk
+        // and escapes outside `apple_dev_roots` must fail with git-env, including under NOSYSTEM=1;
+        // real symlink alias to a trusted Xcode still passes.
+        let trusted_sub = tmp.path.join("trusted-root");
+        std::fs::create_dir_all(&trusted_sub).unwrap();
+        let trusted_sub_s = trusted_sub.to_string_lossy().into_owned();
+        let ctx_sub = SystemConfigContext {
+            apple_dev_roots: &[trusted_sub_s.as_str()],
+            ..ctx_no_syn
+        };
+        let traversal_dev = format!(
+            "{}/../Outside.app/Contents/Developer",
+            trusted_sub.display()
+        );
+        for nosys in ["", "1"] {
+            let vars_trav = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), nosys.to_string()),
+                ("DEVELOPER_DIR".to_string(), traversal_dev.clone()),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env_trav = EnvView {
+                exported: &[],
+                temp: &vars_trav,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(
+                GitConfig::load_at_with_ctx(&common, &env_trav, None, Some(ctx_sub)).is_none(),
+                "traversal nosys={nosys:?}"
+            );
+            assert_eq!(crate::git::fallback::reason(), "git-env");
+        }
+        let trusted_alias = tmp.path.join("xcode-alias");
+        symlink(&app_dir, &trusted_alias).unwrap();
+        let vars_alias = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+            (
+                "DEVELOPER_DIR".to_string(),
+                trusted_alias.to_string_lossy().into_owned(),
+            ),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env_alias = EnvView {
+            exported: &[],
+            temp: &vars_alias,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let cfg_alias =
+            GitConfig::load_at_with_ctx(&common, &env_alias, None, Some(ctx_missing)).unwrap();
+        assert_eq!(cfg_alias.get("user.name"), Some("Apple Builtin"));
+
+        // Synthetic Apple direct usr/bin/git symlink resolves invocation path only when enabled.
+        let vars_syn = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+        ];
+        let env_syn = EnvView {
+            exported: &[],
+            temp: &vars_syn,
+            git_program: Some(&syn_git),
+        };
+        assert_eq!(
+            resolve_system_config_plan(&syn_git, &env_syn, &ctx_no_syn),
+            Err("config-file")
+        );
+        let loaded_syn =
+            GitConfig::load_at_with_ctx(&common, &env_syn, None, Some(ctx_syn)).unwrap();
+        assert_eq!(loaded_syn.get("user.name"), Some("Synthetic Apple"));
+    }
+
+    #[test]
+    fn system_config_linux_usr_bin_git_keeps_etc_gitconfig_only() {
+        let tmp = UnitTempDir::new("linux-resolver");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+        let sys_cfg = tmp.path.join("linux-sys.cfg");
+        std::fs::write(&sys_cfg, "[user]\n\tname = Linux Sys\n").unwrap();
+        let missing_link = tmp.path.join("no_xcode_select_link");
+        let ctx_linux = SystemConfigContext {
+            is_macos: false,
+            xcode_select_link: &missing_link,
+            apple_dev_roots: &[],
+            homebrew_prefixes: &[],
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+
+        let vars = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                sys_cfg.to_string_lossy().into_owned(),
+            ),
+            ("DEVELOPER_DIR".to_string(), "/no/such/dev".to_string()),
+            ("SDKROOT".to_string(), "/no/such/sdk".to_string()),
+        ];
+        let env = EnvView {
+            exported: &[],
+            temp: &vars,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env, &ctx_linux),
+            Ok(SystemConfigPlan {
+                builtin_layer: None,
+                default_system: PathBuf::from("/etc/gitconfig"),
+            })
+        );
+        let cfg = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_linux)).unwrap();
+        assert_eq!(cfg.get("user.name"), Some("Linux Sys"));
+
+        let vars_nosys = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                sys_cfg.to_string_lossy().into_owned(),
+            ),
+            ("DEVELOPER_DIR".to_string(), "/no/such/dev".to_string()),
+            ("SDKROOT".to_string(), "/no/such/sdk".to_string()),
+        ];
+        let env_nosys = EnvView {
+            exported: &[],
+            temp: &vars_nosys,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let cfg_nosys =
+            GitConfig::load_at_with_ctx(&common, &env_nosys, None, Some(ctx_linux)).unwrap();
+        assert_eq!(cfg_nosys.get("user.name"), None);
     }
 }
