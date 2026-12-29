@@ -391,8 +391,13 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
         );
         for locale in LOCALES {
             let _ = std::fs::remove_file(&trace_file);
+            let tmp_dir = home.join("tmp");
+            let daemon_dir = home.join("disabled-daemon");
+            std::fs::create_dir_all(&tmp_dir).unwrap();
             let env_vars = [
                 ("HOME", home.to_str().unwrap()),
+                ("TMPDIR", tmp_dir.to_str().unwrap()),
+                ("RUSH_DAEMON_DIR", daemon_dir.to_str().unwrap()),
                 ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
                 ("LC_ALL", *locale),
                 ("LANG", *locale),
@@ -452,8 +457,13 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
         cwd_file.display()
     );
     let _ = std::fs::remove_file(&trace_file);
+    let tmp_dir = home.join("tmp");
+    let daemon_dir = home.join("disabled-daemon");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
     let env_vars = [
         ("HOME", home.to_str().unwrap()),
+        ("TMPDIR", tmp_dir.to_str().unwrap()),
+        ("RUSH_DAEMON_DIR", daemon_dir.to_str().unwrap()),
         ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
     ];
     let r = run_in(&work, RUSH, &["--agent-prefix", &inv], None, &env_vars);

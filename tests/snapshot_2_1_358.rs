@@ -16,6 +16,7 @@ const ZSH: &str = "/bin/zsh";
 const LOCALES: &[&str] = &["C", "en_US.UTF-8"];
 
 const GREP_358: &str = include_str!("fixtures/claude_grep_function_v2.1.358.txt");
+const GREP_350: &str = include_str!("fixtures/claude_grep_function_v2.1.350.txt");
 const GREP_346: &str = include_str!("fixtures/claude_grep_function_v2.1.346.txt");
 const FIND_358: &str = include_str!("fixtures/claude_find_function_v2.1.358.txt");
 const FIND_OLD: &str = include_str!("fixtures/claude_find_function.txt");
@@ -117,8 +118,29 @@ fn route_of(trace: &str) -> &str {
         .unwrap_or("")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CmdResult {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    cwd: Option<Vec<u8>>,
+}
+
+struct RunOut {
+    res: CmdResult,
+    trace: String,
+}
+
+struct ExpectedLogs<'a> {
+    zsh: &'a [&'a str],
+    prefix: &'a [&'a str],
+    shim: &'a [&'a str],
+}
+
 struct Env {
-    fx: Fixture,
+    _fx: Fixture,
+    home: PathBuf,
+    tmp: PathBuf,
     snap: PathBuf,
     trash: PathBuf,
     daemon: PathBuf,
@@ -131,23 +153,27 @@ impl Env {
     fn new(name: &str) -> Self {
         let fx = Fixture::new(name);
         let d = &fx.dir;
-        let snap_dir = d.join("shell-snapshots");
+        let home = d.join("home");
+        let tmp = d.join("tmp");
+        let snap_dir = home.join("shell-snapshots");
         let trash = d.join("trash");
         let daemon = d.join("disabled-daemon");
         let shims = d.join("shims");
-        for p in [&snap_dir, &trash, &shims] {
+        for p in [&home, &tmp, &snap_dir, &trash, &shims] {
             fs::create_dir_all(p).unwrap();
         }
         let zsh_shim = shims.join("zsh");
         symlink(RUSH, &zsh_shim).unwrap();
         Self {
+            home,
+            tmp,
             snap: snap_dir.join("snapshot-zsh-358.sh"),
             trash,
             daemon,
             cwd_file: d.join("cwd"),
             trace_file: d.join("trace"),
             zsh_shim,
-            fx,
+            _fx: fx,
         }
     }
 
@@ -169,7 +195,7 @@ impl Env {
         cmd: &str,
         locale: &str,
         daemon_dir: &Path,
-    ) -> (Option<i32>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, String) {
+    ) -> RunOut {
         let _ = fs::remove_file(&self.cwd_file);
         let _ = fs::remove_file(&self.trace_file);
         let inv = format!(
@@ -184,9 +210,9 @@ impl Env {
             .args([flag, &inv])
             .current_dir(cwd)
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.fx.dir)
-            .env("ZDOTDIR", &self.fx.dir)
-            .env("TMPDIR", &self.fx.dir)
+            .env("HOME", &self.home)
+            .env("ZDOTDIR", &self.home)
+            .env("TMPDIR", &self.tmp)
             .env("PWD", cwd)
             .env("LC_ALL", locale)
             .env("LANG", locale)
@@ -197,42 +223,44 @@ impl Env {
             .output()
             .unwrap();
         let trace = fs::read_to_string(&self.trace_file).unwrap_or_default();
-        (
-            out.status.code(),
-            out.stdout,
-            out.stderr,
-            fs::read(&self.cwd_file).ok(),
+        RunOut {
+            res: CmdResult {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+                cwd: fs::read(&self.cwd_file).ok(),
+            },
             trace,
-        )
+        }
     }
 
     fn compare(&self, cwd: &Path, cmd: &str, expected_route: &str, locale: &str) -> String {
-        let (zc, zo, ze, zcwd, _) =
-            self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
+        let want = self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
         let mut last_trace = String::new();
         for (bin, flag) in [
             (Path::new(RUSH), "--agent-prefix"),
             (self.zsh_shim.as_path(), "-c"),
         ] {
-            let (rc, ro, re, rcwd, trace) = self.run_one(bin, flag, cwd, cmd, locale, &self.daemon);
+            let got = self.run_one(bin, flag, cwd, cmd, locale, &self.daemon);
             assert_eq!(
-                (rc, ro, re, rcwd),
-                (zc, zo.clone(), ze.clone(), zcwd.clone()),
-                "mismatch [{locale}] bin={} cmd={cmd:?} trace={trace:?}",
-                bin.display()
+                got.res,
+                want.res,
+                "mismatch [{locale}] bin={} cmd={cmd:?} trace={:?}",
+                bin.display(),
+                got.trace
             );
             assert_eq!(
-                route_of(&trace),
+                route_of(&got.trace),
                 expected_route,
-                "route mismatch [{locale}] bin={} cmd={cmd:?} trace={trace:?}",
-                bin.display()
+                "route mismatch [{locale}] bin={} cmd={cmd:?} trace={:?}",
+                bin.display(),
+                got.trace
             );
-            last_trace = trace;
+            last_trace = got.trace;
         }
         last_trace
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compare_with_log(
         &self,
         cwd: &Path,
@@ -240,38 +268,37 @@ impl Env {
         expected_route: &str,
         locale: &str,
         log_file: &Path,
-        want_zsh: &[&str],
-        want_prefix: &[&str],
-        want_shim: &[&str],
+        logs: ExpectedLogs<'_>,
     ) {
         let _ = fs::remove_file(log_file);
-        let (zc, zo, ze, zcwd, _) =
-            self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
+        let want = self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
         assert_eq!(
             read_log(log_file),
-            want_zsh,
+            logs.zsh,
             "zsh helper log mismatch [{locale}] cmd={cmd:?}"
         );
         for (bin, flag, want_log, entry) in [
-            (Path::new(RUSH), "--agent-prefix", want_prefix, "prefix"),
-            (self.zsh_shim.as_path(), "-c", want_shim, "zsh-shim"),
+            (Path::new(RUSH), "--agent-prefix", logs.prefix, "prefix"),
+            (self.zsh_shim.as_path(), "-c", logs.shim, "zsh-shim"),
         ] {
             let _ = fs::remove_file(log_file);
-            let (rc, ro, re, rcwd, trace) = self.run_one(bin, flag, cwd, cmd, locale, &self.daemon);
+            let got = self.run_one(bin, flag, cwd, cmd, locale, &self.daemon);
             assert_eq!(
-                (rc, ro, re, rcwd),
-                (zc, zo.clone(), ze.clone(), zcwd.clone()),
-                "mismatch [{locale}] entry={entry} cmd={cmd:?} trace={trace:?}"
+                got.res, want.res,
+                "mismatch [{locale}] entry={entry} cmd={cmd:?} trace={:?}",
+                got.trace
             );
             assert_eq!(
-                route_of(&trace),
+                route_of(&got.trace),
                 expected_route,
-                "route mismatch [{locale}] entry={entry} cmd={cmd:?} trace={trace:?}"
+                "route mismatch [{locale}] entry={entry} cmd={cmd:?} trace={:?}",
+                got.trace
             );
             assert_eq!(
                 read_log(log_file),
                 want_log,
-                "{entry} helper log mismatch [{locale}] cmd={cmd:?} trace={trace:?}"
+                "{entry} helper log mismatch [{locale}] cmd={cmd:?} trace={:?}",
+                got.trace
             );
         }
     }
@@ -280,11 +307,11 @@ impl Env {
 #[test]
 fn grep_hash_and_check_script_recognize_2_1_358_and_older() {
     let env = Env::new("hash-358");
-    let helper = env.fx.dir.join("helper");
+    let helper = env.home.join("helper");
     make_exec(&helper, &fake_multicall_script(None));
     let body = instantiate(
         GREP_358,
-        &env.fx.dir,
+        &env.home,
         "/nonexistent/claude",
         helper.to_str().unwrap(),
     );
@@ -292,7 +319,9 @@ fn grep_hash_and_check_script_recognize_2_1_358_and_older() {
 
     let out = common::isolated(&mut common::command(RUSH))
         .args(["--agent-grep-hash", env.snap.to_str().unwrap()])
-        .env("HOME", &env.fx.dir)
+        .env("HOME", &env.home)
+        .env("TMPDIR", &env.tmp)
+        .env("RUSH_DAEMON_DIR", &env.daemon)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -313,7 +342,9 @@ fn grep_hash_and_check_script_recognize_2_1_358_and_older() {
         let o = common::command(&script)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture))
             .env("RUSH", RUSH)
-            .env("HOME", &env.fx.dir)
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.tmp)
+            .env("RUSH_DAEMON_DIR", &env.daemon)
             .output()
             .unwrap();
         let s = String::from_utf8_lossy(&o.stdout);
@@ -325,12 +356,14 @@ fn grep_hash_and_check_script_recognize_2_1_358_and_older() {
     }
 
     // Mutated 2.1.358 must still report not known (exit 1)
-    let bad = env.fx.dir.join("mutated.sh");
+    let bad = env.home.join("mutated.sh");
     fs::write(&bad, body.replace("-*-decompress", "-*-otherflag")).unwrap();
     let o = common::command(&script)
         .arg(&bad)
         .env("RUSH", RUSH)
-        .env("HOME", &env.fx.dir)
+        .env("HOME", &env.home)
+        .env("TMPDIR", &env.tmp)
+        .env("RUSH_DAEMON_DIR", &env.daemon)
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
@@ -340,7 +373,7 @@ fn grep_hash_and_check_script_recognize_2_1_358_and_older() {
 #[test]
 fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     let env = Env::new("grep-opt-guard");
-    let work = env.fx.dir.join("work");
+    let work = env.home.join("work");
     let clean = work.join("clean");
     let dirty = work.join("dirty");
     fs::create_dir_all(work.join("-foo")).unwrap();
@@ -358,12 +391,12 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     fs::write(dirty.join("-n"), "").unwrap();
     fs::write(dirty.join("sample.txt"), "hello\nworld\n").unwrap();
 
-    let count_file = env.fx.dir.join("cat-count");
-    let helper = env.fx.dir.join("helper");
+    let count_file = env.tmp.join("cat-count");
+    let helper = env.home.join("helper");
     make_exec(&helper, &fake_multicall_script(None));
     let body358 = instantiate(
         GREP_358,
-        &env.fx.dir,
+        &env.home,
         "/nonexistent/claude",
         helper.to_str().unwrap(),
     );
@@ -404,7 +437,7 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     }
 
     // Fused pipeline path: collision error must not re-run upstream producer (verified per entry).
-    let fake_cat = env.fx.dir.join("mycat.sh");
+    let fake_cat = env.tmp.join("mycat.sh");
     make_exec(
         &fake_cat,
         &format!(
@@ -422,9 +455,11 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
         "rush",
         "C",
         &count_file,
-        &["cat"],
-        &["cat"],
-        &["cat"],
+        ExpectedLogs {
+            zsh: &["cat"],
+            prefix: &["cat"],
+            shim: &["cat"],
+        },
     );
 
     // Plain pipe with built-in cat (exercises fusion.rs plan_group bypass)
@@ -434,7 +469,7 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     // must NOT trigger 2.1.358's collision check, AND must preserve the 4 historical zsh fallbacks.
     let body346 = instantiate(
         GREP_346,
-        &env.fx.dir,
+        &env.home,
         "/nonexistent/claude",
         helper.to_str().unwrap(),
     );
@@ -455,22 +490,32 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
 #[test]
 fn grep_multibyte_utf8_dash_args_and_version_scoped_delegation() {
     let env = Env::new("grep-utf8-gating");
-    let work = env.fx.dir.join("work");
+    let work = env.home.join("work");
     let clean = work.join("clean_utf8");
-    fs::create_dir_all(&clean).unwrap();
-    let sample = "hello\n-中文\n-中文z\nfoo-fuzzy\nfoo-decompress\nfoo-hexdump\n";
+    fs::create_dir_all(clean.join("sub")).unwrap();
+    let sample = "hello\n-中文\n-中文z\nfoo-fuzzy\nfoo-filter\nfoo-pager\nfoo-view\nfoo-config\nfoo-decompress\nfoo-hexdump\n";
     fs::write(work.join("sample.txt"), sample).unwrap();
     fs::write(work.join("-中文"), "hello\n").unwrap();
     fs::write(clean.join("sample.txt"), sample).unwrap();
+    // Recursive `.gitignore` divergence fixture: BSD `command grep` ignores `.gitignore`
+    // and searches `sub/ign.txt`, while ugrep/agent_grep skips it.
+    fs::write(clean.join("sub/.gitignore"), "ign.txt\n").unwrap();
+    fs::write(clean.join("sub/ign.txt"), "foo-filter\n").unwrap();
+    fs::write(clean.join("sub/ok.txt"), "foo-filter\n").unwrap();
 
-    let helper = env.fx.dir.join("helper");
+    let helper = env.home.join("helper");
     make_exec(&helper, &fake_multicall_script(None));
 
-    // Both v2.1.346 and v2.1.358 must handle leading-dash multi-byte UTF-8 args without panicking.
-    for (label, tmpl) in [("v2.1.346", GREP_346), ("v2.1.358", GREP_358)] {
+    // All three known versions (2.1.346, 2.1.350, 2.1.358) must handle leading-dash
+    // multi-byte UTF-8 args (including `false && grep -- '-中文' sample.txt`) without panicking.
+    for (label, tmpl) in [
+        ("v2.1.346", GREP_346),
+        ("v2.1.350", GREP_350),
+        ("v2.1.358", GREP_358),
+    ] {
         let body = instantiate(
             tmpl,
-            &env.fx.dir,
+            &env.home,
             "/nonexistent/claude",
             helper.to_str().unwrap(),
         );
@@ -479,58 +524,62 @@ fn grep_multibyte_utf8_dash_args_and_version_scoped_delegation() {
             for dir in [&work, &clean] {
                 for cmd in [
                     "grep -- '-中文' sample.txt",
+                    "false && grep -- '-中文' sample.txt",
                     "grep -e '-中文' sample.txt",
                     "grep -e '-中文z' sample.txt",
                     "printf '%s\\n' '-中文' | grep -e '-中文'",
                     "printf '%s\\n' 'foo' | grep -- '-中文'",
                     "printf '%s\\n' '-中文' | grep -i -e '-中文'",
                 ] {
-                    let (zc, zo, ze, zcwd, _) =
-                        env.run_one(Path::new(ZSH), "-c", dir, cmd, locale, &env.daemon);
+                    let want = env.run_one(Path::new(ZSH), "-c", dir, cmd, locale, &env.daemon);
                     for (bin, flag) in [
                         (Path::new(RUSH), "--agent-prefix"),
                         (env.zsh_shim.as_path(), "-c"),
                     ] {
-                        let (rc, ro, re, rcwd, trace) =
-                            env.run_one(bin, flag, dir, cmd, locale, &env.daemon);
+                        let got = env.run_one(bin, flag, dir, cmd, locale, &env.daemon);
                         assert_eq!(
-                            (rc, ro, re, rcwd),
-                            (zc, zo.clone(), ze.clone(), zcwd.clone()),
-                            "{label} [{locale}] dir={} cmd={cmd:?} trace={trace:?}",
-                            dir.display()
+                            got.res,
+                            want.res,
+                            "{label} [{locale}] dir={} cmd={cmd:?} trace={:?}",
+                            dir.display(),
+                            got.trace
                         );
                     }
                 }
             }
             // Filename and multi-arg forms with leading-dash multi-byte UTF-8 name.
             for cmd in ["grep hello '-中文'", "grep -n hello sample.txt '-中文'"] {
-                let (zc, zo, ze, zcwd, _) =
-                    env.run_one(Path::new(ZSH), "-c", &work, cmd, locale, &env.daemon);
+                let want = env.run_one(Path::new(ZSH), "-c", &work, cmd, locale, &env.daemon);
                 for (bin, flag) in [
                     (Path::new(RUSH), "--agent-prefix"),
                     (env.zsh_shim.as_path(), "-c"),
                 ] {
-                    let (rc, ro, re, rcwd, trace) =
-                        env.run_one(bin, flag, &work, cmd, locale, &env.daemon);
+                    let got = env.run_one(bin, flag, &work, cmd, locale, &env.daemon);
                     assert_eq!(
-                        (rc, ro, re, rcwd),
-                        (zc, zo.clone(), ze.clone(), zcwd.clone()),
-                        "{label} [{locale}] cmd={cmd:?} trace={trace:?}"
+                        got.res, want.res,
+                        "{label} [{locale}] cmd={cmd:?} trace={:?}",
+                        got.trace
                     );
                 }
             }
-            // `-efoo-fuzzy` matches `-[!-]*[Zz]*` in BOTH v2.1.346 and v2.1.358.
-            env.compare(&clean, "grep -efoo-fuzzy sample.txt", "zsh", locale);
-            // The newly delegated 2.1.358 patterns without `-[!-]*[Zz]*` MUST stay in rush
-            // on v2.1.346 and delegate to zsh only on v2.1.358.
+            // Baseline (aba32d7c) kept all 8 single-file / --include forms in `rush` on
+            // v2.1.346 and v2.1.350; v2.1.358 stays conservatively in `zsh`.
             let expected_route = if label == "v2.1.358" { "zsh" } else { "rush" };
             for cmd in [
+                "grep -efoo-fuzzy sample.txt",
+                "grep -efoo-filter sample.txt",
+                "grep -efoo-pager sample.txt",
+                "grep -efoo-view sample.txt",
+                "grep -efoo-config sample.txt",
                 "grep --include=*-fuzzy hello .",
                 "grep -efoo-decompress sample.txt",
                 "grep -efoo-hexdump sample.txt",
             ] {
                 env.compare(&clean, cmd, expected_route, locale);
             }
+            // Recursive `.gitignore` counterexample MUST fall back to `zsh` on all versions
+            // so `sub/ign.txt` is searched just like BSD `command grep`.
+            env.compare(&clean, "grep -r -efoo-filter sub", "zsh", locale);
         }
     }
 }
@@ -538,7 +587,7 @@ fn grep_multibyte_utf8_dash_args_and_version_scoped_delegation() {
 #[test]
 fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
     let env = Env::new("find-358");
-    let home = &env.fx.dir;
+    let home = &env.home;
     for sub in [
         "Library/Containers",
         "Library/Group Containers",
@@ -555,7 +604,7 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
     fs::write(home.join("data/one file.json"), "{\"name\":\"alpha\"}\n").unwrap();
     fs::write(home.join("data/nested/中文.json"), "{\"name\":\"beta\"}\n").unwrap();
 
-    let count_file = home.join("bfs-count");
+    let count_file = env.tmp.join("bfs-count");
     let helper = home.join("helper");
     make_exec(&helper, &fake_bfs_recorder_script(&count_file));
     let grep_body = instantiate(
@@ -574,7 +623,7 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
 
     // 1. Guard must still block real `find ... -delete` before helper runs.
     let _ = fs::remove_file(&count_file);
-    let (bc, _, be, _, btrace) = env.run_one(
+    let blocked = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         home,
@@ -582,23 +631,24 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
         "C",
         &env.daemon,
     );
-    assert_ne!(bc, Some(0));
+    assert_ne!(blocked.res.code, Some(0));
     assert!(
-        btrace.starts_with("blocked\t"),
-        "expected guard block, got {btrace:?}"
+        blocked.trace.starts_with("blocked\t"),
+        "expected guard block, got {:?}",
+        blocked.trace
     );
     assert!(
         !count_file.exists(),
         "helper must not run on blocked find -delete"
     );
     assert!(home.join("data/one file.json").exists());
-    assert!(String::from_utf8_lossy(&be).contains("-delete"));
+    assert!(String::from_utf8_lossy(&blocked.res.stderr).contains("-delete"));
 
     // 2. Read-only pattern containing " -prune " and " -delete " passes guard and is rejected by 2.1.358 find.
     for _pass in 0..2 {
         let _ = fs::remove_file(&count_file);
         for locale in LOCALES {
-            let (rc, ro, re, _, trace) = env.run_one(
+            let got = env.run_one(
                 Path::new(RUSH),
                 "--agent-prefix",
                 home,
@@ -606,10 +656,10 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
                 locale,
                 &env.daemon,
             );
-            assert_eq!(route_of(&trace), "rush", "trace={trace:?}");
-            assert_eq!(rc, Some(2));
-            assert!(ro.is_empty());
-            assert_eq!(String::from_utf8_lossy(&re), PRUNE_DELETE_ERR);
+            assert_eq!(route_of(&got.trace), "rush", "trace={:?}", got.trace);
+            assert_eq!(got.res.code, Some(2));
+            assert!(got.res.stdout.is_empty());
+            assert_eq!(String::from_utf8_lossy(&got.res.stderr), PRUNE_DELETE_ERR);
             env.compare(
                 home,
                 "find data -name 'a -prune b -delete c'",
@@ -639,7 +689,7 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
     // 4. When helper is NOT executable, `else command find` runs and prune+delete rejection does NOT fire.
     fs::remove_file(&helper).unwrap();
     for locale in LOCALES {
-        let (rc, _, re, _, trace) = env.run_one(
+        let got = env.run_one(
             Path::new(RUSH),
             "--agent-prefix",
             home,
@@ -647,9 +697,9 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
             locale,
             &env.daemon,
         );
-        assert_eq!(route_of(&trace), "rush", "trace={trace:?}");
-        assert_eq!(rc, Some(0));
-        assert!(!String::from_utf8_lossy(&re).contains("does nothing with -delete"));
+        assert_eq!(route_of(&got.trace), "rush", "trace={:?}", got.trace);
+        assert_eq!(got.res.code, Some(0));
+        assert!(!String::from_utf8_lossy(&got.res.stderr).contains("does nothing with -delete"));
     }
 
     // 5. Old find wrapper must NOT reject `find data -name 'a -prune b -delete c'`.
@@ -667,9 +717,11 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
         "rush",
         "C",
         &count_file,
-        &["bfs"],
-        &["bfs"],
-        &["bfs"],
+        ExpectedLogs {
+            zsh: &["bfs"],
+            prefix: &["bfs"],
+            shim: &["bfs"],
+        },
     );
 
     // 6. Unknown / mutated 2.1.358 find and grep MUST fall back with `function not known`.
@@ -685,7 +737,7 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
 #[test]
 fn pipelines_special_filenames_and_no_rerun_with_2_1_358() {
     let env = Env::new("pipe-358");
-    let home = &env.fx.dir;
+    let home = &env.home;
     let work = home.join("work");
     for sub in ["data", "src/deep"] {
         fs::create_dir_all(work.join(sub)).unwrap();
@@ -696,7 +748,7 @@ fn pipelines_special_filenames_and_no_rerun_with_2_1_358() {
     fs::write(work.join("src/a.rs"), "TODO one\nalpha\n").unwrap();
     fs::write(work.join("src/deep/b.rs"), "TODO two\nalpha\n").unwrap();
 
-    let count_file = home.join("helper-count");
+    let count_file = env.tmp.join("helper-count");
     let helper = home.join("helper");
     make_exec(&helper, &fake_multicall_script(Some(&count_file)));
     let grep_body = instantiate(
@@ -722,9 +774,11 @@ fn pipelines_special_filenames_and_no_rerun_with_2_1_358() {
             "rush",
             locale,
             &count_file,
-            &["find", "grep"],
-            &["find"],
-            &["find"],
+            ExpectedLogs {
+                zsh: &["find", "grep"],
+                prefix: &["find"],
+                shim: &["find"],
+            },
         );
         env.compare(&work, "grep -l TODO src/**/*.rs | sort", "rush", locale);
         env.compare(&work, "grep '^alpha$' src/a.rs", "rush", locale);
@@ -764,10 +818,15 @@ fn start_daemon(dir: &Path, state: &Path) -> DaemonGuard {
     g
 }
 
-fn run_stats(dir: &Path, extra: &[&str]) -> String {
+fn run_stats(dir: &Path, tmp: &Path, extra: &[&str]) -> String {
     let mut args = vec!["stats", "--dir", dir.to_str().unwrap()];
     args.extend_from_slice(extra);
-    let out = common::command(RUSH).args(&args).output().unwrap();
+    let out = common::command(RUSH)
+        .env("TMPDIR", tmp)
+        .env("RUSH_DAEMON_DIR", dir)
+        .args(&args)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{args:?}: {:?}",
@@ -804,208 +863,93 @@ impl Drop for UniqueShortDir {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Int(i64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
+fn json_object_section<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":{{");
+    let rest = json
+        .split(&needle)
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing object {key} in: {json}"));
+    let end = rest
+        .find('}')
+        .unwrap_or_else(|| panic!("unterminated object {key} in: {json}"));
+    &rest[..end]
 }
 
-impl JsonVal {
-    fn parse(s: &str) -> Self {
-        let mut p = JsonParser {
-            b: s.as_bytes(),
-            i: 0,
-        };
-        let v = p.val();
-        p.ws();
-        assert_eq!(p.i, p.b.len(), "trailing JSON bytes in: {s}");
-        v
-    }
-
-    fn get(&self, key: &str) -> Option<&JsonVal> {
-        match self {
-            JsonVal::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_i64(&self) -> Option<i64> {
-        match self {
-            JsonVal::Int(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonVal::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            JsonVal::Arr(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
+fn json_u64(json: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let rest = json
+        .split(&needle)
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing key {key} in: {json}"));
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end]
+        .parse()
+        .unwrap_or_else(|e| panic!("bad u64 for {key} in {json}: {e}"))
 }
 
-struct JsonParser<'a> {
-    b: &'a [u8],
-    i: usize,
+fn json_str_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16).unwrap();
+                    out.push(char::from_u32(code).unwrap());
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
-impl JsonParser<'_> {
-    fn ws(&mut self) {
-        while self
-            .b
-            .get(self.i)
-            .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
-        {
-            self.i += 1;
-        }
+fn parse_top_fallbacks(json: &str) -> Vec<(String, u64)> {
+    let rest = json
+        .split("\"top_fallbacks\":[")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing top_fallbacks in: {json}"));
+    let end = rest
+        .find(']')
+        .unwrap_or_else(|| panic!("unterminated top_fallbacks in: {json}"));
+    let body = &rest[..end];
+    if body.is_empty() {
+        return Vec::new();
     }
-
-    fn val(&mut self) -> JsonVal {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut entries = Vec::new();
-                self.ws();
-                if self.b[self.i] == b'}' {
-                    self.i += 1;
-                    return JsonVal::Obj(entries);
+    body.split("},{")
+        .map(|item| {
+            let trimmed = item.trim_matches(|c| c == '{' || c == '}');
+            let reason_rest = trimmed
+                .split("\"reason\":\"")
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing reason in: {trimmed}"));
+            let mut r_end = 0;
+            let rb = reason_rest.as_bytes();
+            while r_end < rb.len() {
+                if rb[r_end] == b'\\' {
+                    r_end += 2;
+                    continue;
                 }
-                loop {
-                    self.ws();
-                    let k = self.str_raw();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    entries.push((k, v));
-                    self.ws();
-                    match self.b[self.i] {
-                        b',' => self.i += 1,
-                        b'}' => {
-                            self.i += 1;
-                            return JsonVal::Obj(entries);
-                        }
-                        other => panic!("unexpected byte {other} in JSON object"),
-                    }
+                if rb[r_end] == b'"' {
+                    break;
                 }
+                r_end += 1;
             }
-            b'[' => {
-                self.i += 1;
-                let mut items = Vec::new();
-                self.ws();
-                if self.b[self.i] == b']' {
-                    self.i += 1;
-                    return JsonVal::Arr(items);
-                }
-                loop {
-                    items.push(self.val());
-                    self.ws();
-                    match self.b[self.i] {
-                        b',' => self.i += 1,
-                        b']' => {
-                            self.i += 1;
-                            return JsonVal::Arr(items);
-                        }
-                        other => panic!("unexpected byte {other} in JSON array"),
-                    }
-                }
-            }
-            b'"' => JsonVal::Str(self.str_raw()),
-            b't' => {
-                assert!(self.b[self.i..].starts_with(b"true"));
-                self.i += 4;
-                JsonVal::Bool(true)
-            }
-            b'f' => {
-                assert!(self.b[self.i..].starts_with(b"false"));
-                self.i += 5;
-                JsonVal::Bool(false)
-            }
-            b'n' => {
-                assert!(self.b[self.i..].starts_with(b"null"));
-                self.i += 4;
-                JsonVal::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.b.get(self.i).is_some_and(|c| {
-                    c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E')
-                }) {
-                    self.i += 1;
-                }
-                let raw = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                if raw.contains(['.', 'e', 'E']) {
-                    JsonVal::Num(raw.parse().unwrap())
-                } else {
-                    JsonVal::Int(raw.parse().unwrap())
-                }
-            }
-        }
-    }
-
-    fn str_raw(&mut self) -> String {
-        assert_eq!(self.b[self.i], b'"');
-        self.i += 1;
-        let mut out = String::new();
-        loop {
-            let c = self.b[self.i];
-            self.i += 1;
-            match c {
-                b'"' => return out,
-                b'\\' => {
-                    let esc = self.b[self.i];
-                    self.i += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).unwrap();
-                            self.i += 4;
-                            let code = u32::from_str_radix(hex, 16).unwrap();
-                            out.push(char::from_u32(code).unwrap());
-                        }
-                        other => panic!("unexpected JSON escape {other}"),
-                    }
-                }
-                byte => out.push(byte as char),
-            }
-        }
-    }
-}
-
-fn fallback_pairs(json: &JsonVal) -> Vec<(String, i64)> {
-    json.get("top_fallbacks")
-        .and_then(JsonVal::as_arr)
-        .expect("top_fallbacks array missing")
-        .iter()
-        .map(|row| {
             (
-                row.get("reason")
-                    .and_then(JsonVal::as_str)
-                    .expect("reason missing")
-                    .to_string(),
-                row.get("count")
-                    .and_then(JsonVal::as_i64)
-                    .expect("count missing"),
+                json_str_unescape(&reason_rest[..r_end]),
+                json_u64(trimmed, "count"),
             )
         })
         .collect()
@@ -1020,13 +964,13 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     let s_known = short_root.path().join("sk");
 
     let env = Env::new("stats-358");
-    let home = &env.fx.dir;
+    let home = &env.home;
     fs::create_dir_all(home.join("work")).unwrap();
     fs::write(home.join("work/f.txt"), "hello\n").unwrap();
     let helper = home.join("helper");
     make_exec(&helper, &fake_multicall_script(None));
 
-    // 1. Unknown grep & find -> rush stats shows both `function not known` entries structurally
+    // 1. Unknown grep & find -> rush stats shows both `function not known` entries
     let unknown_grep = instantiate(
         GREP_358,
         home,
@@ -1044,7 +988,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     env.write_snap(&format!("{unknown_find}\n{unknown_grep}"));
 
     let _du = start_daemon(&d_unknown, &s_unknown);
-    let (_, _, _, _, t1) = env.run_one(
+    let t1 = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         &home.join("work"),
@@ -1052,7 +996,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
         "C",
         &d_unknown,
     );
-    let (_, _, _, _, t2) = env.run_one(
+    let t2 = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         &home.join("work"),
@@ -1060,38 +1004,26 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
         "C",
         &d_unknown,
     );
-    assert_eq!(route_of(&t1), "zsh");
-    assert_eq!(route_of(&t2), "zsh");
+    assert_eq!(route_of(&t1.trace), "zsh");
+    assert_eq!(route_of(&t2.trace), "zsh");
 
-    let mut u_json_raw = String::new();
+    let mut u_json = String::new();
     let mut u_human = String::new();
     for _ in 0..40 {
-        u_json_raw = run_stats(&d_unknown, &["--json"]);
-        let parsed = JsonVal::parse(&u_json_raw);
-        if parsed.get("total_calls").and_then(JsonVal::as_i64) == Some(2) {
-            u_human = run_stats(&d_unknown, &[]);
+        u_json = run_stats(&d_unknown, &env.tmp, &["--json"]);
+        if json_u64(&u_json, "total_calls") == 2 {
+            u_human = run_stats(&d_unknown, &env.tmp, &[]);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let u_json = JsonVal::parse(&u_json_raw);
-    assert_eq!(
-        u_json.get("total_calls").and_then(JsonVal::as_i64),
-        Some(2),
-        "unknown stats JSON: {u_json_raw}"
-    );
-    assert_eq!(
-        u_json.get("fallback_zsh_calls").and_then(JsonVal::as_i64),
-        Some(2)
-    );
-    assert_eq!(
-        u_json.get("rush_inproc_calls").and_then(JsonVal::as_i64),
-        Some(0)
-    );
-    let u_req = u_json.get("requests").expect("requests object missing");
-    assert_eq!(u_req.get("total").and_then(JsonVal::as_i64), Some(2));
-    assert_eq!(u_req.get("fallback").and_then(JsonVal::as_i64), Some(2));
-    let mut u_fbs = fallback_pairs(&u_json);
+    assert_eq!(json_u64(&u_json, "total_calls"), 2, "unknown: {u_json}");
+    assert_eq!(json_u64(&u_json, "fallback_zsh_calls"), 2);
+    assert_eq!(json_u64(&u_json, "rush_inproc_calls"), 0);
+    let u_req = json_object_section(&u_json, "requests");
+    assert_eq!(json_u64(u_req, "total"), 2);
+    assert_eq!(json_u64(u_req, "fallback"), 2);
+    let mut u_fbs = parse_top_fallbacks(&u_json);
     u_fbs.sort();
     assert_eq!(
         u_fbs,
@@ -1105,7 +1037,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
                 1
             ),
         ],
-        "unexpected unknown top_fallbacks: {u_json_raw}"
+        "unexpected unknown top_fallbacks: {u_json}"
     );
     assert!(
         u_human.contains("top fallbacks:")
@@ -1132,7 +1064,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     env.write_snap(&format!("{known_find}\n{known_grep}"));
 
     let _dk = start_daemon(&d_known, &s_known);
-    let (_, _, _, _, tk1) = env.run_one(
+    let tk1 = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         &home.join("work"),
@@ -1140,7 +1072,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
         "C",
         &d_known,
     );
-    let (_, _, _, _, tk2) = env.run_one(
+    let tk2 = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         &home.join("work"),
@@ -1148,7 +1080,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
         "C",
         &d_known,
     );
-    let (_, _, _, _, tk3) = env.run_one(
+    let tk3 = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
         &home.join("work"),
@@ -1156,49 +1088,38 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
         "C",
         &d_known,
     );
-    assert_eq!(route_of(&tk1), "rush");
-    assert_eq!(route_of(&tk2), "rush");
-    assert_eq!(route_of(&tk3), "zsh");
+    assert_eq!(route_of(&tk1.trace), "rush");
+    assert_eq!(route_of(&tk2.trace), "rush");
+    assert_eq!(route_of(&tk3.trace), "zsh");
 
-    let mut k_json_raw = String::new();
+    let mut k_json = String::new();
     let mut k_human = String::new();
     for _ in 0..40 {
-        k_json_raw = run_stats(&d_known, &["--json"]);
-        let parsed = JsonVal::parse(&k_json_raw);
-        if parsed.get("total_calls").and_then(JsonVal::as_i64) == Some(3)
-            && parsed.get("fallback_zsh_calls").and_then(JsonVal::as_i64) == Some(1)
-        {
-            k_human = run_stats(&d_known, &[]);
+        k_json = run_stats(&d_known, &env.tmp, &["--json"]);
+        if json_u64(&k_json, "total_calls") == 3 && json_u64(&k_json, "fallback_zsh_calls") == 1 {
+            k_human = run_stats(&d_known, &env.tmp, &[]);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let k_json = JsonVal::parse(&k_json_raw);
     assert_eq!(
-        k_json.get("total_calls").and_then(JsonVal::as_i64),
-        Some(3),
-        "known stats JSON did not record all 3 events: {k_json_raw}"
+        json_u64(&k_json, "total_calls"),
+        3,
+        "known stats JSON did not record all 3 events: {k_json}"
     );
-    let inproc = k_json
-        .get("rush_inproc_calls")
-        .and_then(JsonVal::as_i64)
-        .unwrap_or(0);
-    let ext = k_json
-        .get("rush_ext_calls")
-        .and_then(JsonVal::as_i64)
-        .unwrap_or(0);
-    assert_eq!(inproc + ext, 2, "expected 2 rush calls: {k_json_raw}");
     assert_eq!(
-        k_json.get("fallback_zsh_calls").and_then(JsonVal::as_i64),
-        Some(1)
+        json_u64(&k_json, "rush_inproc_calls") + json_u64(&k_json, "rush_ext_calls"),
+        2,
+        "expected 2 rush calls: {k_json}"
     );
-    let k_req = k_json.get("requests").expect("requests object missing");
-    assert_eq!(k_req.get("total").and_then(JsonVal::as_i64), Some(3));
-    assert_eq!(k_req.get("fallback").and_then(JsonVal::as_i64), Some(1));
+    assert_eq!(json_u64(&k_json, "fallback_zsh_calls"), 1);
+    let k_req = json_object_section(&k_json, "requests");
+    assert_eq!(json_u64(k_req, "total"), 3);
+    assert_eq!(json_u64(k_req, "fallback"), 1);
     assert_eq!(
-        fallback_pairs(&k_json),
+        parse_top_fallbacks(&k_json),
         vec![("`find' is an alias or a function of the snapshot".into(), 1)],
-        "unexpected known top_fallbacks: {k_json_raw}"
+        "unexpected known top_fallbacks: {k_json}"
     );
     assert!(
         k_human.contains("top fallbacks:")
@@ -1219,11 +1140,7 @@ fn real_claude_2_1_358_parity_when_installed() {
         return;
     };
     let env = Env::new("real-claude-358");
-    let home = env.fx.dir.join("home");
-    let tmp = env.fx.dir.join("tmp");
-    fs::create_dir_all(home.join("shell-snapshots")).unwrap();
-    fs::create_dir_all(&tmp).unwrap();
-    let real_snap = home.join("shell-snapshots/snapshot-zsh-358.sh");
+    let home = &env.home;
     for sub in [
         "Library/Containers",
         "Library/Group Containers",
@@ -1248,106 +1165,36 @@ fn real_claude_2_1_358_parity_when_installed() {
     fs::write(home.join("collision/f.txt"), "hello\n").unwrap();
 
     let claude_s = claude.to_str().unwrap();
-    let grep_body = instantiate(GREP_358, &home, "/nonexistent/claude", claude_s);
-    let find_body = instantiate(FIND_358, &home, "/nonexistent/claude", claude_s);
-    fs::write(
-        &real_snap,
-        format!(
-            "# Snapshot fixture\nunalias -a 2>/dev/null || true\n{find_body}\n{grep_body}\nexport PATH='/usr/bin:/bin'\n"
-        ),
-    )
-    .unwrap();
-    let env = Env {
-        snap: real_snap,
-        ..env
-    };
-    let compare_real = |cwd: &Path, cmd: &str, expected_route: &str, locale: &str| -> String {
-        let run = |bin: &Path, flag: &str| {
-            let _ = fs::remove_file(&env.cwd_file);
-            let _ = fs::remove_file(&env.trace_file);
-            let inv = format!(
-                "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL \
-                 NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && \
-                 eval {} < /dev/null && pwd -P >| {}",
-                quote(env.snap.to_str().unwrap()),
-                quote(cmd),
-                quote(env.cwd_file.to_str().unwrap())
-            );
-            let out = common::isolated(&mut common::command(bin))
-                .args([flag, &inv])
-                .current_dir(cwd)
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &home)
-                .env("ZDOTDIR", &home)
-                .env("TMPDIR", &tmp)
-                .env("PWD", cwd)
-                .env("LC_ALL", locale)
-                .env("LANG", locale)
-                .env("RUSH_TRASH_DIR", &env.trash)
-                .env("RUSH_DAEMON_DIR", &env.daemon)
-                .env("RUSH_AGENT_TRACE", &env.trace_file)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let trace = fs::read_to_string(&env.trace_file).unwrap_or_default();
-            (
-                out.status.code(),
-                out.stdout,
-                out.stderr,
-                fs::read(&env.cwd_file).ok(),
-                trace,
-            )
-        };
-        let (zc, zo, ze, zcwd, _) = run(Path::new(ZSH), "-c");
-        let mut last_trace = String::new();
-        for (bin, flag) in [
-            (Path::new(RUSH), "--agent-prefix"),
-            (env.zsh_shim.as_path(), "-c"),
-        ] {
-            let (rc, ro, re, rcwd, trace) = run(bin, flag);
-            assert_eq!(
-                (rc, ro, re, rcwd),
-                (zc, zo.clone(), ze.clone(), zcwd.clone()),
-                "mismatch [{locale}] bin={} cmd={cmd:?} trace={trace:?}",
-                bin.display()
-            );
-            assert_eq!(
-                route_of(&trace),
-                expected_route,
-                "route mismatch [{locale}] bin={} cmd={cmd:?} trace={trace:?}",
-                bin.display()
-            );
-            last_trace = trace;
-        }
-        last_trace
-    };
+    let grep_body = instantiate(GREP_358, home, "/nonexistent/claude", claude_s);
+    let find_body = instantiate(FIND_358, home, "/nonexistent/claude", claude_s);
+    env.write_snap(&format!("{find_body}\n{grep_body}"));
 
     let work = home.join("work");
     for locale in LOCALES {
-        compare_real(&work, "grep -c hello f.txt", "rush", locale);
-        compare_real(&work, "grep '^alpha$' src/a.rs", "rush", locale);
-        compare_real(
+        env.compare(&work, "grep -c hello f.txt", "rush", locale);
+        env.compare(&work, "grep '^alpha$' src/a.rs", "rush", locale);
+        env.compare(
             &work,
             "grep -n alpha src/a.rs src/deep/b.rs",
             "rush",
             locale,
         );
-        compare_real(&work, "grep -rn TODO src", "rush", locale);
-        compare_real(&work, "grep '^$' f.txt", "zsh", locale);
-        compare_real(
+        env.compare(&work, "grep -rn TODO src", "rush", locale);
+        env.compare(&work, "grep '^$' f.txt", "zsh", locale);
+        env.compare(
             &home.join("collision"),
             "grep -n hello f.txt",
             "rush",
             locale,
         );
-        compare_real(&work, "find . -name 'a -prune b -delete c'", "rush", locale);
-        compare_real(&home, "find . -maxdepth 3 -type f", "rush", locale);
-        let gt = compare_real(&home, "grep -r needle .", "rush", locale);
+        env.compare(&work, "find . -name 'a -prune b -delete c'", "rush", locale);
+        env.compare(home, "find . -maxdepth 3 -type f", "rush", locale);
+        let gt = env.compare(home, "grep -r needle .", "rush", locale);
         assert!(
             gt.contains("grep\tzsh: the home directory or a directory above it"),
             "expected home-dir delegation trace, got: {gt:?}"
         );
-        compare_real(
+        env.compare(
             &work,
             "find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | sort",
             "rush",
