@@ -6,11 +6,11 @@ mod common;
 
 use common::daemon::wait_for_reply;
 use common::{Fixture, RUSH};
+use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ZSH: &str = "/bin/zsh";
 const LOCALES: &[&str] = &["C", "en_US.UTF-8"];
@@ -45,16 +45,20 @@ fn make_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn fake_multicall_script(counter_file: Option<&Path>) -> String {
-    let count_line = match counter_file {
-        Some(p) => format!("printf '1\\n' >> {}\n", quote(p.to_str().unwrap())),
+fn fake_multicall_script(log_file: Option<&Path>) -> String {
+    let log_find = match log_file {
+        Some(p) => format!("printf 'find\\n' >> {}\n", quote(p.to_str().unwrap())),
+        None => String::new(),
+    };
+    let log_grep = match log_file {
+        Some(p) => format!("printf 'grep\\n' >> {}\n", quote(p.to_str().unwrap())),
         None => String::new(),
     };
     format!(
         r#"#!/bin/sh
-{count_line}case "$1" in
+case "$1" in
   -S)
-    [ "$2 $3 $4" = "dfs -regextype findutils-default" ] || exit 91
+    {log_find}[ "$2 $3 $4" = "dfs -regextype findutils-default" ] || exit 91
     shift 4
     while [ "$1" = "-exclude" ]; do
       shift
@@ -66,7 +70,7 @@ fn fake_multicall_script(counter_file: Option<&Path>) -> String {
     exec /usr/bin/find "$@"
     ;;
   -G)
-    [ "$2 $3 $4 $5" = "--ignore-files --hidden -I --encoding=UTF-8" ] || exit 92
+    {log_grep}[ "$2 $3 $4 $5" = "--ignore-files --hidden -I --encoding=UTF-8" ] || exit 92
     shift 11
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -87,7 +91,7 @@ esac
 fn fake_bfs_recorder_script(counter_file: &Path) -> String {
     format!(
         r#"#!/bin/sh
-printf '1\n' >> {}
+printf 'bfs\n' >> {}
 for a in "$@"; do
   printf '%s\n' "$a"
 done
@@ -95,6 +99,14 @@ exit 0
 "#,
         quote(counter_file.to_str().unwrap())
     )
+}
+
+fn read_log(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
 }
 
 fn route_of(trace: &str) -> &str {
@@ -219,6 +231,50 @@ impl Env {
         }
         last_trace
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_with_log(
+        &self,
+        cwd: &Path,
+        cmd: &str,
+        expected_route: &str,
+        locale: &str,
+        log_file: &Path,
+        want_zsh: &[&str],
+        want_prefix: &[&str],
+        want_shim: &[&str],
+    ) {
+        let _ = fs::remove_file(log_file);
+        let (zc, zo, ze, zcwd, _) =
+            self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
+        assert_eq!(
+            read_log(log_file),
+            want_zsh,
+            "zsh helper log mismatch [{locale}] cmd={cmd:?}"
+        );
+        for (bin, flag, want_log, entry) in [
+            (Path::new(RUSH), "--agent-prefix", want_prefix, "prefix"),
+            (self.zsh_shim.as_path(), "-c", want_shim, "zsh-shim"),
+        ] {
+            let _ = fs::remove_file(log_file);
+            let (rc, ro, re, rcwd, trace) = self.run_one(bin, flag, cwd, cmd, locale, &self.daemon);
+            assert_eq!(
+                (rc, ro, re, rcwd),
+                (zc, zo.clone(), ze.clone(), zcwd.clone()),
+                "mismatch [{locale}] entry={entry} cmd={cmd:?} trace={trace:?}"
+            );
+            assert_eq!(
+                route_of(&trace),
+                expected_route,
+                "route mismatch [{locale}] entry={entry} cmd={cmd:?} trace={trace:?}"
+            );
+            assert_eq!(
+                read_log(log_file),
+                want_log,
+                "{entry} helper log mismatch [{locale}] cmd={cmd:?} trace={trace:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -288,13 +344,15 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     let clean = work.join("clean");
     let dirty = work.join("dirty");
     fs::create_dir_all(work.join("-foo")).unwrap();
+    fs::create_dir_all(work.join("-efoo")).unwrap();
     fs::create_dir_all(&clean).unwrap();
     fs::create_dir_all(&dirty).unwrap();
 
-    for name in ["-n", "-r", "--include=x"] {
+    for name in ["-n", "-r", "--include=x", "-e"] {
         fs::write(work.join(name), "x\n").unwrap();
     }
     symlink("/nonexistent-target-369", work.join("-b")).unwrap();
+    symlink("/nonexistent-target-369", work.join("-c")).unwrap();
     fs::write(work.join("sample.txt"), "hello\nworld\n").unwrap();
     fs::write(clean.join("sample.txt"), "hello\nworld\n").unwrap();
     fs::write(dirty.join("-n"), "").unwrap();
@@ -315,6 +373,9 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     for _pass in 0..2 {
         for locale in LOCALES {
             env.compare(&work, "grep -n hello sample.txt", "rush", locale);
+            env.compare(&work, "grep -c hello sample.txt", "rush", locale);
+            env.compare(&work, "grep -e hello sample.txt", "rush", locale);
+            env.compare(&work, "grep -efoo/bar sample.txt", "rush", locale);
             env.compare(&work, "grep -i hello sample.txt", "rush", locale);
             env.compare(&work, "grep -in hello sample.txt", "rush", locale);
             env.compare(&work, "grep -- -n sample.txt", "zsh", locale);
@@ -342,13 +403,12 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
         }
     }
 
-    // Fused pipeline path: collision error must not re-run upstream producer.
-    let _ = fs::remove_file(&count_file);
+    // Fused pipeline path: collision error must not re-run upstream producer (verified per entry).
     let fake_cat = env.fx.dir.join("mycat.sh");
     make_exec(
         &fake_cat,
         &format!(
-            "#!/bin/sh\nprintf '1\\n' >> {}\nexec /bin/cat \"$@\"\n",
+            "#!/bin/sh\nprintf 'cat\\n' >> {}\nexec /bin/cat \"$@\"\n",
             quote(count_file.to_str().unwrap())
         ),
     );
@@ -356,15 +416,22 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
         "{} sample.txt | grep -n hello",
         quote(fake_cat.to_str().unwrap())
     );
-    env.compare(&work, &pipe_cmd, "rush", "C");
-    // 1 run by zsh reference + 1 run by --agent-prefix + 1 run by zsh shim = 3 total
-    let runs = fs::read_to_string(&count_file).unwrap().lines().count();
-    assert_eq!(runs, 3, "producer must run once per invocation, got {runs}");
+    env.compare_with_log(
+        &work,
+        &pipe_cmd,
+        "rush",
+        "C",
+        &count_file,
+        &["cat"],
+        &["cat"],
+        &["cat"],
+    );
 
     // Plain pipe with built-in cat (exercises fusion.rs plan_group bypass)
     env.compare(&work, "cat sample.txt | grep -n hello", "rush", "C");
 
-    // Old v2.1.346 snapshot in the exact same directory containing `-n` must NOT reject.
+    // Old v2.1.346 snapshot in the exact same directory containing `-n`, `-c`, `-e`, `-efoo`
+    // must NOT trigger 2.1.358's collision check, AND must preserve the 4 historical zsh fallbacks.
     let body346 = instantiate(
         GREP_346,
         &env.fx.dir,
@@ -373,22 +440,97 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     );
     env.write_snap(&body346);
     for locale in LOCALES {
-        let (rc, ro, re, _, trace) = env.run_one(
-            Path::new(RUSH),
-            "--agent-prefix",
-            &work,
-            "grep -n hello sample.txt",
-            locale,
-            &env.daemon,
+        env.compare(&work, "grep -n hello sample.txt", "rush", locale);
+        env.compare(&work, "grep -c hello sample.txt", "rush", locale);
+        env.compare(&work, "grep -e hello sample.txt", "rush", locale);
+        env.compare(&work, "grep -efoo/bar sample.txt", "rush", locale);
+        // Confirm all 4 fallbacks from ead8f91 already routed to zsh under v2.1.346.
+        env.compare(&work, "grep -- -n sample.txt", "zsh", locale);
+        env.compare(&work, "grep -e -n sample.txt", "zsh", locale);
+        env.compare(&work, "grep -b hello sample.txt", "zsh", locale);
+        env.compare(&work, "grep -foo/bar hello sample.txt", "zsh", locale);
+    }
+}
+
+#[test]
+fn grep_multibyte_utf8_dash_args_and_version_scoped_delegation() {
+    let env = Env::new("grep-utf8-gating");
+    let work = env.fx.dir.join("work");
+    let clean = work.join("clean_utf8");
+    fs::create_dir_all(&clean).unwrap();
+    let sample = "hello\n-中文\n-中文z\nfoo-fuzzy\nfoo-decompress\nfoo-hexdump\n";
+    fs::write(work.join("sample.txt"), sample).unwrap();
+    fs::write(work.join("-中文"), "hello\n").unwrap();
+    fs::write(clean.join("sample.txt"), sample).unwrap();
+
+    let helper = env.fx.dir.join("helper");
+    make_exec(&helper, &fake_multicall_script(None));
+
+    // Both v2.1.346 and v2.1.358 must handle leading-dash multi-byte UTF-8 args without panicking.
+    for (label, tmpl) in [("v2.1.346", GREP_346), ("v2.1.358", GREP_358)] {
+        let body = instantiate(
+            tmpl,
+            &env.fx.dir,
+            "/nonexistent/claude",
+            helper.to_str().unwrap(),
         );
-        assert_eq!(route_of(&trace), "rush", "v2.1.346 trace={trace:?}");
-        assert_eq!(rc, Some(0));
-        assert_eq!(ro, b"1:hello\n");
-        assert!(
-            re.is_empty(),
-            "unexpected stderr: {:?}",
-            String::from_utf8_lossy(&re)
-        );
+        env.write_snap(&body);
+        for locale in LOCALES {
+            for dir in [&work, &clean] {
+                for cmd in [
+                    "grep -- '-中文' sample.txt",
+                    "grep -e '-中文' sample.txt",
+                    "grep -e '-中文z' sample.txt",
+                    "printf '%s\\n' '-中文' | grep -e '-中文'",
+                    "printf '%s\\n' 'foo' | grep -- '-中文'",
+                    "printf '%s\\n' '-中文' | grep -i -e '-中文'",
+                ] {
+                    let (zc, zo, ze, zcwd, _) =
+                        env.run_one(Path::new(ZSH), "-c", dir, cmd, locale, &env.daemon);
+                    for (bin, flag) in [
+                        (Path::new(RUSH), "--agent-prefix"),
+                        (env.zsh_shim.as_path(), "-c"),
+                    ] {
+                        let (rc, ro, re, rcwd, trace) =
+                            env.run_one(bin, flag, dir, cmd, locale, &env.daemon);
+                        assert_eq!(
+                            (rc, ro, re, rcwd),
+                            (zc, zo.clone(), ze.clone(), zcwd.clone()),
+                            "{label} [{locale}] dir={} cmd={cmd:?} trace={trace:?}",
+                            dir.display()
+                        );
+                    }
+                }
+            }
+            // Filename and multi-arg forms with leading-dash multi-byte UTF-8 name.
+            for cmd in ["grep hello '-中文'", "grep -n hello sample.txt '-中文'"] {
+                let (zc, zo, ze, zcwd, _) =
+                    env.run_one(Path::new(ZSH), "-c", &work, cmd, locale, &env.daemon);
+                for (bin, flag) in [
+                    (Path::new(RUSH), "--agent-prefix"),
+                    (env.zsh_shim.as_path(), "-c"),
+                ] {
+                    let (rc, ro, re, rcwd, trace) =
+                        env.run_one(bin, flag, &work, cmd, locale, &env.daemon);
+                    assert_eq!(
+                        (rc, ro, re, rcwd),
+                        (zc, zo.clone(), ze.clone(), zcwd.clone()),
+                        "{label} [{locale}] cmd={cmd:?} trace={trace:?}"
+                    );
+                }
+            }
+            // The 5 newly delegated 2.1.358 command-grep patterns MUST stay in rush on v2.1.346
+            // and delegate to zsh only on v2.1.358.
+            let expected_route = if label == "v2.1.358" { "zsh" } else { "rush" };
+            for cmd in [
+                "grep -efoo-fuzzy sample.txt",
+                "grep --include=*-fuzzy hello .",
+                "grep -efoo-decompress sample.txt",
+                "grep -efoo-hexdump sample.txt",
+            ] {
+                env.compare(&clean, cmd, expected_route, locale);
+            }
+        }
     }
 }
 
@@ -518,9 +660,16 @@ fn find_2_1_358_prune_delete_guard_exclusions_and_old_regression() {
         helper.to_str().unwrap(),
     );
     env.write_snap(&old_find_body);
-    let _ = fs::remove_file(&count_file);
-    env.compare(home, "find data -name 'a -prune b -delete c'", "rush", "C");
-    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 3);
+    env.compare_with_log(
+        home,
+        "find data -name 'a -prune b -delete c'",
+        "rush",
+        "C",
+        &count_file,
+        &["bfs"],
+        &["bfs"],
+        &["bfs"],
+    );
 
     // 6. Unknown / mutated 2.1.358 find and grep MUST fall back with `function not known`.
     let mut_find = find_body.replace("-S dfs", "-S bfs");
@@ -566,15 +715,16 @@ fn pipelines_special_filenames_and_no_rerun_with_2_1_358() {
     ));
 
     for locale in LOCALES {
-        let _ = fs::remove_file(&count_file);
-        env.compare(
+        env.compare_with_log(
             &work,
             "find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | sort",
             "rush",
             locale,
+            &count_file,
+            &["find", "grep"],
+            &["find"],
+            &["find"],
         );
-        // zsh calls helper twice (find + grep); rush --agent-prefix and zsh-shim call it once each (find only).
-        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 4);
         env.compare(&work, "grep -l TODO src/**/*.rs | sort", "rush", locale);
         env.compare(&work, "grep '^alpha$' src/a.rs", "rush", locale);
         env.compare(
@@ -625,16 +775,248 @@ fn run_stats(dir: &Path, extra: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+extern "C" {
+    fn mkdtemp(template: *mut std::os::raw::c_char) -> *mut std::os::raw::c_char;
+}
+
+/// Atomically creates a unique 0700 directory under `/tmp` and only removes that directory.
+struct UniqueShortDir(PathBuf);
+
+impl UniqueShortDir {
+    fn new(prefix: &str) -> Self {
+        let tmpl = CString::new(format!("/tmp/{prefix}-XXXXXX")).unwrap();
+        let mut buf = tmpl.into_bytes_with_nul();
+        let ptr = unsafe { mkdtemp(buf.as_mut_ptr() as *mut std::os::raw::c_char) };
+        assert!(!ptr.is_null(), "mkdtemp failed");
+        let path_s = std::str::from_utf8(&buf[..buf.len() - 1]).unwrap();
+        Self(PathBuf::from(path_s))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for UniqueShortDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn parse(s: &str) -> Self {
+        let mut p = JsonParser {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        let v = p.val();
+        p.ws();
+        assert_eq!(p.i, p.b.len(), "trailing JSON bytes in: {s}");
+        v
+    }
+
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonVal::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self
+            .b
+            .get(self.i)
+            .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            self.i += 1;
+        }
+    }
+
+    fn val(&mut self) -> JsonVal {
+        self.ws();
+        match self.b[self.i] {
+            b'{' => {
+                self.i += 1;
+                let mut entries = Vec::new();
+                self.ws();
+                if self.b[self.i] == b'}' {
+                    self.i += 1;
+                    return JsonVal::Obj(entries);
+                }
+                loop {
+                    self.ws();
+                    let k = self.str_raw();
+                    self.ws();
+                    assert_eq!(self.b[self.i], b':');
+                    self.i += 1;
+                    let v = self.val();
+                    entries.push((k, v));
+                    self.ws();
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            return JsonVal::Obj(entries);
+                        }
+                        other => panic!("unexpected byte {other} in JSON object"),
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.b[self.i] == b']' {
+                    self.i += 1;
+                    return JsonVal::Arr(items);
+                }
+                loop {
+                    items.push(self.val());
+                    self.ws();
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            return JsonVal::Arr(items);
+                        }
+                        other => panic!("unexpected byte {other} in JSON array"),
+                    }
+                }
+            }
+            b'"' => JsonVal::Str(self.str_raw()),
+            b't' => {
+                assert!(self.b[self.i..].starts_with(b"true"));
+                self.i += 4;
+                JsonVal::Bool(true)
+            }
+            b'f' => {
+                assert!(self.b[self.i..].starts_with(b"false"));
+                self.i += 5;
+                JsonVal::Bool(false)
+            }
+            b'n' => {
+                assert!(self.b[self.i..].starts_with(b"null"));
+                self.i += 4;
+                JsonVal::Null
+            }
+            _ => {
+                let start = self.i;
+                while self.b.get(self.i).is_some_and(|c| {
+                    c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E')
+                }) {
+                    self.i += 1;
+                }
+                let raw = std::str::from_utf8(&self.b[start..self.i]).unwrap();
+                if raw.contains(['.', 'e', 'E']) {
+                    JsonVal::Num(raw.parse().unwrap())
+                } else {
+                    JsonVal::Int(raw.parse().unwrap())
+                }
+            }
+        }
+    }
+
+    fn str_raw(&mut self) -> String {
+        assert_eq!(self.b[self.i], b'"');
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let c = self.b[self.i];
+            self.i += 1;
+            match c {
+                b'"' => return out,
+                b'\\' => {
+                    let esc = self.b[self.i];
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).unwrap();
+                            self.i += 4;
+                            let code = u32::from_str_radix(hex, 16).unwrap();
+                            out.push(char::from_u32(code).unwrap());
+                        }
+                        other => panic!("unexpected JSON escape {other}"),
+                    }
+                }
+                byte => out.push(byte as char),
+            }
+        }
+    }
+}
+
+fn fallback_pairs(json: &JsonVal) -> Vec<(String, i64)> {
+    json.get("top_fallbacks")
+        .and_then(JsonVal::as_arr)
+        .expect("top_fallbacks array missing")
+        .iter()
+        .map(|row| {
+            (
+                row.get("reason")
+                    .and_then(JsonVal::as_str)
+                    .expect("reason missing")
+                    .to_string(),
+                row.get("count")
+                    .and_then(JsonVal::as_i64)
+                    .expect("count missing"),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let short_root = PathBuf::from(format!("/tmp/r369s-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&short_root);
-    let d_unknown = short_root.join("du");
-    let s_unknown = short_root.join("su");
-    let d_known = short_root.join("dk");
-    let s_known = short_root.join("sk");
+    let short_root = UniqueShortDir::new("r369s");
+    let d_unknown = short_root.path().join("du");
+    let s_unknown = short_root.path().join("su");
+    let d_known = short_root.path().join("dk");
+    let s_known = short_root.path().join("sk");
 
     let env = Env::new("stats-358");
     let home = &env.fx.dir;
@@ -643,7 +1025,7 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     let helper = home.join("helper");
     make_exec(&helper, &fake_multicall_script(None));
 
-    // 1. Unknown grep & find -> rush stats shows `function not known`
+    // 1. Unknown grep & find -> rush stats shows both `function not known` entries structurally
     let unknown_grep = instantiate(
         GREP_358,
         home,
@@ -680,30 +1062,60 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     assert_eq!(route_of(&t1), "zsh");
     assert_eq!(route_of(&t2), "zsh");
 
-    let mut human = String::new();
-    let mut json = String::new();
+    let mut u_json_raw = String::new();
+    let mut u_human = String::new();
     for _ in 0..40 {
-        human = run_stats(&d_unknown, &[]);
-        json = run_stats(&d_unknown, &["--json"]);
-        if human.contains("`grep'") && human.contains("`find'") {
+        u_json_raw = run_stats(&d_unknown, &["--json"]);
+        let parsed = JsonVal::parse(&u_json_raw);
+        if parsed.get("total_calls").and_then(JsonVal::as_i64) == Some(2) {
+            u_human = run_stats(&d_unknown, &[]);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        human.contains("top fallbacks:") && human.contains("function not known"),
-        "stats human missing unknown function: {human}"
+    let u_json = JsonVal::parse(&u_json_raw);
+    assert_eq!(
+        u_json.get("total_calls").and_then(JsonVal::as_i64),
+        Some(2),
+        "unknown stats JSON: {u_json_raw}"
+    );
+    assert_eq!(
+        u_json.get("fallback_zsh_calls").and_then(JsonVal::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        u_json.get("rush_inproc_calls").and_then(JsonVal::as_i64),
+        Some(0)
+    );
+    let u_req = u_json.get("requests").expect("requests object missing");
+    assert_eq!(u_req.get("total").and_then(JsonVal::as_i64), Some(2));
+    assert_eq!(u_req.get("fallback").and_then(JsonVal::as_i64), Some(2));
+    let mut u_fbs = fallback_pairs(&u_json);
+    u_fbs.sort();
+    assert_eq!(
+        u_fbs,
+        vec![
+            (
+                "`find' is an alias or a function of the snapshot: function not known".into(),
+                1
+            ),
+            (
+                "`grep' is an alias or a function of the snapshot: function not known".into(),
+                1
+            ),
+        ],
+        "unexpected unknown top_fallbacks: {u_json_raw}"
     );
     assert!(
-        json.contains("`grep' is an alias or a function of the snapshot: function not known"),
-        "stats json missing grep reason: {json}"
-    );
-    assert!(
-        json.contains("`find' is an alias or a function of the snapshot: function not known"),
-        "stats json missing find reason: {json}"
+        u_human.contains("top fallbacks:")
+            && u_human
+                .contains("`grep' is an alias or a function of the snapshot: function not known")
+            && u_human
+                .contains("`find' is an alias or a function of the snapshot: function not known"),
+        "stats human missing unknown functions: {u_human}"
     );
 
-    // 2. Known 2.1.358 grep & find -> no `function not known`, even for unsupported find predicate
+    // 2. Known 2.1.358 grep & find -> verify all 3 events arrived, including the 1 expected fallback
     let known_grep = instantiate(
         GREP_358,
         home,
@@ -747,19 +1159,52 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
     assert_eq!(route_of(&tk2), "rush");
     assert_eq!(route_of(&tk3), "zsh");
 
-    let mut known_json = String::new();
+    let mut k_json_raw = String::new();
+    let mut k_human = String::new();
     for _ in 0..40 {
-        known_json = run_stats(&d_known, &["--json"]);
-        if known_json.contains("\"fallback_zsh_calls\":1") {
+        k_json_raw = run_stats(&d_known, &["--json"]);
+        let parsed = JsonVal::parse(&k_json_raw);
+        if parsed.get("total_calls").and_then(JsonVal::as_i64) == Some(3)
+            && parsed.get("fallback_zsh_calls").and_then(JsonVal::as_i64) == Some(1)
+        {
+            k_human = run_stats(&d_known, &[]);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        !known_json.contains("function not known"),
-        "known 2.1.358 must not record `function not known`: {known_json}"
+    let k_json = JsonVal::parse(&k_json_raw);
+    assert_eq!(
+        k_json.get("total_calls").and_then(JsonVal::as_i64),
+        Some(3),
+        "known stats JSON did not record all 3 events: {k_json_raw}"
     );
-    let _ = fs::remove_dir_all(&short_root);
+    let inproc = k_json
+        .get("rush_inproc_calls")
+        .and_then(JsonVal::as_i64)
+        .unwrap_or(0);
+    let ext = k_json
+        .get("rush_ext_calls")
+        .and_then(JsonVal::as_i64)
+        .unwrap_or(0);
+    assert_eq!(inproc + ext, 2, "expected 2 rush calls: {k_json_raw}");
+    assert_eq!(
+        k_json.get("fallback_zsh_calls").and_then(JsonVal::as_i64),
+        Some(1)
+    );
+    let k_req = k_json.get("requests").expect("requests object missing");
+    assert_eq!(k_req.get("total").and_then(JsonVal::as_i64), Some(3));
+    assert_eq!(k_req.get("fallback").and_then(JsonVal::as_i64), Some(1));
+    assert_eq!(
+        fallback_pairs(&k_json),
+        vec![("`find' is an alias or a function of the snapshot".into(), 1)],
+        "unexpected known top_fallbacks: {k_json_raw}"
+    );
+    assert!(
+        k_human.contains("top fallbacks:")
+            && k_human.contains("`find' is an alias or a function of the snapshot")
+            && !k_human.contains("function not known"),
+        "stats human mismatch for known 2.1.358: {k_human}"
+    );
 }
 
 #[test]
