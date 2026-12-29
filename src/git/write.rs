@@ -2847,21 +2847,61 @@ mod tests {
 
     #[test]
     fn paused_fetch_and_worktree_remove_leave_hooks_to_git() {
-        let tmp = std::env::temp_dir().join(format!("rush-paused-hooks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let repo_dir = tmp.join("repo");
-        let wt_dir = tmp.join("wt");
-        std::fs::create_dir_all(&repo_dir).unwrap();
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        struct OwnedTempDir(PathBuf);
+        impl OwnedTempDir {
+            fn new(prefix: &str) -> Self {
+                let mut tmpl = format!("/tmp/{prefix}-XXXXXX\0").into_bytes();
+                let ptr = unsafe { libc::mkdtemp(tmpl.as_mut_ptr().cast()) };
+                assert!(!ptr.is_null(), "mkdtemp failed for {prefix}");
+                tmpl.pop();
+                OwnedTempDir(PathBuf::from(OsString::from_vec(tmpl)))
+            }
+        }
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = OwnedTempDir::new("rush-paused-hooks");
+        let home = tmp.0.join("h");
+        let xdg = tmp.0.join("x");
+        let trash = tmp.0.join("t");
+        let daemon = tmp.0.join("d");
+        let tmpdir = tmp.0.join("tmp");
+        let repo_dir = tmp.0.join("repo");
+        let wt_dir = tmp.0.join("wt");
+        let no_hooks = tmp.0.join("no-hooks");
+        for d in [&home, &xdg, &trash, &daemon, &tmpdir, &repo_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         let git_ok = |cwd: &Path, args: &[&str]| {
             let out = std::process::Command::new("/usr/bin/git")
+                .env_clear()
                 .args(args)
                 .current_dir(cwd)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("TMPDIR", &tmpdir)
+                .env("RUSH_TRASH_DIR", &trash)
+                .env("RUSH_DAEMON_DIR", &daemon)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_AUTHOR_NAME", "T")
                 .env("GIT_AUTHOR_EMAIL", "t@t.invalid")
                 .env("GIT_COMMITTER_NAME", "T")
                 .env("GIT_COMMITTER_EMAIL", "t@t.invalid")
+                .env("GIT_AUTHOR_DATE", "1734150000 +0800")
+                .env("GIT_COMMITTER_DATE", "1734150000 +0800")
                 .output()
                 .unwrap();
             assert!(
@@ -2870,7 +2910,8 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
-        git_ok(&repo_dir, &["init", "-q", "-b", "main"]);
+        git_ok(&repo_dir, &["init", "-q", "--template=", "-b", "main"]);
+        git_ok(&repo_dir, &["config", "maintenance.auto", "false"]);
         std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
         git_ok(&repo_dir, &["add", "a.txt"]);
         git_ok(&repo_dir, &["commit", "-q", "-m", "c1"]);
@@ -2886,6 +2927,12 @@ mod tests {
             ],
         );
         let env_pairs = vec![
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                xdg.to_string_lossy().into_owned(),
+            ),
+            ("TMPDIR".to_string(), tmpdir.to_string_lossy().into_owned()),
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
         ];
@@ -2914,7 +2961,10 @@ mod tests {
         // 2. Unset hook.*, test `core.hooksPath` -> reason "config-hooks-path"
         git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.event"]);
         git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.command"]);
-        git_ok(&repo_dir, &["config", "core.hooksPath", "/nonexistent"]);
+        git_ok(
+            &repo_dir,
+            &["config", "core.hooksPath", no_hooks.to_str().unwrap()],
+        );
         let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
         stage("none");
         assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
@@ -2945,7 +2995,5 @@ mod tests {
         assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
         assert_eq!(crate::git::fallback::reason(), "hook");
         assert!(wt_dir.exists());
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
