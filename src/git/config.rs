@@ -2370,4 +2370,117 @@ bar
             GitConfig::load_at_with_ctx(&common, &env_nosys, None, Some(ctx_linux)).unwrap();
         assert_eq!(cfg_nosys.get("user.name"), None);
     }
+
+    #[test]
+    fn system_config_homebrew_redirected_bin_dir_and_exec_controls() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = UnitTempDir::new("brew-bin-redirect");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+
+        let base_env = [
+            (
+                "HOME".to_string(),
+                tmp.path.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                tmp.path.join("xdg").to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+        ];
+
+        let check_prefix = |prefix: &Path| {
+            let prefix_s = prefix.to_string_lossy().into_owned();
+            let prefixes = [prefix_s.as_str()];
+            let ctx = SystemConfigContext {
+                is_macos: true,
+                xcode_select_link: Path::new("/no/such/xcode_select_link"),
+                apple_dev_roots: &[],
+                homebrew_prefixes: &prefixes,
+                allow_synthetic_apple: false,
+                ignore_process_env: true,
+            };
+            let git_prog = prefix.join("bin/git");
+            let env = EnvView {
+                exported: &[],
+                temp: &base_env,
+                git_program: Some(&git_prog),
+            };
+            let plan = resolve_system_config_plan(&git_prog, &env, &ctx);
+            stage("command");
+            let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx));
+            (plan, loaded, crate::git::fallback::reason())
+        };
+
+        // Control 1: normal installation (real `bin/` dir, executable Cellar git).
+        let p_ok = tmp.path.join("p-ok");
+        write_exec(&p_ok.join("Cellar/git/2.49/bin/git"));
+        std::fs::create_dir_all(p_ok.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_ok.join("bin/git")).unwrap();
+        std::fs::create_dir_all(p_ok.join("etc")).unwrap();
+        std::fs::write(p_ok.join("etc/gitconfig"), "[user]\n\tname = OK Brew\n").unwrap();
+        let (plan_ok, loaded_ok, _) = check_prefix(&p_ok);
+        assert_eq!(
+            plan_ok,
+            Ok(SystemConfigPlan {
+                builtin_layer: None,
+                default_system: p_ok.join("etc/gitconfig"),
+            })
+        );
+        assert_eq!(loaded_ok.unwrap().get("user.name"), Some("OK Brew"));
+
+        // Control 2: non-executable Cellar target must fall back with config-file.
+        let p_noexec = tmp.path.join("p-noexec");
+        let noexec_target = p_noexec.join("Cellar/git/2.49/bin/git");
+        write_exec(&noexec_target);
+        std::fs::set_permissions(&noexec_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir_all(p_noexec.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_noexec.join("bin/git")).unwrap();
+        let (plan_noexec, loaded_noexec, reason_noexec) = check_prefix(&p_noexec);
+        assert_eq!(plan_noexec, Err("config-file"));
+        assert!(loaded_noexec.is_none());
+        assert_eq!(reason_noexec, "config-file");
+
+        // Regression A: `P/bin -> Q/bin`, `Q/bin/git -> ../Cellar/git/2.49/bin/git`
+        // where Q's target is another executable file — must NOT be mistaken for P's install.
+        let p_other = tmp.path.join("p-other");
+        let q_other = tmp.path.join("q-other");
+        write_exec(&p_other.join("Cellar/git/2.49/bin/git"));
+        std::fs::create_dir_all(p_other.join("etc")).unwrap();
+        std::fs::write(p_other.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        write_exec(&q_other.join("Cellar/git/2.49/bin/git"));
+        std::fs::create_dir_all(q_other.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", q_other.join("bin/git")).unwrap();
+        symlink(q_other.join("bin"), p_other.join("bin")).unwrap();
+        let (plan_other, loaded_other, reason_other) = check_prefix(&p_other);
+        assert_eq!(
+            plan_other,
+            Err("config-file"),
+            "redirected P/bin -> Q/bin (other exec) must not match P"
+        );
+        assert!(loaded_other.is_none());
+        assert_eq!(reason_other, "config-file");
+
+        // Regression B: `P/bin -> Q/bin`, `Q/bin/git -> ../Cellar/git/2.49/bin/git`
+        // where Q's target is a directory — must NOT be mistaken for P's install.
+        let p_dir = tmp.path.join("p-dir");
+        let q_dir = tmp.path.join("q-dir");
+        write_exec(&p_dir.join("Cellar/git/2.49/bin/git"));
+        std::fs::create_dir_all(p_dir.join("etc")).unwrap();
+        std::fs::write(p_dir.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        std::fs::create_dir_all(q_dir.join("Cellar/git/2.49/bin/git")).unwrap();
+        std::fs::create_dir_all(q_dir.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", q_dir.join("bin/git")).unwrap();
+        symlink(q_dir.join("bin"), p_dir.join("bin")).unwrap();
+        let (plan_dir, loaded_dir, reason_dir) = check_prefix(&p_dir);
+        assert_eq!(
+            plan_dir,
+            Err("config-file"),
+            "redirected P/bin -> Q/bin (directory target) must not match P"
+        );
+        assert!(loaded_dir.is_none());
+        assert_eq!(reason_dir, "config-file");
+    }
 }
