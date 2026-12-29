@@ -2766,6 +2766,7 @@ mod tests {
         let env = EnvView {
             exported: &env_pairs,
             temp: &[],
+            git_program: None,
         };
         assert_eq!(
             default_excludes_file(&env),
@@ -2775,6 +2776,7 @@ mod tests {
         let env = EnvView {
             exported: &env_pairs,
             temp: &xdg,
+            git_program: None,
         };
         assert_eq!(
             default_excludes_file(&env),
@@ -2787,6 +2789,7 @@ mod tests {
         let env = EnvView {
             exported: &empty,
             temp: &[],
+            git_program: None,
         };
         assert_eq!(default_excludes_file(&env), None);
 

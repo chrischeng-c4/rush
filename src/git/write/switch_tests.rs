@@ -124,6 +124,7 @@ impl Repo {
         let env = EnvView {
             exported: &exported,
             temp,
+            git_program: None,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         dispatch(&args[0], &args[1..], &self.work().join(dir), &env)
