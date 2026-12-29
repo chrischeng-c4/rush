@@ -101,7 +101,34 @@
   - 名稱含非 ASCII 字元。git 依 `core.precomposeUnicode` 轉換後才使用。
   - remote 有 linked worktree（git 拒絕更新正在使用的分支）或 `logs` 目錄、啟用 `core.logAllRefUpdates`，或設定了 `core.sharedRepository`、任何 `receive.*` 或 `transfer.*`。全域設定也算。remote 自己設定了 `core.worktree` 時也是，因為 git 會印警告。
 - `push` 的其他條件：remote 有 `post-update` 或 `reference-transaction` hook、本機有 `reference-transaction` hook、設定了 `protocol.allow` 或 `protocol.<名稱>.allow`、本機是 shallow clone 或有 `git replace` 與 grafts，以及不在工作目錄最上層而 remote 是相對路徑（git 從最上層算起），都交給 `git`。
-- 所有含 hooks、`core.hooksPath`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
+- 所有含 hooks、`core.hooksPath`、`hook.*`、`gpgsign`、`core.autocrlf != false`、`filter.*`、`commit.template`、風險 `.gitattributes` 或進行中 merge/rebase 之形式皆在任何 I/O 前透明回退系統 `git`。
+
+## 設定檔中的 hook（[#331](https://github.com/chrischeng-c4/rush/issues/331)）
+
+git 2.54 允許在設定檔中以 `hook.<名稱>.command` 與 `hook.<名稱>.event` 定義 hook。下列事件對照皆在一次性本機 repo 與本機 bare remote 上，以官方 Apple Git 2.54.0 黑箱實測取得（未閱讀官方原始碼、腳本、測試或範本）。
+
+| 命令 | 實測會觸發的 event（Apple Git 2.54.0） | rush 處理方式 |
+|---|---|---|
+| `add` | `post-index-change`（即使目標檔案已是乾淨的已追蹤檔仍會觸發 1 次） | 偵測 `hook.*`、`core.hooksPath`、`post-index-change` 檔案，寫入前交官方 `git` |
+| `commit`（停用中） | 一般：`post-index-change`、`pre-commit`、`prepare-commit-msg`、`commit-msg`、`reference-transaction`、`post-commit`；`--no-verify`：`post-index-change`、`prepare-commit-msg`、`reference-transaction`、`post-commit`（自動維護啟動時另含 `pre-auto-gc`） | 偵測 `hook.*`、`core.hooksPath` 與上述檔案（一般與 `--no-verify` 皆含 `post-index-change` 與 `reference-transaction`） |
+| `switch <branch>`（停用中） | `post-index-change`、`reference-transaction`、`post-checkout` | 偵測 `hook.*`、`core.hooksPath` 與上述檔案 |
+| `switch -c` / `checkout -b`（停用中） | `reference-transaction`、`post-checkout` | 沿用 `switch::is_for_git` 偵測 `hook.*`、`core.hooksPath` 與上述檔案 |
+| `worktree add`（各形式） | `reference-transaction`、`post-index-change`、`post-checkout`（含既有分支、`-b`、`-B`、`-d`、推導分支名） | 偵測 `hook.*`、`core.hooksPath` 與上述檔案，建立任何目錄或 ref 前交官方 `git` |
+| `worktree remove`（停用中） | index 需要 refresh 時觸發 `post-index-change` | 偵測 `hook.*`、`core.hooksPath`、`post-index-change` 檔案 |
+| `worktree list` | 無 | 維持原生 |
+| `fetch`（停用中） | `reference-transaction`（即使已是最新仍會觸發；自動維護啟動時另含 `pre-auto-gc`） | 偵測 `hook.*`、`core.hooksPath`、`reference-transaction` 檔案 |
+| `push` | 本機：`pre-push`、`reference-transaction`（即使已是最新仍會觸發）；本機 bare remote（有更新且未被 `pre-push` 拒絕）：`pre-receive`、`update`、`reference-transaction`、`post-receive`、`post-update`（若遠端 `receive.*` 設定另有 `proc-receive`） | 本機與遠端皆偵測 `hook.*`、`core.hooksPath` 與對應 hook 檔案；產生任何效果前交官方 `git`（遠端非 bare 記 `state`，遠端 `core.hooksPath` 記 `config-hooks-path`，其餘 hook 記 `hook`） |
+| `status` | 只有寫回/更新 index 時觸發 `post-index-change`（`GIT_OPTIONAL_LOCKS=0` 或已穩定乾淨的 index 不觸發） | 在 `Refresh::write` 偵測 `hook.*`、`core.hooksPath`、`post-index-change` 檔案；不需寫回時維持原生 |
+| `diff` | 比對工作目錄的形式（`git diff`、`git diff <rev>`）會 refresh stat-dirty index 並觸發 `post-index-change`（即使 `GIT_OPTIONAL_LOCKS=0` 仍會觸發）；`--cached` 與兩個 rev 的 tree diff 不觸發 | 比對工作目錄的形式偵測 `hook.*` 時於任何效果前交官方 `git`（`hook`）；`--cached` 與 tree-to-tree 維持原生 |
+| 純讀取命令（`rev-parse`、`ls-files`、`ls-tree`、`branch`、`show`、`log`、`grep`） | 無 | 維持原生 |
+
+**偵測與回退規則：**
+
+- **涵蓋所有設定來源：** 系統、全域（`GIT_CONFIG_GLOBAL`、`$XDG_CONFIG_HOME/git/config`、`$HOME/.config/git/config`、`$HOME/.gitconfig`）、repo、已展開的 `include`／`includeIf`、以及 `push` 讀取的本機 bare remote 設定，在 `GitConfig::finalize` 檢查 `k.starts_with("hook.")` 並設為 `has_hook_config`。
+- **語法邊界：** 2.54.0 實測 `[hook "x"]`、`[HOOK "X"]`、`[hook.x]`、`[hook]`（無 subsection）都會觸發 hook，且有 `hook.x.event` 無 `hook.x.command` 時以狀態 128 停止；`k.starts_with("hook.")` 一併攔截。
+- **其他來源既有的提前回退：** 命令列 `-c` 以 `global-option` 回退；`extensions.worktreeConfig=true`（`git config --worktree`）以 `config-extensions` 回退；未展開的 `include`／`includeIf` 以 `config-include` 回退；一般 linked worktree 繼承的 repo `hook.*` 以 `hook` 回退。
+- **不洩漏、不重試：** 固定記錄原因名稱（`hook`、`config-hooks-path` 等），絕不記錄 hook 名稱、event 或 command 內容。所有判斷在任何寫入或呼叫前完成；被 `pre-push` 拒絕時目的 ref 與物件庫不變；hook 執行次數完全交由官方 `git` 決定（`pre-push` 1 次、`reference-transaction` 與 `post-index-change` 依官方階段與次數）。
+- **無 hook 對照組：** 沒有 `hook.*` 時 `GitConfig::finalize` 只多一個 `k.starts_with("hook.")` 檢查，維持原本路由。
 
 ## 持有 lock 時收到 signal（[#197](https://github.com/chrischeng-c4/rush/issues/197)）
 
@@ -205,7 +232,6 @@
 2026-12-24 審查時和官方 git 比對得到，修改前就有。不含 #50 和 #51：
 
 - 名稱與信箱前後的空白和部分標點（例如 `,`、`:`、`;`、`'`、`"`、`\`），以及其中的 `<`、`>` 和換行，沒有像官方 git 那樣去掉。已啟用的 `worktree add` 寫 reflog 時也會遇到；名稱含換行時，一筆紀錄會變成兩行。
-- 設定檔中的 hook（`hook.<名稱>.command`）沒有執行，也沒有交給官方 git。
 - 作者和提交者不同時，標準輸出少一行 ` Author:`。
 - 已有 `HEAD.lock`，或已暫存的物件不存在時，官方 git 停止，rush 仍會 commit。
 - 無法更新 ref 或寫入物件時，寫入一部分之後才交給官方 git。
