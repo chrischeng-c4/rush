@@ -261,7 +261,7 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 
 **和官方 git 的其他差異：**
 
-- 原生 `diff` 和子模組自己的 index 不寫；但比對工作目錄的 `diff`（`git diff`、`git diff <rev>`）在設定了任何 `hook.*` 時交給官方 git（原因 `hook`），因為官方 git 2.54.0 的這類 `diff` 會 refresh index 並觸發 `post-index-change`（即使 `GIT_OPTIONAL_LOCKS=0`）。`diff --cached` 與兩個 rev 的 tree diff 不受影響。
+- 原生 `diff` 和子模組自己的 index 不寫；但比對工作目錄的 `diff`（`git diff`、`git diff <rev>`）在設定了任何 `hook.*` 或有可執行的 `post-index-change` hook 檔案時交給官方 git（原因 `hook`），設定了 `core.hooksPath` 時也交給官方 git（原因 `config-hooks-path`），即使 `GIT_OPTIONAL_LOCKS=0` 也一樣，因為官方 git 2.54.0 的這類 `diff` 會 refresh stat-dirty 的 index 並觸發 `post-index-change` 一次。純讀取、`diff --cached`（`--staged`）與兩個 rev 的 tree diff 不受影響。
 - `index.skipHash`、`core.splitIndex`、`core.untrackedCache`、`feature.manyFiles` 剛設定、index 還沒轉換時，官方 git 會在寫入時轉換，rush 維持原來的格式。
 
 和官方相同的限制：`status` 執行時，已修改的 racy 檔案剛好被移走、之後又移回來，官方 git 會看不到那個修改；rush 看得到。

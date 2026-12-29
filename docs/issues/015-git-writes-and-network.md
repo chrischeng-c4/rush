@@ -119,7 +119,7 @@ git 2.54 允許在設定檔中以 `hook.<名稱>.command` 與 `hook.<名稱>.eve
 | `fetch`（停用中） | `reference-transaction`（即使已是最新仍會觸發；自動維護啟動時另含 `pre-auto-gc`） | 偵測 `hook.*`、`core.hooksPath`、`reference-transaction` 檔案 |
 | `push` | 本機：`pre-push`、`reference-transaction`（即使已是最新仍會觸發）；本機 bare remote（有更新且未被 `pre-push` 拒絕）：`pre-receive`、`update`、`reference-transaction`、`post-receive`、`post-update`（若遠端 `receive.*` 設定另有 `proc-receive`） | 本機與遠端皆偵測 `hook.*`、`core.hooksPath` 與對應 hook 檔案；產生任何效果前交官方 `git`（遠端非 bare 記 `state`，遠端 `core.hooksPath` 記 `config-hooks-path`，其餘 hook 記 `hook`） |
 | `status` | 只有寫回/更新 index 時觸發 `post-index-change`（`GIT_OPTIONAL_LOCKS=0` 或已穩定乾淨的 index 不觸發） | 在 `Refresh::write` 偵測 `hook.*`、`core.hooksPath`、`post-index-change` 檔案；不需寫回時維持原生 |
-| `diff` | 比對工作目錄的形式（`git diff`、`git diff <rev>`）會 refresh stat-dirty index 並觸發 `post-index-change`（即使 `GIT_OPTIONAL_LOCKS=0` 仍會觸發）；`--cached` 與兩個 rev 的 tree diff 不觸發 | 比對工作目錄的形式偵測 `hook.*` 時於任何效果前交官方 `git`（`hook`）；`--cached` 與 tree-to-tree 維持原生 |
+| `diff` | 比對工作目錄的形式（`git diff`、`git diff <rev>`）會 refresh stat-dirty index 並觸發 `post-index-change`（即使 `GIT_OPTIONAL_LOCKS=0` 仍會觸發）；`--cached` 與兩個 rev 的 tree diff 不觸發 | 比對工作目錄的形式偵測 `hook.*`、`core.hooksPath` 與可執行的 `post-index-change` 檔案（分別記 `hook` 與 `config-hooks-path`），即使 `GIT_OPTIONAL_LOCKS=0` 仍於任何效果前交官方 `git`；`--cached` 與兩個 rev 的 tree diff 維持原生 |
 | 純讀取命令（`rev-parse`、`ls-files`、`ls-tree`、`branch`、`show`、`log`、`grep`） | 無 | 維持原生 |
 
 **偵測與回退規則：**
