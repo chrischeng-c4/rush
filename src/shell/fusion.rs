@@ -191,7 +191,7 @@ impl Shell {
                 {
                     break;
                 }
-                let Some(check) = agent::GrepStdin::new(&words) else {
+                let Some(check) = agent::GrepStdin::new(&words, gfn.opt_guard) else {
                     break;
                 };
                 snapshot = Some((filters.len(), args, check));

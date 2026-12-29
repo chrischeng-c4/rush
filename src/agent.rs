@@ -1630,27 +1630,30 @@ impl GrepArgs<'_> {
 }
 
 /// Arguments that Claude Code's `function grep` forwards to `command grep` instead of ugrep.
-fn matches_command_grep_case(a: &str) -> bool {
+/// `v358` enables the 5 patterns newly added in Claude Code 2.1.358.
+fn matches_command_grep_case(a: &str, v358: bool) -> bool {
     if matches!(a, "--null" | "--null-data") || a.starts_with("---") || a.starts_with("-@") {
         return true;
     }
     let Some(rest) = a.strip_prefix('-') else {
         return false;
     };
-    if rest.starts_with(['Z', 'z'])
-        || rest
-            .as_bytes()
-            .first()
-            .is_some_and(|b| *b != b'-' && rest[1..].contains(['Z', 'z']))
+    let mut chars = rest.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, 'Z' | 'z') || (first != '-' && chars.as_str().contains(['Z', 'z'])) {
+            return true;
+        }
+    }
+    if v358
+        && (rest.ends_with("-decompress")
+            || rest.ends_with("-fuzzy")
+            || rest.contains("-fuzzy=")
+            || rest.ends_with("-hexdump")
+            || rest.contains("-hexdump="))
     {
         return true;
     }
-    rest.ends_with("-decompress")
-        || rest.ends_with("-fuzzy")
-        || rest.contains("-fuzzy=")
-        || rest.ends_with("-hexdump")
-        || rest.contains("-hexdump=")
-        || rest.contains("-filter")
+    rest.contains("-filter")
         || rest.contains("-pager")
         || rest.contains("-view")
         || rest.contains("-format-open")
@@ -1669,16 +1672,14 @@ pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> 
         if !s_is_y && arg == "--" {
             continue;
         }
-        if arg.len() >= 2 && arg.starts_with('-') {
+        if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
             let head = arg.split('/').next().unwrap_or(arg);
             let check = format!("./{head}");
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::lstat(sys::plain(&check).as_ptr(), &mut st) } == 0 {
                 return Some(arg);
             }
-            s_is_y = !arg[1..]
-                .bytes()
-                .any(|b| !b"EFGHLPRchilnoqrsvwx".contains(&b));
+            s_is_y = !rest.bytes().any(|b| !b"EFGHLPRchilnoqrsvwx".contains(&b));
         } else {
             s_is_y = true;
         }
@@ -1689,8 +1690,8 @@ pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> 
 /// `grep [flags] pattern [files]`, with `--include`, `--exclude` and `--exclude-dir` at
 /// any place, and flags from a list: no group of flags for which the two programs do not
 /// print the same.
-fn grep_args<'a>(args: &[&'a str]) -> Option<GrepArgs<'a>> {
-    if args.iter().any(|a| matches_command_grep_case(a)) {
+fn grep_args<'a>(args: &[&'a str], v358: bool) -> Option<GrepArgs<'a>> {
+    if args.iter().any(|a| matches_command_grep_case(a, v358)) {
         return None;
     }
     let mut a_ = GrepArgs {
@@ -1819,8 +1820,8 @@ impl GrepForm<'_> {
 }
 
 /// `grep [flags] pattern [file]`.
-fn grep_form<'a>(args: &[&'a str]) -> Option<GrepForm<'a>> {
-    let a = grep_args(args)?;
+fn grep_form<'a>(args: &[&'a str], v358: bool) -> Option<GrepForm<'a>> {
+    let a = grep_args(args, v358)?;
     if a.operands.len() > 1 || a.filtered() || a.recursive() || a.has('L') {
         return None;
     }
@@ -1918,8 +1919,8 @@ fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
 
 /// `grep [flags] pattern file`, with a file for which rush can run the search itself.
 /// Returns the already-read file bytes so callers do not read the file twice.
-fn grep_one_file(args: &[&str]) -> Option<Vec<u8>> {
-    let form = grep_form(args)?;
+fn grep_one_file(args: &[&str], v358: bool) -> Option<Vec<u8>> {
+    let form = grep_form(args, v358)?;
     let file = form.file?;
     // the function reads some names as flags, and gives others to `command grep`
     if file.is_empty() || file.starts_with('-') || file.contains(['$', '^', '\n']) {
@@ -1964,8 +1965,8 @@ pub(crate) struct GrepStdin {
 }
 
 impl GrepStdin {
-    pub(crate) fn new(words: &[&str]) -> Option<Self> {
-        let form = grep_form(words)?;
+    pub(crate) fn new(words: &[&str], v358: bool) -> Option<Self> {
+        let form = grep_form(words, v358)?;
         if form.file.is_some()
             || (form.has('c') && form.has('q'))
             || word_of_many_lengths(form.has('w'), form.has('F'), form.pattern)
@@ -1999,9 +2000,9 @@ impl GrepStdin {
     }
 }
 
-fn grep_stdin_form(args: &[Option<String>]) -> bool {
+fn grep_stdin_form(args: &[Option<String>], v358: bool) -> bool {
     literal_args(args)
-        .and_then(|a| GrepStdin::new(&a))
+        .and_then(|a| GrepStdin::new(&a, v358))
         .is_some()
 }
 
@@ -2087,16 +2088,16 @@ pub fn grep_run(
             return GrepRun::Ran(2);
         }
     }
-    let mut a = match grep_args(&words) {
+    let mut a = match grep_args(&words, opt_guard) {
         Some(a) => a,
         None => return zsh("the flags"),
     };
     let single = !a.recursive() && !a.filtered() && !a.has('L');
     if single && a.operands.is_empty() {
-        return grep_stdin(&words);
+        return grep_stdin(&words, opt_guard);
     }
     if single && a.operands.len() == 1 {
-        if let Some(data) = grep_one_file(&words) {
+        if let Some(data) = grep_one_file(&words, opt_guard) {
             // ugrep does not search its own output, and a closed output changes its status
             return match agent_grep::own_output(a.operands[0]) {
                 Ok(false) => {
@@ -2156,8 +2157,8 @@ fn null_output() -> bool {
 
 /// A search of standard input: rush reads the input first, because the two programs
 /// print the same only for text. For other input zsh runs the function.
-fn grep_stdin(words: &[&str]) -> GrepRun {
-    let Some(form) = GrepStdin::new(words) else {
+fn grep_stdin(words: &[&str], v358: bool) -> GrepRun {
+    let Some(form) = GrepStdin::new(words, v358) else {
         trace("grep", "zsh: a form that rush does not take");
         return GrepRun::Zsh(None);
     };
@@ -3555,14 +3556,15 @@ impl Check<'_> {
             .iter()
             .map(|a| a.as_deref().unwrap_or(NOT_LITERAL))
             .collect();
-        let a = match grep_args(&words) {
+        let v358 = self.index.grep_opt_guard();
+        let a = match grep_args(&words, v358) {
             Some(a) => a,
             None => return Ok(false),
         };
         // no word that is sure to be a file: the search can read standard input
         let reads_input = !a.recursive() && a.operands.iter().all(|f| *f == NOT_LITERAL);
         if a.operands.is_empty() && !a.recursive() {
-            if !grep_stdin_form(args) {
+            if !grep_stdin_form(args, v358) {
                 return Ok(false);
             }
         } else {
@@ -3583,7 +3585,7 @@ impl Check<'_> {
             // one text file that is there now: rush is sure to run this itself
             let sure = single
                 && !reads_input
-                && grep_one_file(&words).is_some()
+                && grep_one_file(&words, v358).is_some()
                 && !redirected(a.operands[0]);
             // zsh can get this `grep` when it runs. In a loop that can be many starts of
             // zsh, which cost more than zsh for the whole command
@@ -6627,6 +6629,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
                 p,
                 index.is_some_and(Index::find_function),
                 index.is_some_and(Index::grep_function),
+                index.is_some_and(Index::grep_opt_guard),
             );
             buf.push_str(&format!("fusible={whole}\nfusible_edges={edges}\n"));
             for mut c in crate::form::classify_commands(p) {
@@ -6856,19 +6859,22 @@ mod tests {
         assert!(grep_pattern_ok("xa*b?", false, false, true));
 
         // `grep_args` with --include/--exclude/--exclude-dir/-e/-A/-B/-C/-m
-        let a = grep_args(&[
-            "--include=*.txt",
-            "--exclude=*.log",
-            "--exclude-dir=.git",
-            "-A",
-            "1",
-            "-B1",
-            "-C",
-            "2",
-            "-e",
-            "alpha",
-            &f_s,
-        ])
+        let a = grep_args(
+            &[
+                "--include=*.txt",
+                "--exclude=*.log",
+                "--exclude-dir=.git",
+                "-A",
+                "1",
+                "-B1",
+                "-C",
+                "2",
+                "-e",
+                "alpha",
+                &f_s,
+            ],
+            false,
+        )
         .unwrap();
         assert_eq!(a.include, vec!["*.txt"]);
         assert_eq!(a.exclude, vec!["*.log"]);
@@ -6876,24 +6882,66 @@ mod tests {
         assert_eq!(a.before, 2);
         assert_eq!(a.after, 2);
         assert!(search_ok(&a));
-        let am = grep_args(&["-m", "5", "alpha", &f_s]).unwrap();
+        let am = grep_args(&["-m", "5", "alpha", &f_s], false).unwrap();
         assert_eq!(am.max, Some(5));
-        assert!(grep_args(&["-m", "5", "-A", "1", "alpha", &f_s]).is_none());
+        assert!(grep_args(&["-m", "5", "-A", "1", "alpha", &f_s], false).is_none());
 
         // Invalid `grep_args` and `search_ok` rejection cases
-        assert!(grep_args(&["-e", "a", "-e", "b", &f_s]).is_none());
-        assert!(grep_args(&["-m", "0", "a", &f_s]).is_none());
-        assert!(grep_args(&["-m", "abc", "a", &f_s]).is_none());
-        assert!(grep_args(&["-Z", "a", &f_s]).is_none());
-        assert!(grep_args(&["--unknown", "a", &f_s]).is_none());
-        assert!(!search_ok(&grep_args(&["-L", "-l", "a", &f_s]).unwrap()));
-        assert!(grep_args(&["-o", "-c", "a", &f_s]).is_none());
-        assert!(!search_ok(&grep_args(&["-v", "-l", "a", &f_s]).unwrap()));
+        assert!(grep_args(&["-e", "a", "-e", "b", &f_s], false).is_none());
+        assert!(grep_args(&["-m", "0", "a", &f_s], false).is_none());
+        assert!(grep_args(&["-m", "abc", "a", &f_s], false).is_none());
+        assert!(grep_args(&["-Z", "a", &f_s], false).is_none());
+        assert!(grep_args(&["--unknown", "a", &f_s], false).is_none());
         assert!(!search_ok(
-            &grep_args(&["--include=a?b", "a", &f_s]).unwrap()
+            &grep_args(&["-L", "-l", "a", &f_s], false).unwrap()
         ));
-        assert!(!search_ok(&grep_args(&["-e^a", &f_s]).unwrap()));
-        assert!(!search_ok(&grep_args(&["a", "bad$name"]).unwrap()));
+        assert!(grep_args(&["-o", "-c", "a", &f_s], false).is_none());
+        assert!(!search_ok(
+            &grep_args(&["-v", "-l", "a", &f_s], false).unwrap()
+        ));
+        assert!(!search_ok(
+            &grep_args(&["--include=a?b", "a", &f_s], false).unwrap()
+        ));
+        assert!(!search_ok(&grep_args(&["-e^a", &f_s], false).unwrap()));
+        assert!(!search_ok(&grep_args(&["a", "bad$name"], false).unwrap()));
+
+        // Multi-byte UTF-8 after leading `-` must never panic, and 2.1.358 patterns stay scoped.
+        assert!(!matches_command_grep_case("-中文", false));
+        assert!(!matches_command_grep_case("-中文", true));
+        assert!(matches_command_grep_case("-中文z", false));
+        assert!(matches_command_grep_case("-中文Z", true));
+        assert!(matches_command_grep_case("-efoo-fuzzy", false));
+        assert!(matches_command_grep_case("-efoo-fuzzy", true));
+        assert!(!matches_command_grep_case("--include=*-fuzzy", false));
+        assert!(matches_command_grep_case("--include=*-fuzzy", true));
+        assert!(!matches_command_grep_case("--decompress", false));
+        assert!(matches_command_grep_case("--decompress", true));
+        assert!(!matches_command_grep_case("--hexdump=1", false));
+        assert!(matches_command_grep_case("--hexdump=1", true));
+        assert!(!matches_command_grep_case("--fuzzy=1", false));
+        assert!(matches_command_grep_case("--fuzzy=1", true));
+
+        // Option-collision state machine (`y--` breaks, `n--` continues, broken symlink, slash strip, UTF-8).
+        let prev_cwd = std::env::current_dir().unwrap();
+        let og_dir = temp_dir("opt-guard-sm");
+        std::fs::write(og_dir.join("-n"), "").unwrap();
+        std::fs::write(og_dir.join("-中文"), "").unwrap();
+        std::fs::create_dir_all(og_dir.join("-efoo")).unwrap();
+        let _ = std::os::unix::fs::symlink("/nonexistent-369-unit", og_dir.join("-c"));
+        std::env::set_current_dir(&og_dir).unwrap();
+        assert_eq!(grep_opt_guard_collision(&["--", "-n"]), None);
+        assert_eq!(grep_opt_guard_collision(&["-i", "--", "-n"]), None);
+        assert_eq!(grep_opt_guard_collision(&["-e", "--", "-n"]), Some("-n"));
+        assert_eq!(
+            grep_opt_guard_collision(&["-e", "--", "hello", "--", "-n"]),
+            None
+        );
+        assert_eq!(grep_opt_guard_collision(&["-c", "hello"]), Some("-c"));
+        assert_eq!(grep_opt_guard_collision(&["-efoo/bar"]), Some("-efoo/bar"));
+        assert_eq!(grep_opt_guard_collision(&["-中文"]), Some("-中文"));
+        assert_eq!(grep_opt_guard_collision(&["--", "-中文"]), None);
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        let _ = std::fs::remove_dir_all(&og_dir);
 
         // `grep_run` paths: bad flags, alias+recursive, search_ok fail, real match
         let mut child = |_: &[String]| None;
