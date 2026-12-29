@@ -11,7 +11,7 @@
 ### `function grep`（hash `0x64b2f58f0b9d8778`）與 2.1.346 / 2.1.350 的差異
 
 1. **開頭新增選項撞檔名檢查（`local _cc_a _cc_s` 狀態機）**：在碰到有效 `--`（`_cc_s=y` 時的 `--`）之前，對每個長度 ≥ 2 且以 `-` 開頭的參數檢查 `./${_cc_a%%/*}` 是否存在或為 symlink（`-L` 或 `-e`）；命中則輸出 `grep: <arg>: not run: a file here has the name of this option; put ./ before file names (./* for *), or spell the option another way` 至 stderr 並回傳 2（僅由 `[EFGHLPRchilnoqrsvwx]` 組成的短旗標保持 `_cc_s=y`，其他以 `-` 開頭參數設 `_cc_s=n` 使緊接的 `--` 不終止檢查）。
-2. **委派 `command grep` 的前篩模式新增 5 項**：`-*-decompress`、`-*-fuzzy`、`-*-fuzzy=*`、`-*-hexdump`、`-*-hexdump=*`（原本已有 `-*-filter*`、`-*-pager*`、`-*-view*`、`-*-format-open*`、`-*-config*`、`---*`、`-@*`、`-*-save-config*`、`-[Zz]*`、`-[!-]*[Zz]*`、`--null`、`--null-data`）。
+2. **委派 `command grep` 的前篩模式新增 5 項（僅限 2.1.358 啟用）**：`-*-decompress`、`-*-fuzzy`、`-*-fuzzy=*`、`-*-hexdump`、`-*-hexdump=*`（原本已有 `-*-filter*`、`-*-pager*`、`-*-view*`、`-*-format-open*`、`-*-config*`、`---*`、`-@*`、`-*-save-config*`、`-[Zz]*`、`-[!-]*[Zz]*`、`--null`、`--null-data`）。這 5 項新增條件只套用於 2.1.358 版本，不影響舊版（2.1.346 / 2.1.350）；前篩比對改用 `chars()` 逐字元檢查，避免多位元 UTF-8 字元造成未檢查位元組切片 panic。
 3. **新增 `_cc_m` 的 `w` 旗標與非遞迴預設 `-J1`**：遞迴形式（`-r`/`-R`/`--recursive`/`--dir*=rec*`）不加 `-J1`；非遞迴含 `-l`/`-L` 加 `-J1 --directories=read`；其餘非遞迴加 `-J1`（單執行緒固定參數順序，與 Rush D1 固定順序相容）。
 4. **新增 `_cc_y` 與 `-Y`（`--empty`）**：參數不含 `-P`/`--perl*`/CR 且符合 `*'^'*'$'*` 時，對 `ugrep` 補上 `-Y`；Rush 原已對可匹配空字串的模式（如 `^$`）回退 zsh，而必含實體字元的 `^...$` 形式經本機 Claude ugrep 驗證加與不加 `-Y` 輸出、stderr 與結束狀態一致。
 5. **`~/Library/Containers` 與 `~/Library/Group Containers` 排除與提示不變**：cwd 或目標為 `$HOME`、`$HOME/Library`、上層目錄或 `/` 時，Rush 維持交給 zsh 執行原函式以保完全一致。
@@ -26,12 +26,13 @@
 
 - **方案 A（特徵片段／關鍵字比對，如只認 `ARGV0=ugrep` 或 `ARGV0=bfs`）**：**不採用**。2.1.358 的改動本身就是反例——若只認核心執行行，Rush 會靜默略過新增的選項撞檔名拒絕、`-Y` 空匹配與 `-prune -delete` 拒絕，違反「執行時從不猜測」的 P0 正確性原則。
 - **方案 B（完整 zsh AST 語意等價分析）**：**不採用**。需要驗證任意參數展開、glob、子 shell 與 `set --` 變動，工程與誤判風險遠高於維護版本化 fixture 與比對測試。
-- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：持續標準化 `@HOME@`/`@BASE@`/`@PARENT@`/執行檔路徑（及 `find` 的 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh 並於 `rush stats`（`top fallbacks:` 的 `function not known`）、`rush agent status` 與 `scripts/check-claude-snapshot.sh` 明確回報。
+- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：持續標準化 `@HOME@`/`@BASE@`/`@PARENT@`/執行檔路徑（及 `find` 的 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。`rush stats` 可呈現 `grep` 與 `find` 兩者的 `function not known`，`rush agent status` 與 `scripts/check-claude-snapshot.sh` 目前只檢查 `function grep`。
 
 ### 診斷證據
 
-- 現有 `rush stats`（以及 `rush stats --json`、`rush stats --since`）透過 `top fallbacks:` 直接顯示 `` `grep' is an alias or a function of the snapshot: function not known `` 與 `` `find' is an alias or a function of the snapshot: function not known ``；修正已知 `find` 不支援謂詞時不再誤報 `function not known`。
-- 目前 repo 尚未有 `rush doctor` 子命令；依規範不擅自新增可見 CLI 介面，若維護者希望新增 `rush doctor` 或在 `rush agent status` 增列 `find` 狀態，留待確認。
+- `rush stats`（含 `rush stats --json`、`rush stats --since`）透過 `top fallbacks:` / `top_fallbacks` **同時呈現 `grep` 與 `find` 兩者**的回退原因（`` `grep' is an alias or a function of the snapshot: function not known `` 與 `` `find' is an alias or a function of the snapshot: function not known ``）；修正已知 `find` 不支援謂詞時改記錄 `` `find' is an alias or a function of the snapshot ``，不再誤報 `function not known`。
+- `rush agent status` 與 `scripts/check-claude-snapshot.sh`（底層呼叫 `--agent-grep-hash`）**目前只檢查 `function grep`，不檢查 `function find`**。
+- 目前 repo 尚未有 `rush doctor` 子命令；本議題維持無任何可見 CLI／畫面介面變更（不新增 `rush doctor`，不修改 `rush agent status` 輸出格式）。是否擴充留待維護者決定。
 
 ## 2026-12-16 的更新
 
