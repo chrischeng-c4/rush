@@ -339,7 +339,14 @@ fn resolve_identity(
 // ===========================================================================
 
 pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
-    if has_write_config_hazards(repo) {
+    if has_write_config_hazards(repo)
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
+    {
         return None;
     }
     if args.is_empty() {
@@ -620,6 +627,7 @@ fn reflog_subject(message: &str) -> String {
 pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
         || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.has_hook_config, "hook")
         || gate(repo.config.commit_gpgsign, "config-commit")
         || gate(repo.config.has_commit_template, "config-commit")
         || gate(has_message_config(&repo.config), "config-commit")
@@ -679,13 +687,20 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     // Hook safety check: `--no-verify` skips `pre-commit` and `commit-msg`,
     // but `prepare-commit-msg` and `post-commit` STILL run!
     let hooks_to_check: &[&str] = if no_verify {
-        &["prepare-commit-msg", "post-commit"]
+        &[
+            "prepare-commit-msg",
+            "post-commit",
+            "post-index-change",
+            "reference-transaction",
+        ]
     } else {
         &[
             "pre-commit",
             "prepare-commit-msg",
             "commit-msg",
             "post-commit",
+            "post-index-change",
+            "reference-transaction",
         ]
     };
     if gate(
@@ -1516,7 +1531,11 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
             "config-worktree",
         )
         || gate(
-            has_executable_hook(&repo.common_dir, &["post-checkout"]),
+            repo.config.has_hook_config
+                || has_executable_hook(
+                    &repo.common_dir,
+                    &["post-checkout", "post-index-change", "reference-transaction"],
+                ),
             "hook",
         )
     {
@@ -1916,6 +1935,15 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
 }
 
 fn cmd_worktree_remove(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
+    {
+        return None;
+    }
     if args.len() != 1 || args[0].starts_with('-') {
         // `--force` / `-f` or unknown flags -> blocked by guard / fallback.
         return None;
@@ -2112,6 +2140,11 @@ fn open_local_remote_store(
 
 pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["reference-transaction"]),
+            "hook",
+        )
         || gate(repo.config.has_core_abbrev, "config-abbrev")
     {
         return None;
@@ -2420,7 +2453,8 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
         || gate(
-            has_executable_hook(&repo.common_dir, &["pre-push", "reference-transaction"]),
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["pre-push", "reference-transaction"]),
             "hook",
         )
         || gate(
@@ -2520,18 +2554,22 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     let (remote_git_dir, remote_cfg, remote_store) = open_local_remote_store(&remote_path, env)?;
 
     // Only push in-process to bare local remotes with no server-side hooks.
-    if !remote_cfg.bare
-        || remote_cfg.has_hooks_path
-        || has_executable_hook(
-            &remote_git_dir,
-            &[
-                "pre-receive",
-                "update",
-                "post-receive",
-                "post-update",
-                "proc-receive",
-                "reference-transaction",
-            ],
+    if gate(!remote_cfg.bare, "state")
+        || gate(remote_cfg.has_hooks_path, "config-hooks-path")
+        || gate(
+            remote_cfg.has_hook_config
+                || has_executable_hook(
+                    &remote_git_dir,
+                    &[
+                        "pre-receive",
+                        "update",
+                        "post-receive",
+                        "post-update",
+                        "proc-receive",
+                        "reference-transaction",
+                    ],
+                ),
+            "hook",
         )
     {
         return None;
@@ -2838,7 +2876,14 @@ mod tests {
         git_ok(&repo_dir, &["commit", "-q", "-m", "c1"]);
         git_ok(
             &repo_dir,
-            &["worktree", "add", "-q", "-b", "wtb", wt_dir.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wtb",
+                wt_dir.to_str().unwrap(),
+            ],
         );
         let env_pairs = vec![
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
@@ -2852,7 +2897,10 @@ mod tests {
         let args_wt_rm = vec!["remove".to_string(), wt_dir.to_string_lossy().into_owned()];
 
         // 1. `hook.*` config -> both fetch and worktree remove return None with reason "hook"
-        git_ok(&repo_dir, &["config", "hook.chk.event", "reference-transaction"]);
+        git_ok(
+            &repo_dir,
+            &["config", "hook.chk.event", "reference-transaction"],
+        );
         git_ok(&repo_dir, &["config", "hook.chk.command", "false"]);
         let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
         stage("none");

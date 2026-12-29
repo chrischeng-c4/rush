@@ -1257,6 +1257,7 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid, env: &EnvView) -> 
         || gate(config.has_status_config, "config-status")
         || gate(config.has_crlf_config, "config-crlf")
         || gate(config.has_attributes_file, "config-attributes")
+        || gate(config.has_hook_config, "hook")
         || gate(config.has_excludes_file, "config-excludes")
         || gate(!config.file_mode, "config-file-mode")
     {
@@ -2005,6 +2006,9 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         compute_tree_to_tree_diff(repo, &base_map, &idx_tree, &pathspecs, need_content)?
     } else if revs.len() == 1 {
         stage("state");
+        if gate(repo.config.has_hook_config, "hook") {
+            return None;
+        }
         let wt = repo.work_tree.as_ref()?;
         let index = GitIndex::load(&repo.git_dir).ok()?;
         if index.has_conflicts
@@ -2028,6 +2032,9 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     } else {
         // Index vs worktree
         stage("state");
+        if gate(repo.config.has_hook_config, "hook") {
+            return None;
+        }
         let wt = repo.work_tree.as_ref()?;
         let index = GitIndex::load(&repo.git_dir).ok()?;
         if index.has_conflicts

@@ -157,7 +157,6 @@ pub(super) fn is_for_git(repo: &GitRepo, env: &EnvView) -> bool {
         "reference-transaction",
     ];
     let config = &repo.config;
-    let has_config_hook = || config.entries.keys().any(|key| key.starts_with("hook."));
     let is_sparse = config
         .get("core.sparsecheckout")
         .is_some_and(|value| parse_bool(value) != Some(false));
@@ -166,7 +165,7 @@ pub(super) fn is_for_git(repo: &GitRepo, env: &EnvView) -> bool {
     if has_write_config_hazards(repo)
         || gate(config.has_hooks_path, "config-hooks-path")
         || gate(
-            has_executable_hook(&repo.common_dir, HOOKS) || has_config_hook(),
+            config.has_hook_config || has_executable_hook(&repo.common_dir, HOOKS),
             "hook",
         )
         || gate(

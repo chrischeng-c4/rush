@@ -145,10 +145,7 @@ impl Sandbox {
 
     fn run_in(&self, cwd: &Path, program: &str, args: &[&str], more: &[(&str, &str)]) -> Out {
         let mut cmd = common::command(program);
-        cmd.env_clear()
-            .current_dir(cwd)
-            .env("PWD", cwd)
-            .args(args);
+        cmd.env_clear().current_dir(cwd).env("PWD", cwd).args(args);
         for (k, v) in self.base_env(more) {
             cmd.env(k, v);
         }
@@ -172,6 +169,17 @@ impl Sandbox {
 
     fn git_ok(&self, args: &[&str]) -> String {
         self.git_ok_in(&self.repo, args)
+    }
+
+    fn bare_refs(&self) -> String {
+        let out = self.git_in(&self.bare, &["show-ref"], &[]);
+        assert!(
+            matches!(out.code, 0 | 1),
+            "show-ref failed ({}): {}",
+            out.code,
+            out.stderr
+        );
+        out.stdout.trim().to_string()
     }
 
     fn rush_in(&self, cwd: &Path, cmd: &str, more: &[(&str, &str)]) -> Out {
@@ -305,7 +313,11 @@ fn push_respects_config_hooks_across_sources() {
     // 1. Control group: no hooks -> runs natively under RUSH_TOOL_STRICT=1
     {
         let s = Sandbox::new("push-ctrl");
-        let (out, reasons) = s.reasons_in(&s.repo, "git push origin main", &[("RUSH_TOOL_STRICT", "1")]);
+        let (out, reasons) = s.reasons_in(
+            &s.repo,
+            "git push origin main",
+            &[("RUSH_TOOL_STRICT", "1")],
+        );
         assert_eq!(out.code, 0, "stderr={}", out.stderr);
         assert!(reasons.is_empty(), "{reasons:?}");
         assert!(!s.git_ok_in(&s.bare, &["show-ref"]).is_empty());
@@ -340,17 +352,25 @@ fn push_respects_config_hooks_across_sources() {
                 let strict = s.rush_in(
                     &cwd,
                     &cmd,
-                    &[("GIT_CONFIG_GLOBAL", gstr.as_str()), ("RUSH_TOOL_STRICT", "1")],
+                    &[
+                        ("GIT_CONFIG_GLOBAL", gstr.as_str()),
+                        ("RUSH_TOOL_STRICT", "1"),
+                    ],
                 );
                 assert_eq!(strict.code, 125, "{label}: {}", strict.stderr);
-                assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+                assert_eq!(s.bare_refs(), "", "{label}");
                 assert_eq!(count_loose_objects(&s.bare), 0, "{label}");
-                let want = s.git_in(&cwd, &["push", "origin", "main"], &[("GIT_CONFIG_GLOBAL", gstr.as_str())]);
-                let (got, reasons) = s.reasons_in(&cwd, &cmd, &[("GIT_CONFIG_GLOBAL", gstr.as_str())]);
+                let want = s.git_in(
+                    &cwd,
+                    &["push", "origin", "main"],
+                    &[("GIT_CONFIG_GLOBAL", gstr.as_str())],
+                );
+                let (got, reasons) =
+                    s.reasons_in(&cwd, &cmd, &[("GIT_CONFIG_GLOBAL", gstr.as_str())]);
                 assert_eq!(got.code, want.code, "{label}");
                 assert_eq!(want.code, 1, "{label}");
                 assert_eq!(reasons, [want_reason], "{label}");
-                assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+                assert_eq!(s.bare_refs(), "", "{label}");
                 continue;
             }
             "global_home" => {
@@ -368,7 +388,7 @@ fn push_respects_config_hooks_across_sources() {
                 }
                 let want = gcmd.output().unwrap();
                 assert_eq!(want.status.code(), Some(1), "{label}");
-                assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+                assert_eq!(s.bare_refs(), "", "{label}");
                 let pkts = s.packets(|| {
                     let mut rcmd = common::command(RUSH);
                     rcmd.env_clear()
@@ -384,7 +404,7 @@ fn push_respects_config_hooks_across_sources() {
                 });
                 assert_eq!(pkts.len(), 1, "{label}: {pkts:?}");
                 assert!(pkts[0].contains("\"reason\":\"hook\""), "{label}: {pkts:?}");
-                assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+                assert_eq!(s.bare_refs(), "", "{label}");
                 continue;
             }
             "include" => {
@@ -430,12 +450,12 @@ fn push_respects_config_hooks_across_sources() {
         }
         let strict = s.rush_in(&cwd, &cmd, &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(strict.code, 125, "{label}: {}", strict.stderr);
-        assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+        assert_eq!(s.bare_refs(), "", "{label}");
         assert_eq!(count_loose_objects(&s.bare), 0, "{label}");
         let (got, reasons) = s.reasons_in(&cwd, &cmd, &extra);
         assert_eq!(got.code, 1, "{label}: stderr={}", got.stderr);
         assert_eq!(reasons, [want_reason], "{label}");
-        assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "", "{label}");
+        assert_eq!(s.bare_refs(), "", "{label}");
         assert_eq!(count_loose_objects(&s.bare), 0, "{label}");
     }
 
@@ -467,7 +487,10 @@ fn push_respects_config_hooks_across_sources() {
         assert_eq!(reasons, ["push hook"]);
         assert_eq!(got_evs, want_evs);
         assert_eq!(
-            got_evs.iter().filter(|e| e.starts_with("pre-push(")).count(),
+            got_evs
+                .iter()
+                .filter(|e| e.starts_with("pre-push("))
+                .count(),
             1
         );
     }
@@ -481,11 +504,11 @@ fn push_respects_config_hooks_across_sources() {
         );
         let strict = s.rush("git push origin main", &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
-        assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "");
+        assert_eq!(s.bare_refs(), "");
         let (got, reasons) = s.reasons_in(&s.repo, "git push origin main", &[]);
         assert_eq!(got.code, 1, "stderr={}", got.stderr);
         assert_eq!(reasons, ["push hook"]);
-        assert_eq!(s.git_ok_in(&s.bare, &["show-ref"]).trim(), "");
+        assert_eq!(s.bare_refs(), "");
     }
     {
         let s = Sandbox::new("push-remote-hp");
@@ -647,29 +670,44 @@ fn add_respects_config_and_file_hooks() {
         let idx_before = fs::read(s.repo.join(".git/index")).unwrap();
         let strict = s.rush("git add b.txt", &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(strict.code, 125, "{label}: {}", strict.stderr);
-        assert_eq!(fs::read(s.repo.join(".git/index")).unwrap(), idx_before, "{label}");
+        assert_eq!(
+            fs::read(s.repo.join(".git/index")).unwrap(),
+            idx_before,
+            "{label}"
+        );
         let (got, reasons) = s.reasons_in(&s.repo, "git add b.txt", &[]);
         assert_eq!(got.code, 0, "{label}: {}", got.stderr);
         assert_eq!(reasons, ["add hook"], "{label}");
         assert_eq!(s.read_events(), ["post-index-change(0 0)"], "{label}");
     }
 
-    // Malformed hook (event without command) -> exit 128, index untouched
+    // Malformed hook (event without command) -> strict leaves index untouched;
+    // non-strict matches official git 2.54.0 (exit 128, same stderr & staged state).
     {
-        let s = Sandbox::new("add-malformed");
-        fs::write(s.repo.join("b.txt"), "two\n").unwrap();
-        s.append_config(
-            &s.repo.join(".git/config"),
+        let s_rush = Sandbox::new("add-malformed");
+        fs::write(s_rush.repo.join("b.txt"), "two\n").unwrap();
+        s_rush.append_config(
+            &s_rush.repo.join(".git/config"),
             "[hook \"x\"]\n\tevent = post-index-change\n",
         );
-        let idx_before = fs::read(s.repo.join(".git/index")).unwrap();
-        let strict = s.rush("git add b.txt", &[("RUSH_TOOL_STRICT", "1")]);
+        let s_git = s_rush.copy_with_new_root();
+        let idx_before = fs::read(s_rush.repo.join(".git/index")).unwrap();
+        let strict = s_rush.rush("git add b.txt", &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
-        assert_eq!(fs::read(s.repo.join(".git/index")).unwrap(), idx_before);
-        let (got, reasons) = s.reasons_in(&s.repo, "git add b.txt", &[]);
-        assert_eq!(got.code, 128, "stderr={}", got.stderr);
+        assert_eq!(
+            fs::read(s_rush.repo.join(".git/index")).unwrap(),
+            idx_before
+        );
+        let want = s_git.git_in(&s_git.repo, &["add", "b.txt"], &[]);
+        let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git add b.txt", &[]);
+        assert_eq!(got.code, want.code, "stderr={}", got.stderr);
+        assert_eq!(want.code, 128);
+        assert_eq!(got.stderr, want.stderr);
         assert_eq!(reasons, ["add hook"]);
-        assert_eq!(fs::read(s.repo.join(".git/index")).unwrap(), idx_before);
+        assert_eq!(
+            s_rush.git_ok(&["ls-files", "--stage"]),
+            s_git.git_ok(&["ls-files", "--stage"])
+        );
     }
 
     // Executable file hook & core.hooksPath
@@ -715,7 +753,10 @@ fn status_refresh_respects_config_hooks() {
         );
         assert_eq!(out.code, 0, "stderr={}", out.stderr);
         assert!(reasons.is_empty(), "{reasons:?}");
-        assert_ne!(fs::metadata(s.repo.join(".git/index")).unwrap().ino(), before);
+        assert_ne!(
+            fs::metadata(s.repo.join(".git/index")).unwrap().ino(),
+            before
+        );
     }
 
     // With hook.*: stat-dirty falls back with reason `status hook` and fires once;
@@ -740,7 +781,10 @@ fn status_refresh_respects_config_hooks() {
         let before = fs::metadata(s.repo.join(".git/index")).unwrap().ino();
         let strict = s.rush("git status --porcelain", &[("RUSH_TOOL_STRICT", "1")]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
-        assert_eq!(fs::metadata(s.repo.join(".git/index")).unwrap().ino(), before);
+        assert_eq!(
+            fs::metadata(s.repo.join(".git/index")).unwrap().ino(),
+            before
+        );
 
         let (got, reasons) = s.reasons_in(&s.repo, "git status --porcelain", &[]);
         assert_eq!(got.code, 0, "stderr={}", got.stderr);
@@ -841,11 +885,18 @@ fn fallback_telemetry_never_leaks_hook_content() {
     // Now run without strict mode (hook event name is unknown so official git ignores it and does nothing risky).
     for cmd in [
         "git push origin main".to_string(),
-        format!("git worktree add -b wtb2 {}", s.root.join("wt_leak2").display()),
+        format!(
+            "git worktree add -b wtb2 {}",
+            s.root.join("wt_leak2").display()
+        ),
         "git add a.txt".to_string(),
         "git status --porcelain".to_string(),
         "git diff".to_string(),
     ] {
+        if cmd == "git status --porcelain" || cmd == "git diff" {
+            make_stat_dirty(&s.repo.join("a.txt"));
+            settle();
+        }
         let pkts = s.packets(|| {
             let out = s.rush(&cmd, &[]);
             assert_eq!(out.code, 0, "{cmd}: {}", out.stderr);
