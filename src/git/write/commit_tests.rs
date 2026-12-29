@@ -296,3 +296,26 @@ fn a_commit_in_a_linked_worktree_has_a_message_file_of_its_own() {
     assert_eq!(file("worktrees/w2/COMMIT_EDITMSG"), b"there\n\nb\n");
     assert_ne!(file("COMMIT_EDITMSG"), b"there\n\nb\n");
 }
+
+#[test]
+fn config_hooks_and_index_or_ref_hooks_are_left_to_git_before_any_change() {
+    // 1. `hook.*` config
+    let repo = Repo::new(
+        "",
+        "git config hook.chk.event post-index-change\ngit config hook.chk.command false",
+    );
+    left_to_git(&repo, &commit(&[], &["m"]), "hook");
+    left_to_git(&repo, &commit(&["--no-verify"], &["m"]), "hook");
+
+    // 2. Executable hook files `post-index-change` and `reference-transaction`
+    for name in ["post-index-change", "reference-transaction"] {
+        let repo = Repo::new("", "");
+        let hook = repo.work().join(".git/hooks").join(name);
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        left_to_git(&repo, &commit(&[], &["m"]), "hook");
+        left_to_git(&repo, &commit(&["--no-verify"], &["m"]), "hook");
+    }
+}

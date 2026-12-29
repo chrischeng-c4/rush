@@ -2806,4 +2806,98 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn paused_fetch_and_worktree_remove_leave_hooks_to_git() {
+        let tmp = std::env::temp_dir().join(format!("rush-paused-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo_dir = tmp.join("repo");
+        let wt_dir = tmp.join("wt");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&repo_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+        git_ok(&repo_dir, &["add", "a.txt"]);
+        git_ok(&repo_dir, &["commit", "-q", "-m", "c1"]);
+        git_ok(
+            &repo_dir,
+            &["worktree", "add", "-q", "-b", "wtb", wt_dir.to_str().unwrap()],
+        );
+        let env_pairs = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        ];
+        let env = EnvView {
+            exported: &[],
+            temp: &env_pairs,
+        };
+        let args_fetch = vec!["origin".to_string()];
+        let args_wt_rm = vec!["remove".to_string(), wt_dir.to_string_lossy().into_owned()];
+
+        // 1. `hook.*` config -> both fetch and worktree remove return None with reason "hook"
+        git_ok(&repo_dir, &["config", "hook.chk.event", "reference-transaction"]);
+        git_ok(&repo_dir, &["config", "hook.chk.command", "false"]);
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        assert!(wt_dir.exists());
+
+        // 2. Unset hook.*, test `core.hooksPath` -> reason "config-hooks-path"
+        git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.event"]);
+        git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.command"]);
+        git_ok(&repo_dir, &["config", "core.hooksPath", "/nonexistent"]);
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-hooks-path");
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-hooks-path");
+        assert!(wt_dir.exists());
+
+        // 3. Unset hooksPath, test executable file hooks
+        git_ok(&repo_dir, &["config", "--unset-all", "core.hooksPath"]);
+        let hooks = repo_dir.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let rt = hooks.join("reference-transaction");
+        std::fs::write(&rt, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        let _ = std::fs::remove_file(&rt);
+
+        let pic = hooks.join("post-index-change");
+        std::fs::write(&pic, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&pic, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        assert!(wt_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
