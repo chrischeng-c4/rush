@@ -1,22 +1,24 @@
 //! Issue 331: Git 2.54 config-defined hooks (`hook.<name>.command` / `hook.<name>.event`)
 //! and file / `core.hooksPath` hooks must never be bypassed by native git commands. Any command
-//! that can trigger a hook must fall back to official `/usr/bin/git` 2.54.0 before producing
+//! that can trigger a hook must fall back to official git 2.54.0 before producing
 //! any side effect, recording only a fixed fallback reason without leaking hook names, events,
 //! or commands.
 
 mod common;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Out, RUSH};
 
-const GIT: &str = "/usr/bin/git";
+const SYSTEM_GIT: &str = "/usr/bin/git";
+const OFFICIAL_GIT_VERSION: &str = "2.54.0";
 const PRIVATE: &str = "zqprivate";
 
 fn mkdtemp(prefix: &str) -> PathBuf {
@@ -39,6 +41,7 @@ struct Sandbox {
     bare: PathBuf,
     log: PathBuf,
     rec: PathBuf,
+    git: OfficialGit,
 }
 
 impl Drop for Sandbox {
@@ -103,6 +106,7 @@ impl Sandbox {
         .unwrap();
         fs::set_permissions(&rec, fs::Permissions::from_mode(0o755)).unwrap();
 
+        let git = verify_official_git_254().clone();
         let s = Sandbox {
             root,
             home,
@@ -114,6 +118,7 @@ impl Sandbox {
             bare,
             log,
             rec,
+            git,
         };
         s.git_ok_in(
             &s.bare,
@@ -162,6 +167,7 @@ impl Sandbox {
             bare: root.join("remote.git"),
             log: root.join(self.log.file_name().unwrap()),
             rec: root.join("rec.sh"),
+            git: self.git.clone(),
             root,
         };
         let _ = fs::remove_file(&copy.log);
@@ -207,7 +213,7 @@ impl Sandbox {
 
     fn base_env(&self, more: &[(&str, &str)], remove: &[&str]) -> Vec<(String, String)> {
         let mut env = vec![
-            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("PATH".to_string(), self.git.path_env().to_string()),
             ("HOME".to_string(), self.home.to_string_lossy().into_owned()),
             (
                 "XDG_CONFIG_HOME".to_string(),
@@ -258,7 +264,7 @@ impl Sandbox {
     fn run_in_ex(
         &self,
         cwd: &Path,
-        program: &str,
+        program: &Path,
         args: &[&str],
         more: &[(&str, &str)],
         remove: &[&str],
@@ -267,6 +273,13 @@ impl Sandbox {
         cmd.env_clear().current_dir(cwd).env("PWD", cwd).args(args);
         for (k, v) in self.base_env(more, remove) {
             cmd.env(k, v);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(dir) = (program == Path::new(RUSH))
+            .then_some(self.git.standard_dir.as_deref())
+            .flatten()
+        {
+            cmd.env("RUSH_TEST_STANDARD_DIR", dir);
         }
         let out = cmd.output().expect("spawn");
         Out {
@@ -277,7 +290,7 @@ impl Sandbox {
     }
 
     fn git_in(&self, cwd: &Path, args: &[&str], more: &[(&str, &str)]) -> Out {
-        self.run_in_ex(cwd, GIT, args, more, &[])
+        self.run_in_ex(cwd, &self.git.bin, args, more, &[])
     }
 
     fn git_ok_in(&self, cwd: &Path, args: &[&str]) -> String {
@@ -322,7 +335,7 @@ impl Sandbox {
     }
 
     fn rush_in(&self, cwd: &Path, cmd: &str, more: &[(&str, &str)]) -> Out {
-        self.run_in_ex(cwd, RUSH, &["-c", cmd], more, &[])
+        self.run_in_ex(cwd, Path::new(RUSH), &["-c", cmd], more, &[])
     }
 
     fn rush(&self, cmd: &str, more: &[(&str, &str)]) -> Out {
@@ -357,7 +370,7 @@ impl Sandbox {
         vars.push(("RUSH_TOOL_STRICT", "1"));
         let mut out = None;
         let pkts = self.packets(|| {
-            out = Some(self.run_in_ex(cwd, RUSH, &["-c", cmd], &vars, remove));
+            out = Some(self.run_in_ex(cwd, Path::new(RUSH), &["-c", cmd], &vars, remove));
         });
         (out.unwrap(), pkts)
     }
@@ -375,7 +388,7 @@ impl Sandbox {
     ) -> (Out, Vec<String>) {
         let mut out = None;
         let pkts = self.packets(|| {
-            out = Some(self.run_in_ex(cwd, RUSH, &["-c", cmd], more, remove));
+            out = Some(self.run_in_ex(cwd, Path::new(RUSH), &["-c", cmd], more, remove));
         });
         let value = |packet: &str, key: &str| {
             let rest = packet.split(&format!("\"{key}\":\"")).nth(1).unwrap();
@@ -432,6 +445,14 @@ impl Sandbox {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn index_ino(&self) -> u64 {
+        fs::metadata(self.repo.join(".git/index")).unwrap().ino()
+    }
+
+    fn index_bytes(&self) -> Vec<u8> {
+        fs::read(self.repo.join(".git/index")).unwrap()
+    }
+
     fn write_file_hook(&self, git_dir: &Path, name: &str) {
         self.write_hook_in(&git_dir.join("hooks"), name);
     }
@@ -449,8 +470,91 @@ fn assert_no_template_hooks(hooks_dir: &Path) {
     }
 }
 
-fn verify_official_git_254() {
-    let out = common::command(GIT)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfficialGit {
+    bin: PathBuf,
+    standard_dir: Option<PathBuf>,
+    path_env: String,
+}
+
+impl OfficialGit {
+    fn path_env(&self) -> &str {
+        &self.path_env
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitCandidate {
+    bin: PathBuf,
+    needs_standard_dir: bool,
+}
+
+fn resolve_candidate_bin(cand: &GitCandidate) -> Result<(PathBuf, PathBuf), String> {
+    let candidate = &cand.bin;
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| format!("{}: missing executable file name", candidate.display()))?;
+    let raw_parent = candidate
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if cand.needs_standard_dir && raw_parent.to_str().is_none() {
+        return Err(format!(
+            "{}: non-UTF-8 directory cannot be used in PATH",
+            raw_parent.display()
+        ));
+    }
+    let canon_parent = fs::canonicalize(raw_parent).map_err(|e| {
+        format!(
+            "{}: cannot canonicalize parent dir: {e}",
+            candidate.display()
+        )
+    })?;
+    Ok((canon_parent.join(file_name), canon_parent))
+}
+
+fn build_path_env(standard_dir: Option<&Path>) -> Result<String, String> {
+    let Some(dir) = standard_dir else {
+        return Ok("/usr/bin:/bin".to_string());
+    };
+    let s = dir.to_str().ok_or_else(|| {
+        format!(
+            "{}: non-UTF-8 directory cannot be used in PATH",
+            dir.display()
+        )
+    })?;
+    if s.is_empty() || s.contains(':') || s.contains('\0') {
+        return Err(format!(
+            "{}: directory cannot be used in PATH (empty, ':', or NUL)",
+            dir.display()
+        ));
+    }
+    Ok(format!("{s}:/usr/bin:/bin"))
+}
+
+fn is_exact_git_version(stdout: &str, want: &str) -> bool {
+    let line = stdout.trim_end_matches(['\r', '\n']);
+    if line.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some(rest) = line.strip_prefix("git version ") else {
+        return false;
+    };
+    let token = rest
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .map_or(rest, |(first, _)| first);
+    token == want
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+fn probe_git_254(candidate: &Path) -> Result<(), String> {
+    if !is_executable_file(candidate) {
+        return Err(format!("{}: not an executable file", candidate.display()));
+    }
+    let out = common::command(candidate)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
@@ -459,13 +563,132 @@ fn verify_official_git_254() {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .arg("--version")
         .output()
-        .unwrap();
-    assert!(out.status.success(), "/usr/bin/git --version failed");
-    let ver = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        ver.contains("2.54.0"),
-        "expected /usr/bin/git 2.54.0, got: {ver}"
-    );
+        .map_err(|e| format!("{}: failed to execute: {e}", candidate.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}: exited with status {}",
+            candidate.display(),
+            out.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !is_exact_git_version(&stdout, OFFICIAL_GIT_VERSION) {
+        return Err(format!(
+            "{}: expected git version {OFFICIAL_GIT_VERSION}, got {:?}",
+            candidate.display(),
+            stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn git_suite_cache_from(suite_dir: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = suite_dir.filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home.filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join("Library/Caches/rush/git-suite"))
+}
+
+fn official_git_candidates(
+    allow_cached: bool,
+    suite_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<GitCandidate> {
+    let mut candidates = vec![GitCandidate {
+        bin: PathBuf::from(SYSTEM_GIT),
+        needs_standard_dir: false,
+    }];
+    if let Some(cache) = allow_cached
+        .then(|| git_suite_cache_from(suite_dir, home))
+        .flatten()
+    {
+        candidates.push(GitCandidate {
+            bin: cache.join("inst/bin/git"),
+            needs_standard_dir: true,
+        });
+    }
+    candidates
+}
+
+fn select_official_git(candidates: &[GitCandidate]) -> Result<OfficialGit, String> {
+    let mut reasons = Vec::new();
+    for cand in candidates {
+        let (resolved_bin, canon_parent) = match resolve_candidate_bin(cand) {
+            Ok(pair) => pair,
+            Err(why) => {
+                reasons.push(why);
+                continue;
+            }
+        };
+        let standard_dir = cand.needs_standard_dir.then_some(canon_parent);
+        let path_env = match build_path_env(standard_dir.as_deref()) {
+            Ok(p) => p,
+            Err(why) => {
+                reasons.push(why);
+                continue;
+            }
+        };
+        match probe_git_254(&resolved_bin) {
+            Ok(()) => {
+                return Ok(OfficialGit {
+                    bin: resolved_bin,
+                    standard_dir,
+                    path_env,
+                });
+            }
+            Err(why) => reasons.push(why),
+        }
+    }
+    Err(format!(
+        "no official git {OFFICIAL_GIT_VERSION} found \
+         (run `cargo run --example git_suite -- prepare`):\n{}",
+        reasons.join("\n")
+    ))
+}
+
+fn verify_official_git_254() -> &'static OfficialGit {
+    static SELECTED: OnceLock<Result<OfficialGit, String>> = OnceLock::new();
+    let res = SELECTED.get_or_init(|| {
+        let suite_dir = std::env::var_os("RUSH_GIT_SUITE_DIR");
+        let home = std::env::var_os("HOME");
+        let candidates = official_git_candidates(
+            cfg!(debug_assertions),
+            suite_dir.as_deref(),
+            home.as_deref(),
+        );
+        select_official_git(&candidates)
+    });
+    match res {
+        Ok(git) => git,
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+const NATIVE_READ_CMDS: &[&str] = &[
+    "git rev-parse HEAD",
+    "git ls-files",
+    "git ls-tree HEAD",
+    "git branch",
+    "git branch --show-current",
+    "git show --name-only HEAD~1",
+    "git log -1",
+    "git grep one",
+    "git worktree list",
+    "git diff --cached",
+    "git diff --staged",
+    "git diff HEAD~1 HEAD",
+];
+
+fn assert_native_reads(s: &Sandbox, extra: &[(&str, &str)], ctx: &str) {
+    let idx_before = s.index_ino();
+    for cmd in NATIVE_READ_CMDS {
+        let (out, reasons) = s.reasons_in(&s.repo, cmd, extra);
+        assert_eq!(out.code, 0, "{ctx}{cmd}: {}", out.stderr);
+        assert!(reasons.is_empty(), "{ctx}{cmd}: {reasons:?}");
+        assert!(s.read_events().is_empty(), "{ctx}{cmd}");
+        assert_eq!(s.index_ino(), idx_before, "{ctx}{cmd}");
+    }
 }
 
 fn count_loose_objects(git_dir: &Path) -> usize {
@@ -638,7 +861,7 @@ fn push_respects_config_hooks_across_sources() {
         let cwd_g = setup_cwd(&s_git);
         let env_g = env_for(&s_git);
         let env_g_ref: Vec<(&str, &str)> = env_g.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let want = s_git.run_in_ex(&cwd_g, GIT, &git_args, &env_g_ref, &remove_env);
+        let want = s_git.run_in_ex(&cwd_g, &s_git.git.bin, &git_args, &env_g_ref, &remove_env);
         assert_eq!(want.code, 1, "{label}: stderr={}", want.stderr);
         assert_eq!(s_git.bare_refs(), "", "{label}");
         assert_eq!(count_loose_objects(&s_git.bare), 0, "{label}");
@@ -936,15 +1159,11 @@ fn add_respects_config_and_file_hooks() {
         let s_strict = base.copy_with_new_root();
         let s_rush = base.copy_with_new_root();
 
-        let idx_before = fs::read(s_strict.repo.join(".git/index")).unwrap();
+        let idx_before = s_strict.index_bytes();
         let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, "git add b.txt", &[]);
         assert_eq!(strict.code, 125, "{label}: {}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{label}: {strict_pkts:?}");
-        assert_eq!(
-            fs::read(s_strict.repo.join(".git/index")).unwrap(),
-            idx_before,
-            "{label}"
-        );
+        assert_eq!(s_strict.index_bytes(), idx_before, "{label}");
         assert!(s_strict.read_events().is_empty(), "{label}");
 
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git add b.txt", &[]);
@@ -966,14 +1185,11 @@ fn add_respects_config_and_file_hooks() {
         let s_git = base.copy_with_new_root();
         let s_rush = base.copy_with_new_root();
 
-        let idx_before = fs::read(s_strict.repo.join(".git/index")).unwrap();
+        let idx_before = s_strict.index_bytes();
         let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, "git add b.txt", &[]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{strict_pkts:?}");
-        assert_eq!(
-            fs::read(s_strict.repo.join(".git/index")).unwrap(),
-            idx_before
-        );
+        assert_eq!(s_strict.index_bytes(), idx_before);
 
         let want = s_git.git_in(&s_git.repo, &["add", "b.txt"], &[]);
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git add b.txt", &[]);
@@ -995,14 +1211,11 @@ fn add_respects_config_and_file_hooks() {
         let s_strict = base.copy_with_new_root();
         let s_rush = base.copy_with_new_root();
 
-        let idx_before = fs::read(s_strict.repo.join(".git/index")).unwrap();
+        let idx_before = s_strict.index_bytes();
         let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, "git add b.txt", &[]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{strict_pkts:?}");
-        assert_eq!(
-            fs::read(s_strict.repo.join(".git/index")).unwrap(),
-            idx_before
-        );
+        assert_eq!(s_strict.index_bytes(), idx_before);
         assert!(s_strict.read_events().is_empty());
 
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git add b.txt", &[]);
@@ -1021,14 +1234,11 @@ fn add_respects_config_and_file_hooks() {
         let s_strict = base.copy_with_new_root();
         let s_rush = base.copy_with_new_root();
 
-        let idx_before = fs::read(s_strict.repo.join(".git/index")).unwrap();
+        let idx_before = s_strict.index_bytes();
         let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, "git add b.txt", &[]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{strict_pkts:?}");
-        assert_eq!(
-            fs::read(s_strict.repo.join(".git/index")).unwrap(),
-            idx_before
-        );
+        assert_eq!(s_strict.index_bytes(), idx_before);
 
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git add b.txt", &[]);
         assert_eq!(got.code, 0, "stderr={}", got.stderr);
@@ -1046,7 +1256,7 @@ fn status_refresh_respects_config_hooks() {
         let s = Sandbox::new("status-ctrl");
         make_stat_dirty(&s.repo.join("a.txt"));
         settle();
-        let before = fs::metadata(s.repo.join(".git/index")).unwrap().ino();
+        let before = s.index_ino();
         let (out, reasons) = s.reasons_in(
             &s.repo,
             "git status --porcelain",
@@ -1054,10 +1264,7 @@ fn status_refresh_respects_config_hooks() {
         );
         assert_eq!(out.code, 0, "stderr={}", out.stderr);
         assert!(reasons.is_empty(), "{reasons:?}");
-        assert_ne!(
-            fs::metadata(s.repo.join(".git/index")).unwrap().ino(),
-            before
-        );
+        assert_ne!(s.index_ino(), before);
     }
 
     // With hook.*: stat-dirty falls back with reason `status hook` and fires once;
@@ -1082,19 +1289,12 @@ fn status_refresh_respects_config_hooks() {
         assert!(reasons.is_empty(), "{reasons:?}");
         assert!(s_nolock.read_events().is_empty());
 
-        let before = fs::metadata(s_strict.repo.join(".git/index"))
-            .unwrap()
-            .ino();
+        let before = s_strict.index_ino();
         let (strict, strict_pkts) =
             s_strict.strict_run(&s_strict.repo, "git status --porcelain", &[]);
         assert_eq!(strict.code, 125, "stderr={}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{strict_pkts:?}");
-        assert_eq!(
-            fs::metadata(s_strict.repo.join(".git/index"))
-                .unwrap()
-                .ino(),
-            before
-        );
+        assert_eq!(s_strict.index_ino(), before);
         assert!(s_strict.read_events().is_empty());
 
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, "git status --porcelain", &[]);
@@ -1141,59 +1341,23 @@ fn diff_worktree_respects_config_hooks_and_reads_stay_native() {
     settle();
 
     // Pure read commands + non-worktree diffs stay native even with hook.*
-    let idx_before = fs::metadata(s_reads.repo.join(".git/index")).unwrap().ino();
-    for cmd in [
-        "git rev-parse HEAD",
-        "git ls-files",
-        "git ls-tree HEAD",
-        "git branch",
-        "git branch --show-current",
-        "git show --name-only HEAD~1",
-        "git log -1",
-        "git grep one",
-        "git worktree list",
-        "git diff --cached",
-        "git diff --staged",
-        "git diff HEAD~1 HEAD",
-    ] {
-        let (out, reasons) = s_reads.reasons_in(&s_reads.repo, cmd, &[("RUSH_TOOL_STRICT", "1")]);
-        assert_eq!(out.code, 0, "{cmd}: stderr={}", out.stderr);
-        assert!(reasons.is_empty(), "{cmd}: {reasons:?}");
-        assert!(s_reads.read_events().is_empty(), "{cmd}");
-        assert_eq!(
-            fs::metadata(s_reads.repo.join(".git/index")).unwrap().ino(),
-            idx_before,
-            "{cmd}"
-        );
-    }
+    assert_native_reads(&s_reads, &[("RUSH_TOOL_STRICT", "1")], "");
 
     // Worktree-comparing diff falls back with reason `diff hook` and triggers hook once
     for (cmd, s_strict, s_rush) in pairs {
-        let before = fs::metadata(s_strict.repo.join(".git/index"))
-            .unwrap()
-            .ino();
+        let before = s_strict.index_ino();
         let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, cmd, &[]);
         assert_eq!(strict.code, 125, "{cmd}: stderr={}", strict.stderr);
         assert!(strict_pkts.is_empty(), "{cmd}: {strict_pkts:?}");
-        assert_eq!(
-            fs::metadata(s_strict.repo.join(".git/index"))
-                .unwrap()
-                .ino(),
-            before,
-            "{cmd}"
-        );
+        assert_eq!(s_strict.index_ino(), before, "{cmd}");
         assert!(s_strict.read_events().is_empty(), "{cmd}");
 
-        let before_r = fs::metadata(s_rush.repo.join(".git/index")).unwrap().ino();
+        let before_r = s_rush.index_ino();
         let (got, reasons) = s_rush.reasons_in(&s_rush.repo, cmd, &[]);
         assert_eq!(got.code, 0, "{cmd}: stderr={}", got.stderr);
         assert_eq!(reasons, ["diff hook"], "{cmd}");
         assert_eq!(s_rush.read_events(), ["post-index-change(0 0)"], "{cmd}");
-        assert_ne!(
-            fs::metadata(s_rush.repo.join(".git/index")).unwrap().ino(),
-            before_r,
-            "{cmd}"
-        );
+        assert_ne!(s_rush.index_ino(), before_r, "{cmd}");
     }
 }
 
@@ -1254,31 +1418,8 @@ fn diff_worktree_respects_file_hook_and_hooks_path_even_with_optional_locks_zero
                 vec![("GIT_OPTIONAL_LOCKS", "0"), ("RUSH_TOOL_STRICT", "1")],
             ),
         ] {
-            let idx_before = fs::metadata(s_reads.repo.join(".git/index")).unwrap().ino();
-            for cmd in [
-                "git rev-parse HEAD",
-                "git ls-files",
-                "git ls-tree HEAD",
-                "git branch",
-                "git branch --show-current",
-                "git show --name-only HEAD~1",
-                "git log -1",
-                "git grep one",
-                "git worktree list",
-                "git diff --cached",
-                "git diff --staged",
-                "git diff HEAD~1 HEAD",
-            ] {
-                let (out, reasons) = s_reads.reasons_in(&s_reads.repo, cmd, &extra);
-                assert_eq!(out.code, 0, "{mech}/{opt_label}/{cmd}: {}", out.stderr);
-                assert!(reasons.is_empty(), "{mech}/{opt_label}/{cmd}: {reasons:?}");
-                assert!(s_reads.read_events().is_empty(), "{mech}/{opt_label}/{cmd}");
-                assert_eq!(
-                    fs::metadata(s_reads.repo.join(".git/index")).unwrap().ino(),
-                    idx_before,
-                    "{mech}/{opt_label}/{cmd}"
-                );
-            }
+            let ctx = format!("{mech}/{opt_label}/");
+            assert_native_reads(s_reads, &extra, &ctx);
         }
 
         // Worktree-comparing diff updates index and triggers hook once even with GIT_OPTIONAL_LOCKS=0
@@ -1290,9 +1431,7 @@ fn diff_worktree_respects_file_hook_and_hooks_path_even_with_optional_locks_zero
             };
             let git_args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
 
-            let idx_s = fs::metadata(s_strict.repo.join(".git/index"))
-                .unwrap()
-                .ino();
+            let idx_s = s_strict.index_ino();
             let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, cmd, &extra);
             if strict.code != 125 {
                 failures.push(format!(
@@ -1302,36 +1441,22 @@ fn diff_worktree_respects_file_hook_and_hooks_path_even_with_optional_locks_zero
                 continue;
             }
             assert!(strict_pkts.is_empty(), "{label}: {strict_pkts:?}");
-            assert_eq!(
-                fs::metadata(s_strict.repo.join(".git/index"))
-                    .unwrap()
-                    .ino(),
-                idx_s,
-                "{label}"
-            );
+            assert_eq!(s_strict.index_ino(), idx_s, "{label}");
             assert!(s_strict.read_events().is_empty(), "{label}");
 
-            let idx_g = fs::metadata(s_git.repo.join(".git/index")).unwrap().ino();
+            let idx_g = s_git.index_ino();
             let want = s_git.git_in(&s_git.repo, &git_args, &extra);
             assert_eq!(want.code, 0, "{label}: {}", want.stderr);
-            assert_ne!(
-                fs::metadata(s_git.repo.join(".git/index")).unwrap().ino(),
-                idx_g,
-                "{label}"
-            );
+            assert_ne!(s_git.index_ino(), idx_g, "{label}");
             assert_eq!(s_git.read_events(), ["post-index-change(0 0)"], "{label}");
 
-            let idx_r = fs::metadata(s_rush.repo.join(".git/index")).unwrap().ino();
+            let idx_r = s_rush.index_ino();
             let (got, reasons) = s_rush.reasons_in(&s_rush.repo, cmd, &extra);
             assert_eq!(got.code, want.code, "{label}: {}", got.stderr);
             assert_eq!(got.stdout, want.stdout, "{label}");
             assert_eq!(got.stderr, want.stderr, "{label}");
             assert_eq!(reasons, [want_reason], "{label}");
-            assert_ne!(
-                fs::metadata(s_rush.repo.join(".git/index")).unwrap().ino(),
-                idx_r,
-                "{label}"
-            );
+            assert_ne!(s_rush.index_ino(), idx_r, "{label}");
             assert_eq!(s_rush.read_events(), ["post-index-change(0 0)"], "{label}");
         }
     }
@@ -1373,8 +1498,8 @@ fn fallback_telemetry_never_leaks_hook_content() {
         } else {
             cmd_tmpl.to_string()
         };
-        let idx_before = fs::read(s.repo.join(".git/index")).unwrap();
-        let ino_before = fs::metadata(s.repo.join(".git/index")).unwrap().ino();
+        let idx_before = s.index_bytes();
+        let ino_before = s.index_ino();
         let (out, pkts) = s.strict_run(&s.repo, &cmd, &[]);
         assert_eq!(out.code, 125, "{kind}: stderr={}", out.stderr);
         assert!(pkts.is_empty(), "{kind}: {pkts:?}");
@@ -1389,16 +1514,8 @@ fn fallback_telemetry_never_leaks_hook_content() {
                 assert!(!s.repo.join(".git/refs/heads/wtb").exists(), "{kind}");
             }
             _ => {
-                assert_eq!(
-                    fs::read(s.repo.join(".git/index")).unwrap(),
-                    idx_before,
-                    "{kind}"
-                );
-                assert_eq!(
-                    fs::metadata(s.repo.join(".git/index")).unwrap().ino(),
-                    ino_before,
-                    "{kind}"
-                );
+                assert_eq!(s.index_bytes(), idx_before, "{kind}");
+                assert_eq!(s.index_ino(), ino_before, "{kind}");
             }
         }
     }
@@ -1428,4 +1545,275 @@ fn fallback_telemetry_never_leaks_hook_content() {
             .collect();
         assert_eq!(keys, ["ev", "command", "reason"], "{kind}: {p}");
     }
+}
+
+#[test]
+fn exact_git_version_matching() {
+    for ok in [
+        "git version 2.54.0",
+        "git version 2.54.0\n",
+        "git version 2.54.0\r\n",
+        "git version 2.54.0 (Apple Git-157)\n",
+        "git version 2.54.0\t(Apple Git-157)\n",
+    ] {
+        assert!(is_exact_git_version(ok, OFFICIAL_GIT_VERSION), "{ok:?}");
+    }
+    for bad in [
+        "",
+        "2.54.0\n",
+        "not git version 2.54.0\n",
+        "git version  2.54.0\n",
+        "git version 2.54.0.1\n",
+        "git version 2.54.0-rc1\n",
+        "git version 2.54.0.windows.1\n",
+        "git version 2.54.0(Apple Git-157)\n",
+        "git version 12.54.0\n",
+        "git version 2.54.00\n",
+        "git version 2.49.0\n",
+        "git version 2.54.0\nextra\n",
+    ] {
+        assert!(!is_exact_git_version(bad, OFFICIAL_GIT_VERSION), "{bad:?}");
+    }
+}
+
+#[test]
+fn official_git_candidate_selection() {
+    struct OwnedDir(PathBuf);
+    impl Drop for OwnedDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let cand = |bin: PathBuf, needs_standard_dir: bool| GitCandidate {
+        bin,
+        needs_standard_dir,
+    };
+    let write_script = |path: &Path, body: &str, mode: u32| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    // Candidate list ordering & cache resolution (mirrors runner::cache()).
+    let suite = OsStr::new("/tmp/custom-suite");
+    let home = OsStr::new("/tmp/fake-home");
+    let sys_cand = cand(PathBuf::from(SYSTEM_GIT), false);
+    let custom_cand = cand(PathBuf::from("/tmp/custom-suite/inst/bin/git"), true);
+    let home_cand = cand(
+        PathBuf::from("/tmp/fake-home/Library/Caches/rush/git-suite/inst/bin/git"),
+        true,
+    );
+    assert_eq!(
+        official_git_candidates(false, Some(suite), Some(home)),
+        vec![sys_cand.clone()]
+    );
+    assert_eq!(
+        official_git_candidates(true, Some(suite), Some(home)),
+        vec![sys_cand.clone(), custom_cand]
+    );
+    assert_eq!(
+        official_git_candidates(true, Some(OsStr::new("")), Some(home)),
+        vec![sys_cand.clone(), home_cand.clone()]
+    );
+    assert_eq!(
+        official_git_candidates(true, None, Some(home)),
+        vec![sys_cand.clone(), home_cand]
+    );
+    assert_eq!(
+        official_git_candidates(true, None, None),
+        vec![sys_cand.clone()]
+    );
+
+    const COLON_REASON: &str = "cannot be used in PATH (empty, ':', or NUL)";
+    const UTF8_REASON: &str = "non-UTF-8 directory cannot be used in PATH";
+    let root = OwnedDir(mkdtemp("rgh-sel"));
+
+    // Direct PATH validation: never silently mangle ':' or non-UTF-8 entries.
+    assert_eq!(build_path_env(None).unwrap(), "/usr/bin:/bin");
+    let colon_dir = root.0.join("a:b/inst/bin");
+    let colon_err = build_path_env(Some(&colon_dir)).unwrap_err();
+    assert!(colon_err.contains(COLON_REASON), "{colon_err}");
+    let non_utf8_dir = root.0.join(OsStr::from_bytes(b"bad-\xff/inst/bin"));
+    let utf8_err = build_path_env(Some(&non_utf8_dir)).unwrap_err();
+    assert!(utf8_err.contains(UTF8_REASON), "{utf8_err}");
+
+    let cached = root.0.join("cache/inst/bin/git");
+    write_script(
+        &cached,
+        "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 0\n",
+        0o755,
+    );
+    let cached_dir = fs::canonicalize(cached.parent().unwrap()).unwrap();
+    let cached_bin = cached_dir.join("git");
+
+    // 1. Valid primary takes precedence over cached candidate.
+    let primary_ok = root.0.join("primary-ok/git");
+    write_script(
+        &primary_ok,
+        "#!/bin/sh\nprintf 'git version 2.54.0 (Apple Git-157)\\n'\nexit 0\n",
+        0o755,
+    );
+    let primary_ok_canon = fs::canonicalize(primary_ok.parent().unwrap())
+        .unwrap()
+        .join("git");
+    let selected =
+        select_official_git(&[cand(primary_ok.clone(), false), cand(cached.clone(), true)])
+            .unwrap();
+    assert_eq!(selected.bin, primary_ok_canon);
+    assert_eq!(selected.standard_dir, None);
+    assert_eq!(selected.path_env(), "/usr/bin:/bin");
+
+    // 2. Unsuitable primaries fall back cleanly to valid cached candidate.
+    let bad_primaries = [
+        "wrong_ver",
+        "substr_ver",
+        "nonzero_exit",
+        "non_exec",
+        "is_dir",
+        "missing",
+    ];
+    for case in bad_primaries {
+        let primary = root.0.join(case).join("git");
+        match case {
+            "wrong_ver" => write_script(
+                &primary,
+                "#!/bin/sh\nprintf 'git version 2.49.0\\n'\nexit 0\n",
+                0o755,
+            ),
+            "substr_ver" => write_script(
+                &primary,
+                "#!/bin/sh\nprintf 'git version 2.54.0.1\\n'\nexit 0\n",
+                0o755,
+            ),
+            "nonzero_exit" => write_script(
+                &primary,
+                "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 1\n",
+                0o755,
+            ),
+            "non_exec" => write_script(
+                &primary,
+                "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 0\n",
+                0o644,
+            ),
+            "is_dir" => fs::create_dir_all(&primary).unwrap(),
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        let selected = select_official_git(&[cand(primary, false), cand(cached.clone(), true)])
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(selected.bin, cached_bin, "{case}");
+        assert_eq!(selected.standard_dir.as_deref(), Some(cached_dir.as_path()));
+        assert_eq!(
+            selected.path_env(),
+            format!("{}:/usr/bin:/bin", cached_dir.display()),
+            "{case}"
+        );
+    }
+
+    // 3. Relative RUSH_GIT_SUITE_DIR / HOME canonicalize parent dir and preserve `git` basename.
+    let cwd = std::env::current_dir().unwrap();
+    let mut rel_root = PathBuf::new();
+    for comp in cwd.components() {
+        if matches!(comp, Component::Normal(_)) {
+            rel_root.push("..");
+        }
+    }
+    rel_root.push(root.0.strip_prefix("/").unwrap());
+    assert!(!rel_root.is_absolute());
+
+    let real_script = root.0.join("real-target/real_git");
+    write_script(
+        &real_script,
+        "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 0\n",
+        0o755,
+    );
+    let rel_suite_abs = root.0.join("rel-suite");
+    let rel_git_link = rel_suite_abs.join("inst/bin/git");
+    fs::create_dir_all(rel_git_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_script, &rel_git_link).unwrap();
+    let rel_suite = rel_root.join("rel-suite");
+    let rel_cands = official_git_candidates(true, Some(rel_suite.as_os_str()), None);
+    assert!(!rel_cands[1].bin.is_absolute());
+    let selected_rel = select_official_git(&rel_cands[1..]).unwrap();
+    let canon_rel_dir = fs::canonicalize(rel_git_link.parent().unwrap()).unwrap();
+    assert!(selected_rel.bin.is_absolute());
+    assert_eq!(selected_rel.bin.file_name(), Some(OsStr::new("git")));
+    assert_eq!(selected_rel.bin, canon_rel_dir.join("git"));
+    assert_eq!(
+        selected_rel.standard_dir.as_deref(),
+        Some(canon_rel_dir.as_path())
+    );
+    assert_eq!(
+        selected_rel.path_env(),
+        format!("{}:/usr/bin:/bin", canon_rel_dir.display())
+    );
+
+    // Must still resolve to the exact same git 2.54.0 after changing child cwd.
+    let other_cwd = root.0.join("other-cwd");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let out = common::command(&selected_rel.bin)
+        .env_clear()
+        .current_dir(&other_cwd)
+        .env("PATH", selected_rel.path_env())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(is_exact_git_version(
+        &String::from_utf8_lossy(&out.stdout),
+        OFFICIAL_GIT_VERSION
+    ));
+
+    // Relative HOME follows the same canonicalization path.
+    let rel_home_abs = root.0.join("rel-home");
+    let rel_home_git = rel_home_abs.join("Library/Caches/rush/git-suite/inst/bin/git");
+    write_script(
+        &rel_home_git,
+        "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 0\n",
+        0o755,
+    );
+    let rel_home = rel_root.join("rel-home");
+    let home_cands = official_git_candidates(true, None, Some(rel_home.as_os_str()));
+    assert!(!home_cands[1].bin.is_absolute());
+    let selected_home = select_official_git(&home_cands[1..]).unwrap();
+    let canon_home_dir = fs::canonicalize(rel_home_git.parent().unwrap()).unwrap();
+    assert_eq!(selected_home.bin, canon_home_dir.join("git"));
+    assert_eq!(
+        selected_home.standard_dir.as_deref(),
+        Some(canon_home_dir.as_path())
+    );
+
+    // 4. Colon and non-UTF-8 cached directories are explicitly rejected, never mangled.
+    let colon_git = root.0.join("bad:dir/inst/bin/git");
+    write_script(
+        &colon_git,
+        "#!/bin/sh\nprintf 'git version 2.54.0\\n'\nexit 0\n",
+        0o755,
+    );
+    let colon_sel_err = select_official_git(&[cand(colon_git.clone(), true)]).unwrap_err();
+    assert!(colon_sel_err.contains(COLON_REASON), "{colon_sel_err}");
+    let fallback_from_colon =
+        select_official_git(&[cand(colon_git, true), cand(cached.clone(), true)]).unwrap();
+    assert_eq!(fallback_from_colon.bin, cached_bin);
+
+    let non_utf8_git = root.0.join(OsStr::from_bytes(b"bad-\xff/inst/bin/git"));
+    let non_utf8_err = select_official_git(&[cand(non_utf8_git.clone(), true)]).unwrap_err();
+    assert!(non_utf8_err.contains(UTF8_REASON), "{non_utf8_err}");
+    let fallback_from_utf8 =
+        select_official_git(&[cand(non_utf8_git, true), cand(cached.clone(), true)]).unwrap();
+    assert_eq!(fallback_from_utf8.bin, cached_bin);
+
+    // 5. No valid candidate returns a clear error instead of skipping.
+    let bad_primary = root.0.join("wrong_ver/git");
+    let bad_cached = root.0.join("missing-cache/inst/bin/git");
+    let err = select_official_git(&[
+        cand(bad_primary.clone(), false),
+        cand(bad_cached.clone(), true),
+    ])
+    .unwrap_err();
+    assert!(err.contains(OFFICIAL_GIT_VERSION), "{err}");
+    assert!(err.contains(&bad_primary.display().to_string()), "{err}");
+    assert!(err.contains(&bad_cached.display().to_string()), "{err}");
+    assert!(err.contains("git_suite -- prepare"), "{err}");
 }
