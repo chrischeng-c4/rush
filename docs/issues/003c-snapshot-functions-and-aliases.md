@@ -1,6 +1,6 @@
 # 003c snapshot 的 function 與 alias
 
-- 狀態：進行中（#369：補上 Claude Code 2.1.358 `grep` / `find` 範本與辨識，保留舊版並修正已知 `find` 回退原因；既有 `KNOWN_GREP_VERSIONS` 雙版本 fixture + 無害 `diff` alias；未知版本回退 `function not known`）
+- 狀態：進行中（#369：補上 Claude Code 2.1.358 `grep` / `find` 範本與辨識，`KNOWN_GREP_VERSIONS` 現含 2.1.346 / 2.1.350 / 2.1.358、`agent_find` 含舊版與 2.1.358；修正已知 `find` 回退原因；保留無害 `diff` alias；未知版本回退 `function not known`）
 - 優先級：P0
 - 依賴：001、011
 
@@ -11,7 +11,7 @@
 ### `function grep`（hash `0x64b2f58f0b9d8778`）與 2.1.346 / 2.1.350 的差異
 
 1. **開頭新增選項撞檔名檢查（`local _cc_a _cc_s` 狀態機）**：在碰到有效 `--`（`_cc_s=y` 時的 `--`）之前，對每個長度 ≥ 2 且以 `-` 開頭的參數檢查 `./${_cc_a%%/*}` 是否存在或為 symlink（`-L` 或 `-e`）；命中則輸出 `grep: <arg>: not run: a file here has the name of this option; put ./ before file names (./* for *), or spell the option another way` 至 stderr 並回傳 2（僅由 `[EFGHLPRchilnoqrsvwx]` 組成的短旗標保持 `_cc_s=y`，其他以 `-` 開頭參數設 `_cc_s=n` 使緊接的 `--` 不終止檢查）。
-2. **委派 `command grep` 的前篩模式新增 5 項（僅限 2.1.358 啟用）**：`-*-decompress`、`-*-fuzzy`、`-*-fuzzy=*`、`-*-hexdump`、`-*-hexdump=*`（原本已有 `-*-filter*`、`-*-pager*`、`-*-view*`、`-*-format-open*`、`-*-config*`、`---*`、`-@*`、`-*-save-config*`、`-[Zz]*`、`-[!-]*[Zz]*`、`--null`、`--null-data`）。這 5 項新增條件只套用於 2.1.358 版本，不影響舊版（2.1.346 / 2.1.350）；前篩比對改用 `chars()` 逐字元檢查，避免多位元 UTF-8 字元造成未檢查位元組切片 panic。
+2. **委派 `command grep` 的前篩模式新增 5 項（僅限 2.1.358 啟用）**：`-*-decompress`、`-*-fuzzy`、`-*-fuzzy=*`、`-*-hexdump`、`-*-hexdump=*`（原本已有 `-*-filter*`、`-*-pager*`、`-*-view*`、`-*-format-open*`、`-*-config*`、`---*`、`-@*`、`-*-save-config*`、`-[Zz]*`、`-[!-]*[Zz]*`、`--null`、`--null-data`）。`grep_args` 前置的 `matches_command_grep_case` 過濾只套用於 2.1.358，保留 2.1.346 / 2.1.350 在單檔等價形式（如 `-efoo-fuzzy`、`-efoo-filter`、`-efoo-pager`、`-efoo-view`、`-efoo-config`）原本由 Rush 接手的路由；而 `search_ok` 對遞迴或過濾搜尋（`-r` / `-R` / `--include` / `--exclude` / `--exclude-dir`）仍套用舊版委派前篩，因反例 `grep -r -efoo-filter sub` 在有 `.gitignore` 時會與 BSD `command grep` 結果不同（ugrep 忽略 `.gitignore` 內檔案，`command grep` 會搜尋）。前篩比對改用 `chars()` 逐字元檢查，避免多位元 UTF-8 字元造成未檢查位元組切片 panic。
 3. **新增 `_cc_m` 的 `w` 旗標與非遞迴預設 `-J1`**：遞迴形式（`-r`/`-R`/`--recursive`/`--dir*=rec*`）不加 `-J1`；非遞迴含 `-l`/`-L` 加 `-J1 --directories=read`；其餘非遞迴加 `-J1`（單執行緒固定參數順序，與 Rush D1 固定順序相容）。
 4. **新增 `_cc_y` 與 `-Y`（`--empty`）**：參數不含 `-P`/`--perl*`/CR 且符合 `*'^'*'$'*` 時，對 `ugrep` 補上 `-Y`；Rush 原已對可匹配空字串的模式（如 `^$`）回退 zsh，而必含實體字元的 `^...$` 形式經本機 Claude ugrep 驗證加與不加 `-Y` 輸出、stderr 與結束狀態一致。
 5. **`~/Library/Containers` 與 `~/Library/Group Containers` 排除與提示不變**：cwd 或目標為 `$HOME`、`$HOME/Library`、上層目錄或 `/` 時，Rush 維持交給 zsh 執行原函式以保完全一致。
@@ -30,7 +30,8 @@
 
 ### 診斷證據
 
-- `rush stats`（含 `rush stats --json`、`rush stats --since`）透過 `top fallbacks:` / `top_fallbacks` **同時呈現 `grep` 與 `find` 兩者**的回退原因（`` `grep' is an alias or a function of the snapshot: function not known `` 與 `` `find' is an alias or a function of the snapshot: function not known ``）；修正已知 `find` 不支援謂詞時改記錄 `` `find' is an alias or a function of the snapshot ``，不再誤報 `function not known`。
+- 未加時間窗時，`rush stats`（人類輸出 `top fallbacks:`）與 `rush stats --json`（欄位 `top_fallbacks`）**同時呈現 `grep` 與 `find` 兩者**的回退原因（`` `grep' is an alias or a function of the snapshot: function not known `` 與 `` `find' is an alias or a function of the snapshot: function not known ``）；修正已知 `find` 不支援謂詞時改記錄 `` `find' is an alias or a function of the snapshot ``，不再誤報 `function not known`。
+- 加上時間窗 `--since <window>` 時，`rush stats --since <window>` 人類輸出為 **`Fallback reasons`**，`rush stats --since <window> --json` 對應欄位為 **`current.reasons`**（同樣呈現兩者的回退原因）。
 - `rush agent status` 與 `scripts/check-claude-snapshot.sh`（底層呼叫 `--agent-grep-hash`）**目前只檢查 `function grep`，不檢查 `function find`**。
 - 目前 repo 尚未有 `rush doctor` 子命令；本議題維持無任何可見 CLI／畫面介面變更（不新增 `rush doctor`，不修改 `rush agent status` 輸出格式）。是否擴充留待維護者決定。
 
