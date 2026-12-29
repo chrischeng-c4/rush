@@ -182,7 +182,7 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 
 ### 系統設定（[#328](https://github.com/chrischeng-c4/rush/issues/328)）
 
-> 本節是 [#328](https://github.com/chrischeng-c4/rush/issues/328) 的規格，**尚未實作**；rush 目前仍只讀 `/etc/gitconfig`，待測試與實作完成後再更新狀態。
+已實作於 `src/shell.rs`（`Shell::git_program`）、`src/git/mod.rs`（`try_run_git_with_program`）與 `src/git/config.rs`（`resolve_system_config_plan`、`parse_nosystem`、`read_optional_regular_file`）。
 
 **依據。** 規則由本機黑箱實測 Apple `/usr/bin/git`（2.54.0）與 Homebrew `/opt/homebrew/bin/git`（2.49.0）歸納，不讀官方原始碼：
 
@@ -190,27 +190,39 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 - 直接呼叫 Apple 內附的 `git` 執行檔時，Apple 層以呼叫路徑（含 symlink 所在位置）定位，測試可用合成暫存前綴比對，不必動實機設定。
 - Homebrew 2.49.0 只讀 `/opt/homebrew/etc/gitconfig`（單層），把執行檔複製到其他位置仍讀 `/opt/homebrew/etc/gitconfig`，不能假設可重定位。
 
-**來源。** 依該次命令實際會執行的 `git`（含顯式路徑、暫時或已改動的 `PATH`、管線、`--agent-prefix` 與 `$(git …)`）決定系統設定，不多啟動一次 `git`、`xcrun` 或 `xcode-select`，並由主 repo、submodule 與本機 `push`/`fetch` 的遠端設定共用：
+**來源。** 依該次命令實際會執行的 `git`（含顯式路徑、暫時或已改動的 `PATH`、管線、`--agent-prefix` 與 `$(git …)`）決定系統設定，不多啟動一次 `git`、`xcrun` 或 `xcode-select`，並透過 `EnvView.git_program` 由主 repo、submodule 與本機 `push`/`fetch` 的遠端設定共用：
 
-- **Apple `/usr/bin/git`**：先讀 `<dev>/usr/share/git-core/gitconfig`，再讀主要系統層。`<dev>` 取 `DEVELOPER_DIR`；未設或空字串時讀 `/var/db/xcode_select_link`（本機指向 Xcode 的 `Contents/Developer`），接受 `.app` 與 CLT 兩種形態並確認 `<dev>/usr/bin/git` 可用。任何環節有疑慮或 `SDKROOT` 不明時交給官方 git。
-- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：必須先確認執行檔確屬已知的 Homebrew 安裝來源（例如對應 Cellar 結構），再讀該前綴的 `<prefix>/etc/gitconfig`；無法確認安裝來源時一律交給官方 git，不靠可重定位假設推猜。
+- **Apple `/usr/bin/git`（僅 macOS）**：先讀 `<dev>/usr/share/git-core/gitconfig`，再讀主要系統層。`<dev>` 取 `DEVELOPER_DIR`（若為 `*.app` 會正規化為 `<app>/Contents/Developer` 再驗證）；未設或空字串時讀 `/var/db/xcode_select_link`（本機指向 Xcode 的 `Contents/Developer`）。若該連結不存在、懸空或無法確認選擇，不臆測 CLT 或 Xcode，一律以 `config-file` 安全回退官方 git。Xcode 形態須同時具備合法 plist 檔頭（`<?xml` 或 `bplist00`）的 `Contents/Info.plist`、`Toolchains/XcodeDefault.xctoolchain` 目錄、`Platforms` 目錄與可執行一般檔案 `usr/bin/git`（另接受 `/Library/Developer/CommandLineTools`）；顯式 `DEVELOPER_DIR` 另須以 canonical 實際位置判斷是否位於 canonicalized `/Applications`／`/Library/Developer` 或與 `/var/db/xcode_select_link` 實際選取相符（絕不接受字面 `starts_with`，因此如 `/Applications/..` 越界路徑會被拒絕，但指向真實 Xcode 的別名仍可用）。canonicalize 失敗、假 `.app`、空 `Info.plist`、未確認路徑（含 `GIT_CONFIG_NOSYSTEM=1`）與非空 `SDKROOT` 一律在任何副作用前以 `git-env` 交給官方 git。
+- **Linux `/usr/bin/git`**：不套用 macOS Xcode 規則（也不檢查 `DEVELOPER_DIR`／`SDKROOT`），維持只讀單層 `/etc/gitconfig`（並支援 `GIT_CONFIG_NOSYSTEM` 與 `GIT_CONFIG_SYSTEM`）。
+- **合成 Apple 直接執行檔（僅 macOS debug build）**：只在 `RUSH_TEST_STANDARD_DIR` 指定該目錄且執行檔路徑符合 `<dev>/usr/bin/git`、並確認指向合法 `.app`/CLT Apple 直接執行檔時，才以呼叫位置讀取 `<dev>/usr/share/git-core/gitconfig`；release build 不啟用。
+- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：先確認為指向 `<prefix>/Cellar/git/<version>/bin/git` 的 symlink 且為可執行一般檔案，再讀該前綴的 `<prefix>/etc/gitconfig`；無法確認安裝來源（例如複製執行檔或非 Cellar 連結）時一律交給官方 git，不靠可重定位假設推猜。
 
 **覆寫。**
 
-- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1` 跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過；其他無效值在官方 git 會以狀態 128 失敗，必須交給官方 git。
-- `GIT_CONFIG_SYSTEM`：只替換主要系統層。對 Apple git，即使 `GIT_CONFIG_SYSTEM` 是空字串或 `/dev/null`，仍保留 Apple 層（`<dev>/usr/share/git-core/gitconfig`）。
-- 兩版官方 git 對顯式 `GIT_CONFIG_SYSTEM` 指向不存在檔案或懸空 symlink 皆不報錯；檔案無效或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，但讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
+- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1`（或任一不含前導零、可解析為非零且非 `i32::MIN` 之 `i32` 整數）跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過。Git 會把前導零數字當八進位解析，並非全部都會失敗（`08`、`09`、`-09`、`0009` 實測 exit 128，但合法八進位如 `07` 可能成功）；另外 `-2147483648`（`i32::MIN`）在 Homebrew 2.49.0 為 exit 128、在 Apple 2.54.0 為 exit 0。rush 保守將所有前導零數字、`-2147483648` 與其他無效值以 `git-env` 交給官方 git。跳過系統設定時，macOS 上仍對 `/usr/bin/git` 保守檢查非空 `SDKROOT` 與無效／未確認之 `DEVELOPER_DIR`。
+- `GIT_CONFIG_SYSTEM`：只替換主要系統層。對 macOS Apple git，即使 `GIT_CONFIG_SYSTEM` 是空字串或 `/dev/null`，仍保留 Apple 層（`<dev>/usr/share/git-core/gitconfig`）。
+- 顯式 `GIT_CONFIG_SYSTEM` 或預設系統層指向不存在檔案或懸空 symlink 時不報錯；檔案無效、非 UTF-8、非一般檔案（目錄、FIFO 等）或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，且讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
+- `DEVELOPER_DIR` 與 `SDKROOT` 在 macOS 上也加入 `EnvView::has_unset_config_env`：rush 啟動時有、之後在 shell 中被 `unset` 時交給官方 git。
 
 **查找成本。**
 
 - 非 `git` 命令零成本；`GIT_CONFIG_NOSYSTEM` 跳過時不查系統設定路徑。
-- 讀取系統設定檔以單次開檔檢查取代先 `exists()` 再讀，並檢查為一般檔案（避免阻塞於 FIFO）；沒有這些檔案時僅增加少量輕量路徑與開檔系統呼叫，預期沒有可量測的成本增加（實作後以 release 版量測驗證）。
+- 讀取系統設定檔以單次 `O_NONBLOCK | O_CLOEXEC` 開檔並檢查 `file_type().is_file()` 取代先 `exists()` 再讀，避免阻塞於 FIFO。沒有這些檔案時僅增加少量輕量路徑與開檔系統呼叫。
 
 **回退原因。** 沿用既有原因名稱（不新增原因）：
 
-- `git-env`：`GIT_CONFIG_NOSYSTEM` 為無效值（或非標準布林值由 rush 保守交出）、`GIT_CONFIG_SYSTEM` 或 `DEVELOPER_DIR` 為相對路徑、`DEVELOPER_DIR`／`SDKROOT` 狀態不明，或 rush 啟動時有、之後在 shell 中被 `unset` 的相關環境變數。
+- `git-env`：`GIT_CONFIG_NOSYSTEM` 為無效值、`GIT_CONFIG_SYSTEM` 或 `DEVELOPER_DIR` 為相對路徑、`/usr/bin/git` 搭配無效 `DEVELOPER_DIR` 或非空 `SDKROOT`，或 rush 啟動時有、之後在 shell 中被 `unset` 的相關環境變數。
 - `config-file`：無法確認 `git` 安裝來源或開發工具路徑、系統設定檔不允許讀取（權限不足、symlink 迴圈等）、非一般檔案（目錄、FIFO 等）、非 UTF-8 或語法錯誤。
 - 系統設定檔內容本身觸發的條件（`insteadOf`、`pushInsteadOf`、`color.*`、`diff.*`、`core.*`、無效值等）沿用既有的 `config-*` 與 `state` 回退原因，並在任何寫入或輸出副作用前交給官方 git。
+
+**限制與待驗證項目。**
+
+- Release 版效能基準測試（確認無系統設定檔時無可量測成本增加）尚待操作員量測。
+- `/usr/bin/git` 與已確認的 Homebrew Cellar 安裝以外的 `git` 執行檔一律回退官方 git。
+- 非空 `SDKROOT`、非 `.app`/CLT 形態的 `DEVELOPER_DIR`、不存在或無效的 `xcode_select_link` 不呼叫 `xcrun`，一律回退官方 git。
+- 當 `GIT_CONFIG_NOSYSTEM` 為真（跳過系統設定）時，rush 不會執行系統設定來源驗證（`resolve_system_config_plan`），因此此模式下不會重新核驗位於 `/opt/homebrew/bin/git`、`/usr/local/bin/git`（或 debug `RUSH_TEST_STANDARD_DIR`）的執行檔來源；macOS `/usr/bin/git` 仍會檢查非空 `SDKROOT` 與顯式 `DEVELOPER_DIR`。
+- 標準路徑與安裝來源辨識仰賴路徑、symlink 結構與 bundle 形態啟發式檢查，不會執行也不會以簽章驗證每個二進位檔，因此不保證能分辨所有放在標準路徑上的包裝程式或替換執行檔。
+- 非原生命令仍透過 `PATH` 直接執行外部 `git`。
 
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 

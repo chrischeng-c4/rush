@@ -397,6 +397,7 @@ mod tests {
             optional_locks(&EnvView {
                 exported: &[],
                 temp: &temp,
+                git_program: None,
             })
         };
         for v in ["1", "true", "YES", "on"] {
