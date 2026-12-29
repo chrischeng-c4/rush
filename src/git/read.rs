@@ -16,7 +16,7 @@ use std::fs::Metadata;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::git::config::{has_risky_gitattributes, EnvView};
+use crate::git::config::{has_executable_hook, has_risky_gitattributes, EnvView};
 use crate::git::fallback::{gate, part, stage};
 use crate::git::index::{FileStat, GitIndex, IndexEntry, IndexFile};
 use crate::git::objects::{
@@ -1257,7 +1257,12 @@ fn check_submodule_dirty(sub_path: &Path, expected_oid: &Oid, env: &EnvView) -> 
         || gate(config.has_status_config, "config-status")
         || gate(config.has_crlf_config, "config-crlf")
         || gate(config.has_attributes_file, "config-attributes")
-        || gate(config.has_hook_config, "hook")
+        || gate(config.has_hooks_path, "config-hooks-path")
+        || gate(
+            config.has_hook_config
+                || has_executable_hook(&sub_repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
         || gate(config.has_excludes_file, "config-excludes")
         || gate(!config.file_mode, "config-file-mode")
     {
@@ -1858,6 +1863,15 @@ struct FileChange {
     new_data: Option<Vec<u8>>,
 }
 
+fn has_worktree_diff_hook(repo: &GitRepo) -> bool {
+    gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
+}
+
 pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_diff_config, "config-diff")
         || gate(repo.config.color_always_diff, "config-color")
@@ -2006,7 +2020,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
         compute_tree_to_tree_diff(repo, &base_map, &idx_tree, &pathspecs, need_content)?
     } else if revs.len() == 1 {
         stage("state");
-        if gate(repo.config.has_hook_config, "hook") {
+        if has_worktree_diff_hook(repo) {
             return None;
         }
         let wt = repo.work_tree.as_ref()?;
@@ -2032,7 +2046,7 @@ pub fn cmd_diff(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     } else {
         // Index vs worktree
         stage("state");
-        if gate(repo.config.has_hook_config, "hook") {
+        if has_worktree_diff_hook(repo) {
             return None;
         }
         let wt = repo.work_tree.as_ref()?;
