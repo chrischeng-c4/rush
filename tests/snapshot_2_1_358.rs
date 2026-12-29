@@ -519,11 +519,12 @@ fn grep_multibyte_utf8_dash_args_and_version_scoped_delegation() {
                     );
                 }
             }
-            // The 5 newly delegated 2.1.358 command-grep patterns MUST stay in rush on v2.1.346
-            // and delegate to zsh only on v2.1.358.
+            // `-efoo-fuzzy` matches `-[!-]*[Zz]*` in BOTH v2.1.346 and v2.1.358.
+            env.compare(&clean, "grep -efoo-fuzzy sample.txt", "zsh", locale);
+            // The newly delegated 2.1.358 patterns without `-[!-]*[Zz]*` MUST stay in rush
+            // on v2.1.346 and delegate to zsh only on v2.1.358.
             let expected_route = if label == "v2.1.358" { "zsh" } else { "rush" };
             for cmd in [
-                "grep -efoo-fuzzy sample.txt",
                 "grep --include=*-fuzzy hello .",
                 "grep -efoo-decompress sample.txt",
                 "grep -efoo-hexdump sample.txt",
