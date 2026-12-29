@@ -92,7 +92,7 @@
   - `HOME`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM` 是 rush 啟動時有、之後被 `unset` 的變數。rush 讀設定時仍會看到舊值，可能漏掉 `insteadOf`。
   - 分支有多個 `branch.<名稱>.remote` 或 `merge`（不指定 refspec 時 git 拒絕推送）。
   - bare repo 且設定了 `safe.bareRepository`（`all` 除外），git 可能拒絕使用。
-- 還沒處理的差異：rush 只讀 `/etc/gitconfig`，不讀 `PATH` 上那個 git 安裝位置的系統設定（例如 Homebrew 的 `etc/gitconfig`），裡面的 `insteadOf` 或 `pushInsteadOf` 會改變目標。remote 內容損壞（懸空的 ref、壞掉的 `packed-refs`）或設定值不合法時，git 拒絕寫入，rush 可能仍寫到同一個 repo。
+- 還沒處理的差異：rush 目前仍只讀 `/etc/gitconfig`，尚未讀取 `PATH` 上那個 git 實際載入的系統設定（Apple git 的 `<dev>/usr/share/git-core/gitconfig` 與 `/etc/gitconfig`、Homebrew git 的 `/opt/homebrew/etc/gitconfig`），裡面的 `insteadOf`、`pushInsteadOf` 或 `remote.*` 會改變目標；規格與黑箱依據見 [014 的系統設定（#328）](014-git-read-commands.md#系統設定328)。remote 內容損壞（懸空的 ref、壞掉的 `packed-refs`）或設定值不合法時，git 拒絕寫入，rush 可能仍寫到同一個 repo。
 - `push` 的 ref 名稱（[#228](https://github.com/chrischeng-c4/rush/issues/228)）：rush 只把本機的 `refs/heads/<來源>` 推到 remote 的 `refs/heads/<目的地>`。git 還會在其他位置找這兩個名稱、跟隨 symref、拒絕某些更新，並寫 remote 的 reflog。下列情況都在寫入任何物件或 ref 之前交給 `git`：
   - 來源或目的地以 `refs/` 開頭。
   - 同一個名稱也在 `refs/<名稱>`、`refs/tags/<名稱>`、`refs/remotes/<名稱>` 或 `refs/remotes/<名稱>/HEAD`（來源看本機，目的地看 remote）。例如同名的 tag，或 remote 已有 `main` 時的 `main:heads/main`。

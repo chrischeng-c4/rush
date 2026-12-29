@@ -180,6 +180,38 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 
 **成本。** 沒有 `include` 時不變。每個 `includeIf` 要判斷一次條件；只有成立的才多讀一個檔案。
 
+### 系統設定（[#328](https://github.com/chrischeng-c4/rush/issues/328)）
+
+> 本節是 [#328](https://github.com/chrischeng-c4/rush/issues/328) 的規格，**尚未實作**；rush 目前仍只讀 `/etc/gitconfig`，待測試與實作完成後再更新狀態。
+
+**依據。** 規則由本機黑箱實測 Apple `/usr/bin/git`（2.54.0）與 Homebrew `/opt/homebrew/bin/git`（2.49.0）歸納，不讀官方原始碼：
+
+- Apple 2.54.0 的 `git var GIT_CONFIG_SYSTEM` 是 `/etc/gitconfig`，但 `--show-origin` 顯示實際依序載入兩層：先讀開發工具內的 `<dev>/usr/share/git-core/gitconfig`（Apple 層），再讀主要系統層（預設 `/etc/gitconfig`）。
+- 直接呼叫 Apple 內附的 `git` 執行檔時，Apple 層以呼叫路徑（含 symlink 所在位置）定位，測試可用合成暫存前綴比對，不必動實機設定。
+- Homebrew 2.49.0 只讀 `/opt/homebrew/etc/gitconfig`（單層），把執行檔複製到其他位置仍讀 `/opt/homebrew/etc/gitconfig`，不能假設可重定位。
+
+**來源。** 依該次命令實際會執行的 `git`（含顯式路徑、暫時或已改動的 `PATH`、管線、`--agent-prefix` 與 `$(git …)`）決定系統設定，不多啟動一次 `git`、`xcrun` 或 `xcode-select`，並由主 repo、submodule 與本機 `push`/`fetch` 的遠端設定共用：
+
+- **Apple `/usr/bin/git`**：先讀 `<dev>/usr/share/git-core/gitconfig`，再讀主要系統層。`<dev>` 取 `DEVELOPER_DIR`；未設或空字串時讀 `/var/db/xcode_select_link`（本機指向 Xcode 的 `Contents/Developer`），接受 `.app` 與 CLT 兩種形態並確認 `<dev>/usr/bin/git` 可用。任何環節有疑慮或 `SDKROOT` 不明時交給官方 git。
+- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：必須先確認執行檔確屬已知的 Homebrew 安裝來源（例如對應 Cellar 結構），再讀該前綴的 `<prefix>/etc/gitconfig`；無法確認安裝來源時一律交給官方 git，不靠可重定位假設推猜。
+
+**覆寫。**
+
+- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1` 跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過；其他無效值在官方 git 會以狀態 128 失敗，必須交給官方 git。
+- `GIT_CONFIG_SYSTEM`：只替換主要系統層。對 Apple git，即使 `GIT_CONFIG_SYSTEM` 是空字串或 `/dev/null`，仍保留 Apple 層（`<dev>/usr/share/git-core/gitconfig`）。
+- 兩版官方 git 對顯式 `GIT_CONFIG_SYSTEM` 指向不存在檔案或懸空 symlink 皆不報錯；檔案無效或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，但讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
+
+**查找成本。**
+
+- 非 `git` 命令零成本；`GIT_CONFIG_NOSYSTEM` 跳過時不查系統設定路徑。
+- 讀取系統設定檔以單次開檔檢查取代先 `exists()` 再讀，並檢查為一般檔案（避免阻塞於 FIFO）；沒有這些檔案時僅增加少量輕量路徑與開檔系統呼叫，預期沒有可量測的成本增加（實作後以 release 版量測驗證）。
+
+**回退原因。** 沿用既有原因名稱（不新增原因）：
+
+- `git-env`：`GIT_CONFIG_NOSYSTEM` 為無效值（或非標準布林值由 rush 保守交出）、`GIT_CONFIG_SYSTEM` 或 `DEVELOPER_DIR` 為相對路徑、`DEVELOPER_DIR`／`SDKROOT` 狀態不明，或 rush 啟動時有、之後在 shell 中被 `unset` 的相關環境變數。
+- `config-file`：無法確認 `git` 安裝來源或開發工具路徑、系統設定檔不允許讀取（權限不足、symlink 迴圈等）、非一般檔案（目錄、FIFO 等）、非 UTF-8 或語法錯誤。
+- 系統設定檔內容本身觸發的條件（`insteadOf`、`pushInsteadOf`、`color.*`、`diff.*`、`core.*`、無效值等）沿用既有的 `config-*` 與 `state` 回退原因，並在任何寫入或輸出副作用前交給官方 git。
+
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 
 `x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 在 shell 行程裡執行。輸出超過管線容量、有錯誤訊息，或重導讓 stdout 離開替換時，由另一個子行程寫入：寫到沒有人讀的管線只結束子行程，不結束 shell。
