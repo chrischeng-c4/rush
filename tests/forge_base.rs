@@ -951,3 +951,223 @@ fn read_fallback_replies_require_proof_before_local_execution() {
         }
     }
 }
+
+/// Check both native execution locations. A distinct client endpoint exposes a
+/// reread after the daemon has sent the first request.
+#[cfg(target_os = "macos")]
+fn check_link_read(rig: &Rig, command: &str, header: &str, next: Option<&str>) {
+    let Some(client) = MockServer::start(|_| Reply::new("200 OK", "unexpected-local-read")) else {
+        return common::skipped("no loopback for client control");
+    };
+    let daemon = read_daemon(rig, &rig.server.base_url);
+    let stub = rig.sub("stub");
+    for (daemon_present, original_present) in [(false, false), (true, false), (true, true)] {
+        let dir = if daemon_present {
+            daemon.dir.display().to_string()
+        } else {
+            rig.sub("no-daemon")
+        };
+        let base = if daemon_present {
+            &client.base_url
+        } else {
+            &rig.server.base_url
+        };
+        let glab_base = format!("{base}/api/v4");
+        let path = if original_present {
+            format!("{stub}:{SYSTEM}")
+        } else {
+            rig.rush_first()
+        };
+        let context = format!("{command}, daemon={daemon_present}, original={original_present}");
+        let out = rig.run(
+            &path,
+            command,
+            &[
+                ("RUSH_DAEMON_DIR", &dir),
+                ("RUSH_GH_API_BASE", base),
+                ("RUSH_GLAB_API_BASE", &glab_base),
+                ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+                ("HTTPS_PROXY", "http://127.0.0.1:9"),
+                ("HTTP_PROXY", "http://127.0.0.1:9"),
+                ("NO_PROXY", "127.0.0.1,localhost"),
+            ],
+        );
+        let (status, stdout, stderr) = text(&out);
+        let sent = rig.sent();
+        if let Some(query) = next {
+            assert_eq!(
+                (status, stdout.as_str(), stderr.as_str()),
+                (Some(0), "first-pagesecond-page", ""),
+                "{context}: {sent:?}"
+            );
+            assert_eq!(sent.len(), 2, "{context}: {sent:?}");
+            assert!(sent[1].path.ends_with(query), "{context}: {sent:?}");
+        } else {
+            assert_eq!(sent.len(), 1, "{context}: {sent:?}");
+            if original_present {
+                assert_eq!(status, Some(0), "{context}: {stderr}");
+                assert_eq!(stdout, format!("original-{command}\n"), "{context}");
+            } else {
+                assert_eq!(
+                    (status, stdout.as_str()),
+                    (Some(127), ""),
+                    "{context}: {stderr}"
+                );
+                assert!(stderr.contains("command not found"));
+            }
+        }
+        for req in sent {
+            assert_eq!(req.method, "GET", "{context}");
+            assert!(req.header(header).unwrap().contains("fake-token-not-real"));
+        }
+        assert!(
+            client.take_recorded().is_empty(),
+            "{context}: client reran the read"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_link_values(command: &str, header: &str) {
+    for shape in [
+        "plain",
+        "encoded",
+        "uri",
+        "multiple",
+        "quoted",
+        "quoted-before",
+        "repeated",
+        "relation-name",
+        "quoted-text",
+    ] {
+        let query = match shape {
+            "plain" => "?page=2",
+            "encoded" => "?page=2&labels=a%2Cb",
+            _ => "?page=2&labels=a,b",
+        };
+        let Some(rig) = Rig::with_reply(move |req| {
+            if req.path.contains("?page=2") {
+                return Reply::new("200 OK", "second-page");
+            }
+            if req.path.contains("?page=99") {
+                return Reply::new("200 OK", "wrong-page");
+            }
+            let path = req.path.split('?').next().unwrap();
+            let base = format!("http://{}", req.header("host").unwrap());
+            let next = format!("<{base}{path}{query}>; rel=\"next\"");
+            let wrong = format!("<{base}{path}?page=99>");
+            let mut reply = Reply::new("200 OK", "first-page");
+            let link = match shape {
+                "plain" | "encoded" | "uri" => next,
+                "multiple" => format!("{wrong}; rel=\"prev\", {next}"),
+                "quoted" => format!(
+                    "{wrong}; title=\"one,two\"; rel=\"prev\", {next}; title=\"three,four\""
+                ),
+                "quoted-before" => {
+                    format!("<{base}{path}{query}>; title=\"one,two\"; rel=\"next\"")
+                }
+                "repeated" => {
+                    reply
+                        .headers
+                        .push(("Link".into(), format!("{wrong}; rel=\"prev\"")));
+                    next
+                }
+                "relation-name" => format!("{wrong}; x-rel=\"next\", {next}"),
+                "quoted-text" => {
+                    format!("{wrong}; title=\"escaped \\\"next\\\", still a title\", {next}")
+                }
+                _ => unreachable!(),
+            };
+            reply.headers.push(("Link".into(), link));
+            reply
+        }) else {
+            return common::skipped("no loopback");
+        };
+        check_link_read(&rig, command, header, Some(query));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_link_values_keep_commas_inside_the_uri() {
+    check_link_values(PAGINATE[0].0, PAGINATE[0].1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glab_link_values_keep_commas_inside_the_uri() {
+    check_link_values(PAGINATE[1].0, PAGINATE[1].1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_invalid_or_ambiguous_link_does_not_complete_a_partial_read() {
+    for (command, header) in PAGINATE {
+        for shape in ["unclosed-uri", "unclosed-quote", "two-next"] {
+            let Some(rig) = Rig::with_reply(move |req| {
+                if req.path.contains("?page=") {
+                    return Reply::new("200 OK", "unexpected-page");
+                }
+                let base = format!("http://{}{}", req.header("host").unwrap(), req.path);
+                let next = format!("<{base}?page=2>; rel=\"next\"");
+                let link = match shape {
+                    "unclosed-uri" => format!("<{base}?page=2; rel=\"next\""),
+                    "unclosed-quote" => format!("{next}; title=\"not closed"),
+                    "two-next" => format!("{next}, <{base}?page=99>; rel=\"next\""),
+                    _ => unreachable!(),
+                };
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply.headers.push(("Link".into(), link));
+                reply
+            }) else {
+                return common::skipped("no loopback");
+            };
+            check_link_read(&rig, command, header, None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cross_origin_link_with_a_comma_never_sends_credentials_or_reports_success() {
+    let Some(other) = MockServer::start(|_| Reply::new("200 OK", "foreign")) else {
+        return common::skipped("no loopback");
+    };
+    for (command, header) in PAGINATE {
+        let link = format!("<{}/next?page=2&labels=a,b>; rel=\"next\"", other.base_url);
+        let Some(rig) = Rig::with_reply(move |_| {
+            let mut reply = Reply::new("200 OK", "first-page");
+            reply.headers.push(("Link".into(), link.clone()));
+            reply
+        }) else {
+            return common::skipped("no loopback");
+        };
+        check_link_read(&rig, command, header, None);
+        assert!(
+            other.take_recorded().is_empty(),
+            "{command}: crossed origin"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glab_uses_x_next_page_when_no_next_link_is_present() {
+    let Some(rig) = Rig::with_reply(|req| {
+        if req.path.contains("?page=2") {
+            return Reply::new("200 OK", "second-page");
+        }
+        let prev = format!(
+            "<http://{}{}?page=1>; rel=\"prev\"",
+            req.header("host").unwrap(),
+            req.path
+        );
+        let mut reply = Reply::new("200 OK", "first-page");
+        reply.headers.push(("Link".into(), prev));
+        reply.headers.push(("X-Next-Page".into(), "2".into()));
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    check_link_read(&rig, PAGINATE[1].0, PAGINATE[1].1, Some("?page=2"));
+}

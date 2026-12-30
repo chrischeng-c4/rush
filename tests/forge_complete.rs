@@ -800,3 +800,29 @@ fn a_reply_over_the_daemon_limit_uses_the_original_program() {
         assert_handed_over(&rig, &out, 1);
     }
 }
+
+#[test]
+fn list_reads_a_next_uri_with_a_comma_but_stops_at_the_requested_limit() {
+    for (limit, expected) in [
+        (1, "[{\"number\":1}]\n"),
+        (2, "[{\"number\":1},{\"number\":2}]\n"),
+    ] {
+        let rig = Rig::new(|path, base| {
+            if page_of(path) == 1 {
+                linked(
+                    array([issue(1)].into_iter()),
+                    base,
+                    "/list?page=2&labels=a,b",
+                )
+            } else {
+                assert!(path.ends_with("?page=2&labels=a,b"));
+                ok(array([issue(2)].into_iter()))
+            }
+        });
+        let out = rig.run(&format!(
+            "gh issue list -R acme/demo --limit {limit} --json number"
+        ));
+        assert_native(&rig, &out, limit);
+        assert_eq!(stdout(&out), expected);
+    }
+}

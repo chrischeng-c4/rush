@@ -27,6 +27,25 @@ const PAGES: &[Route] = &[
     ),
 ];
 
+const COMMA_PAGES: &[Route] = &[
+    Route {
+        headers: &[(
+            "Link",
+            "<{base}/api/v4/projects/1/repository/tags?page=2&labels=a,b>; rel=\"next\"",
+        )],
+        ..route(
+            "GET",
+            "/api/v4/projects/1/repository/tags",
+            r#"[{"name":"v1"}]"#,
+        )
+    },
+    route(
+        "GET",
+        "/api/v4/projects/1/repository/tags?page=2&labels=a,b",
+        r#"[{"name":"v2"}]"#,
+    ),
+];
+
 const RATE_LIMITED: &[Route] = &[Route {
     status: "429 Too Many Requests",
     headers: &[("Retry-After", "0")],
@@ -97,6 +116,13 @@ pub const CASES: &[Case] = &[
         name: "api_paginate",
         args: &["api", "--paginate", "projects/1/repository/tags"],
         routes: PAGES,
+        rush: Rush::Native(&[]),
+        ..GLAB
+    },
+    Case {
+        name: "api_paginate_comma_uri",
+        args: &["api", "--paginate", "projects/1/repository/tags"],
+        routes: COMMA_PAGES,
         rush: Rush::Native(&[]),
         ..GLAB
     },
