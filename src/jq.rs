@@ -62,6 +62,43 @@ pub fn eval_jq_str(
     Some(Ok(out))
 }
 
+/// A compiled filter for one HTTP response in `gh api --jq`. The shell's
+/// jq accepts a stream of JSON values; an API page must be one document.
+#[cfg(target_os = "macos")]
+pub(crate) struct ApiJqFilter(Expr);
+
+#[cfg(target_os = "macos")]
+impl ApiJqFilter {
+    pub(crate) fn parse(filter: &str) -> Option<Self> {
+        parse_filter(filter).map(Self)
+    }
+
+    pub(crate) fn evaluate(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut parser = StreamParser::new(input);
+        let (value, line_no) = parser
+            .next_value()
+            .map_err(|e| format!("jq: parse error: {e}"))?
+            .ok_or_else(|| "unexpected end of JSON input".to_string())?;
+        parser.skip_ws();
+        if parser.peek().is_some() {
+            return Err("jq: parse error: expected exactly one JSON value".into());
+        }
+        let results =
+            eval(&self.0, &value).map_err(|e| format!("jq: error (at <stdin>:{line_no}): {e}"))?;
+        let opts = FormatOpts {
+            raw: true,
+            compact: true,
+            sort_keys: false,
+        };
+        let mut out = Vec::new();
+        for result in &results {
+            format_value(result, opts, &mut out);
+            out.push(b'\n');
+        }
+        Ok(out)
+    }
+}
+
 /// Entry point for in-process `jq` tool dispatch from `src/tools.rs`.
 /// Returns `None` before reading stdin or writing output if any flag,
 /// filter expression, or output mode (e.g. TTY) is outside the proven subset.

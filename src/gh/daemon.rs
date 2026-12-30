@@ -57,6 +57,24 @@ pub fn handle_gh_read(
 
 fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String, String>>) -> Json {
     let kind = req.get_str("kind").unwrap_or("");
+    let jq = req.get_str("jq");
+    if req.get_str("op") == Some("gh_read_v3") && (kind != "api" || jq.is_none()) {
+        return ok_result(1, String::new(), "rush: invalid API jq request\n".into());
+    }
+    if matches!(kind, "api" | "api_graphql")
+        && req.get("jq").is_some()
+        && (jq.is_none()
+            || req.get_bool("silent") == Some(true)
+            || req.get_bool("include") == Some(true))
+    {
+        // A terminal rejection also prevents an old client running its old
+        // implementation locally after receiving a fallback.
+        return ok_result(
+            1,
+            String::new(),
+            "rush: conflicting or invalid API jq options\n".into(),
+        );
+    }
     let Some((_host, api_base, token)) = resolve_api_context(req, token_cache) else {
         return no_login();
     };
@@ -66,7 +84,12 @@ fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String,
         .find_map(|g| (g.read)(kind, req, &api_base, token.as_deref(), client))
         .unwrap_or_else(fallback_json);
 
-    if let Some(jq_expr) = req.get_str("jq") {
+    // REST API filters are evaluated on each HTTP response before following
+    // the next Link. Other kinds retain their existing output contract.
+    if kind == "api" {
+        return res;
+    }
+    if let Some(jq_expr) = jq {
         if kind == "pr_diff" {
             return fallback_json();
         }

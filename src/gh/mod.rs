@@ -135,6 +135,13 @@ pub fn try_run_gh(
         parsed.fields.push(("proxy".into(), policy.into_json()));
         if parsed.write {
             "gh_write_v2"
+        } else if parsed
+            .fields
+            .iter()
+            .any(|(k, v)| k == "kind" && v.as_str() == Some("api"))
+            && parsed.fields.iter().any(|(k, _)| k == "jq")
+        {
+            "gh_read_v3"
         } else {
             "gh_read_v2"
         }

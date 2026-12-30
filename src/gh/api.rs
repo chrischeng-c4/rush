@@ -75,7 +75,7 @@ fn build(_command: &Command, m: &Matches, ctx: &Ctx) -> Option<Request> {
     let endpoint = Some(endpoint.clone());
 
     if let Some(ref jq) = jq_filter {
-        if include_headers || !crate::jq::is_supported_filter(jq) {
+        if include_headers || silent || !crate::jq::is_supported_filter(jq) {
             return None;
         }
     }
@@ -472,6 +472,14 @@ mod exec {
         let include = req.get_bool("include").unwrap_or(false);
         let silent = req.get_bool("silent").unwrap_or(false);
         let extra = collect_str_array(req, "headers");
+        let filter = if let Some(jq) = req.get_str("jq") {
+            let Some(filter) = crate::jq::ApiJqFilter::parse(jq) else {
+                return fallback_json();
+            };
+            Some(filter)
+        } else {
+            None
+        };
 
         let Some(mut url) = api_url(api_base, ep) else {
             return fallback_json();
@@ -479,6 +487,7 @@ mod exec {
 
         let hdrs = base_headers(token, "application/vnd.github+json", &extra);
         let mut combined_out = String::new();
+        let mut raw_bytes = 0usize;
         let mut relative_links_allowed = true;
 
         for _page in 0..MAX_API_PAGES {
@@ -491,13 +500,29 @@ mod exec {
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
-            combined_out.push_str(&format_api_output(
-                resp.status,
-                &resp.headers,
-                &resp.body,
-                include,
-                silent,
-            ));
+            if let Some(filter) = &filter {
+                // Keep the same aggregate input limit even when a filter
+                // discards most of the response. A 204 has no JSON document.
+                let input = String::from_utf8_lossy(&resp.body);
+                raw_bytes += input.len();
+                if raw_bytes > ipc::RPC_LIMIT {
+                    return fallback_json();
+                }
+                if resp.status != 204 {
+                    match filter.evaluate(input.as_bytes()) {
+                        Ok(output) => combined_out.push_str(&String::from_utf8_lossy(&output)),
+                        Err(err) => return ok_result(1, String::new(), format!("{err}\n")),
+                    }
+                }
+            } else {
+                combined_out.push_str(&format_api_output(
+                    resp.status,
+                    &resp.headers,
+                    &resp.body,
+                    include,
+                    silent,
+                ));
+            }
             // More than one reply can carry: real gh streams it.
             if combined_out.len() > ipc::RPC_LIMIT {
                 return fallback_json();
