@@ -894,6 +894,154 @@ fn check_api_jq(rig: &Rig, command: &str, status: i32, stdout: &str, paths: &[&s
 }
 
 #[cfg(target_os = "macos")]
+const GH_STRING: &str = r#"A&<>\u2028\u2029\u007fB"#;
+#[cfg(target_os = "macos")]
+const GH_ENCODED_STRING: &str = "A\\u0026\\u003c\\u003e\\u2028\\u2029\u{7f}B";
+#[cfg(target_os = "macos")]
+const GH_RAW_STRING: &str = "A&<>\u{2028}\u{2029}\u{7f}B";
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_encodes_nested_strings_and_keys_as_gh_does() {
+    let body = format!(r#"{{"{GH_STRING}":["{GH_STRING}",null]}}"#);
+    let expected = format!("{{\"{GH_ENCODED_STRING}\":[\"{GH_ENCODED_STRING}\",null]}}\n");
+    let rig = jq_pages(&[("200 OK", &body)]);
+    check_api_jq(&rig, "gh api jq --jq '.'", 0, &expected, &["/jq"]);
+    let raw = format!("{GH_RAW_STRING}\n");
+    check_api_jq(
+        &rig,
+        &format!("gh api jq --jq '.[\"{GH_STRING}\"][0]'"),
+        0,
+        &raw,
+        &["/jq"],
+    );
+    let rig = jq_pages(&[("200 OK", "null")]);
+    check_api_jq(
+        &rig,
+        &format!("gh api jq --jq '[\"{GH_STRING}\"]'"),
+        0,
+        &format!("[\"{GH_ENCODED_STRING}\"]\n"),
+        &["/jq"],
+    );
+    check_api_jq(
+        &rig,
+        &format!("gh api jq --jq '\"{GH_STRING}\"'"),
+        0,
+        &raw,
+        &["/jq"],
+    );
+    let body =
+        r#"{"value":"\\u2028 \\u0026 \" \\ 中文🙂","control":"\u0000\u0080","other":"\t\n\r"}"#;
+    let rig = jq_pages(&[("200 OK", body)]);
+    // Existing JSON escape and C0/C1 input contracts are unchanged.
+    let expected = format!("{body}\n").replace(r"\u0080", "\u{80}");
+    check_api_jq(&rig, "gh api jq --jq '.'", 0, &expected, &["/jq"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_encodes_each_page_and_each_result_without_changing_raw_strings() {
+    let body = format!(r#"["{GH_STRING}",["{GH_STRING}"]]"#);
+    let rig = jq_pages(&[("200 OK", &body), ("200 OK", &body)]);
+    let expected = format!("{GH_RAW_STRING}\n[\"{GH_ENCODED_STRING}\"]\n");
+    check_api_jq(
+        &rig,
+        "gh api jq --paginate --jq '.[]'",
+        0,
+        &expected.repeat(2),
+        &["/jq", "/jq?page=2"],
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_uses_nested_encoding_for_all_existing_non_rest_reads() {
+    let item = format!(r#"{{"title":"{GH_STRING}","head":{{"sha":"deadbeef"}}}}"#);
+    let rig = Rig::with_reply(move |req| {
+        match req.path.split('?').next().unwrap() {
+            "/repos/acme/demo/issues/17" | "/repos/acme/demo/pulls/17" => Reply::new("200 OK", item.clone()),
+            "/repos/acme/demo/issues" | "/repos/acme/demo/pulls" => Reply::new("200 OK", format!("[{item}]")),
+            "/repos/acme/demo/commits/deadbeef/check-runs" => Reply::new(
+                "200 OK",
+                format!(r#"{{"check_runs":[{{"name":"{GH_STRING}","status":"completed","conclusion":"success"}}]}}"#),
+            ),
+            "/repos/acme/demo/commits/deadbeef/status" => Reply::new("200 OK", r#"{"statuses":[]}"#),
+            "/graphql" => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.body, r#"{"query":"query Q { viewer { name } }"}"#);
+                Reply::new("200 OK", format!(r#"{{"data":{{"viewer":{{"name":"{GH_STRING}"}}}}}}"#))
+            }
+            _ => Reply::new("404 Not Found", "{}"),
+        }
+    }).expect("isolated HTTP endpoint");
+    for (command, paths) in [
+        (
+            "gh api graphql -f 'query=query Q { viewer { name } }' --jq '[.data.viewer.name]'",
+            &["/graphql"][..],
+        ),
+        (
+            "gh issue view 17 -R acme/demo --json title --jq '[.title]'",
+            &["/repos/acme/demo/issues/17"][..],
+        ),
+        (
+            "gh issue list -R acme/demo --limit 2 --json title --jq '[.[].title]'",
+            &["/repos/acme/demo/issues?state=open&per_page=100"][..],
+        ),
+        (
+            "gh pr view 17 -R acme/demo --json title --jq '[.title]'",
+            &["/repos/acme/demo/pulls/17"][..],
+        ),
+        (
+            "gh pr list -R acme/demo --limit 2 --json title --jq '[.[].title]'",
+            &["/repos/acme/demo/pulls?state=open&per_page=2"][..],
+        ),
+        (
+            "gh pr checks 17 -R acme/demo --json name --jq '[.[].name]'",
+            &[
+                "/repos/acme/demo/pulls/17",
+                "/repos/acme/demo/commits/deadbeef/check-runs?per_page=100",
+                "/repos/acme/demo/commits/deadbeef/status?per_page=100",
+            ][..],
+        ),
+    ] {
+        check_api_jq(
+            &rig,
+            command,
+            0,
+            &format!("[\"{GH_ENCODED_STRING}\"]\n"),
+            paths,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_version_two_accepts_earlier_known_versions_and_corrects_their_output() {
+    let body = format!(r#"["{GH_STRING}"]"#);
+    let rig = jq_pages(&[("200 OK", &body)]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for (op, version) in [
+        ("gh_read", 1),
+        ("gh_read_v2", 1),
+        ("gh_read_v3", 1),
+        ("gh_read_jq", 1),
+        ("gh_read_jq", 2),
+    ] {
+        let req = format!(
+            r#"{{"op":"{op}","kind":"api","endpoint":"jq","host":"github.com","token":"fake-token-not-real","jq":".","jq_output_version":{version},"proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(reply.contains(r#""exit_code":0"#), "{reply}");
+        // The RPC serializes the literal backslashes of the JSON result.
+        assert!(
+            reply.contains(r#"\\u0026\\u003c\\u003e\\u2028\\u2029"#),
+            "{op} {version}: {reply}"
+        );
+        assert_eq!(rig.sent().len(), 1);
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn gh_jq_formats_each_top_level_result_without_changing_nested_values() {
     for (body, filter, expected) in [
@@ -1020,7 +1168,9 @@ fn gh_jq_rejects_unknown_versions_and_unsupported_shapes_before_http() {
     let daemon = read_daemon(&rig, &rig.server.base_url);
     for (kind, fields) in [
         ("api", r#","jq":".""#),
-        ("api", r#","jq":".","jq_output_version":2"#),
+        ("api", r#","jq":".","jq_output_version":3"#),
+        ("api", r#","jq":".","jq_output_version":0"#),
+        ("api", r#","jq":".","jq_output_version":2.0"#),
         ("api", r#","jq":".","jq_output_version":"1""#),
         ("api", r#","jq":".","jq_output_version":1.5"#),
         ("api", r#","jq_output_version":1"#),
@@ -1390,7 +1540,14 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
-    for (original, refusal) in [(false, true), (true, true), (false, false), (true, false)] {
+    for (original, refusal) in [
+        (false, Some(false)),
+        (true, Some(false)),
+        (false, Some(true)),
+        (true, Some(true)),
+        (false, None),
+        (true, None),
+    ] {
         let rig = jq_pages(&[("200 OK", "1"), ("200 OK", "2")]);
         let dir = rig.dir.join("rpc");
         std::fs::create_dir(&dir).unwrap();
@@ -1415,7 +1572,7 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
             let mut request = String::new();
             BufReader::new(&mut stream).read_line(&mut request).unwrap();
             let new = request.contains(r#""op":"gh_read_jq""#)
-                && request.contains(r#""jq_output_version":1"#);
+                && request.contains(r#""jq_output_version":2"#);
             if !new {
                 // Old daemon understands v2 but might silently join scalar pages.
                 writeln!(
@@ -1423,8 +1580,16 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
                     r#"{{"ok":true,"exit_code":0,"stdout":"12\n","stderr":""}}"#
                 )
                 .unwrap();
-            } else if refusal {
-                writeln!(stream, r#"{{"ok":false,"error":"unknown op"}}"#).unwrap();
+            } else if let Some(known_version_only) = refusal {
+                if known_version_only {
+                    writeln!(
+                        stream,
+                        r#"{{"ok":true,"fallback":true,"read_started":false}}"#
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(stream, r#"{{"ok":false,"error":"unknown op"}}"#).unwrap();
+                }
             } // Else the reply is lost after receiving the RPC.
             new
         });
@@ -1448,7 +1613,7 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
             text(&out)
         );
         let (status, stdout, stderr) = text(&out);
-        if refusal {
+        if refusal.is_some() {
             assert_eq!(status, Some(0), "{stderr}");
             if original {
                 assert!(stdout.starts_with("original-gh api"));
