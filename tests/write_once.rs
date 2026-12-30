@@ -412,13 +412,36 @@ const READS: &[&str] = &[
 ];
 
 #[test]
-fn a_read_still_falls_back_after_an_incomplete_reply() {
-    for script in READS {
-        let client = Client::new();
-        fake_daemon(&client.dir.0, "");
-        let out = client.run(script);
-        assert_eq!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
-        assert_eq!(client.runs(), 1, "{script}");
+fn a_read_does_not_repeat_an_unknown_or_incomplete_reply() {
+    for reply in [
+        "",
+        "{}\n",
+        "{\"ok\":true,\"fallback\":true}\n",
+        "{\"ok\":true,\"exit_code\":0}\n",
+    ] {
+        for script in READS {
+            let client = Client::new();
+            fake_daemon(&client.dir.0, reply);
+            let out = client.run(script);
+            assert_ne!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
+            assert_eq!(client.runs(), 0, "{script}");
+        }
+    }
+}
+
+#[test]
+fn a_write_does_not_repeat_an_unproven_fallback() {
+    for reply in [
+        "{\"ok\":true,\"fallback\":true}\n",
+        "{\"ok\":false,\"error\":\"unknown reply\"}\n",
+        "{\"ok\":true,\"fallback\":true,\"write_may_have_happened\":true}\n",
+    ] {
+        for script in [GH_WRITES[0], GLAB_WRITES[5]] {
+            let client = Client::new();
+            fake_daemon(&client.dir.0, reply);
+            let out = client.run(script);
+            assert_unknown_outcome(&client, &out, script);
+        }
     }
 }
 
@@ -429,7 +452,7 @@ fn a_write_the_daemon_declines_runs_the_original_program_once() {
         "{\"ok\":false,\"error\":\"unknown op\"}\n",
         "{\"ok\":false,\"error\":\"upgrading\"}\n",
         "{\"ok\":false,\"error\":\"busy\"}\n",
-        "{\"ok\":true,\"fallback\":true}\n",
+        "{\"ok\":true,\"fallback\":true,\"write_may_have_happened\":false}\n",
     ] {
         for script in [GH_WRITES[0], GLAB_WRITES[5]] {
             let client = Client::new();

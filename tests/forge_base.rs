@@ -905,7 +905,7 @@ fn read_fallback_replies_require_proof_before_local_execution() {
             let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
             listener.set_nonblocking(true).unwrap();
             let line = reply.to_string();
-            let op = format!("\"op\":\"{name}_read\"");
+            let op = format!("\"op\":\"{name}_read_v2\"");
             let thread = std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
@@ -1531,4 +1531,420 @@ fn the_existing_absolute_and_x_next_page_behaviour_survives_foreign_redirects() 
         check_foreign_redirect(command, header, "absolute", "302 Found");
     }
     check_foreign_redirect(PAGINATE[1].0, PAGINATE[1].1, "x-next", "302 Found");
+}
+
+#[cfg(target_os = "macos")]
+fn proxy_daemon(rig: &Rig, proxy: &str) -> DaemonGuard {
+    let mut env = rig.env();
+    env.extend([
+        ("http_proxy", proxy.to_owned()),
+        ("HTTP_PROXY", String::new()),
+        ("https_proxy", String::new()),
+        ("HTTPS_PROXY", String::new()),
+        ("all_proxy", String::new()),
+        ("ALL_PROXY", String::new()),
+        ("no_proxy", String::new()),
+        ("NO_PROXY", String::new()),
+    ]);
+    let dir = rig.dir.join("proxy-daemon");
+    let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    DaemonGuard::start(&dir, &env)
+}
+
+#[cfg(target_os = "macos")]
+fn proxy_reply(label: &'static str) -> Option<MockServer> {
+    MockServer::start(move |_| Reply::new("200 OK", label))
+}
+
+#[cfg(target_os = "macos")]
+fn assert_proxy_route(rig: &Rig, a: &MockServer, b: &MockServer, out: &Output, expected: &str) {
+    let (status, stdout, stderr) = text(out);
+    let routes = [
+        ("direct", rig.sent()),
+        ("a", a.take_recorded()),
+        ("b", b.take_recorded()),
+    ];
+    assert_eq!(
+        (status, stdout.as_str(), stderr.as_str()),
+        (Some(0), expected, ""),
+        "{routes:?}"
+    );
+    for (route, requests) in routes {
+        assert_eq!(
+            requests.len(),
+            usize::from(route == expected),
+            "{route}: {requests:?}"
+        );
+        for req in requests {
+            assert_eq!(req.method, "GET");
+            assert!(req
+                .header("authorization")
+                .or_else(|| req.header("private-token"))
+                .unwrap()
+                .contains("fake-token-not-real"));
+            assert!(req.header("proxy-authorization").is_none());
+            if route != "direct" {
+                assert!(
+                    req.path.starts_with(&format!("{}/", rig.server.base_url)),
+                    "{req:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn forge_proxy_uses_the_effective_command_environment() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let (Some(a), Some(b)) = (proxy_reply("a"), proxy_reply("b")) else {
+        return common::skipped("no loopback");
+    };
+    for (command, _) in CALLS.iter().filter(|(_, write)| !write) {
+        let path = rig.rush_first();
+        let cases = [
+            (
+                command.to_string(),
+                vec![("http_proxy", a.base_url.as_str())],
+                "a",
+            ),
+            (
+                format!("http_proxy={} {command}", b.base_url),
+                vec![("http_proxy", a.base_url.as_str())],
+                "b",
+            ),
+            (
+                format!("export http_proxy={}; {command}", b.base_url),
+                vec![("http_proxy", a.base_url.as_str())],
+                "b",
+            ),
+            (
+                format!("unset http_proxy; {command}"),
+                vec![("http_proxy", a.base_url.as_str())],
+                "direct",
+            ),
+            (
+                format!("http_proxy= {command}"),
+                vec![("http_proxy", a.base_url.as_str())],
+                "direct",
+            ),
+            (
+                format!("http_proxy={}; {command}", a.base_url),
+                vec![],
+                "direct",
+            ),
+            (
+                format!("NO_PROXY=127.0.0.1 {command}"),
+                vec![("http_proxy", a.base_url.as_str())],
+                "direct",
+            ),
+            (
+                format!("unset no_proxy; {command}"),
+                vec![
+                    ("http_proxy", a.base_url.as_str()),
+                    ("no_proxy", "127.0.0.1"),
+                ],
+                "a",
+            ),
+            (
+                command.to_string(),
+                vec![("HTTP_PROXY", a.base_url.as_str())],
+                "direct",
+            ),
+            (
+                command.to_string(),
+                vec![("http_proxy", ""), ("all_proxy", b.base_url.as_str())],
+                "b",
+            ),
+            (
+                command.to_string(),
+                vec![
+                    ("http_proxy", a.base_url.as_str()),
+                    ("no_proxy", ""),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+                "direct",
+            ),
+            (
+                command.to_string(),
+                vec![
+                    ("http_proxy", a.base_url.as_str()),
+                    ("no_proxy", "other.invalid"),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+                "a",
+            ),
+        ];
+        for (script, env, expected) in cases {
+            let out = rig.run(&path, &script, &env);
+            assert_proxy_route(&rig, &a, &b, &out, expected);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn daemon_proxy_is_scoped_to_each_adjacent_and_parallel_caller() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let (Some(a), Some(b)) = (proxy_reply("a"), proxy_reply("b")) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = proxy_daemon(&rig, &a.base_url);
+    let dir = daemon.dir.to_str().unwrap();
+    let actual_stub = rig.sub("stub");
+    let stub = format!("{actual_stub}:{SYSTEM}");
+    for (command, _) in CALLS.iter().filter(|(_, write)| !write) {
+        for path in [rig.rush_first(), stub.clone()] {
+            for (proxy, bypass, expected) in [
+                (b.base_url.as_str(), "", "b"),
+                (a.base_url.as_str(), "127.0.0.1", "direct"),
+                ("", "", "direct"),
+                (a.base_url.as_str(), "", "a"),
+                (b.base_url.as_str(), "", "b"),
+            ] {
+                let out = rig.run(
+                    &path,
+                    command,
+                    &[
+                        ("RUSH_DAEMON_DIR", dir),
+                        ("RUSH_TEST_NATIVE_STUB_DIR", &actual_stub),
+                        ("http_proxy", proxy),
+                        ("NO_PROXY", bypass),
+                    ],
+                );
+                assert_proxy_route(&rig, &a, &b, &out, expected);
+            }
+        }
+    }
+    std::thread::scope(|s| {
+        let mut pending = Vec::new();
+        for n in 0..12 {
+            let (command, _) = CALLS[if n % 2 == 0 { 0 } else { 2 }];
+            let (proxy, bypass, expected) = match n % 3 {
+                0 => (a.base_url.as_str(), "", "a"),
+                1 => (b.base_url.as_str(), "", "b"),
+                _ => (a.base_url.as_str(), "127.0.0.1", "direct"),
+            };
+            let rig = &rig;
+            pending.push(s.spawn(move || {
+                let out = rig.run(
+                    &rig.rush_first(),
+                    command,
+                    &[
+                        ("RUSH_DAEMON_DIR", dir),
+                        ("http_proxy", proxy),
+                        ("NO_PROXY", bypass),
+                    ],
+                );
+                let (status, stdout, stderr) = text(&out);
+                assert_eq!(
+                    (status, stdout.as_str(), stderr.as_str()),
+                    (Some(0), expected, "")
+                );
+            }));
+        }
+        for job in pending {
+            job.join().unwrap();
+        }
+    });
+    assert_eq!(rig.sent().len(), 4);
+    assert_eq!(a.take_recorded().len(), 4);
+    assert_eq!(b.take_recorded().len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn proxy_redirects_keep_origin_headers_separate_and_a_failed_transfer_does_not_poison_the_next() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let Some(foreign) = proxy_reply("unexpected-foreign-direct") else {
+        return common::skipped("no loopback");
+    };
+    let target = foreign.base_url.clone();
+    let Some(a) = MockServer::start(move |req| {
+        if req.path.ends_with("/land") {
+            return Reply::new("200 OK", "a");
+        }
+        let mut reply = Reply::new("302 Found", "");
+        reply
+            .headers
+            .push(("Location".into(), format!("{target}/land")));
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let Some(b) = MockServer::start(|_| {
+        let mut reply = Reply::new("200 OK", "");
+        reply.hang_up = true;
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = proxy_daemon(&rig, "");
+    let dir = daemon.dir.to_str().unwrap();
+    for (command, _) in CALLS.iter().filter(|(_, write)| !write) {
+        let command_with_header = format!("{command} -H 'X-Caller: only-origin'");
+        let out = rig.run(
+            &rig.rush_first(),
+            &command_with_header,
+            &[("RUSH_DAEMON_DIR", dir), ("http_proxy", &a.base_url)],
+        );
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(
+            (status, stdout.as_str(), stderr.as_str()),
+            (Some(0), "a", "")
+        );
+        let sent = a.take_recorded();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].header("x-caller"), Some("only-origin"));
+        assert!(sent[0]
+            .header("authorization")
+            .or_else(|| sent[0].header("private-token"))
+            .is_some());
+        for name in ["authorization", "private-token", "x-caller"] {
+            assert!(sent[1].header(name).is_none());
+        }
+        assert!(foreign.take_recorded().is_empty());
+        assert!(rig.sent().is_empty());
+        let out = rig.run(
+            &rig.rush_first(),
+            command,
+            &[("RUSH_DAEMON_DIR", dir), ("http_proxy", &b.base_url)],
+        );
+        assert_ne!(out.status.code(), Some(0));
+        assert_eq!(b.take_recorded().len(), 1);
+        let out = rig.run(&rig.rush_first(), command, &[("RUSH_DAEMON_DIR", dir)]);
+        assert_proxy_route(&rig, &a, &b, &out, "direct");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unsupported_proxy_config_is_rejected_before_an_http_transfer() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let Some(proxy) = proxy_reply("proxy") else {
+        return common::skipped("no loopback");
+    };
+    let daemon = proxy_daemon(&rig, "");
+    let dir = daemon.dir.to_str().unwrap();
+    for (command, _) in CALLS.iter().filter(|(_, write)| !write) {
+        for value in [
+            format!(
+                "http://fake-user:fake-password@{}",
+                proxy.base_url.trim_start_matches("http://")
+            ),
+            format!("socks5://{}", proxy.base_url.trim_start_matches("http://")),
+        ] {
+            for where_dir in [rig.sub("no-daemon"), dir.to_string()] {
+                let out = rig.run(
+                    &rig.rush_first(),
+                    command,
+                    &[("RUSH_DAEMON_DIR", &where_dir), ("http_proxy", &value)],
+                );
+                let (status, stdout, stderr) = text(&out);
+                assert_eq!((status, stdout.as_str()), (Some(1), ""));
+                assert!(
+                    !stderr.contains("fake-user")
+                        && !stderr.contains("fake-password")
+                        && !stderr.contains(&value)
+                );
+                assert!(rig.sent().is_empty() && proxy.take_recorded().is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_proxy_redirect_selects_the_https_proxy_without_forwarding_origin_credentials() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let https_target = rig.server.base_url.replacen("http://", "https://", 1);
+    let host = https_target.trim_start_matches("https://").to_owned();
+    let Some(a) = MockServer::start(move |_| {
+        let mut reply = Reply::new("302 Found", "");
+        reply
+            .headers
+            .push(("Location".into(), format!("{https_target}/land")));
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let Some(b) = MockServer::start(|_| Reply::new("403 Forbidden", "no tunnel")) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = proxy_daemon(&rig, "");
+    let dir = daemon.dir.to_str().unwrap();
+    for (command, _) in CALLS.iter().filter(|(_, write)| !write) {
+        let out = rig.run(
+            &rig.rush_first(),
+            command,
+            &[
+                ("RUSH_DAEMON_DIR", dir),
+                ("http_proxy", &a.base_url),
+                ("HTTPS_PROXY", &b.base_url),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(a.take_recorded().len(), 1);
+        let sent = b.take_recorded();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].path.as_str()),
+            ("CONNECT", host.as_str())
+        );
+        assert!(sent[0].header("authorization").is_none());
+        assert!(sent[0].header("private-token").is_none());
+        assert!(rig.sent().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unanswered_write_through_the_callers_proxy_is_sent_once() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let Some(proxy) = MockServer::start(|_| {
+        let mut reply = Reply::new("200 OK", "");
+        reply.hang_up = true;
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = proxy_daemon(&rig, "");
+    let dir = daemon.dir.to_str().unwrap();
+    let stub = rig.sub("stub");
+    for command in [
+        "gh api -X POST repos/acme/demo/issues",
+        "glab api -X POST projects/1/issues",
+    ] {
+        for path in [rig.rush_first(), format!("{stub}:{SYSTEM}")] {
+            let out = rig.run(
+                &path,
+                command,
+                &[
+                    ("RUSH_DAEMON_DIR", dir),
+                    ("http_proxy", &proxy.base_url),
+                    ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+                ],
+            );
+            let (status, stdout, stderr) = text(&out);
+            assert_eq!((status, stdout.as_str()), (Some(1), ""));
+            assert!(stderr.contains("write may already have happened"));
+            let sent = proxy.take_recorded();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, "POST");
+            assert!(rig.sent().is_empty());
+        }
+    }
 }
