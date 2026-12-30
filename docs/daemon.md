@@ -360,6 +360,8 @@ New `gh` / `glab` clients send a complete proxy policy with the versioned forge 
 
 The original operation names remain for older clients. They have no caller proxy policy and retain the old transport behavior. A new client never sends an operation that an older daemon could run without recognizing the policy. A fixed pre-execution refusal permits the existing local or original path. An incomplete or unknown reply, including a timeout, does not permit another attempt. A complete read fallback with `read_started` preserves the previous original-tool rule for reads. A write fallback must establish that no write may have taken effect.
 
+`gh_read_v3` selects the page-scoped JSON evaluation contract for `gh api --jq` reads. An older daemon must reject this operation before HTTP. The new daemon also applies page-scoped evaluation to these reads using the earlier operation names. A conflicting `--silent` or `--include` with `--jq` received through RPC gets a terminal failure before HTTP, so an older client cannot retry it with its old local semantics. Other operations retain their existing wire names.
+
 When no daemon or handover exists, a supported forge command with no original can run locally. A form that cannot run natively and has no original still exits with status 127. Handover tests supply separate loopback API fixtures to both executors and check these two cases, including the exact request count. The timeout test checks that a request already received by the daemon cannot cause an original-tool retry. An explicit pre-execution refusal can still use the original.
 
 ### A native read is complete or it is not answered
