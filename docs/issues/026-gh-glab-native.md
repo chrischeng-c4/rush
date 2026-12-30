@@ -187,7 +187,9 @@ src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci�
 
 ### 3A.5 找出真正的原版
 
-依呼叫端的 `PATH` 尋找，跳過 `RUSH_SHIM_DIR`，也跳過解析符號連結後和目前執行檔相同的檔案。`gh`／`glab` 交給原版時用找到的路徑啟動；找不到就回報找不到（exit 127）。`RUSH_EXTERNAL=1` 而找不到原版時說明原因。沒有環境 token 時，查找結果以 `program` 欄位隨請求傳給 daemon。daemon 再檢查絕對路徑、檔名、標準目錄、一般檔案及非腳本，並排除 rush 與 shim，才執行 `gh auth token` 或 `glab auth status`。不合格時不改用 daemon 的 PATH。沒有帶 `program`（舊版用戶端或呼叫端找不到原版）時，daemon 依自己的 `PATH` 找，同樣跳過 rush。token 快取依實際程式、主機與設定目錄隔離。互動模式下交給原版時也用同一個查找。
+依呼叫端的 `PATH` 尋找，跳過 `RUSH_SHIM_DIR`，也跳過解析符號連結後和目前執行檔相同的檔案。`gh`／`glab` 交給原版時用找到的路徑啟動；找不到就回報找不到（exit 127）。`RUSH_EXTERNAL=1` 而找不到原版時說明原因。沒有環境 token 時，查找結果以 `program` 欄位隨請求傳給 daemon。daemon 再檢查絕對路徑、檔名、標準目錄、一般檔案及非腳本，並排除 rush 與 shim，才執行 `gh auth token` 或 `glab auth status`。不合格時不改用 daemon 的 PATH。沒有帶 `program`（舊版用戶端或呼叫端找不到原版）時，daemon 依自己的 `PATH` 找，同樣跳過 rush。token 快取依實際程式、主機與設定目錄隔離。互動模式下交給原版時也用同一個查找。 查找依實際檔案身分排除 rush，並確認呼叫端有執行權限。命令替換與管線使用該次命令的 PATH。
+
+呼叫端的登入來源依本次命令實際匯出的環境決定。暫時賦值優先，未匯出的值不送出，已移除的值也不送出。沒有主要 token 時依原有備援變數、主機與設定目錄規則選擇登入來源。此規則供 daemon 和用戶端執行共用。
 
 ### 3A.6 執行位置
 
