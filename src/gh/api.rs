@@ -502,11 +502,10 @@ mod exec {
             if !paginate {
                 return ok_result(0, combined_out, String::new());
             }
-            match extract_next_link(&resp.headers) {
-                // Another origin: gh decides which credential goes there.
-                Some(next) if !same_origin(&next, api_base) => return fallback_json(),
-                Some(next) => url = next,
-                None => return ok_result(0, combined_out, String::new()),
+            match crate::forge::pagination::next_link(&resp.headers) {
+                Ok(Some(next)) if same_origin(next, api_base) => url = next.to_owned(),
+                Ok(None) => return ok_result(0, combined_out, String::new()),
+                _ => return fallback_json(),
             }
         }
 

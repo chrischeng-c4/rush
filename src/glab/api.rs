@@ -265,15 +265,13 @@ mod exec {
             if !paginate {
                 return ok_result(0, combined_out, String::new());
             }
-            if let Some(next_url) = extract_next_link(&resp.headers) {
-                if !same_origin(&next_url, api_base) {
-                    return fallback_json();
-                }
-                url = next_url;
-            } else if let Some(next_page) = extract_x_next_page(&resp.headers) {
-                url = set_query_param(&url, "page", &next_page);
-            } else {
-                return ok_result(0, combined_out, String::new());
+            match crate::forge::pagination::next_link(&resp.headers) {
+                Ok(Some(next)) if same_origin(next, api_base) => url = next.to_owned(),
+                Ok(None) => match extract_x_next_page(&resp.headers) {
+                    Some(next_page) => url = set_query_param(&url, "page", &next_page),
+                    None => return ok_result(0, combined_out, String::new()),
+                },
+                _ => return fallback_json(),
             }
         }
 

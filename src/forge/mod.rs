@@ -3,5 +3,7 @@
 pub mod args;
 pub mod exec;
 pub mod original;
+#[cfg(target_os = "macos")]
+pub mod pagination;
 pub mod registry;
 pub mod spec;

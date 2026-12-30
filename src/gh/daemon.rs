@@ -368,24 +368,6 @@ pub(in crate::gh) fn api_url(api_base: &str, ep: &str) -> Option<String> {
     Some(format!("{}/{}", api_base, ep.trim_start_matches('/')))
 }
 
-pub(in crate::gh) fn extract_next_link(headers: &[(String, String)]) -> Option<String> {
-    for (k, v) in headers {
-        if k == "link" {
-            for part in v.split(',') {
-                if part.contains("rel=\"next\"") {
-                    let s = part.trim();
-                    if let (Some(lt), Some(gt)) = (s.find('<'), s.find('>')) {
-                        if gt > lt + 1 {
-                            return Some(s[lt + 1..gt].to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Pages one `gh api --paginate` reads before real gh takes over.
 pub(in crate::gh) const MAX_API_PAGES: usize = 50;
 
@@ -415,10 +397,10 @@ pub(in crate::gh) fn each_page(
         if page(&json)? {
             return Ok(());
         }
-        match extract_next_link(&resp.headers) {
-            None => return Ok(()),
-            Some(next) if same_origin(&next, api_base) => url = next,
-            Some(_) => return Err(fallback_json()),
+        match crate::forge::pagination::next_link(&resp.headers) {
+            Ok(None) => return Ok(()),
+            Ok(Some(next)) if same_origin(next, api_base) => url = next.to_owned(),
+            _ => return Err(fallback_json()),
         }
     }
     Err(fallback_json())

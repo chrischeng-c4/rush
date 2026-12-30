@@ -351,24 +351,6 @@ pub(in crate::glab) fn build_api_url(api_base: &str, ep: &str) -> Option<String>
     Some(format!("{api_base}/{trimmed}"))
 }
 
-pub(in crate::glab) fn extract_next_link(headers: &[(String, String)]) -> Option<String> {
-    for (k, v) in headers {
-        if k == "link" {
-            for part in v.split(',') {
-                if part.contains("rel=\"next\"") {
-                    let s = part.trim();
-                    if let (Some(lt), Some(gt)) = (s.find('<'), s.find('>')) {
-                        if gt > lt + 1 {
-                            return Some(s[lt + 1..gt].to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(in crate::glab) fn extract_x_next_page(headers: &[(String, String)]) -> Option<String> {
     headers
         .iter()
