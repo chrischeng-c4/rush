@@ -719,13 +719,12 @@ fn jq_strict_in_process_and_transparent_fallback() {
 // `gh ... --json ... --jq ...` Integration Test via Mock GitHub Server
 // ---------------------------------------------------------------------------
 
-fn unique_dir(tag: &str) -> PathBuf {
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = PathBuf::from(format!("/tmp/rd-jq-{}-{tag}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
+fn unique_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut template = b"/tmp/rd-jq-XXXXXX\0".to_vec();
+    assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+    template.pop();
+    PathBuf::from(std::ffi::OsString::from_vec(template))
 }
 
 struct DaemonGuard {
@@ -736,6 +735,7 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let mut cmd = common::command(RUSH);
+        common::isolated(&mut cmd);
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
@@ -761,8 +761,7 @@ impl DaemonGuard {
                 if resp.contains("\"ok\":true") {
                     return guard;
                 }
-                std::mem::forget(guard);
-                unreachable!();
+                panic!("isolated daemon did not answer status: {resp}");
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -787,7 +786,6 @@ impl DaemonGuard {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let reply_name = format!("reply-jqtest-{}-{seq}.fifo", std::process::id());
         let reply_path = self.dir.join(&reply_name);
-        let _ = std::fs::remove_file(&reply_path);
         let c_reply = std::ffi::CString::new(reply_path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_reply.as_ptr(), 0o600) }, 0);
         let rfd = unsafe {
@@ -841,13 +839,6 @@ impl DaemonGuard {
         unsafe { libc::close(rfd) };
         let _ = std::fs::remove_file(&reply_path);
         String::from_utf8(out).unwrap()
-    }
-
-    fn stop(mut self) {
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let _ = self.child.wait();
     }
 }
 
@@ -949,20 +940,53 @@ fn gh_json_jq_integration_against_mock_server() {
         }
     });
 
-    let dir = unique_dir("gh-jq");
+    let root = unique_dir();
+    let dir = root.join("daemon");
+    let home = root.join("home");
+    let tmp = root.join("tmp");
+    let xdg = root.join("xdg");
+    let config = root.join("gh");
+    let trash = root.join("trash");
+    for path in [&home, &tmp, &xdg, &config, &trash] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let client = common::mock::MockServer::start(|_| {
+        common::mock::Reply::new("500 Internal Server Error", "unexpected client request")
+    })
+    .expect("isolated client endpoint");
     let daemon = DaemonGuard::start(
         &dir,
         &[
+            ("HOME", home.to_str().unwrap()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("GH_CONFIG_DIR", config.to_str().unwrap()),
+            ("RUSH_TRASH_DIR", trash.to_str().unwrap()),
             ("RUSH_GH_API_BASE", &base_url),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
+            ("RUSH_GLAB_API_BASE", &base_url),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ],
     );
 
-    let run_gh = |cmd: &str| {
-        common::command(RUSH)
-            .args(["-c", cmd])
+    let run_gh = |script: &str| {
+        let mut command = common::command(RUSH);
+        common::isolated(&mut command);
+        command
+            .args(["-c", script])
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GH_CONFIG_DIR", &config)
+            .env("RUSH_TRASH_DIR", &trash)
             .env("RUSH_DAEMON_DIR", &dir)
+            .env("RUSH_GH_API_BASE", &client.base_url)
+            .env("RUSH_GLAB_API_BASE", &client.base_url)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .env("PATH", "/usr/bin:/bin")
             .env("GH_TOKEN", "ghp_MOCKTOKEN_JQ")
             .output()
@@ -1015,8 +1039,12 @@ fn gh_json_jq_integration_against_mock_server() {
         "unsupported --jq must fallback: {fb}"
     );
 
+    assert!(
+        client.take_recorded().is_empty(),
+        "read was repeated in the client"
+    );
+    drop(daemon);
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
-    daemon.stop();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
 }
