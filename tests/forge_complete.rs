@@ -826,3 +826,14 @@ fn list_reads_a_next_uri_with_a_comma_but_stops_at_the_requested_limit() {
         assert_eq!(stdout(&out), expected);
     }
 }
+
+#[test]
+fn issue_list_still_hands_relative_link_to_the_original() {
+    let rig = Rig::new(|_, _| Answer::Reply {
+        status: 200,
+        headers: "Link: <sibling?page=2>; rel=\"next\"\r\n".into(),
+        body: array([issue(1)].into_iter()),
+    });
+    let out = rig.run("gh issue list -R acme/demo --limit 2 --json number");
+    assert_handed_over(&rig, &out, 1);
+}

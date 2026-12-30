@@ -956,6 +956,23 @@ fn read_fallback_replies_require_proof_before_local_execution() {
 /// reread after the daemon has sent the first request.
 #[cfg(target_os = "macos")]
 fn check_link_read(rig: &Rig, command: &str, header: &str, next: Option<&str>) {
+    check_link_read_count(
+        rig,
+        command,
+        header,
+        next,
+        if next.is_some() { 2 } else { 1 },
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn check_link_read_count(
+    rig: &Rig,
+    command: &str,
+    header: &str,
+    next: Option<&str>,
+    expected_reads: usize,
+) {
     let Some(client) = MockServer::start(|_| Reply::new("200 OK", "unexpected-local-read")) else {
         return common::skipped("no loopback for client control");
     };
@@ -1000,10 +1017,15 @@ fn check_link_read(rig: &Rig, command: &str, header: &str, next: Option<&str>) {
                 (Some(0), "first-pagesecond-page", ""),
                 "{context}: {sent:?}"
             );
-            assert_eq!(sent.len(), 2, "{context}: {sent:?}");
-            assert!(sent[1].path.ends_with(query), "{context}: {sent:?}");
+            assert_eq!(sent.len(), expected_reads, "{context}: {sent:?}");
+            let path = &sent.last().unwrap().path;
+            if query.starts_with('/') {
+                assert_eq!(path, query, "{context}: {sent:?}");
+            } else {
+                assert!(path.ends_with(query), "{context}: {sent:?}");
+            }
         } else {
-            assert_eq!(sent.len(), 1, "{context}: {sent:?}");
+            assert_eq!(sent.len(), expected_reads, "{context}: {sent:?}");
             if original_present {
                 assert_eq!(status, Some(0), "{context}: {stderr}");
                 assert_eq!(stdout, format!("original-{command}\n"), "{context}");
@@ -1170,4 +1192,343 @@ fn glab_uses_x_next_page_when_no_next_link_is_present() {
         return common::skipped("no loopback");
     };
     check_link_read(&rig, PAGINATE[1].0, PAGINATE[1].1, Some("?page=2"));
+}
+
+#[cfg(target_os = "macos")]
+fn check_api_relative_links(command: &str, header: &str, prefix: &str) {
+    for path in ["/api/v4/items", "sibling", ""] {
+        let query = "?page=2&labels=a,b&encoded=a%2Cb";
+        let href = format!("{path}{query}");
+        let expected = format!("{prefix}/{}{query}", path.trim_start_matches('/'));
+        let Some(rig) = Rig::with_reply(move |req| {
+            if req.path.contains("?page=2") {
+                return Reply::new("200 OK", "second-page");
+            }
+            let mut reply = Reply::new("200 OK", "first-page");
+            reply
+                .headers
+                .push(("Link".into(), format!("<{href}>; rel=\"next\"")));
+            reply
+        }) else {
+            return common::skipped("no loopback");
+        };
+        check_link_read(&rig, command, header, Some(&expected));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_api_relative_links_use_the_api_base() {
+    check_api_relative_links(PAGINATE[0].0, PAGINATE[0].1, "");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glab_api_relative_links_use_the_api_base_including_its_prefix() {
+    check_api_relative_links(PAGINATE[1].0, PAGINATE[1].1, "/api/v4");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uncertain_relative_links_remain_safe_fallbacks() {
+    let Some(other) = MockServer::start(|_| Reply::new("200 OK", "foreign")) else {
+        return common::skipped("no loopback");
+    };
+    let foreign = other.base_url.trim_start_matches("http:");
+    for (command, header) in PAGINATE {
+        for href in [
+            format!("{foreign}/other?page=2"),
+            "../other?page=2".into(),
+            "./other?page=2".into(),
+            "/x/%2E%2e/other?page=2".into(),
+            "%2F%2fother?page=2".into(),
+            "https:other?page=2".into(),
+            "foo%3abar?page=2".into(),
+            "sibling#fragment".into(),
+            "\\other?page=2".into(),
+            "sibling?label=%ZZ".into(),
+        ] {
+            let Some(rig) = Rig::with_reply(move |_| {
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply
+                    .headers
+                    .push(("Link".into(), format!("<{href}>; rel=\"next\"")));
+                reply
+            }) else {
+                return common::skipped("no loopback");
+            };
+            check_link_read(&rig, command, header, None);
+            assert!(other.take_recorded().is_empty());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn relative_links_obey_page_and_total_output_limits_without_rereading() {
+    for (command, header) in PAGINATE {
+        for (large, count) in [(false, 50), (true, 2)] {
+            let Some(rig) = Rig::with_reply(move |req| {
+                let page = req
+                    .path
+                    .split_once("?page=")
+                    .map_or(1, |(_, n)| n.parse::<usize>().unwrap());
+                let body = if large {
+                    "x".repeat(9 * 1024 * 1024)
+                } else {
+                    "page".into()
+                };
+                let mut reply = Reply::new("200 OK", body);
+                reply
+                    .headers
+                    .push(("Link".into(), format!("<?page={}>; rel=\"next\"", page + 1)));
+                reply
+            }) else {
+                return common::skipped("no loopback");
+            };
+            check_link_read_count(&rig, command, header, None, count);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn same_origin_redirects_keep_relative_api_pagination() {
+    for (command, header) in PAGINATE {
+        let prefix = if command.starts_with("gh ") {
+            ""
+        } else {
+            "/api/v4"
+        };
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let Some(rig) = Rig::with_reply(move |req| {
+                if req.path.contains("?page=2") {
+                    return Reply::new("200 OK", "second-page");
+                }
+                if req.path == "/same/leaf" {
+                    let mut reply = Reply::new("200 OK", "first-page");
+                    reply
+                        .headers
+                        .push(("Link".into(), "<sibling?page=2>; rel=\"next\"".into()));
+                    return reply;
+                }
+                let mut reply = Reply::new(status, "");
+                reply.headers.push(("Location".into(), "/same/leaf".into()));
+                reply
+            }) else {
+                return common::skipped("no loopback");
+            };
+            let target = format!("{prefix}/sibling?page=2");
+            check_link_read_count(&rig, command, header, Some(&target), 3);
+        }
+    }
+}
+
+/// The original origin's credentials may continue along same-origin redirects,
+/// but never along a foreign redirect, even after it returns to the first host.
+#[cfg(target_os = "macos")]
+fn check_foreign_redirect(command: &str, header: &str, shape: &str, status: &'static str) {
+    use std::sync::{Arc, Mutex};
+    let primary = Arc::new(Mutex::new(String::new()));
+    let base = primary.clone();
+    let shape_name = shape.to_owned();
+    let Some(foreign) = MockServer::start(move |_| {
+        let base = base.lock().unwrap();
+        match shape_name.as_str() {
+            "roundtrip" | "mixed" => {
+                let mut reply = Reply::new(status, "");
+                reply
+                    .headers
+                    .push(("Location".into(), format!("{base}/returned")));
+                reply
+            }
+            "absolute" => {
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply.headers.push((
+                    "Link".into(),
+                    format!("<{base}/again?page=2>; rel=\"next\""),
+                ));
+                reply
+            }
+            "x-next" => {
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply.headers.push(("X-Next-Page".into(), "2".into()));
+                reply
+            }
+            _ => {
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply
+                    .headers
+                    .push(("Link".into(), "<sibling?page=2>; rel=\"next\"".into()));
+                reply
+            }
+        }
+    }) else {
+        return common::skipped("no foreign loopback");
+    };
+    let target = format!("{}/hop", foreign.base_url);
+    let shape_name = shape.to_owned();
+    let Some(rig) = Rig::with_reply(move |req| {
+        let base = format!("http://{}", req.header("host").unwrap());
+        if req.path.contains("?page=") {
+            let mut reply = Reply::new("200 OK", "second-page");
+            if shape_name == "mixed" {
+                reply
+                    .headers
+                    .push(("Link".into(), "<sibling?page=3>; rel=\"next\"".into()));
+            }
+            return reply;
+        }
+        if req.path == "/returned" {
+            if shape_name == "mixed" {
+                let mut reply = Reply::new("200 OK", "first-page");
+                reply.headers.push((
+                    "Link".into(),
+                    format!("<{base}/again?page=2>; rel=\"next\""),
+                ));
+                return reply;
+            }
+            let mut reply = Reply::new(status, "");
+            reply.headers.push(("Location".into(), "/final".into()));
+            return reply;
+        }
+        if req.path == "/final" {
+            let mut reply = Reply::new("200 OK", "first-page");
+            reply
+                .headers
+                .push(("Link".into(), "<sibling?page=2>; rel=\"next\"".into()));
+            return reply;
+        }
+        let mut reply = Reply::new(status, "");
+        let next = if shape_name == "roundtrip" && req.path != "/same" {
+            "/same"
+        } else {
+            &target
+        };
+        reply.headers.push(("Location".into(), next.to_owned()));
+        reply
+    }) else {
+        return common::skipped("no primary loopback");
+    };
+    *primary.lock().unwrap() = rig.server.base_url.clone();
+    let Some(client) = MockServer::start(|_| Reply::new("200 OK", "unexpected-reread")) else {
+        return common::skipped("no client control");
+    };
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    let stub = rig.sub("stub");
+    for (daemon_present, original_present) in [(false, false), (true, false), (true, true)] {
+        let dir = if daemon_present {
+            daemon.dir.display().to_string()
+        } else {
+            rig.sub("no-daemon")
+        };
+        let base = if daemon_present {
+            &client.base_url
+        } else {
+            &rig.server.base_url
+        };
+        let glab_base = format!("{base}/api/v4");
+        let path = if original_present {
+            format!("{stub}:{SYSTEM}")
+        } else {
+            rig.rush_first()
+        };
+        let script = format!("{command} -H 'X-Caller: fake-caller'");
+        let out = rig.run(
+            &path,
+            &script,
+            &[
+                ("RUSH_DAEMON_DIR", &dir),
+                ("RUSH_GH_API_BASE", base),
+                ("RUSH_GLAB_API_BASE", &glab_base),
+                ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+                ("NO_PROXY", "127.0.0.1,localhost"),
+                ("HTTP_PROXY", "http://127.0.0.1:9"),
+                ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ],
+        );
+        let (code, stdout, stderr) = text(&out);
+        let primary = rig.sent();
+        let foreign = foreign.take_recorded();
+        let auths: &[bool] = match shape {
+            "roundtrip" => &[true, true, false, false],
+            "mixed" => &[true, false, true],
+            "absolute" | "x-next" => &[true, true],
+            _ => &[true],
+        };
+        assert_eq!(
+            primary.len(),
+            auths.len(),
+            "{shape}, {command}: {primary:?}"
+        );
+        assert_eq!(foreign.len(), 1, "{shape}: {foreign:?}");
+        for (req, expected) in primary.iter().zip(auths) {
+            assert_eq!(req.header(header).is_some(), *expected, "{shape}: {req:?}");
+            assert_eq!(
+                req.header("x-caller").is_some(),
+                *expected,
+                "{shape}: {req:?}"
+            );
+        }
+        for req in &foreign {
+            assert!(
+                req.header("authorization").is_none()
+                    && req.header("private-token").is_none()
+                    && req.header("x-caller").is_none(),
+                "{req:?}"
+            );
+        }
+        assert!(client.take_recorded().is_empty(), "{shape}: client rerun");
+        if matches!(shape, "absolute" | "x-next") {
+            assert_eq!(
+                (code, stdout.as_str(), stderr.as_str()),
+                (Some(0), "first-pagesecond-page", "")
+            );
+        } else if original_present {
+            assert_eq!(code, Some(0), "{shape}: {stderr}");
+            assert!(
+                stdout.starts_with(&format!("original-{command} ")) && stdout.lines().count() == 1
+            );
+        } else {
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(127), ""),
+                "{shape}: {stderr}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn all_foreign_redirect_statuses_reject_relative_pagination() {
+    for (command, header) in PAGINATE {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            check_foreign_redirect(command, header, "direct", status);
+        }
+        for shape in ["roundtrip", "mixed"] {
+            check_foreign_redirect(command, header, shape, "302 Found");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_existing_absolute_and_x_next_page_behaviour_survives_foreign_redirects() {
+    for (command, header) in PAGINATE {
+        check_foreign_redirect(command, header, "absolute", "302 Found");
+    }
+    check_foreign_redirect(PAGINATE[1].0, PAGINATE[1].1, "x-next", "302 Found");
 }

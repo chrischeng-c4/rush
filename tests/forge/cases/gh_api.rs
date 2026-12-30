@@ -34,6 +34,37 @@ const COMMA_PAGES: &[Route] = &[
     ),
 ];
 
+const RELATIVE_ROOT_PAGES: &[Route] = &[
+    Route {
+        headers: &[(
+            "Link",
+            "</repos/acme/demo/tags?page=2&labels=a,b>; rel=\"next\"",
+        )],
+        ..route("GET", "/repos/acme/demo/tags", r#"[{"name":"v1"}]"#)
+    },
+    route(
+        "GET",
+        "/repos/acme/demo/tags?page=2&labels=a,b",
+        r#"[{"name":"v2"}]"#,
+    ),
+];
+
+const RELATIVE_PATH_PAGES: &[Route] = &[
+    Route {
+        headers: &[("Link", "<sibling?page=2&labels=a,b>; rel=\"next\"")],
+        ..route("GET", "/repos/acme/demo/tags", r#"[{"name":"v1"}]"#)
+    },
+    route("GET", "/sibling?page=2&labels=a,b", r#"[{"name":"v2"}]"#),
+];
+
+const RELATIVE_QUERY_PAGES: &[Route] = &[
+    Route {
+        headers: &[("Link", "<?page=2&labels=a,b>; rel=\"next\"")],
+        ..route("GET", "/repos/acme/demo/tags", r#"[{"name":"v1"}]"#)
+    },
+    route("GET", "/?page=2&labels=a,b", r#"[{"name":"v2"}]"#),
+];
+
 const RATE_LIMITED: &[Route] = &[Route {
     status: "403 Forbidden",
     headers: &[
@@ -132,6 +163,27 @@ pub const CASES: &[Case] = &[
         name: "api_paginate_comma_uri",
         args: &["api", "--paginate", "repos/acme/demo/tags"],
         routes: COMMA_PAGES,
+        rush: Rush::Native(&["stdout"]),
+        ..CASE
+    },
+    Case {
+        name: "api_paginate_relative_root",
+        args: &["api", "--paginate", "repos/acme/demo/tags"],
+        routes: RELATIVE_ROOT_PAGES,
+        rush: Rush::Native(&["stdout"]),
+        ..CASE
+    },
+    Case {
+        name: "api_paginate_relative_path",
+        args: &["api", "--paginate", "repos/acme/demo/tags"],
+        routes: RELATIVE_PATH_PAGES,
+        rush: Rush::Native(&["stdout"]),
+        ..CASE
+    },
+    Case {
+        name: "api_paginate_relative_query",
+        args: &["api", "--paginate", "repos/acme/demo/tags"],
+        routes: RELATIVE_QUERY_PAGES,
         rush: Rush::Native(&["stdout"]),
         ..CASE
     },
