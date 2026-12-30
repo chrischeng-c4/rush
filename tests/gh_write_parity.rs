@@ -125,7 +125,7 @@ fn run_rush_gh(
     token: &str,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut c = common::command(rush_bin());
+    let mut c = common::forge_command(rush_bin());
     c.args(["-c", cmd])
         .current_dir(cwd)
         .env("PATH", path_env)
@@ -181,7 +181,7 @@ fn gh_write_commands_parity_against_mock_server() {
     let Some(server) = MockServer::start(mock_reply) else {
         // Under strict Seatbelt no-network, verify daemon RPC routing for gh_write directly.
         let dir = unique_dir("sandbox");
-        let daemon = DaemonGuard::start(&dir, &[("RUSH_GH_API_BASE", "http://127.0.0.1:1")]);
+        let daemon = DaemonGuard::start_forge(&dir, &[("RUSH_GH_API_BASE", "http://127.0.0.1:1")]);
         let bad_kind = daemon.rpc(r#"{"op":"gh_write","kind":"repo_delete","host":"github.com"}"#);
         assert!(bad_kind.contains("\"fallback\":true"));
         let bad_gql = daemon.rpc(
@@ -199,7 +199,7 @@ fn gh_write_commands_parity_against_mock_server() {
     let path_env = install_fake_gh(&dir);
     let token = "ghp_WRITE_TEST_SECRET_11111";
 
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &dir,
         &[
             ("RUSH_GH_API_BASE", &server.base_url),
@@ -759,7 +759,7 @@ fn gh_write_interactive_and_ambiguous_forms_fallback_cleanly() {
         .map(|s| s.base_url.as_str())
         .unwrap_or("http://127.0.0.1:1");
 
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &dir,
         &[
             ("RUSH_GH_API_BASE", base),

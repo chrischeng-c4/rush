@@ -126,7 +126,7 @@ impl Rig {
         };
 
         let daemon_dir = dir.join("d");
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = common::forge_command(common::RUSH);
         isolate(&mut cmd, &dir);
         let daemon = cmd
             .args(["--daemon", "--dir"])
@@ -170,7 +170,7 @@ impl Rig {
         let log = self.dir.join("ran.log");
         let _ = std::fs::remove_file(&log);
         self.requests.lock().unwrap().clear();
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = common::forge_command(common::RUSH);
         isolate(&mut cmd, &self.dir);
         cmd.args(["-c", script])
             .current_dir(&self.dir)

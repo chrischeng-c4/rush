@@ -527,7 +527,7 @@ impl Rig {
         } else {
             ("RUSH_GLAB_API_BASE", format!("{}/api/v4", server.base_url))
         };
-        let daemon = DaemonGuard::start(
+        let daemon = DaemonGuard::start_forge(
             &sandbox.dir("daemon"),
             &[(api.0, &api.1), ("NO_PROXY", "127.0.0.1,localhost")],
         );

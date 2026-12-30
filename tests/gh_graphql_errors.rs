@@ -85,7 +85,7 @@ impl Rig {
         };
 
         let daemon_dir = dir.join("d");
-        let daemon = common::command(common::RUSH)
+        let daemon = common::forge_command(common::RUSH)
             .args(["--daemon", "--dir"])
             .arg(&daemon_dir)
             .env("RUSH_GH_API_BASE", &base)
@@ -125,7 +125,7 @@ impl Rig {
     /// Run `script` and check that it sent one request and no external `gh`.
     fn run(&self, script: &str) -> Output {
         self.requests.lock().unwrap().clear();
-        let out = common::command(common::RUSH)
+        let out = common::forge_command(common::RUSH)
             .args(["-c", script])
             .current_dir(&self.dir)
             .env(

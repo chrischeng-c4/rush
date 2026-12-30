@@ -37,7 +37,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(dir: &Path, gate_limit: usize, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = common::command(rush_bin());
+        let mut cmd = common::forge_command(rush_bin());
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", &gate_limit.to_string()])
@@ -628,7 +628,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 1. `gh issue view 42 --repo acme/demo --json number,title,state`
-    let r1 = common::command(rush_bin())
+    let r1 = common::forge_command(rush_bin())
         .args([
             "-c",
             "gh issue view 42 --repo acme/demo --json number,title,state",
@@ -653,7 +653,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 2. `gh issue list --repo acme/demo --json number,title` (filters out PR item #2!)
-    let r2 = common::command(rush_bin())
+    let r2 = common::forge_command(rush_bin())
         .args(["-c", "gh issue list --repo acme/demo --json number,title"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("RUSH_GH_API_BASE", &base_url)
@@ -669,7 +669,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 3. `gh pr list --repo acme/demo --json number,title,headRefName`
-    let r3 = common::command(rush_bin())
+    let r3 = common::forge_command(rush_bin())
         .args([
             "-c",
             "gh pr list --repo acme/demo --json number,title,headRefName",
@@ -685,7 +685,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert!(s3.contains("\"headRefName\":\"feat\""), "got: {s3}");
 
     // 4. `gh pr checks 7 --repo acme/demo --json name,bucket,state`
-    let r4 = common::command(rush_bin())
+    let r4 = common::forge_command(rush_bin())
         .args([
             "-c",
             "gh pr checks 7 --repo acme/demo --json name,bucket,state",
@@ -704,7 +704,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     );
 
     // 5. `gh pr diff 7 --repo acme/demo`
-    let r5 = common::command(rush_bin())
+    let r5 = common::forge_command(rush_bin())
         .args(["-c", "gh pr diff 7 --repo acme/demo"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("RUSH_GH_API_BASE", &base_url)
@@ -723,7 +723,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert!(s5.contains("+fn fast() {}"), "got: {s5}");
 
     // 6. `gh api /page1 --paginate`
-    let r6 = common::command(rush_bin())
+    let r6 = common::forge_command(rush_bin())
         .args(["-c", "gh api /page1 --paginate"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("RUSH_GH_API_BASE", &base_url)
@@ -735,7 +735,7 @@ fn gh_pooled_read_subset_against_localhost_mock_server() {
     assert_eq!(String::from_utf8(r6.stdout).unwrap(), "[1][2]");
 
     // 7. `gh api graphql -f query='query { viewer { login } }'` (read-only query allowed)
-    let r7 = common::command(rush_bin())
+    let r7 = common::forge_command(rush_bin())
         .args(["-c", "gh api graphql -f query='query { viewer { login } }'"])
         .env("RUSH_DAEMON_DIR", &dir)
         .env("RUSH_GH_API_BASE", &base_url)

@@ -183,7 +183,7 @@ fn create_fake_git_repo(dir: &Path, remote_url: &str, branch: &str) {
 }
 
 fn run_rush(cwd: &Path, script: &str, env: &[(&str, &str)]) -> (i32, String, String) {
-    let mut cmd = common::command(rush_bin());
+    let mut cmd = common::forge_command(rush_bin());
     cmd.args(["-c", script])
         .current_dir(cwd)
         .env_remove("RUSH_EXTERNAL")
@@ -281,7 +281,7 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     make_executable(&fake_glab);
 
     let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &dir,
         &[
             ("RUSH_GLAB_API_BASE", &server.base_url),
@@ -676,7 +676,7 @@ fn glab_transparent_fallbacks_and_rush_external_without_network() {
     let Some(server) = MockServer::start(mock_reply) else {
         return common::skipped("no loopback");
     };
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &dir,
         &[
             ("PATH", &path_env),
@@ -799,7 +799,7 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
             cmd.replace('\'', "'\"'\"'"),
             cwd_out.display()
         );
-        let out = common::command(rush_bin())
+        let out = common::forge_command(rush_bin())
             .args(["--agent-prefix", &inv])
             .current_dir(&repo_dir)
             .env("GUARD_LOG", &log_file)

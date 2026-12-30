@@ -177,7 +177,7 @@ struct Daemon(Child);
 
 impl Daemon {
     fn start(dir: &Path, api: &Api, path: &str) -> Daemon {
-        let child = common::command(common::RUSH)
+        let child = common::forge_command(common::RUSH)
             .args(["--daemon", "--dir"])
             .arg(dir)
             .env("PATH", path)
@@ -263,7 +263,7 @@ impl Client {
     }
 
     fn command(&self, script: &str, env: &[(&str, &str)]) -> std::process::Command {
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = common::forge_command(common::RUSH);
         for name in ["GH_HOST", "GH_REPO", "GITHUB_TOKEN", "GITLAB_HOST"] {
             cmd.env_remove(name);
         }

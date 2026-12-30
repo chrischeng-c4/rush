@@ -47,7 +47,7 @@ impl Daemon {
     }
 
     fn start_with(&mut self, args: &[&str]) {
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = common::forge_command(common::RUSH);
         cmd.args(["--daemon", "--dir"])
             .arg(&self.dir)
             .arg("--state-dir")

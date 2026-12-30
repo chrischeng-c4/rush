@@ -268,7 +268,7 @@ fn the_daemon_uses_the_callers_original_for_the_login() {
     };
     let base = rig.server.base_url.clone();
     let stub = rig.sub("stub");
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &rig.dir.join("d"),
         &[
             ("RUSH_GH_API_BASE", &base),
@@ -372,7 +372,7 @@ fn the_agent_path_writes_no_control_sequences() {
     let Some(rig) = Rig::new(false) else {
         return common::skipped("no loopback");
     };
-    let daemon = DaemonGuard::start(
+    let daemon = DaemonGuard::start_forge(
         &rig.dir.join("d"),
         &[("RUSH_GH_API_BASE", &rig.server.base_url.clone())],
     );
@@ -475,7 +475,7 @@ fn the_forge_login_uses_the_effective_caller_environment() {
         let base = rig.server.base_url.clone();
         let glab_base = format!("{base}/api/v4");
         let daemon = daemon_mode.then(|| {
-            DaemonGuard::start(
+            DaemonGuard::start_forge(
                 &rig.dir.join("d"),
                 &[
                     ("PATH", SYSTEM),
@@ -552,7 +552,7 @@ fn the_forge_config_uses_the_effective_caller_environment() {
         }
         let base = format!("{}/api/v4", rig.server.base_url);
         let daemon = daemon_mode.then(|| {
-            DaemonGuard::start(
+            DaemonGuard::start_forge(
                 &rig.dir.join("d"),
                 &[("PATH", SYSTEM), ("RUSH_GLAB_API_BASE", &base)],
             )
@@ -602,7 +602,7 @@ const PAGINATE: &[(&str, &str)] = &[
 #[cfg(target_os = "macos")]
 fn read_daemon(rig: &Rig, base: &str) -> DaemonGuard {
     let glab_base = format!("{base}/api/v4");
-    DaemonGuard::start(
+    DaemonGuard::start_forge(
         &rig.dir.join("d"),
         &[
             ("PATH", SYSTEM),
@@ -1553,7 +1553,7 @@ fn proxy_daemon(rig: &Rig, proxy: &str) -> DaemonGuard {
     ]);
     let dir = rig.dir.join("proxy-daemon");
     let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    DaemonGuard::start(&dir, &env)
+    DaemonGuard::start_forge(&dir, &env)
 }
 
 #[cfg(target_os = "macos")]

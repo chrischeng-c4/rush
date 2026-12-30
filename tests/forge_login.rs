@@ -188,7 +188,11 @@ impl Rig {
         ];
         let server = setup.mock.then(Server::start);
         let daemon_dir = dir.join("d");
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = if setup.mock {
+            common::forge_command(common::RUSH)
+        } else {
+            common::command(common::RUSH)
+        };
         isolate(&mut cmd, &dir);
         let path = if setup.own_path {
             format!("{}:{SYSTEM}", dir.join("own").display())
@@ -231,7 +235,11 @@ impl Rig {
     }
 
     fn command(&self, args: &[&str], path: &str, env: &[(&str, String)]) -> Output {
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = if self.server.is_some() {
+            common::forge_command(common::RUSH)
+        } else {
+            common::command(common::RUSH)
+        };
         isolate(&mut cmd, &self.dir);
         cmd.args(args)
             .current_dir(&self.dir)

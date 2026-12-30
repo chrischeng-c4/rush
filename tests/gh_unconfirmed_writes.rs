@@ -83,7 +83,7 @@ impl Rig {
         };
 
         let daemon_dir = dir.join("d");
-        let daemon = common::command(common::RUSH)
+        let daemon = common::forge_command(common::RUSH)
             .args(["--daemon", "--dir"])
             .arg(&daemon_dir)
             .env("RUSH_GH_API_BASE", &base)
@@ -120,7 +120,7 @@ impl Rig {
     /// Run `script`; give its output and the writes it sent.
     fn run(&self, script: &str) -> (Output, Vec<String>) {
         self.requests.lock().unwrap().clear();
-        let out = common::command(common::RUSH)
+        let out = common::forge_command(common::RUSH)
             .args(["-c", script])
             .current_dir(&self.dir)
             .env(

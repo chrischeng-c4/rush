@@ -201,7 +201,7 @@ impl Rig {
         let dir = Dir::new();
         let stand_ins = common::StandIns::install(&dir.0.join("bin"), &["gh", "glab"]);
         let api = Api::start(route);
-        let daemon = common::command(common::RUSH)
+        let daemon = common::forge_command(common::RUSH)
             .args(["--daemon", "--dir"])
             .arg(&dir.0)
             .env("PATH", stand_ins.path())
@@ -227,7 +227,7 @@ impl Rig {
     }
 
     fn run_with(&self, script: &str, env: &[(&str, &str)]) -> Output {
-        let mut cmd = common::command(common::RUSH);
+        let mut cmd = common::forge_command(common::RUSH);
         for name in ["GH_HOST", "GH_REPO", "GITHUB_TOKEN", "GITLAB_HOST"] {
             cmd.env_remove(name);
         }

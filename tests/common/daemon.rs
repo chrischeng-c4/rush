@@ -41,7 +41,14 @@ pub struct DaemonGuard {
 
 impl DaemonGuard {
     pub fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = super::command(super::RUSH);
+        Self::start_with(super::command(super::RUSH), dir, extra_env)
+    }
+
+    pub fn start_forge(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with(super::forge_command(super::RUSH), dir, extra_env)
+    }
+
+    fn start_with(mut cmd: std::process::Command, dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])

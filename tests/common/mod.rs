@@ -192,6 +192,25 @@ impl Sandbox {
     }
 }
 
+/// A forge fixture that chooses its own loopback API and, when needed,
+/// its own non-forwarding test proxy. Never inherit an actual proxy.
+pub fn forge_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = command(program);
+    for name in [
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// Isolate commands from user shell settings. Keep coverage counters outside
 /// the fixture so they neither affect globbing nor disappear on cleanup.
 pub fn isolated(cmd: &mut Command) -> &mut Command {
