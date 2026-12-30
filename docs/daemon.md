@@ -354,6 +354,12 @@ Gated non-interactive tools: `cargo`, `rustc`, `tsc`, `pytest`, `xcodebuild`, `s
   - Supports `RUSH_GH_API_BASE` in the daemon for localhost mock-server testing.
   - TTY stdout, an unrecognized flag or `--template` stays with real `gh`. A GraphQL document with a `mutation` definition is not a read, whatever definition comes first.
 
+### Forge proxy settings
+
+New `gh` / `glab` clients send a complete proxy policy with the versioned forge operation. The policy comes from the command's exported environment, including temporary assignments and `unset`. The daemon applies the selected HTTP, HTTPS and bypass strings to each native transfer, including redirects. Empty policy strings explicitly disable the daemon's environment defaults. The policy is scoped to one command and never changes the process environment or Google transport. Authenticated or unconfirmed proxy URI forms are refused before a native transfer; their values do not appear in diagnostics or counters.
+
+The original operation names remain for older clients. They have no caller proxy policy and retain the old transport behavior. A new client never sends an operation that an older daemon could run without recognizing the policy. A fixed pre-execution refusal permits the existing local or original path. An incomplete or unknown reply does not permit another attempt. A complete read fallback with `read_started` preserves the previous original-tool rule for reads. A write fallback must establish that no write may have taken effect.
+
 ### A native read is complete or it is not answered
 
 A `gh` / `glab` read that `rush` answers with status 0 holds everything the command asked for. Otherwise `rush` may run the original program (nothing was printed yet, and the original may read again), or the command fails with a nonzero status. An already-started daemon read cannot be repeated by the client-side native handler when there is no original program.
