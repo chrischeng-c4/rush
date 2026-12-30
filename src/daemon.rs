@@ -1256,7 +1256,7 @@ mod imp {
                     false
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
-                | "gh_read_v2" | "gh_read_v3" | "gh_write_v2" | "glab_read_v2"
+                | "gh_read_v2" | "gh_read_v3" | "gh_read_jq" | "gh_write_v2" | "glab_read_v2"
                 | "glab_write_v2" | "kubectl_read" | "gws_read" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
@@ -1400,7 +1400,7 @@ mod imp {
                     }
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
-                | "gh_read_v2" | "gh_read_v3" | "gh_write_v2" | "glab_read_v2"
+                | "gh_read_v2" | "gh_read_v3" | "gh_read_jq" | "gh_write_v2" | "glab_read_v2"
                 | "glab_write_v2" | "kubectl_read" | "gws_read" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);

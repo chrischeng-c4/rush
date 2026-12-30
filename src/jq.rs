@@ -27,19 +27,37 @@ pub fn is_supported_filter(filter: &str) -> bool {
 /// Evaluate a proven `jq` filter against a byte slice containing zero or more
 /// JSON values. Returns `None` if `filter` is outside the proven subset.
 /// Otherwise returns `Some(Ok(stdout_bytes))` or `Some(Err(error_message))`.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub fn eval_jq_str(
     filter: &str,
     input: &[u8],
     raw: bool,
     compact: bool,
 ) -> Option<Result<Vec<u8>, String>> {
-    let expr = parse_filter(filter)?;
     let opts = FormatOpts {
         raw,
         compact,
         sort_keys: false,
     };
+    eval_jq_stream(filter, input, |value, out| {
+        format_value(value, opts, out);
+        out.push(b'\n');
+    })
+}
+
+/// Evaluate JSON returned by the existing non-REST gh read operations.
+#[cfg(target_os = "macos")]
+pub(crate) fn eval_gh_jq_str(filter: &str, input: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    eval_jq_stream(filter, input, format_gh_result)
+}
+
+#[cfg(target_os = "macos")]
+fn eval_jq_stream(
+    filter: &str,
+    input: &[u8],
+    format_result: impl Fn(&Value, &mut Vec<u8>),
+) -> Option<Result<Vec<u8>, String>> {
+    let expr = parse_filter(filter)?;
     let mut out = Vec::with_capacity(input.len().min(4096));
     let mut parser = StreamParser::new(input);
     loop {
@@ -47,8 +65,7 @@ pub fn eval_jq_str(
             Ok(Some((val, line_no))) => match eval(&expr, &val) {
                 Ok(results) => {
                     for r in &results {
-                        format_value(r, opts, &mut out);
-                        out.push(b'\n');
+                        format_result(r, &mut out);
                     }
                 }
                 Err(e) => {
@@ -85,18 +102,30 @@ impl ApiJqFilter {
         }
         let results =
             eval(&self.0, &value).map_err(|e| format!("jq: error (at <stdin>:{line_no}): {e}"))?;
-        let opts = FormatOpts {
-            raw: true,
-            compact: true,
-            sort_keys: false,
-        };
         let mut out = Vec::new();
         for result in &results {
-            format_value(result, opts, &mut out);
-            out.push(b'\n');
+            format_gh_result(result, &mut out);
         }
         Ok(out)
     }
+}
+
+/// gh prints a blank line for a top-level null. Nested null values remain
+/// JSON, and a string containing "null" is still printed as text.
+#[cfg(target_os = "macos")]
+fn format_gh_result(result: &Value, out: &mut Vec<u8>) {
+    if !matches!(result, Value::Null) {
+        format_value(
+            result,
+            FormatOpts {
+                raw: true,
+                compact: true,
+                sort_keys: false,
+            },
+            out,
+        );
+    }
+    out.push(b'\n');
 }
 
 /// Entry point for in-process `jq` tool dispatch from `src/tools.rs`.

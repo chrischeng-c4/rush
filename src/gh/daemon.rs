@@ -58,6 +58,22 @@ pub fn handle_gh_read(
 fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String, String>>) -> Json {
     let kind = req.get_str("kind").unwrap_or("");
     let jq = req.get_str("jq");
+    if req.get_str("op") == Some("gh_read_jq")
+        && (req.get("jq_output_version") != Some(&Json::Int(super::JQ_OUTPUT_VERSION))
+            || !matches!(
+                kind,
+                "api"
+                    | "api_graphql"
+                    | "issue_view"
+                    | "issue_list"
+                    | "pr_view"
+                    | "pr_list"
+                    | "pr_checks"
+            )
+            || !jq.is_some_and(crate::jq::is_supported_filter))
+    {
+        return fallback_json();
+    }
     if req.get_str("op") == Some("gh_read_v3") && (kind != "api" || jq.is_none()) {
         return ok_result(1, String::new(), "rush: invalid API jq request\n".into());
     }
@@ -96,7 +112,7 @@ fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String,
         if res.get_bool("fallback") != Some(true) && res.get_i64("exit_code") == Some(0) {
             let stdout = res.get_str("stdout").unwrap_or("");
             let stderr = res.get_str("stderr").unwrap_or("");
-            return match crate::jq::eval_jq_str(jq_expr, stdout.as_bytes(), true, true) {
+            return match crate::jq::eval_gh_jq_str(jq_expr, stdout.as_bytes()) {
                 Some(Ok(out_bytes)) => ok_result(
                     0,
                     String::from_utf8_lossy(&out_bytes).into_owned(),

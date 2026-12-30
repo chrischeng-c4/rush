@@ -105,7 +105,7 @@ pub fn build(groups: &[&Group], args: &[String], ctx: &Ctx) -> Option<Request> {
 /// A changed wire operation cannot be silently accepted by an older daemon.
 pub(crate) fn logical_op(op: &str) -> &str {
     match op {
-        "gh_read_v2" | "gh_read_v3" => "gh_read",
+        "gh_read_v2" | "gh_read_v3" | "gh_read_jq" => "gh_read",
         "gh_write_v2" => "gh_write",
         "glab_read_v2" => "glab_read",
         "glab_write_v2" => "glab_write",

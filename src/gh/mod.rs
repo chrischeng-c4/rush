@@ -34,6 +34,9 @@ pub(crate) use daemon::{cache_get, cache_put, file_stamp, no_login, now_secs};
 #[cfg(target_os = "macos")]
 pub use daemon::{handle_gh_read, handle_gh_write};
 
+#[cfg(target_os = "macos")]
+const JQ_OUTPUT_VERSION: i64 = 1;
+
 /// 全部指令群組。
 pub const GROUPS: &[&Group] = &[
     &api::GROUP,
@@ -135,13 +138,11 @@ pub fn try_run_gh(
         parsed.fields.push(("proxy".into(), policy.into_json()));
         if parsed.write {
             "gh_write_v2"
-        } else if parsed
-            .fields
-            .iter()
-            .any(|(k, v)| k == "kind" && v.as_str() == Some("api"))
-            && parsed.fields.iter().any(|(k, _)| k == "jq")
-        {
-            "gh_read_v3"
+        } else if parsed.fields.iter().any(|(k, _)| k == "jq") {
+            parsed
+                .fields
+                .push(("jq_output_version".into(), Json::Int(JQ_OUTPUT_VERSION)));
+            "gh_read_jq"
         } else {
             "gh_read_v2"
         }
