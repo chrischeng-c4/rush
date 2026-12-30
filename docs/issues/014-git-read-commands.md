@@ -199,14 +199,14 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 
 **覆寫。**
 
-- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1`（或任一不含前導零、可解析為非零且非 `i32::MIN` 之 `i32` 整數）跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過。Git 會把前導零數字當八進位解析，並非全部都會失敗（`08`、`09`、`-09`、`0009` 實測 exit 128，但合法八進位如 `07` 可能成功）；另外 `-2147483648`（`i32::MIN`）在 Homebrew 2.49.0 為 exit 128、在 Apple 2.54.0 為 exit 0。rush 保守將所有前導零數字、`-2147483648` 與其他無效值以 `git-env` 交給官方 git。跳過系統設定時，macOS 上仍對 `/usr/bin/git` 保守檢查非空 `SDKROOT` 與無效／未確認之 `DEVELOPER_DIR`。
+- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1`（或任一不含前導零、可解析為非零且非 `i32::MIN` 之 `i32` 整數）跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過。Git 會把前導零數字當八進位解析，並非全部都會失敗（`08`、`09`、`-09`、`0009` 實測 exit 128，但合法八進位如 `07` 可能成功）；另外 `-2147483648`（`i32::MIN`）在 Homebrew 2.49.0 為 exit 128、在 Apple 2.54.0 為 exit 0。rush 保守將所有前導零數字、`-2147483648` 與其他無效值以 `git-env` 交給官方 git。跳過系統設定時仍先驗證實際 Git 安裝來源與 Apple 的開發工具選擇，失敗時沿用相同回退原因。不開啟任何系統設定檔。僅 debug build 的 `RUSH_TEST_STANDARD_DIR` 測試替身在跳過設定時可使用未受辨識的執行檔；正式 Apple 與 Homebrew 路徑仍須通過驗證。
 - `GIT_CONFIG_SYSTEM`：只替換主要系統層。對 macOS Apple git，即使 `GIT_CONFIG_SYSTEM` 是空字串或 `/dev/null`，仍保留 Apple 層（`<dev>/usr/share/git-core/gitconfig`）。
 - 顯式 `GIT_CONFIG_SYSTEM` 或預設系統層指向不存在檔案或懸空 symlink 時不報錯；檔案無效、非 UTF-8、非一般檔案（目錄、FIFO 等）或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，且讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
 - `DEVELOPER_DIR` 與 `SDKROOT` 在 macOS 上也加入 `EnvView::has_unset_config_env`：rush 啟動時有、之後在 shell 中被 `unset` 時交給官方 git。
 
 **查找成本。**
 
-- 非 `git` 命令零成本；`GIT_CONFIG_NOSYSTEM` 跳過時不查系統設定路徑。
+- 非 `git` 命令零成本；`GIT_CONFIG_NOSYSTEM` 跳過時只驗證執行檔來源，不開啟系統設定檔。
 - 讀取系統設定檔以單次 `O_NONBLOCK | O_CLOEXEC` 開檔並檢查 `file_type().is_file()` 取代先 `exists()` 再讀，避免阻塞於 FIFO。沒有這些檔案時僅增加少量輕量路徑與開檔系統呼叫。
 
 **回退原因。** 沿用既有原因名稱（不新增原因）：
@@ -220,7 +220,6 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 - Release 版效能基準測試（確認無系統設定檔時無可量測成本增加）尚待獨立審查量測，目前不預設通過。
 - `/usr/bin/git` 與已確認的 Homebrew Cellar 安裝以外的 `git` 執行檔一律回退官方 git。
 - 非空 `SDKROOT`、非 `.app`/CLT 形態的 `DEVELOPER_DIR`、不存在或無效的 `xcode_select_link` 不呼叫 `xcrun`，一律回退官方 git。
-- 當 `GIT_CONFIG_NOSYSTEM` 為真（跳過系統設定）時，rush 不會執行系統設定來源驗證（`resolve_system_config_plan`），因此此模式下不會重新核驗位於 `/opt/homebrew/bin/git`、`/usr/local/bin/git`（或 debug `RUSH_TEST_STANDARD_DIR`）的執行檔來源；macOS `/usr/bin/git` 仍會檢查非空 `SDKROOT` 與顯式 `DEVELOPER_DIR`。
 - 標準路徑與安裝來源辨識仰賴路徑、symlink 結構與 bundle 形態啟發式檢查，不會執行也不會以簽章驗證每個二進位檔，因此不保證能分辨所有放在標準路徑上的包裝程式或替換執行檔。
 - 非原生命令仍透過 `PATH` 直接執行外部 `git`。
 
