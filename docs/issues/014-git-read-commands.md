@@ -204,6 +204,8 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 - 顯式 `GIT_CONFIG_SYSTEM` 或預設系統層指向不存在檔案或懸空 symlink 時不報錯；檔案無效、非 UTF-8、非一般檔案（目錄、FIFO 等）或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，且讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
 - `DEVELOPER_DIR` 與 `SDKROOT` 在 macOS 上也加入 `EnvView::has_unset_config_env`：rush 啟動時有、之後在 shell 中被 `unset` 時交給官方 git。
 
+**與 hook 的整合（[#331](https://github.com/chrischeng-c4/rush/issues/331)）。** 系統層（含引入檔案及命中的 `includeIf`）中的 `hook.*` 及 `core.hooksPath` 沿用原生寫入的既有回退規則。未命中的條件以及 `GIT_CONFIG_NOSYSTEM` 跳過的系統層不觸發 hook 回退。以本機 bare repo 驗證 `push`，分別檢查 strict 回退前無 hook、無物件及 ref 寫入，正常回退與官方 Git 各執行一次並比較副作用。當 CI 使用 debug 測試目錄中的 Git 2.54.0 時，啟用系統層仍因安裝來源不明以 `config-file` 回退；驗證系統層命中、不命中的原生判斷需在已確認的 Apple Git 2.54.0 上執行。
+
 **查找成本。**
 
 - 非 `git` 命令零成本；`GIT_CONFIG_NOSYSTEM` 跳過時只驗證執行檔來源，不開啟系統設定檔。
