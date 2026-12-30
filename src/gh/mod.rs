@@ -35,7 +35,7 @@ pub(crate) use daemon::{cache_get, cache_put, file_stamp, no_login, now_secs};
 pub use daemon::{handle_gh_read, handle_gh_write};
 
 #[cfg(target_os = "macos")]
-const JQ_OUTPUT_VERSION: i64 = 1;
+const JQ_OUTPUT_VERSION: i64 = 2;
 
 /// 全部指令群組。
 pub const GROUPS: &[&Group] = &[

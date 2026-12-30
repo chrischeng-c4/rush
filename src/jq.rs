@@ -38,6 +38,7 @@ pub fn eval_jq_str(
         raw,
         compact,
         sort_keys: false,
+        gh_json: false,
     };
     eval_jq_stream(filter, input, |value, out| {
         format_value(value, opts, out);
@@ -121,6 +122,7 @@ fn format_gh_result(result: &Value, out: &mut Vec<u8>) {
                 raw: true,
                 compact: true,
                 sort_keys: false,
+                gh_json: true,
             },
             out,
         );
@@ -193,6 +195,7 @@ pub fn run(args: &[String], io: &mut Io) -> Option<i32> {
         raw: cfg.raw,
         compact: cfg.compact,
         sort_keys: cfg.sort_keys,
+        gh_json: false,
     };
 
     if cfg.files.len() > 1 {
@@ -272,6 +275,7 @@ pub fn stdin_filter(args: &[String]) -> Option<sys::Filter> {
         raw: cfg.raw,
         compact: cfg.compact,
         sort_keys: cfg.sort_keys,
+        gh_json: false,
     };
     let args = args.to_vec();
     Some(Box::new(move |data, eof, io| {
@@ -812,6 +816,7 @@ impl Value {
                 raw: false,
                 compact: true,
                 sort_keys: false,
+                gh_json: false,
             },
             &mut buf,
         );
@@ -1376,6 +1381,7 @@ struct FormatOpts {
     raw: bool,
     compact: bool,
     sort_keys: bool,
+    gh_json: bool,
 }
 
 fn format_value(val: &Value, opts: FormatOpts, out: &mut Vec<u8>) {
@@ -1400,7 +1406,7 @@ fn write_json(val: &Value, opts: FormatOpts, depth: usize, out: &mut Vec<u8>) {
         Value::Bool(true) => out.extend_from_slice(b"true"),
         Value::Bool(false) => out.extend_from_slice(b"false"),
         Value::Number(n) => out.extend_from_slice(n.raw.as_bytes()),
-        Value::Str(s) => write_jq_string(s, out),
+        Value::Str(s) => write_jq_string(s, opts.gh_json, out),
         Value::Array(arr) => {
             if arr.is_empty() {
                 out.extend_from_slice(b"[]");
@@ -1459,7 +1465,7 @@ fn write_json(val: &Value, opts: FormatOpts, depth: usize, out: &mut Vec<u8>) {
                 if !opts.compact {
                     write_indent(depth + 1, out);
                 }
-                write_jq_string(k, out);
+                write_jq_string(k, opts.gh_json, out);
                 if opts.compact {
                     out.push(b':');
                 } else {
@@ -1476,7 +1482,7 @@ fn write_json(val: &Value, opts: FormatOpts, depth: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn write_jq_string(s: &str, out: &mut Vec<u8>) {
+fn write_jq_string(s: &str, gh_json: bool, out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
     for ch in s.chars() {
@@ -1488,7 +1494,13 @@ fn write_jq_string(s: &str, out: &mut Vec<u8>) {
             '\n' => out.extend_from_slice(b"\\n"),
             '\r' => out.extend_from_slice(b"\\r"),
             '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            // gh uses this encoding for nested JSON strings, including keys.
+            '&' if gh_json => out.extend_from_slice(b"\\u0026"),
+            '<' if gh_json => out.extend_from_slice(b"\\u003c"),
+            '>' if gh_json => out.extend_from_slice(b"\\u003e"),
+            '\u{2028}' if gh_json => out.extend_from_slice(b"\\u2028"),
+            '\u{2029}' if gh_json => out.extend_from_slice(b"\\u2029"),
+            c if (c as u32) < 0x20 || (!gh_json && c == '\u{7f}') => {
                 let code = c as u32;
                 out.extend_from_slice(b"\\u00");
                 out.push(HEX[((code >> 4) & 0xf) as usize]);

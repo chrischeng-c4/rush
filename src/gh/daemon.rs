@@ -59,18 +59,19 @@ fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String,
     let kind = req.get_str("kind").unwrap_or("");
     let jq = req.get_str("jq");
     if req.get_str("op") == Some("gh_read_jq")
-        && (req.get("jq_output_version") != Some(&Json::Int(super::JQ_OUTPUT_VERSION))
-            || !matches!(
-                kind,
-                "api"
-                    | "api_graphql"
-                    | "issue_view"
-                    | "issue_list"
-                    | "pr_view"
-                    | "pr_list"
-                    | "pr_checks"
-            )
-            || !jq.is_some_and(crate::jq::is_supported_filter))
+        && (!matches!(
+            req.get("jq_output_version"),
+            Some(Json::Int(1..=super::JQ_OUTPUT_VERSION))
+        ) || !matches!(
+            kind,
+            "api"
+                | "api_graphql"
+                | "issue_view"
+                | "issue_list"
+                | "pr_view"
+                | "pr_list"
+                | "pr_checks"
+        ) || !jq.is_some_and(crate::jq::is_supported_filter))
     {
         return fallback_json();
     }
