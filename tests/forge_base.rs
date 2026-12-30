@@ -1116,6 +1116,54 @@ fn api_jq_preserves_page_and_raw_body_limits_and_origin_checks() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_keeps_local_filter_output_and_daemon_wire_limits_separate() {
+    // The first result exceeds 16 MiB as text. The second exceeds it only
+    // after JSON escaping the backslashes in the RPC reply.
+    for (escaped, byte, len) in [
+        ("a", b'a', 9 * 1024 * 1024),
+        (r"\\", b'\\', 5 * 1024 * 1024),
+    ] {
+        let body = format!(r#"{{"padding":"{}"}}"#, escaped.repeat(len));
+        let rig = jq_pages(&[("200 OK", &body)]);
+        let command = "gh api jq --jq '.padding, .padding'";
+        let out = rig.run(&rig.rush_first(), command, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout.len(), 2 * (len + 1));
+        for line in out.stdout.split_inclusive(|&b| b == b'\n') {
+            assert_eq!(line.len(), len + 1);
+            assert_eq!(line[len], b'\n');
+            assert!(line[..len].iter().all(|&b| b == byte));
+        }
+        assert_eq!(rig.sent().len(), 1);
+
+        let daemon = read_daemon(&rig, &rig.server.base_url);
+        let local = MockServer::start(|_| Reply::new("200 OK", "unexpected local read"))
+            .expect("isolated client endpoint");
+        let out = rig.run(
+            &rig.rush_first(),
+            command,
+            &[
+                ("RUSH_DAEMON_DIR", daemon.dir.to_str().unwrap()),
+                ("RUSH_GH_API_BASE", &local.base_url),
+            ],
+        );
+        assert_eq!((out.status.code(), out.stdout.len()), (Some(127), 0));
+        assert_eq!(rig.sent().len(), 1);
+        assert!(
+            local.take_recorded().is_empty(),
+            "oversize wire reply caused a local retry"
+        );
+    }
+}
+
 /// A changed API read contract must be distinguishable before an old daemon
 /// starts HTTP. Old callers can still send their original operation names.
 #[cfg(target_os = "macos")]
