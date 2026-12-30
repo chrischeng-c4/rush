@@ -1829,6 +1829,53 @@ fn proxy_redirects_keep_origin_headers_separate_and_a_failed_transfer_does_not_p
 }
 
 #[cfg(target_os = "macos")]
+fn check_http_proxy_scheme(command: &str, scheme: &str) {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
+        return common::skipped("no loopback");
+    };
+    let (Some(a), Some(b)) = (proxy_reply("a"), proxy_reply("b")) else {
+        return common::skipped("no loopback");
+    };
+    let proxy = format!("{scheme}://{}", a.base_url.trim_start_matches("http://"));
+    let daemon = proxy_daemon(&rig, "");
+    for dir in [
+        rig.sub("no-daemon"),
+        daemon.dir.to_str().unwrap().to_owned(),
+    ] {
+        let out = rig.run(
+            &rig.rush_first(),
+            command,
+            &[("RUSH_DAEMON_DIR", &dir), ("http_proxy", &proxy)],
+        );
+        assert_proxy_route(&rig, &a, &b, &out, "a");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_accepts_uppercase_http_proxy_scheme() {
+    check_http_proxy_scheme(CALLS[0].0, "HTTP");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_accepts_mixed_case_http_proxy_scheme() {
+    check_http_proxy_scheme(CALLS[0].0, "HtTp");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glab_accepts_uppercase_http_proxy_scheme() {
+    check_http_proxy_scheme(CALLS[2].0, "HTTP");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glab_accepts_mixed_case_http_proxy_scheme() {
+    check_http_proxy_scheme(CALLS[2].0, "HtTp");
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn unsupported_proxy_config_is_rejected_before_an_http_transfer() {
     let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "direct")) else {
@@ -1846,6 +1893,15 @@ fn unsupported_proxy_config_is_rejected_before_an_http_transfer() {
                 proxy.base_url.trim_start_matches("http://")
             ),
             format!("socks5://{}", proxy.base_url.trim_start_matches("http://")),
+            format!(
+                "HTTP://fake-user:fake-password@{}",
+                proxy.base_url.trim_start_matches("http://")
+            ),
+            format!("HtTpS://{}", proxy.base_url.trim_start_matches("http://")),
+            format!(
+                "HTTP://{}/path",
+                proxy.base_url.trim_start_matches("http://")
+            ),
         ] {
             for where_dir in [rig.sub("no-daemon"), dir.to_string()] {
                 let out = rig.run(
