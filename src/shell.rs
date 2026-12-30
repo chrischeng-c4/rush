@@ -533,18 +533,130 @@ impl Shell {
         }
     }
 
-    /// `rush` answers `gh` / `glab` itself only for the original program in a
-    /// standard directory, or for a bare name that `PATH` does not have. Gives the
-    /// program in the first case, and `None` when `rush` does not answer.
-    fn forge_program(&mut self, arg0: &str, temp: &[(String, String)]) -> Option<Option<String>> {
-        // Neither case is answered natively: no lookup and no read for them.
-        if rush_external_enabled(&self.vars, temp) || sys::isatty(1) {
-            return None;
-        }
-        let Some(path) = self.command_path(arg0, temp) else {
-            return Some(None);
+    /// The original `gh` / `glab`: what `PATH` gives, past `rush` itself and its shims.
+    fn forge_original(&mut self, arg0: &str, temp: &[(String, String)]) -> Original {
+        let shim_dir = self.var_str("RUSH_SHIM_DIR").to_string();
+        let myself = std::env::current_exe().ok();
+        let found = self.command_path(arg0, temp);
+        let Some(found) = found else {
+            return Original::Missing;
         };
-        forge_original(&path, self.var_str("HOME")).then_some(Some(path))
+        let only_rush = |path: &str| {
+            crate::forge::original::is_rush(
+                std::path::Path::new(path),
+                Some(&shim_dir),
+                myself.as_deref(),
+            )
+        };
+        if !only_rush(&found) {
+            return Original::At(found);
+        }
+        let name = arg0.rsplit('/').next().unwrap_or(arg0);
+        let path = match temp.iter().rev().find(|(k, _)| k == "PATH") {
+            Some((_, p)) => p.as_str(),
+            None => self.var_str("PATH"),
+        };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        match crate::forge::original::find(name, path, &cwd, Some(&shim_dir), myself.as_deref()) {
+            Some(path) => Original::At(path),
+            None => Original::OnlyRush,
+        }
+    }
+
+    /// Whether `PATH` has an original program for `gh` / `glab`.
+    pub(crate) fn has_forge_original(&mut self, arg0: &str) -> bool {
+        matches!(self.forge_original(arg0, &[]), Original::At(_))
+    }
+
+    /// `gh` / `glab`: answered natively, or handed to the original.
+    fn forge_command(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+        mode: Mode,
+        keep0: i32,
+        saved: Vec<(i32, i32)>,
+        client: bool,
+    ) -> Result<Launch, Flow> {
+        let original = self.forge_original(&argv[0], temp);
+        let external = rush_external_enabled(&self.vars, temp);
+        if client && !self.interactive && self.opts.tools {
+            if self.opts.guard {
+                if let Some(reason) = crate::guard::deny_argv(argv) {
+                    crate::agent::blocked_at_run(&reason);
+                }
+            }
+            if self.forge_usable(&original, temp) {
+                let cwd = cwd_text();
+                let path = match &original {
+                    Original::At(path) => Some(path.as_str()),
+                    _ => None,
+                };
+                let res = (!raw::has(&cwd))
+                    .then(|| {
+                        if argv[0].rsplit('/').next() == Some("gh") {
+                            crate::gh::try_run_gh(argv, &cwd, &self.vars, temp, path)
+                        } else {
+                            crate::glab::try_run_glab(argv, &cwd, &self.vars, temp, path)
+                        }
+                    })
+                    .flatten();
+                if let Some(res) = res {
+                    self.telem_route = if res.local {
+                        "rush_inproc"
+                    } else {
+                        "rush_daemon"
+                    };
+                    return self.finish_buffered_launch(
+                        &res.stdout,
+                        &res.stderr,
+                        res.status,
+                        mode,
+                        keep0,
+                        saved,
+                    );
+                }
+            }
+        }
+        let launch = match original {
+            Original::At(path) => self.spawn_as(argv, temp, mode, Some(&path)),
+            Original::Missing | Original::OnlyRush if !client => {
+                sys::err(&format!(
+                    "{}: an argument or a variable is not valid UTF-8, and the original program is not installed",
+                    argv[0]
+                ));
+                Launch::Done(2)
+            }
+            Original::Missing | Original::OnlyRush if external => {
+                sys::err_raw(&format!(
+                    "rush: {}: the original program is not installed, and RUSH_EXTERNAL=1 asks for it",
+                    argv[0]
+                ));
+                Launch::Done(127)
+            }
+            Original::Missing => self.spawn_external(argv, temp, mode),
+            // Starting what `PATH` gives would start `rush` again.
+            Original::OnlyRush => self.not_found(argv, temp),
+        };
+        self.restore_stdin(keep0);
+        self.restore(saved);
+        match (launch, mode) {
+            (Launch::Pid(p), Mode::Wait) => Ok(Launch::Done(self.wait_pid(p))),
+            (l, _) => Ok(l),
+        }
+    }
+
+    /// `rush` answers `gh` / `glab` itself only for the original program in a
+    /// standard directory, or when there is no original.
+    fn forge_usable(&mut self, original: &Original, temp: &[(String, String)]) -> bool {
+        // Neither case is answered natively.
+        if rush_external_enabled(&self.vars, temp) || sys::isatty(1) {
+            return false;
+        }
+        match original {
+            Original::At(path) => forge_original(path, self.var_str("HOME")),
+            Original::Missing | Original::OnlyRush => true,
+        }
     }
 
     /// An in-process tool stands in for the system program only when the name
@@ -2708,40 +2820,9 @@ impl Shell {
                 crate::git::fallback::report(&argv);
             }
         }
-        if client
-            && !self.interactive
-            && self.opts.tools
-            && argv[0].rsplit('/').next() == Some("gh")
-        {
-            if self.opts.guard {
-                if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked_at_run(&reason);
-                }
-            }
-            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
-                let cwd = cwd_text();
-                (!raw::has(&cwd))
-                    .then(|| {
-                        crate::gh::try_run_gh_via_daemon(
-                            &argv,
-                            &cwd,
-                            &self.vars,
-                            &temp,
-                            program.as_deref(),
-                        )
-                    })
-                    .flatten()
-            }) {
-                self.telem_route = "rush_daemon";
-                return self.finish_buffered_launch(
-                    &res.stdout,
-                    &res.stderr,
-                    res.status,
-                    mode,
-                    keep0,
-                    saved,
-                );
-            }
+        if matches!(argv[0].rsplit('/').next(), Some("gh" | "glab")) {
+            let launch = self.forge_command(&argv, &temp, mode, keep0, saved, client);
+            return launch;
         }
         // Also with the tools off (`RUSH_EXTERNAL`): a missing program is explained.
         #[cfg(target_os = "macos")]
@@ -2790,41 +2871,6 @@ impl Shell {
                 keep0,
                 saved,
             );
-        }
-        if client
-            && !self.interactive
-            && self.opts.tools
-            && argv[0].rsplit('/').next() == Some("glab")
-        {
-            if self.opts.guard {
-                if let Some(reason) = crate::guard::deny_argv(&argv) {
-                    crate::agent::blocked_at_run(&reason);
-                }
-            }
-            if let Some(res) = self.forge_program(&argv[0], &temp).and_then(|program| {
-                let cwd = cwd_text();
-                (!raw::has(&cwd))
-                    .then(|| {
-                        crate::glab::try_run_glab_via_daemon(
-                            &argv,
-                            &cwd,
-                            &self.vars,
-                            &temp,
-                            program.as_deref(),
-                        )
-                    })
-                    .flatten()
-            }) {
-                self.telem_route = "rush_daemon";
-                return self.finish_buffered_launch(
-                    &res.stdout,
-                    &res.stderr,
-                    res.status,
-                    mode,
-                    keep0,
-                    saved,
-                );
-            }
         }
         let l = if !client && self.only_native(&argv[0], &temp) {
             sys::err(&format!(
@@ -3190,6 +3236,40 @@ impl Shell {
         self.spawn_as(argv, temp, mode, None)
     }
 
+    /// The report for a command that `PATH` does not have.
+    fn not_found(&mut self, argv: &[String], temp: &[(String, String)]) -> Launch {
+        // zsh says more about a file of this name that cannot run
+        let path = temp
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "PATH")
+            .map(|(_, p)| p.as_str());
+        let path = path.unwrap_or_else(|| self.var_str("PATH"));
+        let denied = self.opts.zsh
+            && !argv[0].is_empty()
+            && path.split(':').any(|d| {
+                std::fs::metadata(raw::os(&format!("{d}/{}", argv[0]))).is_ok_and(|m| m.is_file())
+            });
+        use crate::agent::Diagnostic;
+        let (message, status, diagnostic) = if argv[0].is_empty() || denied {
+            (
+                "permission denied",
+                126,
+                Diagnostic::PermissionDenied(&argv[0]),
+            )
+        } else {
+            ("command not found", 127, Diagnostic::NotFound(&argv[0]))
+        };
+        if !self.opts.guard || !diagnostic.emit() {
+            zsh::err(
+                None,
+                &format!("{message}: {}", argv[0]),
+                &format!("{}: command not found", argv[0]),
+            );
+        }
+        Launch::Done(status)
+    }
+
     fn spawn_as(
         &mut self,
         argv: &[String],
@@ -3227,41 +3307,8 @@ impl Shell {
         let path = executable
             .map(str::to_owned)
             .or_else(|| self.command_path(&argv[0], eff_temp));
-        let path = match path {
-            Some(p) => p,
-            None => {
-                // zsh says more about a file of this name that cannot run
-                let path = temp
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| n == "PATH")
-                    .map(|(_, p)| p.as_str());
-                let path = path.unwrap_or_else(|| self.var_str("PATH"));
-                let denied = self.opts.zsh
-                    && !argv[0].is_empty()
-                    && path.split(':').any(|d| {
-                        std::fs::metadata(raw::os(&format!("{d}/{}", argv[0])))
-                            .is_ok_and(|m| m.is_file())
-                    });
-                use crate::agent::Diagnostic;
-                let (message, status, diagnostic) = if argv[0].is_empty() || denied {
-                    (
-                        "permission denied",
-                        126,
-                        Diagnostic::PermissionDenied(&argv[0]),
-                    )
-                } else {
-                    ("command not found", 127, Diagnostic::NotFound(&argv[0]))
-                };
-                if !self.opts.guard || !diagnostic.emit() {
-                    zsh::err(
-                        None,
-                        &format!("{message}: {}", argv[0]),
-                        &format!("{}: command not found", argv[0]),
-                    );
-                }
-                return Launch::Done(status);
-            }
+        let Some(path) = path else {
+            return self.not_found(argv, temp);
         };
         let cpath = sys::cstr(&path);
         let mut cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
@@ -3404,6 +3451,14 @@ pub(crate) fn forge_original(path: &str, home: &str) -> bool {
 
 fn cwd_text() -> String {
     std::env::current_dir().map_or_else(|_| ".".into(), raw::os_string)
+}
+
+/// Where the original `gh` / `glab` of a command is.
+enum Original {
+    At(String),
+    Missing,
+    /// `PATH` has only `rush` itself or one of its shims under that name.
+    OnlyRush,
 }
 
 fn rush_external_enabled(vars: &HashMap<String, Var>, temp: &[(String, String)]) -> bool {

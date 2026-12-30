@@ -1081,7 +1081,11 @@ impl Shell {
         if cfg!(target_os = "macos") && name == "lighthouse" {
             return Ok(None);
         }
-        if self.leaves_background() {
+        // Without an original, run gh/glab in the normal substitution child with tools on.
+        if self.leaves_background()
+            || (matches!(name.rsplit('/').next(), Some("gh" | "glab"))
+                && !self.has_forge_original(name))
+        {
             return Ok(None);
         }
         // one external command: start it directly, with no intermediate shell process
