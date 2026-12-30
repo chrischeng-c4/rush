@@ -92,7 +92,19 @@ impl ApiJqFilter {
     }
 
     pub(crate) fn evaluate(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let value = Self::parse_response(input)?;
+        self.evaluate_response(value)
+    }
+
+    /// Validate the original UTF-8 document and decode gh's wire strings
+    /// during that parse. Do not evaluate a partly valid document.
+    pub(crate) fn parse_response(input: &[u8]) -> Result<(Value, usize), String> {
+        std::str::from_utf8(input).map_err(|_| "jq: parse error: invalid UTF-8")?;
+        if input.starts_with(&[0xef, 0xbb, 0xbf]) {
+            return Err("jq: parse error: unexpected BOM".into());
+        }
         let mut parser = StreamParser::new(input);
+        parser.gh_jq_input = true;
         let (value, line_no) = parser
             .next_value()
             .map_err(|e| format!("jq: parse error: {e}"))?
@@ -101,6 +113,11 @@ impl ApiJqFilter {
         if parser.peek().is_some() {
             return Err("jq: parse error: expected exactly one JSON value".into());
         }
+        Ok((value, line_no))
+    }
+
+    pub(crate) fn evaluate_response(&self, input: (Value, usize)) -> Result<Vec<u8>, String> {
+        let (value, line_no) = input;
         let results =
             eval(&self.0, &value).map_err(|e| format!("jq: error (at <stdin>:{line_no}): {e}"))?;
         let mut out = Vec::new();
@@ -900,6 +917,8 @@ struct StreamParser<'a> {
     col: usize,
     depth: usize,
     newlines_seen: usize,
+    #[cfg(target_os = "macos")]
+    gh_jq_input: bool,
 }
 
 impl<'a> StreamParser<'a> {
@@ -915,6 +934,8 @@ impl<'a> StreamParser<'a> {
             col: 0,
             depth: 0,
             newlines_seen: 0,
+            #[cfg(target_os = "macos")]
+            gh_jq_input: false,
         }
     }
 
@@ -1083,6 +1104,14 @@ impl<'a> StreamParser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        if self.gh_jq_input {
+            let (value, consumed) = crate::ipc::parse_gh_jq_string(&self.bytes[self.pos..])?;
+            // An original JSON string cannot contain an unescaped newline.
+            self.pos += consumed;
+            self.col += consumed;
+            return Ok(value);
+        }
         // Consume opening '"'
         self.advance();
         let mut out = String::new();

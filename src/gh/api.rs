@@ -503,13 +503,12 @@ mod exec {
             if let Some(filter) = &filter {
                 // Keep the same aggregate input limit even when a filter
                 // discards most of the response. A 204 has no JSON document.
-                let input = String::from_utf8_lossy(&resp.body);
-                raw_bytes += input.len();
+                raw_bytes += resp.body.len();
                 if raw_bytes > ipc::RPC_LIMIT {
                     return fallback_json();
                 }
                 if resp.status != 204 {
-                    match filter.evaluate(input.as_bytes()) {
+                    match filter.evaluate(&resp.body) {
                         Ok(output) => combined_out.push_str(&String::from_utf8_lossy(&output)),
                         Err(err) => return ok_result(1, String::new(), format!("{err}\n")),
                     }
@@ -590,6 +589,14 @@ mod exec {
         if !is_confirmed_graphql_query(query) {
             return fallback_json();
         }
+        let filter = if let Some(jq) = req.get_str("jq") {
+            let Some(filter) = crate::jq::ApiJqFilter::parse(jq) else {
+                return fallback_json();
+            };
+            Some(filter)
+        } else {
+            None
+        };
         let include = req.get_bool("include").unwrap_or(false);
         let silent = req.get_bool("silent").unwrap_or(false);
         let extra = collect_str_array(req, "headers");
@@ -603,6 +610,29 @@ mod exec {
         };
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
+        }
+        if let Some(filter) = filter {
+            if resp.status == 204 {
+                return ok_result(0, String::new(), String::new());
+            }
+            let input = match crate::jq::ApiJqFilter::parse_response(&resp.body) {
+                Ok(input) => input,
+                Err(err) => return ok_result(1, String::new(), format!("{err}\n")),
+            };
+            // Retain the existing GraphQL error response, but only after
+            // establishing that the entire original JSON document is valid.
+            let res = graphql_result(req, &resp, include, silent);
+            if res.get_i64("exit_code") != Some(0) {
+                return res;
+            }
+            return match filter.evaluate_response(input) {
+                Ok(output) => ok_result(
+                    0,
+                    String::from_utf8_lossy(&output).into_owned(),
+                    String::new(),
+                ),
+                Err(err) => ok_result(1, String::new(), format!("{err}\n")),
+            };
         }
         graphql_result(req, &resp, include, silent)
     }

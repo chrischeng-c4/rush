@@ -28,26 +28,39 @@ pub enum Json {
 
 impl Json {
     pub fn parse(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, false, 64)
+        Self::parse_with_mode(input, false, 64, false)
     }
 
     /// For a program whose messages can be nested deeper. The parser calls itself for each
     /// level, so there must be a limit.
     #[cfg(target_os = "macos")] // Only `lighthouse` needs it.
     pub(crate) fn parse_deep(input: &str, deepest: usize) -> Result<Json, String> {
-        Self::parse_with_mode(input, false, deepest)
+        Self::parse_with_mode(input, false, deepest, false)
     }
 
     /// API clients must be able to render the decoded number without
     /// losing integer precision or changing a numeric field's type.
     pub(crate) fn parse_exact(input: &str) -> Result<Json, String> {
-        Self::parse_with_mode(input, true, 64)
+        Self::parse_with_mode(input, true, 64, false)
     }
 
-    fn parse_with_mode(input: &str, exact: bool, deepest: usize) -> Result<Json, String> {
+    /// The original gh --jq HTTP document, before any projection or filter.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn parse_gh_jq_input(input: &[u8]) -> Result<Json, String> {
+        let input = std::str::from_utf8(input).map_err(|_| "invalid UTF-8 in JSON input")?;
+        Self::parse_with_mode(input, false, 64, true)
+    }
+
+    fn parse_with_mode(
+        input: &str,
+        exact: bool,
+        deepest: usize,
+        gh_jq_input: bool,
+    ) -> Result<Json, String> {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             exact,
+            gh_jq_input,
             pos: 0,
             depth: 0,
             deepest,
@@ -227,9 +240,26 @@ pub fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Decode one original JSON string for the gh-only jq input parser. This
+/// shares wire escape validation with the typed response decoder.
+#[cfg(target_os = "macos")]
+pub(crate) fn parse_gh_jq_string(input: &[u8]) -> Result<(String, usize), String> {
+    let mut parser = JsonParser {
+        bytes: input,
+        exact: false,
+        gh_jq_input: true,
+        pos: 0,
+        depth: 0,
+        deepest: 64,
+    };
+    let value = parser.parse_string()?;
+    Ok((value, parser.pos))
+}
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     exact: bool,
+    gh_jq_input: bool,
     pos: usize,
     depth: usize,
     deepest: usize,
@@ -296,30 +326,19 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
+                    b'\\' => {
+                        out.push('\\');
+                        if self.gh_jq_input {
+                            self.append_gh_literal_control(&mut out);
+                        }
+                    }
                     b'/' => out.push('/'),
                     b'b' => out.push('\x08'),
                     b'f' => out.push('\x0c'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
-                    b'u' => {
-                        let cp = self.parse_hex4()?;
-                        let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
-                            if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                return Err("missing low surrogate".into());
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("invalid low surrogate".into());
-                            }
-                            0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
-                        } else {
-                            cp as u32
-                        };
-                        out.push(char::from_u32(codepoint).ok_or("invalid Unicode scalar")?);
-                    }
+                    b'u' => self.append_unicode_escape(&mut out)?,
                     _ => return Err(format!("invalid escape '\\{}'", esc as char)),
                 }
             } else {
@@ -336,13 +355,82 @@ impl<'a> JsonParser<'a> {
                     }
                     self.pos += 1;
                 }
-                out.push_str(
-                    std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| "invalid utf-8 in json string")?,
-                );
+                let segment = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid utf-8 in json string")?;
+                if self.gh_jq_input && segment.as_bytes().contains(&0xc2) {
+                    for ch in segment.chars() {
+                        if !matches!(ch, '\u{80}'..='\u{9f}')
+                            || !Self::append_gh_control(ch as u16, &mut out)
+                        {
+                            out.push(ch);
+                        }
+                    }
+                } else {
+                    out.push_str(segment);
+                }
             }
         }
         Err("unterminated json string".into())
+    }
+
+    /// gh converts these original wire escapes to two printable characters.
+    fn append_gh_control(cp: u16, out: &mut String) -> bool {
+        if !matches!(cp, 0..=8 | 12 | 14..=31 | 0x80..=0x9f) {
+            return false;
+        }
+        out.push('^');
+        out.push(((cp as u8 & 0x1f) + b'@') as char);
+        true
+    }
+
+    /// The original gh sanitizer recognizes a wire escape even after an
+    /// escaped backslash. Decode exactly that occurrence, not its equivalents
+    /// produced later by Unicode escape decoding.
+    fn append_gh_literal_control(&mut self, out: &mut String) {
+        let Some(raw) = self.bytes.get(self.pos..self.pos + 5) else {
+            return;
+        };
+        if !raw.starts_with(b"u00") || !raw[3..].iter().all(u8::is_ascii_hexdigit) {
+            return;
+        }
+        let cp = u16::from_str_radix(std::str::from_utf8(&raw[3..]).unwrap(), 16).unwrap();
+        if Self::append_gh_control(cp, out) {
+            self.pos += 5;
+        }
+    }
+
+    fn append_unicode_escape(&mut self, out: &mut String) -> Result<(), String> {
+        let cp = self.parse_hex4()?;
+        if self.gh_jq_input && Self::append_gh_control(cp, out) {
+            return Ok(());
+        }
+        let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
+            if self.bytes[self.pos..].starts_with(b"\\u") {
+                let before = self.pos;
+                self.pos += 2;
+                let low = self.parse_hex4()?;
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                } else if self.gh_jq_input {
+                    // Leave the next escape for normal processing. It may
+                    // start a valid pair or be one of gh's control escapes.
+                    self.pos = before;
+                    0xfffd
+                } else {
+                    return Err("invalid low surrogate".into());
+                }
+            } else if self.gh_jq_input {
+                0xfffd
+            } else {
+                return Err("missing low surrogate".into());
+            }
+        } else if self.gh_jq_input && (0xDC00..=0xDFFF).contains(&cp) {
+            0xfffd
+        } else {
+            cp as u32
+        };
+        out.push(char::from_u32(codepoint).ok_or("invalid Unicode scalar")?);
+        Ok(())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -351,6 +439,9 @@ impl<'a> JsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| "invalid \\u escape".to_string())?;
+        if self.gh_jq_input && !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex in \\u".into());
+        }
         let val = u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\u".to_string())?;
         self.pos += 4;
         Ok(val)
@@ -361,6 +452,7 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
+        let int_start = self.pos;
         let mut is_float = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
@@ -369,15 +461,25 @@ impl<'a> JsonParser<'a> {
                 break;
             }
         }
+        if self.gh_jq_input
+            && (self.pos == int_start
+                || (self.pos > int_start + 1 && self.bytes[int_start] == b'0'))
+        {
+            return Err("invalid JSON integer".into());
+        }
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while let Some(b) = self.peek() {
                 if b.is_ascii_digit() {
                     self.pos += 1;
                 } else {
                     break;
                 }
+            }
+            if self.gh_jq_input && self.pos == frac_start {
+                return Err("invalid JSON fraction".into());
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -386,12 +488,16 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while let Some(b) = self.peek() {
                 if b.is_ascii_digit() {
                     self.pos += 1;
                 } else {
                     break;
                 }
+            }
+            if self.gh_jq_input && self.pos == exp_start {
+                return Err("invalid JSON exponent".into());
             }
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
@@ -445,7 +551,7 @@ impl<'a> JsonParser<'a> {
     fn parse_object(&mut self) -> Result<Json, String> {
         self.pos += 1;
         self.depth += 1;
-        let mut entries = Vec::new();
+        let mut entries: Vec<(String, Json)> = Vec::new();
         let mut names = std::collections::HashSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -465,7 +571,15 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
-            entries.push((key, val));
+            if self.gh_jq_input {
+                if let Some(slot) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    slot.1 = val;
+                } else {
+                    entries.push((key, val));
+                }
+            } else {
+                entries.push((key, val));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,

@@ -561,8 +561,9 @@ mod exec {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
-            return fallback_json();
+        let raw = match read_json(&resp.body, req.get_str("jq").is_some()) {
+            Ok(raw) => raw,
+            Err(reply) => return reply,
         };
         let Some(projected) = project_pr(&raw, &fields) else {
             return fallback_json();
@@ -606,27 +607,34 @@ mod exec {
         }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
         let mut items = Vec::new();
-        let read = each_page(client, url, &hdrs, api_base, |page| {
-            for item in page.as_array().ok_or_else(fallback_json)? {
-                if state == "merged"
-                    && item
-                        .get("merged_at")
-                        .map(|v| *v == Json::Null)
-                        .unwrap_or(true)
-                {
-                    continue;
+        let read = each_page(
+            client,
+            url,
+            &hdrs,
+            api_base,
+            req.get_str("jq").is_some(),
+            |page| {
+                for item in page.as_array().ok_or_else(fallback_json)? {
+                    if state == "merged"
+                        && item
+                            .get("merged_at")
+                            .map(|v| *v == Json::Null)
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let branch = item.get("head").and_then(|h| h.get_str("ref"));
+                    if head.is_some() && branch != head {
+                        continue;
+                    }
+                    items.push(project_pr(item, &fields).ok_or_else(fallback_json)?);
+                    if items.len() >= limit {
+                        return Ok(true);
+                    }
                 }
-                let branch = item.get("head").and_then(|h| h.get_str("ref"));
-                if head.is_some() && branch != head {
-                    continue;
-                }
-                items.push(project_pr(item, &fields).ok_or_else(fallback_json)?);
-                if items.len() >= limit {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        });
+                Ok(false)
+            },
+        );
         if let Err(reply) = read {
             return reply;
         }
@@ -643,10 +651,11 @@ mod exec {
         hdrs: &[String],
         api_base: &str,
         key: &str,
+        jq: bool,
     ) -> Result<Vec<Json>, Json> {
         let mut all = Vec::new();
         let mut total = 0;
-        each_page(client, url, hdrs, api_base, |page| {
+        each_page(client, url, hdrs, api_base, jq, |page| {
             let entries = page.get(key).and_then(|v| v.as_array());
             all.extend_from_slice(entries.ok_or_else(fallback_json)?);
             total = total.max(page.get_u64("total_count").unwrap_or(0));
@@ -681,8 +690,10 @@ mod exec {
         if pr_resp.status >= 400 {
             return http_error_result(pr_resp.status, &pr_resp.body, &pr_resp.headers);
         }
-        let Ok(pr_json) = Json::parse(&String::from_utf8_lossy(&pr_resp.body)) else {
-            return fallback_json();
+        let jq = req.get_str("jq").is_some();
+        let pr_json = match read_json(&pr_resp.body, jq) {
+            Ok(raw) => raw,
+            Err(reply) => return reply,
         };
         let Some(sha) = pr_json.get("head").and_then(|h| h.get_str("sha")) else {
             return fallback_json();
@@ -691,7 +702,7 @@ mod exec {
         // gh shows both kinds: check runs and commit statuses.
         let commit = format!("{api_base}/repos/{repo}/commits/{sha}");
         let url = format!("{commit}/check-runs?per_page=100");
-        let runs = match all_entries(client, url, &hdrs, api_base, "check_runs") {
+        let runs = match all_entries(client, url, &hdrs, api_base, "check_runs", jq) {
             Ok(runs) => runs,
             Err(reply) => return reply,
         };
@@ -706,7 +717,7 @@ mod exec {
         }
         // The combined status holds the latest status of each context.
         let url = format!("{commit}/status?per_page=100");
-        let statuses = match all_entries(client, url, &hdrs, api_base, "statuses") {
+        let statuses = match all_entries(client, url, &hdrs, api_base, "statuses", jq) {
             Ok(statuses) => statuses,
             // A token may lack this permission where gh's query has it.
             Err(reply)

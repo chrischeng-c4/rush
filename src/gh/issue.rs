@@ -597,8 +597,9 @@ mod exec {
         if resp.status >= 400 {
             return http_error_result(resp.status, &resp.body, &resp.headers);
         }
-        let Ok(raw) = Json::parse(&String::from_utf8_lossy(&resp.body)) else {
-            return fallback_json();
+        let raw = match read_json(&resp.body, req.get_str("jq").is_some()) {
+            Ok(raw) => raw,
+            Err(reply) => return reply,
         };
         let Some(projected) = project_issue(&raw, &fields) else {
             return fallback_json();
@@ -628,19 +629,26 @@ mod exec {
         }
         let hdrs = base_headers(token, "application/vnd.github+json", &[]);
         let mut items = Vec::new();
-        let read = each_page(client, url, &hdrs, api_base, |page| {
-            for item in page.as_array().ok_or_else(fallback_json)? {
-                // GitHub /issues endpoint also returns PRs; skip items with `pull_request` key
-                if item.get("pull_request").is_some() {
-                    continue;
+        let read = each_page(
+            client,
+            url,
+            &hdrs,
+            api_base,
+            req.get_str("jq").is_some(),
+            |page| {
+                for item in page.as_array().ok_or_else(fallback_json)? {
+                    // GitHub /issues endpoint also returns PRs; skip items with `pull_request` key
+                    if item.get("pull_request").is_some() {
+                        continue;
+                    }
+                    items.push(project_issue(item, &fields).ok_or_else(fallback_json)?);
+                    if items.len() >= limit {
+                        return Ok(true);
+                    }
                 }
-                items.push(project_issue(item, &fields).ok_or_else(fallback_json)?);
-                if items.len() >= limit {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        });
+                Ok(false)
+            },
+        );
         if let Err(reply) = read {
             return reply;
         }

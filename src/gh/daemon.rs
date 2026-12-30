@@ -101,9 +101,9 @@ fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String,
         .find_map(|g| (g.read)(kind, req, &api_base, token.as_deref(), client))
         .unwrap_or_else(fallback_json);
 
-    // REST API filters are evaluated on each HTTP response before following
-    // the next Link. Other kinds retain their existing output contract.
-    if kind == "api" {
+    // API filters evaluate the original HTTP document in their handlers.
+    // Typed reads evaluate the projected JSON without sanitizing it again.
+    if matches!(kind, "api" | "api_graphql") {
         return res;
     }
     if let Some(jq_expr) = jq {
@@ -418,6 +418,22 @@ pub(in crate::gh) const MAX_API_PAGES: usize = 50;
 /// Pages of 100 one list reads before real gh takes over.
 pub(in crate::gh) const MAX_LIST_PAGES: usize = 20;
 
+/// Only a gh jq read needs the original wire decoding and strict JSON
+/// validation. Malformed input after HTTP is a terminal failure.
+pub(in crate::gh) fn read_json(body: &[u8], jq: bool) -> Result<Json, Json> {
+    if jq {
+        Json::parse_gh_jq_input(body).map_err(|_| {
+            ok_result(
+                1,
+                String::new(),
+                "rush: invalid JSON in gh jq response\n".into(),
+            )
+        })
+    } else {
+        Json::parse(&String::from_utf8_lossy(body)).map_err(|_| fallback_json())
+    }
+}
+
 /// Give `page` the body of each page from `url` until it returns true or
 /// no next page is left. `Err` is the reply to send instead of the items:
 /// the failure of a request, or the fallback when the pages cannot all be
@@ -427,6 +443,7 @@ pub(in crate::gh) fn each_page(
     mut url: String,
     hdrs: &[String],
     api_base: &str,
+    jq: bool,
     mut page: impl FnMut(&Json) -> Result<bool, Json>,
 ) -> Result<(), Json> {
     for _ in 0..MAX_LIST_PAGES {
@@ -436,8 +453,7 @@ pub(in crate::gh) fn each_page(
         if resp.status >= 400 {
             return Err(http_error_result(resp.status, &resp.body, &resp.headers));
         }
-        let json =
-            Json::parse(&String::from_utf8_lossy(&resp.body)).map_err(|_| fallback_json())?;
+        let json = read_json(&resp.body, jq)?;
         if page(&json)? {
             return Ok(());
         }
