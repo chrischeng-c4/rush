@@ -979,6 +979,240 @@ fn push_respects_config_hooks_across_sources() {
     }
 }
 
+// #328 supplies the system config layers to the #331 hook gate. Keep each
+// execution in its own work repo and bare destination, including native controls.
+#[test]
+fn push_respects_system_hooks_and_remaining_config_sources() {
+    let cases = [
+        ("system", "pre-push", "push hook"),
+        ("system-include", "pre-push", "push hook"),
+        ("system-include-if", "pre-push", "push hook"),
+        ("system-hooks-path", "pre-push", "push config-hooks-path"),
+        ("system-nomatch", "", "push config-include"),
+        ("system-skip", "", ""),
+        ("xdg", "pre-push", "push hook"),
+        ("home-config", "pre-push", "push hook"),
+        ("config-count", "pre-push", "push git-env"),
+        ("remote-include", "pre-receive", "push hook"),
+    ];
+
+    for (source, event, expected_reason) in cases {
+        let prepare = || {
+            let s = Sandbox::new(source);
+            let mut vars = Vec::new();
+            let mut remove = Vec::new();
+            let cfg = s.rec_cfg("probe", "pre-push");
+            if source.starts_with("system") {
+                let sys = s.root.join("system.cfg");
+                let inc = s.root.join("included.cfg");
+                fs::write(&inc, &cfg).unwrap();
+                let text = match source {
+                    "system" => cfg,
+                    "system-include" | "system-skip" => {
+                        "[include]\n\tpath = included.cfg\n".to_string()
+                    }
+                    "system-include-if" => {
+                        "[includeIf \"onbranch:main\"]\n\tpath = included.cfg\n".to_string()
+                    }
+                    "system-nomatch" => {
+                        "[includeIf \"onbranch:never\"]\n\tpath = included.cfg\n".to_string()
+                    }
+                    "system-hooks-path" => {
+                        let hooks = s.root.join("custom-hooks");
+                        s.write_hook_in(&hooks, "pre-push");
+                        fs::write(&inc, format!("[core]\n\thooksPath = {}\n", hooks.display()))
+                            .unwrap();
+                        "[include]\n\tpath = included.cfg\n".to_string()
+                    }
+                    _ => unreachable!(),
+                };
+                fs::write(&sys, text).unwrap();
+                vars.push(("GIT_CONFIG_SYSTEM", sys.to_str().unwrap().to_string()));
+                if source != "system-skip" {
+                    vars.push(("GIT_CONFIG_NOSYSTEM", "0".to_string()));
+                }
+            } else {
+                match source {
+                    "xdg" | "home-config" => {
+                        let folder = if source == "xdg" {
+                            s.xdg.join("git")
+                        } else {
+                            remove.push("XDG_CONFIG_HOME");
+                            s.home.join(".config/git")
+                        };
+                        fs::create_dir_all(&folder).unwrap();
+                        fs::write(folder.join("config"), cfg).unwrap();
+                        remove.push("GIT_CONFIG_GLOBAL");
+                    }
+                    "config-count" => {
+                        vars.extend([
+                            ("GIT_CONFIG_COUNT", "2".to_string()),
+                            ("GIT_CONFIG_KEY_0", "hook.probe.event".to_string()),
+                            ("GIT_CONFIG_VALUE_0", "pre-push".to_string()),
+                            ("GIT_CONFIG_KEY_1", "hook.probe.command".to_string()),
+                            (
+                                "GIT_CONFIG_VALUE_1",
+                                format!("{} {} pre-push", s.rec.display(), s.log.display()),
+                            ),
+                        ]);
+                    }
+                    "remote-include" => {
+                        fs::write(
+                            s.bare.join("included.cfg"),
+                            s.rec_cfg("receive", "pre-receive"),
+                        )
+                        .unwrap();
+                        s.append_config(
+                            &s.bare.join("config"),
+                            "[include]\n\tpath = included.cfg\n",
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            (s, vars, remove)
+        };
+
+        let (strict, strict_vars, strict_remove) = prepare();
+        let strict_env: Vec<_> = strict_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        // The suite cache Git is only trusted in debug builds with NOSYSTEM.
+        // With system files enabled, unknown installation origin safely falls
+        // back before we inspect its settings. A real Apple 2.54.0 exercises
+        // the system file hook reason. Push still leaves a nonmatching
+        // conditional include to Git if the remote context is unknown.
+        let reason = if strict.git.standard_dir.is_some()
+            && source.starts_with("system")
+            && source != "system-skip"
+        {
+            "push config-file"
+        } else {
+            expected_reason
+        };
+        let (blocked, packets) = strict.strict_run_ex(
+            &strict.repo,
+            "git push origin main",
+            &strict_env,
+            &strict_remove,
+        );
+        assert!(packets.is_empty(), "{source}: {packets:?}");
+        assert!(
+            strict.read_events().is_empty(),
+            "{source}: strict fired a hook"
+        );
+        if reason.is_empty() {
+            assert_eq!(blocked.code, 0, "{source}: {}", blocked.stderr);
+        } else {
+            assert_eq!(blocked.code, 125, "{source}: {}", blocked.stderr);
+            assert_eq!(strict.bare_refs(), "", "{source}");
+            assert_eq!(strict.bare_objects(), "", "{source}");
+        }
+
+        let (official, official_vars, official_remove) = prepare();
+        let official_env: Vec<_> = official_vars
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let want = official.run_in_ex(
+            &official.repo,
+            &official.git.bin,
+            &["push", "origin", "main"],
+            &official_env,
+            &official_remove,
+        );
+        assert_eq!(want.code, 0, "{source}: {}", want.stderr);
+        let want_events: Vec<_> = official
+            .read_events()
+            .iter()
+            .map(|line| official.norm(line))
+            .collect();
+
+        let (rush, rush_vars, rush_remove) = prepare();
+        let rush_env: Vec<_> = rush_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (got, reasons) =
+            rush.reasons_in_ex(&rush.repo, "git push origin main", &rush_env, &rush_remove);
+        assert_eq!(
+            (got.code, rush.norm(&got.stdout), rush.norm(&got.stderr)),
+            (
+                want.code,
+                official.norm(&want.stdout),
+                official.norm(&want.stderr)
+            ),
+            "{source}"
+        );
+        if reason.is_empty() {
+            assert!(reasons.is_empty(), "{source}: {reasons:?}");
+            assert_eq!(strict.bare_refs(), official.bare_refs(), "{source}");
+            assert_eq!(strict.bare_objects(), official.bare_objects(), "{source}");
+        } else {
+            assert_eq!(reasons, [reason], "{source}");
+        }
+        let got_events: Vec<_> = rush
+            .read_events()
+            .iter()
+            .map(|line| rush.norm(line))
+            .collect();
+        assert_eq!(got_events, want_events, "{source}");
+        let expected_events = match event {
+            "pre-push" => vec!["pre-push(origin file://<ROOT>/remote.git)"],
+            "pre-receive" => vec!["pre-receive()"],
+            "" => vec![],
+            _ => unreachable!(),
+        };
+        assert_eq!(got_events, expected_events, "{source}");
+        assert!(rush.bare_refs().contains("refs/heads/main"), "{source}");
+        assert_eq!(rush.bare_refs(), official.bare_refs(), "{source}");
+        assert_eq!(rush.bare_objects(), official.bare_objects(), "{source}");
+        assert!(!rush.bare_objects().is_empty(), "{source}");
+
+        if matches!(source, "system-nomatch" | "system-skip") {
+            // Unlike push's remote config lookup, add has the current repo's
+            // includeIf context. The unmatched and skipped hooks must not
+            // prevent a native index write in a confirmed installation.
+            let (control, control_vars, control_remove) = prepare();
+            let env: Vec<_> = control_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            fs::write(control.repo.join("b.txt"), "new\n").unwrap();
+            let before = control.index_bytes();
+            let (added, packets) =
+                control.strict_run_ex(&control.repo, "git add b.txt", &env, &control_remove);
+            assert!(packets.is_empty(), "{source}: {packets:?}");
+            assert!(control.read_events().is_empty(), "{source}");
+            if reason == "push config-file" {
+                assert_eq!(added.code, 125, "{source}: {}", added.stderr);
+                assert_eq!(control.index_bytes(), before, "{source}");
+                let (added, reasons) =
+                    control.reasons_in_ex(&control.repo, "git add b.txt", &env, &control_remove);
+                assert_eq!(added.code, 0, "{source}: {}", added.stderr);
+                assert_eq!(reasons, ["add config-file"], "{source}");
+            } else {
+                assert_eq!(added.code, 0, "{source}: {}", added.stderr);
+            }
+            assert_ne!(control.index_bytes(), before, "{source}");
+
+            let (reference, reference_vars, reference_remove) = prepare();
+            let env: Vec<_> = reference_vars
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            fs::write(reference.repo.join("b.txt"), "new\n").unwrap();
+            let want = reference.run_in_ex(
+                &reference.repo,
+                &reference.git.bin,
+                &["add", "b.txt"],
+                &env,
+                &reference_remove,
+            );
+            assert_eq!(want.code, 0, "{source}: {}", want.stderr);
+            assert_eq!(
+                control.git_ok(&["ls-files", "--stage"]),
+                reference.git_ok(&["ls-files", "--stage"]),
+                "{source}"
+            );
+            assert!(control.read_events().is_empty(), "{source}");
+            assert!(reference.read_events().is_empty(), "{source}");
+        }
+    }
+}
+
 #[test]
 fn worktree_add_respects_config_and_file_hooks() {
     verify_official_git_254();
