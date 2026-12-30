@@ -1081,10 +1081,15 @@ impl Shell {
         if cfg!(target_os = "macos") && name == "lighthouse" {
             return Ok(None);
         }
-        // Without an original, run gh/glab in the normal substitution child with tools on.
+        // Run gh/glab with tools on if the command can change its original lookup,
+        // or if the shell cannot find an original.
         if self.leaves_background()
             || (matches!(name.rsplit('/').next(), Some("gh" | "glab"))
-                && !self.has_forge_original(name))
+                && (sc
+                    .assigns
+                    .iter()
+                    .any(|(key, _)| matches!(key.as_str(), "PATH" | "RUSH_SHIM_DIR"))
+                    || !self.has_forge_original(name)))
         {
             return Ok(None);
         }

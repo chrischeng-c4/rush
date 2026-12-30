@@ -535,7 +535,13 @@ impl Shell {
 
     /// The original `gh` / `glab`: what `PATH` gives, past `rush` itself and its shims.
     fn forge_original(&mut self, arg0: &str, temp: &[(String, String)]) -> Original {
-        let shim_dir = self.var_str("RUSH_SHIM_DIR").to_string();
+        let shim_dir = temp
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "RUSH_SHIM_DIR")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| self.var_str("RUSH_SHIM_DIR"))
+            .to_string();
         let myself = std::env::current_exe().ok();
         let found = self.command_path(arg0, temp);
         let Some(found) = found else {
@@ -543,7 +549,7 @@ impl Shell {
         };
         let only_rush = |path: &str| {
             crate::forge::original::is_rush(
-                std::path::Path::new(path),
+                std::path::Path::new(&*raw::os(path)),
                 Some(&shim_dir),
                 myself.as_deref(),
             )
@@ -580,12 +586,12 @@ impl Shell {
     ) -> Result<Launch, Flow> {
         let original = self.forge_original(&argv[0], temp);
         let external = rush_external_enabled(&self.vars, temp);
-        if client && !self.interactive && self.opts.tools {
-            if self.opts.guard {
-                if let Some(reason) = crate::guard::deny_argv(argv) {
-                    crate::agent::blocked_at_run(&reason);
-                }
+        if self.opts.guard {
+            if let Some(reason) = crate::guard::deny_argv(argv) {
+                crate::agent::blocked_at_run(&reason);
             }
+        }
+        if client && !self.interactive && self.opts.tools {
             if self.forge_usable(&original, temp) {
                 let cwd = cwd_text();
                 let path = match &original {
@@ -634,9 +640,9 @@ impl Shell {
                 ));
                 Launch::Done(127)
             }
-            Original::Missing => self.spawn_external(argv, temp, mode),
+            Original::Missing => self.not_found(argv, temp, true),
             // Starting what `PATH` gives would start `rush` again.
-            Original::OnlyRush => self.not_found(argv, temp),
+            Original::OnlyRush => self.not_found(argv, temp, false),
         };
         self.restore_stdin(keep0);
         self.restore(saved);
@@ -654,7 +660,7 @@ impl Shell {
             return false;
         }
         match original {
-            Original::At(path) => forge_original(path, self.var_str("HOME")),
+            Original::At(path) => !raw::has(path) && forge_original(path, self.var_str("HOME")),
             Original::Missing | Original::OnlyRush => true,
         }
     }
@@ -3237,7 +3243,12 @@ impl Shell {
     }
 
     /// The report for a command that `PATH` does not have.
-    fn not_found(&mut self, argv: &[String], temp: &[(String, String)]) -> Launch {
+    fn not_found(
+        &mut self,
+        argv: &[String],
+        temp: &[(String, String)],
+        check_denied: bool,
+    ) -> Launch {
         // zsh says more about a file of this name that cannot run
         let path = temp
             .iter()
@@ -3245,7 +3256,8 @@ impl Shell {
             .find(|(n, _)| n == "PATH")
             .map(|(_, p)| p.as_str());
         let path = path.unwrap_or_else(|| self.var_str("PATH"));
-        let denied = self.opts.zsh
+        let denied = check_denied
+            && self.opts.zsh
             && !argv[0].is_empty()
             && path.split(':').any(|d| {
                 std::fs::metadata(raw::os(&format!("{d}/{}", argv[0]))).is_ok_and(|m| m.is_file())
@@ -3308,7 +3320,7 @@ impl Shell {
             .map(str::to_owned)
             .or_else(|| self.command_path(&argv[0], eff_temp));
         let Some(path) = path else {
-            return self.not_found(argv, temp);
+            return self.not_found(argv, temp, true);
         };
         let cpath = sys::cstr(&path);
         let mut cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();

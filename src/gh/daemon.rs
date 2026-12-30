@@ -172,7 +172,7 @@ pub(in crate::gh) fn resolve_cached_token(
     if let Some(t) = key.as_deref().and_then(|k| cache_get(cache, k, now)) {
         return Some(t);
     }
-    let out = Command::new(program)
+    let out = Command::new(&*crate::raw::os(program))
         .args(["auth", "token", "--hostname", host])
         .env("GH_CONFIG_DIR", config_dir)
         .env_remove("GH_TOKEN")

@@ -21,10 +21,11 @@ impl Ctx<'_> {
         if let Some((_, v)) = self.temp.iter().rev().find(|(k, _)| k == key) {
             return Some(v.clone());
         }
-        if let Some(v) = self.vars.get(key) {
-            return v.exported.then(|| v.val.clone());
-        }
-        std::env::var(key).ok()
+        // The shell contains the caller's environment, including changes since startup.
+        self.vars
+            .get(key)
+            .filter(|v| v.exported)
+            .map(|v| v.val.clone())
     }
 }
 

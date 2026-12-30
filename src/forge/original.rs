@@ -1,6 +1,7 @@
 //! 找出真正的 `gh`／`glab`：跳過 rush 的 shim 和解析後是 rush 本身的檔案。
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 fn real(path: &Path) -> Option<PathBuf> {
@@ -11,10 +12,21 @@ fn real(path: &Path) -> Option<PathBuf> {
 pub fn is_rush(candidate: &Path, shim_dir: Option<&str>, myself: Option<&Path>) -> bool {
     let shim_dir = shim_dir
         .filter(|d| !d.is_empty())
-        .and_then(|d| real(Path::new(d)));
-    let in_shims = shim_dir.is_some() && candidate.parent().and_then(real) == shim_dir;
+        .and_then(|d| real(Path::new(&*crate::raw::os(d))));
+    if shim_dir.is_some() && candidate.parent().and_then(real) == shim_dir {
+        return true;
+    }
+    let same_file =
+        myself.is_some_and(
+            |path| match (std::fs::metadata(candidate), std::fs::metadata(path)) {
+                (Ok(candidate), Ok(current)) => {
+                    candidate.dev() == current.dev() && candidate.ino() == current.ino()
+                }
+                _ => false,
+            },
+        );
     let myself = myself.and_then(real);
-    in_shims || (myself.is_some() && real(candidate) == myself)
+    same_file || (myself.is_some() && real(candidate) == myself)
 }
 
 /// 依 `path`（呼叫端的 `PATH`）找 `name`。相對的項目以 `cwd` 為起點。
@@ -28,12 +40,12 @@ pub fn find(
 ) -> Option<String> {
     path.split(':').find_map(|entry| {
         let candidate = cwd
-            .join(if entry.is_empty() { "." } else { entry })
+            .join(&*crate::raw::os(if entry.is_empty() { "." } else { entry }))
             .join(name);
         let meta = std::fs::metadata(&candidate).ok()?;
-        let runs = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
-        (runs && !is_rush(&candidate, shim_dir, myself))
-            .then(|| candidate.to_string_lossy().into_owned())
+        let path = std::ffi::CString::new(candidate.as_os_str().as_bytes()).ok()?;
+        let runs = meta.is_file() && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0;
+        (runs && !is_rush(&candidate, shim_dir, myself)).then(|| crate::raw::os_string(candidate))
     })
 }
 
@@ -41,12 +53,13 @@ pub fn find(
 /// The caller's program for a stored login (issue 341). An invalid named program
 /// gives no login. A request without the field uses the daemon's own PATH.
 pub fn login_program(req: &crate::ipc::Json, name: &str) -> Option<String> {
-    let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
+    let shim_dir = crate::raw::var("RUSH_SHIM_DIR");
     let myself = std::env::current_exe().ok();
     if let Some(named) = req.get("program") {
         let named = named.as_str()?;
         let path = Path::new(named);
-        return (path.is_absolute()
+        return (!crate::raw::has(named)
+            && path.is_absolute()
             && path.file_name().is_some_and(|f| f == name)
             && path.is_file()
             && crate::shell::forge_original(named, "")
@@ -55,7 +68,7 @@ pub fn login_program(req: &crate::ipc::Json, name: &str) -> Option<String> {
     }
     find(
         name,
-        &std::env::var("PATH").unwrap_or_default(),
+        &crate::raw::var("PATH").unwrap_or_default(),
         &std::env::current_dir().ok()?,
         shim_dir.as_deref(),
         myself.as_deref(),
@@ -65,7 +78,7 @@ pub fn login_program(req: &crate::ipc::Json, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn program(path: &Path, mode: u32) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

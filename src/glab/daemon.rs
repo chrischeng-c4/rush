@@ -173,7 +173,7 @@ pub(in crate::glab) fn fetch_token_via_glab_auth_status(
     host: &str,
     config_dir: &str,
 ) -> Option<String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&*crate::raw::os(program));
     cmd.args(["auth", "status", "--hostname", host, "--show-token"])
         .stdin(Stdio::null())
         .env("GLAB_CONFIG_DIR", config_dir);
