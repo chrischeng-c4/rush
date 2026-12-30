@@ -529,6 +529,87 @@ mod tests {
     }
 
     #[test]
+    fn git_dir_display_preserves_only_confirmed_logical_spelling() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::fs::symlink;
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let mut template = std::env::temp_dir()
+            .join("rush-logical-XXXXXX")
+            .as_os_str()
+            .as_bytes()
+            .to_vec();
+        template.push(0);
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        template.pop();
+        let tmp = Temp(PathBuf::from(OsString::from_vec(template)));
+        let root = std::fs::canonicalize(&tmp.0).unwrap();
+        let repo = root.join("repo");
+        let canonical = repo.join(".git");
+        std::fs::create_dir_all(canonical.join("objects")).unwrap();
+        std::fs::write(canonical.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let alias = root.join("alias");
+        let other = root.join("other");
+        symlink(&repo, &alias).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let display = |pwd: &Path| {
+            let temp = [
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+                ("PWD".into(), pwd.to_str().unwrap().into()),
+            ];
+            let env = EnvView {
+                exported: &[],
+                temp: &temp,
+                git_program: None,
+            };
+            GitRepo::discover(&repo, &env)
+                .unwrap()
+                .unwrap()
+                .display_git_dir
+        };
+        assert_eq!(display(&repo).as_os_str(), canonical.as_os_str());
+        assert_eq!(display(&alias).as_os_str(), alias.join(".git").as_os_str());
+
+        let dotted = repo.join(".");
+        let dotted_git = dotted.join(".git");
+        assert_eq!(dotted_git, canonical);
+        assert_ne!(dotted_git.as_os_str(), canonical.as_os_str());
+        assert_eq!(display(&dotted).as_os_str(), dotted_git.as_os_str());
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        assert_eq!(display(&alias).as_os_str(), canonical.as_os_str());
+        assert_eq!(
+            display(&root.join("missing")).as_os_str(),
+            canonical.as_os_str()
+        );
+
+        // Even when the known directory stops existing, a differently spelled
+        // candidate must go through the original canonicalization check.
+        let missing = root.join("missing");
+        let missing_git = missing.join(".git");
+        let missing_dot = missing.join(".");
+        assert_eq!(missing_dot.join(".git"), missing_git);
+        assert_ne!(
+            missing_dot.join(".git").as_os_str(),
+            missing_git.as_os_str()
+        );
+        assert_eq!(
+            logical_git_dir(&missing_dot, "", &missing_git).as_os_str(),
+            missing_git.as_os_str()
+        );
+    }
+
+    #[test]
     fn git_end_to_end_read_write_objects_and_packfiles() {
         std::env::remove_var("GIT_SSL_CAINFO");
         let tmp = std::env::temp_dir().join(format!("rush-git-cov-{}", std::process::id()));
