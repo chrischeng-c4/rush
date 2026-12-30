@@ -522,11 +522,13 @@ mod exec {
                     include,
                     silent,
                 ));
+                // Keep the original body limit for an unfiltered response.
+                if combined_out.len() > ipc::RPC_LIMIT {
+                    return fallback_json();
+                }
             }
-            // More than one reply can carry: real gh streams it.
-            if combined_out.len() > ipc::RPC_LIMIT {
-                return fallback_json();
-            }
+            // A filter can expand its input. Preserve the direct client's
+            // output; the daemon enforces its separate serialized reply limit.
             if !paginate {
                 return ok_result(0, combined_out, String::new());
             }
