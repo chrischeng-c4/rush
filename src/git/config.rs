@@ -1004,10 +1004,7 @@ fn is_xcode_app_shape(p: &Path) -> bool {
         && p.join("Platforms").is_dir()
 }
 
-fn is_under_apple_dev_roots(dev: &Path, roots: &[&str]) -> bool {
-    let Ok(canon_dev) = std::fs::canonicalize(dev) else {
-        return false;
-    };
+fn is_under_apple_dev_roots(canon_dev: &Path, roots: &[&str]) -> bool {
     roots.iter().any(|root_s| {
         std::fs::canonicalize(root_s)
             .ok()
@@ -1015,7 +1012,7 @@ fn is_under_apple_dev_roots(dev: &Path, roots: &[&str]) -> bool {
     })
 }
 
-fn matches_selected_dev_dir(dev: &Path, xcode_select_link: &Path) -> bool {
+fn matches_selected_dev_dir(canon_dev: &Path, xcode_select_link: &Path) -> bool {
     let Ok(target) = std::fs::read_link(xcode_select_link) else {
         return false;
     };
@@ -1030,10 +1027,9 @@ fn matches_selected_dev_dir(dev: &Path, xcode_select_link: &Path) -> bool {
     let Some(selected) = normalize_apple_dev_dir(&resolved) else {
         return false;
     };
-    matches!(
-        (std::fs::canonicalize(dev), std::fs::canonicalize(&selected)),
-        (Ok(a), Ok(b)) if a == b
-    )
+    std::fs::canonicalize(&selected)
+        .ok()
+        .is_some_and(|b| canon_dev == b)
 }
 
 fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> Option<PathBuf> {
@@ -1092,40 +1088,32 @@ fn normalize_apple_dev_dir(raw: &Path) -> Option<PathBuf> {
 }
 
 fn has_cellar_shape(rel: &Path) -> bool {
-    let comps: Vec<Component<'_>> = rel.components().collect();
+    let mut comps = rel.components();
     matches!(
-        comps.as_slice(),
-        [
-            Component::Normal(ver),
-            Component::Normal(bin),
-            Component::Normal(git),
-        ] if !ver.is_empty() && *bin == "bin" && *git == "git"
+        (comps.next(), comps.next(), comps.next(), comps.next()),
+        (
+            Some(Component::Normal(ver)),
+            Some(Component::Normal(bin)),
+            Some(Component::Normal(git)),
+            None,
+        ) if !ver.is_empty() && bin == "bin" && git == "git"
     )
 }
 
 fn is_confirmed_homebrew_git(program: &Path, prefix: &Path) -> bool {
-    if program != prefix.join("bin/git") {
+    if program.strip_prefix(prefix).ok() != Some(Path::new("bin/git")) {
         return false;
     }
-    let Ok(link_target) = std::fs::read_link(program) else {
+    if !std::fs::symlink_metadata(program)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
         return false;
-    };
+    }
     if !is_executable_regular_file(program) {
         return false;
     }
     let cellar_git = prefix.join("Cellar/git");
-    if let Ok(rel) = link_target
-        .strip_prefix("../Cellar/git")
-        .or_else(|_| link_target.strip_prefix(&cellar_git))
-    {
-        if has_cellar_shape(rel)
-            && std::fs::symlink_metadata(cellar_git.join(rel))
-                .ok()
-                .is_some_and(|m| m.file_type().is_file())
-        {
-            return true;
-        }
-    }
     let (Ok(canon_prog), Ok(canon_cellar)) = (
         std::fs::canonicalize(program),
         std::fs::canonicalize(&cellar_git),
@@ -1225,7 +1213,7 @@ pub(crate) fn resolve_system_config_plan(
     }
     for &prefix_str in ctx.homebrew_prefixes {
         let prefix = Path::new(prefix_str);
-        if program == prefix.join("bin/git") {
+        if program.strip_prefix(prefix).ok() == Some(Path::new("bin/git")) {
             return if is_confirmed_homebrew_git(program, prefix) {
                 Ok(SystemConfigPlan {
                     builtin_layer: None,

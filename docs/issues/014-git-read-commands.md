@@ -195,7 +195,7 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 - **Apple `/usr/bin/git`（僅 macOS）**：先讀 `<dev>/usr/share/git-core/gitconfig`，再讀主要系統層。`<dev>` 取 `DEVELOPER_DIR`（若為 `*.app` 會正規化為 `<app>/Contents/Developer` 再驗證）；未設或空字串時讀 `/var/db/xcode_select_link`（本機指向 Xcode 的 `Contents/Developer`）。若該連結不存在、懸空或無法確認選擇，不臆測 CLT 或 Xcode，一律以 `config-file` 安全回退官方 git。Xcode 形態須同時具備合法 plist 檔頭（`<?xml` 或 `bplist00`）的 `Contents/Info.plist`、`Toolchains/XcodeDefault.xctoolchain` 目錄、`Platforms` 目錄與可執行一般檔案 `usr/bin/git`（另接受 `/Library/Developer/CommandLineTools`）；顯式 `DEVELOPER_DIR` 另須以 canonical 實際位置判斷是否位於 canonicalized `/Applications`／`/Library/Developer` 或與 `/var/db/xcode_select_link` 實際選取相符（絕不接受字面 `starts_with`，因此如 `/Applications/..` 越界路徑會被拒絕，但指向真實 Xcode 的別名仍可用）。canonicalize 失敗、假 `.app`、空 `Info.plist`、未確認路徑（含 `GIT_CONFIG_NOSYSTEM=1`）與非空 `SDKROOT` 一律在任何副作用前以 `git-env` 交給官方 git。
 - **Linux `/usr/bin/git`**：不套用 macOS Xcode 規則（也不檢查 `DEVELOPER_DIR`／`SDKROOT`），維持只讀單層 `/etc/gitconfig`（並支援 `GIT_CONFIG_NOSYSTEM` 與 `GIT_CONFIG_SYSTEM`）。
 - **合成 Apple 直接執行檔（僅 macOS debug build）**：只在 `RUSH_TEST_STANDARD_DIR` 指定該目錄且執行檔路徑符合 `<dev>/usr/bin/git`、並確認指向合法 `.app`/CLT Apple 直接執行檔時，才以呼叫位置讀取 `<dev>/usr/share/git-core/gitconfig`；release build 不啟用。
-- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：先確認為指向 `<prefix>/Cellar/git/<version>/bin/git` 的 symlink 且為可執行一般檔案，再讀該前綴的 `<prefix>/etc/gitconfig`；無法確認安裝來源（例如複製執行檔或非 Cellar 連結）時一律交給官方 git，不靠可重定位假設推猜。
+- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：先確認 `<prefix>/bin/git` 為 symlink 且實際目標為可執行一般檔案，並以 `canonicalize` 驗證實際執行檔位於 `canonicalize(<prefix>/Cellar/git)` 之 `<version>/bin/git` 下，再讀該前綴的 `<prefix>/etc/gitconfig`。若 `<prefix>/bin` 被重新導向（例如 `P/bin -> Q/bin` 指向其他安裝目錄）、目標為目錄、無執行權限、為複製執行檔、非 Cellar 連結或來源不明，一律在任何副作用前以 `config-file` 交給官方 git，不靠相對連結字面或可重定位假設推猜。
 
 **覆寫。**
 
@@ -217,7 +217,7 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 
 **限制與待驗證項目。**
 
-- Release 版效能基準測試（確認無系統設定檔時無可量測成本增加）尚待操作員量測。
+- Release 版效能基準測試（確認無系統設定檔時無可量測成本增加）尚待獨立審查量測，目前不預設通過。
 - `/usr/bin/git` 與已確認的 Homebrew Cellar 安裝以外的 `git` 執行檔一律回退官方 git。
 - 非空 `SDKROOT`、非 `.app`/CLT 形態的 `DEVELOPER_DIR`、不存在或無效的 `xcode_select_link` 不呼叫 `xcrun`，一律回退官方 git。
 - 當 `GIT_CONFIG_NOSYSTEM` 為真（跳過系統設定）時，rush 不會執行系統設定來源驗證（`resolve_system_config_plan`），因此此模式下不會重新核驗位於 `/opt/homebrew/bin/git`、`/usr/local/bin/git`（或 debug `RUSH_TEST_STANDARD_DIR`）的執行檔來源；macOS `/usr/bin/git` 仍會檢查非空 `SDKROOT` 與顯式 `DEVELOPER_DIR`。
