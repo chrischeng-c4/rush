@@ -810,6 +810,470 @@ fn completed_pages_and_second_page_failures_keep_their_result() {
 }
 
 #[cfg(target_os = "macos")]
+fn jq_pages(pages: &[(&str, &str)]) -> Rig {
+    let pages: Vec<_> = pages
+        .iter()
+        .map(|(status, body)| (status.to_string(), body.to_string()))
+        .collect();
+    Rig::with_reply(move |req| {
+        let page = req
+            .path
+            .split_once("?page=")
+            .map_or(1, |(_, n)| n.parse::<usize>().unwrap());
+        let (status, body) = &pages[page - 1];
+        let mut reply = Reply::new(status, body);
+        if page < pages.len() {
+            reply.headers = page_reply(req, page + 1).headers;
+        }
+        reply
+    })
+    .expect("isolated HTTP endpoint")
+}
+
+/// The daemon and client have different endpoints. A repeated read must not
+/// accidentally satisfy the request count.
+#[cfg(target_os = "macos")]
+fn check_api_jq(rig: &Rig, command: &str, status: i32, stdout: &str, paths: &[&str]) {
+    let client = MockServer::start(|_| Reply::new("200 OK", "unexpected-client-read"))
+        .expect("isolated client endpoint");
+    let daemon = read_daemon(rig, &rig.server.base_url);
+    let stub = rig.sub("stub");
+    let mut observations = Vec::new();
+    for (daemon_present, original_present) in [(false, false), (true, false), (true, true)] {
+        let dir = if daemon_present {
+            daemon.dir.display().to_string()
+        } else {
+            rig.sub("no-daemon")
+        };
+        let base = if daemon_present {
+            &client.base_url
+        } else {
+            &rig.server.base_url
+        };
+        let path = if original_present {
+            format!("{stub}:{SYSTEM}")
+        } else {
+            rig.rush_first()
+        };
+        let out = rig.run(
+            &path,
+            command,
+            &[
+                ("RUSH_DAEMON_DIR", &dir),
+                ("RUSH_GH_API_BASE", base),
+                ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+            ],
+        );
+        assert!(
+            client.take_recorded().is_empty(),
+            "the daemon's read ran again in the client"
+        );
+        observations.push((daemon_present, original_present, text(&out), rig.sent()));
+    }
+    for (daemon, original, (code, output, stderr), sent) in &observations {
+        let context = format!("{command}, daemon={daemon}, original={original}: {observations:?}");
+        assert_eq!(
+            (*code, output.as_str()),
+            (Some(status), stdout),
+            "{context}"
+        );
+        assert_eq!(stderr.is_empty(), status == 0, "{context}");
+        assert_eq!(
+            sent.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            paths,
+            "{context}"
+        );
+        assert!(
+            sent.iter().all(|r| r.method == "GET"
+                && r.header("authorization") == Some("Bearer fake-token-not-real")),
+            "{context}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_keeps_scalar_array_and_object_pages_separate() {
+    for (filter, first, second, expected) in [
+        (".", "1", "2", "1\n2\n"),
+        (".", "1", "-2", "1\n-2\n"),
+        (
+            ".[] | .number",
+            r#"[{"number":4},{"number":2}]"#,
+            r#"[{"number":3},{"number":1}]"#,
+            "4\n2\n3\n1\n",
+        ),
+        (".number", r#"{"number":5}"#, r#"{"number":6}"#, "5\n6\n"),
+    ] {
+        let rig = jq_pages(&[("200 OK", first), ("200 OK", second)]);
+        check_api_jq(
+            &rig,
+            &format!("gh api jq --paginate --jq '{filter}'"),
+            0,
+            expected,
+            &["/jq", "/jq?page=2"],
+        );
+    }
+    for pages in [
+        [("204 No Content", ""), ("200 OK", "2")],
+        [("200 OK", "2"), ("204 No Content", "")],
+    ] {
+        let rig = jq_pages(&pages);
+        check_api_jq(
+            &rig,
+            "gh api jq --paginate --jq '.'",
+            0,
+            "2\n",
+            &["/jq", "/jq?page=2"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_requires_one_json_document_per_successful_page() {
+    for (status, body, filter, code, output) in [
+        ("200 OK", "", ".", 1, ""),
+        ("200 OK", " \n\t", ".", 1, ""),
+        ("200 OK", r#"{"b":2} {"a":1}"#, ".", 1, ""),
+        ("200 OK", "1 2", "empty", 1, ""),
+        ("200 OK", "[", ".", 1, ""),
+        ("200 OK", " 1 \n\t", ".", 0, "1\n"),
+        ("200 OK", "[]", ".[]", 0, ""),
+        ("204 No Content", "", ".", 0, ""),
+    ] {
+        let rig = jq_pages(&[(status, body)]);
+        check_api_jq(
+            &rig,
+            &format!("gh api jq --jq '{filter}'"),
+            code,
+            output,
+            &["/jq"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_does_not_request_a_next_page_after_a_filter_error() {
+    for first in ["[3]", "[", "", "[] []"] {
+        let rig = jq_pages(&[("200 OK", first), ("200 OK", r#"[{"number":2}]"#)]);
+        check_api_jq(
+            &rig,
+            "gh api jq --paginate --jq '.[] | .number'",
+            1,
+            "",
+            &["/jq"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_later_page_failure_never_returns_partial_success() {
+    for (status, body) in [
+        ("200 OK", "[3]"),
+        ("200 OK", "["),
+        ("200 OK", "1 2"),
+        ("429 Too Many Requests", r#"{"message":"fixture quota"}"#),
+    ] {
+        let rig = jq_pages(&[("200 OK", r#"[{"number":1}]"#), (status, body)]);
+        check_api_jq(
+            &rig,
+            "gh api jq --paginate --jq '.[] | .number'",
+            1,
+            "",
+            &["/jq", "/jq?page=2"],
+        );
+    }
+    let rig = Rig::with_reply(|req| {
+        if req.path.ends_with("?page=2") {
+            let mut reply = Reply::new("200 OK", "");
+            reply.hang_up = true;
+            reply
+        } else {
+            let mut reply = Reply::new("200 OK", r#"[{"number":1}]"#);
+            reply.headers = page_reply(req, 2).headers;
+            reply
+        }
+    })
+    .expect("isolated HTTP endpoint");
+    check_api_jq(
+        &rig,
+        "gh api jq --paginate --jq '.[] | .number'",
+        1,
+        "",
+        &["/jq", "/jq?page=2"],
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_rejects_silent_and_keeps_unsupported_writes_out_of_native_execution() {
+    let rig = jq_pages(&[("200 OK", "1")]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    let stub = rig.sub("stub");
+    for command in [
+        "gh api jq --silent --jq '.'",
+        "gh api jq --method POST --jq '.'",
+        "gh api jq -f field=value --jq '.'",
+        "gh api graphql -f 'query=mutation { updateThing }' --jq '.'",
+    ] {
+        for dir in [rig.sub("no-daemon"), daemon.dir.display().to_string()] {
+            let out = rig.run(&rig.rush_first(), command, &[("RUSH_DAEMON_DIR", &dir)]);
+            assert_eq!(text(&out).0, Some(127), "{command}: {:?}", text(&out));
+            assert!(
+                rig.sent().is_empty(),
+                "{command} started an unsupported HTTP request"
+            );
+            let out = rig.run(
+                &format!("{stub}:{SYSTEM}"),
+                command,
+                &[
+                    ("RUSH_DAEMON_DIR", &dir),
+                    ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+                ],
+            );
+            assert_eq!(text(&out).0, Some(0), "{command}: {:?}", text(&out));
+            assert!(text(&out).1.starts_with("original-gh api"));
+            assert!(
+                rig.sent().is_empty(),
+                "the original was run after HTTP started"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_preserves_page_and_raw_body_limits_and_origin_checks() {
+    let foreign =
+        MockServer::start(|_| Reply::new("200 OK", "2")).expect("isolated foreign endpoint");
+    let next = foreign.base_url.clone();
+    let foreign_link = Rig::with_reply(move |_| {
+        let mut reply = Reply::new("200 OK", "1");
+        reply
+            .headers
+            .push(("Link".into(), format!("<{next}/jq>; rel=\"next\"")));
+        reply
+    })
+    .expect("isolated HTTP endpoint");
+    let too_many = Rig::with_reply(|req| {
+        let page = req
+            .path
+            .split_once("?page=")
+            .map_or(1, |(_, n)| n.parse::<usize>().unwrap());
+        let mut reply = Reply::new("200 OK", "1");
+        reply.headers = page_reply(req, page + 1).headers;
+        reply
+    })
+    .expect("isolated HTTP endpoint");
+    let too_large = Rig::with_reply(|req| {
+        let mut reply = Reply::new(
+            "200 OK",
+            format!(
+                r#"{{"number":1,"padding":"{}"}}"#,
+                "a".repeat(9 * 1024 * 1024)
+            ),
+        );
+        if !req.path.ends_with("?page=2") {
+            reply.headers = page_reply(req, 2).headers;
+        }
+        reply
+    })
+    .expect("isolated HTTP endpoint");
+    for (rig, filter, count) in [
+        (&foreign_link, ".", 1),
+        (&too_many, ".", 50),
+        (&too_large, ".number", 2),
+    ] {
+        let daemon = read_daemon(rig, &rig.server.base_url);
+        let local =
+            MockServer::start(|_| Reply::new("200 OK", "3")).expect("isolated client endpoint");
+        for (dir, base) in [
+            (rig.sub("no-daemon"), &rig.server.base_url),
+            (daemon.dir.display().to_string(), &local.base_url),
+        ] {
+            let command = format!("gh api jq --paginate --jq '{filter}'");
+            let out = rig.run(
+                &rig.rush_first(),
+                &command,
+                &[("RUSH_DAEMON_DIR", &dir), ("RUSH_GH_API_BASE", base)],
+            );
+            assert_eq!(
+                (text(&out).0, out.stdout.len()),
+                (Some(127), 0),
+                "{:?}",
+                text(&out)
+            );
+            assert_eq!(rig.sent().len(), count, "{command}: read more than once");
+            assert!(
+                local.take_recorded().is_empty(),
+                "read started again locally"
+            );
+            assert!(foreign.take_recorded().is_empty(), "crossed origin");
+        }
+    }
+}
+
+/// A changed API read contract must be distinguishable before an old daemon
+/// starts HTTP. Old callers can still send their original operation names.
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_daemon_accepts_legacy_reads_and_the_new_operation() {
+    let rig = jq_pages(&[("200 OK", "1"), ("200 OK", "2")]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for op in ["gh_read", "gh_read_v2", "gh_read_v3"] {
+        let req = format!(
+            r#"{{"op":"{op}","kind":"api","endpoint":"jq","paginate":true,"host":"github.com","token":"fake-token-not-real","jq":".","proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""exit_code":0"#) && reply.contains(r#""stdout":"1\n2\n""#),
+            "{op}: {reply}"
+        );
+        assert_eq!(rig.sent().len(), 2);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_daemon_rejects_conflicting_legacy_flags_before_http() {
+    let rig = jq_pages(&[("200 OK", "1")]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for op in ["gh_read", "gh_read_v2", "gh_read_v3"] {
+        for flag in ["silent", "include"] {
+            let req = format!(
+                r#"{{"op":"{op}","kind":"api","endpoint":"jq","token":"fake-token-not-real","jq":".","{flag}":true,"proxy":{{"http":"","https":"","bypass":""}}}}"#
+            );
+            let reply = daemon.rpc(&req);
+            // A terminal failure prevents an old client retrying with its old local semantics.
+            assert!(
+                reply.contains(r#""exit_code":1"#)
+                    && reply.contains(r#""fallback":false"#)
+                    && reply.contains(r#""stdout":"""#),
+                "{op} {flag}: {reply}"
+            );
+            assert!(
+                rig.sent().is_empty(),
+                "conflicting flags reached HTTP: {reply}"
+            );
+        }
+        let req = format!(
+            r#"{{"op":"{op}","kind":"api","endpoint":"jq","token":"fake-token-not-real","jq":"sort_by(.number)","proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""fallback":true"#) && reply.contains(r#""read_started":false"#),
+            "{op}: {reply}"
+        );
+        assert!(
+            rig.sent().is_empty(),
+            "unsupported filter reached HTTP: {reply}"
+        );
+    }
+    for kind in ["api", "other"] {
+        let req = format!(
+            r#"{{"op":"gh_read_v3","kind":"{kind}","endpoint":"jq","token":"fake-token-not-real","proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""exit_code":1"#) && reply.contains(r#""fallback":false"#),
+            "{reply}"
+        );
+        assert!(
+            rig.sent().is_empty(),
+            "invalid v3 request reached HTTP: {reply}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    for (original, refusal) in [(false, true), (true, true), (false, false), (true, false)] {
+        let rig = jq_pages(&[("200 OK", "1"), ("200 OK", "2")]);
+        let dir = rig.dir.join("rpc");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no isolated RPC");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            let new = request.contains(r#""op":"gh_read_v3""#);
+            if !new {
+                // Old daemon understands v2 but might silently join scalar pages.
+                writeln!(
+                    stream,
+                    r#"{{"ok":true,"exit_code":0,"stdout":"12\n","stderr":""}}"#
+                )
+                .unwrap();
+            } else if refusal {
+                writeln!(stream, r#"{{"ok":false,"error":"unknown op"}}"#).unwrap();
+            } // Else the reply is lost after receiving the RPC.
+            new
+        });
+        let stub = rig.sub("stub");
+        let path = if original {
+            format!("{stub}:{SYSTEM}")
+        } else {
+            rig.rush_first()
+        };
+        let out = rig.run(
+            &path,
+            "gh api jq --paginate --jq '.'",
+            &[
+                ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+                ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+            ],
+        );
+        assert!(
+            thread.join().unwrap(),
+            "unchanged operation could silently return an old daemon's wrong result: {:?}",
+            text(&out)
+        );
+        let (status, stdout, stderr) = text(&out);
+        if refusal {
+            assert_eq!(status, Some(0), "{stderr}");
+            if original {
+                assert!(stdout.starts_with("original-gh api"));
+            } else {
+                assert_eq!(stdout, "1\n2\n");
+            }
+            assert_eq!(rig.sent().len(), if original { 0 } else { 2 });
+        } else {
+            assert_eq!(
+                (status, stdout.as_str()),
+                (Some(if original { 1 } else { 127 }), ""),
+                "{stderr}"
+            );
+            assert!(
+                rig.sent().is_empty(),
+                "lost reply caused a read to be repeated"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn a_response_that_grows_when_serialized_is_not_read_again() {
     let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "\\".repeat(9 * 1024 * 1024))) else {
