@@ -66,7 +66,8 @@ impl GitRepo {
             .map(PathBuf::from)
             .filter(|p| {
                 p.is_absolute()
-                    && std::fs::canonicalize(p).ok().as_deref() == Some(canon_cwd.as_path())
+                    && (p.as_os_str() == canon_cwd.as_os_str()
+                        || std::fs::canonicalize(p).ok().as_deref() == Some(canon_cwd.as_path()))
             })
             .unwrap_or_else(|| canon_cwd.clone());
         let mut dir = canon_cwd.as_path();
@@ -302,7 +303,9 @@ fn logical_git_dir(logical_cwd: &Path, prefix: &str, canon_git_dir: &Path) -> Pa
         }
     }
     let cand = base.join(".git");
-    if std::fs::canonicalize(&cand).ok().as_deref() == Some(canon_git_dir) {
+    if cand.as_os_str() == canon_git_dir.as_os_str()
+        || std::fs::canonicalize(&cand).ok().as_deref() == Some(canon_git_dir)
+    {
         cand
     } else {
         canon_git_dir.to_path_buf()
