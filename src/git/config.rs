@@ -272,42 +272,24 @@ impl GitConfig {
             },
             None => false,
         };
-        if no_system {
-            // Even when skipping system config, keep macOS Apple shim env checks conservative.
-            let is_macos = ctx.map_or(cfg!(target_os = "macos"), |c| c.is_macos);
-            if is_macos && env.git_program == Some(Path::new("/usr/bin/git")) {
-                if lookup_env(env, ctx.as_ref(), "SDKROOT").is_some_and(|s| !s.is_empty()) {
-                    stage("git-env");
-                    return None;
-                }
-                if let Some(raw) =
-                    lookup_env(env, ctx.as_ref(), "DEVELOPER_DIR").filter(|s| !s.is_empty())
-                {
-                    let eff_ctx =
-                        ctx.unwrap_or_else(|| SystemConfigContext::host(Path::new("/usr/bin/git")));
-                    if resolve_explicit_apple_dev_dir(Path::new(&raw), &eff_ctx).is_none() {
-                        stage("git-env");
+        // Skipping system config files does not skip verification of the selected Git.
+        let plan = match env.git_program {
+            Some(program) => {
+                let eff_ctx = ctx.unwrap_or_else(|| SystemConfigContext::host(program));
+                match resolve_system_config_plan(program, env, &eff_ctx, no_system) {
+                    Ok(plan) => plan,
+                    Err(reason) => {
+                        stage(reason);
                         return None;
                     }
                 }
             }
-        } else {
-            let plan = match env.git_program {
-                Some(program) => {
-                    let eff_ctx = ctx.unwrap_or_else(|| SystemConfigContext::host(program));
-                    match resolve_system_config_plan(program, env, &eff_ctx) {
-                        Ok(p) => p,
-                        Err(reason) => {
-                            stage(reason);
-                            return None;
-                        }
-                    }
-                }
-                None => SystemConfigPlan {
-                    builtin_layer: None,
-                    default_system: PathBuf::from("/etc/gitconfig"),
-                },
-            };
+            None => SystemConfigPlan {
+                builtin_layer: None,
+                default_system: PathBuf::from("/etc/gitconfig"),
+            },
+        };
+        if !no_system {
             if let Some(builtin) = &plan.builtin_layer {
                 cfg.parse_optional_system_file(builtin, &mut includes)?;
             }
@@ -1179,6 +1161,7 @@ pub(crate) fn resolve_system_config_plan(
     program: &Path,
     env: &EnvView,
     ctx: &SystemConfigContext<'_>,
+    no_system: bool,
 ) -> Result<SystemConfigPlan, &'static str> {
     if program == Path::new("/usr/bin/git") {
         if !ctx.is_macos {
@@ -1223,6 +1206,15 @@ pub(crate) fn resolve_system_config_plan(
                 Err("config-file")
             };
         }
+    }
+    // Debug tests may supply a stand-in or version-pinned Git in their own bin
+    // directory. Only allow these unrecognized executables with system files
+    // disabled. The real Apple and Homebrew paths were checked above.
+    if ctx.allow_synthetic_apple && no_system {
+        return Ok(SystemConfigPlan {
+            builtin_layer: None,
+            default_system: PathBuf::from("/etc/gitconfig"),
+        });
     }
     if ctx.is_macos && ctx.allow_synthetic_apple {
         if let Some(plan) = resolve_synthetic_apple_direct(program) {
@@ -1719,7 +1711,7 @@ bar
 
         // 1. Missing <prefix>/etc/gitconfig stays native with no builtin layer.
         assert_eq!(
-            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx, false),
             Ok(SystemConfigPlan {
                 builtin_layer: None,
                 default_system: etc_cfg.clone(),
@@ -1773,13 +1765,13 @@ bar
         std::fs::remove_file(&brew_bin_git).unwrap();
         symlink(&other_bin, &brew_bin_git).unwrap();
         assert_eq!(
-            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx, false),
             Err("config-file")
         );
         std::fs::remove_file(&brew_bin_git).unwrap();
         write_exec(&brew_bin_git);
         assert_eq!(
-            resolve_system_config_plan(&brew_bin_git, &env, &ctx),
+            resolve_system_config_plan(&brew_bin_git, &env, &ctx, false),
             Err("config-file")
         );
     }
@@ -1969,7 +1961,7 @@ bar
             git_program: Some(Path::new("/usr/bin/git")),
         };
         assert_eq!(
-            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_bad_dev, &ctx_no_syn),
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_bad_dev, &ctx_no_syn, false),
             Err("git-env")
         );
         let vars_sdk = [(
@@ -1982,7 +1974,7 @@ bar
             git_program: Some(Path::new("/usr/bin/git")),
         };
         assert_eq!(
-            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_sdk, &ctx_no_syn),
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_sdk, &ctx_no_syn, false),
             Err("git-env")
         );
 
@@ -2003,7 +1995,7 @@ bar
             git_program: Some(Path::new("/usr/bin/git")),
         };
         assert_eq!(
-            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_broken),
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_broken, false),
             Err("config-file")
         );
 
@@ -2014,7 +2006,7 @@ bar
             ..ctx_no_syn
         };
         assert_eq!(
-            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_missing),
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_missing, false),
             Err("config-file")
         );
 
@@ -2045,7 +2037,12 @@ bar
                 git_program: Some(Path::new("/usr/bin/git")),
             };
             assert_eq!(
-                resolve_system_config_plan(Path::new("/usr/bin/git"), &env_app, &ctx_missing),
+                resolve_system_config_plan(
+                    Path::new("/usr/bin/git"),
+                    &env_app,
+                    &ctx_missing,
+                    false
+                ),
                 Ok(SystemConfigPlan {
                     builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
                     default_system: PathBuf::from("/etc/gitconfig"),
@@ -2273,7 +2270,7 @@ bar
             git_program: Some(&syn_git),
         };
         assert_eq!(
-            resolve_system_config_plan(&syn_git, &env_syn, &ctx_no_syn),
+            resolve_system_config_plan(&syn_git, &env_syn, &ctx_no_syn, false),
             Err("config-file")
         );
         let loaded_syn =
@@ -2322,7 +2319,7 @@ bar
             git_program: Some(Path::new("/usr/bin/git")),
         };
         assert_eq!(
-            resolve_system_config_plan(Path::new("/usr/bin/git"), &env, &ctx_linux),
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &env, &ctx_linux, false),
             Ok(SystemConfigPlan {
                 builtin_layer: None,
                 default_system: PathBuf::from("/etc/gitconfig"),
@@ -2396,7 +2393,7 @@ bar
                 temp: &base_env,
                 git_program: Some(&git_prog),
             };
-            let plan = resolve_system_config_plan(&git_prog, &env, &ctx);
+            let plan = resolve_system_config_plan(&git_prog, &env, &ctx, false);
             stage("command");
             let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx));
             (plan, loaded, crate::git::fallback::reason())
