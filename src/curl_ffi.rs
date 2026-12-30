@@ -222,6 +222,8 @@ pub struct CurlClient {
     writing: bool,
     /// A write of that command may have taken effect.
     may_have_written: bool,
+    /// An HTTP transfer may have started during the read command.
+    read_started: bool,
 }
 
 impl Drop for CurlClient {
@@ -321,8 +323,19 @@ impl CurlClient {
                 easy,
                 writing: false,
                 may_have_written: false,
+                read_started: false,
             })
         }
+    }
+
+    /// Start a read command, which can make more than one HTTP request.
+    pub fn begin_read(&mut self) {
+        self.read_started = false;
+    }
+
+    /// End the read command. True if any HTTP transfer could have started.
+    pub fn end_read(&mut self) -> bool {
+        std::mem::take(&mut self.read_started)
     }
 
     /// Start a write command: until [`Self::end_write`], a request other than
@@ -579,6 +592,7 @@ impl CurlClient {
                 return Err(format!("curl_multi_add_handle failed ({add_rc})"));
             }
 
+            self.read_started = true;
             let mut still_running: c_int = 1;
             let mut transfer_rc: c_int = 0;
 

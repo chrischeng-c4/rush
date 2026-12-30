@@ -120,8 +120,8 @@ fn result(reply: &Json) -> ExecResult {
     }
 }
 
-/// 經 daemon 執行請求。`has_original` 為否時，daemon 沒有執行（沒送到，或它回覆交給
-/// 原版）就由 `local` 在本行程執行。已送出而沒有收到回覆的寫入不重送。
+/// 在 daemon 執行請求。沒有原版時，只有確定 daemon 未開始讀取，才由 `local`
+/// 在本行程執行。已送出而沒有收到回覆的寫入不重送。
 pub fn send(
     req: &Json,
     write: bool,
@@ -132,8 +132,24 @@ pub fn send(
     if cfg!(test) {
         return None;
     }
-    match ipc::rpc_once(&ipc::daemon_dir(None), req, ipc::forge_timeout_ms()) {
-        Some(Ok(reply)) => return Some(result(&reply)),
+    let dir = ipc::daemon_dir(None);
+    let timeout = ipc::forge_timeout_ms();
+    let reply = if !write && !has_original {
+        ipc::rpc_read_without_original(&dir, req, timeout)
+    } else {
+        ipc::rpc_once(&dir, req, timeout)
+    };
+    match reply {
+        Some(Ok(reply)) => {
+            if !write
+                && (reply.get_i64("exit_code").is_none()
+                    || reply.get_str("stdout").is_none()
+                    || reply.get_str("stderr").is_none())
+            {
+                return None;
+            }
+            return Some(result(&reply));
+        }
         Some(Err(e)) if write => {
             let stderr = format!(
                 "rush: no complete reply from rush --daemon ({e})\n{}",
@@ -146,7 +162,8 @@ pub fn send(
                 local: false,
             });
         }
-        // A read may run again; nothing was run when there is no reply at all.
+        // An uncertain native read cannot start again in the client.
+        Some(Err(_)) if !has_original => return None,
         Some(Err(_)) | None => {}
     }
     if has_original {
@@ -157,4 +174,16 @@ pub fn send(
         local: true,
         ..result(&reply)
     })
+}
+
+/// Give the client evidence for a fallback from either forge's read handler.
+#[cfg(target_os = "macos")]
+pub(crate) fn mark_read_fallback(mut reply: Json, started: bool) -> Json {
+    if reply.get_bool("fallback") != Some(true) {
+        return reply;
+    }
+    if let Json::Object(fields) = &mut reply {
+        fields.push(("read_started".into(), Json::Bool(started)));
+    }
+    reply
 }

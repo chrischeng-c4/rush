@@ -47,6 +47,12 @@ pub fn handle_glab_read(
     client: &mut CurlClient,
     token_cache: &Mutex<HashMap<String, String>>,
 ) -> Json {
+    client.begin_read();
+    let reply = read(req, client, token_cache);
+    crate::forge::exec::mark_read_fallback(reply, client.end_read())
+}
+
+fn read(req: &Json, client: &mut CurlClient, token_cache: &Mutex<HashMap<String, String>>) -> Json {
     let kind = req.get_str("kind").unwrap_or("");
     let Some((_host, api_base, token)) = resolve_api_context(req, token_cache) else {
         return crate::gh::no_login();

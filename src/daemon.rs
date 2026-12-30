@@ -251,10 +251,17 @@ mod imp {
                                         glab::handle_glab_write(&req, c, &pool.glab_token_cache)
                                     }
                                     Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
-                                    None => Json::Object(vec![
-                                        ("ok".into(), Json::Bool(true)),
-                                        ("fallback".into(), Json::Bool(true)),
-                                    ]),
+                                    None => {
+                                        let reply = Json::Object(vec![
+                                            ("ok".into(), Json::Bool(true)),
+                                            ("fallback".into(), Json::Bool(true)),
+                                        ]);
+                                        if matches!(op, "gh_read" | "glab_read") {
+                                            crate::forge::exec::mark_read_fallback(reply, false)
+                                        } else {
+                                            reply
+                                        }
+                                    }
                                 }
                             };
                             let mut line = resp.to_json_string();
@@ -268,10 +275,10 @@ mod imp {
                                 )
                                 .to_json_string();
                             }
-                            // The client cannot take it; a read may run again.
+                            // The completed reply is too large, but the read may have started.
                             if line.len() > ipc::RPC_LIMIT && matches!(op, "gh_read" | "glab_read")
                             {
-                                line = r#"{"ok":true,"fallback":true}"#.into();
+                                line = r#"{"ok":true,"fallback":true,"read_started":true}"#.into();
                             }
                             line.push('\n');
                             match target {

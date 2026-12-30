@@ -877,10 +877,28 @@ pub(crate) fn rpc_attempt(
 
 /// The answer to a request that the caller must not run twice.
 ///
-/// `None`: the daemon did not run it (nothing was sent, or the daemon said so),
-/// so the original program may run. `Some(Err)`: the request left and no usable
-/// reply came back, so it may have run.
+/// `None`: the request did not leave or the daemon requested fallback.
+/// `Some(Err)`: the request left and no usable reply came back, so it may have run.
+/// Forge reads without an original use the stricter policy below.
 pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
+    rpc_once_with_read_policy(dir, req, timeout_ms, false)
+}
+
+/// Without an original, a forge read may run locally only if HTTP did not start.
+pub(crate) fn rpc_read_without_original(
+    dir: &Path,
+    req: &Json,
+    timeout_ms: i32,
+) -> Option<Result<Json, String>> {
+    rpc_once_with_read_policy(dir, req, timeout_ms, true)
+}
+
+fn rpc_once_with_read_policy(
+    dir: &Path,
+    req: &Json,
+    timeout_ms: i32,
+    require_unstarted_read: bool,
+) -> Option<Result<Json, String>> {
     // The marker of a folder that others can write to is not waited for.
     if !trusted_daemon_dir(dir) {
         return None;
@@ -890,7 +908,12 @@ pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result
     let attempt = across_switch(dir, || {
         let mut sent = false;
         match rpc_attempt(dir, req, timeout_ms, &mut sent) {
-            Ok(resp) if resp.get_str("error") == Some("upgrading") => None,
+            Ok(resp)
+                if resp.get_str("error") == Some("upgrading")
+                    && (!require_unstarted_read || read_not_started(&resp)) =>
+            {
+                None
+            }
             Ok(resp) => Some(Ok(resp)),
             Err(e) => sent.then_some(Err(e)),
         }
@@ -903,12 +926,34 @@ pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result
         if resp.get_str("reason") == Some("login") {
             send_forge_no_login(dir, req);
         }
+        if require_unstarted_read && !read_not_started(&resp) {
+            return Some(Err("daemon read may have started".into()));
+        }
         return None;
     }
     if resp.get_bool("ok") != Some(true) {
         return Some(Err("unrecognized daemon reply".into()));
     }
     Some(Ok(resp))
+}
+
+/// A new daemon states whether HTTP could have started. With an older daemon,
+/// accept only the fixed replies known to precede execution of the read.
+fn read_not_started(resp: &Json) -> bool {
+    match resp.get("read_started") {
+        Some(Json::Bool(false)) => true,
+        Some(_) => false,
+        None => {
+            (resp.get_bool("ok") == Some(true)
+                && resp.get_bool("fallback") == Some(true)
+                && resp.get_str("reason") == Some("login"))
+                || (resp.get_bool("ok") == Some(false)
+                    && matches!(
+                        resp.get_str("error"),
+                        Some("unknown op" | "busy" | "invalid json" | "upgrading")
+                    ))
+        }
+    }
 }
 
 /// The daemon had no login for a `gh` / `glab` request: count it (issue 341).
