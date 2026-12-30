@@ -591,37 +591,35 @@ impl Shell {
                 crate::agent::blocked_at_run(&reason);
             }
         }
-        if client && !self.interactive && self.opts.tools {
-            if self.forge_usable(&original, temp) {
-                let cwd = cwd_text();
-                let path = match &original {
-                    Original::At(path) => Some(path.as_str()),
-                    _ => None,
-                };
-                let res = (!raw::has(&cwd))
-                    .then(|| {
-                        if argv[0].rsplit('/').next() == Some("gh") {
-                            crate::gh::try_run_gh(argv, &cwd, &self.vars, temp, path)
-                        } else {
-                            crate::glab::try_run_glab(argv, &cwd, &self.vars, temp, path)
-                        }
-                    })
-                    .flatten();
-                if let Some(res) = res {
-                    self.telem_route = if res.local {
-                        "rush_inproc"
+        if client && !self.interactive && self.opts.tools && self.forge_usable(&original, temp) {
+            let cwd = cwd_text();
+            let path = match &original {
+                Original::At(path) => Some(path.as_str()),
+                _ => None,
+            };
+            let res = (!raw::has(&cwd))
+                .then(|| {
+                    if argv[0].rsplit('/').next() == Some("gh") {
+                        crate::gh::try_run_gh(argv, &cwd, &self.vars, temp, path)
                     } else {
-                        "rush_daemon"
-                    };
-                    return self.finish_buffered_launch(
-                        &res.stdout,
-                        &res.stderr,
-                        res.status,
-                        mode,
-                        keep0,
-                        saved,
-                    );
-                }
+                        crate::glab::try_run_glab(argv, &cwd, &self.vars, temp, path)
+                    }
+                })
+                .flatten();
+            if let Some(res) = res {
+                self.telem_route = if res.local {
+                    "rush_inproc"
+                } else {
+                    "rush_daemon"
+                };
+                return self.finish_buffered_launch(
+                    &res.stdout,
+                    &res.stderr,
+                    res.status,
+                    mode,
+                    keep0,
+                    saved,
+                );
             }
         }
         let launch = match original {
