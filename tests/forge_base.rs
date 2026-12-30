@@ -459,3 +459,132 @@ fn the_client_sends_from_a_substitution_and_a_pipeline() {
         assert_eq!(rig.sent().len(), 1, "{script}");
     }
 }
+
+/// Both execution locations use the caller's effective environment.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_forge_login_uses_the_effective_caller_environment() {
+    for daemon_mode in [false, true] {
+        let Some(rig) = Rig::new(false) else {
+            return common::skipped("no loopback");
+        };
+        let base = rig.server.base_url.clone();
+        let glab_base = format!("{base}/api/v4");
+        let daemon = daemon_mode.then(|| {
+            DaemonGuard::start(
+                &rig.dir.join("d"),
+                &[
+                    ("PATH", SYSTEM),
+                    ("RUSH_GH_API_BASE", &base),
+                    ("RUSH_GLAB_API_BASE", &glab_base),
+                ],
+            )
+        });
+        let dir = daemon
+            .as_ref()
+            .map_or_else(|| rig.sub("no-daemon"), |d| d.dir.display().to_string());
+        for (primary, secondary, read, write, header, prefix) in [
+            (
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                CALLS[0].0,
+                CALLS[1].0,
+                "authorization",
+                "Bearer ",
+            ),
+            (
+                "GITLAB_TOKEN",
+                "GLAB_TOKEN",
+                CALLS[2].0,
+                CALLS[3].0,
+                "private-token",
+                "",
+            ),
+        ] {
+            let env = [
+                ("RUSH_DAEMON_DIR", dir.as_str()),
+                (secondary, "secondary-fake"),
+            ];
+            for call in [read, write] {
+                let script = format!("unset {primary}; {call}");
+                let out = rig.run(&rig.rush_first(), &script, &env);
+                assert_eq!(out.status.code(), Some(0), "{script}: {out:?}");
+                let sent = rig.sent();
+                assert_eq!(sent.len(), 1, "{script}: {sent:?}");
+                let expected = format!("{prefix}secondary-fake");
+                assert_eq!(sent[0].header(header), Some(expected.as_str()));
+            }
+
+            let script = format!("{primary}=temporary-fake {read}; {read}");
+            let out = rig.run(&rig.rush_first(), &script, &env);
+            assert_eq!(out.status.code(), Some(0), "{script}: {out:?}");
+            let sent = rig.sent();
+            assert_eq!(sent.len(), 2, "{script}: {sent:?}");
+            let temporary = format!("{prefix}temporary-fake");
+            let inherited = format!("{prefix}fake-token-not-real");
+            assert_eq!(sent[0].header(header), Some(temporary.as_str()));
+            assert_eq!(sent[1].header(header), Some(inherited.as_str()));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_forge_config_uses_the_effective_caller_environment() {
+    for daemon_mode in [false, true] {
+        let Some(rig) = Rig::new(false) else {
+            return common::skipped("no loopback");
+        };
+        for (dir, token) in [
+            ("home/glab", "configured-fake"),
+            ("home/.config/glab-cli", "home-fake"),
+        ] {
+            std::fs::create_dir_all(rig.dir.join(dir)).unwrap();
+            std::fs::write(
+                rig.dir.join(dir).join("config.yml"),
+                format!("hosts:\n  gitlab.com:\n    token: {token}\n"),
+            )
+            .unwrap();
+        }
+        let base = format!("{}/api/v4", rig.server.base_url);
+        let daemon = daemon_mode.then(|| {
+            DaemonGuard::start(
+                &rig.dir.join("d"),
+                &[("PATH", SYSTEM), ("RUSH_GLAB_API_BASE", &base)],
+            )
+        });
+        let dir = daemon
+            .as_ref()
+            .map_or_else(|| rig.sub("no-daemon"), |d| d.dir.display().to_string());
+        let out = rig.run(
+            &rig.rush_first(),
+            "unset GLAB_CONFIG_DIR XDG_CONFIG_HOME; glab api projects/1",
+            &[
+                ("RUSH_DAEMON_DIR", dir.as_str()),
+                ("GITLAB_TOKEN", ""),
+                ("GLAB_TOKEN", ""),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].header("private-token"), Some("home-fake"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_substitution_uses_the_path_of_its_command() {
+    let Some(rig) = Rig::new(false) else {
+        return common::skipped("no loopback");
+    };
+    let outer = format!("{}:{SYSTEM}", rig.sub("stub"));
+    for (call, _) in [CALLS[0], CALLS[2]] {
+        let script = format!("x=$(PATH={} {call}); echo \"$x\"", rig.rush_first());
+        let out = rig.run(&outer, &script, &[]);
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(status, Some(0), "{script}: {stderr}");
+        assert!(stdout.contains("from-the-server"), "{script}: {stdout}");
+        assert_eq!(rig.sent().len(), 1, "{script}");
+    }
+}

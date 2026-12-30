@@ -75,16 +75,28 @@ mod tests {
 
     #[test]
     fn rush_and_its_shims_are_not_the_original() {
-        let root = std::env::temp_dir().join(format!("rush-original-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut template = std::env::temp_dir()
+            .join("rush-original-XXXXXX")
+            .as_os_str()
+            .as_bytes()
+            .to_vec();
+        template.push(0);
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        template.pop();
+        let root = PathBuf::from(std::ffi::OsString::from_vec(template));
         let myself = root.join("app/rush");
         program(&myself, 0o755);
         std::fs::create_dir_all(root.join("link")).unwrap();
         symlink(&myself, root.join("link/gh")).unwrap();
+        std::fs::create_dir_all(root.join("same-file")).unwrap();
+        std::fs::hard_link(&myself, root.join("same-file/gh")).unwrap();
         std::fs::create_dir_all(root.join("chain")).unwrap();
         symlink(root.join("link/gh"), root.join("chain/gh")).unwrap();
         program(&root.join("shims/gh"), 0o755);
         program(&root.join("plain/gh"), 0o644);
+        // Other execute bits do not give the owner execute permission.
+        program(&root.join("restricted/gh"), 0o641);
         std::fs::create_dir_all(root.join("dir/gh")).unwrap();
         program(&root.join("real/gh"), 0o755);
 
@@ -98,7 +110,19 @@ mod tests {
         // Relative entries start at the caller's directory.
         let found = find("gh", "link:real", &root, None, Some(&myself));
         assert_eq!(found, Some(entry("real/gh")));
-        let without = ["link", "chain", "shims"].map(entry).join(":");
+        let same_file_first = ["same-file", "real"].map(entry).join(":");
+        let hardlink = find("gh", &same_file_first, &root, Some(&shims), Some(&myself));
+        let restricted = if unsafe { libc::geteuid() } != 0 {
+            let restricted_first = ["restricted", "real"].map(entry).join(":");
+            find("gh", &restricted_first, &root, Some(&shims), Some(&myself))
+        } else {
+            Some(entry("real/gh"))
+        };
+        assert_eq!(
+            [hardlink, restricted],
+            [Some(entry("real/gh")), Some(entry("real/gh"))]
+        );
+        let without = ["link", "chain", "shims", "same-file"].map(entry).join(":");
         assert_eq!(
             find("gh", &without, &root, Some(&shims), Some(&myself)),
             None
