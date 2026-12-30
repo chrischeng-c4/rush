@@ -882,6 +882,15 @@ fn read_fallback_replies_require_proof_before_local_execution() {
         (r#"{"ok":false,"error":"busy"}"#, true),
         (r#"{"ok":false,"error":"upgrading"}"#, true),
         (r#"{"ok":false,"error":"unknown reply"}"#, false),
+        (
+            r#"{"ok":false,"error":"upgrading","read_started":true}"#,
+            false,
+        ),
+        (r#"{"ok":true,"exit_code":0}"#, false),
+        (
+            r#"{"ok":true,"fallback":false,"exit_code":0,"stdout":"partial"}"#,
+            false,
+        ),
         (r#"{"ok":true"#, false),
         ("", false),
     ];
